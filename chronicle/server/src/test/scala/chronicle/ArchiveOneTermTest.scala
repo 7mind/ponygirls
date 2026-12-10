@@ -452,7 +452,10 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     * search rows of the admitted sessions, session by session (PostgresArchiveIndex.visibleRows). A read sends that
     * count for a leg of fewer rows than a window, as every leg is here: the digests of the eleven expressions with
     * a leg, for the list and of three for the search too, are of that unit's tree, and each is the digest that
-    * stood here before it once the count's rows are written as they were.
+    * stood here before it once the count's rows are written as they were. And since unit MF of the same campaign
+    * (the medium filter) that count stops at the cap of the product's exact bound of 125,000 pieces, its last bound
+    * value, where it stopped at 20,001: the same fourteen digests are of that unit's tree, and each is the digest
+    * that stood here before it once the count's cap is 20,001 again.
     * Until the search by clauses one digest held the three reads of an expression; the two that replace it were
     * taken on the tree before that search, where the one digest held too
     * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, OR.R25, OR.R36). A search that is answered by
@@ -466,26 +469,26 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     * [[IndexProfiles.visible]], the read of what the index shows the reader of a change of the embedding space,
     * which a search by meaning sends before its pages (IndexProfiles.semantic). Its lateral `underway` has the
     * fragment ` AND g.revision=s.revision AND j.annotation_retry_epoch=0` (IndexProfiles.asItStands), and it differs
-    * by nothing else. That unit was on this line before the search by clauses and before unit NF came onto it
-    * (unit SD, the second deployment's line: its merges of unit D and of unit NF), so the digests here were
-    * taken again at each of the two merges, where the units meet: the fourteen of the eleven expressions that are
+    * by nothing else. That unit was on this line before the search by clauses, unit NF and unit MF came onto it
+    * (unit SD, the second deployment's line: its merges of units D, NF and MF), so the digests here were taken
+    * again at each of the three merges, where the units meet: the fourteen of the eleven expressions that are
     * searched by meaning, in the default mode or in `mode:semantic` (each one's list, and the search of the three
     * among them that are not answered by clauses); the eight of the two of `mode:lexical` and of the two without
-    * a text, which send no such statement, are those of the two units' own trees. With that fragment taken out of
-    * that one statement each of the twenty-two is the digest of unit NF's tree, as it was that of unit D's tree
-    * before unit NF's merge: every other statement is the one which that tree sends. */
+    * a text, which send no such statement, are those of the three units' own trees. With that fragment taken out
+    * of that one statement each of the twenty-two is the digest of unit MF's tree, as it was that of unit NF's
+    * tree and of unit D's before the next merge: every other statement is the one which that tree sends. */
   private val oneItemTerms: List[(String,(String,Option[String]))]=List(
-    "needle" -> ("3240840a3b153bf9fdf3cba074bb30982d0b03bd54f2fef179bfad4e4b3be83b",None),
-    "\"copper bridge\"" -> ("06ea26caaea8f8c61bf535bd8b320a14768381c5b59b30eff5f2406f9fd97198",None),
-    "ArchiveIndex" -> ("0f40f890b7b08f3c33c93a12d50278e73c436f94fb0ed9bb245e442228ab1850",None),
-    "needle AND amber" -> ("4cb8fb87cf6fc1d0da02d556fec0e278efae3e0185f2d659d3a31b21a7f1872b",None),
-    "needle OR NOT amber" -> ("08491a8aed539b9383845af59e0abcc68face06f15496e2cda18273af0e15f72",Some("11adedb70cd7908d78df9df4b510a6e1aea44859232c5d35bd76f1836dfba191")),
-    "NOT needle" -> ("d1be4e54b6a1b96622469208d7af25228ceb4a91db702b0c4616889f597fdcda",Some("2da4548d758100da292dce94b8bffd6f37d9ce57ec2064f360e33b419edd33d7")),
-    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> ("97811690e6f626972e57f724e09c8225ac733003d9906ec781ca5fe2e3387c46",None),
-    "\"->\" OR needle" -> ("e598a94889df4dc3019b8978f74b0ec5261a114496efc451f7a9e2aed872231b",None),
-    "which" -> ("561410322b20579a44e01c18cbda583538de9bf28af34e21fd82d39239a67833",None),
-    "mode:semantic needle AND amber" -> ("e736780539cf81b3f3d6b450fe1724162d5a0ec7ecdf2e9603eac575cdc224ef",None),
-    "mode:semantic NOT needle" -> ("1871cd913d687feb860ce98d403131184b842f14e1b2e6fb6af9574f5085ead6",Some("3e2589e97939512cf27ad19cfb0f535250c3a58fb8c877f5b1db12f88ce4fa67")),
+    "needle" -> ("5bbb2c200f912db457794150fbd623f988bb114dad74aa3b7934e9533662259f",None),
+    "\"copper bridge\"" -> ("f904e8218543a82efa0587bd6d26e4cb8e963b279a9c43ebeb32221719af8e56",None),
+    "ArchiveIndex" -> ("9d113e33fcd6e81e3f06be29db8ad257da08112b89722425a251fc0f20995bb9",None),
+    "needle AND amber" -> ("c93d8e0553235d184390d2792811682c1741f71ee8200d0abbb61a31b671520d",None),
+    "needle OR NOT amber" -> ("0c99e761e16378f71eff63dda8a8a8d80d5230da0b9ee6d2cbbe888d373f4c9a",Some("d9dc5ed84864cd86a4c0c397e46abf4d84edcc49bb6a773875e6a112712cfead")),
+    "NOT needle" -> ("a609df832aa4661ecb071a52151bd4bf116db98620e8d035d90f92f72537cbbd",Some("1e2774a63cc4eea16dbe29a0a80d7b7f9d906e46bc081d3f3cdc4e173adceccb")),
+    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> ("11615990046a91a080cf0485fec7d42fc2ae80631f6154d27c57dfcd79778c84",None),
+    "\"->\" OR needle" -> ("f478fdd4af17425748c9c064d57ae1c1fad7b9ceb0d8568f749f843b48a18f23",None),
+    "which" -> ("71c8b9d3b315d10fec1f4bb4fc22c91245c8916a38658919d89ed6c51ae16ba8",None),
+    "mode:semantic needle AND amber" -> ("f69ae3a8cce0599dc8edc99a7040aeebb73857c356a55b0e2fd75ddbe554a254",None),
+    "mode:semantic NOT needle" -> ("4b44bae711cb72bb492ff04d6cf39e1f0fe3cdfafcb099f83d3dc3292e53cecb",Some("6f8affdab14513e153a678e749990b079bce65c0f905f9ef105bff6ff65db43e")),
     "mode:lexical needle AND amber" -> ("9a3fcc5a783305a5fd0e85cc3d9e4d7555893d0741e0cabdccdaed4a498c5466",Some("f6c21d934e2c093e353e89d58091d6ed326688a72ca140b022cf6d56fecf9f68")),
     "mode:lexical (ne OR \"copper bridge\")" -> ("7f1de402cf51b4f3142baf98ab0e162158c142117e1b5d50c7bf2c9fb7cb326e",Some("ec37a5b1cc3a1c6afbc61036dcc9bd832732a8bce03b040bc3cdbcfc15903cc7")),
     "project:project" -> ("3cbb4780b3583784ae51784b1f74a57eed80e834c8e9597ffefe29129c8cdfe4",Some("2a98fd8b14767d5558b6382a587902eb9042218647851fdb3b033a9b3adae731")),

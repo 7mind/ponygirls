@@ -47,7 +47,7 @@ QUERY = 'topicalpha'
 # the shortest that tells its statement from the others, and the same in both stored forms unless it names them;
 # and a statement that has one of the fragments is a statement of a leg whether it has a mark or not.
 LEG_MARKS = ('<=>', 'ch_search_chunks', 'ch_text_vectors_', 'ch_text_pieces_', 'hnsw.')
-# The statements of the script's six requests that have a mark and are of no leg, each whole: the lock statement of
+# The statements of the script's seven requests that have a mark and are of no leg, each whole: the lock statement of
 # a search of pieces through MCP (PostgresSearch.pieceLocks, Search.scala) and of a search by clauses by meaning
 # (PostgresArchiveIndex.semanticLocks, ArchiveIndex.scala). The Archive's list sends none.
 OTHER_STATEMENTS = ('LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE',
@@ -397,9 +397,10 @@ def legs(statements):
     given otherwise (the restore after a second pass, by set_config), and the deadline of the second pass. A
     setting is not named: it is in what the passes after it ran under. What cannot be named is in the result as
     what it is, and so equals nothing that `due` gives: a statement of a leg with none of the fragments or with
-    several; a setting that is not of SCAN_SETTING's form; a statement of a leg after its transaction rolled back
-    to a savepoint, which makes the settings in force unknown (the product's cancelled second pass sends none
-    after it); statements of a leg from more than one backend."""
+    several; a setting that is not of SCAN_SETTING's form; a pass through the index after its transaction rolled
+    back to a savepoint, which makes the settings in force unknown (after a second pass that its deadline ended
+    the product sends the count and the leg exactly, which no scan setting bears on, and no pass through the
+    index); statements of a leg from more than one backend."""
     sent, settings, unknown, backends = [], {}, set(), set()
     for backend, text in statements:
         if text in TRANSACTION_ENDS: settings.pop(backend, None); unknown.discard(backend)
@@ -411,8 +412,9 @@ def legs(statements):
         if len(names) != 1 or (names == ['setting']) != (setting is not None): sent.append(f'a statement of a leg with {len(names)} of the fragments {names}: {text[:300]}')
         elif setting: settings.setdefault(backend, {})[setting[1]] = setting[2]
         else:
-            budget = ' ' + '/'.join(settings.get(backend, {}).get(name, 'unset') for name in BUDGET) if names[0].endswith(' index') else ''
-            sent.append(names[0] + budget + (' after a rollback to a savepoint' if backend in unknown else ''))
+            index = names[0].endswith(' index')
+            budget = ' ' + '/'.join(settings.get(backend, {}).get(name, 'unset') for name in BUDGET) if index else ''
+            sent.append(names[0] + budget + (' after a rollback to a savepoint' if index and backend in unknown else ''))
     return sent + ([f'statements of a leg from {len(backends)} backends'] if len(backends) > 1 else [])
 
 
@@ -435,24 +437,32 @@ def asked(log, where, request):
 
 
 def due(door, crowded, filtered):
-    """What `legs` is to give for a request, by SemanticLeg under SemanticLegBudget.production. `door`: whose
-    statements answer it, 'retrieval' or 'operand'. A request under a filter that leaves at most exactScanChunks
-    pieces, through the retrieval, which counts before it ranks (SemanticLeg.counted): the count, then the leg
-    exactly, and no pass through the index. The same filter on an operand of the Archive, whose passes keep the
-    order of a request without a filter (SemanticLeg.complete), in every phase: the leg through the index under the
-    first pass's scan settings, then the count, then the leg exactly. That holds the first pass to come back with
-    fewer pieces than the filter leaves: they are of other topics than the query's, so the walk is to end at its
-    bound before it has reached them all, and behind the invisible entries to reach none; a phase whose first pass
+    """What `legs` is to give for a request, by SemanticLeg under SemanticLegBudget.production: each sequence of
+    statements that the rule allows, and the sentence of them. `door`: whose statements answer it, 'retrieval' or
+    'operand'. A request under a filter whose sessions' recorded pieces sum to at most gatePieces (the copies of
+    this fixture record none, and a session without a number adds none) and which leaves at most
+    exactScanChunks pieces, through the retrieval, which counts before it ranks (SemanticLeg.counted): the count,
+    then the leg exactly, and no pass through the index. That is so of the project of 10 sessions and of the one of
+    300 sessions and 30,000 pieces: the second is above gatedScanChunks, the 20,000 pieces up to which alone a
+    counted set was ranked exactly before 2026-12-09, when the count of such a filter was followed by the leg
+    through the index. The filter of 10 sessions on an operand of the Archive, whose passes keep the order of a
+    request without a filter (SemanticLeg.complete), in every phase: the leg through the index under the first
+    pass's scan settings, then the count, then the leg exactly. That holds the first pass to come back with fewer
+    pieces than the filter leaves: they are of other topics than the query's, so the walk is to end at its bound
+    before it has reached them all, and behind the invisible entries to reach none; a phase whose first pass
     returned them all would send that pass alone, and fails the request's check. A request without a filter
     (SemanticLeg.complete): the leg through the index under the first pass's scan settings and nothing more where it
     came back full; where the invisible entries crowd it (`crowded`), then the count of its visible set, which is
-    above exactScanChunks, and the leg through the index again under the second pass's two scan settings, whether
-    the request is then answered or fails `unavailable`. Returns the statements and the sentence of them."""
+    above exactScanChunks, and the leg through the index again under the second pass's two scan settings. Where
+    that pass fills the leg, nothing more is sent. Where it leaves the leg short, or its deadline ends it, the
+    visible set is counted once more, which finds it within completedScanChunks (it is the archive's pieces), and
+    the leg is run exactly, whether the request is then answered or fails."""
     first, second = (f'{door} index ' + '/'.join(budget) for budget in (FIRST_PASS, SECOND_PASS))
-    if filtered and door == 'operand': return [first, f'{door} count', f'{door} exact'], 'its leg through the index, the count of its visible set and then the leg exactly'
-    if filtered: return [f'{door} count', f'{door} exact'], 'the count of its visible set and then its leg exactly, with no pass through the index'
-    if crowded: return [first, f'{door} count', second], 'its leg through the index, the count of its visible set and the leg again under the second pass\'s two scan settings'
-    return [first], 'its leg once, through the index, with no count and no second execution'
+    if filtered and door == 'operand': return [[first, f'{door} count', f'{door} exact']], 'its leg through the index, the count of its visible set and then the leg exactly'
+    if filtered: return [[f'{door} count', f'{door} exact']], 'the count of its visible set and then its leg exactly, with no pass through the index'
+    if crowded: return [[first, f'{door} count', second], [first, f'{door} count', second, f'{door} count', f'{door} exact']], \
+        'its leg through the index, the count of its visible set and the leg again under the second pass\'s two scan settings, and where that pass did not fill the leg the count once more and the leg exactly'
+    return [[first]], 'its leg once, through the index, with no count and no second execution'
 
 
 # ---------------------------------------------------------------- data
@@ -478,7 +488,8 @@ def ingest_template(server):
 def background(template):
     """BACKGROUND copies of the template (own source, revision, generation, passage, pieces, spans, chunks, search
     rows), vectors synthetic: topic centroid + 0.03 U[-1,1] (TOPIC_SESSIONS on the query's topic, 20 % topic-less);
-    project 'rare' = 10 sessions on other topics. Then the HNSW index is built once.
+    project 'rare' = 10 sessions on other topics; project 'medium' = 300 sessions, 30,000 pieces, five of the
+    sessions on the query's topic. Then the HNSW index is built once.
     Of the form piece a copy's vector is in its chunk and in its search row. Of the form text neither row holds one
     (SV.R5): the vector is in the space's vector table under the owner of the copy's session and the key of its text,
     and the chunk has its reference. An entry of that form's index is an owner's text, so each copy's text ends with
@@ -519,7 +530,7 @@ CREATE TABLE ann_topics(name text PRIMARY KEY, c vector);
 SELECT s.published AS tgen, s.source_key AS tkey FROM ch_sources s WHERE s.id='{template}' \\gset
 CREATE TABLE ann_map AS SELECT n, md5('s'||n)::uuid AS session, md5('g'||n)::uuid AS generation, md5('j'||n)::uuid AS job,
   CASE WHEN n<={TOPIC_SESSIONS} THEN 'alpha' WHEN n%5=0 THEN NULL ELSE 'x'||(n%{TOPICS}) END AS topic,
-  CASE WHEN n%300=137 THEN 'rare' ELSE 'main' END AS project FROM generate_series(1,{BACKGROUND}) n;
+  CASE WHEN n%300=137 THEN 'rare' WHEN n%10=3 THEN 'medium' ELSE 'main' END AS project FROM generate_series(1,{BACKGROUND}) n;
 DROP INDEX {INDEX};
 BEGIN;
 INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT m.session,'alice',:'tkey'||':'||m.n,1,m.generation,false FROM ann_map m;
@@ -617,6 +628,7 @@ def exact(project=None):
 # The requests of a phase, by the key of its record: its name in a check of what the service sent, whose statements
 # answer it (due), and whether it is under a filter.
 REQUESTS = {'semantic': ('semantic', 'retrieval', False), 'hybrid': ('hybrid', 'retrieval', False), 'rare': ('the project filter', 'retrieval', True),
+            'medium': ('the filter of the medium project', 'retrieval', True),
             'archive': ('Archive search', 'retrieval', False), 'list': ("the Archive's list", 'operand', False),
             'rareList': ("the Archive's list under the project filter", 'operand', True)}
 
@@ -624,8 +636,8 @@ REQUESTS = {'semantic': ('semantic', 'retrieval', False), 'hybrid': ('hybrid', '
 def measure(label, server, log, crowded):
     """One phase: each request's answer against the exact window, and what the service sent for it against what
     is due (`crowded`: the phase has the invisible entries)."""
-    window, rare = exact(), exact('rare')
-    record = dict(exactWindowSessions=len(window), exactRareSessions=len(rare))
+    window, rare, medium = exact(), exact('rare'), exact('medium')
+    record = dict(exactWindowSessions=len(window), exactRareSessions=len(rare), exactMediumSessions=len(medium))
 
     def named(key):
         name, door, _ = REQUESTS[key]
@@ -642,6 +654,11 @@ def measure(label, server, log, crowded):
     seconds, filtered, sent = sends('rare', lambda: server.search('semantic', project='rare'))
     record['rare'] = dict(seconds=seconds, sent=sent, **({'failure': filtered['failure']} if 'failure' in filtered else dict(total=filtered['total'],
                           sessions=sorted(h['session']['id'] for h in filtered['hits']) == sorted(rare))))
+    # The medium project's window holds more sessions than a page of 20 hits: the hits are the first 20 sessions of
+    # the exact window or not.
+    seconds, wider, sent = sends('medium', lambda: server.search('semantic', project='medium'))
+    record['medium'] = dict(seconds=seconds, sent=sent, **({'failure': wider['failure']} if 'failure' in wider else dict(total=wider['total'],
+                            sessions=sorted(h['session']['id'] for h in wider['hits']) == sorted(medium[:20]))))
     browser = Browser(server.origin)   # a fresh socket per phase: an idle one is closed by the server's heartbeat
     seconds, archive, sent = sends('archive', lambda: browser.archive('ArchiveSearch', f'mode:semantic {QUERY}'))
     page = archive.get('ArchiveSearch', {}).get('result', {}).get('page')
@@ -662,12 +679,14 @@ def measure(label, server, log, crowded):
     check(f'{label}: semantic is the complete window or unavailable', answered(record['semantic'], lambda v: v['total'] >= 0.9 * len(window) and v['top20Shared'] >= 18), record['semantic'])
     check(f'{label}: hybrid answers or is unavailable as a whole', 'failure' not in record['hybrid'] or record['hybrid']['failure'].get('code') == 'unavailable', record['hybrid'])
     check(f'{label}: a project filter of {len(rare)} sessions is exact', 'failure' not in record['rare'] and record['rare']['sessions'], record['rare'])
+    check(f'{label}: the filter of the medium project, whose exact window has {len(medium)} sessions, is exact: its hits are the first 20 of them',
+          'failure' not in record['medium'] and record['medium']['sessions'], record['medium'])
     check(f'{label}: Archive search, which the retrieval of pieces answers by clauses, is the complete window or unavailable', answered(record['archive'], lambda v: v['total'] >= 0.9 * len(window)), record['archive'])
     check(f'{label}: the Archive\'s list, which the Archive\'s own operand statements answer, is the complete window or unavailable', answered(record['list'], lambda v: v['total'] >= 0.9 * len(window)), record['list'])
     check(f'{label}: the Archive\'s list under a project filter of {len(rare)} sessions is exact', 'failure' not in record['rareList'] and record['rareList']['sessions'] and record['rareList']['total'] == len(rare), record['rareList'])
     for key, (name, door, narrowed) in REQUESTS.items():
         statements, sentence = due(door, crowded, narrowed); sent = record[key]['sent']
-        check(f'{label}: for {name} the service sent {sentence}', sent == statements, sent if sent == statements else f'it sent {sent}, not {statements}; the fragments: {named(key)[0]}')
+        check(f'{label}: for {name} the service sent {sentence}', sent in statements, sent if sent in statements else f'it sent {sent}, not one of {statements}; the fragments: {named(key)[0]}')
 
 
 def main():

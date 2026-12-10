@@ -289,12 +289,15 @@ fewer than 1,000 chunks, as the demonstration's are, and for a frequent word
 matches). Two things the product does
 beyond it are not followed. First, under a structured filter the product counts
 the principal's admitted pieces before any leg and, where they are at most
-20,000, ranks them exactly through their sessions: the pass through the index
+125,000 (20,000 where the admitted sessions' recorded pieces sum to more than
+125,000), ranks them
+exactly through their sessions: the pass through the index
 that the tool captures is then a statement the product did not send, and
 `productionStatementSha256` is its digest all the same. Second, the product
-repeats a semantic leg that came back short, exactly or under a larger budget;
-the tool captures the first pass only, so `production` can hold fewer ANN
-members than the product ranked. A
+repeats a semantic leg that came back short, exactly or under a larger budget,
+and after the larger budget once more, exactly, where the leg is still short
+and its set holds at most 500,000 pieces; the tool captures the first pass
+only, so `production` can hold fewer ANN members than the product ranked. A
 reader recognises such a case in the report by the product's own condition for
 the repetition: the case's `annChunks` is below the smaller of the capture's
 `candidateBudget` (1,000) and the case's `corpusChunks`. The case's layer

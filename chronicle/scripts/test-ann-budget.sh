@@ -28,14 +28,16 @@
 #   uncommitted  N search rows nearer the query than every visible row, inserted by open transactions (a publication in
 #                flight), and
 #   dead         the same rows rolled back (dead until VACUUM, as retired rows),
-# and in each state six requests are made: semantic, hybrid and project-filtered searches through MCP, and Archive
-# search, the Archive's list and the Archive's list under the project filter through the browser protocol. What is
-# asserted of their answers:
+# and in each state seven requests are made: a semantic and a hybrid search and a search under each of two project
+# filters through MCP (a project of 10 sessions and 1,000 pieces, "the project filter" below; and one of 300 sessions
+# and 30,000 pieces, "the medium project"), and Archive search, the Archive's list and the Archive's list under the
+# project filter through the browser protocol. What is asserted of their answers:
 #   semantic, Archive search, the list   the complete window or `unavailable`, never a short one: a total of at least
 #                nine tenths of the sessions of the exact nearest visible chunks (for semantic also 18 of the first
 #                20 of those sessions among its hits), or the failure `unavailable`;
 #   hybrid       it answers, or fails `unavailable`; its answer is compared with nothing;
-#   the project filter, and the list under it   exactly the sessions of the filter's exact window; neither may fail.
+#   the project filter, and the list under it   exactly the sessions of the filter's exact window; neither may fail;
+#   the medium project   its 20 hits are the first 20 sessions of the filter's exact window; it may not fail.
 # Archive search (the web's Search) is answered by clauses through the retrieval of pieces, as the searches through MCP
 # are; the list is the request that reaches the Archive's own operand statements, and the list under the project filter
 # the one that reaches their exact leg. The script sends no statement of a vector leg: that the planted entries crowd
@@ -44,10 +46,13 @@
 # service sent, up to the end of the request's transaction in the log, must be what SemanticLeg gives: before the
 # entries each leg once through the index, no count, no second execution; with them the leg through the index, the
 # count of its visible set and the leg again under the second pass's two scan settings (hnsw.max_scan_tuples,
-# hnsw.scan_mem_multiplier; the pass's deadline is not read), whether the request is then answered or fails
-# `unavailable`; under the project filter, in every state, through MCP the count and then the leg exactly, with no pass
-# through the index, and of the list, whose operand is walked before it is counted, the leg through the index, the
-# count and then the leg exactly. A statement that reads what a leg reads and that the script cannot name fails the
+# hnsw.scan_mem_multiplier; the pass's deadline is not read), and, where that pass did not fill the leg, the count
+# once more and the leg exactly, whether the request is then answered or fails; under each project filter, in every
+# state, through MCP the count and then the leg exactly, with no pass through the index (the medium project's 30,000
+# pieces are within the 125,000 up to which a counted set is ranked exactly, SemanticLegBudget.exactPieces, and above
+# the 20,000 of before 2026-12-09, when the count of such a filter was followed by the leg through the index), and of
+# the list, whose operand is walked before it is counted, the leg through the index, the count and then the leg
+# exactly. A statement that reads what a leg reads and that the script cannot name fails the
 # request's assertion, as a missing one does and a transaction without its end in the log, so a fixture that does not
 # crowd the leg fails it: with N = 20,000 (form piece, 64MB, 2026-12-08) every first pass came back full and the eight
 # assertions of the two crowded states failed. The budget and the assertions are the same in the four runs.

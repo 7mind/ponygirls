@@ -2956,9 +2956,10 @@ What does not hold: that no vector of another space is compared. The first pass 
 both spaces share: an entry of the earlier space is visited, its row is read and then rejected, and each rejected
 entry spends the scan's budget. While rows of the earlier space are in the index (generations not yet replaced or
 retired, entries not yet vacuumed, and the pieces of waiting sessions for as long as they wait) a leg can come back
-short. A short leg is run again under the larger budget or ranked exactly, and fails if it is still short
-(`unavailable`, "semantic candidates incomplete: the vector index scan ended before it reached the nearest matching
-chunks …"): a leg is complete or refused, never partial. A search under a scope ranks the scope's pieces exactly and is
+short. A short leg is run again under the larger budget or ranked exactly, a leg that the larger budget leaves short
+is ranked exactly where its set holds at most 500,000 pieces, and a leg that is still short fails (`unavailable`,
+"semantic candidates incomplete: the vector index scan ended before it reached the nearest matching chunks …"): a
+leg is complete or refused, never partial. A search under a scope ranks the scope's pieces exactly and is
 not affected. How often a leg is short after such a change was not measured. The index is built again from the rows
 that are left once the change has ended ("How far the change is" above) and nothing waits to be retired. What waits
 is in three tables:
@@ -3641,11 +3642,20 @@ run" or "a run" without one of the two names is of an earlier run.
     of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
     which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
   - *A filter that leaves too few pieces for a first pass.* A first pass that returns fewer than 1,000 pieces has its
-    leg's visible set counted, up to 20,001 pieces. Where the pass has returned as many pieces as the set holds, the
-    answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 20,000 pieces, the
+    leg's visible set counted, up to 125,001 pieces. Where the pass has returned as many pieces as the set holds, the
+    answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 125,000 pieces, the
     statement is run again with an exact ranking of the set; where the set is larger, it is run again through the
-    index under the wider budget, as for the one search of the `piece` space above; and a leg that is still short
-    after its second execution is refused `unavailable` (`CONTRACT.md`). In the timed rehearsal, with 4,375 and with
+    index under the wider budget, as for the one search of the `piece` space above. A leg that is still short after
+    that pass, or whose pass its 5 s ended, has its set counted once more, up to 500,001 pieces: where the set holds
+    at most 500,000 pieces the statement is run a third time with an exact ranking of it, under the request's own
+    statement limit; and a leg whose set is larger, or of which an exact ranking returns fewer pieces than the
+    smaller of 1,000 and the number counted, is refused `unavailable` (`CONTRACT.md`). So that refusal now tells
+    of a visible set of more than
+    500,000 pieces or of a piece that was counted and could not be ranked (in the list of several terms also of a
+    term's leg that was full and came back short in a later execution); a count or an exact ranking that the
+    statement limit ends fails the request as any statement does there, without the refusal's words. In the
+    release that was timed the bound of the exact ranking was 20,000 pieces, its count went to 20,001, and a leg
+    that was still short after its second execution was refused. In the timed rehearsal, with 4,375 and with
     2,232 pieces visible by the `project` filter, a first pass ended its walk at its 200,000 entries with fewer pieces
     than its set held, and a count and an exact pass followed, in 143 and in 144 of the 144 searches, in each form and
     round. A search of those sets, as the client timed it, took 28.6 to 31.3 s at the median in the `text` space and
@@ -3655,17 +3665,54 @@ run" or "a run" without one of the two names is of an earlier run.
     exact pass of the `text` space, took 25.9 s, where the role's statement timeout was 30 s. A search under a scope
     that named the same sessions took 0.06 to 0.15 s at the median: one statement, an exact ranking, and no count.
     This is the release before the one retrieval of pieces, and its figures are that release's. `search_sessions`
-    under a filter without a scope now counts the pieces of the sessions that pass the filter first, to 20,001, and
-    where they are at most 20,000 it sends no pass through the index and ranks them exactly, reading the search rows
-    of those sessions alone; where they are more, it goes through the index (the specification of the one retrieval,
-    section 4.8, "The sequence, and what completes a leg"). An operand of the archive search is as described here.
+    under a filter without a scope now counts the pieces of the sessions that pass the filter first: to 125,001
+    where the pieces that those sessions' publications recorded under the served embedding space sum to at most
+    125,000, and to 20,001 where they sum to more, so that the count of a wide filter, which every such request
+    sends, stops where it stopped before (to tell the two the statement adds the recorded numbers session by
+    session and stops with the session that takes the sum past 125,000, so it reads the admitted sessions only
+    that far; measured on the team's deployment on 2026-12-10, with one reader and a diagnostic statement that
+    puts this sum around the count of before, not a load test: under the largest project there (7,100 sessions) a
+    count that took 23 to 27 ms takes 113 to 121 ms, under the second largest (1,300 sessions) 58 to 66 ms where
+    it took 20 ms, and 5 ms more under a project of 660 sessions). A publication records the number of its
+    generation's pieces with its last batch of passages (`ch_generation_lineage.pieces`, migration 028); a
+    generation that a release before that migration published has no number and counts as none in the sum, and
+    so does a session that is published under another embedding space, whatever number it has. A filter over
+    publications without a number is therefore taken for a small one however many pieces it leaves, and its
+    count runs to 125,001: under every filter, on an archive that holds such publications alone. Under the two
+    largest projects a count to 125,001 took 0.25 to 0.47 s on 2026-12-09, where the count to 20,001 took 0.03
+    to 0.05 s. The sum chooses where the count stops and nothing else: pieces are ranked exactly only where the
+    count itself found them within its bound.
+    Where the pieces are at most 125,000, or at most 20,000 where the recorded numbers say more, it sends no pass
+    through the index and ranks them exactly, reading
+    the search rows of those sessions alone; where they are more, it goes through the index, and a leg that comes
+    back short there is run again under the wider budget: a pass that then fills the leg is the answer, and only a
+    leg that is still short after it, or whose pass its 5 s ended, is counted once more and ranked exactly as above
+    (the specification of the one retrieval, section 4.8, "The sequence, and what completes a leg"). So an answer
+    can differ from the one that the release before gave, whose bound of the exact ranking was 20,000 pieces:
+    where a filter of `search_sessions` without a scope, or a clause with a field of a dashboard Search that is
+    answered by clauses, leaves 20,001 to 125,000 pieces (the 33,402 of "A filter that leaves a fiftieth" above
+    are such a set), that release answered from a pass through the index or refused the search as incomplete, and
+    this one ranks the set exactly where the recorded numbers are within 125,000, so that the hits, the pieces
+    that represent them and their scores (in the hybrid mode the fused scores), their order and `total` can
+    change, toward the exact ranking (in the timed rehearsal a first pass's answer under that filter held 7.70 and
+    7.67 of the first ten sessions of the exact ranking, at the mean); for a leg that is walked first (a search
+    without a filter and without a scope, a clause without a field, an operand of the archive search) the same
+    holds only where its first pass came back short over a set of 20,001 to 125,000 pieces, which that release ran
+    again through the index under the wider budget and this one ranks exactly; nothing else of an answer changes.
+    At the rate
+    measured on the team's deployment on 2026-12-09 (the product's statements sent through psql, read-only: the
+    exact ranking of a project's 99,905 pieces in 1.8 to 2.4 s, of another's 203,569 in 3.3 to 3.9 s) the exact
+    ranking of a set within 125,000 pieces fits the 5 s that end a statement of a tool call of an MCP test run (an
+    admitted read), and the exact ranking that completes a leg of more than about 250,000 pieces is ended there.
+    An operand of the archive search is as described here: it is walked first and counted after a short pass.
   - *Where that time goes.* In the timed rehearsal it was the count's and the exact pass's, in both forms: each of the
     two statements read all 1,858,117 search rows of the sessions that the reader could see, of which 4,375 or 2,232
     passed the filter (seen in the rehearsal's log, for a `project` filter). The statements' text has the reason: each
     tests the filter on metadata that it brings for each search row, so a search row is read before its session's
     filter is known (by the code the other filters of a search are tested so too). The count stops at its cap, so
-    under a filter that more than 20,000 pieces pass it need not read every row, and what follows it then is the index
-    again and no exact pass. So under a filter that fewer pieces pass than the count's cap, what the two statements
+    under a filter that more than 20,000 pieces pass, that release's bound of an exact pass, it need not read every
+    row, and what follows it then is the index again and no exact pass. So under a filter that fewer pieces pass
+    than the count's cap, what the two statements
     read follows what the reader may see and not what the filter leaves; the sample is a third of the team's archive,
     and what the statements take on the whole of it, and whether each stays under the statement timeout there, was not
     measured. That is the release before the one retrieval of pieces: for its count and its exact pass
@@ -3746,10 +3793,11 @@ run" or "a run" without one of the two names is of an earlier run.
     rows by session, at most once a session (a count that reaches its cap stops there), planned with their values and
     generic, for a role's working memory of 64 MB and of 4 MB (`NarrowFilterLegTest`). The plans of `mode:semantic` are
     planned under those; in the default mode the service first raises 4 MB to its floor of 16 MB, so those plans are of
-    64 MB and of 16 MB. The exact pass is sent where the count is within the exact bound of 20,000 pieces: in seven of
-    the suite's eight requests, the widest of them a project of 18,000 pieces in 60 sessions. Without a restriction the
-    reader who sees most has 28,800 pieces: the count reaches its cap, the second pass goes through the index, no exact
-    pass is sent, and the suite holds the count's plan alone. How a session's rows are reached stays PostgreSQL's
+    64 MB and of 16 MB. The exact pass is sent where the count is within the exact bound of 125,000 pieces: in eight of
+    the suite's nine requests, the widest of them the one without a restriction, for which the reader who sees most
+    has 28,800 pieces in 96 sessions. The ninth is that request under an exact bound of 20,000 pieces, the bound
+    before 2026-12-09: the count reaches its cap, the second pass goes through the index, no exact pass is sent, and
+    the suite holds the count's plan alone. How a session's rows are reached stays PostgreSQL's
     choice by cost. What the two statements take on an archive of a deployment's size is not in this text: the suite
     holds their plans, not their time. The pass through the index that precedes them is as it was, so a list under a
     narrow restriction still pays for that walk.
@@ -3800,7 +3848,8 @@ run" or "a run" without one of the two names is of an earlier run.
     timed rehearsal measured" above). No remedy for the first is built. The second, the cost of the count and of the
     exact pass, is remedied: since the one retrieval of pieces for `search_sessions`, whose count and exact pass read
     the search rows of the sessions that pass the filter alone, and for which the walk through the index before the
-    count is gone where the filter leaves at most 20,000 pieces; and after it for an operand of the archive search,
+    count is gone where the filter leaves at most 125,000 pieces (at most 20,000 where the admitted sessions'
+    recorded pieces sum to more than 125,000); and after it for an operand of the archive search,
     whose count and exact pass ask for the search rows of the sessions that pass the expression's required fields,
     session by session ("Where that time goes" above). An operand is still walked through the index before it is
     counted.

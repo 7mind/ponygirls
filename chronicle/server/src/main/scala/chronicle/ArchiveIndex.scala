@@ -527,17 +527,17 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   private def indexPassTests(restrictions: String): String =
     s"CASE WHEN ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND ($restrictions)) THEN ${GenerationRows.publishedPiece("ch")} END"
   /** The semantic operands' visible set (it is the same for every operand): pieces of the corpus's published generations
-    * passing the metadata restrictions, of a compatible profile, counted up to the second pass's cap. Of the form
+    * passing the metadata restrictions, of a compatible profile, counted up to `cap`. Of the form
     * `piece` the rows that hold a vector of the configured dimensions; of the form `text` every such search row,
     * with or without a reference, so that a served piece that has lost its reference makes a leg short
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12): the count reads no reference and no
     * vector. It reads the corpus, and then the search rows of the admitted sessions, session by session
     * ([[visibleRows]]), until as many as the cap have passed. What is bounded is the number counted: a row of an
     * admitted session that fails a row's test is read and does not count. */
-  private def visibleCount(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,stored: StoredVector): Long = {
+  private def visibleCount(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,stored: StoredVector,cap: Int): Long = {
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
     Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed),named=false)} SELECT count(*) FROM (SELECT 1 FROM ${visibleRows("1",stored,"",restrictions.text)} LIMIT ?) visible",
-      (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(SemanticLeg.visibleCap(budget)))*)(_.getLong(1)).get
+      (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(cap))*)(_.getLong(1)).get
   }
 
   /** `passes`: the terms (by index) whose windows are evaluated otherwise than by the first pass through the index.
@@ -911,7 +911,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val ranked=relevanceOrdered(query,parsed)
     val position=ArchivePaging.decode(query,reader,ranked,ranking).map(resolve(c,reader,query,_,materialization))
     val legs=if(bounded) parsed.terms.indices.toList else Nil
-    lazy val visible=visibleCount(c,reader,query,parsed,PostgresSearch.compared(stored))
+    // One count for all the terms at each cap: their visible set is the same.
+    val counts=scala.collection.mutable.Map.empty[Int,Long]
+    def visible(cap: Int): Long = counts.getOrElseUpdate(cap,visibleCount(c,reader,query,parsed,PostgresSearch.compared(stored),cap))
     def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,stored,passes)
     def legRows(r: ResultSet): Map[Int,Long] = legs.map(index => index -> r.getLong(annRows(index))).toMap
     val literal=if(materialization.isEmpty) Nil else literalCandidates(parsed)
@@ -927,7 +929,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     }
     val rows=materialization match {
       case None =>
-        SemanticLeg.complete(c,budget,legs) { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2)(_ => visible).map(_._1)
+        SemanticLeg.complete(c,budget,legs) { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2)((_,cap) => visible(cap)).map(_._1)
       case Some(admission) =>
         // Keep the page in a transaction-local relation so witnesses and the count come from the same ANN execution.
         SemanticLeg.complete(c,budget,legs) { passes =>
@@ -935,7 +937,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
           Sql.exec(c,"DROP TABLE IF EXISTS pg_temp.ch_archive_search_page")
           Sql.exec(c,"CREATE TEMP TABLE ch_archive_search_page ON COMMIT DROP AS "+sql.text,sql.args*)
           if(legs.isEmpty) Map.empty[Int,Long] else Sql.one(c,s"SELECT ${legs.map(annRows).mkString(",")} FROM ch_archive_search_page LIMIT 1")(legRows).get
-        }(identity)(_ => visible)
+        }(identity)((_,cap) => visible(cap))
         // The literal positions are bounded by construction (at most maximumMatches per row and operand), checked here
         // before any is decoded, and not charged: the page admits the bytes it admitted before they existed (nor are the
         // semantic legs' row counts, which only SemanticLeg reads).

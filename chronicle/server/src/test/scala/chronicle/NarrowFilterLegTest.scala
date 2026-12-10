@@ -487,36 +487,40 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       // The rows of an admitted session that are no pieces of it: of a staged and of a retired generation, in two
       // sessions of `main`, and of the head without a published generation.
       val others=3L*archive.extraRows
-      val cap=SemanticLeg.visibleCap(oneBatch).toLong
-      // Each request with the admitted sessions, their pieces, and their rows that are no pieces. What a read sends
-      // after its count, and so which plans the case holds, follows the size of the visible set against the exact
-      // bound of 20,000 pieces (SemanticLeg.complete):
+      // Each request with its budget, the admitted sessions, their pieces, and their rows that are no pieces. What a
+      // read sends after its count, and so which plans the case holds, follows the size of the visible set against
+      // the budget's exact bound (SemanticLeg.complete): the product's 125,000 pieces, and in one request the 20,000
+      // of before unit MF (the medium filter), under which the reader's whole set is above the bound:
       //
-      //   request                         sessions  pieces  the case holds the plan of
-      //   no restriction (reader a)             96  28,800  the count alone: it stops at its cap of 20,001, and the
-      //                                                     read sends the leg through the index again, no exact leg
-      //   a wide project (main)                 60  18,000  the count and the exact leg
-      //   a rare project                        30   9,000  the count and the exact leg
-      //   a narrow project                       3     900  the count and the exact leg
-      //   a tag of the metadata                  3     900  the count and the exact leg
-      //   a generated tag                        4   1,200  the count and the exact leg
-      //   a reader of few sessions (reader c)   10   3,000  the count and the exact leg
-      //   the default mode (narrow)              3     900  the count and the exact leg
+      //   request                                    sessions  pieces  the case holds the plan of
+      //   no restriction (reader a)                        96  28,800  the count and the exact leg
+      //   no restriction, an exact bound of 20,000         96  28,800  the count alone: it stops at its cap of 20,001,
+      //                                                                and the read sends the leg through the index
+      //                                                                again, no exact leg
+      //   a wide project (main)                            60  18,000  the count and the exact leg
+      //   a rare project                                   30   9,000  the count and the exact leg
+      //   a narrow project                                  3     900  the count and the exact leg
+      //   a tag of the metadata                             3     900  the count and the exact leg
+      //   a generated tag                                   4   1,200  the count and the exact leg
+      //   a reader of few sessions (reader c)              10   3,000  the count and the exact leg
+      //   the default mode (narrow)                         3     900  the count and the exact leg
       //
-      // In the first two the corpus admits one session more, the reader's head without a published generation, which
+      // In the first three the corpus admits one session more, the reader's head without a published generation, which
       // has rows and no piece.
-      val requests=List[(String,Request,Long,Long,Long)](
-        ("no restriction",Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
-        ("a wide project",Request("a","mode:semantic project:main needle",east,false),made.main.size+unpublished,made.main.size.toLong*each,others),
-        ("a rare project",Request("a","mode:semantic project:rare needle",east,false),made.rare.size.toLong,made.rare.size.toLong*each,0L),
-        ("a narrow project",Request("a","mode:semantic project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
-        ("a tag of the metadata",Request("a",s"mode:semantic tag:$metaTag needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
-        ("a generated tag",Request("a",s"mode:semantic tag:$madeTag needle",east,false),madeTagged.toLong,madeTagged.toLong*each,0L),
+      val requests=List[(String,SemanticLegBudget,Request,Long,Long,Long)](
+        ("no restriction",oneBatch,Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
+        ("no restriction, an exact bound of 20,000",oneBatch.copy(exactScanChunks=20000),Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
+        ("a wide project",oneBatch,Request("a","mode:semantic project:main needle",east,false),made.main.size+unpublished,made.main.size.toLong*each,others),
+        ("a rare project",oneBatch,Request("a","mode:semantic project:rare needle",east,false),made.rare.size.toLong,made.rare.size.toLong*each,0L),
+        ("a narrow project",oneBatch,Request("a","mode:semantic project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
+        ("a tag of the metadata",oneBatch,Request("a",s"mode:semantic tag:$metaTag needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
+        ("a generated tag",oneBatch,Request("a",s"mode:semantic tag:$madeTag needle",east,false),madeTagged.toLong,madeTagged.toLong*each,0L),
         // The reader's own pieces are the nearest to `east`: its first pass comes back short for a vector at the other end.
-        ("a reader of few sessions",Request("c","mode:semantic needle",west,false),made.hidden.size.toLong,made.hidden.size.toLong*each,0L),
-        ("the default mode",Request("a","project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L))
-      door(s,oneBatch) { d =>
-        for((name,request,sessions,pieces,failing) <- requests) {
+        ("a reader of few sessions",oneBatch,Request("c","mode:semantic needle",west,false),made.hidden.size.toLong,made.hidden.size.toLong*each,0L),
+        ("the default mode",oneBatch,Request("a","project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L))
+      for((name,budget,request,sessions,pieces,failing) <- requests) {
+        door(s,budget) { d =>
+          val cap=SemanticLeg.visibleCap(budget).toLong
           val (_,sent)=d.executed(request.send(d.index))
           val (counts,pages)=sentBy(sent)
           // A set within the exact bound is ranked exactly; one above it is read through the index again.
@@ -669,7 +673,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     "NF.R2, NF.R6, NF.R11, NF.R12 (the specification's cases c10 and c11, lines p10 to p12): through the port a term's leg that the first pass left short sends the count and then the page once more with the leg exact, behind five settings of the scan and with nothing else of a leg, a search each pass as its three statements and the count in no relation; a set of at most the exact bound is answered by its exact ranking, rows of another space's profile that lie nearer take no place and are not counted, and a restriction that admits nothing sends the count and no second pass; in the form text a piece that is counted and not ranked refuses the read, in the form piece a row of other dimensions is neither and the read answers; the leg of a negated term is completed alike, and decides the rows; for the list and for a search, in the order of a column and by relevance" -> { (s,f) =>
       val form=stored(s)
       val rare=Set(f.rare,f.sharedRare,f.plain)
-      door(s,SemanticLegBudget(1,50,10000,64,5000)) { d =>
+      door(s,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50)) { d =>
         /** What a request answered (the sessions of its rows and its total; or its refusal), what it sent of its
           * legs, and the number that its count gives. */
         def asked(request: Request): (Either[(String,String),(Set[UUID],Long)],List[String],Long) = {
@@ -703,6 +707,25 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(shown.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(place => (place.kind,place.span.messageId))).toMap,rare.map(_ -> List((ArchiveMatchKind.Semantic,"m0"),(ArchiveMatchKind.Semantic,"m1"))).toMap)
       }
     },
+    "unit MF (the medium filter), C1: through the port a term's leg that is still short after its second pass is counted once more and then ranked exactly, where the request was refused: the first pass, the count, the page once more under the second pass's two settings, the count once more and the page with the leg exact, a search each pass as its three statements; the answer is the one of the same request whose first count already sends the exact leg; for the list and for a search in a column's order" -> { (s,f) =>
+      val rare=Set(f.rare,f.sharedRare,f.plain)
+      // Both passes end after one batch of the scan, which holds rows of sessions that are not admitted alone, and the
+      // exact bound is one below the project's pieces; `within` has an exact bound of the project's pieces.
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=rarePieces-1)
+      val within=SemanticLegBudget.production.copy(firstScanTuples=1,exactScanChunks=rarePieces)
+      for(search <- List(false,true)) {
+        val route=if(search) "a search in a column's order" else "the list"
+        val request=Request("a","mode:semantic project:rare needle",east,search)
+        val expected=door(s,within)(d => request.send(d.index))
+        assertEquals((expected.rows.map(_.head.id).toSet,expected.total),(rare,3L),route)
+        door(s,starved) { d =>
+          val (answer,sent)=d.executed(Try(request.send(d.index)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other })
+          val counts=sentBy(sent)._1.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get))
+          val passes=if(search) List("drop","kept index","rows","count","set","set","drop","kept index","rows","count","drop","kept exact","rows") else List("index","count","set","set","index","count","exact")
+          assertEquals((answer,sequence(sent),counts),(Right(expected),List.fill(5)("set")++passes,List.fill(2)(rarePieces.toLong)),route)
+        }
+      }
+    },
     "NF.R13 (the specification's case c14, lines 4 and 5): a count, and an exact pass, that is cancelled fails the read once: the statement is executed once, nothing of the read is prepared or executed after it, and the list fails with the store's failure of a deadline, SQLSTATE 57014, a search with its own deadline" -> { (s,f) =>
       val isCount=(sql: String) => sql.startsWith(corpus) && sql.contains(counted)
       val isExact=(sql: String) => sql.stripPrefix(kept).startsWith(corpus) && sql.contains(leg(0)) && !throughIndex(sql)
@@ -711,7 +734,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         val connections=new Cancelling(armed)
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),connections)
         try {
-          val index=new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config,SemanticLegBudget(1,50,10000,64,5000))
+          val index=new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50))
           val request=Request("a","mode:semantic project:rare needle",east,search)
           connections.taken()
           val failed=Try(request.send(index)).failed.getOrElse(fail(s"$label: the read answered"))
@@ -783,7 +806,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       }
       assertEquals((held.map(_._1),held.map(_._2).distinct.size),(expected,1))
       // Through the port, under a budget whose exact bound holds the 1,600: the first pass, the count, the exact leg.
-      door(s,SemanticLegBudget(1,2000,10000,64,5000)) { d =>
+      door(s,SemanticLegBudget(1,2000,10000,64,5000,SemanticLegBudget.gatePieces,2000,2000)) { d =>
         val (found,sent)=d.executed(request.send(d.index))
         assertEquals((found.rows.map(_.head.id).toSet,found.total,sequence(sent)),(heads.take(3).toSet,3L,shortLeg(search=false,again=true)))
       }

@@ -32,6 +32,9 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def at(theta: Double,turn: Double): List[Double] = List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
   private val none=SearchFilter(None,None,None,None,Nil)
   private def project(name: String): SearchFilter = none.copy(project=Some(name))
+  /** The branch of every session of the fixtures (Fixtures.snapshot): a filter that admits every session the reader
+    * is admitted to. */
+  private val ofBranch=none.copy(gitBranch=Some("main"))
   private val window=SearchPolicy.candidatesPerLeg
   private val roomy="64MB"
   private val tight="4MB"
@@ -64,6 +67,29 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def scored(s: PostgresStore,statement: SearchStatement,memory: String=roomy): List[Near] =
     read(s,statement,"SELECT id,session_id,distance FROM scored ORDER BY vr",memory)(r => Near(uuid(r,1),uuid(r,2),r.getDouble(3)))
   private def counted(s: PostgresStore,statement: SearchStatement): Long = s.db.transaction(c => Sql.one(c,statement.sql,statement.args*)(_.getLong(1)).get)
+  /** The reads of a case, on a pool of the store's database that keeps the text of every statement sent on it. */
+  private final class Reads(s: PostgresStore) extends AutoCloseable {
+    private val recorded=new RecordedStatements(Some(s"-c work_mem=$roomy"))
+    private val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),recorded)
+    private val form=stored(s)
+    /** The rows of the vector leg among the candidates, nearest first: the final select of a read of this class. */
+    private def leg(plan: SearchStatement): SearchStatement = SearchStatement(plan.sql+" SELECT c.id,c.session_id,c.distance FROM scored c WHERE c.id IN (SELECT a.id FROM ann a) ORDER BY c.vr",plan.args,plan.ann)
+    /** What a read of `text` under `built` sends of statements that read search rows, each by its kind (the count,
+      * or the way of its leg), and its answer: the rows of its vector leg, nearest first, or its refusal. */
+    def sent(budget: SemanticLegBudget,built: Admission,text: PieceText): (List[String],Either[(String,String),List[Near]]) = {
+      val module=retrieval(s,budget=budget)
+      val ways=VectorWay.values.toList.filter(way => way!=VectorWay.Scope || built.scope.isDefined)
+      val kinds=Map(module.count(built,form).sql -> "count")++ways.map(way => leg(module.candidates(built,text,form,way)).sql -> way.toString)
+      recorded.taken()
+      val answer=Try(IndexedRead.transaction(db) { c =>
+        SemanticLeg.configure(c,budget)
+        module.run(c,built,text,form)(leg)(r => Near(uuid(r,1),uuid(r,2),r.getDouble(3)))(_.size.toLong)
+      }).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other }
+      (recorded.taken().filter(_.contains("ch_search_chunks")).map(statement => kinds.getOrElse(statement,fail(s"a statement of no way:\n$statement"))),answer)
+    }
+    def close(): Unit = db.close()
+  }
+  private def reading[A](s: PostgresStore)(run: Reads => A): A = { val opened=new Reads(s); try run(opened) finally opened.close() }
 
   // ---- The oracle ----
 
@@ -96,30 +122,32 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   /** The executed plan of `statement` with `select` after its relations, as a read's transaction runs it: planned
     * with its values, or (`generic`) prepared and executed under `plan_cache_mode = force_generic_plan`; under
     * `memory` of `work_mem` and the scan's settings (ArchiveOneTermTest, TextVectorSearchTest.ranWith). */
-  private def plan(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String): String = explained(s,statement,select,generic,memory,"ANALYZE,FORMAT JSON",Nil)
+  private def plan(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String): String = explained(s,statement,select,generic,memory,"ANALYZE,FORMAT JSON",Nil).mkString("\n")
   /** The plan of that statement which the planner makes where it is not offered a sequential scan
     * (`enable_seqscan` off), planned in the same way and under the same settings, and not executed: what it shows
     * is whether a key can serve a condition, which the executed plan of a table of a few pages does not say (the
     * case P1 of unit WF has the sizes). */
-  private def keyed(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String): String = explained(s,statement,select,generic,memory,"FORMAT JSON",List("SET LOCAL enable_seqscan = off"))
-  /** EXPLAIN with `options` of `statement` with `select` after its relations, in a read's transaction after
-    * `settings`. */
-  private def explained(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String,options: String,settings: List[String]): String = IndexedRead.transaction(s.db) { c =>
+  private def keyed(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String): String = explained(s,statement,select,generic,memory,"FORMAT JSON",List("SET LOCAL enable_seqscan = off")).mkString("\n")
+  /** The lines of `EXPLAIN (options)` of `statement` with `select` after its relations, in a read's transaction
+    * after `settings`, run as [[plan]] says. */
+  private def explained(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String,options: String,settings: List[String]): List[String] = IndexedRead.transaction(s.db) { c =>
     Sql.exec(c,s"SET LOCAL work_mem='$memory'")
     SemanticLeg.configure(c,SemanticLegBudget.production)
     settings.foreach(Sql.exec(c,_))
     val sql=statement.sql+" "+select
-    if(!generic) Sql.one(c,s"EXPLAIN ($options) "+sql,statement.args*)(_.getString(1)).get else {
+    if(!generic) Sql.rows(c,s"EXPLAIN ($options) "+sql,statement.args*)(_.getString(1)) else {
       val parts=sql.split("\\?",-1)
       assertEquals(parts.size-1,statement.args.size,"one bound value a parameter")
       def constant(value: Sql.Param): String = value match { case text: String => "'"+text.replace("'","''")+"'"; case id: UUID => s"'$id'"; case other => other.toString }
       Sql.exec(c,"PREPARE piece_retrieval_case AS "+parts.head+parts.tail.zipWithIndex.map((part,index) => s"$$${index+1}$part").mkString)
       try {
         Sql.exec(c,"SET LOCAL plan_cache_mode = force_generic_plan")
-        Sql.one(c,s"EXPLAIN ($options) EXECUTE piece_retrieval_case(${statement.args.map(constant).mkString(",")})")(_.getString(1)).get
+        Sql.rows(c,s"EXPLAIN ($options) EXECUTE piece_retrieval_case(${statement.args.map(constant).mkString(",")})")(_.getString(1))
       } finally Sql.exec(c,"DEALLOCATE piece_retrieval_case")
     }
   }
+  /** The options of a plan that a case prints for a unit's record: what was executed, without costs and times. */
+  private val asPrinted="ANALYZE,COSTS OFF,TIMING OFF,BUFFERS OFF,SUMMARY OFF"
   private val everything="SELECT (SELECT count(*) FROM ann),(SELECT count(*) FROM sessions)"
   /** The nodes of the plan that stand in the plan of the relation `relation`. */
   private def of(placed: List[(String,Json)],relation: String): List[Json] = placed.collect { case (`relation`,node) => node }
@@ -137,6 +165,17 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     val roots=placed.map(_._2).filter(node => str(node,"Subplan Name")=="CTE admitted")
     assertEquals(roots.map(loops),List(1L),s"$label: admitted is one sub-plan, executed once\n$plan")
     assert(placed.exists((_,node) => str(node,"CTE Name")=="admitted"),s"$label: admitted is read\n$plan")
+  }
+  /** In the plan of a count, the scan of `ch_generations` outside `admitted`: the gate's read of the published
+    * generation's row of an admitted session that it reads (unit MF, ruling 5), the one relation of a session
+    * that a count reads outside `admitted`. It stands in the plan of `gate` alone, one scan, executed at most once
+    * for each of the `sessions` admitted sessions. */
+  private def gateGenerations(plan: String,sessions: Long,label: String): Json = {
+    val outside=RankedSearches.placed(plan).collect { case (relation,node) if str(node,"Relation Name")=="ch_generations" && relation!="admitted" => (relation,node) }
+    assertEquals(outside.map(_._1),List("gate"),s"$label: outside admitted the published generations are read by one scan, in the gate\n$plan")
+    val scan=outside.head._2
+    assert(loops(scan)<=sessions,s"$label: the gate read a published generation's row ${loops(scan)} times, of $sessions admitted sessions\n$plan")
+    scan
   }
 
   /** How often `part` stands in `text`. */
@@ -639,7 +678,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           val listed=way==VectorWay.Index
           assert(begins(module.candidates(built,text,form,way),if(listed) list else built.relation),s"$reader, ${said(text)}, $way: the statement begins with ${if(listed) "the list of ids" else "the relation"}")
         }
-        assert(module.count(built,form).sql.startsWith(s"WITH ${built.relation.sql} SELECT count(*)"),s"$reader: the count reads the relation")
+        // Since unit MF (the medium filter) the count's gate follows the relation, and reads it as the count does.
+        assert(module.count(built,form).sql.startsWith(s"WITH ${built.relation.sql},gate AS MATERIALIZED(SELECT NOT EXISTS(SELECT 1 FROM (SELECT sum("),s"$reader: the count reads the relation")
       }
       // Under a filter and under a scope: no list of ids, and the relation in every statement that has one. Since
       // unit WF of the campaign of the embedding models (the wide filter) an admission under a filter without a
@@ -815,6 +855,28 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",profile,victim)
         Sql.exec(c,"UPDATE ch_search_words SET profile=? WHERE id=?",profile,victim); ()
       }
+    },
+    "unit MF (the medium filter), ruling 3, each state that a server writes: the number that a publication recorded is the number of pieces that the count counts of its session, so the count's gate holds at that number and not at one less: for a root, for a root that replaced another whose rows wait for their retirement, for a session whose append kept its root's first pieces, for one whose append wrote every piece again, before its superseded rows are retired and after, and for all of the reader's sessions together" -> { (s,f) =>
+      val form=stored(s)
+      // The reader's pieces, by their session: of the fixture's sessions, and of the one that a case before this one
+      // published.
+      val pieces=oracle(s,"a").groupMapReduce(_.session)(_ => 1)(_+_)
+      assert(f.admitted.subsetOf(pieces.keySet),s"the fixture: the reader's sessions ${pieces.keySet}")
+      def row(built: Admission,gate: Int): (Long,Boolean) = countRow(s,retrieval(s,budget=SemanticLegBudget.production.copy(gatePieces=gate)).count(built,form))
+      /** The gate at the number of the pieces that the count counts, and at one less, of each session and of all. */
+      def held(label: String): Unit = {
+        for((name,session) <- List("a root" -> f.plain,"a root of an owner who shares" -> f.shared,"a root that replaced another" -> f.again,"an append that kept its root's first pieces" -> f.grown,"an append that wrote every piece again" -> f.rewritten)) {
+          val built=admission(s,"a",none,Some(List(session))); val counted=pieces(session)
+          assertEquals((row(built,counted),row(built,counted-1)),((counted.toLong,true),(counted.toLong,false)),s"$label: $name")
+        }
+        val total=pieces.values.sum
+        assertEquals((row(admission(s,"a"),total),row(admission(s,"a"),total-1)),((total.toLong,true),(total.toLong,false)),s"$label: the reader's sessions together")
+      }
+      assertEquals((searchRows(s,f.replaced),searchRows(s,f.origin)),(10,130),"the replaced and the superseded rows wait for their retirement")
+      held("before the retirement")
+      s.maintenance.retire.unsafeRunSync()
+      assertEquals((searchRows(s,f.replaced),searchRows(s,f.origin)),(0,0),"the retirement took the replaced and the superseded rows")
+      held("after the retirement")
     }
   )
 
@@ -1184,7 +1246,9 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         for((name,executed) <- plans) {
           val label=s"$name, $filter, generic $generic, $memory"
           def described: String = s"$label\n$executed"
-          decidedOnce(executed,ofSession,label)
+          // The count's gate reads the published generation's row of an admitted session that it reads (unit MF,
+          // ruling 5): of the relations of a session that one alone, and in the gate's plan alone.
+          if(name=="the count") { decidedOnce(executed,ofSession-"ch_generations",label); gateGenerations(executed,sessions,label) } else decidedOnce(executed,ofSession,label)
           val (scan,kind,index,condition)=sessionScan(executed,label)
           assert(Set("Index Scan","Bitmap Heap Scan")(kind) && index=="ch_search_session" && condition.contains("session_id = c.id"),s"$kind, $index, $condition\n$described")
           assertEquals((loops(scan),examined(scan)),(sessions,rows),described)
@@ -1431,7 +1495,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // The same where the first walk ends after one batch, every row of which is of a session that is not
         // admitted (SemanticLegBudgetTest's device): once more under the second pass's budget, and refused where
         // that one ends as early.
-        val starved=SemanticLegBudget(1,5000,1000000,64,5000)
+        val starved=SemanticLegBudget(1,5000,1000000,64,5000,SemanticLegBudget.gatePieces,5000,5000)
         val exhausted=starved.copy(secondScanTuples=1)
         assertEquals(sent(starved,rare,semantic),(List("count","Index","Index"),full))
         assertEquals(sent(exhausted,rare,semantic),(List("count","Index","Index"),incomplete))
@@ -1459,6 +1523,205 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           case StoredVector.Piece => ()
         }
       } finally db.close()
+    },
+    "unit MF (the medium filter), A1, the bound: under a filter that leaves more than 20,000 pieces and at most the product's exact bound, here the 28,800 pieces of the reader's 96 sessions by their branch, a read sends the count and then the statement of way Sessions, and no walk of a vector index, by meaning and in hybrid mode; its leg is the 1,000 nearest admitted pieces in the order of distance, session, place and id" -> { (s,f) => reading(s) { reads =>
+      val every=oracle(s,"a",ofBranch)
+      assertEquals((every.size,every.map(_.session).toSet,every),(28800,f.admitted,oracle(s,"a")),"the fixture: every admitted session is of the branch")
+      for(text <- List(semantic,hybrid("half")))
+        assertEquals(reads.sent(SemanticLegBudget.production,admission(s,"a",ofBranch),text),(List("count","Sessions"),Right(every.take(window))),text.mode.toString)
+    }},
+    "unit MF (the medium filter), A3, the cap follows the bound: under the same filter and an exact bound of 25,000 pieces a read sends the count and the walk: the count is taken past the bound that it is read against, and a count that stopped is no set within the bound" -> { (s,f) => reading(s) { reads =>
+      val (kinds,answer)=reads.sent(SemanticLegBudget.production.copy(exactScanChunks=25000),admission(s,"a",ofBranch),semantic)
+      assertEquals((kinds,answer.map(_.size)),(List("count","Index"),Right(window)))
+    }},
+    "unit MF (the medium filter), A2, the completion: a leg that is still short after its second pass is counted once more and then ranked exactly, where it was refused: under a filter the count, the walk, the walk under the second pass's budget, the count and the statement of way Sessions, and without a filter the walk before the first count; by meaning and in hybrid mode; the leg is the 1,000 nearest admitted pieces, those at one distance across the window's end in the order of session, place and id" -> { (s,f) => reading(s) { reads =>
+      // Both walks end after one batch, every row of which is of a session that is not admitted (the device of
+      // "OR.R4, OR.R5" above); the exact bound is below the 9,000 pieces of `rare`.
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=5000)
+      val (rare,all)=(oracle(s,"a",project("rare")),oracle(s,"a"))
+      assertEquals((rare.size,rare(window-1).distance==rare(window).distance,all.size),(9000,true,28800),"the fixture: the window of rare ends among pieces at one distance")
+      for(text <- List(semantic,hybrid("half"))) {
+        assertEquals(reads.sent(starved,admission(s,"a",project("rare")),text),(List("count","Index","Index","count","Sessions"),Right(rare.take(window))),s"a filter, ${text.mode}")
+        assertEquals(reads.sent(starved,admission(s,"a"),text),(List("Index","count","Index","count","Sessions"),Right(all.take(window))),s"no filter, ${text.mode}")
+      }
+    }},
+    "unit MF (the medium filter), A4 and A6, the completion's edges: a leg that is short after its second pass is ranked exactly where its set, counted once more, is within the completion's bound, and refused where it is one piece above it, after that count and with no exact ranking; the rows of a staged and of a retired generation are not counted; where the completion's bound is no more than the bound that the first count was taken against, that count has already shown more pieces, and the leg is refused as before the unit, with no second count; under a filter and without one" -> { (s,f) => reading(s) { reads =>
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=5000)
+      val incomplete=Left(("unavailable",SemanticLeg.incompleteDetail))
+      def nearest(filter: SearchFilter): Either[(String,String),List[Near]] = Right(oracle(s,"a",filter).take(window))
+      // Under a filter: the 9,000 pieces of rare; and the 18,000 of main, two of whose sessions have five rows each
+      // of a staged and of a retired generation beside their pieces. A count has one text, whatever its limit: a
+      // second count of another text were a statement of no way here.
+      for((filter,pieces) <- List(project("rare") -> 9000,project("main") -> 18000)) {
+        val built=admission(s,"a",filter)
+        assertEquals(oracle(s,"a",filter).size,pieces,filter.toString)
+        assertEquals(reads.sent(starved.copy(completedScanChunks=pieces),built,semantic),(List("count","Index","Index","count","Sessions"),nearest(filter)),s"$filter, a completion's bound of its pieces")
+        assertEquals(reads.sent(starved.copy(completedScanChunks=pieces-1),built,semantic),(List("count","Index","Index","count"),incomplete),s"$filter, a completion's bound of one piece fewer")
+        for(bound <- List(5000,4999,0))
+          assertEquals(reads.sent(starved.copy(completedScanChunks=bound),built,semantic),(List("count","Index","Index"),incomplete),s"$filter, a completion's bound of $bound, no more than the exact bound")
+      }
+      // Without a filter the walk comes first: the reader's 28,800 pieces.
+      val all=admission(s,"a")
+      assertEquals(reads.sent(starved.copy(completedScanChunks=28800),all,hybrid("half")),(List("Index","count","Index","count","Sessions"),nearest(none)))
+      assertEquals(reads.sent(starved.copy(completedScanChunks=28799),all,hybrid("half")),(List("Index","count","Index","count"),incomplete))
+      assertEquals(reads.sent(starved.copy(completedScanChunks=5000),all,semantic),(List("Index","count","Index"),incomplete))
+    }},
+    "unit MF (the medium filter), A5, the completion in the form text: a counted piece that has lost its reference leaves the exact ranking that completes a leg short, and the read is refused, hybrid included, never a partial window and no further statement; with its reference again the leg is the filter's 900 pieces" -> { (s,f) => reading(s) { reads =>
+      // An exact bound of no piece: the 900 pieces of narrow are walked, twice and each time to the end of one batch,
+      // and then counted once more and ranked exactly.
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=0)
+      val narrow=admission(s,"a",project("narrow"))
+      val truth=oracle(s,"a",project("narrow"))
+      val passes=List("count","Index","Index","count","Sessions")
+      assertEquals((truth.size,reads.sent(starved,narrow,semantic)),(900,(passes,Right(truth))))
+      stored(s) match {
+        case text: StoredVector.Text =>
+          val victim=truth.head.id
+          val (owner,key)=s.db.transaction(c => Sql.one(c,s"DELETE FROM ${text.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
+          try for(asked <- List(semantic,hybrid("half"))) assertEquals(reads.sent(starved,narrow,asked),(passes,Left(("unavailable",SemanticLeg.incompleteDetail))),asked.mode.toString)
+          finally s.db.transaction(c => Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
+          assertEquals(reads.sent(starved,narrow,semantic),(passes,Right(truth)))
+        case StoredVector.Piece => ()
+      }
+    }},
+    "unit MF (the medium filter), F, the plan of the exact ranking at the size that the product's bound now admits, the 28,800 pieces of 96 sessions: admitted is one sub-plan, executed once, and nothing of a session is read outside it; the search rows are asked for by the session's id through the sessions' index, once an admitted session, and those sessions' rows alone; in the form text a passing row's reference and vector are read by their keys; the window is kept by a sort in memory, and the ranking writes no temporary file; by meaning and in hybrid mode, planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s); val built=admission(s,"a",ofBranch)
+      val (sessions,rows)=(96L,28800L)
+      for(text <- List(semantic,wordless); (generic,memory) <- kinds) {
+        val label=s"${text.mode}, generic $generic, $memory"
+        val executed=plan(s,module.candidates(built,text,form,VectorWay.Sessions),everything,generic,memory)
+        def described: String = s"$label\n$executed"
+        decidedOnce(executed,ofSession,label)
+        val leg=of(RankedSearches.placed(executed),"ann")
+        val scan=leg.filter(node => str(node,"Relation Name")=="ch_search_chunks") match { case List(one) => one; case other => fail(s"$label: ${other.size} scans of the search rows in the leg\n$executed") }
+        val (kind,index,condition)=if(str(scan,"Node Type")=="Bitmap Heap Scan") { val through=inputs(scan).head; ("Bitmap Heap Scan",str(through,"Index Name"),str(through,"Index Cond")) } else (str(scan,"Node Type"),str(scan,"Index Name"),str(scan,"Index Cond"))
+        assert(Set("Index Scan","Bitmap Heap Scan")(kind) && index=="ch_search_session" && condition.contains("session_id = c.id"),s"$kind, $index, $condition\n$described")
+        // Every admitted session's rows: its pieces, and the ten rows of a staged and of a retired generation.
+        assert(loops(scan)==sessions && examined(scan)>=rows && examined(scan)<=rows+2*archive.extraRows,s"${loops(scan)} sessions, ${examined(scan)} rows\n$described")
+        form match {
+          case stored: StoredVector.Text =>
+            val (references,vectors)=(leg.filter(node => str(node,"Relation Name")==stored.pieces),leg.filter(node => str(node,"Relation Name")==stored.vectors))
+            assert(references.size==1 && references.forall(node => str(node,"Index Name")==s"${stored.pieces}_pkey" && str(node,"Index Cond").startsWith("(chunk = ch") && loops(node)<=rows),s"a reference by its key\n$described")
+            assert(vectors.size==1 && vectors.forall(node => str(node,"Index Name")==s"${stored.vectors}_pkey" && str(node,"Index Cond").contains("text_key = ") && loops(node)<=rows),s"a vector by its key\n$described")
+          case StoredVector.Piece => ()
+        }
+        // The window: the sort that the set's rows go into keeps the nearest 1,000 in memory, and neither it nor
+        // anything below it writes a temporary file (a plan of this server counts the blocks of a node and of
+        // what stands below it).
+        val sort=path(leg.head,scan).filter(node => str(node,"Node Type")=="Sort").lastOption.getOrElse(fail(s"no sort above the set's rows\n$described"))
+        assertEquals((str(sort,"Sort Method"),str(sort,"Sort Space Type"),num(sort,"Actual Rows")),("top-N heapsort","Memory",window.toLong),described)
+        assert(sort.hcursor.downField("Temp Written Blocks").focus.isDefined,s"the plan counts no blocks\n$described")
+        assertEquals(num(sort,"Temp Written Blocks"),0L,s"the ranking writes a temporary file\n$described")
+      }
+    },
+    "unit MF (the medium filter), B2, the web's clause: the admission of a clause of the web's Search under a field, and of the one clause of two fields joined by OR, each leaving more than 20,000 pieces, is counted and then ranked exactly under the product's budget, with no walk of a vector index, by meaning and in hybrid mode under the web's reach of the word leg" -> { (s,f) => reading(s) { reads =>
+      val all=oracle(s,"a")
+      val ofTwo=all.filter(piece => (f.main++f.rare).contains(piece.session))
+      assertEquals((all.size,ofTwo.size),(28800,27000))
+      for((typed,expected) <- List("branch:main needle" -> all,"(project:main AND needle) OR (project:rare AND needle)" -> ofTwo)) {
+        val query=ArchiveQuery(typed,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+        val clause=ArchiveClauses.route(query,ArchiveExpression.parse(typed)) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"`$typed`: not one clause: $other") }
+        val built=s.archiveIndex.admitted("a",clause.filter)
+        val asked=OperandWords.query(TextTerm(clause.items)).getOrElse(fail(s"`$typed`: a clause without a word"))
+        assertEquals((clause.text,built.filtered),("needle",true),typed)
+        for(text <- List(semantic,PieceText(SearchMode.Hybrid,east,Some(WordQuery(asked.text,asked.args)),WordReach.Every,Nil)))
+          assertEquals(reads.sent(SemanticLegBudget.production,built,text),(List("count","Sessions"),Right(expected.take(window))),s"`$typed`, ${text.mode}")
+      }
+    }},
+    "unit MF (the medium filter), the gate: the count that precedes a walk under a filter is taken past the product's exact bound where the pieces that the publications of the filter's sessions recorded sum to at most the gate's pieces, and past the bound of before the unit where they sum to more; the count's statement says which limit it applied, and a read decides by the bound of that limit: a set that is counted whole within the gate is ranked exactly, and a count that stopped above the gate is walked, where both are one number; a set within the bound above the gate is ranked exactly, as before; a filter that the gate misjudges is walked, and completed where the walk comes back short; the counts that follow a walk are not gated" -> { (s,f) => reading(s) { reads =>
+      val form=stored(s); val product=SemanticLegBudget.production
+      val space: Sql.Param=EmbeddingSpaceDescriptor.from(s.config.embedding).id
+      val (wide,rare)=(admission(s,"a",ofBranch),admission(s,"a",project("rare")))
+      val full=Right(window)
+      /** What the count before a walk gives of `built` under `budget`: the pieces counted, and whether the pieces
+        * that the admitted sessions' publications recorded were within the gate. */
+      def count(budget: SemanticLegBudget,built: Admission): (Long,Boolean) = countRow(s,retrieval(s,budget=budget).count(built,form))
+      def route(budget: SemanticLegBudget,built: Admission): (List[String],Either[(String,String),Int]) = { val (kinds,answer)=reads.sent(budget,built,semantic); (kinds,answer.map(_.size)) }
+      // The product's count: the space, by which the gate tests a session's publication; a gate of 125,000 recorded
+      // pieces; the space, by which the count tests a row; the limit within the gate past the exact bound of
+      // 125,000 pieces, the limit above it today's 20,001.
+      assertEquals(retrieval(s).count(wide,form).args.takeRight(5),List[Sql.Param](space,125000,space,125001,ponygirls.retrieval.CandidatePolicy.exactScanChunks+1))
+      // The archive is planted without a recorded number, and a session without one adds nothing to the gate's sum
+      // (the case of a missing figure, below). Here each of the reader's 96 sessions has the number that its
+      // publication would have recorded: its 300 pieces.
+      recording(s,f.admitted,300) {
+        // 28,800 pieces of 96 sessions under the product's two bounds. A gate of 28,800 pieces: the count is the
+        // set, which is ranked exactly. A gate of 28,799: the count stops at 20,001, and the set is walked.
+        assertEquals((count(product.copy(gatePieces=28800),wide),route(product.copy(gatePieces=28800),wide)),((28800L,true),(List("count","Sessions"),full)))
+        assertEquals((count(product.copy(gatePieces=28799),wide),route(product.copy(gatePieces=28799),wide)),((20001L,false),(List("count","Index"),full)))
+        // One number under two limits: the 9,000 pieces of the 30 sessions of rare, and a bound above the gate of
+        // 8,999 pieces. Within the gate the count is taken past the exact bound, it is the set, and the set is
+        // ranked exactly; above the gate the count stopped at 9,000, and the set is walked.
+        val edge=product.copy(gatedScanChunks=8999)
+        assertEquals((count(edge.copy(gatePieces=9000),rare),route(edge.copy(gatePieces=9000),rare)),((9000L,true),(List("count","Sessions"),full)))
+        assertEquals((count(edge.copy(gatePieces=8999),rare),route(edge.copy(gatePieces=8999),rare)),((9000L,false),(List("count","Index"),full)))
+        // More recorded pieces than the gate and a set within the bound above it: counted whole and ranked exactly,
+        // as it was before the gate; at that bound's edge too.
+        assertEquals((count(product.copy(gatePieces=8999),rare),route(product.copy(gatePieces=8999),rare)),((9000L,false),(List("count","Sessions"),full)))
+        assertEquals(route(product.copy(gatePieces=8999,gatedScanChunks=9000),rare),(List("count","Sessions"),full))
+        // A filter that the gate takes for a large one and whose walks end after one batch: counted once more, past
+        // the completion's bound, and ranked exactly.
+        val misjudged=product.copy(firstScanTuples=1,secondScanTuples=1,gatePieces=8999,gatedScanChunks=5000)
+        assertEquals(reads.sent(misjudged,rare,semantic),(List("count","Index","Index","count","Sessions"),Right(oracle(s,"a",project("rare")).take(window))))
+        // A count that follows a walk: the same text, both limits the cap, and in the place of the gate's pieces a
+        // number below every sum, whatever the budget's gate.
+        val ungated=retrieval(s,budget=product.copy(gatePieces=0))
+        val (first,after)=(ungated.count(wide,form),ungated.count(wide,form,25001))
+        assertEquals((after.sql,after.args.takeRight(5),first.args.takeRight(5)),(first.sql,List[Sql.Param](space,-1,space,25001,25001),List[Sql.Param](space,0,space,125001,20001)))
+        assertEquals((countRow(s,first),countRow(s,after)),((20001L,false),(25001L,false)))
+      }
+    }},
+    "unit MF (the medium filter), ruling 3, a figure that says less licenses nothing: where the publications of the reader's 96 sessions recorded no piece, the gate holds and the count is taken past the exact bound, here 25,000 pieces; it stops there, and the 28,800 pieces are walked and not ranked exactly: a recorded number chooses the count's limit and never the route" -> { (s,f) => reading(s) { reads =>
+      val budget=SemanticLegBudget.production.copy(exactScanChunks=25000,gatePieces=25000)
+      val wide=admission(s,"a",ofBranch)
+      recording(s,f.admitted,0) {
+        assertEquals(countRow(s,retrieval(s,budget=budget).count(wide,stored(s))),(25001L,true))
+        val (sent,leg)=reads.sent(budget,wide,semantic)
+        assertEquals((sent,leg.map(_.size)),(List("count","Index"),Right(window)))
+      }
+    }},
+    "unit MF (the medium filter), ruling 5, a missing figure: a session whose publication recorded no number of pieces adds nothing to the gate's sum, while the count counts its rows: with no number recorded the gate holds at any number and the count decides alone; with their 300 pieces recorded for the 30 sessions of rare and nothing for the reader's other 66, the gate holds at 9,000 pieces, where the count is the reader's 28,800 pieces, which are ranked exactly, and not at 8,999, where the count stops at 20,001 and the set is walked" -> { (s,f) => reading(s) { reads =>
+      val form=stored(s); val product=SemanticLegBudget.production
+      val wide=admission(s,"a",ofBranch)
+      def row(budget: SemanticLegBudget): (Long,Boolean) = countRow(s,retrieval(s,budget=budget).count(wide,form))
+      def route(budget: SemanticLegBudget): (List[String],Either[(String,String),Int]) = { val (kinds,answer)=reads.sent(budget,wide,semantic); (kinds,answer.map(_.size)) }
+      assertEquals(count(s,"SELECT count(*) FROM ch_generation_lineage"),0,"the fixture: no publication of the archive recorded a number")
+      assertEquals((row(product.copy(gatePieces=0)),route(product.copy(gatePieces=0))),((28800L,true),(List("count","Sessions"),Right(window))))
+      recording(s,f.rare,300) {
+        assertEquals((row(product.copy(gatePieces=9000)),route(product.copy(gatePieces=9000))),((28800L,true),(List("count","Sessions"),Right(window))))
+        assertEquals((row(product.copy(gatePieces=8999)),route(product.copy(gatePieces=8999))),((20001L,false),(List("count","Index"),Right(window))))
+      }
+    }},
+    "unit MF (the medium filter), the gate's plan: in the count the admitted relation is one sub-plan, executed once; the gate is made once and reads it once, and of each admitted session that it reads the published generation's row, the space of that generation's profile and the recorded number, and no search row; the limit is computed once a statement and stands above the scan of the search rows, which is asked for by the session's id through the sessions' index, once an admitted session; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      for((filter,sessions,rows) <- List((ofBranch,96L,28800L),(project("rare"),30L,9000L)); (generic,memory) <- kinds) {
+        val label=s"$filter, generic $generic, $memory"
+        val executed=plan(s,module.count(admission(s,"a",filter),form),"",generic,memory)
+        def described: String = s"$label\n$executed"
+        decidedOnce(executed,ofSession-"ch_generations",label)
+        val placed=RankedSearches.placed(executed)
+        val gate=of(placed,"gate")
+        def gateReads(relation: String): List[Json] = gate.filter(node => str(node,"Relation Name")==relation)
+        // The gate: one sub-plan, executed once, whose one scan of admitted is executed once. No number is recorded
+        // on this archive, so no sum passes the gate's number, and the scan returns every admitted session.
+        assertEquals(placed.map(_._2).filter(node => str(node,"Subplan Name")=="CTE gate").map(loops),List(1L),described)
+        assertEquals(gate.filter(node => str(node,"CTE Name")=="admitted").map(node => (loops(node),num(node,"Actual Rows"))),List((1L,sessions)),described)
+        // Of each session that it reads: the published generation's row, the space of that generation's profile and
+        // the recorded number, each once; and no search row.
+        assertEquals(loops(gateGenerations(executed,sessions,label)),sessions,described)
+        assertEquals((gateReads("ch_index_profiles").map(loops),gateReads("ch_generation_lineage").map(loops),gateReads("ch_search_chunks")),(List(sessions),List(sessions),Nil),described)
+        // Beside it one scan of admitted, the count's, executed once; and two reads of the gate's one row, each once.
+        assertEquals(placed.collect { case (relation,node) if relation!="gate" && str(node,"CTE Name")=="admitted" => loops(node) },List(1L),described)
+        assertEquals(placed.map(_._2).filter(node => str(node,"CTE Name")=="gate").map(loops),List(1L,1L),described)
+        // The limit: one node above the one scan of the search rows, executed once.
+        val (scan,kind,index,condition)=sessionScan(executed,label)
+        assertEquals(placed.map(_._2).filter(node => str(node,"Node Type")=="Limit" && path(node,scan).nonEmpty).map(loops),List(1L),described)
+        assert(Set("Index Scan","Bitmap Heap Scan")(kind) && index=="ch_search_session" && condition.contains("session_id = c.id"),s"$kind, $index, $condition\n$described")
+        // Every admitted session's rows: its pieces, and the ten rows of a staged and of a retired generation.
+        assert(loops(scan)==sessions && examined(scan)>=rows && examined(scan)<=rows+2*archive.extraRows,s"${loops(scan)} sessions, ${examined(scan)} rows\n$described")
+      }
+      // The plan as the server prints it, for the unit's record.
+      println(s"UNIT MF, the gate's plan, form $form, 28,800 pieces of 96 sessions without a recorded number under the product's budget:\n${explained(s,module.count(admission(s,"a",ofBranch),form),"",false,roomy,asPrinted,Nil).mkString("\n")}")
     },
     "specified: OR.R12 (round 1): a candidate whose list holds a word of the query and a word the query negates has no credit, and one whose list satisfies the query has it, in each way" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
@@ -2094,6 +2357,156 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(wider.rows.filter(piece => ofBoth(piece.id)).map(_.lr).max<=holding.size,true,s"$label: the lexical ranks of the pieces of both legs are among those of the pieces that hold the text")
         println(s"UNIT W ROUND 1, ruling 5 (ii), form $form, $label: ${rows("ann").size} rows of the vector leg, ${rows("lexical").size} of the word leg, ${ofBoth.size} pieces of both, ${counted.size} candidates, ${wider.wanted.count(_.distance.isEmpty)} without a vector")
       }
+    },
+    "unit MF (the medium filter), rulings 3 and 5, sessions of another space: the number that a publication under another embedding space recorded is not added to the gate's sum, as none of its pieces is counted: with 100,000 pieces recorded for each of the three sessions that wait, and their 300 pieces for each session of narrow and of rare, the gate holds under narrow at its 900 pieces and not at 899, and under rare at the 9,000 recorded pieces of its 30 sessions and not at 8,999; the count under rare is 9,003: the session whose rows are partly relabelled has no recorded number and adds nothing, and three of its six rows are counted" -> { (s,f) =>
+      val form=stored(s)
+      def row(filter: SearchFilter,gate: Int): (Long,Boolean) = countRow(s,retrieval(s,budget=SemanticLegBudget.production.copy(gatePieces=gate)).count(admission(s,"a",filter),form))
+      assertEquals((admittedRows(s,admission(s,"a",project("narrow"))).keySet,admittedRows(s,admission(s,"a",project("rare"))).keySet),
+        (f.planted.narrow.toSet+f.added.aside,f.planted.rare.toSet++Set(f.added.waiting,f.added.shared,f.added.mixed)),"the fixture: the sessions of the two projects")
+      recording(s,f.added.published,100000) { recording(s,f.planted.narrow++f.planted.rare,300) {
+        assertEquals((row(project("narrow"),900),row(project("narrow"),899)),((900L,true),(900L,false)))
+        assertEquals((row(project("rare"),9000),row(project("rare"),8999)),((9003L,true),(9003L,false)))
+      }}
+    }
+  )
+
+  // ---- The many small sessions (unit MF, ruling 3: the gate of the count asks for the recorded pieces) ----
+
+  /** More sessions than the 1,000 by which the count's gate judged a filter before ruling 3, of so few pieces each
+    * that all of them together are within the product's exact bound. */
+  private val smallSessions=1001
+  private val smallPieces=21
+  /** [[smallSessions]] sessions of owner `a` in the project `small`, [[smallPieces]] pieces each, and nothing else,
+    * planted by SQL as [[PieceArchive.plant]] plants its groups: the pieces on a spiral around the query's vector,
+    * in the order of their sessions and places, each with a text of its own; a search row of the form `text`
+    * written without a vector; a thousand places a transaction. No generation has a row of
+    * `ch_generation_lineage`: no publication recorded a number of pieces here. Returns the sessions. */
+  private def small(s: PostgresStore): List[UUID] = {
+    val base=Fixtures.snapshot()
+    val metadata=Wire.encode(Metadata.codecJson,base.metadata.copy(tags=Nil)).noSpaces
+    val source=Wire.encode(SourceIdentity.codecJson,base.source).noSpaces
+    val chunk=Wire.encode(Chunk.codecJson,Chunk(new UUID(0,0),new UUID(0,0),"","",Nil,Nil,0.0)).noSpaces
+    val total=smallSessions*smallPieces
+    val (gap,atOnce)=(2000,1000L)
+    s.db.transaction { c =>
+      Sql.exec(c,s"""CREATE TABLE piece_small AS SELECT n,o,place,md5('piece-small-source-'||n)::uuid AS sid,md5('piece-small-generation-'||n)::uuid AS gid,md5('piece-small-chunk-'||place)::uuid AS cid,
+          ${1.3/math.sqrt(total.toDouble+gap)}*sqrt(place+$gap) AS theta,place*2.399 AS turn
+        FROM (SELECT n,o,row_number() OVER(ORDER BY n,o) AS place FROM generate_series(0,${smallSessions-1}) n CROSS JOIN generate_series(0,${smallPieces-1}) o) numbered""")
+      Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT DISTINCT sid,'a','piece-small-'||n,1,gid,false FROM piece_small")
+      Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT DISTINCT sid,1,'{}'::jsonb FROM piece_small")
+      Sql.exec(c,"""INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,message_count)
+        SELECT DISTINCT sid,1,jsonb_set(jsonb_set(?::jsonb,'{title}',to_jsonb('small '||n)),'{project}',to_jsonb('small'::text)),?::jsonb,'Quiescent',false,1 FROM piece_small""",metadata,source)
+      Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) SELECT DISTINCT gid,sid,1,?,'ContextAwareProblems',false FROM piece_small",s.config.profile)
+    }
+    val served=form match { case SpaceForm.Text => "NULL::vector"; case SpaceForm.Piece => "ch.embedding" }
+    try (1L to total.toLong by atOnce).foreach { from =>
+      s.db.transaction { c =>
+        Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+          SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text','needle small '||place),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(turn),sin(theta)*sin(turn)]::vector,o FROM piece_small WHERE place>=? AND place<? ORDER BY place""",chunk,from,from+atOnce)
+        Sql.exec(c,s"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,$served,ch.ordinal FROM piece_small f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation WHERE f.place>=? AND f.place<? ORDER BY f.place",from,from+atOnce)
+        PostgresAdapter.settled(c,s.config)
+      }
+    } finally s.db.transaction { c => Sql.exec(c,"DROP TABLE IF EXISTS piece_small"); () }
+    s.db.transaction { c =>
+      Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
+      Sql.exec(c,"ANALYZE")
+    }
+    val sessions=s.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_sources WHERE source_key LIKE 'piece-small-%' ORDER BY id")(uuid(_,1)))
+    assertEquals((sessions.size,count(s,"SELECT count(*) FROM ch_search_chunks"),count(s,"SELECT count(*) FROM ch_search_words"),count(s,"SELECT count(*) FROM ch_generation_lineage")),(smallSessions,total,total,0))
+    sessions
+  }
+  /** A count's row, as a read takes it: the pieces counted, and what the statement says of its gate. */
+  private def countRow(s: PostgresStore,statement: SearchStatement): (Long,Boolean) = s.db.transaction(c => Sql.one(c,statement.sql,statement.args*)(r => (r.getLong(1),r.getBoolean(2))).get)
+  /** `work`, while the published generation of each of `sessions` has a row of `ch_generation_lineage` that says
+    * `pieces` pieces, as a publication records the number of its generation's pieces (PassageStorage.writeLineage);
+    * the rows are taken out afterwards. The table's statistics are taken with the rows and without them. */
+  private def recording[A](s: PostgresStore,sessions: Iterable[UUID],pieces: Long)(work: => A): A = {
+    s.db.transaction { c =>
+      assertEquals(Sql.exec(c,"INSERT INTO ch_generation_lineage(generation,parent,last_window,cut,pieces) SELECT s.published,NULL,NULL,NULL,? FROM ch_sources s WHERE s.id=ANY(?::uuid[])",pieces,literal(sessions)),sessions.size)
+      Sql.exec(c,"ANALYZE ch_generation_lineage")
+    }
+    try work finally s.db.transaction { c =>
+      Sql.exec(c,"DELETE FROM ch_generation_lineage l USING ch_sources s WHERE l.generation=s.published AND s.id=ANY(?::uuid[])",literal(sessions))
+      Sql.exec(c,"ANALYZE ch_generation_lineage"); ()
+    }
+  }
+
+  cases("the many small sessions",small)(
+    "unit MF (the medium filter), ruling 3, many small sessions: a filter that admits more than 1,000 sessions whose pieces are within the product's exact bound, here 1,001 sessions of 21 pieces under one project, each with the number of its pieces recorded, is counted whole and ranked exactly, with no walk of a vector index; its leg is the 1,000 nearest admitted pieces in the order of distance, session, place and id" -> { (s,f) => reading(s) { reads =>
+      val built=admission(s,"a",project("small"))
+      val every=oracle(s,"a",project("small"))
+      assertEquals((admittedRows(s,built).keySet,every.size,every.map(_.session).toSet),(f.toSet,smallSessions*smallPieces,f.toSet),"the fixture")
+      recording(s,f,smallPieces) {
+        assertEquals(countRow(s,retrieval(s).count(built,stored(s))),((smallSessions*smallPieces).toLong,true),"the count's row under the product's budget")
+        val (sent,leg)=reads.sent(SemanticLegBudget.production,built,semantic)
+        assertEquals(sent,List("count","Sessions"))
+        assertEquals(leg,Right(every.take(window)))
+      }
+    }},
+    "unit MF (the medium filter), ruling 3, the gate stops: where the publications of the same 1,001 sessions recorded 1,000 pieces each, the count's gate reads the admitted relation as far as the session that takes the sum of the recorded numbers past the product's 125,000 and no farther, at most 127 sessions in one scan; the count then stops at 20,001 and the set is walked; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) => reading(s) { reads =>
+      val form=stored(s); val module=retrieval(s)
+      val built=admission(s,"a",project("small"))
+      val said=1000
+      // The sessions whose numbers take the sum past the bound, and the one that the window's node reads ahead.
+      val needed=SemanticLegBudget.production.exactScanChunks/said+1+1
+      assertEquals((admittedRows(s,built).size,needed),(smallSessions,127),"the fixture")
+      recording(s,f,said) {
+        assertEquals(countRow(s,module.count(built,form)),(ponygirls.retrieval.CandidatePolicy.exactScanChunks+1L,false),"the count's row under the product's budget")
+        val (sent,leg)=reads.sent(SemanticLegBudget.production,built,semantic)
+        assertEquals((sent,leg.map(_.size)),(List("count","Index"),Right(window)))
+        for((generic,memory) <- kinds) {
+          val label=s"generic $generic, $memory"
+          val executed=plan(s,module.count(built,form),"",generic,memory)
+          val read=of(RankedSearches.placed(executed),"gate").filter(node => str(node,"CTE Name")=="admitted")
+          assertEquals(read.map(loops),List(1L),s"$label: the gate reads admitted by one scan, executed once\n$executed")
+          assert(read.forall(node => num(node,"Actual Rows")<=needed),s"$label: the gate's scan of admitted returned ${read.map(node => num(node,"Actual Rows")).mkString(", ")} of the $smallSessions sessions, more than $needed\n$executed")
+        }
+      }
+    }},
+    "unit MF (the medium filter), rulings 4 and 5, the gate's plan where numbers are recorded: of each admitted session whose number the gate adds it reads the published generation's row by its key, the space of that generation's profile as the count reads it of a search row, and the recorded number by the generation's key, and no search row; a count that follows a walk ends its gate with the first session that it reads, whatever is recorded; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val built=admission(s,"a",project("small"))
+      val said=1000
+      // The sessions whose numbers the gate adds: as many as take the sum past its number.
+      val added=SemanticLegBudget.production.gatePieces/said+1L
+      def gate(executed: String): List[Json] = of(RankedSearches.placed(executed),"gate")
+      def summed(executed: String): List[(Long,Long)] = gate(executed).filter(node => str(node,"Node Type")=="WindowAgg").map(node => (loops(node),num(node,"Actual Rows")))
+      /** How a plan reads the space of a profile: the kind of its scan and what the scan tests, without the name of
+        * the row whose profile it is and the number of a parameter. */
+      def spaceTest(node: Json): (String,String,String) = {
+        def bare(text: String): String = text.replace("pg.profile","row.profile").replace("ch.profile","row.profile").replaceAll("\\$[0-9]+","\\$n")
+        (str(node,"Node Type"),bare(str(node,"Index Cond")),bare(str(node,"Filter")))
+      }
+      // The statement as the product sends it, for the unit's record.
+      println(s"UNIT MF, ruling 5, the count's statement, form $form, under a filter by a project and the product's budget:\n${module.count(built,form).sql}\nits arguments: ${module.count(built,form).args.mkString(", ")}")
+      recording(s,f,said) {
+        for((generic,memory) <- kinds) {
+          val label=s"generic $generic, $memory"
+          val executed=plan(s,module.count(built,form),"",generic,memory)
+          def described: String = s"$label\n$executed"
+          assertEquals(summed(executed),List((1L,added)),described)
+          val generation=gateGenerations(executed,smallSessions,label)
+          assertEquals((str(generation,"Node Type"),str(generation,"Index Name"),str(generation,"Index Cond"),loops(generation)),("Index Scan","ch_generations_pkey","(id = t.published)",added),described)
+          assertEquals(gate(executed).filter(node => str(node,"Relation Name")=="ch_generation_lineage").map(node => (str(node,"Node Type"),str(node,"Index Name"),str(node,"Index Cond"),loops(node))),
+            List(("Index Scan","ch_generation_lineage_pkey","(generation = pg.id)",added)),described)
+          val (ofGate,ofCount)=RankedSearches.placed(executed).filter((_,node) => str(node,"Relation Name")=="ch_index_profiles").partition(_._1=="gate")
+          assertEquals((ofGate.map((_,node) => (spaceTest(node),loops(node))),ofCount.size),(ofCount.map((_,node) => (spaceTest(node),added)),1),described)
+          assertEquals(gate(executed).filter(node => str(node,"Relation Name")=="ch_search_chunks"),Nil,described)
+          println(s"UNIT MF, ruling 5, the gate's plan, form $form, 1,001 sessions with 1,000 pieces recorded for each, generic $generic, work_mem $memory:\n${explained(s,module.count(built,form),"",generic,memory,asPrinted,Nil).mkString("\n")}")
+        }
+      }
+      // A count that follows a walk: in the place of the gate's pieces a number below every sum, so the gate ends
+      // with the first session, having read the one after it at most (the window's node reads one row ahead).
+      def afterWalk(state: String): Unit = for((generic,memory) <- kinds) {
+        val executed=plan(s,module.count(built,form,SemanticLeg.visibleCap(SemanticLegBudget.production)),"",generic,memory)
+        def described: String = s"$state, generic $generic, $memory\n$executed"
+        assertEquals(summed(executed),List((1L,1L)),described)
+        val read=gate(executed).filter(node => str(node,"CTE Name")=="admitted")
+        assert(read.map(loops)==List(1L) && read.forall(node => num(node,"Actual Rows")<=2),s"the gate's scan of admitted returned ${read.map(node => num(node,"Actual Rows")).mkString(", ")} rows\n$described")
+        assertEquals(loops(gateGenerations(executed,smallSessions,state)),1L,described)
+      }
+      afterWalk("no number recorded")
+      recording(s,f,said)(afterWalk("1,000 pieces recorded for each session"))
     }
   )
 }
@@ -2117,59 +2530,74 @@ class PieceRetrievalPieceTest extends PieceRetrievalCases(SpaceForm.Piece)
   * and `few` and a first branch of `matched` over them. [[byRelation]] has the twelve that stood here before that
   * unit: the retrieval builds their statements for the same admissions with no select for one session given, and
   * a case holds that (unit WF, the member). The eight other digests of each form are those of the commit unit W
-  * started from. */
+  * started from.
+  *
+  * But for the count: since unit MF of the campaign of the embedding models (the medium filter) the count chooses
+  * its limit by the pieces that the publications of the admitted sessions recorded and says which it applied
+  * ([[PieceRetrieval.count]]), so its text has the gate, and its arguments the gate's two, the space and the
+  * gate's pieces, and two limits where they had one. Each digest here is of that unit's tree, and is the digest
+  * that stood here before it once the gate is taken out of the count's text with its two arguments and the limit
+  * of before stands in the place of the two limits; the statements of every way are as they were.
+  *
+  * The three units met on one line (unit SD, the second deployment's line: its merge of unit MF onto the line
+  * that had units AL and WF), where every digest was taken once more: each is of the count with the gate and of
+  * the statements of way Index of units AL and WF together. With the gate taken out of the count as said above
+  * each is the digest that the line had before that merge; and for the admissions with their list of ids and
+  * their select for one session not given, each is the digest of unit MF's own tree. [[byRelation]] was taken
+  * again with them, for the count alone: its twelve of each form are now the digests of unit MF's own tree for
+  * those admissions. */
 private[chronicle] object PieceRetrievalPins {
   def embedded(form: SpaceForm): List[(String,String)] = form match {
     case SpaceForm.Piece => List(
-      "the product's, no filter" -> "3f3b5ffe62bb8c810eb0eaa622a6dea8929b359b28e5735a02601c57a8577655",
-      "the product's, a project" -> "53e80e5043bf02c98cec8344392fbd83999503044eb91725f3c121c0509e187c",
-      "the product's, a tag" -> "579766e69065dea38c15ddce06ba0572c9e4b24816711fa7687b59207beeeaa8",
-      "the product's, a project and a branch" -> "bc4c8afba12af1227f46fbd327cfd5b615989c2457cdfe32583bed917bc43f79",
-      "the product's, a scope" -> "1e6a5a5aaeaeb21909c33abb0c49d73eae5445f8bc1f2883f605ca791f0c076e",
-      "the product's, a scope and a filter" -> "000d86191c04b0ff362c0c8f98e52e40c50426c952a70f208da2bcc313346a9b",
-      "the bound 3, no filter" -> "1011e33a7316d3b91813b5aba43c167d60d6602f0ff171ca9eb67e023c9ad324",
-      "the bound 3, a project" -> "f32f3350dcaedca6e42629357540b426bdb9900126272278fad94095b70ac06d",
-      "the bound 3, a tag" -> "7630ea99c6920eaae678338bf6c1424d575a0ca7c945bc987567a9beae590389",
-      "the bound 3, a project and a branch" -> "e1da760598fc26b3dd69edffb03dc0bac164c322d044594799b9030953125f11",
-      "the bound 3, a scope" -> "10ce446abc830a1b39f1a0ba9b510aec8744fe5d19605b4057d01dbe4510ce05",
-      "the bound 3, a scope and a filter" -> "3015f2b6165b4e855037433c54060e81316abdee657e8bded1259793666b9cae",
-      "the largest bound, no filter" -> "0540658ce2190e5906336f31676134935c3d78d717a064f3d3310bdea19e86fc",
-      "the largest bound, a project" -> "6f404b30742b51f76bc09884b8cf93fdea3ec82fe5fe1ccf9e34cb2cdea28506",
-      "the largest bound, a tag" -> "69db014cb0265f62e3fb6643e3b13f118d18914066ae78c97e091bfbac95c0c7",
-      "the largest bound, a project and a branch" -> "77cf83c081514f5fc1fa08f8bf84dae619dd69fdbbd760df50eb555b02e06c60",
-      "the largest bound, a scope" -> "20a67579ecd54dc56ad45cc17adcbf94128ce3e2b52118dc6be368a9fd83a050",
-      "the largest bound, a scope and a filter" -> "2803f9210fec32627ec6f0561fee4ade4049af7dadd82804c65e544292e4d88d",
-      "an exact bound of 5000, no filter" -> "69d213338817cad2179902dc41927e428cd2a8c58ea9a9a4c6a61c9303767951",
-      "an exact bound of 5000, a project" -> "05f1ff50dbb402e573165ac68c7301e5bd2b5469bf63bf8adaac5c8c26d9a2f2",
-      "an exact bound of 5000, a tag" -> "4cc316a4c748c50cc4a44bd616a9b87435f987d2cfa0a8a6260e706ed43e3565",
-      "an exact bound of 5000, a project and a branch" -> "985f78e17b1a73f9b2568e8934b6ac5d5fa312d04bfc8aaf18e3d360c8c2c498",
-      "an exact bound of 5000, a scope" -> "c62a5d3221cafc9a71713517e082856840ae1887e62de5e7f016b60c6946cf12",
-      "an exact bound of 5000, a scope and a filter" -> "7ad460ec2d16812eee0957fa1830d801dc11d92f0361b17ed6aafac2c4851fd4")
+      "the product's, no filter" -> "e80869fdd6e6837b75d107d116d7cd699922505653a03f0eb5c9621f0da5ac6e",
+      "the product's, a project" -> "29d346e2d842f96684ddfaf3e39a63a5757e49918eb54df6b53b3adb7230cedc",
+      "the product's, a tag" -> "944bf9572348600e4ddf46461159d1a9c9744d62dc3333fb8178b551b790e9a6",
+      "the product's, a project and a branch" -> "4196c83d6c3b87d8c2233adab7fc353f14c67ddbac48aa7ee2658845ee8a1153",
+      "the product's, a scope" -> "e5ff3e81d3279686b88a5fff4bb53bc8c8d61b6b676e06869e8763977de22f89",
+      "the product's, a scope and a filter" -> "cc8d0e68eda6cbe506ec4395cb5bdac627a1ab8b9ad50e8d636f9d526b1bd512",
+      "the bound 3, no filter" -> "1ab47736338a7086ffcbab6980b4071ef7243c00c32f72fa3b9f6afa4c6d2df3",
+      "the bound 3, a project" -> "d369d9fa071f679b48de37130d57ecb784131ca0c0a6ed532d4acacd468878e7",
+      "the bound 3, a tag" -> "09f7ed7e14cddf42cde5bbaba0e529ba2c5b7612a88ae67a8be1b143b15d3a10",
+      "the bound 3, a project and a branch" -> "9dc9370dbe2f20d866d70a0394d14e25d40373f5b3743d4439a8eedbf0a130b8",
+      "the bound 3, a scope" -> "f9939f80e0d8af4d5c284f763ab325743b37c18db80659964d057bda2fe0871d",
+      "the bound 3, a scope and a filter" -> "a06eb47f35905a0965f9fc309165d34016b57de6f21ac18e5392f83ae0ced380",
+      "the largest bound, no filter" -> "11d3848251cd218815d808830970f173c7615bc5f000039e5fe52cca1ea400a7",
+      "the largest bound, a project" -> "de27347e8ac68bb5502251296f1d5af04a8494469f4241972d9944551492e05e",
+      "the largest bound, a tag" -> "c19f62252e5620200efe5bd279d683c2edc0d49fe0d52a8a63893bf2e8751d04",
+      "the largest bound, a project and a branch" -> "180d55bf1a83b51f33aec7f7bb9f66f220d33dd983d3a4b4c754f140ba654379",
+      "the largest bound, a scope" -> "e1a35310f250b00bfa653126c81d806a4e77c9a26195439fd97849facce6216e",
+      "the largest bound, a scope and a filter" -> "c6a43c60adf164deddb7efb41cfa70f5b6db1e968fb2e4102b0edb7439369a75",
+      "an exact bound of 5000, no filter" -> "9f0192b0ff0dee71443e897650d5f284cd5009d9370abcaa68ef0e21ac6237eb",
+      "an exact bound of 5000, a project" -> "b2ff29b0204b885d088ba37d9dfc6e0ee5bc97ab977ff0f604dfc5f963c0335a",
+      "an exact bound of 5000, a tag" -> "103f25fae38708ec3493b843681c02146af32918d300eddbcf2d0a79b07416f8",
+      "an exact bound of 5000, a project and a branch" -> "8db0e9c8a5439bebae79eb0e2f38693c6e56df92d1a5f5b358c4db856ef773fc",
+      "an exact bound of 5000, a scope" -> "3a4a359d1eb00370f554acef03c6834a7c748562befbc9cae37fccd47001d92c",
+      "an exact bound of 5000, a scope and a filter" -> "b52ad998bfad6559b883dc42bb34b2f4c69d42c76857e8e35cf300c3b64c9ea2")
     case SpaceForm.Text => List(
-      "the product's, no filter" -> "9b52ab4a5a22c97e8ae5e2a6d0012ac6d03f730415877351859c05bb58a4115d",
-      "the product's, a project" -> "5085b727db90b170f68ac56c16553acebc70a736a887171d4f055509614181d5",
-      "the product's, a tag" -> "2f79307d8ec38660f8f452be5a95a3d7941d9520de9819f5f9c37a8cab297947",
-      "the product's, a project and a branch" -> "a9248ccd2413ae5e357673159aca77961876c334a7c0f45d93a3e7aeca09e2bb",
-      "the product's, a scope" -> "9beeeff67f154ff29c5257907c11fc44f8d73e351db368a04ff80cf3696ad861",
-      "the product's, a scope and a filter" -> "49d9c092f38ae08328951cce6fe2297cf5a962cbcdf8111326c9c2222f942ca6",
-      "the bound 3, no filter" -> "1f1e25d0e41ff4cc162403b6870ef5076b0a791170a432808c23ccd4e77e8083",
-      "the bound 3, a project" -> "012ed8e479fd94b05084cf6e62b18274ddb5510f69886837d672e03a1a10f44d",
-      "the bound 3, a tag" -> "d38dfba08b37041d846683b927a00ce16287b58cf459564e25dca10bce8dece9",
-      "the bound 3, a project and a branch" -> "4c43cde24f03a425120c0c8b58a7342c3a06d05b64bba59d9c86fe3a378dd543",
-      "the bound 3, a scope" -> "dcd2a7cf8abf13ac07a5d773f59bda3a4ef5f7fb6f0646d8a1a03de7dd09843a",
-      "the bound 3, a scope and a filter" -> "d47de966a217271647c0498d908d01a20c809ef5ab386e3bdf391157533db4bb",
-      "the largest bound, no filter" -> "24e372d361c0203fba7e5642e3b273f1a26cd93ab04245d900ff8eafb3ef725f",
-      "the largest bound, a project" -> "a006e9371c0120db01344954291c58c7957c0c37631b924369098fae1b724273",
-      "the largest bound, a tag" -> "31a0a1d37ccd97662fbaae8700182190e4521202d56ceea2951831d0c57854b8",
-      "the largest bound, a project and a branch" -> "0fcd879d253f8c87b3f393a4db668c10477f464fa26c28eda7d982958ef7fa4f",
-      "the largest bound, a scope" -> "438b06c9a50da4ead57a7876e81d6b027a112fed5ae193f70c307554e72bde09",
-      "the largest bound, a scope and a filter" -> "c707d75ad3e4ef5b89ebdda12655098237de98c2c9387a92f9311f1ce612fc5c",
-      "an exact bound of 5000, no filter" -> "0a05286aa7c4b9f6d774ab4d04cd7c5579280d4d1acb438e03609f4f4c81ca13",
-      "an exact bound of 5000, a project" -> "72fdbb21ff9914739e0f35c7b7363d02c9e3fc3e013badf9b7493cec6fa52aeb",
-      "an exact bound of 5000, a tag" -> "09c55c827d4290d1d47405cd10ee7918053e181920c7ef66e4e65f22333674ee",
-      "an exact bound of 5000, a project and a branch" -> "cf98044a44037b4fa26266bc085f80c57dc9b0791588159f3bd6b477bff53d0f",
-      "an exact bound of 5000, a scope" -> "6f97c35b98b9c0916cdb75d7e8d644897f4c6b88bea5b716114ed0479425237a",
-      "an exact bound of 5000, a scope and a filter" -> "4ceafc341879e8f5db386370b01ef658851854eab0b43b34639fcf29e72a4a96")
+      "the product's, no filter" -> "0c0e6adda257c9c792756f3fd2b34e7527ad9b9be77e2ceb985a693a56e1ba32",
+      "the product's, a project" -> "445606d56f4e1957aac40287c45b8899d869c8430595b9fde2fa6053e49e2694",
+      "the product's, a tag" -> "28fedcf791638e3999c2e47e1557a141bbbe8a337e12aedc50fc03f8c8cae356",
+      "the product's, a project and a branch" -> "8ea8ace81b596c6713ccb007f52f7c2b82dbaa6691d3803968f4ac46faa82ed8",
+      "the product's, a scope" -> "e25724a46b05a7f9f04e4e39eb10afd12b140d1a55327c07e763ff113ea35006",
+      "the product's, a scope and a filter" -> "2f89c162b53dd677153326b568adc71fd94c4106076235e4dcb56687249d38eb",
+      "the bound 3, no filter" -> "caf04a397809056a11151f05f365c8d58e3a533d58489c1e3a8e47cce17cdf7c",
+      "the bound 3, a project" -> "4e763c6146a11b05e38d645185f5186be4e41663a81057ff54610d2def8c2f26",
+      "the bound 3, a tag" -> "ae50f341436a5c231207ed2601f3c7336fe94ca64307de4bcc4c97c95913e948",
+      "the bound 3, a project and a branch" -> "06d083a893872056bb313ccb02e2493bd6a123f37ac141053fc8e13d3115fff0",
+      "the bound 3, a scope" -> "63cb9fcef20a63d1cba08ca6eacd99fbdf68bca52a60090715f4fa03badfcd49",
+      "the bound 3, a scope and a filter" -> "d9f605e419b2c5c3ba42d3c45f7221780c4d67d027afaf441585bff95416cac4",
+      "the largest bound, no filter" -> "937ff177ce2090d3919e62499281a13ad63c7aaa2ca64c8a70c6104a26744305",
+      "the largest bound, a project" -> "05da0c0e3fa969fbb65e72fa70e48919ebfeab55925dc4bd02c006fe01b1eb01",
+      "the largest bound, a tag" -> "9cf51cba0ccb26382c2102f1dcc9d0f693842c93a08b102e9c58233661dc6381",
+      "the largest bound, a project and a branch" -> "634089d49b6897118883fe2ef13f6d0ad9dadcac89902995990f10cc068cc766",
+      "the largest bound, a scope" -> "386fdd53986e982f58530a9131124cbba882bdbe56f89a5570ea8c1dcdc6d6b3",
+      "the largest bound, a scope and a filter" -> "c1dfab875e0746ac8f903b8a86117042d375f1eb5b2e37f1b12f6583977e2901",
+      "an exact bound of 5000, no filter" -> "2c0f549f2f4b2ac0f2848b21fbcdd9d952f2beb7bb7d7fe5d820655929ff9634",
+      "an exact bound of 5000, a project" -> "ceb965a6f7aa7120f6dd043a3f6566736bca95454ee22e21b8b28e110f357403",
+      "an exact bound of 5000, a tag" -> "3a60e0ce631ac052f5964d6640a5c5135b9e6d063ae3be5f5018505ff39d786a",
+      "an exact bound of 5000, a project and a branch" -> "b90b30e16bdf3f9389f798551b78e397c803ee163aa7d2885abd7b64949035da",
+      "an exact bound of 5000, a scope" -> "388b29f702439daf5c868876c637b694420b66b2f3ffe7e5832f125a170d4381",
+      "an exact bound of 5000, a scope and a filter" -> "24ad25b3ada92198ee47b9d23990d675d69b2a2cc5444b5870dd98feec84e9a3")
   }
   /** The digests of [[embedded]] for an admission under a filter without a scope as they stood before unit WF of
     * the campaign of the embedding models (the wide filter), those of the commit unit W started from: of the
@@ -2177,30 +2605,30 @@ private[chronicle] object PieceRetrievalPins {
     * that has no select for one session. */
   def byRelation(form: SpaceForm): List[(String,String)] = form match {
     case SpaceForm.Piece => List(
-      "the product's, a project" -> "969b7f0d3fa2cf3a1846c541bb696e9058f4009f2b751b9087efc84e6f106544",
-      "the product's, a tag" -> "5f0a6840456851e577f99db8cffc614ef56fe7a59f615bd40954f19d326b81fe",
-      "the product's, a project and a branch" -> "20bf3d3aa4dac7cba6063357192f05ea0e8622680b81e0ac4c7c8b46d940431c",
-      "the bound 3, a project" -> "13a4a0a1c9c69b0426b6917b267207bfb47405621910f5876cb99688e3aa68b0",
-      "the bound 3, a tag" -> "aecfa272d3a9d5958d0dcdab9499ed53d05cf17531de164693dd52e08b94ebee",
-      "the bound 3, a project and a branch" -> "81b6dd68882cfac81411ef36fcf8e4a0b2d3d9d7531a399ac5875aeb1ced3a62",
-      "the largest bound, a project" -> "ce99e4cca1bc65b9056e0662ebbaaa5b8436e787c0350dfa8bfaff4cd10b8ccc",
-      "the largest bound, a tag" -> "490ea036b800a5d18413aa46f752350bf1eb053b80d96ed26a8a59f2c7d92da5",
-      "the largest bound, a project and a branch" -> "fff2630fe11279661e9feb1f096ca032041fef82f97b52c33af3a23437da7dfb",
-      "an exact bound of 5000, a project" -> "6e023378701ef4460b3f2f9ff4d5c52d380f1d225c5c4c4551afcbfeebdeab19",
-      "an exact bound of 5000, a tag" -> "87430fdbea36636731b958bf924a7d34db19975bb29d620d47e8a817d500b639",
-      "an exact bound of 5000, a project and a branch" -> "074eaf40ec00a05a2d6958df525856cfb1c12549d59dda3b0199a945aa6d01ee")
+      "the product's, a project" -> "ff1145924f9cf872c99c110ac26fe2f19027241d91c3be1dd1fc6b73f8511e4b",
+      "the product's, a tag" -> "ba2d45e7c2b4ddef6352b1aff3f5d35c9fc07f4157e2dcdefca8629e708c9ab8",
+      "the product's, a project and a branch" -> "ff3548067903df81f97122db6f01e45db8204e5ec9900b7e62de8cf34cba7bd7",
+      "the bound 3, a project" -> "a7c9f5c2da83c311e59ee810e4f7a39d78c0dec478c99f928564da03bf136c5e",
+      "the bound 3, a tag" -> "49b7980a729faaa781991a94e7c0c3ec734dccb1b93c3964cb9405c37123e12e",
+      "the bound 3, a project and a branch" -> "199d5fda8c3c776b22df41dbad26fbae37f9f0da47e60bc8879d0a2a735f3458",
+      "the largest bound, a project" -> "89eb955fb41931d05ad4a3df863b0b1e590bb6b9925ef701518d9da6eefb85d8",
+      "the largest bound, a tag" -> "23ad2f00659c7cbea1d613b21d48cbf363e60e9ffbdb7ec463d8992bf4ef6bfc",
+      "the largest bound, a project and a branch" -> "e4bd235181fb2f46e384d7c3c4851fc2e8c6984c8a826687dbbdfd37e81d7812",
+      "an exact bound of 5000, a project" -> "9620fd7746d542e76ead2efd5901b121803e1f3ba66460665e759a0fec334d23",
+      "an exact bound of 5000, a tag" -> "4f4357461a84da5a3f4661fa9f3c6afdeccc672446e9815a4fc58e4782b71fb5",
+      "an exact bound of 5000, a project and a branch" -> "ff3539f0e1b196e1272f78f54d616e7fc9904b947f68f091dd697c6e0dd90447")
     case SpaceForm.Text => List(
-      "the product's, a project" -> "0110e8e3a5f4f7c6f164a9eb6662b944e4642896fcc34e909fa36ccccfe13735",
-      "the product's, a tag" -> "ed6cab75d3e60c7f8af7b7b89507bdfb60dd99be1ed3b41a330cc28db4d05748",
-      "the product's, a project and a branch" -> "8d85b87824c81ad3d5656c834079fdce245b244c63cab3615f95c3c035d8028a",
-      "the bound 3, a project" -> "fdd718b7f62db7382b223625eaac9b1f326ab97c11e387c0f18eba8b07547406",
-      "the bound 3, a tag" -> "3403d5ab8371f2a86a73baa13e9d8b23a105ae6e151de8dfa246fb94f151bfa6",
-      "the bound 3, a project and a branch" -> "ece45b8689d207956515a9ef9a201f4cadff3092708c9565bbbe99ec9a692b7a",
-      "the largest bound, a project" -> "ca73a1ac00eef6bc4cc0de53583ffdcea6637e2b37f4101cd4f517b8fa0fd460",
-      "the largest bound, a tag" -> "e12d51fbb1de3838bc7210176a69cf8cc4ba1f19ae569a05035cc8261257b61b",
-      "the largest bound, a project and a branch" -> "dcfbd0e801656e65a609ef8cafdf073056f8c319a09d99af7b2a905caed99c6e",
-      "an exact bound of 5000, a project" -> "2f473bae35e240191b12ddad6fd38adb53f25caa65651a722c7654bdc7492ed1",
-      "an exact bound of 5000, a tag" -> "800b3e04256f8e0aff0e47d290972d4c0257f125c34fdb43b1f8d1e471567118",
-      "an exact bound of 5000, a project and a branch" -> "000646ccc702ee64052cde26e0470d78db70462e4ebe59cef42161128dc73e58")
+      "the product's, a project" -> "71defd23e404ded15eaa002e8ebf7d500de1291f5133f139c76888be13b305a0",
+      "the product's, a tag" -> "2dcd183d71c6c5a5457df43c251f8be405eb4ef2918c923ea1508aa43ceb7d41",
+      "the product's, a project and a branch" -> "7bfd0f8b0a346252963fdef9305952355891644d0a4236e1ea64cb16160e2d8a",
+      "the bound 3, a project" -> "91a6a670d320013c0067340b0184efecc09576fe96099c90a0c926dd35d09a74",
+      "the bound 3, a tag" -> "811aa2921d54fe2ee23184080eadb4c2cd988e879a3a886b2a8cfe69c7b72a70",
+      "the bound 3, a project and a branch" -> "6e2565d5e03abdcb01cb6e24dfb7c2b292e1efc8e8a414b688d8ac51ab232a45",
+      "the largest bound, a project" -> "72fceb56cee5903e9e1404c78236f1009a04f71f920cef688dcd45298f688473",
+      "the largest bound, a tag" -> "1693bfe51032675e66fc44b3d618895f4d960ce16718c973cdee671106bb8a5b",
+      "the largest bound, a project and a branch" -> "ac449a0ff46254a1090295288647a7da165fe2179b53a9c4ce50dcbfbe6c9f18",
+      "an exact bound of 5000, a project" -> "c4ddcc56658d5d42ba40ee1e3e9367381d655f3e6f6d746cf1db6868564a3d00",
+      "an exact bound of 5000, a tag" -> "ec22de116dee98ee584cb69aad301056c74222edf355f256ea3957dd8d9903e5",
+      "an exact bound of 5000, a project and a branch" -> "51b0ddc46bbbb903be0e0fe68efd0fb547c7cc88c8811e5e315f3bde50947630")
   }
 }

@@ -629,7 +629,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // The piece that is published meanwhile is the nearest of all and holds the word more often than any other:
         // the first by both ranks, so the first hit of the next search in either mode.
         val (held,nearer)=if(mode==SearchMode.Semantic) ("needle needle thread late",0.003) else ("needle needle needle thread late",0.002)
-        val acting=new ActingOnce(_.endsWith("LIMIT ?) visible"),() => late=Some(publish(s,"a",s"late $mode","rare",List(held),nearer,0.0)._1))
+        val acting=new ActingOnce(_.endsWith("LIMIT (SELECT CASE WHEN g.few THEN ?::bigint ELSE ?::bigint END FROM gate g)) visible),(SELECT g.few FROM gate g)"),() => late=Some(publish(s,"a",s"late $mode","rare",List(held),nearer,0.0)._1))
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),acting)
         try {
           val result=new PostgresSearch(db,new PostgresArchive(db,s.config),s.config).search("a",q,Some(east))
@@ -875,6 +875,75 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
       }
     }},
+    "unit MF (the medium filter), B1, through the agents' door: under a filter that leaves more than 20,000 pieces and at most the product's exact bound, here the 28,800 pieces of the reader's 96 sessions by their branch, a search sends the lock statement, the count and the admitted sessions' pieces ranked exactly, and no statement that walks a vector index; the page is the model's, by meaning and in hybrid mode, for a text under the bound of the word leg and for one above it; nothing of it is hidden, where 3,020 hidden rows lie nearest the query and hold every word" -> { (s,f) => door(s) { d =>
+      val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
+      val (ranking,budget)=(LexicalRanking.production,SemanticLegBudget.production)
+      val ofBranch=none.copy(gitBranch=Some("main"))
+      for(q <- asked("",SearchMode.Semantic,ofBranch) :: List("tenth","trio","needle -half").map(asked(_,SearchMode.Hybrid,ofBranch))) {
+        val clue=s"${q.mode} `${q.query}`"
+        val (result,sent)=d.sent(d.product.search("a",q,Some(east)))
+        assertEquals(sequence(s,d.product,ranking,budget,"a",q,None,sent),List("lock","count","Sessions"),clue)
+        val admitted=pieces(s,"a",q.filter,q.query)
+        assertEquals((admitted.size,admitted.map(_.session).toSet),(28800,f.admitted),clue)
+        assertPage(shown(result),model(admitted,q,SearchPolicy.hybridPieces),clue)
+        assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
+      }
+    }},
+    "unit MF (the medium filter), E, who may be found on the two routes that the unit adds, through the agents' door: where a filter's set above 20,000 pieces is ranked exactly, and where a leg that is short after its second pass is counted once more and ranked exactly, each page is the model's over the pieces that the exact search admits to the reader, and no page, count or representing piece is of a session or a row that is hidden from that reader, where 3,020 such rows lie nearest the query and hold every word: for the reader, for the member of the reader's group, and with the indexing of the group's other owner off; and for the owner outside the group, whose own pieces 3,000 of those rows are, on the exact route, and for a query at the other end, where that owner's walks are short, on the completion's, whose page is then the exact route's" -> { (s,f) => door(s) { d =>
+      val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
+      val ranking=LexicalRanking.production
+      val ofBranch=none.copy(gitBranch=Some("main"))
+      // Both walks end after one batch, every row of which is hidden from the readers a and b; the exact bound is
+      // below the 9,000 pieces of rare.
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=5000)
+      def held(label: String,budget: SemanticLegBudget,reader: String,q: SearchQuery,expected: List[String],sessions: Set[UUID],hidden: Set[UUID],hiddenPieces: Set[UUID]): Unit = {
+        val clue=s"$label: $reader, ${q.mode} `${q.query}`"
+        val index=d.search(ranking,budget)
+        val (result,sent)=d.sent(index.search(reader,q,Some(east)))
+        assertEquals(sequence(s,index,ranking,budget,reader,q,None,sent),expected,clue)
+        val admitted=pieces(s,reader,q.filter,q.query)
+        assertEquals(admitted.map(_.session).toSet,sessions,clue)
+        assertPage(shown(result),model(admitted,q,SearchPolicy.hybridPieces),clue)
+        assertNothingHidden(result,hidden,hiddenPieces,clue)
+      }
+      val exactly=List("lock","count","Sessions")
+      def routes(label: String,sessions: Set[UUID],hidden: Set[UUID],hiddenPieces: Set[UUID]): Unit = for(reader <- List("a","b"); mode <- modes) {
+        val text=if(mode==SearchMode.Semantic) "" else "trio"
+        held(s"$label, a set above 20,000 pieces",SemanticLegBudget.production,reader,asked(text,mode,ofBranch),exactly,sessions,hidden,hiddenPieces)
+        held(s"$label, a completion under a filter",starved,reader,asked(text,mode,project("rare")),List("lock","count","Index","Index","count","Sessions"),f.rare.toSet,hidden,hiddenPieces)
+        held(s"$label, a completion without a filter",starved,reader,asked(text,mode),List("lock","Index","count","Index","count","Sessions"),sessions,hidden,hiddenPieces)
+      }
+      routes("every owner indexed",f.admitted,hiddenSessions,hiddenRows)
+      // The owner outside the group reads its own ten sessions, 3,000 pieces, and nothing of the group's.
+      val others=searchRows(s,"session_id<>ALL(?::uuid[])",literal(f.hidden))
+      val (own,foreign)=(f.hidden.toSet,f.admitted++f.extra)
+      // Its pieces are the nearest to the query of the other cases, and no walk is short for it there. A walk that
+      // ends after one batch is short for it where the query lies at the other end, nearest the group's pieces:
+      // its completions, against an exact bound of 2,000 pieces, then give the page of the exact route, which
+      // sends the count and the ranking alone.
+      val west=List(-1.0,0.0,0.0)
+      def opposite(label: String,budget: SemanticLegBudget,q: SearchQuery,expected: List[String]): Page = {
+        val clue=s"$label: c, ${q.mode} `${q.query}`"
+        val index=d.search(ranking,budget)
+        val (result,sent)=d.sent(index.search("c",q,Some(west)))
+        assertEquals(sequence(s,index,ranking,budget,"c",q,None,sent),expected,clue)
+        assert(result.hits.nonEmpty && result.hits.forall(hit => own(hit.session.id)),s"$clue: the reader's own sessions")
+        assertNothingHidden(result,foreign,others,clue)
+        shown(result)
+      }
+      val few=starved.copy(exactScanChunks=2000)
+      for(mode <- modes) {
+        val text=if(mode==SearchMode.Semantic) "" else "trio"
+        held("the owner outside the group",SemanticLegBudget.production,"c",asked(text,mode,ofBranch),exactly,own,foreign,others)
+        val ranked=opposite("the owner outside the group, the query at the other end",SemanticLegBudget.production,asked(text,mode,ofBranch),exactly)
+        assertEquals(opposite("the owner outside the group, a completion under a filter",few,asked(text,mode,ofBranch),List("lock","count","Index","Index","count","Sessions")),ranked,mode.toString)
+        assertEquals(opposite("the owner outside the group, a completion without a filter",few,asked(text,mode),List("lock","Index","count","Index","count","Sessions")),ranked,mode.toString)
+      }
+      // The indexing of owner b off: its three sessions are no reader's, and the 27,900 pieces left are ranked exactly.
+      s.chooseIndexing("b",false)
+      try routes("owner b's indexing off",f.admitted--f.twin,hiddenSessions++f.twin,hiddenRows++searchRows(s,"session_id=ANY(?::uuid[])",literal(f.twin)))
+      finally s.chooseIndexing("b",true)
+    }},
     "specified: OR.R19, 5.1: without a filter, on an archive of 31,800 pieces of which the 3,020 nearest the query are hidden: a text that at most 10,000 of the reader's pieces match has the page of the statement of before, also negated terms alone; a text that more match has the vector leg's sessions alone, where the statement of before added sessions by the words; under a scope the page is the model's and that of the statement of before" -> { (s,f) => door(s) { d =>
       val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
       val (ranking,budget)=(LexicalRanking.production,SemanticLegBudget.production)
@@ -917,7 +986,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val q=asked("trio",SearchMode.Hybrid)
       // SemanticLegBudgetTest's device: a first pass of one tuple ends after its first batch, every row of which is
       // hidden here (3,020 hidden rows lie nearest the query).
-      val starved=SemanticLegBudget(1,5000,1000000,64,5000)
+      val starved=SemanticLegBudget(1,5000,1000000,64,5000,SemanticLegBudget.gatePieces,5000,5000)
       // The walk without a filter and a scope holds the admitted sessions as a list of ids, and its `reached`
       // joins the relation `lineages` for the lineage that the exact pass's `admitted` carries itself
       // (PieceRetrieval.wordLeg; ruling 3 of unit AL of the campaign of the embedding models).
@@ -1101,7 +1170,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // The piece that is published meanwhile is the nearest of all and holds the word more often than any other:
         // the first by both ranks, so the first row of the next search in either mode.
         val (held,nearer)=if(mode==SearchMode.Semantic) ("copper copper copper copper copper late",0.003) else ("copper copper copper copper copper copper late",0.002)
-        val acting=new ActingOnce(_.endsWith("LIMIT ?) visible"),() => late=Some(publish(s,"a",s"late $mode","main",List(held),nearer,0.0)._1))
+        val acting=new ActingOnce(_.endsWith("LIMIT (SELECT CASE WHEN g.few THEN ?::bigint ELSE ?::bigint END FROM gate g)) visible),(SELECT g.few FROM gate g)"),() => late=Some(publish(s,"a",s"late $mode","main",List(held),nearer,0.0)._1))
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),acting)
         try {
           val result=searched(new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config),q)

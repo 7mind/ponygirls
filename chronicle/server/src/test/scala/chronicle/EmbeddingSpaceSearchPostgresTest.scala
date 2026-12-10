@@ -110,13 +110,13 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
     def archive(budget: SemanticLegBudget): PostgresArchiveIndex = new PostgresArchiveIndex(changed.db,changed.postgres,changed.config,budget)
     // The first pass reaches no piece that the reader may see: with no exact ranking and no wider pass the leg is
     // refused as incomplete.
-    val alone=SemanticLegBudget(1,0,1,64,5000)
+    val alone=SemanticLegBudget(1,0,1,64,5000,SemanticLegBudget.gatePieces,0,0)
     List[(String,() => Any)]("the search" -> (() => search(alone).search("a",asking(SearchMode.Semantic),Some(near))),"the archive" -> (() => rows(archive(alone),"a",s"mode:semantic $word"))).foreach { (name,read) =>
       val refused=intercept[DomainError](read())
       assertEquals((refused.code,refused.detail),("unavailable",SemanticLeg.incompleteDetail),name)
     }
     // Completed by the exact ranking of the reader's visible set.
-    val completed=SemanticLegBudget(1,50,10000,64,5000)
+    val completed=SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50)
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(hits(search(completed).search("a",asking(mode),Some(near))),Set(embedded),mode.toString))
     assertEquals(rows(archive(completed),"a",s"mode:semantic $word"),Set(embedded))
     assertEquals(rows(archive(completed),"a",s"mode:hybrid $absent"),Set(embedded))
