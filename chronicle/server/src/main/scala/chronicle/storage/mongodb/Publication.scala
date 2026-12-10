@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.{Check, Claim, DomainError, GenerationRows, ProblemPassages, ProblemRows, PublicationParent, PublicationRules, StagedPhase, StorageFailure, StorageFailureClass}
 import chronicle.api.{JobState, PassageFormat}
 import java.util.UUID
-import ponygirls.mongodb.WriteUnit
+import ponygirls.mongodb.{ReadUnit, WriteUnit}
 
 /** A publication as units of work (`SessionArchive.publishProblems`): what each unit decides of its own state and
   * writes. Every unit decides all its refusals, and counts what it is about to write against the bounds of a unit,
@@ -77,11 +77,10 @@ private[mongodb] object Publication {
     * exists, and the same publication made again is refused again. */
   def tooLarge(state: String, what: String): Nothing = throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(state), new IllegalStateException(what))
 
-  /** What a part's rows are read under: the run's staged generation `generation`, while the owner's indexing admits
-    * the claim, its job is Running under its fence and run with the lease not ended, and the staged generation is
+  /** What a part's rows are read under: the run's staged generation `generation`, while the claim is current and the staged generation is
     * not abandoned. */
   def owned(standing: Standing, staged: Option[StoredStaging], generation: UUID): StoredStaging =
-    (for { _ <- standing.leased if standing.admitted; staging <- staged if staging.generation == generation && !staging.abandoned } yield staging).getOrElse(throw new Stale)
+    (for { _ <- standing.current; staging <- staged if staging.generation == generation && !staging.abandoned } yield staging).getOrElse(throw new Stale)
   /** What a unit of a call writes under: [[owned]], while the document in the unit's state is the one that the call
     * holds, `call`, by its generation and its revision. */
   def held(standing: Standing, staged: Option[StoredStaging], call: StoredStaging): StoredStaging = {
@@ -92,7 +91,7 @@ private[mongodb] object Publication {
 
   /** The deletion of a staged generation: its document, its generation's document if that is written, and, where a
     * part wrote a row, the entry by which its rows are removed in bounded units ([[Leftover.Staged]]): three
-    * documents and four index entries at the most. The caller advances the security epoch by one for each. */
+    * documents and five index entries at the most. The caller advances the security epoch by one for each. */
   def deleted(unit: WriteUnit, staging: StoredStaging): Unit = {
     StagedDocs.delete(unit, staging)
     if (staging.described) GenerationDocs.delete(unit, staging.generation)
@@ -101,6 +100,24 @@ private[mongodb] object Publication {
   /** The most documents and index entries that [[deleted]] writes. */
   val DeletedDocuments = 3L
   val DeletedEntries: Long = (StagedDocs.collection.entries + GenerationDocs.collection.entries + Leftovers.collection.entries).toLong
+
+  private val SwitchDocuments = 5L
+  private def switchEntries: Long = GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries +
+    StagedDocs.collection.entries + JobDocs.collection.entries
+
+  /** A rebuilding switch is a root. Account for all its known retirements and reserve room for its ordinary writes,
+    * including the maximum tag changes, before accepting the rebuild. The worker checks the same budget before it
+    * can create a stage or remove an old one (which would advance the security epoch). */
+  def admitRetirement(unit: ReadUnit, claim: Claim, limits: PublicationLimits, bounds: UnitBounds): Unit =
+    admitRetirement(Rebuilds.retiringPublications(unit, claim), limits, bounds)
+
+  def admitRetirement(older: Long, limits: PublicationLimits, bounds: UnitBounds): Unit = {
+    if (older > 0) {
+      val rootEntries = switchEntries + Rebuilds.members.entries + Leftovers.collection.entries
+      val tagEntries = limits.tags.toLong * (TagCounts.counts.collection.entries + TagCounts.deltas.collection.entries)
+      bounds.admit(SwitchDocuments + 2L + 2L * limits.tags + 2L * older, rootEntries + tagEntries + older * Rebuilds.retirementEntries)
+    }
+  }
 
   /** The start, for a claim that is current: the run's staged generation that this publication continues
     * (`PublicationRules.continues`), or a new one, a root or the next version of the parent's lineage; every other
@@ -111,6 +128,7 @@ private[mongodb] object Publication {
   def start(unit: WriteUnit, standing: Standing, staged: Vector[StoredStaging], parent: Option[PublicationParent], horizon: Int, bounds: UnitBounds): Option[(StoredStaging, Int)] =
     standing.current.map { _ =>
       val claim = standing.claim
+      Check(parent.isEmpty || !Rebuilds.requiresRoot(unit, claim), "stale-claim", "an explicit rebuild requires a root publication")
       val continued = staged.find(staging => staging.run == claim.runId && !staging.abandoned && PublicationRules.continues(staging.point, parent, horizon))
       val gone = staged.filterNot(continued.contains)
       val created = Option.when(continued.isEmpty) {
@@ -297,7 +315,8 @@ private[mongodb] object Publication {
     *
     * '''What the unit writes.''' Five documents of its own (the generation, the source, the scope document, the
     * staged generation deleted, the job); for each changed tag its count and the staged change deleted, two
-    * documents, so 24 000 at production's bound of the tags; and an entry for what it leaves. All of it is decided,
+    * documents, so 24 000 at production's bound of the tags; and entries for what it leaves. A rebuild can also
+    * mark earlier generations retired and record their removals. All of it is decided,
     * counted and admitted under the bounds of a unit before the first write. The job is written last, and only
     * while its lease has not ended at that statement ([[switch]], ''The lease at the write''). */
   private def complete(unit: WriteUnit, claim: Claim, job: StoredJob, source: StoredSource, staging: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits,
@@ -341,8 +360,9 @@ private[mongodb] object Publication {
         Runs.superseded(of.holds.piece, pieces, of.pieces).map((origin, lo, hi) => Leftover.Range(source.id, origin, lo, lo, hi))
       case None => source.published.filter(_.lineage != staging.lineage).map(previous => Leftover.Lineage(source.id, previous.lineage, 0)).toVector
     }
-    bounds.admit(5L + counts.documents + staged.size + left.size, GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries + StagedDocs.collection.entries +
-      JobDocs.collection.entries + counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries)
+    val rebuilt = Rebuilds.published(unit, claim, parent.isEmpty)
+    bounds.admit(SwitchDocuments + counts.documents + staged.size + left.size + rebuilt.documents, switchEntries +
+      counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries + rebuilt.indexEntries)
 
     GenerationDocs.publish(unit, generation.id, version, held)
     Sources.publish(unit, source.id, Some(PublishedGeneration(generation.id, claim.revision, staging.lineage, version)))
@@ -351,6 +371,7 @@ private[mongodb] object Publication {
     if (staged.nonEmpty) TagCounts.deltas.collection.in(unit).deleteAll(Keys.under(Keys.id(generation.id)))
     left.foreach(Leftovers.put(unit, _))
     StagedDocs.delete(unit, staging)
+    rebuilt.write(unit)
     if (!JobDocs.putLeased(unit, job, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))) throw new Lapsed
   }
 }

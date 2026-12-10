@@ -44,7 +44,7 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
     target <- IO.blocking {
       val control=Files.createDirectory(config.dataDir.getParent.resolve("destination"))
       Files.move(config.dataDir,control.resolve("data"))
-      config.copy(dataDir=control.resolve("data"),migrationReceiptDir=Some(control))
+      config.copy(payloadDirectory=Some(control.resolve("data")),migrationReceiptDir=Some(control))
     }
     legacy <- RootDirectories.resource(target,true).use { roots => IO.blocking {
       val control=roots.control.get
@@ -339,7 +339,7 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
             if Files.isDirectory(path,LinkOption.NOFOLLOW_LINKS) then Files.createDirectory(destination)
             else Files.copy(path,destination)
           }}
-          config.copy(dataDir=target)
+          config.copy(payloadDirectory=Some(target))
         }
         _ <- fails("authority-mismatch",deployment.store.start(copied,Some(authority)).use(_ => IO.unit))
         _ <- IO.blocking(Files.write(config.dataDir.resolve(RootMarker.Name.toString),plan.marker.map(byte => (byte ^ 1).toByte).toArray))
@@ -384,7 +384,7 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
     }
   }
 
-  test("the commands refuse while another client of the store is connected and leave the store and the root as they were") {
+  if leg.offers(LegOffer.ClientSample) then test("the commands refuse while another client of the store is connected and leave the store and the root as they were") {
     run { (deployment,config,token) =>
       val authority=provider(originalVolume,originalPod)
       for
@@ -397,6 +397,36 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
         }
         after <- deployment.store.observe
         _ <- IO {assertEquals(after,before);assert(!Files.exists(config.dataDir.resolve(RootMarker.Name.toString)))}
+      yield ()
+    }
+  }
+
+  else test("a pending receipt fences an already-started writer and leaves the artifact readable") {
+    run { (deployment,config,token) =>
+      val authority = provider(originalVolume,originalPod)
+      val search = new java.util.concurrent.atomic.AtomicReference(Option.empty[SearchStore])
+      def fenced[A](work: IO[A]): IO[Unit] = work.attempt.map { result =>
+        assertEquals(result.left.toOption.map(_.getMessage),Some("root-binding-changed"))
+      }
+      for
+        id <- initialize(deployment,config,token)
+        plan <- prepare(deployment,config,authority,"owned write-fence fixture")
+        _ <- deployment.store.startOver(config,stores => { search.set(Some(stores.search)); stores },_ => IO.unit).use { running =>
+          for
+            before <- deployment.store.contents
+            _ <- deployment.store.migration(config).use(_.exclusive(_.begin(plan)))
+            _ <- fenced(running.metadata.transaction(_.delete(id)))
+            _ <- fenced(running.metadata.transaction(_.putExternalPassword(id,Some(ExternalPasswordSecret("fenced")))))
+            index <- IO(search.get.getOrElse(fail("the start did not install its search port")))
+            _ <- fenced(index.transaction(_.keepSnapshot(id,"fence-probe","{}")))
+            artifact <- running.metadata.read(_.artifact(id))
+            after <- deployment.store.contents
+            state <- deployment.store.observe
+          yield
+            assertEquals(artifact.map(_.state),Some(UploadState.Ready))
+            assertEquals(after,before)
+            assertEquals(state.migration,Some(StoredRootMigration(plan,StoredRootMigration.Pending)))
+        }
       yield ()
     }
   }

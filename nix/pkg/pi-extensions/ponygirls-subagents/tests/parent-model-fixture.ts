@@ -27,7 +27,7 @@ interface Message { role: string; content: unknown }
 interface ModelScript {
   tool(messages: Message[], turn: number): { name: string; args: Record<string, unknown> } | undefined;
   highUsageAt: number | null;
-  configure(workdir: string, hostAgentDir: string, policy: SupervisorPolicy): Partial<Pick<SupervisorOptions, "governor" | "childContext" | "executors" | "workspace" | "governingRegistry">>;
+  configure(workdir: string, hostAgentDir: string, policy: SupervisorPolicy): Partial<Pick<SupervisorOptions, "governor" | "childContext" | "executors" | "workspace" | "governingRegistry" | "workerCacheRetention">>;
 }
 
 export async function parentModel(t: TestContext, mode: "text" | "tool" | "compact" | ModelScript, authMode: "api-key" | "oauth") {
@@ -38,13 +38,13 @@ export async function parentModel(t: TestContext, mode: "text" | "tool" | "compa
   const hostAgentDir = join(root, "host-agent");
   mkdirSync(workdir); mkdirSync(hostAgentDir);
   const messages: { role: string; content: unknown }[][] = [];
-  const requests: Array<{ key: string | undefined; header: string | string[] | undefined; path: string | undefined }> = [];
+  const requests: Array<{ key: string | undefined; header: string | string[] | undefined; path: string | undefined; cacheRetention: unknown }> = [];
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { messages: Array<{ role: string; content: unknown }> };
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { messages: Message[]; prompt_cache_retention?: unknown };
     messages.push(body.messages);
-    requests.push({ key: request.headers.authorization, header: request.headers["x-parent-only"], path: request.url });
+    requests.push({ key: request.headers.authorization, header: request.headers["x-parent-only"], path: request.url, cacheRetention: body.prompt_cache_retention });
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     const tool = typeof mode === "object" ? mode.tool(body.messages, requests.length)
       : mode === "tool" && !body.messages.some(message => message.role === "tool") ? { name: "read", args: { path: "probe.txt" } } : undefined;
@@ -89,7 +89,7 @@ export async function parentModel(t: TestContext, mode: "text" | "tool" | "compa
     describe: (selected) => governing.describe(selected),
     resolveAuth: async (selected) => { authCalls++; return governing.resolveAuth(selected); },
   };
-  const admissions: Array<ProviderAdmissionResponse & { reason: string }> = [];
+  const admissions: Array<ProviderAdmissionResponse & { reason: string; workerInstanceId: string }> = [];
   const sessionsDir = join(root, "root", "sessions");
   const configured = typeof mode === "object" ? mode.configure(workdir, hostAgentDir, policy) : {};
   const reopen = (store: InMemoryRunStore) => new Supervisor({
@@ -109,7 +109,7 @@ export async function parentModel(t: TestContext, mode: "text" | "tool" | "compa
       const set = handle.setProviderAdmissionRequestHandler.bind(handle);
       handle.setProviderAdmissionRequestHandler = (handler) => set(async (payload, envelope) => {
         const result = await handler(payload, envelope);
-        admissions.push({ ...result, reason: payload.reason });
+        admissions.push({ ...result, reason: payload.reason, workerInstanceId: envelope.workerInstanceId });
         return result;
       });
       return handle;

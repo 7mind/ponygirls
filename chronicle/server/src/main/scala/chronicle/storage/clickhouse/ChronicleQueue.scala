@@ -25,15 +25,18 @@ private[clickhouse] object Statuses {
     * `offset`-th on, at most `limit`, in the order of their ids' texts, each with what its row costs as it is shown;
     * with the jobs themselves where `fetched`. One statement, so the count and the page are of one reading of the
     * owners' jobs. `bound`: its own time bound. */
-  def page(view: ReadView, owners: List[String], indexing: Ingest.Indexing, offset: Int, limit: Int, fetched: Boolean, bound: Option[scala.concurrent.duration.FiniteDuration]): (Int, Vector[ListedJob]) = {
-    val table = SnapshotTable.under("jobs", JobBy.name, owners.map(owner => JobBy.prefix(owner)))
-    val cost = s"if(n1 = ${JobRows.state(JobState.Running)} AND ({allowed:UInt8} = 0 OR toInt64OrZero(a1[2]) != {epoch:Int64}), toInt64OrZero(a1[1]), n2)"
+  def page(view: ReadView, access: OwnerAccess.Relation, offset: Int, limit: Int, fetched: Boolean, bound: Option[scala.concurrent.duration.FiniteDuration]): (Int, Vector[ListedJob]) = {
+    val table = access.table("jobs", JobBy)
+    val where = access.admission("key", indexed = false)
+    val parked = if (!access.shared) "{allowed:UInt8} = 0 OR toInt64OrZero(a1[2]) != {epoch:Int64}" else
+      s"NOT (${access.admission("key", indexed = true)}) OR toInt64OrZero(a1[2]) != 0 AND ${access.preferenceEpoch("key")} NOT IN (SELECT key FROM acl_preferences) OR (${access.preferenceEpoch("key")}, toInt64OrZero(a1[2])) NOT IN (SELECT key, n1 FROM acl_preferences) AND ${access.preferenceEpoch("key")} IN (SELECT key FROM acl_preferences)"
+    val cost = s"if(n1 = ${JobRows.state(JobState.Running)} AND ($parked), toInt64OrZero(a1[1]), n2)"
+    val parameters = if (access.shared) access.parameters else List("allowed" -> Parameter.Whole(if (access.own.allowed) 1L else 0L), "epoch" -> Parameter.Whole(access.own.epoch))
     // A job's id is the last component of its key, 36 characters.
-    val page = s"SELECT key, ${if (fetched) "body" else "''"} AS body, $cost AS cost FROM jobs ORDER BY substring(key, -36) ASC LIMIT {limit:UInt64} OFFSET {offset:UInt64}"
-    val rows = view.select(SnapshotQuery("SELECT toUInt8(0) AS part, '' AS id, '' AS body, toInt64(count()) AS number FROM jobs UNION ALL " +
-      s"SELECT toUInt8(1) AS part, substring(key, -36) AS id, body, cost AS number FROM ($page)", List(table),
-      List("limit" -> Parameter.Whole(limit.toLong), "offset" -> Parameter.Whole(offset.toLong), "allowed" -> Parameter.Whole(if (indexing.allowed) 1L else 0L),
-        "epoch" -> Parameter.Whole(indexing.epoch)), bound)) { record =>
+    val page = s"SELECT key, ${if (fetched) "body" else "''"} AS body, $cost AS cost FROM jobs WHERE $where ORDER BY substring(key, -36) ASC LIMIT {limit:UInt64} OFFSET {offset:UInt64}"
+    val rows = view.select(SnapshotQuery(s"SELECT toUInt8(0) AS part, '' AS id, '' AS body, toInt64(count()) AS number FROM jobs WHERE $where UNION ALL " +
+      s"SELECT toUInt8(1) AS part, substring(key, -36) AS id, body, cost AS number FROM ($page)", table :: access.tables(indexed = true),
+      List("limit" -> Parameter.Whole(limit.toLong), "offset" -> Parameter.Whole(offset.toLong)) ++ parameters, bound)) { record =>
       (record.whole("part"), record.text("id"), record.whole("number"), Option.when(fetched && record.whole("part") == 1L)(JobRows.value(JobBy, record.text("body"))))
     }
     val total = rows.collect { case (0L, _, number, _) => number } match {
@@ -51,10 +54,9 @@ private[clickhouse] object QueueStart {
     * work too: rebuilds come with the owner's mutations (slice A5), and until then no job is one. So is a job whose
     * source has an earlier publication: this store has no publications, and no job has one. */
   def bulkWork(job: StoredJob): Boolean = job.retryEpoch > 0
-  /** Every unfinished job of the store in the unit's state, given the first page of the queue's index, each with the
-    * head revision of its source (None: the source's row is not there). */
-  def unfinished(view: ReadView, first: Vector[Row]): Vector[(StoredJob, Option[Int])] = {
-    val ids = Users.rest(view, JobQ, first).map(row => Stored.id(JobQ, row.key))
+  /** Page the admitted queue, not the underlying index (which may still hold jobs of purged sources). */
+  def unfinished(view: ReadView, bytes: Long): Vector[(StoredJob, Option[Int])] = {
+    val ids = Paged.all(view, SnapshotTable("queue", JobQ.name, ""), "n1", bytes, None)(row => Stored.id(JobQ, row.text("key")))
     val jobs = ids.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(id => Job.name -> Job.key(id))).rows.flatten).map(row => JobRows.value(Job, row.body))
     Check(jobs.size == ids.size && jobs.forall(_.unfinished), "internal", "the queue's index names a job that is not in the queue")
     val heads = jobs.map(_.source).distinct.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(source => Src.name -> Src.key(source))).rows.flatten)
@@ -67,16 +69,17 @@ private[clickhouse] object QueueStart {
     * for them; then every unfinished job without a time since which it waits, or without a class, is given the
     * missing one, the phase's one time and `bulkWork`. Returns how many jobs were so filled. No job that ended
     * superseded before this start has a partial answer left: every unit that ends one removes them ([[Partials]]). */
-  def start(view: WriteView, first: Vector[Row]): Int = {
-    val (older, heads) = unfinished(view, first).partition((job, head) => head.exists(_ > job.revision))
+  def start(view: WriteView, hasQueue: Boolean, bytes: Long): Int = {
+    val jobs = if (hasQueue) unfinished(view, bytes) else Vector.empty
+    val (older, heads) = jobs.partition((job, head) => head.exists(_ > job.revision))
     Partials.superseded(view, older.map(_._1))
     val missing = heads.map(_._1).filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
     missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(view.stamp)), bulk = job.bulk.orElse(Some(bulkWork(job))))))
     missing.size
   }
   /** `reseedClaimOrder`: every unfinished job waits from the unit's one time and is filed by `bulkWork`. */
-  def reseed(view: WriteView): chronicle.ClaimOrderReseed = {
-    val jobs = unfinished(view, view.range(JobQ.page()(None, Users.PageRows))).map(_._1)
+  def reseed(view: WriteView, bytes: Long): chronicle.ClaimOrderReseed = {
+    val jobs = unfinished(view, bytes).map(_._1)
     jobs.foreach(job => JobRows.put(view, job.copy(waitingSince = Some(view.stamp), bulk = Some(bulkWork(job)))))
     chronicle.ClaimOrderReseed(jobs.size, jobs.count(bulkWork))
   }

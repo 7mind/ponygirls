@@ -24,7 +24,7 @@ let
     "shared/service-runtime/src/main" "shared/service-auth/src/main" "shared/model-http/src/main"
     "shared/retrieval-core/src/main" "shared/retrieval-postgres/src/main" "shared/clickhouse-runtime/src/main"
     "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" "shared/mongodb-runtime/src/main"
-    "shared/retrieval-mongodb/src/main" ];
+    "shared/retrieval-mongodb/src/main" "shared/service-auth-mongodb/src/main" ];
   manure = [ "manure/server/src" "manure/server/native-image" ];
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
   # What Manure's suites take of the account module's test sources (sbt test->test dependency): the test-only password
@@ -80,8 +80,9 @@ let
   mongodbRuntimeTests = [ "shared/mongodb-runtime/src/test" ];
   # The retrieval index on MongoDB: its suites run in a check of their own, on an owned MongoDB server.
   retrievalMongodbTests = [ "shared/retrieval-mongodb/src/test" ];
+  serviceAuthMongodbTests = [ "shared/service-auth-mongodb/src/test" ];
   sharedTests = [ "shared/baboon-runtime/src/test" ] ++ sharedModuleTests ++ clickhouseRuntimeTests ++ serviceAuthClickhouseTests
-    ++ retrievalClickhouseTests ++ mongodbRuntimeTests ++ retrievalMongodbTests;
+    ++ retrievalClickhouseTests ++ mongodbRuntimeTests ++ retrievalMongodbTests ++ serviceAuthMongodbTests;
   ontologyRuntime = [ "ontology/generated/scala" "ontology/generated/wire"
     "ontology/server/src/main" "ontology/migrations" ];
   ontologyTests = [ "ontology/server/src/test" "ontology/models" "ontology/scripts"
@@ -109,24 +110,27 @@ in {
   haystackTests = backendSource "haystack-native-tests-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/migrations" "haystack/tests" "haystack/server/tests-current"
     "haystack/scripts/test-current.sh" "haystack/scripts/test-migrate-store-native.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
     "haystack/docs/scala-config.example.json" "haystack/generated/typescript" "haystack/package.json" "haystack/package-lock.json" "haystack/web/package.json" "haystack/server/package.json" ]);
-  # The server's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
-  # (sbt test->test): they compile here and run in haystack-clickhouse-jvm.
-  haystackJvmTests = backendSource "haystack-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [ "haystack/generated/scala"
+  # The server's test sources hold the ClickHouse and MongoDB legs too; their owned-server fixtures (sbt test->test)
+  # compile here. The legs run in haystack-clickhouse-jvm and haystack-mongodb-jvm.
+  haystackJvmTests = backendSource "haystack-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ serviceAuthTests ++ [ "haystack/generated/scala"
     "haystack/models" "haystack/server/src" "haystack/migrations" "haystack/scripts/test-postgres-scala.sh" "scripts/junit-gate.py"
     # LegacyFreeCheckTest runs the retained post-deployment check.
     "haystack/scripts/check-legacy-free.sql" ]);
   # The suites of Haystack's ClickHouse storage: the same test sources, their runner and the fixture it starts.
-  haystackClickhouseJvmTests = backendSource "haystack-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
+  haystackClickhouseJvmTests = backendSource "haystack-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ serviceAuthTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   # The migration from PostgreSQL to ClickHouse: the same test sources, its runner and the ClickHouse fixture it starts.
-  haystackBothStoresJvmTests = backendSource "haystack-both-stores-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
+  haystackBothStoresJvmTests = backendSource "haystack-both-stores-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ serviceAuthTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-both-stores.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   # The provisioned lane: the same test sources, its runner, the fixture and the provider's script that the fixture runs.
-  haystackClickhouseProvisionedJvmTests = backendSource "haystack-clickhouse-provisioned-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
+  haystackClickhouseProvisionedJvmTests = backendSource "haystack-clickhouse-provisioned-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ serviceAuthTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-clickhouse-provisioned.sh" "nix/tests/with-provisioned-clickhouse.py" "nix/clickhouse/provider.py" "scripts/junit-gate.py" ]);
+  haystackMongodbJvmTests = backendSource "haystack-mongodb-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ serviceAuthTests ++ [
+    "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
+    "haystack/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   haystackBrowserTests = backendSource "haystack-browser-tests-source" (common ++ shared ++ [ "haystack" "shared/account-web" "shared/models-web" "shared/ui-web" ]);
   manureTargetTests = backendSource "manure-target-tests-source" (common ++ shared ++ [
     "manure/tests" "manure/manure" "manure/web" "manure/models" "manure/generated/typescript"
@@ -136,29 +140,34 @@ in {
   # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only. The server's
   # test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures (sbt
   # test->test): they compile here and run in blabber-clickhouse-jvm.
-  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
     "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
     "scripts/junit-gate.py" ]);
   # The suites of Blabber's ClickHouse storage: the same test sources, their runner and the fixture it starts.
-  blabberClickhouseJvmTests = backendSource "blabber-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ accountGuardTestFixtures ++ [
+  blabberClickhouseJvmTests = backendSource "blabber-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [
     "blabber/generated/scala" "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json"
     "blabber/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  blabberMongodbJvmTests = backendSource "blabber-mongodb-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [
+    "blabber/generated/scala" "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json"
+    "blabber/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   # The native executable: the server's main sources, its generated contract code and the migrations it embeds.
   blabberServer = backendSource "blabber-native-source" (common ++ shared ++ [ "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations" ]);
   # The native check's runner and its HTTP driver; the executable comes from the package.
   blabberNativeTests = backendSource "blabber-native-tests-source" [ "blabber/server/tests-native" "blabber/scripts/test-native.sh" "scripts/junit-gate.py" ];
-  # The backend's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
-  # (sbt test->test): they compile here and run in manure-clickhouse-jvm.
-  manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
+  # The backend compiles all the contract legs; the ClickHouse and MongoDB fixtures come from test->test dependencies.
+  manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migration/schema.sql" "manure/models/fixtures"
     # LegacyFreeCheckSuite runs the retained post-deployment check.
     "manure/scripts/check-legacy-free.sql" ]);
   # The suites of Manure's ClickHouse storage: the same test sources, their runner and the fixture it starts. The
   # served assets are named by the fixture's configuration, as in manureJvmTests.
-  manureClickhouseJvmTests = backendSource "manure-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
+  manureClickhouseJvmTests = backendSource "manure-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
     "manure/generated/scala" "manure/backend/src" "manure/server/src"
     "manure/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
-  manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "manure/server/native-image" "manure/tests" ]);
+  manureMongodbJvmTests = backendSource "manure-mongodb-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
+    "manure/generated/scala" "manure/backend/src" "manure/server/src"
+    "manure/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
+  manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "manure/server/native-image" "manure/tests" ]);
   # The server's test sources hold the ClickHouse and the MongoDB legs of its suites too, which name the owned-server
   # fixtures of the engine and of the MongoDB runtime (sbt test->test): they compile here and run in
   # chronicle-clickhouse-jvm and chronicle-mongodb-jvm.
@@ -185,6 +194,10 @@ in {
   retrievalClickhouseJvmTests = backendSource "retrieval-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests
     ++ [ "shared/model-http/src/test" ] ++ retrievalClickhouseTests ++ [
     "shared/retrieval-clickhouse/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  # The account contracts on an owned MongoDB server, with an owned PostgreSQL source for the transfer leg.
+  serviceAuthMongodbJvmTests = backendSource "service-auth-mongodb-jvm-tests-source" (common ++ shared ++ mongodbRuntimeTests
+    ++ serviceAuthMongodbTests ++ serviceAuthTests ++ [
+    "shared/service-auth-mongodb/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   # The contract suites of the retrieval index are test sources of model-http, the owned-server fixtures of the MongoDB
   # runtime; the runner and the fixture it starts.
   retrievalMongodbJvmTests = backendSource "retrieval-mongodb-jvm-tests-source" (common ++ shared ++ mongodbRuntimeTests

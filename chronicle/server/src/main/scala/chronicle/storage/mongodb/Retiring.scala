@@ -104,8 +104,9 @@ private[mongodb] object Removal {
   *    published generation again keeps everything, and its entry goes.
   *  - Of the pieces that a later version of a lineage put pieces of its own in the place of ([[Leftover.Range]]):
   *    their words and their vectors.
-  * Never removed: the pieces, the passages and the spans of a published generation. A view of a replaced generation
-  * reads as before. And no search changes a hit: a search selects by the runs of the scope documents, which name
+  *  - Of generations retired by a rebuild: their search entries and published payload. Their generation documents
+  *    remain as retired pins. Ordinary replacement does not retire pins or remove the payload of their views.
+  * No search changes a hit: a search selects by the runs of the scope documents, which name
   * nothing that a step removes. */
 private[mongodb] final class Retiring(storage: StorageUnits) {
   /** The entries and the staged generations that one statement reads. */
@@ -135,6 +136,11 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
         removal.pieces(under, whole = true)
         List(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection, TagCounts.deltas.collection).foreach(removal.rows(_, under))
         removal.more
+      case Leftover.Rebuilt(_, generation) =>
+        val under = Keys.under(Keys.id(generation))
+        removal.pieces(under, whole = true)
+        List(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection, TagCounts.counts.collection).foreach(removal.rows(_, under))
+        removal.more
       case Leftover.Lineage(source, lineage, next) =>
         !Sources.get(unit, source).flatMap(_.published).exists(_.lineage == lineage) && (GenerationDocs.versionOf(unit, lineage, next) match {
           case Some(generation) =>
@@ -163,18 +169,19 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
 
   /** No run continues it: it is abandoned, or its job is not Queued or Running with the run that staged it. */
   private def gone(staging: StoredStaging, job: Option[StoredJob]): Boolean = staging.abandoned || !job.exists(of => of.unfinished && of.run == staging.run)
-  /** `sweepStaged`: every staged generation that no run continues is deleted, each in a unit that reads it and its
-    * job again and advances the security epoch by one; then what the deleted staged generations of every source
-    * left is removed. A staged generation whose job is Queued or Running with the run that staged it stays. A unit
-    * of the sweep writes four documents at the most. */
+  /** `sweepStaged`: delete staged generations of unpurged sources that no run continues, each in a unit that reads
+    * it and its job again and advances the security epoch by one; then remove what those generations left.
+    * The scan leaves purged cursors to `deletePurged` before reading any jobs. A unit of the sweep writes four
+    * documents at the most. */
   def sweep(): Unit = {
     val stale = storage.reading { unit =>
-      val staged = paged[StoredStaging](last => StagedDocs.page(unit, last.map(found => StagedDocs.key(found.job, found.run)), Page))
+      val staged = paged[StoredStaging](last => StagedDocs.sweepPage(unit, last.map(found => StagedDocs.key(found.job, found.run)), Page))
       val jobs = JobDocs.all(unit, staged.map(_.job).distinct).map(job => job.id -> job).toMap
       staged.filter(staging => gone(staging, jobs.get(staging.job)))
     }
+    // Recheck the tombstone in case the source was purged after the sweep snapshot.
     stale.foreach(staging => storage.unit(Units.SweepStaged) { unit =>
-      StagedDocs.get(unit, staging.job, staging.run).filter(current => current.generation == staging.generation && gone(current, JobDocs.get(unit, staging.job))).foreach { current =>
+      StagedDocs.get(unit, staging.job, staging.run).filter(current => current.generation == staging.generation && gone(current, JobDocs.get(unit, staging.job)) && !Sources.get(unit, current.source).exists(_.tombstone)).foreach { current =>
         storage.limits.unit.admit(Publication.DeletedDocuments + 1L, Publication.DeletedEntries + Epochs.collection.entries)
         Publication.deleted(unit, current)
         Epochs.secure(unit, 1)
@@ -186,7 +193,7 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
 private[mongodb] object Retiring {
   /** What the switches left: the entries of replaced lineages and of superseded pieces. */
   def switched(entry: Leftover): Boolean = entry match {
-    case _: Leftover.Lineage | _: Leftover.Range => true
+    case _: Leftover.Lineage | _: Leftover.Range | _: Leftover.Rebuilt => true
     case _: Leftover.Staged => false
   }
   /** What deleted staged generations left. */
@@ -198,14 +205,14 @@ private[mongodb] object Retiring {
   * them left to remove (`ended`: one bounded step of it, which answers whether anything is left;
   * `CheckpointPorts.clearEnded`), step by step until nothing is left: every step is a unit of its own under the
   * bounds of a unit, a pass has no other bound, and a pass that fails between two steps has done the steps before.
-  * The embedding parts of ended runs are not removed on this store. The other steps have no work on this store as it
-  * is built: there is no candidate mask to prune (Find reads the folds that the pieces of the messages hold); no
-  * source can be purged and no upload can be opened, so neither has left anything; and nothing of this store is
-  * tuned by a step. A step without work succeeds and changes nothing. */
-private[mongodb] final class MongoMaintenance(retiring: Retiring, ended: () => Boolean) extends StorageMaintenance {
+  * `deletePurged` removes what the purge left in bounded, resumable units ([[PurgedSources]]). [[UploadSweep]] expires
+  * and cleans uploads. The embedding parts of other ended runs are not removed on this store. There is no candidate
+  * mask to prune (Find reads the folds that the pieces of the messages hold) and no store tuning step; those steps
+  * succeed and change nothing. */
+private[mongodb] final class MongoMaintenance(retiring: Retiring, purged: PurgedSources, ended: () => Boolean, uploads: UploadSweep) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
-  def deletePurged: IO[Unit] = IO.unit
-  def sweepUploads: IO[Unit] = IO.unit
+  def deletePurged: IO[Unit] = purged.complete()
+  def sweepUploads: IO[Unit] = IO.blocking(uploads.run())
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())
   def retire: IO[Unit] = IO.blocking { retiring.all(Retiring.switched); while (ended()) {} }

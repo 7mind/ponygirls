@@ -28,8 +28,9 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   /** One bounded step of the removal of what ended jobs kept for their windows, and whether anything is left after
     * it: the jobs' concern (`CheckpointPorts.clearEnded`), which the upkeep calls. */
   private[mongodb] def clearEnded(): Boolean
+  private[mongodb] def purgedSources: PurgedSources
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, () => clearEnded())
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, purgedSources, () => clearEnded(), new UploadSweep(this))
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
@@ -62,7 +63,10 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
 
   private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int)] = unit(Units.PublishStart) { unit =>
     val found = standing(unit, claim)
-    if (found.current.nonEmpty) Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+    if (found.current.nonEmpty) {
+      Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+      if (parent.isEmpty) Publication.admitRetirement(unit, claim, limits.publications, limits.unit)
+    }
     val staged = StagedDocs.ofJob(unit, claim.jobId)
     Check(staged.size <= StagedDocs.OfJob, "internal", "a job with more staged generations than a start reads")
     Publication.start(unit, found, staged, parent, deployment.indexing.metadataHorizonWindows, limits.unit)
@@ -187,11 +191,11 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     * that generation's revision and of the claim's, and the generation's cut. Some when the port's conditions hold:
     * the published generation is a version of a lineage with a cut under the configured horizon, of the claim's
     * profile, not retired and in a current format; its revision is not above the claim's, both are revisions of one
-    * epoch and the claim's holds at least its messages. No run of this store is a rebuild's, so no rebuild forbids a
-    * parent. */
+    * epoch and the claim's holds at least its messages. Rebuild runs and publications fulfilling a rebuild's pending
+    * retirement must start a root. */
   def publicationParent(claim: Claim): Option[PublicationParent] = if (!deployment.indexing.incrementalPublication) None else reading { unit =>
     for {
-      source <- Sources.get(unit, claim.sessionId) if !source.tombstone
+      source <- Sources.get(unit, claim.sessionId) if !source.tombstone && !Rebuilds.requiresRoot(unit, claim)
       published <- source.published
       generation <- GenerationDocs.get(unit, published.generation, None)
       version <- generation.version
@@ -221,7 +225,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     Check.contentPage(offset, limit)
     val within = PublicationPorts.unbudgeted(this)
     Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, within)
+      val (_, selected, generation, _) = Reads.paged(unit, ownerIndexing(unit, _, within), reader, id, selector, ReadBudget.unrestricted, within)
       generation.fold(PassagesResult(selected, PassageFormat.Unindexed, Nil, 0L, offset)) { held =>
         PassagesResult(selected, PassageFormat.ContextAwareProblems, Generations.passages(unit, held, offset, limit, within).toList, held.passages.toLong, offset)
       }
@@ -234,7 +238,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     Check.contentPage(offset, limit)
     val within = PublicationPorts.unbudgeted(this)
     Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, within)
+      val (_, selected, generation, _) = Reads.paged(unit, ownerIndexing(unit, _, within), reader, id, selector, ReadBudget.unrestricted, within)
       val held = generation.getOrElse(throw DomainError("invalid", "passage spans require an indexed content view"))
       val passage = Generations.passage(unit, held, passageId, within).getOrElse(throw DomainError("not-found", "passage not found"))
       PassageSpansResult(selected, passageId, Generations.spans(unit, held, passage, offset, limit, within).toList, passage.spanCount, offset)

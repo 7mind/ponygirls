@@ -54,7 +54,8 @@ trait RootBindingStore:
     * embedding manifest is recorded and the index opened under that manifest's profile. All of it takes effect
     * together when the effect succeeds, or not at all: a failure of `work` leaves the store without the binding it
     * adopted, without that record and without that preparation. `work` is synchronous and its argument is not used
-    * after it returns.
+    * after it returns. A store whose schema changes are not transactional may keep an empty table it prepared for
+    * the profile: it holds no row, is no part of what the ports show, and the next start reuses it.
     *
     * With a `work` that adopts nothing this is schema-only as well: that, after `migrate`, is the whole of a
     * `migrate` run, which never adopts a payload root.
@@ -100,8 +101,7 @@ final case class RootMigrationView(database: RootMigrationDatabase,binding: Root
   *    store keep this one.
   *  - A store that cannot show who is connected fences instead: once a receipt exists, no unit of work that may
   *    write, of [[Metadata]] or of [[SearchStore]], takes effect for a process whose start observed the store without
-  *    that receipt; such a unit fails `root-binding-changed`, and its process ends. No store of this kind is built
-  *    yet.
+  *    that receipt; such a unit fails `root-binding-changed`, and its process ends. ClickHouse and MongoDB keep this one.
   *
   * Excluding every other writer for the whole command is the operator's, and the physical claim on the payload
   * root, which the command holds from before its first unit of work until after its last, excludes another process

@@ -77,20 +77,22 @@ private[clickhouse] object Claims {
   /** The store's order of text: by the UTF-8 bytes, as the server orders a `String`. */
   val textOrder: Ordering[String] = (one: String, other: String) => java.util.Arrays.compareUnsigned(one.getBytes(UTF_8), other.getBytes(UTF_8))
   /** The owners a claim asks (`JobClaims`, ''Whom a claim asks''), in the store's order of their ids: enabled,
-    * indexing on, the target profile one of `profiles`. One statement: two keys for one owner, the users and the
-    * targets for all (a page of each more beyond [[Users.PageRows]] rows). */
-  def pairs(view: ReadView, profiles: Set[String], scope: ClaimScope, indexing: Ingest.Indexing): List[ClaimRule.Pair] = if (!indexing.allowed) Nil else {
-    val owners: Vector[(StoredUser, OwnerTarget)] = scope match {
+    * indexing on, the target profile one of `profiles`. One statement: three keys for one owner, the users, targets and preferences
+    * for all (a page of each more beyond [[Users.PageRows]] rows). */
+  def pairs(view: ReadView, profiles: Set[String], scope: ClaimScope, policy: ponygirls.auth.IndexingPolicy): List[ClaimRule.Pair] = {
+    val owners: Vector[(StoredUser, OwnerTarget, Ingest.Indexing)] = scope match {
       case ClaimScope.Owner(owner) => if (!Keys.fits(owner)) Vector.empty else {
-        val found = view.getAll(Vector(User.name -> User.key(owner), Target.name -> Target.key(owner)), Nil).rows
-        found(0).map(UserRow.value).zip(found(1).map(TargetRow.value(_)._2)).toVector
+        val found = view.getAll(Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), OwnerAccess.preference(owner)), Nil).rows
+        found(0).map(UserRow.value).zip(found(1).map(TargetRow.value(_)._2)).toVector.map((user, target) => (user, target, OwnerAccess.indexing(found(2), policy)))
       }
       case ClaimScope.AllOwners =>
-        val found = view.getAll(Nil, Vector(User.page()(None, Users.PageRows), Target.page()(None, Users.PageRows)))
+        val found = view.getAll(Nil, Vector(User.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), OwnerAccess.preferenceRows(None)))
         val targets = Users.rest(view, Target, found.ranges(1)).map(TargetRow.value).toMap
-        Users.rest(view, User, found.ranges(0)).map(UserRow.value).flatMap(user => targets.get(user.id).map(user -> _))
+        val users = Users.rest(view, User, found.ranges(0)).map(UserRow.value).filter(user => user.enabled && targets.get(user.id).exists(t => profiles(t.profile)))
+        val preferences = OwnerAccess.byPreference(view, found.ranges(2), policy)
+        users.map(user => (user, targets(user.id), preferences(user.id)))
     }
-    owners.filter((user, target) => user.enabled && profiles(target.profile)).map((user, target) => ClaimRule.Pair(user.id, target.profile, target.epoch, indexing.epoch))
+    owners.filter((user, target, indexing) => user.enabled && profiles(target.profile) && indexing.allowed).map((user, target, indexing) => ClaimRule.Pair(user.id, target.profile, target.epoch, indexing.epoch))
       .sortBy(_.owner)(using textOrder).toList
   }
 
@@ -131,8 +133,8 @@ private[clickhouse] object Claims {
   })).mkString(" UNION ALL ")
 
   /** What a claim of `order` finds at the unit's head ([[Claims]]). */
-  def read(view: ReadView, profiles: Set[String], scope: ClaimScope, order: Order, indexing: Ingest.Indexing): Reading = {
-    val asking = pairs(view, profiles, scope, indexing)
+  def read(view: ReadView, profiles: Set[String], scope: ClaimScope, order: Order, policy: ponygirls.auth.IndexingPolicy): Reading = {
+    val asking = pairs(view, profiles, scope, policy)
     val now = Instant.ofEpochMilli(view.stamp)
     if (asking.isEmpty) Reading(Nil, Map.empty, ClaimRule.Plan(Nil, Nil, None, false)) else {
       val text = statement(order)
@@ -202,13 +204,13 @@ private[clickhouse] trait ClaimPorts extends JobClaims with StorageUnits {
     Check(profiles.nonEmpty && leaseSeconds >= 0, "invalid", "invalid claim profiles or lease")
     Check(profiles.subsetOf(knownProfiles), "unavailable", "index policy is not executable; explicit rebuild required")
     val (idle, superseding, read) = reading { view =>
-      val found = Claims.read(view, profiles, scope, order, ownersIndexing)
+      val found = Claims.read(view, profiles, scope, order, indexingPolicy)
       (found.idle, found.plan.superseded.nonEmpty, found.plan.taken.map(taken => Claims.revision(view, taken.job.source, taken.job.revision)))
     }
     if (idle) None else {
-      if (superseding) unit(Units.Supersede)(view => Claims.supersede(view, Claims.read(view, profiles, scope, order, ownersIndexing)))
+      if (superseding) unit(Units.Supersede)(view => Claims.supersede(view, Claims.read(view, profiles, scope, order, indexingPolicy)))
       unit(Units.Claim) { view =>
-        Claims.take(view, Claims.read(view, profiles, scope, order, ownersIndexing), leaseSeconds,
+        Claims.take(view, Claims.read(view, profiles, scope, order, indexingPolicy), leaseSeconds,
           (source, revision) => read.filter(stored => stored.source == source && stored.revision == revision).getOrElse(Claims.revision(view, source, revision)), claimedMessages)
       }
     }

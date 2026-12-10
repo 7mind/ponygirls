@@ -619,6 +619,29 @@
             node --test tests/*.test.mjs
             touch $out
           '';
+          ponygirls-prompt-cache = pkgs.runCommand "ponygirls-prompt-cache-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-prompt-cache} prompt-cache
+            cp ${./nix/pkg/pi-extensions/prompt-cache-preference.ts} prompt-cache-preference.ts
+            chmod -R u+w prompt-cache
+            mkdir -p node_modules/@ponygirls node_modules/@earendil-works
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$sdk/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            cd prompt-cache
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts
+            touch $out
+          '';
           ponygirls-cuckoo = pkgs.runCommand "ponygirls-cuckoo-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_CUCKOO_EXTENSION = "${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-cuckoo/index.ts";
@@ -993,10 +1016,10 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
-            blabber-clickhouse-jvm manure-clickhouse-jvm shared-jvm
+            chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-mongodb-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
+            blabber-clickhouse-jvm blabber-mongodb-jvm manure-clickhouse-jvm manure-mongodb-jvm shared-jvm
             clickhouse-runtime-jvm mongodb-runtime-jvm
-            service-auth-clickhouse-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
+            service-auth-clickhouse-jvm service-auth-mongodb-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
@@ -1142,7 +1165,7 @@
                 chronicle-mongodb-jvm mongodb-runtime-jvm;
               inherit (packages) chronicle-cli;
               # The shared retrieval index on the MongoDB runtime (shared/retrieval-mongodb), which no service is wired to.
-              inherit (checks) retrieval-mongodb-jvm;
+              inherit (checks) retrieval-mongodb-jvm service-auth-mongodb-jvm;
             };
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
@@ -1153,7 +1176,7 @@
                 # (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
                 haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
                 # The same storage as the restricted user of a database the managed ClickHouse provider made (nix/clickhouse).
-                haystack-clickhouse-provisioned-jvm
+                haystack-clickhouse-provisioned-jvm haystack-mongodb-jvm
                 # The native executable serving its HTTP API on ClickHouse: haystack-native's suites on that store.
                 haystack-clickhouse-native
                 # The migration from PostgreSQL to ClickHouse (haystack-server migrate-store) on both owned stores: the
@@ -1168,14 +1191,16 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser models-web-browser
                 # Manure's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
-                manure-clickhouse-jvm clickhouse-runtime-jvm;
+                manure-clickhouse-jvm clickhouse-runtime-jvm
+                manure-mongodb-jvm mongodb-runtime-jvm service-auth-mongodb-jvm retrieval-mongodb-jvm;
             };
             blabber = {
               inherit (checks) blabber blabber-jvm blabber-native blabber-contract-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy
                 ponygirls-blabber shared-jvm account-web-browser models-web-browser
                 # Blabber's ClickHouse storage, which no configuration selects yet, and the engine and the two shared
                 # adapters it is built on (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
-                blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
+                blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
+                blabber-mongodb-jvm mongodb-runtime-jvm service-auth-mongodb-jvm retrieval-mongodb-jvm;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules

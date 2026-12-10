@@ -6,6 +6,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
 import manure.{api => wire}
+import manure.storage.memory.MemoryChoices
 import munit.FunSuite
 
 /** Specified-origin shared business contract. Memory metadata is a handwritten
@@ -357,6 +358,24 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
   private def raises[A](failure: Throwable,work: IO[A]): IO[Unit] = work.attempt.map(result => assertEquals(result.left.toOption,Some(failure)))
   private def stored(f: BackendFixture,id: String): IO[Option[UploadState]] = f.metadata.transaction(_.artifact(id).map(_.state))
   private def live(f: BackendFixture,id: String): Boolean = Files.isDirectory(f.rootPath.resolve("live").resolve(id))
+  test("filesystem publishing repair counts receipts only in its preflight read") { run { f => for
+    gate <- Semaphore[IO](1L)
+    calls = new StoreCalls(f.metadata)
+    service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    made <- f.artifacts.init(f.identity,request())
+    a = made.artifact
+    _ <- f.metadata.transaction(_.put(a.copy(state=UploadState.Publishing)))
+    _ <- fails("state-conflict",service.finish(f.identity,a.id))
+    units <- calls.units
+    recovered <- stored(f,a.id)
+    _ <- IO {
+      val lookup = Vector("artifact " + a.id)
+      val preflight = if f.metadata.uploadReceiptCapacity.nonEmpty then lookup :+ "receiptCount" else lookup
+      assertEquals(units,Vector(StoreCalls.Seen("read",preflight),StoreCalls.Seen("transaction",lookup)))
+      assertEquals(recovered,Some(UploadState.Uploading))
+    }
+  yield () }}
+
   /** An upload with all its bytes, not finished. */
   private def staged(f: BackendFixture): IO[Artifact] = for
     initialized <- f.artifacts.init(f.identity,request())

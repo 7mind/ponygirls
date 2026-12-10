@@ -59,14 +59,20 @@ final class MeasuredEmbedding(val binding: BoundEmbedding,adopted: AdoptedManife
   * Whose figures these are: the whole server's. Nothing here takes an account, a request's text, an address or a
   * credential, and none is in a series, a stored value, a line of the loop or an answer.
   */
-final class ServingModels(measurements: ModelMeasurements,embedding: SearchEmbedding,clock: IO[Instant],sleep: FiniteDuration => IO[Unit],say: String => IO[Unit]):
+final class ServingModels(measurements: Option[ModelMeasurements],embedding: SearchEmbedding,clock: IO[Instant],sleep: FiniteDuration => IO[Unit],say: String => IO[Unit]):
+  def this(measurements: ModelMeasurements,embedding: SearchEmbedding,clock: IO[Instant],sleep: FiniteDuration => IO[Unit],say: String => IO[Unit]) =
+    this(Some(measurements),embedding,clock,sleep,say)
+  def available: Boolean = measurements.nonEmpty
   /** The loop a serving process starts once, beside its other loops, and cancels with them while its store is open
     * (`ModelReadingsWriter.run`): each minute what the recorder held and the index's state, under the process's
     * writer id and the adoption of its bound manifest. None for a lexical-only server: it calls no model, so it
     * records nothing and writes nothing, and rows of an earlier time with the block stay as they are until a server
     * with the block expires them. */
-  def loop: Option[IO[Nothing]] = embedding.measured.map(measured => new ModelReadingsWriter(measured.recording.recorder,measurements.recording,
-    measured.recording.writer,Some(measured.adoption),measurements.probe(clock),clock,sleep,say).run)
+  def loop: Option[IO[Nothing]] = for
+    store <- measurements
+    measured <- embedding.measured
+  yield new ModelReadingsWriter(measured.recording.recorder,store.recording,
+    measured.recording.writer,Some(measured.adoption),store.probe(clock),clock,sleep,say).run
   /** The plane behind the routes' own admission (`settings`). Its binding is the live one: the state of the
     * identity is read at each answer. The index it answers is the last reading under the adoption this process is
     * bound under, which is the key its loop writes under ([[MeasuredEmbedding.adoption]]): none until the loop has
@@ -76,9 +82,10 @@ final class ServingModels(measurements: ModelMeasurements,embedding: SearchEmbed
     * whatever store it is given, so it is given [[ServingModels.NothingRead]], and it asks the ledger nothing
     * without a binding. */
   def plane(settings: ModelsPlaneSettings): ModelsPlane =
+    val store = measurements.getOrElse(throw new IllegalStateException("manure invariant: metrics requested on a store without measurements"))
     val measured = embedding.measured
-    new ModelsPlane(measured.fold(ServingModels.NothingRead)(_ => measurements.readings),
-      measured.map(bound => ModelsBinding.of(bound.binding,bound.adoption,ServingModels.NotRebuilding)),measurements.adoptions,None,clock,settings)
+    new ModelsPlane(measured.fold(ServingModels.NothingRead)(_ => store.readings),
+      measured.map(bound => ModelsBinding.of(bound.binding,bound.adoption,ServingModels.NotRebuilding)),store.adoptions,None,clock,settings)
 object ServingModels:
   private val NotRebuilding: IO[Boolean] = IO.pure(false)
   /** The part of an expiry of readings that are never expired: nothing writes them. */
@@ -86,4 +93,4 @@ object ServingModels:
   /** Readings that hold nothing, for the plane of a lexical-only server: the shared in-memory readings over rows
     * that nothing ever writes (such a server has no loop, and a plane only reads). Every range a history asks of
     * them is checked as a store checks it and answers no point. */
-  private val NothingRead: ModelReadingsStore = ModelReadingsStore.memory(new MemoryModelReadings(PostgresSearch.Namespace,new MemoryModelReadings.Rows,NoExpiryPart))
+  private val NothingRead: ModelReadingsStore = ModelReadingsStore.memory(new MemoryModelReadings("manure",new MemoryModelReadings.Rows,NoExpiryPart))

@@ -5,12 +5,12 @@ Main class `manure.Main`; executable CLI `manure-server serve CONFIG.json` or
 The portable Python package registers only `manure` and `manure-mcp`, never a
 server command; the retired Python server was deleted after every deployment
 migrated off SQLite.
-Payload root MUST already exist, with no symlink components; explicit JNI mode
-`linked` for native static deployment, `shared` plus absolute `posix_library` for
-JVM verification. Physical-root claim acquired BEFORE DB migrations or mutations.
+With the default `files: filesystem`, the payload root MUST already exist, with no symlink components. JNI mode
+is `linked` for native static deployment, `shared` plus absolute `posix_library` for JVM verification. The physical
+root claim precedes DB migrations and mutations. See [storage selection](#storage-selection) for `files: store`.
 
 Configuration retains existing snake_case domain/network/limits/users fields.
-New REQUIRED `database` object:
+PostgreSQL, the default store, requires a `database` object:
 
 ```json
 {
@@ -82,6 +82,191 @@ Example minimal synthetic server configuration:
 
 The optional `indexing` object controls [whose artifacts enter indexed retrieval](../../docs/indexing-preferences.md).
 It does not change catalogue access, downloads or sharing.
+
+### Storage selection
+
+`storage` defaults to `postgresql`; existing configurations keep their `database` object, pool sizing, startup
+wait and root behavior. Set `storage` to `clickhouse`, `mongodb` or `memory` to select the corresponding adapter.
+One process uses one store. `files` independently selects where the artifact bytes live:
+
+- `"filesystem"` (default): staged and live bytes stay under `data_dir`, on every metadata store. For a durable
+  deployment, back up the quiesced metadata store **and** payload root together, as before.
+- `"store"`: staged and live bytes belong to the selected store; a durable store's backup must include those bytes,
+  not a separate payload root. PostgreSQL and ClickHouse store them durably. With memory, metadata and bytes
+  disappear when the process ends. MongoDB refuses this placement at startup before attempting a connection.
+  Changing either setting is not a data transfer.
+
+`Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
+bounded offset reads and close, and remains readable after deletion.
+
+- **PostgreSQL:** durable metadata, search, accounts and model measurements. Use the existing `database` section.
+- **ClickHouse:** durable metadata, search and accounts in an existing database; configure the `clickhouse` section.
+  Starts wait for the endpoint before acquiring the engine. A fenced or faulted engine stops serving. The Models
+  view is not available, including when embedding is enabled.
+- **MongoDB:** durable metadata, search and accounts on a replica set; configure the `mongodb` section. Startup waits
+  for the primary before opening the serving pool. A root-identity fence stops serving. The Models view is not
+  available, including when embedding is enabled.
+- **Memory:** no database section needed. With `files: store`, no payload directory or JNI library is needed (the
+  optional UI directories and authentication files are independent). With `files: filesystem`, use a disposable
+  payload root: metadata, sessions, search, model measurements and the binding are volatile but the files remain.
+  A new process does not adopt a nonempty payload root left by the old one. In filesystem mode `root_authority`
+  remains unsupported on memory, and root-identity commands still refuse `root-migration-unsupported`.
+
+| Setting / startup step | With `files: store` |
+| --- | --- |
+| `data_dir`, `native_mode`, `posix_library` | Refused when present. No root opens, filesystem namespace creation, JNI, physical claim, or legacy SQLite check. |
+| `root_binding`, `root_authority` | Refused when present. No filesystem ownership adoption, inode/marker validation or Kubernetes volume authority. A recorded filesystem binding or import is refused, not adopted. |
+| `migration_receipt_dir`, `migration_manifest_max_bytes`, `migration_manifest_max_entries` | Refused when present. No offline receipt/inventory or root-identity migration; `plan-root-identity` and `migrate-root-identity` refuse this placement. |
+| PostgreSQL payloads | A database backup includes metadata and payloads. Versioned entries refer to sparse 64 KiB `bytea` pieces; publication switches the live version in one commit without copying bytes. |
+| ClickHouse payloads | A database backup includes metadata and staged payload bytes. Store placement supports files up to 64 MiB, or `max_file_bytes` when lower. |
+| Lease and single-writer rule | No physical lease. In memory the store is private to the process. ClickHouse excludes competing processes with a database writer lease and refuses filesystem starts on a database assigned to store payloads. Its process gate still orders local payload operations. |
+| `migrate`, account/index initialization, recovery, sweeper, HTTP | Schema/bootstrap and service behavior still apply. `migrate` remains schema-only; `serve` recovers the selected payload namespaces. |
+
+A directory-only key is a configuration error even if explicitly `null` or set to its filesystem default; the
+error names the member, never its value. For memory, size the quota to available heap: received blocks and any
+older versions pinned by open downloads are held in memory. An upload whose full tree (including implicit parents
+and unwritten files) cannot fit the cleanup bound is refused as `invalid-manifest` before it is staged.
+
+**ClickHouse payloads.** Back up the quiesced database, including `control` (metadata, payload indices and
+retirement inventories and markers) and the staged `manure_payload_bytes` table, with the other service/index
+tables. A single server-clock writer claim lives in `control`: a second start cannot claim an unexpired lease.
+A persistent placement mark also refuses a filesystem start after the writer exits. A database already owned
+by a filesystem start cannot be claimed for store payloads. Every store-backed payload and metadata writing
+unit checks its owner and fences its commit at the server. It excludes other service writers between units too:
+finish hashes and checks the tree under the service gate, then revalidates the artifact in the publishing writer.
+Repair after a digest mismatch or on restart also reads the bytes outside the metadata writer and revalidates
+its artifact and receipt snapshot there before committing receipt changes. The lease lasts five minutes, renews
+on the same writer queue every 30 seconds, and is released on a clean stop after HTTP closes its handles. On
+process death the next start must wait for expiry; a failed heartbeat ends serving. The writer-exclusion case
+starts an independent service instance in the same JVM against the same database while the first is idle
+between units; it also checks rejection of filesystem placement, including after the first service stops.
+
+A PUT that writes bytes issues one staged INSERT of up to five 1 MiB pieces for a chunk of at most 4 MiB (five
+if unaligned). The URL-safe base64 form of a full piece is 1,398,104 bytes; five encoded pieces with row framing
+are under 7 MiB. The staged rows are separate from the metadata block and are durable before the references
+and receipt commit together. The stage opens and is recorded at the same unit stamp, so a PUT does not spend
+any of the one-hour staging horizon waiting for a later writer. The recording unit still has a 60-second commit
+bound. If the recorded collection floor already excludes the stage, the PUT fails as
+unavailable; a later PUT stages anew. Failed units leave no published reference; after an uncertain commit, read
+the receipt or replay the same chunk to establish whether it landed, not delete the bytes. A fetch or hash read
+asks for at most eight pieces (even the extra row used to detect a malformed answer stays under 13 MiB of the
+engine's 64 MiB response bound). Read scratch space is bounded independently of file size; this excludes the
+returned array, which is proportional to the requested range up to EOF. HTTP requests at most one 7 MiB block.
+Missing ranges are hashed and read as zeros; truncation masks old suffixes so
+that a later extension cannot resurrect them. Masked pieces remain physically referenced until overwritten or
+retired with the version.
+
+Publishing switches the staged and live version pointers in one control commit, without copying bytes. An open
+handle pins the immutable version in the process (and caches at most one piece); after deletion it still reads
+through that version until close. A crash drops the pins and leaves the retirement markers durable. A retirement
+scan revisits skipped versions when their last pin closes, or after restart, before reporting completion. Cleanup
+detaches a root and queues at most two versions in one unit. Orphan probes read up to 64 exact slots in the
+active-root directory, not a range of roots. A prune reads one numbered inventory page by exact key and deletes
+its at most 64 data names, then atomically deletes that page and advances the retirement cursor. The page holds
+just the names: the probe never scans a version or its preceding tombstones and never reads payload. Charging
+each name one full encoded piece plus 16 KiB for framing and both old and deleted key/index entries, and reserving
+1 MiB for the page and checkpoint, gives less than 88 MiB per unit. A later unit removes the marker only after the recorded cursor
+reaches the frozen inventory length. An orphan pass spends at most 16 units (including its initial metadata
+unit), with current metadata checked before each detach. If more work remains, it reports `CleanupIncomplete`
+after the last checkpoint commits. Startup continues immediately; a periodic sweep resumes on a later pass.
+Both get fresh known IDs. A refusal also leaves the last committed checkpoint to resume from. Disk space,
+including from unnamed failed INSERTs, is reclaimed only by engine collection, which no service schedules today.
+
+The supported store file bound is **64 MiB (67,108,864 bytes)**, or `max_file_bytes` if lower. `GetCapabilities`
+reports that effective bound. A larger file is refused as `invalid-manifest` before staging any entry. Use
+`files: filesystem` for larger files, on a deployment prepared for that placement: changing the setting on an
+existing store does not migrate bytes. The general quota, artifact and manifest limits still apply (default
+admission: at most 2 GiB per artifact).
+
+The file bound keeps the PUT writer's two receipt scans to at most 256 receipts each (one 256-row data page plus
+an empty probe), even at the 256 KiB minimum chunk size. Keep `chunk_bytes` fixed for uploads in progress. At a
+conservative 16 KiB per encoded receipt row, including its full path and framing, one page is at most 4 MiB of
+the 64 MiB answer bound. Staged piece rows fit the server's row ceiling; only their names, the receipt and small
+inventory updates go into the metadata block (limit: 1,048,448 rows, just under 256 MiB). Clearing that file's
+receipts writes at most 256 receipt tombstones. A full file has 64 pieces; reads and cleanup page them, so neither
+the answer limit nor cleanup's unit budget requires a whole-file read or block. These are computed work bounds,
+not a file size extrapolated from the engine's arithmetic maximum.
+
+`ClickHousePayloadMeasurements` on the owned local ClickHouse server used a deterministic, incompressible
+64 MiB file and a 4,096-byte UTF-8 path. It measured all 256 PUTs at the minimum chunk size, including staging
+and both receipt scans: the slowest was 1.14 s and the last was 0.40 s, versus the 60-second writer bound.
+Finish took 2.58 s and consuming and verifying the fetched body through the open payload took 2.15 s; both
+leave more than tenfold margin against the default 30-second request deadline in this local sample. Deletion
+took 0.72 s. This supports a one-page receipt budget rather than extrapolating through many receipt pages; it
+is not an HTTP or network benchmark, or a deadline guarantee for a busier database or a many-file artifact.
+
+At the default 1 MiB chunk size, one full file takes 64 PUTs, eight payload hash reads and one publication
+commit plus metadata and structure work, and ten payload reads for a sequential HTTP fetch. A single-file
+artifact with no truncation history or open handles needs one detach, two index-pruning commits and one
+marker-removal commit after metadata deletion. For many files the cost sums across files (inventory pages are
+shared across the version); the request deadline and store throughput still govern total finish time.
+
+**PostgreSQL store payloads.** `manure.storage.postgres` contains the payload adapter; the existing PostgreSQL
+metadata adapter stays in `manure`. The `manure` migration ledger creates `payload_versions`, `payload_entries`
+and `payload_pieces`. `bytea` rows are ordinary transactional, MVCC and backup data, unlike large-object OIDs
+with a separate lifecycle. `STORAGE EXTERNAL` lets PostgreSQL TOAST these values without trying to compress
+already compressed or binary data. 64 KiB matches an HTTP stream block and bounds the cost of rewriting a partial
+piece. Missing pieces and short piece tails read as zeros up to the entry's logical size. Exact UTF-8 paths are
+stored separately from their SHA-256 index keys; a collision is refused, never allowed to alias a file.
+
+A local JVM measurement on an owned PostgreSQL database used the same deterministic, incompressible 512 MiB
+file on each placement (4 MiB upload chunks, warm reads, localhost database and in-process HTTP route). The
+completion hash took **0.69 s** on the filesystem and **1.68 s** in PostgreSQL. The full HTTP body, consumed
+and checked against its SHA-256, took **1.95 s** and **1.56 s**, respectively. These are one-run measurements,
+not network guarantees.
+
+One additional PostgreSQL session holds a database-local advisory lock before migrations and recovery. It also
+runs the payload transactions, outside the metadata pool. `serve` checks the same guarded session every five
+seconds: permanent loss ends serving with `payload-store-lost` for the supervisor to restart, never an unlocked
+reconnect. Payload writes commit
+synchronously before metadata acknowledges them. No directory identity is needed; the serialized process-local
+lease and gate still order work within one process. Do not switch a populated deployment just by changing `files`.
+Retired versions are invisible to new opens; open responses pin them in-process until the last close. A crash
+leaves the retired rows, not durable pins, so the next start or sweep can reclaim them. Space becomes reusable
+under normal PostgreSQL vacuum rules.
+
+An upload write is one transaction: at most 65 pieces for the largest (possibly unaligned) 4 MiB chunk, and at
+most 64 path entries including parents. The conservative ceiling is 400 changed logical row values and 800
+associated index values, below 9 MiB together, counting both sides of updates. These are application bounds,
+not PostgreSQL page, TOAST or WAL counts. A deletion transaction charges a single budget: at most 16 piece
+rows (1 MiB at their maximum size) and their keys, or one entry/version after proving its child range empty.
+Truncation also reserves one entry's old/new size row and index values within that same unit; the final boundary
+shrink rewrites at most one piece. Including the probes and both sides of updates, these deletion/truncation steps
+fit 64 logical row values, 128 index values and 1.125 MiB. No cleanup probe loads a payload value. Version scans
+page at 64 keys. An orphan pass spends at most 16 page, retirement or reap transactions together, plus the
+initial cursor read, the final key probe and the cursor update. If this budget or the configured cleanup-entry
+limit is exhausted, the pass reports incomplete and commits its cursor before the unfinished version. Its
+retired marker stays until its children are gone. Startup continues in a new metadata unit; a later sweep or
+restart also resumes with freshly read known IDs.
+
+The byte ceiling is the least of quota, `max_artifact_bytes` and `max_file_bytes × max_files_per_artifact`
+(default **2 GiB** per artifact, **512 MiB** per file). For files of sizes `s`, uploads spend one transaction per
+write (`ceil(s / chunk_bytes)` writes per file), plus one stage-version transaction, one per tree entry and one
+publication. Completion hashes in 1 MiB blocks outside the metadata transaction, under the same payload writer
+exclusion. Repair also stages, checks receipt bytes and truncates outside the metadata transaction. Its short
+writer revalidates the artifact and receipt snapshot before committing changes. The publishing writer rechecks
+authorization, expiry and the artifact. HTTP fetches
+read up to 1 MiB in one transaction, fetching only pieces that intersect the selected range. At defaults four full files take
+2,048 payload writes and 2,048 body reads, plus opens and close checks; fragmentation adds up to a partial block
+per file. At 5 ms PostgreSQL round-trip latency, 512 read units add about 5.1 s for a SELECT and commit per
+unit. Transferring 512 MiB of incompressible bytes alone takes at least 42.9 s at 100 Mbit/s, before round trips
+or hashing. A longer transfer needs a longer caller deadline and a compatible server deadline, as on the
+filesystem; this adapter does not extend either. Deletion retires the version,
+then costs one transaction per 16 stored pieces
+rounded up **per file**, one per tree entry, one for the version marker, and bounded key scans. For those four
+full files that is 2,048 piece-deletion transactions, plus entry, version and scan work. A point-in-time export
+can use one repeatable-read snapshot and follow staged/live version IDs to entries and piece numbers in key order;
+it should not export the retired queue or the orphan scan cursor as payload content.
+
+For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
+`mongodb` contains `uri`, `database` and optional `login` with `user`, absolute `passwordFile` and authentication
+`source`. Use a credential-free `mongodb://` replica-set URI; SRV discovery is not accepted by offline configuration
+validation. Both sections accept `startWaitMs` (default 120,000; range 1,000 through 3,600,000).
+
+`check-config` validates the selected section without contacting a database or opening a credential file. `serve`
+uses the same validation, then opens resources. `migrate` initializes the selected store's schema only.
+Root-identity commands operate on the selected durable store. Stop all serving processes first, even on stores that
+fence stale writes rather than sampling clients.
 
 ### OCI image configuration and upgrade requirement
 
@@ -365,7 +550,7 @@ physical directories for its full lifecycle, verifies OWNER/COMPLETE source and
 PG destination/write-boundary bindings before recovery. An old SQLite root or
 nonempty payload tree with empty/unimported PG metadata fails `migration-required`;
 there is no empty-catalogue adoption. `migrate CONFIG.json` runs schema/retrieval
-bootstrap only under physical-root claims: no HTTP, recovery, sweeper, model call
+bootstrap under the selected placement's writer guard: no HTTP, recovery, sweeper, model call
 or async indexing. It builds no embedding service and asks none, whichever kind of identity the block has: it
 brings the index's tables up to date without a profile and neither reads nor writes the ledger of manifests; the
 profile's row and its vector index are `serve`'s to create, after it adopted. It does not import SQLite or authorize subsequent activation.
@@ -428,7 +613,7 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
     credential ends it with the first part; a patch changes the visibility in the unit in which no grant is left; a
     deletion removes the artifact in its last unit and the files after it. PostgreSQL removes everything and answers
     `false`. What a limit of the configuration bounds is checked against a store's bound instead
-    (`Limits.within(UnitBound)`, `config`), once a configuration can select such a store.
+    (`Limits.within(UnitBound)`, `config`).
   - *The store's own failures* are four classes (`ponygirls.storage.StorageFailure`): after `unit-too-long`,
     `unit-too-large` and `conflict-with-writer` nothing of the unit exists; anything else leaves the outcome
     unknown. No caller makes a failed unit again in place: the routes answer `503` with `Retry-After`, a pass of the
@@ -572,14 +757,12 @@ does not refuse a command, and fencing every other writer stays the operator's. 
 picks PostgreSQL: the wait for the database, the pool, the store of the commands and which failures are the store's
 own.
 
-On ClickHouse, not selectable (`manure.storage.clickhouse` in `src/main`; `StorageWiring` does not name it and nothing
-of `Main` reaches it): the first parts of a second store, on the shared storage engine (`shared/clickhouse-runtime`).
-They are the two root ports, and the unit of work in which the members of `Metadata` will run, with the fence and the
-accounts (below, "The storage of a process that serves"). `ClickHouseRootBinding` and `ClickHouseRootMigration` keep
+On ClickHouse (`manure.storage.clickhouse` in `src/main`), the adapter supplies metadata, search and the
+root ports on the shared storage engine (`shared/clickhouse-runtime`). `ClickHouseRootBinding` and `ClickHouseRootMigration` keep
 the binding, the receipt of a
 root-identity migration and the record of an offline import as three rows of the engine's `control` table
 (`manure.root`), beside the layout's row and the number the store has for itself (`manure.layout`, `manure.store`);
-`ManureKinds` names every kind the store will have, `ManureRows` is the codec of the rows that are used, read
+`ManureKinds` names the store’s own kinds. `ManureRows` is the codec of the root and layout rows, read
 strictly: by their bodies, and by their typed columns, of which a row holds nothing in those its kind does not use.
 Every unit of work of the two ports is one unit of the engine, whose reads are one statement at one state; the two
 ports send no statement of the storage's own. Every operation of the two ports first asks the engine which of its
@@ -599,19 +782,38 @@ ends with a second read of the binding's row and the receipt's, and fails `confl
 between its first read and that one. The Scaladoc of the two classes says what keeps each sentence of the ports and
 where the store cannot equal PostgreSQL.
 
-**The storage of a process that serves** (`ClickHouseStorage`, slice S2-M2a) composes, on one engine and under one
-lease of the payload root, the start-up port of a serving storage and the units of work of `Metadata`. Nothing
-extends `Metadata` yet: its members come as views of the unit, by groups of members, with the slices that build them.
-The accounts are built; an artifact's rows are next (S2-M2b).
+**The storage of a process that serves** (`ClickHouseStorage`) composes the start-up port, `Metadata` and
+`SearchStore` on one engine and under one payload-root lease.
 
+- **Metadata and catalogue.** Artifact headers, manifests, recoverable passwords, receipts, grants, values and
+  edit history are separate rows. A catalogue page reads the current listing rows in batches, applies
+  `CataloguePolicy` and sorts the eligible entries in the process, and hydrates only the page and its lookahead.
+  Work is not bounded by the requested page size: the scan grows with the store and with retained row versions.
+- **Search.** Each artifact write makes its projection and version snapshot durable in the same unit. The
+  retrieval adapter reads the query’s source scope, scans its matching chunks or exact vectors, and bounds the
+  candidate window per leg; a small hit limit does not bound the scan. The result uses each confirmed hit’s
+  version snapshot. The indexing worker’s units are fenced too; a poll takes a writer slot even if no job is due.
+- **Bounds.** Production’s engine bounds one write block at 1,048,448 rows and just under 256 MiB, and bounds
+  reads and commits by the unit’s deadline (60 s from its opening read). It does not preempt the synchronous
+  callback. Receipt keys use a digest of the path, retaining the exact path in the body and sorting offsets within
+  each path. For a 32-byte artifact ID, a receipt tombstone accounts for at most 651 bytes, so 400,000 tombstones
+  cost at most 260,400,000 bytes, below the block bound. Session-owner and grant-credential lookups also use
+  bounded digest keys and compare the stored identifiers exactly. Unbounded grant revocations and snapshot
+  deletions take parts of at most 1,000 per kind of work; the artifact is removed in the final unit. The engine
+  can still refuse a unit that exceeds its bounds.
 - **The start** (`ClickHouseStartup`, the storage's `binding`) is `RootBindingStore` over `ClickHouseRootBinding`,
   with what the other parts of the store need of a start. `migrate` lays the store out and then makes the staged
-  tables of the search index. `initialize` is the same unit of the binding, the same code, with three things more in
-  it when the start's work has returned, inside the same entry of the root lease: the receipt's row is read and is the
+  tables used by the lexical index. The pre-opening ledger read checks the observed receipt and validates the
+  root lease because it can still write the retrieval layout. `initialize` runs the same unit of the binding,
+  with three additions after the start's work returns, inside the same entry of the root lease: the receipt's row is read and is the
   one this port observed, or the unit fails `root-binding-changed`; the layout of the account kinds is recorded, or
-  found recorded; and the layout of the index's rows. The root is validated after them, and the binding, both
-  layouts and the mark of the start are one block. The unit holds its caller (below). When it has committed, the
-  storage has what the start accepted: the receipt's row, and the binding's row where the start's work asked for the
+  found recorded; and the index layout and any adoption of an embedding manifest are prepared. The root is validated
+  after them. The binding, index and account changes, and the mark of the start are one block. The index is usable
+  only once that block succeeds. With a profiled opening, `initialize` prepares the dimension’s vector staging
+  table before the binding unit, repeatably and outside any unit. The engine cannot commit schema DDL with the
+  binding rows. A refused start may keep an empty table it prepared for the profile: it holds no row, is no part
+  of what the ports show, and the next start reuses it. Metadata and search operations never create tables.
+  The unit holds its caller (below). When it has committed, the storage has what the start accepted: the receipt's row, and the binding's row where the start's work asked for the
   binding, by `adopt` or by `stored`; a start in a mode that enforces no binding asks for none and has none compared.
   `ClickHouseRootBinding` by itself stays the port over the root's rows alone: it prepares neither the accounts nor
   the index, and its unit lets a cancelled caller go.
@@ -634,8 +836,7 @@ The accounts are built; an artifact's rows are next (S2-M2b).
   returned without a use is judged then, before its block and its answer. A unit that only reads is not fenced: a
   root-identity migration changes the form of the binding and never the root it names. A storage whose start has
   not ended its unit of the binding has accepted nothing and runs no unit that may write. `ClickHouseStorage.fenced`
-  ends once a unit was refused; nothing consumes it yet, and the wiring that selects the store ends the process on it
-  (S2-M4).
+  ends once a unit was refused; the serving process ends on it.
 - **The accounts** of a unit (`accounts` of the unit's view) are Manure's one implementation of its account port
   (`StoreAuthTxn`, `StoreAuthReads`) over the account library's storage of the unit's view
   (`shared/service-auth-clickhouse`: `ClickHouseAccounts.writing`, `reading`), under the standard rules, as on
@@ -673,9 +874,8 @@ What an operator and the later slices go by:
   connected client, so `plan-root-identity` and `migrate-root-identity` cannot refuse `migration-active-clients` on
   this store: a server that still runs on it is not seen. What takes the sample's place is the fence: once a receipt
   exists, a server whose start observed the store without it fails its next unit that may write
-  (`root-binding-changed`) and ends. The fence is built with the unit of work of `Metadata` (above; slice S2-M2a),
-  before a configuration can select the store, and the wiring that selects the store ends the process on its signal
-  (S2-M4); it stops writes to the store and not file work that is already under way, so the rule stands with it.
+  (`root-binding-changed`) and ends. The fence stops writes to the store, not file work that is already under way,
+  so the operator must still stop the server before running the commands.
 - **The receipt has no guard of the store's own** (owner decision Q303). On PostgreSQL a trigger refuses every change
   of the receipt but `pending` to `applied`, and a missing or altered trigger refuses the commands. On ClickHouse the
   receipt is kept by the rules of the storage, which writes its key twice at the most and has no other write of it,
@@ -758,15 +958,17 @@ earlier-schema cases of `RuntimePostgresSuite`, `PostgresAdmissionSuite`, `Acqui
 `PoolWiringSuite`, `WideAudienceAuditSuite`, `LegacyFreeCheckSuite` and `WiringDiagnosticSuite`. A PostgreSQL leg
 needs the owned clusters of `manure/scripts/test-backend.sh` and fails without them; none skips.
 
-The third leg, on ClickHouse, as far as that storage is built (`ClickHouseLeg.scala`): `ClickHouseLeg` gives a
-deployment whose store is a database of its own on an owned ClickHouse server, with the two root ports over engines of
-their own, the observation, and the fixture's arrangements as rows it writes by hand; every other member of the
-fixture, and the fixture of a backend, fails by naming the slice that builds it (`NotOnClickHouseYet`). The leg offers
-nothing of `LegOffer`, so `RootBindingClickHouseSuite` runs twelve of the contract's fifteen cases: those that use the
-two ports and a deployment's store and nothing else. The other three need the fixture of a backend (S2-M2), a start of
-the service (S2-M3) and the sample of connected clients, which this store does not have: the fence's cases stand in
-its place. No bound of a case is declared for the leg: the slowest of the twelve took 1.4 s at a 1-minute load of 70,
-against munit's 30 s. `ClickHouseRootPortsSuite` (`src/test/scala/manure/storage/clickhouse`) holds what only this
+`PayloadsContract` exercises the byte port directly, without a metadata store. The `FilesystemPayloadsSuite`
+leg uses an owned temporary root. Persistent legs also reopen their payload adapter on the same backing store to
+check staging and publication before the ready mark. The file-system capability adds cases for physical staging
+records, confinement, missing or altered live files and reopening at the POSIX publication fault points; the latter
+are process interruption checks, not a simulation of power loss.
+
+The ClickHouse leg (`ClickHouseLeg`, with suites in `storage/clickhouse/ClickHouseLegs.scala`) uses one database
+per case on the runner’s owned ClickHouse server. `RootMigrationContract` exercises the post-receipt write fence
+rather than client sampling; ClickHouse does not provide that sample to the service role. The sampling case in
+`RootBindingContract` is not registered.
+`ClickHouseRootPortsSuite` (`src/test/scala/manure/storage/clickhouse`) holds what only this
 store has: a database that was never laid out, or not to its end, or that holds one of the engine's two tables;
 another layout; the store's number, and a store that lost it; rows the storage did not write, by their bodies and by
 their typed columns; two engines at one head; an exclusive unit that writes nothing beside another engine's commit;
@@ -782,8 +984,7 @@ unit's bound on a clock the case moves, a refusal of the engine's queue), `Click
 (what `migrate` and `initialize` prepare, the fence by what each kind of start accepted, the root replaced while
 the unit prepares, the lease held at each statement of the preparations, a start cancelled inside its unit, an index
 it cannot lay out) and `ClickHouseUnitAccountsSuite`
-the accounts in the unit and the creator check. `RootBindingClickHouseServingSuite` runs the contract's twelve cases
-on the start-up port of a serving storage as well (`ClickHouseServingLeg`). In these no case is decided by real
+the accounts in the unit and the creator check. In these no case is decided by real
 time: a wait for the other side of a case has a guard of 20 s, as the engine's suites' waits have, which fails a
 case whose other side never comes. `ClickHouseUnitMeasurements` is no suite either: it prints the statements and the
 time of a start and of each kind of unit.
@@ -852,3 +1053,41 @@ uses the **separate owned fixture administrator**, then transfers imported table
 ownership to the runtime role and grants only SELECT on migration control state.
 Helper failures never fall back to administrator-as-runtime or reset an arbitrary DB.
 `core`/`focused` scopes are iterative diagnostics, not release acceptance.
+
+### MongoDB storage
+
+`manure.storage.mongodb.MongoStorage` exposes metadata, search and startup over one `MongoStore` database and a
+payload-root lease; `MongoRootMigration` is the companion for root-identity commands. It stores artifact metadata,
+receipts, grants, recoverable external passwords, values and edits, per-version search snapshots, and the root
+binding and migration receipt. File bytes still belong to `Payloads`. Model measurements are not stored here.
+
+Every read uses a MongoDB snapshot. A writer runs once: the artifact, its index projection, and any account changes
+commit together, or none do. Collections and indexes are prepared outside transactions; the root binding, account
+and retrieval layout markers, and manifest adoption commit together in startup's binding unit. A stale serving
+process's next writing unit refuses `root-binding-changed` when a migration has changed the binding or receipt;
+the serving process ends on `MongoStorage.fenced`. The migration adapter does not sample connected clients. Stop
+all servers before a root-identity command; the database fence does not fence filesystem work already in progress.
+Migration plans identify the MongoDB address and replica set without copying driver options.
+
+The runtime requires a replica set. Its production limits include a 45-second unit, 25,000 documents and 100,000
+index entries per unit, and a 16 MiB BSON document limit. `check-config` and `serve` reject an upload configuration
+that can require more than 20,904 receipts per artifact (`mongo-upload-capacity`), leaving 4,096 document slots for
+publication work. The shared retrieval adapter also bounds the bytes it writes in one unit. MongoDB and ClickHouse
+limit the number of receipts actually stored. An upload resumed with a different chunk size may be refused part-way:
+a chunk that would exceed the limit writes nothing and returns `restart-upload-required`. Finish and recovery use the
+same refusal for older uploads already beyond the limit. Delete the artifact and start again with the current settings.
+MongoDB checks the combined deletion budget for documents and index entries, not just the receipts. When the
+combined removal will not fit, it deletes receipts in separate pages. An interruption can leave the artifact with
+fewer or no receipts; repeating the delete removes it. After grant, search and snapshot cleanup, deleting the
+rest costs at most 20,259 documents and 40,516 index entries (20,000 edit rows and 256 value rows at two entries
+each, plus the artifact, password and editing rows at four entries total), below the production unit's 25,000
+and 100,000 limits. The cleaner pages over artifact IDs without reading manifests.
+A catalogue page scans metadata without manifests, retains a bounded top page using the shared catalogue policy,
+and hydrates only the selected artifacts. Search costs depend on the audience-scoped candidates and their pages of
+chunks or vectors, and on the preference documents scanned by the shared retrieval adapter; semantic ranking uses
+exact cosine scoring, not an approximate index.
+
+Run `nix develop .#chronicle --command bash manure/scripts/test-mongodb.sh` or the `mongodb` part of `test.sh`.
+The runner owns its replica set, each case uses a disposable database, and JUnit rejects failures, skips and empty
+runs. The fourteen contract legs are under `src/test/scala/manure/storage/mongodb/`. The cases specifically about
+sampling connected clients apply to the stores that offer that guard; MongoDB exercises its write fence instead.

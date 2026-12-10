@@ -17,14 +17,14 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
   private def put(collection: String): String = s"$collection update"
   private def insert(collection: String): String = s"$collection insert"
   private def remove(collection: String): String = s"$collection remove"
-  /** The authority of a claim: its job, its source, its owner's user and target, each by its id. */
-  private val authority = List(read(jobs), read("ch_sources"), read("ch_users"), read("ch_targets"))
+  /** The authority of a claim: its job, its source, its owner's user, target and preference, each by its id. */
+  private val authority = "ponygirls_indexing_preferences query" :: List("ch_jobs aggregate", read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
   private val candidates = "IXSCAN { content: 1, source: 1, _id: 1 }"
   private def partial(stops: Vector[Int], chain: UUID): AnnotationPartial =
     AnnotationPartial(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(stops.last, 0), false, "synthetic goal", Nil))), 8, stops.last, stops.size, stops, chain)
 
-  test("what the operations of the ledger and of accepted work cost: each reads the claim's authority by four ids and then what its rule compares, by the keys of the window's ledger, of the window, of the run's coordinates and of a value's chunks, and writes the documents it changes with the store's head; an operation that finds nothing to change writes nothing; no statement reads the ledger, a window, accepted work or a value without an index") { MongoFixture { fixture =>
+  test("what the operations of the ledger and of accepted work cost: each reads the claim's authority by five ids and then what its rule compares, by the keys of the window's ledger, of the window, of the run's coordinates and of a value's chunks, and writes the documents it changes with the store's head; an operation that finds nothing to change writes nothing; no statement reads the ledger, a window, accepted work or a value without an index") { MongoFixture { fixture =>
     val storage = started(fixture); val log = new StatementLog(fixture)
     try {
       def cost(what: String, expected: List[String])(work: => Unit): Vector[Statement] = {
@@ -81,7 +81,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
       assertEquals((miss.last.plan, miss.last.documents, miss.last.answered), (Some(candidates), 0L, 0L))
       val reuse = cost("windowWork, another run's decision taken", authority ++ List(read(work), read(work), read(values)) ++ authority ++ List(read(work), read(work), insert(work), head))(
         assertEquals(storage.windowWork(next, decision(next, 0)), Some(WindowWork.Reused(value("decision 0")))))
-      List(reuse(5), reuse(12)).foreach(found => assertEquals((found.plan, found.keys, found.documents, found.answered), (Some(candidates), 1L, 1L, 1L), found.toString))
+      List(reuse(authority.size + 1), reuse(2 * authority.size + 4)).foreach(found => assertEquals((found.plan, found.keys, found.documents, found.answered), (Some(candidates), 1L, 1L, 1L), found.toString))
       cost("windowWork, the run's reference read", authority ++ List(read(work), read(work), read(values)))(assertEquals(storage.windowWork(next, decision(next, 0)), Some(WindowWork.Accepted(value("decision 0")))))
       cost("checkpoint, the run's reference read", authority ++ List(read(work), read(work), read(values)))(assertEquals(storage.checkpoint(next, decision(next, 0)), Some(value("decision 0"))))
       cost("windowDecision, nothing to take", authority ++ List(read(registry), read(work), read(work)))(assertEquals(storage.windowDecision(next, decision(next, 7), true), WindowDecision.Undecided))
@@ -98,7 +98,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
     } finally log.close()
   }}
 
-  test("what the removal of what ended jobs kept costs: the ending unit reads the windows of its jobs by one statement for every hundred jobs, each job's by the key's index and all in the keys' order, and examines no more keys than its bound, one more, and one for each job asked; beyond the bound it inserts the list and removes nothing; a call of clearEnded with no list is one read of the lists' first document, and with one a unit that reads two lists and the windows of the list's jobs the same way and deletes the windows it removes and the chunks of their kept parts by their keys") { MongoFixture { fixture =>
+  test("what the removal of what ended jobs kept costs: the ending unit reads the windows of its jobs by one statement for every hundred jobs, each job's by the key's index and all in the keys' order, and examines no more keys than its bound, one more, and one for each job asked; beyond the bound it inserts the list and removes nothing; a call of clearEnded with no list checks both cleanup collections, and with one a unit that reads two lists and the windows of the list's jobs the same way and deletes the windows it removes and the chunks of their kept parts by their keys") { MongoFixture { fixture =>
     val bounds = CheckpointLimits(chunkChars = 1024, valueChunks = 3, windowParts = 10, candidates = 10, superseded = 4)
     val storage = started(fixture, bounded(bounds)); val log = new StatementLog(fixture)
     val leftovers = "ch_window_leftovers"
@@ -122,7 +122,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
       val run = UUID.randomUUID()
       // The first job keeps six windows, one of them with two chunks; the last, which a second statement asks for, one.
       plant(Vector.tabulate(6)(number => window(jobs.head, run, number, if (number == 1) 2 else 0)) :+ window(jobs.last, run, 0, 0))
-      val none = cost("clearEnded, nothing left", List(read(leftovers)))(assertEquals(storage.clearEnded(), false))
+      val none = cost("clearEnded, nothing left", List(read(leftovers), read("ch_ended_windows")))(assertEquals(storage.clearEnded(), false))
       assert(keyed(none.head, 1), none.head.toString)
       val within = cost("an ending unit within its bound, of more jobs than a statement asks for", List(read(windows), read(windows), remove(windows), head))(end(jobs.tail))
       assert(keyed(within(0), Windows.JobsAsked) && keyed(within(1), 1), within.take(2).toString)
@@ -136,7 +136,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
         assertEquals(storage.clearEnded(), true))
       assert(step.take(3).forall(keyed(_, 1)), step.take(3).toString)
       assertEquals(step.take(3).map(_.answered), Vector(1L, 1L, 5L), "the list twice, and of the job's six windows the bound and one")
-      cost("clearEnded, a step that removes the last windows and the list", List(read(leftovers), read(leftovers), read(windows)) ++ List.fill(4)(remove(windows)) ++ List(remove(leftovers), head))(
+      cost("clearEnded, a step that removes the last windows and the list", List(read(leftovers), read(leftovers), read(windows)) ++ List.fill(4)(remove(windows)) ++ List(remove(leftovers), read("ch_ended_windows"), head))(
         assertEquals(storage.clearEnded(), false))
       assertEquals(this.kept(fixture), Map.empty)
       // Three jobs of seven windows each: the statement is cut at its limit, and reads no job to its end for that.

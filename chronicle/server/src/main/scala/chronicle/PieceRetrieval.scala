@@ -2,7 +2,8 @@ package chronicle
 
 import chronicle.api.SearchMode
 import java.sql.{Connection,ResultSet}
-import ponygirls.retrieval.{CandidateSql,CandidateVectors,RetrievalMode}
+import ponygirls.retrieval.RetrievalMode
+import ponygirls.retrieval.postgres.{CandidateSql,CandidateVectors}
 
 /** A word query of PostgreSQL: an SQL expression of the type `tsquery` over bound parameters, with its arguments.
   * The product's own code builds the expression; a typed text is one of the arguments, never part of the text. */
@@ -33,7 +34,7 @@ private[chronicle] enum VectorWay { case Index, Sessions, Scope }
   * names it, and what that door sends does not change. Under [[WordReach.Every]], for the web's door alone, the
   * word leg also takes the admitted pieces that have no vector of the deployed embedding space (a session that
   * waits after a change of the embedding model): such a piece is a candidate by its words alone, in no vector leg,
-  * without a distance, scored by its lexical part alone ([[ponygirls.retrieval.CandidateVectors.Optional]]): the
+  * without a distance, scored by its lexical part alone ([[ponygirls.retrieval.postgres.CandidateVectors.Optional]]): the
   * reciprocal of 60 and its lexical rank where it has lexical credit, and 0 where its list satisfies the text
   * without a word of it (a text of negated terms alone). The wider reach drops one test, the profile's; who may
   * be found is decided by the admission and by the test of the published generation's piece, which stand in both

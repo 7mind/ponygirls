@@ -262,7 +262,11 @@ final class ClickHouseSearchTest extends munit.FunSuite {
       def source(): IngestRequest = { val base = Fixtures.snapshot(); base.copy(source = base.source.copy(producerSessionId = "p-many")) }
       // One source of the reader that carries the id, by an ingest, and 999 more as an ingest of each writes them.
       s.archive.ingest("a", source())
-      def carrying(count: Int): Unit = s.storage.writing(view => (1 to count).foreach(_ => view.put(ProducerRow.row("a", UUID.randomUUID(), source().source))))
+      def carrying(count: Int): Unit = s.storage.writing { view => (1 to count).foreach { _ =>
+        val id = UUID.randomUUID()
+        view.put(ProducerRow.row("a", id, source().source))
+        view.put(SrcByRow.row(HeadDescription("a", id, 1, 0, None, "")))
+      } }
       carrying(999)
       val many = SessionScope(Nil, List("p-many"))
       def reads(budget: ReadBudget): List[(String, () => Any)] =
@@ -291,7 +295,11 @@ final class ClickHouseSearchTest extends munit.FunSuite {
     }
     val (one, other) = (published("p-many"), published("p-other"))
     // 999 more sources of the reader that carry the id, as an ingest of each writes them under the id.
-    def carrying(count: Int): Unit = s.storage.writing(view => (1 to count).foreach(_ => view.put(ProducerRow.row("a", UUID.randomUUID(), source("p-many").source))))
+    def carrying(count: Int): Unit = s.storage.writing { view => (1 to count).foreach { _ =>
+        val id = UUID.randomUUID()
+        view.put(ProducerRow.row("a", id, source("p-many").source))
+        view.put(SrcByRow.row(HeadDescription("a", id, 1, 0, None, "")))
+      } }
     carrying(999)
     def reads(within: SessionScope, budget: ReadBudget): List[(String, () => Any)] =
       SearchMode.all.map(mode => s"search $mode" -> (() => { val result = s.search.search("a", SearchQuery("", mode, none, 100, 0), within, Option.when(mode != SearchMode.Lexical)(east), budget); (result.hits.map(_.session.id), result.total) })) ++

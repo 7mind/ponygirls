@@ -16,11 +16,14 @@ object RootDirectories:
   /** Physical claims and leases precede JDBC, schema, recovery and HTTP.
     *
     * `kind` is the kind of the lease of the payload root, which the wiring names with the store it selected
-    * (`StorageWiring.lease`): every unit of work of the service runs under that lease. The lease of the control
+    * (`StoreProcess.lease`): every unit of work of the service runs under that lease. The lease of the control
     * directory, under which no unit runs, is of the exclusive kind.
     */
   def resource(config: Config,rejectLegacySqlite: Boolean,kind: RootLeaseKind): Resource[IO,RootDirectories] = for
-    _ <- Resource.eval(IO(config.validate()))
+    _ <- Resource.eval(IO {
+      config.validate()
+      Require(config.files == ponygirls.storage.Files.Filesystem,"payload-directory-required")
+    })
     _ <- Resource.eval(if config.rootBinding == RootBindingMode.Strict then IO.unit
       else IO(System.err.println("manure warning root-binding-mode="+config.rootBinding.label)))
     bridge <- Resource.eval(IO.blocking {

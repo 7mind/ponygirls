@@ -36,7 +36,7 @@ abstract class RuntimeContract(leg: StoreLeg) extends FunSuite:
       bound <- deployment.store.observe
       _ <- IO(assert(bound.binding.nonEmpty))
       replacement <- IO.blocking(Files.createDirectory(config.dataDir.getParent.resolve("replacement")))
-      refusal <- deployment.store.migrate(config.copy(dataDir=replacement),None).attempt
+      refusal <- deployment.store.migrate(config.copy(payloadDirectory=Some(replacement)),None).attempt
       _ <- IO(assertEquals(refusal.left.toOption.collect { case e: DomainError => e.code },Some("migration-required")))
       _ <- deployment.store.migrate(config,None)
       after <- deployment.store.observe
@@ -130,7 +130,7 @@ abstract class RuntimeContract(leg: StoreLeg) extends FunSuite:
       _ <- deployment.start(config).use(_ => IO.unit)
       bound <- deployment.store.observe.map(_.binding)
       replacement <- IO.blocking(Files.createDirectory(config.dataDir.getParent.resolve("replacement")))
-      result <- refused(deployment,config.copy(dataDir=replacement))
+      result <- refused(deployment,config.copy(payloadDirectory=Some(replacement)))
       _ <- IO(assertEquals(result,Some("migration-required")))
       _ <- deployment.store.observe.map(state => assertEquals(state.binding,bound))
     yield () }
@@ -219,8 +219,8 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
     BackendFixture.configuration.use { (config,token,_) =>
       def initialize = Main.resources(config).use { services => for
         _ <- IO(assert(services != null))
-        versions <- services.database.transaction(c => Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)))
-        _ <- IO(assertEquals(versions,Vector(1,2,3,4,5,6)))
+        versions <- services.postgresDiagnostics.get.database.transaction(c => Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)))
+        _ <- IO(assertEquals(versions,Vector(1,2,3,4,5,6,7,8)))
       yield () }
       initialize *> initialize *> IO.blocking {
         val root = ConfinedDirectory.open(config.dataDir,PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY")))
@@ -255,12 +255,13 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
           initialized <- services.artifacts.init(identity,InitUpload("legacy metadata\u0000馬",ArtifactKind.Directory,Visibility.Public,Vector.empty,None,Vector.empty,None,None))
           ready <- services.artifacts.finish(identity,initialized.artifact.id)
           version=services.projection.version(ready)
-          frozen <- services.database.transaction { c =>
+          frozen <- services.postgresDiagnostics.get.database.transaction { c =>
             val frozen=ledger(c)
             val old=CurrentWire.encode(api.Artifact.codecJson,services.projection.snapshot(ready)).mapObject(obj => obj.remove("tags").remove("hostname").remove("projectPath"))
             Jdbc.exec(c,"UPDATE manure.search_versions SET metadata=?",Exact.utf8(old.noSpaces))
             Jdbc.exec(c,"DROP TABLE manure.artifact_tags")
             Jdbc.exec(c,"ALTER TABLE manure.artifacts DROP COLUMN tags_json,DROP COLUMN hostname,DROP COLUMN project_path,DROP COLUMN hostname_match,DROP COLUMN project_path_match")
+            Jdbc.exec(c,"DROP TABLE manure.payload_orphan_scan, manure.payload_pieces, manure.payload_entries, manure.payload_versions")
             // The ledger as it was before migration 5: a ledger is a prefix of the migrations, so the later ones leave it too.
             Jdbc.exec(c,"DELETE FROM ponygirls_runtime_migrations WHERE namespace='manure' AND version>=5")
             frozen
@@ -269,10 +270,10 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
         _ <- Main.resources(config).use { services => for
           current <- services.artifacts.info(identity,original._1.id)
           _ <- IO(assertEquals(current,original._1))
-          _ <- services.database.transaction { c =>
+          _ <- services.postgresDiagnostics.get.database.transaction { c =>
             assertEquals(ledger(c),original._3)
-            assertEquals(Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)),Vector(1,2,3,4,5,6))
-            val pinned=services.postgres.pinned(c,current.id,original._2)
+            assertEquals(Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)),Vector(1,2,3,4,5,6,7,8))
+            val pinned=services.postgresDiagnostics.get.search.pinned(c,current.id,original._2)
             assertEquals(pinned.tags,Nil);assertEquals(pinned.hostname,None);assertEquals(pinned.projectPath,None)
             val stored=Jdbc.rows(c,"SELECT metadata FROM manure.search_versions WHERE artifact_id=? AND version=?",Exact.utf8(current.id),Exact.utf8(original._2))(r => CurrentWire.parse(Exact.string(r.getBytes(1)))).head
             assertEquals(CurrentWire.decode(api.Artifact.codecJson,stored),pinned)
@@ -299,7 +300,7 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
         _ <- JdbcDatabase.resource(config.database).use(_.transaction { c =>
           // Restore precisely the pre-feature schema/ledger. Migration1's SQL
           // checksum must remain identical even though the canonical mirror grew.
-          Jdbc.exec(c,"DROP TABLE manure.external_passwords")
+          Jdbc.exec(c,"DROP TABLE manure.external_passwords, manure.payload_orphan_scan, manure.payload_pieces, manure.payload_entries, manure.payload_versions")
           Jdbc.exec(c,"DELETE FROM ponygirls_runtime_migrations WHERE namespace='manure' AND version>=4")
         })
         _ <- Main.resources(config).use { services => for

@@ -9,6 +9,7 @@ import scala.util.Using
 import scala.jdk.CollectionConverters.*
 import manure.plugins.{RuntimeTransactions,UnleasedTransactions}
 import manure.storage.*
+import manure.storage.memory.{MemoryChoices,MemoryMetadata,MemoryRootBinding,MemoryRootMigration,MemoryRootState,MemoryStore}
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
 import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,IndexProbe,ManifestLedger,ManifestSource,ModelReadingsStore,RetrievalProfile}
 import scala.concurrent.duration.FiniteDuration
@@ -32,6 +33,7 @@ object Stores:
     * work of one. Nothing else of a unit changes: its work, its result and its failure are the store's. */
   def counted(stores: Stores): Stores = Stores(new CountedMetadata(stores.metadata),new CountedSearch(stores.search))
   private final class CountedMetadata(underlying: Metadata) extends Metadata:
+    override def uploadReceiptCapacity: Option[Long] = underlying.uploadReceiptCapacity
     def transaction[A](body: MetadataTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
     override def read[A](body: MetadataReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     override lazy val background: Metadata = new CountedMetadata(underlying.background)
@@ -122,7 +124,7 @@ object BackendFixture:
     * whole run ([[SharedKinds]]). PostgreSQL's fixtures take the kinds its wiring picks, whatever is set here. */
   private[manure] val kinds = new java.util.concurrent.atomic.AtomicReference(ProcessKinds.exclusive)
   val source: Path = Path.of(sys.env.getOrElse("MANURE_SOURCE_ROOT",throw new IllegalArgumentException("MANURE_SOURCE_ROOT required")))
-  private def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-backend-test-"))) { path => IO.blocking {
+  private[manure] def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-backend-test-"))) { path => IO.blocking {
     Using.resource(Files.walk(path))(_.iterator().asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)))
   }}
   private def ownedDatabase: Resource[IO,String] =

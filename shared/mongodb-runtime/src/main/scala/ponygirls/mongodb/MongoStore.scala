@@ -1,7 +1,7 @@
 package ponygirls.mongodb
 
 import cats.effect.{IO, Resource}
-import com.mongodb.{ClientSessionOptions, ConnectionString, MongoClientSettings, MongoCommandException, MongoCredential, MongoException, ReadConcern, ReadPreference, TransactionOptions, WriteConcern}
+import com.mongodb.{ClientSessionOptions, MongoClientSettings, MongoCommandException, MongoCredential, MongoException, ReadConcern, ReadPreference, TransactionOptions, WriteConcern}
 import com.mongodb.client.{ClientSession, MongoClient, MongoClients, MongoCollection, MongoDatabase}
 import com.mongodb.client.model.{Filters, IndexModel, UpdateOptions}
 import java.util.concurrent.{Semaphore, TimeUnit}
@@ -13,6 +13,8 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
+
+private[mongodb] final class ReentrantUnit extends IllegalStateException("a unit of work inside a unit of work of the same thread")
 
 /** Finite admission of blocking callers: `maxActive` run at once, `maxQueued` wait in arrival order, a waiter gives up
   * after `queueTimeout` (`admission-timeout`), a caller beyond both is refused (`admission-full`), and a closed gate
@@ -118,20 +120,22 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     alone(readers.run(try work catch { case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.Work, aged = false) }))
 
   private def alone[A](work: => A): A = {
-    if (inside.get != null) throw new IllegalStateException("a unit of work inside a unit of work of the same thread")
+    if (inside.get != null) throw new ReentrantUnit
     inside.set(java.lang.Boolean.TRUE)
     try work finally inside.remove()
   }
 
   private def unit[A](writing: Boolean)(work: OpenUnit => A): A = {
-    val session = try client.startSession(ClientSessionOptions.builder().causallyConsistent(true).build())
-      catch { case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.Work, aged = false) }
+    val session = MongoFailure.driverCall(client.startSession(ClientSessionOptions.builder().causallyConsistent(true).build()))
     try {
-      committed.get.foreach { case (operation, cluster) => session.advanceOperationTime(operation); session.advanceClusterTime(cluster) }
+      committed.get.foreach { case (operation, cluster) =>
+        MongoFailure.driverCall { session.advanceOperationTime(operation); session.advanceClusterTime(cluster) }
+      }
       val open = new OpenUnit(session, database, limits, writing)
       val answer = try {
-        session.startTransaction(options)
+        MongoFailure.driverCall(session.startTransaction(options))
         val answer = work(open)
+        open.check()
         if (open.wrote) { open.expire(); open.fence() }
         answer
       } catch { case NonFatal(error) =>
@@ -143,7 +147,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
       // A unit that wrote nothing has nothing to commit: its transaction is ended, and no head moves.
       if (open.wrote) commit(session, open) else abort(session)
       answer
-    } finally if (!unsettled.contains(session)) session.close()
+    } finally if (!unsettled.contains(session)) MongoFailure.driverCall(session.close())
   }
 
   /** Ends the unit's transaction without a commit, as far as the server can be told: the driver answers nothing where
@@ -188,7 +192,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     writers.drain(patience)
     readers.drain(patience)
     settle()
-    client.close()
+    MongoFailure.driverCall(client.close())
   }
 }
 
@@ -218,20 +222,28 @@ object MongoStore {
     * `IllegalArgumentException` for an endpoint or limits that no store can have, `credential-file` for a password
     * file that cannot be read. */
   def open(endpoint: MongoEndpoint, limits: MongoLimits, application: String): MongoStore = {
-    endpoint.validate()
+    val connection = endpoint.checkedConnectionString()
     limits.validate()
-    val settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(endpoint.uri)).applicationName(application)
-      .applyToSocketSettings { socket => socket.connectTimeout(limits.connect.toMillis, TimeUnit.MILLISECONDS).readTimeout((limits.statement + limits.answerMargin).toMillis, TimeUnit.MILLISECONDS); () }
-      .applyToClusterSettings { cluster => cluster.serverSelectionTimeout(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
-      // A connection for the writer, each reader and each direct call, and none that waits for one beyond the selection bound.
-      .applyToConnectionPoolSettings { pool => pool.maxSize(limits.readers.maxActive + 2).maxWaitTime(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
-      .readPreference(ReadPreference.primary()).readConcern(ReadConcern.MAJORITY).writeConcern(Durable).retryWrites(true).retryReads(true)
-    endpoint.login.foreach { who =>
-      val password = endpoint.password(who)
-      try settings.credential(MongoCredential.createScramSha256Credential(who.user, who.source, password)) finally java.util.Arrays.fill(password, '\u0000')
+    val settings = try {
+      val builder = MongoClientSettings.builder().applyConnectionString(connection).applicationName(application)
+        .applyToSocketSettings { socket => socket.connectTimeout(limits.connect.toMillis, TimeUnit.MILLISECONDS).readTimeout((limits.statement + limits.answerMargin).toMillis, TimeUnit.MILLISECONDS); () }
+        .applyToClusterSettings { cluster => cluster.serverSelectionTimeout(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
+        // A connection for the writer, each reader and each direct call, and none that waits for one beyond the selection bound.
+        .applyToConnectionPoolSettings { pool => pool.maxSize(limits.readers.maxActive + 2).maxWaitTime(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
+        .readPreference(ReadPreference.primary()).readConcern(ReadConcern.MAJORITY).writeConcern(Durable).retryWrites(true).retryReads(true)
+      endpoint.login.foreach { who =>
+        val password = endpoint.password(who)
+        try builder.credential(MongoCredential.createScramSha256Credential(who.user, who.source, password)) finally java.util.Arrays.fill(password, '\u0000')
+      }
+      builder.build()
+    } catch {
+      case failure: RuntimeFailure => throw failure
+      case NonFatal(_) => throw new IllegalArgumentException("invalid MongoDB client settings")
     }
-    val client = MongoClients.create(settings.build())
-    new MongoStore(client, client.getDatabase(endpoint.database), limits)
+    MongoFailure.driverCall {
+      val client = MongoClients.create(settings)
+      new MongoStore(client, client.getDatabase(endpoint.database), limits)
+    }
   }
   def resource(endpoint: MongoEndpoint, limits: MongoLimits, application: String): Resource[IO, MongoStore] =
     Resource.make(IO.blocking(open(endpoint, limits, application)))(store => IO.blocking(store.close()))
@@ -261,7 +273,9 @@ final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase)
   /** Whether [[prepare]] has laid the database out. */
   def prepared: Boolean = call(collection(MongoStore.StoreCollection).find(Filters.eq("_id", MongoStore.HeadId)).first() != null)
   /** The collection `name` with `indexes`, made where they are missing. An index of one of the names that exists
-    * with other keys or another uniqueness is refused by the server (`store-fault`), never replaced.
+    * with other keys or another uniqueness is refused by the server (`store-fault`), never replaced. Only ascending
+    * and descending field indexes on non-positional paths, including compound and multikey indexes, are supported.
+    * Other kinds and paths with a numeric component are refused before any part of the layout is installed.
     *
     * A collection that exists with a collation of its own is refused, `store-layout`, and no index of it is made:
     * every store on this runtime compares its keys as their bytes, which is the server's simple collation, and under
@@ -270,10 +284,15 @@ final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase)
     * exists with other options than these statements give one, and not of one that a store made: such a collection
     * costs no statement more. */
   def ensure(name: String, indexes: Seq[Index]): Unit = call {
+    val models = indexes.iterator.map { index =>
+      val keys = index.keys.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
+      IndexEntries.requireSupported(keys)
+      new IndexModel(keys, new com.mongodb.client.model.IndexOptions().name(index.name).unique(index.unique))
+    }.toVector
     try database.createCollection(name) catch { case exists: MongoCommandException if exists.getErrorCode == Direct.NamespaceExists =>
       if (collated(name)) throw MongoFailure(MongoFailure.Kind.Layout, None, Some(new IllegalStateException(s"the collection $name was made with a collation of its own")))
     }
-    if (indexes.nonEmpty) collection(name).createIndexes(indexes.map(index => new IndexModel(index.keys, new com.mongodb.client.model.IndexOptions().name(index.name).unique(index.unique))).asJava)
+    if (models.nonEmpty) collection(name).createIndexes(models.asJava)
     ()
   }
   /** Whether the collection `name` exists with a collation of its own, as the server lists its options. */

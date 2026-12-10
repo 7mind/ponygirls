@@ -15,6 +15,7 @@ import scala.concurrent.duration.*
 abstract class IndexingPreferenceGateTest extends BackendSuite {
   import ControlledFixtures.*
   import IndexingChoice.*
+  protected def chunksPerCandidate: Int
   /** The account-controlled index of a fixture's namespace; `db.index` is the same rows without account control. */
   protected final class Controlled(val db: IndexFixture,val policy: IndexingPolicy) {
     val owner=s"${db.namespace}\u0000/α"
@@ -288,7 +289,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
   claimCase("Blackbox-GoodCommunication: opt-out gates the hybrid candidate windows before ranking") {
     val f=controlled(Some(gateProfile))
     def leaning(offset: Double): List[Double] = vector.take(1)++List(offset)++List.fill(GateDimensions-2)(0.0)
-    val exclusions=(1 to (GateWindow*CandidatePolicy.annChunksPerCandidate+1)).map(i => f.projected(s"excluded-$i","alpha alpha alpha alpha nearest"))
+    val exclusions=(1 to (GateWindow*chunksPerCandidate+1)).map(i => f.projected(s"excluded-$i","alpha alpha alpha alpha nearest"))
     val expected=(1 to GateWindow).map(i => f.projected(s"allowed-$i","alpha permitted").copy(owners=Set(f.editor)))
     val ordinal=(exclusions++expected).map(_.id).zipWithIndex.toMap
     (exclusions++expected).foreach(f.put)

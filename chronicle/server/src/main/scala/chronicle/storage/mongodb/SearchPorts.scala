@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{ActivityClaimOrderView, Check, CorpusExpressionHintIndex, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
+import chronicle.{ActivityClaimOrderView, Check, CorpusExpressionHintIndex, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, IndexPolicy, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
   SessionScope, SessionScopePolicy, TagSearchPolicy, TagSearchQuery, TextFold}
 import chronicle.api.{Facet, FacetsResult, SearchCountScope, SearchFilter, SearchHit, SearchMode, SearchQuery, SearchResult}
 import io.circe.Json
@@ -107,10 +107,8 @@ private[mongodb] object SearchPages {
   * concern writes, and it keeps no collection of its own: it reads what a publication's units wrote
   * ([[SearchStatements]]).
   *
-  * '''The corpus''' is the published sources of the owners whose sessions the reader may read ([[Users.readable]]:
-  * an enabled user its own) while the owners' indexing is on (every owner's is the configuration's on this storage).
-  * A reader that is no enabled user, and any reader while indexing is off, has an empty corpus and is answered as an
-  * empty corpus is.
+  * A read considers the published sources of owners the reader may read ([[Users.readable]]) whose indexing is on.
+  * Without any such owners the corpus is empty.
   *
   * '''The order of a read's refusals''' is the port's: a query's bounds; for a semantic leg, a reader that is no
   * enabled user (`unauthorized`), a target that is no profile of this deployment and a publication of the corpus of
@@ -146,28 +144,35 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
   /** The reader as a read finds it.
     *
     * @param readable the owners whose sessions the reader may read ([[Users.readable]]): none for a reader that is no
-    *                 enabled user. Sharing would add to them there and nowhere else */
-  private final case class Reader(id: String, readable: Vector[String]) {
+    *                 enabled user */
+  private final case class Reader(id: String, readable: Vector[String], eligibility: Map[String, Indexing]) {
     def enabled: Boolean = readable.nonEmpty
     /** The owners whose sessions the reader's corpus holds: those it may read, while their indexing is on. */
-    def owners: Vector[String] = if (ownersIndexing.allowed) readable else Vector.empty
+    def owners: Vector[String] = readable.filter(eligibility(_).allowed)
     /** Whether the reader has a corpus at all. */
     def reads: Boolean = owners.nonEmpty
   }
-  private def reader(unit: ReadUnit, id: String, within: Option[FiniteDuration]): Reader = Reader(id, Users.readable(unit, id, within))
+  private def reader(unit: ReadUnit, id: String, within: Option[FiniteDuration]): Reader = {
+    val readable = Users.readable(unit, id, within)
+    Reader(id, readable, readable.iterator.map(owner => owner -> ownerIndexing(unit, owner, within)).toMap)
+  }
   private def refusal(check: => Unit): Option[DomainError] = try { check; None } catch { case refused: DomainError => Some(refused) }
   private def current(facts: Facts): Unit = Check(facts.stale == 0L, "unavailable", "a visible publication is not in the current passage format")
-  /** What a semantic leg refuses of the reader and of the corpus as a whole (`IndexProfiles.semantic`): a reader
-    * that is no enabled user; a target that is no profile of this deployment; and, of what the reader's corpus
-    * holds, the reader's target, where the reader has a source, or the profile of a publication that is not of the
-    * configured embedding space. */
+  /** Check the unscoped, index-eligible corpus, including sources that have no publication yet. */
   private def semantic(unit: ReadUnit, of: Reader, within: Option[FiniteDuration]): Unit = {
     Check(of.enabled, "unauthorized", "owner disabled")
     if (of.reads) {
-      val target = Targets.get(unit, of.id, within).map(_.profile)
-      Check(target.exists(executable.knownProfiles), "unavailable", "index profile has no verified descriptor")
+      val ownIndexing = of.eligibility(of.id).allowed
+      val target = Option.when(ownIndexing)(Targets.get(unit, of.id, within).map(_.profile)).flatten
+      val policies = IndexPolicy.values.iterator.map(_.toString).toSet
+      def registered(profile: String): Boolean = Registry.get(unit, profile, within).exists(row => policies(row.policy))
+      Check(!ownIndexing || target.exists(profile => executable.knownProfiles(profile) && registered(profile)), "unavailable", "index profile has no verified descriptor")
       val facts = SearchStatements.facts(of.owners).in(unit, within)
-      Check(facts.profiles.forall(compatible) && (target.exists(compatible) || !SearchStatements.owning(Vector(of.id)).in(unit, within)), "unavailable",
+      val unknown = of.owners.filterNot(_ == of.id).filterNot { owner =>
+        Targets.get(unit, owner, within).exists(target => registered(target.profile))
+      }
+      val suspect = if (ownIndexing && !target.exists(compatible)) of.id +: unknown else unknown
+      Check(facts.profiles.forall(compatible) && (suspect.isEmpty || !SearchStatements.owning(suspect).in(unit, within)), "unavailable",
         "visible publications or owner targets have an unknown or incompatible embedding profile")
     }
   }
@@ -179,8 +184,14 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     if (!of.enabled) Vector.empty else {
       val named = Sources.all(unit, scope.sessionIds.distinct, within).values.filter(source => !source.tombstone && of.readable.contains(source.owner)).map(_.id)
       val producers = scope.producerSessionIds.distinct
-      val carrying = if (producers.isEmpty) Vector.empty else SearchStatements.carrying(of.readable, producers, SessionScopePolicy.resolutionRows).in(unit, within)
-      val sessions = (named ++ carrying.groupMap(_._1)(_._2).values.flatMap(sources => SessionScopePolicy.named(of.id, sources.toList)).map(_.id)).toVector.distinct
+      val own = if (producers.isEmpty) Vector.empty else SearchStatements.carrying(Vector(of.id), producers, SessionScopePolicy.resolutionRows).in(unit, within)
+      SessionScopePolicy.bounded(own.size)
+      val shadowed = own.iterator.map(_._1).toSet
+      val unowned = producers.filterNot(shadowed)
+      val shared = of.readable.filterNot(_ == of.id)
+      val carrying = if (unowned.isEmpty || shared.isEmpty) Vector.empty else
+        SearchStatements.carrying(shared, unowned, SessionScopePolicy.resolutionRows - own.size).in(unit, within)
+      val sessions = (named ++ (own ++ carrying).map(_._2.id)).toVector.distinct
       SessionScopePolicy.bounded(sessions.size)
       sessions
     }
@@ -216,9 +227,9 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     val viewed = page.hits.map { hit =>
       val publication = hit.publication
       val source = sources.get(publication.source).filter(source => !source.tombstone && of.owners.contains(source.owner) &&
-        Reads.published(source, ownersIndexing).exists(published => published.generation == publication.generation && published.revision == publication.revision))
+        Reads.published(source, of.eligibility(source.owner)).exists(published => published.generation == publication.generation && published.revision == publication.revision))
         .getOrElse(throw DomainError("projection", "search session projection missing"))
-      budget.admit(Reads.viewCharge(source, ownersIndexing))
+      budget.admit(Reads.viewCharge(source, of.eligibility(source.owner)))
       Check(!publication.retired, "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
       Check(publication.current, "unavailable", "indexed content view is not in the current passage format")
       hit -> source
@@ -240,7 +251,7 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
         val publication = hit.publication
         val stored = revisions.getOrElse(publication.source -> publication.revision, throw DomainError("projection", "search session projection missing")).request
         val chunk = chunks.getOrElse(hit.key, throw DomainError("projection", "search chunk projection missing"))
-        SearchHit(Reads.info(source, publication.view, stored, ownersIndexing), List(chunk.copy(score = hit.score)), hit.score)
+        SearchHit(Reads.info(source, publication.view, stored, of.eligibility(source.owner)), List(chunk.copy(score = hit.score)), hit.score)
       }
     }
     val leg = mode != SearchMode.Lexical

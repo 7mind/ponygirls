@@ -2,7 +2,8 @@ package chronicle
 import chronicle.api.*
 import java.util.UUID
 import java.sql.{Connection,ResultSet}
-import ponygirls.retrieval.{CandidatePolicy,CandidateSql,Vectors}
+import ponygirls.retrieval.{CandidatePolicy,Vectors}
+import ponygirls.retrieval.postgres.{CandidateSql,PostgresCandidatePolicy}
 
 /** Search over what is published: ranked hits, facet counts and the tag catalog. Every read guarantees, whatever its
   * backend:
@@ -188,9 +189,9 @@ final case class EmbeddingProgress(embedded: Long,pending: Long,waiting: Long)
 object SearchPolicy {
   val maxDimensions = Vectors.maxDimensions
   val candidatesPerLeg = CandidatePolicy.candidatesPerLeg
-  val efSearch = CandidatePolicy.efSearch
-  val maxScanTuples = CandidatePolicy.maxScanTuples
-  val scanMemoryMultiplier = CandidatePolicy.scanMemoryMultiplier
+  val efSearch = PostgresCandidatePolicy.efSearch
+  val maxScanTuples = PostgresCandidatePolicy.maxScanTuples
+  val scanMemoryMultiplier = PostgresCandidatePolicy.scanMemoryMultiplier
   val reciprocalRankConstant = CandidatePolicy.reciprocalRankConstant
   val facetValuesPerField = 100
   val facetFields = 3

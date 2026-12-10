@@ -2,10 +2,13 @@ package manure
 
 import io.circe.{Json, HCursor}
 import java.net.{InetAddress, URI}
-import java.nio.file.{Files, Path}
+import java.nio.file.Path
 import ponygirls.auth.IndexingPolicy
+import ponygirls.clickhouse.Endpoint
+import ponygirls.mongodb.{MongoEndpoint, MongoLogin}
 import ponygirls.retrieval.{EmbeddingManifest, EmbeddingSpace, EmbeddingTransport, HttpEmbeddingService}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
+import ponygirls.storage.{Files as PayloadFiles,Store}
 import scala.concurrent.duration.*
 
 final case class ApiOrigin(value: String, scheme: String, host: String, port: Int):
@@ -101,19 +104,67 @@ object AccountsConfig:
   val defaultSignup: AccountSignupConfig = AccountSignupConfig(false,true,defaultMaxUsers)
   val defaultEnrollment: AccountEnrollmentConfig = AccountEnrollmentConfig(false,defaultEnrollmentTtlSeconds)
 
+/** The store selected by `storage`. PostgreSQL uses the existing `database` section; memory has no section. */
+enum StoreConfig:
+  case Postgresql
+  case ClickHouse(endpoint: Endpoint, startWait: FiniteDuration)
+  case Mongo(endpoint: MongoEndpoint, startWait: FiniteDuration)
+  case Memory
+
+  private[manure] def validate(): Unit =
+    def waitBound(wait: FiniteDuration): Unit =
+      Require(wait >= DatabaseWait.minimumBound && wait <= DatabaseWait.maximumBound, "bad-envelope")
+    this match
+      case ClickHouse(endpoint,wait) =>
+        Require(endpoint.uri.getPort != 0 && endpoint.uri.getPort <= 65535, "bad-envelope")
+        try endpoint.validate() catch case _: IllegalArgumentException => throw DomainError("bad-envelope")
+        waitBound(wait)
+      case Mongo(endpoint,wait) =>
+        // Parsing an SRV URI in the driver would resolve DNS TXT records. Validate direct replica-set URIs offline.
+        Require(endpoint.uri.startsWith("mongodb://") && endpoint.login.forall(_.passwordFile.isAbsolute), "bad-envelope")
+        try endpoint.validate() catch case _: IllegalArgumentException => throw DomainError("bad-envelope")
+        waitBound(wait)
+      case Postgresql | Memory => ()
+
+/** Fixed configuration diagnostics: only names of known members and adapters, never values from the input. */
+private[manure] enum FilesConfigurationFailure(val detail: String) extends RuntimeException(detail):
+  case DirectoryOnly(member: DirectorySetting) extends FilesConfigurationFailure(s"files: store does not accept ${member.key}")
+  case MongoNotBuilt extends FilesConfigurationFailure("files: store payloads in MongoDB are not built yet")
+
+private[manure] enum DirectorySetting(val key: String):
+  case DataDir extends DirectorySetting("data_dir")
+  case RootBinding extends DirectorySetting("root_binding")
+  case RootAuthority extends DirectorySetting("root_authority")
+  case MigrationReceipt extends DirectorySetting("migration_receipt_dir")
+  case MigrationBytes extends DirectorySetting("migration_manifest_max_bytes")
+  case MigrationEntries extends DirectorySetting("migration_manifest_max_entries")
+  case NativeMode extends DirectorySetting("native_mode")
+  case PosixLibrary extends DirectorySetting("posix_library")
+
 final case class Config(
-  listenAddress: String, port: Int, dataDir: Path, apiOrigin: ApiOrigin, contentMode: String,
+  listenAddress: String, port: Int, payloadDirectory: Option[Path], apiOrigin: ApiOrigin, contentMode: String,
   contentSuffix: String, loopbackDev: Boolean, allowInsecureHttp: Boolean,
   allowedApiOrigins: Vector[ApiOrigin], trustedProxies: Vector[Network], users: Vector[UserConfig],
   limits: Limits, database: JdbcConfig, databaseStartWait: FiniteDuration, databasePool: JdbcPoolSizing, nativeMode: String, posixLibrary: Option[String],
   dashboardDir: Option[Path], unlockShellDir: Option[Path], maxConnections: Int,
   requestTimeout: FiniteDuration, sweepInterval: FiniteDuration, rateMapMaxEntries: Int,
   rateLimitPerMinute: Int, unlockRatePerMinute: Int, loginRatePerMinutePerIp: Int, embedding: Option[EmbeddingSettings], migrationReceiptDir: Option[Path], migrationManifestMaxBytes: Int, migrationManifestMaxEntries: Int, rootAuthority: Option[KubernetesRootConfig], viewerDir: Option[Path], rootBinding: RootBindingMode,
-  accounts: Option[AccountsConfig], indexingPolicy: IndexingPolicy
+  accounts: Option[AccountsConfig], indexingPolicy: IndexingPolicy, store: StoreConfig, files: PayloadFiles.AxisChoiceDef
 ):
+  /** The root used by filesystem operations only. Store-backed deployments have no payload path. */
+  def dataDir: Path = payloadDirectory.getOrElse(throw DomainError("payload-directory-required"))
   def origins: Vector[ApiOrigin] = apiOrigin +: allowedApiOrigins
   def validate(): Unit =
-    Require(listenAddress.nonEmpty && port >= 0 && port <= 65535 && dataDir.isAbsolute &&
+    if files == PayloadFiles.InStore then
+      import DirectorySetting.*
+      Vector(DataDir -> payloadDirectory.nonEmpty, RootBinding -> (rootBinding != RootBindingMode.Strict),
+        RootAuthority -> rootAuthority.nonEmpty, MigrationReceipt -> migrationReceiptDir.nonEmpty,
+        MigrationBytes -> (migrationManifestMaxBytes != Config.defaultMigrationBytes),
+        MigrationEntries -> (migrationManifestMaxEntries != Config.defaultMigrationEntries),
+        NativeMode -> (nativeMode != Config.defaultNativeMode), PosixLibrary -> posixLibrary.nonEmpty)
+        .collectFirst { case (member,true) => member }.foreach(member => throw FilesConfigurationFailure.DirectoryOnly(member))
+    Require(listenAddress.nonEmpty && port >= 0 && port <= 65535 &&
+      (files == PayloadFiles.InStore || payloadDirectory.exists(_.isAbsolute)) &&
       Set("path","subdomain")(contentMode) && Set("linked","shared")(nativeMode) &&
       (nativeMode != "shared" || posixLibrary.exists(p => Path.of(p).isAbsolute)) &&
       maxConnections > 0 && requestTimeout > Duration.Zero && sweepInterval > Duration.Zero &&
@@ -134,7 +185,13 @@ final case class Config(
       val writable=Vector(dataDir.normalize()) ++ migrationReceiptDir.map(_.normalize())
       Require(Vector(settings.caFile,settings.tokenFile,settings.podUidFile).forall(path => !writable.exists(path.startsWith)),"config")
     }
-    database.validate(); embedding.foreach(_.validate())
+    database.validate(); store.validate(); embedding.foreach(_.validate())
+    store match
+      case _: StoreConfig.ClickHouse => limits.within(UnitBound.Engine)
+      case _: StoreConfig.Mongo =>
+        Require(limits.receiptsPerArtifact <= manure.storage.mongodb.MongoStorage.uploadReceiptCapacity,"mongo-upload-capacity")
+      case StoreConfig.Memory => Require(rootAuthority.isEmpty,"memory-root-authority-unsupported")
+      case StoreConfig.Postgresql => ()
     migrationReceiptDir.foreach(p => Require(p.isAbsolute && dataDir == p.resolve("data"), "bad-envelope"))
   def contentMount(id: String): String = if contentMode == "path" then "/view/" + id else ""
   def contentUrl(id: String,origin: ApiOrigin): String =
@@ -146,6 +203,10 @@ final case class Config(
       origin.scheme + "://" + id + "." + suffix + portText
 
 object Config:
+  private val defaultFiles = PayloadFiles.Filesystem
+  private val defaultNativeMode = "linked"
+  private val defaultMigrationBytes = 67108864
+  private val defaultMigrationEntries = 1000000
   private def field[A: io.circe.Decoder](c: HCursor,key: String): A = c.get[A](key).getOrElse(throw DomainError("bad-envelope"))
   private def default[A: io.circe.Decoder](c: HCursor,key: String,value: A): A =
     if c.downField(key).focus.isEmpty then value else field[A](c,key)
@@ -170,11 +231,57 @@ object Config:
         },
         default(a,"issuer",AccountsConfig.defaultIssuer(origin)),default(a,"reserved_usernames",Vector.empty[String])))
     }
+  /** The required legacy fields have inert values when another store is selected and no `database` was supplied. */
+  private val unusedDatabase = JdbcConfig("jdbc:postgresql://localhost:1/unused", "unused", Path.of("/dev/null"),
+    JdbcLimits(1,0,1.second,1.second,1.second,1.second,1.second,1.second))
+
+  private def readStartWait(c: HCursor): FiniteDuration =
+    DatabaseWait.startWait(default(c,"startWaitMs",DatabaseWait.defaultBound.toMillis)).getOrElse(throw DomainError("bad-envelope"))
+
+  private def postgresql(d: HCursor): (JdbcConfig, FiniteDuration, JdbcPoolSizing) =
+    // Historically accepted extra keys and null pool keys. Do not apply the closed key sets of the new sections here.
+    val b = d.downField("limits").success.getOrElse(throw DomainError("bad-envelope"))
+    val database = JdbcConfig(field(d,"jdbcUrl"),field(d,"user"),Path.of(field[String](d,"passwordFile")),JdbcLimits(
+      field(b,"maxConnections"),field(b,"maxQueued"),field[Long](b,"queueTimeoutMs").millis,
+      field[Long](b,"connectTimeoutMs").millis,field[Long](b,"statementTimeoutMs").millis,
+      field[Long](b,"lockTimeoutMs").millis,field[Long](b,"idleTransactionTimeoutMs").millis,field[Long](b,"socketTimeoutMs").millis))
+    val startWait = readStartWait(b)
+    def poolKey(key: String): Option[Int] = b.get[Option[Int]](key).getOrElse(throw DomainError("bad-envelope"))
+    val pool = JdbcPoolSizing.partitioned(database.limits,poolKey("requestConnections"),poolKey("backgroundConnections"),0).getOrElse(throw DomainError("bad-envelope"))
+    (database,startWait,pool)
+
+  /** A closed-key-set object. A present null, unlike absence, is invalid. */
+  private def storeSection[A](c: HCursor,key: String,keys: Set[String])(read: HCursor => A): Option[A] =
+    c.downField(key).focus.map { json =>
+      val s = json.hcursor
+      Require(s.keys.exists(_.forall(keys)), "bad-envelope")
+      read(s)
+    }
+
+  private def clickhouse(c: HCursor): Option[StoreConfig.ClickHouse] =
+    storeSection(c,"clickhouse",Set("url","database","user","passwordFile","startWaitMs")) { h =>
+      val uri = try URI.create(field[String](h,"url")) catch case _: IllegalArgumentException => throw DomainError("bad-envelope")
+      val passwordFile = h.downField("passwordFile").focus.map(_ => Path.of(field[String](h,"passwordFile")))
+      StoreConfig.ClickHouse(Endpoint(uri,field(h,"database"),field(h,"user"),passwordFile),readStartWait(h))
+    }
+
+  private def mongodb(c: HCursor): Option[StoreConfig.Mongo] =
+    storeSection(c,"mongodb",Set("uri","database","login","startWaitMs")) { m =>
+      val login = storeSection(m,"login",Set("user","passwordFile","source")) { who =>
+        MongoLogin(field(who,"user"),Path.of(field[String](who,"passwordFile")),field(who,"source"))
+      }
+      StoreConfig.Mongo(MongoEndpoint(field(m,"uri"),field(m,"database"),login),readStartWait(m))
+    }
+
   def load(path: Path): Config =
     val source = ponygirls.runtime.BoundedSecretFile.read(path.toAbsolutePath,1048576)
     val c = CurrentWire.parse(source).hcursor
-    val known = Set("listen_address","port","data_dir","api_origin","content_mode","content_suffix","loopback_dev","allow_insecure_http","allowed_api_origins","trusted_proxies","users","database","native_mode","posix_library","dashboard_dir","unlock_shell_dir","viewer_dir","storage_quota_bytes","chunk_bytes","max_file_bytes","max_artifact_bytes","max_files_per_artifact","max_request_body_bytes","max_list_limit","max_connections","request_timeout_s","max_sessions_per_user","max_sessions_global","max_grants_per_artifact","rate_map_max_entries","rate_limit_per_min","unlock_rate_per_min","login_rate_per_min_per_ip","sweep_interval_s","incomplete_session_ttl_s","grant_ttl_s","one_time_grant_ttl_s","embedding","migration_receipt_dir","migration_manifest_max_bytes","migration_manifest_max_entries","root_authority","root_binding","accounts","indexing")
+    val known = Set("listen_address","port","data_dir","api_origin","content_mode","content_suffix","loopback_dev","allow_insecure_http","allowed_api_origins","trusted_proxies","users","storage","files","database","clickhouse","mongodb","native_mode","posix_library","dashboard_dir","unlock_shell_dir","viewer_dir","storage_quota_bytes","chunk_bytes","max_file_bytes","max_artifact_bytes","max_files_per_artifact","max_request_body_bytes","max_list_limit","max_connections","request_timeout_s","max_sessions_per_user","max_sessions_global","max_grants_per_artifact","rate_map_max_entries","rate_limit_per_min","unlock_rate_per_min","login_rate_per_min_per_ip","sweep_interval_s","incomplete_session_ttl_s","grant_ttl_s","one_time_grant_ttl_s","embedding","migration_receipt_dir","migration_manifest_max_bytes","migration_manifest_max_entries","root_authority","root_binding","accounts","indexing")
     Require(c.keys.exists(_.forall(known)), "bad-envelope")
+    val files = PayloadFiles.choice(default(c,"files",PayloadFiles.word(defaultFiles))).getOrElse(throw DomainError("bad-envelope"))
+    if files == PayloadFiles.InStore then
+      DirectorySetting.values.find(member => c.downField(member.key).focus.nonEmpty)
+        .foreach(member => throw FilesConfigurationFailure.DirectoryOnly(member))
     val users = field[Vector[Json]](c,"users").map { j =>
       val u = j.hcursor
       Require(u.keys.exists(_.forall(Set("id","type","tokens","displayName","enabled","login","passwordHashFile","admin"))), "bad-envelope")
@@ -190,15 +297,21 @@ object Config:
       default(c,"max_request_body_bytes",4194304),default(c,"max_list_limit",200),default(c,"max_sessions_per_user",10),
       default(c,"max_sessions_global",1000),default(c,"max_grants_per_artifact",10000),default(c,"incomplete_session_ttl_s",86400L),
       default(c,"grant_ttl_s",86400L),default(c,"one_time_grant_ttl_s",60L))
-    val d = c.downField("database").success.getOrElse(throw DomainError("bad-envelope"))
-    val b = d.downField("limits").success.getOrElse(throw DomainError("bad-envelope"))
-    val database = JdbcConfig(field(d,"jdbcUrl"),field(d,"user"),Path.of(field[String](d,"passwordFile")),JdbcLimits(
-      field(b,"maxConnections"),field(b,"maxQueued"),field[Long](b,"queueTimeoutMs").millis,
-      field[Long](b,"connectTimeoutMs").millis,field[Long](b,"statementTimeoutMs").millis,
-      field[Long](b,"lockTimeoutMs").millis,field[Long](b,"idleTransactionTimeoutMs").millis,field[Long](b,"socketTimeoutMs").millis))
-    val startWait = DatabaseWait.startWait(default(b,"startWaitMs",DatabaseWait.defaultBound.toMillis)).getOrElse(throw DomainError("bad-envelope"))
-    def poolKey(key: String): Option[Int] = b.get[Option[Int]](key).getOrElse(throw DomainError("bad-envelope"))
-    val pool = JdbcPoolSizing.partitioned(database.limits,poolKey("requestConnections"),poolKey("backgroundConnections"),0).getOrElse(throw DomainError("bad-envelope"))
+    val storage = Store.choice(default(c,"storage",Store.word(Store.Postgres))).getOrElse(throw DomainError("bad-envelope"))
+    val pg = c.downField("database").focus.map(json => postgresql(json.hcursor))
+    val ch = clickhouse(c)
+    val mongo = mongodb(c)
+    val store: StoreConfig = storage match
+      case Store.Postgres =>
+        Require(pg.nonEmpty,"bad-envelope")
+        StoreConfig.Postgresql
+      case Store.ClickHouse => ch.getOrElse(throw DomainError("bad-envelope"))
+      case Store.Mongo => mongo.getOrElse(throw DomainError("bad-envelope"))
+      case Store.Memory => StoreConfig.Memory
+    // Like Blabber, validate every section present, not just the one that will be opened.
+    ch.filterNot(_ == store).foreach(_.validate())
+    mongo.filterNot(_ == store).foreach(_.validate())
+    val (database,startWait,pool) = pg.getOrElse((unusedDatabase,DatabaseWait.defaultBound,JdbcPoolSizing.compatible(unusedDatabase.limits)))
     val embedding = c.get[Option[Json]]("embedding").getOrElse(throw DomainError("bad-envelope")).map { value =>
       Require(value.isObject, "bad-envelope")
       val e = value.hcursor
@@ -215,13 +328,14 @@ object Config:
     }
     val apiOrigin = ApiOrigin.parse(field(c,"api_origin"))
     val indexingPolicy = IndexingPolicy.decode(c).getOrElse(throw DomainError("bad-envelope"))
-    val config = Config(default(c,"listen_address","127.0.0.1"),default(c,"port",47329),Path.of(field[String](c,"data_dir")),
+    val payloadDirectory = Option.when(files == PayloadFiles.Filesystem)(Path.of(field[String](c,"data_dir")))
+    val config = Config(default(c,"listen_address","127.0.0.1"),default(c,"port",47329),payloadDirectory,
       apiOrigin,default(c,"content_mode","subdomain"),default(c,"content_suffix",""),default(c,"loopback_dev",false),
       default(c,"allow_insecure_http",false),default(c,"allowed_api_origins",Vector.empty[String]).map(ApiOrigin.parse),
       default(c,"trusted_proxies",Vector("127.0.0.1/32","::1/128")).map(Network.apply),users,l,database,startWait,pool,
-      default(c,"native_mode","linked"),c.get[Option[String]]("posix_library").getOrElse(throw DomainError("bad-envelope")),
+      default(c,"native_mode",defaultNativeMode),c.get[Option[String]]("posix_library").getOrElse(throw DomainError("bad-envelope")),
       shell(c,"dashboard_dir"),shell(c,"unlock_shell_dir"),default(c,"max_connections",128),default[Long](c,"request_timeout_s",30L).seconds,
       default[Long](c,"sweep_interval_s",300L).seconds,default(c,"rate_map_max_entries",4096),default(c,"rate_limit_per_min",600),
-      default(c,"unlock_rate_per_min",10),default(c,"login_rate_per_min_per_ip",10),embedding,c.get[Option[String]]("migration_receipt_dir").getOrElse(throw DomainError("bad-envelope")).map(Path.of(_)),default(c,"migration_manifest_max_bytes",67108864),default(c,"migration_manifest_max_entries",1000000),c.get[Option[Json]]("root_authority").getOrElse(throw DomainError("bad-envelope")).map(KubernetesRootConfig.parse),shell(c,"viewer_dir"),c.downField("root_binding").focus.map(RootBindingMode.parse).getOrElse(RootBindingMode.Strict),
-      accounts(c,apiOrigin),indexingPolicy)
+      default(c,"unlock_rate_per_min",10),default(c,"login_rate_per_min_per_ip",10),embedding,c.get[Option[String]]("migration_receipt_dir").getOrElse(throw DomainError("bad-envelope")).map(Path.of(_)),default(c,"migration_manifest_max_bytes",defaultMigrationBytes),default(c,"migration_manifest_max_entries",defaultMigrationEntries),c.get[Option[Json]]("root_authority").getOrElse(throw DomainError("bad-envelope")).map(KubernetesRootConfig.parse),shell(c,"viewer_dir"),c.downField("root_binding").focus.map(RootBindingMode.parse).getOrElse(RootBindingMode.Strict),
+      accounts(c,apiOrigin),indexingPolicy,store,files)
     config.validate(); config

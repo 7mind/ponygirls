@@ -4,12 +4,14 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.*
 
 class MemoryAuthorizedCandidateTest extends AuthorizedCandidateTest with OnMemory {
+  protected def chunksPerCandidate: Int = 4
   // The in-memory index has no rows a case can read beside the port.
   protected def parkedHeads(namespace: String): Option[Set[String]] = None
 }
 /** Beside the dual cases, what only PostgreSQL has: the adapter's default window, and a second reader of the window
   * cases, the approximate (HNSW) index, whose use the query plan shows. */
 class PostgresAuthorizedCandidateTest extends AuthorizedCandidateTest with OnPostgres {
+  protected def chunksPerCandidate: Int = PostgresCandidatePolicy.annChunksPerCandidate
   import ControlledFixtures.*
   private val ProductionCandidatesPerLeg = 1000
   protected def parkedHeads(namespace: String): Option[Set[String]] =

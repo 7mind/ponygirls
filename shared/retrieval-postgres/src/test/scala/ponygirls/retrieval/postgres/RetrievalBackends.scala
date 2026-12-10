@@ -24,7 +24,7 @@ private[postgres] object PostgresBackend extends Backend {
   })
   def store(index: PostgresRetrieval): RetrievalStore = store(index,_ => ())
   def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore = {
-    val index=new PostgresRetrieval(namespace,profile,candidatesPerLeg,SemanticScan.Adaptive(CandidatePolicy.exactScanChunks),policy.map(service -> _))
+    val index=new PostgresRetrieval(namespace,profile,candidatesPerLeg,SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks),policy.map(service -> _))
     tx(index.initialize)
     store(index)
   }
@@ -34,7 +34,7 @@ private[postgres] object PostgresBackend extends Backend {
   }
   /** The adapter itself over the rows of `namespace`, as `index` makes it, without its tables' initialization. */
   def adapter(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy]): PostgresRetrieval =
-    new PostgresRetrieval(namespace,profile,CandidatePolicy.candidatesPerLeg,SemanticScan.Adaptive(CandidatePolicy.exactScanChunks),policy.map(service -> _))
+    new PostgresRetrieval(namespace,profile,CandidatePolicy.candidatesPerLeg,SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks),policy.map(service -> _))
   def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe =
     adapter(namespace,profile,policy).probe(transactions,clock,deadline)
   /** The rows of the namespace in every table of the library, read from the catalogue ([[SchemaSnapshot]]). */
@@ -48,7 +48,7 @@ private[postgres] trait OnPostgres extends BackendSuite {
 }
 /** For PostgreSQL-only cases: the adapter itself and its connections, beside the store the dual cases use. */
 private[postgres] final class PgFixture(val profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int) {
-  def this(profile: Option[RetrievalProfile],candidatesPerLeg: Int) = this(profile,candidatesPerLeg,CandidatePolicy.exactScanChunks)
+  def this(profile: Option[RetrievalProfile],candidatesPerLeg: Int) = this(profile,candidatesPerLeg,PostgresCandidatePolicy.exactScanChunks)
   def this(profile: Option[RetrievalProfile]) = this(profile,CandidatePolicy.candidatesPerLeg)
   val index=new PostgresRetrieval("controlled-"+UUID.randomUUID().toString,profile,candidatesPerLeg,exactScanChunks)
   def url: String = PostgresBackend.url

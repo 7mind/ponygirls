@@ -5,12 +5,13 @@ import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host,Port}
 import distage.*
-import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring}
+import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring,StoreModules}
 import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked}
 import ponygirls.auth.CredentialGate
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingService,RetrievalError}
+import ponygirls.storage.{Files as PayloadFiles,Store}
 import org.http4s.ember.server.EmberServerBuilder
 import scala.concurrent.duration.*
 import java.nio.file.{Files,Path,NoSuchFileException}
@@ -20,18 +21,20 @@ object Main extends IOApp:
   def run(args: List[String]): IO[ExitCode] = unobserved.around { args match
     case List("check-casefold") => IO.blocking(UnicodeCaseFoldProbe.main(Array.empty[String])).as(ExitCode.Success)
     case List("serve",path) => runServer(path).as(ExitCode.Success)
-    case List("check-config",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(_ => IO.println("MANURE_CONFIG_OK")).as(ExitCode.Success)
+    case List("check-config",path) => stage("config",servingConfig(path)).flatMap(_ => IO.println("MANURE_CONFIG_OK")).as(ExitCode.Success)
     case List("migrate",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(config => buildResources(config,false,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)).as(ExitCode.Success)
     case List("plan-root-identity",path,output,evidence) => stage("plan-root-identity",for
       config <- IO.blocking(Config.load(Path.of(path)))
-      plan <- RootIdentityMigration.prepare(config,StorageWiring.migration(config),RootAuthorityProvider.configured(config),evidence)
+      store <- migration(config)
+      plan <- RootIdentityMigration.prepare(config,store,RootAuthorityProvider.configured(config),evidence)
       _ <- IO.blocking(RootMigrationPlan.writeNew(plan,Path.of(output)))
       _ <- IO.println(Json.obj("status" -> Json.fromString("planned-not-applied"),"planSha256" -> Json.fromString(plan.sha256)).noSpaces)
     yield ExitCode.Success)
     case List("migrate-root-identity",path,input,expected) => stage("migrate-root-identity",for
       config <- IO.blocking(Config.load(Path.of(path)))
+      store <- migration(config)
       plan <- IO.blocking(RootMigrationPlan.read(Path.of(input)))
-      result <- RootIdentityMigration.applyPlan(config,StorageWiring.migration(config),RootAuthorityProvider.configured(config),plan,expected,RootMigrationCheckpoints.quiet)
+      result <- RootIdentityMigration.applyPlan(config,store,RootAuthorityProvider.configured(config),plan,expected,RootMigrationCheckpoints.quiet)
       _ <- IO.println(Json.obj("status" -> Json.fromString(if result.replayed then "replayed" else "applied"),"planSha256" -> Json.fromString(result.planSha256),"contextRefreshed" -> Json.fromBoolean(result.contextRefreshed)).noSpaces)
     yield ExitCode.Success)
     case List("--config",path) => runServer(path).as(ExitCode.Success)
@@ -43,9 +46,10 @@ object Main extends IOApp:
     * constructor-time credential failure must classify by its own category, never as "wiring": a misprovisioned
     * password hash file is a config failure even though it surfaces during graph acquire.
     */
-  private val category: StartFailure.Known =
+  private val domainCategory: StartFailure.Known =
     case a: ponygirls.auth.AccountFailure => (a.code,a.code)
-    // The one refusal of a configuration that says which keys it is about; the text is fixed and holds no value.
+    // These configuration refusals name only fixed keys and adapters, never values.
+    case f: FilesConfigurationFailure => ("configuration",f.detail)
     case DomainError(EmbeddingIdentity.Refused,_) => (EmbeddingIdentity.Refused,EmbeddingIdentity.RefusedMessage)
     case d: DomainError => (d.code,d.code)
     // The embedding service's side of a start (`model-identity-unknown`, `config`): the fixed code, never the detail.
@@ -55,6 +59,18 @@ object Main extends IOApp:
     case _: java.nio.file.FileSystemException => ("filesystem","file system failure")
     case _: java.io.IOException => ("io","input/output failure")
     case _: IllegalArgumentException => ("configuration","invalid configuration")
+  private val category = StorageWiring.known.orElse(domainCategory)
+  private def activation(config: Config): Activation = Store.activation(config.store match
+    case StoreConfig.Postgresql => Store.Postgres
+    case _: StoreConfig.ClickHouse => Store.ClickHouse
+    case _: StoreConfig.Mongo => Store.Mongo
+    case StoreConfig.Memory => Store.Memory) ++ PayloadFiles.activation(config.files)
+  private def migration(config: Config): IO[Resource[IO,RootMigrationStore]] =
+    val selected = activation(config)
+    IO(Require(config.files == PayloadFiles.Filesystem,"root-migration-unsupported")) *> StoreModules.process(config,false,selected).map { process =>
+      Require(process.persistent,"root-migration-unsupported")
+      StoreModules.migration(config,selected)
+    }
   /** The cause a failed command reports and the one line it ends with: the stage that failed and the code of the
     * cause. A failure of the store itself keeps its own code at every stage: the JDBC runtime's, or the class's code
     * of a classified failure (`unit-too-long`, `unit-too-large`, `conflict-with-writer`, `outcome-unknown`). */
@@ -86,9 +102,9 @@ object Main extends IOApp:
   private def embedding(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Option[EmbeddingService]] = config.embedding match
     case None => Resource.pure(None)
     case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_))
-  /** Acquisition order is security-critical: physical root claim and service lease
-    * precede JDBC/migrations/recovery/HTTP/workers. Release reverses that order,
-    * awaiting uncancelable JDBC and streamed file cleanup before releasing claim:
+  /** Acquisition order is security-critical: the filesystem claim and lease (or the selected store's writer guard)
+    * precede migrations, recovery, HTTP and workers. Release reverses that order, awaiting uncancelable JDBC and
+    * streamed payload cleanup before releasing the guard:
     * the files of answers that were made and never read are closed by [[Http.end]],
     * first of all that is released here.
     */
@@ -103,29 +119,35 @@ object Main extends IOApp:
     * brought up without a profile, and the manifest's ledger is neither read nor written. `lines` is given what the
     * start writes beside its failure, and afterwards each transition of the embedding service's binding. */
   private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] = for
-    files <- RootDirectories.resource(config,recover,StorageWiring.lease)
-    directory=files.payload
-    lease=files.lease
-    _ <- Resource.eval(stage("database-wait",StorageWiring.await(config)))
+    storeFiles <- Resource.eval(Option.when(config.files == PayloadFiles.InStore)(
+      stage("config",IO(config.validate()) *> StoreModules.storeFiles(config,activation(config)))).sequence)
+    selected = activation(config)
+    process <- Resource.eval(StoreModules.process(config,recover,selected))
+    (files,lease) <- storeFiles match
+      case Some(backend) => backend.lease.map(value => (Option.empty[RootDirectories],value))
+      case None => RootDirectories.resource(config,recover,process.lease).map(value => (Some(value),value.lease))
+    _ <- Resource.eval(stage("database-wait",process.await))
     // The process's one pool (restart-robustness spec §5); `migrate` opens the compatible pool on use (one connection).
-    storage <- StorageWiring.pool(config,recover).adaptError(staged("database"))
+    storage <- process.connect.adaptError(staged("database"))
     models <- if recover then embedding(config,watch,lines).adaptError(staged("embedding")) else Resource.pure[IO,Option[EmbeddingService]](None)
     gate <- Resource.eval(Semaphore[IO](1L))
     credentials <- CredentialGate.resource
     graph <- Resource.make(IO.pure(CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
       include(ManurePlugin)
       include(storage)
-      make[Config].fromValue(config)
-      make[ConfinedDirectory].fromValue(directory)
+      make[Config].fromValue(StoreModules.withPayloadLimits(config))
+      files.foreach(value => make[ConfinedDirectory].fromValue(value.payload))
+      storeFiles.foreach(value => include(value.bindings))
       make[RootLease].fromValue(lease)
       make[Option[EmbeddingService]].fromValue(models)
       make[Semaphore[IO]].fromValue(gate)
       make[CredentialGate].fromValue(credentials)
-    })))(_ => IO.unit)
+    },selected)))(_ => IO.unit)
     // distage Lifecycle remains scoped inside the outer resource ownership graph.
     services <- Resource.make(stage("wiring",graph.acquire))(graph.release).evalMap(inner => stage("wiring",graph.extract(inner).fold(identity,IO.pure)))
-    opening <- Resource.eval(startup(config,recover,provider,files,services.binding,services.accounts,services.artifacts,services.searchStore,services.embedding,lines))
+    opening <- Resource.eval(startupWithLease(config,recover,provider,files,lease,services.binding,services.accounts,services.artifacts,services.searchStore,services.embedding,lines))
     _ <- services.embedding.bind(opening).adaptError(staged("embedding"))
+    _ <- Resource.eval(IO.whenA(recover && !services.models.available)(lines("manure: models view: not on this store")))
     // The files that answers still hold open are closed here (`Http.end`): after whatever served the answers has
     // stopped, since a server is used inside this resource and ends before it, and before the graph, the pool and
     // the payload root are released, which is the order of this list reversed. The root refuses to close while a
@@ -133,9 +155,9 @@ object Main extends IOApp:
     _ <- Resource.onFinalize(services.http.end)
   yield services
   /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
-    * in the order `buildResources` documents: the read-only observation, the verification of the payload root
-    * against it, the schema, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
-    * the unit of the binding, which after its own check of the root records that decision and opens the index under
+    * in the order `buildResources` documents: the read-only observation, the check of payload placement and ownership,
+    * the schema, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
+    * the unit of the binding, which after the ownership check records that decision and opens the index under
     * it, recovery, the projection. Every start goes through it, whichever store the wiring picked. Its answer is what
     * the index was opened under, with the decision about the manifest and its adoption as the unit of the binding
     * recorded them, for [[SearchEmbedding.bind]] once the start is done: None for a server without an embedding
@@ -150,15 +172,16 @@ object Main extends IOApp:
     s"manure warning stage=reconcile left=$left code=${ponygirls.storage.StorageFailureClass.UnitTooLong.code}"
   /** That start-up, with the lines it writes beside its failure given to `lines`: the process's standard error. */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
-    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[IndexOpening]] = for
-    // Read-only observation: no root-owner adoption or artifact mutation may
-    // precede complete imported payload verification.
-    observation <- store.observe().adaptError(firstUse)
-    directory=files.payload
-    lease=files.lease
-    control=files.control
-    ownership <- RootOwnership.verify(config,files,observation,provider)
-    _ <- IO.blocking {
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[IndexOpening]] =
+    startupWithLease(config,recover,provider,Some(files),files.lease,store,accounts,artifacts,search,embedding,lines)
+
+  /** Filesystem verification is read-only on the store and precedes schema and recovery. The returned check is run
+    * again in the initialization unit, immediately before adopting or comparing a binding. */
+  private def checkFilesystem(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
+    observation: RootOwnershipState): IO[RootBindingUnit => Unit] =
+    val directory = files.payload
+    val control = files.control
+    RootOwnership.verify(config,files,observation,provider).flatMap { ownership => IO.blocking {
       ownership.revalidate(directory)
       observation.destination match
         case Some(record) if recover || record.source.nonEmpty =>
@@ -178,16 +201,8 @@ object Main extends IOApp:
             }
             Require(!unexpected,"migration-required")
           case _ => ()
-    }
-    _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate())
-    // Decided before the unit of the binding and written by it: that unit opens the index under the decided
-    // manifest's profile after its check of the root, so a start that is refused there records no adoption.
-    opening <- stage("embedding",embedding.decide(search))
-    _ <- store.initialize { unit =>
-      if recover then
-        // File/hash validation above ran without an open unit of work. Both
-        // physical claims remain held; check root identities again before the
-        // FIRST insert. migrate is schema-only and NEVER adopts a payload root.
+      (unit: RootBindingUnit) => if recover then
+        // Both physical claims remain held; validate again before the first insert.
         ownership.revalidate(directory)
         control.foreach(_.physicalIdentity)
         ownership.binding.foreach { binding =>
@@ -195,7 +210,23 @@ object Main extends IOApp:
           if observation.binding.isEmpty then unit.adopt(binding)
           Require(unit.stored.exists(java.util.Arrays.equals(_,bytes)), "migration-required")
         }
-    }
+    }}
+
+  private def startupWithLease(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: Option[RootDirectories],
+    lease: RootLease,store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,
+    embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[IndexOpening]] = for
+    observation <- store.observe().adaptError(firstUse)
+    check <- files match
+      case Some(value) => checkFilesystem(config,recover,provider,value,observation)
+      case None => IO {
+        Require(provider.isEmpty,"root-binding-policy")
+        // A filesystem binding or import cannot become store-backed merely by changing the setting.
+        Require(observation.binding.isEmpty && observation.destination.isEmpty && observation.migration.isEmpty,"migration-required")
+        (unit: RootBindingUnit) => Require(unit.stored.isEmpty,"migration-required")
+      }
+    _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate())
+    opening <- stage("embedding",embedding.decide(search))
+    _ <- store.initialize(check)
     _ <- opening.toList.flatMap(decided => SearchEmbedding.lines(decided.decision)).traverse_(line => lines("manure " + line))
     _ <- stage("auth",if recover then accounts.initialize() else IO.unit)
     passedBy <- stage("reconcile",if recover then artifacts.initialize() else IO.pure(0))
@@ -211,7 +242,14 @@ object Main extends IOApp:
   /** The listen address; the config stage validates it before anything starts. */
   private def listener(config: Config): (Host,Port) =
     (Host.fromString(config.listenAddress).getOrElse(throw DomainError("bad-envelope")),Port.fromInt(config.port).getOrElse(throw DomainError("bad-envelope")))
-  def runServer(path: String): IO[Unit] = stage("config",IO.blocking { val config=Config.load(Path.of(path)); (config,listener(config)) }).flatMap { (config,address) => stage("assets",requireAssetDirectories(config)) *> resources(config).use { services =>
+  def runServer(path: String): IO[Unit] = runServer(path,reportReady)
+  private def reportReady(origin: String,port: Int): IO[Unit] =
+    IO.println("MANURE_READY " + Json.obj("apiOrigin" -> Json.fromString(origin),"port" -> Json.fromInt(port),"pid" -> Json.fromLong(ProcessHandle.current().pid())).noSpaces)
+  private def servingConfig(path: String): IO[(Config,(Host,Port))] = IO.blocking {
+    val config = Config.load(Path.of(path))
+    (config,listener(config))
+  }
+  private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit]): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) => stage("assets",requireAssetDirectories(config)) *> resources(config).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
     // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,
@@ -233,8 +271,8 @@ object Main extends IOApp:
           config.apiOrigin.scheme + "://" + uri.getHost + ":" + port
         else config.apiOrigin.value
         IO(services.http.setBoundPort(port)) *>
-          IO(unobserved.settle(None)) *> IO.println("MANURE_READY " + Json.obj("apiOrigin" -> Json.fromString(effective),"port" -> Json.fromInt(port),"pid" -> Json.fromLong(ProcessHandle.current().pid())).noSpaces) *>
-          stage("serve",(sweeper,indexer,models).parTupled.void)
+          IO(unobserved.settle(None)) *> ready(effective,port) *>
+          stage("serve",(sweeper,indexer,models).parTupled.race(services.storeFault.signal).void)
       },Some(config.port))
     }
   }}

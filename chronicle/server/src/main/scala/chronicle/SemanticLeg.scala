@@ -1,7 +1,7 @@
 package chronicle
 
 import java.sql.Connection
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 import ponygirls.runtime.ServerTimeout
 
 /** Budgets of a semantic (ANN) leg and of the second pass that completes a short one. The leg's per-tuple filter
@@ -14,7 +14,7 @@ object SemanticLegBudget {
   /** The first pass is today's scan; a visible set of at most `exactScanChunks` is ranked exactly; a larger one by an
     * iterative scan of up to 1,000,000 index entries with 64 times `work_mem` of scan memory (≈ 200 B per entry) for at
     * most 5 s, which completes ≈ 600,000 rejected entries ahead of the visible ones. */
-  val production: SemanticLegBudget = SemanticLegBudget(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks,1000000,64,5000)
+  val production: SemanticLegBudget = SemanticLegBudget(PostgresCandidatePolicy.maxScanTuples,PostgresCandidatePolicy.exactScanChunks,1000000,64,5000)
 }
 
 /** How one execution evaluates a leg: through the HNSW index (the first pass, or the second pass's iterative scan under

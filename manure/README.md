@@ -25,7 +25,9 @@ summary, not a second contract. Where they disagree, `CONTRACT.md` wins.
 - Upload a **file** or a **directory** (regular files plus **empty
   directories**, preserved in the manifest and recreated on fetch;
   symlinks rejected). **Chunked** (server-dictated, default 1 MiB),
-  resumable, atomically published: readers never see partial artifacts.
+  resumable, atomically published: readers never see partial artifacts. On MongoDB and ClickHouse, an upload resumed
+  with a different chunk size may be refused part-way when the next receipt would exceed the store's limit. If the
+  server reports `restart-upload-required`, delete that artifact and start the upload again with the current settings.
 - Dirs with `index.html` (preferred) or `index.htm` serve as static
   sites unchanged; without an index, browse immediate files/subdirectories
   (including empty directories), with a local Markdown preview of `README.md`.
@@ -709,6 +711,15 @@ AGENTS.md section of `nix/hm/manure/context.md`, the skill
 (`nix/hm/manure/listing.txt`, through `smind.hm.dev.llm.pi.mcpServerOverrides`,
 where the composition has that option, which `nix/hm/pi.nix` declares). Other tunables mirror the
 §3.1 closed set — nothing outside it without amendment.
+
+**Storage:** `storage` defaults to `postgresql`. For `clickhouse`, `mongodb` or `memory`, supply a server JSON
+with that choice and its [storage section](backend/README.md#storage-selection). The NixOS and Home Manager
+modules still generate PostgreSQL configurations; use an operator-supplied JSON to run a different adapter.
+`files` defaults to `filesystem`: use a disposable payload root with memory and back up a durable metadata store
+and its payload root together. `"storage": "memory", "files": "store"` needs neither a database nor a payload
+root; all state is volatile. With `files: store`, bytes belong to the store (so a durable store backup would
+include them); the three database adapters do not yet support this placement. Changing either setting does not
+move data. See the [startup and configuration rules](backend/README.md#storage-selection).
 
 **Asset layout (release-critical):** UI sources live at `manure/web/{dashboard,unlock}/`
 and the viewer at `manure/web/viewer/`; the package copies them into

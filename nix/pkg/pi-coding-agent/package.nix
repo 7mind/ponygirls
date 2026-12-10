@@ -142,6 +142,8 @@ buildNpmPackage (finalAttrs: {
     #   indexed entry is projected by the original code.
     ./patches/boundary-preview-without-drafts.patch
     ./patches/session-leaf-path.patch
+    # Resolve scoped prompt cache options before provider dispatch and warming.
+    ./patches/prompt-cache-request-options.patch
   ] ++ lib.optional loginModelWorkaround ./patches/startup-model-refresh.patch;
 
   npmDepsHash = "sha256-Sl3iRL7kaEJZ7zOJV1iZarUYyw0wqAD+VrmXWK0mmC8=";
@@ -312,6 +314,7 @@ buildNpmPackage (finalAttrs: {
     PI_OFFLINE=1 node ${./tests/project-trust-runtime.mjs} "$out/lib/node_modules/pi-monorepo"
     PI_OFFLINE=1 node ${./tests/compaction-transport-runtime.mjs} "$out/lib/node_modules/pi-monorepo"
     PI_OFFLINE=1 node ${./tests/compaction-tool-sources.mjs} "$out/lib/node_modules/pi-monorepo"
+    PI_OFFLINE=1 node ${./tests/prompt-cache-runtime.mjs} "$out/lib/node_modules/pi-monorepo"
     runHook postInstallCheck
   '';
 

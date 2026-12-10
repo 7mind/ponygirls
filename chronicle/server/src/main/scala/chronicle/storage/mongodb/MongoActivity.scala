@@ -38,18 +38,14 @@ import scala.concurrent.duration.FiniteDuration
   * job list and the summary, which are `unavailable` otherwise, and not by the claim-order reads, which show such an
   * owner's jobs as `ProfileNotRun` without a rank.
   *
-  * A source's published revision is shown while its owner's indexing is on ([[StorageUnits.ownersIndexing]]). A
+  * A source's published revision is shown while its owner's indexing is on ([[StorageUnits.ownerIndexing]]). A
   * source that was removed is not shown, nor are its jobs; a job or a head whose revision the store does not hold is
   * left out, as on the other stores.
   *
   * `clock`: a read is judged at its instant (a lease, a hold, a report's age), not at the store's clock, as
   * PostgreSQL's index judges its reads by the clock it is given; a read never asks the store's clock. `catalog`: the
   * profiles the deployment executes; `order`: its claim order. The ranks of today's order are counted owner by owner
-  * in the order in which this store's claim asks the owners ([[JobDocs.textOrder]]).
-  *
-  * Where the account plane would attach: an owner's indexing choice is one value for every owner
-  * ([[StorageUnits.ownersIndexing]]); with a choice of each owner's own, a read would compare the indexing epoch of
-  * its unit with the one after it and refuse `unavailable` where it moved, as PostgreSQL's reads do. */
+  * in the order in which this store's claim asks the owners ([[JobDocs.textOrder]]). */
 final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: IndexProfileCatalog, order: ActivityClaimOrderView, clock: Clock) extends ActivityEvaluation(clock) {
   /** The viewing owner: `unauthorized` unless it is an enabled user with a target; where `registered`, `unavailable`
     * when its target is no profile that the store has registered. Two reads by the owner's id and one by the
@@ -57,7 +53,7 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
   private def viewer(unit: ReadUnit, owner: String, registered: Boolean, within: Option[FiniteDuration]): QueueSnapshot.Owner = {
     val target = Users.get(unit, owner, within).filter(_.enabled).flatMap(_ => Targets.get(unit, owner, within)).getOrElse(throw DomainError("unauthorized", "owner disabled"))
     Check(!registered || Registry.get(unit, target.profile, within).nonEmpty, "unavailable", "index profile has no verified descriptor")
-    val indexing = storage.ownersIndexing
+    val indexing = storage.ownerIndexing(unit, owner, within)
     QueueSnapshot.Owner(owner, true, target.profile, target.epoch, indexing.allowed, indexing.epoch)
   }
   /** What a read found of the viewer: its collectors' reports, its sources that were not removed, the jobs of those
@@ -83,7 +79,7 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     * messages' where they have one, before the end and the start of its description. */
   private def corpus(read: Found, now: Instant): ActivityRows = {
     val collectors = read.heads.values.flatMap(source => read.revisions.get((source.id, source.head)).map(revision => source.id -> collector(revision.request.source.collectorNamespace, read.reports))).toMap
-    val indexing = storage.ownersIndexing
+    val indexing = Indexing(read.viewer.allowed, read.viewer.indexingEpoch)
     val jobs = read.jobs.toList.flatMap { job =>
       for (collectorId <- collectors.get(job.source); described <- read.revisions.get((job.source, job.revision))) yield {
         val request = described.request
@@ -99,12 +95,16 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
   /** What the job list and the collectors' union are made of, for the hints of an expression: of an enabled owner
     * whatever its target profile, as PostgreSQL's hints read their corpus. `within`: the time bound of each of the
     * read's own statements ([[found]]). */
-  private[mongodb] def read(owner: String, now: Instant, within: FiniteDuration): ActivityRows = corpus(storage.reading(found(_, owner, registered = false, Some(within))), now)
+  private[mongodb] def read(owner: String, now: Instant, within: FiniteDuration): ActivityRows = storage.reading(unit => corpus(found(unit, owner, registered = false, Some(within)), now))
   /** The ordinary reads: only of an owner whose target profile this deployment executes. Activity's own statements
     * have no bound of their own, as PostgreSQL's Activity gives its statements none: the store's bound of a statement
     * ends one, and its bound of a unit the read. */
-  protected def rows(owner: String, now: Instant): ActivityRows = {
-    val read = storage.reading(found(_, owner, registered = true, None))
+  protected def rows(owner: String, now: Instant): ActivityRows = storage.reading(ordinary(_, owner, now))
+  override protected def evaluateRows[A](owner: String, now: Instant)(evaluate: ActivityRows => A): A =
+    Reads.answered(storage, indexed = true)(unit => evaluate(ordinary(unit, owner, now)))
+
+  private def ordinary(unit: ReadUnit, owner: String, now: Instant): ActivityRows = {
+    val read = found(unit, owner, registered = true, None)
     catalog.resolve(read.viewer.profile)
     corpus(read, now)
   }
@@ -116,9 +116,11 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     * ([[JobDocs.textOrder]]), in which its claim asks them, so the ranks of today's order (`ahead`, `largeAhead`),
     * which are counted owner by owner, are the ranks of this store's claims. */
   private def queue(unit: ReadUnit, read: Found, at: Instant): QueueSnapshot = {
-    val indexing = storage.ownersIndexing
     val targets = Targets.all(unit)
-    val owners = Users.all(unit).flatMap(user => targets.get(user.id).map(target => user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, indexing.allowed, indexing.epoch))).toMap
+    val owners = Users.all(unit).flatMap(user => targets.get(user.id).map { target =>
+      val indexing = storage.ownerIndexing(unit, user.id, None)
+      user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, indexing.allowed, indexing.epoch)
+    }).toMap
     val own = read.jobs.map(_.id).toSet
     val others = JobDocs.read(unit, JobDocs.Unfinished).filterNot(job => own(job.id))
     val sources = others.map(_.source).distinct.grouped(MongoActivity.IdsAStatement).flatMap(Sources.all(unit, _)).toMap
@@ -128,27 +130,29 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
   /** The claim-order reads: the owner's authority only (a retained target that this deployment does not execute is
     * no failure of the read), in one unit with the queue, and an observation instant of microseconds at which the
     * lease flags, the reasons, the candidates and the ranks are all judged. */
-  private def claimReading(owner: String): (Found, MemoryActivityQueue, Instant) = {
+  private def claimReading[A](owner: String)(evaluate: (Found, MemoryActivityQueue, Instant) => A): A = {
     val now = clock.instant().truncatedTo(ChronoUnit.MICROS)
-    val (read, snapshot) = storage.reading { unit => val read = found(unit, owner, registered = true, None); read -> queue(unit, read, now) }
-    (read, new MemoryActivityQueue(snapshot, read.viewer, catalog.knownProfiles, order, now), now)
+    Reads.answered(storage, indexed = true) { unit =>
+      val read = found(unit, owner, registered = true, None)
+      evaluate(read, new MemoryActivityQueue(queue(unit, read, now), read.viewer, catalog.knownProfiles, order, now), now)
+    }
   }
-  def claimOrderSummary(user: UserInfo): ActivityClaimOrderSummaryResult = {
-    val (_, queue, now) = claimReading(user.id)
+  def claimOrderSummary(user: UserInfo): ActivityClaimOrderSummaryResult = claimReading(user.id) { (_, queue, now) =>
     ActivityClaimOrderSummaryResult(now.toString, queue.summary)
   }
   def claimOrderJobs(owner: String, query: ActivityClaimOrderJobsQuery): ActivityClaimOrderJobsResult = {
     val q = query.jobs
     val expression = parsed(q)
-    val (read, queue, now) = claimReading(owner)
-    // A claim-order column's sort key of a row, and the kind of its cursor positions (PostgresActivity.claimOrderColumn).
-    val ordered = query.order.map[(ActivityOrder, ActivityJob => Option[Value])] {
-      case ActivityClaimOrderSort.WaitingSince => (ActivityOrder("", ActivityPositionKind.Time, true), row => time(queue.entry(row.job.id).job.waitingSince.map(_.toString)))
-      case ActivityClaimOrderSort.JobClass => (ActivityOrder("", ActivityPositionKind.Text, true), row => queue.entry(row.job.id).job.bulk.flatMap(bulk => text(if (bulk) "bulk" else "fresh")))
-      case ActivityClaimOrderSort.WaitingReason => (ActivityOrder("", ActivityPositionKind.Count, true), row => queue.entry(row.job.id).waiting.flatMap(reason => number(ActivityQueueSql.reasonOrder.indexOf(reason) + 1L)))
+    claimReading(owner) { (read, queue, now) =>
+      // A claim-order column's sort key of a row, and the kind of its cursor positions (PostgresActivity.claimOrderColumn).
+      val ordered = query.order.map[(ActivityOrder, ActivityJob => Option[Value])] {
+        case ActivityClaimOrderSort.WaitingSince => (ActivityOrder("", ActivityPositionKind.Time, true), row => time(queue.entry(row.job.id).job.waitingSince.map(_.toString)))
+        case ActivityClaimOrderSort.JobClass => (ActivityOrder("", ActivityPositionKind.Text, true), row => queue.entry(row.job.id).job.bulk.flatMap(bulk => text(if (bulk) "bulk" else "fresh")))
+        case ActivityClaimOrderSort.WaitingReason => (ActivityOrder("", ActivityPositionKind.Count, true), row => queue.entry(row.job.id).waiting.flatMap(reason => number(ActivityQueueSql.reasonOrder.indexOf(reason) + 1L)))
+      }
+      val page = jobPage(owner, q, expression, now, corpus(read, now).jobs, Some(query.order), ordered)
+      ActivityClaimOrderJobsResult(page, ActivityQueueSql.claimOrder(order.mode), page.jobs.map(row => queue.claimOrder(row.job.id)))
     }
-    val page = jobPage(owner, q, expression, now, corpus(read, now).jobs, Some(query.order), ordered)
-    ActivityClaimOrderJobsResult(page, ActivityQueueSql.claimOrder(order.mode), page.jobs.map(row => queue.claimOrder(row.job.id)))
   }
 }
 object MongoActivity {

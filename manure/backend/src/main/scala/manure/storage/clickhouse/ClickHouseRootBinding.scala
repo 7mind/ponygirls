@@ -7,7 +7,7 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,Row,WriteView}
 
 /** [[RootBindingStore]] in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the
   * binding is the row `manure.root` / `binding` ([[ManureRows]]), one key, which `adopt` writes only in a unit that
-  * read none; nothing here writes it otherwise or deletes it. No configuration selects this storage yet.
+  * read none; nothing here writes it otherwise or deletes it.
   *
   * What keeps each sentence of the port:
   *
@@ -92,7 +92,12 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,Row,WriteView}
   */
 final class ClickHouseRootBinding(engine: ClickHouseEngine,root: RootLease) extends RootBindingStore:
   def observe(): IO[RootOwnershipState] = ClickHouseRootBinding.observe(engine,Some(root))
-  def migrate(): IO[Unit] = StoreLayout.readable(engine) *> engine.createTables(Nil) *> engine.write(StoreLayout.settle)
+  def migrate(): IO[Unit] = migrate(_ => ())
+  private[clickhouse] def migrate(check: WriteView => Unit): IO[Unit] =
+    StoreLayout.readable(engine) *> engine.createTables(Nil) *> engine.write { view =>
+      check(view)
+      StoreLayout.settle(view)
+    }
   def initialize(work: RootBindingUnit => Unit): IO[Unit] = unit(work,holding = false)((_,_) => ())
   /** The unit of [[initialize]], with what a storage does in it beside the binding: the one implementation of that
     * unit, which the start-up port of a serving storage runs as well ([[ClickHouseStartup]]). `after` is called once,
@@ -121,10 +126,12 @@ object ClickHouseRootBinding:
   /** What [[RootBindingStore.observe]] answers over `engine`: under `lease` as a start observes its store, and
     * without one as a caller does that holds no payload root. */
   private[manure] def observe(engine: ClickHouseEngine,lease: Option[RootLease]): IO[RootOwnershipState] =
+    observe(engine,lease,_ => ())
+  private[clickhouse] def observe(engine: ClickHouseEngine,lease: Option[RootLease],check: ReadView => Unit): IO[RootOwnershipState] =
     def under(body: => RootOwnershipState): RootOwnershipState = lease.fold(body)(_.run(body))
     StoreLayout.readable(engine).flatMap {
       case false => IO.blocking(under(Unlaid))
-      case true => engine.read(view => under(observed(view)))
+      case true => engine.read(view => under { check(view); observed(view) })
     }
   /** The four reads of an observation, one statement, judged in the order of `PostgresRootSql.observe`. */
   private def observed(view: ReadView): RootOwnershipState =
