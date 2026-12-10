@@ -6,6 +6,7 @@ import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{MessageIndexer, PartBounds}
 import blabber.storage.TransferRefused
+import blabber.storage.clickhouse.StoreCollection
 import cats.effect.{ExitCode, IO, IOApp}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
@@ -29,7 +30,19 @@ object Main extends IOApp {
   private[blabber] val Service = "blabber"
   private val Commands = Set("serve", "migrate", "migrate-store", "check-config")
 
-  def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
+  def run(args: List[String]): IO[ExitCode] = runWithCollectionInterval(args, StoreCollection.Interval)
+  private[blabber] def runWithCollectionInterval(args: List[String], interval: FiniteDuration): IO[ExitCode] = unobserved.around(args match {
+    case List(StoreCollection.Stage, path) =>
+      stage("config", IO.blocking {
+        val config = Config.load(Path.of(path))
+        StoreModules.requireCollection(config)
+        (config, new Standing(() => throw new IllegalStateException("collect-store does not use account standing")))
+      }).flatMap { (config, standing) =>
+        (awaited(config, standing, false) *> opened(config, standing, false).use { store =>
+          stage(StoreCollection.Stage, IO.fromOption(store.collection)(new IllegalStateException("missing collection binding")).flatMap(_.once))
+            .flatMap(report => IO.println(report.line))
+        }).adaptError { case error: ProvisioningException => unprovisioned(error) }
+      }.as(ExitCode.Success)
     case List(command, path) if Commands.contains(command) =>
       stage("config", IO.blocking { val config = Config.load(Path.of(path)); (config, BlabberAuth.load(config.auth), Option.when(command == "serve")(listener(config))) }).flatMap { (config, auth, address) =>
         // The page's files are read once, here: check-config refuses what serve would refuse; migrate serves no page.
@@ -44,12 +57,13 @@ object Main extends IOApp {
           (awaited(config, standing, address.nonEmpty) *> opened(config, standing, address.nonEmpty).use { store =>
             // The layout needs no identity of the embedding endpoint and is the whole of `migrate`; `serve` then opens
             // the index of the store it laid out.
-            indexStart(config, store).layout.flatMap(laid => address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, laid, store.fault, _)))
+            val collection = store.collection.fold(IO.never[Nothing])(_.run(interval, notice, line => IO(System.err.println(line))))
+            indexStart(config, store).layout.flatMap(laid => address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, laid, store.fault, collection, _)))
           }).adaptError { case error: ProvisioningException => unprovisioned(error) }
         }
         }
       }.as(ExitCode.Success)
-    case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
+    case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | check-config CONFIG.json | collect-store CONFIG.json\n" + StoreCollection.Help).as(ExitCode.Error)
   })(failure)
 
   private final case class StageFailure(stage: String, port: Option[Int], error: Throwable) extends RuntimeException(stage, error)
@@ -79,7 +93,7 @@ object Main extends IOApp {
   }
   /** A configuration fault's text is fixed text and member names. The ClickHouse engine's own failures and its start
     * wait's are named by the engine's module, by their codes. */
-  private val known: StartFailure.Known = ClickHouseStart.known.orElse {
+  private val known: StartFailure.Known = StoreCollection.known.orElse(ClickHouseStart.known).orElse {
     case fault: ConfigFault => ("config", fault.message)
     case refusal: TransferRefused => (refusal.code, refusal.text)
     case failure: MongoFailure => (failure.code, failure.code)
@@ -114,9 +128,9 @@ object Main extends IOApp {
   private def indexStart(config: Config, store: Opened): IndexStart =
     new IndexStart(store.opening, config.retrieval, ManifestTiming.Production, time.now, notice, staged(_))
   private def serve(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], laid: IndexStart#LaidOut,
-    fault: IO[Nothing], address: (Host, Port)): IO[Unit] =
+    fault: IO[Nothing], collection: IO[Nothing], address: (Host, Port)): IO[Unit] =
     GracefulShutdown.resource.use(stop => (laid.opened, ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
-      .use((index, runtime) => serveOwned(config, file, auth, published, pages, index, fault, runtime, address)).race(stop).void)
+      .use((index, runtime) => serveOwned(config, file, auth, published, pages, index, fault, collection, runtime, address)).race(stop).void)
   /** Every `authReloadMs` the configuration file is read again and its accounts installed and published (design 4.3); a
     * refused reload is published as the failure, so every account decision fails closed until it is repaired. One line
     * when the outcome changes, never a value. Members outside `auth` take effect at the next start. */
@@ -143,7 +157,7 @@ object Main extends IOApp {
   /** `index`: the open index of the start, whose binding of the embedding service (`index.embedding`) lives as long
     * as the server does. `fault`: what ends the process when the store cannot be continued from. */
   private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], index: Indexed,
-    fault: IO[Nothing], runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
+    fault: IO[Nothing], collection: IO[Nothing], runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val storage = index.storage
     // The Models view of the dashboard, where the storage keeps the models' readings (`BlabberStorage.models`): its
@@ -190,7 +204,7 @@ object Main extends IOApp {
               // Beside what serves, the store's fault: it ends the process when the store cannot be continued from; and
               // the loop that writes the models' readings, where the server measures its embedding calls.
               stage("serve", (services.sweeper.run, worker, reloads(config, file, accounts, time, notice), fault,
-                models.flatMap(_.loop).getOrElse(IO.never)).parTupled.void)
+                models.flatMap(_.loop).getOrElse(IO.never), collection).parTupled.void)
           }, Some(config.listenPort))
       })
     }

@@ -187,8 +187,8 @@ embedding service and adopt nothing.
    unverified, queues nothing; a start that adopted another one queues every item, at the cost "A start that the
    index refuses" gives for a corpus policy of another name: lexical queries find every item as soon as the server
    is ready, semantic and hybrid queries find an item once the worker has embedded it again and count the others as
-   `pending`. No vector of the earlier manifest is ranked under the new one. What the earlier profile left in the
-   store is not collected.
+   `pending`. No vector of the earlier manifest is ranked under the new one. On ClickHouse, collection removes
+   superseded rows and their unnamed stages once their floors allow it (see "Collection").
 6. The service is bound to the manifest for the life of the process; the worker and the queries embed through that
    binding, under `maxConcurrent` and `maxQueued` as before.
 
@@ -259,12 +259,11 @@ ones and all others. What it costs:
   identity. Lexical queries find every item as soon as the server is ready. Semantic and hybrid queries find an item
   once the worker has embedded it again and count the others as `pending` until then.
 - Hits name the new policy's identity (`policy` of a retrieved source).
-- On ClickHouse nothing that is replaced is collected yet (the engine does not collect: "Reads grow with history"
-  below). Each start under another name therefore adds, for good, one more copy of every item's index rows to what
-  the store holds and to what its reads cost.
+- On ClickHouse every such start adds another set of index row versions until collection removes those no longer
+  needed. Without collection privileges, those old versions stay.
 
 After one start under another name the earlier name may be configured again: by then it names another version of
-every head too, and no start refuses it; it costs the same once more, on ClickHouse another lasting copy, and is
+every head too, and no start refuses it; it costs the same once more, on ClickHouse another set of versions, and is
 never needed. A store that only servers with the correction wrote never needs any of this.
 
 What the order of an item's chunks decides besides: the order in which the worker sends an item's texts to the
@@ -1002,10 +1001,43 @@ the `clickhouse` section is `code=config`.
   more and writes nothing (the engine registers its writer again); the same request sent again commits.
 - Each reload of the accounts is a unit in the queue of the units that write, every `authReloadMs`; unchanged, it
   writes nothing and takes no slot.
-- Reads grow with history: nothing is collected yet, so every read of many items, the engine's start-up check of
-  its log and every credential check cost as much as was ever written, not as what is current.
+- Reads and engine start-up pay for uncollected versions. On a user without collection privileges they continue
+  to grow with write history, not just with current rows.
 - A unit has a duration bound, answered `503 unavailable` as PostgreSQL's statement timeout is, and a size bound
   that no request reaches ("Where it differs").
+
+### Collection
+
+With `storage: clickhouse`, the serving writer runs one collection pass ten minutes after it starts serving and ten
+minutes after each pass ends. Ten minutes is the normal slot horizon: eligible versions wait at most one more
+interval if passes keep up, without running a mutation for every write. The pass removes superseded versions, old
+tombstones and headers in `control`, and old stages that no remaining row names from `retrieval_chunks`,
+`retrieval_parked` and every `retrieval_vectors_<dimensions>` table in the database, including old dimensions.
+The staging horizon is one hour; its safety margin makes stages eligible after two hours at the production bounds.
+A pass does not erase live rows, logical history the application still keeps, backups or detached parts. Mutations
+rewrite whole parts; allow disk space for another copy of the largest affected part.
+
+The floor's unit joins the normal background writer queue. Passes do not overlap in the process. A stopping service
+waits for the pass in progress before closing the engine. A completed pass logs `Collected.line`: floors, conflict
+and removal counts, timings, `unfinished` tables and `ended` mutations. On `floorConflicts` the engine can finish at
+the recorded floor without moving it. An unfinished or ended mutation stops that table's work for this pass; the
+other tables continue. A failing statement stops the pass and logs a sanitized failure class, as does the first
+pass refused `store-unavailable` after a ClickHouse restart. All of these wait for the next scheduled pass; there
+is no service-level retry loop. A fatal store fault still stops the service as before.
+
+`haystack-server collect-store CONFIG.json` runs one pass on an already migrated ClickHouse store, without serving,
+and prints the same report to stdout (including partial results for `unfinished` or `ended`); errors go to stderr
+with a nonzero exit. Beside a writing process it may remove at the recorded floor without moving it. The serving
+writer's schedule is what normally advances the floor. Use one writer and stop older binaries before upgrading to
+layout 4; do not start an older binary on an upgraded store.
+
+The pass needs `ALTER DELETE` on `control` and every staged table (or on the service database) and `SELECT ON
+system.mutations`. The managed ClickHouse provider deliberately grants neither: mutation rights there would let
+one tenant read other tenants' rows during a delete. On that provider, or any other user missing a grant, the
+schedule and command name each missing privilege as `collection-not-permitted`; deleted data stays until the
+missing privileges are granted. The service keeps serving and checks again at the normal interval. Do not grant
+mutation rights to a tenant on a shared provider server; use an isolated server where the service can hold them.
+See [the engine's collection rules](../../shared/clickhouse-runtime/README.md#collection).
 
 ### What it guarantees, and how each holds
 
@@ -1040,7 +1072,7 @@ need no staged table, and of the typed columns only `n1` of the weight rows.
 
 | Kind | Key | Body | PostgreSQL |
 |---|---|---|---|
-| `haystack.store` | `layout` | the layout's number, `3`; `3/importing` from the first unit of an import to its last; `3/retired`, for good, once `revert-store` left the store for the one it was migrated from | `schema_migrations` |
+| `haystack.store` | `layout` | the layout's number, `4`; `4/importing` from the first unit of an import to its last; `4/retired`, for good, once `revert-store` left the store for the one it was migrated from | `schema_migrations` |
 | `haystack.store` | `activity-project` | the activity project | `store_metadata` |
 | `haystack.store` | `import` | JSON: the import that fills the store or filled it (whether it ended, where its records come from, the last piece taken and where to go on, the item it is in the middle of, the greatest key of an item it began). Only a store that `migrate-store` filled has it | none |
 | `haystack.item` | the qualified id | a line of JSON (revision, created and modified at and by), a line feed, the document's canonical text | `items` |
@@ -1057,15 +1089,15 @@ items that finds an item without its weight, or a weight without its item, answe
 no item. PostgreSQL's derived rows (`item_links`, `item_search`, `item_tag_values`) have no counterpart: the search
 reads the documents.
 
-**The layout's number is 3**, and it is of the store: of these kinds and of the kinds of the index the storage
+**The layout's number is 4**, and it is of the store: of these kinds and of the kinds of the index the storage
 composes. Layout 2 was the store whose index kept no queue of the jobs that can be claimed
 (`shared/retrieval-clickhouse/README.md`, "The queue of the jobs that can be claimed"; the index's own layout 1).
-`migrate`, which every start makes first, takes a store of layout 2 to layout 3: its one unit raises the number
+`migrate`, which every start makes first, takes a store of layout 2 directly to layout 4: its first unit raises the number
 and gives the index's unfinished jobs their rows of the queue, the first thousand in that unit and the rest in
 units of a thousand; the index records its own number (`retrieval.layout`) in the last of them, and a start that
-was interrupted goes on from there. A binary of layout 2 refuses a store of layout 3 (`unknown database
-migration`): it would write jobs that no claim finds. A store of layout 3 costs a start one read more, of the
-index's row. Layout 1 was these kinds without the weight rows. The storage wrote it before a page
+was interrupted goes on from there. Layout 3 already has the queue; `migrate` raises its service layout without
+rewriting data. The layout-4 mark prevents binaries predating collection from opening a store where it can run.
+A start reads the index's own layout row to check its queue. Layout 1 was these kinds without the weight rows. The storage wrote it before a page
 became two ranges of keys, when no server could select the storage (`Main` constructed PostgreSQL only), so the
 only stores of it are those of test and measurement runs. Raising the number was chosen over declaring that layout 1 includes the weights: with the number
 kept, a store of the earlier code passes `migrate` and then answers every read of many items `unavailable`; with
@@ -1073,7 +1105,7 @@ it raised, `migrate` refuses such a store as it refuses any layout this binary d
 `unknown database migration`), before anything is served, and nothing has to be carried on to pay for that. There
 is no step from layout 1 to 2: such a store is made anew.
 
-**Before the step to layout 3, every process of the earlier binary is stopped, and none is started after it.** The
+**Before the step to layout 4, every process of the earlier binary is stopped, and none is started after it.** The
 module's units keep the rule: the serving unit requires the migrating unit and is ordered after it, so the serving
 process of the earlier binary is stopped before `migrate` of this one runs, and an earlier binary that is started
 later ends at `migrate` (`unknown database migration`). Run by hand, it is the operator's rule: nothing refuses a
@@ -1083,10 +1115,10 @@ queue on which every claim of the worker fails (`retrieval invariant: a row of t
 worker's line is `retrieval indexing claim failed … code=internal`). Nothing repairs such a store
 (`shared/retrieval-clickhouse/README.md`, "Beside an earlier binary: the rule").
 
-**An import adds no kind and no number.** A store that `migrate-store` is filling has `3/importing` in its layout's
+**An import adds no kind and no number.** A store that `migrate-store` is filling has `4/importing` in its layout's
 row, which no binary reads as a layout it knows: this one says that a migration is unfinished, one that does not
 know imports refuses the store as it refuses layout 1 (`unknown database migration`). The import's last unit writes
-`3`. So a store written without an import (no row `import`) is read as before, as a complete store:
+`4`. So a store written without an import (no row `import`) is read as before, as a complete store:
 the contract cases run on such stores, and an import refuses one as a store that holds something
 (`StoreImportContract`).
 
@@ -1129,9 +1161,8 @@ the contract cases run on such stores, and an import refuses one as a store that
   PostgreSQL takes the first 100 values and the first 20 ids in SQL before it filters.
 - **Refused in addition**: a principal whose user id or token id UTF-8 cannot encode (the engine keeps text as
   written and refuses what has no UTF-8 form; PostgreSQL would store a replacement character).
-- **Cost of reads grows with what was ever written.** A read of all items reads every version of every item's row
-  and takes the newest, and nothing is removed from the log yet (the engine's "not built", design 5.8): until
-  collection exists, the search costs as much as the revisions ever committed, not as the current items.
+- **Cost of reads grows with uncollected history.** A read of all items reads every remaining version of every
+  item's row and takes the newest. With no successful passes, this includes every version ever written.
 - **No constraint of the server stands behind the rows.** What is refused is refused by this code.
 
 ### The projection at a start
@@ -1162,7 +1193,7 @@ for the storage's profile, a head that was not removed, and no parked head whose
 
 **A start costs one statement beside its pages.** The first page's unit reads the store's layout row by its key,
 after its opening read and before its items, and while the row says that a migration into the store has not ended
-(`3/importing`: "Migrating a PostgreSQL store to ClickHouse") the unit fails as the configuration fault `migrate`
+(`4/importing`: "Migrating a PostgreSQL store to ClickHouse") the unit fails as the configuration fault `migrate`
 ends with; it has read no item then and writes nothing. The row is read in that unit, and not in a unit of its own
 before the pages (two statements, and another state than the first page's), so that the refusal and the first read
 of items are of one state. No later page reads it: a migration begins only in a store that holds nothing, so a
@@ -1712,7 +1743,7 @@ the run before its next unit: `haystack failure stage=copy code=interrupted erro
 message="interrupted: run the command again to go on"` (the stage is the one the run was in), exit 1. The next run
 goes on from the target.
 
-**The target's marker.** From the first unit to the last the store's layout row holds `3/importing` and its row
+**The target's marker.** From the first unit to the last the store's layout row holds `4/importing` and its row
 `import` the source and the progress ("What it owns"). `migrate` and `serve` of this binary end at once:
 `haystack failure stage=migrate code=config error=Fault message="the store is in the middle of a migration: run
 migrate-store again to finish it, or empty the store"`, exit 1; `initializeProjection` refuses the same way, in the
@@ -1764,7 +1795,7 @@ nothing, unless it says "goes back".
 |---|---|---|---|---|
 | later by a PostgreSQL migration or the account tables' version | completed | `stage=migrate code=config`, "the store was migrated to … and retired: start the server on that store, or go back with revert-store" | `stage=target code=target-complete`, "the target holds a completed migration: nothing was done" | goes back; `migrate` then brings PostgreSQL's layout up |
 | | killed | the same line (the target's own start then says that it is in the middle of a migration) | `stage=source code=source-retired`, "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it: finish the migration with the build that began it, or go back with revert-store" | goes back, as above |
-| later by the ClickHouse layout number alone | completed | the same line | `target-complete` | goes back: the target is left by this build's mark (`3/retired`) |
+| later by the ClickHouse layout number alone | completed | the same line | `target-complete` | goes back: the target is left by this build's mark (`4/retired`) |
 | | killed | the same line; the ClickHouse store's own start prints `unknown database migration` for this build (its layout row is the earlier build's, `2/importing`): `revert-store`, or the build that began the run, is the way | `stage=target code=target-other-build`, "the target holds a migration under the layout of another build of this server: this binary does not go on with it; finish the migration with the build that began it, or go back with revert-store", before any copy | goes back, as above |
 | earlier by a PostgreSQL migration | either | `stage=migrate code=config`, "the store was migrated to … at … and retired by a later build of this server than this binary: use that build or a later one" | `stage=source code=source-retired`, "the source was retired by a later build of this server than this binary: nothing was done; finish the migration or go back with that build or a later one" | the same line as `migrate-store` |
 | earlier by the account tables' version | either | the line of a retired store, as in the first row: the ledger is this build's, and a start reads no further | `source-retired`, "…retired by a later build…", as above | the same line, before any effect on either store |
@@ -2461,8 +2492,7 @@ Then:
   recorded writes is 256 statements and 1.4 to 2.3 s); nothing carries a store back to PostgreSQL; the other services'
   tools (Manure, Blabber, Chronicle) are theirs to build on the account library's export and import.
 - **Before production use of ClickHouse** (the plan's list, `docs/drafts/20261130-1135-storage-ports-plan.md`):
-  collection of old versions (design 5.8), without which the log and every read of many items, the start-up check
-  of the log and every credential check grow with each commit; a power-loss test and an independent review of the
+  an isolated ClickHouse server on which collection can run (see "Collection"); a power-loss test and an independent review of the
   commit protocol; one engine for a process and a database enforced beyond `Main` naming it once; a password
   derivation outside the queue of the units that write (Q266, slice S2-AP).
 - **The costs above, to be accepted or removed**: the search that reads the corpus and the heap it holds, the

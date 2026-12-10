@@ -3,7 +3,7 @@ package blabber
 import blabber.auth.Standing
 import blabber.domain.ConfigFault
 import blabber.storage.{BlabberStorage, MemoryBlabberStorage, PostgresBlabberStorage, PostgresTransfer, StoreOpening, TransferDigest}
-import blabber.storage.clickhouse.{ClickHouseBlabberStorage, ClickHouseTransfer, StepHook, StoreAdmissions, StoreShape}
+import blabber.storage.clickhouse.{ClickHouseBlabberStorage, ClickHouseTransfer, StepHook, StoreAdmissions, StoreCollection, StoreShape}
 import blabber.storage.mongodb.{MongoBlabberStorage, MongoStart, MongoTransfer}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
@@ -38,9 +38,11 @@ final class StoreReadiness(val await: IO[Unit])
 /** The selected store, opened for the process before its index has a profile: the store as a start opens its index
   * (its storages, each laid out as a start lays it out, and its record of the embedding manifests its index was built
   * with), and what ends a serving process from below the ports. */
-final class Opened(val opening: StoreOpening, signalled: StoreFault) {
+private[blabber] final class Opened(val opening: StoreOpening, signalled: StoreFault, collected: StoreCollector) {
   def fault: IO[Nothing] = signalled.signal
+  def collection: Option[StoreCollection] = collected.value
 }
+private[blabber] final class StoreCollector(val value: Option[StoreCollection])
 
 /** One module a store, tagged with its choice on [[Store]]: the pool or the engine as a resource, the opening of its
   * storage, the fault signal. A store is first waited for, bounded (stage `database-wait`), and then opened (stage
@@ -78,6 +80,7 @@ object StoreModules {
     make[StoreOpening].from((database: JdbcDatabase, inputs: StoreInputs) =>
       PostgresBlabberStorage.opening(database, inputs.config.retrieval.policy, inputs.config.indexing, inputs.standing))
     make[StoreFault].fromValue(new StoreFault(IO.never))
+    make[StoreCollector].fromValue(new StoreCollector(None))
   }
 
   val clickhouse: ModuleDef = new ModuleDef {
@@ -122,6 +125,7 @@ object StoreModules {
       new TransferTarget(name, new ClickHouseTransfer(engine, ClickHouseBlabberStorage.index(inputs.config.retrieval.policy, None, inputs.config.indexing),
         StoreShape.production(bounds.maxAnswerBytes, inputs.config.limits.bodyBytes)))
     }
+    make[StoreCollector].from((engine: ClickHouseEngine) => new StoreCollector(Some(new StoreCollection(engine))))
     make[StoreFault].from((engine: ClickHouseEngine) => new StoreFault(engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
   }
 
@@ -151,6 +155,7 @@ object StoreModules {
       }
     }
     make[StoreFault].fromValue(new StoreFault(IO.never))
+    make[StoreCollector].fromValue(new StoreCollector(None))
   }
 
   val memory: ModuleDef = new ModuleDef {
@@ -158,6 +163,7 @@ object StoreModules {
     make[StoreOpening].from((inputs: StoreInputs) => MemoryBlabberStorage.opening(Clock.systemUTC(), inputs.standing, inputs.config.retrieval.policy, inputs.config.indexing))
     make[StoreReadiness].fromValue(new StoreReadiness(IO.unit))
     make[StoreFault].fromValue(new StoreFault(IO.never))
+    make[StoreCollector].fromValue(new StoreCollector(None))
   }
 
   /** The module of the stores this service has, for `inputs` to select from by an activation ([[activation]]). */
@@ -167,6 +173,11 @@ object StoreModules {
     include(mongo)
     include(memory)
     make[Opened]
+  }
+
+  private[blabber] def requireCollection(config: Config): Unit = config.store match {
+    case _: StoreConfig.ClickHouse => ()
+    case _ => throw ConfigFault("collect-store requires storage: clickhouse")
   }
 
   /** The activation of the store the configuration selects: the only place that turns `storage` into a choice. */

@@ -3,6 +3,7 @@ package blabber.storage.clickhouse
 import blabber.application.SearchService
 import blabber.domain.*
 import blabber.http.{Accounts, Routes}
+import blabber.retrieval.{MessageIndexer, PartBounds}
 import blabber.storage.{ChatStore, ChatTransaction, HistoryPage, NewParticipant, Pending, Reading, SessionPull}
 import blabber.support.{ChatSuite, ClickHouseAdapter, Fixtures, NoAccounts, World}
 import blabber.support.Fixtures.{Alice, AlicePerson, Bob, MainRoom, RetentionDays, Start, agentOf}
@@ -454,6 +455,51 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
+  test("a pass removes expired message and projection bytes after their horizons, preserving the retained history") {
+    val horizon = 5.seconds
+    val opened = ClickHouseAdapter.database.flatMap(db => ClickHouseEngine.resource(Engines.collecting(db, 2.seconds, horizon, horizon)).map(db -> _))
+    run(opened.use { (db, engine) =>
+      val collect = new StoreCollection(engine)
+      val expired = "collectionexpired"
+      val retained = "collectionretained"
+      val cutoff = Start.plusSeconds(1)
+      def count(table: String, condition: String): IO[Long] =
+        IO.blocking(db.rows(s"SELECT count() AS n FROM $table WHERE $condition").head.whole("n"))
+      def counts = (count("control", s"kind = '${BlabberKinds.Message}'"),
+        count("control", s"kind = '${BlabberKinds.Message}' AND position(body, '$expired') > 0"),
+        count("retrieval_chunks", s"position(body, '$expired') > 0")).tupled
+      val indexer = new MessageIndexer(Fixtures.Projection, PartBounds.Production)
+      def posted(unit: ChatTransaction, sender: Participant, body: String, at: java.time.Instant): Unit = {
+        val seq = append(unit, sender, body, body, at)
+        indexer.stored(unit, unit.lockRoom(MainRoom).get, unit.message(MainRoom, seq).get)
+      }
+      for {
+        built <- migrated(engine)
+        sender <- built.chat.transaction(session(_, "alice", "pi:a1"))
+        _ <- built.chat.transaction(posted(_, sender, expired, Start))
+        _ <- built.chat.transaction(posted(_, sender, retained, cutoff.plusSeconds(1)))
+        expiry <- built.background.transaction { unit => unit.lockRoom(MainRoom); unit.expire(MainRoom, cutoff) }
+        deleted <- engine.read(_.head)
+        early <- collect.once
+        _ = assert(early.floorAfter < deleted, early.line)
+        before <- counts
+        kept <- bodies(built.chat)
+        _ <- IO.sleep(horizon * 2 + 500.millis)
+        pass <- collect.once
+        after <- counts
+        still <- bodies(built.chat)
+      } yield {
+        assertEquals(expiry.messages, 1)
+        assertEquals((kept, still), (Vector(retained), kept))
+        assertEquals((before._1, before._2), (3L, 1L))
+        assert(before._3 > 0, "the expired projection is still staged before its horizon")
+        assertEquals(after, (1L, 0L, 0L))
+        assertEquals((pass.ended, pass.unfinished, pass.floorAfter >= deleted), (Nil, Nil, true))
+        assertEquals(pass.staged.getOrElse("retrieval_chunks", 0L), before._3)
+      }
+    })
+  }
+
   test("retention in the adapter's own parts: a call deletes at most a part of messages, those created first, with their request rows, and then participants that left; it answers more exactly while something is left, and a participant's owner without another in the room is a member no longer while chat data still names it") {
     run(one(ClickHouseAdapter.Shape.copy(expiryPart = 3)).use { (database, storage) =>
       val cutoff = Start.plusSeconds(100)
@@ -741,7 +787,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         lower <- migratedFor(8192)
         higher <- migratedFor(Limits.MaxBodyBytes)
         back <- migratedFor(65536)
-        (before, after) = ("""{"layout":3,"bucket":1024,"bodyBytes":65536}""", """{"layout":3,"bucket":1024,"bodyBytes":1048576}""")
+        (before, after) = ("""{"layout":4,"bucket":1024,"bodyBytes":65536}""", """{"layout":4,"bucket":1024,"bodyBytes":1048576}""")
         _ = assertEquals(Vector(first, same, lower, higher, back), Vector(before -> first._2, before -> first._2, before -> first._2, after -> (first._2 + 1), after -> (first._2 + 1)))
         // The bucket is the store's own whatever a later storage was built with, and so is the record.
         _ <- storage(engine).migrate
@@ -767,7 +813,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         _ = assertEquals(lower, Some("stored under the lower limit"))
         _ <- large.migrate
         stored <- large.chat.transaction(append(_, alice, "a" * 65536, "r2")) *> bodies(large.chat).map(_.map(_.length))
-        _ = assertEquals((stored, laid(database)._1), (Vector(28, 65536), """{"layout":3,"bucket":1024,"bodyBytes":65536}"""))
+        _ = assertEquals((stored, laid(database)._1), (Vector(28, 65536), """{"layout":4,"bucket":1024,"bodyBytes":65536}"""))
       } yield ()
     })
   }
@@ -794,7 +840,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
       val unknown = Option[Throwable](ConfigFault("unknown database migration"))
       for {
         _ <- engine.createTables(Nil)
-        refused <- Vector("""{"layout":1,"bucket":16}""", """{"layout":4,"bucket":16,"bodyBytes":8192}""", """{"layout":3,"bucket":16}""", """{"layout":3,"bucket":16,"bodyBytes":0}""").traverse { body =>
+        refused <- Vector("""{"layout":1,"bucket":16}""", """{"layout":5,"bucket":16,"bodyBytes":8192}""", """{"layout":4,"bucket":16}""", """{"layout":4,"bucket":16,"bodyBytes":0}""").traverse { body =>
           for {
             _ <- engine.write(_.put(ponygirls.clickhouse.Row(BlabberKinds.Layout, BlabberKinds.LayoutKey, body, ponygirls.clickhouse.Columns.empty)))
             before <- IO(laid(database))

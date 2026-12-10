@@ -11,6 +11,7 @@ import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
 import haystack.storage.{ItemRepository,StoreMigrationRefused,TransferRefused}
 import haystack.storage.postgres.MigrationRefused
+import haystack.storage.clickhouse.StoreCollection
 import haystack.storage.mongodb.MongoReadiness
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub}
@@ -27,21 +28,30 @@ import scala.concurrent.duration.*
   * its source, its state); none for a lexical-only server. */
 final class Services(val http:Http,val retrieval:HaystackRetrieval,val embedding:Option[BoundEmbedding])
 object Main extends IOApp {
-  def run(args:List[String]):IO[ExitCode]=unobserved.around(args match{
+  def run(args:List[String]):IO[ExitCode]=runWithCollectionInterval(args,StoreCollection.Interval)
+  private[haystack] def runWithCollectionInterval(args:List[String],interval:FiniteDuration):IO[ExitCode]=unobserved.around(args match{
     case List(command,path) if Set("serve","migrate","check-config").contains(command)=>
       stage("config",IO.blocking { val file=Path.of(path);val c=Config.load(file);Auth.load(c.auth);val address=Option.when(command!="migrate")(listener(c));(file,c,address) }).flatMap { (file,config,address)=>
         if(command=="check-config")IO.unit
         else StoreModules.selected(config,address.nonEmpty).use { backend=>
           backend.readiness *> backend.opened.use { store=>
           stage("migrate",store.storage(stated(config.retrieval)).migrate(config.auth.activityProjectId)) *>
-          address.fold(IO.unit)(serve(config,file,store,_))
+          address.fold(IO.unit)(serve(config,file,store,_,interval))
+          }
+        }
+      }.as(ExitCode.Success)
+    case List(StoreCollection.Stage,path)=>
+      stage("config",IO.blocking { val config=Config.load(Path.of(path)); StoreModules.requireCollection(config); config }).flatMap { config=>
+        StoreModules.selected(config,false).use { backend=>
+          backend.readiness *> backend.opened.use { store=>
+            stage(StoreCollection.Stage,IO.fromOption(store.collection)(new IllegalStateException("missing collection binding")).flatMap(_.once)).flatMap(report=>IO.println(report.line))
           }
         }
       }.as(ExitCode.Success)
     case List("migrate-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.migrateStore).as(ExitCode.Success)
     case List("revert-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=false)).as(ExitCode.Success)
     case List("revert-store",path,RevertStoreWithoutTarget)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=true)).as(ExitCode.Success)
-    case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | migrate-store CONFIG.json | revert-store CONFIG.json ["+RevertStoreWithoutTarget+"]").as(ExitCode.Error)
+    case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | migrate-store CONFIG.json | revert-store CONFIG.json ["+RevertStoreWithoutTarget+"] | collect-store CONFIG.json\n"+StoreCollection.Help).as(ExitCode.Error)
   })(failure)
 
   /** What `revert-store` is told when the ClickHouse server of its file cannot be reached and it is to go on. */
@@ -64,7 +74,7 @@ object Main extends IOApp {
     * ClickHouse engine's own failures and its start wait's are named by the engine's module. A refusal of the index
     * or of the embedding client (`RetrievalError`) is named by its code, as a refusal of the accounts is, never by its
     * text, which may hold a value: a start that the index refuses says `conflict`, `invalid` or `config`. */
-  private val known:StartFailure.Known=ClickHouseStart.known.orElse(MongoReadiness.known).orElse {
+  private val known:StartFailure.Known=StoreCollection.known.orElse(ClickHouseStart.known).orElse(MongoReadiness.known).orElse {
     case refused:MigrationRefused=>("migration-refused",refused.getMessage)
     case refused:TransferRefused=>(refused.refusal.code,refused.refusal.text)
     case refused:StoreMigrationRefused=>(refused.refusal.code,refused.refusal.text)
@@ -90,7 +100,7 @@ object Main extends IOApp {
     * projects; under a reported identity they lay out the store as a lexical-only server does, and the serving start
     * opens its own storage under the adopted manifest's profile afterwards. */
   private[haystack] def stated(retrieval:RetrievalConfig):Option[RetrievalProfile]=retrieval.embedding.collect { case EmbeddingConfig.Declared(endpoint)=>RetrievalProfile(endpoint.space,retrieval.policy.id) }
-  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port)):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,store,address).race(stop).void)
+  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port),interval:FiniteDuration):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,store,address,interval).race(stop).void)
   /** What the storage that serves records in the unit of work that opens its index: the start's decision on its
     * embedding manifest, nothing for a lexical-only server. That unit is the stage `projection`'s; what the record
     * itself refuses (`conflict`: another start adopted while the embedding service was asked) is the stage
@@ -98,7 +108,7 @@ object Main extends IOApp {
   private def recording(start:Option[EmbeddingStart]):ManifestLedger=>Unit=start.fold[ManifestLedger=>Unit](_=>()) { decided=>ledger=>
     try decided.record(ledger) catch { case refused:RetrievalError=>throw StageFailure("embedding",None,refused) }
   }
-  private def serveOwned(config:Config,file:Path,store:Opened,address:(Host,Port)):IO[Unit]={
+  private def serveOwned(config:Config,file:Path,store:Opened,address:(Host,Port),interval:FiniteDuration):IO[Unit]={
     // Before the index is opened: the manifest it is built with is kept, adopted or bound unverified (stage `embedding`).
     val start=EmbeddingStart(config.retrieval,store.storage(stated(config.retrieval)).saved,EmbeddingStart.Timing.production,IO.realTimeInstant,line=>IO.println("haystack: "+line)).adaptError(staged("embedding"))
     (start,ImperativeRuntime.resource(Clock.systemUTC(),PasswordHasher.Pbkdf2)).tupled.use { (embedding,imperative)=>
@@ -143,7 +153,8 @@ object Main extends IOApp {
         stage("wiring",CatsIOInjector().produceGet[Services](graph).use { services=>
           stage("bind",EmberServerBuilder.default[IO].withHost(address._1).withPort(address._2)
             .withShutdownTimeout(2.seconds).withMaxConnections(128).withMaxHeaderSize(16384).withMaxWebSocketMessageSize(1024*1024).withHttpWebSocketApp(ws=>services.http.routes(ws).orNotFound).build.use { _=>
-              IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line)),store.fault,models.flatMap(_.loop).getOrElse(IO.never)).parTupled.void)
+              IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line)),store.fault,models.flatMap(_.loop).getOrElse(IO.never),
+                store.collection.fold(IO.never[Nothing])(_.run(interval,say,line=>IO(System.err.println(line))))).parTupled.void)
             },Some(config.listenPort))
         })
       }

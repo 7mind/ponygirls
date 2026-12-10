@@ -1,12 +1,12 @@
 package haystack.storage
 
-import cats.effect.IO
+import cats.effect.{Deferred, IO}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import haystack.auth.{AccountService, Auth, AuthFixtures}
 import haystack.query.SearchInput
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
-import haystack.storage.clickhouse.ClickHouseStorage
+import haystack.storage.clickhouse.{ClickHouseStorage, StoreCollection}
 import java.net.URI
 import java.nio.file.{Files, Path}
 import java.util.UUID
@@ -229,6 +229,32 @@ final class ProvisionedClickHouseTest extends munit.FunSuite with DerivationsOut
       case other => fail(s"the pass was not refused for its privileges: $other")
     }
     assertEquals((after, floors), (before, Answer.Done(Vector(0L))))
+  }
+
+  test("Haystack's schedule and command name all privileges missing from the provider's user without moving the floor") {
+    import haystack.auth.MainFixtures.*
+    import io.circe.Json
+    val database = lane.endpoint.database
+    val grants = List("control", "retrieval_chunks", "retrieval_parked", "retrieval_vectors_3").map(table => s"ALTER DELETE ON $database.$table") :+
+      "SELECT ON system.mutations"
+    val line = "haystack failure stage=collect-store code=collection-not-permitted error=CollectionNotPermitted message=\"missing " +
+      grants.mkString(", ") + "; deleted data stays until the missing privileges are granted\""
+    val count = select("SELECT count() AS n FROM control WHERE kind = 'engine.floor'")
+    val before = asked(lane.endpoint, database, count)
+    val scheduled = run(engine.use { engine =>
+      Deferred[IO, String].flatMap { failed =>
+        new StoreCollection(engine).run(100.millis, notice => IO(fail(notice)), text => failed.complete(text).void)
+          .background.use(_ => failed.get)
+      }
+    })
+    assertEquals(scheduled, line)
+    AuthFixtures.directory { dir =>
+      val section = clickhouse(lane.endpoint.uri.toString, database, lane.endpoint.user,
+        "passwordFile" -> Json.fromString(lane.endpoint.passwordFile.get.toString))
+      val path = file(dir, onClickHouse(valid(dir).mapObject(_.remove("database")), section))
+      assertEquals(child(dir, Vector.empty, 30.seconds, "collect-store", path.toString), (1, List(line), ""))
+    }
+    assertEquals((before, asked(lane.endpoint, database, count)), (Answer.Done(Vector(0L)), Answer.Done(Vector(0L))))
   }
 
   test("a lane is refused without the fixture's marker, and when the marker names another server") {

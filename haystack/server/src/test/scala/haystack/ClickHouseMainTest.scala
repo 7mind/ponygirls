@@ -1,8 +1,10 @@
 package haystack
 
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import haystack.auth.{AuthFixtures, MainFixtures}
 import haystack.http.Wire
+import haystack.storage.clickhouse.StoreCollection
 import haystack.storage.TestSupport
 import haystack.storage.clickhouse.HaystackKinds
 import io.circe.Json
@@ -11,6 +13,8 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.Path
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{Answer, ClickHouseEngine, Columns, EngineConfig, Engines, OwnedServer, Payload, Row, Statement, TestDatabase, execute}
+import java.util.concurrent.CountDownLatch
+import ponygirls.clickhouse.{CollectionLimits, Fault, FaultProxy}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -128,6 +132,56 @@ final class ClickHouseMainTest extends munit.FunSuite {
     } finally server.close()
   }
 
+  test("the production collection interval and horizons") {
+    assertEquals((StoreCollection.Interval, CollectionLimits.production.horizon, CollectionLimits.production.stagingHorizon),
+      (10.minutes, 10.minutes, 1.hour))
+  }
+
+  store.test("the serving process schedules collection, serves during removal and drains the pass on shutdown") { case (dir, db) =>
+    Using.resource(new FaultProxy(db.server.uri)) { proxy =>
+      val (removing, release) = (new CountDownLatch(1), new CountDownLatch(1))
+      proxy.arm(_.text.contains("FROM system.mutations"), Fault.Pause(removing, release))
+      val port = freePort()
+      val path = configuration(dir, db, db.name, port, "url" -> Json.fromString(proxy.uri.toString)).toString
+      val server = startWithMain(dir, Vector.empty, Map.empty, "haystack.ScheduledClickHouseMain", "serve", path)
+      def passes = proxy.calls.count(_.text.startsWith("CHECK GRANT ALTER DELETE ON"))
+      try {
+        ready(server)
+        Engines.await(removing)
+        assertEquals(written(post(port, "/api/v1/put", putBody("p:while-collecting", "while collecting"))), (200, Some((1, false))))
+        // Stop while the engine is still inside removal. It must keep the engine open long enough to finish and log.
+        server.terminate()
+        assertEquals(server.exited(ScheduledClickHouseMain.Interval * 2), None)
+        assertEquals(passes, 1)
+        release.countDown()
+        assertEquals((server.exited(ExitBound), server.errors(Serving), passes), (Some(0), Nil, 1))
+        assertEquals(server.output.linesIterator.count(_.startsWith("haystack: collection head=")), 1)
+      } finally { release.countDown(); server.close() }
+    }
+  }
+
+  store.test("collect-store runs one pass on an existing ClickHouse store and prints its report") { case (dir, db) =>
+    val path = configuration(dir, db, db.name, freePort()).toString
+    assertEquals(child(dir, Vector.empty, ExitBound, "migrate", path), (0, Nil, ""))
+    val (status, errors, output) = child(dir, Vector.empty, ExitBound, "collect-store", path)
+    assertEquals((status, errors), (0, Nil))
+    assert(output.linesIterator.exists(line => line.startsWith("head=") && line.contains(" stage-floor=")), output)
+    assertEquals(held(db, "engine.floor").size, 1)
+  }
+
+  store.test("collect-store does not collect a pre-collection layout; migrate upgrades it first") { case (dir, db) =>
+    val path = configuration(dir, db, db.name, freePort()).toString
+    assertEquals(child(dir, Vector.empty, ExitBound, "migrate", path), (0, Nil, ""))
+    ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use(_.write { view =>
+      view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, "3", Columns.empty))
+    }).unsafeRunSync()
+    val (status, errors, _) = child(dir, Vector.empty, ExitBound, "collect-store", path)
+    assertEquals((status, errors), (1, List("haystack failure stage=collect-store code=config error=Fault message=\"collect-store requires a current ClickHouse store; migrate it first\"")))
+    assertEquals(held(db, "engine.floor"), Vector.empty)
+    assertEquals(child(dir, Vector.empty, ExitBound, "migrate", path), (0, Nil, ""))
+    assertEquals(held(db, HaystackKinds.Store).filter(_._1 == HaystackKinds.LayoutKey).last._2, "4")
+  }
+
   store.test("a serving process whose engine meets its fault, a log that contradicts itself, ends by itself: one failure line of the stage serve with the code store-fault, and exit 1") { case (dir, db) =>
     val port = freePort()
     val server = start(dir, Vector.empty, "serve", configuration(dir, db, db.name, port).toString)
@@ -184,4 +238,9 @@ final class ClickHouseMainTest extends munit.FunSuite {
     }
     assertEquals((held(db, HaystackKinds.Store), committed(db)), (Vector(HaystackKinds.LayoutKey -> "1"), 1L))
   }
+}
+
+object ScheduledClickHouseMain extends cats.effect.IOApp {
+  val Interval = 500.millis
+  def run(args: List[String]): IO[cats.effect.ExitCode] = Main.runWithCollectionInterval(args, Interval)
 }

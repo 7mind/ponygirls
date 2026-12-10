@@ -1,6 +1,7 @@
 package blabber
 
 import blabber.http.Wire
+import blabber.storage.clickhouse.StoreCollection
 import blabber.storage.TransferPostgres
 import cats.effect.IO
 import blabber.support.{MainChild, ManifestServer}
@@ -12,6 +13,8 @@ import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, OwnedServer, Row, TestDatabase}
 import ponygirls.retrieval.ManifestEvent
+import java.util.concurrent.CountDownLatch
+import ponygirls.clickhouse.{CollectionLimits, Fault, FaultProxy}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -37,7 +40,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   /** The kind and the key of the row that holds the chat data's layout, and the row as this binary writes it in
     * production: as they are in the store, not as the storage's code names them. */
   private val Layout = "blabber.layout"
-  private val LayoutRow = "version" -> """{"layout":3,"bucket":1024,"bodyBytes":8192}"""
+  private val LayoutRow = "version" -> """{"layout":4,"bucket":1024,"bodyBytes":8192}"""
   /** The kind and the key of the layout row of the account rows and of the index of the namespace `blabber`, as they
     * are in the store; this binary writes `2` under each. */
   private val AccountLayout = "account.layout" -> "version"
@@ -167,6 +170,53 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     } finally second.close()
   }
 
+  test("the production collection interval and horizons") {
+    assertEquals((StoreCollection.Interval, CollectionLimits.production.horizon, CollectionLimits.production.stagingHorizon),
+      (10.minutes, 10.minutes, 1.hour))
+  }
+
+  store.test("the serving process schedules collection, serves during removal and drains the pass on shutdown") { case (dir, db) =>
+    Using.resource(new FaultProxy(db.server.uri)) { proxy =>
+      val (removing, release) = (new CountDownLatch(1), new CountDownLatch(1))
+      proxy.arm(_.text.contains("FROM system.mutations"), Fault.Pause(removing, release))
+      val port = freePort()
+      val path = configuration(dir, section(db, "url" -> Json.fromString(proxy.uri.toString)), port)
+      val server = MainChild.startWithMain(dir, "blabber.ScheduledClickHouseMain", "serve", path)
+      def passes = proxy.calls.count(_.text.startsWith("CHECK GRANT ALTER DELETE ON"))
+      try {
+        ready(server)
+        Engines.await(removing)
+        assertEquals(attach(port), 200)
+        // Stop while the engine is still inside removal. It must keep the engine open long enough to finish and log.
+        server.terminate()
+        assertEquals(server.exited(ScheduledClickHouseMain.Interval * 2), None)
+        assertEquals(passes, 1)
+        release.countDown()
+        assertEquals((server.exited(ExitBound), server.errors(Serving), passes), (Some(0), Nil, 1))
+        assertEquals(server.output.linesIterator.count(_.startsWith("blabber: collection head=")), 1)
+      } finally { release.countDown(); server.close() }
+    }
+  }
+
+  store.test("collect-store runs one pass on an existing ClickHouse store and prints its report") { case (dir, db) =>
+    val path = configuration(dir, section(db), freePort())
+    assertEquals(MainChild.run(dir, ExitBound, "migrate", path), (0, Nil, ""))
+    val (status, errors, output) = MainChild.run(dir, ExitBound, "collect-store", path)
+    assertEquals((status, errors), (0, Nil))
+    assert(output.linesIterator.exists(line => line.startsWith("head=") && line.contains(" stage-floor=")), output)
+    assertEquals(held(db, "engine.floor").size, 1)
+  }
+
+  store.test("migrate upgrades the pre-collection layout without changing the recorded bucket or body limit") { case (dir, db) =>
+    val path = configuration(dir, section(db), freePort())
+    assertEquals(MainChild.run(dir, ExitBound, "migrate", path), (0, Nil, ""))
+    ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use(_.write { view =>
+      view.put(Row(Layout, "version", """{"layout":3,"bucket":16,"bodyBytes":65536}""", Columns.empty))
+    }).unsafeRunSync()
+    assertEquals(MainChild.run(dir, ExitBound, "migrate", path), (0, Nil, ""))
+    assertEquals(held(db, Layout).last, "version" -> """{"layout":4,"bucket":16,"bodyBytes":65536}""")
+  }
+
   store.test("check-config reaches no store; migrate lays out the database the configuration names and a second migrate writes nothing; serve starts on the store migrate left") { case (dir, db) =>
     val port = freePort()
     val path = configuration(dir, section(db), port)
@@ -203,7 +253,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   /** `json` with `limits.bodyBytes` of `bytes`. */
   private def bodies(bytes: Int)(json: Json): Json = json.hcursor.downField("limits").withFocus(_.mapObject(_.add("bodyBytes", Json.fromInt(bytes)))).top.get
   /** The layout row of a store whose record of the largest body is `bytes`. */
-  private def recorded(bytes: Int): (String, String) = "version" -> s"""{"layout":3,"bucket":1024,"bodyBytes":$bytes}"""
+  private def recorded(bytes: Int): (String, String) = "version" -> s"""{"layout":4,"bucket":1024,"bodyBytes":$bytes}"""
   /** A body of `bytes` bytes that is as heavy in an answer of the store as a body of that size can be: control
     * characters, which a JSON document writes in six characters each and an answer of the engine in seven. The first
     * tells the body `n` from the others (a sender's body is not stored twice within the duplicate window) and weighs
@@ -554,4 +604,9 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       } finally server.close()
     } finally release.unsafeRunSync()
   }
+}
+
+object ScheduledClickHouseMain extends cats.effect.IOApp {
+  val Interval = 500.millis
+  def run(args: List[String]): IO[cats.effect.ExitCode] = Main.runWithCollectionInterval(args, Interval)
 }
