@@ -19,6 +19,11 @@ const line = (row: JobRow, order: ActivityClaimOrder | undefined) => { const tex
 test('class: fresh, bulk, or unclassified for a row an older server wrote', () => {
   assert.deepEqual([jobClass(false), jobClass(true), jobClass(undefined)], ['fresh', 'bulk', 'unclassified']);
 });
+// Unit MR (the mass retry): every job that a mass retry queues is bulk work, renewed and re-queued alike (confirmed mockup, version 2).
+test('the class of bulk work names what queues it: retry-all, the mass retry and the rebuild', () => {
+  assert.deepEqual(classLabel(job(JobState.Queued, new ActivityJobWaiting_Queued(), { bulk: true })), { text: 'bulk', title: 'bulk: retry-all, mass retry and rebuild', chip: 'chip' });
+  assert.deepEqual(classLabel(job(JobState.Queued, new ActivityJobWaiting_Queued(), { bulk: false })), { text: 'fresh', title: 'fresh: uploads and individual retries', chip: 'chip chip-info' });
+});
 test('every reason under the waiting order, with the count in its class queue or the large-job lane', () => {
   const W = ActivityClaimOrder.Waiting;
   assert.equal(line(job(JobState.Queued, new ActivityJobWaiting_Queued(), { ahead: 3n }), W), 'Queued · 3 ahead in the fresh queue | Claimable · a free fresh lane takes the oldest first');

@@ -5,7 +5,7 @@
 // (fixture.mjs, `models`), so the tab Models opens the live table's own section, named Model usage; the section with the view
 // is activity-models.mjs.
 import assert from 'node:assert/strict';
-import { ChronicleFixture, advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis } from './fixture.mjs';
+import { ChronicleFixture, UNMATCHED_DECISION, advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis } from './fixture.mjs';
 import { NOW } from './goal50-fixture.mjs';
 import { ACTIVITY_POLL_INTERVAL_MS } from '../src/progress.ts';
 import {
@@ -289,6 +289,29 @@ try {
     assert.deepEqual([...await rowIds(page, 'jobs')].sort(), [...unleased].sort());
     const before = fixture.calls.length; await table(page, 'jobs').locator('thead th[data-sort="LeaseState"] button.th-sort').click();
     await fixture.waitUntil(() => jobQueries({ calls: fixture.calls.slice(before) }).some(query => query.expression === 'lease:"unleased"' && query.sort === api.ActivityJobSort.LeaseState), 'the lease order kept the predicate');
+    await context.close();
+  });
+
+  // Unit MR (the mass retry; the confirmed mockup, version 2, "Elsewhere"): the job that a plain retry cannot repair says so.
+  await rig.run('a current failed job of an unverifiable annotation decision says in its details that a retry fails again and names the mass retry; no other job does', async () => {
+    const id = index => `00000000-0000-4000-8000-${String(93100 + index).padStart(12, '0')}`, [UNMATCHED, OTHER, REQUEUED, HISTORICAL] = [0, 1, 2, 3].map(id);
+    const { context, page, fixture } = await scene(rig, { route: '/activity/jobs', configure: fixture => {
+      const row = (jobId, state, error, stage, revision, classification, retryable) => { const job = fixture.jobs[0].with({ id: jobId, state, error, failureStage: stage, revision }); return new api.ActivityJob(job, fixture.targetProfile, classification, undefined, false, retryable, fixture.source.collectorNamespace, fixture.jobSession(job), '2026-10-24T09:31:00Z'); };
+      fixture.activityJobs = [
+        row(UNMATCHED, api.JobState.Failed, UNMATCHED_DECISION, api.IndexingFailureStage.Annotation, fixture.headRevision, api.ActivityJobClass.Current, true),
+        row(OTHER, api.JobState.Failed, 'model-http', api.IndexingFailureStage.Embedding, fixture.headRevision, api.ActivityJobClass.Current, true),
+        // A plain retry queued it again and kept its failure: it is no failed job now.
+        row(REQUEUED, api.JobState.Queued, UNMATCHED_DECISION, api.IndexingFailureStage.Annotation, fixture.headRevision, api.ActivityJobClass.Current, false),
+        row(HISTORICAL, api.JobState.Failed, UNMATCHED_DECISION, api.IndexingFailureStage.Annotation, fixture.headRevision - 1, api.ActivityJobClass.SupersededRevision, false),
+      ];
+    } });
+    await idle(page, 'jobs');
+    const failure = async (jobId, term) => (await expand(page, 'jobs', jobId)).locator(`dt:text-is("${term}") + dd`).innerText();
+    assert.equal(await failure(UNMATCHED, 'Failure'), 'annotation-decision-unmatched · failure stage Annotation · a retry fails again at the same window; Mass retry (Maintenance) annotates this conversation again');
+    assert.equal(await failure(OTHER, 'Failure'), 'model-http · failure stage Embedding');
+    assert.equal(await failure(REQUEUED, 'Prior attempt'), 'annotation-decision-unmatched · prior-attempt failure stage Annotation');
+    await button(region(page, 'Jobs'), 'History').click(); await row(page, 'jobs', HISTORICAL).waitFor();
+    assert.equal(await failure(HISTORICAL, 'Failure'), 'annotation-decision-unmatched · failure stage Annotation', 'a mass retry does not take a job below its conversation\'s head');
     await context.close();
   });
 
