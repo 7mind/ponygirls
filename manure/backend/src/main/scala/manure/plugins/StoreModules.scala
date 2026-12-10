@@ -8,7 +8,7 @@ import java.time.Clock
 import manure.*
 import manure.storage.{RootLease,RootLeaseKind}
 import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
-import manure.storage.mongodb.{MongoRootMigration,MongoStorage,RootBindingChanged}
+import manure.storage.mongodb.{MongoPayloads,MongoRootMigration,MongoStorage,RootBindingChanged}
 import manure.storage.memory.{MemoryMetadata,MemoryPayloads,MemoryRootBinding,MemoryRootMigration,MemoryStore}
 import manure.storage.postgres.{PostgresPayloadSession,PostgresPayloads}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
@@ -157,7 +157,14 @@ object StoreModules:
   }
   private val mongoFiles: ModuleDef = new ModuleDef {
     tag(Store.Mongo,Files.InStore)
-    make[StoreFiles].fromEffect(IO.raiseError[StoreFiles](FilesConfigurationFailure.MongoNotBuilt))
+    make[StoreFiles].from { () =>
+      new StoreFiles(Resource.make(IO(RootLease.processLocal()))(RootDirectories.close),new ModuleDef {
+        tag(Store.Mongo,Files.InStore)
+        make[Payloads].fromResource { (config: Config) =>
+          resource[Payloads](MongoPayloads.resource(mongoConfig(config).endpoint,config.limits))
+        }
+      })
+    }
   }
   private val clickHouseFiles: ModuleDef = new ModuleDef {
     tag(Store.ClickHouse,Files.InStore)

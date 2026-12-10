@@ -92,8 +92,8 @@ One process uses one store. `files` independently selects where the artifact byt
 - `"filesystem"` (default): staged and live bytes stay under `data_dir`, on every metadata store. For a durable
   deployment, back up the quiesced metadata store **and** payload root together, as before.
 - `"store"`: staged and live bytes belong to the selected store; a durable store's backup must include those bytes,
-  not a separate payload root. PostgreSQL and ClickHouse store them durably. With memory, metadata and bytes
-  disappear when the process ends. MongoDB refuses this placement at startup before attempting a connection.
+  not a separate payload root. PostgreSQL, MongoDB and ClickHouse store them durably. With memory, metadata and
+  bytes disappear when the process ends.
   Changing either setting is not a data transfer.
 
 `Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
@@ -120,6 +120,7 @@ bounded offset reads and close, and remains readable after deletion.
 | PostgreSQL payloads | A database backup includes metadata and payloads. Versioned entries refer to sparse 64 KiB `bytea` pieces; publication switches the live version in one commit without copying bytes. |
 | ClickHouse payloads | A database backup includes metadata and staged payload bytes. Store placement supports files up to 64 MiB, or `max_file_bytes` when lower. |
 | Lease and single-writer rule | No physical lease. In memory the store is private to the process. ClickHouse excludes competing processes with a database writer lease and refuses filesystem starts on a database assigned to store payloads. Its process gate still orders local payload operations. |
+| MongoDB payloads | Back up the quiesced metadata and payload databases together. The replica set stores 256 KiB sparse pieces, manifests, file lengths and version pointers; there are no external payload files. See [MongoDB storage](#mongodb-storage) for admission, costs and crash recovery. |
 | `migrate`, account/index initialization, recovery, sweeper, HTTP | Schema/bootstrap and service behavior still apply. `migrate` remains schema-only; `serve` recovers the selected payload namespaces. |
 
 A directory-only key is a configuration error even if explicitly `null` or set to its filesystem default; the
@@ -1057,7 +1058,7 @@ Helper failures never fall back to administrator-as-runtime or reset an arbitrar
 ### MongoDB storage
 
 `manure.storage.mongodb.MongoStorage` exposes metadata, search and startup over one `MongoStore` database and a
-payload-root lease; `MongoRootMigration` is the companion for root-identity commands. It stores artifact metadata,
+root lease; `MongoRootMigration` is the companion for filesystem root-identity commands. It stores artifact metadata,
 receipts, grants, recoverable external passwords, values and edits, per-version search snapshots, and the root
 binding and migration receipt. File bytes still belong to `Payloads`. Model measurements are not stored here.
 
@@ -1087,7 +1088,84 @@ and hydrates only the selected artifacts. Search costs depend on the audience-sc
 chunks or vectors, and on the preference documents scanned by the shared retrieval adapter; semantic ranking uses
 exact cosine scoring, not an approximate index.
 
+With `files: store`, `MongoPayloads` uses a companion database on the same replica set. Its name is
+`manure_payload_` followed by the first 48 hex digits of SHA-256 of the lowercased metadata database name;
+reserve that prefix for companion databases. Give the Manure login access to both. The companion has its own
+runtime head so a payload commit can become durable inside an open metadata writer without competing for its
+head or writer admission. Back up both databases together with the service stopped and restore them as a pair.
+
+The companion's `manure_payload_claims` document `_id: "writer"` is acquired before migrations and recovery.
+An independent service using the same namespace is refused (`payload-store-locked`). MongoDB payload verification
+and receipt repair therefore run between metadata units under the process gate; the committing metadata writer
+revalidates the artifact and, for repair, its receipts. The durable claim survives loss of a database session.
+An orderly shutdown releases it after HTTP closes its streams. Process loss before release or an uncertain claim
+outcome can leave it in place, with no expiry or automatic takeover. Confirm the former writer is stopped and its
+transactions have ended before removing **only** that claim document, then start normally to recover. Do not clear
+the claim merely because a server is unreachable.
+
+`manure_payload_versions` holds up to 8 MiB of manifest JSON per version, including the declarations that
+supply directories and empty files. `manure_payload_files` holds written file lengths. `manure_payload_pieces`
+stores fixed-offset pieces of up to 256 KiB, well below the 16 MiB BSON limit; holes read as zeros.
+`manure_payload_heads` selects staged and live versions. Publication commits one head update without copying
+bytes. The version row remains until all dependent rows have been probed and removed. An opened download pins
+its version in the process: deletion removes the heads immediately, but the sweeper reclaims detached bytes only
+after the last handle closes. A crash leaves no persistent pins.
+
+One chunk writes up to 16 candidate pieces for an aligned 4 MiB range (17 for an unaligned range). A second
+unit accepts that candidate by committing a checkpoint. Only an accepted candidate overlays the base file.
+The singleton `manure_payload_chunk` record contains the attempt ID, version and file keys, first piece and
+piece count, resulting length, and flags for acceptance and attaching a new stage. It contains no file bytes.
+`write` returns success only after the checkpoint commit is acknowledged by a majority from the journal; an
+unknown outcome of either unit fails the call and the same range can be sent again or rewritten. The durable
+checkpoint alone selects the whole new range or the unchanged earlier bytes, across cleanup and reopen, and
+receipts match only their exact range and digest. An unaccepted candidate is unreadable and cleanup discards
+it in a fenced unit, while accepted candidates are folded into the base without changing the bytes read.
+Backups include `manure_payload_candidate_pieces` and its checkpoint.
+
+Payload writing units are capped at 16 MiB of BSON by conservative row sizes, besides the runtime limits above.
+Folding an accepted candidate reserves its deletion and both images of each replaced base piece. An unaccepted
+candidate is removed without fetching its bytes. All payload collections have only `_id` indexes; these keys
+do not change on replacement. Each physical deletion unit ends after its first nonempty batch: at most 62 base
+pieces, 2,048 file-length rows, or one version row, charging respectively 264 KiB, 8 KiB and 8 MiB + 512 bytes
+per row without fetching piece bytes. Detaching a head costs its own unit; truncation removes up to 62
+rightmost pieces and clips length in the same unit, then trims the boundary. An unfit row fails rather than
+retiring its version. An orphan pass spends at most 16 scan/deletion units plus fixed checkpoint and candidate
+work. `manure_payload_orphan_scan` records its key range when it has more work; the service supplies fresh
+metadata IDs to the next pass. It never advances past a partially collected version.
+
+**Store placement limits:** a file may be at most 256 MiB (268,435,456 bytes), or `max_file_bytes` if lower.
+An artifact may have at most 2,304 manifest entries and must fit 1,024 receipts **across the whole artifact**,
+with a lower receipt cap if its configured artifact size and file count permit fewer. Stage counts each nonempty
+file's size rounded up to 256 KiB (the smallest chunk), so the total is at most 256 MiB and may be lower for
+many partial chunks. Stage refuses an oversized file or topology as `invalid-manifest` before installing it.
+For larger files or trees, choose `files: filesystem`; changing an existing deployment's placement is not a transfer.
+
+The metadata writer checks the actual aggregate receipt count before PUT changes payload bytes. This also covers
+overlapping ranges when the chunk size changes across a restart. PUT's two receipt reads can use up to 2,048
+rows (about 20 MiB of BSON across both reads at maximum path length). The repair writer rereads receipts for
+all files and may remove 1,024 receipt documents and 2,048 index entries in one unit, below the 25,000-document
+and 100,000-entry limits. The separate 20,904-receipt store limit is not the supported store-placement envelope.
+
+The ready projection includes every manifest path, including empty files and directories. Each path is charged
+twice its UTF-8 length, plus 80 bytes per scalar for lowercased BSON words and counts, and 512 bytes for chunk
+and page framing. Stage admits at most 16 MiB of these charges, leaving half of the 32 MiB retrieval unit for
+other metadata. This is separate from the 8 MiB manifest document limit.
+
+On an owned single-member replica set, three aggregate repair runs covered 2,304 files and 1,024 invalid
+receipts across 128 files with 4,096-byte paths. The slowest repair metadata writer took 0.648 s end to end
+(including revalidation and all receipt deletions), and the worst whole recovery was 8.658 s
+including payload work outside that writer. A 10× margin on the aggregate writer gives 6.48 s against the
+45 s unit. A separate dense single-file run measured 0.138 s for the final PUT, 1.231 s reading and dropping
+1,023 receipts, 0.879 s for hash and finish, 1.443 s for fetching blocks from the payload port, and 0.414 s for
+deletion (worst of three each); even 10× the slower measured repair writer is under 13 s. These measurements
+justify the tested envelope, not a throughput guarantee. Request and metadata deadlines still apply.
+
+One full-size file takes 64 to 1,024 chunk writes (each a byte unit, checkpoint, and at most one fold), 64 hash
+units of 4 MiB each, and 1,024 HTTP streaming reads of 256 KiB plus open. Length verification pages at 128 files.
+Deleting a full 256 MiB artifact needs a head detach, up to 17 base-piece batches, up to two length batches,
+and one version deletion, plus any pending fold. Metadata units are separate.
+
 Run `nix develop .#chronicle --command bash manure/scripts/test-mongodb.sh` or the `mongodb` part of `test.sh`.
 The runner owns its replica set, each case uses a disposable database, and JUnit rejects failures, skips and empty
-runs. The fourteen contract legs are under `src/test/scala/manure/storage/mongodb/`. The cases specifically about
+runs. The contract legs are under `src/test/scala/manure/storage/mongodb/`. The cases specifically about
 sampling connected clients apply to the stores that offer that guard; MongoDB exercises its write fence instead.
