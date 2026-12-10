@@ -25,7 +25,7 @@ class RankCompletionTest extends munit.FunSuite {
   }
   private def select(c: Connection,time: ReadDeadline.Running)(count: Long => Long,exact: () => Ranked,
     scan: () => Vector[Pick],finish: Vector[Pick] => Ranked): Ranked =
-    RankCompletion.rank(c,window,time)(count,exact,scan,finish)
+    RankCompletion.rank(c,window,time)(count,exact,() => (),scan,finish)
   private def never[A](): A = fail("branch must not run")
   private def insufficient(run: => Any): Unit =
     assertEquals(intercept[RetrievalError](run).reason,Some(UnavailableReason.Incomplete))
@@ -64,7 +64,7 @@ class RankCompletionTest extends munit.FunSuite {
     fixture { c =>
       val out=RankCompletion.rank(c,Int.MaxValue,ReadDeadline.StoreDefault.start())(cap => {
         assertEquals(cap,Int.MaxValue.toLong+1L); 2L
-      },() => result(2L),never,_ => never())
+      },() => result(2L),never,never,_ => never())
       assertEquals(out.legRows,Some(2L))
     }
   }
@@ -74,7 +74,7 @@ class RankCompletionTest extends munit.FunSuite {
       val want=large.toInt
       val out=RankCompletion.rank(c,want+1,ReadDeadline.StoreDefault.start())(cap => {
         assertEquals(cap,large+2); large
-      },never,() => picks(want),selected => Ranked(Nil,0,CountScope.CandidateWindow,Some(want.toLong+1L),Some(selected.size.toLong)))
+      },never,() => (),() => picks(want),selected => Ranked(Nil,0,CountScope.CandidateWindow,Some(want.toLong+1L),Some(selected.size.toLong)))
       assertEquals(out.legRows,Some(large))
     }
   }

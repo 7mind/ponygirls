@@ -18,7 +18,6 @@ class ManifestRestoreTest extends munit.FunSuite {
 
   private val owner="reader"
   private val id="restored"
-  private val owners=Set(owner)
   private val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
   private val body=InputChunk("one","alpha",provenance)
   private val word=LexicalRule.compileWeb("alpha")
@@ -28,7 +27,8 @@ class ManifestRestoreTest extends munit.FunSuite {
   private val syncLimit=10.seconds
 
   private final class Database(val schema: String) {
-    val exact=PostgresRetrieval.manifest("restore",Some(profile),1,Some(service -> policy))
+    // Advisory guards are database-wide even when the fixture tables are in separate schemas.
+    val exact=PostgresRetrieval.manifest(schema,Some(profile),1,Some(service -> policy))
     def handle(p: RetrievalProfile,scan: ManifestRankScan): PostgresRetrieval =
       PostgresRetrieval.manifest(exact.namespace,Some(p),1,Some(service -> policy),scan)
     def tx[A](run: Connection => A): A = transaction(Connection.TRANSACTION_READ_COMMITTED)(run)
@@ -51,18 +51,22 @@ class ManifestRestoreTest extends munit.FunSuite {
     finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
   }
   private def spec(u: RetrievalUnit,version: String,data: Vector[RestorePiece],binding: ManifestMode.Vectors,target: ManifestMode,
-    parent: Option[ManifestPin]): RestoreSpec = {
+    parent: Option[ManifestPin]): RestoreSpec = ownedSpec(u,version,data,binding,target,parent,owner)
+
+  private def ownedSpec(u: RetrievalUnit,version: String,data: Vector[RestorePiece],binding: ManifestMode.Vectors,target: ManifestMode,
+    parent: Option[ManifestPin],account: String): RestoreSpec = {
+    val owners=Set(account)
     val life=u.incarnation(id) match {
       case Incarnation.Initial => u.createIncarnation(id,Incarnation.Initial)(true)
       case live => live
     }
     val before=u.manifestHead(id)
     val attributes=Vector(ProjectionAttribute(field,AttributeValue("visible")))
-    val root=u.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,before,owners),version,metadata,attributes.size))
+    val root=u.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,before,owners),version,metadata.copy(audience=owners),attributes.size))
     u.appendDescription(root,0,attributes)
     val digest=data.foldLeft(StageProgress.Empty)(HeldProgress.append).digest
-    RestoreSpec(StageSpec(id,life,version,before,authority,LexicalRule.id,target,data.size,root,owners,Some(owner),parent,digest,None),
-      HeldPublication("legacy",id,Incarnation(11,true),ManifestPin("export",s"export-$version"),owners,Some(owner),LexicalRule.id,binding,data.size,digest),
+    RestoreSpec(StageSpec(id,life,version,before,authority,LexicalRule.id,target,data.size,root,owners,Some(account),parent,digest,None),
+      HeldPublication("legacy",id,Incarnation(11,true),ManifestPin("export",s"export-$version"),owners,Some(account),LexicalRule.id,binding,data.size,digest),
       s"checkpoint-$version")
   }
   private def prepare(u: RetrievalUnit,s: RestoreSpec,data: Vector[RestorePiece]): RestoreToken = {
@@ -255,6 +259,65 @@ class ManifestRestoreTest extends munit.FunSuite {
       verify(Nil,ann,true,true)
       assert(!db.work(_.visible(semantic,hit)))
       assertEquals(db.work(_.publishedVectors(id,parked,0,1,deadline)(approved)).pieces.head.components,vector)
+    }
+  }
+
+  for(kind <- List("opted-out","incompatible","words-only")) test(s"the real ANN cut skips a nearer $kind restored origin") {
+    fixture { db =>
+      val heldOwner=s"${db.schema}-owner"
+      val paddingOwner=s"${db.schema}-padding"
+      val group="admitted"
+      def consent(choice: IndexingChoice): Unit = db.tx(c => { IndexingPreferenceSql.store(c,service,policy).setChoice(heldOwner,choice); () })
+      db.work { u =>
+        u.setAdmissionEnabled(heldOwner,true)
+        u.setAdmissionMembership(heldOwner,group,true)
+        u.setAdmissionMembership(paddingOwner,group,true)
+      }
+      db.tx(c => ManifestVectorIndexFixture.pad(c,db.exact,paddingOwner))
+      if(kind=="opted-out") consent(IndexingChoice.Disable)
+      val binding: ManifestMode.Vectors=if(kind=="incompatible")
+        ManifestMode.Vectors(profile.copy(space=profile.space.copy(revision="incompatible")),mode.form) else mode
+      val target=if(kind=="words-only") ManifestMode.WordsOnly else binding
+      val nearest=List(1d,-0.0,java.lang.Float.MIN_VALUE.toDouble)
+      val data=Vector(RestorePiece(body,HeldOrdinal.Legacy(None),Some(nearest)))
+      val pin=db.work { u =>
+        val s=ownedSpec(u,kind,data,binding,target,None,heldOwner)
+        u.restore(prepare(u,s,data))(Some(authority),approved)
+      }
+      val dims=profile.space.dimensions
+      db.tx(c => exec(c,ManifestVectorIndex.createSql(dims)))
+      val ann=db.handle(profile,ManifestRankScan.Approximate)
+      def read(expected: String,publication: Option[String]): Unit = db.transaction(Connection.TRANSACTION_REPEATABLE_READ) { c =>
+        // Exercise the real approximate statement and its halfvec ordering without a graph-recall assertion.
+        exec(c,"SET LOCAL enable_indexscan=off")
+        val ns=key(db.exact.namespace)
+        val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(vector,dims))
+        val expression=ManifestVectorIndex.expression(dims,"p.embedding")
+        val queryVector=ManifestVectorIndex.expression(dims,"?::vector")
+        val predicate=ManifestVectorIndex.predicate(dims,"p.embedding")
+        // A physical nearest-one cut before testing the install would keep only the held origin.
+        assertEquals(one(c,s"""SELECT r.token FROM pony_retrieval_mf_pieces p JOIN pony_retrieval_mf_ranges r
+          ON r.namespace=p.namespace AND r.part=p.part WHERE p.namespace=? AND $predicate
+          ORDER BY $expression <=> $queryVector LIMIT 1""",ns,wanted)(_.getString(1)),Some(pin.id))
+        val phases=Vector.newBuilder[String]
+        val traced=RankCompletionTrace.connection(c)(sql => if(sql.startsWith("DECLARE ")) phases+=RankCompletionTrace.phase(sql))
+        val ranked=ann.rank(traced,request(heldOwner),Some(vector))
+        assertEquals(phases.result(),Vector("count","ann","finish"))
+        assertEquals(ranked.legRows,Some(1L))
+        assertEquals(ranked.total,1L)
+        assertEquals(ranked.refs.map(_.source),List(expected))
+        publication.foreach { p => assertEquals(ranked.refs.map(r => (r.publication,r.chunkId)),List((Some(p),body.id))) }
+      }
+      read("padding",None)
+      if(kind=="opted-out") {
+        consent(IndexingChoice.Enable)
+        read(id,Some(pin.id))
+      }
+      db.tx { c =>
+        val stored=db.exact.on(c).publishedVectors(id,pin,0,1,deadline)(approved)
+        assertEquals(chunkBits(stored),Vector((0,HeldOrdinal.Legacy(None),nearest.map(java.lang.Double.doubleToRawLongBits))))
+        assertEquals(one(c,"SELECT count(*) FROM pony_retrieval_jobs WHERE namespace=?",key(db.exact.namespace))(_.getLong(1)),Some(0L))
+      }
     }
   }
 
