@@ -51,6 +51,8 @@ private[retrieval] trait ManifestFixture {
   def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A
   def maxSealSteps(logicalPieces: Int): Int
   def maxCollectionSteps: Int
+  def descriptionPagePairs: Int
+  def hasDescriptionPage(token: DescriptionToken,first: Int): Boolean
   def hasPart(token: StageToken,first: Int): Boolean
   def omitPiece(source: String,ordinal: Int,wholePart: Boolean): Unit
   def purge(source: String,expected: Incarnation,both: Boolean): Unit
@@ -114,6 +116,8 @@ private[retrieval] final class MemoryBackend extends Backend {
     }
     def maxSealSteps(logicalPieces: Int): Int = logicalPieces+1
     def maxCollectionSteps: Int = 128
+    def descriptionPagePairs: Int = MemoryManifest.MaxPage
+    def hasDescriptionPage(token: DescriptionToken,first: Int): Boolean = rows.hasManifestDescriptionPage(token,first)
     def hasPart(token: StageToken,first: Int): Boolean = rows.hasManifestPart(token,first)
     def omitPiece(source: String,ordinal: Int,wholePart: Boolean): Unit = rows.omitManifestPiece(left.namespace,source,ordinal,wholePart)
     def purge(source: String,expected: Incarnation,both: Boolean): Unit = unit { (l,r,c) =>

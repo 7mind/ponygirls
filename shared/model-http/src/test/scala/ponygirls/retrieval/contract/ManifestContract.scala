@@ -1,6 +1,7 @@
 package ponygirls.retrieval.contract
 
 import java.time.Instant
+import java.util.UUID
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{LexicalRule,WordCandidates}
@@ -31,12 +32,21 @@ private[retrieval] trait ManifestContract extends BackendSuite {
     assertEquals(vs.size,p.chunks.size)
     p.chunks.zip(vs).foldLeft(StageProgress.Empty) { case (progress,(c,v)) => StageProgress.append(progress,c,v) }
   }
-  private def stageSpec(index: RetrievalUnit,p: SourceProjection,caller: ManifestCaller,mode: ManifestMode,
-    parent: Option[ManifestPin],content: StageProgress): StageSpec = {
+  private def describeStage(index: RetrievalUnit,p: SourceProjection,caller: ManifestCaller): DescriptionToken = {
     val at=index.incarnation(p.id)
     val incarnation=if(at.live) at else index.createIncarnation(p.id,at)(caller.get.authority.nonEmpty)
-    StageSpec(p.id,incarnation,p.version,index.manifestHead(p.id),caller.get.authority.get,LexicalRule.id,mode,p.chunks.size,
-      description(p),p.owners,p.admissionOwner,parent,content.digest,None)
+    index.beginDescription(DescriptionSpec(p.id,incarnation,DescriptionTarget.Install(p.version,index.manifestHead(p.id),p.owners),
+      UUID.randomUUID().toString,description(p).copy(attributes=Vector.empty),p.attributes.size))
+  }
+  private def namedStage(index: RetrievalUnit,p: SourceProjection,caller: ManifestCaller,mode: ManifestMode,
+    parent: Option[ManifestPin],content: StageProgress,root: DescriptionToken): StageSpec =
+    StageSpec(p.id,root.incarnation,p.version,index.manifestHead(p.id),caller.get.authority.get,LexicalRule.id,mode,p.chunks.size,
+      root,p.owners,p.admissionOwner,parent,content.digest,None)
+  private def stageSpec(index: RetrievalUnit,p: SourceProjection,caller: ManifestCaller,mode: ManifestMode,
+    parent: Option[ManifestPin],content: StageProgress): StageSpec = {
+    val root=describeStage(index,p,caller)
+    if(p.attributes.nonEmpty) index.appendDescription(root,0,p.attributes)
+    namedStage(index,p,caller,mode,parent,content,root)
   }
   private def begin(f: ManifestFixture,p: SourceProjection,mode: ManifestMode,parent: Option[ManifestPin],vs: Vector[Option[List[Double]]]): StageToken =
     f.unit((left,_,c) => left.beginStage(stageSpec(left,p,c,mode,parent,declared(p,vs)))(c.get.authority))
@@ -58,6 +68,16 @@ private[retrieval] trait ManifestContract extends BackendSuite {
   private def install(f: ManifestFixture,token: StageToken): ManifestPin = f.unit((left,_,c) => left.installStage(token)(c.get.authority))
   private def vectorMode: ManifestMode = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
   private def refusalIs(code: String)(work: => Any): Unit = assertEquals(intercept[RetrievalError](work).code,code)
+  private def rolledBackSwitch(code: String)(work: ((() => Any) => Unit) => Unit): Unit = {
+    var observed=false
+    try work { offending =>
+      refusalIs(code)(offending())
+      observed=true
+    } catch {
+      case error: RetrievalError => assert(error.code==code || error.code=="rollback-only",s"unexpected unit refusal: ${error.code}")
+    }
+    assert(observed,"the offending call must refuse before the unit ends")
+  }
   private def q(mode: RetrievalMode): RetrievalQuery = query(mode)
   private def requested(mode: RetrievalMode,reach: HybridReach): RankRequest = RankRequest(q(mode).scope,mode,
     Some(LexicalRule.compileWeb("alpha")),Vector.empty,reach,WordCandidates.AllMatches,SemanticWindow.Chunks,
@@ -124,6 +144,22 @@ private[retrieval] trait ManifestContract extends BackendSuite {
           u.publish(claim)
         }
       }
+      val angle=corpus("1","same angle","angle")
+      val near=Vector(Some(List(1.0,0.1,0.0)),Some(List(10.0,1.0,0.0)))
+      install(f,prepare(f,angle,vectorMode,near))
+      direct.put(angle)
+      direct.unit { u =>
+        val claim=u.claim(60,t).get
+        u.accept(claim,0,near.map(_.get).toList)
+        u.publish(claim)
+      }
+      val angleRank=requested(Semantic,HybridReach.Embedded).copy(perSource=1,
+        scope=q(Semantic).copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("same angle")))).scope)
+      def winner(r: RetrievalReads): Int = r.rank(angleRank,Some(vector)).refs.head.ordinal
+      assertEquals(f.unit((l,_,_) => winner(l)),direct.read(winner))
+      f.unit((l,_,_) => l.purgeManifest(angle.id,l.incarnation(angle.id)))
+      direct.purge(angle.id)
+
       val other=corpus("1","other","b")
       publishParts(other)
       val filter=Vector(AttributeFilter.Equal(field,active.value))
@@ -254,14 +290,17 @@ private[retrieval] trait ManifestContract extends BackendSuite {
       }
       seal(f,bad,badProgress,right=true)
       f.unit((_,r,_) => r.describe(id,"1",Vector.empty,p.audience,true,false,None))
-      def state = f.unit((l,r,c) => (l.manifestHead(id),r.manifestHead(id),c.get))
+      def state = f.unit((l,r,c) => (l.manifestHead(id),r.manifestHead(id),c.get,
+        List(l.stageStatus(one).installed,l.stageStatus(two).installed,r.stageStatus(right).installed,r.stageStatus(bad).installed)))
       val before=state
-      refusalIs("conflict")(f.unit { (l,r,c) =>
-        l.installStage(two)(c.get.authority)
-        c.set(c.get.copy(rows=Map(one.incarnation -> "not committed")))
-        // Catching the refusal cannot commit a partial switch.
-        refusalIs("conflict")(r.installStage(bad)(c.get.authority))
-      })
+      rolledBackSwitch("conflict") { refuse =>
+        f.unit { (l,r,c) =>
+          l.installStage(two)(c.get.authority)
+          c.set(c.get.copy(rows=Map(one.incarnation -> "not committed")))
+          // Catching the refusal cannot commit a partial switch.
+          refuse(() => r.installStage(bad)(c.get.authority))
+        }
+      }
       assertEquals(state,before)
       assertEquals(install(f,two).version,"2")
       refusalIs("stale-claim")(install(f,one))
@@ -273,17 +312,27 @@ private[retrieval] trait ManifestContract extends BackendSuite {
     test("T4 catching an admission or retired claim refusal cannot commit a joint switch") {
       val f=pair(); val p=projection("1","new")
       val candidate=prepare(f,p,vectorMode,vectors)
+      val (right,progress)=f.unit { (_,r,c) =>
+        val token=r.beginStage(stageSpec(r,p,c,vectorMode,None,declared(p,vectors)))(c.get.authority)
+        (token,r.stagePart(token,Chunks(0,p.chunks.toVector,vectors))(c.get.authority))
+      }
+      seal(f,right,progress,right=true)
+      f.unit((_,r,c) => r.installStage(right)(c.get.authority))
+      def snapshot = f.unit((l,r,c) => (l.manifestHead(id),r.manifestHead(id),l.stageStatus(candidate).installed,r.stageStatus(right).installed,c.get.rows))
+      val before=snapshot
       val oldClaim=WorkClaim("old",id,"old",0L,0L,"run",profile.id,Nil,1)
       List[(String,RetrievalUnit => Unit)](
         "invalid" -> (_.setAdmissionEnabled("",true)),
         "stale-claim" -> (u => { u.publish(oldClaim); () })
-      ).foreach { (code,refuse) =>
-        refusalIs(code)(f.unit { (l,r,c) =>
-          l.installStage(candidate)(c.get.authority)
-          c.set(c.get.copy(rows=Map(candidate.incarnation -> "uncommitted")))
-          refusalIs(code)(refuse(r))
-        })
-        assertEquals(f.unit((l,_,c) => (l.manifestHead(id),c.get.rows)),(None,Map.empty))
+      ).foreach { (code,offending) =>
+        rolledBackSwitch(code) { refuse =>
+          f.unit { (l,r,c) =>
+            l.installStage(candidate)(c.get.authority)
+            c.set(c.get.copy(rows=Map(candidate.incarnation -> "uncommitted")))
+            refuse(() => offending(r))
+          }
+        }
+        assertEquals(snapshot,before)
       }
     }
 
@@ -321,26 +370,76 @@ private[retrieval] trait ManifestContract extends BackendSuite {
       assertEquals(f.unit((l,_,_) => l.stageStatus(retired).installed),None)
     }
 
-    test("T4 WordsOnly withdraws the vector head, remains installed and eligible for Every, and has no job") {
+    test("T4 mixed WordsOnly and Vectors agrees with Direct except for the explicit WordsOnly installation") {
       val f=pair(); val p=projection("1","with vectors"); val next=projection("2","words only")
       install(f,prepare(f,p,vectorMode,vectors))
       val neighbor=projection("1","vector neighbor","neighbor")
       val vectorPin=install(f,prepare(f,neighbor,vectorMode,vectors))
       val words=install(f,prepare(f,next,ManifestMode.WordsOnly,Vector(None,None)))
+      val directFixture=fixture()
+      val direct=directFixture.open(Some(profile),CandidatePolicy.candidatesPerLeg,Some(IndexingPolicy(true,allowOptIn=true,allowOptOut=true)))
+      direct.put(neighbor)
+      direct.unit { u =>
+        val claim=u.claim(60,t).get
+        u.accept(claim,0,vectors.map(_.get).toList)
+        u.publish(claim)
+      }
+      direct.put(next)
+      val draft=direct.unit(_.claim(60,t)).get
+      def underDirect[A](read: RetrievalReads => A): A = direct.read(read)
       f.unit { (l,_,_) =>
-        val nearest=l.search(q(Semantic),Some(vector))
-        assertEquals((nearest.hits.map(_.generation),nearest.pending),(List(vectorPin.id),0L))
-        assert(!l.visible(q(Semantic),id))
-        assert(l.visible(q(Lexical),id))
-        assertEquals(l.search(q(Lexical),None).hits.map(_.generation).toSet,Set(words.id,vectorPin.id))
-        val all=l.rank(requested(Hybrid,HybridReach.Every),Some(vector))
+        modes.foreach { mode =>
+          val query=q(mode)
+          val v=Option.when(mode!=Lexical)(vector)
+          val expected=underDirect(_.search(query,v))
+          val actual=l.search(query,v)
+          assertEquals(actual.copy(hits=actual.hits.map(clearPin)),expected.copy(hits=expected.hits.map(clearPin),pending=0L))
+          assertEquals(expected.pending,if(mode==Lexical) 0L else 1L)
+          assertEquals(List(id,neighbor.id).map(l.visible(query,_)),underDirect(r => List(id,neighbor.id).map(r.visible(query,_))))
+          assertEquals(actual.hits.map(l.visible(query,_)),underDirect(r => expected.hits.map(r.visible(query,_))))
+          def rank(r: RetrievalReads): Ranked = {
+            val page=r.rank(requested(mode,HybridReach.Embedded),v)
+            page.copy(refs=page.refs.map(ref => ref.copy(publication=ref.publication.map(_ => "opaque"))))
+          }
+          assertEquals(rank(l),underDirect(rank))
+        }
+        val every=requested(Hybrid,HybridReach.Every)
+        val all=l.rank(every,Some(vector))
         assertEquals(all.refs.filter(_.source==id).map(r => (r.publication,r.distance)),List.fill(2)((Some(words.id),None)))
         assertEquals(all.refs.filterNot(_.source==id).flatMap(_.publication).toSet,Set(vectorPin.id))
-        assertEquals(l.rank(requested(Hybrid,HybridReach.Embedded),Some(vector)).refs.map(_.source).toSet,Set(neighbor.id))
-        assertEquals(l.values(ValuesQuery(q(Lexical).scope,ValueCorpus.Publications,field,ValueOrder.ByValue,None,None,10,ValuesBudget.Unrestricted)),
-          List(ValueCount(AttributeValue("vector neighbor"),1L),ValueCount(AttributeValue("words only"),1L)))
+        assertEquals(underDirect(_.rank(every,Some(vector))).refs.map(_.source).toSet,Set(neighbor.id))
+        val scope=q(Lexical).scope
+        List(ValueCorpus.Heads,ValueCorpus.Publications).foreach { corpus =>
+          val request=MembersRequest(scope,corpus,Vector(MemberClause(LexicalRule.compileTerm(Vector("alpha")),Vector.empty,Vector.empty)),
+            SourceOrder.Encoded,ReadDeadline.StoreDefault)
+          def members(r: RetrievalReads): Vector[MemberRef] = r.members(request,Vector.empty[MemberRef]) { (held,m) =>
+            held :+ m.copy(publication=m.publication.map(_ => "opaque"))
+          }
+          val valueQuery=ValuesQuery(scope,corpus,field,ValueOrder.ByValue,None,None,10,ValuesBudget.Unrestricted)
+          val facetQuery=FacetsQuery(scope,corpus,Vector(FacetField(5,field,10)),ValuesBudget.Unrestricted)
+          val memberRows=underDirect(members)
+          val valueRows=underDirect(_.values(valueQuery))
+          val facetRows=underDirect(_.facets(facetQuery))
+          if(corpus==ValueCorpus.Heads) {
+            assertEquals(members(l),memberRows)
+            assertEquals(l.values(valueQuery),valueRows)
+            assertEquals(l.facets(facetQuery),facetRows)
+          } else {
+            assertEquals(memberRows.map(_.source),Vector(neighbor.id))
+            assertEquals(members(l).filterNot(_.source==id),memberRows)
+            assertEquals(members(l).filter(_.source==id),Vector(MemberRef(id,next.version,Some("opaque"),Vector(MemberMatch(0,0,next.chunks.head.id)))))
+            val value=AttributeValue("words only")
+            assertEquals(l.values(valueQuery),valueRows :+ ValueCount(value,1L))
+            assertEquals(l.facets(facetQuery),facetRows :+ FacetValueCount(5,2,value,1L))
+          }
+        }
+        assertEquals(l.outstanding(List(next,neighbor)),underDirect(_.outstanding(List(next,neighbor))))
         assertEquals(l.claim(60,t),None)
+        assertEquals(underDirect(_.accepted(draft,0,1)),None)
+        underDirect(_.requireCurrent(draft))
       }
+      refusalIs("stale-claim")(f.unit((l,_,_) => l.accepted(draft,0,1)))
+      refusalIs("stale-claim")(f.unit((l,_,_) => l.requireCurrent(draft)))
     }
 
     test("T4 abandoning empty, partially written, frozen and sealed drafts never publishes one") {
@@ -468,7 +567,7 @@ private[retrieval] trait ManifestContract extends BackendSuite {
       val pin=f.unit((_,r,c) => r.installStage(right)(c.get.authority))
       val pairs=List("blue","red").map(text => ProjectionAttribute(field,AttributeValue(text))).toVector
       val spec=f.unit { (_,r,_) =>
-        DescriptionSpec(id,right.incarnation,r.manifestHead(id).get,"refresh",description(p).copy(attributes=Vector.empty),pairs.size)
+        DescriptionSpec(id,right.incarnation,DescriptionTarget.Refresh(r.manifestHead(id).get),"refresh",description(p).copy(attributes=Vector.empty),pairs.size)
       }
       val prepared=f.unit((_,r,_) => r.beginDescription(spec))
       assertEquals(f.unit((_,r,_) => r.beginDescription(spec)),prepared)
@@ -496,6 +595,70 @@ private[retrieval] trait ManifestContract extends BackendSuite {
         assert(r.visible(q(Lexical).copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("red")))),id))
         assert(!r.visible(q(Lexical).copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("base")))),id))
       }
+    }
+
+    test("T4 first and replacement installs publish whole multi-page metadata roots, then reclaim retired pages") {
+      val f=pair()
+      val perField=200 // Below the public value/facet page bound so every bucket can be asserted.
+      val total=f.descriptionPagePairs+1
+      def projected(version: String): SourceProjection = projection(version,version).copy(attributes=
+        Vector.tabulate(total) { i => ProjectionAttribute(AttributeKey.parse(s"field-${i/perField}"),AttributeValue(s"$version-$i")) }
+          .sorted(using ProjectionAttribute.ordering))
+      val first=projected("1"); val second=projected("2"); val abandoned=projected("3")
+      def see(expected: Option[SourceProjection],other: SourceProjection): Unit = f.unit { (l,_,_) =>
+        val scope=q(Lexical).scope
+        assertEquals(l.manifestHead(id).map(_.pin.version),expected.map(_.version))
+        val groups=other.attributes.groupBy(_.key)
+        groups.keys.foreach { key =>
+          val pairs=expected.toVector.flatMap(_.attributes.filter(_.key==key))
+          assertEquals(l.values(ValuesQuery(scope,ValueCorpus.Publications,key,ValueOrder.ByValue,None,None,perField,ValuesBudget.Unrestricted)),
+            pairs.map(a => ValueCount(a.value,1L)).toList)
+          assertEquals(l.facets(FacetsQuery(scope,ValueCorpus.Heads,Vector(FacetField(0,key,perField)),ValuesBudget.Unrestricted)),
+            pairs.zipWithIndex.map((a,i) => FacetValueCount(0,i+1,a.value,1L)).toList)
+        }
+        def admits(p: SourceProjection): Boolean = {
+          val filters=Vector(p.attributes.head,p.attributes.last).map(a => AttributeFilter.Equal(a.key,a.value))
+          l.visible(q(Lexical).copy(filters=filters),id)
+        }
+        expected.foreach(p => assert(admits(p)))
+        if(!expected.contains(other)) assert(!admits(other))
+      }
+      def start(p: SourceProjection): (StageToken,DescriptionToken,StageProgress) = {
+        val (stage,root)=f.unit { (l,_,c) =>
+          val root=describeStage(l,p,c)
+          (l.beginStage(namedStage(l,p,c,vectorMode,None,declared(p,vectors),root))(c.get.authority),root)
+        }
+        val progress=append(f,stage,Chunks(0,p.chunks.toVector,vectors))
+        (stage,root,progress)
+      }
+      def preparePages(p: SourceProjection,earlier: Option[SourceProjection]): (StageToken,DescriptionToken) = {
+        val (stage,root,progress)=start(p)
+        val firstPage=p.attributes.take(f.descriptionPagePairs)
+        assertEquals(f.unit((l,_,_) => l.appendDescription(root,0,firstPage)),firstPage.size)
+        see(earlier,p)
+        refusalIs("invalid")(f.unit((l,_,_) => l.applyDescription(root)))
+        refusalIs("incomplete-generation")(seal(f,stage,progress))
+        refusalIs("incomplete-generation")(install(f,stage))
+        assertEquals(f.unit((l,_,_) => l.appendDescription(root,firstPage.size,p.attributes.drop(firstPage.size))),total)
+        val checkpoint=f.unit((l,_,_) => l.stageStatus(stage).verification).getOrElse(SealProgress(0,false))
+        seal(f,stage,progress,start=checkpoint)
+        see(earlier,p)
+        (stage,root)
+      }
+      val (a,oldRoot)=preparePages(first,None)
+      install(f,a)
+      see(Some(first),first)
+      val (b,liveRoot)=preparePages(second,Some(first))
+      install(f,b)
+      see(Some(second),second)
+      val (discard,discardRoot)=preparePages(abandoned,Some(second))
+      val offsets=List(0,f.descriptionPagePairs)
+      assert(offsets.forall(f.hasDescriptionPage(discardRoot,_)))
+      f.unit((l,_,_) => l.abandonStage(discard))
+      drain(f,0L)
+      assert(offsets.forall(i => !f.hasDescriptionPage(oldRoot,i) && !f.hasDescriptionPage(discardRoot,i)))
+      assert(offsets.forall(f.hasDescriptionPage(liveRoot,_)))
+      see(Some(second),abandoned)
     }
 
     test("T4 completed rank and maintenance readback refuse missing physical payload independently of the manifest count") {

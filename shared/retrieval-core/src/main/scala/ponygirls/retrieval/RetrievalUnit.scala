@@ -233,11 +233,11 @@ trait RetrievalUnit extends RetrievalReads {
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin
   /** CAS prepared metadata against both the installation and metadata fences, without copying its payload. */
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit
-  /** Prepare a metadata header for a current head, before the joint switch. */
+  /** Prepare a metadata header for an installation or refresh, before the joint switch. */
   def beginDescription(spec: DescriptionSpec): DescriptionToken
   /** Append one bounded page of ordered raw pairs; return the next expected offset. */
   def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int
-  /** CAS a fully prepared metadata root without reading its pairs; replay only while that root is current. */
+  /** CAS a prepared refresh root without reading its pairs; install roots are consumed only by installStage. */
   def applyDescription(token: DescriptionToken): ManifestHead
   /** Retire the draft of a metadata refresh without changing the installed head. */
   def abandonDescription(token: DescriptionToken): Unit

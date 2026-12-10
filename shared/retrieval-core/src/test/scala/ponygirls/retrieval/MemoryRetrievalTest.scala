@@ -117,8 +117,11 @@ class MemoryRetrievalTest extends munit.FunSuite {
     val progress=StageProgress.append(StageProgress.Empty,chunk,None)
     val token=memory.unit { u =>
       val incarnation=u.createIncarnation(plan.id,Incarnation.Initial)(true)
+      val owners=Set("owner")
+      val root=u.beginDescription(DescriptionSpec(plan.id,incarnation,DescriptionTarget.Install(plan.version,None,owners),"metadata",
+        ManifestDescription(Vector.empty,plan.audience,true,false,None),0))
       u.beginStage(StageSpec(plan.id,incarnation,plan.version,None,auth.get,LexicalRule.id,ManifestMode.WordsOnly,1,
-        ManifestDescription(Vector.empty,plan.audience,true,false,None),Set("owner"),None,None,progress.digest,None))(auth)
+        root,owners,None,None,progress.digest,None))(auth)
     }
     assertEquals(memory.unit(_.stagePart(token,StagePart.Chunks(0,Vector(chunk),Vector(None)))(auth)),progress)
     assert(memory.unit(_.sealStage(token,progress,0)(auth)).sealedVersion)

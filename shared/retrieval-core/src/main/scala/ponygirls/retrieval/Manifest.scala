@@ -38,11 +38,17 @@ final case class ManifestDescription(attributes: Vector[ProjectionAttribute],aud
   * failed attempt, name its exact token in `replaces`; the same specification recovers the new token on replay.
   * `parent` is optional and is only used by the carried-range extension. */
 final case class StageSpec(source: String,incarnation: Incarnation,version: String,expected: Option[ManifestHead],
-  authority: ManifestAuthority,rule: RuleId,mode: ManifestMode,chunkCount: Int,description: ManifestDescription,
+  authority: ManifestAuthority,rule: RuleId,mode: ManifestMode,chunkCount: Int,description: DescriptionToken,
   owners: Set[String],admissionOwner: Option[String],parent: Option[ManifestPin],contentDigest: String,replaces: Option[StageToken])
 
-/** A bounded metadata root for an unchanged head. `header.attributes` must be empty; append canonical pair pages. */
-final case class DescriptionSpec(source: String,incarnation: Incarnation,expected: ManifestHead,request: String,
+/** Selects the guard and consumer of the same prepared metadata representation. */
+enum DescriptionTarget {
+  case Refresh(expected: ManifestHead)
+  case Install(version: String,expected: Option[ManifestHead],owners: Set[String])
+}
+
+/** A bounded metadata header. `header.attributes` must be empty; append canonical pair pages. */
+final case class DescriptionSpec(source: String,incarnation: Incarnation,target: DescriptionTarget,request: String,
   header: ManifestDescription,pairCount: Int)
 /** Request identity and target guard for one independently prepared metadata root. */
 final case class DescriptionToken(namespace: String,source: String,incarnation: Incarnation,request: String)

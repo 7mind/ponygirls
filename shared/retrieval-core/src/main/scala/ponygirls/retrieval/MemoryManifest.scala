@@ -25,7 +25,10 @@ private[retrieval] object MemoryManifest {
   private val sourceOrder: Ordering[String] = (a,b) => AttributeValue.byteOrder.compare(AttributeValue(a),AttributeValue(b))
   private val tokenOrder: Ordering[StageToken] = Ordering.by(_.id)
 
-  final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]])
+  final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]]) {
+    // The score uses the Direct decimal interpretation; the digest and carry still use the stored bits.
+    lazy val scoringVector: Option[List[Double]] = vector.map(_.map(x => MemoryRetrieval.decimalComponent(x.toFloat)))
+  }
   final case class Origin(stage: StageToken,first: Int)
   final case class Part(pieces: Vector[Option[Piece]],references: Int)
   final case class Range(first: Int,count: Int,origin: Origin,offset: Int,digest: StageProgress)
@@ -39,7 +42,7 @@ private[retrieval] object MemoryManifest {
   final case class Version(identity: VersionIdentity,latest: StageToken,installed: Boolean)
   final case class SourceLife(fence: Incarnation,versions: Map[String,Version],descriptionRequests: Set[String])
   final case class DescriptionDraft(spec: DescriptionSpec,revision: String,policy: Map[String,Long],attributes: Vector[ProjectionAttribute],
-    pages: TreeMap[Int,Vector[ProjectionAttribute]],retired: Boolean)
+    pages: TreeMap[Int,Vector[ProjectionAttribute]],assigned: Option[StageToken],retired: Boolean)
   final case class Installed(record: ManifestRecord,stage: StageToken,prepared: Option[DescriptionToken])
   final case class Subject(source: String,incarnation: Incarnation)
   enum Work {
@@ -161,15 +164,15 @@ private[retrieval] object MemoryManifest {
       spec.expected.foreach(checkHead); spec.parent.foreach(checkPin); digest(spec.contentDigest)
       spec.replaces.foreach(checkToken(namespace,_))
       check(spec.chunkCount>=0 && spec.chunkCount<=RetrievalUnit.MaxSourceChunks,"invalid","invalid manifest chunk count")
-      val normalized=spec.copy(description=description(spec.description))
-      guard(normalized,authority)
+      guard(spec,authority)
+      checkDescriptionToken(spec.description)
       val source=state.lives(spec.source)
       val named=Subject(spec.source,spec.incarnation)
       val identity=VersionIdentity(spec.mode,spec.rule,spec.chunkCount,spec.contentDigest,spec.owners,spec.admissionOwner)
       val registered=source.versions.get(spec.version)
       val previous=registered.flatMap(v => state.stages.get(v.latest))
       registered.foreach(v => check(v.identity==identity,"conflict","manifest version has different immutable content or binding"))
-      previous.filter(_.spec==normalized) match {
+      previous.filter(_.spec==spec) match {
         case Some(existing) =>
           check(!existing.retired && epochs(spec.owners)==existing.policy,"stale-claim","manifest stage is no longer current")
           existing.token
@@ -177,6 +180,11 @@ private[retrieval] object MemoryManifest {
           check(!registered.exists(_.installed),"conflict","manifest version was already installed")
           check(registered.map(_.latest)==spec.replaces,"conflict","manifest attempt expectation changed")
           check(state.head(spec.source)==spec.expected,"conflict","expected manifest head or metadata changed")
+          val root=descriptionDraft(spec.description)
+          check(spec.description.source==spec.source && spec.description.incarnation==spec.incarnation &&
+            root.spec.target==DescriptionTarget.Install(spec.version,spec.expected,spec.owners),"conflict","metadata root targets another installation")
+          check(root.assigned.isEmpty,"conflict","metadata root already belongs to an attempt")
+          check(epochs(spec.owners)==root.policy,"stale-claim","metadata owner policy changed")
           val parent=spec.parent.map { pin =>
             val installed=state.heads.get(spec.source).filter(_.record.head.pin==pin)
               .getOrElse(throw RetrievalError("conflict","manifest parent is not current"))
@@ -186,11 +194,12 @@ private[retrieval] object MemoryManifest {
             old
           }
           val token=StageToken(namespace,spec.source,spec.incarnation,spec.version,newId())
-          val opened=Stage(token,normalized,epochs(spec.owners),StageProgress.Empty,TreeMap.empty,Map.empty,None,false,parent.map(_.token),0)
+          val opened=Stage(token,spec,root.policy,StageProgress.Empty,TreeMap.empty,Map.empty,None,false,parent.map(_.token),0)
           previous.foreach(retire)
           parent.foreach(old => update(old.copy(pins=old.pins+1)))
           state=state.copy(lives=state.lives.updated(spec.source,source.copy(versions=source.versions.updated(spec.version,Version(identity,token,false)))),
             stages=state.stages.updated(token,opened),
+            descriptions=state.descriptions.updated(spec.description,root.copy(assigned=Some(token))),
             subjects=state.subjects.updated(named,state.subjects.getOrElse(named,TreeSet.empty(using tokenOrder))+token))
           token
       }
@@ -291,7 +300,10 @@ private[retrieval] object MemoryManifest {
           }
         }
         val complete=progress.next==expected.next
-        if(complete) check(progress==expected && progress.digest==held.spec.contentDigest,"incomplete-generation","sealed manifest digest differs from declared content")
+        if(complete) {
+          check(progress==expected && progress.digest==held.spec.contentDigest,"incomplete-generation","sealed manifest digest differs from declared content")
+          completeDescription(held.spec.description)
+        }
         update(held.copy(verified=Some(Verification(progress,ids,checked,complete)),parent=if(complete) None else held.parent))
         if(complete) held.parent.foreach(unpin)
         SealProgress(progress.next,complete)
@@ -308,17 +320,19 @@ private[retrieval] object MemoryManifest {
           val spec=held.spec
           check(state.head(spec.source)==spec.expected,"conflict","expected manifest head or metadata changed")
           check(held.verified.exists(_.sealedVersion),"incomplete-generation","manifest stage is not sealed")
-          check(spec.description.eligible && spec.description.expiresAt.forall(_.value>EpochSeconds.fromInstant(clock()).value),
+          val root=completeDescription(spec.description)
+          val metadata=root.spec.header.copy(attributes=root.attributes)
+          check(metadata.eligible && metadata.expiresAt.forall(_.value>EpochSeconds.fromInstant(clock()).value),
             "stale-claim","manifest installation is not eligible or has expired")
           if(spec.mode!=ManifestMode.WordsOnly)
             check(allows(spec.owners) && epochs(spec.owners)==held.policy,"stale-claim","manifest indexing consent is not current")
           val pin=ManifestPin(spec.version,token.id)
-          val head=ManifestHead(pin,newId())
-          val record=ManifestRecord(spec.source,spec.incarnation,head,spec.mode,spec.description,spec.owners,spec.admissionOwner,spec.chunkCount,held.progress.digest)
+          val head=ManifestHead(pin,root.revision)
+          val record=ManifestRecord(spec.source,spec.incarnation,head,spec.mode,metadata,spec.owners,spec.admissionOwner,spec.chunkCount,held.progress.digest)
           val previous=state.heads.get(spec.source)
           val source=state.lives(spec.source)
           val version=source.versions(spec.version)
-          state=state.copy(heads=state.heads.updated(spec.source,Installed(record,token,None)),
+          state=state.copy(heads=state.heads.updated(spec.source,Installed(record,token,Some(spec.description))),
             lives=state.lives.updated(spec.source,source.copy(versions=source.versions.updated(spec.version,version.copy(installed=true)))))
           previous.foreach { old => retire(state.stages(old.stage)); old.prepared.foreach(retireDescription) }
           pin
@@ -348,7 +362,12 @@ private[retrieval] object MemoryManifest {
     }
     def beginDescription(spec: DescriptionSpec): DescriptionToken = {
       val token=DescriptionToken(namespace,spec.source,spec.incarnation,spec.request)
-      checkDescriptionToken(token); live(spec.source,spec.incarnation); checkHead(spec.expected)
+      checkDescriptionToken(token); live(spec.source,spec.incarnation)
+      val expected=spec.target match {
+        case DescriptionTarget.Refresh(head) => checkHead(head); Some(head)
+        case DescriptionTarget.Install(version,head,owners) =>
+          opaque(version); head.foreach(checkHead); owners.foreach(key); head
+      }
       check(spec.header.attributes.isEmpty && spec.pairCount>=0,"invalid","invalid prepared metadata header")
       description(spec.header)
       val source=state.lives(spec.source)
@@ -358,11 +377,15 @@ private[retrieval] object MemoryManifest {
           check(draft.spec==spec,"conflict","metadata request was reused")
         case None =>
           check(!source.descriptionRequests(spec.request),"stale-claim","metadata request is retired")
-          val head=state.heads.get(spec.source).filter(_.record.head==spec.expected)
-            .getOrElse(throw RetrievalError("conflict","metadata preparation expectation changed"))
+          val current=state.heads.get(spec.source)
+          check(current.map(_.record.head)==expected,"conflict","metadata preparation expectation changed")
+          val owners=spec.target match {
+            case DescriptionTarget.Refresh(_) => current.get.record.owners
+            case DescriptionTarget.Install(_,_,owners) => owners
+          }
           val subject=descriptionSubject(token)
           state=state.copy(lives=state.lives.updated(spec.source,source.copy(descriptionRequests=source.descriptionRequests+spec.request)),
-            descriptions=state.descriptions.updated(token,DescriptionDraft(spec,newId(),epochs(head.record.owners),Vector.empty,TreeMap.empty,false)),
+            descriptions=state.descriptions.updated(token,DescriptionDraft(spec,newId(),epochs(owners),Vector.empty,TreeMap.empty,None,false)),
             descriptionSubjects=state.descriptionSubjects.updated(subject,state.descriptionSubjects.getOrElse(subject,Set.empty)+token))
       }
       token
@@ -382,14 +405,23 @@ private[retrieval] object MemoryManifest {
       }
       first+canonical.size
     }
+    private def completeDescription(token: DescriptionToken): DescriptionDraft = {
+      val draft=descriptionDraft(token)
+      check(draft.attributes.size==draft.spec.pairCount,"incomplete-generation","metadata root is not complete")
+      draft
+    }
     def applyDescription(token: DescriptionToken): ManifestHead = {
       val held=descriptionDraft(token)
+      val expected=held.spec.target match {
+        case DescriptionTarget.Refresh(head) => head
+        case DescriptionTarget.Install(_,_,_) => throw RetrievalError("invalid","installation metadata is consumed by installStage")
+      }
       val current=state.heads.get(token.source).getOrElse(throw RetrievalError("conflict","metadata head is absent"))
       val before=current.record.head
       if(current.prepared.contains(token)) before
       else {
-        check(before==held.spec.expected,"conflict","metadata refresh expectation changed")
-        check(held.attributes.size==held.spec.pairCount,"incomplete-generation","metadata root is not complete")
+        check(before==expected,"conflict","metadata refresh expectation changed")
+        completeDescription(token)
         check(epochs(current.record.owners)==held.policy,"stale-claim","metadata owner policy changed")
         val head=before.copy(metadataRevision=held.revision)
         val record=current.record.copy(head=head,description=held.spec.header.copy(attributes=held.attributes))
@@ -401,7 +433,8 @@ private[retrieval] object MemoryManifest {
     def abandonDescription(token: DescriptionToken): Unit = {
       checkDescriptionToken(token)
       if(state.fence(token.source)==token.incarnation) {
-        check(!state.heads.get(token.source).exists(_.prepared.contains(token)),"conflict","cannot abandon current metadata root")
+        check(!state.heads.get(token.source).exists(_.prepared.contains(token)) &&
+          !state.descriptions.get(token).exists(d => !d.retired && d.assigned.nonEmpty),"conflict","cannot abandon current or attached metadata root")
         retireDescription(token)
       }
     }
@@ -437,6 +470,7 @@ private[retrieval] object MemoryManifest {
     private def enqueue(work: Work): Unit = state=state.copy(work=state.work.updated(state.tail,work),tail=Math.addExact(state.tail,1L))
     private def retire(held: Stage): Unit = if(!held.retired) {
       update(held.copy(retired=true))
+      retireDescription(held.spec.description)
       if(held.pins==0) enqueue(Work.Reclaim(held.token))
     }
     private def unpin(token: StageToken): Unit = {

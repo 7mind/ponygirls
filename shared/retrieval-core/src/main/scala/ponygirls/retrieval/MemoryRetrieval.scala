@@ -217,7 +217,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
       case ManifestMode.WordsOnly => false
     }
     private def requiredVector(piece: MemoryManifest.Piece): List[Double] =
-      piece.vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.Incomplete))
+      piece.scoringVector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.Incomplete))
 
     private def scopedBy(scope: RetrievalScope): (String,Source) => Boolean = {
       val admitted: Source => Boolean = scope.admission match {
@@ -1036,6 +1036,9 @@ object MemoryRetrieval {
     }
     /** Structural snapshot for the contract's no-write assertions. */
     private[retrieval] def held(namespace: String): AnyRef = synchronized((lexicalRules.get(namespace),root.namespaces.get(namespace)))
+    private[retrieval] def hasManifestDescriptionPage(token: DescriptionToken,first: Int): Boolean = synchronized {
+      root.namespaces.get(token.namespace).flatMap(_.manifest).flatMap(_.descriptions.get(token)).exists(_.pages.contains(first))
+    }
     private[retrieval] def hasManifestPart(token: StageToken,first: Int): Boolean = synchronized {
       root.namespaces.get(token.namespace).flatMap(_.manifest).exists(_.parts.contains(MemoryManifest.Origin(token,first)))
     }
@@ -1074,13 +1077,14 @@ object MemoryRetrieval {
     * back as PostgreSQL prints that number, by the shortest decimal that names it. */
   private def stored(vector: List[Double],dimensions: Int): List[Double] = {
     Vectors.validate(vector,dimensions)
-    vector.map { component =>
-      val single=java.lang.Float.parseFloat(component.toString)
-      if(single==0.0f) single.toDouble
-      else {
-        val exact=new java.math.BigDecimal(single.toDouble)
-        (1 to SinglePrecisionDigits).iterator.map(digits => exact.round(new MathContext(digits,RoundingMode.HALF_EVEN))).find(_.floatValue==single).get.doubleValue
-      }
+    vector.map(component => decimalComponent(java.lang.Float.parseFloat(component.toString)))
+  }
+  private[retrieval] def decimalComponent(single: Float): Double = {
+    if(single==0.0f) single.toDouble
+    else {
+      val exact=new java.math.BigDecimal(single.toDouble)
+      (1 to SinglePrecisionDigits).iterator.map(digits => exact.round(new MathContext(digits,RoundingMode.HALF_EVEN))).find(_.floatValue==single).get.doubleValue
     }
   }
+
 }
