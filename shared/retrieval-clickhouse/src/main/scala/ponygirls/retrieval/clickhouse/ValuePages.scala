@@ -9,6 +9,14 @@ import scala.util.control.NonFatal
 private[clickhouse] final case class ValueSelection(sql: String, parameters: List[(String, Parameter)], facets: Boolean)
 private[clickhouse] object ValueSelection {
   val Heads = "admitted_heads"
+  private val AdmittedRowsParameter = "admitted_rows"
+  private val AdmittedRows = s"{$AdmittedRowsParameter:Array(String)}"
+  private def identity(kind: String, raw: String, count: String): String =
+    s"base64URLEncode(SHA256(formatRow('RowBinary', tuple(toInt32($kind), $raw, $count))))"
+  private def admitted(kind: String): String = s"(empty($AdmittedRows) OR has($AdmittedRows, ${identity(kind, "raw", "n")}))"
+  private def rowsParameter(keys: Vector[String]): (String, Parameter) =
+    AdmittedRowsParameter -> Parameter.Text(keys.iterator.map(key => s"'$key'").mkString("[", ",", "]"))
+
   private def order(by: ValueOrder): String = by match {
     case ValueOrder.ByValue => "raw ASC"
     case ValueOrder.ByCount => "n DESC, raw ASC"
@@ -40,7 +48,7 @@ private[clickhouse] object ValueSelection {
     val ordering = order(query.order)
     val sql = s"""SELECT toInt32(0) AS kind, row_number() OVER (ORDER BY $ordering) AS ordinal, raw, n FROM (
       |  SELECT substring(term, length($rawKey) + 1) AS raw, count() AS n FROM $Heads ARRAY JOIN $terms AS term
-      |  GROUP BY raw HAVING $compare ORDER BY $ordering LIMIT {limit:UInt32})""".stripMargin
+      |  GROUP BY raw HAVING $compare AND ${admitted("0")} ORDER BY $ordering LIMIT {limit:UInt32})""".stripMargin
     val count = after.filter(_ => query.order == ValueOrder.ByCount).map(pair => "after_n" -> Parameter.Whole(pair._2))
     ValueSelection(sql, operands.result() ++ count.toList ++ List("limit" -> Parameter.Whole(query.limit.toLong)), facets = false)
   }
@@ -58,7 +66,7 @@ private[clickhouse] object ValueSelection {
       |    SELECT substring(term, 1, position(term, '=')) AS pair_key, substring(term, length(pair_key) + 1) AS raw, count() AS n
       |    FROM $Heads ARRAY JOIN arrayFilter(term -> startsWith(term, '${SourceRow.AttributeTerm}'), a1) AS term
       |    WHERE has(wanted_keys, pair_key) GROUP BY pair_key, raw))
-      |QUALIFY ordinal <= field.3""".stripMargin
+      |WHERE ${admitted("field.1")} QUALIFY ordinal <= field.3""".stripMargin
     ValueSelection(sql, List("fields" -> Parameter.Text(parameter)), facets = true)
   }
 
@@ -70,38 +78,43 @@ private[clickhouse] object ValueSelection {
   private val WireRowOverhead = 96L
   private val PageBound = "scoped retrieval values exceed the single-page read bound"
 
-  /** The selection and its order are identical on the two passes. The first sends only its measured size and a
-    * page identity. The second cannot serialize values from a different page (e.g. a charge wrote into this unit). */
+  /** Measure the page and retain only fixed-size identities of its selected buckets. Hydration filters to those
+    * identities before ranking, so it preserves order and ordinals even if a charge adds a better bucket. */
   def answer(query: SnapshotQuery, facets: Boolean, read: ValueRead): Vector[FacetValueCount] = {
     val wireBytes = s"arraySum(r -> toUInt128(intDiv(4 * length(r.3) + 2, 3) + $WireRowOverhead), selected)"
     val prefix = s"WITH selected_page AS (${query.text}), (SELECT arraySort(groupArray((kind, ordinal, raw, n))) FROM selected_page) AS selected, " +
       s"toUInt8($wireBytes <= ${RetrievalStatements.SearchBytes}) AS fits"
-    val stamp = "hex(SHA256(formatRow('RowBinary', tuple(selected))))"
-    val expected = read.charge.map { charge =>
+    val pinned = read.charge.map { charge =>
       val extra = if (facets) s" + $FacetSyntax + length(toString(r.1)) + length(toString(r.2))" else ""
       val bytes = s"arraySum(r -> toUInt128(length(r.3) + 5 * countMatches(r.3, $ExtraFive) + countMatches(r.3, $ExtraOne) + $ValueSyntax + length(toString(r.4))$extra), selected)"
-      val measure = query.copy(text = s"SELECT * FROM ($prefix SELECT fits, if(fits = 1, $stamp, '') AS stamp, toUInt64(if(fits = 1, $bytes, 0)) AS bytes)")
-      val (fingerprint, measured) = one(read.select(measure) { row =>
+      val keys = s"arrayMap(r -> ${identity("r.1", "r.3", "r.4")}, selected)"
+      val measure = query.copy(text = s"SELECT * FROM ($prefix SELECT fits, if(fits = 1, $keys, []) AS keys, toUInt64(if(fits = 1, $bytes, 0)) AS bytes)",
+        parameters = query.parameters :+ rowsParameter(Vector.empty))
+      val (measuredRows, measuredBytes) = one(read.select(measure) { row =>
         RetrievalChecks(row.whole("fits") == 1L, "unavailable", PageBound)
-        (row.text("stamp"), row.whole("bytes"))
+        (row.texts("keys"), row.whole("bytes"))
       })
-      charge(measured)
-      fingerprint
+      charge(measuredBytes)
+      measuredRows
     }
-    val unchanged = expected.fold("1")(_ => s"if(fits = 1, $stamp = {expected:String}, 0)")
-    val fetch = query.copy(text = s"""SELECT * FROM ($prefix, toUInt8($unchanged) AS unchanged,
-      |  if(fits = 1 AND unchanged = 1, selected, []) AS delivered
-      |SELECT fits, unchanged, delivered.1 AS kinds, delivered.2 AS ordinals,
-      |  arrayMap(v -> base64URLEncode(v), delivered.3) AS raw_values, delivered.4 AS counts)""".stripMargin,
-      parameters = query.parameters ++ expected.map(value => "expected" -> Parameter.Text(value)))
-    one(read.select(fetch) { row =>
-      // After a successful measure, no longer fitting is also a changed page.
-      RetrievalChecks(row.whole("unchanged") == 1L, "invalid", "scoped retrieval values changed during charge")
-      RetrievalChecks(row.whole("fits") == 1L, "unavailable", PageBound)
-      val (kinds, ordinals, values, counts) = (row.wholes("kinds"), row.wholes("ordinals"), row.texts("raw_values"), row.wholes("counts"))
-      if (kinds.size != values.size || ordinals.size != values.size || counts.size != values.size) throw new IllegalStateException("retrieval invariant: inconsistent value page")
-      values.indices.map(i => FacetValueCount(Math.toIntExact(kinds(i)), Math.toIntExact(ordinals(i)), AttributeValue(Names.text(values(i))), counts(i))).toVector
-    })
+    if (pinned.exists(_.isEmpty)) Vector.empty
+    else {
+      // The groups are unique by kind and raw value, and the identity includes the count. If all the
+      // admitted groups remain, the same ordering over just those groups yields exactly the admitted page.
+      val complete = pinned.fold("1")(_ => s"length(selected) = length($AdmittedRows)")
+      val fetch = query.copy(text = s"""SELECT * FROM ($prefix, toUInt8($complete) AS complete,
+        |  if(fits = 1 AND complete = 1, selected, []) AS delivered
+        |SELECT fits, complete, delivered.1 AS kinds, delivered.2 AS ordinals,
+        |  arrayMap(v -> base64URLEncode(v), delivered.3) AS raw_values, delivered.4 AS counts)""".stripMargin,
+        parameters = query.parameters :+ rowsParameter(pinned.getOrElse(Vector.empty)))
+      one(read.select(fetch) { row =>
+        RetrievalChecks(row.whole("complete") == 1L, "invalid", "scoped retrieval values changed during charge")
+        RetrievalChecks(row.whole("fits") == 1L, "unavailable", PageBound)
+        val (kinds, ordinals, values, counts) = (row.wholes("kinds"), row.wholes("ordinals"), row.texts("raw_values"), row.wholes("counts"))
+        if (kinds.size != values.size || ordinals.size != values.size || counts.size != values.size) throw new IllegalStateException("retrieval invariant: inconsistent value page")
+        values.indices.map(i => FacetValueCount(Math.toIntExact(kinds(i)), Math.toIntExact(ordinals(i)), AttributeValue(Names.text(values(i))), counts(i))).toVector
+      })
+    }
   }
   private def one[A](rows: Vector[A]): A = rows match {
     case Vector(row) => row
@@ -109,10 +122,11 @@ private[clickhouse] object ValueSelection {
   }
 }
 
-/** A whole-call budget. Each admitted layout read, scoped id lookup and selection asks the server for the
-  * remaining time rounded up to a millisecond, subject to the engine's stricter bounds. The engine's floor
-  * check after a read uses its own bounds (20 s of server execution and a 25 s client wait in production),
-  * so that check alone can add up to one client wait after the caller's deadline. Check the caller's time after
+/** A whole-call budget. Each admitted layout read, scoped id lookup and selection asks the server to limit
+  * execution to the remaining time rounded up to a millisecond, subject to the engine's stricter bounds.
+  * The HTTP wait retains the engine's bound (25 s in production). The subsequent floor check is separate
+  * and also uses engine bounds (20 s server execution, 25 s client wait in production). Either HTTP wait
+  * can outlast the remaining page time. Check the caller's time after
   * each read and after the charge callback. A failure that arrives after the caller's time is over is
   * `unavailable/deadline-exceeded`, even if the engine refused first; an earlier failure keeps its class. */
 private[clickhouse] final class ValueRead(view: ReadView, budget: ValuesBudget, nanoTime: () => Long) {

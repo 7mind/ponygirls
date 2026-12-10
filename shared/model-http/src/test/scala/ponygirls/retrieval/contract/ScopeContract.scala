@@ -481,8 +481,8 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       .foreach(fields => refused("invalid")(index.read(_.facets(base.copy(fields=fields)))))
   }
 
-  private val chargeOriginal=raw("original")
-  private val chargeReplacement=raw("replaced") // Same byte cost, but not the page that was selected.
+  private val chargeOriginal=raw("b")
+  private val chargeReplacement=raw("a") // Same byte cost, but not the page that was selected.
   private val chargeOtherField=raw("retained")
 
   private def chargeWrites[A](name: String,expected: List[A],replaced: List[A],bytes: Long)
@@ -507,6 +507,23 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       assertEquals(delivered,expected)
       assertEquals(charged,Vector(bytes))
       assertEquals(index.read(select(_,scope(other.id),ValuesBudget.Unrestricted)),replaced)
+    }
+
+    test(s"T2 $name: a charge can move an unselected value ahead of the admitted page") {
+      val index=fixture(None).index
+      val other=projected("other","c")
+      val all=query(RetrievalMode.Lexical).scope
+      index.unit(_.putAll(Seq(projection("selected"),other)))
+      var charged=Vector.empty[Long]
+      val delivered=index.unit { u =>
+        select(u,all,ValuesBudget.Admitted(5.seconds,cost => {
+          describe(u,other.copy(attributes=Vector(ProjectionAttribute(field,chargeReplacement))))
+          charged :+= cost
+        }))
+      }
+      assertEquals(delivered,expected)
+      assertEquals(charged,Vector(bytes))
+      assertEquals(index.read(select(_,all,ValuesBudget.Unrestricted)),replaced)
     }
 
     test(s"T2 $name: a charge replacing selected rows yields the original page or invalid") {
