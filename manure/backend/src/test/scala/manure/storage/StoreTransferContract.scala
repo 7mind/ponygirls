@@ -12,6 +12,7 @@ import io.circe.syntax.*
 import ponygirls.auth.{AccountSession,AttemptLimiter}
 import ponygirls.retrieval.{EmbeddingManifest,EmbeddingSpace,ManifestSource}
 import ponygirls.runtime.JdbcDatabase
+import ponygirls.storage.{Files as PayloadFiles,Store}
 
 private[manure] object TransferPostgresFixture:
   def resource: Resource[IO,(Config,String,String)] =
@@ -61,7 +62,7 @@ private[manure] object TransferPostgresFixture:
     section
 
 private[manure] abstract class StoreTransferContract extends munit.FunSuite:
-  private case object Interrupted extends RuntimeException("interrupted at checkpoint")
+  protected case object Interrupted extends RuntimeException("interrupted at checkpoint")
   private val targetId = "1" * 64
   private val path = "payload.txt"
   private val bytes = Exact.utf8("unchanged filesystem payload")
@@ -74,7 +75,7 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     open: (Config,RootLease) => Resource[IO,StoreImport], bump: IO[Unit])
   protected def target: Resource[IO,Target]
 
-  private def code(result: Either[Throwable,?]): String = result match
+  protected def code(result: Either[Throwable,?]): String = result match
     case Left(error) =>
       val (cause,_) = Main.failureLine(error)
       cause match
@@ -82,7 +83,7 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
         case other => throw other
     case Right(_) => fail("expected a transfer refusal")
 
-  private def run(source: Config,target: Target,at: TransferStep => IO[Unit],provider: Option[RootAuthorityProvider] = None): IO[Unit] =
+  protected def run(source: Config,target: Target,at: TransferStep => IO[Unit],provider: Option[RootAuthorityProvider] = None): IO[Unit] =
     RootDirectories.resource(source,true).use { files =>
       val from = JdbcDatabase.resource(source.database).map(db => new PostgresTransfer(db,source))
       (from,target.open(source.copy(store=target.settings),files.lease)).tupled.use { (pg,to) =>
@@ -90,8 +91,19 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
       }
     }
 
-  private def started(config: Config): IO[Either[Throwable,Unit]] = Main.resources(config).use(_ => IO.unit).attempt
-  private def owner(config: Config): IO[Option[String]] = RootDirectories.resource(config,true).use(files => IO.blocking(TransferRoot.read(files.payload)))
+  protected def started(config: Config): IO[Either[Throwable,Unit]] = Main.resources(config).use(_ => IO.unit).attempt
+  protected def owner(config: Config): IO[Option[String]] = RootDirectories.resource(config,true).use(files => IO.blocking(TransferRoot.read(files.payload)))
+
+  private def sourceOwnership(config: Config): IO[(Option[RootBinding],Option[String])] =
+    JdbcDatabase.resource(config.database).use(_.transaction { c =>
+      val binding = PostgresRootSql.stored(c).map(RootBinding.decode)
+      val retired = Jdbc.rows(c,"SELECT to_regclass('manure.store_retirement') IS NOT NULL")(_.getBoolean(1)).head
+      val owner = if retired then Jdbc.rows(c,"SELECT owner FROM manure.store_retirement WHERE singleton")(_.getString(1)).headOption else None
+      (binding,owner)
+    })
+
+  private def targetState(config: Config,to: Target): IO[ImportState] =
+    to.open(config.copy(store=to.settings),RootLease.processLocal()).use(_.state)
 
   private final case class Seed(ready: String,upload: String,identity: Identity,password: String,session: AccountSession)
   private def seed(config: Config,token: String): IO[Seed] = Main.resources(config).use { service =>
@@ -125,15 +137,37 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
       val targetConfig = config.copy(store=to.settings)
       for
         seeded <- seed(config,token)
+        original <- sourceOwnership(config).map(_._1)
         _ <- Vector(TransferStep.Validated,TransferStep.Began,TransferStep.Retired,TransferStep.Piece,TransferStep.Verified,TransferStep.TransferredRoot,TransferStep.Completed).traverse_ { step =>
-          run(config,to,found => if found == step then IO.raiseError(Interrupted) else IO.unit).attempt.flatMap { result =>
-            IO(assert(result.left.toOption.contains(Interrupted))) *>
-              owner(config).map(selected => assertEquals(selected.nonEmpty,step.ordinal >= TransferStep.TransferredRoot.ordinal)) *>
-              IO.whenA(step.ordinal >= TransferStep.Began.ordinal && step != TransferStep.Completed)(started(targetConfig).map(r => assertEquals(code(r),"store-importing")))
-          }
+          for
+            result <- run(config,to,found => if found == step then IO.raiseError(Interrupted) else IO.unit).attempt
+            _ <- IO(assert(result.left.toOption.contains(Interrupted)))
+            selected <- owner(config)
+            (sourceBinding,retiredFor) <- sourceOwnership(config)
+            state <- targetState(config,to)
+            _ <- IO {
+              assert(original.nonEmpty)
+              assertEquals(sourceBinding,original)
+              val targetOwner = state match
+                case ImportState.Present(mark) =>
+                  assert(step != TransferStep.Validated)
+                  assertEquals(mark.complete,step == TransferStep.Completed)
+                  Some(mark.source.owner)
+                case ImportState.Empty if step == TransferStep.Validated => None
+                case _ => fail("expected exactly one matching target reservation")
+              assertEquals(retiredFor,if step.ordinal >= TransferStep.Retired.ordinal then targetOwner else None)
+              assertEquals(selected,if step.ordinal >= TransferStep.TransferredRoot.ordinal then targetOwner else None)
+            }
+            _ <- IO.whenA(step.ordinal >= TransferStep.Retired.ordinal)(started(config).map(r => assertEquals(code(r),"store-retired")))
+            _ <- step match
+              case TransferStep.Validated => started(targetConfig).map(r =>
+                assert(r.left.toOption.exists(error => Main.failureLine(error)._1 match
+                  case d: DomainError => d.code == "migration-required"
+                  case _ => false)))
+              case TransferStep.Completed => IO.unit
+              case _ => started(targetConfig).map(r => assertEquals(code(r),"store-importing"))
+          yield ()
         }
-        retired <- started(config)
-        _ <- IO(assertEquals(code(retired),"store-retired"))
         _ <- run(config,to,_ => IO(fail("a completed migration must have no further step")))
         _ <- RootDirectories.resource(config,true).use { files =>
           val from = JdbcDatabase.resource(config.database).map(db => new PostgresTransfer(db,config))
@@ -226,7 +260,7 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("oversized uploads and store-backed payloads are refused before PostgreSQL retirement") {
+  test("oversized stored receipt sets are refused before PostgreSQL retirement") {
     (TransferPostgresFixture.resource,target).tupled.use { case ((config,token,_),to) =>
       val capacity = to.settings match
         case _: StoreConfig.ClickHouse => UnitBound.Engine.receiptsPerArtifact
@@ -246,11 +280,72 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
         _ <- JdbcDatabase.resource(config.database).use(_.transaction(PostgresTransfer.requireActive))
         state <- to.open(config.copy(store=to.settings),RootLease.processLocal()).use(_.state)
         _ <- IO(assertEquals(state,ImportState.Empty))
-        cmd <- MainHttpFixture.configure(config,token)(_.mapObject { fields =>
-          fields.remove("data_dir").remove("native_mode").remove("posix_library").add("files","store".asJson)
+      yield ()
+    }.unsafeToFuture()
+  }
+
+  test("an unfinished upload whose remaining chunks exceed the target budget is refused before retirement") {
+    (TransferPostgresFixture.resource,target).tupled.use { case ((config,token,_),to) =>
+      val capacity = to.settings match
+        case _: StoreConfig.ClickHouse => UnitBound.Engine.receiptsPerArtifact
+        case _: StoreConfig.Mongo => manure.storage.mongodb.MongoStorage.uploadReceiptCapacity
+        case _ => fail("not a transfer target")
+      val requestedBytes = Math.multiplyExact(capacity + 1,config.limits.chunkBytes.toLong)
+      val intake = config.copy(limits=config.limits.copy(maxFileBytes=requestedBytes,maxArtifactBytes=requestedBytes,storageQuotaBytes=requestedBytes))
+      for
+        _ <- Main.resources(intake).use { service => for
+          identity <- service.accounts.bearer(token).map(_.get)
+          upload <- service.artifacts.init(identity,InitUpload("too many remaining chunks",ArtifactKind.File,Visibility.Internal,
+            Vector(ManifestEntry(path,false,requestedBytes,sha)),None,Vector.empty,None,None))
+          received <- service.metadata.read(_.receiptCount(upload.artifact))
+          _ <- IO(assertEquals(received,0L))
+        yield () }
+        refused <- run(config,to,_ => IO(fail("oversized unfinished upload reached a mutation checkpoint"))).attempt
+        _ <- IO(assertEquals(code(refused),"transfer-artifact-too-large"))
+        _ <- JdbcDatabase.resource(config.database).use(_.transaction(PostgresTransfer.requireActive))
+        state <- to.open(config.copy(store=to.settings),RootLease.processLocal()).use(_.state)
+        _ <- IO(assertEquals(state,ImportState.Empty))
+      yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a real PostgreSQL store-backed payload is refused, even if the transfer config claims filesystem placement") {
+    (TransferPostgresFixture.resource,target).tupled.use { case ((config,token,_),to) =>
+      val stored = config.copy(files=PayloadFiles.InStore,payloadDirectory=None,nativeMode="linked",posixLibrary=None)
+      val selected = to.settings match
+        case _: StoreConfig.ClickHouse => Store.ClickHouse
+        case _: StoreConfig.Mongo => Store.Mongo
+        case _ => fail("not a transfer target")
+      val activation = Store.activation(selected) ++ PayloadFiles.activation(stored.files)
+      def read(id: String): IO[Vector[Byte]] = Main.resources(stored).use(_.artifacts.openContent(id,path,None,None,None)
+        .use((_,file) => IO.blocking(file.read(0,bytes.length).toVector)))
+      def storedState: IO[Vector[String]] = JdbcDatabase.resource(config.database).use(_.transaction { c =>
+        val tables = Vector("artifacts","payload_versions","payload_entries","payload_pieces")
+        tables.map(table => Jdbc.rows(c,s"SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)),'[]')::text FROM manure.$table t")(_.getString(1)).head)
+      })
+      for
+        id <- Main.resources(stored).use { service => for
+          identity <- service.accounts.bearer(token).map(_.get)
+          upload <- service.artifacts.init(identity,InitUpload("stored payload",ArtifactKind.File,Visibility.Public,
+            Vector(ManifestEntry(path,false,bytes.length,sha)),None,Vector.empty,None,None))
+          _ <- service.artifacts.putChunk(identity,upload.artifact.id,path,0,bytes,sha)
+          ready <- service.artifacts.finish(identity,upload.artifact.id)
+        yield ready.id }
+        before <- read(id)
+        storedBefore <- storedState
+        explicit <- StoreCommands.migrate(stored.copy(store=to.settings),activation).attempt
+        disguised <- run(config,to,_ => IO(fail("stored payload reached a transfer checkpoint"))).attempt
+        _ <- IO(Vector(explicit,disguised).foreach { result =>
+          assertEquals(code(result),TransferFailure.Filesystem.code)
+          assert(result.left.toOption.exists { case failure: TransferFailure => failure.detail == TransferFailure.Filesystem.detail; case _ => false })
         })
-        refused <- Main.run(List("migrate-store",cmd.path.toString))
-        _ <- IO(assertEquals(refused,ExitCode.Error))
+        storedAfter <- storedState
+        _ <- IO(assert(storedBefore == storedAfter,"a refused transfer changed PostgreSQL metadata or bytes"))
+        after <- read(id)
+        _ <- IO(assertEquals((before,after),(bytes.toVector,bytes.toVector)))
+        _ <- JdbcDatabase.resource(config.database).use(_.transaction(PostgresTransfer.requireActive))
+        state <- to.open(config.copy(store=to.settings),RootLease.processLocal()).use(_.state)
+        _ <- IO(assertEquals(state,ImportState.Empty))
       yield ()
     }.unsafeToFuture()
   }

@@ -116,18 +116,24 @@ For the operator's backup and cut-over procedure, see [Store cut-over](../README
 | Catalogue aids, grant lookup rows, search state | Artifact and grant records (not PostgreSQL projection rows) | Lookup rows derived during import; search sources/snapshots rebuilt on first `serve`. Search can take longer to start; embedding jobs run again and can use the configured provider |
 | Model measurements, payload tables, schema ledgers | Not transferred | PostgreSQL retains its model minutes, settled hours and adoption measurements; target adapters have no measurements store. Payload bytes remain on disk; target uses its own layout |
 
-Preflight checks the source layout and actual upload receipt counts against the target's finish limit (400,000 on
-ClickHouse, 20,904 on MongoDB). It refuses the first oversized artifact by ID before retirement. A ClickHouse
+Preflight checks the source layout, stored receipts and the complete receipt set an unfinished upload would need
+(including the missing chunks) against the target's finish limit: 400,000 on ClickHouse, 20,904 on MongoDB. It
+refuses the first oversized artifact by ID before retirement, even if its current receipt count fits. Existing
+receipts of unfinished uploads must match the configured chunk size; keep the source's chunk size for the transfer.
+Finish or delete and restart a refused upload on the source before trying again. A ClickHouse
 manifest may use at most 16 MiB of UTF-8; a MongoDB artifact document must fit BSON's 16 MiB. MongoDB also
 checks the real projection and finish budget in a deliberately aborted unit for each artifact before retirement.
 Imports commit
 bounded pieces with their cursor: one artifact, one values set, one edit, one root/adoption, or at most 64 smaller
 rows. The command verifies counts and order-independent SHA-256 fingerprints of the transferred kinds through
 the target's own readers at one head; it does not compare the payload bytes, search results, projected lookup
-rows, measurement history or backend layouts. Only an unchanged head can atomically commit completion.
+rows, measurement history or backend layouts. ClickHouse pins its committed head. MongoDB writes a fresh witness
+and waits for majority and journal acknowledgement before read-back; each page and the completing transaction
+check both the witnessed head and its identity. A reused numeric head after rollback cannot authorize completion.
 
 The command holds the exclusive root lease. It validates and reserves the target while PostgreSQL is frozen,
-then installs retirement atomically. PostgreSQL's retirement blocks DML and truncate on the metadata, account,
+then installs retirement atomically. MongoDB confirms the matching reservation by a majority- and
+journal-acknowledged write even on resume; a reservation that disappears leaves PostgreSQL active. PostgreSQL's retirement blocks DML and truncate on the metadata, account,
 root, payload, retrieval/model and ledger tables. `serve` and `migrate` refuse before schema, account setup,
 recovery, worker or sweeper writes; root-identity apply and the store-backed payload session also check retirement
 before writes. `plan-root-identity` reads only. An incomplete target refuses startup. After read-back, one durable

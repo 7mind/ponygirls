@@ -29,7 +29,9 @@ private[manure] final class StoreMigration(from: StoreRetirement,to: StoreImport
           IO.fromOption(retired.filter(s => s == marker.source && s.origin == origin && s.target == target && owner.contains(s.owner)))(TransferFailure.Occupied)
         case _ => root *> TransferDigest.read(view, {
           case TransferRow.ArtifactRow(artifact) =>
-            to.validateArtifact(artifact,count(artifact))
+            val budget = count(artifact)
+            to.validateArtifact(artifact,budget.required)
+            if !budget.compatible then throw TransferFailure.IncompatibleChunks(artifact.id)
             val chunks = artifact.manifest.size.toLong + artifact.tags.size + 1 + artifact.hostname.size + artifact.projectPath.size
             if chunks > RetrievalUnit.MaxSourceChunks then throw TransferFailure.Oversized(artifact.id)
           case _ => ()
@@ -47,7 +49,7 @@ private[manure] final class StoreMigration(from: StoreRetirement,to: StoreImport
               case ImportState.Occupied => false)
           IO.raiseUnless(valid)(TransferFailure.Occupied) *> checkpoint(Validated) *>
             IO.whenA(state == ImportState.Empty)(to.begin(candidate) *> checkpoint(Began)) *>
-            IO.whenA(retired.isEmpty)(to.validateProjections(view,count)) *>
+            IO.whenA(retired.isEmpty)(to.confirmReservation(candidate) *> to.validateProjections(view,count)) *>
             IO.blocking(files.lease.validate()).as(candidate)
         }
     }
@@ -68,14 +70,14 @@ private[manure] final class StoreMigration(from: StoreRetirement,to: StoreImport
         }
       loop(start)
     }
-    _ <- to.exporting { view => for
-      head <- IO.fromOption(view.head)(TransferFailure.Invalid)
+    _ <- to.verifying(end) { view => for
+      fence <- IO.fromOption(view.fence)(TransferFailure.Invalid)
       content <- TransferDigest.read(view,_ => ())
       _ <- IO.raiseUnless(TransferDigest.id(content) == source.digest)(TransferFailure.Differs)
       _ <- checkpoint(Verified)
       _ <- IO.blocking(files.lease.run(TransferRoot.handover(files.payload,source.owner)))
       _ <- checkpoint(TransferredRoot)
-      _ <- to.complete(end,head)
+      _ <- to.complete(end,fence)
       _ <- checkpoint(Completed)
     yield () }
   yield ()

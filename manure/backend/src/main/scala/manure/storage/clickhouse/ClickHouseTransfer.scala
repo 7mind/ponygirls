@@ -39,6 +39,10 @@ private[manure] final class ClickHouseTransfer(engine: ClickHouseEngine,config: 
     save(view,ImportMarker(source,ImportMarker.initial,false))
   }
 
+  def confirmReservation(source: ImportSource): IO[Unit] = engine.read { view =>
+    if !marker(view).exists(mark => !mark.complete && mark.source == source) then throw TransferFailure.Changed
+  }
+
   def take(mark: ImportMarker,page: TransferPage): IO[Unit] = engine.writeHolding { view =>
     root.validate()
     val held = ImportMarker.importing(marker(view),mark.progress)
@@ -75,7 +79,7 @@ private[manure] final class ClickHouseTransfer(engine: ClickHouseEngine,config: 
     if marker(opened).isEmpty then throw TransferFailure.Invalid
     val verifiedHead = opened.head
     new ExportView:
-      val head = Some(verifiedHead)
+      val fence = Some(TransferFence(verifiedHead,None))
       def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = engine.read { view =>
         if view.head != verifiedHead then throw TransferFailure.Changed
         root.validate()
@@ -100,9 +104,9 @@ private[manure] final class ClickHouseTransfer(engine: ClickHouseEngine,config: 
       }
   }.flatMap(work)
 
-  def complete(mark: ImportMarker,verifiedHead: Long): IO[Unit] = engine.writeHolding { view =>
+  def complete(mark: ImportMarker,verified: TransferFence): IO[Unit] = engine.writeHolding { view =>
     root.validate()
-    if view.head != verifiedHead || !mark.progress.finished || !ImportMarker.importing(marker(view),mark.progress).equals(mark) then
+    if view.head != verified.head || verified.witness.nonEmpty || !mark.progress.finished || !ImportMarker.importing(marker(view),mark.progress).equals(mark) then
       throw TransferFailure.Changed
     if !view.get(Layout,LayoutKey).exists(_.body == ImportingLayout) then throw TransferFailure.Invalid
     view.delete(Layout,LayoutKey)

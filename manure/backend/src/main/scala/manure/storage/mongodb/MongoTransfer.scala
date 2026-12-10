@@ -34,7 +34,7 @@ private[manure] final class MongoTransfer(store: MongoStore,config: Config,root:
   /** BSON admission alone doesn't bound a projection: paths occur both as text and provenance, and the index
     * stores lexical data too. Check the real retrieval unit's bounds without committing any projection. For an
     * unfinished upload also reserve its finish's metadata changes, including every receipt it must clear. */
-  override def validateProjections(source: ExportView,receipts: Artifact => Long): IO[Unit] =
+  override def validateProjections(source: ExportView,receipts: Artifact => UploadBudget): IO[Unit] =
     source.page(TransferKind.Manifest,None).flatMap { manifest =>
       val adopted = manifest.rows.collectFirst { case TransferRow.Manifest(value) => value.manifest }
       val profile = config.embedding.flatMap(_.identity match
@@ -47,7 +47,7 @@ private[manure] final class MongoTransfer(store: MongoStore,config: Config,root:
         root.validate()
         if a.state == UploadState.Ready then view.admit(1,Snapshots.entries)
         else
-          val count = receipts(a)
+          val count = receipts(a).required
           view.admit(count + 2,count * Receipts.entries + Artifacts.entries + Snapshots.entries)
         index.on(view).put(projection.source(a.copy(state = UploadState.Ready)))
         throw ProjectionChecked
@@ -82,6 +82,26 @@ private[manure] final class MongoTransfer(store: MongoStore,config: Config,root:
     }
   }
 
+  // A read unit can observe a primary's provisional transaction. The new witness is itself a write, not a
+  // no-op. MongoStore returns only after majority+journal acknowledgement, and its own head write fences this
+  // unit against changes since its snapshot. A confirmed suffix cannot survive without its entire prefix.
+  private def anchor(check: ReadUnit => Unit): IO[TransferFence] = IO.blocking(store.write { view =>
+    root.validate()
+    check(view)
+    val head = Math.incrementExact(view.head)
+    val nonce = TransferRoot.token()
+    RootDocuments.put(view,Doc("_id" -> Doc.text(WitnessKey),"nonce" -> Doc.text(nonce)))
+    TransferFence(head,Some(nonce))
+  })
+
+  def confirmReservation(source: ImportSource): IO[Unit] = anchor { view =>
+    if !marker(view).exists(mark => !mark.complete && mark.source == source) then throw TransferFailure.Changed
+  }.void
+
+  override def verifying[A](mark: ImportMarker)(work: ExportView => IO[A]): IO[A] = anchor { view =>
+    if !mark.progress.finished || ImportMarker.importing(marker(view),mark.progress) != mark then throw TransferFailure.Changed
+  }.flatMap(held => work(snapshot(held)))
+
   def take(mark: ImportMarker,page: TransferPage): IO[Unit] = IO.blocking(store.write { view =>
     root.validate()
     val held = ImportMarker.importing(marker(view),mark.progress)
@@ -113,40 +133,42 @@ private[manure] final class MongoTransfer(store: MongoStore,config: Config,root:
 
   def exporting[A](work: ExportView => IO[A]): IO[A] = IO.blocking(store.read { opened =>
     if marker(opened).isEmpty then throw TransferFailure.Invalid
-    val verifiedHead = opened.head
-    new ExportView:
-      val head = Some(verifiedHead)
-      def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = IO.blocking(store.read { view =>
-        if view.head != verifiedHead then throw TransferFailure.Changed
-        root.validate()
-        val reads = new MongoMetadataReads(view,throw TransferFailure.Invalid)
-        def range(docs: Documents)(read: Stored => TransferRow): TransferPage =
-          val query = after.fold(Query.all)(key => Query(Filters.gt("_id",key))).sorted(Sorts.ascending("_id")).limited(kind.limit)
-          TransferPage.ordered(kind,view.in(docs.collection).all(query).map { doc =>
-            val row = docs.stored(doc)
-            row.id -> read(row)
-          })
-        def singleton(rows: Vector[TransferRow]): TransferPage = TransferPage(rows,None)
-        kind match
-          case TransferKind.Root =>
-            val roots = view.in(Collections.Root)
-            val bytes = roots.get(Collections.Binding).map(RootDocuments.binding).getOrElse(throw TransferFailure.Invalid)
-            singleton(Vector(TransferRow.Root(RootBinding.decode(bytes),RootDocuments.destination(view),roots.get(Collections.Receipt).map(RootDocuments.receipt))))
-          case TransferKind.Manifest => singleton(ledger.current(view).toVector.map(TransferRow.Manifest(_)))
-          case TransferKind.Accounts =>
-            val p = MongoAccountReadBack.on(view,IndexingService.Manure).records(after,kind.limit)
-            TransferPage(p.records.map(TransferRow.Account(_)),p.next)
-          case TransferKind.Artifacts | TransferKind.Extras => TransferPage.metadata(kind,reads,after)
-          case TransferKind.Receipts => range(Receipts)(r => TransferRow.ReceiptRow(receipt(r)))
-          case TransferKind.OneTime => range(OneTime)(g => TransferRow.SingleUse(oneTime(g)))
-          case TransferKind.Content => range(Content)(g => TransferRow.Reusable(content(g)))
-          case TransferKind.Edits => range(Edits)(e => TransferRow.EditRow(edit(e)))
-      })
-  }).flatMap(work)
+    TransferFence(opened.head,None)
+  }).flatMap(held => work(snapshot(held)))
 
-  def complete(mark: ImportMarker,verifiedHead: Long): IO[Unit] = IO.blocking(store.write { view =>
+  private def snapshot(held: TransferFence): ExportView = new ExportView:
+    val fence = Option.when(held.witness.nonEmpty)(held)
+    def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = IO.blocking(store.read { view =>
+      requireFence(view,held)
+      root.validate()
+      val reads = new MongoMetadataReads(view,throw TransferFailure.Invalid)
+      def range(docs: Documents)(read: Stored => TransferRow): TransferPage =
+        val query = after.fold(Query.all)(key => Query(Filters.gt("_id",key))).sorted(Sorts.ascending("_id")).limited(kind.limit)
+        TransferPage.ordered(kind,view.in(docs.collection).all(query).map { doc =>
+          val row = docs.stored(doc)
+          row.id -> read(row)
+        })
+      def singleton(rows: Vector[TransferRow]): TransferPage = TransferPage(rows,None)
+      kind match
+        case TransferKind.Root =>
+          val roots = view.in(Collections.Root)
+          val bytes = roots.get(Collections.Binding).map(RootDocuments.binding).getOrElse(throw TransferFailure.Invalid)
+          singleton(Vector(TransferRow.Root(RootBinding.decode(bytes),RootDocuments.destination(view),roots.get(Collections.Receipt).map(RootDocuments.receipt))))
+        case TransferKind.Manifest => singleton(ledger.current(view).toVector.map(TransferRow.Manifest(_)))
+        case TransferKind.Accounts =>
+          val p = MongoAccountReadBack.on(view,IndexingService.Manure).records(after,kind.limit)
+          TransferPage(p.records.map(TransferRow.Account(_)),p.next)
+        case TransferKind.Artifacts | TransferKind.Extras => TransferPage.metadata(kind,reads,after)
+        case TransferKind.Receipts => range(Receipts)(r => TransferRow.ReceiptRow(receipt(r)))
+        case TransferKind.OneTime => range(OneTime)(g => TransferRow.SingleUse(oneTime(g)))
+        case TransferKind.Content => range(Content)(g => TransferRow.Reusable(content(g)))
+        case TransferKind.Edits => range(Edits)(e => TransferRow.EditRow(edit(e)))
+    })
+
+  def complete(mark: ImportMarker,verified: TransferFence): IO[Unit] = IO.blocking(store.write { view =>
     root.validate()
-    if view.head != verifiedHead || !mark.progress.finished || ImportMarker.importing(marker(view),mark.progress) != mark then
+    requireFence(view,verified)
+    if verified.witness.isEmpty || !mark.progress.finished || ImportMarker.importing(marker(view),mark.progress) != mark then
       throw TransferFailure.Changed
     view.admit(1,1)
     view.in(Collections.Root).delete(RootDocuments.Layout)
@@ -159,6 +181,10 @@ private[manure] final class MongoTransfer(store: MongoStore,config: Config,root:
 
 private[manure] object MongoTransfer:
   private case object ProjectionChecked extends RuntimeException with scala.util.control.NoStackTrace
+  private val WitnessKey = "store-transfer-witness-v1"
+  private def requireFence(view: ReadUnit,held: TransferFence): Unit =
+    if view.head != held.head || held.witness.exists(nonce => !view.in(Collections.Root).get(WitnessKey)
+      .exists(row => Stored(Collections.Root,row).text("nonce") == nonce)) then throw TransferFailure.Changed
   private val Key = "store-transfer-v1"
   private def marker(view: ReadUnit): Option[ImportMarker] = view.in(Collections.Root).get(Key).map(row =>
     ImportMarker.read(Stored(Collections.Root,row).text("value")))

@@ -13,7 +13,7 @@ import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
 private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Config) extends StoreRetirement:
   import PostgresTransfer.*
   private def view(c: Connection): ExportView = new ExportView:
-    val head = None
+    val fence = None
     def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = IO.blocking(sql(PostgresTransfer.page(c,kind,after)))
 
   // The committed retirement makes the source immutable. Open a short transaction per page rather than
@@ -21,7 +21,7 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
   def exporting[A](work: ExportView => IO[A]): IO[A] = database.transaction { c =>
     retirement(c).getOrElse(throw TransferFailure.Invalid)
   }.flatMap { opened => work(new ExportView:
-    val head = None
+    val fence = None
     def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = database.transaction { c =>
       Jdbc.exec(c,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
       if !retirement(c).contains(opened) then throw TransferFailure.Invalid
@@ -29,7 +29,7 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
     }
   ) }
 
-  def freeze(prepare: (String,Option[ImportSource],ExportView,Artifact => Long) => IO[ImportSource]): IO[ImportSource] =
+  def freeze(prepare: (String,Option[ImportSource],ExportView,Artifact => UploadBudget) => IO[ImportSource]): IO[ImportSource] =
     Dispatcher.sequential[IO].use { dispatcher => database.transaction { c =>
       schemaLock(c)
       val held = retirement(c)
@@ -38,7 +38,7 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
       if held.isEmpty then Jdbc.exec(c,s"LOCK TABLE ${tables.mkString(",")} IN SHARE ROW EXCLUSIVE MODE")
       val store = PostgresRootSql.database(config,c)
       val origin = SecretCodec.sha256(Exact.utf8(Vector(store.url,store.user,store.name,store.oid.toString).asJson.noSpaces))
-      def receipts(a: Artifact): Long = sql(Jdbc.rows(c,"SELECT count(*) FROM manure.receipts WHERE artifact_id=?",Exact.utf8(a.id))(_.getLong(1)).head)
+      def receipts(a: Artifact): UploadBudget = sql(uploadBudget(c,a,config.limits.chunkBytes))
       if Jdbc.rows(c,"SELECT EXISTS (SELECT 1 FROM manure.payload_versions)")(_.getBoolean(1)).head then throw TransferFailure.Filesystem
       val mark = dispatcher.unsafeRunSync(prepare(origin,held,view(c),receipts))
       if held.isEmpty then install(c,tables,mark)
@@ -65,6 +65,28 @@ private[manure] object PostgresTransfer:
   private[manure] val guardedTables: Set[String] = required ++ optional
 
   def schemaLock(c: Connection): Unit = Jdbc.exec(c,"SELECT pg_advisory_xact_lock(71393722)")
+  private def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
+    val id = Exact.utf8(a.id)
+    if a.state == UploadState.Ready then
+      val stored = Jdbc.rows(c,"SELECT count(*) FROM manure.receipts WHERE artifact_id=?",id)(_.getLong(1)).head
+      UploadBudget(stored,stored,true)
+    else
+      val required = a.manifest.iterator.filterNot(_.directory).foldLeft(0L) { (count,file) =>
+        val chunks = if file.size == 0 then 0L else 1 + (file.size - 1) / chunkBytes
+        Math.addExact(count,chunks)
+      }
+      // The receipt key is (artifact,path,offset). Only receipts on the target's grid fill one of the required
+      // slots; a changed grid can also leave a conflicting length at the same offset. Check it in one query,
+      // without hydrating a large receipt set before checking the target's ceiling.
+      val (stored,compatible) = Jdbc.rows(c,"""WITH files AS (
+        SELECT convert_to(path,'UTF8') AS path,size FROM jsonb_to_recordset(?::jsonb) AS f(path text,kind text,size bigint)
+        WHERE kind='file'
+      ) SELECT count(*), count(*) FILTER(WHERE CASE WHEN r."offset">=0 AND r."offset"<f.size
+        THEN mod(r."offset",?)=0 AND r.length=least(f.size-r."offset",?) ELSE false END)
+        FROM manure.receipts r LEFT JOIN files f ON f.path=r.path WHERE r.artifact_id=?""",
+        a.manifestJson,chunkBytes,chunkBytes,id)(r => (r.getLong(1),r.getLong(2))).head
+      UploadBudget(stored,Math.addExact(stored,required-compatible),stored==compatible)
+
   private def exists(c: Connection,table: String): Boolean = Jdbc.rows(c,"SELECT to_regclass(?) IS NOT NULL",table)(_.getBoolean(1)).head
   def tables(c: Connection): Set[String] = Jdbc.rows(c,"""SELECT n.nspname || '.' || r.relname FROM pg_class r
     JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relkind IN ('r','p','f')

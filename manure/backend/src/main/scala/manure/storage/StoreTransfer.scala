@@ -52,8 +52,11 @@ private[manure] object TransferPage:
       id -> TransferRow.Extras(id,reads.externalPassword(id),reads.editing(id),reads.values(id))))
     case _ => throw new IllegalStateException("not an artifact transfer page")
 
+/** A head whose snapshot can authorize completion. MongoDB also checks the majority-committed witness. */
+private[manure] final case class TransferFence(head: Long,witness: Option[String])
+
 private[manure] trait ExportView:
-  def head: Option[Long]
+  def fence: Option[TransferFence]
   def page(kind: TransferKind,after: Option[String]): IO[TransferPage]
 
 private[manure] trait StoreExport:
@@ -89,18 +92,25 @@ private[manure] enum ImportState:
   case Empty, Occupied
   case Present(marker: ImportMarker)
 
+/** Receipt use when imported and when finished on the configured chunk grid. */
+private[manure] final case class UploadBudget(stored: Long,atFinish: Long,compatible: Boolean):
+  def required: Long = math.max(stored,atFinish)
+
 private[manure] trait StoreImport extends StoreExport:
   def state: IO[ImportState]
   def validateArtifact(artifact: Artifact,receipts: Long): Unit
   /** Extra target-specific finish checks after an empty target is reserved, before the source is retired. */
-  def validateProjections(view: ExportView,receipts: Artifact => Long): IO[Unit] = IO.unit
+  def validateProjections(view: ExportView,receipts: Artifact => UploadBudget): IO[Unit] = IO.unit
   def begin(source: ImportSource): IO[Unit]
+  /** Confirm the matching reservation durably; a previously observed marker alone need not suffice. */
+  def confirmReservation(source: ImportSource): IO[Unit]
+  def verifying[A](mark: ImportMarker)(work: ExportView => IO[A]): IO[A] = exporting(work)
   def take(mark: ImportMarker,page: TransferPage): IO[Unit]
-  def complete(mark: ImportMarker,verifiedHead: Long): IO[Unit]
+  def complete(mark: ImportMarker,verified: TransferFence): IO[Unit]
 
 private[manure] trait StoreRetirement extends StoreExport:
   /** Validate and digest while the source cannot change; only commit retirement if preparation succeeds. */
-  def freeze(prepare: (String,Option[ImportSource],ExportView,Artifact => Long) => IO[ImportSource]): IO[ImportSource]
+  def freeze(prepare: (String,Option[ImportSource],ExportView,Artifact => UploadBudget) => IO[ImportSource]): IO[ImportSource]
 
 private[manure] final class TransferFailure(val code: String,val detail: String) extends RuntimeException(code)
 private[manure] object TransferFailure:
@@ -114,8 +124,12 @@ private[manure] object TransferFailure:
   def Differs = new TransferFailure("verification-failed","the target differs from the retired PostgreSQL store; do not serve it")
   def SourceLayout = new TransferFailure("source-not-current","the PostgreSQL store is not laid out as this binary reads it; upgrade and serve it first")
   def WrongRoot = new TransferFailure("root-transfer-owner","the payload root does not authorize this store")
+  def IncompatibleChunks(id: String) = new TransferFailure("transfer-upload-chunk-size",
+    "an unfinished upload has receipts incompatible with the configured chunk size: " + safeArtifactId(id))
+  private def safeArtifactId(id: String): String =
+    if id.matches("[0-9a-f]{32}") then id else "sha256:" + SecretCodec.sha256(Exact.utf8(id))
   def Oversized(id: String) = new TransferFailure("transfer-artifact-too-large",
-    "an artifact cannot fit the target's limits: " + (if id.matches("[0-9a-f]{32}") then id else "sha256:" + SecretCodec.sha256(Exact.utf8(id))))
+    "an artifact cannot fit the target's limits: " + safeArtifactId(id))
 
 private[manure] object TransferDigest:
   private val Modulus = BigInt(1) << 256

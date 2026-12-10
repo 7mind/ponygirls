@@ -736,9 +736,11 @@ includes the bytes); MongoDB does not. Changing either setting alone does not mo
    search; it does not recopy payloads. Normal expiry and upload-idle rules still apply.
 
 Before retirement the source is unchanged. If a target was reserved but the source is subsequently used, discard
-that incomplete target before restarting the transfer. After retirement, keep the reserved database and rerun with
-the same configuration to resume from the committed cursor; an empty replacement target is refused. After the root hand-over the same command can reverify and complete an unfinished
-target; do not delete the root marker or start PostgreSQL to make a failed verification pass. If completion cannot
+that incomplete target before restarting the transfer. If a MongoDB reservation rolls back before retirement,
+rerun with the original configuration while the source is still active. After retirement, keep the reserved database
+and rerun with the same configuration to resume from the committed cursor; an empty replacement target is refused.
+After the root hand-over the same command can reverify and complete an unfinished target; do not delete the root
+marker or start PostgreSQL to make a failed verification pass. If completion cannot
 be recovered, stop both stores and restore the **matching pre-transfer** PostgreSQL and filesystem/control backups,
 including the root-owning directory's identity and pre-transfer marker state. Do not serve the old target after
 rollback. Any writes made on the target after cut-over are not in those backups; separately retain the target and
