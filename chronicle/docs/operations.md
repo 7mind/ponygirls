@@ -1019,7 +1019,8 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     in every one of 15 cases.
   - *Memory.* A lexical search gives its own transaction at least 64 MB of `work_mem` before its first statement that
     reads the lists, whatever the role has; a session that has more keeps it, and nothing outside that transaction
-    changes. A hybrid search does not take these statements: its lexical leg reads at most 10001 matching passages
+    changes. A hybrid search of the operation `Search` (the MCP tool `search_sessions`, the command-line client's
+    `search`) does not take these statements: its lexical leg reads at most 10001 matching passages
     (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
     indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
     the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
@@ -1031,7 +1032,14 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     part. Where at most 10000 lists hold them it tests the passage of each of those lists itself and reads in neither
     of the two ways, whatever the share and the `work_mem`; where more do, it reads in one of the two as said here
     ("What the timed rehearsal measured", *Where that time goes*, under
-    [Vectors of a `text` space](#vectors-of-a-text-space-migration-044)). Production's role has 64 MB. Keep it so,
+    [Vectors of a `text` space](#vectors-of-a-text-space-migration-044)). A dashboard Search that is answered by
+    clauses (`CONTRACT.md`, "Search by clauses"), in the Hybrid mode and where it has a clause, gives its own
+    transaction at least 16 MB of `work_mem` before its first statement that reads, the archive search's floor
+    (`CONTRACT.md`, "Archive-expression source cards") and not these 64 MB; where its word leg reads (the clause's
+    text has a word after its normalization) it chooses between the two ways by the same conditions, so where the
+    transaction's `work_mem` is below 64 MB (the session's value, raised to that floor where it is less) it reads
+    through the word index; and under a field it has no bounded read of the word index first (*Where that time
+    goes*, as above). Production's role has 64 MB. Keep it so,
     and give the
     service's role 64 MB elsewhere: with less, the bitmaps of these statements keep whole pages and every list on such a
     page is read and tested again. On the copy, single runs: a hybrid search under 16 MB took 25.9 s through the index
@@ -2883,11 +2891,14 @@ retargeting's own statement and with a job's own read of a published decision, o
   hybrid search are refused while the archive is embedded again after a change of the embedding model: E of T
   sessions that you can read are embedded; word search is not affected". E is the number of the reader's embedded
   sessions and T that of its embedded and pending ones. Every wire carries the code and the text, and the operation
-  record has `outcome=embedding-change`. A search that is refused so has asked the embedding server first (the
-  search's text, or of an archive search each text operand, or, where the dashboard's Search is answered by clauses,
-  each clause's texts as one text, each distinct such text once, and no negated text
-  (`CONTRACT.md`, "Search by clauses"), is embedded before the index is asked): during a change
-  the embedding server gets those requests from every refused search, beside the requests of the jobs. So this
+  record has `outcome=embedding-change`. A search that is refused so has first asked the embedding server for every
+  text that it has to embed (the search's text, or of an archive search each text operand, or, where the dashboard's
+  Search is answered by clauses, each clause's texts as one text, each distinct such text once, and no negated text:
+  `CONTRACT.md`, "Search by clauses"; each is embedded before the index is asked): during a change
+  the embedding server gets those requests from every refused search that has such a text, beside the requests of
+  the jobs. One search has none: a dashboard Search that is answered by clauses and of which no clause is left
+  (`a AND NOT a`) embeds nothing and is refused all the same, by the same check. So, where a search has a text to
+  embed, this
   refusal follows the query's embedding: a search whose query embedding is held or fails is answered as such a
   search is at any time, whatever is pending ("The embedding identity" above says what a hold answers), and the
   operation record has that outcome and not `embedding-change`. The server answers no other mode than the one asked.
@@ -2939,12 +2950,21 @@ retargeting's own statement and with a job's own read of a published decision, o
   | the search | lexical | found by its words |
   | | semantic | not found |
   | | hybrid | not found, also not by its words: the hybrid mode's text leg reads only pieces of the embedding space that the deployment searches |
-  | the archive search, a text operand | Lexical | found: the operand is matched against the head's text |
+  | the archive's list, and its search where that is not answered by clauses: a text operand | Lexical | found: the operand is matched against the head's text |
   | | Semantic | no member of the operand |
   | | Hybrid | a member of the operand by its words (a piece of its published generation, or a metadata value of its head), and not by its vector |
 
-  So a negated text operand of an archive expression holds for every waiting session in the Semantic mode, and in
-  the Hybrid mode for every waiting session without the operand's words; in the Lexical mode it is exact. Nothing in
+  So, in the list and in a search that is not answered by clauses, a negated text operand of an archive expression
+  holds for every waiting session in the Semantic mode, and in
+  the Hybrid mode for every waiting session without the operand's words; in the Lexical mode it is exact. A
+  dashboard Search that is answered by clauses does not ask whether a session is a member of an operand
+  (`CONTRACT.md`, "Search by clauses"): in the Hybrid mode a waiting session's piece is a candidate by its words
+  alone within that
+  section's bounds (one of the at most 1,000 pieces that hold the clause's items best, while at most 10,000 hold
+  them), or the session is found by a metadata value of its head; in the Semantic mode it is no candidate; and an
+  excluded text is no test of the session as a whole: it drops the candidates that hold it, and it keeps a head
+  from being the metadata match of its clause where a metadata value of that head holds it ("Search by
+  clauses"); a session that has another candidate is still found. Nothing in
   a search result says that waiting sessions are missing from it. The dashboard's Models view counts them for the
   whole archive, in pieces and under the label "found by words only" ("The Models view" below), the sessions with a
   newer revision or a retried job among them, whose jobs are queued or running; no view lists them, and none counts a
@@ -4016,8 +4036,9 @@ run" or "a run" without one of the two names is of an earlier run.
     walk holds depends on its fields: without a field the list of ids, as that of `search_sessions`; under a field the
     clause's own relation of the sessions that pass its fields, which every statement of the clause then holds:
     the statement of its walk asks that relation's ids for the session of each row that the walk is given, where
-    that of `search_sessions` tests the row itself, and in the hybrid mode its word leg reads the word lists in
-    one of the two ways over the relation, with no bounded read of the word index before.
+    that of `search_sessions` tests the row itself, and in the hybrid mode, where the clause's text still has a
+    word after its normalization, its word leg reads the word lists in one of the two ways over the relation, with
+    no bounded read of the word index before.
     The list's sessions are those of the relation without a filter and a scope in every state in which each
     published generation that is set names a row of the generations, which every writer of the server keeps; the
     pointer itself has no constraint. In the

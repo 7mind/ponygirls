@@ -29,7 +29,7 @@ const SKELETON_RESULTS = 4;
 const LOAD_AHEAD_MARGIN = '0px 0px 400px 0px';
 const VISIBLE_TAGS = 3;
 const EXAMPLE_QUERIES: readonly string[] = ['migration retry', '"lock timeout" project:chronicle', 'tag:flaky after:2026-11-01', 'producer:pi AND NOT branch:main'];
-const SYNTAX_NOTE = <p>In Search ordered by relevance, when every alternative of the query has a text and the mode is not lexical: texts joined by <code>AND</code> are searched as one text, so one passage or one metadata value has to hold them all, and <code>NOT</code> leaves out passages that contain the word.</p>;
+const SYNTAX_NOTE = <p>In Search ordered by relevance, when the mode is not lexical, every alternative of the query has a text that is not negated, and the query is small enough (no part of it expands to more than 16 alternatives, no alternative's joined text exceeds 2048 characters): texts joined by <code>AND</code> are searched as one text, so words match only where one passage or one metadata value holds them all (very common words aside, as above), while a passage found by meaning need not hold them; <code>NOT</code> leaves out passages that contain the word, unless it is a very common word.</p>;
 function Icon({ name, small }: { name: IconName; small: boolean }) {
   return <svg className={small ? 'icon icon-sm' : 'icon'} viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href={`${ICON_SPRITE}#${name}`}/></svg>;
 }
