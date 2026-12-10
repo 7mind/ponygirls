@@ -30,7 +30,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   private[mongodb] def clearEnded(): Boolean
   private[mongodb] def purgedSources: PurgedSources
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, purgedSources, () => clearEnded())
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, purgedSources, () => clearEnded(), new UploadSweep(this))
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the

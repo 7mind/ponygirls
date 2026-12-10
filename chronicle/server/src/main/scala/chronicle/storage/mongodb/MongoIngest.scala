@@ -5,7 +5,7 @@ import chronicle.api.{IngestReceipt, IngestRequest, JobState}
 import com.mongodb.client.model.Filters
 import java.util.UUID
 import org.bson.conversions.Bson
-import ponygirls.mongodb.{Query, ReadUnit, Stored, WriteUnit}
+import ponygirls.mongodb.{MongoStore, Query, ReadUnit, Stored, WriteUnit}
 import scala.collection.mutable
 
 /** What an ingest finds of its request in one state of the store. */
@@ -14,7 +14,7 @@ private[mongodb] enum Ingested {
   case Replayed(receipt: IngestReceipt)
   /** The request may become the next revision of its source: the owner's target, and the source as the state holds it
     * (None: the request is the source's first revision). */
-  case Admitted(target: OwnerTarget, source: Option[StoredSource])
+  case Admitted(target: OwnerTarget, source: Option[StoredSource], expiring: Option[MongoUpload])
 }
 
 /** What naming a revision writes, decided of its unit's state before the unit's first write: the receipt it answers,
@@ -109,6 +109,8 @@ private[mongodb] object Ingest {
         Check(bound.digest == digest, "conflict", "request ID bound to different payload")
         Ingested.Replayed(bound.receipt)
       case None =>
+        val expiring = UploadRows.open(unit, owner, key)
+        if (expiring.exists(_.live(unit.now))) throw chronicle.Uploads.ingestBusy
         source.foreach(known => Check(!known.tombstone, "gone", "source purged; use a new collector namespace to restore"))
         // The owner's target, admitted as `Database.ingestTarget` admits it: a profile that this deployment does not
         // execute refuses the ingest while the owner's indexing is on.
@@ -117,7 +119,7 @@ private[mongodb] object Ingest {
         val head = source.fold(0)(_.head)
         Check(head == request.expectedRevision, "conflict", s"expected revision mismatch; current=$head")
         Check(head < MaxRevision, "too-large", RevisionLimit)
-        Ingested.Admitted(target, source)
+        Ingested.Admitted(target, source, expiring)
     }
   }
 
@@ -137,20 +139,52 @@ private[mongodb] object Ingest {
     val next = ContentEpoch(source, head.fold(0)(_.extent.revision) + 1)
     beyond ++ Vector(Heads.collection, Pieces.collection, RawStrides.collection).map(_ -> next.all)
   }
-  /** Deletes the documents of `ranges`, in their order, until the unit would hold more than `documents` deleted
-    * documents or `indexEntries` index entries of them: a range that holds more than the unit may still delete is
-    * deleted up to the key that bounds so many, and is the first of the ranges that it returns, those that are left
-    * for the next unit. Two statements a range. */
-  def clear(unit: WriteUnit, ranges: Vector[(Collection, Bson)], documents: Long, indexEntries: Long): Vector[(Collection, Bson)] = {
-    var (allowed, entries, left, full) = (documents, indexEntries, ranges, false)
+  /** The most bytes of one document of `collection` where the writer bounds it by the limits (a head carries its own size
+    * in its index entry instead). A collection that no clean-up knows is refused. */
+  private def largest(collection: Collection, limits: ContentLimits): Option[Long] = collection match {
+    case Heads.collection => None
+    case Pieces.collection => Some(math.max(limits.pieceDocument, UploadCommit.RestPieceDocument))
+    case RawStrides.collection | UploadRows.bytes.collection => Some(limits.strideDocument)
+    case UploadRows.parts | UploadRows.messageIds => Some(UploadRows.NameBytes)
+    case Revisions.collection => Some(MongoStore.DocumentBytes.toLong)
+    case other => throw new IllegalArgumentException(s"no bound of a document of ${other.name}")
+  }
+  /** The keys of the first `count` documents of `range`, each with its size, which no document is read for: the key
+    * from the collection's own index, the size from the maximum of its kind or, for a head, from the index `sizes`. At
+    * most `count` index entries are read. */
+  private def sized(unit: WriteUnit, collection: Collection, range: Bson, count: Int, fixed: Option[Long]): Vector[(String, Long)] = {
+    val query = Query(range).sorted(ContentRows.ascending).limited(count)
+    fixed match {
+      case Some(size) => collection.in(unit).all(query.projected(ContentRows.keyAlone)).map(row => Stored(collection.name, row).id -> size)
+      case None => collection.in(unit).all(query.hinted(Heads.Sizes.keys).projected(ContentRows.only(Heads.Bytes))).map { row =>
+        val head = Stored(collection.name, row)
+        head.id -> head.long(Heads.Bytes)
+      }
+    }
+  }
+  /** Deletes the first documents of `ranges`, in their order, that fit `documents` documents, `indexEntries` index
+    * entries and the unit's bytes together, and returns the ranges that are left. The bytes are the sum of the sizes
+    * that the selection counted ([[sized]]), so a unit holds no more; as for an insert, a document beyond the bound is
+    * selected alone, and only as the unit's first. One statement of a probe reads at most as many index entries as the
+    * unit may delete documents, one more (production: 25 001). */
+  def clear(unit: WriteUnit, ranges: Vector[(Collection, Bson)], documents: Long, indexEntries: Long, limits: ContentLimits): Vector[(Collection, Bson)] = {
+    var (allowed, entries, remaining, left, full) = (documents, indexEntries, limits.unitBytes, ranges, false)
     while (!full && left.nonEmpty) {
       val (collection, range) = left.head
       val most = math.min(allowed, entries / collection.entries)
       if (most < 1) full = true else {
-        val beyond = collection.in(unit).first(Query(range).sorted(ContentRows.ascending).skipping(Math.toIntExact(most)).projected(ContentRows.keyAlone)).map(Stored(collection.name, _).id)
-        val deleted = collection.in(unit).deleteAll(beyond.fold(range)(key => Filters.and(range, Filters.lt("_id", key))))
-        allowed -= deleted
-        entries -= deleted * collection.entries
+        val fixed = largest(collection, limits)
+        val reach = fixed.fold(most)(size => math.min(most, math.max(1L, remaining / size)))
+        val asked = sized(unit, collection, range, Math.toIntExact(reach + 1), fixed)
+        val prefix = asked.iterator.take(Math.toIntExact(reach)).takeWhile { (_, size) =>
+          if (size <= remaining || allowed == documents) { allowed -= 1; remaining -= size; true } else false
+        }.size
+        val beyond = asked.lift(prefix).map(_._1)
+        if (prefix > 0) {
+          val deleted = collection.in(unit).deleteAll(beyond.fold(range)(key => Filters.and(range, Filters.lt("_id", key))))
+          Check(deleted == prefix, "internal", "unnamed content changed within its deletion unit")
+          entries -= deleted * collection.entries
+        }
         if (beyond.isEmpty) left = left.tail else full = true
       }
     }
@@ -177,6 +211,7 @@ private[mongodb] object Ingest {
     val waiting = mutable.LinkedHashMap.empty[Collection, (mutable.ArrayBuffer[Written], Long)]
     def flush(collection: Collection): Unit = waiting.remove(collection).foreach((held, _) => collection.in(unit).insertAll(held.toSeq.map(_.document)))
     documents.foreach { document =>
+      Check(largest(document.collection, limits).forall(document.bytes <= _), "internal", s"a document of ${document.collection.name} is larger than a clean-up counts it")
       val (held, size) = waiting.getOrElse(document.collection, (mutable.ArrayBuffer.empty[Written], 0L))
       if (held.nonEmpty && (held.size >= limits.insertDocuments || size + document.bytes > limits.insertBytes)) {
         flush(document.collection)
@@ -241,8 +276,15 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
   /** The next documents of the content that one unit inserts. A unit of content holds one document and one index
     * entry fewer than a unit may: the first one of an attempt holds the ownership document beside them. */
   private def batch(): Vector[Written] = Ingest.batch(content, math.max(bounds.documents - 1L, 1L), math.max(bounds.indexEntries - Ingests.collection.entries.toLong, 1L), limits.unitBytes)
-  private def named(unit: ReadUnit, target: OwnerTarget, source: Option[StoredSource]): Naming =
-    Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints, owner, key, request, digest, target, source, cut)
+  private def named(unit: ReadUnit, target: OwnerTarget, source: Option[StoredSource], expiring: Option[MongoUpload]): Naming = {
+    val naming = Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints, owner, key, request, digest, target, source, cut)
+    expiring.fold(naming) { upload =>
+      Naming(naming.receipt, naming.documents + 1, naming.indexEntries + UploadRows.attempts.entries, naming.bytes, { writing =>
+        UploadRows.expire(writing, upload)
+        naming.write(writing)
+      })
+    }
+  }
 
   /** What an attempt's first unit left to do. */
   private enum Begun {
@@ -263,9 +305,9 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
     val begun = storage.unit(Ingest.FirstUnit) { unit =>
       decide(unit) match {
         case Ingested.Replayed(receipt) => Begun.Answered(receipt)
-        case Ingested.Admitted(target, source) =>
-          val earlier = Ingests.get(unit, owner, key)
-          val naming = named(unit, target, source)
+        case Ingested.Admitted(target, source, expiring) =>
+          val earlier = Ingests.lease(unit, owner, key)
+          val naming = named(unit, target, source, expiring)
           earlier match {
             case None =>
               // The whole ingest is this unit where the content and what names it fit one unit together.
@@ -285,9 +327,9 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
             case Some(found) =>
               // The content of a source that does not exist yet is kept under the id that the document stores: a
               // request that was cut under another id is made again, and reads that id first.
-              if (source.isEmpty && found.source != owned.source) throw Ingest.overtaken
+              if (source.isEmpty && found.owner.source != owned.source) throw Ingest.overtaken
               admitted(naming)
-              Ingests.put(unit, owner, key, owned)
+              Ingests.put(unit, owner, key, IngestLease(owned, found.uploadTail))
               Begun.Owning(Ingest.unnamed(owned.source, head), written = false)
           }
       }
@@ -298,29 +340,34 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
         var answer = Option.empty[IngestReceipt]
         /** A unit of the attempt after its first: the decision again, and that the attempt is still the owner. None
           * once the ingest has its answer, which is then the receipt that a repeat of the request left. */
-        def owning[A](name: String)(work: (WriteUnit, OwnerTarget, Option[StoredSource]) => A): Option[A] = if (answer.nonEmpty) None else storage.unit(name) { unit =>
+        def owning[A](name: String)(work: (WriteUnit, OwnerTarget, Option[StoredSource], Option[MongoUpload], IngestLease) => A): Option[A] = if (answer.nonEmpty) None else storage.unit(name) { unit =>
           decide(unit) match {
             case Ingested.Replayed(receipt) => Left(receipt)
-            case Ingested.Admitted(target, source) =>
-              if (!Ingests.get(unit, owner, key).contains(owned)) throw Ingest.overtaken
-              Right(work(unit, target, source))
+            case Ingested.Admitted(target, source, expiring) =>
+              val lease = Ingests.lease(unit, owner, key).filter(_.owner == owned).getOrElse(throw Ingest.overtaken)
+              Right(work(unit, target, source, expiring, lease))
           }
         } match {
           case Left(receipt) => answer = Some(receipt); None
           case Right(value) => Some(value)
         }
         var left = clearing
-        while (left.nonEmpty && answer.isEmpty) owning(Ingest.ClearingUnit)((unit, _, _) => Ingest.clear(unit, left, bounds.documents.toLong, bounds.indexEntries.toLong)).foreach(left = _)
+        while (left.nonEmpty && answer.isEmpty) owning(Ingest.ClearingUnit) { (unit, _, _, _, lease) =>
+          val note = lease.uploadTail.size
+          val remaining = Ingest.clear(unit, left, bounds.documents.toLong - note, bounds.indexEntries.toLong - note * Ingests.collection.entries, limits)
+          if (remaining.isEmpty && lease.uploadTail.nonEmpty) Ingests.put(unit, owner, key, owned)
+          remaining
+        }.foreach(left = _)
         var documents = if (written) batch() else first
         while (documents.nonEmpty && answer.isEmpty) {
-          owning(Ingest.ContentUnit) { (unit, _, _) =>
+          owning(Ingest.ContentUnit) { (unit, _, _, _, _) =>
             bounds.admit(documents.size.toLong, Ingest.entries(documents))
             Ingest.insert(unit, documents, limits)
           }
           documents = batch()
         }
-        owning(Ingest.NamingUnit) { (unit, target, source) =>
-          val naming = admitted(named(unit, target, source))
+        owning(Ingest.NamingUnit) { (unit, target, source, expiring, _) =>
+          val naming = admitted(named(unit, target, source, expiring))
           naming.write(unit)
           Ingests.delete(unit, owner, key)
           naming.receipt

@@ -327,10 +327,9 @@ final class MongoStartTest extends munit.FunSuite {
     assertEquals(storage.reading(storage.ownerIndexing(_, "a", None)), Indexing(config.indexingPolicy.defaultEnabled, 0L))
   }}
 
-  test("what this storage does not have says so, and names no unit that would build it: uploads, raw files, archive index and the progress of an embedding change") { MongoFixture { fixture =>
+  test("what this storage does not have says so, and names no unit that would build it: archive index and the progress of an embedding change") { MongoFixture { fixture =>
     val storage = fixture.storage(config)
-    val members = List[(String, () => Any)]("SearchIndex.embeddingProgress" -> (() => storage.embeddingProgress("a")),
-      "UploadStore" -> (() => storage.uploads(config, UploadPolicy.production)), "RawStore" -> (() => storage.raws(1)), "ArchiveIndex" -> (() => storage.archiveIndex))
+    val members = List[(String, () => Any)]("SearchIndex.embeddingProgress" -> (() => storage.embeddingProgress("a")), "ArchiveIndex" -> (() => storage.archiveIndex))
     members.foreach((what, member) => assertEquals(intercept[NotBuilt](member()).getMessage, s"$what is not built on MongoDB"))
   }}
 

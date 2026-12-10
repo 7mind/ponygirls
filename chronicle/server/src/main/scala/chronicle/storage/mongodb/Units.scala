@@ -96,6 +96,7 @@ trait UnitSeam {
   def unit[A](name: String, work: WriteUnit => A): WriteUnit => A
   def left(name: String): Unit
   def part(part: StagedPart): Unit
+  def uploadPartChecked(): Unit = ()
 }
 object UnitSeam {
   val none: UnitSeam = new UnitSeam {

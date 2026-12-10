@@ -205,13 +205,14 @@ private[mongodb] object Retiring {
   * them left to remove (`ended`: one bounded step of it, which answers whether anything is left;
   * `CheckpointPorts.clearEnded`), step by step until nothing is left: every step is a unit of its own under the
   * bounds of a unit, a pass has no other bound, and a pass that fails between two steps has done the steps before.
-  * `deletePurged` removes what the purge left in bounded, resumable units ([[PurgedSources]]). The embedding parts
-  * of other ended runs are not removed on this store. There is no candidate mask to prune, no open upload to
-  * sweep, and no store tuning step; those steps succeed and change nothing. */
-private[mongodb] final class MongoMaintenance(retiring: Retiring, purged: PurgedSources, ended: () => Boolean) extends StorageMaintenance {
+  * `deletePurged` removes what the purge left in bounded, resumable units ([[PurgedSources]]). [[UploadSweep]] expires
+  * and cleans uploads. The embedding parts of other ended runs are not removed on this store. There is no candidate
+  * mask to prune (Find reads the folds that the pieces of the messages hold) and no store tuning step; those steps
+  * succeed and change nothing. */
+private[mongodb] final class MongoMaintenance(retiring: Retiring, purged: PurgedSources, ended: () => Boolean, uploads: UploadSweep) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
   def deletePurged: IO[Unit] = purged.complete()
-  def sweepUploads: IO[Unit] = IO.unit
+  def sweepUploads: IO[Unit] = IO.blocking(uploads.run())
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())
   def retire: IO[Unit] = IO.blocking { retiring.all(Retiring.switched); while (ended()) {} }

@@ -7,7 +7,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import ponygirls.auth.{IndexingChoice, IndexingService}
 import ponygirls.auth.mongodb.MongoAccounts
-import ponygirls.mongodb.Doc
+import ponygirls.mongodb.{Doc, Query, Stored}
 
 trait MongoAccountHooks {
   protected def storage: MongoStorage
@@ -47,8 +47,16 @@ trait MongoAccountHooks {
     mutations.mutate(owner)(_.retryFailed(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)).retried
   }
   def purge(id: UUID): Unit = MongoAccountHooks.purge(storage, id)
+  /** The epochs that the store still keeps content of: those of the revisions that remain and those of the heads, pieces
+    * and raw strides that remain, whatever has gone of the revisions that named them. */
   def leftBehind(source: UUID): Int = storage.reading { view =>
-    PurgedSources.sourceRows.map(_.in(view).count(Keys.under(Keys.id(source)), None)).map(Math.toIntExact).sum
+    val range = Query(Keys.under(Keys.id(source)))
+    val named = Revisions.collection.in(view).all(range.projected(ContentRows.only("base")))
+      .map(row => Keys.number(Stored(Revisions.collection.name, row).int("base")))
+    val kept = Vector(Heads.collection, Pieces.collection, RawStrides.collection).flatMap { collection =>
+      collection.in(view).all(range.projected(ContentRows.keyAlone)).map(row => Stored(collection.name, row).id.split(Keys.Separator)(1))
+    }
+    (named ++ kept).distinct.size
   }
   def arriving[A](unit: => A): Arrival[A] = {
     val (thread, task) = UploadHooks.started("mongo-store-arriving")(unit)
