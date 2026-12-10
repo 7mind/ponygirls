@@ -1024,7 +1024,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
     the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
     through the word index. Under a filter and without a scope, where the search goes through the vector index (more
-    than 20,000 pieces pass the filter), the leg first asks the word index for the lists that hold the text's words
+    pieces pass the filter than the bound that its count applied: 125,000, or 20,000 where the numbers of pieces
+    that the publications of the filter's sessions recorded sum to more than 125,000), the leg first asks the
+    word index for the lists that hold the text's words
     together, whoever may read them, and for at most 10001 of them; it does not ask for a text without an indexable
     part. Where at most 10000 lists hold them it tests the passage of each of those lists itself and reads in neither
     of the two ways, whatever the share and the `work_mem`; where more do, it reads in one of the two as said here
@@ -3718,8 +3720,9 @@ run" or "a run" without one of the two names is of an earlier run.
     measured. That is the release before the one retrieval of pieces: for its count and its exact pass
     `search_sessions` now tests the filter once a session, in the relation of the sessions it admits, and the two
     read the search rows of those sessions alone, each session's by its id (the specification of the one retrieval,
-    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). Where more than 20,000
-    pieces pass the filter and the search goes through the index, the statement of that walk builds no such
+    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). Where more pieces
+    pass the filter than the bound that the count applied (125,000, or 20,000 where the recorded numbers sum to
+    more than 125,000: above) and the search goes through the index, the statement of that walk builds no such
     relation for the walk: it tests each row that the walk is given against the row's own session. For that row it
     asks for the session's row, its published generation's and the row of that generation's revision, each by the
     columns of its primary key, and tests there what the relation tests of a session (that the source is no
