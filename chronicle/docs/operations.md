@@ -1400,10 +1400,10 @@ marked.
 **No statement of this release that answers a request reads the flag or the index**: the marking alone looks for the
 rows that are not marked. No answer of a search, of a read or of a count changes, and no search is faster yet. Both are
 made ahead of a later release, whose searches under a filter are to read the rows that are not marked alone. What this
-release adds is the column, the index and the marking, with what they cost (below). Read
-on production on 2026-12-10 (read-only, counts and sizes; the embedding-models campaign's reading 109): 115,165 rows for
-23,592 sessions in a heap of 139 MB (153 MB with its two indexes), half of the sessions with one row and one in a
-hundred with 51 or more; 90,431 of the rows were below their session's published revision.
+release adds is the column, the index and the marking, with what they cost (below). Read on production on 2026-12-10
+(read-only, counts and sizes; the embedding-models campaign's reading 109): 115,165 rows for 23,592 sessions in a heap
+of 139 MB (153 MB with its two indexes), half of the sessions with one row and one in a hundred with 51 or more; 90,431
+of the rows were below their session's published revision.
 
 **What is called measured below** was measured by the unit's author on 2026-12-10 on a scratch PostgreSQL 18.7 of the
 unit's host: a synthetic archive of the shape of that reading (115,161 rows in 138 MB, 90,328 of them below a
@@ -1443,17 +1443,17 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
 - **Migration 045 and a start.** The migration file adds the column where the catalog lacks it (`boolean NOT NULL
   DEFAULT false`: PostgreSQL keeps the default in the catalog, no row is rewritten, and every row that exists reads
   `false`) and builds the index where it is missing. It marks no row. Ledger row 45 records the file; whether the column
-  and the index exist a start reads in the catalog, at every start, and where both are there the file takes no lock but
-  its ledger row's. A start builds the index itself, inside its first transaction, only while the table measures at most
-  1 GiB (1,073,741,824 bytes of `pg_table_size`: the heap with its out-of-line values, without the indexes). On a larger
-  table without the index it refuses with `migration-required`, and it refuses an invalid index (an interrupted
-  concurrent build) at any size. It asks before its first migration and again immediately before migration 045; a start
-  that is refused leaves nothing. Every start holds the table exclusively from the statement of migration 006 to the end
-  of its first transaction, whatever it finds there, so a start that builds the index keeps the table's readers and
-  writers waiting for the time of the build longer than a start that does not. Production's table is far below the bound
-  (139 MB on 2026-12-10): the first start of this release there adds the column and builds the index itself. Measured:
-  the file's two statements took 5 ms and 134 ms inside the start's transaction, and the index was 10.0 MB (9,961,472
-  bytes: every row is in it, since nothing is marked at the migration).
+  and the index exist a start reads in the catalog, at every start, and where both are there the file takes no lock of
+  the archive's tables but the ledger's. A start builds the index itself, inside its first transaction, only while the
+  table measures at most 1 GiB (1,073,741,824 bytes of `pg_table_size`: the heap with its out-of-line values, without
+  the indexes). On a larger table without the index it refuses with `migration-required`, and it refuses an invalid
+  index (an interrupted concurrent build) at any size. It asks before its first migration and again immediately before
+  migration 045; a start that is refused leaves nothing. Every start holds the table exclusively from the statement of
+  migration 006 to the end of its first transaction, whatever it finds there, so a start that builds the index keeps the
+  table's readers and writers waiting for the time of the build longer than a start that does not. Production's table is
+  far below the bound (139 MB on 2026-12-10): the first start of this release there adds the column and builds the index
+  itself. Measured: the file's two statements took 5 ms and 134 ms inside one transaction, as a start applies them, and
+  the index was 10.0 MB (9,961,472 bytes: every row is in it, since nothing is marked at the migration).
 - **The commands, before the upgrade of an archive above the bound.** The refusal names them. For a missing index it
   reads `ch_revision_info has <bytes> bytes, more than the 1073741824 a start builds index ch_revision_info_project on;
   before starting this release, in psql as the table's owner (the serving release may keep running):` and goes on, on
