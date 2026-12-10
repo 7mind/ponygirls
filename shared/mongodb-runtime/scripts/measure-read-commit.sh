@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Matched read-only abort/commit measurement, with an abort/abort control, on owned replica sets.
+# Matched read-only abort/commit/snapshot measurement, with an abort/abort control, on owned replica sets.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 if (( $# != 0 )); then echo 'Usage: shared/mongodb-runtime/scripts/measure-read-commit.sh' >&2; exit 2; fi

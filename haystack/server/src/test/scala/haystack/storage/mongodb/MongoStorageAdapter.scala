@@ -35,7 +35,9 @@ object MongoStorageAdapter extends StorageAdapter {
   def counted: Resource[IO, (StoreUnderTest, IO[Vector[Int]])] = fixture.evalTap((_, _, db) => enableProfile(db)).map { (store, fixture, db) =>
     new Store(store, db) -> IO.blocking {
       val profiler = db.getCollection(Profile)
-      val calls = profiler.countDocuments(Filters.eq("command.autocommit", false))
+      // Snapshot reads issue commands without starting a transaction; still count them when testing no store calls.
+      val calls = profiler.countDocuments(Filters.or(Filters.eq("command.autocommit", false),
+        Filters.eq("command.readConcern.level", "snapshot"), Filters.eq("originatingCommand.readConcern.level", "snapshot")))
       val begun = profiler.countDocuments(Filters.eq("command.startTransaction", true))
       Vector(calls, begun, fixture.ran("commitTransaction"), fixture.ran("abortTransaction")).map(Math.toIntExact)
     }
