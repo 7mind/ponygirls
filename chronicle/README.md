@@ -200,6 +200,10 @@ java -jar target/chronicle-server.jar serve /protected/config.json
 target/native/chronicle-server serve /protected/config.json
 ```
 
+At startup the selected store provides the readiness probe and the last saved embedding adoption, the archive for
+one-shot commands, and the storage bindings for the serving graph. PostgreSQL is the only selectable store today;
+its probe and adoption read share one connection, closed before any reported embedding identity is requested.
+
 Password helper reads one stdin line (interactive console input is not echoed), outputs `pbkdf2-sha256$600000$BASE64_SALT16$BASE64_DERIVED32`; never pass passwords on argv or put credentials in Nix strings. Restrict credential files to the service account. Endpoint credentials and DB password are required files; explicitly empty model credential files omit Authorization. Model endpoints are full operation URLs. HTTPS with Secure cookies is the default deployment policy; terminate TLS at a trusted reverse proxy and configure EXACT external Origin. Do not expose an unencrypted listener beyond the trusted host/network. Serve UI from explicit `CHRONICLE_WEB_ROOT` (packaged wrapper sets it), same origin as APIs; static file paths are contained including symlinks. API paths are not SPA fallback routes.
 
 For deliberately trusted private-network HTTP, set the exact external Origin and opt in explicitly (all other JSON fields remain required):

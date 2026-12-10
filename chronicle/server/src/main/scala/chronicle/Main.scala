@@ -1,24 +1,22 @@
 package chronicle
 import cats.effect.{IO,IOApp,ExitCode,Resource}
 import cats.effect.std.Queue
+import chronicle.plugins.{CommandArchive,StoreModules,StoreProcess}
 import cats.syntax.all.*
 import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.{Host,Port}
 import distage.*
-import izumi.distage.model.definition.Lifecycle
-import java.sql.Connection
-import java.util.concurrent.atomic.AtomicReference
 import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent}
-import ponygirls.runtime.{DatabaseWait,JdbcConfig,StartFailure}
+import ponygirls.runtime.StartFailure
 import ponygirls.runtime.StartFailure.{stage,unstage}
-import scala.concurrent.duration.*
-import scala.util.control.NonFatal
+import ponygirls.storage.Store
 
 /** What the graph hands `Main`. `lifecycle` and `declaration`: the start and its diagnostics, through the port.
-  * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. `models`: the
-  * dashboard's Models view as the graph's storage has it, whose loop `Main` holds from the start to the listener's end. */
-final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val models: ModelsMount)
+  * `models`: the dashboard's Models view as the store has it, held from the start to the listener's end. */
+final class RuntimeServices(val http: Http,val worker: Worker,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val models: ModelsMount)
 object Main extends IOApp {
+  private def productionActivation: Activation = Store.activation(Store.Postgres)
+
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List("password-hash") => stage("password-hash",IO.blocking {
       val console=System.console()
@@ -29,37 +27,30 @@ object Main extends IOApp {
     case List("migrate",path) =>
       stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
         val print: String => Unit = line => System.err.println("chronicle " + line)
-        identified(file,EmbeddingIdentity.Watch.production,_ => IO.unit).use { found =>
-          command(found.config,found.resolution,print).use(archive => start(archive.lifecycle,archive.declaration,print))
-        }
+        command(file,print).use(archive => start(archive.lifecycle,archive.declaration,print))
       }.as(ExitCode.Success)
     case List("reseed-claim-order",path) =>
       stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
         // The reseed is no start: it settles nothing with the ledger, and tells nothing of it.
-        identified(file,EmbeddingIdentity.Watch.production,_ => IO.unit).use { found =>
-          command(found.config,found.resolution,_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
-        }
+        command(file,_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
       }.as(ExitCode.Success)
     case "count-embedding-change"::path::candidates =>
       // The count is no start: it runs no migration, takes no start lock, settles nothing with the ledger and writes
       // nothing. Its candidates are judged before its configuration or the database is read.
-      stage("count-embedding-change",IO(EmbeddingChangeCount.candidates(candidates))) *>
+      stage("count-embedding-change",IO(CommandArchive.candidates(candidates))) *>
       stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
-        identified(file,EmbeddingIdentity.Watch.production,_ => IO.unit).use { found =>
-          command(found.config,found.resolution,_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates).run(_ => (),line => System.out.println(line))))
-        }
+        command(file,_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates,line => System.out.println(line))))
       }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
-        // Explicit graph registration: no classpath scanning in native images.
-        served(file,mode=="serve",EmbeddingIdentity.Watch.production,_root_.chronicle.plugins.ChroniclePlugin)
+        served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production,productionActivation)
       }
     case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
     * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of
-    * the stored forms of the registered embedding spaces, which are a release's own words
-    * (PostgresLifecycle.requireKnownVectorForms); any other detail can carry a value, so only its code is printed. */
+    * the stored forms of the registered embedding spaces, which are a release's own words; any other detail can
+    * carry a value, so only its code is printed. */
   private val known: StartFailure.Known = {
     case refused: DomainError if refused.code=="migration-required" || refused.code=="config" => (refused.code,refused.detail)
     case other: DomainError => (other.code,other.code)
@@ -93,22 +84,12 @@ object Main extends IOApp {
   /** The stage `reseed-claim-order`: one unit, made again as a start's is when the store refused it for another writer. */
   private[chronicle] def reseed(lifecycle: ArchiveLifecycle,repeats: StoreUnits.Repeats): IO[ClaimOrderReseed] =
     stage("reseed-claim-order",StoreUnits.unrefused(repeats)(IO.blocking(lifecycle.reseedClaimOrder())))
-  /** A one-shot command's archive (`migrate`, `reseed-claim-order`), opened in the stage `database` and closed with the
-    * command: the wiring of a process without the graph. */
-  private def command(config: Config,resolution: EmbeddingResolution,told: String => Unit): Resource[IO,PostgresLifecycle.Command] =
-    Resource.make(stage("database",IO.blocking(PostgresLifecycle.command(config,resolution,told))))(archive => IO.blocking(archive.close()))
-  /** The stage `database-wait`, before the database runtime and the graph's background work exist, and the connection
-    * on which the wait was answered (`DatabaseWait.connection`): the one session of the database that a start has
-    * before its pool. Acquiring the resource is the wait, which a cancelled start interrupts as before; releasing it
-    * closes the connection, whatever ended its use. The wait leaves the connection where the release finds it before
-    * it returns, so a start that is cancelled while the wait returns closes it too. */
-  private def awaitDatabase(jdbc: JdbcConfig,bound: FiniteDuration): Resource[IO,Connection] =
-    Resource.make(IO(new AtomicReference[Option[Connection]](None)))(answered => IO.blocking(answered.get.foreach(connection => try connection.close() catch { case NonFatal(_) => () })))
-      .evalMap(answered => stage("database-wait",IO.interruptibleMany {
-        val connection=DatabaseWait.connection(jdbc,bound,line => System.err.println("chronicle " + line))
-        answered.set(Some(connection))
-        connection
-      }))
+  private def command(file: ConfigFile,told: String => Unit): Resource[IO,CommandArchive] =
+    StoreModules.process(file,StoreModules.production,productionActivation).flatMap { store =>
+      identified(file,store,EmbeddingIdentity.Watch.production,_ => IO.unit).flatMap { found =>
+        store.command(found.config,found.resolution,told)
+      }
+    }
   /** The listen address; the config stage validates it before anything starts. */
   private def listener(host: String,port: Int): (Host,Port) =
     (Host.fromString(host).getOrElse(throw DomainError("config","invalid listenHost")),Port.fromInt(port).getOrElse(throw DomainError("config","invalid port")))
@@ -116,31 +97,19 @@ object Main extends IOApp {
     * the embedding identity, and the identity of a process that serves, bound for the life of the resource (`told`:
     * [[EmbeddingIdentity]]). */
   private final class Identified(val config: Config,val resolution: EmbeddingResolution,val bound: (String => Unit) => Resource[IO,EmbeddingIdentity])
-  /** The stages between the configuration's read and what is built from it, for every command that builds the archive.
-    * A declared block: the wait for the database, and in the stage `identity` the adoption saved last and the
-    * configuration the block states, whose manifest the decision keeps or adopts; nothing is asked. A reported block: its embedding service, acquired in the stage `config` for the life of the
-    * resource (what the acquisition refuses of the block, [[ConfigFile.parse]] refused where the file was read); the
-    * wait for the database; and the stage `identity`, which reads the adoption saved last, asks the service with no
-    * transaction open, decides and gives the configuration under the decided manifest ([[EmbeddingIdentity.resolve]]).
-    * With nothing saved and no answer it fails, `model-identity-unknown`, before anything is built or written.
-    * `events` is told the transitions of a binding.
-    *
-    * These stages log in to the database once: the adoption saved last is read on the connection on which the wait
-    * was answered ([[awaitDatabase]], [[EmbeddingLedger.saved]]), in one transaction of its own, and the connection is
-    * closed when the read has ended, before a reported block's service is asked and before anything is built. The
-    * wait is over when the read begins: a read that fails ends the start in the stage `identity` and is not made
-    * again, and a wait that fails ends it in the stage `database-wait`. */
-  private def identified(file: ConfigFile,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified] = {
-    val waited=awaitDatabase(file.jdbcConfig,file.databaseStartWait)
+  /** Waits for the store and reads its last adoption before building the archive. A declared identity comes from
+    * the configuration; a reported one asks its service (acquired in `config`) after the store's probe is closed.
+    * With neither a saved adoption nor an answer it fails `model-identity-unknown`. */
+  private def identified(file: ConfigFile,store: StoreProcess,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified] = {
     file.embedding match {
-      case EmbeddingBlock.Declared(embedding) => Resource.eval(waited.use(connection => stage("identity",IO.blocking {
-        val config=file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None))
-        val resolution=EmbeddingResolution.declared(config,EmbeddingLedger.saved(connection,file.databaseLimits))
-        new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)))
-      })))
+      case EmbeddingBlock.Declared(embedding) => Resource.eval(store.waited.use(read => stage("identity",for {
+        config <- IO.blocking(file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None)))
+        saved <- read
+        resolution <- IO(EmbeddingResolution.declared(config,saved))
+      } yield new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told))))))
       case reported: EmbeddingBlock.Reported =>
         EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>
-          stage("identity",EmbeddingIdentity.resolve(file,waited,service)).map { resolved =>
+          stage("identity",EmbeddingIdentity.resolve(file,store.waited.use(identity),service)).map { resolved =>
             new Identified(resolved.config,resolved.resolution,told => EmbeddingIdentity.bound(resolved,service,told).adaptError(StartFailure.staged("identity")))
           }
         }
@@ -148,32 +117,33 @@ object Main extends IOApp {
   }
   /** `serve` and `serve-standby` from the configuration's read on: the stages `database-wait` and `identity`
     * ([[identified]]), the HTTP client and the object graph over the resolved configuration and the bound identity
-    * (`graph`: the graph's definition, in production ChroniclePlugin), the archive's start, and serving. `watch`: how a
+    * (`graph`: ChroniclePlugin and the registered store modules), the archive's start, and serving. `watch`: how a
     * reported identity's binding watches its service (in production [[EmbeddingIdentity.Watch.production]]).
     *
     * The lines of the start, the ledger's decision among them, go to the service log once the server listens: a start
     * that fails prints only its failure. The transitions of the binding (the service reports another manifest, cannot
     * be asked, reports the bound manifest again) are logged from the end of the start on, one line each as they
     * happen; those before it are logged then ([[transitionQueue]]). */
-  private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
+  private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module,activation: Activation): IO[ExitCode] =
     transitionQueue.flatMap { events =>
       val started=new java.util.concurrent.ConcurrentLinkedQueue[String]()
       val line: String => Unit = text => { started.add(text); () }
-      identified(file,watch,events.offer).use { found => found.bound(line).use { identity =>
+      StoreModules.process(file,graph,activation).flatMap(store => identified(file,store,watch,events.offer)).use { found => found.bound(line).use { identity =>
         val config=found.config
         stage("wiring",ModelHttp.client(config).use { client =>
-          val lifecycle = ChronicleInjector().produceGet[RuntimeServices](graph.overriddenBy(new ModuleDef {
-            make[Config].fromValue(config)
-            make[org.http4s.client.Client[IO]].fromValue(client)
-            make[EmbeddingIdentity].fromValue(identity)
-          }))
-          lifecycle.use { services =>
+          ChronicleInjector().produceGet[RuntimeServices](servingGraph(graph,config,client,identity),activation).use { services =>
             start(services.lifecycle,services.declaration,line) *>
               transitions(events,services.logger).background.surround(IO.defer(serve(config,services,workersEnabled,started.toArray(Array.empty[String]).toList)))
           }
         })
       } }
     }.as(ExitCode.Success)
+  private[chronicle] def servingGraph(graph: Module,config: Config,client: org.http4s.client.Client[IO],identity: EmbeddingIdentity): Module =
+    graph.overriddenBy(new ModuleDef {
+      make[Config].fromValue(config)
+      make[org.http4s.client.Client[IO]].fromValue(client)
+      make[EmbeddingIdentity].fromValue(identity)
+    })
   /** The most transitions of a binding that wait for the service log. */
   val transitionBacklog = 64
   /** Where the transitions of a binding wait for the service log: a queue of [[transitionBacklog]] that, when full,
