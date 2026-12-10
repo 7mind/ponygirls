@@ -1,16 +1,15 @@
-package chronicle
+package chronicle.plugins
 
-import cats.effect.{IO,Resource}
-import chronicle.plugins.StoreProcess
+import cats.effect.Resource
+import chronicle.*
 import chronicle.storage.memory.MemoryStorage
 import distage.*
 import java.time.Clock
 import ponygirls.storage.Store
 
-private[chronicle] object MemoryStoreModule extends ModuleDef {
+private[chronicle] object MemoryStore extends ModuleDef {
   tag(Store.Memory)
-  make[StoreProcess].fromValue(new StoreProcess(Resource.pure(() => None),
-    (_,_,_) => Resource.eval(IO.raiseError(DomainError("not-built","the memory test module has no command archive")))))
+  make[StoreProcess].fromValue(new StoreProcess(Resource.pure(() => None),None))
   make[MemoryStorage].from { (config: Config,catalog: IndexProfileCatalog,clock: Clock,uploads: UploadPolicy,raws: RawStream.Policy,jobs: JobBudget) =>
     new MemoryStorage(config,catalog,clock,uploads,raws.epochWindowBytes,jobs)
   }

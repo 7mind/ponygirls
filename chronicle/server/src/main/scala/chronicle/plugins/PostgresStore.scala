@@ -13,7 +13,7 @@ import scala.util.control.NonFatal
 
 private[chronicle] object PostgresStore extends ModuleDef {
   tag(Store.Postgres)
-  make[StoreProcess].from { (file: ConfigFile) => new StoreProcess(waited(file),command) }
+  make[StoreProcess].from { (file: ConfigFile) => new StoreProcess(waited(file),Some(command)) }
   make[Database].fromResource[DatabaseResource]
   // The embedding identity is the process's own value, as its configuration is: `Main` resolves it before the graph.
   make[PostgresLifecycle].from { (db: Database,config: Config,identity: EmbeddingIdentity) => new PostgresLifecycle(db,config,identity.resolution,identity.told) }
