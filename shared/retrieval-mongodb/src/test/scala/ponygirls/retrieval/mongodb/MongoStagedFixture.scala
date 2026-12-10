@@ -40,8 +40,21 @@ private[mongodb] final class MongoStagedFixture(store: MongoStore, profile: Retr
         "epoch" -> Doc.long(value.policyEpoch)))
     }
   }
+  // A range can disappear before its origin. Remember the address while the range is still there
+  // so hasPart observes the physical part rather than the parent manifest's reachability.
+  private val origins = scala.collection.concurrent.TrieMap.empty[String, String]
   def unit[A](work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = store.write { unit =>
-    MongoRetrieval.joint(unit, Vector(left, right))(views => work(views(0), views(1), caller(unit)))
+    MongoRetrieval.joint(unit, Vector(left, right)) { views =>
+      val result = work(views(0), views(1), caller(unit))
+      if (unit.wrote) Vector(left, right).foreach { index =>
+        val query = StagedKeys.prefix(s"r/${index.ns}/").projected(Doc("origin" -> Doc.int(1)))
+        unit.in(Staged).foreach(query) { raw =>
+          val range = Stored(Staged, raw)
+          origins.put(range.id, range.text("origin"))
+        }
+      }
+      result
+    }
   }
   def maxSealSteps(logicalPieces: Int): Int = logicalPieces + 128
   def maxCollectionSteps: Int = 128
@@ -54,7 +67,7 @@ private[mongodb] final class MongoStagedFixture(store: MongoStore, profile: Retr
   def hasPart(token: StageToken, first: Int): Boolean = store.read { unit =>
     val key = new StagedKeys(Keys.base64(token.namespace))
     val rows = unit.in(Staged)
-    rows.get(key.range(token.id, first)).map(Stored(Staged, _)).exists(r => rows.get(key.part(r.text("origin"))).nonEmpty)
+    origins.get(key.range(token.id, first)).exists(origin => rows.get(key.part(origin)).nonEmpty)
   }
   def omitPiece(source: String, ordinal: Int, wholePart: Boolean): Unit = store.write { unit =>
     val k = keys(left)

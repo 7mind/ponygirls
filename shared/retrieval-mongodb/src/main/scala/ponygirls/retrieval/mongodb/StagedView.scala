@@ -212,8 +212,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
       val prefix = keys.ranges(root)
       val from = keys.range(root, first)
       val end = first + count
-      val predecessor = if (first == 0) from else read.scanned(Query(Doc("_id" -> Doc("$gte" -> Doc.text(prefix), "$lte" -> Doc.text(from))))
-        .sorted(Doc("_id" -> Doc.int(-1))).limited(1)).headOption.fold(from)(_.id)
+      val predecessor = if (first == 0) from else read.scanned(StagedKeys.predecessor(prefix, from)).headOption.fold(from)(_.id)
       var rangeAt = predecessor
       var inclusive = true
       var next = first

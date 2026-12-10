@@ -19,6 +19,8 @@ private[mongodb] object StagedKeys {
   def prefixCondition(key: String): BsonDocument = Doc("_id" -> Doc("$gte" -> Doc.text(key), "$lt" -> Doc.text(key + "~")))
   def prefix(key: String): Query = Query(prefixCondition(key))
   val ascending: BsonDocument = Doc("_id" -> Doc.int(1))
+  def predecessor(prefix: String, at: String): Query =
+    Query(Doc("_id" -> Doc("$gte" -> Doc.text(prefix), "$lte" -> Doc.text(at)))).sorted(Doc("_id" -> Doc.int(-1))).limited(1)
   def scan(key: String): Query = prefix(key).sorted(ascending)
   def seek(key: String, after: String): Query = Query(Doc("_id" -> Doc("$gt" -> Doc.text(after), "$lt" -> Doc.text(key + "~")))).sorted(ascending)
 }
@@ -96,8 +98,12 @@ private[mongodb] object StagedDocuments {
   def stageToken(s: Stored): StageToken = StageToken(s.text("namespace"), s.text("source"), life(s.nested("incarnation")), s.text("version"), s.text("id"))
   def immutable(s: StageSpec): BsonDocument = Doc("rule" -> rule(s.rule), "mode" -> mode(s.mode), "count" -> Doc.int(s.chunkCount),
     "owners" -> Doc.texts(s.owners.toVector.sorted), "admissionOwner" -> Doc.optional(s.admissionOwner)(Doc.text), "digest" -> Doc.text(s.contentDigest))
-  def attempt(s: StageSpec): BsonDocument = Doc("expected" -> Doc.optional(s.expected)(head), "authority" -> authority(s.authority),
-    "description" -> descriptionToken(s.description), "replaces" -> Doc.optional(s.replaces)(stageToken))
+  def attempt(s: StageSpec): BsonDocument = {
+    val doc = Doc("expected" -> Doc.optional(s.expected)(head), "authority" -> authority(s.authority),
+      "description" -> descriptionToken(s.description), "replaces" -> Doc.optional(s.replaces)(stageToken))
+    s.parent.foreach(p => doc.append("parent", pin(p)))
+    doc
+  }
   def progress(p: StageProgress): BsonDocument = Doc("next" -> Doc.int(p.next), "digest" -> Doc.text(p.digest))
   def progress(s: Stored): StageProgress = StageProgress(s.int("next"), s.text("digest"))
   def attrs(pairs: Vector[ProjectionAttribute]): BsonValue = Doc.array(pairs.map(p => Doc("k" -> Doc.text(p.key.value), "v" -> Doc.text(p.value.value))))
