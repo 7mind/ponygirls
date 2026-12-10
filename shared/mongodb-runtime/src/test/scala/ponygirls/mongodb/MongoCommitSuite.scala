@@ -49,6 +49,21 @@ class MongoCommitSuite extends ServerSuite {
     assertEquals(lost(db, CutProxy.Cut.BeforeCommit), Vector("after", "before"))
   }
 
+  database.test("an insert-armed cut passes an earlier read-only commit and loses the writing commit's reply") { db =>
+    db.store()
+    val proxy = before(db)
+    val store = through(db, proxy)
+    try {
+      store.write(_.in("t").insert(row("insert")))
+      proxy.armAfter("insert", CutProxy.Cut.AfterCommit)
+      // A lookup value equal to the gate command must not arm the cut.
+      assertEquals(store.read(_.in("t").get("insert")), Some(row("insert")))
+      val failed = intercept[StorageFailure](store.write(_.in("t").insert(row("written"))))
+      assertEquals(failed.failureClass, StorageFailureClass.OutcomeUnknown)
+      assertEquals(db.rows("t"), Vector(row("insert"), row("written")))
+    } finally { proxy.heal(); store.close(); proxy.close() }
+  }
+
   test("the production commit bound is ten seconds") {
     assertEquals(MongoLimits.production.commit, 10.seconds)
   }
