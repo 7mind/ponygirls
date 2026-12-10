@@ -463,6 +463,8 @@ trait StoreAdapter {
     * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the
     * resume hint) are defined for the stores that have it, and are no cases of the others. */
   def lastPhase: Boolean = true
+  /** A fresh store with its engine available but with no Chronicle start or migrations. */
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit
   def store(config: Config)(run: ContractStore => Unit): Unit
   /** An Activity index over `seed`, observed at the seed's instant. */
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit
@@ -472,6 +474,10 @@ trait StoreAdapter {
 
 /** The in-memory doubles: [[DummyArchive]] for the archive's ports, the doubles of the other ports beside it. */
 object MemoryAdapter extends StoreAdapter {
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = {
+    val archive=new chronicle.storage.memory.MemoryArchive(config,IndexProfileCatalog.current(config),new StoreClock(MemoryStore.start),chronicle.storage.memory.MemoryVectorForm.Piece)
+    run(archive,archive)
+  }
   def store(config: Config)(run: ContractStore => Unit): Unit = run(new MemoryStore(config))
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = run(new DummyActivity(seed,Clock.fixed(seed.observedAt,ZoneOffset.UTC)))
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = run(new DummyHints(seed))
@@ -480,6 +486,7 @@ object MemoryAdapter extends StoreAdapter {
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26): the in-memory leg of a contract
   * suite on a stated form, whichever form a start registers a space in. */
 final class MemoryFormAdapter(stated: SpaceForm) extends StoreAdapter {
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = MemoryAdapter.unstarted(config)(run)
   override def form(config: Config): SpaceForm = stated
   def store(config: Config)(run: ContractStore => Unit): Unit = run(new MemoryStore(config,stated))
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MemoryAdapter.activity(seed)(run)
@@ -552,7 +559,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def continuations: Map[(UUID,UUID),(UUID,UUID)] = value.continuationRecords
   def spaceChanges: List[EmbeddingSpaceChange.Record] = value.spaceChangeRecords
   def queueRow(job: UUID): QueueRow = value.queueRow(job)
-  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = value.synchronized(value.plant(job,change(value.queueRow(job))))
+  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = value.locked(value.plant(job,change(value.queueRow(job))))
   def queue: QueueSnapshot = value.queueSnapshot
   def targetEpoch(owner: String,epoch: Long): Unit = value.setTargetEpoch(owner,epoch)
   def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = value.setIndexing(owner,allowed,epoch)
@@ -574,9 +581,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   }
   def arriving[A](unit: => A): Arrival[A] = {
     val (thread,task)=UploadHooks.started("memory-store-arriving")(unit)
-    val threads=java.lang.management.ManagementFactory.getThreadMXBean
-    // Blocked at this archive's monitor, and at no other lock.
-    def waiting: Boolean = Option(threads.getThreadInfo(thread.threadId())).exists(info => info.getThreadState==Thread.State.BLOCKED && Option(info.getLockInfo).exists(_.getIdentityHashCode==System.identityHashCode(value)))
+    def waiting: Boolean = value.waitingForLock(thread)
     Check(UploadHooks.await(waiting || task.isDone) && waiting,"test","the arriving unit does not wait for the unit in flight")
     new Arrival(task)
   }

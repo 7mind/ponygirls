@@ -46,23 +46,6 @@ final class FilesConfigSuite extends munit.FunSuite:
     }}.unsafeRunSync()
   }
 
-  private def notBuilt(store: StoreConfig,name: String): Unit =
-    configuration.use { (work,base,_) =>
-      val parsed = IO.blocking {
-        val json = memoryConfig(base).mapObject(_.add("files",Json.fromString("store")))
-        Config.load(Files.writeString(work.resolve("server.json"),json.noSpaces))
-      }
-      parsed.flatMap(config => Main.resources(config.copy(store=store,databaseStartWait=oneSecond)).use(_ => IO.unit).attempt).map {
-        case Left(error) =>
-          val (_,line) = Main.failureLine(error)
-          assert(line.startsWith("manure failure stage=config code=configuration "),clue(line))
-          assert(line.endsWith(s""" message="files: store payloads in $name are not built yet""""),clue(line))
-        case Right(_) => fail("an unbuilt payload adapter started")
-      }
-    }.unsafeRunSync()
-
-  private val oneSecond = scala.concurrent.duration.FiniteDuration(1,java.util.concurrent.TimeUnit.SECONDS)
-
   test("PostgreSQL store payloads need no payload directory or native library") {
     manure.storage.postgres.PostgresPayloadLeg.settings.use { settings => IO.blocking {
       val parsed = Config.load(settings.path)
@@ -73,7 +56,13 @@ final class FilesConfigSuite extends munit.FunSuite:
     }}.unsafeRunSync()
   }
 
-  test("MongoDB refuses store payloads before database readiness") {
-    val endpoint = ponygirls.mongodb.MongoEndpoint("mongodb://127.0.0.1:1/?replicaSet=fixture","manure",None)
-    notBuilt(StoreConfig.Mongo(endpoint,oneSecond),"MongoDB")
+  test("MongoDB store placement validates without a directory or a database connection") {
+    configuration.use { (work,base,_) => IO.blocking {
+      val json = base.mapObject(_.add("files",Json.fromString("store")).add("storage",Json.fromString("mongodb"))
+        .add("mongodb",Json.obj("uri" -> Json.fromString("mongodb://127.0.0.1:1/?replicaSet=fixture"),
+          "database" -> Json.fromString("manure"))))
+      val config = Config.load(Files.writeString(work.resolve("server.json"),json.noSpaces))
+      assertEquals(config.files,PayloadFiles.InStore)
+      assertEquals(config.payloadDirectory,None)
+    }}.unsafeRunSync()
   }

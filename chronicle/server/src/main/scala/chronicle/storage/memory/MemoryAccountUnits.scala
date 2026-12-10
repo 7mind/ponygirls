@@ -36,9 +36,8 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   *
   * No unit inside a unit, which the port does not offer ([[AccountUnits]], ''No unit inside a unit''). A unit that
   * the work of an open unit begins is refused ([[MemoryAccountUnits.nested]]), whichever the two are: a unit that
-  * may write, one that only reads, the accounts' part of a start, the count of the imperative accounts. The archive
-  * keeps no state of before the open unit, so it could answer such a unit only from the unfinished unit's rows, and
-  * it answers nothing instead; PostgreSQL runs it as a transaction of its own, which reads what ended units wrote.
+  * may write, one that only reads, the accounts' part of a start, the count of the imperative accounts or an epoch
+  * read. PostgreSQL instead runs the read as a transaction of its own, which reads what ended units wrote.
   * What the library tells of a unit (`installing`, each session's end) runs inside the unit that raised it and
   * begins none. The archive's hooks (`disable`, `enable`, and any other that writes a user's row) are no units:
   * called by the thread of an open unit they act inside it, so a case does not call them from a unit's work.
@@ -58,10 +57,9 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * same lock, so this class is the archive's side of both ports: a unit of an owner's mutations is an account unit
   * with the owner's part (`Owning`), run by the one `unit` that runs every unit that may write, refused inside an
   * open unit and refused after its end as any other. How that port's guarantees are kept here. One unit at a time:
-  * two units of one owner never overlap, and the mutex has nothing to take. Such a unit keeps, beside what every
-  * account unit keeps, everything else it may change (`Archive.keptWhole`: the receipts, groups and invitations,
-  * and the archive's sources and jobs with what hangs on them), and puts all of it back when its work throws, with
-  * the library's rows. A step that the work attempts keeps the same at its own start, and the library's rows by a
+  * two units of one owner never overlap, and the mutex has nothing to take. Like every account write, it saves the
+  * archive and the library's rows and puts them back when its work throws. A step that the work attempts keeps the
+  * same at its own start, and the library's rows by a
   * unit of the rows inside the unit's: for a refusal that the work named both are put back, and the unit goes on
   * with what it held before the step. Every failure by which a step ended, and which that step's refusal did not
   * take, is remembered for the step directly around that step, however many there are. That step may end by this
@@ -94,7 +92,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     * a unit of another thread waits for the open one; the lock is reentrant, so a unit that the open unit's own
     * thread begins would run inside it, and is refused instead ([[MemoryAccountUnits.nested]]). The refusal leaves
     * the open unit open; a unit is no longer open once its work returned or threw. */
-  private def alone[A](unit: => A): A = archive.monitor.synchronized {
+  private def alone[A](unit: => A): A = archive.locked {
     if(open) throw new IllegalStateException(nested)
     open=true
     try unit finally open=false
@@ -168,15 +166,13 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       * ended (`closed`). */
     def attempt[A](step: => A)(refusal: PartialFunction[Throwable,A]): A = {
       live()
-      val before=archive.keptWhole()
       steps+=1
       val depth=steps
-      val outcome=try Right(rows.unit(step)) catch { case failure: Throwable => Left(failure) }
+      val outcome=try Right(archive.atomic(rows.unit(step))) catch { case failure: Throwable => Left(failure) }
       steps-=1
       outcome match {
         case Right(answer) => closed(depth,None,false); answer
         case Left(failure) =>
-          before()
           // The refusal is asked once whether it takes the failure: one that fails when it is asked has not taken it.
           val named=try refusal.isDefinedAt(failure) catch { case asking: Throwable => closed(depth,Some(failure),false); throw asking }
           closed(depth,Some(failure),named)
@@ -216,21 +212,19 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = { live(); throw new UnsupportedOperationException(noProfileSwitch) }
     def purge(source: UUID): Boolean = { live(); archive.purge(owner,source) }
   }
-  /** One unit that may write, with `view` as its view: `before` puts back what the unit may change of the archive's
-    * own state, the library's rows undo themselves, when its work throws, an activation of it was refused or a
-    * step of it ended by a failure that no step took as its named refusal. */
-  private def unit[U <: Writing,A](before: () => Unit,view: U)(work: U => A): A =
-    // Work that returns while a failure of a step of it is remembered: the first such failure is the unit's.
-    // Work that returns after an activation of it was refused: its answer is nobody's, the unit's call raises the
-    // store's failure, and nothing of the unit is kept.
-    try rows.unit { val answer=work(view); view.unnamed.foreach(failure => throw failure); if(view.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept)) else answer } catch {
-      case failure: Throwable => before(); throw failure
-    } finally view.end()
-  def write[A](work: AccountUnit => A): A = alone(unit(archive.kept(),new Writing)(work))
+  /** The account library saves its rows inside the same archive unit. */
+  private def unit[U <: Writing,A](view: U)(work: U => A): A =
+    try archive.atomic(rows.unit {
+      val answer=work(view)
+      view.unnamed.foreach(failure => throw failure)
+      if(view.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept))
+      answer
+    }) finally view.end()
+  def write[A](work: AccountUnit => A): A = alone(unit(new Writing)(work))
   def read[A](work: AccountReading => A): A = alone { val view=new Reading; try work(view) finally view.end() }
 
   // OwnerMutations: a unit of an owner's mutations, and the units that only read beside them.
-  def mutate[A](owner: String)(work: OwnerUnit => A): A = alone(unit(archive.keptWhole(),new Owning(owner)) { view => view.mutex(owner); work(view) })
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = alone(unit(new Owning(owner)) { view => view.mutex(owner); work(view) })
   /** A unit that only reads in which the caller's credential is judged first, by the unit's reading of the accounts. */
   private def judging[A](judged: AccountReading => Unit)(read: => A): A = alone { val view=new Reading; try { judged(view); read } finally view.end() }
   def groups(user: String): GroupsResult = alone(archive.owned.listed(user))
@@ -244,7 +238,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` as one
     * unit, with the library's rows as it found them when it throws. The archive puts back what is its own. A start
     * that the work of an open unit begins is refused here, before its phase changed anything. */
-  def phase[A](work: => A): A = alone(rows.unit(work))
+  def phase[A](work: => A): A = alone(archive.atomic(rows.unit(work)))
   /** A start's installation of the declared users and of the configured tokens, the library's, as
     * PostgresLifecycle makes it: the switch of the imperative accounts and the tokens are read here, before a user
     * is written; the installation refuses what it refuses with the start's one text; in its `installing` the
@@ -290,25 +284,20 @@ object MemoryAccountUnits {
   /** A row of the projection (`ch_users`): what the last start declared, what earlier starts left, disabled, and the
     * imperative accounts that have been active. */
   final case class User(login: String,enabled: Boolean,credential: String)
-  /** What the account units take of the archive they are of: its lock and its state. Every member but `monitor` is
+  /** What the account units take of the archive they are of: its lock and its state. Every member but `locked` is
     * called under the lock. */
   trait Archive {
-    def monitor: AnyRef
+    def locked[A](work: => A): A
     def users: mutable.LinkedHashMap[String,User]
+    /** A write unit over the archive's state; a throw restores the state at its entry. */
+    def atomic[A](work: => A): A
     /** A change of the security epoch's list took effect. */
     def secured(): Unit
     /** The owner has a target: the catalog's preferred profile when it had none. */
     def targeted(owner: String): Unit
-    /** What a unit may change of the archive's own state, kept: the answer puts it back. */
-    def kept(): () => Unit
 
     // ---- for the owner's mutations (OwnerMutations) ----
 
-    /** Everything a unit of an owner's mutations may change of the archive's own state, kept: what `kept` keeps,
-      * the receipts, groups and invitations, and the sources and jobs with what hangs on them. The answer puts it
-      * back. */
-    def keptWhole(): () => Unit
-    /** The archive's rows of receipts, groups and invitations. */
     def owned: MemoryOwnerRows
     /** The archive's operations on an owner's jobs and sources, each as [[OwnerUnit]] and [[OwnerMutations]] state
       * the member of the same name. */

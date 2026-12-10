@@ -409,7 +409,11 @@ private[chronicle] object ProducerSessionRows {
   * forms: through the word index, with the admission tested on each list it returns, where the search admits at
   * least half of the published sessions, where the text has no indexable part, or where the session's `work_mem`
   * is under [[SearchPolicy.minimumListWorkMemory]]; else through the word index and the index of a list's place
-  * together, over the admitted sessions. No answer depends on the form. At least 0; a suite sets it apart. */
+  * together, over the admitted sessions. No answer depends on the form. In a statement that walks the vector
+  * index under a filter without a scope the leg first reads, through the word index, at most `hybridPieces`+1 of
+  * the lists of every session that hold the text's words together, and where they are at most `hybridPieces` it
+  * tests the piece of each of them itself and takes neither form ([[PieceRetrieval]]); no answer depends on that
+  * either. At least 0; a suite sets it apart. */
 final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent,dense: Int=SearchPolicy.rankedDensity,hybridPieces: Int=SearchPolicy.hybridPieces) {
   Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1 && dense>=0 && hybridPieces>=0,"config","invalid lexical ranking")
 }
@@ -469,6 +473,29 @@ object PostgresSearch {
     * the release before the stored forms did; this statement names them in that release's order first, so that a
     * search and a start wait for each other in no cycle. The mode is the one a read of them takes. */
   private[chronicle] val pieceLocks = "LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE"
+  /** The sessions that a search of `reader` admits where neither a filter nor a scope restricts, as the relation
+    * `admitted` with the columns id and published alone ([[Admission.ids]]): the sources that are no tombstone and
+    * whose published generation is set (`published` is not null), of the owners that the index shows the reader
+    * (PostgresArchive.indexedOwners). The owners are selected once a statement, as an array, and no generation's
+    * row is read: a statement that walks the vector index pays for one pass over the sources, where the relation
+    * with the generations' columns asks the owner's conditions and reads a generation once a session.
+    *
+    * Its sessions are those of the relation that a door renders without a filter and a scope in every state in
+    * which each `published` that is set names a row of ch_generations. Every writer of the server keeps that, and
+    * no constraint does: the column references nothing; a publication sets it to the generation whose staged row
+    * it removes in the same transaction, and a purge clears it before it deletes the source's generations. In the
+    * other state a source whose `published` names no row is a row here and none there. No row of such a session
+    * is found with either relation: no search row of it is a piece of its published generation
+    * ([[GenerationRows.publishedPiece]]: a search row's generation references a generation's row), and no list
+    * row, which carries its search row's generation (the trigger that writes the lists and the two fills of them
+    * copy it; no constraint says so); and what reads a session's lineage joins the generations' rows to this
+    * relation itself ([[PieceRetrieval]], `lineages`). But the count that chooses the form of the word leg
+    * (`form`) counts such a source with this relation and not with the other, so the leg can read in the other
+    * form there: the same rows in either form. A test of the generation's row here would make every statement
+    * that holds this relation read the generations, for a state that no writer leaves and in which no answer
+    * differs. Arguments: the reader, three times. */
+  private[chronicle] def admittedIds(archive: PostgresArchive,reader: String): SearchStatement =
+    SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published FROM ch_sources s WHERE s.published IS NOT NULL AND s.owner=ANY(ARRAY(${archive.indexedOwners})) AND NOT s.tombstone)",List(reader,reader,reader))
   /** The query, in SQL, that matches every word list holding together the words of the query whose tree is `tree`
     * (an SQL expression: the text `querytree` gives for a `tsquery`, which is the query without its negated parts):
     * each phrase operator (`<->`, `<2>` ...) of the tree is read as AND. It matches every list the query matches,
@@ -594,17 +621,28 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * the scope. Without a filter it joins no revision's row: the sources, their published generations, the
     * visibility and the scope. With one it is [[corpus]]'s text less the column of the metadata. Under a scope
     * also what today's scoped leg tests of a piece's session: the visibility and the filter as [[statement]] reads
-    * them of each row. */
+    * them of each row. Without a filter and without a scope also a list of ids, whose sessions are the relation's in
+    * every state in which each `published` that is set names a row of ch_generations ([[PostgresSearch.admittedIds]],
+    * which says what holds in the other state). With a filter and without a scope also the relation's select for one
+    * session ([[Admission.session]]): the relation's joins and its filter for the session whose id it is given,
+    * with what the visibility asks of an owner asked of the owners' array, which does not depend on the session
+    * and is selected once for each place of a statement that holds the select, not once for each session it is
+    * asked for (PostgresArchive.indexedOwners: a source passes exactly when its owner is one of them and it is
+    * no tombstone). It has a row for a session exactly where the relation has one. Arguments: the reader, three
+    * times, then the filter's, as the relation has them. */
   private[chronicle] def admitted(reader: String,f: SearchFilter,scope: Option[String]): Admission = {
     val filtered=f.project.nonEmpty || f.gitBranch.nonEmpty || f.after.nonEmpty || f.before.nonEmpty || f.tags.nonEmpty
     val (in,ids)=within("s.id",scope)
     val visible: List[Sql.Param]=List(reader,reader,reader)
-    val relation=if(filtered) {
-      val (fs,p)=filter(f,Some("g"))
-      SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs$in)",visible++p++ids)
-    } else SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE ${archive.indexVisible}$in)",visible++ids)
+    // Under a filter: a session with its published generation and that generation's revision, and the filter of
+    // them, in the relation and in its select for one session.
+    val revised="ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision"
+    val (gs,gp)=filter(f,Some("g"))
+    val relation=if(filtered) SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM $revised WHERE ${archive.indexVisible}$gs$in)",visible++gp++ids)
+      else SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE ${archive.indexVisible}$in)",visible++ids)
+    val session=Option.when(filtered && scope.isEmpty)((id: String) => SearchStatement(s"SELECT true FROM $revised WHERE s.id=$id AND s.owner=ANY(ARRAY(${archive.indexedOwners})) AND NOT s.tombstone$gs",visible++gp))
     val (fs,fp)=filter(f,None)
-    Admission(relation,filtered,scope.map(named => ScopedSessions(named,SearchStatement(s"${archive.indexVisible}$fs",visible++fp))))
+    Admission(relation,filtered,scope.map(named => ScopedSessions(named,SearchStatement(s"${archive.indexVisible}$fs",visible++fp))),Option.when(!filtered && scope.isEmpty)(PostgresSearch.admittedIds(archive,reader)),session)
   }
   private def facetCorpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
     val relation=corpus(reader,f,scope)

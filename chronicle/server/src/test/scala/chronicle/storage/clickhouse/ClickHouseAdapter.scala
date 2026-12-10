@@ -241,6 +241,11 @@ object ClickHouseAdapter extends StoreAdapter {
   override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = ClickHouseFixture { fixture =>
+    val storage=fixture.storage(fixture.recorded()._1,config)
+    run(storage,storage)
+  }
+
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
     // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
     val faults = new StoreFaults

@@ -129,7 +129,6 @@ enum StoreConfig:
 /** Fixed configuration diagnostics: only names of known members and adapters, never values from the input. */
 private[manure] enum FilesConfigurationFailure(val detail: String) extends RuntimeException(detail):
   case DirectoryOnly(member: DirectorySetting) extends FilesConfigurationFailure(s"files: store does not accept ${member.key}")
-  case MongoNotBuilt extends FilesConfigurationFailure("files: store payloads in MongoDB are not built yet")
 
 private[manure] enum DirectorySetting(val key: String):
   case DataDir extends DirectorySetting("data_dir")

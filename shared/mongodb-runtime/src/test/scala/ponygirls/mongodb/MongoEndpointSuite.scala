@@ -73,7 +73,7 @@ final class MongoEndpointSuite extends FunSuite {
   test("a connection failure during commit does not retain the driver's text") {
     val error = new MongoTimeoutException(base + s"&proxyHost=$marker")
     error.addLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)
-    val failure = MongoFailure.classify(error, MongoFailure.Phase.Commit, aged = false).asInstanceOf[StorageFailure]
+    val failure = MongoFailure.classify(error, MongoFailure.Phase.WriteCommit, aged = false).asInstanceOf[StorageFailure]
     assertEquals(failure.failureClass, StorageFailureClass.OutcomeUnknown)
     assertEquals(failure.origin, None)
     assertEquals(failure.getCause, null)

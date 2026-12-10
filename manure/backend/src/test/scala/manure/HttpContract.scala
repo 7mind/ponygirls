@@ -1777,64 +1777,82 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     yield ()
   }}.unsafeRunSync() }
 
-  test("an artifact that is deleted between a file route's units of work is answered 404 not-found, and no head of a file; a failure of the store in the unit that opens the file is answered 503 unavailable with Retry-After 5, whatever the class, and a file that the unit opened behind a lost answer is closed; with a range and without") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
-    val content = Exact.utf8("0123456789")
-    /** The status, the failure's code, the Retry-After and whether the answer has a file's head. */
-    def seen(asked: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String],Boolean)] = routes.http.app.run(asked).flatMap { response =>
+  /** The status, the failure's code, the Retry-After and whether the answer has a file's head. */
+  private def seenFileAnswer(routes: FileRoutes,asked: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String],Boolean)] =
+    routes.http.app.run(asked).flatMap { response =>
       response.body.compile.to(Array).map { body =>
         (response.status.code,failureCode(body),headerOf(response,"Retry-After"),
           headerOf(response,"Accept-Ranges").nonEmpty || headerOf(response,"Content-Range").nonEmpty || headerOf(response,"Content-Disposition").nonEmpty)
       }
     }
-    val absent = (404,Option[wire.ErrorCode](wire.ErrorCode.NotFound),Option.empty[String],false)
-    val unavailable = (503,Option[wire.ErrorCode](wire.ErrorCode.Unavailable),Option("5"),false)
-    (0 until FileRouteCount).toVector.traverse_ { index =>
-      /** The request of this route for a new artifact, without a range and with one. */
-      def fresh: IO[(String,Vector[Request[IO]])] = served(f,content).map { id =>
-        val (_,asked,_) = fileRequests(f,id)(index)
-        (id,Vector(asked,ranged(asked,"bytes=2-4")))
-      }
-      val name = fileRequests(f,"0"*32)(index)._1
-      for
-        // The units of the route's request: the last of them opens the file.
-        (id,requests) <- fresh
-        _ <- routes.units.reset()
-        _ <- routes.http.app.run(requests.head).flatMap(_.body.compile.drain)
-        units <- routes.units.count
-        _ <- IO(assert(units >= 2,s"$name: $units units"))
-        // Deleted when the unit before the open has ended: the open's unit refuses, and that is the answer.
-        deleted <- (0 until 2).toVector.traverse { which => for
-          (victim,asking) <- fresh
-          opened <- IO(routes.files.opened)
-          _ <- routes.units.reset(n => if n == units-1 then f.artifacts.delete(f.identity,victim) else IO.unit)
-          answer <- seen(asking(which))
-          _ <- routes.units.reset()
-          now <- IO((routes.files.opened-opened,routes.files.stillOpen))
-        yield (answer,now) }
-        _ <- IO(assertEquals(deleted,Vector.fill(2)((absent,(0,0))),s"$name: deleted between the units"))
-        // The store fails the unit that opens the file, before it ran: nothing was opened.
-        _ <- StoreFaults.classes.traverse_ { cause => requests.traverse_ { asked => for
-          opened <- IO(routes.files.opened)
-          _ <- routes.faults.fail("metadata",cause,FaultPoint.Refused,units-1)
-          answer <- seen(asked)
-          now <- IO((routes.files.opened-opened,routes.files.stillOpen))
-          _ <- IO(assertEquals((answer,now),(unavailable,(0,0)),s"$name, ${cause.getMessage}"))
-        yield () }}
-        // The unit ran, opened the file, and the store's answer was lost: the same answer, and the file is closed.
-        _ <- requests.traverse_ { asked => for
-          opened <- IO(routes.files.opened)
-          _ <- routes.faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,units-1)
-          answer <- seen(asked)
-          now <- IO((routes.files.opened-opened,routes.files.stillOpen))
-          _ <- IO(assertEquals((answer,now),(unavailable,(1,0)),s"$name, behind a lost answer"))
-        yield () }
-        // The same request is answered once the store answers.
-        again <- routes.http.app.run(requests.head)
-        whole <- again.body.compile.to(Array)
-        _ <- IO(assertEquals((Exact.string(whole),routes.files.stillOpen),("0123456789",0),name))
-      yield ()
+  private def unavailableFileAnswer = (503,Option[wire.ErrorCode](wire.ErrorCode.Unavailable),Option("5"),false)
+
+  private final class FileOpenProbe(f: BackendFixture,index: Int):
+    val name: String = fileRequests(f,"0"*32)(index)._1
+    /** The baseline request (a whole-file range for the viewer) and a partial range, for a new artifact. */
+    def fresh: IO[(String,Vector[Request[IO]])] = served(f,Exact.utf8("0123456789")).map { id =>
+      val (_,asked,_) = fileRequests(f,id)(index)
+      (id,Vector(asked,ranged(asked,"bytes=2-4")))
     }
-  }}.unsafeRunSync() }
+
+  /** Each case measures where the open runs for every route, in its own fixture. */
+  private def fileOpenCase(body: (BackendFixture,FileRoutes,FileOpenProbe,Int,Vector[Request[IO]]) => IO[Unit]): Unit =
+    leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+      (0 until FileRouteCount).toVector.traverse_ { index =>
+        val probe = new FileOpenProbe(f,index)
+        for
+          (_,requests) <- probe.fresh
+          _ <- routes.units.reset()
+          _ <- routes.http.app.run(requests.head).flatMap(_.body.compile.drain)
+          units <- routes.units.count
+          _ <- IO(assert(units >= 2,s"${probe.name}: $units units"))
+          _ <- body(f,routes,probe,units,requests)
+        yield ()
+      }
+    }}.unsafeRunSync()
+
+  Vector("baseline request","partial range").zipWithIndex.foreach { (variant,which) =>
+    test(s"deletion between file route units returns 404 not-found without file headers ($variant)") { fileOpenCase { (f,routes,probe,units,_) =>
+      val absent = (404,Option[wire.ErrorCode](wire.ErrorCode.NotFound),Option.empty[String],false)
+      for
+        // Delete when the unit before the open has ended: the open's unit refuses, and that is the answer.
+        (victim,asking) <- probe.fresh
+        opened <- IO(routes.files.opened)
+        _ <- routes.units.reset(n => if n == units-1 then f.artifacts.delete(f.identity,victim) else IO.unit)
+        answer <- seenFileAnswer(routes,asking(which))
+        _ <- routes.units.reset()
+        now <- IO((routes.files.opened-opened,routes.files.stillOpen))
+        _ <- IO(assertEquals((answer,now),(absent,(0,0)),s"${probe.name}: deleted between the units"))
+      yield ()
+    }}
+  }
+
+  StoreFaults.classes.foreach { cause =>
+    test(s"refused file open (${cause.getMessage}) returns 503 unavailable with Retry-After 5, with a range and without") { fileOpenCase { (_,routes,probe,units,requests) =>
+      requests.traverse_ { asked => for
+        opened <- IO(routes.files.opened)
+        _ <- routes.faults.fail("metadata",cause,FaultPoint.Refused,units-1)
+        answer <- seenFileAnswer(routes,asked)
+        now <- IO((routes.files.opened-opened,routes.files.stillOpen))
+        _ <- IO(assertEquals((answer,now),(unavailableFileAnswer,(0,0)),s"${probe.name}, ${cause.getMessage}"))
+      yield () }
+    }}
+  }
+
+  test("a lost file-open answer returns 503 and closes the file, with a range and without") { fileOpenCase { (_,routes,probe,units,requests) => for
+    // The unit ran and opened the file before the store's answer was lost.
+    _ <- requests.traverse_ { asked => for
+      opened <- IO(routes.files.opened)
+      _ <- routes.faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,units-1)
+      answer <- seenFileAnswer(routes,asked)
+      now <- IO((routes.files.opened-opened,routes.files.stillOpen))
+      _ <- IO(assertEquals((answer,now),(unavailableFileAnswer,(1,0)),s"${probe.name}, behind a lost answer"))
+    yield () }
+    // The same request is answered once the store answers.
+    again <- routes.http.app.run(requests.head)
+    whole <- again.body.compile.to(Array)
+    _ <- IO(assertEquals((Exact.string(whole),routes.files.stillOpen),("0123456789",0),probe.name))
+  yield () }}
 
   test("a reader that goes away during the body: one that takes the first bytes and stops, and one that is ended while it waits for more, each leave the file closed when their reading has ended") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
     // Three blocks of the route's reading: the body is not read in one step.
