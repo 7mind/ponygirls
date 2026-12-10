@@ -170,6 +170,10 @@ users with unfinished uploads and artifacts with content grants. A size or capac
 untouched: `transfer-payload-limit`, with `<limit name>: <count> affected artifact(s), limit <maximum> <unit>`
 for each exceeded limit, without names or content. Other chunk-grid incompatibilities are `transfer-upload-chunk-size`.
 
+Before the durable reservation the command writes no row and creates no table other than the
+engine's own two empty tables, which every start creates as well; a target that holds
+only those is an empty target to a rerun and to a server's start.
+
 After admission the command reserves a nonservable ClickHouse target, then commits the PostgreSQL retirement.
 It creates the payload table only under that durable reservation; an interruption during physical preparation can
 resume on the same target. Then it writes payload trees before metadata. Each payload unit commits one tree header, entry, or **up to 1 MiB raw**

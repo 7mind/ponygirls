@@ -51,6 +51,11 @@ private[manure] final class ClickHouseTransfer(engine: ClickHouseEngine,config: 
     if receipts > UnitBound.Engine.receiptsPerArtifact || Exact.utf8(a.manifestJson).length > UnitBound.Engine.requestBodyBytes then
       throw TransferFailure.Oversized(a.id)
 
+  /** Reserves the target. For a store-backed transfer:
+    * Before the durable reservation the command writes no row and creates no table other than the engine's
+    * own two empty tables, which every start creates as well; a target that holds only those is an empty target
+    * to a rerun and to a server's start.
+    */
   def begin(source: ImportSource): IO[Unit] =
     // Prepare only the control log for a store-backed reservation. A filesystem service may have won the
     // race since state: the mere existence of the staged payload table would disable its collection.
