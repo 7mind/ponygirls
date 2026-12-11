@@ -10,7 +10,8 @@
 import { Type, type TSchema } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, providePonyEntry } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, ScopedSettingsView, borderBadge, borderBadgeCompact, providePonyEntry } from "@ponygirls/pi-ui";
+import { CAPACITY_SESSION_SETTING, CAPACITY_SETTINGS_TITLE, CapacityPreferences, capacityPreferenceFiles, capacitySettingsController, resolveCapacityLimits } from "./src/capacity-settings.ts";
 import { FileRunStore } from "./src/store.ts";
 import { hostChildContext, type ChildContextContributor } from "../child-context/contract.ts";
 import { HISTORY_CHANNEL, type HistoryRequest } from "./src/history.ts";
@@ -21,7 +22,7 @@ import type { PromptCacheRequest } from "./src/cache-window.ts";
 import { requestPromptCachePreference } from "../prompt-cache-preference.ts";
 import type { GateSpecInput, ReviewSpecInput } from "./src/gate.ts";
 import { instructionsFromPromptOptions, parseSelection } from "./src/instructions.ts";
-import { defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
+import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./src/scheduler.ts";
 import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
@@ -40,6 +41,7 @@ import { fileURLToPath } from "node:url";
 
 /** Widget key of the border badge; its place on the border is BORDER_ORDER.agents. */
 const STATUS_KEY = "agents";
+const SETTINGS_ARG = "settings";
 const GATE_CONTROL_TOOL = "manage_gate";
 /** How often an open /agents screen re-reads state and transcripts. */
 const SCREEN_POLL_MS = 500;
@@ -55,6 +57,7 @@ function agentBaseDir(): string {
 export interface LoadedPolicy {
   policy: SupervisorPolicy;
   schedulerLimits: SchedulerLimits;
+  schedulerOverrides: Readonly<Partial<SchedulerLimits>>;
 }
 
 /**
@@ -64,7 +67,7 @@ export interface LoadedPolicy {
 export function loadPolicy(): LoadedPolicy {
   const policy = defaultSupervisorPolicy();
   const path = join(agentBaseDir(), "subagents-policy.json");
-  if (!existsSync(path)) return { policy, schedulerLimits: { ...DEFAULT_LIMITS } };
+  if (!existsSync(path)) return { policy, schedulerLimits: { ...DEFAULT_LIMITS }, schedulerOverrides: {} };
   let raw: Partial<SupervisorPolicy> & Partial<Record<keyof SchedulerLimits, unknown>>;
   try {
     raw = JSON.parse(readFileSync(path, "utf8")) as Partial<SupervisorPolicy> & Partial<Record<keyof SchedulerLimits, unknown>>;
@@ -110,8 +113,9 @@ export function loadPolicy(): LoadedPolicy {
   // visibly, never a silent home fallback).
   policy.worktreeRoot = validateWorktreeRoot(raw.worktreeRoot);
   const schedulerLimits = validateSchedulerLimits(raw);
+  const schedulerOverrides = Object.fromEntries(SCHEDULER_LIMIT_KEYS.filter(key => raw[key] !== undefined).map(key => [key, schedulerLimits[key]]));
   policy.revision += 1;
-  return { policy, schedulerLimits };
+  return { policy, schedulerLimits, schedulerOverrides };
 }
 
 interface SessionBinding {
@@ -148,6 +152,7 @@ interface SessionBinding {
   handoffTimer: ReturnType<typeof setTimeout> | null;
   finishHandoff: (() => void) | null;
   policyFingerprint: string;
+  policySchedulerOverrides: Readonly<Partial<SchedulerLimits>>;
   retiring: Promise<void> | null;
 }
 
@@ -205,6 +210,8 @@ export default function (pi: ExtensionAPI): void {
   const stopBackendHost = registerBackendHost(pi.events, backends);
   const bindings = new Map<string, SessionBinding>();
   const durableBindings = processRuntime().bindings;
+  const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
+  let settingsView = new ScopedSettingsView();
   let currentBinding: SessionBinding | null = null;
   let contextHost: ReturnType<typeof hostChildContext> | undefined;
   pi.events.on(HISTORY_CHANNEL, (value) => {
@@ -338,7 +345,22 @@ export default function (pi: ExtensionAPI): void {
     }
     const rootDir = join(agentBaseDir(), "subagents", sessionId);
     const durable = durableBindings.get(rootDir);
-    if (durable) return attach(durable, ctx);
+    if (durable) {
+      attach(durable, ctx);
+      if (typeof durable.supervisor.setSchedulerLimits !== "function") return durable;
+      let schedulerLimits: SchedulerLimits;
+      try {
+        schedulerLimits = resolveCapacityLimits(capacityPreferences.snapshot(ctx, durable.policySchedulerOverrides), "effective");
+      } catch (error) {
+        // Bad preferences must not strand a retained tree in reload handoff.
+        ctx.ui.notify(`Subagent capacity preferences not applied; keeping live limits: ${String(error)}`, "warning");
+        return durable;
+      }
+      durable.supervisor.setSchedulerLimits(schedulerLimits);
+      return durable;
+    }
+    const { policy, schedulerLimits: policyLimits, schedulerOverrides } = loadPolicy();
+    const schedulerLimits = resolveCapacityLimits(capacityPreferences.snapshot(ctx, schedulerOverrides), "effective");
     const sdkRoot = process.env["PI_SUBAGENTS_SDK_ROOT"];
     if (!sdkRoot) throw new Error("SANDBOX_UNAVAILABLE: PI_SUBAGENTS_SDK_ROOT is not set; workers cannot load the pi SDK");
     const store = new FileRunStore(rootDir, sessionId);
@@ -350,7 +372,8 @@ export default function (pi: ExtensionAPI): void {
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
       onSupervisorChange: () => {}, handoffTimer: null, finishHandoff: null,
-      childContext: () => undefined, policyFingerprint: "", retiring: null, historyAbort: new AbortController(),
+      childContext: () => undefined, policyFingerprint: JSON.stringify({ policy, schedulerLimits: policyLimits }),
+      policySchedulerOverrides: schedulerOverrides, retiring: null, historyAbort: new AbortController(),
       // Start at the journal end: history from an earlier attachment is not redelivered.
       notices: new NoticeDelivery(
         { noticesSince: (cursor, limit) => binding.supervisor.noticesSince(cursor, limit) },
@@ -358,8 +381,6 @@ export default function (pi: ExtensionAPI): void {
         store.durableSeq(),
       ),
     };
-    const { policy, schedulerLimits } = loadPolicy();
-    binding.policyFingerprint = JSON.stringify({ policy, schedulerLimits });
     // Where Pi itself reads settings.json and the compaction extension its defaults file.
     const agentDir = parentAgentDir();
     binding.supervisor = new Supervisor({
@@ -832,19 +853,45 @@ export default function (pi: ExtensionAPI): void {
   };
 
   pi.registerCommand("agents", {
-    description: "Subagents: tree, tools, transcripts, messages, controls",
-    handler: (args, ctx) => openAgents(args, ctx, "open"),
+    description: "Subagents: tree, controls and capacity settings",
+    handler: async (args, ctx) => {
+      const argument = args.trim();
+      if (argument === "") return openAgents("", ctx, "open");
+      if (argument !== SETTINGS_ARG) {
+        ctx.ui.notify(`Use /agents or /agents ${SETTINGS_ARG}.`, "warning");
+        return;
+      }
+      await settingsView.show(ctx, () => {
+        const binding = bindings.get(ctx.sessionManager.getSessionId());
+        if (binding && typeof binding.supervisor.setSchedulerLimits !== "function") {
+          throw new Error("The retained subagent runtime predates live capacity settings. Start a new Pi session to edit limits.");
+        }
+        const managed = binding?.policySchedulerOverrides ?? loadPolicy().schedulerOverrides;
+        return capacitySettingsController(ctx, capacityPreferences, managed, limits => bindingFor(ctx).supervisor.setSchedulerLimits(limits));
+      }, { title: CAPACITY_SETTINGS_TITLE });
+    },
   });
 
   // The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
   providePonyEntry<ExtensionContext>(pi.events, {
     id: "agents", title: "Agents", glyph: BADGE_GLYPH, order: PONY_ORDER.agents,
-    actions: [{ key: PONY_ENTER, label: "agents", command: "agents" }],
+    actions: [
+      { key: PONY_ENTER, label: "agents", command: "agents" },
+      { key: "s", label: SETTINGS_ARG, command: `agents ${SETTINGS_ARG}` },
+    ],
     // bindingFor would make the store and the supervisor; a summary reads the binding the session has.
     summary: (ctx) => {
       const binding = bindings.get(ctx.sessionManager.getSessionId());
       if (!binding) throw new Error("Subagents are unavailable for this session");
-      return agentsOverview(binding.supervisor.list("user"), binding.supervisor.storageFailure);
+      const { agents, capacity, storageFailure } = binding.supervisor.listWithCapacity("user");
+      const summary = agentsOverview(agents, storageFailure);
+      if (storageFailure !== null) return summary;
+      const { runnable, resident, open, limits } = capacity;
+      return { ...summary, facts: [[...summary.facts.flat(), { label: "Capacity", value: [
+        { text: `${runnable}/${limits.maxRunnable} runnable` },
+        { text: `${resident}/${limits.maxResidentWorkers} resident` },
+        { text: `${open}/${limits.maxOpenAgents} open` },
+      ] }]] };
     },
   });
 
@@ -890,7 +937,13 @@ export default function (pi: ExtensionAPI): void {
     if (binding) binding.lastCacheRequest = { startedAt: event.startedAt, cacheRetention: event.cacheRetention };
   });
 
+  pi.on("session_tree", () => {
+    settingsView.dispose();
+    settingsView = new ScopedSettingsView();
+  });
+
   pi.on("session_shutdown", async (event, ctx) => {
+    settingsView.dispose();
     contextHost?.close();
     contextHost = undefined;
     stopBackendHost();
@@ -914,8 +967,9 @@ export default function (pi: ExtensionAPI): void {
     let preserve = event.reason === "reload";
     if (preserve) {
       try {
-        const loaded = loadPolicy();
-        preserve = JSON.stringify(loaded) === binding.policyFingerprint;
+        const { policy, schedulerLimits, schedulerOverrides } = loadPolicy();
+        preserve = JSON.stringify({ policy, schedulerLimits }) === binding.policyFingerprint;
+        if (preserve) binding.policySchedulerOverrides = schedulerOverrides;
       } catch {
         preserve = false;
       }

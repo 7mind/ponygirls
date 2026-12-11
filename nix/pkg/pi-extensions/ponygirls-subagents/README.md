@@ -444,9 +444,38 @@ the file is rejected rather than carrying a limit that could never bind.
 When upgrading from the old 4/8/32 defaults, check partial overrides against
 this ordering. For example, keeping `maxResidentWorkers: 8` also requires
 setting `maxRunnable` to 8 or less.
-The file is read when a session starts: a running session keeps the limits
-it started with, and an invalid file makes subagents unavailable for that
-session (reported at start and by every subagent tool).
+The policy file is read at session start. An invalid policy makes subagents
+unavailable (reported at start and by every subagent tool). The numbers in
+that file are the baseline for the capacity settings pane, not a ceiling on
+local overrides.
+
+### Capacity settings
+
+Open `/agents settings`, or select **Agents** in `/pony` and press `s`.
+Enter on that `/pony` row still opens the tree. The **Capacity** line counts
+runnable slots, resident workers, and open identities against the live limits.
+
+Tab changes scope, Enter edits, `r` stages inheritance, and Ctrl+S saves the
+selected scope. **Session** overrides survive resume and reload of the same
+session, but do not follow a fork. A trusted **Project** can override the
+profile's **Global** preferences. Clearing an override inherits the next
+value: Session → Project → Global → policy file → built-in defaults.
+
+Global saves to `<agent-dir>/subagents-limits.json`, even if Home Manager owns
+`subagents-policy.json`. Project saves to `.pi/subagents-project-limits.json` in the
+session's working directory; untrusted projects cannot supply overrides. Both
+preference files are sparse, for example `{"version":1,"limits":{"maxRunnable":10}}`.
+They cannot edit grants, model policy, nesting, or gate policy.
+
+Save checks the combined limits before writing and applies them to the same
+live tree. Increases can admit parked work; decreases restrict future
+admissions without cancelling active runs or closing existing agents. Other
+running sessions are not changed. They read saved settings on start or reload.
+If independently saved overrides conflict, startup reports the invalid tuple;
+`/agents settings` can repair it without changing managed policy. On a
+same-policy reload, a live tree keeps its previous limits and reports the
+preference fault instead of stopping its workers.
+
 The former `workspaceRoots` JSON key is ignored. Remove any
 `smind.hm.dev.llm.pi.subagentsWorkspaceRoots` declaration when upgrading;
 that Home Manager option no longer exists.

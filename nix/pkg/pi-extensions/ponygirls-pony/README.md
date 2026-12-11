@@ -10,6 +10,7 @@ holds the keys that open its panes and settings.
 ▌ 👥 Agents           2 running · 1 asks you
      Running   builder · reviewer-2
      Asks you  scout · Which branch should the fix target?
+     Capacity  2/16 runnable · 3/24 resident · 3/48 open
   📥 Inbox            nothing pending
 
   🐦 Cuckoo           on · 3 objectives
@@ -17,7 +18,7 @@ holds the keys that open its panes and settings.
 
   ⚡ Fast mode        off · global
 ────────────────────────────────────────────────────────────────────────────────
-↑↓ select  ⏎ agents  tab all widgets  esc close
+↑↓ select  ⏎ agents  s settings  tab all widgets  esc close
 ```
 
 ## Controls

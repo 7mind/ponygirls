@@ -24,6 +24,21 @@ test("park releases capacity; queued acquirers are served fairly", async () => {
   assert.equal(b!.owner, "b");
 });
 
+test("raising the runnable limit grants the next waiting lease without a release", async () => {
+  const initial = { maxRunnable: 1, maxResidentWorkers: 3, maxOpenAgents: 10 };
+  const scheduler = new AdmissionScheduler(initial);
+  assert.ok(scheduler.tryAcquireRunnable("running"));
+  const first = scheduler.acquireRunnableQueued("first");
+  const second = scheduler.acquireRunnableQueued("second");
+  assert.equal(scheduler.queuedCount, 2);
+
+  scheduler.setLimits({ ...initial, maxRunnable: 2 });
+  assert.equal(scheduler.queuedCount, 1);
+  assert.equal((await first.ticket)?.owner, "first");
+  assert.equal(scheduler.tryAcquireRunnable("new"), null);
+  second.cancel();
+});
+
 test("resident limit returns capacity error, never self-deadlock", () => {
   const s = new AdmissionScheduler({ maxRunnable: 4, maxResidentWorkers: 1, maxOpenAgents: 10 });
   assert.ok(s.tryAcquireResident("a"));

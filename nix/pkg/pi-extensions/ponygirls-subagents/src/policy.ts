@@ -183,7 +183,15 @@ export const SCHEDULER_LIMIT_MAXIMA: SchedulerLimits = {
   maxOpenAgents: 1024,
 };
 
-const SCHEDULER_LIMIT_KEYS = ["maxRunnable", "maxResidentWorkers", "maxOpenAgents"] as const;
+export const SCHEDULER_LIMIT_KEYS = ["maxRunnable", "maxResidentWorkers", "maxOpenAgents"] as const;
+
+export function validateSchedulerLimitValue(key: keyof SchedulerLimits, value: unknown): number {
+  const max = SCHEDULER_LIMIT_MAXIMA[key];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > max) {
+    throw err("INVALID", `${key} must be an integer from 1 to ${max}; got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
 
 /**
  * Validate the policy file's scheduler limits. An absent key keeps its
@@ -197,17 +205,13 @@ export function validateSchedulerLimits(raw: Partial<Record<keyof SchedulerLimit
   for (const key of SCHEDULER_LIMIT_KEYS) {
     const value = raw[key];
     if (value === undefined) continue;
-    const max = SCHEDULER_LIMIT_MAXIMA[key];
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > max) {
-      throw err("INVALID", `policy ${key} must be an integer from 1 to ${max}; got ${JSON.stringify(value)}`);
-    }
-    limits[key] = value;
+    limits[key] = validateSchedulerLimitValue(key, value);
   }
   if (limits.maxRunnable > limits.maxResidentWorkers) {
-    throw err("INVALID", `policy maxRunnable (${limits.maxRunnable}) must not exceed maxResidentWorkers (${limits.maxResidentWorkers}): each running agent holds a resident worker`);
+    throw err("INVALID", `maxRunnable (${limits.maxRunnable}) must not exceed maxResidentWorkers (${limits.maxResidentWorkers}): each running agent holds a resident worker`);
   }
   if (limits.maxResidentWorkers > limits.maxOpenAgents) {
-    throw err("INVALID", `policy maxResidentWorkers (${limits.maxResidentWorkers}) must not exceed maxOpenAgents (${limits.maxOpenAgents}): each resident worker belongs to an open identity`);
+    throw err("INVALID", `maxResidentWorkers (${limits.maxResidentWorkers}) must not exceed maxOpenAgents (${limits.maxOpenAgents}): each resident worker belongs to an open identity`);
   }
   return limits;
 }
