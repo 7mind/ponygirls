@@ -84,6 +84,7 @@ private[manure] object StoreCollection:
       (tables,marked) = found
       _ <- IO.raiseWhen(marked)(new RestartRequired)
       _ <- checkPassGrants(engineConfig(config,endpoint),tables)
+      _ <- engine.verifyCollectionTables(tables)
       report <- storedPass(engine,lease,tables)
     yield report))
 
@@ -107,11 +108,9 @@ private[manure] object StoreCollection:
     engine.read(lease.passMark).flatMap { mark =>
       // An unacknowledged submission may register after an empty check. Only a different guard makes it inert.
       val sameHolder = mark.exists(_.body == lease.guard.holder)
-      // A server can hide a retired vector table from the catalog. Its absence is not evidence that a delete ended.
-      val unseen = mark.toList.flatMap(_.columns.a1).filterNot(name => tables.exists(_.name == name))
+      val targets = (tables.map(_.name) ++ mark.toList.flatMap(_.columns.a1)).distinct
       IO.raiseWhen(sameHolder)(new RestartRequired) *>
-        IO.raiseWhen(unseen.nonEmpty)(SettlementPrivilege(unseen.map(name => s"SHOW TABLES ON $name"))) *>
-        engine.settleDeletes(tables).attempt.flatMap {
+        engine.settleNamedDeletes(targets).attempt.flatMap {
           case Right(true) => if clear then lease.restorePass(None) else engine.read(lease.check)
           case Right(false) => IO.raiseError(new SettlementUnfinished)
           case Left(missing: CollectionNotPermitted) =>
@@ -126,9 +125,8 @@ private[manure] object StoreCollection:
   private def storedPass(engine: ClickHouseEngine,lease: ClickHousePayloadLease,tables: List[StagedTable]): IO[Collected] =
     lease.beginPass(tables.map(_.name)).flatMap { prior =>
       engine.collect(tables,lease.guard).onError {
-        // Preflight refusals have sent no delete and leave no new uncertainty.
+        // This refusal is documented to come before any delete can have been sent.
         case _: CollectionNotPermitted => lease.restorePass(prior)
-        case e: ClickHouseFailure if e.code == "store-layout" => lease.restorePass(prior)
       }.flatTap { report =>
         if report.guardLost then lease.reportLost
         else IO.whenA(report.unfinished.isEmpty && report.ended.isEmpty)(lease.restorePass(None))
@@ -195,6 +193,7 @@ private[manure] object StoreCollection:
       IO.raiseUnless(exists)(CollectionConfiguration(Current)) *>
         ClickHousePayloadLease.maintenance(engine)(storedTables).use { (lease,tables) =>
           IO.uncancelable { _ => noticeLoss(lease)(for
+            _ <- engine.verifyCollectionTables(tables)
             _ <- settle(engine,lease,tables,clear = false)
             _ <- checkPassGrants(settings,tables)
             report <- storedPass(engine,lease,tables)
