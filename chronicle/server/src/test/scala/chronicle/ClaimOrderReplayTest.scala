@@ -45,7 +45,7 @@ abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.Fun
     }
   }
 
-  on(worked++List(StorePart.Accounts)*)("T10 (24 Nov shape): 3 owners; a live session of 1,013 windows (406 accepted) appended every 5 ticks; 47 bulk jobs above 100 windows (8 sized) and 845 small ones; fresh arrivals every 2 ticks; L=4, bulkLanes=1: every claim is its lane's minimum, lane 0 takes sized work oldest first and is never idle with a candidate, only lane 0 runs more than 100 windows, the live heads' ages follow D3a") { store(adapter) { s =>
+  on(worked++List(StorePart.Accounts,StorePart.BulkRetry)*)("T10 (24 Nov shape): 3 owners; a live session of 1,013 windows (406 accepted) appended every 5 ticks; 47 bulk jobs above 100 windows (8 sized) and 845 small ones; fresh arrivals every 2 ticks; L=4, bulkLanes=1: every claim is its lane's minimum, lane 0 takes sized work oldest first and is never idle with a candidate, only lane 0 runs more than 100 windows, the live heads' ages follow D3a") { store(adapter) { s =>
     val a=s.archive
     val random=new scala.util.Random(24L)
     val sizes=mutable.Map.empty[UUID,Int]
@@ -133,12 +133,12 @@ abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.Fun
       if(waiting) claims.filter(_.facts.exists(_.lane==bulkLane.index)).map(_.jobId) else claims.map(_.jobId).filter(bulk.contains)
     }.toList)
   }
-  on(worked++List(StorePart.Accounts)*)("T10 (25 Nov STARVATION), flag on: with lane 0 busy, the bulk lane serves the waiting high-id bulk jobs at its next claims, oldest first (one apply, so by session_id), while low-id sources are appended every tick") { store(adapter) { s =>
+  on(worked++List(StorePart.Accounts,StorePart.BulkRetry)*)("T10 (25 Nov STARVATION), flag on: with lane 0 busy, the bulk lane serves the waiting high-id bulk jobs at its next claims, oldest first (one apply, so by session_id), while low-id sources are appended every tick") { store(adapter) { s =>
     val (bulk,perTick)=starvation(s)
     assertEquals(perTick.take(20),bulk.map(List(_)),"the bulk lane's claim of each tick: the next bulk job")
     assert(perTick.drop(20).forall(_.size==1) && perTick.drop(20).flatten.forall(id => !bulk.contains(id)),"then it borrows fresh work")
   }}
-  on(worked++List(StorePart.Accounts)*)("T10 (25 Nov STARVATION), flag off: today's order serves the low-id appends at every claim; no bulk job is claimed in the run") { store(adapter,Fixtures.config()) { s =>
+  on(worked++List(StorePart.Accounts,StorePart.BulkRetry)*)("T10 (25 Nov STARVATION), flag off: today's order serves the low-id appends at every claim; no bulk job is claimed in the run") { store(adapter,Fixtures.config()) { s =>
     val (bulk,perTick)=starvation(s)
     assertEquals(perTick.flatten,Nil)
     assertEquals(bulk.map(s.queueRow(_).state).distinct,List(JobState.Queued))

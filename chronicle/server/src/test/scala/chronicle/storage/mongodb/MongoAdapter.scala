@@ -117,7 +117,7 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
     * hints and the collectors are no part. Accounts is on (the account plane and the owner's mutations, [[MongoAccountHooks]]),
     * and with them a cohort at its owner's unchanged target epoch, which the owner's mass retry makes. */
   override val parts: Set[StorePart] = MongoContentHooks.parts ++ MongoJobHooks.parts ++ MongoPublicationHooks.parts ++ MongoSearchHooks.parts ++ MongoFileHooks.parts + StorePart.Accounts +
-    StorePart.UnchangedEpochCohort
+    StorePart.BulkRetry + StorePart.OwnerRebuild + StorePart.OwnerProfileSwitch + StorePart.UnchangedEpochCohort
   /** A piece is to be found by a search when a published generation holds it, as on ClickHouse: a publication has no
     * last phase here, and the cases of that phase are no cases of this leg. */
   override val lastPhase: Boolean = false
