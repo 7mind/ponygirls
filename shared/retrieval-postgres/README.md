@@ -76,14 +76,29 @@ admission facts, serialize them with the caller's other row work in a common ord
 
 Within the adapter use the shared marker, then the incarnation guard, the current head/attempt and shared indexing owner
 guards (the same keys as Direct and the account writer). Manifest tries incarnation, first-binding, owner and collector
-advisory locks without waiting, even across scopes with different source, owner or namespace orders. A busy guard is
-`StorageFailure(conflict-with-writer)`: a competing unit holds the guard, so this scope does not decide against its
-uncommitted state, and nothing of it commits. Direct's marker → source row → owner guards → job order is unchanged and
-never takes a Manifest guard. Serving readers take no writer guards. The collector serializes on its own checkpoint and works
-only on retired/detached data. It shares the source guard for stage retirement and range unlinking with begin,
-append and seal. A retired parent is queued for range collection only after its last temporary pin is gone. Each
-unlink deletes an origin only if no range still names it. Purge detaches by incarnation, and PostgreSQL MVCC
-preserves already-open snapshots, including origins unlinked after the snapshot.
+advisory locks without waiting, even across scopes with different source, owner or namespace orders. A busy guard normally
+refuses `StorageFailure(conflict-with-writer)` and nothing of that unit commits. Direct's marker → source row → owner guards →
+job order is unchanged and never takes a Manifest guard. Serving readers take no writer guards; an export page still tries
+its shared source guard without waiting, so it can be refused by collection and read again.
+
+Run one collector step in a unit of its own. Stage retirement and range unlinking try an exclusive per-source collector
+gate as well as the usual source guard. Only after a failed source try does a writer check the holder; if collection is in
+the way, it takes the gate in shared mode before trying the source guard again, never waiting on a writer or export. A role
+lock timeout or caller deadline ends the wait with the usual failure and rolls back the writer's unit. Collection that meets
+a writer is still refused without moving the queue or checkpoint.
+
+The collector never waits on an advisory lock, takes no owner or service locks, and shares the compatible lexical marker
+(keep layout administration and DDL outside serving units). Its checkpoint row and consumed queue row are collector-only,
+with new unique queue entries; detached versions and detached or retired descriptions, pair pages and pairs are unreachable
+by writers. The source guard excludes writes to the retired or detached stage, its description, verified IDs, ranges and
+carried receipts, and same-source parent/origin foreign-key references and cascaded pieces, so a writer can hold guards
+and rows of other sources and namespaces without blocking collection. A mixed unit that collects and then writes still tries
+its guards without waiting; if it instead takes a blocking service lock that a waiting writer holds, it is outside the guarantee
+and PostgreSQL's deadlock detection and the usual failure mapping apply.
+
+A retired parent is queued for range collection only after its last temporary pin is gone. Each unlink deletes an origin
+only if no range still names it. Purge detaches by incarnation, and PostgreSQL MVCC preserves already-open snapshots,
+including origins unlinked after the snapshot.
 Fence out old executables and revoke credentials that bypass the authority protocol before enabling Manifest.
 
 Reads scope the current head/root first (including empty heads); then use its flat ranges and range-local origin offsets

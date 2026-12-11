@@ -32,6 +32,12 @@ private[postgres] object ManifestWrite {
   val SourceGuardSeed = 71393781L
   private val CollectorGuardSeed = 71393782L
   private val BindingGuardSeed = 71393783L
+  private val CollectionUnitSetting = "pony_retrieval.collecting"
+  // The two-int space is disjoint from the source guards; negative classes are reserved for these gates.
+  private val GateClass = "(code >> 32 | (-2147483648))::integer"
+  private val GateKey = "(code << 32 >> 32)::integer"
+  private val SourceCode = "SELECT hashtextextended(?,?) AS code"
+  private val UnsignedWordMask = 0xffffffffL
 
   private def busy(): Nothing = throw StorageFailure(StorageFailureClass.ConflictWithWriter,None)
   private val CapacityState = "54000"
@@ -80,12 +86,43 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         }
     }
   }
-  private def guard(value: String,seed: Long): Unit = {
-    val acquired=one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,?))",value,seed)(_.getBoolean(1)).get
-    if(!acquired) busy()
+  private def tryGuard(value: String,seed: Long): Boolean =
+    one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,?))",value,seed)(_.getBoolean(1)).get
+  private def guard(value: String,seed: Long): Unit = if(!tryGuard(value,seed)) busy()
+
+  private def collectSubject(value: String): Unit = {
+    if(!one(c,s"SELECT pg_try_advisory_xact_lock($GateClass,$GateKey) FROM ($SourceCode) k",value,SourceGuardSeed)(_.getBoolean(1)).get)
+      busy()
+    guard(value,SourceGuardSeed)
+  }
+  private def refuseOrdinaryHolder(value: String): Unit = {
+    // PostgreSQL clears the virtual transaction lock before its transaction advisory locks at exit.
+    // A departing holder can therefore still be in the source slot after its gate is released.
+    val refused=one(c,s"""WITH k AS MATERIALIZED ($SourceCode),
+      locks AS MATERIALIZED (SELECT l.* FROM pg_catalog.pg_locks l CROSS JOIN k
+        WHERE l.granted AND (l.locktype='virtualxid' OR (l.locktype='advisory'
+          AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND l.objid::bigint=(code & $UnsignedWordMask)
+          AND ((l.objsubid=1 AND l.classid::bigint=(code >> 32 & $UnsignedWordMask))
+            OR (l.objsubid=2 AND l.classid::bigint=($GateClass::bigint & $UnsignedWordMask))))))
+      SELECT coalesce(current_setting(?,true)='on',false) OR EXISTS (
+        SELECT 1 FROM locks held WHERE held.locktype='advisory' AND held.objsubid=1
+          AND (held.pid IS NULL OR EXISTS (SELECT 1 FROM locks active WHERE active.locktype='virtualxid'
+            AND active.virtualtransaction=held.virtualtransaction))
+          AND NOT EXISTS (SELECT 1 FROM locks gate WHERE gate.locktype='advisory' AND gate.objsubid=2
+            AND gate.mode='ExclusiveLock' AND gate.virtualtransaction=held.virtualtransaction))""",
+      value,SourceGuardSeed,CollectionUnitSetting)(_.getBoolean(1)).get
+    if(refused) busy()
   }
   private def subject(raw: String): String = {
-    val id=source(raw); guard(ns+":"+id,SourceGuardSeed); id
+    val id=source(raw); val value=ns+":"+id
+    if(!tryGuard(value,SourceGuardSeed)) {
+      refuseOrdinaryHolder(value)
+      one(c,s"SELECT pg_advisory_xact_lock_shared($GateClass,$GateKey) FROM ($SourceCode) k",value,SourceGuardSeed)(_ => ())
+      // A shared gate excludes new collectors, not writers. Only a departing collector (or a guard
+      // released after a failed try) can require another probe; a live writer or export still refuses.
+      while(!tryGuard(value,SourceGuardSeed)) refuseOrdinaryHolder(value)
+    }
+    id
   }
   def incarnation(id: String): Incarnation = {
     val encoded=source(id)
@@ -764,6 +801,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   def collect(cursor: Long): ManifestCollection = mutation {
     check(cursor>=0,"invalid","negative manifest collection cursor")
     guard(ns,CollectorGuardSeed)
+    one(c,"SELECT set_config(?,'on',true)",CollectionUnitSetting)(_ => ())
     val last=one(c,checkpoint,ns)(readCollection).getOrElse(ManifestCollection(0L,false,0))
     if(cursor==last.next-1) last
     else {
@@ -773,7 +811,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         case None => ManifestCollection(cursor,false,0)
         case Some((number,kind,id,epoch,item)) =>
           // Retirement, parent-pin release and origin unlink share the same source guard as pinning.
-          if(kind==DetachedWork || kind==StageWork) guard(ns+":"+id,SourceGuardSeed)
+          if(kind==DetachedWork || kind==StageWork) collectSubject(ns+":"+id)
           val reclaimed=kind match {
             case DetachedWork =>
               one(c,"""SELECT token FROM pony_retrieval_mf_stages WHERE namespace=? AND source_id=? AND epoch=? AND NOT retired
