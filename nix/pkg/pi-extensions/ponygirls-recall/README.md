@@ -587,8 +587,8 @@ program.
   forms, of another project or other dates than asked, and with coordinates a read tool refuses; the inputs that
   leave a source uncalled; Chronicle's bounds; a real Pi session without the servers.
 - `read.test.mjs`: every recorded read of the fixtures given to `recall` as `read` (the text after the two head
-  lines is the text the real tool returned when called directly); what each source says its read is, and that
-  every read line an adapter makes is one; the refusals; availability; the two bounds under a moved clock; the
+  lines is the text the real tool returned when called directly); that every read line an adapter makes is a
+  read of its own source and of no other; the refusals; availability; the two bounds under a moved clock; the
   cut; an error result; and real Pi twice. Once with `recall` as the model's only tool, stand-ins for the three
   MCP servers that replay their recorded answers (`tests/mcp-stub.mjs`), and the local extensions loaded: a
   search, a read of a hit of each server through `recall`, the local sources unavailable, and every registered
