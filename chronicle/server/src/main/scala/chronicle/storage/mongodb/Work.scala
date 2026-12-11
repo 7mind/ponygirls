@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, CheckpointInputMismatch, CheckpointKey, Claim, DomainError, IndexCheckpoints, IndexingStage}
+import chronicle.{Check, CheckpointInputMismatch, CheckpointKey, Claim, DomainError, IndexCheckpoints, IndexingStage, PublishedDecisions}
 import com.mongodb.client.model.Filters
 import io.circe.Json
 import java.util.UUID
@@ -122,6 +122,14 @@ private[mongodb] object Work {
   def candidates(unit: ReadUnit, source: UUID, profile: String, content: String, stage: IndexingStage, beside: (UUID, UUID), limit: Int): Vector[StoredCheckpoint] =
     collection.in(unit).all(Query(Filters.and(Filters.eq(Hashed, content), Filters.eq(Source, source.toString), Filters.eq(Profile, profile), Filters.eq(Stage, stage.toString),
       Filters.nor(Keys.under(Keys.id(beside._1), Keys.id(beside._2))))).sorted(Content.keys).hinted(Content.keys).limited(limit)).map(work).collect { case own: StoredCheckpoint => own }
+  /** One page of the decision lookup's content range, by the existing content index and a strict `_id` cursor.
+    * Part zero is selected by the caller so even a page of non-decision parts advances the cursor. */
+  def decisionPage(unit: ReadUnit, claim: Claim, profile: String, content: String, after: Option[String], limit: Int): Vector[StoredCheckpoint] = {
+    val filters = Vector(Filters.eq(Hashed, content), Filters.eq(Source, claim.sessionId.toString), Filters.eq(Profile, profile),
+      Filters.eq(Stage, IndexingStage.Annotation.toString), Filters.eq(Kind, Own), Filters.nor(Keys.under(Keys.id(claim.jobId), Keys.id(claim.runId)))) ++
+      after.map(Filters.gt(Id, _))
+    collection.in(unit).all(Query(Filters.and(filters*)).sorted(Content.keys).hinted(Content.keys).limited(limit)).map(work).collect { case own: StoredCheckpoint => own }
+  }
   /** The references of the stage `stage` of the run `run` of `job` that name one of `named`: one range of keys, the
     * run's work of the stage, of which the server answers the documents that name one of them. */
   def naming(unit: ReadUnit, job: UUID, run: UUID, stage: IndexingStage, named: Seq[Coordinates]): Vector[StoredReference] = if (named.isEmpty) Vector.empty else
@@ -137,15 +145,15 @@ private[mongodb] object Work {
     * (`IndexCheckpoints.checkpoint`): its own checkpoint, or the checkpoint that its reference names, each read from
     * its chunks and held to its hash. Work that the run holds there for another input is a mismatch of the
     * checkpoint's identity. A reference is read when the checkpoint it names holds the output that the reference
-    * recorded and is accepted work for the key's input, which the key's content hash shows where the key carries
-    * one and which a key without one does not ask; a reference that does not find that is `internal`, never
-    * another lookup. */
-  def accepted(unit: ReadUnit, key: CheckpointKey, held: Option[StoredWork]): Option[Json] = held.map { work =>
+    * recorded and is accepted work for the key's input ([[PublishedDecisions.names]]); the registry and positional
+    * proof are only consulted if the content hash does not suffice. */
+  def accepted(unit: ReadUnit, key: CheckpointKey, held: Option[StoredWork])(secondSpace: => Boolean, verifies: StoredCheckpoint => Boolean): Option[Json] = held.map { work =>
     if (work.input != key.inputHash) throw new CheckpointInputMismatch
     work match {
       case own: StoredCheckpoint => value(unit, own)
       case reference: StoredReference => get(unit, reference.named) match {
-        case Some(named: StoredCheckpoint) if named.output == reference.output && key.contentHash.forall(named.content.contains) => value(unit, named)
+        case Some(named: StoredCheckpoint) if named.source == reference.source && named.at.stage == reference.at.stage && named.output == reference.output &&
+            PublishedDecisions.names(key, named.content.filter(_.nonEmpty), secondSpace, verifies(named)) => value(unit, named)
         case _ => internal("checkpoint reference does not name its accepted output")
       }
     }

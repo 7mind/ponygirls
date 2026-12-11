@@ -2400,6 +2400,18 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   work; cases requiring a second embedding space or the removal of embedding parts are not registered. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
   space.
 
+**Second-space decision reads (MongoDB).** Registering only a profile and its embedding space does not retarget
+owners or change jobs, epochs or publications. It inserts only new registry rows, atomically: zero to two documents
+and as many `_id` entries per declaration, cumulatively at most 25,000 documents and 100,000 index entries in a
+unit. Equivalent JSON descriptors replay without writes; a conflicting declaration or a unit that does not fit
+leaves no registry prefix. The persisted registry selects the rule even for a process still using its original space.
+With a matching annotation identity on another space, `windowDecision` checks exact own work first, isolates exact
+rebuild and renewed mass-retry runs on a miss, then verifies the governing decision of the current other-space
+publication. An expected miss reports `Unmatched`; otherwise lookup by content can page past the first batch of
+candidates. A successful reuse writes one direct reference, not a second value. Only `IndexCheckpointsMongoTest`
+advertises the register-only capability; `PublishedDecisionContract` and the owner retarget cases still wait for
+start to retarget owners. This work does not add predecessor lookup, embedding-part retirement, or search.
+
 **Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
 `PublicationDocs.scala`, `Generations.scala`, `Published.scala`, `Publication.scala`, `PublicationPorts.scala`,
 `Retiring.scala`). Of `SessionArchive`, `publishProblems`, `publicationParent` and `retire` are built; of
