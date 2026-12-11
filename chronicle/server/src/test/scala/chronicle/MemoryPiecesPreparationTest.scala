@@ -92,6 +92,21 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       generations(key.candidate)=stored.copy(chunks=chunks,
         problems=Some(new MemoryPublication(chunks,content.passages,content.spans,content.links,content.context)))
     }
+    def overlapFillOrigins(origin: PiecesPreparationJournal.Key,current: PiecesPreparationJournal.Key): Unit = locked {
+      val old=generations(origin.candidate).problems.get
+      val stored=generations(current.candidate)
+      val content=stored.problems.get
+      val a=old.chunks.head
+      val b=content.chunks.head
+      munit.Assertions.assertNotEquals(a.chunk.id,b.chunk.id)
+      munit.Assertions.assertEquals(publications.entries(a.chunk.id),origin.candidate)
+      munit.Assertions.assertEquals(publications.entries(b.chunk.id),current.candidate)
+      // Both origins' slot zero in the realized membership of a one-slot publication. Memory has
+      // no separate interval table; its count/slot-vector check rejects this without a page read.
+      val chunks=List(a,b)
+      generations(current.candidate)=stored.copy(chunks=chunks,
+        problems=Some(new MemoryPublication(chunks,content.passages,content.spans,content.links,content.context)))
+    }
     def attemptsUsed(job: UUID): Int = locked(jobs(job).attempts)
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
       catchRefusal=true; completing=continued

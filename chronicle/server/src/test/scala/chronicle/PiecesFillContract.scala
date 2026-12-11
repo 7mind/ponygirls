@@ -18,6 +18,7 @@ private[chronicle] object PiecesFillFixture {
   final class Hooks {
     var committed: () => Unit = () => ()
     var beforeIndex: Option[String => Unit] = None
+    var afterIndex: Option[String => Unit] = None
     var afterCheckpoint: Option[PiecesPreparationJournal.Attempt => Unit] = None
     var latestUnitNanos=0L
     var refuseLeaf=false
@@ -25,6 +26,7 @@ private[chronicle] object PiecesFillFixture {
     var measureReads=false
     var observations=0
     val readPages=scala.collection.mutable.ArrayBuffer.empty[(Int,Int)]
+    val segmentPages=scala.collection.mutable.ArrayBuffer.empty[Int]
 
     private def instrument[A](cls: Class[A],real: A)(handle: (String,Array[AnyRef],() => AnyRef) => AnyRef): A =
       cls.cast(Proxy.newProxyInstance(cls.getClassLoader,Array(cls),(_,method,passed) => {
@@ -34,22 +36,25 @@ private[chronicle] object PiecesFillFixture {
     private def measure[A](work: (PublicationPieces => PublicationPieces) => A): A = {
       var pieces=0
       var tags=0
+      var segments=0
       def trace(real: PublicationPieces): PublicationPieces = if(!measureReads) real else instrument(classOf[PublicationPieces],real) { (name,args,run) =>
         val out=run()
         if(name=="pieces") pieces+=out.asInstanceOf[Vector[PublicationPieces.Piece]].size
         if(name=="tags") tags+=out.asInstanceOf[PublicationPieces.TagPage].tags.size
+        if(name=="fillSegments") segments+=out.asInstanceOf[Option[Vector[PublicationPieces.FillSegment]]].fold(0)(_.size)
         out
       }
-      try work(trace) finally if(measureReads) readPages+=((pieces,tags))
+      try work(trace) finally if(measureReads) { readPages+=((pieces,tags)); segmentPages+=segments }
     }
     private def write[A](run: (PiecesFill.Scope => A) => A)(work: PiecesFill.Scope => A): A = {
       val started=System.nanoTime()
       val answer=measure(trace => run { scope =>
-        val index=if(!refuseLeaf && !loseInstall && beforeIndex.isEmpty) scope.pieces.index else
+        val index=if(!refuseLeaf && !loseInstall && beforeIndex.isEmpty && afterIndex.isEmpty) scope.pieces.index else
           instrument(classOf[RetrievalUnit],scope.pieces.index) { (name,_,execute) =>
             beforeIndex.foreach(_(name))
             if(name=="stagePart" && refuseLeaf) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
             val result=execute()
+            afterIndex.foreach(_(name))
             if(name=="installStage" && loseInstall)
               throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("install answer lost before commit"))
             result
@@ -352,6 +357,26 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
         assert(page.tags.nonEmpty)
         assertEquals(page.next,None)
       }
+    }
+  }
+
+  test("overlapping membership of two origins at slot zero is held without reading payload") {
+    fixture { f =>
+      val line=new Line(f,config,OrdinaryVector,Vector(1,1),true)
+      val first=line.next(1)
+      assert(f.withoutPreparation(f.archive.publishProblems(first,line.root(first,1,Vector.empty))))
+      val origin=line.key
+      val next=line.next(2)
+      assert(f.withoutPreparation(f.archive.publishProblems(next,line.root(next,1,Vector.empty))))
+      val current=line.key
+      f.overlapFillOrigins(origin,current)
+      val hooks=new PiecesFillFixture.Hooks
+      hooks.measureReads=true
+      assertEquals(unchanged(f,current)(f.withFill(hooks)(f.fill(line.session,Limit))),Held(Hold.StoredForm))
+      val largest=hooks.segmentPages.max
+      assert(largest<=PiecesPreparation.WorkingRows+1)
+      assert(hooks.readPages.forall(_==(0,0)))
+      println(s"PIECES FILL OVERLAP: ${getClass.getSimpleName} maxSegmentHeaders=$largest maxPayloadRows=0")
     }
   }
 

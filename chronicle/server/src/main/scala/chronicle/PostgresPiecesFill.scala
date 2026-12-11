@@ -29,9 +29,8 @@ private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID,aft
     publication.foreach { p =>
       // A short checkpoint's serialization, disjoint from all ordinary source/owner guards. In particular
       // the digest reads never take it; two fills may compute the same temporary preflight concurrently.
-      val locked=Sql.one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))",
-        s"chronicle-pieces-fill:$session/${p.generation}")(_.getBoolean(1)).get
-      if(!locked) throw busy(DomainError("conflict-with-writer","published pieces checkpoint is busy"))
+      if(!PostgresPiecesFill.tryCheckpoint(c,Key(session,p.generation)))
+        throw busy(DomainError("conflict-with-writer","published pieces checkpoint is busy"))
     }
     val preparation=PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,db.profiles,
       new PostgresPiecesPreparation(c),() => publication.nonEmpty)
@@ -78,4 +77,10 @@ private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID,aft
     val witness=PiecesSwitch.observation(key,attempt,new PostgresPiecesPreparation(c),None,pointer,pieces)
     PiecesFill.Observed(live(c,false),db.searchUnits.publicationProfile,witness)
   }
+}
+
+private[chronicle] object PostgresPiecesFill {
+  def tryCheckpoint(c: Connection,key: PiecesPreparationJournal.Key): Boolean =
+    Sql.one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))",
+      s"chronicle-pieces-fill:${key.session}/${key.candidate}")(_.getBoolean(1)).get
 }

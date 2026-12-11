@@ -77,6 +77,7 @@ private[chronicle] object PiecesFill {
       case Right(ready) =>
         def validates(scope: Scope): Boolean = scope.publication.contains(ready.publication) && scope.pieces.profile==ready.profile &&
           scope.pieces.matchesSpace(ready.publication.profile)
+        var committedPoint=ready.index
         val prepared=PiecesPreparation.preparePublished(ready.plan,ready.metadata,ready.binding,new PiecesPreparation.PublishedLane {
           def read[A](work: PublicationPieces => A): A = lane.read { scope =>
             if(!scope.publication.contains(ready.publication) || scope.profile!=ready.profile || !scope.matchesSpace(ready.publication.profile))
@@ -85,12 +86,17 @@ private[chronicle] object PiecesFill {
             work(scope.reader)
           }
           def unit[A](work: PiecesPreparation.Scope => A): A = {
-            var before=ready.index
-            try lane.unit { scope =>
-              if(!validates(scope)) PublicationPieces.stale()
-              before=point(scope.pieces.index,source)
-              if(before.head!=ready.index.head || before.life.epoch!=ready.index.life.epoch) PublicationPieces.stale()
-              work(scope.pieces)
+            var before=committedPoint
+            try {
+              val (answer,after)=lane.unit { scope =>
+                if(!validates(scope)) PublicationPieces.stale()
+                before=point(scope.pieces.index,source)
+                if(before.head!=ready.index.head || before.life.epoch!=ready.index.life.epoch) PublicationPieces.stale()
+                val result=work(scope.pieces)
+                (result,point(scope.pieces.index,source))
+              }
+              committedPoint=after
+              answer
             } catch {
               case failure if refusedWrite(failure) =>
                 // The write unit has rolled back. Observe without taking the contested guards again.

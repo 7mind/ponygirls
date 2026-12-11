@@ -33,6 +33,21 @@ final class PostgresPiecesFillTest extends PiecesFillContract(PostgresPiecesPrep
   test("a purge between pointer and header reads makes the fill stale and then absent") {
     PostgresPiecesPreparationFixture.fillPurgedBeforeHeader()
   }
+  test("later checkpoint contention uses the fill's own committed incarnation") {
+    PostgresPiecesPreparationFixture.contendedLaterFill()
+  }
+  test("a conflicting purge rolls back and can proceed after the fill unit") {
+    PostgresPiecesPreparationFixture.purgeDuringFill()
+  }
+  test("a conflicting child switch rolls back and can proceed after the fill unit") {
+    PostgresPiecesPreparationFixture.childSwitchDuringFill()
+  }
+  test("valid lineage coverage crosses bounded membership pages") {
+    PostgresPiecesPreparationFixture.fillPagedMembership()
+  }
+  test("a purge waits for an ordinary preparation unit before detaching") {
+    PostgresPiecesPreparationFixture.purgeDuringOrdinaryPreparation()
+  }
   test("legacy null ranking ordinals are held without rewriting storage order") {
     PostgresPiecesPreparationFixture.nonDenseFill()
   }
@@ -590,6 +605,174 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     }
   }
 
+  def contendedLaterFill(): Unit = {
+    import munit.Assertions.*
+    import PiecesFill.Outcome
+    val config=PiecesCarryFixture.config
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val key=legacyFill(f,config,PiecesPreparation.WorkingRows+1)
+      val hooks=new PiecesFillFixture.Hooks
+      var first=Option.empty[PiecesPreparationJournal.Attempt]
+      // A second transaction takes the actual checkpoint guard of another fill, without writing anything.
+      val refused=intercept[StorageFailure](store.db.transaction { holder =>
+        hooks.committed=() => if(first.isEmpty) {
+          first=new PostgresPiecesPreparation(holder).history(key).lastOption
+          assert(first.nonEmpty && first.get.receipt.isEmpty)
+          assert(PostgresPiecesFill.tryCheckpoint(holder,key))
+        }
+        f.withFill(hooks)(f.fill(key.session,RetrievalUnit.MaxManifestPieces))
+      })
+      assertEquals(refused.failureClass,StorageFailureClass.ConflictWithWriter)
+      f.joined { (j,i) =>
+        assert(first.nonEmpty && i.incarnation(key.session.toString).live)
+        assertEquals(i.manifestHead(key.session.toString),None)
+        assertEquals(j.history(key),first.toVector)
+      }
+      assertEquals(f.fill(key.session,RetrievalUnit.MaxManifestPieces),Outcome.Installed)
+    }
+  }
+
+  private def checkContention(work: => Any): Unit = {
+    import munit.Assertions.*
+    val refused=intercept[RuntimeException](work)
+    assertEquals(StorageFailure.classOf(refused),Some(StorageFailureClass.ConflictWithWriter))
+  }
+
+  def purgeDuringFill(): Unit = {
+    import munit.Assertions.*
+    import PiecesFill.Outcome
+    val config=PiecesCarryFixture.config
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val key=legacyFill(f,config,PiecesPreparation.WorkingRows+1)
+      val purge=store.mutations
+      val hooks=new PiecesFillFixture.Hooks
+      var refused=false
+      var purged=false
+      hooks.afterIndex=Some { name =>
+        if(name=="stagePart" && !refused) {
+          def legacy = store.db.transaction { c =>
+            val source=Sql.one(c,"SELECT tombstone,published FROM ch_sources WHERE id=?",key.session)(r => (r.getBoolean(1),r.getObject(2,classOf[UUID]))).get
+            val jobs=Sql.rows(c,"SELECT id,state FROM ch_jobs WHERE session_id=? ORDER BY id",key.session)(r => (r.getString(1),r.getString(2)))
+            val chunks=Sql.one(c,"SELECT count(*) FROM ch_chunks WHERE generation=?",key.candidate)(_.getLong(1)).get
+            (source,jobs,chunks)
+          }
+          def indexed = f.readTransition((j,i,h,drafts) => (j.history(key),PiecesSwitch.point(i,key.session.toString),PiecesSwitch.point(h,key.session.toString),drafts))
+          val (legacyBefore,indexedBefore)=(legacy,indexed)
+          checkContention(purge.mutate(Owner)(_.purge(key.session)))
+          assertEquals(legacy,legacyBefore)
+          assertEquals(indexed,indexedBefore)
+          refused=true
+        }
+      }
+      hooks.committed=() => if(refused && !purged) {
+        assert(purge.mutate(Owner)(_.purge(key.session)))
+        purged=true
+      }
+      assertEquals(f.withFill(hooks)(f.fill(key.session,RetrievalUnit.MaxManifestPieces)),Outcome.Stale)
+      assert(refused && purged)
+      assertEquals(f.fill(key.session,RetrievalUnit.MaxManifestPieces),Outcome.Absent)
+    }
+  }
+
+  def childSwitchDuringFill(): Unit = {
+    import munit.Assertions.*
+    import PiecesCarryFixture.{Line,OrdinaryVector,Trace,config}
+    import PiecesPreparationJournal.*
+    import PiecesFill.Outcome
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val line=new Line(f,config,OrdinaryVector,Vector(12,15),true)
+      val root=line.next(1)
+      assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,12,Vector(0,10)))))
+      val parent=line.key
+      val child=line.next(2)
+      val offered=line.child(child,15,Vector.empty,Vector.empty)
+      val stopped=new RuntimeException("stop at the child's seal")
+      val trace=new Trace(PiecesCarry.WorkingSlots)
+      trace.committed=() => if(trace.sealedVersion) throw stopped
+      assert(intercept[RuntimeException](f.traceCarry(trace)(f.archive.publishProblems(child,offered))) eq stopped)
+      val candidate=Key(line.session,f.staged(child))
+      val sealedChild=line.history(candidate).last
+      assertEquals(sealedChild.state,State.Sealed)
+      val hooks=new PiecesFillFixture.Hooks
+      var refused=false
+      var switched=false
+      hooks.afterIndex=Some { name =>
+        if(name=="stagePart" && !refused) {
+          val job=store.job(child.jobId)
+          def indexed = f.readTransition((j,i,h,_) => (j.history(parent),j.history(candidate),PiecesSwitch.point(i,line.session.toString),PiecesSwitch.point(h,line.session.toString)))
+          val before=indexed
+          checkContention(store.archive.publishProblems(child,offered))
+          assertEquals(store.job(child.jobId),job)
+          assertEquals(store.archive.session(Owner,line.session).view.generationId,Some(parent.candidate))
+          assertEquals(indexed,before)
+          refused=true
+        }
+      }
+      hooks.committed=() => if(refused && !switched) {
+        assert(store.archive.publishProblems(child,offered))
+        switched=true
+      }
+      assertEquals(f.withFill(hooks)(f.fill(line.session,RetrievalUnit.MaxManifestPieces)),Outcome.Stale)
+      assert(refused && switched)
+      assertEquals(line.key,candidate)
+      assertEquals(f.job(child.jobId),JobState.Complete)
+      assertEquals(line.head.map(h => Receipt.Installed(h.pin)),line.history(candidate).last.receipt)
+    }
+  }
+
+  def fillPagedMembership(): Unit = {
+    import munit.Assertions.*
+    val config=PiecesCarryFixture.config
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val count=PiecesPreparation.WorkingRows*2+1
+      val key=legacyFill(f,config,count)
+      store.db.transaction { c =>
+        Sql.exec(c,"DELETE FROM ch_lineage_segments WHERE lineage=? AND kind='piece'",key.candidate)
+        assertEquals(Sql.exec(c,"""INSERT INTO ch_lineage_segments(lineage,origin,kind,since,lo_major,lo,hi_major,hi)
+          SELECT ?,?,'piece',0,0,n,CASE WHEN n=? THEN ? ELSE 0 END,CASE WHEN n=? THEN ? ELSE n+1 END
+          FROM generate_series(0,?) n""",key.candidate,key.candidate,count-1,GenerationRows.openMajor,
+          count-1,GenerationRows.openEnd,count-1),count)
+      }
+      val hooks=new PiecesFillFixture.Hooks
+      hooks.measureReads=true
+      assertEquals(f.withFill(hooks)(f.fill(key.session,RetrievalUnit.MaxManifestPieces)),PiecesFill.Outcome.Installed)
+      assert(hooks.segmentPages.sum>=count)
+      assert(hooks.segmentPages.max<=PiecesPreparation.WorkingRows+1)
+    }
+  }
+
+  def purgeDuringOrdinaryPreparation(): Unit = {
+    import cats.effect.IO
+    import munit.Assertions.*
+    import PiecesPreparationContract.{request,rows,claim}
+    val config=PiecesCarryFixture.config
+    instrumented(config,SpaceForm.Piece) { (f,store,probe) =>
+      val source=f.archive.ingest(Owner,request(1,None,0)).sessionId
+      val c=claim(f,config)
+      val purge=store.mutations
+      val pool=Executors.newSingleThreadExecutor()
+      val stopped=new RuntimeException("release the ordinary preparation unit")
+      var waiting=Option.empty[java.util.concurrent.Future[Boolean]]
+      val trace=new PiecesCarryFixture.Trace(PiecesCarry.WorkingSlots)
+      trace.part=(_,append) => {
+        append()
+        val holder=probe.backendPid
+        waiting=Some(pool.submit(new Callable[Boolean] { def call(): Boolean = purge.mutate(Owner)(_.purge(source)) }))
+        val result=waiting.get
+        val blocked=McpTestFixtures.await(IO.blocking(store.db.transaction(c => Sql.one(c,
+          "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))",holder)(_.getBoolean(1)).get)))(b => b || result.isDone).unsafeRunSync()
+        assert(blocked,"purge waits on the ordinary preparation transaction")
+        assert(!result.isDone)
+        throw stopped
+      }
+      try {
+        assert(intercept[RuntimeException](f.traceCarry(trace)(f.archive.publishProblems(c,rows(c,2,PiecesCarryFixture.OrdinaryVector)))) eq stopped)
+        assert(waiting.get.get(10,TimeUnit.SECONDS))
+        assertEquals(f.fill(source,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Absent)
+      } finally pool.shutdown()
+    }
+  }
+
   def fillPurgedBeforeHeader(): Unit = {
     import munit.Assertions.*
     import PiecesFill.Outcome
@@ -890,6 +1073,16 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
         SELECT gen_random_uuid(),generation,value,embedding,ordinal+1 FROM ch_chunks WHERE generation=? AND ordinal=0""",key.candidate)
       ()
     }
+    def overlapFillOrigins(origin: PiecesPreparationJournal.Key,current: PiecesPreparationJournal.Key): Unit = store.db.transaction { c =>
+      import munit.Assertions.*
+      // The earlier origin holds [0,1); the current one also starts at 0 and is open-ended.
+      assertEquals(Sql.exec(c,"UPDATE ch_lineage_segments SET hi_major=0,hi=1 WHERE lineage=? AND origin=? AND kind='piece'",
+        origin.candidate,origin.candidate),1)
+      assertEquals(Sql.exec(c,"UPDATE ch_generations SET lineage=?,lineage_version=1 WHERE id=?",origin.candidate,current.candidate),1)
+      assertEquals(Sql.exec(c,"UPDATE ch_generation_lineage SET parent=? WHERE generation=?",origin.candidate,current.candidate),1)
+      assertEquals(Sql.exec(c,"UPDATE ch_lineage_segments SET lineage=?,since=1 WHERE lineage=? AND origin=? AND kind='piece'",
+        origin.candidate,current.candidate,current.candidate),1)
+    }
     def attemptsUsed(job: UUID): Int = store.job(job).attempts
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
       catchRefusal=true; probe.completing=_ => continued()
@@ -1063,6 +1256,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     var sawRemoved=false
     var allUnits=0L
     var allStatements=0L
+    var backendPid=0
     var measurePieceRows=false
     var maxPieceRows=0
     var units=0
@@ -1139,6 +1333,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
               if(executing && switching && sql.startsWith("UPDATE ch_jobs SET state='Complete'")) completing(physical)
               val value=call(prepared,method,args)
               if(executing) {
+                backendPid=physical.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID
                 if(sql.startsWith("SELECT pg_advisory_xact_lock_shared(hashtextextended")) {
                   stagingHeld=System.nanoTime(); loadAtLock=host.getSystemLoadAverage
                 }

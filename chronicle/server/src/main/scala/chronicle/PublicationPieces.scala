@@ -26,6 +26,8 @@ private[chronicle] trait PublicationPieces {
     * it removes. Use `page.next`, not the last returned tag, to continue: even an empty page can have a continuation.
     * Only `next=None` means end-of-stream. Both stores use this page shape. */
   def tags(plan: Plan,after: Option[String],limit: Int): TagPage
+  /** Active intervals of a published lineage, by upper bound. None denotes already-validated flat storage. */
+  def fillSegments(plan: Plan,after: Option[Long],limit: Int): Option[Vector[FillSegment]] = None
   /** Exact facts (not estimates), computed in bounded pages without retaining the pieces. */
   def facts(plan: Plan): Facts
 }
@@ -81,6 +83,7 @@ private[chronicle] object PublicationPieces {
     def encodedBytes: Long = Wire.encode(Chunk.codecJson,value.chunk).noSpaces.getBytes(UTF_8).length.toLong + vector.bytes +
       pieceEnvelopeBytes + value.pin.rankingOrdinal.fold(0)(_ => presentRankingBytes)
   }
+  final case class FillSegment(from: Long,until: Option[Long])
   final case class TagPage(tags: Vector[String],next: Option[String])
   final case class Facts(largestPieceBytes: Long,absent: Int,nonFinite: Int,zero: Int)
 

@@ -121,6 +121,28 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
     if(Sql.one(c,"SELECT 1 FROM ch_chunks WHERE generation=? AND ordinal>=? LIMIT 1",tail,count)(_ => ()).nonEmpty) throw new NotDense
   }
 
+  override def fillSegments(plan: Plan,after: Option[Long],limit: Int): Option[Vector[FillSegment]] = {
+    checked(plan)
+    plan.publication.lineage.map { lineage =>
+      // A Fill targets only the current publication (the latest version). The open-segment index
+      // gives a bounded seek, including the boundary lookahead, without walking retired intervals.
+      val seek=after.fold("")(_ => " AND (hi_major,hi)>(0,?)")
+      val args=List[Sql.Param](lineage.id)++after.toList++List(limit)
+      val page=Sql.rows(c,s"""SELECT lo_major,lo,hi_major,hi,since,origin FROM ch_lineage_segments
+        WHERE lineage=? AND kind='piece' AND since IS NOT NULL AND until IS NULL$seek
+        ORDER BY hi_major,hi LIMIT ?""",args*) { r =>
+        val (major,hi)=(r.getInt(3),r.getLong(4))
+        if(r.getInt(1)!=0 || r.getInt(5)>lineage.version ||
+          (lineage.version==0 && r.getObject(6,classOf[UUID])!=plan.publication.generation)) throw new NotDense
+        val until=if(major==0) Some(hi)
+          else if(major==GenerationRows.openMajor && hi==GenerationRows.openEnd) None else throw new NotDense
+        FillSegment(r.getLong(2),until)
+      }.toVector
+      recheck(plan)
+      page
+    }
+  }
+
   private var forms=Map.empty[String,Option[StoredVector]]
   private def form(snapshot: Snapshot): StoredVector = {
     val registered=forms.getOrElse(snapshot.profile,{

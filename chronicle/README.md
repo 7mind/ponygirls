@@ -2920,7 +2920,13 @@ the existing row, without taking a source row lock. While the key-share is held,
 claim can pass over that source (`FOR UPDATE SKIP LOCKED`); an owner's retry, bulk or mass retry, rebuild or startup
 retarget can wait for that one unit (`FOR UPDATE`). Ingest and publication switch use `NO KEY UPDATE`, and purge
 updates no key column, so the key-share does not make them wait. The measured first-checkpoint units, including
-commit, took 25.5, 21.3 and 21.2 ms for the three sizes below.
+commit, took 36.1, 16.4 and 21.0 ms for the three sizes below.
+
+The pieces guard is separate from the source-row locks. A purge or child switch that reaches the index while a
+fill preparation unit holds this session's pieces guard is refused with `ConflictWithWriter` rather than waiting
+for the guard. Nothing of the refused unit exists. The request answers unavailable and must be tried again; the
+worker repeats the switch within its claim. The units of a session's fill follow each other, so these refusals can
+recur until that session's fill ends (the Fill wall times below measure that interval).
 
 A fill holds publications whose profile is not executable in the deployment's embedding space (including retained
 registry profiles that this deployment does not execute), ones not in the current dense format (in
@@ -2952,14 +2958,17 @@ from both. Fill runs second. These are individual observations, not latency or W
 
 | Pieces | Whole units / statements / ms / WAL bytes | Fill units / statements / ms / WAL bytes | Whole / Fill load (start → end) |
 | ---: | --- | --- | --- |
-| 104 | 1 / 86 / 433 / 558,072 | 7 / 160 / 297 / 570,544 | 59.86 → 59.86 / 59.86 → 59.86 |
-| 2,643 | 49 / 1,628 / 3,874 / 14,300,096 | 65 / 1,662 / 3,386 / 14,507,936 | 58.19 → 56.97 / 56.97 → 56.09 |
-| 20,000 | 373 / 12,038 / 26,400 / 108,487,856 | 457 / 11,806 / 24,061 / 112,772,760 | 44.50 → 44.53 / 44.53 → 43.32 |
+| 104 | 1 / 86 / 469 / 557,832 | 8 / 174 / 380 / 567,272 | 41.86 → 41.86 / 41.86 → 41.86 |
+| 2,643 | 49 / 1,628 / 3,996 / 14,304,304 | 66 / 1,772 / 3,714 / 14,490,608 | 42.76 → 42.76 / 42.76 → 43.02 |
+| 20,000 | 373 / 12,038 / 25,726 / 109,178,176 | 458 / 12,564 / 24,709 / 110,940,272 | 43.28 → 40.18 / 40.18 → 37.09 |
 
 For dense input the bounded-fill contract observed at most 256 legacy rows per unit on either store, whether pieces
-or generated tags (a tag seek can examine one additional key for continuation). PostgreSQL probes at most two
-matches per slot and verifies the held tail does not exceed the declared count. With 2,048 extra rows at one slot,
-it read two rows in the rejecting unit and wrote nothing.
+or generated tags (a tag seek can examine one additional key for continuation). PostgreSQL also seeks active
+lineage intervals in bounded pages, carrying the coverage boundary until they prove contiguous, disjoint membership
+through the declared count. It probes at most two chunk matches per slot and checks for rows beyond the count.
+With 2,048 extra rows at one slot, it read two rows in the rejecting unit and wrote nothing. With two origins at
+one slot, it rejected two interval headers without reading any payload; memory rejected the same malformed
+realized membership from its slot count alone.
 
 Oversized counts or indivisible rows, invalid stored vectors, and claims whose profile does not resolve to the handle's embedding space are not indexable; otherwise authorized publications still publish to the legacy store. The same switch detaches the published predecessor’s pieces incarnation after checking its pin, or detaches a headless incarnation in which this preparation holds its own draft (whichever attempt opened it). A headless incarnation that holds no draft of this preparation stays intact with its drafts: neither serves message content. The journal records the reason, any detachment, and the resulting fence. The next indexable publication stages a whole version, reusing the incarnation if it stayed live. Neither outcome changes `chronicle-heads`. The shared reader for memory and PostgreSQL implements the same
 `SearchIndex` port over `chronicle-pieces` only: one joined snapshot for rank or value selection, the

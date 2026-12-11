@@ -45,6 +45,7 @@ private[chronicle] object PiecesPreparationContract {
     def purgeFilled(session: UUID): Unit
     def retireFilled(generation: UUID): Unit
     def addFillTail(key: PiecesPreparationJournal.Key): Unit
+    def overlapFillOrigins(origin: PiecesPreparationJournal.Key,current: PiecesPreparationJournal.Key): Unit
     def attemptsUsed(job: UUID): Int
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean
     def atSwitch(stop: SwitchStop)(action: () => Unit)(work: => Boolean): Boolean

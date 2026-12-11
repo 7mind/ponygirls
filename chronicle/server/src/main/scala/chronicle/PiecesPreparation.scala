@@ -231,8 +231,37 @@ private[chronicle] object PiecesPreparation {
     }
   }
 
+  /** Each finite upper bound is also the next interval's lower bound. Inspect the lookahead before
+    * advancing an exclusive seek: two equal upper bounds on opposite sides of a page must not be hidden. */
+  private def proveMembership(read: PublicationPieces.Plan,lane: PublishedLane): Unit = {
+    var after=Option.empty[Long]
+    var more=true
+    while(more) lane.read { reader =>
+      reader.fillSegments(read,after,WorkingRows+1) match {
+        case None => more=false // Memory's immutable slot vector already proved its count at the entrance.
+        case Some(found) =>
+          val (page,lookahead)=found.splitAt(WorkingRows)
+          var end=after.getOrElse(0L)
+          page.iterator.zipWithIndex.foreach { (segment,n) =>
+            if(segment.from!=end) throw new PublicationPieces.NotDense
+            segment.until match {
+              case Some(hi) if hi>end && hi<=read.count => end=hi
+              // The terminal open interval represents only the held rows; the entrance has also
+              // checked, by bounded chunk seek in its origin, that it contains no row past the count.
+              case None if n==page.size-1 && lookahead.isEmpty && end<=read.count => end=read.count.toLong
+              case _ => throw new PublicationPieces.NotDense
+            }
+          }
+          more=lookahead.nonEmpty
+          if(more && lookahead.head.from!=end || !more && end!=read.count) throw new PublicationPieces.NotDense
+          after=Some(end)
+      }
+    }
+  }
+
   private def publishedPreflight(subject: Subject,read: PublicationPieces.Plan,binding: Binding,lane: PublishedLane,
     countLimit: Int,profile: RetrievalProfile,point: PiecesSwitch.IndexPoint,previous: Option[Attempt]): (Plan,Cursor) = {
+    proveMembership(read,lane)
     val form=lane.read(_.vectorForm(read))
     val tooMany=read.count>countLimit
     var content=Option.when(!tooMany)(StageProgress.Empty)
