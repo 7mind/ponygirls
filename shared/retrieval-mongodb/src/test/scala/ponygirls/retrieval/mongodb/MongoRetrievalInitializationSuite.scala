@@ -33,6 +33,35 @@ final class MongoRetrievalInitializationSuite extends ServerSuite {
     assertEquals(db.rows(MongoRetrieval.Layouts).size, 0)
   }
 
+  database.test("the rule rolls back with its first projection and neither marker counts as data") { db =>
+    import ponygirls.retrieval.contract.ControlledFixtures.source
+    val store = db.store()
+    val index = new MongoRetrieval("startup", None, MongoRetrieval.CandidatesPerLeg, None, RetrievalLimits.production)
+    val item = source("projected", "alpha", Set("reader"))
+    MongoRetrieval.prepareCollections(store)
+    val refusal = new IllegalStateException("startup refused")
+    assertEquals(intercept[IllegalStateException] {
+      store.write { unit =>
+        MongoRetrieval.initialize(unit)
+        index.on(unit).put(item)
+        assertEquals(unit.in(MongoRetrieval.Layouts).all(Query.all).size, 2)
+        assert(MongoRetrieval.hasData(unit))
+        throw refusal
+      }
+    }, refusal)
+    assertEquals(db.rows(MongoRetrieval.Layouts).size, 0)
+    assert(!store.read(MongoRetrieval.hasData))
+    MongoRetrieval.initialize(store)
+    store.write { unit =>
+      val view = index.on(unit)
+      view.put(item)
+      view.purge(item.id)
+      assertEquals(unit.in(MongoRetrieval.Layouts).all(Query.all).size, 2)
+      assert(!MongoRetrieval.hasData(unit))
+    }
+    assert(!store.read(MongoRetrieval.hasData))
+  }
+
   database.test("split initialization records the same layout as standalone initialization") { db =>
     Using.resource(new TestDatabase(db.server)) { standalone =>
       MongoRetrieval.prepare(standalone.store())

@@ -112,4 +112,6 @@ private[clickhouse] final class ClickHouseMaintenance(retiring: Retiring, purged
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())
   def retire: IO[Unit] = IO.blocking(retiring.all(RetireRow.Lineage))
+  // This store's Chronicle writes do not reach the shared retrieval index yet.
+  def collectIndex: IO[Unit] = IO.unit
 }

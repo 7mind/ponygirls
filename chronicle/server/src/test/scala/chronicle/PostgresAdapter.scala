@@ -107,9 +107,15 @@ object PostgresAdapter extends StoreAdapter {
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress,ch_model_minutes,ch_model_hours,ch_model_adoptions CASCADE")
+    // Manifest incarnations have no Chronicle FK. Leave the namespace bindings, but reset data in this owned fixture.
+    Sql.exec(c,"""TRUNCATE pony_retrieval_mf_lives,pony_retrieval_mf_versions,pony_retrieval_mf_stages,pony_retrieval_mf_parts,
+      pony_retrieval_mf_verified,pony_retrieval_mf_descriptions,pony_retrieval_mf_pair_pages,pony_retrieval_mf_pairs,
+      pony_retrieval_mf_heads,pony_retrieval_mf_queue,pony_retrieval_mf_checkpoint CASCADE""")
     unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     unregistered(c,config)
+    // Startup reconciled admission before this reset changed the directory.
+    db.searchUnits.reconcileAdmission(c)
   }
   /** Removes what starts under other configurations than `config` left for a start and a job of this one to act on:
     * every registered profile but `config`'s one, every embedding space but that profile's, and the records of a
@@ -548,6 +554,11 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
     ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   }
   def leftBehind(source: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get)
+  def changePiecesOriginVector(pin: ponygirls.retrieval.ManifestPin,components: String): Unit = db.transaction { c =>
+    Check(Sql.exec(c,"""UPDATE pony_retrieval_mf_pieces p SET embedding=?::vector FROM pony_retrieval_mf_ranges r
+      WHERE r.token=? AND r.first=0 AND p.namespace=r.namespace AND p.part=r.part AND p.slot=r.part_first""",components,pin.id)==1,
+      "test","the owned fixture could not locate the first installed origin")
+  }
   def retirements: Int = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_generation_retirements)+(SELECT count(*) FROM ch_lineage_retirements)+(SELECT count(*) FROM ch_search_retirements)")(_.getInt(1)).get)
   def searchRows: SearchRows = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_search_chunks),(SELECT count(*) FROM ch_lineage_tags)+(SELECT count(*) FROM ch_generation_tags t JOIN ch_generations g ON g.id=t.generation WHERE g.lineage IS NULL)")(r => SearchRows(r.getInt(1),r.getInt(2))).get)
   /** Of the search rows that hold a vector, the vector's width; and of those that have a reference in a registered

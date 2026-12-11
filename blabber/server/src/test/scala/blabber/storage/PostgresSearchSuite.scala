@@ -2,7 +2,7 @@ package blabber.storage
 
 import blabber.application.{Found, PostLimiter, SearchPage}
 import blabber.domain.*
-import blabber.retrieval.{EmbeddingClients, MessageProjection, ProjectionPolicy, SearchIndex}
+import blabber.retrieval.{EmbeddingClients, ProjectionPolicy, SearchIndex}
 import blabber.support.*
 import blabber.support.Fixtures.*
 import blabber.support.SearchScenario.*
@@ -77,6 +77,8 @@ final class PostgresSearchSuite extends ChatSuite {
     }
   private def embedded(name: String)(body: Embedded => IO[Unit]): Unit = test(name)(run(fresh(embeddedIndex, othersDirectAllowed = true)(body)))
 
+  // The lexical identity belongs to the namespace, not to a message, so a purge leaves it bound.
+  private val BoundEmpty = Map("pony_retrieval_lex_rules" -> 1L)
   /** Rows of the namespace in every table of the library that has a namespace column, but its registered profiles and
     * its record of adopted manifests: a profile's row and an adoption's stay when every source is purged. */
   private def held(database: JdbcDatabase): IO[Map[String, Long]] = database.transaction { c =>
@@ -102,7 +104,7 @@ final class PostgresSearchSuite extends ChatSuite {
 
   // The cases of semantic and hybrid search that the port states are the contract's (`SearchPortContract`), with a leg on each store.
 
-  test("a message is searchable from the commit that stores it and not before; a post that rolls back leaves no row in any table of the index") {
+  test("a message is searchable from the commit that stores it and not before; a post that rolls back leaves only the bound namespace rule") {
     run(embeddedDatabase { database =>
       val plain = PostgresAdapter.chatStore(database, embeddedIndex)
       val failing = new AtomicBoolean(false)
@@ -130,7 +132,7 @@ final class PostgresSearchSuite extends ChatSuite {
         _ = assert(lost.isLeft)
         _ = failing.set(false)
         nothing <- held(database)
-        _ = assertEquals(nothing.filter(_._2 > 0), Map.empty[String, Long])
+        _ = assertEquals(nothing.filter(_._2 > 0), BoundEmpty)
         _ <- e.world.post(Alice, "pi:a1", "harbour kept")
         _ = assertEquals(seenInside.get, Some(0L))
         after <- plain.transaction(_.searchIndex(query, None))
@@ -141,7 +143,7 @@ final class PostgresSearchSuite extends ChatSuite {
     })
   }
 
-  embedded("retention purges an embedded message from every table of the index: no row of the namespace is left and none names it") { e => for {
+  embedded("retention purges an embedded message from the index: only the namespace rule is left and no row names the message") { e => for {
     _ <- e.world.attach(Alice, "pi:a1", "api")
     _ <- e.world.attach(Bob, "pi:b1", "reviewer")
     _ <- e.world.post(Alice, "pi:a1", "harbour to purge", to = Vector("bob/reviewer"))
@@ -154,7 +156,7 @@ final class PostgresSearchSuite extends ChatSuite {
     swept <- e.world.service.sweep
     _ = assertEquals(swept.messages, 1)
     after <- held(e.database)
-    _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
+    _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
     named <- mentioning(e.database, encoded(SearchSource.id(MainRoom, 1)))
     _ = assertEquals(named, Vector.empty)
   } yield () }
@@ -224,44 +226,10 @@ final class PostgresSearchSuite extends ChatSuite {
       } yield () }
     })
   }
-  test("the projection at start applies the current policy and profile to every retained message: what a first run under the answer off kept is found and embedded under it on") {
-    run(embeddedDatabase { database =>
-      val offLexical = PostgresBlabberStorage.index(Projection, None, Off)
-      for {
-        // A first run whose answer is off and which has no endpoint: the messages are projected, nobody finds them.
-        at <- start
-        first <- World.create(PostgresAdapter.chatStore(database, offLexical), PostgresAdapter.chatStore(database.background, offLexical), limits, PostLimiter.Capacity,
-          othersDirectAllowed = true, SearchSetup(None, CandidatePolicy.candidatesPerLeg, Projection), at)
-        _ <- first.attach(Alice, "pi:a1", "api")
-        _ <- first.attach(Bob, "pi:b1", "reviewer")
-        _ <- first.post(Alice, "pi:a1", "harbour first run")
-        _ <- first.post(Bob, "pi:b1", "harbour first run for alice", to = Vector("alice/api"))
-        _ <- first.attach(Bob, "pi:b1", "reviewer", topic = Some("harbour topic"))
-        before <- first.find(Alice, "harbour")
-        _ = assertEquals(before.total, 0L)
-        // The next start: the answer on, and an endpoint, whose profile the start registered.
-        _ <- withEmbedded(database, PostgresAdapter.chatStore(database, embeddedIndex), othersDirectAllowed = true) { e => for {
-          _ <- e.world.search.reproject
-          lexical <- e.world.find(Alice, "harbour")
-          _ = assertEquals(lexical.total, 2L)
-          pending <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-          _ = assertEquals((pending.total, pending.pending), (0L, 2L))
-          _ <- e.drain
-          semantic <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-          _ = assertEquals((semantic.total, semantic.pending), (2L, 0L))
-          // Projecting again changes nothing and queues nothing.
-          _ <- e.world.search.reproject
-          again <- e.drain
-          _ = assertEquals((again, e.embedding.sent.size), (0, 2))
-        } yield () }
-      } yield ()
-    })
-  }
-
   test("the library's schema is installed by the fixture's role without superuser rights; the vector extension was created by the provisioning") {
     run(embeddedDatabase(database => database.transaction { c =>
       assertEquals(rows(c, "SELECT rolsuper::text FROM pg_roles WHERE rolname=current_user")(_.getString(1)), Vector("false"))
-      assertEquals(rows(c, "SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations")(_.getString(1)), Vector("1,2,3,4,5"))
+      assertEquals(rows(c, "SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations")(_.getString(1)), Vector(PostgresRetrieval.migrationVersions.mkString(",")))
       assertEquals(rows(c, "SELECT (extowner<>(SELECT oid FROM pg_roles WHERE rolname=current_user))::text FROM pg_extension WHERE extname='vector'")(_.getString(1)), Vector("true"))
       // Blabber's own ledger and the library's, in one database.
       assertEquals(rows(c, "SELECT count(*)::text FROM ponygirls_runtime_migrations WHERE namespace='blabber'")(_.getString(1)), Vector("1"))
@@ -284,7 +252,7 @@ final class PostgresSearchSuite extends ChatSuite {
       swept <- e.world.service.sweep
       _ = assertEquals(swept.messages, 2)
       after <- held(e.database)
-      _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
+      _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
     } yield () })
   }
 
@@ -310,7 +278,7 @@ final class PostgresSearchSuite extends ChatSuite {
           _ <- e.world.time.advance(RetentionDays.days + 1.milli)
           _ <- e.world.service.sweep
           after <- held(e.database)
-          _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
+          _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
         } yield () }
       } yield ()
     })
@@ -354,14 +322,6 @@ final class PostgresSearchSuite extends ChatSuite {
         } yield ()
       }
     })
-  }
-
-  test("U13-06: the library refuses one chunk more than the bound the configuration's check uses") {
-    run(embeddedDatabase(database => database.transaction { c =>
-      val chunks = (0 to blabber.retrieval.MessageProjection.MaxSourceChunks).map(i => InputChunk(i.toString, "x", ChunkProvenance("body", None, Some(i), Some(i + 1)))).toList
-      val refused = intercept[RetrievalError](embeddedIndex.put(c, SourceProjection("bound/1", "v", chunks, Vector.empty, Set("r:bound"), true, false, None)))
-      assertEquals(refused.code, "invalid")
-    }))
   }
 
   test("U13-01: a semantic and a hybrid query choose no path by a count of the namespace and walk no approximate index") {

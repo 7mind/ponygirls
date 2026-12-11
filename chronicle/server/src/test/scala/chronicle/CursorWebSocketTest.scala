@@ -17,11 +17,14 @@ import java.util.concurrent.{CompletableFuture,CompletionStage,LinkedBlockingQue
 import scala.concurrent.duration.*
 
 final /** PostgreSQL-only: real WebSocket frames through Http, a browser session of Auth and Application (slice F5). That a
-  * cursor over a key without a bound stays within a frame is ArchiveIndexContract's on both stores ("admitted unbounded
+  * cursor over a large stored key stays within a frame is ArchiveIndexContract's on both stores ("large stored
   * ... keys page in transport-sized envelopes"); the Activity cursors are ActivityContract's. */
 class CursorWebSocketTest extends munit.FunSuite {
   import ApplicationFixture.{call,database,ingest}
   override val munitTimeout=45.seconds
+  private val metadataFieldBytes=8192
+  // Still a large stored key: each NUL is projected to the six-character escape.
+  private def longKey(n: Int): String = "\u0000"*(metadataFieldBytes-1)+n.toString
   test("BG GoodCommunication regression: long-title Archive and Activity continuations pass the unchanged real WebSocket frame guard") {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) {
       Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required")
@@ -44,7 +47,7 @@ class CursorWebSocketTest extends munit.FunSuite {
           }
           (1 to 2).foreach { n =>
             val request=Fixtures.snapshot()
-            services.archive.ingest("a",request.copy(metadata=request.metadata.copy(title="x"*50000+n)))
+            services.archive.ingest("a",request.copy(metadata=request.metadata.copy(title=longKey(n))))
           }
         } *> services.http.accountPlane.use { plane =>
           EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get)
@@ -90,7 +93,7 @@ class CursorWebSocketTest extends munit.FunSuite {
                 List(SortDirection.Asc,SortDirection.Desc).foreach { direction =>
                   val archive=ArchiveQuery("mode:lexical",ArchiveSort.Title,direction,None,1,false)
                   val first=request(Operation.Archive(archive)).asInstanceOf[Result.Archive].result
-                  assertEquals(first.rows.head.head.metadata.title.length,50001)
+                  assertEquals(first.rows.head.head.metadata.title,SnapshotProjection.text(longKey(if(direction==SortDirection.Asc) 1 else 2)))
                   assert(first.nextCursor.nonEmpty)
                   val second=request(Operation.Archive(archive.copy(cursor=first.nextCursor))).asInstanceOf[Result.Archive].result
                   assertEquals(second.rows.size,1)
@@ -108,18 +111,18 @@ class CursorWebSocketTest extends munit.FunSuite {
       }
     }.unsafeRunSync()
   }
-  private final case class UnboundedArchiveField(sort: ArchiveSort,update: (Metadata,String) => Metadata)
-  private val unboundedArchiveFields=List(
-    UnboundedArchiveField(ArchiveSort.Title,(metadata,value) => metadata.copy(title=value)),
-    UnboundedArchiveField(ArchiveSort.Project,(metadata,value) => metadata.copy(project=Some(value))),
-    UnboundedArchiveField(ArchiveSort.Branch,(metadata,value) => metadata.copy(gitBranch=Some(value))),
-    UnboundedArchiveField(ArchiveSort.Producer,(metadata,value) => metadata.copy(producer=value)),
-    UnboundedArchiveField(ArchiveSort.Model,(metadata,value) => metadata.copy(model=Some(value))))
+  private final case class ArchiveField(sort: ArchiveSort,update: (Metadata,String) => Metadata)
+  private val largeArchiveFields=List(
+    ArchiveField(ArchiveSort.Title,(metadata,value) => metadata.copy(title=value)),
+    ArchiveField(ArchiveSort.Project,(metadata,value) => metadata.copy(project=Some(value))),
+    ArchiveField(ArchiveSort.Branch,(metadata,value) => metadata.copy(gitBranch=Some(value))),
+    ArchiveField(ArchiveSort.Producer,(metadata,value) => metadata.copy(producer=value)),
+    ArchiveField(ArchiveSort.Model,(metadata,value) => metadata.copy(model=Some(value))))
   private def continuationBytes(operation: Operation): Int = Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),operation)).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-  unboundedArchiveFields.foreach { field =>
+  largeArchiveFields.foreach { field =>
     test(s"Behavioral-Blackbox GoodCommunication regression: actual valid ${field.sort} ingestion yields an Archive continuation within the WebSocket frame bound") { database { c =>
       (1 to 2).foreach { n =>
-        val source=Fixtures.snapshot(); val metadata=field.update(source.metadata,"x"*50000+n)
+        val source=Fixtures.snapshot(); val metadata=field.update(source.metadata,longKey(n))
         c.archive.ingest("a",source.copy(metadata=metadata))
       }
       val query=ArchiveQuery("mode:lexical",field.sort,SortDirection.Asc,None,1,false)

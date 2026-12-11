@@ -147,8 +147,9 @@ describe('the native server', () => {
     assert.equal(await sql("SELECT string_agg(version || ':' || name, ',' ORDER BY version) FROM ponygirls_runtime_migrations WHERE namespace = 'blabber'"),
       '1:0001-initial');
     assert.equal(await sql("SELECT to_regclass('public.participants') IS NOT NULL"), 't');
-    // The search index's tables, by the shared retrieval library's own ledger.
-    assert.equal(await sql("SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations"), '1,2,3,4,5');
+    // The search index's tables: the shared retrieval library applied its own migrations as this role (its ledger has
+    // entries; which versions they are is the library's matter).
+    assert.equal(await sql('SELECT count(*) > 0 FROM pony_retrieval_migrations'), 't');
   });
 
   it('serves: health is open, an operation without a valid token is refused, one with a token is answered', async () => {

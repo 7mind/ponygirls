@@ -182,7 +182,10 @@ connection pool), each statement of 500 rows committed.
   it the previous release fails the publication of a job whose run staged a generation (its chunk ids are the staged
   ones) until the source's next revision. Generations published by this release are ordinary rows to the previous one;
   jobs too large for its estimate end `index-budget-exceeded` again there. Before an older rollback (part uploads,
-  epoch layout) run this script first, then `down-025`, then `down-024`.
+  epoch layout) run this script first, then `down-025`, then `down-024`. The offline purge in `down-024` refuses
+  before making any change if a selected source still has a live manifest incarnation. On
+  `DOWN024.result|refused-live-incarnations|sources=N`, start this release and use the owner purge for those
+  sessions. Stop the server again and repeat the rollback sequence, taking a fresh preflight plan at each step.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.

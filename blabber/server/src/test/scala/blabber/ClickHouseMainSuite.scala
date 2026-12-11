@@ -15,7 +15,7 @@ import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, O
 import ponygirls.retrieval.ManifestEvent
 import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
-import ponygirls.clickhouse.{CollectionLimits, Fault, FaultProxy, StagedRow, StagedValue}
+import ponygirls.clickhouse.{CollectionLimits, Fault, FaultProxy, StagedColumn, StagedRow, StagedValue}
 import ponygirls.retrieval.clickhouse.CollectionTables
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -47,6 +47,8 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     * are in the store; this binary writes `2` under each. */
   private val AccountLayout = "account.layout" -> "version"
   private val IndexLayout = "retrieval.layout" -> "YmxhYmJlcg"
+  private val LexicalRuleRow = "retrieval.lex-rule" -> IndexLayout._2
+  private val EarlierIndexLayout = "2"
   /** What a start says of a store whose account rows, and whose index, are of another layout. */
   private val AccountsOfAnotherLayout = "blabber failure stage=migrate code=config error=ConfigFault message=\"the account rows are of another layout\""
   private val IndexOfAnotherLayout = "blabber failure stage=migrate code=config error=ConfigFault message=\"the index is of another layout\""
@@ -198,7 +200,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       val orphan = "scheduleorphan"
       def physical = {
         val row = db.rows(s"SELECT (SELECT count() FROM control WHERE kind = '$kind') AS versions, " +
-          s"(SELECT count() FROM retrieval_chunks WHERE body = '$orphan') AS staged, toUnixTimestamp64Milli(now64(3)) AS stamp").head
+          s"(SELECT count() FROM retrieval_chunks_v3 WHERE body = '$orphan') AS staged, toUnixTimestamp64Milli(now64(3)) AS stamp").head
         (row.whole("versions") -> row.whole("staged"), row.whole("stamp"))
       }
       def passes = proxy.calls.count(_.text.startsWith("CHECK GRANT ALTER DELETE ON"))
@@ -210,10 +212,18 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         assert(firstAt.get() - waitingAt >= Interval.toMillis, "the first collection pass started before the configured delay")
         val (deleted, agedFrom, stagedAt) = ClickHouseEngine.resource(bounds(EngineConfig.production(db.endpoint))).use { engine =>
           for {
-            chunks <- engine.read(CollectionTables.in(_, "blabber").find(_.name == "retrieval_chunks").get)
+            chunks <- engine.read(CollectionTables.in(_, "blabber").find(_.name == "retrieval_chunks_v3").get)
             stagedAt <- engine.staging { stages =>
               val stage = stages.open(chunks, "fixture", "unnamed")
-              stage.insert(List(StagedRow(0, List("id", orphan, "", orphan).map(StagedValue.Text(_)))))
+              stage.insert(List(StagedRow(0, chunks.columns.map {
+                // One value a column of the adapter's table as it is declared here: the fixture follows its layout.
+                case StagedColumn.Text("chunk_id") => StagedValue.Text("id")
+                case StagedColumn.Text("body") => StagedValue.Text(orphan)
+                case StagedColumn.Text(_) | StagedColumn.SearchableText(_) => StagedValue.Text("")
+                case StagedColumn.Texts(_, _) => StagedValue.Texts(Vector.empty)
+                case StagedColumn.Wholes(_) => StagedValue.Wholes(Vector.empty)
+                case StagedColumn.Vector(_, dimension) => StagedValue.Vector(Vector.fill(dimension)(0f))
+              })))
               stage.id.takeWhile(_ != '-').toLong
             }
             _ <- engine.write(_.put(Row(kind, "key", "removed by schedule", Columns.empty)))
@@ -232,7 +242,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
           if (staged == 0) assert(stamp > stagedAt + (Horizon * 2).toMillis, "collection removed a stage before it was eligible")
           Option.when(versions == 0 && staged == 0)(())
         }
-        val removed = eventually("the automatic staged removal report")(reports.find(_.contains("staged=[retrieval_chunks:1]")))
+        val removed = eventually("the automatic staged removal report")(reports.find(_.contains("staged=[retrieval_chunks_v3:1]")))
         assert(removed.contains(s"horizon-ms=${Horizon.toMillis}"), removed)
 
         proxy.arm(_.text.contains("FROM system.mutations"), Fault.Pause(removing, release))
@@ -378,13 +388,13 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     } finally server.close()
   }
 
-  store.test("migrate-store selects ClickHouse, retires PostgreSQL, and serves the transferred chat") { case (dir, db) =>
+  store.test("migrate-store to ClickHouse retires PostgreSQL and makes the transferred chat searchable by stem") { case (dir, db) =>
     TransferPostgres.source.use { _ => IO.blocking {
       val port = freePort()
       val path = configuration(dir, section(db), port, change = _.mapObject(_.add("database", TransferPostgres.section)))
       val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity)
       val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
-      val text = "moved from PostgreSQL to ClickHouse"
+      val text = "moved from PostgreSQL to ClickHouse under a clear sky"
       serving(dir, source) {
         assertEquals(attach(port), 200)
         assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson,
@@ -399,6 +409,9 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         val (status, found) = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
         assertEquals(status, 200)
         assertEquals(Wire.decode(api.HistoryResult.codecJson, found).messages.map(_.body), List(text))
+        val (searchStatus, hits) = search(port, "skies", api.SearchMode.Lexical)
+        assertEquals(searchStatus, 200)
+        assertEquals(Wire.decode(api.SearchResult.codecJson, hits).hits.map(_.message.body), List(text))
       }
     }}.unsafeToFuture()
   }
@@ -574,22 +587,26 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       }
       assertEquals((held(later, Layout), committed(later)), (Vector(complete), 1L))
     } finally later.close()
-    // The account rows and the index have a layout row each. What this binary lays out, on a database of its own:
+    // What this binary lays out: one account layout, and the index layout and its lexical rule binding.
     val laid = new TestDatabase(OwnedServer.required)
     try {
       assertEquals(MainChild.run(dir, ExitBound, "migrate", configuration(Files.createDirectory(dir.resolve("laid")), section(laid), freePort())), (0, Nil, ""))
-      assertEquals((held(laid, AccountLayout._1), held(laid, IndexLayout._1)), (Vector(AccountLayout._2 -> "2"), Vector(IndexLayout._2 -> "2")))
+      assertEquals((held(laid, AccountLayout._1), held(laid, IndexLayout._1), held(laid, LexicalRuleRow._1)),
+        (Vector(AccountLayout._2 -> "2"), Vector(IndexLayout._2 -> "3"), Vector(LexicalRuleRow._2 -> ponygirls.retrieval.lexical.LexicalRule.id.specSha256)))
     } finally laid.close()
-    // And a store that holds one of them under another number, written as the chat row above is.
-    Vector((AccountLayout, "accounts", AccountsOfAnotherLayout), (IndexLayout, "index", IndexOfAnotherLayout)).foreach { case ((kind, key), name, line) =>
+    // A foreign account layout, the previous index layout, or an earlier index whose only rows are jobs.
+    val earlierJob = "retrieval.job" -> (IndexLayout._2 + "/aXRlbQ")
+    Vector((AccountLayout, "3", "accounts", AccountsOfAnotherLayout),
+      (IndexLayout, EarlierIndexLayout, "index", IndexOfAnotherLayout),
+      (earlierJob, "{}", "unmarked-index", IndexOfAnotherLayout)).foreach { case ((kind, key), body, name, line) =>
       val store = new TestDatabase(OwnedServer.required)
       try {
         val path = configuration(Files.createDirectory(dir.resolve(name)), section(store), freePort())
         ClickHouseEngine.resource(EngineConfig.production(store.endpoint)).use { engine =>
-          engine.createTables(Nil) *> engine.write(_.put(Row(kind, key, "3", Columns.empty)))
+          engine.createTables(Nil) *> engine.write(_.put(Row(kind, key, body, Columns.empty)))
         }.unsafeRunSync()
         Vector("migrate", "serve").foreach(command => assertEquals(MainChild.run(dir, ExitBound, command, path), (1, List(line), ""), s"$name $command"))
-        assertEquals((held(store, kind), committed(store)), (Vector(key -> "3"), 1L), name)
+        assertEquals((held(store, kind), committed(store)), (Vector(key -> body), 1L), name)
       } finally store.close()
     }
   }

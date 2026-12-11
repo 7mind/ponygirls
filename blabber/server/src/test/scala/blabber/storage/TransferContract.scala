@@ -11,10 +11,9 @@ import java.nio.file.{Files, Path}
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
 import ponygirls.retrieval.ManifestSource
-import ponygirls.retrieval.postgres.PostgresManifestLedger
-import ponygirls.runtime.{JdbcConfig, JdbcDatabase}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, RetrievalTables}
+import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcFailure}
 import scala.concurrent.duration.*
-import scala.util.Using
 
 private[blabber] object TransferPostgres {
   /** Match the descriptor to the live, local and owned cluster before opening any JDBC connection. */
@@ -51,12 +50,14 @@ private[blabber] object TransferPostgres {
           throw new IllegalStateException("the transfer case needs its own empty Blabber PostgreSQL fixture")
       }
       Resource.make(fresh)(_ => db.transaction { c =>
-        // These are the case's tables in its dedicated fixture. Leave the fixture-owned extensions alone.
-        Using.resource(c.createStatement())(_.execute("DROP FUNCTION IF EXISTS blabber_refuse_retired_write() CASCADE"))
+        val schema = Sql.rows(c, "SELECT quote_ident(current_schema())")(_.getString(1)).head
+        def qualified(names: Iterable[String]): Vector[String] = names.toVector.sorted.map(name => s"$schema.$name")
         val tables = Sql.rows(c, """SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname=current_schema()
           AND (tablename IN ('rooms','participants','messages','message_recipients','declared_ids','blabber_store_retirement')
-            OR starts_with(tablename, 'ponygirls_') OR starts_with(tablename, 'pony_retrieval_'))""")(_.getString(1))
-        if (tables.nonEmpty) Using.resource(c.createStatement())(_.execute("DROP TABLE " + tables.mkString(",") + " CASCADE"))
+            OR starts_with(tablename, 'ponygirls_'))""")(_.getString(1)).map(name => s"$schema.$name")
+        Sql.update(c, s"DROP VIEW IF EXISTS ${qualified(RetrievalTables.views).mkString(",")}")
+        Sql.update(c, s"DROP TABLE IF EXISTS ${(tables ++ qualified(RetrievalTables.tables)).mkString(",")}")
+        Sql.update(c, s"DROP FUNCTION IF EXISTS $schema.blabber_refuse_retired_write(),${qualified(RetrievalTables.functions).mkString(",")}")
         ()
       }).evalTap(_ => storage.migrate).as(db -> storage)
     }
@@ -130,6 +131,13 @@ abstract class TransferContract extends munit.FunSuite {
       val source = new PostgresTransfer(db)
       for {
         world <- populate(db, storage)
+        _ <- db.transaction { c =>
+          for (table <- Vector("enabled_accounts", "memberships", "source_admission", "extra_attributes")) {
+            assertEquals(Sql.rows(c, s"SELECT count(*) FROM pony_retrieval_$table")(_.getLong(1)).head, 0L, table)
+          }
+        }
+        lexical <- world.find(Alice, "releases").map(_.hits.map(_.message.body))
+        _ = assertEquals(lexical, Vector("new release"))
         wanted <- storage.chat.pull(Pull, _ => ())
         before <- records(source)
         _ = assertEquals(before._2.collect { case Account(value) => value.kind }.toSet, AccountRecord.Kinds.toSet)
@@ -162,6 +170,10 @@ abstract class TransferContract extends munit.FunSuite {
         still <- to.transfer.exporting(Bounds)(view => IO.pure(view.head))
         _ = assertEquals(still, head)
         _ <- to.storage.migrate
+        targetWorld <- World.create(to.storage.chat, to.storage.background, limits)
+        _ <- targetWorld.time.advance(1.second) *> targetWorld.search.reproject
+        found <- targetWorld.find(Alice, "releases").map(_.hits.map(_.message.body))
+        _ = assertEquals(found, lexical)
         pulled <- to.storage.chat.pull(Pull, _ => ())
         _ = assertEquals(pulled, wanted)
         original <- world.store.read(r => r.participantBySession(MainRoom, "alice", "pi:alice").flatMap(p => r.postByRequest(p.id, Replay)))
@@ -170,10 +182,42 @@ abstract class TransferContract extends munit.FunSuite {
         _ = assertEquals(replayed, original)
         retired <- storage.chat.pull(Pull.copy(after = Int.MaxValue), _ => ()).attempt
         _ = assertEquals(retired, Left(TransferRefused.RetiredWrite))
+        _ <- RetrievalTables.tables.toVector.sorted.traverse_ { table =>
+          db.transaction(c => Sql.update(c, s"DELETE FROM $table WHERE false")).attempt.map { result =>
+            assertEquals(result.left.toOption.collect { case failure: JdbcFailure => failure.sqlState }.flatten, Some("PGB01"), table)
+          }
+        }
+        updatable <- db.transaction(c => Sql.rows(c, "SELECT table_name FROM information_schema.views WHERE table_schema=current_schema() AND is_updatable='YES'")(_.getString(1)).toSet)
+        _ <- RetrievalTables.views.toVector.sorted.traverse_ { view =>
+          db.transaction(c => Sql.update(c, s"DELETE FROM $view WHERE false")).attempt.map { result =>
+            val state = if (updatable(view)) "PGB01" else "55000"
+            assertEquals(result.left.toOption.collect { case failure: JdbcFailure => failure.sqlState }.flatten, Some(state), view)
+          }
+        }
         restart <- storage.migrate.attempt
         _ = assert(restart.left.toOption.exists { case ConfigFault(text) => text.contains("retired"); case _ => false })
       } yield ()
     }.unsafeToFuture()
+  }
+
+  private def missingRelation(kind: String, name: String): IO[Unit] =
+    (TransferPostgres.source, target).tupled.use { case ((db, _), to) =>
+      val missing = name + "_missing"
+      def rename(from: String, into: String): IO[Unit] = db.transaction(c => Sql.update(c, s"ALTER $kind $from RENAME TO $into")).void
+      Resource.make(rename(name, missing))(_ => rename(missing, name)).use { _ => for {
+        refused <- migration(new PostgresTransfer(db), to, _ => IO.unit).attempt
+        _ = assertEquals(refused, Left(TransferRefused.SourceLayout))
+        state <- to.transfer.importState
+        _ = assertEquals(state, ImportState.Empty)
+      } yield () }
+    }
+
+  test("a missing PostgreSQL lexical rule table prevents export before any import") {
+    missingRelation("TABLE", "pony_retrieval_lex_rules").unsafeToFuture()
+  }
+
+  test("a missing PostgreSQL retrieval view prevents export before any import") {
+    missingRelation("VIEW", "pony_retrieval_mf_read_sources").unsafeToFuture()
   }
 
   test("a full session page resumes using a checkpoint without any session digest") {

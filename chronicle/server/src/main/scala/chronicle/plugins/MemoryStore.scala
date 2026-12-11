@@ -2,7 +2,7 @@ package chronicle.plugins
 
 import cats.effect.Resource
 import chronicle.*
-import chronicle.storage.memory.MemoryStorage
+import chronicle.storage.memory.{MemoryManifestSearch,MemoryStorage}
 import distage.*
 import java.time.Clock
 import ponygirls.storage.Store
@@ -19,7 +19,11 @@ private[chronicle] object MemoryStore extends ModuleDef {
   make[WorkerArchive].from((store: MemoryStorage) => store.workerArchive)
   make[RawStore].from((store: MemoryStorage) => store.raws)
   make[UploadStore].from((store: MemoryStorage) => store.uploads)
-  make[SearchIndex].from((store: MemoryStorage) => store.search)
+  make[SearchIndex].from((store: MemoryStorage) => store.search).tagged(SearchDoor.Legacy)
+  make[MemoryManifestSearch].from { (store: MemoryStorage,settings: SearchDoor.SharedIndex,clock: Clock) =>
+    new MemoryManifestSearch(store,settings.within,clock)
+  }.tagged(SearchDoor.Shared)
+  make[SearchIndex].using[MemoryManifestSearch].tagged(SearchDoor.Shared)
   make[ArchiveIndex].from((store: MemoryStorage) => store.archiveIndex)
   make[AccessEpochs].from((store: MemoryStorage) => store.epochs)
   make[Auth].from((store: MemoryStorage) => store.auth)

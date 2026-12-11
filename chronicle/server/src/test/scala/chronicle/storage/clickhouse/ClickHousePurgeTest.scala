@@ -196,7 +196,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       // Not source reads/writes, or deferred owner-wide operations.
       classOf[SessionArchive] -> Set(sig("knownProfiles")),
       classOf[ClaimedMessages] -> Set(sig("count")), // A count on a previously obtained handle, not a store read.
-      classOf[ArchiveLifecycle] -> Set(sig("activeImperativeAccounts"), sig("imperativeAccountsSealedByAnotherKey", stringType)),
+      classOf[ArchiveLifecycle] -> Set(sig("activeImperativeAccounts"), sig("imperativeAccountsSealedByAnotherKey", stringType), sig("requireApproximateSearch")),
       classOf[OwnerUnit] -> Set(sig("receipted", uuidType, stringType, optionType, classOf[Function0[?]]), sig("attempt", classOf[Function0[?]], classOf[PartialFunction[?, ?]]),
         sig("memberships", stringType), sig("created", uuidType, stringType), sig("held", uuidType), sig("owns", uuidType), sig("members", uuidType), sig("invitations", uuidType),
         sig("invited", uuidType, uuidType, stringType), sig("invitation", uuidType), sig("accepted", uuidType, uuidType), sig("removed", uuidType, stringType), sig("deleted", uuidType),

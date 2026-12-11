@@ -440,7 +440,7 @@ final class TextVectorErasureTest extends munit.FunSuite {
     /** The store's steps, with `failing` raised by the step of that name while it is set. */
     final class Steps(wait: FiniteDuration) extends StorageMaintenance {
       @volatile var failing=Option.empty[String]
-      /** Run when the pass's last step has ended, within the pass. */
+      /** Run when the pass's legacy retirement step has ended, within the pass. */
       @volatile var afterRetire: () => Unit = () => ()
       private val steps=new PostgresMaintenance(f.db.maintenance,f.log.logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,wait)
       private def step(name: String,work: IO[Unit]): IO[Unit] = IO(failing).flatMap(failed => if(failed.contains(name)) IO.raiseError(new RuntimeException(s"the fixture fails $name")) else work)
@@ -450,6 +450,7 @@ final class TextVectorErasureTest extends munit.FunSuite {
       def tune: IO[Unit] = step("tune",steps.tune)
       def sweepStaged: IO[Unit] = step("sweepStaged",steps.sweepStaged)
       def retire: IO[Unit] = step("retire",steps.retire) *> IO.blocking(afterRetire())
+      def collectIndex: IO[Unit] = step("collectIndex",steps.collectIndex)
     }
     val steps=new Steps(400.millis)
     val sleeps=Queue.unbounded[IO,(FiniteDuration,Deferred[IO,Unit])].unsafeRunSync()

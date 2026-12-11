@@ -356,6 +356,7 @@ class StartupConfigTest extends munit.FunSuite {
     assertEquals(EmbeddingStart.Timing.production, EmbeddingStart.Timing(30.seconds, 10.seconds))
   }
   test("serve on an occupied listen port, or a listen host it cannot resolve, prints the bind stage's line once") { directory { dir => freshDatabase { url =>
+    val lexicalLine = "haystack lexical rebuild: no chunks to rebuild\n"
     Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) { occupied =>
       val port = occupied.getLocalPort
       val database = TestSupport.databaseConfig
@@ -363,11 +364,11 @@ class StartupConfigTest extends munit.FunSuite {
       val json = Vector("listenPort" -> Json.fromInt(port), "database/jdbcUrl" -> Json.fromString(url), "database/user" -> Json.fromString(database.user),
         "database/passwordFile" -> Json.fromString(database.passwordFile.toString), "database/limits/startWaitMs" -> Json.fromInt(1000)).foldLeft(valid(dir)) { case (json, (path, value)) => set(json, path, value) }
       assertEquals(child(dir, Vector.empty, "serve", file(dir, json).toString),
-        (1, List(s"haystack failure stage=bind code=address-in-use error=BindException message=\"address in use\" port=$port"), ""))
+        (1, List(s"haystack failure stage=bind code=address-in-use error=BindException message=\"address in use\" port=$port"), lexicalLine))
       // A non-bind failure of the listener's acquisition: the name resolves through an empty hosts file only.
       val hosts = dir.resolve("hosts"); Files.writeString(hosts, "")
       assertEquals(child(dir, Vector("-Djdk.net.hosts.file=" + hosts), "serve", file(dir, set(json, "listenHost", Json.fromString("listener.invalid"))).toString),
-        (1, List("haystack failure stage=bind code=internal error=UnknownHostException message=\"unexpected failure\""), ""))
+        (1, List("haystack failure stage=bind code=internal error=UnknownHostException message=\"unexpected failure\""), lexicalLine))
     }
   } } }
   test("missing, malformed and duplicate-key config inputs fail closed") { directory { dir =>

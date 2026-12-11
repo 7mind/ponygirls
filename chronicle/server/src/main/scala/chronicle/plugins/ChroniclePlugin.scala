@@ -38,6 +38,11 @@ object ChroniclePlugin extends PluginDef {
   make[CollectorProgress]
   make[Application]
   make[OperationRecord]
+  make[SearchDoor.Settings].from((config: Config) => config.search)
+  make[SearchDoor.SharedIndex].tagged(SearchDoor.Shared).from { (settings: SearchDoor.Settings) => settings match {
+    case shared: SearchDoor.SharedIndex => shared
+    case SearchDoor.LegacyIndex => throw new IllegalStateException("shared search activation requires shared configuration")
+  }}
   make[Mcp]
   make[McpRunTools].from[LiveMcpRunTools]
   make[ModelConfig].from { (config: Config) => config.annotation }

@@ -1020,6 +1020,16 @@ for CHANNEL in YOLO_SESSION_VARS YOLO_SECRET_VARS; do
   done
 done
 
+export YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$TOKEN_FILE"
+PROFILE_TOKEN_JSON="$(jq -nc --arg value "$OTHER_TOKEN" '{foo:{HAYSTACK_TOKEN:$value}}')"
+PROBE_PREFIX=(env SHELLOPTS=xtrace)
+YOLO_PROFILE_SESSION_VARS_JSON="$PROFILE_TOKEN_JSON" run_probe_yolo --profile foo cmd true
+PROBE_PREFIX=()
+assert_eq "a profile cannot set a registered token variable" 3 "$STATUS"
+assert_contains "the profile's token refusal names the variable" "$OUT" "HAYSTACK_TOKEN is a registered token variable"
+assert_not_contains "the profile's token refusal does not trace the value" "$OUT" "$OTHER_TOKEN"
+assert_absent "the profile's token refusal starts no sandbox" "$PROBE_DIR/argv"
+
 # 4b. A token file is judged by where it leads: one that resolves into the Nix
 # store is refused, directly or through a symlink. NIX_STORE_DIR (Nix's own
 # store-location variable) adds a fixture store; /nix/store is always refused.
@@ -1649,6 +1659,24 @@ OUT="$(run_e2e_yolo "$WORKDIR/e2e.default")"
 assert_eq "default launch succeeds end to end" "0" "$?"
 assert_eq "default launch shows only the tool's output" "tool-output unset unset" "$OUT"
 assert_eq "default launch prints nothing of its own" "" "$(cat "$WORKDIR/e2e.default")"
+
+PROFILE_ENV_TOOL="$WORKDIR/profile-env.sh"
+printf '%s\n' 'printf "<%s>|<%s>|<%s>\n" "$COMMON" "$MODE" "${WORK_ONLY-unset}"' > "$PROFILE_ENV_TOOL"
+check_profile_env() {
+  local expected="$1" out
+  shift
+  out="$(YOLO_SESSION_VARS=$'COMMON=shared\nMODE=global' \
+    YOLO_PROFILE_SESSION_VARS_JSON='{"":{"MODE":"unnamed"},"work.v2":{"MODE":" x=y $HOME\\bin ","WORK_ONLY":""},"personal":{"MODE":"personal"}}' \
+    E2E_TOOL="$PROFILE_ENV_TOOL" run_e2e_yolo "$WORKDIR/e2e.profile" "$@")"
+  assert_eq "profile environment ($*) launches" 0 "$?"
+  assert_eq "profile environment ($*) reaches the child" "$expected" "$out"
+}
+check_profile_env '<shared>|<unnamed>|<unset>'
+check_profile_env '<shared>|< x=y $HOME\bin >|<>' --profile work.v2
+check_profile_env '<shared>|<personal>|<unset>' --profile personal
+check_profile_env '<shared>|<global>|<unset>' --profile default
+check_profile_env '<shared>|<cli>|<>' -p work.v2 --env MODE=cli
+check_profile_env '<>|<>|<unset>' --cowboy-ride --profile work.v2
 
 for _how in flag environment; do
   if [[ "$_how" == flag ]]; then

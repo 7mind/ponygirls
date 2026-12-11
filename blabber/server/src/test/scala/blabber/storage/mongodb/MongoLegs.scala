@@ -24,6 +24,11 @@ private[blabber] object MongoAdapter extends StoreAdapter {
   def migrated(indexing: IndexingPolicy, space: Option[EmbeddingSpace]): Resource[IO, MongoBlabberStorage] =
     database.flatMap(open).evalMap(store => storage(store, NoAccounts, Clock.systemUTC(), indexing, space))
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = migrated(indexing, None).map(_.chat)
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    database.flatMap(open).evalMap { held =>
+      def opening(policy: IndexingPolicy) = MongoBlabberStorage.opening(held, Fixtures.Projection, policy, NoAccounts)
+      opening(from).unprofiled.map(_ -> opening(to).profiled(space, _ => ()))
+    }
   def backend(store: MongoStore): Backend = new Backend {
     def create(clock: TestClock, standing: Standing): Resource[IO, BlabberStorage] =
       Resource.eval(storage(store, standing, clock, IndexingPolicy.defaults, None))

@@ -1,8 +1,11 @@
 package chronicle
 
+import cats.effect.IO
 import java.sql.{Connection,SQLException}
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql,ManagedToken}
+import ponygirls.retrieval.postgres.ManifestVectorIndex
 
 /** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
@@ -433,6 +436,20 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       Sql.exec(c,"UPDATE ch_users u SET enabled=true,credential=i.password_hash FROM ponygirls_imperative_users i WHERE i.id=u.id AND i.status='active'")
     }
   }
+  override private[chronicle] def requireApproximateSearch(): Unit = {
+    import ManifestVectorIndex.State.*
+    val dimensions=db.profiles.preferred.embedding.dimensions
+    val found=db.transaction(c => ManifestVectorIndex.state(c,dimensions))
+    val remedy=found match {
+      case Ready => return
+      case Absent => "build and analyze the index before enabling approximate search"
+      case Foreign => "an object of that name is not the expected index; resolve the conflict"
+      case Invalid => "the build is unfinished or failed; check the build before repairing the index"
+      case Pending => "the index is built but not usable in this snapshot; try again after older transactions finish"
+    }
+    throw DomainError("config",s"Manifest vector index ${ManifestVectorIndex.name(dimensions)} is $found; $remedy")
+  }
+
   /** The progress lines (the claim-order start fill's count) are reported after the whole start succeeded: a start that
     * fails reports none (its first transaction, the fill's, may have rolled back). */
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
@@ -473,6 +490,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"030_operate_jobs.sql")
     migrate(c,"031_annotation_provenance.sql")
     IndexingPreferenceSql.initialize(c)
+    db.searchUnits.initialize(c)
     migrate(c,"032_indexing_eligibility.sql")
     migrate(c,"033_claim_order.sql")
     migrate(c,"037_embedding_manifests.sql")
@@ -489,6 +507,11 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // the bound, or the index is there: the flag and the index where the catalog lacks them, or nothing.
     requireProjectIndex(c,startupProjectIndexBytes)
     migrate(c,"045_superseded_revisions.sql")
+    // 045-059 are left to the embedding-models line of work (its branches use 045): the search index's journal is 060-063.
+    migrate(c,"060_pieces_preparation.sql")
+    migrate(c,"061_pieces_switch.sql")
+    migrate(c,"062_pieces_carry.sql")
+    migrate(c,PostgresLifecycle.searchFillSchema._1)
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
@@ -564,6 +587,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       case _ => 0
     }
     settled=Some(EmbeddingLedger.Settled(identity.decision,stranded))
+    // Migration 009 drops and recreates triggers on ch_users and ch_members at every start. Its
+    // table locks last through commit and exclude serving writers (which must write those rows
+    // before their admission facts), so these READ COMMITTED pages cannot race their changes.
+    db.searchUnits.reconcileAdmission(c)
     }
     ArchiveProjection.backfill(db)
     db.transaction { c =>
@@ -589,6 +616,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = db.transaction(Database.imperativeAccountsSealedByAnotherKey(_,keyId))
 }
 object PostgresLifecycle {
+  // The final registered migration and all markers a completed start leaves, including those from
+  // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
+  private[chronicle] val searchFillSchema = {
+    val latest="063_pieces_fill.sql"
+    val version=latest.takeWhile(_!='_').toInt
+    (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 45) ++ (60 to version))
+  }
   /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
     * library refused, or whose account tables are of a schema this release does not know. The library refuses with
     * one code and names no cause, so this one text stands for each of them (owner decision Q341: the operator learns
@@ -612,12 +646,18 @@ object PostgresLifecycle {
     * with what `config` declares, under the embedding identity `config` was resolved to; `told` as the lifecycle's.
     * `count`: the count before a change of the embedding space on that pool, for the candidates it is given
     * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
-  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val count: List[String] => EmbeddingChangeCount) extends AutoCloseable {
+  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
+      val count: List[String] => EmbeddingChangeCount,private[chronicle] val fill: (FiniteDuration,String => Unit) => IO[Boolean],
+      searchFill: SearchFill) extends AutoCloseable {
+    private[chronicle] val verify=new SearchVerify(new PostgresSearchVerify(db,searchFill),cats.effect.IO.sleep(SearchVerify.SecondLookPause))
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
     val catalog=IndexProfileCatalog.current(config)
     val db=Database.command(config,catalog)
-    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once))
+    val fill=new SearchFill(db,identity,SearchFill.Retries,SearchFill.RetryPause)
+    lazy val published=new SearchFill.PublishedArchive(db,config)
+    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),
+      new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once),(pace,print) => fill.run(published,pace,print),fill)
   }
 }

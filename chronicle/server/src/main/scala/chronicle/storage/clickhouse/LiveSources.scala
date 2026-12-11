@@ -43,10 +43,10 @@ private[clickhouse] object LiveSources {
   }
 
   private class Reading(inner: ReadView) extends ReadView {
-    export inner.{get, getAll, head, range, staged, stamp}
+    export inner.{get, getAll, head, maxAnswerBytes, range, staged, stamp}
     def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = inner.select(admitted(query))(decode)
   }
   private final class Writing(inner: WriteView) extends Reading(inner) with WriteView {
-    export inner.{attempt, delete, put, record, relyOnLease, staging}
+    export inner.{attempt, delete, put, record, relyOnLease, staging, unitLimits}
   }
 }

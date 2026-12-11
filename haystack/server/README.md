@@ -1011,8 +1011,8 @@ the `clickhouse` section is `code=config`.
 With `storage: clickhouse`, the serving writer runs one collection pass ten minutes after it starts serving and ten
 minutes after each pass ends. Ten minutes is the normal slot horizon: eligible versions wait at most one more
 interval if passes keep up, without running a mutation for every write. The pass removes superseded versions, old
-tombstones and headers in `control`, and old stages that no remaining row names from `retrieval_chunks`,
-`retrieval_parked` and every `retrieval_vectors_<dimensions>` table in the database, including old dimensions.
+tombstones and headers in `control`, and old stages that no remaining row names from `retrieval_chunks_v3`,
+`retrieval_parked_v3` and every `retrieval_vectors_<dimensions>` table in the database, including old dimensions.
 The staging horizon is one hour; its safety margin makes stages eligible after two hours at the production bounds.
 Stages from engines that predate timestamped stage IDs are not collected. A pass does not erase live rows,
 logical history the application still keeps, backups or detached parts. Mutations rewrite whole parts; allow
@@ -1059,7 +1059,7 @@ a transaction, two advisory locks and its constraints.
 | An account transaction reads the identities the items name | A row for each identity, written by the first commit that names it, under the name with ASCII letters in lower case; the account storage reads it through its unit's view (`HaystackIdentityHistory`) |
 | A committed preference decides every later query, claim and free-text atom | The index reads the preference rows in its statements, the item search in its unit, each at its snapshot |
 | `migrate`: the layout and the activity project, or both verified; a refused call changes nothing for a reader; of concurrent calls one takes effect | The tables are made by repeatable statements and stay; the layout of Haystack's kinds, the layout of the account kinds and the binding are one unit, which a refusal leaves unwritten. A second process fails `conflict-with-writer` and, called again, finds the work done |
-| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then the items in key order, page by page, each page one unit: at most 1 000 items and 8 MiB of them, read by two ranges of keys with a limit, and what the index holds of them by two more. The unit writes the projections the index does not hold, 32 items at the most, and a page with more to do ends there ("The projection at a start"). A unit that changes nothing takes no slot. The first page's unit reads the store's layout row before its items and refuses a store in the middle of an import, as `migrate` does |
+| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then the items in key order, page by page, each page one unit: at most 1 000 items and 8 MiB of them, read by two ranges of keys with a limit, and what the index holds of them by two more after checking the rule binding. The unit writes the projections the index does not hold, 32 items at the most, and a page with more to do ends there ("The projection at a start"). A unit that changes nothing takes no slot. The first page's unit reads the store's layout row before its items and refuses a store in the middle of an import, as `migrate` does |
 | `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. The worker polls by `background.claim`, the store's own claim: a look for a due job in a unit that only reads, outside that queue, and a unit in it only for a job the look found due. A poll that finds no job does not enter that queue (`shared/retrieval-clickhouse/README.md`, "The worker's poll") |
 | Durable when the effect ends | The engine's statement: the block was acknowledged and read back and the table syncs every part; a crash of the server process leaves a unit whole or absent. Power loss was not tested |
 | Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer `unit-too-large` `413 too-large` and each of the others `503 unavailable`; a serving process ends on `store-fault`; `index.failureCode` names all of them |
@@ -1093,31 +1093,23 @@ items that finds an item without its weight, or a weight without its item, answe
 no item. PostgreSQL's derived rows (`item_links`, `item_search`, `item_tag_values`) have no counterpart: the search
 reads the documents.
 
-**The layout's number is 4**, and it is of the store: of these kinds and of the kinds of the index the storage
-composes. Layout 2 was the store whose index kept no queue of the jobs that can be claimed
-(`shared/retrieval-clickhouse/README.md`, "The queue of the jobs that can be claimed"; the index's own layout 1).
-`migrate`, which every start makes first, takes a store of layout 2 directly to layout 4: its first unit raises the number
-and gives the index's unfinished jobs their rows of the queue, the first thousand in that unit and the rest in
-units of a thousand; the index records its own number (`retrieval.layout`) in the last of them, and a start that
-was interrupted goes on from there. Layout 3 already has the queue; `migrate` raises its service layout without
-rewriting data. The layout-4 mark prevents binaries predating collection from opening a store where it can run.
-A start reads the index's own layout row to check its queue. Layout 1 was these kinds without the weight rows. The storage wrote it before a page
-became two ranges of keys, when no server could select the storage (`Main` constructed PostgreSQL only), so the
-only stores of it are those of test and measurement runs. Raising the number was chosen over declaring that layout 1 includes the weights: with the number
-kept, a store of the earlier code passes `migrate` and then answers every read of many items `unavailable`; with
-it raised, `migrate` refuses such a store as it refuses any layout this binary does not know (`code=config`,
-`unknown database migration`), before anything is served, and nothing has to be carried on to pay for that. There
-is no step from layout 1 to 2: such a store is made anew.
+**The store's layout number is 4.** `migrate`, which every start makes first, can still take the service's
+layout from 2 or 3 to 4 where the index is empty or has a compatible lexical binding; it rewrites no data. The
+layout-4 mark keeps binaries that predate collection from opening a store where a pass can run. The same unit
+checks the index's layout and rule (`retrieval.layout` and `retrieval.lex-rule`). Earlier index data is refused as
+`code=config` with `incompatible retrieval layout: rebuild the retrieval namespace from authoritative projections`;
+the service layout is not raised on refusal. Rebuild from authoritative projections rather than converting
+old index stages. Stop earlier binaries before the change and do not run them against the new index.
+
+Layout 1 was these kinds without the weight rows. The storage wrote it before a page became two ranges of
+keys, when no server could select the storage (`Main` constructed PostgreSQL only), so the only stores of it
+are those of test and measurement runs. Layout 1 remains refused as `unknown database migration`: there is no
+step from layout 1 to 2, and such a store is made anew.
 
 **Before the step to layout 4, every process of the earlier binary is stopped, and none is started after it.** The
 module's units keep the rule: the serving unit requires the migrating unit and is ordered after it, so the serving
 process of the earlier binary is stopped before `migrate` of this one runs, and an earlier binary that is started
-later ends at `migrate` (`unknown database migration`). Run by hand, it is the operator's rule: nothing refuses a
-process of layout 2 that was started before the step and keeps writing. What it leaves is the index's: jobs that no
-claim finds and no call reports (their items stay `pending` in semantic and hybrid search), and rows of the index's
-queue on which every claim of the worker fails (`retrieval invariant: a row of the queue is not its job's`; the
-worker's line is `retrieval indexing claim failed … code=internal`). Nothing repairs such a store
-(`shared/retrieval-clickhouse/README.md`, "Beside an earlier binary: the rule").
+later ends at `migrate` (`unknown database migration`). Run by hand, it is the operator's rule.
 
 **An import adds no kind and no number.** A store that `migrate-store` is filling has `4/importing` in its layout's
 row, which no binary reads as a layout it knows: this one says that a migration is unfinished, one that does not
@@ -1181,17 +1173,18 @@ changed, not what the store holds: it decides a page of items at one state and w
    items that fit, at most `rows` of them and 8 MiB of their rows, always one;
 2. each of them projected under the corpus policy, in the process (`ProjectionPolicy.project`);
 3. the index asked which of these projections it does not hold already (`RetrievalReads.outstanding`,
-   `shared/retrieval-core`). It reads the sources' rows by a range of keys with a limit, makes over them the checks
-   `put` makes, and reads the publications of the sources that have a row by another range. It names the sources
+   `shared/retrieval-core`). It checks the rule binding, then reads the sources' rows by a range of keys with a
+   limit, makes over them the checks `put` makes, and reads the publications of the sources that have a row by
+   another range. It names the sources
    `put` would change or refuse, and those whose publication has no owners;
 4. the items it names, and no other, written through the index in that unit: their projections in one call
    (`putAll`, every check of `put` for each source, so that a version the index holds with other content is
    refused there as a `conflict` and fails the start: "A start that the index refuses"), and a publication without
    owners its owners.
 
-So an item the index holds as it is projected costs its share of five statements a page (the unit's opening read,
-two ranges for the items, two for the index) and nothing of its own, and a page of such items changes nothing: its
-unit takes no slot, stages nothing and writes nothing. "Holds as it is projected" is the index's own answer for
+So an item the index holds as it is projected costs its share of six statements a page (the unit's opening read,
+two ranges for the items, the rule binding and two ranges for the index) and nothing of its own. A page of such
+items changes nothing: its unit takes no slot, stages nothing and writes nothing. "Holds as it is projected" is the index's own answer for
 exactly what `put` would do: the same version with the same chunks, attributes, audience, flags, expiry and owners,
 for the storage's profile, a head that was not removed, and no parked head whose owners have come to allow indexing.
 
@@ -1263,8 +1256,9 @@ start does beside the projection, 0.2 to 0.3 s. Milliseconds for each item, with
 | **Until ready, nothing changed**: 200 items; 3 000 items | 0.86 to 1.2 s; 11.4 to 18 s (load 24 to 84) | 4.6 s; 71.9 s (load 24 to 66) | 0.41 to 0.56 s; 1.5 to 1.8 s (load 39 to 137) |
 | **Until ready, every item projected again**: 200 items; 3 000 items | 1.4 to 1.5 s; 20 to 25 s (load 70 to 104) | not run | 4.9 to 6.7 s; 99 to 115 s (load 57 to 128) |
 
-- **Nothing changed: what remains for an item** is its share of a page and what the process does for it. A page
-  of up to 1 000 items is five statements, and a start one more: 48 statements for 3 000 items (the four tables,
+- **Nothing changed: what remains for an item** is its share of a page and what the process does for it. These
+  measurements predate the rule binding check. A page of up to 1 000 items was five statements, and a start one
+  more: 48 statements for 3 000 items (the four tables,
   the layout's row, eight pages, and three ranges more where a page's sources lie in two pieces in the index), 150
   for 20 000, where it was three statements for each item. The process reads and parses the item's row, projects
   it and digests its chunks, about 0.1 ms; at 3 000 items that is a third to a half of the start. A small store
@@ -1705,11 +1699,21 @@ back"); it carries nothing.
 | **Rebuilt, not copied** | What a commit derives: each item's weight row, the identities the items name. PostgreSQL's derived tables (`item_links`, `item_search`, `item_tag_values`) have no counterpart on ClickHouse, whose search reads the documents. The retrieval index: the first start on ClickHouse projects every current item (`initializeProjection`), and the worker embeds again; until an item is published, semantic search counts it as `pending` |
 | **Not carried** | Index jobs, leases and attempt counters, publications and vectors, and the record of the embedding manifests the index was built with (the first start on ClickHouse makes its first adoption: "The embedding identity"); the rate-limit windows and sign-in gates (they live in the process); the notes of the old contract cut-over (`haystack_contract_cutovers`); the indexing preferences of other services in the same table |
 
+On either target (ClickHouse or MongoDB), the first successful `serve` installs the lexical rule
+(`pony_retrieval_lex_rules`) when it rebuilds the index. `pony_retrieval_enabled_accounts`,
+`pony_retrieval_memberships`, `pony_retrieval_source_admission` and `pony_retrieval_extra_attributes` contain no
+Haystack data: it uses the authenticated audience and indexing preferences, with one value per projected attribute key.
+Haystack does not write staged-version rows. The command checks the retrieval tables and views when the source has
+an index; a source laid out only by `migrate` need not have either yet. The join views reject writes, but updatable
+views are not write guards: as with their base tables, retirement relies on the startup check and stopping writers
+before cut-over.
+
 **Before.**
 
 1. Run this version's `haystack-server migrate CONFIG.json` on the PostgreSQL store (with `storage` absent or
-   `"postgresql"`): the command does not migrate the source's layout and refuses one that is not this binary's. If
-   the store ever held Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
+   `"postgresql"`). This also upgrades an installed retrieval schema without opening or rebuilding the index.
+   `migrate-store` does not upgrade the source and refuses a layout that is not this binary's. If the store ever held
+   Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
    write envelope is refused by the command, as the server answers it `unavailable`.
 2. Create the ClickHouse database and leave it empty. Do not run `migrate` or `serve` with `"storage": "clickhouse"`
    on it: a store a server laid out is not empty.
@@ -2434,7 +2438,7 @@ side.
   exists, though the chunks are in their table) and after the block landed (the commit is answered as done once the
   server is back, and all of it exists). Eleven cases hold a start's projection ("The projection at a start"), with what
   the engine sent read on its wire and the index's rows read below the ports: a start on a store whose items the
-  index holds sends one statement for the start (the store's layout row, in the first page's unit) and five for a
+  index holds sends one statement for the start (the store's layout row, in the first page's unit) and six for a
   page, with their exact shapes, opens no more units than pages, commits none and stages nothing; the index is
   read by ranges of keys with a limit also where its order is not the items' (a range more for a page in two
   pieces), never by a key; a start writes exactly the heads that lack their

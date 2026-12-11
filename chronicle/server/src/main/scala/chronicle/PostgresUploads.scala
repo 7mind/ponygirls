@@ -5,6 +5,7 @@ import java.sql.{Connection,SQLException,Types}
 import java.time.Instant
 import java.util.UUID
 import scala.util.Using
+import ponygirls.retrieval.RetrievalUnit
 
 /** [[UploadStore]] on PostgreSQL (append-only ingest spec §4): an open binds a request intent to the complete
   * declaration of the revision and starts an attempt; parts are validated one at a time and written straight into epoch
@@ -73,9 +74,11 @@ final class PostgresUploads(db: Database,config: Config,policy: UploadPolicy) ex
       }
     }
   }
-  def commit(owner: String,id: UUID): IngestReceipt = settled { c =>
-    val attempt=current(c,owner,id)
-    attempt.receipt.fold(Uploads.writable(attempt).toLeft(()).flatMap(_ => commit(c,owner,attempt)))(Right(_))
+  def commit(owner: String,id: UUID): IngestReceipt = HeadDualWrite.boundary {
+    db.searchUnits.writeJoined { (c,_,_,heads) =>
+      val attempt=current(c,owner,id)
+      attempt.receipt.fold(Uploads.writable(attempt).toLeft(()).flatMap(_ => commit(c,heads,owner,attempt)))(Right(_))
+    }.fold(error => throw error,identity)
   }
   def abort(owner: String,id: UUID): UploadState = settled { c =>
     val attempt=current(c,owner,id)
@@ -169,7 +172,7 @@ final class PostgresUploads(db: Database,config: Config,policy: UploadPolicy) ex
     if(renewed!=1) throw Uploads.expired
   }
   /** The only visibility point: the staged rows below the declared counts become the next revision of the source. */
-  private def commit(c: Connection,owner: String,a: Attempt): Either[DomainError,IngestReceipt] = {
+  private def commit(c: Connection,heads: RetrievalUnit,owner: String,a: Attempt): Either[DomainError,IngestReceipt] = {
     val open=a.declaration
     val pending=Sql.one(c,"SELECT count(*) FROM ch_upload_parents WHERE upload=?",a.id)(_.getLong(1)).get
     Uploads.failing(a,pending) match {
@@ -177,7 +180,7 @@ final class PostgresUploads(db: Database,config: Config,policy: UploadPolicy) ex
         Sql.exec(c,"UPDATE ch_uploads SET phase='Failed',failure=?,terminal_at=clock_timestamp() WHERE id=?",refusal.code,a.id)
         Left(refusal)
       case None =>
-        val target=db.ingestTarget(c,owner)
+        val target=db.headIngestTarget(c,owner)
         Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?) ON CONFLICT(owner,source_key) DO NOTHING",a.sessionId,owner,a.key)
         def source(lock: String): Int = Sql.one(c,s"SELECT id,revision,tombstone FROM ch_sources WHERE owner=? AND source_key=?$lock",owner,a.key) { r =>
           Uploads.unpurged(r.getBoolean("tombstone"))
@@ -201,11 +204,13 @@ final class PostgresUploads(db: Database,config: Config,policy: UploadPolicy) ex
         Sql.exec(c,"UPDATE ch_epochs SET tail_upload=NULL WHERE id=? AND tail_upload=?",a.epoch,a.id)
         source(" FOR NO KEY UPDATE")
         Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",next,a.sessionId)
-        EpochWriter.switched(c,EpochWriter.Written(previous,Some(a.epoch)))
+        val lastTimestamp=EpochWriter.lastTimestamp(envelope.metadata,messageTime)
+        EpochWriter.switched(c,EpochWriter.Written(previous,Some(a.epoch),lastTimestamp))
         val receipt=IngestReceipt(open.requestId,a.sessionId,next,Jobs.switched(c,a.sessionId,next,target.profile))
         val stored=Wire.encode(IngestReceipt.codecJson,receipt).noSpaces
         Sql.exec(c,"INSERT INTO ch_ingest_receipts VALUES(?,?,?,?,?::jsonb)",owner,a.key,open.requestId,a.digest,stored)
         Sql.exec(c,"UPDATE ch_uploads SET phase='Committed',receipt=?::jsonb,terminal_at=clock_timestamp(),cleaned=true WHERE id=?",stored,a.id)
+        HeadDualWrite.install(heads,owner,a.sessionId,next,envelope,lastTimestamp)
         Right(receipt)
     }
   }

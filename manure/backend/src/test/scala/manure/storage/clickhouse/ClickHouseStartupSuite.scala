@@ -171,8 +171,8 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
         _ <- s.storage.binding.migrate() *> s.storage.binding.initialize(_ => ())
         after <- IO.blocking((tables(s),blocks(s).drop(1).map(_.map(_.takeWhile(_ != '/')))))
       yield
-        assertEquals(made,(Vector("control","incarnation","retrieval_chunks","retrieval_parked"),Vector(Vector("manure.layout/version","manure.store/identity"))))
-        assertEquals(after,(made._1,Vector(Vector("account.layout","manure.root","manure.store","retrieval.layout"),Vector("manure.store"))))
+        assertEquals(made,(Vector("control","incarnation","retrieval_chunks_v3","retrieval_parked_v3"),Vector(Vector("manure.layout/version","manure.store/identity"))))
+        assertEquals(after,(made._1,Vector(Vector("account.layout","manure.root","manure.store","retrieval.layout","retrieval.lex-rule"),Vector("manure.store"))))
     }.unsafeRunSync()
   }
 
@@ -263,7 +263,7 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
   // lease was given back, since the validation follows them either way (the second review's
   // startup-preparation-lease-not-pinned). A body of the exclusive lease runs under the lease's own monitor: whether
   // the thread of the unit holds it is asked at each statement of the preparations, whatever is validated afterwards.
-  test("what the start-up port adds to the unit of the binding runs inside the root lease: with the exclusive lease, the thread of the unit holds the lease when it reads the receipt, the layout of the accounts and the layout of the index, and has given it back when the unit's block is sent") {
+  test("what the start-up port adds to the unit of the binding runs inside the root lease: with the exclusive lease, the thread of the unit holds the lease when it reads the receipt, the account layout, the lexical rule and the queue layout, and has given it back when the unit's block is sent") {
     val lease = new AtomicReference[AnyRef](null)
     val sent = new CopyOnWriteArrayList[(String,Boolean)]
     /** The point reads of the unit by their kinds, and its block, each with whether its thread holds the lease. */
@@ -278,7 +278,8 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
         _ <- s.storage.binding.migrate()
         _ <- IO(lease.set(s.files.lease))
         _ <- s.storage.binding.initialize(_.adopt(s.own)).guarantee(IO(lease.set(null)))
-      yield assertEquals(sent.asScala.toList,List("manure.root" -> true,"account.layout" -> true,"retrieval.layout" -> true,"the block" -> false))
+      // The first queue-layout read rules out an unmarked old layout, the second is for queue initialization.
+      yield assertEquals(sent.asScala.toList,List("manure.root" -> true,"account.layout" -> true,"retrieval.lex-rule" -> true,"retrieval.layout" -> true,"retrieval.layout" -> true,"the block" -> false))
     }.unsafeRunSync()
   }
 
@@ -311,19 +312,20 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  test("an index whose jobs of the layout before the queue are more than the unit of the binding lays out is a store that another layout wrote: the unit is refused by the storage's own failure, store-layout-unknown, and neither the binding it adopted, nor a layout's row, nor a mark is written") {
-    serving.use { s =>
-      // The index's keys begin with its namespace in base64, and a unit lays out a page of 1 000 jobs. No build has
-      // written such rows for Manure: these are jobs, in no state the index writes, without the layout's row.
-      val namespace = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString("manure".getBytes("UTF-8"))
-      val jobs = Vector.tabulate(1000)(index => Row("retrieval.job",namespace + f"/$index%04d","{\"queue\":0}",Columns.empty))
+  test("an earlier index layout is refused as store-layout-unknown in pre-opening and in the binding unit, without any committed layout, binding, mark or adoption") {
+    val namespace = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString("manure".getBytes("UTF-8"))
+    val job = Row("retrieval.job",namespace + "/aXRlbQ","{}",Columns.empty)
+    val layout = Row("retrieval.layout",namespace,"2",Columns.empty)
+    List(List(job),List(job,layout)).traverse_ { earlier => serving.use { s =>
       for
-        _ <- s.storage.binding.migrate() *> s.store.own.write(view => jobs.foreach(view.put))
-        log <- IO.blocking(blocks(s).size)
+        _ <- s.storage.binding.migrate() *> s.store.own.write(view => earlier.foreach(view.put))
+        log <- IO.blocking(blocks(s))
+        preOpening <- failed(s.storage.search.adopted())
+        _ <- s.storage.search.opening(Some(reported(FirstDimension)))
         refused <- failed(s.storage.binding.initialize(_.adopt(s.own)))
-        after <- (IO.blocking(blocks(s).size),s.storage.binding.observe()).tupled
+        after <- (IO.blocking(blocks(s)),s.storage.binding.observe(),s.store.manifests).tupled
       yield
-        assertEquals(refused,StoreRefusal(StoreRefusal.Reason.OtherLayout))
-        assertEquals((refused.getMessage,after._1,after._2.binding),("store-layout-unknown",log,None))
-    }.unsafeRunSync()
+        assertEquals((preOpening,refused),(StoreRefusal(StoreRefusal.Reason.OtherLayout),StoreRefusal(StoreRefusal.Reason.OtherLayout)))
+        assertEquals((refused.getMessage,after._1,after._2.binding,after._3),("store-layout-unknown",log,None,Nil))
+    }}.unsafeRunSync()
   }

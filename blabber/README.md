@@ -126,6 +126,17 @@ in {
   past their retention.
 - **Upgrade to the release whose account tables gain three columns** (`shared/service-auth/README.md`, "A first start of this release on a database"): make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again; the previous
   release keeps starting and serving on the database afterwards.
+- **PostgreSQL retrieval upgrade (v6).** Stop old readers and workers and take a tested pre-upgrade restore point,
+  subject to message retention. The first `migrate` (or `serve`'s layout step) rebuilds the `blabber` lexical
+  namespace before serving, logs the result, and resumes if interrupted. It does not embed or replace vectors and
+  publications. Lexical and hybrid results change. An owned-server rehearsal with the legacy HNSW index took 9.699 s for 10,000 chunks
+  (1,031/s) and 81.273 s for 100,000 (1,230/s), excluding DDL and normal startup.
+  Allow for the migration process timeout. Restarting resumes committed progress, but a PostgreSQL timeout within
+  the same batch can recur. An old executable can only
+  search still-retained legacy `tsvector` and parked token values; the new binary no longer writes those columns,
+  and old chunk writes fail the v6 constraints. Roll back by restoring the pre-upgrade database and replaying any
+  later authoritative writes under the old layout, or with a separately rehearsed old-layout rebuild. See the
+  [adapter runbook](../shared/retrieval-postgres/README.md#offline-upgrade-from-v1v5).
 - **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
   stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
   interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` (`application/json` whatever
@@ -230,7 +241,12 @@ the account library's fingerprints, browser sessions, tokens, imperative account
 preferences. ClickHouse read-back also checks the membership and typed message columns used by authorization and
 pull delivery. The command compares the latest adopted manifest and the participant ID allocation watermark. The
 recording times of declared IDs are not carried: product code only uses their installed/removed state. Previous
-model adoptions and model telemetry are not carried.
+model adoptions and model telemetry are not carried. The target installs its lexical rule (`pony_retrieval_lex_rules`)
+when it rebuilds search from retained messages on first `serve`. `pony_retrieval_enabled_accounts`,
+`pony_retrieval_memberships`, `pony_retrieval_source_admission` and `pony_retrieval_extra_attributes` contain no
+Blabber data: it uses chat audiences and indexing preferences, with one value per projected attribute key. It does
+not write staged-version rows. Preflight requires the adapter's tables and views; at retirement the join views
+remain non-updatable and writes through the updatable views meet the retirement triggers on their base tables.
 
 Only after successful read-back does the command retire PostgreSQL, rechecking the exported content while writes
 are excluded. A pull that committed since the snapshot is included in that final check; if it changed the carried
@@ -265,11 +281,9 @@ memory, and `retrieval.embedding` (declared or reported) works as on every store
 manifest in the shared in-memory ledger, and the process's worker embeds through the shared in-memory index. What it is
 not: durable, shared between processes, or bounded (no store limit and no admission). Its units are serialized in the
 process by one lock, the worker's and the searches' included, so a unit waits for the unit that holds the lock; that is
-no database lock wait: nothing waits for a transaction's row locks, and no unit fails by the store itself. Its limits in
-the contract suites: the index start contract runs on it for three of its eleven cases; the eight that need an
-inspection of the store and an injected profile refusal are not registered on it, split off as a follow-up unit after
-the branch that rewrites the shared in-memory index is merged. The models' readings
-are not kept, so there is no Models view (the start says so). A configuration
+no database lock wait: nothing waits for a transaction's row locks, and no unit fails by the store itself.
+All eleven cases of the index start contract run on it. The models' readings are not kept, so there is no Models
+view (the start says so). A configuration
 without `storage` is a PostgreSQL configuration, as every configuration was before the key existed. Credential files
 are named by absolute paths. A refusal names the member, never its value.
 
@@ -1119,6 +1133,10 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 
 So `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
 message="database-wait-timeout"` is this store's `… code=jdbc-08001 error=JdbcFailure message="database-wait-timeout"`.
+
+An earlier index layout or a missing or incompatible lexical rule binding in a nonempty index is refused;
+`migrate` does not convert it. Rebuild the index from authoritative projections.
+
 No line carries the URL, a name, a password or a text of the server. Account rows and an index of another layout are
 refused by the shared adapters with failures of their own (`AccountFailure`, `RetrievalError`), which this start
 names on the ClickHouse branch alone, as Haystack's start names them `code=config`; before, they ended
@@ -1160,8 +1178,8 @@ kills and starts the suites' server under a serving process, unless it says othe
 With `storage: clickhouse`, the serving writer runs one collection pass ten minutes after it starts serving and ten
 minutes after each pass ends. Ten minutes is the normal slot horizon: eligible versions wait at most one more
 interval if passes keep up, without running a mutation for every write. The pass removes superseded versions, old
-tombstones and headers in `control`, and old stages that no remaining row names from `retrieval_chunks`,
-`retrieval_parked` and every `retrieval_vectors_<dimensions>` table in the database, including old dimensions.
+tombstones and headers in `control`, and old stages that no remaining row names from `retrieval_chunks_v3`,
+`retrieval_parked_v3` and every `retrieval_vectors_<dimensions>` table in the database, including old dimensions.
 The staging horizon is one hour; its safety margin makes stages eligible after two hours at the production bounds.
 Stages from engines that predate timestamped stage IDs are not collected. A pass does not erase live rows,
 logical history the application still keeps, backups or detached parts. Mutations rewrite whole parts; allow
@@ -1383,10 +1401,8 @@ counted nothing else; its ten rows of such bodies were 70 MiB.
   (`unit-too-long`) and is at most one block of 1 048 448 row versions and 256 MiB (`unit-too-large`). No request
   comes near either ("Costs" below). Retention deletes a part a unit and goes on in the next.
 - **A unit that only reads sees one state**, from its first call to its last, and waits for no writer.
-- **Search by words** is the retrieval adapter's rule on this store (`words-v1`: every word of the query, folded, no
-  stemming and no query syntax), where PostgreSQL has English stemming and the `websearch` syntax. A search costs
-  what its scope holds: a member of 512 rooms that hold half of a store of 100 000 messages waits six seconds
-  ("Search at a chat's size").
+- **Search by words** uses the shared lexical rule on this store and on PostgreSQL. The six-second measurement for
+  a member of 512 rooms in a store of 100 000 messages ("Search at a chat's size") predates this rule.
 - **A start costs two units of work a room**, whatever changed, and a staged `INSERT` for each message it projects
   ("Search at a chat's size"): 2.5 minutes for 100 000 messages in 1 024 rooms where nothing changed, 65 minutes
   where every message is projected.
@@ -1484,12 +1500,11 @@ so a page of messages is 256 rows; an index without a profile and account-contro
 The counts and times of this section were measured before the engine checked the floor of collection in every read
 and recorded a stage floor, and were not measured again. On this engine a start's statement over the messages'
 columns, which its first unit sends, is followed by the engine's statement that reads the recorded floor: one
-statement more a start (9 278 where the table below says 9 277), and a poll of the worker that finds nothing due is
-three statements where it was two (`ClickHouseSearchSuite` holds both lists). A source that is put gains that
-statement after the index's statement over the owners' preferences, and a unit that records the stage of a
-source's chunks, whose age passes, reads the engine's own row, as a post does ("An attach" above): a source
-that the figures
-below count at five statements is six, with one more for its unit
+statement more a start (9 278 where the table below says 9 277, before the rule binding checks). A worker poll
+that finds nothing due now sends four: the opening read, the rule binding, the queue query and the floor check.
+A source that is put gains the floor check after the index's statement over the owners' preferences, and a unit
+that records a stage reads the engine's stage floor, as a post does ("An attach" above). A source the figures
+below count at five statements costs seven with the floor check and the rule binding, with one more for its unit
 (`shared/clickhouse-runtime/README.md`, "Collection").
 
 *The projection at a start.* `SearchService.reproject` gives the store a batch's projections in one call
@@ -1501,8 +1516,9 @@ below count at five statements is six, with one more for its unit
 | that projects every message (the first after a migration; another `maxChunkBytes` or embedding space) | 3 872 s, 38.7 ms a message (load 52 before, 50 after) | 2 266, of which 1 240 commit a block; 100 000 staged `INSERT`s, one a message | 0.6 s at the median (most rooms are small), 6.8 s for nine in ten, 21.7 s at the most (256 messages) |
 | that changes nothing | 149 s (load 50 before, 51 after) | 2 266; 9 277 statements, no block, no staged `INSERT` | 68 ms at the median, 96 for nine in ten, 198 at the most |
 
-- **A batch that changes nothing is five statements and no block**: the unit's opening read, the room with its
-  participants, one range of the batch's 256 messages, and the index's two ranges. Where the limits make a page of
+- **A batch that changes nothing is six statements and no block**: the unit's opening read, the room with its
+  participants, one range of the batch's 256 messages, the rule binding and the index's two ranges. The
+  older counts above predate the rule binding check. Where the limits make a page of
   messages smaller than a batch, the batch is read in several ranges (32 at the largest limits, where a page is 8).
 - **A start costs two units a room, whatever the room holds**: the unit of a room's last batch is followed by one
   that finds no more (three statements). Of the 149 s about 135 are the 1 024 rooms' two units each; the same
@@ -1546,15 +1562,15 @@ queries with the prefixes and the same thirty without them (a test store takes t
 
 *Retention's part.* A call of `expire` deletes at most a part of the room's due messages, each with its request row
 and its `blabber.due` row, purges their sources in one call of the index (`purgeAll`), and then deletes participants
-that left where the part has room. **What a part costs follows what its sources hold.** It is nine statements
+that left where the part has room. **What a part costs follows what its sources hold.** It is ten statements
 where they hold no more rows of a kind than one range of the index reads, a thousand: the unit's opening read, the
-room with its participants, a range of `blabber.due`, the index's four ranges (the sources, their jobs, their
-publications, the rows of accepted vectors), the block and its read-back. With a profile a source keeps a row of
+room with its participants, a range of `blabber.due`, the rule binding, the index's four ranges (the sources,
+their jobs, their publications, the rows of accepted vectors), the block and its read-back. With a profile a source keeps a row of
 accepted vectors for each batch of `retrieval.batchSize` chunks the worker accepted; the part's unit reads those
 rows a thousand a range and deletes each: one statement more for each further thousand, and a row version each in
 the unit's block. A part's size is `StoreShape.expiryPart`, 256 messages in production, chosen by this measurement of
 a part's unit over messages of twenty words (one chunk and one row of accepted vectors each) in rooms of 64, 256 and
-1 024 messages (load 43 to 47; medians of 8, 4 and 4 parts, with the least and the most):
+1 024 messages, before the rule binding check (load 43 to 47; medians of 8, 4 and 4 parts, with the least and the most):
 
 | A part of | Where each message has a job, an accepted vector and a publication (an index with a profile; embedded by the worker through a scripted endpoint) | An index without a profile |
 |---|---|---|
@@ -2092,7 +2108,7 @@ message searchable from the commit that stores it and not before; a store withou
 nothing; a scope that changes while a page is read; the configuration's answer off in every mode with its retention,
 and the answer turned off between two starts; the order of equal scores by meaning (F5); a start that refuses a
 message the chunk size cannot project (F10); hidden sources beyond the ranking window (U13-01, U13-07); the two
-admissions of the endpoint (U13-02); one chunk beyond the library's bound (U13-06). Of
+admissions of the endpoint (U13-02). Of
 `PostgresIndexingPreferenceSuite`: a pause after the embedding keeps every row and a resume sends nothing again;
 nobody finds a paused account's messages as a party or an administrator either; a request waiting at the change is
 not sent and an answer arriving after it is neither accepted nor published; no answer differs for a hidden message.
@@ -2102,8 +2118,11 @@ units, a preference that parks and frees a job, a message that expires while its
 what the index holds otherwise.
 
 **The start of the index with an embedding endpoint** ("Search", "The identity of the embedding service") is one
-contract, `IndexStartContract`, with a class for each durable store: `PostgresIndexStartSuite` (the PostgreSQL lane)
-and `ClickHouseIndexStartSuite` (the ClickHouse lane). Its cases run the code `Main` starts with (`IndexStart`: the
+contract, `IndexStartContract`, with eleven cases on each store: `MemoryIndexStartSuite` and
+`PostgresIndexStartSuite` in the JVM lane, `MongoIndexStartSuite` in the MongoDB lane, and
+`ClickHouseIndexStartSuite` in the ClickHouse lane. The in-memory leg reads a snapshot of the jobs and publications;
+it has no stored profile registration or incompatible layout, so the test opening provokes the profile refusal
+inside the real ledger unit. Its cases run the code `Main` starts with (`IndexStart`: the
 store's record of manifests, the shared embedding service over HTTP, the storage it builds, the worker and the query
 client it makes) against a controlled embedding service on a loopback port (`support.ManifestServer`), which reports
 the manifest a case gives it, embeds in that manifest's dimensions and stamps its answers; a case is a store and one
@@ -2180,9 +2199,13 @@ nix develop .#backend --command blabber/scripts/test-postgres.sh
 ```
 
 `domain.OutlookRuleSuite` is the table of ruling R25 over `Outlook.of`, every row and the precedence between rows.
-Search: `application.SearchContract` (both stores, by words; the in-memory store's index is the library's own
-`MemoryRetrieval`, which every chat unit of that store writes as one unit of it) holds the visibility table (every
-kind of caller against every kind of message, direct messages in an archived room included, with the service's
+Search: `application.SearchContract` runs on memory, PostgreSQL, MongoDB and ClickHouse. The batching pull suite
+also registers it, using the plain memory fixture for the cases that open a profiled store. The contract covers the
+query's room id-prefix hints and their role in delivery checks, a profiled index's refusal of a source with one chunk
+beyond the library's bound (U13-06), and startup reprojection when indexing switches from off to on with an
+embedding profile. The configuration and chunking sides of U13-06 stay in `ConfigSuite` and
+`retrieval.ProjectionSuite`, which need no store. Whether the index prunes out-of-prefix rows is store-specific:
+`storage.clickhouse.ClickHouseSearchSuite` checks ClickHouse's pruning for a narrowed hint. The contract also holds the visibility table (every kind of caller against every kind of message, direct messages in an archived room included, with the service's
 `othersDirect` setting on and off, `total` and `pending` included), the comparison of every answer a non-party gets with
 and without a direct message between others, the order of the refusals (R38), the scope limit, paging, expiry and
 retention, a rolled-back post, the configured answer off, blankness and NUL (R37), the units of work of a start and the one call
@@ -2200,10 +2223,10 @@ the worker's back-off on the service's clock, a server without an endpoint, the 
 document slot held on a scripted transport, the configured answer off (nobody finds or counts, nothing sent, and off
 after an earlier run that indexed), equal scores of Semantic and Hybrid across a digit boundary (F5), a start refused by a retained
 message the configured chunk size cannot project (F10), the recheck of the caller after the query's wait, the fixed `unavailable` texts, commits during the query's embedding and between the scope's
-reads, the projection at start and the schema's installation by a role without superuser rights. A service clock that
+reads, and the schema's installation by a role without superuser rights. A service clock that
 drives the worker starts at the time of the run (the library judges a claim's expiry by the real clock). One
-behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
-in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
+behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against all four stores,
+with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
 two admissions); the refusal of a row that breaks an invariant by itself is asked of every store through the port
 (`ChatStoreContract`: every such departure that a primitive can ask for, each refused and nothing of its unit kept) and of the shared checks

@@ -80,9 +80,12 @@ object IndexingPreferenceSql {
     s"""COALESCE((SELECT sum(indexing_pref.epoch) FROM $table AS indexing_pref
       WHERE indexing_pref.service='${service.key}' AND indexing_pref.owner_key=ANY(($ownerKeysSql))),0)::bigint"""
 
+  private def lockArguments(service: IndexingService, key: String): List[SqlValue] =
+    List(text(s"${service.key}:$key"), SqlValue.BigInt(ownerLockSeed))
+
   private def lockKey(c: Connection, service: IndexingService, key: String, shared: Boolean): Unit = {
     val function = if (shared) "pg_advisory_xact_lock_shared" else "pg_advisory_xact_lock"
-    update(c, s"SELECT $function(hashtextextended(?,?))", text(s"${service.key}:$key"), SqlValue.BigInt(ownerLockSeed))
+    update(c, s"SELECT $function(hashtextextended(?,?))", lockArguments(service,key)*)
     ()
   }
 
@@ -92,6 +95,14 @@ object IndexingPreferenceSql {
   def lockRead(c: Connection, service: IndexingService, ownerKeys: Iterable[String]): Unit = {
     requireTransaction(c)
     ownerKeys.iterator.toVector.distinct.sorted.foreach(key => lockKey(c, service, key, shared = true))
+  }
+
+  /** Non-waiting `lockRead`. On false, earlier keys stay held until the transaction ends. */
+  def tryLockRead(c: Connection, service: IndexingService, ownerKeys: Iterable[String]): Boolean = {
+    requireTransaction(c)
+    ownerKeys.iterator.toVector.distinct.sorted.forall { key =>
+      query(c, "SELECT pg_try_advisory_xact_lock_shared(hashtextextended(?,?))", lockArguments(service,key)*)(_.getBoolean(1)).head
+    }
   }
 
   def store(c: Connection, service: IndexingService, policy: IndexingPolicy): IndexingPreferences = new IndexingPreferences {

@@ -22,6 +22,12 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
       case SpaceForm.Piece => MemoryVectorForm.Piece
       case SpaceForm.Text => MemoryVectorForm.Text
     }) {
+  private var manifestPiecesLimit: Option[Int] = None
+  override protected def piecesCountLimit: Int = manifestPiecesLimit.getOrElse(super.piecesCountLimit)
+  def withManifestPiecesLimit[A](limit: Int)(work: => A): A = {
+    manifestPiecesLimit=Some(limit)
+    try work finally manifestPiecesLimit=None
+  }
   /** The description rows a metadata-only fixture plants, with no raw or passage payload. */
   def plantHead(id: UUID,owner: String,rows: List[(Int,IngestRequest)],tombstone: Boolean): Unit = locked {
     rows.foreach { case (revision,request) => revisions((id,revision))=request }

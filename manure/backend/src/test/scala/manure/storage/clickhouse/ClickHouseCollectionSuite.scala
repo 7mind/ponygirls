@@ -23,7 +23,8 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
   private val File = "collected.bin"
   private val Horizon = 4.seconds
   private val Chunk = 256 * 1024
-  private val Chunks = "retrieval_chunks"
+  private val Chunks = "retrieval_chunks_v3"
+  private val Parked = "retrieval_parked_v3"
   private val ByteTable = "manure_payload_bytes"
 
   private def configuration(deployment: Deployment,endpoint: Endpoint,inStore: Boolean): IO[Settings] =
@@ -414,7 +415,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
   test("standalone collection refuses absent and incompatible staged tables without writing collection rows") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
-      val parked = "retrieval_parked"
+      val parked = Parked
       def control = IO.blocking {
         db.rows(s"SELECT toJSONString(tuple(*)) AS row FROM control WHERE kind NOT IN ('commit','${ClickHousePayloadLease.Kind}') " +
           "ORDER BY seq, kind, key").map(_.text("row"))
@@ -447,7 +448,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
 
   private def retiredCollector(db: TestDatabase,retired: StagedTable): Resource[IO,String] =
     val user = db.name + "_collector"
-    val ordinary = List(Chunks,"retrieval_parked",ByteTable)
+    val ordinary = List(Chunks,Parked,ByteTable)
     Resource.make(sql(db,s"CREATE USER $user HOST LOCAL").as(user))(_ => sql(db,s"DROP USER $user")).evalTap { who =>
       sql(db,retired.create) *>
         sql(db,s"GRANT SHOW TABLES, ALTER DELETE ON ${db.name}.* TO $who") *>
@@ -657,7 +658,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
           // Equivalent to a crash after arming a pass but before any deletion. No delete is needed on the empty table.
           holder.lease.beginPass(List(retired.name))
         }
-        _ <- List("control","incarnation",Chunks,"retrieval_parked",ByteTable).traverse_ { name =>
+        _ <- List("control","incarnation",Chunks,Parked,ByteTable).traverse_ { name =>
           sql(db,s"GRANT SELECT, INSERT, CREATE TABLE ON ${db.name}.$name TO $user")
         }
         _ <- sql(db,s"GRANT TABLE ENGINE ON Join, TABLE ENGINE ON MergeTree TO $user")
@@ -839,7 +840,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
       val restricted = db.name + "_writer"
       val user = Resource.make(IO.blocking(db.command(s"CREATE USER $restricted HOST LOCAL")))(_ =>
         IO.blocking(db.command(s"DROP USER $restricted")))
-      val tables = List("control",Chunks,"retrieval_parked")
+      val tables = List("control",Chunks,Parked)
       val grants = tables.map(table => s"ALTER DELETE ON ${db.name}.$table") :+ "SELECT ON system.mutations"
       val line = "manure failure stage=collect-store code=collection-not-permitted error=CollectionNotPermitted message=\"missing " +
         grants.mkString(", ") + "; deleted data stays until the missing privileges are granted\""
@@ -950,7 +951,15 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
                 table <- fixture.read(ponygirls.retrieval.clickhouse.CollectionTables.in(_,ClickHouseStorage.Namespace).find(_.name == Chunks).get)
                 abandoned <- fixture.staging { stages =>
                   val stage = stages.open(table,"manure",marker)
-                  stage.insert(List(StagedRow(0,List("id",marker,"",marker).map(StagedValue.Text(_)))))
+                  stage.insert(List(StagedRow(0, table.columns.map {
+                // One value a column of the adapter's table as it is declared here: the fixture follows its layout.
+                case StagedColumn.Text("chunk_id") => StagedValue.Text("id")
+                case StagedColumn.Text("body") => StagedValue.Text(marker)
+                case StagedColumn.Text(_) | StagedColumn.SearchableText(_) => StagedValue.Text("")
+                case StagedColumn.Texts(_, _) => StagedValue.Texts(Vector.empty)
+                case StagedColumn.Wholes(_) => StagedValue.Wholes(Vector.empty)
+                case StagedColumn.Vector(_, dimension) => StagedValue.Vector(Vector.fill(dimension)(0f))
+              })))
                   stageAge(stage.id)
                 }
                 _ <- fixture.write(_.put(Engines.row(kind,"replace","old")))

@@ -23,9 +23,9 @@ class RetrievalCoreTest extends munit.FunSuite {
     intercept[RetrievalError](Vectors.dimensions(4001))
   }
   test("BA: RRF k60 deterministic ties and entity best chunk grouping") {
-    val c=List(Fusion.Candidate("b","one",2,0.2),Fusion.Candidate("a","one",2,0.2),Fusion.Candidate("z","two",0,0.0))
+    val c=List(Fusion.Candidate("one",1,2L,0.2),Fusion.Candidate("one",0,2L,0.2),Fusion.Candidate("two",0,0L,0.0))
     val result=Fusion.rank(c,RetrievalMode.Hybrid)
-    assertEquals(result.map(_.candidate.id),List("a","z"))
+    assertEquals(result.map(_.candidate.key),List(("one",0),("two",0)))
     assertEqualsDouble(result.head.score,1.0/61+1.0/62,1e-12)
     assertEquals(Fusion.rank(c.reverse,RetrievalMode.Hybrid),result)
   }
@@ -47,6 +47,22 @@ class RetrievalCoreTest extends munit.FunSuite {
     assertEquals(Principals.of(Set("a","b")),Principals.of(Set("b","a")))
     assertEquals(Principals.of(Set("a","b")).hashCode,Principals.of(Set("b","a")).hashCode)
     assertNotEquals(Principals.one("a"),Principals.one("b"))
+  }
+  test("T2: reader admission discards principals without producing an invalid Principals value") {
+    val original=Principals.one("legacy")
+    val changed=Principals.one("changed")
+    val q: RetrievalQuery=RetrievalQuery(principals=original,text="",mode=RetrievalMode.Lexical,
+      filters=Vector.empty,includeArchived=false,offset=0,limit=1,now=EpochSeconds(BigDecimal(0)))
+    assertEquals(q,new RetrievalQuery(principals=original,text="",mode=RetrievalMode.Lexical,
+      filters=Vector.empty,includeArchived=false,offset=0,limit=1,now=EpochSeconds(BigDecimal(0))))
+    assertEquals(q.principals,original)
+    assertEquals(q.copy(principals=changed).admission,changed)
+    val reader=q.withReader("reader")
+    val expected=SourceAdmission.Reader("reader")
+    assertEquals(reader.admission,expected)
+    assertEquals(reader.copy(limit=2).scope.admission,expected)
+    assertEquals(intercept[RetrievalError](reader.principals).code,"invalid")
+    assertEquals(intercept[RetrievalError](reader.copy(principals=changed)).code,"invalid")
   }
   test("BA: a query's id prefixes are a non-empty set of non-empty texts, at most 512, one for each room of the largest query; a source lies under them when its id begins with one, and a query gives none unless it names some") {
     assertEquals(IdPrefixes.Max,512)

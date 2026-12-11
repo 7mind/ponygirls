@@ -1,6 +1,7 @@
 package chronicle.storage.memory
 
 import chronicle.*
+import chronicle.AccountAdmission.Fact
 
 import chronicle.api.{GroupsResult,MassRetryPlan,MassRetryResult,ReindexStatusResult,Result,RetryFailedPlan,RetryFailedResult}
 import java.nio.file.Files
@@ -114,7 +115,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def login(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.login) }
     def credential(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.credential) }
   }
-  private class Writing extends Reading with AccountUnit {
+  private class Writing(preferenceWritten: () => Unit,fact: Fact => Unit) extends Reading with AccountUnit {
     /** Whether an activation of this unit was refused: such a refusal ends the unit, whatever its work then does. */
     var refused=false
     /** The first failure that is remembered of those by which a step of this unit ended and which no step took as
@@ -122,7 +123,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       * the unit has failed by it. None in a unit that attempts no step. */
     def unnamed: Option[Throwable] = None
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
-    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => archive.indexingPreferences,() => live())
+    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => archive.indexingPreferences,() => live(),preferenceWritten)
     override def accounts: AccountStore = { live(); store }
     // One unit at a time: a shared row, a taken row and the mutex have nothing to take.
     def shared(user: String): Boolean = enabled(user)
@@ -134,14 +135,22 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       if(users.contains(user) || users.exists(_._2.login==login)) { refused=true; end(); throw AccountFailure("username-unavailable") }
       users(user)=User(login,true,credential)
       archive.targeted(user)
+      fact(Fact.Enabled(user,true))
     }
-    def updated(user: String,credential: String,enabled: Boolean): Boolean = { live(); users.get(user).fold(false) { known => changed(user,known.copy(credential=credential,enabled=enabled)); true } }
+    def updated(user: String,credential: String,enabled: Boolean): Boolean = {
+      live()
+      users.get(user).exists { known =>
+        changed(user,known.copy(credential=credential,enabled=enabled))
+        if(known.enabled!=enabled) fact(Fact.Enabled(user,enabled))
+        true
+      }
+    }
     def retained(name: String): Boolean = { live(); users.exists((id,row) => ImperativePolicy.fold(id)==name || ImperativePolicy.fold(row.login)==name) }
   }
   /** The unit of one owner's mutations ([[OwnerUnit]]): the account unit with the owner's part, over the archive's
     * rows of receipts, groups and invitations and its operations on the owner's jobs and sources. Every member asks
     * first whether the unit has ended, as the account unit's do. */
-  private final class Owning(owner: String) extends Writing with OwnerUnit {
+  private final class Owning(owner: String,pending: PiecesPurge.Pending) extends Writing(() => (),pending.add) with OwnerUnit {
     private def owned: MemoryOwnerRows = { live(); archive.owned }
     def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted = owned.receipt(owner,request) match {
       case Some(stored) => OwnerMutations.bound(stored.digest,digest); Receipted(stored.answered,true,stored.token)
@@ -168,7 +177,11 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       live()
       steps+=1
       val depth=steps
-      val outcome=try Right(archive.atomic(rows.unit(step))) catch { case failure: Throwable => Left(failure) }
+      val checkpoint=pending.checkpoint
+      val outcome=try Right(archive.atomic(rows.unit(step))) catch { case failure: Throwable =>
+        pending.rollback(checkpoint)
+        Left(failure)
+      }
       steps-=1
       outcome match {
         case Right(answer) => closed(depth,None,false); answer
@@ -194,7 +207,10 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       if(remembered.exists(_._2==0)) end()
     }
     def memberships(user: String): Int = owned.memberships(user)
-    def created(group: UUID,name: String): Unit = owned.create(group,owner,name)
+    def created(group: UUID,name: String): Unit = {
+      owned.create(group,owner,name)
+      pending.add(Fact.Membership(owner,group,true))
+    }
     // One unit at a time: a group and an invitation that a unit takes have nothing to take.
     def held(group: UUID): Boolean = owns(group)
     def owns(group: UUID): Boolean = owned.owner(group).contains(owner)
@@ -202,29 +218,44 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def invitations(group: UUID): Int = owned.invitationsTo(group)
     def invited(invitation: UUID,group: UUID,target: String): Unit = owned.invite(invitation,group,target)
     def invitation(invitation: UUID): Option[UUID] = owned.invitation(invitation,owner)
-    def accepted(invitation: UUID,group: UUID): Unit = owned.accept(invitation,group,owner)
-    def removed(group: UUID,user: String): Unit = owned.remove(group,user)
-    def deleted(group: UUID): Unit = owned.delete(group)
+    def accepted(invitation: UUID,group: UUID): Unit = {
+      if(owned.accept(invitation,group,owner)) pending.add(Fact.Membership(owner,group,true))
+    }
+    def removed(group: UUID,user: String): Unit = {
+      if(owned.remove(group,user)) pending.add(Fact.Membership(user,group,false))
+    }
+    def deleted(group: UUID): Unit = owned.delete(group).foreach(user => pending.add(Fact.Membership(user,group,false)))
     def retryJob(job: UUID): Unit = { live(); archive.retryJob(owner,job) }
     def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = { live(); archive.retryFailed(owner,request,targetProfile,selectionHash,confirm) }
     def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult = { live(); archive.massRetry(owner,request,targetProfile,selectionHash,confirm) }
     def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = { live(); archive.reindex(owner,request,targetProfile,selectionHash,confirm) }
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = { live(); archive.profileSwitch(owner,request) }
-    def purge(source: UUID): Boolean = { live(); archive.purge(owner,source) }
+    def purge(source: UUID): Boolean = {
+      live()
+      archive.purge(owner,source) && { pending.purge(source); true }
+    }
   }
   /** The account library saves its rows inside the same archive unit. */
-  private def unit[U <: Writing,A](view: U)(work: U => A): A =
-    try archive.atomic(rows.unit {
+  private def keeping[A](work: => A): A = archive.atomic(rows.unit(work))
+  private def complete[U <: Writing,A](view: U)(work: U => A): A =
+    try {
       val answer=work(view)
       view.unnamed.foreach(failure => throw failure)
       if(view.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept))
       answer
-    }) finally view.end()
-  def write[A](work: AccountUnit => A): A = writing(unit(new Writing)(work))
+    } finally view.end()
+  private def serving[A](work: PiecesPurge.Pending => A): A = AccountAdmission.boundary {
+    writing(keeping(archive.writeOwner(work)))
+  }
+  def write[A](work: AccountUnit => A): A = serving(pending => complete(new Writing(() => (),pending.add))(work))
+  /** Open the joined scope inside both undo scopes, and check/close the account view before the joined scope exits. */
+  private[memory] def joined[S,A](scope: (S => A) => A)(refresh: S => Unit,fact: (S,Fact) => Unit)(work: (AccountUnit,S) => A): A = writing {
+    keeping(scope(state => complete(new Writing(() => refresh(state),value => fact(state,value)))(view => work(view,state))))
+  }
   def read[A](work: AccountReading => A): A = reading { val view=new Reading; try work(view) finally view.end() }
 
   // OwnerMutations: a unit of an owner's mutations, and the units that only read beside them.
-  def mutate[A](owner: String)(work: OwnerUnit => A): A = writing(unit(new Owning(owner)) { view => view.mutex(owner); work(view) })
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = serving(pending => complete(new Owning(owner,pending)) { view => view.mutex(owner); work(view) })
   /** A unit that only reads in which the caller's credential is judged first, by the unit's reading of the accounts. */
   private def judging[A](judged: AccountReading => Unit)(read: => A): A = reading { val view=new Reading; try { judged(view); read } finally view.end() }
   def groups(user: String): GroupsResult = reading(archive.owned.listed(user))
@@ -290,6 +321,7 @@ object MemoryAccountUnits {
     def users: mutable.LinkedHashMap[String,User]
     /** A write unit over the archive's state; a throw restores the state at its entry. */
     def atomic[A](work: => A): A
+    private[memory] def writeOwner[A](work: PiecesPurge.Pending => A): A
     /** A change of the security epoch's list took effect. */
     def secured(): Unit
     def indexingPreferences: IndexingPreferences
@@ -329,7 +361,7 @@ object MemoryAccountUnits {
     * passes on to the store over the rows, but for the owners' indexing preferences, which this archive keeps itself
     * and not in the library's rows. The sessions it gives ask the same. The imperative core it gives is the library's
     * own object and asks nothing itself: it reaches the unit through the sessions it is given. */
-  private final class UnitStore(store: AccountStore,chronicleIndexing: () => IndexingPreferences,asked: () => Unit) extends AccountStore {
+  private final class UnitStore(store: AccountStore,chronicleIndexing: () => IndexingPreferences,asked: () => Unit,preferenceWritten: () => Unit) extends AccountStore {
     def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = { asked(); store.directory(settings,declared) }
     def activeImperativeUsers(): Int = { asked(); store.activeImperativeUsers() }
     def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = { asked(); store.browser(users,secret) }
@@ -355,8 +387,8 @@ object MemoryAccountUnits {
       new IndexingPreferences {
         def lock(owner: String): Unit = { asked(); preferences.lock(owner) }
         def get(owner: String): IndexingPreference = { asked(); preferences.get(owner) }
-        def setChoice(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); preferences.setChoice(owner,choice) }
-        def setOverride(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); preferences.setOverride(owner,choice) }
+        def setChoice(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); val value=preferences.setChoice(owner,choice); preferenceWritten(); value }
+        def setOverride(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); val value=preferences.setOverride(owner,choice); preferenceWritten(); value }
       }
     }
     override def install(imperativeAccountsOn: Boolean,declared: DeclaredDirectory,users: Vector[AccountUser],managed: Option[Vector[ManagedToken]]): Unit = { asked(); store.install(imperativeAccountsOn,declared,users,managed) }

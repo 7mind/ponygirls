@@ -82,7 +82,7 @@ final class MongoMainSuite extends munit.FunSuite {
     }
   }
 
-  fixture.test("migrate-store selects MongoDB, retires PostgreSQL, and serves the transferred chat") { case (dir, db) =>
+  fixture.test("migrate-store to MongoDB retires PostgreSQL and makes the transferred chat searchable by stem") { case (dir, db) =>
     TransferPostgres.source.use { _ => IO.blocking {
       val token = Credentials.token()
       val listen = port()
@@ -90,7 +90,7 @@ final class MongoMainSuite extends munit.FunSuite {
       val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity).mapObject(_.add("database", TransferPostgres.section))
       Files.writeString(Path.of(path), config.noSpaces)
       val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
-      val text = "moved from PostgreSQL to MongoDB"
+      val text = "moved from PostgreSQL to MongoDB under a clear sky"
       serving(dir, source) { _ =>
         assertEquals(post(listen, token, "attach", Wire.encode(api.AttachRequest.codecJson,
           api.AttachRequest(Room, Session, api.AgentInfo("tester", "localhost", "pi", "m1", "", ""), "main", "", api.Accept.Room, None))).statusCode(), 200)
@@ -107,6 +107,11 @@ final class MongoMainSuite extends munit.FunSuite {
         assertEquals(found.statusCode(), 200)
         val json = io.circe.parser.parse(found.body()).fold(throw _, identity)
         assertEquals(Wire.decode(api.HistoryResult.codecJson, json).messages.map(_.body), List(text))
+        val search = post(listen, token, "search", Wire.encode(api.SearchRequest.codecJson,
+          api.SearchRequest("skies", api.SearchMode.Lexical, Some(Room), None, None, false, false, 0, 10)))
+        assertEquals(search.statusCode(), 200)
+        val hits = io.circe.parser.parse(search.body()).fold(throw _, identity)
+        assertEquals(Wire.decode(api.SearchResult.codecJson, hits).hits.map(_.message.body), List(text))
       }
     }}.unsafeToFuture()
   }

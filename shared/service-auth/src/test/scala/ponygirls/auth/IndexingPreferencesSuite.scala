@@ -122,6 +122,32 @@ final class PostgresIndexingPreferencesSuite extends IndexingPreferencesContract
     }
   }
 
+  test("non-waiting shared guards stop at an exclusive owner and retain earlier keys") {
+    import IndexingPreferenceSql.*
+    val service = IndexingService.Chronicle
+    val owners = List.fill(3)(UUID.randomUUID().toString).sortBy(ownerKey)
+    val keys = owners.map(ownerKey)
+    def heldShared(c: Connection): Int = Using.resource(c.createStatement()) { p =>
+      Using.resource(p.executeQuery("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND mode='ShareLock'")) { r =>
+        assert(r.next()); r.getInt(1)
+      }
+    }
+    database { worker =>
+      Using.resource(connection()) { writer =>
+        store(writer, service, IndexingPolicy.defaults).lock(owners(1))
+        Using.resource(worker.createStatement())(_.execute("SET LOCAL lock_timeout='250ms'"))
+        assert(!tryLockRead(worker, service, keys.reverse ++ keys))
+        assertEquals(heldShared(worker), 1)
+        lockRead(writer, service, List(keys.head))
+        writer.rollback()
+        assert(tryLockRead(worker, service, keys))
+        assertEquals(heldShared(worker), 3)
+        worker.commit()
+        assertEquals(heldShared(worker), 0)
+      }
+    }
+  }
+
   // PostgreSQL only: a lock wait between connections (`lockRead`, shared, against a change), which one in-memory transaction at a time cannot have.
   test("a write waits for admitted work's DB transaction without holding up other owners") {
     import IndexingChoice.*

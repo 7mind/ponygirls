@@ -222,7 +222,7 @@ final class MongoPurgeTest extends munit.FunSuite {
         "windowDecision" -> (() => stale(storage.windowDecision(claim, key, false))),
         "publishedContent" -> (() => stale(storage.publishedContent(claim))),
         "discardCheckpoints" -> (() => stale(storage.discardCheckpoints(claim, stage, 0))))),
-      classOf[ArchiveLifecycle] -> (Set("activeImperativeAccounts", "imperativeAccountsSealedByAnotherKey"), List(
+      classOf[ArchiveLifecycle] -> (Set("activeImperativeAccounts", "imperativeAccountsSealedByAnotherKey", "requireApproximateSearch"), List(
         "start" -> (() => {
           storage.start(declaration, line => assertEquals(line, ArchiveLifecycle.startFillLine(0)))
           assertEquals(storage.reading(unit => JobDocs.read(unit, JobDocs.Unfinished)), Vector.empty)
@@ -271,7 +271,7 @@ final class MongoPurgeTest extends munit.FunSuite {
         "claimOrderJobs" -> (() => assertEquals(activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobPage, None)).page.total, 0L)))),
       classOf[ExpressionHintIndex] -> (Set.empty, List(
         "hints" -> (() => assertEquals(hints.hints(owner, hint).hints, Nil)))),
-      classOf[StorageMaintenance] -> (Set("pruneCandidates", "deletePurged", "sweepUploads", "tune", "retire"), List(
+      classOf[StorageMaintenance] -> (Set("pruneCandidates", "deletePurged", "sweepUploads", "tune", "retire", "collectIndex"), List(
         "sweepStaged" -> (() => {
           storage.maintenance.sweepStaged.unsafeRunSync()
           assertEquals(storage.reading(unit => StagedDocs.get(unit, claim.jobId, claim.runId)), Some(staging), "only deletePurged will erase this cursor")

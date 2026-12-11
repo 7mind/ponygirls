@@ -235,7 +235,7 @@ final class ProvisionedClickHouseTest extends munit.FunSuite with DerivationsOut
     import haystack.auth.MainFixtures.*
     import io.circe.Json
     val database = lane.endpoint.database
-    val grants = List("control", "retrieval_chunks", "retrieval_parked", "retrieval_vectors_3").map(table => s"ALTER DELETE ON $database.$table") :+
+    val grants = List("control", "retrieval_chunks_v3", "retrieval_parked_v3", "retrieval_vectors_3").map(table => s"ALTER DELETE ON $database.$table") :+
       "SELECT ON system.mutations"
     val line = "haystack failure stage=collect-store code=collection-not-permitted error=CollectionNotPermitted message=\"missing " +
       grants.mkString(", ") + "; deleted data stays until the missing privileges are granted\""

@@ -33,6 +33,7 @@ final class MongoEmbeddingMainTest extends EmbeddingMain("mongo") {
       val carriedAway="unknown database migration"
       def opened:IO[List[String]]=IO.blocking(MongoRetrieval.Collections.map(_._1).filterNot(name=>name==MongoRetrieval.Layouts||name==MongoRetrieval.Manifests)
         .flatMap(name=>db.rows(name).map(doc=>name+" "+doc.getString("_id").getValue)))
+      val lexicalSaid:List[String]=Nil
       val modelsViewSaid=List("haystack: "+Main.ModelsViewAbsent)
       val modelsViewUnasked=(404,"not-found")
       val readings:IO[Option[(Int,Map[String,Long])]]=IO.pure(None)
@@ -45,6 +46,7 @@ final class MongoRefusedProjectionStartTest extends RefusedProjectionStart("mong
     new Held {
       def selected(json:Json):Json=MongoMainConfig.selected(json,db)
       def storage(policy:ProjectionPolicy):Resource[IO,HaystackStorage]=Resource.pure(MongoStorage(store,policy,None,IndexingPolicy.defaults, "test-target"))
+      val lexicalOutput=""
     }
   }
 }

@@ -507,7 +507,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         IO.blocking(db.rows(s"SELECT count() AS n FROM $table WHERE $condition").head.whole("n"))
       def counts = (count("control", s"kind = '${BlabberKinds.Message}'"),
         count("control", s"kind = '${BlabberKinds.Message}' AND position(body, '$expired') > 0"),
-        count("retrieval_chunks", s"position(body, '$expired') > 0")).tupled
+        count("retrieval_chunks_v3", s"position(body, '$expired') > 0")).tupled
       val indexer = new MessageIndexer(Fixtures.Projection, PartBounds.Production)
       def posted(unit: ChatTransaction, sender: Participant, body: String, at: java.time.Instant): Unit = {
         val seq = append(unit, sender, body, body, at)
@@ -535,7 +535,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         assert(before._3 > 0, "the expired projection is still staged before its horizon")
         assertEquals(after, (1L, 0L, 0L))
         assertEquals((pass.ended, pass.unfinished, pass.floorAfter >= deleted), (Nil, Nil, true))
-        assertEquals(pass.staged.getOrElse("retrieval_chunks", 0L), before._3)
+        assertEquals(pass.staged.getOrElse("retrieval_chunks_v3", 0L), before._3)
       }
     })
   }

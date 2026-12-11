@@ -60,8 +60,10 @@ abstract class AuthorizedCandidateTest extends BackendSuite {
         assert(page.hits.forall(h => oracle.contains(h.id)),"unauthorized or filtered candidate leaked")
         assertEquals(page.total,page.hits.size.toLong)
         assert(page.total<=oracle.size.toLong)
-        if(mode==RetrievalMode.Lexical) assertEquals(page.total,oracle.size.toLong)
-        else {
+        if(mode==RetrievalMode.Lexical) {
+          assertEquals(page.total,oracle.size.toLong)
+          assertEquals(page.hits.map(_.score),List.fill(LexicalOnlyAuthorizedSources)(3.0)++List.fill(NearAuthorizedSources)(1.0))
+        } else {
           // Post-window ACL/filtering would lose the near authorized sources (semantic and hybrid) or the lexical-only
           // authorized sources (hybrid) behind the nearer, lexically stronger excluded ones.
           // Semantic is clipped to the window; hybrid also holds the lexical-only sources outside it.
@@ -73,8 +75,9 @@ abstract class AuthorizedCandidateTest extends BackendSuite {
         }
       }
     }
-    // The lexical path is exact, not the candidate-window total, even beyond the window.
-    val lexical=f.index.search(query(RetrievalMode.Lexical))
+    // The exact lexical total includes matches beyond both the page and the candidate window.
+    val lexical=f.index.search(query(RetrievalMode.Lexical).copy(limit=Window))
+    assertEquals(lexical.hits.size,Window)
     assertEquals(lexical.total,(FilteredSources+AuthorizedSources).toLong); assertEquals(lexical.countScope,CountScope.ExactMatches)
   }
 

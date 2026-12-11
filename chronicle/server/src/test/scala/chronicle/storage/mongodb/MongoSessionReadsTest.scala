@@ -162,10 +162,11 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
 
   test("a read charges before it fetches: the statements before a charge answer numbers and nothing of what the charge is for, in answers of some hundred bytes where the content is megabytes, and a refused charge is followed by no statement") { MongoFixture { fixture =>
     val storage = started(fixture)
-    // Three messages of 300 KiB each under an envelope (the request without messages and files) of 2 MiB of title.
-    val megabytes = 2 * 1024 * 1024
-    val original = request(List("one " * 75000, "two " * 75000, "three " * 50000))
-    val id = storage.ingest("a", original.copy(metadata = original.metadata.copy(title = "t" * megabytes))).sessionId
+    // Keep the megabytes in the page's message texts (1 MiB each); the description has a legal 8 KiB title.
+    val mebibyte = 1024 * 1024
+    val titleBytes = 8192
+    val original = request(List("one ", "two ", "six ").map(word => word * (mebibyte / word.length)))
+    val id = storage.ingest("a", original.copy(metadata = original.metadata.copy(title = "t" * titleBytes))).sessionId
     /** The statements of `read` under a budget that admits it, and of the same read under a budget that refuses its last charge. */
     def charged(read: ReadBudget => Any): (Vector[Sent], Vector[Sent]) = {
       val taken = new Charged
@@ -180,13 +181,13 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     assertEquals(refusedPage.map(_.named), frame ++ Vector("ch_revisions query", "ch_messages query"), "no value of a refused page is fetched")
     numbers(refusedPage, "the statements before a page's charge")
     assertEquals(page.map(_.named).filterNot(_ == "ch_message_pieces getmore"), refusedPage.map(_.named) ++ Vector("ch_messages query", "ch_message_pieces query") ++ last)
-    assert(page.filter(_.named.startsWith("ch_message_pieces")).map(_.bytes).sum > 900000, page.toString)
+    assert(page.filter(_.named.startsWith("ch_message_pieces")).map(_.bytes).sum > 3 * mebibyte, page.toString)
     // A description: the cost of the description, a number; then the envelope.
     val (description, refusedDescription) = charged(storage.readSession("a", id, None, _))
     assertEquals(refusedDescription.map(_.named), frame ++ Vector("ch_revisions query"), "no envelope of a refused description is fetched")
     numbers(refusedDescription, "the statements before a description's charge")
     assertEquals(description.map(_.named), refusedDescription.map(_.named) ++ Vector("ch_revisions query") ++ last)
-    assert(description(4).bytes > megabytes && description.patch(4, Nil, 1).map(_.bytes).sum < 4096, description.toString)
+    assert(description(4).bytes > titleBytes && description.patch(4, Nil, 1).map(_.bytes).sum < 4096, description.toString)
     // A status page: the pending purges, count and the costs of the page's jobs; then the jobs.
     val (status, refusedStatus) = charged(storage.statuses("a", 0, 100, _))
     assertEquals(refusedStatus.map(_.named), Vector("ch_users query", "ch_members query", "ponygirls_indexing_preferences query", "ch_purged_sources query", "ch_jobs aggregate", "ch_jobs query"), "no job of a refused page is fetched")
@@ -208,7 +209,7 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     List[(String, () => Any)](("session", () => storage.session("a", id)), ("readSession", () => storage.readSession("a", id, None)), ("readSession, a pinned view", () => storage.readSession("a", id, pinned))).foreach { (what, read) =>
       val statements = sent(fixture) { read(); () }
       assertEquals(statements.map(_.named), frame ++ Vector("ch_revisions query") ++ last, what)
-      assert(statements(3).bytes > megabytes && statements.patch(3, Nil, 1).map(_.bytes).sum < 4096, s"$what: $statements")
+      assert(statements(3).bytes > titleBytes && statements.patch(3, Nil, 1).map(_.bytes).sum < 4096, s"$what: $statements")
     }
   }}
 

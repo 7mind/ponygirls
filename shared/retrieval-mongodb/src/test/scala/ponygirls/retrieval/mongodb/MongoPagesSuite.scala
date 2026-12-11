@@ -64,7 +64,7 @@ final class MongoPagesSuite extends ServerSuite {
     val opened = new Opened(db, "cut", limits)
     // Characters of one, two, three and four bytes; each long text has a word of its own at its end.
     def long(last: String): String = "alpha я€😀 " * 700 + last
-    val projected = chunked("cut", Seq("alpha first", long("omega"), "alpha between", long("final"), "alpha last"))
+    val projected = chunked("cut", Seq("alpha first", long("omega"), "alpha middle", long("final"), "alpha last"))
     opened.index.put(projected)
     val head = opened.head("cut")
     assertEquals((head.count, head.starts.distinct, head.starts.sorted), (5, Vector(0, 1, 2, 3, 4), head.starts))
@@ -73,18 +73,18 @@ final class MongoPagesSuite extends ServerSuite {
     val pages = db.rows(MongoRetrieval.Chunks)
     assertEquals(pages.map(Stored(MongoRetrieval.Chunks, _).id).toSet, head.pages.toSet)
     pages.foreach(page => assert(Encoded.bytes(page) <= limits.pageBytes, Encoded.bytes(page)))
-    // The first page of a cut chunk has the chunk's fields and its words; the further ones a part of its text alone.
+    // The first page of a cut chunk has the chunk's fields and the few digest keys of this chunk.
     val pieces = head.pagesOf(1).map(key => Fields.documents(Stored(MongoRetrieval.Chunks, pages.find(Stored(MongoRetrieval.Chunks, _).id == key).get), "pieces"))
     assertEquals(pieces.map(_.size).distinct, Vector(1))
-    assertEquals(pieces.map(_.head.document.containsKey("words")), true +: Vector.fill(pieces.size - 1)(false))
+    assertEquals(pieces.map(_.head.document.containsKey(LexicalPages.KeysField)), true +: Vector.fill(pieces.size - 1)(false))
     assertEquals(pieces.map(_.head.text("text")).mkString, projected.chunks(1).text)
     val claim = opened.claim()
     assertEquals(claim.chunks, projected.chunks)
     opened.index.unit { unit => unit.accept(claim, 0, claim.chunks.indices.toList.map(leaning)); unit.publish(claim) }
-    List("omega" -> 1, "final" -> 3, "between" -> 2).foreach { (word, n) =>
+    List("omega" -> 1, "final" -> 3, "middle" -> 2).foreach { (word, n) =>
       assertEquals(opened.index.search(lexical.copy(text = word)).hits.map(_.chunk), List(projected.chunks(n)), word)
       assertEquals(opened.semantic(n).hits.map(_.chunk), List(projected.chunks(n)), word)
-      // The nearest chunk is the one that holds the word: its words are read from the first of its pages.
+      // The nearest chunk is the one that holds the word: its stored analysis is reassembled from its pages.
       val both = opened.hybrid(word, n)
       assertEquals(both.hits.map(_.chunk), List(projected.chunks(n)), word)
       assertEqualsDouble(both.hits.head.score, 2 * reciprocal(1), 1e-12)
@@ -96,31 +96,44 @@ final class MongoPagesSuite extends ServerSuite {
     assertEquals(opened.index.search(lexical.copy(text = "")).hits.map(_.chunk), List(projected.chunks.head))
   }
 
-  database.test("under the production bounds a chunk of nine MiB is two pages, the first of the most bytes a page has, and comes back whole") { db =>
+  database.test("under the production bounds a body of nine MiB and its analysis span pages and come back whole") { db =>
     val opened = new Opened(db, "large", RetrievalLimits.production)
     val text = "lorem ipsum dolor sit amet " * (9 * 1024 * 1024 / 27) + "omega"
     val projected = chunked("large", Seq(text, "alpha after"))
     opened.index.put(projected)
-    assertEquals(opened.head("large").starts, Vector(0, 0, 1))
+    assertEquals(opened.head("large").starts, Vector(0, 0, 0, 1))
     val sizes = db.rows(MongoRetrieval.Chunks).map(Encoded.bytes)
     assert(sizes.forall(_ <= RetrievalLimits.production.pageBytes) && sizes.max > RetrievalLimits.production.pageBytes - 1024, sizes)
     assertEquals(opened.claim().chunks, projected.chunks)
     assertEquals(opened.index.search(lexical.copy(text = "omega")).hits.map(_.chunk), List(projected.chunks.head))
   }
 
-  database.test("a chunk whose words do not fit a page is refused unit-too-large, alone and among sources that fit, and nothing of the unit is written") { db =>
-    val opened = new Opened(db, "words", RetrievalLimits.production.copy(pageBytes = 2048))
-    val wordy = chunked("wordy", Seq("alpha", Vector.tabulate(600)(i => f"w$i%03d").mkString(" ")))
+  database.test("split keys select a chunk across pages, split analysis is exact, and both are charged to the unit") { db =>
+    val limits = RetrievalLimits.production.copy(pageBytes = 2048)
+    val opened = new Opened(db, "words", limits)
+    val words = Vector.tabulate(600)(i => f"w$i%03d")
+    // These words are consecutive in text but sort into different key pages.
+    val ordered = words.head +: words.last +: words.slice(1, words.size - 1)
+    val wordy = chunked("wordy", Seq("alpha", ordered.mkString(" ")))
+    val tight = opened.backend.adapter("words", Some(profile), Window, None, limits.copy(unitBytes = 8192))
     val before = opened.backend.store.read(_.head)
-    def refused(work: RetrievalUnit => Any): Unit =
-      assertEquals(intercept[StorageFailure](opened.index.unit(work)).failureClass, StorageFailureClass.UnitTooLarge)
-    refused(_.put(wordy))
-    refused(_.putAll(List(chunked("fits", Seq("alpha")), wordy)))
-    refused { unit => unit.put(chunked("fits", Seq("alpha"))); unit.put(wordy) }
+    assertEquals(intercept[StorageFailure](opened.backend.store.write(tight.on(_).put(wordy))).failureClass, StorageFailureClass.UnitTooLarge)
     assertEquals((opened.keys(MongoRetrieval.Sources), opened.keys(MongoRetrieval.Chunks), opened.backend.store.read(_.head)), (Vector.empty, Vector.empty, before))
-    // The same words in a text that is long by its repetitions are cut as any text is.
-    opened.index.put(chunked("repeated", Seq("alpha beta " * 600)))
-    assert(opened.head("repeated").starts.size > 1)
+    opened.index.put(wordy)
+    val keys = opened.head("wordy").pagesOf(1).toSet
+    val pages = db.rows(MongoRetrieval.Chunks).filter(raw => keys(Stored(MongoRetrieval.Chunks, raw).id))
+    assert(pages.forall(Encoded.bytes(_) <= limits.pageBytes))
+    val pieces = pages.flatMap(raw => Fields.documents(Stored(MongoRetrieval.Chunks, raw), "pieces"))
+    assert(pieces.count(_.document.containsKey(LexicalPages.KeysField)) > 1)
+    assert(pieces.count(_.document.containsKey(LexicalPages.Analysis)) > 1)
+    val phrase = s"\"${words.head} ${words.last}\""
+    val hit = opened.index.search(lexical.copy(text = phrase)).hits.head
+    assertEquals((hit.chunk, hit.score), (wordy.chunks(1), 2.0))
+    assertEquals(opened.index.search(lexical.copy(text = s"alpha -$phrase")).hits.map(_.chunk), List(wordy.chunks.head))
+    assertEquals(opened.index.search(lexical.copy(text = s"\"${words.last} ${words.head}\"")).total, 0L)
+    val claim = opened.claim()
+    opened.index.unit { unit => unit.accept(claim, 0, List(leaning(0), leaning(1))); unit.publish(claim) }
+    assertEquals(opened.hybrid(phrase, 1).hits.map(_.chunk), List(wordy.chunks(1)))
   }
 
   database.test("accepted vectors lie in pages of their ordinals, in the order of the ordinals whatever the order of the batches: batches that cross pages, a batch into a page that exists, the same vectors again in other batches, which write nothing, and another vector for an ordinal, which is a conflict") { db =>

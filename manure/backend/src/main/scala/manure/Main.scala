@@ -169,7 +169,7 @@ object Main extends IOApp:
   yield services
   /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
     * in the order `buildResources` documents: the read-only observation, the check of payload placement and ownership,
-    * the schema, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
+    * the schema, offline index maintenance, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
     * the unit of the binding, which after the ownership check records that decision and opens the index under
     * it, recovery, the projection. Every start goes through it, whichever store the wiring picked. Its answer is what
     * the index was opened under, with the decision about the manifest and its adoption as the unit of the binding
@@ -238,7 +238,7 @@ object Main extends IOApp:
         Require(observation.binding.isEmpty && observation.destination.isEmpty && observation.migration.isEmpty && observation.transferOwner.isEmpty,"migration-required")
         (unit: RootBindingUnit) => Require(unit.stored.isEmpty,"migration-required")
       }
-    _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate())
+    _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate() *> search.prepareIndex())
     opening <- stage("embedding",embedding.decide(search))
     _ <- store.initialize(check)
     _ <- opening.toList.flatMap(decided => SearchEmbedding.lines(decided.decision)).traverse_(line => lines("manure " + line))

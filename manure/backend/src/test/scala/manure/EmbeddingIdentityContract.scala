@@ -100,6 +100,7 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
       def transaction[A](body: SearchTxn => A): IO[A] = counted(underlying.transaction(body))
       override def read[A](body: SearchReads => A): IO[A] = counted(underlying.read(body))
       def indexing: RetrievalStore = underlying.indexing
+      override def prepareIndex(): IO[Unit] = underlying.prepareIndex()
       def adopted(): IO[Option[AdoptedManifest]] = counted(underlying.adopted())
       def opening(opening: Option[IndexOpening]): IO[Unit] = underlying.opening(opening)
       def reproject(): IO[Unit] = counted(underlying.reproject())

@@ -8,6 +8,7 @@ import cats.syntax.all.*
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.EmbeddingSpace
 
 /** A chat store that runs a pull as a store does for which a unit of work that writes is dear, the ClickHouse adapter
   * to come ([[ChatStore.pull]]): it reads the answer in a unit of work of the inner store that only reads, one state,
@@ -146,6 +147,8 @@ object BatchingPullStore {
 object BatchingAdapter extends StoreAdapter {
   val label = "batching"
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = batching(indexing).widen
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    MemoryAdapter.searchRestart(from, to, space)
   def batching(indexing: IndexingPolicy): Resource[IO, BatchingPullStore[ChatStore]] = MemoryAdapter.store(indexing).map(BatchingPullStore.over)
   /** The test store under the store that writes later: a failure it is armed with meets a step. */
   override def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] =
@@ -158,6 +161,8 @@ object BatchingAdapter extends StoreAdapter {
 object BatchingByMarkAdapter extends StoreAdapter {
   val label = "batching by mark"
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = batching(indexing).widen
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    MemoryAdapter.searchRestart(from, to, space)
   def batching(indexing: IndexingPolicy): Resource[IO, BatchingPullStore[ChatStore]] = MemoryAdapter.store(indexing).map(BatchingPullStore.marking)
   override def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] =
     MemoryAdapter.store.map { plain => val made = inside(plain); (BatchingPullStore.marking(made), made) }

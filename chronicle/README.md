@@ -268,6 +268,119 @@ The server runs `lifecycle.start` before serving. Requests and the worker share 
 a restart. `Database` itself is a PostgreSQL resource, not a port. The serving graph reaches the memory store
 through the surfaces below.
 
+Snapshot ingest and upload commit on memory and PostgreSQL install the new revision's metadata in `chronicle-heads`
+in the same unit as the legacy revision, job and receipt. The head stores metadata values and folded head tags,
+not status, generated tags or messages. An indexing opt-out hides word matches, not fields of an admitted head.
+PostgreSQL prepares the retrieval schema at startup. Its one head part and one pair page each have the shared
+adapter's 8 MiB encoded limit, including framing and (for the part) lexical analysis; the largest field varies
+with the rest of the head. Capacity refusal leaves both stores of the revision unchanged and returns store
+unavailability, without truncating fields. Memory has no encoded-byte ceiling. By default neither search door reads the
+new index (`search.index: shared` moves the MCP door to it; see the paragraphs on `search.index` under
+[Shared-index collection](#shared-index-collection)); publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery).
+
+On PostgreSQL, run `chronicle-server search-fill CONFIG.json [PACE_MS]` to backfill existing session heads and
+published pieces, in that order. It needs a schema left by this release's start (or `migrate`) and a configuration
+that keeps the saved embedding adoption.
+A reported identity is asked for once and can fall back to the saved adoption; there are no embedding requests.
+Before walking any sessions the command checks that no start changed the saved adoption during that check.
+The command takes no start lock, runs no migrations, and keeps no cursor or lease. It can run beside the server
+or another fill. After an interruption, simply run it again. To pace writes beside a server, pass a non-negative
+whole number of milliseconds after the configuration path (within the timer's range). The command sleeps that
+long after installing a session's pieces, not after recognising a current session. Omit the argument for no pause.
+
+Both passes page by `ch_sources.id`. For heads, a read-only snapshot compares the current revision with the installed head's
+version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
+first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
+ingest advisory lock, open upload row if any, owner target (`FOR SHARE`), shared indexing preference, and source
+row (`FOR NO KEY UPDATE`) in ingest order. Chronicle requests row and advisory locks without waiting; the first
+statement sets a transaction-local `RepairLockTimeout` of at most 100 ms per other lock wait, including planning
+or opening a relation or index and locks inside the shared writer. Expiry anywhere in the unit is treated as busy
+and rolls back before the retry pause. It reads the state again at Read Committed before using the index's
+incarnation and CAS, taking retrieval guards last, pieces before heads if detaching. Upload completion takes the
+same locks; purge takes upload and source before either guard and never takes the ingest lock. Publication,
+rebuild and mass retry take target/preference before source and job locks; the fill needs no job row. The relation
+prelude takes its locks before the fill holds a row lock; the fill never takes the start lock, and start's
+admission reconciliation does not take source guards. There is no reverse lock edge. A concurrent ingest behind
+the UUID cursor installs its own head.
+
+Before starting the pieces pass, one read-only statement counts live published sessions with a piece interval in
+that lineage that ends after the published version (retired) or starts after it (open). If any are found, the
+command reports the count and refuses the pieces pass. Heads have already been repaired at that point.
+
+For pieces, the page snapshot uses one index read per live published session to compare the installed pin's
+version prefix (`generation.`) with the published generation ID. This is not a content or receipt check: it
+cannot detect a wrong digest, missing or different pieces, wrong metadata, or a missing or inconsistent receipt
+under a matching version prefix. Every other live published session goes to the existing per-session fill
+outside the snapshot, with the ordinary writer's piece count limit. That fill judges the live publication on
+entry and can resume previously committed checkpoints. A publication reported stale is counted as stale until
+its single revisit after the walk settles it. A retryable lock or writer refusal in either pass is deferred after
+four retries with a 100 ms pause; the walk continues. A pieces refusal that also carries a cleanup or observation
+failure stops the command instead of being retried. A fully current corpus needs no writes.
+
+Stdout progress (every 1,000 sessions in each pass) and the final `search-fill` line carry the head counts
+(examined, installed, replaced, current, detached, unrepresentable, deferred) and `pieces-` counts (examined,
+current, installed, already installed, held and not indexed by reason, absent, stale, deferred). A tombstone
+already detached is current for heads; a tombstone or session without a publication is absent for pieces. The
+separate per-session diagnostics name unrepresentable heads, `StoredForm` holds and not-indexed publications only.
+An unrepresentable head, a deferred session, a session still stale on revisit, or a failed command gives an error
+exit status. Held and not-indexed pieces do not: the ordinary writer would not index those publications either.
+
+**Corpus measurement.** `Test/runMain chronicle.SearchFillMeasurement` used an owned PostgreSQL runner with
+`pg_stat_statements` preloaded (runner durability disabled), the role's `work_mem` of 4 MB, and 768-dimensional
+synthetic vectors in the legacy text-vector form. The 500 sessions had 81,920 pieces: 250 sessions of 64, 220
+of 160 and 30 of 1,024. The first command installed all 500 heads and pieces publications. The rerun found all 500 current in
+both namespaces. Statements exclude transaction control; units are committed transactions, including reads.
+
+| Run | Wall time | Statements | WAL bytes | Units | One-minute load, start → end |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fill | 143.129 s | 186,244 | 695,396,472 | 5,463 | 40.76 → 36.88 |
+| Rerun | 0.182 s | 1,074 | 0 | 13 | 36.88 → 36.88 |
+
+The lineage count returned zero; its `EXPLAIN (ANALYZE, BUFFERS)` scanned 2,000 interval rows (500 piece
+intervals), taking 0.535 ms of execution and 0.436 ms of planning. At 22,624 sessions and 6.88 million pieces,
+a simple projection multiplying the measured costs by the piece ratio (83.98×) gives 3 h 20 min, 15.64 million
+statements, 58.4 GB of WAL and about 459,000 units for the fill. The same arithmetic gives 15.2 s, 90,200
+statements, zero WAL and 1,092 units for a rerun. These are projections, not production timings: reruns scan
+sessions and interval headers, not piece payloads, and contention, durability and corpus shape change the costs.
+
+Run `chronicle-server search-verify CONFIG.json [pieces]` on PostgreSQL to compare the archive with both
+shared search namespaces. It uses the same schema/adoption preflight as `search-fill`, without starting the
+archive or taking its start lock. Joined read-only snapshots do not take writer row or advisory locks. The walk
+checks all session rows by ID and reads the installed records back for orphans. It also compares enabled accounts
+and membership edges with the directory, in both directions in each namespace.
+
+Heads are compared by revision. A tombstone must have no live incarnation in either namespace and no installed
+pieces version, even if its incarnation is already dead. For pieces, the verifier uses the published generation,
+the fill entrance's space, form and policy checks, the publication's count and the journal's recorded omissions.
+A terminal not-indexable record counts before the fill writes the omission's switch receipt. The verifier compares
+the installed generation and the journal receipt's version, pin and count. When the receipt, pin and incarnation
+agree for the published generation, turning off indexing does not make the installation unexpected; it counts as
+`retained-installations`. The verifier does not repeat the fill's full proof: if only that proof would show that an
+unexamined publication is not indexable, the verifier reports `pieces-missing` until the fill records its reason.
+After a completed fill every published session is installed, held for a cheap reason, or recorded as not indexable;
+anything else is a discrepancy. Without `pieces` no piece payload is read. With `pieces`, matching installations
+whose stored form can be read are compared in pages of at most 256 slots, checking the slot, chunk ID, vector
+presence and projected digest of text, summary, tags and vector. A mismatch or missing slot names the first
+differing slot, never the content.
+
+A finding must still have the same class for the original key on a second look in a fresh snapshot; displacement
+by a new record or admission fact does not clear it. A changed finding or a pin that changes between piece pages
+counts as `moving`. The command prints at most 20 findings per class, progress every 1,000 sessions and final counts
+(including retained installations and held and not-indexable reasons, even on failure). A completed run exits zero
+only when no discrepancy remains; `moving` alone does not fail the run, and a rerun settles it.
+
+The page limits apply to records delivered to the verifier, not all the work done by a read. On PostgreSQL,
+`manifestRecords` reads each selected head's whole description. The admission comparison reads Chronicle's
+whole directory for each page on both stores; startup reconciliation also reads it in full. The in-memory index's
+admission read sorts the remaining facts. On memory a writer waits for a directory-sized read per page; on
+PostgreSQL a writer does not wait for these reads.
+
+The walk does not examine sessions created behind its cursor or inventory drafts or stages of running or ended
+indexing attempts. It cannot see slots beyond a version's declared count. There is no fence: a clean report is a
+statement about each session when it was read, not one instant of the whole store. The command does not run on
+MongoDB or ClickHouse, and repairs nothing. Its memory contract leg uses the same page logic under the archive's
+ordinary lock with read-only views; memory has no persistent one-shot command.
+
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
 | `SessionArchive` | `DummyArchive` in `ArchiveContract.scala`, `MemoryClaims.scala`, `MemoryPublications.scala` → `MemoryArchive` and those helpers | **Stand-in** for the stored literal projection. A refused ingest leaves no head, payload, receipt or job. Store the canonical literal projection with the head switch, including upload commits; today `MemorySearch` computes it at read time. `ArchiveContract`, `ArchiveIndexContract`, publication and worker contracts exercise the real archive. |
@@ -276,6 +389,8 @@ through the surfaces below.
 | `RawStore` | `DummyArchive.raws` in `ArchiveContract.scala` → `MemoryArchive.raws` | **Whole**: file lengths and sparse UTF-8 offsets are computed on write; `raw` checks its size bound first and each window encodes only the requested span (rounding out to whole scalars before slicing bytes). Pinning retains no payload; every window rechecks authority. `RawStoreContract` and the memory allocation cases. |
 | `UploadStore` | `DummyArchive.uploads` in `ArchiveContract.scala`, `MemoryUploads.scala` → `MemoryArchive.uploads`, `MemoryUploads` | **Whole**: parts, leases, replay and the shared head switch are implemented. Refusals leave no changes except the expired and failed dispositions named by the port. A committed append releases its base and staging data but keeps the receipt and replay metadata. `UploadStoreContract`, including contention. |
 | `SearchIndex` | `MemorySearch.scala`, mixed into `DummyArchive` → `MemorySearch` over the same archive | **Stand-in** against the campaign's common lexical rule. `search` uses folded unstemmed words, no syntax, and its own score; lexical and hybrid must use the shared terms, query syntax, stemming, and stop words. `SearchIndexContract` and `EmbeddingSpaceSearchContract`; `MemorySearchRulesTest` (the “words: a piece matches…” and “scores: semantic…” cases) pins today's behavior. |
+| `SearchUnits` | New joint seam → `MemorySearchUnits` | **Head writes wired**: Chronicle rows, accounts and both Manifest namespaces share the archive lock and undo scope. A read rechecks the indexing epoch after leaving its snapshot. Serving account enablement and group membership changes commit admission facts in both search namespaces with the legacy rows; startup and restart do not yet mirror the directory, and legacy search does not read those facts. `SearchUnitsContract`, `HeadDualWriteContract`, `AccountAdmissionContract`. |
+| `EmbeddingStanding` | New read port → `MemoryEmbeddingStanding` over the same archive | **Whole**: reader and archive-wide standing and effective head-job status use live authority, publications and jobs under one lock. `EmbeddingStandingContract`; neither search door nor Models uses the new port yet. |
 | `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and, in the list and in a search that is not answered by clauses, the memory-specific leg-count ranking and cursor. A search that is answered by clauses has a ranking and a cursor of its own (`chronicle-memory/clauses/v1`), adds in Hybrid a clause's best 1,000 pieces by its words whatever the number of pieces that hold them (no bound of 10,000 pieces), and reads one snapshot of the archive under the archive's lock, not a transaction of a database. Move both doors to the shared retrieval rule and use the persisted revision projection wherever required. `ArchiveIndexContract`, `ArchiveClauseSearchContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
 | `ActivityIndex` | `MemoryActivity.scala` and seed-backed `DummyActivity` → `MemoryActivity` over the archive | **Whole**: owner authority, the stored target and profile, live heads, jobs and revisions, publications and collector reports share one snapshot. The claim-order views use the same snapshot with the deployment's claim rules; receipt order and cursors use PostgreSQL's microsecond precision. `ActivityContract` and `ActivityClaimOrderContract` exercise this index. |
 | `ExpressionHintIndex` | Seed-backed `DummyHints` → `CorpusExpressionHintIndex` over `MemoryExpressionHints` | **Whole**: authorized live head metadata and generated tags, owner reports and collector assignment, and scoped job descriptions are read from the archive. Candidates are bounded and ordered by fold, then by their stored value. `ExpressionHintsContract` exercises the product index, including a live ingest. |
@@ -1076,7 +1191,7 @@ built for it). What bounds them before they reach the store: a passage has at mo
 values, so at most 256 bytes (`ProblemPassages.maximumTags` and `tagScalars`: the form a model's annotation is
 held to, `ProblemPassages.scala:479-484`, and the publication's validation of each passage that closes,
 `ProblemsPublication.scala:122-123`), and a revision's metadata at most 32 tags of 128 UTF-16 units
-(`UploadValidation.scala:44`). How many passages a generation has is bounded by nothing but its revision's size, so
+(`UploadValidation.metadata`). How many passages a generation has is bounded by nothing but its revision's size, so
 neither is the number of its distinct tags. The first bound of the engine that they meet is the bytes of the block
 of the switch: a tag of b bytes costs that block 1 274 + 3b bytes by the engine's measure (622 for its staged change
 deleted, 620 + b for its count put, 2b + 32 for the tag and its fold in the tags' row), so a root's switch takes
@@ -1089,6 +1204,10 @@ changes of the counts, and made again it fails again; `SessionArchive`'s Scalado
 among what a store that bounds a unit has to keep within its bounds (`Core.scala:404-406`), and this store does
 not yet. `ClickHouseSearchTest` holds the failure and what it leaves, with 320 tags and a writer whose block holds
 300 000 bytes, and that the same rows are then published by a writer whose block holds them.
+
+At snapshot ingest and upload open, `title`, `producer`, `project`, `gitRemote`, `gitBranch`,
+`gitCommit`, `model` and `workdir` are each limited to 8,192 UTF-8 bytes before the NUL display projection.
+A longer value is `invalid` and nothing is written. Existing revisions and their reads are unchanged.
 
 Of the statements above, the opening read, the block, its read-back, the one statement of several reads, and a
 key or a range read by itself are the engine's own: a change of the engine's protocol (a statement more in every
@@ -2858,9 +2977,232 @@ Groups grant only direct same-group read visibility, never transitive access. Au
 
 Purge is owner-only, deletes raw/messages/index/jobs and leaves an irreversible source tombstone; a stale collector cannot recreate it. Existing receipts remain to resolve lost acknowledgements. To deliberately restore, change collector namespace and use a new request ID.
 
+On memory and PostgreSQL, the owner unit (with or without a mutation receipt) also detaches the live incarnations
+in `chronicle-pieces` and `chronicle-heads` in that commit. The memory archive’s direct purge uses the same detach.
+A live incarnation without a head is detached too; an absent or detached one is not written. Consent, admission,
+enablement and the presence of a publication do not gate erasure. A receipt replay does not run the purge again.
+The detach invalidates the old stages and install receipts without walking them; the Chronicle preparation journal
+is left intact but no longer authorizes work. Legacy maintenance deletes purged data and retires replaced
+generations as before. The separate [shared-index collection step](#shared-index-collection) reclaims detached
+index storage after logical detachment.
+
+PostgreSQL retains the owner mutation mutex → open upload row → source row → legacy deletions (with security-epoch
+updates) → receipt → pieces then heads order, on the same read-committed connection. The preparation journal’s
+source key-share is no-wait when it conflicts with a source lock; a purge never holds retrieval source guards while
+waiting for legacy rows. Startup checks the compatible namespace markers without taking source guards. Its
+admission reconciliation holds the directory’s locks and writes only admission facts, not source incarnations. In
+memory, the archive lock and undo scope (with account undo for an owner unit) enclose the retrieval rows unit; no
+nested commit is used. A rolled-back owner step discards its pending detach, and a refusal of either namespace
+aborts the whole joint unit.
+
+The offline PostgreSQL purge in `chronicle/scripts/down-024-epoch-layout.sql` refuses before writing if a selected
+source still has a live incarnation in either namespace. It reads `pony_retrieval_mf_lives` in every schema
+(including headless incarnations), regardless of the operator’s search path. Purge those sessions through the
+current server before following the [rollback sequence](docs/operations.md#upgrading-to-streamed-indexing-migration-026).
+
 ## Indexing and recovery
 
+On memory and PostgreSQL, every start (`serve`, `serve-standby`, and PostgreSQL `migrate`) reconciles admission in `chronicle-heads` and `chronicle-pieces` in the same first unit that installs the account directory. Each namespace ends with exactly the final enabled accounts and every group membership, including disabled accounts' edges. The start reads the index through pages of at most 1,024 facts and adds or removes only differences. An unchanged index gets no admission writes. The memory archive lock, or PostgreSQL's existing migration 009 table locks on `ch_users` and `ch_members`, exclude serving admission writers until this unit ends. Failure in the first unit leaves the directory and both namespaces unchanged; later PostgreSQL phases do not undo a committed first unit.
+
+For `N` known accounts (`E` enabled) and `M` membership edges, the comparison scans the directory and holds sets of its `E + M` facts and one namespace's readback at a time, independent of the number of sessions or sources. PostgreSQL adds two directory queries. With an empty admission index it also makes four empty page reads and `2(E + M)` single-fact writes. With an already correct index it writes nothing and makes `2(P(E) + P(M))` page reads, where `P(k)` is the number of pages of `k` facts (at least one per scan; normally `ceil(k / 1024)` for nonempty Chronicle keys; pages can be shorter at the byte bound). Memory makes the same logical reads and writes without JDBC. These are reconciliation costs, not the existing costs of migrations, directory installation or retargeting. The later source fill and reader cutover are separate.
+
 Indexing is streamed: a job holds one window of its revision at a time, keeps each window's accepted annotation and embedding parts as durable checkpoints, and publishes from them in bounded batches into a staged generation that becomes visible at one short switch; `maxIndexingBudgetBytes` bounds one window and one message, and `maxSmallJobBudgetBytes` is retired (accepted without effect, logged once at start). Details: [Oversize guards](CONTRACT.md#oversize-guards); upgrade, settings and rollback: [operations](docs/operations.md#upgrading-to-streamed-indexing-migration-026). A new run takes an earlier run's annotation decisions by reference and embeds its pieces itself: a `RetryJob` of a Complete job calls no annotation model and embeds again. A run's accepted embedding parts are removed once it has ended (its job was given another run, is Complete, or is Failed at a revision below its source's head), by the worker after its switch and by the background upkeep in bounded statements, except a part that a reference of a run that has not ended still names (earlier releases wrote such references); a run that has not ended keeps them, that of a job Failed at its source's head included, and the decisions stay as long as their job: [operations](docs/operations.md#embedding-parts-of-ended-runs-migration-038). An append publishes only its tail as the next version of the published generation (`indexing.incrementalPublication`, default true); every piece keeps its passage's final summary and tags unless `indexing.metadataHorizonWindows` (default 2147483647) sets a finite metadata horizon, which bounds what an append writes again inside a long open passage and changes what search matches in its older pieces (opt-in; its effect on real-model relevance is not measured (scripted mechanism result only: reports/ingest-c/REL/RESULTS.md); on the clone it would save ≈ 2 % of append work). Limit: append publication work = the addition plus the passage still open at the cut (clone: p99 20 windows / 1,210 pieces, max 64 windows / 3,858 pieces): [operations](docs/operations.md#incremental-publication-migration-028). A transient storage failure holds a job with back-off instead of charging its attempts, and publication statements run under `indexing.publicationStatementTimeoutMs` (default 300000): [operations](docs/operations.md#publication-after-a-database-restart-migration-029). The worker and the HTTP layer decide on the class of a storage failure (`StorageFailureClass` in `server/src/main/scala/chronicle/StorageFailure.scala`: what a caller may assume of the failed operation, whatever the backend), never on what the backend reported. A job's transient classes are `Unavailable` (the store cannot be reached or admit the work now), `Overloaded`, `DeadlineExceeded` (the store ended a statement at its time limit) and `LeftoverStaging` (an earlier attempt of the job still writes its staged rows); a try of a failure record is made again after these, after `LockTimeout` and after `OutcomeUnknown` (a try cut at its deadline); REST answers `Unavailable` and `Closed` 503 `unavailable` with `Retry-After`; every other storage failure is a `Fault` (charged, not tried again). What a hold is, is stated by the archive's port (`SessionArchive` in `server/src/main/scala/chronicle/Core.scala`): the job is Queued and no claim of any claimer takes it before the hold's end, a time on the store's clock; a record is written only for a claim that is still current, and a repeated record is answered, not written again. What the record of a failed attempt decides (terminal, superseded, held or queued again; the count of consecutive failures, the back-off's delay, the refund) is one pure function for every store (`FailureRecord`), which the PostgreSQL archive applies with its fenced statements and the in-memory archive of the contract suites with its own state. The PostgreSQL adapters classify at one boundary, the transaction methods of `Database` (`PostgresFailures`): a restart or a lost connection (SQLSTATE 08xxx, 57P01-57P03), no connection by the acquisition deadline and a full or timed-out admission are `Unavailable`, a statement timeout (57014) is `DeadlineExceeded`, a lock timeout (55P03) is `LockTimeout`; a storage failure keeps the SQLSTATE and the JDBC failure for the log lines (`sqlState=`, `exceptionClass=`), which are unchanged.
+
+On memory and PostgreSQL, a publication prepares an **uninstalled** version of its pieces in `chronicle-pieces` after writing the legacy search rows and before switching the legacy publication. The version is the generation UUID plus the full content digest, not a manifest pin. The index handle identifies the session projection and the embedding space, so publications from different annotation profiles of that space are searchable together. The journal still records the claim's Chronicle profile. A candidate can carry slots only from its immediate legacy parent, where its plan inherits those slots and that parent's installed journal receipt still names the live incarnation and installed pin. The receipt and its sealed checkpoint bind the owner, Chronicle profile (which must resolve to the handle's embedding space), component form, count and digest under the namespace's lexical rule. Chronicle's legacy lineage requires the exact same Chronicle profile for parent and child, so an annotation profile change starts a new lineage. A receipt that matches the live pin and incarnation but contradicts its own sealed count or digest is a fault, judged before coverage; a consistent parent that is too short for the inherited slots is a miss. No receipt (including a restore without an installation receipt), different pin or incarnation, incompatible binding, no inherited slots, or no parent means stage whole.
+
+Preflight verifies the complete parent digest against its installed receipt by folding bounded index pages at the parent pin, including slots the child replaces or omits; stored content that differs from what the receipt sealed is a fault (the attempt ends, nothing is switched or staged whole). In the same pass it folds inherited digests and fresh stored vectors (Float32 or exactly widened half) into the child in logical order. This produces the same digest, count and version as whole staging. It uses one preflight unit and reads no inherited piece or vector page from the legacy store. Description pages still merge the named revision's metadata with its generated tags. Preparation units commit index changes and the Chronicle journal together. Fresh pieces and pairs keep the working bounds of 256 offered rows and a conservative 4 MiB estimate (an indivisible item is tried on its own). One carried append initially offers up to 128 slots inside one inherited run, limiting it to at most 128 intersected leaves. Each unit verifies at most one seal page, separately from any append for carried attempts.
+
+Definite capacity refusals split the offered page in a new unit, without advancing the checkpoint. A single-slot capacity refusal during preflight allows whole staging only before starting the carried attempt. After begin, a singleton carried append refusal fails preparation: storage already accepted those bytes in the parent, so this is not expected. Incomplete or unavailable parent data, a stale claim, or parent replacement during preparation ends the attempt without switching to whole: a parent replaced while its checkpoint is proven is a stale publication (replan), a broken checkpoint at an unchanged pin a fault. The per-candidate journal retains up to 16 attempts and their index tokens and progress, without storing payload or tags. It records the carried parent pin, absent for whole and for attempts from before migration 062. A confirmed same-version replacement drops its retired predecessor's record in the same commit, retaining the new token and all independent drafts and stages. A retry rereads the plan and parent, rederives the digest and resumes the matching durable prefix. A new call against a metadata-only refresh of the same proven parent replaces the uninstalled token with one bound to the new metadata fence. In-flight capacity splits retain the original expectation even if the opening unit rolled back.
+
+The switch pins the exact sealed version and records its pin on that attempt in the same unit as the legacy pointer, retirement, cohort and job. It compares a bounded witness of the staged write and the index fences; it does not reread pieces or metadata pairs. Inherited content remains readable through the child's pin after legacy retirement: its ranges name the immutable origins rather than following publication ancestry. If a switch response is lost, a fresh joint snapshot must confirm the receipt, job, pointer and index before acknowledging it. A known rollback may repeat the publication under live authority; a mixed or unavailable observation does not authorize another switch.
+
+The memory and PostgreSQL archives also offer an internal `fillPieces(session, countLimit)` for a session's current
+published generation. It does not enumerate sources or take a job. Density, vector and description preflight seek
+one bounded page per read unit; only the folds and seek positions cross units. The same whole-preparation projection,
+version and seal apply. Preparation takes no source writer lock: its pointer probes must still name that publication.
+Only the installing unit compares the publication and the index fences under the owner target, preference and source
+locks. The installed pin and its receipt commit together. Migration 063 distinguishes claimed attempts from
+published fills: only claims name a job, run, fence and staged tuple. A fill's port proof names its own attempt; no job
+transition takes ownership of that token. An ordinary successor can carry from the filled parent or withdraw its pin
+if the successor is not indexable. An ordinary candidate overtaken by a fill repeats its publication on the same claim when its index compare-and-swap
+is refused, or when a refused preparation write is explained by a freshly witnessed change of the index point.
+
+In PostgreSQL, the first checkpoint of each attempt takes the journal foreign key's source key-share, as ordinary
+preparation does. The fill requests it without waiting, before any retrieval write guard. Later checkpoints update
+the existing row, without taking a source row lock. While the key-share is held, a waiting-order or source-ID job
+claim can pass over that source (`FOR UPDATE SKIP LOCKED`); an owner's retry, bulk or mass retry, rebuild or startup
+retarget can wait for that one unit (`FOR UPDATE`). Ingest and publication switch use `NO KEY UPDATE`, and purge
+updates no key column, so the key-share does not make them wait. The measured first-checkpoint units, including
+commit, took 36.1, 16.4 and 21.0 ms for the three sizes below.
+
+The pieces guard is separate from the source-row locks. A purge or child switch that reaches the index while a
+fill preparation unit holds this session's pieces guard is refused with `ConflictWithWriter` rather than waiting
+for the guard. Nothing of the refused unit exists. The request answers unavailable and must be tried again; the
+worker repeats the switch within its claim. The units of a session's fill follow each other, so these refusals can
+recur until that session's fill ends (the Fill wall times below measure that interval).
+
+A fill holds publications whose profile is not executable in the deployment's embedding space (including retained
+registry profiles that this deployment does not execute), ones not in the current dense format (in
+PostgreSQL, a missing or different legacy ranking ordinal is not a dense slot), disabled owners, and owners whose
+indexing preference is off. Holds write nothing; so do an absent publication or tombstone and a confirmed installed
+pin. Counts, singleton capacity refusals and invalid vectors can leave a `NotIndexed` receipt with no pieces head;
+this never detaches a headless incarnation that another candidate may already share. The heads index, jobs and
+legacy published pointer are unchanged. A lost switch reply is resolved only by fresh joint observation; a proved
+rollback with unchanged authority is retryable.
+
+**PostgreSQL preparation measurement (768 dimensions, Float32).** `PostgresPiecesCarryMeasurement` uses an owned test cluster with the PostgreSQL runner's non-durable settings. A pair uses the same legacy candidate and parent: stage and seal it whole with the receipt hidden, then replace that uninstalled attempt with a carried one. Both yield the same version and digest. Time is wall time from preparation entry through seal commit, excluding legacy staging and the switch. Statements count JDBC prepared executions; WAL bytes are the cluster's insertion-LSN delta. Carry runs second (potentially warmer), and its numbers include replacing the uninstalled whole attempt. One observation per mode and shape; load is the host's one-minute load at start/end.
+
+| Total / fresh in carried shape | Mode | Committed units | Statements | Wall (ms) | WAL (bytes) | Role `work_mem` | Load |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| 2,643 / 132 (5% tail) | Whole | 49 | 1,625 | 3,455 | 14,637,496 | 4 MB | 50.52 / 50.52 |
+| 2,643 / 132 (5% tail) | Carried | 68 | 2,297 | 2,069 | 2,259,528 | 4 MB | 50.52 / 50.15 |
+| 20,000 / 200 (three windows) | Whole | 373 | 12,036 | 27,619 | 110,071,360 | 4 MB | 46.91 / 41.49 |
+| 20,000 / 200 (three windows) | Carried | 502 | 16,669 | 14,776 | 17,049,648 | 4 MB | 41.49 / 43.42 |
+| 80,096 / 336 | Whole | 1,497 | 48,143 | 112,066 | 440,057,248 | 4 MB | 75.50 / 75.01 |
+| 80,096 / 336 | Carried | 1,997 | 66,156 | 64,324 | 56,317,792 | 4 MB | 75.01 / 65.74 |
+
+The carried rows include the parent verification: the preflight unit reads every slot of the parent at its pin in pages of 256 (10, 78 and 312 reads for these parents), folds them against the digest the parent's receipt committed, and takes the inherited digests from the same pass. That adds no unit. Its reads replace the reads of the inherited slots alone that carry made before the verification; the statement counts of the three shapes are the same to within one statement, the added reads being the few slots the child replaces or omits. These runs took more units and statements for carry, but less wall time and WAL. Seal still visits the whole logical version; these observations are not ceilings or production latency estimates.
+
+**PostgreSQL fill measurement (768 dimensions, Float32, role `work_mem` 4 MB).**
+`PostgresPiecesFillMeasurement` uses the same owned-cluster settings and PostgreSQL insertion-LSN and JDBC counters.
+Both modes use a new root of the given size and the same piece shape. Whole includes preparation through seal but not
+its switch; Fill includes the read of the published generation, preparation and install. Legacy staging is excluded
+from both. Fill runs second. These are individual observations, not latency or WAL bounds.
+
+| Pieces | Whole units / statements / ms / WAL bytes | Fill units / statements / ms / WAL bytes | Whole / Fill load (start → end) |
+| ---: | --- | --- | --- |
+| 104 | 1 / 86 / 469 / 557,832 | 8 / 174 / 380 / 567,272 | 41.86 → 41.86 / 41.86 → 41.86 |
+| 2,643 | 49 / 1,628 / 3,996 / 14,304,304 | 66 / 1,772 / 3,714 / 14,490,608 | 42.76 → 42.76 / 42.76 → 43.02 |
+| 20,000 | 373 / 12,038 / 25,726 / 109,178,176 | 458 / 12,564 / 24,709 / 110,940,272 | 43.28 → 40.18 / 40.18 → 37.09 |
+
+For dense input the bounded-fill contract observed at most 256 legacy rows per unit on either store, whether pieces
+or generated tags (a tag seek can examine one additional key for continuation). PostgreSQL also seeks active
+lineage intervals in bounded pages, carrying the coverage boundary until they prove contiguous, disjoint membership
+through the declared count. It probes at most two chunk matches per slot and checks for rows beyond the count.
+With 2,048 extra rows at one slot, it read two rows in the rejecting unit and wrote nothing. With two origins at
+one slot, it rejected two interval headers without reading any payload; memory rejected the same malformed
+realized membership from its slot count alone.
+
+A stated limit of that proof: it covers the lineage's open intervals, which are the members of the published
+version while that version is the lineage's latest, as every publication leaves it (a publication retires its
+parent's intervals with its own version and becomes the published version in one commit). A retired interval
+that claims an end beyond the published version is written by no writer and is not detected by the fill: its
+rows are not installed, and the rest is. Production held none on 11 December 2026 (0 of 22,819 published
+lineages; the largest held 566 piece intervals).
+
+Oversized counts or indivisible rows, invalid stored vectors, and claims whose profile does not resolve to the handle's embedding space are not indexable; otherwise authorized publications still publish to the legacy store. The same switch detaches the published predecessor’s pieces incarnation after checking its pin, or detaches a headless incarnation in which this preparation holds its own draft (whichever attempt opened it). A headless incarnation that holds no draft of this preparation stays intact with its drafts: neither serves message content. The journal records the reason, any detachment, and the resulting fence. The next indexable publication stages a whole version, reusing the incarnation if it stayed live. Neither outcome changes `chronicle-heads`. The shared reader for memory and PostgreSQL implements the same
+`SearchIndex` port over `chronicle-pieces` only: one joined snapshot for rank or value selection, the
+publication, installation pin and piece slot checks, and delivery. A mismatch fails the whole search. The shared
+word rule and scores apply; vectors are the components stored at the switch. Publications recorded as not
+indexable count for neither hits, facets nor tags. Rank and admitted value reads use a caller-supplied whole-index
+call deadline. The search contract exercises ranked expiry only on PostgreSQL: memory's deadline lives inside
+its in-process `rank`, which the test cannot hold. A session purge detaches the session from both
+namespaces in the tombstone's own commit. Finding and abandoning the drafts and stages of ended attempts is separate work.
+
+### Shared-index collection
+
+At the end of each epoch maintenance pass (the loop waits 60 seconds between passes), Chronicle gives
+`chronicle-pieces` and `chronicle-heads` up to 256 collector calls **each**. A call reads the namespace's checkpoint
+and takes one bounded collector step in its own write unit; discovery can advance without reclaiming a part. The
+first idle call, a refusal, or the budget ends that namespace's work. A writer already holding the target source
+ends that namespace's turn as `busy`, with the checkpoint unchanged. Any other step failure ends the namespace
+as `failed`. Both namespaces get their turn before the first failure is raised.
+
+PostgreSQL takes a collector-only namespace lock before reading the checkpoint so replicas do not count a replay
+as new work. No Chronicle lock or writer call follows the collector step in that transaction. The adapter lets a
+writer of the same source wait for one in-flight collector step. Memory serializes both with the archive lock.
+MongoDB and ClickHouse do not yet write these indexes, so this step does nothing on them.
+
+PostgreSQL and memory read `collectionBacklog` once per namespace after both turns, in separate reading units.
+They emit one summary if either namespace advanced, stopped behind or busy, or has queued work. For example:
+
+```
+index collection: chronicle-pieces steps=256 reclaimedParts=45 end=behind behind=true backlogItems=90 oldestSeconds=82 oldestPurgeSeconds=26; chronicle-heads steps=3 reclaimedParts=1 end=idle behind=false backlogItems=0
+```
+
+`steps` counts committed calls, including a final idle probe, but not a refused unit. `behind` means the last
+call advanced at the budget, or the namespace ended busy. Ages use the server clock, in whole seconds and never
+negative; absent origins have no age field. A failed backlog read is reported as `backlogItems=unknown` if a
+summary is due; it does not skip the other read or replace an earlier failure. The summary precedes any pass
+failure report. A pass that makes no progress and finds both namespaces idle and empty emits no summary.
+
+Collection follows the port's queue order and preserves parts still reachable from live publications or readers.
+Physical reclamation follows logical removal by the queue's length; purges have no priority or reclamation
+deadline. PostgreSQL removes the stored rows; reuse of dead tuples and pages follows normal vacuuming.
+
+**PostgreSQL collection measurement (768 dimensions, Float32).** `PostgresPiecesCollectionMeasurement` uses
+an owned cluster with the PostgreSQL test runner's non-durable settings. Wall time includes the committed
+collector calls, idle probes and backlog reads, not the setup, ingest, publication or purge. The first run includes JVM/IO warmup;
+WAL is the cluster's insertion-LSN delta. Steps in this table count only advancing calls, by namespace. These
+are single observations, not production ceilings.
+
+| Retired shape | Pieces steps | Heads steps | Wall (ms) | WAL (bytes) | Role `work_mem` | Load (before/after) |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| One superseded head | 0 | 4 | 270.7 | 4,072 | 4 MB | 53.47 / 53.47 |
+| Superseded, 104 pieces | 4 | 0 | 27.4 | 26,192 | 4 MB | 53.47 / 53.47 |
+| Superseded, 2,643 pieces | 28 | 0 | 153.2 | 621,696 | 4 MB | 51.25 / 51.25 |
+| Purged, 2,643 pieces and head | 34 | 10 | 180.1 | 633,376 | 4 MB | 51.07 / 51.07 |
+
+24,000 superseded heads and 24,000 superseded 104-piece publications require 96,000 steps/day in **each**
+namespace at these shapes. The 256-step budget gives about 369,000 steps/day per namespace at one pass a minute,
+or about 351,000 at 63 seconds between pass starts. That leaves margin for the measured workload. Actual
+throughput depends on the work mix, the duration of all maintenance steps and consecutive successful passes.
+
+In a hand-written server configuration, `search.index` selects `legacy` (the default) or `shared` at process start.
+`search.indexDeadlineMs` is an integer from 1 to 9,223,372,036,854 milliseconds (the largest whole millisecond
+value representable by the reader’s duration type), with no default. It is required for `shared`. `search.indexScan`
+is `exact` (the default) or `approximate`. `legacy` validates both settings but uses neither, so switching back
+requires changing only `search.index`. There is no per-request fallback.
+The shared reader uses the same `chronicle-pieces` namespace and deployment profile that the existing archive start
+initializes and checks on PostgreSQL and prepares in the same archive on memory; an exact reader can serve a fresh
+empty index. On PostgreSQL an incompatible namespace marker or profile prevents startup before listening. A successful
+shared start logs `search index=shared indexDeadlineMs=<value>`, appending `indexScan=approximate` only when
+selected. Its lexical rule matches Unicode words rather than substrings, applies English stemming and stop words,
+and understands quoted phrases, `or`, and leading minus.
+The shared search index serves production-size corpora on PostgreSQL only; see [Corpus limits by store](../shared/retrieval-core/README.md#corpus-limits-by-store).
+
+For PostgreSQL `shared` search, fill the shared index, build the Manifest vector index for the deployment's embedding
+dimension, analyze the pieces table, select `search.indexScan: approximate`, then restart. See the [PostgreSQL
+adapter's index instructions](../shared/retrieval-postgres/README.md#operating-the-manifest-vector-index) for the
+statements and index states. `approximate` cannot start unless that index is ready; losing it at runtime makes broad
+semantic or hybrid reads above the exact threshold fail `unavailable`, not fall back to an exact scan. Approximate
+ranking can miss a near piece; lexical, named-session and small-corpus reads still rank exactly.
+
+In production, 6,973,572 pieces refer to 5,370,611 distinct texts within their owners, with 77 texts shared by
+at least 321 pieces and up to 11,394 pieces sharing one text; the shared reader's approximate scan can run out of
+admitted picks at an equal-vector group and refuse with `unavailable: retrieval candidate window is incomplete`,
+not return a short window or fall back to exact rank.
+In the adapter's fixture, 20,001 pieces of one vector gave 776 of the 1,000 picks a read needs, from the first
+scan and from the widened scan alike, and the refusal occurred in 4 of 12 fresh builds of the same rows.
+As the [PostgreSQL adapter's equal-vector measurements](../shared/retrieval-postgres/README.md#operating-the-manifest-vector-index)
+explain, approximate search is not fit for corpora with such groups until the shared index stores one vector for
+equal texts, which is not implemented.
+
+This selects `search_sessions`, `related_sessions`, `list_facets` and `search_tags` in MCP (including the MCP test
+model's tools), and `Search`, `ScopedSearch`, `Related`, `Facets` and `ScopedFacets` on the versioned socket. The
+MCP catalog follows the selected reader. The dashboard's Archive uses its own `ArchiveIndex` and does not follow
+`search.index`; neither does Find within a session. One-shot commands do not build a session search reader.
+
+**What the shared index does not do yet in this release** (the owner's decisions of 11 December 2026). With
+`search.index: shared`:
+
+- **Semantic and Hybrid search are not fit for production's corpus yet.** An exact scan does not finish at that
+  size, and the approximate scan can refuse a search near a large group of equal texts (the paragraph on
+  production's counts above). The cure, one vector for equal texts in the approximate index, is not built; it is
+  due before a production deployment selects `shared`. Lexical search is not affected.
+- **Sessions published under an earlier embedding space are not in the shared index.** `search-fill` holds them
+  and counts them under the hold for the embedding space. Neither door's search reaches them; the difference is
+  that the legacy door's facet counts and tag lists count every published session, and the shared door's do not
+  count these. Their fill is due with the Archive door.
+
+And under either value of `search.index`:
+
+- **Stages of ended indexing attempts are not removed.** Every publication prepares its pieces in the shared index.
+  An attempt that fails or is superseded after it staged pieces leaves its stage and its row in the preparation
+  journal behind; nothing removes them yet. No data is lost, storage grows with failed attempts, and a candidate
+  that has 16 recorded attempts is refused a further preparation (`publication preparation history is full`). The
+  sweep is due before this release is deployed anywhere.
+
 
 Bounded PostgreSQL worker lanes claim `FOR UPDATE SKIP LOCKED`, increment a fencing token, renew300s leases every30s and perform bounded requests. Under the default claim order (`indexing.claimOrder` `source-id`: owners by id, then sources by id) a claim that finds a job and cannot take it, because another lane claimed it first or another transaction holds its row, passes it and asks the same owner for its next job; it tries at most eight jobs of one owner (`ClaimOrder.maxProbes`) before it goes on to the next owner. Short of that bound a lane neither idles nor serves a later owner while an earlier owner has work that this lane's claim may take and that stays free for the whole claim. Five automatic job claims maximum for infrastructure recovery; expired last-attempt leases become visible Failed. Annotation validation has its own durable, per-window limit of five rejected responses, rather than spending one job claim for each rejection at a different window. Raw/status reads do not depend on the index. New archive heads fence unfinished older jobs with `superseded-revision`, except a job Running with a valid lease, which finishes and publishes its own revision; the head job of that source and profile waits for it, and the next claim supersedes an older job whose lease ended. A job of an older revision is never queued again (a retryable failure or large-job deferral ends it superseded), and a publication never replaces a newer revision's published generation. A server start supersedes every unfinished older job, as their leases belong to the previous process. Failed retry preserves its run UUID, accepted work and historical error/stage, advances the annotation retry epoch, and retains prior reservation rows for audit; deliberate Complete recompute and confirmed force-all owner rebuild rotate runs. Every checkpoint read/write and final publication rechecks live owner, target/profile/epoch, immutable source binding, job/run/fence and lease. Accepted annotation decisions and exact-source vector batches survive reclaim/restart; response-before-commit crashes can still repeat an uncommitted provider call. Publication, search replacement and one-shot retirement are atomic and roll back together on lease loss. Ordinary future publications preserve current-policy history; explicit accepted rebuilds may retire obsolete derived pins, never raw revisions/receipts/job IDs.
 
@@ -2868,7 +3210,7 @@ The sole executable policy is `ContextAwareProblemsV1`: windows of at most64 ori
 
 Annotation requests require explicit `annotation.requestPolicy`; the maximum-reasoning policy retains65536 completion tokens, maximum reasoning and the configured900-second operation deadline. Both header/idle timeouts and whole-request body consumption respect the configured finite deadlines. A provider point written at a fragment's scalar count is read as the next fragment's offset 0 and stored canonically. With `indexing.annotationContinuations` on (default off, read at start), an answer that stops at a fragment boundary keeps its parts: the rest of the window is asked from that fragment on, with the carry after them, and the window is stored as one complete decision; a kept answer counts among the five non-final answers, and kept parts survive a reclaim or restart; off, such an answer is rejected `annotation-partition-incomplete` and the whole window asked again ([operations](docs/operations.md#resumable-annotation-continuations-migration-031)). Annotation `model-output` and exact `model-output/truncated` responses share a five-rejection limit per immutable window/input and explicit retry epoch, with identical input/policy on each local attempt. Transport/deadline failures are not locally retried and retain the five-claim infrastructure limit. Each provider-call authorization is reserved durably before invoking the annotator; cancellation/crash/admission wait may consume an authorization without an observed provider call, but not a validation rejection. A separate ten-authorization backstop bounds unknown outcomes; under the serial-window/five-claim invariant, at most nine authorizations are needed before terminal failure. Accepted checkpoints bypass authorization entirely. Rejection recording is idempotent per reservation and fenced to its original claim. Five rejections yield `annotation-attempts-exhausted`; the authorization backstop yields `annotation-reservations-exhausted`. Logs retain typed safe rejection reasons and bounded structural details, and the reservation ledger retains reason tokens, never rejected text. Annotation telemetry captures usage before decoding and counts decoder rejection as a failed call, not a successful annotation. Every validated decision and accepted embedding batch is durably checkpointed before later stages, not merely buffered in memory. Source/profile/run/input/carry identities are immutable, and corruption fails closed rather than causing a hidden recomputation. Logical revision UUID bindings survive logical restore; physical xmin is not a durable identity. Summary/tag limits use Unicode scalars, and generated NUL/unpaired surrogates are rejected. Annotation metadata is untrusted; collector metadata and source provenance remain distinct. See [CONTRACT.md](CONTRACT.md) for coverage, recovery, retirement and current-wire details.
 
-Current semantic/hybrid queries require a verified compatible embedding space and use HNSW ANN candidate retrieval, followed by exact cosine reranking on the stored vectors: full-precision PostgreSQL `vector` values in an embedding space of the form `piece`, and in one of the form `text` the `halfvec(dimensions)` value that is stored once for each distinct text of an owner ([operations](docs/operations.md#vectors-of-a-text-space-migration-044)). The HNSW index is an expression index of normalized `halfvec(dimensions)` over the search rows in a `piece` space and an index of the stored values in a `text` space, supporting1..4000 dimensions (including2048); unsupported dimensions fail configuration validation rather than silently using exact scans. Current lexical queries use the GIN `@@` predicate and report exact matching-session totals. They read the pieces' word lists (text, summary and tags cut at every character that is not a letter or a digit and at changes of case, stemmed); a typed term is cut the same way, without the case cut. Hybrid unions up to1000 candidates per lexical/vector leg and uses RRF(k=60); its lexical leg adds candidates of its own only while at most10000 authorized, filtered pieces match the text, and above that the words only give lexical credit to the vector leg's candidates; semantic retains up to1000 chunk candidates. Candidate modes report `countScope=CandidateWindow`, `rankingLimit=1000` or2000, and candidate-session total—not a global total. Counts can be smaller after session deduplication, filters or graph scan budget exhaustion. Candidate offsets must be below rankingLimit. Strict iterative HNSW scanning applies live ACLs and filters before each limit (ef_search1000, max_scan_tuples200000, scan_mem_multiplier4); it does not authorize global topK then postfilter. No exact fallback or old-version API dispatch occurs. The exact search oracle remains available to diagnostics, not negotiated sockets. Lexical is explicitly selectable and never silently substituted for hybrid. All API pages have a hard100 result maximum; GetSession returns the first100 indexed chunks; GetChunks/get_chunks pages every annotation in stable source order. `ContentView{revision,generationId}` binds every annotation, metadata and normalized message to the immutable source that produced it. Null view discovers current published content (or archive head if never indexed); callers then retain the returned view and reuse it for every subsequent page even if a newer generation publishes. SessionInfo separately reports current head/indexed revisions truthfully. Explicit archive-only views use a positive revision and null generationId. Raw null revision explicitly selects latest archive, while a positive revision pins bytes; files and actual revision are read atomically. Historical content is reauthorized on every operation. Accepted explicit rebuilds can retire derived generation payloads: exact full pins then return nonterminal `indexed-view-retired`, never redirect; revision-only reads/Find/raw remain available until purge. Structured tag filtering ANDs tags across the union of source metadata and all published chunk work tags; facets count distinct authorized sessions. Pending head metadata does not relabel older published search content.
+With the legacy PostgreSQL reader, semantic/hybrid queries require a verified compatible embedding space and use HNSW ANN candidate retrieval, followed by exact cosine reranking on the stored vectors: full-precision PostgreSQL `vector` values in an embedding space of the form `piece`, and in one of the form `text` the `halfvec(dimensions)` value that is stored once for each distinct text of an owner ([operations](docs/operations.md#vectors-of-a-text-space-migration-044)). The HNSW index is an expression index of normalized `halfvec(dimensions)` over the search rows in a `piece` space and an index of the stored values in a `text` space, supporting1..4000 dimensions (including2048); unsupported dimensions fail configuration validation rather than silently using exact scans. Current lexical queries use the GIN `@@` predicate and report exact matching-session totals. They read the pieces' word lists (text, summary and tags cut at every character that is not a letter or a digit and at changes of case, stemmed); a typed term is cut the same way, without the case cut. Hybrid unions up to1000 candidates per lexical/vector leg and uses RRF(k=60); its lexical leg adds candidates of its own only while at most10000 authorized, filtered pieces match the text, and above that the words only give lexical credit to the vector leg's candidates; semantic retains up to1000 chunk candidates. Candidate modes report `countScope=CandidateWindow`, `rankingLimit=1000` or2000, and candidate-session total—not a global total. Counts can be smaller after session deduplication, filters or graph scan budget exhaustion. Candidate offsets must be below rankingLimit. Strict iterative HNSW scanning applies live ACLs and filters before each limit (ef_search1000, max_scan_tuples200000, scan_mem_multiplier4); it does not authorize global topK then postfilter. No exact fallback or old-version API dispatch occurs. The exact search oracle remains available to diagnostics, not negotiated sockets. Lexical is explicitly selectable and never silently substituted for hybrid. All API pages have a hard100 result maximum; GetSession returns the first100 indexed chunks; GetChunks/get_chunks pages every annotation in stable source order. `ContentView{revision,generationId}` binds every annotation, metadata and normalized message to the immutable source that produced it. Null view discovers current published content (or archive head if never indexed); callers then retain the returned view and reuse it for every subsequent page even if a newer generation publishes. SessionInfo separately reports current head/indexed revisions truthfully. Explicit archive-only views use a positive revision and null generationId. Raw null revision explicitly selects latest archive, while a positive revision pins bytes; files and actual revision are read atomically. Historical content is reauthorized on every operation. Accepted explicit rebuilds can retire derived generation payloads: exact full pins then return nonterminal `indexed-view-retired`, never redirect; revision-only reads/Find/raw remain available until purge. Structured tag filtering ANDs tags across the union of source metadata and all published chunk work tags; facets count distinct authorized sessions. Pending head metadata does not relabel older published search content.
 
 Agents can call MCP `search_tags` to discover tag names beyond `list_facets`' popular top100. Supply `query:""` to browse, or a literal case-insensitive Unicode-lower substring; optional project/branch/time/exact-tag filters use the same authorized published corpus as search. Results reuse the generated Facets envelope with tag values and distinct-session counts only. Pages are alphabetical (`COLLATE "C"`), at most100 entries (`limit`, default20); continue using the last exact value as `afterTag`, including an empty string, until `tags` is empty. Pages are live rather than a frozen snapshot. No model/provider call or Raw/browser privilege is required. See [CONTRACT.md](CONTRACT.md) for Unicode, historical-value, authorization and request-budget semantics.
 
