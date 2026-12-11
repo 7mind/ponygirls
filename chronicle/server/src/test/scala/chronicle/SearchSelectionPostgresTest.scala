@@ -212,7 +212,7 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
       }
     }}.unsafeRunSync()
 
-  test("approximate shared search preserves lexical and narrow semantic reads after index removal") {
+  test("approximate shared search gates broad vector reads as the live corpus crosses the threshold") {
     withSearchCorpus { corpus =>
       import corpus.*
       val baseline=standby(exact) { server => broadAnswers(server); exactReads(server) }
@@ -220,20 +220,10 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
       build(store)
       try standby(approximate) { server =>
         broadAnswers(server)
+        // Cross the threshold on the same server. Bulk-build HNSW instead of maintaining it on each insert.
         drop(store)
         pad(store,padding)
-        assertEquals(exactReads(server),baseline)
-      } finally drop(store)
-    }
-  }
-
-  test("broad approximate shared search enforces admission and refuses reads after index removal") {
-    withSearchCorpus { corpus =>
-      import corpus.*
-      // Bulk-build HNSW after loading the padding instead of maintaining the graph on every insert.
-      pad(store,padding)
-      build(store)
-      try standby(approximate) { server =>
+        build(store)
         val deniedTotal=broadAnswers(server)
         // Both real pieces enter via the word leg when admitted, regardless of ANN recall. Check the distinct
         // session total too: a leak from the vector leg alone could otherwise be hidden by the one-hit page.
@@ -250,6 +240,7 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
             assertNotEquals(failure,generic)
           case other => fail(s"a broad read without the required vector index answered $other")
         }
+        assertEquals(exactReads(server),baseline)
       } finally drop(store)
     }
   }
