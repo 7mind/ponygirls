@@ -43,7 +43,7 @@ private[manure] object ClickHousePayloadLease:
   private val StoreValue = "store"
   private val Conflict = "payload-placement-conflict"
 
-  private def placement(view: ReadView): Option[Row] = view.getAll(Vector(Placement -> Key),Nil).rows.head
+  private[clickhouse] def placement(view: ReadView): Option[Row] = view.getAll(Vector(Placement -> Key),Nil).rows.head
   private[clickhouse] def requireFilesystem(view: ReadView): Unit =
     if placement(view).nonEmpty then throw DomainError(Conflict)
   private def chooseStore(view: WriteView): Unit =
@@ -57,7 +57,9 @@ private[manure] object ClickHousePayloadLease:
         val filesystem = view.getAll(Vector(Store -> StartKey,Root -> BindingKey,Root -> DestinationKey,Root -> ReceiptKey),Nil)
         if filesystem.rows.exists(_.nonEmpty) then throw DomainError(Conflict)
         if view.range(ponygirls.clickhouse.KeyRange(Artifact,"",None,1,false)).nonEmpty then throw DomainError(Conflict)
-        view.put(Row(Placement,Key,StoreValue,Columns.empty))
+        markStore(view)
+
+  private[clickhouse] def markStore(view: WriteView): Unit = view.put(Row(Placement,Key,StoreValue,Columns.empty))
 
   def resource(engine: ClickHouseEngine): Resource[IO,ClickHousePayloadLease] = for
     // This repeatable physical preparation creates only the tables needed to claim the lease.

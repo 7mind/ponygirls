@@ -14,8 +14,8 @@ private[manure] object PostgresPayloads:
   private val DeletePieces = 16
   private val VersionPage = 64
   private val OrphanWorkUnits = 16
-  private val Staged = 0
-  private val Live = 1
+  private[postgres] val Staged = 0
+  private[postgres] val Live = 1
   private val Retired = 2
 
   private def migration(version: Int,name: String,resource: String): Migration =
@@ -24,6 +24,23 @@ private[manure] object PostgresPayloads:
     Migration(version,name,Using.resource(scala.io.Source.fromInputStream(source,"UTF-8"))(_.mkString))
   val migrations: List[Migration] = List(migration(7,"store-payloads","/007_payloads.sql"),
     migration(8,"store-payload-orphan-scan","/008_payload_orphan_scan.sql"))
+
+  private[postgres] def key(path: Array[Byte]): Array[Byte] = MessageDigest.getInstance("SHA-256").digest(path)
+
+  private def pieces(c: Connection,entry: Long,first: Long,last: Long): Vector[(Long,Array[Byte])] =
+    Jdbc.rows(c,"SELECT piece,bytes FROM manure.payload_pieces WHERE entry=? AND piece BETWEEN ? AND ? ORDER BY piece",
+      entry,first,last)(r => (r.getLong(1),r.getBytes(2)))
+
+  /** The caller breaks large reads into blocks; sparse absent rows and short piece prefixes mean zeroes. */
+  private[postgres] def fill(c: Connection,entry: Long,offset: Long,result: Array[Byte],start: Int,length: Int): Unit =
+    val end = offset + length
+    pieces(c,entry,offset / PieceBytes,(end-1) / PieceBytes).foreach { (number,bytes) =>
+      val pieceStart = number * PieceBytes
+      val from = offset.max(pieceStart)
+      val count = (end.min(pieceStart+bytes.length)-from).toInt
+      if count > 0 then Array.copy(bytes,(from-pieceStart).toInt,result,start+(from-offset).toInt,count)
+    }
+
 
 /** Fixed-offset sparse pieces. Only the version state changes at publication; immutable live versions can be
   * unlinked without deleting any pieces an open response still owns. Retired versions are the durable GC queue. */
@@ -48,8 +65,6 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
   private def stageVersion(c: Connection,artifact: String): Long = current(c,artifact,Staged).getOrElse {
     Jdbc.rows(c,"INSERT INTO manure.payload_versions(artifact,state) VALUES (?,?) RETURNING version",artifact,Staged)(_.getLong(1)).head
   }
-
-  private def key(path: Array[Byte]): Array[Byte] = MessageDigest.getInstance("SHA-256").digest(path)
 
   private def entry(c: Connection,version: Long,path: String): Option[Entry] =
     val bytes = Exact.utf8(path)
@@ -107,10 +122,6 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
     // Init's metadata transaction need not commit to leave a discoverable stage. Repair fills any missing nodes.
     nodes.foreach { (path,kind) => change(c => reserve(c,version,path,kind._1,kind._2)) }
 
-  private def pieces(c: Connection,entry: Long,first: Long,last: Long): Vector[(Long,Array[Byte])] =
-    Jdbc.rows(c,"SELECT piece,bytes FROM manure.payload_pieces WHERE entry=? AND piece BETWEEN ? AND ? ORDER BY piece",
-      entry,first,last)(r => (r.getLong(1),r.getBytes(2)))
-
   private def put(c: Connection,entry: Long,number: Long,bytes: Array[Byte]): Unit =
     Jdbc.exec(c,"INSERT INTO manure.payload_pieces(entry,piece,bytes) VALUES (?,?,?) ON CONFLICT (entry,piece) DO UPDATE SET bytes=EXCLUDED.bytes",
       entry,number,bytes)
@@ -145,16 +156,6 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
           done += count
         setSize(c,file.id,file.size.fold(end)(_.max(end)))
       else if file.size.isEmpty then setSize(c,file.id,0L)
-    }
-
-  /** The caller breaks large reads into blocks; sparse absent rows and short piece prefixes mean zeroes. */
-  private def fill(c: Connection,entry: Long,offset: Long,result: Array[Byte],start: Int,length: Int): Unit =
-    val end = offset + length
-    pieces(c,entry,offset / PieceBytes,(end-1) / PieceBytes).foreach { (number,bytes) =>
-      val pieceStart = number * PieceBytes
-      val from = offset.max(pieceStart)
-      val count = (end.min(pieceStart+bytes.length)-from).toInt
-      if count > 0 then Array.copy(bytes,(from-pieceStart).toInt,result,start+(from-offset).toInt,count)
     }
 
   def receiptValid(a: Artifact,r: Receipt): Boolean =

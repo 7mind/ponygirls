@@ -10,7 +10,7 @@ import ponygirls.retrieval.RetrievalUnit
 import scala.util.Using
 
 private[manure] enum TransferStep:
-  case Validated, Began, Retired, Piece, Verified, TransferredRoot, Completed
+  case Validated, Began, Retired, Piece, Verified, TransferredRoot, Completed, PayloadPage, PayloadsCopied
 
 private[manure] final class StoreMigration(from: StoreRetirement,to: StoreImport,files: RootDirectories,target: String,
   checkRoot: TransferRow.Root => IO[Unit],checkpoint: TransferStep => IO[Unit]):

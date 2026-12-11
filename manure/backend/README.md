@@ -101,7 +101,7 @@ One process uses one store. `files` independently selects where the artifact byt
 `manure-server migrate-store CONFIG.json` selects an empty dedicated `clickhouse` or `mongodb` database from
 `storage`, and reads the old PostgreSQL database from `database`. The command does not move bytes or create a
 new payload directory. Use the same `data_dir`, `files: filesystem`, an enforced root binding, and the same control
-directory and authority settings if present. `files: store` is refused; changing that option is not a workaround.
+directory and authority settings if present. For bytes kept inside the database, see the store-backed transfer below.
 For the operator's backup and cut-over procedure, see [Store cut-over](../README.md#store-cut-over).
 
 | State | Read from PostgreSQL | On the target |
@@ -149,6 +149,46 @@ before writes. `plan-root-identity` reads only. An incomplete target refuses sta
 rename of `.manure-store-owner` selects the target instead of the retired source. The root always has one owner,
 although neither store is servable between retirement and verified completion. The root marker is independent of
 the portable root-identity marker: changing the physical identity is still a separate operation.
+
+#### Transfer store-backed payloads from PostgreSQL to ClickHouse
+
+Use `files: store` and `storage: clickhouse` with both database sections and no filesystem settings. An empty
+PostgreSQL store is valid. Both mixed placements are refused; MongoDB still supports only the filesystem transfer.
+The metadata inventory above still applies except there is no filesystem binding, receipt or hand-over. The transfer
+carries Ready live trees and Uploading staged trees, including explicit directories, zero-length files, unwritten
+files, sparse ranges and bytes not yet receipted. It preserves receipts; normal startup repair may truncate an
+unreceipted tail. Publishing or a tree inconsistent with its artifact state refuses before reservation with
+`transfer-payload-state`: start the PostgreSQL service once to run recovery, then stop it and retry. Retired and
+unowned trees and the payload cleanup cursor stay behind.
+
+Read-only admission drains PostgreSQL writers and holds its payload advisory exclusion and table locks throughout
+preflight. It checks declared and actual logical file lengths against the lesser of `max_file_bytes` and **64 MiB**,
+plus artifact bytes, manifest entries/UTF-8 bytes, receipt lengths (`chunk_bytes`) and counts through finish,
+search chunks, content grants, values and edit history, quota and unfinished-upload counts. It scans artifact
+headers and grant keys in primary-key pages of 1,024 during the same freeze, keeping only aggregate counters for
+users with unfinished uploads and artifacts with content grants. A size or capacity refusal leaves both stores
+untouched: `transfer-payload-limit`, with `<limit name>: <count> affected artifact(s), limit <maximum> <unit>`
+for each exceeded limit, without names or content. Other chunk-grid incompatibilities are `transfer-upload-chunk-size`.
+
+Before the durable reservation the command writes no row and creates no table other than the
+engine's own two empty tables, which every start creates as well; a target that holds
+only those is an empty target to a rerun and to a server's start.
+
+After admission the command reserves a nonservable ClickHouse target, then commits the PostgreSQL retirement.
+It creates the payload table only under that durable reservation; an interruption during physical preparation can
+resume on the same target. Then it writes payload trees before metadata. Each payload unit commits one tree header, entry, or **up to 1 MiB raw**
+with its cursor. A dense, MiB-aligned GiB takes 1,024 block units: 1,024 source copy selects, up to 1,024 staged INSERTs and
+1,024 cursor/control commits. A dense block adds up to seven ClickHouse point reads when copying (including the
+cursor and inventory) and three snapshot reads when verifying, before runtime head, floor and commit read-back
+statements. PostgreSQL rechecks the catalogue and retirement on each copy page. Admission makes another 1,024
+logical page reads per GiB, plus acknowledged ranges. A dense GiB writes and reads back about 1.33 GiB each on
+the ClickHouse wire (base64, excluding framing). Holes need no staged INSERT; each logical block still advances
+the cursor. Each file rounds its last block up to a unit; tree/entry pages and metadata are additional.
+
+Read-back at one ClickHouse head uses the production payload decoders, hashes each file's logical bytes with
+SHA-256, checks Ready manifest digests, and compares topology, lengths and file digests along with the metadata
+fingerprint against the frozen PostgreSQL source. Only that verified head can complete. A failed stage INSERT can
+leave unnamed physical bytes; they stay. Collection remains disabled for this placement.
 
 `Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
 bounded offset reads and close, and remains readable after deletion.
