@@ -29,6 +29,7 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountReads,AccountStore,C
 final class PostgresAccountUnits private[chronicle] (private[chronicle] val db: Database,search: () => PostgresSearchUnits) extends AccountUnits {
   def this(db: Database) = this(db,() => db.searchUnits)
   private[chronicle] def writeAdmission[A](work: (Connection,AccountAdmission.Pending) => A): A = search().writeAdmission(work)
+  private[chronicle] def writeOwner[A](work: (Connection,PiecesPurge.Pending) => A): A = search().writeOwner(work)
   def write[A](work: AccountUnit => A): A = writeAdmission((c,pending) => work(joined(c,pending.add)))
   def read[A](work: AccountReading => A): A = db.transaction(c => work(new PostgresAccountUnits.Reading(c)))
   /** The unit of the transaction its caller runs on `c`: for the PostgreSQL code that judges a credential inside a

@@ -28,11 +28,11 @@ import java.util.UUID
   * that every statement of one reads the state at its first, the caller's re-check among them; the profile switch's
   * plan in a transaction that is read only as well.
   *
-  * Membership writes are queued for both search namespaces in the same transaction, after the legacy locks and
-  * receipt. A rolled-back savepoint also drops the facts it queued. */
+  * Membership and purge intents are flushed to both search namespaces after the legacy locks and receipt,
+  * in the same transaction. A rolled-back savepoint drops the intents it queued. */
 final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMutations {
   private val db=units.db
-  def mutate[A](owner: String)(work: OwnerUnit => A): A = units.writeAdmission { (c,pending) =>
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = units.writeOwner { (c,pending) =>
     val unit=new PostgresOwnerMutations.Owning(c,owner,db,pending)
     unit.mutex(owner)
     work(unit)
@@ -69,7 +69,7 @@ final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMut
 private object PostgresOwnerMutations {
   /** The unit of a transaction of one owner's mutations: the account unit of the transaction
     * (PostgresAccountUnits.Joined) with the owner's part. */
-  final class Owning(c: Connection,owner: String,db: Database,pending: AccountAdmission.Pending) extends PostgresAccountUnits.Joined(c,db.profiles.preferred.profile,pending.add) with OwnerUnit {
+  final class Owning(c: Connection,owner: String,db: Database,pending: PiecesPurge.Pending) extends PostgresAccountUnits.Joined(c,db.profiles.preferred.profile,pending.add) with OwnerUnit {
     /** The caller has the owner's mutation mutex: a request id cannot be bound by two units at once. */
     def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted =
       Sql.one(c,"SELECT digest,result,token FROM ch_mutations WHERE owner=? AND request_id=?",owner,request) { r => OwnerMutations.bound(r.getString(1),digest); Receipted(Wire.decode(Result.codecJson,Sql.json(r,"result")),true,Option(r.getObject("token",classOf[UUID]))) } match {
@@ -146,6 +146,7 @@ private object PostgresOwnerMutations {
       Sql.exec(c,"UPDATE ch_uploads SET phase='Aborted',failure=?,terminal_at=clock_timestamp() WHERE owner=? AND source_key=(SELECT source_key FROM ch_sources WHERE id=? AND owner=?) AND phase='Open'",Uploads.purged,owner,source,owner)
       Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND owner=?",source,owner)==1 && {
         Sql.exec(c,"DELETE FROM ch_chunks WHERE generation IN(SELECT id FROM ch_generations WHERE session_id=?)",source); Sql.exec(c,"DELETE FROM ch_generations WHERE session_id=?",source); Sql.exec(c,"DELETE FROM ch_jobs WHERE session_id=?",source); Sql.exec(c,"DELETE FROM ch_revisions WHERE session_id=?",source)
+        pending.purge(source)
         true
       }
     }
