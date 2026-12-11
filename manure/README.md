@@ -730,11 +730,12 @@ on a current store with a verified filesystem root and refuses if `serve` or `mi
 Use the serving schedule instead of running the command beside that server. The managed provider's tenant user
 lacks the required grants; the schedule and the command name the missing grants and deleted data remains.
 
-With `files: store`, no collection runs. The startup and command report `collection-store-payloads`; the command
-exits nonzero without taking a lease or writing a floor or mutation. Old metadata versions, replaced or deleted
-bytes, and staged bytes that never got a receipt stay in ClickHouse. There is no operator alternative yet: a
-late commit can publish after its token and staged bytes are removed, and an uncancelable standalone pass can
-outlive a failed lease renewal. See the [backend collection rules](backend/README.md#clickhouse-collection).
+With `files: store`, the same schedule collects the control and index rows and also unnamed payload bytes
+older than seven days. The pass is guarded by the payload writer lease; the next holder settles unfinished
+deletes before serving. `collect-store` is offline for this placement: it refuses an active lease and requires
+a current laid-out store. Stop old binaries before upgrading: the first new store-backed start raises the
+layout and older builds then refuse it. See the [backend collection rules](backend/README.md#clickhouse-collection)
+for required grants, restart steps and the limits of protection against a clock jump or late receipt.
 
 #### Store cut-over
 

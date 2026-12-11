@@ -37,7 +37,6 @@ private[manure] object ManureKinds:
   val BindingKey = "binding"
   val ReceiptKey = "receipt"
   val DestinationKey = "destination"
-  /** The layout this build reads and writes: these kinds, and the rows of [[ManureRows]]. A store whose layout row
-    * holds anything else is not this build's to use: a later build's number, or the word of a store that a store
-    * migration is filling (the design's section 8). */
+  /** Store-backed payloads use a separate layout number to exclude binaries that do not settle deletes. */
   val LayoutVersion = 1
+  val PayloadLayoutVersion = 2

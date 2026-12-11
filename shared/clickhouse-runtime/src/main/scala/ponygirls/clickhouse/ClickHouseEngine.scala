@@ -4,7 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.util.concurrent.{ArrayBlockingQueue, CompletableFuture, RejectedExecutionException, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import cats.effect.std.Semaphore
+import cats.effect.std.{Dispatcher, Semaphore}
 import ponygirls.runtime.{Admission, AdmissionConfig, RuntimeFailure}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
@@ -383,21 +383,93 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * the server's clock means that no stage whose opening stamp is read while the clock is behind it is recorded
     * by a unit whose head has it.
     */
-  def collect(staged: List[StagedTable]): IO[Collected] = passes.permit.use { _ =>
+  def collect(staged: List[StagedTable]): IO[Collected] = collectPass(staged, None, None)
+
+  /** A pass guarded by a lease row ([[PassGuard]]). It looks before moving the floor, before each delete and
+    * after the last (also when it sent none), and reports a guard found gone as [[Collected.guardLost]]. Each
+    * delete carries the guard in its condition, which the server answers where it rewrites a part: a delete
+    * sent while the guard held removes nothing in a rewrite that evaluates the condition after it lapsed.
+    * A rewrite that already evaluated its condition ends as it began. The guard is not a handoff barrier on
+    * its own: a successor settles deletes before serving. A successful settle has waited for earlier registered
+    * deletes; a guarded delete of the previous holder registered after it removes nothing. An older engine's
+    * pass carries no guard.
+    */
+  def collect(staged: List[StagedTable], guard: PassGuard): IO[Collected] = collectPass(staged, Some(guard), None)
+
+  /** A pass with stronger admission and visibility proof for a caller that durably records its intent. The
+    * effect runs at most once, after admission and a successful guard look, only when there is a delete to send.
+    * It may use the writer queue, but must not collect on this engine or change the targets or their ownership.
+    * Its failure stops the pass before any delete. A fresh guard look follows it before submission. The result
+    * includes the pass's writes, as does [[CollectionInterrupted]] if an admitted pass fails.
+    */
+  def collectChecked(staged: List[StagedTable], guard: PassGuard, beforeFirstDelete: IO[Unit]): IO[CheckedCollection] =
+    Dispatcher.sequential[IO].use { dispatcher =>
+      IO(new CheckedProgress).flatMap { progress =>
+        val mark = () => dispatcher.unsafeRunSync(IO { progress.effect = CollectionWrite.Unknown } *>
+          beforeFirstDelete *> IO { progress.effect = CollectionWrite.Written })
+        collectPass(staged, Some(guard), Some(CheckedPass(mark, progress))).attempt.flatMap {
+          case Right(report) => IO.pure(CheckedCollection(report, progress.writes))
+          case Left(reason) =>
+            val writes = progress.writes
+            IO.raiseError(if (writes.began) CollectionInterrupted(writes, reason) else reason)
+        }
+      }
+    }
+
+  private final class CheckedProgress {
+    @volatile var floor: CollectionWrite = CollectionWrite.Unchanged
+    @volatile var effect: CollectionWrite = CollectionWrite.Unchanged
+    def writes: CollectionWrites = CollectionWrites(floor, effect)
+  }
+  private final case class CheckedPass(mark: () => Unit, progress: CheckedProgress)
+
+  /** A service calls this after taking its lease and before serving. True when one look at the server's
+    * list shows no unfinished collection delete and confirms visibility of `control` and all supplied staged
+    * tables. The wait has one [[CollectionLimits.deleteWait]] cutoff and ends failed deletes, not other mutations. It requires
+    * `SELECT ON system.mutations` and visibility (`SHOW TABLES`) of every target; missing privileges fail
+    * with [[CollectionNotPermitted]]. The service must not serve if this returns false or fails, and must
+    * refuse older binaries that do not settle by its own layout number.
+    */
+  def settleDeletes(staged: List[StagedTable]): IO[Boolean] = IO.blocking(collector.settle(config.endpoint.database, staged))
+
+  /** The same wait, including `control`, with target names from a durable pass inventory. A name missing from
+    * the visible catalog is accepted only with database-wide `SHOW TABLES` and a successful `EXISTS TABLE`
+    * reporting absence. A table hidden by privileges is not settled.
+    */
+  def settleNamedDeletes(targets: List[String]): IO[Boolean] = IO.blocking(collector.settleNamed(config.endpoint.database, targets))
+
+  /** The pass's read-only physical table check: `control`, `incarnation` and staged tables that declare what
+    * names their stages. The same verifier and cache as [[collect]]; creates no table and writes no row.
+    */
+  def verifyCollectionTables(staged: List[StagedTable]): IO[Unit] =
+    IO.blocking(tables.verify(staged.filter(_.named.nonEmpty), made = false))
+
+  private def collectPass(staged: List[StagedTable], guard: Option[PassGuard], checked: Option[CheckedPass]): IO[Collected] = passes.permit.use { _ =>
     // A pass over staged tables records its stage floor in the floor's unit, before it looks at a staged row.
     val collects = staged.exists(_.named.nonEmpty)
-    def floor(attempt: Int): IO[(Moved, Int)] = own(collector.move(_, collects), IO.unit).map(_ -> (attempt - 1)).recoverWith {
+    def floor(attempt: Int): IO[(Moved, Int)] = own(collector.move(_, collects), IO.unit).flatTap { moved =>
+      IO { if (collects || moved.after > moved.before) checked.foreach(_.progress.floor = CollectionWrite.Written) }
+    }.onError {
+      case StorageFailure(StorageFailureClass.OutcomeUnknown, _) =>
+        IO { checked.foreach(_.progress.floor = CollectionWrite.Unknown) }
+    }.map(_ -> (attempt - 1)).recoverWith {
       case StorageFailure(StorageFailureClass.ConflictWithWriter, _) =>
         if (attempt < config.collection.floorAttempts) floor(attempt + 1) else IO.blocking(collector.recorded()).map(_ -> attempt)
     }
     for {
       start <- IO(pace.nanos())
       // First, and before anything is written: a user that cannot delete records no floor either.
-      _ <- IO.blocking(collector.permitted(config.endpoint.database, staged))
+      _ <- IO.blocking {
+        if (checked.nonEmpty) collector.permittedWithMark(config.endpoint.database, staged)
+        else collector.permitted(config.endpoint.database, staged)
+      }
       // The staged tables a pass deletes from are the engine's, as the tables of every start are.
-      _ <- IO.blocking(tables.verify(staged.filter(_.named.nonEmpty), made = false))
-      moved <- floor(1)
-      collected <- IO.blocking(collector.remove(moved._1, moved._2, (pace.nanos() - start).nanos, staged))
+      _ <- verifyCollectionTables(staged)
+      held <- IO.blocking(guard.forall(collector.guardHeld))
+      collected <- if (!held) IO.blocking(collector.skipped((pace.nanos() - start).nanos)) else
+        floor(1).flatMap { (moved, conflicts) =>
+          IO.blocking(collector.remove(moved, conflicts, (pace.nanos() - start).nanos, staged, guard, checked.map(_.mark)))
+        }
     } yield collected
   }
 }
@@ -449,7 +521,7 @@ object ClickHouseEngine {
     val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, clock, () => queue.closing, reads, config.collection)
     val tables = new TableCheck(client, config.endpoint.database, config.units.duration.toSeconds, window)
     new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault, clock, reads, config.collection), staging, readers, fault,
-      new Collector(client, config.units, config.collection, pace, () => tables.staleBound, clock), passes, pace, tables, window)
+      new Collector(client, config.endpoint.database, config.units, config.collection, pace, () => tables.staleBound, clock), passes, pace, tables, window)
   }
 }
 
