@@ -19,7 +19,8 @@ private[chronicle] abstract class ManifestSearchAdapter(base: StoreAdapter) exte
   override def searchIndex(s: ContractStore): SearchIndex = index(s,contractDeadline)
   def index(s: ContractStore,within: FiniteDuration): SearchIndex
   def units(s: ContractStore): SearchUnits
-  def probe(s: ContractStore)(run: (SearchIndex,() => List[String]) => Unit): Unit
+  final def probe(s: ContractStore)(run: (SearchIndex,() => List[String]) => Unit): Unit = probeWithin(s,contractDeadline)(run)
+  def probeWithin(s: ContractStore,within: FiniteDuration)(run: (SearchIndex,() => List[String]) => Unit): Unit
   def preferenceDuring(s: ContractStore,change: () => Unit): SearchIndex = searchIndex(s)
   def publishWithLimit(s: ContractStore,taken: Claim,chunks: List[IndexedChunk],maximum: Int): Boolean
 
@@ -81,9 +82,9 @@ private[chronicle] object ManifestSearchAdapter {
     override def preferenceDuring(s: ContractStore,change: () => Unit): SearchIndex = new MemoryManifestSearch(memory(s).storage,contractDeadline,clock) {
       override protected def beforeFence(): Unit = change()
     }
-    def probe(s: ContractStore)(run: (SearchIndex,() => List[String]) => Unit): Unit = {
+    def probeWithin(s: ContractStore,within: FiniteDuration)(run: (SearchIndex,() => List[String]) => Unit): Unit = {
       val deliveries=scala.collection.mutable.ListBuffer.empty[String]
-      val search=new MemoryManifestSearch(memory(s).storage,contractDeadline,clock) {
+      val search=new MemoryManifestSearch(memory(s).storage,within,clock) {
         override protected def fetched(selection: String): Unit = { deliveries += selection; () }
       }
       run(search,() => deliveries.toList)
@@ -98,6 +99,11 @@ private[chronicle] object ManifestSearchAdapter {
     def publishWithLimit(s: ContractStore,taken: Claim,chunks: List[IndexedChunk],maximum: Int): Boolean =
       new PostgresArchive(postgres(s).db,s.config) { override protected def piecesCountLimit: Int = maximum }
         .publishProblems(taken,ProblemsPublication.rows(TestPublications.from(taken,chunks)))
+    /** Only the retrieval statements need the Manifest heads relation, not the Chronicle snapshot guards. */
+    def withIndexLocked[A](s: ContractStore)(read: => A): A = postgres(s).db.transaction { holder =>
+      Sql.exec(holder,"LOCK TABLE pony_retrieval_mf_heads IN ACCESS EXCLUSIVE MODE")
+      read
+    }
     def trace(s: ContractStore)(run: (PostgresArchive,SourceProbe) => Unit): Unit = {
       val probe=new SourceProbe
       java.sql.DriverManager.registerDriver(probe)
@@ -106,8 +112,8 @@ private[chronicle] object ManifestSearchAdapter {
         scala.util.Using.resource(Fixtures.database(config,s.catalog))(db => run(new PostgresArchive(db,s.config),probe))
       } finally java.sql.DriverManager.deregisterDriver(probe)
     }
-    def probe(s: ContractStore)(run: (SearchIndex,() => List[String]) => Unit): Unit = trace(s) { (archive,probe) =>
-      val search=new PostgresManifestSearch(archive,contractDeadline,clock)
+    def probeWithin(s: ContractStore,within: FiniteDuration)(run: (SearchIndex,() => List[String]) => Unit): Unit = trace(s) { (archive,probe) =>
+      val search=new PostgresManifestSearch(archive,within,clock)
       val delivered=scala.collection.mutable.ListBuffer.empty[String]
       probe.afterBytes(column => if(column=="value") { delivered += "values"; () })
       def fetched(): List[String] = probe.observations.collect {

@@ -1199,39 +1199,62 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       assertEquals(intercept[DomainError](s.search.search("a",lexical("needle"),None)).code,"projection")
     }}
 
-    test("an expired index deadline refuses the page") { withStore { s =>
-      val (id,_)=published(s,"a",List("needle"),List(east))
-      assertEquals(ids(s.search.search("a",lexical("needle"),None)),List(id))
-      val expired=leg.index(s.underlying,1.nano)
-      assertEquals(intercept[DomainError](expired.search("a",lexical("needle"),None)).code,"unavailable")
+    val shortIndexDeadline = 1.second
 
-      // Admission runs inside a timed index call. With the same deadline, a prompt charge answers;
-      // one held until the interval elapses must have reached admission and then refuse delivery.
-      val deadline=1.second
-      val index=leg.index(s.underlying,deadline)
-      val query=tagQuery("",None,10)
-      val prompt=recording(ListBuffer.empty)
-      val expected=index.tags("a",query)
-      assert(expected.nonEmpty)
-      assertEquals(index.tags("a",query,prompt),expected)
-      var entered=Option.empty[Long]
-      val held=ReadBudget.admitted(new ReadAdmission {
-        def consume(bytes: Long): Unit = {
-          val before=System.nanoTime()
-          entered=Some(before)
-          var left=deadline.toNanos-(System.nanoTime()-before)
-          while(left>0L) {
-            java.util.concurrent.locks.LockSupport.parkNanos(left)
-            left=deadline.toNanos-(System.nanoTime()-before)
-          }
+    // No ranked expiry case on memory: the deadline lives inside the index's in-process rank, which we cannot hold.
+    test("a short rank deadline answers an unblocked page") { withStore { s =>
+      val (id,_)=published(s,"a",List("needle"),List(east))
+      val index=leg.index(s.underlying,shortIndexDeadline)
+      assertEquals(ids(index.search("a",lexical("needle"),None)),List(id))
+    }}
+
+    if(leg eq ManifestSearchAdapter.Postgres) test("a locked PostgreSQL rank expires without a page") { withStore { s =>
+      val (id,_)=published(s,"a",List("needle"),List(east))
+      val index=leg.index(s.underlying,shortIndexDeadline)
+      def read(): SearchResult = index.search("a",lexical("needle"),None)
+      assertEquals(ids(read()),List(id))
+      ManifestSearchAdapter.Postgres.withIndexLocked(s.underlying) {
+        val began=System.nanoTime()
+        val (error,ended)=try {
+          read()
+          fail("a rank blocked by the index lock returned a page")
+        } catch { case e: DomainError => (e,System.nanoTime()) }
+        assertEquals(error.code,"unavailable")
+        assert(ended-began>=shortIndexDeadline.toNanos,"rank returned before its deadline")
+      }
+    }}
+
+    test("a held admitted tag selection expires without fetching values") { withStore { s =>
+      published(s,"a",List("needle"),List(east),_.copy(tags=List("tag")))
+      leg.probeWithin(s.underlying,shortIndexDeadline) { (index,fetches) =>
+        val query=tagQuery("",None,10)
+        def read(budget: ReadBudget): List[Facet] = index.tags("a",query,budget)
+        val prompt=recording(ListBuffer.empty)
+        val error=if(leg eq ManifestSearchAdapter.Postgres) {
+          ManifestSearchAdapter.Postgres.withIndexLocked(s.underlying) { intercept[DomainError](read(prompt)) }
+        } else {
+          import java.util.concurrent.{CountDownLatch,TimeUnit}
+          val charged=new CountDownLatch(1)
+          val release=new CountDownLatch(1)
+          val held=ReadBudget.admitted(new ReadAdmission {
+            def consume(bytes: Long): Unit = {
+              charged.countDown()
+              Check(release.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","tag selection was not released")
+            }
+          })
+          val (_,reader)=UploadHooks.started("manifest-tag-deadline")(read(held))
+          try {
+            assert(charged.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"tag selection did not reach admission")
+            val observed=System.nanoTime()
+            while(System.nanoTime()-observed<shortIndexDeadline.toNanos) Thread.onSpinWait()
+          } finally release.countDown()
+          intercept[DomainError](UploadHooks.outcome(reader))
         }
-      })
-      val (error,ended)=try {
-        index.tags("a",query,held)
-        fail("an expired selection returned its values")
-      } catch { case e: DomainError => (e,System.nanoTime()) }
-      assertEquals(error.code,"unavailable")
-      assert(entered.exists(before => ended-before>=deadline.toNanos),"refused before the charged selection's deadline")
+        assertEquals(error.code,"unavailable")
+        assertEquals(fetches(),Nil)
+        assertEquals(read(prompt),List(Facet("tag",1)))
+        assert(fetches().contains("values"))
+      }
     }}
 
     test("a refused admission fetches neither descriptions and chunks nor facet values") { withStore { s =>
