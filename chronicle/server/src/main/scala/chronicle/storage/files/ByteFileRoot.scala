@@ -17,6 +17,7 @@ private[files] enum ForceTarget {
 }
 private[files] trait ByteDiskIo {
   def mountType(path: Path): String = Files.getFileStore(path).`type`()
+  def ancestry: ByteFileRoot.AncestryFacts = ByteFileRoot.LinuxAncestry
   def point(point: DiskPoint): Unit = ()
   def write(file: FileChannel, buffer: ByteBuffer): Int = file.write(buffer)
   def read(file: FileChannel, buffer: ByteBuffer, offset: Long): Int = file.read(buffer, offset)
@@ -85,29 +86,39 @@ private[files] object ByteFileRoot {
     if (path == path.getRoot || path != path.normalize()) throw ByteFailure.Binding("invalid file root path")
     path
   }
-  private def processOwner(): Int = {
-    // Linux procfs reports the process owner, not a configurable Java user name. A hardened
-    // process whose proc entry is reported as root cannot thereby adopt a non-root-owned directory.
-    if (Files.getFileStore(Proc).`type`() != "proc") throw ByteFailure.Binding("Linux procfs is required to verify file root ownership")
-    Files.getAttribute(Proc.resolve("self"), "unix:uid").asInstanceOf[java.lang.Number].intValue()
+  final case class DirectoryAccess(owner: Int, mode: Int)
+  trait AncestryFacts {
+    def processOwner(): Int
+    def access(directory: Path): DirectoryAccess
   }
-  private def checkAncestry(path: Path, serviceOwner: Int): Int = {
-    def checked(directory: Path): Int = {
+  object LinuxAncestry extends AncestryFacts {
+    def processOwner(): Int = {
+      // Linux procfs reports the process owner, not a configurable Java user name. A hardened
+      // process whose proc entry is reported as root cannot thereby adopt a non-root-owned directory.
+      if (Files.getFileStore(Proc).`type`() != "proc") throw ByteFailure.Binding("Linux procfs is required to verify file root ownership")
+      Files.getAttribute(Proc.resolve("self"), "unix:uid").asInstanceOf[java.lang.Number].intValue()
+    }
+    def access(directory: Path): DirectoryAccess = {
       val attrs = absent(Files.readAttributes(directory, "unix:isDirectory,uid,mode", nofollow))
         .getOrElse(throw ByteFailure.Binding("file root ancestry is missing"))
       if (attrs.get("isDirectory") != java.lang.Boolean.TRUE)
         throw ByteFailure.Binding("file root ancestry is not a directory")
-      val owner = attrs.get("uid").asInstanceOf[java.lang.Number].intValue()
-      val mode = attrs.get("mode").asInstanceOf[java.lang.Number].intValue()
+      DirectoryAccess(attrs.get("uid").asInstanceOf[java.lang.Number].intValue(), attrs.get("mode").asInstanceOf[java.lang.Number].intValue())
+    }
+  }
+  private def checkAncestry(base: Path, path: Path, serviceOwner: Int, facts: AncestryFacts): Int = {
+    if (!path.startsWith(base)) throw ByteFailure.Binding("file directory is outside its ancestry base")
+    def checked(directory: Path): Int = {
+      val DirectoryAccess(owner, mode) = facts.access(directory)
       // A sticky directory protects its next component only if BOTH owners are trusted.
       // Otherwise an owner can replace the component (or change the parent's permissions).
       if ((owner != serviceOwner && owner != Superuser) || ((mode & GroupOrOtherWrite) != 0 && (mode & Sticky) == 0))
         throw ByteFailure.Binding("file root ancestry permits replacement by an untrusted user")
       owner
     }
-    var at = path.getRoot
+    var at = base
     var owner = checked(at)
-    path.iterator().asScala.foreach { segment => at = at.resolve(segment); owner = checked(at) }
+    path.iterator().asScala.drop(base.getNameCount).foreach { segment => at = at.resolve(segment); owner = checked(at) }
     owner
   }
   private def attributes(dir: Dir, leaf: Path): PosixFileAttributes = {
@@ -151,12 +162,25 @@ private[files] object ByteFileRoot {
 
   def open(path: Path, disk: ByteDiskIo): ByteFileRoot = {
     val absolute = rootPath(path)
-    val serviceOwner = processOwner()
-    if (checkAncestry(absolute, serviceOwner) != serviceOwner) throw ByteFailure.Binding("file root is not service owned")
+    openChecked(absolute.getRoot, absolute, disk)
+  }
+
+  // The caller vouches for the path above base. Base itself is still inspected.
+  def openFrom(base: Path, path: Path, disk: ByteDiskIo): ByteFileRoot = {
+    val absolute = rootPath(path)
+    if (base.getFileSystem != absolute.getFileSystem || !base.isAbsolute || base != base.normalize())
+      throw ByteFailure.Binding("invalid file root ancestry base")
+    openChecked(base, absolute, disk)
+  }
+
+  private def openChecked(base: Path, absolute: Path, disk: ByteDiskIo): ByteFileRoot = {
+    val facts = disk.ancestry
+    val serviceOwner = facts.processOwner()
+    if (checkAncestry(base, absolute, serviceOwner, facts) != serviceOwner) throw ByteFailure.Binding("file root is not service owned")
     val dir = secure(absolute)
     try {
       requireDirectory(self(dir))
-      val root = new ByteFileRoot(absolute, dir, physical(absolute), serviceOwner, disk)
+      val root = new ByteFileRoot(absolute, dir, physical(absolute), base, serviceOwner, facts, disk)
       root.confirmPath()
       val kind = disk.mountType(absolute).toLowerCase(Locale.ROOT)
       if (rejectedMounts(kind) || kind.startsWith("fuse")) throw ByteFailure.Binding("unsupported file root mount")
@@ -222,12 +246,13 @@ private[files] object ByteFileRoot {
 }
 
 private[files] final class ByteFileRoot private (
-    val path: Path, val dir: ByteFileRoot.Dir, val physical: ByteFileRoot.Physical, serviceOwner: Int, val disk: ByteDiskIo
+    val path: Path, val dir: ByteFileRoot.Dir, val physical: ByteFileRoot.Physical, base: Path, serviceOwner: Int,
+    facts: ByteFileRoot.AncestryFacts, val disk: ByteDiskIo
 ) extends AutoCloseable {
   import ByteFileRoot.*
 
   private def confirmDirectory(path: Path, opened: Dir): Unit = {
-    if (checkAncestry(path, serviceOwner) != serviceOwner) throw ByteFailure.Binding("file directory is not service owned")
+    if (checkAncestry(base, path, serviceOwner, facts) != serviceOwner) throw ByteFailure.Binding("file directory is not service owned")
     val a = Files.readAttributes(path, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
     requireDirectory(a)
     if (a.fileKey() != key(opened) || ByteFileRoot.physical(path).device != physical.device)

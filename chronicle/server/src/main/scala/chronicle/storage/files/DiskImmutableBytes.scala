@@ -250,15 +250,20 @@ private[chronicle] object DiskImmutableBytes {
   import ByteFileRoot.*
 
   /** Observe an existing root's device and inode. The caller must persist the reservation before adoption. */
-  def reserve(path: Path, archive: UUID): RootBinding = io("reserve file root") {
-    Using.resource(ByteFileRoot.open(path, ByteDiskIo)) { root =>
+  def reserve(path: Path, archive: UUID): RootBinding = reserveOpened(archive)(ByteFileRoot.open(path, ByteDiskIo))
+  private[files] def reserveFrom(base: Path, path: Path, archive: UUID): RootBinding =
+    reserveOpened(archive)(ByteFileRoot.openFrom(base, path, ByteDiskIo))
+  private def reserveOpened(archive: UUID)(opened: => ByteFileRoot): RootBinding = io("reserve file root") {
+    Using.resource(opened) { root =>
       RootBinding(FileLayout.Version, archive, UUID.randomUUID(), root.physical.device, root.physical.inode)
     }
   }
 
-  def adopt(path: Path, binding: RootBinding): Unit = adopt(path, binding, ByteDiskIo)
-  private[files] def adopt(path: Path, binding: RootBinding, disk: ByteDiskIo): Unit = io("adopt file root") {
-    Using.resource(ByteFileRoot.open(path, disk)) { root =>
+  def adopt(path: Path, binding: RootBinding): Unit = adoptOpened(binding)(ByteFileRoot.open(path, ByteDiskIo))
+  private[files] def adoptFrom(base: Path, path: Path, binding: RootBinding, disk: ByteDiskIo): Unit =
+    adoptOpened(binding)(ByteFileRoot.openFrom(base, path, disk))
+  private def adoptOpened(binding: RootBinding)(opened: => ByteFileRoot): Unit = io("adopt file root") {
+    Using.resource(opened) { root =>
       root.checkAdoptable(binding)
       claim(root.physical)
       try Using.resource(lockFile(root.dir, FileLayout.ServiceLock, mayCreate = true)) { service =>
@@ -268,10 +273,12 @@ private[chronicle] object DiskImmutableBytes {
     }
   }
 
-  def open(path: Path, binding: RootBinding): DiskImmutableBytes = open(path, binding, shared = true, ByteDiskIo)
-  def openExclusive(path: Path, binding: RootBinding): DiskImmutableBytes = open(path, binding, shared = false, ByteDiskIo)
-  private[files] def open(path: Path, binding: RootBinding, shared: Boolean, disk: ByteDiskIo): DiskImmutableBytes = io("open file root") {
-    val root = ByteFileRoot.open(path, disk)
+  def open(path: Path, binding: RootBinding): DiskImmutableBytes = openServing(binding, shared = true)(ByteFileRoot.open(path, ByteDiskIo))
+  def openExclusive(path: Path, binding: RootBinding): DiskImmutableBytes = openServing(binding, shared = false)(ByteFileRoot.open(path, ByteDiskIo))
+  private[files] def openFrom(base: Path, path: Path, binding: RootBinding, shared: Boolean, disk: ByteDiskIo): DiskImmutableBytes =
+    openServing(binding, shared)(ByteFileRoot.openFrom(base, path, disk))
+  private def openServing(binding: RootBinding, shared: Boolean)(opened: => ByteFileRoot): DiskImmutableBytes = io("open file root") {
+    val root = opened
     try {
       root.checkServing(binding)
       claim(root.physical)

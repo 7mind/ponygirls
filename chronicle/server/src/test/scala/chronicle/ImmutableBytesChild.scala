@@ -7,14 +7,15 @@ import scala.util.Using
 
 object ImmutableBytesChild {
   def main(args: Array[String]): Unit = {
-    val Array(path, encoded, command, partition) = args: @unchecked
+    val Array(base, path, encoded, command, partition) = args: @unchecked
+    val root = DiskByteFixture.Root(Path.of(base), Path.of(path))
     val binding = RootBinding.decode(HexFormat.of().parseHex(encoded))
     val shard = Shard(partition.toInt)
     def answer(value: String): Unit = { println(value); System.out.flush() }
     def waitForParent(): Unit = { System.in.read(); () }
     def open(): DiskImmutableBytes =
-      if (command == "handoff") DiskImmutableBytes.openExclusive(Path.of(path), binding)
-      else DiskImmutableBytes.open(Path.of(path), binding)
+      if (command == "handoff") root.openExclusive(binding)
+      else root.open(binding)
     try Using.resource(open()) { s =>
       command match {
         case "serve" =>

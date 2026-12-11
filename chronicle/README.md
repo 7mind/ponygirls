@@ -280,10 +280,13 @@ Use a local Linux filesystem that honors file and directory forcing, atomic hard
 The mount-type check refuses common network and user-space filesystems; accepting a type is not proof of those
 guarantees. The adapter uses descriptor-relative no-follow opens and unlinks, private 0700 directories and 0600
 regular files. Directory creation, hard links and directory forcing use checked paths with fixed or generated names.
-The root must be service-owned (checked against Linux procfs); ancestors must be owned by the service or root.
-Group- or other-writable ancestors must be sticky, as `/tmp` normally is, so another UID cannot replace a checked
-path component. This does not defend against another process of the same UID rewriting directories or entries,
-including a swap between the file-type check and opening, or hostile hard links. NFS and multi-host use are unsupported.
+In production the root must be service-owned (checked against Linux procfs), and any ancestor up to the
+filesystem root owned by neither the service nor the superuser causes refusal, including ancestors with
+unmapped owners in rootless containers or the Nix build sandbox. Deployments cannot set a different starting
+point for this check. Group- or other-writable ancestors must be sticky, as `/tmp` normally is, so another UID
+cannot replace a checked path component. This does not defend against another process of the same UID rewriting
+directories or entries, including a swap between the file-type check and opening, or hostile hard links. NFS and
+multi-host use are unsupported.
 
 ## Chronicle in-memory storage
 
