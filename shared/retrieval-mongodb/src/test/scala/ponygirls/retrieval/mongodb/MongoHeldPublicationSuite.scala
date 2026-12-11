@@ -120,6 +120,27 @@ final class MongoHeldPublicationSuite extends ServerSuite {
     assertEquals(s.write(_.restore(token)(fail("receipt checked authority"), _ => fail("receipt checked proof"))), pin)
   }
 
+  database.test("restore widens final fresh and carried leaf ends before testing the dense prefix") { db =>
+    val s = new Session(db, "last-leaf")
+    val size = RetrievalUnit.MaxManifestPieces
+    val declared = StageProgress(size, RetrievalChecks.hash("header-only restore"))
+    val spec = RestoreSpec(s.target("large", Mode, declared, None), HeldPublication("legacy", Source, s.life,
+      ManifestPin("large", "sealed-export"), Owners, Some(Owner), LexicalRule.id, Mode, size, declared.digest), "checkpoint")
+    val token = s.write(_.beginRestore(spec)(Some(Auth), authorize(spec)))
+    val last = (size - 1) / StagedView.PageRows * StagedView.PageRows
+    assertEquals(last -> size, 999424 -> 1000000)
+    val tail = Vector.tabulate(size - last)(n => RestorePiece(InputChunk(s"id-$n", "alpha", provenance), HeldOrdinal.Dense, Some(vector)))
+    def append(part: RestorePart): StageProgress = s.write(_.restorePart(token, part)(Some(Auth), authorize(spec)))
+    refusal("conflict")(append(RestorePart.Chunks(last, tail)))
+    refusal("invalid")(append(RestorePart.Chunks(last + 1, tail)))
+    refusal("invalid")(append(RestorePart.Chunks(Int.MaxValue, tail)))
+    refusal("conflict")(append(RestorePart.Carried(last, tail.size, last)))
+    refusal("invalid")(append(RestorePart.Carried(last, tail.size + 1, last)))
+    refusal("invalid")(append(RestorePart.Carried(Int.MaxValue, tail.size, 0)))
+    assertEquals(s.read(_.stageStatus(token.stage)), StageStatus(StageProgress.Empty, None, None))
+    assertEquals(s.read(_.manifestHead(Source)), None)
+  }
+
   database.test("restore refuses oversize fresh and carried pages, and export admits projected BSON before reading vectors") { db =>
     val s = new Session(db, "page-bounds")
     val count = StagedView.PageRows + 1
