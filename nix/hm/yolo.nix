@@ -50,20 +50,81 @@ let
   cfg = config.smind.hm.dev.llm;
 
   sshKeySet = cfg.llmSshKeyPath != null;
-  mountsJson = builtins.toJSON (map (mount: { inherit (mount) path access tags instruction; }) cfg.yolo.mounts);
   mountPath = lib.types.addCheck lib.types.str (path:
     lib.hasPrefix "/" path && !(lib.hasSuffix "/" path) && !(lib.hasInfix "//" path)
     && builtins.match "[^[:cntrl:]]+" path != null
     && builtins.all (part: part != "." && part != "..") (lib.splitString "/" path));
+  mountType = lib.types.submodule ({ config, ... }: {
+    options = {
+      path = lib.mkOption {
+        type = lib.types.addCheck mountPath (path: config.access != "device" || !(lib.hasInfix "," path));
+        description = "An absolute, normalized host path (other than /), exposed at the same sandbox path. Linux device paths cannot contain commas.";
+      };
+      access = lib.mkOption {
+        type = lib.types.enum [ "ro" "rw" "device" ];
+        description = "Read-only, read-write, or Linux device access. Device declarations are skipped on macOS.";
+      };
+      tags = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Skip this mount and its instruction if any tag is selected by yolo --disable.";
+      };
+      instruction = lib.mkOption {
+        type = lib.types.nullOr lib.types.lines;
+        default = null;
+        description = "Optional usage instructions appended to the Claude and Pi prompts when this launch applies the grant. Use trusted text, not secrets.";
+      };
+    };
+  });
+  promptExtensionType = lib.types.submodule {
+    options = {
+      prompt = lib.mkOption {
+        type = lib.types.lines;
+        description = "System-prompt fragment text appended to the targeted agent(s).";
+      };
+      target = lib.mkOption {
+        type = lib.types.enum [ "claude" "pi" "*" ];
+        default = "*";
+        description = ''
+          Which agent(s) the fragment is appended to: "claude", "pi", or
+          "*" (both). Codex has no `--append-system-prompt` CLI hook, so it
+          is not a valid target — deliver Codex instructions through the
+          shared memory (`programs.codex` context / AGENTS.md) instead.
+        '';
+      };
+      tags = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "gpu" ];
+        description = ''
+          Suppression tags. A fragment is dropped at launch if any tag is
+          in the `yolo --disable=<tag>` set. This is the same namespace as
+          {option}`smind.hm.dev.llm.yolo.mounts` tags. For guidance specific
+          to one path, attach an instruction directly to its grant.
+        '';
+      };
+      when = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Static (Nix-eval-time) gate: include this fragment only when true.
+          Use it for per-host inclusion; use `tags` + `--disable` for
+          per-run runtime suppression.
+        '';
+      };
+    };
+  };
+  mountJson = mount: { inherit (mount) path access tags instruction; };
+  mountsJson = builtins.toJSON (map mountJson cfg.yolo.mounts);
 
   # Prompt extensions (Idea 1) as a JSON array of { target, tags, prompt },
   # Nix-`when`-filtered and in declaration order. yolo.sh composes each agent's
   # prompt at launch with jq and drops objects whose tags intersect the runtime
   # `--disable` set — so the same tag gates a device bind AND its note
   # (e.g. `--disable=gpu`). JSON carries multi-line prompt bodies verbatim.
-  promptJson = builtins.toJSON (
-    map (e: { inherit (e) target tags prompt; }) (lib.filter (e: e.when) cfg.yolo.promptExtensions)
-  );
+  promptEntries = entries:
+    map (e: { inherit (e) target tags prompt; }) (lib.filter (e: e.when) entries);
+  promptJson = builtins.toJSON (promptEntries cfg.yolo.promptExtensions);
 
   # --- Forge tokens (GitHub / GitLab credentials with usage policy) ----------
   # One configured credential per (forge, account): injected as a secret
@@ -133,6 +194,7 @@ let
   forgeConfidentialityPrompt = {
     target = "*";
     tags = [ "forge" ];
+    when = true;
     prompt = ''
       External-posting confidentiality (binds every forge token above): anything posted outside this machine — issues, pull or merge requests, comments, gists, packages, releases, commit messages — must not expose credentials, personal data, or any detail of a private project or host: no private repository or organization names, instance hostnames, internal paths, branch names, internal codenames, business or domain context, logs with private identifiers, or co-worker identity. Build self-contained reproductions that refer only to the dependency's public API and generic inputs; rewrite stack traces, file paths, and environment dumps so they contain nothing attributable. If a faithful report cannot be written without such leakage, do not post it — hand the user a sanitized draft instead. Never post an unverified hypothesis or a duplicate. Respect an explicit user instruction not to file.
     '';
@@ -261,6 +323,53 @@ let
       };
     }
   );
+  # Invariants of the forge tokens one launch receives: the profile-wide list,
+  # or that list followed by a named profile's own entries. `label` prefixes
+  # every message.
+  forgeTokenAssertions = label: tokens: validatedNames: [
+    {
+      assertion = lib.all (t: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" t.account != null) tokens;
+      message = "${label}: account must match [A-Za-z0-9][A-Za-z0-9._-]*";
+    }
+    {
+      assertion = lib.all (t: builtins.match "[A-Za-z_][A-Za-z0-9_]*" (resolvedEnvVar t) != null) tokens;
+      message = "${label}: resolved env var must match [A-Za-z_][A-Za-z0-9_]*";
+    }
+    {
+      assertion = lib.length (lib.unique (map resolvedEnvVar tokens)) == lib.length tokens;
+      message = "${label}: env var names must be unique";
+    }
+    {
+      assertion = lib.length (lib.unique (map (t: "${t.account}/${t.forge}") tokens)) == lib.length tokens;
+      message = "${label}: account/forge pairs must be unique";
+    }
+    {
+      assertion = lib.all (forge: lib.length (lib.filter (t: t.forge == forge && t.default) tokens) <= 1) [ "github" "gitlab" ];
+      message = "${label}: at most one default = true entry per forge";
+    }
+    {
+      assertion =
+        lib.all (t: t.forge == "github" || !(builtins.elem "pull-requests" t.operations)) tokens
+        && lib.all (t: t.forge == "gitlab" || !(builtins.elem "merge-requests" t.operations)) tokens;
+      message = "${label}: pull-requests is github-only, merge-requests is gitlab-only";
+    }
+    {
+      assertion = lib.all (t: t.operations != [ ]) tokens;
+      message = "${label}: operations must not be empty";
+    }
+    {
+      assertion = lib.all (t: t.instance != "") tokens;
+      message = "${label}: instance must not be empty";
+    }
+    {
+      assertion = lib.all (t: lib.all (r: builtins.match "[A-Za-z0-9._-]+/[A-Za-z0-9._-]+" r != null) t.targets.repos) tokens;
+      message = ''${label}: targets.repos entries must be "owner/name"'';
+    }
+    {
+      assertion = lib.intersectLists (map resolvedEnvVar tokens) validatedNames == [ ];
+      message = "${label}: env var collides with validatedSessionVariables";
+    }
+  ];
 
   # Shared submodule for a tagged pre-start hook.
   hookType = lib.types.submodule {
@@ -311,9 +420,46 @@ let
   managedConfigHome = if cfg.yolo.configureDefaultProfile then null
     else "${config.home.homeDirectory}/.config/yolo-managed-config";
 
-  profileSessionVarsJson = lib.optionalString (cfg.yolo.profiles != { }) (
-    builtins.toJSON (lib.mapAttrs (_: profile: profile.sessionVariables) cfg.yolo.profiles)
-  );
+  # --- Per-profile configuration ---------------------------------------------
+  # A declared profile's complete settings: the profile-wide ones with the
+  # profile's own entries layered on top. The launcher replaces its shared
+  # inputs with a profile's entry when `--profile NAME` names a declared
+  # profile (the empty name is the launch without `--profile`); an undeclared
+  # name keeps the profile-wide settings.
+  profileConfig = name:
+    let
+      own = cfg.yolo.profiles.${name};
+      ownForgeVars = lib.listToAttrs (map (token: {
+        name = resolvedEnvVar token;
+        value = token.tokenFile;
+      }) own.forgeTokens);
+      validatedVars = cfg.yolo.validatedSessionVariables // own.validatedSessionVariables;
+    in
+    {
+      mounts = map mountJson (cfg.yolo.mounts ++ own.mounts);
+      prompts = promptEntries (
+        cfg.yolo.promptExtensions
+        ++ map forgeTokenPrompt own.forgeTokens
+        ++ lib.optional (own.forgeTokens != [ ] && cfg.yolo.forgeTokens == [ ]) forgeConfidentialityPrompt
+        ++ own.promptExtensions
+      );
+      secretVars = cfg.yolo.secretSessionVariables // ownForgeVars // own.secretSessionVariables;
+      validatedVars = lib.mapAttrsToList (key: path:
+        # One registration per line: a newline in the path would read as another.
+        lib.throwIf (lib.hasInfix "\n" path)
+          "smind.hm.dev.llm.yolo.profiles.${name}.validatedSessionVariables.${key}: the fallback path contains a newline"
+          "${key}=${path}") validatedVars;
+      sessionVars = cfg.yolo.sessionVariables // own.sessionVariables;
+    };
+  profileConfigJson = lib.optionalString (cfg.yolo.profiles != { })
+    (builtins.toJSON (lib.mapAttrs (name: _: profileConfig name) cfg.yolo.profiles));
+  # Every key any profile registers as a runtime token, profile-wide or own:
+  # the launcher scrubs these from its environment before anything runs, since
+  # the selected profile's registrations are known only after the flags parse.
+  tokenCaptureKeys = lib.concatStringsSep "\n" (lib.unique (
+    lib.attrNames cfg.yolo.validatedSessionVariables
+    ++ lib.concatMap (profile: lib.attrNames profile.validatedSessionVariables) (lib.attrValues cfg.yolo.profiles)
+  ));
 
   yoloPkg = pkgs.callPackage ../pkg/yolo/default.nix {
     inherit managedConfigHome;
@@ -336,7 +482,8 @@ let
       ];
     # Declarative env vars set inside the sandbox session.
     sessionVariables = cfg.yolo.sessionVariables;
-    inherit profileSessionVarsJson;
+    # Complete settings of every declared profile, keyed by profile name.
+    inherit profileConfigJson tokenCaptureKeys;
     # Secret-file-backed env vars composed + sourced inside the sandbox.
     secretSessionVariables = cfg.yolo.secretSessionVariables;
     # Exact-byte-validated token files (fail-closed launches).
@@ -400,28 +547,7 @@ in
     };
 
     smind.hm.dev.llm.yolo.mounts = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule ({ config, ... }: {
-        options = {
-          path = lib.mkOption {
-            type = lib.types.addCheck mountPath (path: config.access != "device" || !(lib.hasInfix "," path));
-            description = "An absolute, normalized host path (other than /), exposed at the same sandbox path. Linux device paths cannot contain commas.";
-          };
-          access = lib.mkOption {
-            type = lib.types.enum [ "ro" "rw" "device" ];
-            description = "Read-only, read-write, or Linux device access. Device declarations are skipped on macOS.";
-          };
-          tags = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-            description = "Skip this mount and its instruction if any tag is selected by yolo --disable.";
-          };
-          instruction = lib.mkOption {
-            type = lib.types.nullOr lib.types.lines;
-            default = null;
-            description = "Optional usage instructions appended to the Claude and Pi prompts when this launch applies the grant. Use trusted text, not secrets.";
-          };
-        };
-      }));
+      type = lib.types.listOf mountType;
       default = [ ];
       example = lib.literalExpression ''
         [{
@@ -434,7 +560,10 @@ in
       description = ''
         Additional filesystem grants, merged across Home Manager modules. Existing
         paths are exposed at launch; missing paths are skipped, not created.
-        Regular entries are applied in list order, before CLI grants.
+        Regular entries are applied in list order, before CLI grants. A named
+        profile's own grants ({option}`smind.hm.dev.llm.yolo.profiles` `<name>.mounts`)
+        are applied after these, so they overlay a profile-wide grant of the
+        same path for that profile only.
         On Linux, device entries stay in the earlier device passthrough phase.
       '';
     };
@@ -490,44 +619,7 @@ in
     };
 
     smind.hm.dev.llm.yolo.promptExtensions = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule {
-        options = {
-          prompt = lib.mkOption {
-            type = lib.types.lines;
-            description = "System-prompt fragment text appended to the targeted agent(s).";
-          };
-          target = lib.mkOption {
-            type = lib.types.enum [ "claude" "pi" "*" ];
-            default = "*";
-            description = ''
-              Which agent(s) the fragment is appended to: "claude", "pi", or
-              "*" (both). Codex has no `--append-system-prompt` CLI hook, so it
-              is not a valid target — deliver Codex instructions through the
-              shared memory (`programs.codex` context / AGENTS.md) instead.
-            '';
-          };
-          tags = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-            example = [ "gpu" ];
-            description = ''
-              Suppression tags. A fragment is dropped at launch if any tag is
-              in the `yolo --disable=<tag>` set. This is the same namespace as
-              {option}`smind.hm.dev.llm.yolo.mounts` tags. For guidance specific
-              to one path, attach an instruction directly to its grant.
-            '';
-          };
-          when = lib.mkOption {
-            type = lib.types.bool;
-            default = true;
-            description = ''
-              Static (Nix-eval-time) gate: include this fragment only when true.
-              Use it for per-host inclusion; use `tags` + `--disable` for
-              per-run runtime suppression.
-            '';
-          };
-        };
-      });
+      type = lib.types.listOf promptExtensionType;
       default = [ ];
       example = lib.literalExpression ''
         [
@@ -545,9 +637,11 @@ in
         usage/confidentiality notes (tag "forge", see
         {option}`smind.hm.dev.llm.yolo.forgeTokens`). The consumer appends
         host-specific fragments (e.g. the GPU
-        availability note, tagged "gpu"). Replaces the old hardcoded
-        permission/GPU notes and the former `extraPromptFragments` option. Codex
-        receives none (no CLI hook).
+        availability note, tagged "gpu"). A named profile's own fragments
+        ({option}`smind.hm.dev.llm.yolo.profiles` `<name>.promptExtensions`)
+        follow these and reach that profile's launches only. Replaces the old
+        hardcoded permission/GPU notes and the former `extraPromptFragments`
+        option. Codex receives none (no CLI hook).
       '';
     };
 
@@ -584,17 +678,74 @@ in
 
     smind.hm.dev.llm.yolo.profiles = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule {
-        options.sessionVariables = lib.mkOption {
-          type = lib.types.addCheck (lib.types.attrsOf (lib.types.strMatching "[^\n\r]*")) (vars:
-            lib.all (name: builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null
-              && !(builtins.elem name [ "YOLO_SECRETS_FILE" "YOLO_SANDBOX_HOOKS_FILE" "YOLO_SANDBOX_TRACE" ])
-            ) (builtins.attrNames vars));
-          default = { };
-          description = ''
-            Non-secret, single-line environment values for this sandbox profile.
-            Names must be shell identifiers, excluding launcher handoff variables.
-            They override shared `sessionVariables` but not `--env NAME=VALUE`.
-          '';
+        options = {
+          sessionVariables = lib.mkOption {
+            type = lib.types.addCheck (lib.types.attrsOf (lib.types.strMatching "[^\n\r]*")) (vars:
+              lib.all (name: builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null
+                && !(builtins.elem name [ "YOLO_SECRETS_FILE" "YOLO_SANDBOX_HOOKS_FILE" "YOLO_SANDBOX_TRACE" ])
+              ) (builtins.attrNames vars));
+            default = { };
+            description = ''
+              Non-secret, single-line environment values for this sandbox profile.
+              Names must be shell identifiers, excluding launcher handoff variables.
+              They override shared `sessionVariables` but not `--env NAME=VALUE`.
+            '';
+          };
+          secretSessionVariables = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            example = lib.literalExpression ''
+              { TEAMCITY_TOKEN = "/run/agenix/teamcity-token"; }
+            '';
+            description = ''
+              Secret-file-backed environment variables for this profile only, as
+              a map from the environment-variable name to the host path of the
+              secret FILE. Transport is exactly
+              {option}`smind.hm.dev.llm.yolo.secretSessionVariables`; an entry
+              overrides the profile-wide one of the same name, and no other
+              profile receives it.
+            '';
+          };
+          validatedSessionVariables = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            description = ''
+              Runtime token credentials for this profile only, NAME -> fallback
+              file path, with the semantics of
+              {option}`smind.hm.dev.llm.yolo.validatedSessionVariables`. An
+              entry overrides the profile-wide one of the same name; a base name
+              registered only by another profile is not a token in this launch.
+            '';
+          };
+          forgeTokens = lib.mkOption {
+            type = lib.types.listOf forgeTokenType;
+            default = [ ];
+            description = ''
+              Forge credentials for this profile only, in addition to the
+              profile-wide ones. Each entry rides the secret transport and
+              brings its own prompt fragment, as with
+              {option}`smind.hm.dev.llm.yolo.forgeTokens`. An entry whose
+              resolved environment variable or account/forge pair equals a
+              profile-wide one is refused: profile-wide tokens reach every
+              profile.
+            '';
+          };
+          mounts = lib.mkOption {
+            type = lib.types.listOf mountType;
+            default = [ ];
+            description = ''
+              Filesystem grants for this profile only, applied after the
+              profile-wide {option}`smind.hm.dev.llm.yolo.mounts`.
+            '';
+          };
+          promptExtensions = lib.mkOption {
+            type = lib.types.listOf promptExtensionType;
+            default = [ ];
+            description = ''
+              System-prompt fragments for this profile only, following the
+              profile-wide {option}`smind.hm.dev.llm.yolo.promptExtensions`.
+            '';
+          };
         };
       });
       default = { };
@@ -604,12 +755,20 @@ in
           "smind.hm.dev.llm.yolo.profiles: invalid profile name ${builtins.toJSON name}"
           profile);
       example = lib.literalExpression ''
-        { work.sessionVariables.EDITOR = "nvim"; }
+        {
+          work.sessionVariables.EDITOR = "nvim";
+          client.secretSessionVariables.TEAMCITY_TOKEN = "/run/agenix/teamcity-token";
+          client.promptExtensions = [ { prompt = "TEAMCITY_TOKEN carries the TeamCity token."; } ];
+        }
       '';
       description = ''
         Per-profile sandbox settings. Keys match `yolo --profile NAME`; use
-        the empty key `""` for launches without `--profile`. Other profiles
-        use only the shared configuration.
+        the empty key `""` for launches without `--profile`. A declared
+        profile's launches get the profile-wide settings with its own entries
+        layered on top: `sessionVariables`, `secretSessionVariables` and
+        `validatedSessionVariables` override by name, `mounts`,
+        `promptExtensions` and `forgeTokens` are added. A name that is not
+        declared here gets the profile-wide settings only.
       '';
     };
 
@@ -813,62 +972,41 @@ in
 
   config = lib.mkMerge [
     {
-      assertions = [
-        {
-          assertion = lib.all validPiSharedAsset cfg.yolo.piSharedAssets;
-          message = "smind.hm.dev.llm.yolo.piSharedAssets entries must be safe relative paths";
-        }
-        {
-          assertion = lib.all (t: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" t.account != null) cfg.yolo.forgeTokens;
-          message = "smind.hm.dev.llm.yolo.forgeTokens: account must match [A-Za-z0-9][A-Za-z0-9._-]*";
-        }
-        {
-          assertion = lib.all (t: builtins.match "[A-Za-z_][A-Za-z0-9_]*" (resolvedEnvVar t) != null) cfg.yolo.forgeTokens;
-          message = "smind.hm.dev.llm.yolo.forgeTokens: resolved env var must match [A-Za-z_][A-Za-z0-9_]*";
-        }
-        {
-          assertion = lib.length (lib.unique (map resolvedEnvVar cfg.yolo.forgeTokens)) == lib.length cfg.yolo.forgeTokens;
-          message = "smind.hm.dev.llm.yolo.forgeTokens: env var names must be unique";
-        }
-        {
-          assertion = lib.length (lib.unique (map (t: "${t.account}/${t.forge}") cfg.yolo.forgeTokens)) == lib.length cfg.yolo.forgeTokens;
-          message = "smind.hm.dev.llm.yolo.forgeTokens: account/forge pairs must be unique";
-        }
-        {
-          assertion = lib.all (forge: lib.length (lib.filter (t: t.forge == forge && t.default) cfg.yolo.forgeTokens) <= 1) [ "github" "gitlab" ];
-          message = "smind.hm.dev.llm.yolo.forgeTokens: at most one default = true entry per forge";
-        }
-        {
-          assertion =
-            lib.all (t: t.forge == "github" || !(builtins.elem "pull-requests" t.operations)) cfg.yolo.forgeTokens
-            && lib.all (t: t.forge == "gitlab" || !(builtins.elem "merge-requests" t.operations)) cfg.yolo.forgeTokens;
-          message = "smind.hm.dev.llm.yolo.forgeTokens: pull-requests is github-only, merge-requests is gitlab-only";
-        }
-        {
-          assertion = lib.all (t: t.operations != [ ]) cfg.yolo.forgeTokens;
-          message = "smind.hm.dev.llm.yolo.forgeTokens: operations must not be empty";
-        }
-        {
-          assertion = lib.all (t: t.instance != "") cfg.yolo.forgeTokens;
-          message = "smind.hm.dev.llm.yolo.forgeTokens: instance must not be empty";
-        }
-        {
-          assertion = lib.all (t: lib.all (r: builtins.match "[A-Za-z0-9._-]+/[A-Za-z0-9._-]+" r != null) t.targets.repos) cfg.yolo.forgeTokens;
-          message = ''smind.hm.dev.llm.yolo.forgeTokens: targets.repos entries must be "owner/name"'';
-        }
-        {
-          assertion = lib.intersectLists (map resolvedEnvVar cfg.yolo.forgeTokens) (lib.attrNames cfg.yolo.validatedSessionVariables) == [ ];
-          message = "smind.hm.dev.llm.yolo.forgeTokens: env var collides with validatedSessionVariables";
-        }
-        {
-          assertion = !cfg.yolo.vm.enable || isLinux;
-          message = "smind.hm.dev.llm.yolo.vm.enable is supported only on Linux";
-        }
-        {
-          assertion = !cfg.yolo.vm.enable || lib.hasPrefix "/" cfg.yolo.vm.stateDirectory;
-          message = "smind.hm.dev.llm.yolo.vm.stateDirectory must be an absolute path";
-        }
-      ];
+      assertions =
+        [
+          {
+            assertion = lib.all validPiSharedAsset cfg.yolo.piSharedAssets;
+            message = "smind.hm.dev.llm.yolo.piSharedAssets entries must be safe relative paths";
+          }
+          {
+            assertion = !cfg.yolo.vm.enable || isLinux;
+            message = "smind.hm.dev.llm.yolo.vm.enable is supported only on Linux";
+          }
+          {
+            assertion = !cfg.yolo.vm.enable || lib.hasPrefix "/" cfg.yolo.vm.stateDirectory;
+            message = "smind.hm.dev.llm.yolo.vm.stateDirectory must be an absolute path";
+          }
+        ]
+        ++ forgeTokenAssertions "smind.hm.dev.llm.yolo.forgeTokens" cfg.yolo.forgeTokens
+          (lib.attrNames cfg.yolo.validatedSessionVariables)
+        ++ lib.concatMap (name:
+          let
+            own = cfg.yolo.profiles.${name};
+            tokens = cfg.yolo.forgeTokens ++ own.forgeTokens;
+          in
+          [
+            {
+              assertion = lib.intersectLists (map resolvedEnvVar own.forgeTokens) (map resolvedEnvVar cfg.yolo.forgeTokens) == [ ];
+              message = "smind.hm.dev.llm.yolo.profiles.${name}.forgeTokens: env var collides with a profile-wide forgeTokens entry; profile-wide tokens reach every profile";
+            }
+            {
+              assertion = lib.intersectLists (map resolvedEnvVar tokens) (lib.attrNames own.secretSessionVariables) == [ ];
+              message = "smind.hm.dev.llm.yolo.profiles.${name}.secretSessionVariables: name collides with a forgeTokens env var; forge tokens are declared through forgeTokens";
+            }
+          ]
+          ++ forgeTokenAssertions "smind.hm.dev.llm.yolo.profiles.${name}.forgeTokens" tokens
+            (lib.attrNames (cfg.yolo.validatedSessionVariables // own.validatedSessionVariables))
+        ) (lib.attrNames cfg.yolo.profiles);
 
       smind.hm.dev.llm.yolo.mounts = lib.mkBefore (lib.optional sshKeySet {
         path = cfg.llmSshKeyPath;
@@ -976,7 +1114,7 @@ in
           allowTmuxWindowQuery = cfg.yolo.allowTmuxWindowQuery;
           sandboxPackages = cfg.yolo.packages ++ [ tuiTmux ] ++ lib.optional codegraphSet cfg.yolo.codegraph;
           sessionVariables = cfg.yolo.sessionVariables;
-          inherit profileSessionVarsJson;
+          inherit profileConfigJson tokenCaptureKeys;
           secretSessionVariables = cfg.yolo.secretSessionVariables;
           validatedSessionVariables = cfg.yolo.validatedSessionVariables;
           inherit promptJson prehooksJson sandboxHooksJson shellHooksJson cmdHooksJson;

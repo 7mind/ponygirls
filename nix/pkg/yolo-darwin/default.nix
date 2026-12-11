@@ -23,7 +23,8 @@
 , validatedSessionVariables ? { }
 , sandboxPackages ? [ ]
 , sessionVariables ? { }
-, profileSessionVarsJson ? ""
+, profileConfigJson ? ""
+, tokenCaptureKeys ? ""
 ,
 }:
 
@@ -54,8 +55,12 @@ let
       "validatedSessionVariables.${name}: the fallback path contains a newline"
       "${name}=${path}") validatedSessionVariables;
   validatedVarsExports = lib.optionalString (validatedSessionVariables != { }) ''
-    export YOLO_RUNTIME_TOKEN_HELPER=${import ../../lib/runtime-token.nix { inherit pkgs; }}
     export YOLO_VALIDATED_VARS=${lib.escapeShellArg (joinLines validatedVarLines)}
+  '';
+  # A profile may register runtime tokens the profile-wide set does not, so the
+  # helper is exported whenever any registration exists.
+  runtimeTokenHelperExport = lib.optionalString (validatedSessionVariables != { } || tokenCaptureKeys != "") ''
+    export YOLO_RUNTIME_TOKEN_HELPER=${import ../../lib/runtime-token.nix { inherit pkgs; }}
   '';
   sandboxEnv = buildEnv {
     name = "yolo-darwin-sandbox-packages";
@@ -103,9 +108,11 @@ let
     ${piSharedAssetsExports}
     ${secretVarsExports}
     ${validatedVarsExports}
+    ${runtimeTokenHelperExport}
     ${sandboxBinExports}
     ${sessionVarsExports}
-    export YOLO_PROFILE_SESSION_VARS_JSON=${lib.escapeShellArg profileSessionVarsJson}
+    export YOLO_PROFILE_CONFIG_JSON=${lib.escapeShellArg profileConfigJson}
+    export YOLO_TOKEN_CAPTURE_KEYS=${lib.escapeShellArg tokenCaptureKeys}
     ${promptJsonExports}
     ${prehooksJsonExports}
     ${sandboxHooksJsonExports}

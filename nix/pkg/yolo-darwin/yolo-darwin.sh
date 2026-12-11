@@ -21,19 +21,62 @@ end_credential_section() {
 }
 
 # Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
-# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Before anything else runs, the
-# caller's NAME_TOKEN and NAME_TOKEN_FILE of every registration are captured
-# into arrays (bash never exports an array) and removed from the launcher's
-# environment, so no host-side child of the launcher sees them. Two
-# registrations of one base name are refused.
+# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Which registrations apply
+# depends on the selected profile, which is known only after the flags are
+# parsed, and no host-side child of the launcher may see a registered token's
+# environment. So before anything else runs, the caller's NAME_TOKEN and
+# NAME_TOKEN_FILE of every key any profile registers — the profile-wide
+# YOLO_VALIDATED_VARS lines and YOLO_TOKEN_CAPTURE_KEYS, the keys of every
+# declared profile's own registrations — are captured into arrays (bash never
+# exports an array) and removed from the launcher's environment.
+# select_registered_tokens later keeps the registrations of the selected profile.
 TOKEN_NAMES=()
 TOKEN_KEYS=()
 TOKEN_FALLBACKS=()
 TOKEN_LITERALS=()
 TOKEN_FILES=()
-capture_registered_tokens() {
+CAPTURED_NAMES=()
+CAPTURED_LITERALS=()
+CAPTURED_FILES=()
+capture_token_environment() {
   credential_section
-  local +x line key base partner i
+  local +x line key base partner i seen
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    key="${line%%=*}"
+    if [[ ! "$key" =~ ^[A-Z_][A-Z0-9_]*_TOKEN(_FILE)?$ ]]; then
+      echo "Error: invalid registered token variable '$key'" >&2
+      exit 3
+    fi
+    base="${key%_FILE}"
+    partner="${base}_FILE"
+    seen=0
+    for i in "${!CAPTURED_NAMES[@]}"; do
+      [[ "${CAPTURED_NAMES[i]}" == "$base" ]] && seen=1
+    done
+    [[ $seen -eq 1 ]] && continue
+    CAPTURED_NAMES+=("$base")
+    CAPTURED_LITERALS+=("${!base:-}")
+    CAPTURED_FILES+=("${!partner:-}")
+  done <<< "${YOLO_VALIDATED_VARS:-}"$'\n'"${YOLO_TOKEN_CAPTURE_KEYS:-}"
+  for base in "${CAPTURED_NAMES[@]}"; do
+    unset "$base" "${base}_FILE"
+  done
+  end_credential_section
+}
+capture_token_environment
+unset YOLO_TOKEN_CAPTURE_KEYS
+
+# The registrations of the selected profile, read from YOLO_VALIDATED_VARS as
+# select_profile_config left it (a declared profile's complete list, else the
+# profile-wide one). Two registrations of one base name are refused. A base
+# name only another profile registers is not a token in this launch, and its
+# captured values are dropped. A key the capture above did not see — a caller
+# that supplies YOLO_PROFILE_CONFIG_JSON without YOLO_TOKEN_CAPTURE_KEYS — is
+# read from the environment here.
+select_registered_tokens() {
+  credential_section
+  local +x line key base partner i found
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     key="${line%%=*}"
@@ -52,15 +95,23 @@ capture_registered_tokens() {
     TOKEN_NAMES+=("$base")
     TOKEN_KEYS+=("$key")
     TOKEN_FALLBACKS+=("${line#*=}")
-    TOKEN_LITERALS+=("${!base:-}")
-    TOKEN_FILES+=("${!partner:-}")
+    found=0
+    for i in "${!CAPTURED_NAMES[@]}"; do
+      if [[ "${CAPTURED_NAMES[i]}" == "$base" ]]; then
+        TOKEN_LITERALS+=("${CAPTURED_LITERALS[i]}")
+        TOKEN_FILES+=("${CAPTURED_FILES[i]}")
+        found=1
+        break
+      fi
+    done
+    if [[ $found -eq 0 ]]; then
+      TOKEN_LITERALS+=("${!base:-}")
+      TOKEN_FILES+=("${!partner:-}")
+    fi
   done <<< "${YOLO_VALIDATED_VARS:-}"
-  for base in "${TOKEN_NAMES[@]}"; do
-    unset "$base" "${base}_FILE"
-  done
+  unset CAPTURED_NAMES CAPTURED_LITERALS CAPTURED_FILES
   end_credential_section
 }
-capture_registered_tokens
 
 : "${YOLO_SANDBOX_EXEC:?must be set}"
 : "${YOLO_JQ:?must be set}"
@@ -206,7 +257,7 @@ fi
 
 # With tokens registered, an argument may carry one (it is refused below):
 # the flags are parsed untraced.
-[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || credential_section
+[[ ${#CAPTURED_NAMES[@]} -eq 0 ]] || credential_section
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile|-p)
@@ -256,7 +307,7 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
-[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || end_credential_section
+[[ ${#CAPTURED_NAMES[@]} -eq 0 ]] || end_credential_section
 
 # Tag state helpers, mirroring the Linux wrapper: a built-in feature asks
 # `tag_active TAG on|off` with its default state, --disable=TAG always wins, and
@@ -493,17 +544,34 @@ case "$SUBCMD" in
     ;;
 esac
 
-# Append only the selected profile, before checking the declarative inputs
-# against registered token names.
-credential_section
-if [[ -n "${YOLO_PROFILE_SESSION_VARS_JSON:-}" ]]; then
-  _profile_session_vars="$("$YOLO_JQ" -r --arg profile "$PROFILE" \
-    '(.[$profile] // {}) | to_entries[] | "\(.key)=\(.value)"' <<< "$YOLO_PROFILE_SESSION_VARS_JSON")" || exit 1
-  YOLO_SESSION_VARS+=$'\n'"$_profile_session_vars"
-  unset _profile_session_vars
-fi
-unset YOLO_PROFILE_SESSION_VARS_JSON
-end_credential_section
+# A declared profile (YOLO_PROFILE_CONFIG_JSON, keyed by profile name; the
+# empty name is the launch without --profile) carries its complete settings:
+# the profile-wide ones with its own entries layered on top. Replace the
+# profile-wide inputs with the selected profile's; an undeclared name keeps
+# them.
+select_profile_config() {
+  credential_section
+  local +x selected missing
+  if [[ -n "${YOLO_PROFILE_CONFIG_JSON:-}" ]]; then
+    selected="$("$YOLO_JQ" -c --arg profile "$PROFILE" '.[$profile] // empty' <<< "$YOLO_PROFILE_CONFIG_JSON")" || exit 1
+    if [[ -n "$selected" ]]; then
+      missing="$("$YOLO_JQ" -r '["mounts", "prompts", "secretVars", "validatedVars", "sessionVars"] - keys | join(", ")' <<< "$selected")" || exit 1
+      if [[ -n "$missing" ]]; then
+        echo "Error: the configuration of profile '$PROFILE' lacks: $missing" >&2
+        exit 1
+      fi
+      YOLO_MOUNTS_JSON="$("$YOLO_JQ" -c '.mounts' <<< "$selected")" || exit 1
+      YOLO_PROMPT_JSON="$("$YOLO_JQ" -c '.prompts' <<< "$selected")" || exit 1
+      YOLO_SECRET_VARS="$("$YOLO_JQ" -r '.secretVars | to_entries[] | "\(.key)=\(.value)"' <<< "$selected")" || exit 1
+      YOLO_VALIDATED_VARS="$("$YOLO_JQ" -r '.validatedVars[]' <<< "$selected")" || exit 1
+      YOLO_SESSION_VARS="$("$YOLO_JQ" -r '.sessionVars | to_entries[] | "\(.key)=\(.value)"' <<< "$selected")" || exit 1
+    fi
+  fi
+  end_credential_section
+}
+select_profile_config
+unset YOLO_PROFILE_CONFIG_JSON
+select_registered_tokens
 
 # Registered runtime tokens captured at the start: their sources are checked
 # here, early; the token files are read after the host pre-start hooks (one

@@ -1000,7 +1000,7 @@
           yolo-token-registrations-eval = import ./nix/tests/yolo-token-registrations-eval.nix {
             inherit pkgs nixpkgs;
           };
-          yolo-session-variables-eval = import ./nix/tests/yolo-session-variables-eval.nix {
+          yolo-profile-config-eval = import ./nix/tests/yolo-profile-config-eval.nix {
             inherit pkgs nixpkgs;
             yoloHmModule = import ./nix/hm/yolo.nix { inherit inputs; };
           };
