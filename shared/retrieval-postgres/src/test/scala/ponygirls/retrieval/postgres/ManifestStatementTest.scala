@@ -177,7 +177,8 @@ class ManifestStatementTest extends munit.FunSuite {
   private val DescriptionAppend=7
   private val StageBegin=13
   private val CarryBegin=15
-  private val WholeAppend=13
+  private val HeadAppend=13
+  private val WholeAppend=15
   private val CarriedAppend=32
   private val SealIntermediate=12
   private val SealFinal=13
@@ -191,7 +192,7 @@ class ManifestStatementTest extends munit.FunSuite {
   private val replacementPreparation=open :+ headRead
   private val metadata=Vector("beginDescription" -> DescriptionBegin,"appendDescription" -> DescriptionAppend)
   private val start="beginStage" -> StageBegin
-  private val headAppend="stagePart" -> WholeAppend
+  private val headAppend="stagePart" -> HeadAppend
   private val headSeal="sealStage" -> SealFinal
   private val headInstall="installStage" -> FirstInstall
   private val replace="installStage" -> ReplaceInstall

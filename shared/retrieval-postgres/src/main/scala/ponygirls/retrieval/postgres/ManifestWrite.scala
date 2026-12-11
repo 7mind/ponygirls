@@ -350,6 +350,11 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       case RestorePart.Carried(first,count,parentFirst) => appendCarried(token,stage,first,count,parentFirst)
     }
   }
+  private def appendSlice(token: String,first: Int): (Option[Slice],Boolean) = one(c,
+    s"""SELECT s.*,u.collecting FROM (SELECT current_setting(?,true) IS NOT DISTINCT FROM 'on' AS collecting) u
+      LEFT JOIN ($sliceSql WHERE r.namespace=? AND r.token=? AND r.first=?) s ON true""",
+    CollectionUnitSetting,ns,token,first)(r => (Option(r.getString("part")).map(_ => readSlice(r)),r.getBoolean("collecting"))).get
+
   private def appendChunks(t: StageToken,stage: Stage,first: Int,pieces: Vector[RestorePiece]): StageProgress = {
     check(first>=0 && pieces.nonEmpty && first.toLong+pieces.size<=stage.spec.chunkCount,"invalid","invalid manifest part bounds")
     capacity(pieces.size<=PageRows)
@@ -363,7 +368,8 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         piece.components.fold(0L)(_.size.toLong*java.lang.Double.BYTES)+RowFramingBytes
     }.sum
     capacity(rawCharge<=PageBytes)
-    slice(t.id,first) match {
+    val (existing,collecting)=appendSlice(t.id,first)
+    existing match {
       case Some(old) =>
         if(old.carryDigest.nonEmpty || old.count!=pieces.size) conflict
         val before=pieceRows(old,s"$ReadPiece,p.offered") { r =>
@@ -388,9 +394,10 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
           }
           piece.copy(components=stored)
         }
+        val embeddings=kept.map(_.components.map(v => VectorText(v.map(_.toFloat.toString).mkString("[",",","]"))))
         val entries=kept.zipWithIndex.map { (piece,i) =>
           val input=piece.chunk
-          val embedding=VectorText(piece.components.fold("")(v => v.map(_.toFloat.toString).mkString("[",",","]")))
+          val embedding=embeddings(i).getOrElse(VectorText(""))
           val offer=if(stage.restore.nonEmpty) Array.emptyByteArray else offered(pieces(i).components)
           val legacy=piece.ordinal!=HeldOrdinal.Dense
           val tie=if(legacy) piece.ordinal.at(i).fold("")(_.toString) else ""
@@ -402,12 +409,30 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         val pattern="(?::int,?::text,?::bytea,?::bytea,NULLIF(?::text,'')::vector,?::bytea,?::boolean,NULLIF(?,'')::int,?::bytea,?::bytea[],?::bigint[],?::bytea[],?::int[],?::bigint[],?::int[],?::bigint[])"
         val tuples=Vector.fill(entries.size)(pattern).mkString(",")
         val columns="slot,chunk_id,body,provenance,embedding,offered,legacy_tie,tie_ordinal,"+LexicalColumns.names.tail.mkString(",")
-        // Insert the new origin before its pieces; finish their FK checks before inserting the range.
-        exec(c,s"""WITH origin AS (INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?) RETURNING namespace,part)
-          INSERT INTO pony_retrieval_mf_pieces(namespace,part,$columns)
-          SELECT origin.namespace,origin.part,v.* FROM origin CROSS JOIN (VALUES $tuples)
-            v($columns) ORDER BY v.slot""",
-          (List[Value](ns,partId,pieces.size,digest(StageProgress.Empty).digest)++entries.iterator.flatMap(_.drop(2)))*)
+        val vectors=embeddings.flatten
+        val (entry,lookup,bindingArgs)=if(vectors.isEmpty) ("NULL","",Nil) else {
+          val binding=stage.mode match {
+            case ManifestMode.Vectors(p,_) => p
+            case ManifestMode.WordsOnly => throw new IllegalStateException("missing Manifest ANN entry binding")
+          }
+          val profile=binding.id; val space=binding.space.id
+          ManifestAnn.writerGate(c,ns)
+          // A mixed unit must never wait for a unique key while holding a collector's source gate.
+          if(!collecting || !ManifestAnnIntern.hasAllEntries(c,ns,profile,space,vectors)) {
+            if(collecting && !ManifestAnn.trySweepGate(c,ns)) busy()
+            ManifestAnnIntern.ensureEntries(c,ns,profile,space,vectors)
+          }
+          ("e.id",s"""LEFT JOIN ${ManifestAnn.Entries} e ON e.namespace=origin.namespace AND e.profile=? AND e.space=?
+            AND e.digest=sha256(vector_send(v.embedding)) AND vector_send(e.embedding)=vector_send(v.embedding)
+            WHERE v.embedding IS NULL OR e.id IS NOT NULL""",List[Value](profile,space))
+        }
+        // Use the next statement's snapshot: a conflicting inserter's committed row may not have been visible to ensureEntries.
+        val inserted=exec(c,s"""WITH origin AS (INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?) RETURNING namespace,part)
+          INSERT INTO pony_retrieval_mf_pieces(namespace,part,$columns,${ManifestAnn.EntryId})
+          SELECT origin.namespace,origin.part,v.*,$entry FROM origin CROSS JOIN (VALUES $tuples)
+            v($columns) $lookup ORDER BY v.slot""",
+          (List[Value](ns,partId,pieces.size,digest(StageProgress.Empty).digest)++entries.iterator.flatMap(_.drop(2))++bindingArgs)*)
+        if(inserted!=pieces.size) throw new IllegalStateException("missing or inconsistent Manifest ANN entry")
         exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest) VALUES(?,?,?,?,?,0,?)""",
           ns,t.id,first,pieces.size,partId,appended.digest)
         advance(t.id,appended)
