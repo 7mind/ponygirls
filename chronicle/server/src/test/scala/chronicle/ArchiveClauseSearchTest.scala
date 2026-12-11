@@ -254,6 +254,38 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     val within=door(s,bounded(4))(d => searched(d.index,card("copper")))
     assertEquals((ids(within).toSet,within.page.total),(Set(w.embedded,w.both,w.waiting,w.last),4L),"at the bound every one is found")
   }}
+  test("F8 (OR.R52; the owner's answer Q142), who may be found where a clause's statement reads the relation of the admitted sessions: a session that waits after a change of the embedding space, of an owner whom the reader may not read, is no row and is not counted, although its piece holds the word and its head has the field's project: the request is answered with the reader's own two sessions, the one that is embedded again and the one that waits and is found by its words; under a project, where the clause is counted and then ranked exactly through its sessions, and without a field, where the clause's walk comes back short and the count and the exact ranking follow it; the owner of the hidden session finds it under the project, and neither of the reader's; in the default mode") { PostgresAdapter.database(Fixtures.config(),form) { first =>
+    // Published under the first space, each of one piece that holds the word, in one project: two sessions of the
+    // reader's own, and one of an owner whom the reader may not read.
+    val own=publish(first,"a",head("kettle notes",List("a copper kettle"),project="rare"),_ => east)
+    val mine=publish(first,"a",head("lamp notes",List("a copper lamp"),project="rare"),_ => east)
+    val hidden=publish(first,"c",head("coin notes",List("a copper coin"),project="rare"),_ => east)
+    // The start under another embedding space queues every session again: one of the reader's is embedded again,
+    // and the other two sessions fail and wait.
+    val s=first.under(EmbeddingSpaceCases.space(first.config,"space-2"))
+    for(owner <- List("a","c")) Iterator.continually(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner(owner),300)).takeWhile(_.nonEmpty).flatten.foreach { taken =>
+      if(taken.sessionId==own) assert(s.postgres.publish(taken,Fragments.split(taken.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=own,summary=passage),at(0.3)))))
+      else s.postgres.fail(taken,"annotation-decision-unmatched",IndexingStage.Annotation)
+    }
+    assertEquals((s.search.embeddingProgress("a"),s.search.embeddingProgress("c")),(EmbeddingProgress(1,0,1),EmbeddingProgress(0,0,1)))
+    // For the walk that comes back short, the device of the case B3 above: twice a batch of the vector index's scan
+    // of pieces that the reader may not read, embedded under the new space, each of a text of its own and nearer the
+    // query than the reader's one embedded piece: a walk that ends after one batch reaches none of the reader's.
+    val batch=ponygirls.retrieval.CandidatePolicy.efSearch
+    (0 until 2).foreach(n => publish(s,"c",head(s"nearer $n",List.tabulate(batch)(i => s"nearer session $n passage $i")),i => at(0.002+0.1*(n*batch+i)/(2*batch))))
+    s.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    // Under the project the clause is counted and ranked exactly, under the product's budget. Without a field it
+    // walks, and under a first pass of one tuple its walk ends after the first batch, short of the reader's piece.
+    val (fielded,sentFielded)=door(s)(d => d.sent(answer(searched(d.index,card("project:rare copper")))))
+    val (unfielded,sentUnfielded)=door(s,budget=SemanticLegBudget.production.copy(firstScanTuples=1))(d => d.sent(answer(searched(d.index,card("copper")))))
+    // The answers, before anything of the statements.
+    val due: Answer=Right((List(own,mine),2L,false))
+    assertEquals((fielded,unfielded),(due,due),s"`project:rare copper` and `copper`: the reader's own two sessions, the embedded one first, and a total of 2; not the session that the reader may not read, $hidden")
+    assertEquals((clauseStatements(sentFielded),clauseStatements(sentUnfielded)),(List("count","sessions"),List("index","count","sessions")),
+      "`project:rare copper`: the count and the exact ranking; `copper`: the walk, which comes back short, the count and the exact ranking")
+    // The owner of the session that reader a may not read finds it, by its words: it is hidden from a, not lost.
+    assertEquals(answer(search(s,card("project:rare copper"),reader="c")),Right((List(hidden),1L,false)),"the owner of the hidden session, under the project")
+  }}
 
   // ---- What a request sends beside its clauses' statements ----
 
