@@ -43,7 +43,7 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
           val pin=Option(r.getString("detached_pin")).map(id => ManifestPin(r.getString("detached_version"),id))
           Detached(Incarnation(r.getLong("detached_epoch"),true),pin)
         }
-        Receipt.NotIndexed(detached,Incarnation(r.getLong("remaining_epoch"),false))
+        Receipt.NotIndexed(detached,Incarnation(r.getLong("remaining_epoch"),r.getBoolean("remaining_live")))
       })
     Attempt(key,r.getInt("attempt"),binding,state(r.getString("state")),reason,description,stage,r.getInt("pairs"),
       StageProgress(r.getInt("appended"),r.getString("appended_digest")),r.getInt("checked"),receipt)
@@ -93,9 +93,9 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
       case Receipt.NotIndexed(detached,remaining) =>
         val pin=detached.flatMap(_.pin)
         Sql.exec(c,"""UPDATE ch_pieces_preparation SET detached_epoch=NULLIF(?,-1),detached_version=NULLIF(?,''),
-          detached_pin=NULLIF(?,''),remaining_epoch=? WHERE session_id=? AND candidate=? AND attempt=?
+          detached_pin=NULLIF(?,''),remaining_epoch=?,remaining_live=? WHERE session_id=? AND candidate=? AND attempt=?
           AND state='not-indexable' AND remaining_epoch IS NULL""",detached.fold(-1L)(_.incarnation.epoch),
-          pin.fold("")(_.version),pin.fold("")(_.id),remaining.epoch,key.session,key.candidate,a.number)
+          pin.fold("")(_.version),pin.fold("")(_.id),remaining.epoch,remaining.live,key.session,key.candidate,a.number)
     }
     Check(count==1,"internal","pieces switch receipt not recorded")
   }

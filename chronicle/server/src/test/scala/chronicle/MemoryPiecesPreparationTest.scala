@@ -44,12 +44,17 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     private var switchCommitted: () => Unit = () => ()
     private var completing: () => Unit = () => ()
     private var catchRefusal=false
+    private var skipInstall=false
     private var countLimit=RetrievalUnit.MaxSourceChunks
     override protected def piecesCountLimit: Int = countLimit
     override protected def afterPiecesSwitchUnit(): Unit = switchCommitted()
     override protected def beforePiecesSwitchCompletion(): Unit = completing()
     override protected def installPreparedPieces(work: => Unit): Unit =
-      try work catch { case e: RetrievalError if catchRefusal && e.code=="stale-claim" => () }
+      if(!skipInstall) try work catch { case e: RetrievalError if catchRefusal && e.code=="stale-claim" => () }
+    def withoutIndexInstall(work: => Boolean): Boolean = {
+      skipInstall=true
+      try work finally skipInstall=false
+    }
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
       catchRefusal=true; completing=continued
       try work finally { catchRefusal=false; completing=() => () }

@@ -34,6 +34,8 @@ private[chronicle] object PiecesPreparationContract {
     def interrupted(step: Step,nth: Int)(work: => Boolean): Boolean
     /** Observe a commit, then run a fixture action before the next unit or legacy switch. */
     def afterCommit(action: () => Unit)(work: => Boolean): Boolean
+    /** Reproduce publication by the preparation-only build, leaving its committed seal uninstalled. */
+    def withoutIndexInstall(work: => Boolean): Boolean
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean
     def atSwitch(stop: SwitchStop)(action: () => Unit)(work: => Boolean): Boolean
     def limitCount(limit: Int)(work: => Boolean): Boolean
@@ -436,10 +438,10 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val id=f.archive.ingest(Owner,source).sessionId
       def publish(c: Claim): Boolean = f.archive.publishProblems(c,rows(c,1,List(1.0,0.0,0.0)))
       assert(publish(claim(f,config)))
-      val previous=f.archive.session(Owner,id).view
       val predecessor=f.readIndex((index,_) => index.incarnation(id.toString))
       f.archive.ingest(Owner,request(1,Some(source.source),1))
       val c=claim(f,config)
+      val head=f.readIndex((_,heads) => heads.manifestHead(id.toString))
       var attempt=Option.empty[Attempt]
       var draft=Option.empty[DescriptionToken]
       def prepare: Boolean = f.afterCommit(() => if(draft.isEmpty) {
@@ -456,17 +458,87 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           }
         }
       })(publish(c))
-      val failure=intercept[StorageFailure] {
-        if(reason==Reason.Piece) f.refuseSingleton(prepare) else f.limitCount(0)(prepare)
+      assert(if(reason==Reason.Piece) f.refuseSingleton(prepare) else f.limitCount(0)(prepare))
+      val held=attempt.get
+      assertEquals(f.archive.session(Owner,id).view,ContentView(2,Some(held.key.candidate)))
+      assertEquals(f.job(c.jobId),JobState.Complete)
+      assertEquals(history(f,held.key).last,held.copy(receipt=Some(Receipt.NotIndexed(None,draft.get.incarnation))))
+      f.readIndex { (index,heads) =>
+        checkUninstalled(index,id)
+        assertEquals(heads.manifestHead(id.toString),head)
       }
-      assertEquals(failure.failureClass,StorageFailureClass.ConflictWithWriter)
-      assertEquals(f.archive.session(Owner,id).view,previous)
-      assertEquals(f.job(c.jobId),JobState.Running)
-      assertEquals(history(f,attempt.get.key).last,attempt.get)
       f.joined { (_,index) =>
         assertEquals(index.incarnation(id.toString),draft.get.incarnation)
-        assertEquals(index.manifestHead(id.toString),None)
         assertEquals(index.appendDescription(draft.get,0,Vector(SessionProjection.Keys.publishedTag.pair("successor"))),1)
+      }
+    }
+  }
+
+  for(upgrade <- List(true,false)) test(if(upgrade) "count gap preserves the published predecessor's uninstalled seal"
+    else "count gap preserves a superseded generation's headless draft") {
+    val config=Fixtures.config()
+    backend.use(config,SpaceForm.Piece) { f =>
+      val source=request(if(upgrade) 1 else PiecesPreparation.WorkingRows+1,None,0)
+      val id=f.archive.ingest(Owner,source).sessionId
+      def publish(c: Claim): Boolean = f.archive.publishProblems(c,rows(c,1,List(1.0,0.0,0.0)))
+      val older=claim(f,config)
+      val earlier=if(upgrade) {
+        assert(f.withoutIndexInstall(publish(older)))
+        f.archive.session(Owner,id).view.generationId.get
+      } else {
+        val stop=new RuntimeException("stop after the first committed draft")
+        assert(intercept[RuntimeException](f.afterCommit(() => throw stop)(publish(older))) eq stop)
+        f.expire(older)
+        f.staged(older)
+      }
+      val key=Key(id,earlier)
+      val old=history(f,key).last
+      assertEquals(old.state,if(upgrade) State.Sealed else State.Preparing)
+      assertEquals(old.receipt,None)
+      val token=old.stage.get
+      val incarnation=token.incarnation
+      val uninstalled=f.readIndex { (index,_) =>
+        checkUninstalled(index,id)
+        assertEquals(index.incarnation(id.toString),incarnation)
+        index.stageStatus(token)
+      }
+      f.archive.ingest(Owner,request(1,Some(source.source),1))
+      if(!upgrade) assertEquals(f.verdict(older.jobId),Some(Jobs.supersededRevision))
+      val head=f.readIndex((_,heads) => heads.manifestHead(id.toString))
+      assert(head.nonEmpty)
+      val gap=claim(f,config)
+      assertEquals(gap.revision,2)
+      var committed=0
+      val lost=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("lost headless gap response"))
+      assert(f.limitCount(0) {
+        if(upgrade) f.atSwitch(SwitchStop.Committed)(() => { committed+=1; throw lost })(publish(gap)) else publish(gap)
+      })
+      if(upgrade) assertEquals(committed,1)
+      val view=f.archive.session(Owner,id).view
+      assertEquals(view.revision,2)
+      val refusal=history(f,Key(id,view.generationId.get)).last
+      assertEquals(refusal.reason,Some(Reason.Count))
+      assertEquals(refusal.binding.indexed,None)
+      assertEquals(refusal.receipt,Some(Receipt.NotIndexed(None,incarnation)))
+      assertEquals(f.job(gap.jobId),JobState.Complete)
+      assertEquals(history(f,key).last,old)
+      f.readIndex { (index,heads) =>
+        checkUninstalled(index,id)
+        assertEquals(index.incarnation(id.toString),incarnation)
+        assertEquals(index.stageStatus(token),uninstalled)
+        assertEquals(heads.manifestHead(id.toString),head)
+      }
+      f.archive.ingest(Owner,request(1,Some(source.source),2))
+      assert(publish(claim(f,config)))
+      val next=history(f,Key(id,f.archive.session(Owner,id).view.generationId.get)).last
+      assertEquals(next.binding.indexed.get.incarnation,incarnation)
+      assertEquals(next.binding.indexed.get.expected,None)
+      val pin=installed(f,next.copy(receipt=None))
+      f.readIndex { (index,_) =>
+        val found=visiblePieces(index,id)
+        assertEquals(found.head.map(_.pin),Some(pin))
+        assertEquals(found.total,1L)
+        assert(found.hits.nonEmpty)
       }
     }
   }

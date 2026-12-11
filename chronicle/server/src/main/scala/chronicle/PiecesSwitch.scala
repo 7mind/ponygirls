@@ -20,6 +20,14 @@ private[chronicle] object PiecesSwitch {
   def observation(key: Key,attempt: Int,journal: Journal,job: Option[JobState],pointer: Option[UUID],index: RetrievalReads): Observation =
     Observation(journal.history(key).find(_.number==attempt),job,pointer,point(index,key.session.toString))
 
+  private def withdrawal(a: Attempt,before: IndexPoint): Receipt.NotIndexed = {
+    val ownsDraft=a.binding.indexed.exists(i => i.incarnation==before.life && i.expected.isEmpty &&
+      a.description.contains(DescriptionToken(SessionProjection.piecesNamespace,a.key.session.toString,i.incarnation,a.request)))
+    if(before.life.live && (before.head.nonEmpty || ownsDraft))
+      Receipt.NotIndexed(Some(Detached(before.life,before.head.map(_.pin))),Incarnation(Math.addExact(before.life.epoch,1L),false))
+    else Receipt.NotIndexed(None,before.life)
+  }
+
   private final case class Pending(attempt: Attempt,before: IndexPoint)
   final class Switch private[PiecesSwitch] () {
     private[PiecesSwitch] var pending=Option.empty[Pending]
@@ -64,29 +72,21 @@ private[chronicle] object PiecesSwitch {
           Receipt.Installed(pin)
         case (State.NotIndexable,Some(reason)) =>
           Check((reason==Reason.Piece)==b.indexed.nonEmpty,"internal","not-indexable reason does not match its preparation binding")
-          if(before.life.live) {
+          before.head.foreach { head =>
+            Check(before.life.live,"internal","detached pieces incarnation has a pin")
             val predecessor=basis.pointer.flatMap(generation => journal.history(Key(key.session,generation)).lastOption)
             val installed=predecessor.flatMap(_.receipt.collect { case Receipt.Installed(pin) => pin })
-            // A successor can be open without a head. The predecessor's receipt fences its incarnation even then.
-            // Without a predecessor pin, only this preparation's own live draft can authorize a detach.
-            installed match {
-              case Some(pin) =>
-                val held=predecessor.flatMap(_.binding.indexed).getOrElse(throw DomainError("internal","installed predecessor lacks an incarnation"))
-                if(before.life!=held.incarnation || !before.head.exists(_.pin==pin)) race("pieces predecessor incarnation or pin changed before detach")
-              case None =>
-                Check(before.head.isEmpty,"internal","pieces predecessor has no journal binding for the current pin")
-                if(!b.indexed.exists(i => i.incarnation==before.life && i.expected.isEmpty &&
-                  a.description.contains(DescriptionToken(SessionProjection.piecesNamespace,source,i.incarnation,a.request))))
-                  race("headless pieces incarnation is not bound to this preparation")
-            }
-            if(b.indexed.exists(i => i.incarnation!=before.life || i.expected.map(_.pin)!=before.head.map(_.pin)))
+              .getOrElse(throw DomainError("internal","pieces predecessor has no journal binding for the current pin"))
+            val held=predecessor.flatMap(_.binding.indexed).getOrElse(throw DomainError("internal","installed predecessor lacks an incarnation"))
+            if(before.life!=held.incarnation || head.pin!=installed) race("pieces predecessor incarnation or pin changed before detach")
+            if(b.indexed.exists(i => i.incarnation!=before.life || !i.expected.exists(_.pin==head.pin)))
               race("prepared pieces incarnation or pin changed before detach")
-          } else Check(before.head.isEmpty,"internal","detached pieces incarnation has a pin")
+          }
           if(!live) throw new Refused
-          if(before.life.live) {
-            index.purgeManifest(source,before.life)
-            Receipt.NotIndexed(Some(Detached(before.life,before.head.map(_.pin))),Incarnation(Math.addExact(before.life.epoch,1L),false))
-          } else Receipt.NotIndexed(None,before.life)
+          val recorded=withdrawal(a,before)
+          // A foreign headless incarnation already serves nothing. Its drafts belong to the sweep.
+          recorded.detached.foreach(old => index.purgeManifest(source,old.incarnation))
+          recorded
         case _ => throw DomainError("internal","pieces preparation is not terminal")
       }
       outcome=Some(receipt)
@@ -109,10 +109,8 @@ private[chronicle] object PiecesSwitch {
         val committed=current.exists {
           case Receipt.Installed(pin) => before.state==State.Sealed && before.version.contains(pin.version) &&
             before.binding.indexed.exists(_.incarnation==seen.index.life) && seen.index.head.exists(_.pin==pin)
-          case Receipt.NotIndexed(detached,remaining) => before.state==State.NotIndexable &&
-            detached==Option.when(point.life.live)(Detached(point.life,point.head.map(_.pin))) &&
-            remaining==Incarnation(if(point.life.live) Math.addExact(point.life.epoch,1L) else point.life.epoch,false) &&
-            seen.index==IndexPoint(remaining,None)
+          case receipt: Receipt.NotIndexed => before.state==State.NotIndexable && receipt==withdrawal(before,point) &&
+            seen.index==IndexPoint(receipt.remaining,None)
         }
         if(committed && switch.outcome.forall(current.contains) && seen.job.contains(JobState.Complete) && seen.pointer.contains(before.key.candidate)) true
         else if(seen.attempt.contains(before) && seen.job.contains(JobState.Running) && seen.pointer==before.binding.basis.pointer && seen.index==point)

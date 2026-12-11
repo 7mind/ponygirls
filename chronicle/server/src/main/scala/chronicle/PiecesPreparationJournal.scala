@@ -19,7 +19,7 @@ private[chronicle] object PiecesPreparationJournal {
     digest: String,pairCount: Int,pairDigest: String)
   enum Receipt {
     case Installed(pin: ManifestPin)
-    // The old pin can be absent even when preparation opened an incarnation (an indivisible piece).
+    // A detach can have no old pin; without a detach, the remaining incarnation can still be live and headless.
     case NotIndexed(detached: Option[Detached],remaining: Incarnation)
   }
   final case class Detached(incarnation: Incarnation,pin: Option[ManifestPin])

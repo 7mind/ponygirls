@@ -384,10 +384,15 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
   private final class Fixture(store: PostgresStore,db: Database,probe: Probe) extends PiecesPreparationContract.Fixture {
     private var countLimit=RetrievalUnit.MaxSourceChunks
     private var catchRefusal=false
+    private var skipInstall=false
     val archive=new PostgresArchive(db,store.config) {
       override protected def piecesCountLimit: Int = countLimit
       override protected def installPreparedPieces(work: => Unit): Unit =
-        try work catch { case e: RetrievalError if catchRefusal && e.code=="stale-claim" => () }
+        if(!skipInstall) try work catch { case e: RetrievalError if catchRefusal && e.code=="stale-claim" => () }
+    }
+    def withoutIndexInstall(work: => Boolean): Boolean = {
+      skipInstall=true
+      try work finally skipInstall=false
     }
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
       catchRefusal=true; probe.completing=_ => continued()
