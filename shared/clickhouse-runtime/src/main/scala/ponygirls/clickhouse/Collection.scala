@@ -414,13 +414,19 @@ private[clickhouse] object Collecting {
   final class Settlement(tables: List[String]) {
     private val targets = tables.indices.map(i => s"{table_$i:String}").mkString(", ")
     private val parameters = tables.zipWithIndex.map((name, i) => s"table_$i" -> Parameter.Text(name))
+    // Both system tables use the request's visibility. A hidden target can make the mutation count look empty.
+    private val visible = s"(SELECT groupArray(name) FROM system.tables WHERE database = currentDatabase() AND name IN ($targets))"
+    private val hidden = s"arrayFirstIndex(name -> NOT has($visible, name), [$targets]) AS hidden"
     // system.mutations shows the server-formatted command in parentheses.
-    private val pending = s"database = currentDatabase() AND table IN ($targets) AND NOT is_done AND startsWith(command, '(DELETE WHERE ')"
+    private val pending = "database = currentDatabase() AND NOT is_done AND startsWith(command, '(DELETE WHERE ')"
+    private val listed = s"FROM system.mutations WHERE $pending AND table IN ($targets) FORMAT JSONEachRow"
     val unfinished: Statement = Statement(
-      s"SELECT count() AS unfinished, countIf(latest_fail_reason != '') AS failed FROM system.mutations WHERE $pending FORMAT JSONEachRow",
-      parameters, Point, Payload.Alone)
-    val end: Statement = Statement(
-      s"KILL MUTATION WHERE $pending AND latest_fail_reason != '' FORMAT JSONEachRow", parameters, Nil, Payload.Alone)
+      s"WITH minIf(tuple(indexOf([$targets], table), mutation_id), latest_fail_reason != '') AS failed " +
+        s"SELECT $hidden, count() AS pending, failed.1 AS target, failed.2 AS id $listed", parameters, Point, Payload.Alone)
+    val confirmation: Statement = Statement(s"SELECT $hidden, count() AS pending $listed", parameters, Point, Payload.Alone)
+    def end(table: String, id: String): Statement = Statement(
+      s"KILL MUTATION WHERE $pending AND table = {table:String} AND mutation_id = {id:String} FORMAT JSONEachRow",
+      List("table" -> Parameter.Text(table), "id" -> Parameter.Text(id)), Nil, Payload.Alone)
   }
 }
 
@@ -611,21 +617,32 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
   }
 
   def settle(database: String, staged: List[StagedTable]): Boolean = {
-    val tables = (Collecting.Control :: staged.map(_.name)).distinct
-    // system.mutations only returns tables visible to the user. An empty answer without visibility proves nothing.
-    requireGrants(Collecting.ReadMutations :: tables.map(table => s"SHOW TABLES ON $database.$table"))
-    val deletes = new Collecting.Settlement(tables)
+    val tables = (Collecting.Control :: staged.map(_.name)).distinct.toVector
+    def visibility(table: String): String = s"SHOW TABLES ON $database.$table"
+    requireGrants(Collecting.ReadMutations :: tables.toList.map(visibility))
+    val deletes = new Collecting.Settlement(tables.toList)
+    def tableAt(index: Long): String =
+      if (index >= 1 && index <= tables.size) tables(index.toInt - 1) else throw Statements.unavailable(Answer.Unreadable)
+    def checked(row: Record): Long = {
+      val hidden = row.whole("hidden")
+      if (hidden != 0) throw new CollectionNotPermitted(List(visibility(tableAt(hidden))))
+      row.whole("pending")
+    }
     val start = pace.nanos()
-    var ended = false
+    val ended = scala.collection.mutable.Set.empty[(String, String)]
     var result: Option[Boolean] = None
     while (result.isEmpty) {
-      val (unfinished, failed) = one(deletes.unfinished)(row => (row.whole("unfinished"), row.whole("failed")))
+      val (unfinished, target, id) = one(deletes.unfinished)(row => (checked(row), row.whole("target"), row.text("id")))
+      val waited = pace.nanos() - start >= limits.deleteWait.toNanos
       if (unfinished == 0) result = Some(true)
-      else if (failed > 0 && !ended) {
-        endFailed(deletes.end)
-        ended = true
+      else if (target != 0) {
+        val table = tableAt(target)
+        // A successful KILL removes the mutation from the list. Do not send it twice if the server still lists it.
+        if (!ended.add((table, id))) throw Statements.unavailable(Answer.Unreadable)
+        endFailed(deletes.end(table, id))
+        if (waited) result = Some(one(deletes.confirmation)(checked) == 0)
       }
-      else if (pace.nanos() - start >= limits.deleteWait.toNanos) result = Some(false)
+      else if (waited) result = Some(false)
       else pace.pause(limits.pollPause)
     }
     result.get

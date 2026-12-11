@@ -383,4 +383,86 @@ final class CollectionGuardSuite extends ServerSuite {
       } yield assert(empty)
     })
   }
+
+  store.test("settle refuses visibility revoked between polls of a pending delete") { db =>
+    val user = "settle_" + java.util.UUID.randomUUID().toString.replace("-", "")
+    val target = s"SHOW TABLES ON ${db.name}.${Staged.name}"
+    val tables = List(Staged)
+    val pace = new ManualPace
+    val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+    val account = Resource.make(IO.blocking(db.command(s"CREATE USER $user IDENTIFIED WITH no_password")))(_ => IO.blocking(db.command(s"DROP USER $user")))
+    val config = Engines.config(db, Engines.Units)
+    val observer = Resource.fromAutoCloseable(IO(HttpWire(config.endpoint.copy(user = user, passwordFile = None), config.connectTimeout, config.maxAnswerBytes)))
+      .flatMap(wire => ClickHouseEngine.over(wire, config, pace))
+    run((engine(db, db.wire(), Pace.system, tables) *> account *> observer).use { next =>
+      failpoint(db, BeforeRewrite).use { hold =>
+        (for {
+          _ <- IO.blocking {
+            oldStage(db)
+            db.command(s"GRANT SELECT ON system.mutations, SHOW TABLES ON ${db.name}.control, $target TO $user")
+          }
+          _ <- delete(db, Staged.name, "1", guarded = false)
+          _ <- hold.paused
+          _ <- IO(pace.duringNextPause(() => { parked.countDown(); Engines.await(gate) }))
+          settling <- next.settleDeletes(tables).attempt.start
+          _ <- IO.blocking(Engines.await(parked))
+          _ <- IO.blocking {
+            db.command(s"REVOKE $target FROM $user")
+            assertEquals(unfinished(db, Staged.name), 1L)
+            gate.countDown()
+          }
+          answer <- settling.joinWithNever
+          _ = answer match {
+            case Left(error: CollectionNotPermitted) => assertEquals(error.missing, List(target))
+            case other => fail(s"expected CollectionNotPermitted during the same wait, got $other")
+          }
+          _ <- IO.blocking(db.command(s"GRANT $target TO $user"))
+          _ <- hold.release
+          _ <- IO.blocking(db.rows(s"KILL MUTATION WHERE database = currentDatabase() AND table = '${Staged.name}' AND NOT is_done"))
+          empty <- next.settleDeletes(tables)
+        } yield assert(empty)).guarantee(IO(gate.countDown()))
+      }
+    })
+  }
+
+  store.test("settle ends failed deletes on two tables at different polls") { db =>
+    val tables = List(Staged, Other)
+    val pace = new ManualPace
+    def awaitFailure(table: StagedTable): Unit = {
+      val started = System.nanoTime()
+      while (count(db, s"${mutations(table.name)} AND NOT is_done AND latest_fail_reason != ''") == 0L) {
+        assert(System.nanoTime() - started < ServerSuite.TestBound.toNanos, s"${table.name} did not fail its delete")
+        Thread.`yield`()
+      }
+    }
+    val wire = new RecordingWire(db.wire())
+    run(engine(db, wire, pace, tables).use { next =>
+      stoppedMerges(db, List(Other.name)).use { _ =>
+        for {
+          _ <- IO.blocking(tables.foreach(oldStage(db, _)))
+          _ <- tables.traverse_(table => delete(db, table.name, "throwIf(payload = 'bytes') = 0", guarded = false))
+          ids <- IO.blocking(tables.map(table => table.name -> db.rows(s"SELECT mutation_id FROM ${mutations(table.name)} AND NOT is_done").head.text("mutation_id")))
+          _ <- IO.blocking(awaitFailure(Staged))
+          _ <- IO(pace.duringNextPause(() => {
+            assertEquals(unfinished(db, Staged.name), 0L, "the first failed delete was ended")
+            assertEquals(unfinished(db, Other.name), 1L, "the second delete is not yet failed")
+            db.command(s"SYSTEM START MERGES ${Other.name}")
+            awaitFailure(Other)
+            pace.duringNextPause(() => pace.advance(Cutoff))
+          }))
+          settled <- next.settleDeletes(tables)
+        } yield {
+          assert(settled, "the second failed delete did not have to wait for the cutoff")
+          assertEquals(unfinished(db, Other.name), 0L)
+          val kills = wire.requests.filter(request => request.query.exists { case (name, value) => name == "query" && value.startsWith("KILL MUTATION") } ||
+            new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith("KILL MUTATION"))
+          assertEquals(kills.map { request =>
+            val parameters = request.query.toMap
+            parameters("param_table") -> parameters("param_id")
+          }, ids)
+        }
+      }
+    })
+  }
+
 }
