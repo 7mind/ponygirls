@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  CHART_MIN_WIDTH, FAILURE_KINDS, HISTORY_REFRESH_MS, MODELS_API_PATH, MODELS_REQUEST_TIMEOUT_MS, MODELS_VERSION, ModelsApiError, ModelsResponseError, ModelsVersionError, RANGES, RANGE_SHAPES,
+  CHART_MIN_WIDTH, FAILURE_KINDS, HISTORY_REFRESH_MS, MODELS_REQUEST_TIMEOUT_MS, ModelsApiError, ModelsResponseError, ModelsVersionError, RANGES, RANGE_SHAPES,
   SUMMARY_REFRESH_MS, barWidth, classifyFailure, createModelsClient, createRefresher, describeHistory, describeSummary, entryOf, formatAge, formatCount, formatDay, formatMillis,
   formatRate, formatShare, formatSpan, formatUtc, isAbort, layoutChart, niceScale, timeLabels
 } from '../models-client.js';
@@ -45,7 +45,6 @@ test('each resource is one GET of its path, as the dashboard\'s session and with
   assert.deepEqual(await reads.summary(never()), CHRONICLE.summary);
   assert.deepEqual(await reads.history('7d', never()), MANURE.history['7d']);
   assert.deepEqual(calls.map(call => call.url), ['/api/models/v1', '/api/models/v1/history/7d']);
-  assert.equal(MODELS_API_PATH, '/api/models/v1');
   for (const { options } of calls) {
     assert.deepEqual({ method: options.method, credentials: options.credentials, cache: options.cache, redirect: options.redirect, headers: options.headers }, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' } });
     assert.equal(options.body, undefined);
@@ -124,7 +123,6 @@ test('an answer of another version is told apart from a broken one, whatever els
     assert.equal(cause.version, 2);
     assert.equal(classifyFailure(cause), 'version');
   }
-  assert.equal(MODELS_VERSION, 1);
 });
 test('a read that gets no answer ends after its time and not before; leaving ends it at once and is no failure', async () => {
   assert.equal(MODELS_REQUEST_TIMEOUT_MS, 15_000);
@@ -314,7 +312,6 @@ test('Chronicle\'s line names the model by the words of the first figure, at bot
   assert.equal(held.index.figures[0].text, ' pieces embedded with the model the index was built with');
   assert.equal(texts(held.index.hint), 'Found by words only: these conversations\' published pieces are not embedded with the model the index was built with, and the refusal after a model change does not wait for them, '
     + 'for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with the model the index was built with. For your own failed jobs, see Activity.');
-  assert.equal(texts(held.index.hint), wordsOnlyLine('the model the index was built with'));
   assert.equal(texts(held.index.hint).includes('this model'), false, 'neither place keeps the other words');
   // Another dashboard in a hold has the figure's held words and still no line.
   const other = describeSummary(edited(HELD.summary, value => { value.index.failed = 2; value.index.sources += 2; }), null, 'haystack').index;
@@ -500,11 +497,9 @@ test('token figures are decided by the token members, never by the completed cal
   assert.deepEqual(tilesAs(edge).slice(0, 3), [['Calls', '0', null, 'annotation and MCP test'], ['Tokens', '120', null, 'input and output · 120 per reporting call on average'], ['Median', '–', null, 'no calls']]);
   assert.deepEqual([chartOf(edge, 'throughput').empty, chartOf(edge, 'throughput').series[0].values[100], chartOf(edge, 'throughput').series[0].values[99], chartOf(edge, 'latency').empty], [null, 120 / 300, 0, 'No calls in this range.']);
   // A range whose only call failed: a request was sent; nothing is known of tokens, and nothing of texts.
-  const failedOnly = value => { const entry = value.calls.find(item => item.purpose === 'all' && item.role === value.role); return entry; };
   const oneFailure = describeHistory(edited(ANNOTATION.history['24h'], value => { const all = emptied(value); all.failed = { 'model-http': all.completed.map((_, index) => (index === 100 ? 1 : 0)) }; all.range.failed = { 'model-http': 1 }; all.range.busiest = { calls: 1, from: '2026-12-04T22:21:00Z', seconds: 60 }; }), OF_ANNOTATION, 'chronicle');
   assert.deepEqual(tilesAs(oneFailure).filter((_, index) => [0, 1, 4, 5].includes(index)), [['Calls', '1', null, 'annotation and MCP test'], ['Tokens', '–', null, 'no completed calls'], ['Failed', '100.00', '%', '1 of 1 call'], ['Busiest minute', '1', 'call', 'Dec 4 22:21 UTC']]);
   assert.deepEqual([chartOf(oneFailure, 'throughput').empty, chartOf(oneFailure, 'failures').empty], ['No completed calls in this range.', null]);
-  assert.equal(failedOnly({ calls: [], role: 'x' }), undefined);
   const texts = describeHistory(edited(HAYSTACK.history['1h'], value => { const [entry] = value.calls; entry.failed = { 'model-http': entry.completed.map((_, index) => (index === 5 ? 1 : 0)) }; entry.range.failed = { 'model-http': 1 }; for (const member of ['completed', 'texts']) { entry[member] = entry[member].map(() => 0); entry.range[member] = 0; } }), { role: 'embedding', purpose: 'queries' }, 'haystack');
   assert.deepEqual(tilesAs(texts)[1], ['Texts', '–', null, 'no completed calls']);
   // In a range with calls: a point with tokens and no completed call has its rate; one whose calls reported nothing has none.

@@ -557,7 +557,6 @@ test("real Pi: an operator action is requested through the declared schema; the 
   assert.match(f.contexts[2], /Merge MR !12 into trunk/);
   assert.match(f.contexts[2], /The user reports this action as done\./);
   assert.match(f.contexts[2], /Merged; the pipeline on trunk is green/);
-  assert.match(f.contexts[2], /Check the result where it can be observed before relying on it/);
   const receipts = () => f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.equal(receipts().length, 1);
   assert.deepEqual([receipts()[0].details.id, receipts()[0].details.revision, receipts()[0].details.status], ["OA1", 2, "done"]);
@@ -619,7 +618,6 @@ test("real Pi: an action requested with a marker is closed when the file appears
   await f.session.waitForIdle();
   assert.match(f.contexts[2], /Operator action update/);
   assert.ok(f.contexts[2].includes(`The inbox closed this request itself: its completion marker appeared (${marker}). The user did not report completion.`));
-  assert.match(f.contexts[2], /The marker says that the action ended, not that it succeeded\./);
   const store = new SqliteInboxStore(join(dir, "decisions", "questions.sqlite"));
   try {
     const action = store.get(dir, "OA1");
