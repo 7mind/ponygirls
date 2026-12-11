@@ -864,6 +864,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   def renew(claim: WorkClaim, leaseSeconds: Int): Unit = requireCurrent(claim)
   def accept(claim: WorkClaim, firstOrdinal: Int, vectors: List[List[Double]]): Unit = requireCurrent(claim)
   def publish(claim: WorkClaim): String = { requireCurrent(claim); bad("claim") }
+  override def admissionAccounts(after: Option[String], limit: Int): AdmissionPage[String] = run(super.admissionAccounts(after, limit))
+  override def admissionMemberships(after: Option[AdmissionEdge], limit: Int): AdmissionPage[AdmissionEdge] =
+    run(super.admissionMemberships(after, limit))
   override def requireCurrent(claim: WorkClaim): Unit = run(super.requireCurrent(claim))
   override def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = run(super.accepted(claim, firstOrdinal, count))
   override def incarnation(id: String): Incarnation = run(super.incarnation(id))
