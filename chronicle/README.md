@@ -1438,10 +1438,12 @@ plus the account fence, receipt, and header. The measured size is 512 bytes for 
 for each of the other versions (512 bytes and UTF-8 field bytes per version, with 16 extra bytes per array item).
 The ordinary request preflights those actual versions before buffering the jobs. The engine is authoritative over
 the whole block and its row JSON lines. The 1,048,448-version cap would allow 262,111 jobs alone, but even the fixed
-row overhead would exceed the 268,402,943-byte cap there. Two owned samples of a three-job bearer apply with a
-multibyte failure code used 15 versions, 14,524 measured bytes and 11,615 HTTP body bytes, in 544–627 ms end to end
+row overhead would exceed the 268,402,943-byte cap there. On owned engines a three-job bearer apply with a
+multibyte failure code used 15 versions, 14,524 measured bytes and 11,615 HTTP body bytes, in 265–627 ms end to end
 (not including preview). On scaled engines the same work fit at 15 versions or 14,524 measured bytes and was
-refused whole with one fewer version or byte, respectively. These samples are not a throughput guarantee.
+refused whole with one fewer version or byte, respectively. An owned, paged browser apply of 257 jobs took 532 ms
+and 16 statements, with 1,031 versions, 1,064,276 measured bytes and 865,068 HTTP body bytes. These samples are
+not a throughput guarantee.
 
 Production allows 30 s to enter the engine queue, a 60 s unit window from the opening snapshot, and individual
 statement caps of 20 s on the server and 25 s on the client. A preview returns a single counts row and pages of
