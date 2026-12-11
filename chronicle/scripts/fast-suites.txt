@@ -86,6 +86,7 @@ chronicle.RecordedYoloProfileTest
 chronicle.RevisionSortAnchorTest
 chronicle.SearchIndexDummyPieceTest
 chronicle.SearchIndexDummyTest
+chronicle.SearchIndexManifestDummyTest
 chronicle.SearchMaintenanceDummyTest
 chronicle.SessionMessageSearchDummyTest
 chronicle.SessionProjectionTest

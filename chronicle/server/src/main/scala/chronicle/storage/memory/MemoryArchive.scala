@@ -805,42 +805,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     import MemoryEmbeddingStanding.*
     val (observed,result)=committed {
       val observed=indexingEpoch
-      requireStarted()
-      val deployment=catalog.preferred
-      val deploymentSpace=deployment.embedding.id
-      def row(h: Head,selected: Option[String],job: Option[Job],withPublication: Boolean): Row = {
-        val (allowed,epoch)=eligibility(h.owner)
-        val status=EmbeddingStanding.effective(job.map(j => (j.state,j.claim.indexingEpoch)),allowed,epoch)
-        val publication=if(!withPublication) None else published.get(h.id).map { (view,_,profile) =>
-          Published(registeredSpace(profile),view.revision==h.revision,() => {
-            val generation=view.generationId.getOrElse(throw DomainError("internal","publication missing generation"))
-            generations(generation).chunks.size.toLong
-          })
-        }
-        Row(selected.flatMap(registeredSpace).nonEmpty,deploymentSpace,selected.contains(deployment.profile),
-          publication,status,job.exists(j => annotationEpochs.getOrElse(j.claim.jobId,0L)>0L))
-      }
-      def shownHeads(heads: Iterator[Head]): Iterator[Row] = {
-        val selected=heads.filter(h => eligibility(h.owner)._1).map(h => h.id -> (h,targets.get(h.owner).map(_.profile))).toMap
-        val current=jobs.valuesIterator.flatMap { j =>
-          selected.get(j.claim.sessionId).collect {
-            case (h,target) if j.claim.revision==h.revision && target.contains(j.claim.profile) => h.id -> j
-          }
-        }.toMap
-        selected.valuesIterator.map((h,target) => row(h,target,current.get(h.id),true))
-      }
-      val rows=selection match {
-        case Selection.Visible(reader) =>
-          Check(enabled(reader),"unauthorized","owner disabled")
-          shownHeads(sources.valuesIterator.filter(readable(_,reader)))
-        case Selection.Archive => shownHeads(sources.valuesIterator.filter(h => !removed(h.id) && enabled(h.owner)))
-        case Selection.Head(reader,session) =>
-          val h=head(reader,session)
-          val selected=targets.get(h.owner).map(_.profile)
-          val job=jobs.valuesIterator.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && selected.contains(j.claim.profile))
-          Iterator.single(row(h,selected,job,false))
-      }
-      (observed,read(rows))
+      (observed,read(embeddingStandingRows(selection)))
     }
     selection match {
       // A new lock acquisition observes a preference change that took effect after the snapshot.
@@ -849,6 +814,104 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     }
     result
   }
+  /** Called by joined readers under the archive's lock. */
+  private[memory] def embeddingStandingRows(selection: MemoryEmbeddingStanding.Selection): Iterator[MemoryEmbeddingStanding.Row] = {
+    import MemoryEmbeddingStanding.*
+    requireStarted()
+    val deployment=catalog.preferred
+    val deploymentSpace=deployment.embedding.id
+    def row(h: Head,selected: Option[String],job: Option[Job],withPublication: Boolean): Row = {
+      val (allowed,epoch)=eligibility(h.owner)
+      val status=EmbeddingStanding.effective(job.map(j => (j.state,j.claim.indexingEpoch)),allowed,epoch)
+      val publication=if(!withPublication) None else published.get(h.id).map { (view,_,profile) =>
+        Published(registeredSpace(profile),view.revision==h.revision,() => {
+          val generation=view.generationId.getOrElse(throw DomainError("internal","publication missing generation"))
+          generations(generation).chunks.size.toLong
+        })
+      }
+      Row(selected.flatMap(registeredSpace).nonEmpty,deploymentSpace,selected.contains(deployment.profile),
+        publication,status,job.exists(j => annotationEpochs.getOrElse(j.claim.jobId,0L)>0L))
+    }
+    def shownHeads(heads: Iterator[Head]): Iterator[Row] = {
+      val selected=heads.filter(h => eligibility(h.owner)._1).map(h => h.id -> (h,targets.get(h.owner).map(_.profile))).toMap
+      val current=jobs.valuesIterator.flatMap { j =>
+        selected.get(j.claim.sessionId).collect {
+          case (h,target) if j.claim.revision==h.revision && target.contains(j.claim.profile) => h.id -> j
+        }
+      }.toMap
+      selected.valuesIterator.map((h,target) => row(h,target,current.get(h.id),true))
+    }
+    selection match {
+      case Selection.Visible(reader) =>
+        Check(enabled(reader),"unauthorized","owner disabled")
+        shownHeads(sources.valuesIterator.filter(readable(_,reader)))
+      case Selection.Archive => shownHeads(sources.valuesIterator.filter(h => !removed(h.id) && enabled(h.owner)))
+      case Selection.Head(reader,session) =>
+        val h=head(reader,session)
+        val selected=targets.get(h.owner).map(_.profile)
+        val job=jobs.valuesIterator.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && selected.contains(j.claim.profile))
+        Iterator.single(row(h,selected,job,false))
+    }
+  }
+
+  // Manifest search authority under the joined archive lock; no nested unit and no legacy search bodies.
+  private[memory] def manifestScope(reader: String,scope: SessionScope): Set[UUID] = {
+    val byId=scope.sessionIds.toSet
+    val names=scope.producerSessionIds.toSet
+    val live=sources.valuesIterator.filter(readable(_,reader))
+    val byName=live.filter(h => byId(h.id) || names(h.request.source.producerSessionId)).toList
+    byName.iterator.filter(h => byId(h.id)).map(_.id).toSet ++ byName.groupBy(_.request.source.producerSessionId).iterator
+      .filter((name,_) => names(name)).flatMap { (_,heads) =>
+        SessionScopePolicy.named(reader,heads.map(h => ProducerSession(h.id,h.owner,h.request.source.subagentId))).map(_.id)
+      }
+  }
+  private[memory] def manifestSemantic(reader: String): (StoredVector,Int) = {
+    Check(enabled(reader),"unauthorized","owner disabled")
+    if(eligibility(reader)._1) Check(targets.get(reader).flatMap(t => registeredSpace(t.profile)).nonEmpty,
+      "unavailable","index profile has no verified descriptor")
+    val stored=searchStored
+    val standing=MemoryManifestSearch.standing(embeddingStandingRows(MemoryEmbeddingStanding.Selection.Visible(reader)))
+    Check(!standing.unknown,"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
+    Check(standing.sessions.pending==0,"embedding-change",Application.embeddingChange(standing.sessions.embedded,standing.sessions.pending))
+    (stored,space.dimensions)
+  }
+  private[memory] def manifestRequireCurrent(reader: String): Unit = {
+    val old=sources.valuesIterator.filter(readable(_,reader)).flatMap(indexedView).flatMap(_._1.generationId).exists { id =>
+      !retired(id) && generations.get(id).exists(!_.format.contains(PassageFormat.ContextAwareProblems))
+    }
+    Check(!old,"unavailable","a visible publication is not in the current passage format")
+  }
+  private[memory] def manifestView(reader: String,session: UUID,generation: UUID): (String,ContentView) = {
+    val h=try head(reader,session) catch { case e: DomainError if e.code=="not-found" => ManifestSearch.mismatch() }
+    val view=indexedView(h).map(_._1).filter(_.generationId.contains(generation)).getOrElse(ManifestSearch.mismatch())
+    (h.owner,view)
+  }
+  private[memory] def manifestCheckView(reader: String,ref: ManifestSearch.Ref,budget: ReadBudget): Unit = {
+    budget.admit(viewBytes(reader,ref.session))
+    try selectView(reader,ref.session,Some(ref.view))
+    catch { case e: DomainError if e.code=="not-found" || e.code=="indexed-view-disabled" => ManifestSearch.mismatch() }
+    if(manifestChunk(ref).id!=ref.chunk) ManifestSearch.mismatch()
+  }
+  private def manifestChunk(ref: ManifestSearch.Ref): Chunk = generations(ref.view.generationId.get).chunks.lift(ref.slot)
+    .map(_.chunk).filter(_.sessionId==ref.session).getOrElse(ManifestSearch.mismatch())
+  private def manifestDescription(ref: ManifestSearch.Ref): IngestRequest =
+    revisions.getOrElse((ref.session,ref.view.revision),ManifestSearch.mismatch())
+  private[memory] def manifestPayloadBytes(reader: String,ref: ManifestSearch.Ref): Long = {
+    val h=head(reader,ref.session)
+    val r=manifestDescription(ref)
+    ReadBudget.bytes(Json.obj("owner"->Json.fromString(h.owner),"revision"->Json.fromInt(h.revision),
+      "indexed"->indexedRevision(h).fold(Json.Null)(Json.fromInt),"metadata"->Wire.encode(Metadata.codecJson,r.metadata),
+      "source"->Wire.encode(SourceIdentity.codecJson,r.source),"completion"->Json.fromString(r.completion.toString),
+      "redacted"->Json.fromBoolean(r.redacted)))+
+      ReadBudget.bytes(Json.obj("id"->Json.fromString(ref.chunk.toString),"value"->Wire.encode(Chunk.codecJson,manifestChunk(ref))))
+  }
+  private[memory] def manifestFetch(reader: String,ref: ManifestSearch.Ref): SearchHit = {
+    val h=head(reader,ref.session)
+    val r=manifestDescription(ref)
+    val info=SessionInfo(ref.view,ref.session,h.owner,h.revision,indexedRevision(h),r.metadata,r.source,r.completion,r.redacted)
+    SearchHit(info,List(manifestChunk(ref).copy(score=ref.score)),ref.score)
+  }
+
   /** The queue and the viewer's Activity corpus, authorized and copied under the same lock. */
   private[memory] def activityReading(owner: String,executed: Option[Set[String]]): ActivityReading = committed {
     // The clock may reenter the archive. Sample it before copying any part of the Activity state.
