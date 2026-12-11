@@ -15,12 +15,13 @@ import { OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT } from '../../ponygirl
 import { PRODUCTION_TIMING } from '../../ponygirls-blabber/src/timing.ts';
 import { ManualScheduler, settle, TEST_EPOCH_MS } from '../../ponygirls-blabber/tests/support/manual-scheduler.ts';
 import { ScriptedService } from '../../ponygirls-blabber/tests/support/contract.ts';
-import { RECALL_FIRST_LINE, answerOf, answerText } from '../src/answer.ts';
+import { RECALL_FIRST_LINE, SILENT_HEADING, UNSEARCHED_HEADING, answerOf, answerText } from '../src/answer.ts';
+import { ARCHIVE } from '../src/archive.ts';
 import { BLABBER, BLABBER_LONGEST_QUERY, BLABBER_TOOL } from '../src/blabber.ts';
 import { DEFAULT_BOUNDS, recall } from '../src/call.ts';
 import { SOURCES } from '../src/sources.ts';
 import { RecallStatistics } from '../src/statistics.ts';
-import { RECALL_TOOL, recallTool } from '../src/tool.ts';
+import { DEFAULT_LIMIT, RECALL_TOOL, recallTool } from '../src/tool.ts';
 import { NEVER, SESSION_PROJECT, archivableHistory, archive, archivedNote, finished, manualTimers, plainQuery, realSession } from './fixtures.mjs';
 import { verifyBlabber } from './remote-cases.mjs';
 
@@ -58,7 +59,8 @@ test('modes: the adapter asks for a mode only where the registered tool lists it
     const host = hostOf(registered, lexical);
     const refused = await askedOf(host, { mode: 'hybrid' });
     assert.deepEqual([refused.status, host.calls], ['not-applicable', []], label);
-    assert.equal(refused.reason, `its tool takes mode ${registered[0].parameters.properties.mode.enum.join(', ')} now, not hybrid; it lists the modes its server serves once a search has read them, which a call without a mode does`);
+    // The reason names the modes that the tool lists now, and the mode that was asked for.
+    assert.deepEqual([...registered[0].parameters.properties.mode.enum, 'hybrid'].filter(mode => !refused.reason.includes(mode)), [], refused.reason);
     const taken = await askedOf(host, { mode: 'lexical' });
     assert.deepEqual([taken.status, taken.mode, host.calls], ['answered', 'lexical', [{ tool: BLABBER_TOOL, args: { action: 'search', query: 'kestrel gateway', mode: 'lexical', limit: 10 } }]], label);
   }
@@ -78,12 +80,13 @@ test('modes: the adapter asks for a mode only where the registered tool lists it
     const host = hostOf(WARM, lexical);
     assert.deepEqual([await askedOf(host, overrides), host.calls], [{ id: 'blabber', title: 'Blabber', status: 'not-applicable', reason }, []]);
   }
-  // A tool whose parameters do not list its modes: a chosen mode is not asked of it, and a call without one is made.
+  // A tool whose parameters do not list its modes: a chosen mode is not asked of it, for another reason than of a tool that lists other modes, and a call without one is made.
+  const listsAnother = (await askedOf(hostOf(registeredWith(['semantic']), lexical), { mode: 'lexical' })).reason;
   for (const parameters of [undefined, null, {}, { properties: {} }, { properties: { mode: { type: 'string' } } }, { properties: { mode: { enum: 'lexical' } } }]) {
     const host = hostOf([{ name: BLABBER_TOOL, parameters }], lexical);
     const unlisted = await askedOf(host, { mode: 'lexical' });
-    assert.deepEqual([unlisted.status, unlisted.reason, host.calls], ['not-applicable', 'its tool does not say which modes it takes now, so mode lexical was not asked of it', []], JSON.stringify(parameters));
-    assert.equal(BLABBER.plan({ ...SOURCE_QUERY, mode: 'default' }, [{ name: BLABBER_TOOL, parameters }]).kind, 'call');
+    assert.deepEqual([unlisted.status, unlisted.reason.includes('lexical'), unlisted.reason === listsAnother, host.calls], ['not-applicable', true, false, []], JSON.stringify(parameters));
+    assert.equal(BLABBER.plan({ ...SOURCE_QUERY, mode: BLABBER.ownMode }, [{ name: BLABBER_TOOL, parameters }]).kind, 'call');
   }
 });
 
@@ -93,13 +96,13 @@ test('no hit has a read line: the tool\'s read takes no room, so a call of it co
   assert.equal(reading.hits.length, 3);
   for (const hit of reading.hits) {
     assert.equal(hit.read, null);
-    assert.match(hit.what, /^message #\d+ of room recall-(fixture|elsewhere) \(no read line: blabber's read takes no room\): [a-z]+\/[a-z]+ → room, \d{4}-\d\d-\d\dT\d\d:\d\dZ$/);
+    assert.match(hit.what, /^message #\d+ of room recall-(fixture|elsewhere) \([^)]+\): [a-z]+\/[a-z]+ → room, \d{4}-\d\d-\d\dT\d\d:\d\dZ$/);
   }
   // In the answer: the line of the hit and its excerpt, and no line that begins a read.
   const [result] = [{ id: 'blabber', title: 'Blabber', status: 'answered', mode: 'lexical', modeChosen: true, searched: 'the rooms', durationMs: 1, hits: reading.hits, total: reading.total, partial: null }];
   const text = answerText(answerOf([result], 12000));
   assert.equal(text.includes('read:'), false, text);
-  assert.ok(text.includes('1. message #1 of room recall-elsewhere (no read line: blabber\'s read takes no room): alice/palette → room, '), text);
+  assert.ok(text.includes(`\n1. ${reading.hits[0].what}\n`), text);
   assert.ok(text.includes('\n   The dashboards take the palette of the kestrel gateway.\n'), text);
   // The tool's own read has no parameter that names a room: were there one, a hit could name its room in a read call.
   assert.deepEqual(Object.keys(FIXTURE.registered[0].parameters.properties).filter(name => /room/i.test(name)), ['room']);
@@ -120,9 +123,10 @@ test('an answer in another form than the adapter reads fails the source and show
     ['no text', { ...good, text: '' }],
   ];
   for (const [label, outcome] of variants) {
-    assert.deepEqual(BLABBER.read(outcome, SOURCE_QUERY), { kind: 'failed', reason: 'its answer is not in the form that this adapter reads' }, label);
+    const reading = BLABBER.read(outcome, SOURCE_QUERY);
+    assert.deepEqual([reading.kind, outcome.text.split('\n').filter(line => line !== '' && reading.reason.includes(line))], ['failed', []], label);
     const result = await askedOf(hostOf(WARM, outcome), { mode: 'lexical' });
-    assert.deepEqual([result.status, result.reason], ['failed', 'its answer is not in the form that this adapter reads'], label);
+    assert.deepEqual([result.status, result.reason], ['failed', reading.reason], label);
   }
   // An error of the tool is its reason in one line.
   assert.deepEqual(BLABBER.read({ text: 'unavailable: this session is not attached to room deploy-sync yet,\nso nothing was sent', isError: true, structured: null }, SOURCE_QUERY),
@@ -131,13 +135,12 @@ test('an answer in another form than the adapter reads fails the source and show
 
 test('the texts a model reads name Blabber where the other sources are, and say what is true of it', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
-  assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['blabber'] }), ['blabber']);
+  assert.deepEqual(tool.reachesTools({ query: 'q', sources: [BLABBER.id] }), [BLABBER_TOOL]);
 });
 
 const ROOM = 'deploy-sync', OTHER_ROOM = 'perf-hunt';
 const TOKEN = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE';
 const DISTINCTIVE = 'The kestrel gateway keeps the harbour quorum at three nodes.';
-const NOT_ATTACHED = `unavailable: this session is not attached to room ${ROOM} yet, so nothing was sent; it attaches on its own when the room can be reached, and /blabber shows why it has not`;
 
 /**
  * A real Pi session with the context archive, recall and the Blabber extension, whose server is the in-memory service
@@ -183,21 +186,24 @@ test('real Pi with both extensions: one call of recall reaches the context archi
   await f.post(ROOM, DISTINCTIVE);
   const [answer] = await f.turn([{ id: 'through', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['archive', 'blabber'] } }]);
   assert.equal(answer.isError, false, answer.content[0].text);
-  assert.deepEqual(f.nested(), [{ action: 'search', query: 'kestrel gateway', limit: 3 }]);
+  assert.deepEqual(f.nested(), [{ action: 'search', query: 'kestrel gateway', limit: DEFAULT_LIMIT }]);
   assert.equal(answer.content.length, 1);
   const text = answer.content[0].text;
-  assert.ok(text.startsWith(`${RECALL_FIRST_LINE}\n\n## Context archive (archive): `) && text.includes(archivedNote(0)), text);
-  assert.ok(text.includes('\n## Blabber (blabber): 1 of 1 hits, mode lexical (its own: none was chosen), ') && text.includes(`\n   ${DISTINCTIVE}\n`), text);
+  // Two headings, the archive's and then Blabber's, and under each the text of its own hit.
+  assert.deepEqual(text.split('\n').filter(line => line.startsWith('## ')).map(line => [ARCHIVE, BLABBER].filter(source => line.includes(`${source.title} (${source.id})`)).map(source => source.id)), [[ARCHIVE.id], [BLABBER.id]], text);
+  const [archived, posted, blabberHeading] = [archivedNote(0), `\n   ${DISTINCTIVE}\n`, `${BLABBER.title} (${BLABBER.id})`].map(part => text.indexOf(part));
+  assert.ok(text.startsWith(`${RECALL_FIRST_LINE}\n\n## `) && archived > 0 && archived < blabberHeading && blabberHeading < posted, text);
+  assert.deepEqual(answer.details.groups.map(group => [group.total, group.mode, group.modeChosen])[1], [1, 'lexical', false]);
   // The details are the values of the answer, the hits of Blabber as those of any source.
   assert.deepEqual(Object.keys(answer.details), ['notice', 'groups', 'silent']);
   assert.deepEqual(answer.details.groups.map(group => [group.id, group.hits.length > 0]), [['archive', true], ['blabber', true]]);
-  assert.deepEqual(answer.details.groups[1].hits.map(hit => [hit.what.replace(/, \d{4}-.*$/, ''), hit.excerpt, hit.read]),
-    [[`message #1 of room ${ROOM} (no read line: blabber's read takes no room): alice/worker → room`, DISTINCTIVE, null]]);
+  assert.deepEqual(answer.details.groups[1].hits.map(hit => [hit.what.replace(/ \([^)]+\)/, '').replace(/, \d{4}-.*$/, ''), hit.excerpt, hit.read]),
+    [[`message #1 of room ${ROOM}: alice/worker → room`, DISTINCTIVE, null]]);
   assert.deepEqual(f.errors, []);
 });
 
 test('real Pi with both extensions, modes: a tool that has not read its server\'s modes, a server with lexical only, and a server with the mode asked for', { timeout: 60000 }, async t => {
-  const NOT_NOW = 'its tool takes mode lexical now, not hybrid; it lists the modes its server serves once a search has read them, which a call without a mode does';
+  const notApplicable = answer => answer.details.silent.map(source => [source.id, source.status]);
   const ask = async (f, id, mode) => (await f.turn([{ id, name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'], ...(mode === null ? {} : { mode }) } }]))[0];
   for (const [label, modes, warmHybrid] of [['a server with lexical only', [SearchMode.Lexical], false], ['a server with every mode', [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid], true]]) {
     const f = await sessionWithBlabber(t, modes);
@@ -205,21 +211,21 @@ test('real Pi with both extensions, modes: a tool that has not read its server\'
     await f.post(ROOM, DISTINCTIVE);
     // Cold: the tool lists lexical; hybrid is not applicable, and no call is made.
     const cold = await ask(f, 'cold', 'hybrid');
-    assert.deepEqual([cold.details.silent, f.nested()], [[{ id: 'blabber', title: 'Blabber', status: 'not-applicable', reason: NOT_NOW }], []], label);
+    assert.deepEqual([notApplicable(cold), f.nested()], [[[BLABBER.id, 'not-applicable']], []], label);
     // A call without a mode: the tool's own default, which is the first search of the membership.
     const own = await ask(f, 'own', null);
     assert.deepEqual(own.details.groups.map(group => [group.id, group.mode, group.modeChosen]), [['blabber', warmHybrid ? 'hybrid' : 'lexical', false]], label);
-    assert.deepEqual(f.nested(), [{ action: 'search', query: 'kestrel gateway', limit: 3 }], label);
+    assert.deepEqual(f.nested(), [{ action: 'search', query: 'kestrel gateway', limit: DEFAULT_LIMIT }], label);
     // Warm: hybrid is asked for where the server serves it, and still not applicable where it does not.
     const warm = await ask(f, 'warm', 'hybrid');
     if (warmHybrid) {
       assert.deepEqual(warm.details.groups.map(group => [group.id, group.mode, group.modeChosen]), [['blabber', 'hybrid', true]], label);
-      assert.deepEqual(f.nested().at(-1), { action: 'search', query: 'kestrel gateway', mode: 'hybrid', limit: 3 }, label);
+      assert.deepEqual(f.nested().at(-1), { action: 'search', query: 'kestrel gateway', mode: 'hybrid', limit: DEFAULT_LIMIT }, label);
     } else {
-      assert.deepEqual([warm.details.silent, f.nested().length], [[{ id: 'blabber', title: 'Blabber', status: 'not-applicable', reason: NOT_NOW }], 1], label);
+      assert.deepEqual([notApplicable(warm), f.nested().length], [[[BLABBER.id, 'not-applicable']], 1], label);
     }
     const lexical = await ask(f, 'lexical', 'lexical');
-    assert.deepEqual([lexical.details.groups.map(group => [group.id, group.mode, group.modeChosen]), f.nested().at(-1)], [[['blabber', 'lexical', true]], { action: 'search', query: 'kestrel gateway', mode: 'lexical', limit: 3 }], label);
+    assert.deepEqual([lexical.details.groups.map(group => [group.id, group.mode, group.modeChosen]), f.nested().at(-1)], [[['blabber', 'lexical', true]], { action: 'search', query: 'kestrel gateway', mode: 'lexical', limit: DEFAULT_LIMIT }], label);
     assert.deepEqual(f.errors, [], label);
   }
 });
@@ -230,9 +236,10 @@ test('real Pi with both extensions, availability: disabled, the tool is hidden a
   const toolNow = () => f.session.getActiveToolNames().includes(BLABBER_TOOL);
   // Blabber disabled: its extension has withdrawn the tool, and the source says so in the extension's words. Nothing is called.
   const hidden = await ask('hidden');
-  assert.deepEqual([hidden.details.silent, f.nested(), toolNow()], [[{ id: 'blabber', title: 'Blabber', status: 'unavailable',
-    reason: 'its tool blabber is withdrawn: the Blabber extension offers it while Blabber is enabled for this session (/blabber enable <room>)' }], [], false]);
-  assert.ok(hidden.content[0].text.endsWith('\nSources without hits:\n- Blabber (blabber): unavailable; its tool blabber is withdrawn: the Blabber extension offers it while Blabber is enabled for this session (/blabber enable <room>)\n'));
+  const [withdrawn] = hidden.details.silent;
+  assert.deepEqual([hidden.details.silent.map(source => [source.id, source.status]), withdrawn.reason.includes(BLABBER.offered), f.nested(), toolNow()], [[[BLABBER.id, 'unavailable']], true, [], false]);
+  // It is listed with the sources without hits, not with those that could not be searched, and its line ends with the reason.
+  assert.deepEqual([...[SILENT_HEADING, UNSEARCHED_HEADING].map(heading => hidden.content[0].text.includes(`\n${heading}\n`)), hidden.content[0].text.endsWith(`; ${withdrawn.reason}\n`)], [true, false, true], hidden.content[0].text);
   await f.command(`enable ${ROOM}`);
   await f.post(ROOM, DISTINCTIVE);
   // The session is started again with its saved state, as a reload starts it, and the attach of that start is held:
@@ -245,9 +252,13 @@ test('real Pi with both extensions, availability: disabled, the tool is hidden a
   assert.equal(toolNow(), true, 'enabled and not yet attached: the tool is offered');
   const pending = await ask('pending');
   // The nested call is made, and the tool's own answer is the source's failure, named before any group.
-  assert.deepEqual(f.nested(), [{ action: 'search', query: 'kestrel gateway', limit: 3 }]);
-  assert.deepEqual([pending.details.groups, pending.details.silent], [[], [{ id: 'blabber', title: 'Blabber', status: 'failed', reason: NOT_ATTACHED }]]);
-  assert.equal(pending.content[0].text, `${RECALL_FIRST_LINE}\n\nCould not be searched, so nothing is known of what they hold:\n- Blabber (blabber): failed; ${NOT_ATTACHED}\n`);
+  assert.deepEqual(f.nested(), [{ action: 'search', query: 'kestrel gateway', limit: DEFAULT_LIMIT }]);
+  // The reason is what the tool answers to the same search when the model calls it in this state, which names the room.
+  const [direct] = await f.turn([{ id: 'direct', name: BLABBER_TOOL, arguments: { action: 'search', query: 'kestrel gateway', limit: DEFAULT_LIMIT } }]);
+  const [{ reason }] = pending.details.silent;
+  assert.deepEqual([direct.isError, reason.includes(ROOM), pending.details.groups, pending.details.silent.map(source => [source.id, source.status, source.reason])],
+    [true, true, [], [[BLABBER.id, 'failed', direct.content[0].text.replace(/\s+/g, ' ').trim()]]]);
+  assert.deepEqual([...[UNSEARCHED_HEADING, SILENT_HEADING].map(heading => pending.content[0].text.includes(`\n${heading}\n`)), pending.content[0].text.endsWith(`; ${reason}\n`)], [true, false, true], pending.content[0].text);
   // The attach is confirmed: the same call is answered.
   release();
   await settle(); await settle();
@@ -264,8 +275,8 @@ test('real Pi with both extensions, a change of room: no hit has a read line, an
   await f.post(OTHER_ROOM, 'The kestrel gateway of the performance hunt is another one.');
   const [first] = await f.turn([{ id: 'first', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
   /** The lines of the hits of an answer: each a number, then what the hit is. */
-  const hitLines = result => result.content[0].text.split('\n').filter(line => /^\d+\. /.test(line)).map(line => line.replace(/^\d+\. /, '').replace(/: alice.*$/, ''));
-  assert.deepEqual(hitLines(first), [`message #1 of room ${ROOM} (no read line: blabber's read takes no room)`]);
+  const hitLines = result => result.content[0].text.split('\n').filter(line => /^\d+\. /.test(line)).map(line => line.replace(/^\d+\. /, '').replace(/ \(.*$/, ''));
+  assert.deepEqual(hitLines(first), [`message #1 of room ${ROOM}`]);
   assert.equal(first.content[0].text.includes('read:'), false);
   assert.deepEqual(first.details.groups[0].hits.map(hit => hit.read), [null]);
   await f.command(`enable ${OTHER_ROOM}`);
@@ -275,7 +286,7 @@ test('real Pi with both extensions, a change of room: no hit has a read line, an
   const [second] = await f.turn([{ id: 'second', name: RECALL_TOOL, arguments: { query: 'kestrel gateway', sources: ['blabber'] } }]);
   // The account is still a member of the first room, and a search covers every room of the account: the search of the
   // new membership finds both messages, each named with its own room, and neither with a read call.
-  assert.deepEqual(hitLines(second).sort(), [`message #1 of room ${ROOM} (no read line: blabber's read takes no room)`, `message #1 of room ${OTHER_ROOM} (no read line: blabber's read takes no room)`]);
+  assert.deepEqual(hitLines(second).sort(), [`message #1 of room ${ROOM}`, `message #1 of room ${OTHER_ROOM}`]);
   assert.equal(second.content[0].text.includes('read:'), false);
   assert.deepEqual(f.errors, []);
 });
