@@ -764,18 +764,20 @@ private[clickhouse] object Statements {
       if (own.isEmpty) Payload.Alone else Payload.Tables(List(ExternalTable("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own, limits.rowJson)))))
   }
 
-  /** One scalar answer, even when no requested kind has a live key. The unit's own versions need only carry the
-    * key and its deletion flag; their slot is above every committed version the snapshot sees. */
-  def hasAnyKind(at: Snapshot, kinds: Vector[String], own: Vector[Change]): Statement = {
-    val names = kinds.indices.map(index => s"kind$index")
-    val wanted = names.map(name => s"{$name:String}").mkString(", ")
-    val committed = s"SELECT kind, key, seq, deleted FROM control WHERE kind IN ($wanted) AND seq <= {head:UInt64} AND $Alive AND $Kept"
+  /** One scalar answer, even when no requested kind has a live key. The names travel as data so the number of
+    * request fields is fixed. The unit's own versions need only carry their kind, key and deletion flag; their
+    * slot is above every committed version the snapshot sees. */
+  def hasAnyKind(at: Snapshot, kinds: Vector[String], own: Vector[Change], limits: UnitLimits): Statement = {
+    val lines = kinds.map(kind => (Json.obj("kind" -> Json.fromString(kind)).noSpaces + "\n").getBytes(StandardCharsets.UTF_8))
+    val wanted = ExternalTable("wanted_kinds", "kind String", Array.concat(lines*))
+    val committed = s"SELECT kind, key, seq, deleted FROM control WHERE kind IN (SELECT kind FROM wanted_kinds) AND seq <= {head:UInt64} AND $Alive AND $Kept"
     val versions = if (own.isEmpty) committed else s"$committed UNION ALL SELECT kind, key, {own_slot:UInt64} AS seq, deleted FROM overlay"
-    val payload = if (own.isEmpty) Payload.Alone else Payload.Tables(List(Rows.presenceOverlay(own)))
-    val parameters = names.zip(kinds).map((name, kind) => name -> Parameter.Text(kind)).toList ++ snapshot(at) ++
-      Option.when(own.nonEmpty)("own_slot" -> Parameter.Whole(at.head + 1))
+    val parameters = snapshot(at) ++ Option.when(own.nonEmpty)("own_slot" -> Parameter.Whole(at.head + 1))
+    // Use the engine's object limit for external rows; the unit's write bound does not limit the names a read asks for.
+    val jsonObject = limits.copy(rowJson = limits.rowJson.max(lines.iterator.map(_.length).max)).jsonObject
+    val payload = Payload.Tables(wanted :: Option.when(own.nonEmpty)(Rows.presenceOverlay(own)).toList)
     Statement(s"SELECT count() AS present FROM (SELECT 1 FROM ($versions) GROUP BY kind, key HAVING argMax(deleted, seq) = 0 LIMIT 1) FORMAT JSONEachRow",
-      parameters, OneState, payload)
+      parameters, OneState :+ jsonObject, payload)
   }
 
   /** The newest header at the snapshot whose stamp (`issued_at`) is before `before` (the server's clock,
@@ -1085,7 +1087,7 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     case _ => failed(Answer.Unreadable)
   }
   def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(beside(Statements.range(at, range, own, units)))(row(range.kind, _))
-  def hasAnyKind(kinds: Vector[String], own: Vector[Change]): Boolean = one(Statements.hasAnyKind(at, kinds, own))(_.whole("present")) match {
+  def hasAnyKind(kinds: Vector[String], own: Vector[Change]): Boolean = one(Statements.hasAnyKind(at, kinds, own, units))(_.whole("present")) match {
     case Vector(0L) => false
     case Vector(1L) => true
     case _ => failed(Answer.Unreadable)
@@ -1155,8 +1157,10 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
   }
   override def hasAnyKind(kinds: Set[String]): Boolean = {
     live()
-    kinds.foreach(Rows.requireName)
-    kinds.nonEmpty && reads.hasAnyKind(kinds.toVector.sorted, own.valuesIterator.map(_.change).filter(change => kinds(change.kind)).toVector)
+    // A caller's set can use an ordering whose equivalence is not string equality.
+    val asked = kinds.iterator.toSet
+    asked.foreach { kind => Rows.requireName(kind); reads.nameable("kind", kind) }
+    asked.nonEmpty && reads.hasAnyKind(asked.toVector.sorted, own.valuesIterator.map(_.change).filter(change => asked(change.kind)).toVector)
   }
   def getAll(keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found = {
     live()

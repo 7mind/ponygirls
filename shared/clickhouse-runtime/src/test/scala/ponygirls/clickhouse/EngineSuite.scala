@@ -754,6 +754,37 @@ final class EngineSuite extends ServerSuite {
     })
   }
 
+  store.test("kind presence uses the names a set enumerates, not its ordering equivalence") { db =>
+    val ignoringCase = Ordering.fromLessThan[String]((left, right) => left.compareToIgnoreCase(right) < 0)
+    val asked = scala.collection.immutable.TreeSet("item")(using ignoringCase)
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      engine.write { unit =>
+        unit.put(row("ITEM", "pending", "not asked for"))
+        val expected = kindPresentByRange(unit, asked)
+        assert(!expected)
+        assertEquals(unit.hasAnyKind(asked), expected)
+        unit.put(row("item", "pending", "asked for"))
+        assert(unit.hasAnyKind(asked))
+      }
+    })
+  }
+
+  store.test("kind presence reads a thousand kind names in one request") { db =>
+    val wire = new RecordingWire(db.wire())
+    val kinds = (0 until 1000).iterator.map(index => s"k$index").toSet
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write { unit => unit.put(row("k999", "key", "the only match")); unit.put(row("unasked", "key", "another kind")) }
+        found <- engine.read { unit =>
+          val before = wire.requests.size
+          val present = unit.hasAnyKind(kinds)
+          assertEquals(wire.requests.size - before, 1)
+          present
+        }
+      } yield assert(found)
+    })
+  }
+
   // Several reads in one statement (ReadView.getAll).
 
   /** The same keys and ranges read one by one. */
