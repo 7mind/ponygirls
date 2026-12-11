@@ -2843,6 +2843,11 @@ memory, the archive lock and undo scope (with account undo for an owner unit) en
 nested commit is used. A rolled-back owner step discards its pending detach, and a refusal of either namespace
 aborts the whole joint unit.
 
+The offline PostgreSQL purge in `chronicle/scripts/down-024-epoch-layout.sql` refuses before writing if a selected
+source still has a live incarnation in either namespace. Its only retrieval dependency is a read of
+`public.pony_retrieval_mf_lives` (including headless incarnations). Purge those sessions through the current server
+before following the [rollback sequence](docs/operations.md#upgrading-to-streamed-indexing-migration-026).
+
 ## Indexing and recovery
 
 On memory and PostgreSQL, every start (`serve`, `serve-standby`, and PostgreSQL `migrate`) reconciles admission in `chronicle-heads` and `chronicle-pieces` in the same first unit that installs the account directory. Each namespace ends with exactly the final enabled accounts and every group membership, including disabled accounts' edges. The start reads the index through pages of at most 1,024 facts and adds or removes only differences. An unchanged index gets no admission writes. The memory archive lock, or PostgreSQL's existing migration 009 table locks on `ch_users` and `ch_members`, exclude serving admission writers until this unit ends. Failure in the first unit leaves the directory and both namespaces unchanged; later PostgreSQL phases do not undo a committed first unit.

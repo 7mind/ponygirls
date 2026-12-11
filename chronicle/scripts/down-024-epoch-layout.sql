@@ -16,7 +16,9 @@
 -- When the preflight lists non-downgradable revisions, dry-run and apply refuse before any change unless the operator
 -- chooses to purge those sources whole (irreversible for them; another owner's sources need that owner's consent):
 --   -v purge_non_downgradable=yes -v confirm_purge_sources=<S of DOWN024.non_downgradable|R|sources=S>
--- The other choice is not to run apply and stay on S1. There is no per-revision skip.
+-- If any selected source has a live Chronicle manifest incarnation, the offline purge refuses. Purge those sessions
+-- through the running server first, then stop it and start the rollback sequence again. The other choice is not to
+-- run apply and stay on S1. There is no per-revision skip.
 -- Output: DOWN024.<key>|<value> lines (ids, counts and sizes, never content); the last one is DOWN024.result|<outcome>.
 -- Exit 0 for preflight-complete, dry-run-rolled-back, applied and already-applied; 3 for every refusal and an incomplete
 -- run (ON_ERROR_STOP).
@@ -255,10 +257,32 @@ SELECT set_config('down024.commit', 'off', false), set_config('down024.max_sourc
 BEGIN;
 \endif
 
--- The chosen purge, as the owner's Purge does it (tombstone, generations, jobs, revisions), in the first transaction.
+-- Offline purge of non-downgradable sources in the first transaction. Only the server can detach live manifests.
 \if :d_purge
 \if :d_apply
 BEGIN;
+\endif
+-- An earlier release may have no manifest relation. If it exists, inspect incarnations rather than heads:
+-- a draft may be live without a head. The retrieval adapter stores unpadded base64url UTF-8 keys.
+SELECT to_regclass('public.pony_retrieval_mf_lives') IS NOT NULL AS d_manifest_lives \gset
+\if :d_manifest_lives
+WITH selected AS (
+  SELECT DISTINCT split_part(l, '|', 1)::uuid AS id FROM regexp_split_to_table(current_setting('down024.rejected'), E'\n') l WHERE l <> ''
+), namespaces AS (
+  SELECT translate(encode(convert_to(name, 'UTF8'), 'base64'), '+/=', '-_') AS key
+  FROM (VALUES ('chronicle-heads'), ('chronicle-pieces')) n(name)
+)
+SELECT count(*) AS d_live_sources, count(*) > 0 AS d_has_live_sources
+FROM selected s
+WHERE EXISTS (
+  SELECT 1 FROM public.pony_retrieval_mf_lives l WHERE l.live
+  AND l.namespace IN (SELECT key FROM namespaces)
+  AND l.source_id = translate(encode(convert_to(s.id::text, 'UTF8'), 'base64'), '+/=', '-_')
+) \gset
+\if :d_has_live_sources
+\echo DOWN024.result|refused-live-incarnations|sources=:d_live_sources
+DO $$ BEGIN RAISE EXCEPTION 'down-024 refused: purge the selected sessions with live manifest incarnations through the running Chronicle server before downgrade'; END $$;
+\endif
 \endif
 CREATE TEMPORARY TABLE down024_purged ON COMMIT DROP AS
   SELECT DISTINCT split_part(l, '|', 1)::uuid AS id FROM regexp_split_to_table(current_setting('down024.rejected'), E'\n') l WHERE l <> '';
