@@ -265,8 +265,9 @@ not status, generated tags or messages. An indexing opt-out hides word matches, 
 PostgreSQL prepares the retrieval schema at startup. Its one head part and one pair page each have the shared
 adapter's 8 MiB encoded limit, including framing and (for the part) lexical analysis; the largest field varies
 with the rest of the head. Capacity refusal leaves both stores of the revision unchanged and returns store
-unavailability, without truncating fields. Memory has no encoded-byte ceiling. Neither search door reads the
-new index yet; publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery).
+unavailability, without truncating fields. Memory has no encoded-byte ceiling. By default neither search door reads the
+new index (`search.index: shared` moves the MCP door to it; see the paragraphs on `search.index` under
+[Shared-index collection](#shared-index-collection)); publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery).
 
 On PostgreSQL, run `chronicle-server search-fill CONFIG.json [PACE_MS]` to backfill existing session heads and
 published pieces, in that order. It needs a schema left by this release's start (or `migrate`) and a configuration
@@ -3134,6 +3135,26 @@ This selects `search_sessions`, `related_sessions`, `list_facets` and `search_ta
 model's tools), and `Search`, `ScopedSearch`, `Related`, `Facets` and `ScopedFacets` on the versioned socket. The
 MCP catalog follows the selected reader. The dashboard's Archive uses its own `ArchiveIndex` and does not follow
 `search.index`; neither does Find within a session. One-shot commands do not build a session search reader.
+
+**What the shared index does not do yet in this release** (the owner's decisions of 11 December 2026). With
+`search.index: shared`:
+
+- **Semantic and Hybrid search are not fit for production's corpus yet.** An exact scan does not finish at that
+  size, and the approximate scan can refuse a search near a large group of equal texts (the paragraph on
+  production's counts above). The cure, one vector for equal texts in the approximate index, is not built; it is
+  due before a production deployment selects `shared`. Lexical search is not affected.
+- **Sessions published under an earlier embedding space are not in the shared index.** `search-fill` holds them
+  and counts them under the hold for the embedding space. Neither door's search reaches them; the difference is
+  that the legacy door's facet counts and tag lists count every published session, and the shared door's do not
+  count these. Their fill is due with the Archive door.
+
+And under either value of `search.index`:
+
+- **Stages of ended indexing attempts are not removed.** Every publication prepares its pieces in the shared index.
+  An attempt that fails or is superseded after it staged pieces leaves its stage and its row in the preparation
+  journal behind; nothing removes them yet. No data is lost, storage grows with failed attempts, and a candidate
+  that has 16 recorded attempts is refused a further preparation (`publication preparation history is full`). The
+  sweep is due before this release is deployed anywhere.
 
 
 Bounded PostgreSQL worker lanes claim `FOR UPDATE SKIP LOCKED`, increment a fencing token, renew300s leases every30s and perform bounded requests. Under the default claim order (`indexing.claimOrder` `source-id`: owners by id, then sources by id) a claim that finds a job and cannot take it, because another lane claimed it first or another transaction holds its row, passes it and asks the same owner for its next job; it tries at most eight jobs of one owner (`ClaimOrder.maxProbes`) before it goes on to the next owner. Short of that bound a lane neither idles nor serves a later owner while an earlier owner has work that this lane's claim may take and that stays free for the whole claim. Five automatic job claims maximum for infrastructure recovery; expired last-attempt leases become visible Failed. Annotation validation has its own durable, per-window limit of five rejected responses, rather than spending one job claim for each rejection at a different window. Raw/status reads do not depend on the index. New archive heads fence unfinished older jobs with `superseded-revision`, except a job Running with a valid lease, which finishes and publishes its own revision; the head job of that source and profile waits for it, and the next claim supersedes an older job whose lease ended. A job of an older revision is never queued again (a retryable failure or large-job deferral ends it superseded), and a publication never replaces a newer revision's published generation. A server start supersedes every unfinished older job, as their leases belong to the previous process. Failed retry preserves its run UUID, accepted work and historical error/stage, advances the annotation retry epoch, and retains prior reservation rows for audit; deliberate Complete recompute and confirmed force-all owner rebuild rotate runs. Every checkpoint read/write and final publication rechecks live owner, target/profile/epoch, immutable source binding, job/run/fence and lease. Accepted annotation decisions and exact-source vector batches survive reclaim/restart; response-before-commit crashes can still repeat an uncommitted provider call. Publication, search replacement and one-shot retirement are atomic and roll back together on lease loss. Ordinary future publications preserve current-policy history; explicit accepted rebuilds may retire obsolete derived pins, never raw revisions/receipts/job IDs.
