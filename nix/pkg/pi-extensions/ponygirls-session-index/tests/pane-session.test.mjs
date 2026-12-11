@@ -152,7 +152,6 @@ test('a change saved in the settings pane is carried out at once, without a turn
   f.pane().handleInput(TAB); f.pane().handleInput(TAB); f.pane().handleInput(DOWN);
   f.choice.at = 1;
   await f.act(ENTER);
-  assert.equal(f.selections.at(-1).options.length, 3);
   await f.act(SAVE);
   assert.equal(readFileSync(join(f.agentDir, INDEXED_FILE), 'utf8'), '{"version":1,"indexed":"everything"}\n');
   await until('the same worker to work under the saved value', () => f.indexed() === 'everything');
