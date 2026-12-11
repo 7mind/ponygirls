@@ -146,7 +146,6 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     val claimed = standing(unit, claim)
     val job = authorized(claimed, prefix = false)
     if (decision.nonEmpty) Check(key.stage == IndexingStage.Annotation && key.part == 0, "internal", "a window's decision is read by a decision's key")
-    else Check(key.stage != IndexingStage.Embedding || key.contentHash.isEmpty, "internal", "an embedding part is never taken from another run")
     val lookup = new DecisionLookup(unit, claim)
     val second = decision.nonEmpty && lookup.secondSpace
     val found = lookup.accepted(key) match {
@@ -155,6 +154,7 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
         if (Rebuilds.exact(unit, claim)) Left(WindowDecision.Undecided)
         else lookup.elsewhere(claimed.source.flatMap(_.published), key, decision.contains(true), bounds.candidates)
       case None =>
+        Check(key.stage != IndexingStage.Embedding || key.contentHash.isEmpty, "internal", "an embedding part is never taken from another run")
         key.contentHash.filterNot(_ => Rebuilds.exact(unit, claim)).flatMap(content => Work.reusable(claim, key,
           Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
           CheckpointPorts.lineage(unit, claimed.source, key.stage))).toRight(WindowDecision.Undecided)
@@ -162,18 +162,19 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     job -> found
   }
   /** Own work and a miss are read-only. Reuse reauthorizes and reselects in the ordered writer's snapshot: both
-    * registration and the published pointer may have changed since the first read. Only a winning direct
-    * reference is written, never the value, ledger or progress. */
+    * registration and the published pointer may have changed since the first read. Only the writer's winner
+    * has its payload checked; the tentative reference is given up if the lease has since ended. */
   private def taken(claim: Claim, key: CheckpointKey, decision: Option[Boolean]): WindowDecision =
-    reading(unit => finding(unit, claim, key, decision)._2.map(candidate => candidate -> Work.value(unit, candidate))) match {
+    reading(unit => finding(unit, claim, key, decision)._2) match {
       case Left(answer) => answer
-      case Right((read, value)) => unit(if (decision.nonEmpty) Units.WindowDecision else Units.WindowWork) { unit =>
+      case Right(_) => unit(if (decision.nonEmpty) Units.WindowDecision else Units.WindowWork) { unit =>
         val (job, again) = finding(unit, claim, key, decision)
         again match {
           case Left(answer) => answer
           case Right(candidate) =>
-            val reused = if (candidate == read) value else Work.value(unit, candidate)
+            val reused = Work.value(unit, candidate)
             written(unit, Work.inserting(StoredReference(Coordinates.of(claim, key), key.inputHash, candidate.output, job.source, job.profile, job.revision, candidate.at)))
+            if (!JobDocs.stillLeased(unit, job)) Authority.stale
             WindowDecision.Reused(reused)
         }
       }

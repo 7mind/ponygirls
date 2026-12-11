@@ -2,6 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.*
 import io.circe.Json
+import java.time.Instant
 import java.util.UUID
 import ponygirls.mongodb.{Doc, WriteUnit}
 
@@ -87,6 +88,52 @@ final class MongoPublishedLookupTest extends MongoCheckpointCases {
     assertEquals(List(code(next.checkpoint(reader, key)), code(next.windowWork(reader, key)), code(next.publishedContent(reader)),
       code(next.windowDecision(reader, key, true)), code(next.windowDecision(reader, key, false))), List.fill(5)("stale-claim"))
     assertEquals((kept(fixture), head(next)), purged)
+  }}
+
+  test("a published donor whose value changes before the reuse writer opens is corrupt and leaves no reference") { MongoFixture { fixture =>
+    val scene = new Scene(fixture, Limits.production)
+    val publishing = scene.original(1)
+    val stored = decision(publishing.claim, 0).copy(contentHash = None)
+    scene.old.checkpoint(publishing.claim, stored, value("published"))
+    scene.publication(publishing.job, None, None, None, pointed = true)
+    val reader = scene.reader(1).claim
+    val gate = new UnitGate
+    val process = fixture.storage(fixture.store(), spaced, Limits.production, gate)
+    val chunk = Values.ofWork(Coordinates.of(publishing.claim, stored)).key(0)
+    val before = (kept(fixture), head(process))
+    val corrupted = Doc("_id" -> Doc.text(chunk), "text" -> Doc.text(value("altered").noSpaces))
+    gate.before = name => if (name == Units.WindowDecision) {
+      scene.old.writing(unit => Values.collection.in(unit).put(corrupted))
+    }
+    assertEquals(code(process.windowDecision(reader, decision(reader, 0), true)), "internal")
+    assertEquals((kept(fixture), head(process)), (before._1.updated((Values.collection.name, chunk), corrupted), before._2 + 1))
+  }}
+
+  test("a lease that ends after the reuse writer reads its clock prevents a reference or head advance") { MongoFixture { fixture =>
+    val scene = new Scene(fixture, Limits.production)
+    val publishing = scene.original(1)
+    scene.old.checkpoint(publishing.claim, decision(publishing.claim, 0), value("published"))
+    scene.publication(publishing.job, Some(0), None, None, pointed = true)
+    val reader = scene.reader(1)
+    val gate = new UnitGate
+    val process = fixture.storage(fixture.store(), spaced, Limits.production, gate)
+    var ends = Option.empty[Instant]
+    var judged = Option.empty[Instant]
+    val before = (kept(fixture), head(process))
+    gate.before = name => if (name == Units.WindowDecision) {
+      ends = Some(scene.old.writing { unit =>
+        val end = unit.now.plusSeconds(3)
+        JobDocs.put(unit, reader.job.copy(until = Some(end)))
+        end
+      })
+    }
+    gate.timed = Some((name, now) => if (name == Units.WindowDecision) {
+      judged = Some(now)
+      while (!scene.old.reading(_.now).isAfter(ends.get)) Thread.sleep(50)
+    })
+    assertEquals(code(process.windowDecision(reader.claim, decision(reader.claim, 0), true)), "stale-claim")
+    assert(judged.exists(_.isBefore(ends.get)), "the writer judged the claim before the lease ended")
+    assertEquals((kept(fixture), head(process)), (before._1, before._2 + 1), "only shortening the lease advanced the head")
   }}
 
   test("a child governs from its parent's last window and names its ultimate donor; an incomplete chain governs nothing") { MongoFixture { fixture =>

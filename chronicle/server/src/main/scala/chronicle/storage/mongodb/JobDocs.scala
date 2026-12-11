@@ -198,6 +198,15 @@ private[mongodb] object JobDocs {
     * how every unit changes a job selected by the live relation. A rebuild may also write a new job, of a live
     * source it admitted in the same unit. One document and [[Collection.entries]] index entries of its unit. */
   def put(unit: WriteUnit, job: StoredJob): Unit = collection.in(unit).put(document(job))
+  private def liveLease(leased: StoredJob): Bson = {
+    val unended = Doc("$gt" -> Doc.array(List(Doc.text("$" + Until), Doc("$multiply" -> Doc.array(List(Doc("$toLong" -> Doc.text("$$NOW")), Doc.long(1000L)))))))
+    Filters.and(Filters.eq(Id, leased.id.toString), Filters.eq(State, state(JobState.Running)), Filters.eq(Fence, Doc.long(leased.fence)),
+      Filters.eq(Run, leased.run.toString), Filters.expr(unended))
+  }
+  /** The same live lease predicate as [[putLeased]], without changing the job or consulting the cached unit clock. */
+  def stillLeased(unit: ReadUnit, leased: StoredJob): Boolean =
+    collection.in(unit).first(Query(liveLease(leased)).projected(ContentRows.only(Id))).nonEmpty
+
   /** Writes `job`, as [[put]] writes it, in the place of the document that its unit read as `leased`, only while
     * that document stands Running under the fence and the run it was read with and its lease has not ended by the
     * server's clock at this statement; whether it was written. That clock is the server's `$$NOW`, which moves on
@@ -211,9 +220,7 @@ private[mongodb] object JobDocs {
     require(leased.id == job.id, "a job is written in the place of its own document")
     val fields = document(job)
     fields.remove(Id)
-    val unended = Doc("$gt" -> Doc.array(List(Doc.text("$" + Until), Doc("$multiply" -> Doc.array(List(Doc("$toLong" -> Doc.text("$$NOW")), Doc.long(1000L)))))))
-    collection.in(unit).update(Filters.and(Filters.eq(Id, leased.id.toString), Filters.eq(State, state(JobState.Running)), Filters.eq(Fence, Doc.long(leased.fence)),
-      Filters.eq(Run, leased.run.toString), Filters.expr(unended)), Doc("$set" -> fields))
+    collection.in(unit).update(liveLease(leased), Doc("$set" -> fields))
   }
   /** A job that a head switch queues, inserted. The ingest admitted the source in this unit and read that its
     * revision has no job of the profile ([[unfinished]] and the head it switches from). A second one would fail

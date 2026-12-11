@@ -177,7 +177,10 @@ final class MongoWorkTest extends MongoCheckpointCases {
     storage.writing(Work.inserting(StoredReference(at(next.claim, legacy), legacy.inputHash, hash(value("an embedding part")), source,
       profile, 2, at(first.claim, embedded))).write)
     assertEquals(storage.checkpoint(next.claim, legacy), Some(value("an embedding part")))
-    assertEquals(storage.windowWork(next.claim, legacy.copy(contentHash = None)), Some(WindowWork.Accepted(value("an embedding part"))))
+    for (key <- List(legacy, legacy.copy(contentHash = None)))
+      assertEquals(storage.windowWork(next.claim, key), Some(WindowWork.Accepted(value("an embedding part"))))
+    assertEquals(storage.windowWork(first.claim, embedded), Some(WindowWork.Accepted(value("an embedding part"))))
+    intercept[CheckpointInputMismatch](storage.windowWork(next.claim, legacy.copy(inputHash = Wire.hash("wrong holder input"))))
   }}
 
   test("the order of reusable work: of the key's stage and never of the claim's own run; first what the published lineage accepted, then the newest revision's, then in the order of job, run, window and part") {
