@@ -14,7 +14,9 @@ import scala.collection.mutable
 private[mongodb] final class PartRetiring(storage: StorageUnits) {
   import PartRetiring.*
 
-  private val bounds = storage.limits.unit
+  private val bounds = UnitBounds(
+    math.min(storage.limits.unit.documents, UnitBounds.production.documents),
+    math.min(storage.limits.unit.indexEntries, UnitBounds.production.indexEntries))
 
   def claim(claim: Claim): Unit = {
     val scope = Some(Scope(claim.sessionId, claim.jobId, claim.runId))
