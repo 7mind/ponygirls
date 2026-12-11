@@ -9,7 +9,8 @@ import io.circe.syntax.*
 import manure.*
 import manure.{api as wire}
 import manure.storage.*
-import org.bson.BsonDocument
+import org.bson.{BsonDocument,RawBsonDocument}
+import org.bson.codecs.BsonDocumentCodec
 import ponygirls.mongodb.{MongoLimits,MongoStore,Query,TestDatabase}
 import ponygirls.runtime.DatabaseWait
 import ponygirls.storage.{Files as PayloadFiles,Store}
@@ -179,6 +180,66 @@ final class PayloadTransferMongoSuite extends PayloadTransferContract:
     yield ()
   }
 
+  private def bsonBytes(row: BsonDocument): Long = new RawBsonDocument(row,new BsonDocumentCodec()).getByteBuffer.remaining().toLong
+
+  TransferPostgresFixture.sources.foreach { (shape,postgres) =>
+    test(s"MongoDB refuses oversized Extras before reservation and verifies Extras at the byte ceiling [$shape]") {
+      (postgres,owned).tupled.use { case ((base,token,_),(db,main,payload)) =>
+        val source = stored(base)
+        val budget = 1024L
+        val to = targetOn(db,main,payload).copy(open = config => Resource.make(IO(RootLease.processLocal()))(RootDirectories.close)
+          .flatMap(root => MongoTransfer.opened(main,config,root,budget)))
+        val imported = source.copy(store=to.settings)
+        def entries(extraBytes: Int): Vector[ValueEntry] = Vector(ValueEntry("a","\"left\""),ValueEntry("b","\"" + ("x" * extraBytes) + "\""))
+        def setValues(id: String,n: Int): IO[ArtifactValues] = Main.resources(source).use { service =>
+          bearer(service,token).flatMap(service.artifacts.putValues(_,id,ValueChange(entries(n),Vector.empty)))
+        }
+        for
+          made <- Main.resources(source).use { service => for
+            who <- bearer(service,token)
+            staged <- service.artifacts.init(who,InitUpload("Extras byte ceiling",ArtifactKind.Directory,Visibility.External,
+              Vector.empty,None,Vector.empty,None,None))
+            ready <- service.artifacts.finish(who,staged.artifact.id)
+            _ <- service.artifacts.setEditable(who,ready.id,true)
+            _ <- service.artifacts.putValues(who,ready.id,ValueChange(entries(0),Vector.empty))
+            overhead <- service.metadata.read { tx =>
+              bsonBytes(MetadataDocuments.password(ready.id,tx.externalPassword(ready.id).get)) +
+                bsonBytes(MetadataDocuments.editing(tx.editing(ready.id).get)) +
+                entries(0).map(e => bsonBytes(MetadataDocuments.value(ready.id,e))).sum
+            }
+          yield (ready.id,overhead) }
+          (id,overhead) = made
+          exact = Math.toIntExact(budget-overhead)
+          _ <- IO {
+            assert(exact > 0)
+            val defaults = Limits()
+            val widestKey = "🐴" * EditRules.MaxKeyScalars
+            val biggestValueFraming = bsonBytes(MetadataDocuments.value(id,ValueEntry(widestKey,"")))
+            val production = MongoTransfer.ExtrasBytes
+            assertEquals(production,16L * 1024 * 1024)
+            assert(defaults.maxValuesBytes + defaults.maxValueKeys * biggestValueFraming + overhead <= production)
+            assert(128L * 1024 * 1024 > production)
+          }
+          _ <- setValues(id,exact+1)
+          over <- transfer(source,to,source.limits)(step => IO.whenA(step == TransferStep.Validated)(IO.raiseError(Interrupted))).attempt
+          _ <- IO(assertEquals(failure(over),("transfer-payload-limit",s"metadata extras size: 1 affected artifact(s), limit $budget BSON bytes")))
+          head <- to.head
+          companion <- to.payloadTable
+          _ <- IO { assertEquals(head,None); assert(!companion) }
+          _ <- sql(source)(manure.storage.postgres.PostgresTransfer.requireActive)
+          before <- setValues(id,exact) // the PostgreSQL service can still serve and write
+          _ <- transfer(source,to,source.limits)(_ => IO.unit)
+          after <- opened(main,imported).use(_.state)
+          _ <- IO(after match
+            case ImportState.Present(mark) => assert(mark.complete)
+            case _ => fail("expected a verified transfer marker"))
+          actual <- Main.resources(imported).use(s => bearer(s,token).flatMap(s.artifacts.values(_,id)))
+          _ <- IO(assertEquals(actual,before))
+        yield ()
+      }.unsafeToFuture()
+    }
+  }
+
   check("MongoDB rejects a BSON edit document one byte over its ceiling before reservation") { (base,token,to) =>
     val source = stored(base)
     val limit = MongoStore.DocumentBytes
@@ -186,22 +247,24 @@ final class PayloadTransferMongoSuite extends PayloadTransferContract:
     def edit(id: String,n: Int): Edit =
       Edit(id,1L,0.0,None,ValueChange(Vector(ValueEntry("k","\"" + ("x" * n) + "\"")),Vector.empty))
     def seed(c: java.sql.Connection,e: Edit): Unit =
-      val entry = e.change.set.head
+      // Leave the large value in the history only: the current Extras must not mask this document limit.
+      val entry = ValueEntry("k","0")
+      val latest = ValueChange(Vector(entry),Vector.empty)
       val id = Exact.utf8(e.artifactId)
-      Jdbc.exec(c,"""INSERT INTO manure.artifact_editing(artifact_id,editable,revision,history_bytes) VALUES(?,true,1,?)
-        ON CONFLICT(artifact_id) DO UPDATE SET history_bytes=excluded.history_bytes""",id,EditRules.size(e.change))
+      Jdbc.exec(c,"""INSERT INTO manure.artifact_editing(artifact_id,editable,revision,history_bytes) VALUES(?,true,2,?)
+        ON CONFLICT(artifact_id) DO UPDATE SET history_bytes=excluded.history_bytes""",id,EditRules.size(e.change)+EditRules.size(latest))
       Jdbc.exec(c,"""INSERT INTO manure.artifact_values(artifact_id,key,value) VALUES(?,?,?)
         ON CONFLICT(artifact_id,key) DO UPDATE SET value=excluded.value""",id,Exact.utf8(entry.key),Exact.utf8(entry.json))
-      Jdbc.exec(c,"""INSERT INTO manure.artifact_edits(artifact_id,revision,created_at,change) VALUES(?,1,?,?)
-        ON CONFLICT(artifact_id,revision) DO UPDATE SET change=excluded.change""",id,Exact.timestamp(e.createdAt),Exact.utf8(EditRules.encode(e.change)))
+      Jdbc.exec(c,"""INSERT INTO manure.artifact_edits(artifact_id,revision,created_at,change) VALUES(?,1,?,?),(?,2,?,?)
+        ON CONFLICT(artifact_id,revision) DO UPDATE SET change=excluded.change""",id,Exact.timestamp(e.createdAt),Exact.utf8(EditRules.encode(e.change)),
+        id,Exact.timestamp(e.createdAt),Exact.utf8(EditRules.encode(latest)))
     for
       a <- Main.resources(source).use { s => for
         identity <- bearer(s,token)
         upload <- start(s,identity,"BSON edit ceiling",Vector.empty)
         ready <- s.artifacts.finish(identity,upload.id)
       yield ready }
-      framing = new org.bson.RawBsonDocument(MetadataDocuments.edit(edit(a.id,0)),new org.bson.codecs.BsonDocumentCodec())
-        .getByteBuffer.remaining()
+      framing = Math.toIntExact(bsonBytes(MetadataDocuments.edit(edit(a.id,0))))
       _ <- sql(source)(seed(_,edit(a.id,limit-framing)))
       at <- transfer(source,to,limits)(step => IO.whenA(step == TransferStep.Validated)(IO.raiseError(Interrupted))).attempt
       _ <- IO(assertEquals(at,Left(Interrupted)))

@@ -45,18 +45,23 @@ private[mongodb] object MongoPayloadAdmission:
 
   /** Use the serving BSON encoders on the same primary-key pages that contribute to the digest, without opening
     * a target writing unit. The payload envelope bounds the projection and leaves room for its finish receipts. */
-  def digest(source: ExportView): IO[TransferDigest.Content] = IO.defer {
+  def digest(source: ExportView,extrasBytes: Long): IO[TransferDigest.Content] = IO.defer {
+    val extrasLimit = PayloadLimit("metadata extras size",extrasBytes,"BSON bytes")
     val counts = mutable.Map.empty[PayloadLimit,mutable.Set[String]]
     val codec = new BsonDocumentCodec()
     def add(limit: PayloadLimit,id: String): Unit = { counts.getOrElseUpdate(limit,mutable.Set.empty).add(id); () }
-    def check(id: String,row: BsonDocument): Unit =
-      if new RawBsonDocument(row,codec).getByteBuffer.remaining() > MongoStore.DocumentBytes then add(DocumentSize,id)
+    def checkedBytes(id: String,row: BsonDocument): Long =
+      val bytes = new RawBsonDocument(row,codec).getByteBuffer.remaining()
+      if bytes > MongoStore.DocumentBytes then add(DocumentSize,id)
+      bytes.toLong
+    def check(id: String,row: BsonDocument): Unit = { checkedBytes(id,row); () }
     TransferDigest.read(source,{
       case TransferRow.ArtifactRow(a) => check(a.id,MetadataDocuments.artifact(a))
       case TransferRow.Extras(id,secret,state,values) =>
-        secret.foreach(s => check(id,password(id,s)))
-        state.foreach(e => check(id,editing(e)))
-        values.foreach(v => check(id,value(id,v)))
+        val bytes = secret.iterator.map(s => checkedBytes(id,password(id,s))).sum +
+          state.iterator.map(e => checkedBytes(id,editing(e))).sum +
+          values.iterator.map(v => checkedBytes(id,value(id,v))).sum
+        if bytes > extrasBytes then add(extrasLimit,id)
       case TransferRow.EditRow(e) => check(e.artifactId,edit(e))
       case TransferRow.ReceiptRow(r) => check(r.artifactId,receipt(r))
       case TransferRow.SingleUse(g) => check(g.artifactId,oneTime(g))

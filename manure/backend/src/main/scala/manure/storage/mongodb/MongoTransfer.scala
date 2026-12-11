@@ -14,8 +14,9 @@ import ponygirls.retrieval.EmbeddingManifest
 import ponygirls.retrieval.mongodb.{MongoManifestLedger,MongoRetrieval,RetrievalLimits}
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 
-private[manure] final class MongoTransfer private (store: MongoStore,config: Config,root: RootLease,placement: Option[MongoPayloadTransfer]) extends PayloadStoreImport:
-  def this(store: MongoStore,config: Config,root: RootLease) = this(store,config,root,None)
+private[manure] final class MongoTransfer private (store: MongoStore,config: Config,root: RootLease,
+  placement: Option[MongoPayloadTransfer],extrasBytes: Long) extends PayloadStoreImport:
+  def this(store: MongoStore,config: Config,root: RootLease) = this(store,config,root,None,MongoTransfer.ExtrasBytes)
   import MongoTransfer.*
   import MetadataDocuments.*
   private val stored = config.files == ponygirls.storage.Files.InStore
@@ -24,7 +25,7 @@ private[manure] final class MongoTransfer private (store: MongoStore,config: Con
   override def payloadReceiptCapacity: Long = config.limits.receiptsPerArtifact.min(MongoPayloads.receiptCapacity(config.limits))
   override def artifactPayloadLimits(a: Artifact,source: PayloadSourceView,valueCount: Long): IO[Set[PayloadLimit]] =
     source.metadataShape(a).map(MongoPayloadAdmission.artifact(a,config.limits,payloadReceiptCapacity,valueCount,_))
-  override def admissionDigest(source: ExportView): IO[TransferDigest.Content] = MongoPayloadAdmission.digest(source)
+  override def admissionDigest(source: ExportView): IO[TransferDigest.Content] = MongoPayloadAdmission.digest(source,extrasBytes)
 
   private def checkPlacement(view: ReadUnit): Unit =
     markerDoc(view) match
@@ -240,15 +241,21 @@ private[manure] final class MongoTransfer private (store: MongoStore,config: Con
     }
 
 private[manure] object MongoTransfer:
+  // One maximum MongoDB document's worth of BSON across the entire Extras unit.
+  private[mongodb] val ExtrasBytes = MongoStore.DocumentBytes.toLong
+
   def resource(config: Config,root: RootLease): Resource[IO,MongoTransfer] = config.store match
     case StoreConfig.Mongo(endpoint,_) =>
       MongoStore.resource(endpoint,MongoLimits.production,"manure").flatMap(opened(_,config,root))
     case _ => Resource.eval(IO.raiseError(TransferFailure.Configuration))
 
-  private[mongodb] def opened(store: MongoStore,config: Config,root: RootLease): Resource[IO,MongoTransfer] = config.store match
+  private[mongodb] def opened(store: MongoStore,config: Config,root: RootLease): Resource[IO,MongoTransfer] =
+    opened(store,config,root,ExtrasBytes)
+
+  private[mongodb] def opened(store: MongoStore,config: Config,root: RootLease,extrasBytes: Long): Resource[IO,MongoTransfer] = config.store match
     case StoreConfig.Mongo(endpoint,_) if config.files == ponygirls.storage.Files.InStore =>
       MongoStore.resource(MongoPayloadRows.endpoint(endpoint),MongoLimits.production,"manure-payload-transfer")
-        .map(companion => new MongoTransfer(store,config,root,Some(new MongoPayloadTransfer(companion))))
+        .map(companion => new MongoTransfer(store,config,root,Some(new MongoPayloadTransfer(companion)),extrasBytes))
     case _: StoreConfig.Mongo => Resource.pure(new MongoTransfer(store,config,root))
     case _ => Resource.eval(IO.raiseError(TransferFailure.Configuration))
 

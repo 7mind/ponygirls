@@ -202,6 +202,12 @@ configured limits above apply. The MongoDB `files: store` placement additionally
 | **16 MiB** of projection path budget (512 bytes per path, plus twice its UTF-8 length and 80 per Unicode scalar) | `MongoPayloads.stage`; keeps room for non-path chunks and the finish receipts in the MongoDB retrieval unit |
 | **16 MiB BSON** per document; metadata page at most **25,000 documents / 100,000 index entries** including its cursor | MongoDB document bound and the runtime admission that also bounds serving writes |
 
+The `metadata extras size` admission limit is **16 MiB of encoded BSON** for one artifact's values, external
+password and editing row combined. This caps the Extras payload of one writing unit at the size of one maximum
+MongoDB document (about eight seconds of payload at 2 MiB/s, before protocol and server work). The artifact's
+Extras and cursor still commit together. The default 1 MiB and 256-key limits on values fit even with BSON framing
+and both optional documents, so this cap refuses nothing at default service limits.
+
 Declared and actual lengths, artifact bytes, manifest entries/bytes, values (key count, bytes per value, total
 bytes), edit history (count and bytes), per-artifact content grants, quota and session counts are checked against
 the target settings before reservation. Source admission reads version entries, values, edit keys and receipt keys
