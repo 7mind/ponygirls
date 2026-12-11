@@ -21,6 +21,80 @@ object SpaceForm {
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
 object PostgresAdapter extends StoreAdapter {
+  /** Placement tests already own an isolated schema via Fixtures.ownSchema; use an independent pool for peers. */
+  private[chronicle] def placementPeer(config: Config,schema: String,profiles: IndexProfileCatalog,
+      commitReply: Option[Boolean]=None): Database = {
+    val url=s"${config.jdbcUrl}?currentSchema=$schema,public"
+    admit(own,url)
+    val lose=new java.util.concurrent.atomic.AtomicBoolean(commitReply.isDefined)
+    Database.withFactory(config,profiles,new ponygirls.runtime.JdbcConnectionFactory {
+      def open(ignored: String,properties: java.util.Properties): java.sql.Connection = {
+        val actual=java.sql.DriverManager.getConnection(url,properties)
+        commitReply.fold(actual) { commit => java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,
+          Array[Class[?]](classOf[java.sql.Connection]),new java.lang.reflect.InvocationHandler {
+            def invoke(self: AnyRef,method: java.lang.reflect.Method,raw: Array[AnyRef]): AnyRef = {
+              if(method.getName=="commit" && lose.compareAndSet(true,false)) {
+                if(commit) actual.commit() else actual.rollback()
+                throw new java.sql.SQLException("lost commit reply","08006")
+              }
+              try method.invoke(actual,Option(raw).getOrElse(Array.empty[AnyRef])*)
+              catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+            }
+          }).asInstanceOf[java.sql.Connection] }
+      }
+    })
+  }
+  private[chronicle] def placementPid(c: java.sql.Connection): Int =
+    Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
+  private[chronicle] def placementRevision(c: java.sql.Connection,source: UUID,revision: Int,
+      root: storage.files.RootBinding,fileCount: Int,epoch: Option[(UUID,Long,Array[Byte])]=None): UUID = {
+    val binding=PostgresFileRows.hex(root.encode)
+    Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision) VALUES(?,'a',?,?) ON CONFLICT(id) DO UPDATE SET revision=EXCLUDED.revision",
+      source,source.toString,revision)
+    val key=UUID.randomUUID()
+    epoch match {
+      case None => Sql.exec(c,"""INSERT INTO ch_revisions(session_id,revision,binding_id,snapshot,files_binding,files_count)
+        VALUES(?,?,?,'{"messages":[]}'::jsonb,decode(?,'hex'),?)""",source,revision,key,binding,fileCount)
+      case Some((id,size,sha)) =>
+        Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path) VALUES(?,?,'external') ON CONFLICT(id) DO NOTHING",id,source)
+        Sql.exec(c,"""INSERT INTO ch_revisions(session_id,revision,binding_id,epoch,envelope,message_count,record_count,raw_bytes,
+          message_bytes,fragment_count,raw_state,message_chain,files_binding,files_count)
+          VALUES(?,?,?,?,'{}'::jsonb,0,0,?,0,0,decode(?,'hex'),decode(?,'hex'),decode(?,'hex'),?)""",
+          source,revision,key,id,size,PostgresFileRows.hex(sha),PostgresFileRows.hex(MessageChain.initial),binding,fileCount)
+    }
+    key
+  }
+  private[chronicle] def placementRevisionBinding(c: java.sql.Connection,source: UUID,revision: Int): Option[UUID] =
+    Sql.one(c,"SELECT binding_id FROM ch_revisions WHERE session_id=? AND revision=?",source,revision)(_.getObject(1,classOf[UUID]))
+  private[chronicle] def placementColumn(c: java.sql.Connection,source: UUID,revision: Int): Option[storage.files.RootBinding] =
+    Sql.one(c,"SELECT files_binding FROM ch_revisions WHERE session_id=? AND revision=?",source,revision)(r =>
+      PostgresFileRows.decodeBinding(r.getBytes(1))).flatten
+  private[chronicle] def placementInline(c: java.sql.Connection,source: UUID,revision: Int): (Boolean,Long,Option[Array[Byte]]) =
+    Sql.one(c,"""SELECT coalesce(snapshot ?? 'files',false), (SELECT count(*) FROM ch_epoch_raw WHERE epoch=r.epoch),raw_state
+      FROM ch_revisions r WHERE session_id=? AND revision=?""",source,revision)(r => (r.getBoolean(1),r.getLong(2),Option(r.getBytes(3)))).get
+  private[chronicle] def placementMoveObject(c: java.sql.Connection,id: storage.files.ObjectId,start: Long): Unit = {
+    Sql.exec(c,"UPDATE ch_file_objects SET start_offset=? WHERE object_id=decode(?,'hex')",start,id.hex); ()
+  }
+  private[chronicle] def placementAnchorWork(c: java.sql.Connection,tail: UUID,offset: Long): Long = {
+    Sql.exec(c,"ANALYZE ch_file_objects")
+    val explain=Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+PostgresFileRows.anchorQuery,tail,offset)(r => Wire.parse(r.getString(1))).get
+    def observed(plan: io.circe.HCursor): Long = {
+      val here=plan.get[Long]("Actual Rows").toOption.get*plan.get[Long]("Actual Loops").toOption.get+
+        plan.get[Long]("Rows Removed by Filter").getOrElse(0L)
+      here+plan.downField("Plans").focus.flatMap(_.asArray).toVector.flatten.map(p => observed(p.hcursor)).sum
+    }
+    observed(explain.asArray.get.head.hcursor.downField("Plan").success.get)
+  }
+  private[chronicle] def placementEraseSchema(c: java.sql.Connection): Unit = {
+    Sql.exec(c,"DROP TABLE ch_file_manifest,ch_file_objects,ch_file_segments,ch_file_tails,ch_file_generations,ch_file_epochs,ch_file_sources")
+    Sql.exec(c,"DROP TRIGGER ch_immutable_files ON ch_revisions")
+    Sql.exec(c,"DROP TRIGGER ch_immutable_files ON ch_uploads")
+    Sql.exec(c,"ALTER TABLE ch_revisions DROP COLUMN files_binding,DROP COLUMN files_count")
+    Sql.exec(c,"ALTER TABLE ch_uploads DROP COLUMN files_binding")
+    Sql.exec(c,"DROP FUNCTION ch_immutable_files()")
+    Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.searchFillSchema._2)
+    ()
+  }
   // Pieces-sweep race and cost probes, only on the owned preparation fixture's database.
   private[chronicle] def sweepBlocks(db: Database,pid: Int): Boolean = db.transaction(c =>
     Sql.one(c,"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))",pid)(_.getBoolean(1)).get)
