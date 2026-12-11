@@ -2936,6 +2936,7 @@ empty index. On PostgreSQL an incompatible namespace marker or profile prevents 
 shared start logs `search index=shared indexDeadlineMs=<value>`, appending `indexScan=approximate` only when
 selected. Its lexical rule matches Unicode words rather than substrings, applies English stemming and stop words,
 and understands quoted phrases, `or`, and leading minus.
+The shared search index serves production-size corpora on PostgreSQL only; see [Corpus limits by store](../shared/retrieval-core/README.md#corpus-limits-by-store).
 
 For PostgreSQL `shared` search, fill the shared index, build the Manifest vector index for the deployment's embedding
 dimension, analyze the pieces table, select `search.indexScan: approximate`, then restart. See the [PostgreSQL

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Off-lane, on a fresh owned server for one corpus size, through the pinned shell.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+if (( $# != 4 )); then
+  echo 'Usage: measure-read-limits.sh PIECES SESSIONS TEXT_BYTES VALUE_BYTES' >&2
+  exit 2
+fi
+: "${MONGODB_BIN:?use the pinned shell (nix develop .#chronicle)}"
+mkdir -p .local shared/retrieval-mongodb/target/validation-runs
+report=$(mktemp -d "$PWD/shared/retrieval-mongodb/target/validation-runs/read-limits.XXXXXX")
+echo "Read limits measurement: $report"
+# Short socket path for ClickHouse. Resolve the physical classpath before starting the server.
+export TMPDIR="/proc/$$/cwd/.local"
+classfile=$(mktemp "$TMPDIR/read-limits-classpath.XXXXXX")
+trap 'rm -f -- "$classfile"' EXIT
+bash scripts/backend-sbt.sh \
+  "set retrievalMongodb / Test / testChildClasspath := Def.uncached { val converter = fileConverter.value; val cp = (retrievalMongodb / Test / fullClasspath).value.map(entry => converter.toPath(entry.data).toString).mkString(java.io.File.pathSeparator); IO.write(file(\"$classfile\"), cp); cp }" \
+  'retrievalMongodb/Test/testChildClasspath' 2>&1 | tee "$report/classpath.log"
+classpath=$(cat "$classfile")
+: "${classpath:?sbt did not write the measurement classpath}"
+while read -r load _ </proc/loadavg && (( ${load%.*} >= 90 )) && [[ $load != 90.00 ]]; do sleep 5; done
+python3 nix/tests/with-owned-mongodb.py --child-timeout-seconds=900 \
+  java -cp "$classpath" ponygirls.retrieval.mongodb.MeasureReadLimits "$@" 2>&1 | tee "$report/run.log"

@@ -23,6 +23,63 @@ RetrievalLimits.production                              // the library's own bou
 open no unit of their own, so a service that commits its own documents with a projection puts both, and its account
 adapter's writes, into one unit of the store.
 
+## What this store cannot serve
+
+**32,769 scoped pieces stop an ordinary word search; 21,846 compatible 768-dimensional pieces are already too
+many for an exact vector search or rank.** The limits below are for Manifest, Chronicle's staged layout. The
+reference is Chronicle on 11 December 2026: 6.9 million pieces at 768 dimensions, 22,624 sessions, one owner;
+104 pieces at the median session, 2,643 at the 99th percentile and 80,096 at the largest. Counts below are
+for what remains after scope, admission and the mode's consent/profile checks. `among` names sessions; it
+does not relax a limit. The count of names is a separate input check (`SourceIds.Max`, 1,000 in
+[`Retrieval.scala:328–331`](../retrieval-core/src/main/scala/ponygirls/retrieval/Retrieval.scala#L328)).
+
+**How to read the evidence.** Code citations without a directory are in
+[`src/main/scala/ponygirls/retrieval/mongodb/`](src/main/scala/ponygirls/retrieval/mongodb). The common
+`SearchLimits.MaxBytes` meter is 64 × 1,024² BSON bytes (`SearchBudget.scala:13–19,27–44`): it includes the
+measure replies and data read, not just the answer or the last batch. `capacity` below means
+`unavailable/capacity-exceeded`, with no shortened result. Store-default time can also refuse `unit-too-long`:
+`MongoLimits.production` has a 20 s statement allowance and a 45 s unit
+([`MongoEndpoint.scala:121`](../mongodb-runtime/src/main/scala/ponygirls/mongodb/MongoEndpoint.scala#L121));
+a caller deadline on timed reads can refuse `unavailable/deadline-exceeded` sooner. There is no conversion
+from seconds to a fixed corpus count.
+
+**Measured, 11 December 2026.** [The owned-server runner](scripts/measure-read-limits.sh) installed valid
+Manifest versions through the public port, with 768 Float32 components, a six-byte body and one `cobalt`
+segment per piece, one owner and a reader admitted through a shared group. The piece sweeps used one session
+and one six-byte metadata value; the metadata sweeps used one piece and one distinct 240,000-byte ASCII value
+per session. Vector rank used a completed chunk window; rank and search asked for one source. In the table,
+`broad / among` gives wall seconds `@` starting one-minute load, in that order. Logs, in size order
+20,000 / 21,846 / 32,769 / 500,000 pieces and 200 / 300 wide-metadata sessions, are `run.log` in
+`target/validation-runs/read-limits.{xBMJQ4,Psj75n,IXAvUO,1Ykphg,4pZ1bu,jKzVnX}`. Each run removed its owned data.
+
+| Kind of read | Refuses when | How the refusal reads | Derived or measured | The reference corpus |
+|---|---|---|---|---|
+| Ordinary word `search`, broad / `among` | At **32,769 scanned pieces** at the latest, even for a rare word; sooner if the BSON meter fills. | `capacity` | **Derived:** `SearchLimits.MaxCandidates + 1` (`SearchBudget.scala:14`; `StagedView.scala:158,363–369,401–405`). Manifest counts every visited piece, before word evaluation. **Measured:** 21,846 answered (0.856 @ 62.68 / 0.443 @ 60.94); 32,769 refused (0.710 @ 88.70 / 0.376 @ 84.64). | Broad: no when it scans the corpus. Named: the largest session alone exceeds the cap; the median and 99th percentile do not exceed the row cap alone. |
+| Ordinary Semantic `search`, broad / `among` | No later than **21,846 compatible pieces** at 768 dimensions; returning only the nearest piece per session does not reduce the scan. | `capacity` | **Derived:** `floor(64 MiB / (768 × 4 bytes)) + 1`, excluding BSON and chunk reads; Float32 (`StagedWrites.scala:277–278`, [`Doc.scala:24`](../mongodb-runtime/src/main/scala/ponygirls/mongodb/Doc.scala#L24), `StagedView.scala:372–382`). **Measured:** 20,000 answered (1.318 @ 55.23 / 0.784 @ 56.17); 21,846 refused (1.147 @ 62.68 / 0.919 @ 73.20). | Broad: no if the full corpus is compatible. Named: no for the largest; the median and 99th percentile are below the tested piece counts. |
+| Ordinary Hybrid `search`, broad / `among` | Same vector ceiling as Semantic and the ordinary candidate cap; reading postings can make it refuse sooner. | `capacity` | **Derived:** same vector and candidate charges as above (`StagedView.scala:363–382,392–405`; `RetrievalRanking.scala:77–100`). **Measured:** 20,000 answered (0.809 @ 55.23 / 0.631 @ 56.17); 21,846 refused (1.192 @ 60.94 / 0.885 @ 73.20). | Same as ordinary Semantic, with additional word data charged. |
+| Word `rank`, broad / `among` | No ordinary candidate cap; refuses when projected identities and postings exhaust the call's BSON meter. There is no fixed first-refusal count. | `capacity` | **Measured:** 32,769 answered (0.442 @ 84.64 / 0.283 @ 84.64); 500,000 refused (6.838 @ 81.08 / 5.912 @ 73.39). **Derived upper bound:** even just the 19-digit ordinal in each projected `_id` takes `floor(64 MiB / 19) + 1` slots to exceed the budget; actual refusal is earlier (`StagedDocuments.scala:13–17,46–47`; `StagedView.scala:237–242,363–369`; `RetrievalRanking.scala:48–70`). | Broad: no when it scans the corpus, even ignoring the other fields. Named: largest session falls between the measured endpoints. |
+| Semantic `rank`, broad / `among` | No later than **21,846 compatible pieces** at 768 dimensions, independent of the requested window/page. | `capacity` | **Derived:** same `floor(64 MiB / (768 × 4)) + 1` ceiling; vector and chunk reads precede the cut (`RetrievalRanking.scala:85–118`). **Measured:** 20,000 answered (0.961 @ 55.23 / 0.636 @ 56.17); 21,846 refused (1.847 @ 60.94 / 0.829 @ 73.20). | Broad: no if the full corpus is compatible; named: no for the largest. |
+| Hybrid `rank`, broad / `among` | Same ceiling for compatible pieces, sooner with word data; `Every` can also read incompatible installations. The bounded word policy is a ranking choice, not a way around the read meter. | `capacity` | **Derived:** same vector arithmetic (`RetrievalRanking.scala:75–117`). **Measured:** 20,000 answered (0.816 @ 55.23 / 0.617 @ 56.17); 21,846 refused (0.778 @ 60.94 / 0.848 @ 73.20). | Broad: no if the full corpus is compatible; named: no for the largest. |
+| `members`, broad / `among` | No fixed piece or witness count; postings and identities can exhaust the meter even for one witness. | `capacity` | **Measured:** 32,769 answered (0.401 @ 84.64 / 0.321 @ 79.78); 500,000 refused (6.561 @ 75.80 / 5.366 @ 69.67). **Derived:** same 19-byte-per-piece lower bound on read size as word rank (`RetrievalRanking.scala:156–181`). | Broad: no for a clause scanning the full corpus. Named: largest session falls between the measured endpoints. |
+| `values` / `facets` | Counts metadata, not pieces. More than **300 requested buckets** is invalid; even a legal page can exhaust the BSON meter through metadata reads and delivered values. | `invalid` for the limit; `capacity` for BSON | **Derived:** `ValuesQuery.MaxLimit` ([`Retrieval.scala:390`](../retrieval-core/src/main/scala/ponygirls/retrieval/Retrieval.scala#L390)); `StagedView.scala:548–564` and `StagedValues.scala:32–48,116–133,163–188`. **Measured:** 200 distinct wide values answered (0.669 / 0.587 @ 48.13); 300 refused (1.102 / 1.464 @ 63.17). | Not determined by the number of pieces or sessions; depends on metadata, page width and scan time. |
+| `manifestRecords` | No corpus count cap; request at most **1,024 records**. Their headings and full metadata can exhaust **64 MiB** in one page. | `capacity` | **Derived:** `StagedView.PageRows` and the call meter (`StagedView.scala:11,134–162,471–483`). **Measured:** a request for the full page answered with 200 wide records (0.220 @ 47.32) but refused with 300 (0.365 @ 63.17). | Seek in smaller pages; the total session count is not a refusal. |
+| `manifestPieces` / `publishedVectors` | No corpus count cap; at most **1,024 pieces per page** and up to **64 MiB** for readback / **16 MiB** for vector export, including control reads. | `capacity` | **Derived:** `PageRows`, `PartBytes`, `SearchLimits.MaxBytes` (`StagedView.scala:11–13,485–512,532–539`). **Measured:** at 500,000 pieces, 1,024 answered (0.114 / 0.064 @ 66.33); 1,025 refused (0.001 / <0.001 @ 66.33). | Page each installed session; search caps do not limit traversal. |
+| `admissionAccounts` / `admissionMemberships` | No corpus count cap; at most **1,024 facts requested**, with a continuation at **1 MiB** of raw keys. | `invalid` for a limit outside the permitted range; shorter pages use `next`, not a refusal. | **Derived:** `AdmissionPage.MaxLimit`, `MaxKeyBytesPerPage` ([`AdmissionPage.scala:8–13`](../retrieval-core/src/main/scala/ponygirls/retrieval/AdmissionPage.scala#L8)); `AdmissionRead.scala:42–63` seeks with one lookahead. | Yes by page; no cap on how many sessions their owner can share. |
+| `outstanding` (unchanged projection check) | No continuation; comparing unchanged inputs can exhaust **64 MiB** on actual chunks, regardless of vector count. | `capacity` | **Measured:** 32,769 answered (0.321 @ 79.78); 500,000 refused (4.862 @ 65.45). **Derived:** matches the header then meters a full payload scan (`StagedView.scala:436–469`). | Not a broad search; a complete comparison is not guaranteed, even when separate maintenance pages work. |
+
+Point reads (`visible`, `manifestHead`, `incarnation`, `stageStatus`, `collectionCheckpoint`) do not scan the
+pieces of the corpus; admission work or a wide row can still cost time or bytes. Manifest has no retrieval
+job to read with `accepted`. **Direct differs:** ordinary search prefilters lexical candidates and scores
+vectors on the server before transfer; the Manifest vector-count ceiling does not apply to that search.
+Direct T3 still meters its reads, admission pages are layout-neutral, and the Manifest maintenance pages
+are not Direct operations (`RetrievalViews.scala:41–62,406–462,523–593`).
+
+A writer and a `collectManifest` step on one `MongoStore` queue on its writer lane; on separate handles,
+an overlapping mutating unit can lose with `conflict-with-writer` rather than waiting on a
+source lock, and the collector deletes an origin in its transaction only on its last reference
+(`StagedWrites.scala:719–733,773–790`, [`MongoStore.scala:58–63,110–114`](../mongodb-runtime/src/main/scala/ponygirls/mongodb/MongoStore.scala#L58)).
+Collection beside a writer has not been demonstrated by the owned-server capacity runs.
+
 ## What it guarantees
 
 The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence is kept here.
@@ -273,7 +330,7 @@ interval and makes a claimed job's units again (`IndexingWorker`). Nothing in th
 ## Search rules of this store
 
 MongoDB does not tokenize documents or parse search text. The adapter compiles the original web text once with
-`LexicalRule.compileWeb`. After scope and owner admission, MongoDB uses the chunk pages' keys: all necessary keys
+`LexicalRule.compileWeb`. In the Direct layout, after scope and owner admission, MongoDB uses the chunk pages' keys: all necessary keys
 of a positive clause must be present in the same chunk (across key slices if needed), or another clause can supply
 its own necessary keys. A clause with no positives cannot narrow the lexical scan. Listing and negation-only
 queries read scoped chunks, and a nonempty ineffective query has no lexical matches. No `$text`, regex, term
@@ -285,20 +342,18 @@ ranks each by its best chunk (lowest projection ordinal on a tie), and reads bod
 page. A selective key probe reduces data sent to the process, but still scans the pages of the admitted sources
 in the database. Common words, listings and negative clauses can bring most of the scope into the process.
 
-The exact semantic leg scans eligible publications' vectors with MongoDB's `$similarityCosine` and picks the nearest
+The Direct layout scans eligible publications' vectors with MongoDB's `$similarityCosine` and picks the nearest
 `candidatesPerLeg` sources, one chunk per source. Hybrid also admits up to `candidatesPerLeg` publication chunks by
 positive lexical credit, evaluates credit on vector candidates too, and measures distance for word-only finalists
 using the same cosine expression. It fuses the union by chunk with `Fusion.rank`. A typed minus never vetoes the
 vector leg. Ties at leg cuts, in the union ranks and on delivery use the port's source-key and ordinal order.
 `RetrievalQuery.under` is ignored, including under `among`; the vector leg is exact.
 
-A search admits up to **32,768 chunk candidates** and charges **64 MiB of returned BSON** for candidate references,
-source metadata, analyses, distances, selected bodies and every projected account preference row (even rows that
-agree with the default). MongoDB measures each projected response with a fixed-size summary in the same snapshot
-before the adapter fetches it; a batch that would exceed the remaining budget is not fetched. Candidate ordinals
-travel together under one source key. The probe checks one past the candidate bound, and neither bound gives a
-partial page or count: the adapter returns `unavailable`. These are process-read limits, not limits on the pages
-MongoDB may visit internally. Server scans still have the runtime's statement and unit deadlines (`unit-too-long`).
+Direct search measures projected responses before fetching them; it charges candidate references, source metadata,
+analyses, distances, selected bodies and projected preference rows. Manifest reads and scores projected Float32
+vectors in the process, and its ordinary word path walks scoped pieces rather than probing the Direct key pages.
+See [What this store cannot serve](#what-this-store-cannot-serve) for both layouts' read limits.
+
 
 ## Scope and admission
 
@@ -675,8 +730,8 @@ refused in 8.611 s at load 99.27/97.65; peak allocated data during its setup was
 projects no vectors. The 3d fixture's explicit legacy ordinal is present in its per-piece projection, unlike
 in the dense 768d fixture; the membership boundary difference is not a vector-dimension cost.
 
-Word search hits the 32,768 ordinary candidate limit; the other broad scans hit the shared 64 MiB total-read
-budget first in these runs, not a whole-version BSON document limit. At 768d the components alone predict a
+Word search hits the ordinary candidate limit; the other broad scans hit the total-read
+budget first in these runs, not a whole-version BSON document limit (see [the read limits](#what-this-store-cannot-serve)). At 768d the components alone predict a
 refusal no later than `floor(64 MiB / (768 × 4)) + 1 = 21,846`; BSON overhead and the separate chunk-identity scan
 reduce the measured exact rank boundary to 20,377. Hybrid also reads lexical analysis, and refuses earlier.
 Values/facets have no piece-count-dependent cut. Both maintenance reads refused at 1,025 **per page**, not per
@@ -857,8 +912,8 @@ admission (`RuntimeFailure`). `RetrievalStore.failureCode` names each by its cod
 - Audience, attributes and owners are kept as written, in the source's document, which holds 16 MiB; ClickHouse keeps
   digests of them, which always fit and are exact up to SHA-256. A chunk's text of any size the unit admits is kept
   (cut over pages, as is its lexical analysis).
-- Pages that lose their last name are deleted in the same unit; on ClickHouse rows that nothing names stay until
-  the engine collects them.
+- Direct pages that lose their last name are deleted in the same unit. Manifest origins are deleted in a later
+  collection step, only after the last reference is removed; see [collection beside writers](#what-this-store-cannot-serve).
 - A lease is judged once a unit ("Claims").
 - The accounts' preferences are documents of fixed fields in the same store, where ClickHouse takes two expressions
   over rows of the service's `control` table.
