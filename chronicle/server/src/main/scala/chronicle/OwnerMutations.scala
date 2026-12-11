@@ -56,8 +56,8 @@ import java.util.UUID
   *  - Nine operations judge no browser's session in their unit: `CreateGroup`, `Invite`, `AcceptInvite`,
   *    `RemoveMember`, `LeaveGroup`, `DeleteGroup`, `ApplyRetryFailed`, `RetryJob` and `Purge` run, for a browser, on
   *    the identity that their request was resolved to before the unit began. A mint, a revocation,
-  *    `ApplyOwnerReindex`, `Logout` and the profile switch judge the browser's session in the unit. A token's job
-  *    mutation judges its token in the unit, whichever of its operations it is.
+  *    `ApplyOwnerReindex`, `ApplyMassRetry`, `Logout` and the profile switch judge the browser's session in the
+  *    unit. A token's job mutation judges its token in the unit, whichever of its operations it is.
   *  - The mint and the revocation of the account plane (HTTP: `Auth.issueAccountToken`, `Auth.revokeAccountToken`)
   *    keep no receipt: they are units of [[mutate]] that never ask for one, so a repeat of such a request is a
   *    request of its own, which mints another token or is judged against the token as it then is. The same two by
@@ -67,7 +67,7 @@ import java.util.UUID
   *    request that is answered a stored result, and one whose id is bound to another digest, are not charged. The
   *    budget is the process's memory and no part of the unit: a unit that fails after its charge keeps the charge.
   *
-  * '''Units that only read''' ([[groups]], [[receipt]], the three plans and [[reindexStatus]]) write nothing and take
+  * '''Units that only read''' ([[groups]], [[receipt]], the four plans and [[reindexStatus]]) write nothing and take
   * no exclusion; each reads what units that ended wrote and nothing of any other. Where the store can, they wait for
   * no unit that writes, nor it for them. A plan and a rebuild's status are read from one state of the store: the
   * selection a plan names is the one its counts are of, and where the caller's credential is judged in the unit
@@ -75,7 +75,34 @@ import java.util.UUID
   * credential and the plan are of that one state too.
   *
   * '''The views of a unit''', '''no unit inside a unit''', '''the order of what a unit takes''' and '''the failures
-  * of the store''' are as [[AccountUnits]] states them: a unit of this port is a unit of those. */
+  * of the store''' are as [[AccountUnits]] states them: a unit of this port is a unit of those.
+  *
+  * '''The stores.''' The two members of the owner's mass retry, its plan ([[massRetryPlan]]) and its apply
+  * ([[OwnerUnit.massRetry]]), are built on PostgreSQL ([[PostgresOwnerMutations]]), in the in-memory archive, which
+  * the contract suites run on and which `storage: memory` selects, and on Chronicle's storage on MongoDB
+  * (`storage.mongodb.MongoOwnerMutations`), with their contract cases on the three.
+  *  - The storage on MongoDB keeps the cohort of a mass retry in the documents of a rebuild's cohort, a request
+  *    and a member for each renewed job at the owner's target profile and epoch as they stand
+  *    (`storage.mongodb.Rebuilds.renewed`). Its worker and its publication ask for a cohort's member at every
+  *    target epoch, 0 too, where an owner stands whose target nothing has moved, and they read every member of a
+  *    session at the claim's target, where a session has at most one of a rebuild and one more for each mass
+  *    retry that renewed a job of it (`Rebuilds.exact`, `Rebuilds.requiresRoot`, `Rebuilds.published`). That
+  *    storage bounds the apply as it bounds the owner's other operations ([[OwnerUnit.massRetry]]). What a store
+  *    does where a second embedding space is registered is not built there (`StorePart.SecondSpace` of the
+  *    contract suites), so the three cases of the mass retry that need it are no cases of that storage, the case
+  *    of the whole order of the apply's refusals among them.
+  *  - Chronicle's storage on ClickHouse (`storage.clickhouse.ClickHouseOwnerMutations`) has the port and answers
+  *    its `NotBuilt` for the two members. It has neither of the two operations that the mass retry is made of: the
+  *    plan and the apply of the retry of failed jobs and of the rebuild answer `NotBuilt` there (slice A5 of that
+  *    storage's design), and so do the two members of the mass retry.
+  * Of the contract cases of the mass retry, those of the contract suites that have a leg on MongoDB or on
+  * ClickHouse, and that reach one of the two members, name what they need of a store
+  * (`StorePart.UnchangedEpochCohort` of the contract suites): they are cases of the stores that have it, the
+  * in-memory archive, PostgreSQL and MongoDB, and are not defined on ClickHouse, as every case is that needs a part
+  * which its store does not have. The part gates no other case of the mass retry: not those of the contract suites
+  * that have a leg in memory and on PostgreSQL alone, not those of the contract of the bounds of an owner's
+  * operations, whose one leg is MongoDB's, and not the case of an apply that `Auth` refuses by its credential
+  * before the operation is dispatched, which reaches neither member. */
 trait OwnerMutations {
   /** One unit of work of `owner` that may write. It has taken the owner's mutation mutex when `work` begins. */
   def mutate[A](owner: String)(work: OwnerUnit => A): A
@@ -92,6 +119,20 @@ trait OwnerMutations {
     * `unavailable` for an owner whose target profile this deployment does not execute, and `forbidden` while the
     * owner's indexing is off. */
   def retryFailedPlan(owner: String): RetryFailedPlan
+  /** The plan of a mass retry of the owner's failed jobs, which [[OwnerUnit.massRetry]] applies: the owner's target
+    * profile, the counts, and the hash of the selection. The selection is [[retryFailedPlan]]'s: the owner's failed
+    * jobs of a current revision (the head of a source of the owner's that is not purged) at the owner's target
+    * profile, whatever their sources publish. Each selected job has one of two treatments, by the code of its
+    * recorded failure: ''renewed'' where that is `annotation-decision-unmatched` ([[UnmatchedDecision.code]]),
+    * ''re-queued'' for every other. The counts: `retry`, the counts of [[retryFailedPlan]], whose
+    * `eligibleCurrentFailed` is the selection's size; `requeued` and `renewed`, the selected jobs of each treatment,
+    * which add up to it; `renewedWindows`, the window counts that the renewed jobs recorded at their failed
+    * attempts, added up over those that recorded one (0 where none did); and `renewedWithoutWindowCount`, the
+    * renewed jobs that recorded none. The hash binds the owner, the target profile with its epoch, the owner's
+    * indexing epoch, and each selected job with its fence and its treatment: a plan made before one of them changed
+    * is no longer the selection. The plan is read from one state of the store, the caller's credential among it
+    * (`judged`), and writes nothing. Refused as [[retryFailedPlan]] is, for the same causes in the same order. */
+  def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan
   /** The plan of a rebuild of the owner's sources at the deployment's preferred profile, which [[OwnerUnit.reindex]]
     * applies. Its selection is of the owner's sources and jobs as they are and of the owner's indexing epoch: a
     * plan made before the owner's indexing was turned off or on is no longer the selection. Refused `unauthorized`
@@ -200,6 +241,29 @@ trait OwnerUnit extends AccountUnit {
     * by what one unit of its work holds (for MongoDB, documents and index entries); beyond that bound it is refused
     * `unit-too-large` and nothing is written. */
   def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
+  /** The owner's mass retry of its failed jobs, when `selectionHash` is the hash of [[OwnerMutations.massRetryPlan]]'s
+    * selection now and `targetProfile` the owner's target. Every selected job is queued again as [[retryFailed]]
+    * queues one: under a new fence, with no attempt charged and its counts cleared, its retry number advanced, as
+    * bulk work that waits from the unit's time. A ''re-queued'' job is otherwise as it was: its run, and the code
+    * and the stage of its last failure, stay. A ''renewed'' job has another run and no recorded failure, and is a
+    * member of the request's cohort: the cohort of a rebuild ([[reindex]]) that holds the renewed jobs alone, at the
+    * owner's target profile and target epoch as they are, neither of which the unit moves. So a renewed job's run
+    * takes nothing of another run and nothing of its source's publication: the annotation model decides every
+    * window of its revision again. The cohort's progress is [[OwnerMutations.reindexStatus]]'s under `request`,
+    * which is `not-found` where no job was renewed. The first publication of a renewed job's source under that
+    * target profile and epoch, at the job's revision or a later one, by that job or by another, retires every other
+    * generation of the source, once, as the publication of a rebuild's member does; until then nothing of what the
+    * source publishes changes. No other job of the owner's is written, and no source. Answers the counts that the
+    * plan would have. Refused, in this order: `unauthorized` for an owner that is not enabled; `unavailable` for an
+    * owner whose target profile this deployment does not execute; `invalid` without `confirm` or with a text that
+    * is no hash; `forbidden` while the owner's indexing is off; and `conflict` when the selection is another, which
+    * is the refusal to [[attempt]]. A store may bound this operation by what one unit of its work holds (for MongoDB,
+    * documents and index entries), and by the retirement that a renewed job's first publication makes: the earlier
+    * publications of the job's source, and the members of the source that wait for that publication beside the
+    * job's own. Beyond either bound it is refused `unit-too-large` and nothing is written. Where that publication
+    * retires nothing and writes the job's own member alone, it is an ordinary publication's unit with one document
+    * more: nothing is reserved for it, and it is checked at its switch as every publication is. */
+  def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult
   /** The owner's rebuild of its sources at `targetProfile`, when `selectionHash` is the hash of
     * [[OwnerMutations.reindexPlan]]'s selection now: the owner's target moves to the profile at its next epoch,
     * every unfinished job of the owner ends, and a job of each head is queued as the request's cohort. On

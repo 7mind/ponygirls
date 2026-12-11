@@ -389,4 +389,123 @@ final class StartLockOrderTest extends munit.FunSuite {
     // the first erasure of the pass, and those of the removed staged generation and of the retirements its second.
     assertEquals(units.map((name,count) => name -> (count>0)),steps.map((name,_,_) => name -> (form==SpaceForm.Text && (name=="deletePurged" || name=="retire"))))
   }}
+
+  // ---- The owner's mass retry (unit MR, MR.R17; the specification's amendments A3.7 and A4.6) ----
+  // Its plan and its apply are transactions that no release before had. Each first names the tables in the order of
+  // the transactions that it is made of: the browser credential's reads, as the rebuild's plan and apply make them
+  // in their unit; then, for the apply, the receipt; then the tables of the plan and of the apply of Retry failed,
+  // in their order; and last, for an apply that renews a job, the cohort's two tables, the request's before the
+  // members', after the jobs. (A rebuild's apply writes both after the jobs too, but first names the requests'
+  // table before them, by its read of an earlier request under the id; no start locks that table.) Neither names a
+  // generation, a chunk, a search row or a revision.
+  // Each case records the admitted operation, by a browser session through `Auth`, with the imperative accounts
+  // off and with them on, beside today's Retry failed and rebuild by the same recording.
+  private val relation="\\b(?:ch|ponygirls)_[a-z0-9_]+".r
+  private val temporary=Set("ch_retry_failed_selection",MassRetry.selection,"ch_rebuild_heads")
+  /** Every table of the archive and of the account library that `statements` name, in the order in which they name
+    * them first; a transaction's temporary tables are none of them. */
+  private def relations(statements: List[String]): List[String] = statements.flatMap(relation.findAllIn(_)).distinct.filterNot(temporary)
+  /** What the re-check of a browser's credential reads in a unit (Credentials.current): the directory of the
+    * imperative accounts, whichever way the switch is; the session's row; the fingerprint of the declared user, of
+    * the shared account library's own table, which no start locks at every start; and the user's projection row. */
+  private val credentialTables=List("ponygirls_imperative_users","ponygirls_account_sessions","ponygirls_account_users","ch_users")
+  private val planTables=List("ch_owner_targets","ch_index_profiles","ch_embedding_spaces",preferences,"ch_jobs","ch_sources")
+  private val applyTables=List("ch_owner_targets","ch_index_profiles","ch_embedding_spaces",preferences,"ch_sources","ch_jobs")
+  private val cohortTables=List("ch_reindex_requests","ch_reindex_members")
+  private val neverNamed=Set("ch_generations","ch_chunks","ch_search_chunks","ch_revisions")
+  /** A store on a pool that records, with an `Auth` of its process under the declaration that `declared` makes of
+    * the fixture's, started where it is another one, and a browser session of the owner `a`. */
+  private def admitted(declared: Config => Config)(run: (PostgresStore,Auth,Identity,RecordedTransactions) => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { base =>
+    // The fixture takes the accounts back for a case that asked its store for them.
+    base.accounts
+    val transactions=new RecordedTransactions
+    Using.resource(Database.withFactory(base.config,base.catalog,transactions)) { db =>
+      val store=new PostgresStore(base.config,base.catalog,db)
+      try {
+        val config=declared(base.config)
+        if(config!=base.config) store.lifecycle.start(store.declaration(config),_ => ())
+        val auth=store.auth(config)
+        run(store,auth,AccountFixtures.session(auth,"a")._2,transactions)
+      } finally store.close()
+    }
+  }
+  /** A failed job of a new source of `a` of each treatment of a mass retry. */
+  private def failures(store: PostgresStore): Unit = List(UnmatchedDecision.code,"model-http").foreach { code =>
+    val job=store.archive.ingest("a",Fixtures.snapshot()).jobId
+    store.plant(job)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(code)))
+  }
+  /** The one transaction that `work` commits and that names `table`, as its statements. */
+  private def unit(transactions: RecordedTransactions,table: String)(work: => Any): List[String] = {
+    transactions.taken(); work
+    transactions.taken().filter(_.exists(_.contains(table))) match {
+      case List(sent) => sent
+      case other => fail(s"one transaction that names $table was to be recorded: $other")
+    }
+  }
+  private val modes=List[(String,Config => Config)]("with the imperative accounts off" -> identity,"with the imperative accounts on" -> AccountFixtures.switchedOn)
+
+  for((mode,declared) <- modes)
+  test(s"MR.R17 (A3.7, A4.6): the admitted apply of a mass retry, $mode, first names the tables in this order: the directory of the imperative accounts, the sessions, the declared users' fingerprints and the users, for the browser's credential, as a rebuild's apply does; the receipts; the owners' targets, the registry of the profiles and of the spaces, the indexing preferences, the sources and the jobs, the order of the apply of Retry failed; then the cohort's requests and its members; an apply that renews no job names neither of the cohort's; none names a generation, a chunk, a search row or a revision") { admitted(declared) { (store,auth,a,transactions) =>
+    def applied(operation: Operation): List[String] = relations(unit(transactions,"ch_mutations") {
+      auth.mutate(a,ClientEnvelope(UUID.randomUUID(),operation)) match { case Result.Error(failure) => fail(s"the apply was refused: $failure"); case _ => () }
+    })
+    // Today's two, by the same recording.
+    failures(store)
+    val retryPlan=auth.previewRetryFailed(a)
+    val retry=applied(Operation.ApplyRetryFailed(retryPlan.targetProfile,retryPlan.selectionHash,true))
+    failures(store)
+    val plan=auth.previewMassRetry(a)
+    assertEquals((plan.counts.renewed,plan.counts.requeued),(1L,1L))
+    val mass=applied(Operation.ApplyMassRetry(plan.targetProfile,plan.selectionHash,true))
+    // A mass retry that renews nothing: one failed job, of the other treatment.
+    val plain=store.archive.ingest("a",Fixtures.snapshot()).jobId
+    store.plant(plain)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some("model-http")))
+    val plainPlan=auth.previewMassRetry(a)
+    assertEquals((plainPlan.counts.renewed,plainPlan.counts.requeued),(0L,1L))
+    val requeueing=applied(Operation.ApplyMassRetry(plainPlan.targetProfile,plainPlan.selectionHash,true))
+    val rebuildPlan=auth.previewOwnerReindex(a)
+    val rebuild=applied(Operation.ApplyOwnerReindex(rebuildPlan.targetProfile,rebuildPlan.selectionHash,true))
+    assertEquals(mass,credentialTables++List("ch_mutations")++applyTables++cohortTables)
+    assertEquals(requeueing,credentialTables++List("ch_mutations")++applyTables)
+    assertEquals((mass.takeWhile(_!="ch_mutations"),mass.dropWhile(_!="ch_owner_targets").filterNot(cohortTables.contains)),(rebuild.takeWhile(_!="ch_mutations"),retry.dropWhile(_!="ch_owner_targets")),
+      s"the credential's tables as the rebuild's apply names them, and from the owners' targets on the tables of the apply of Retry failed: rebuild ${rebuild.mkString(" ")}; Retry failed ${retry.mkString(" ")}")
+    // No two tables that a start locks stand in the mass retry's order as they stand in neither of today's two.
+    val locked=mass.filter(StartLocks.tables.contains)
+    val added=for(first <- locked.indices.toList; second <- first+1 until locked.size
+      if !List(retry,rebuild).exists(order => order.contains(locked(first)) && order.indexOf(locked(first))<order.indexOf(locked(second)))) yield locked(first) -> locked(second)
+    assertEquals(added,Nil,s"a pair of tables that a start locks, in an order that neither the apply of Retry failed nor a rebuild's has: rebuild ${rebuild.mkString(" ")}; Retry failed ${retry.mkString(" ")}")
+    assert(locked.contains("ch_reindex_members") && !StartLocks.tables.contains("ch_reindex_requests"),"of the cohort's two tables a start locks the members' alone")
+    assertEquals((mass++requeueing).filter(neverNamed),Nil)
+  }}
+
+  for((mode,declared) <- modes)
+  test(s"MR.R17 (A3.7, A4.6): the plan of a mass retry, $mode, first names the tables in this order: the directory of the imperative accounts, the sessions, the declared users' fingerprints and the users, for the browser's credential, as a rebuild's plan does; then the owners' targets, the registry of the profiles and of the spaces, the indexing preferences, the jobs and the sources, the order of the plan of Retry failed; it names no generation, chunk, search row or revision, and neither of the cohort's tables") { admitted(declared) { (store,auth,a,transactions) =>
+    failures(store)
+    val retry=relations(unit(transactions,"ch_jobs")(auth.previewRetryFailed(a)))
+    val rebuild=relations(unit(transactions,"ch_sources")(auth.previewOwnerReindex(a)))
+    val mass=relations(unit(transactions,"ch_jobs")(auth.previewMassRetry(a)))
+    assertEquals(mass,credentialTables++planTables)
+    assertEquals((mass.take(credentialTables.size),mass.drop(credentialTables.size-1)),(rebuild.take(credentialTables.size),retry),
+      s"the credential's tables as the rebuild's plan names them, and from the users on the tables of the plan of Retry failed: rebuild ${rebuild.mkString(" ")}; Retry failed ${retry.mkString(" ")}")
+    assertEquals(mass.filter(neverNamed++cohortTables),Nil)
+  }}
+
+  test("MR.R17: the admitted apply of a mass retry that stands before its receipt, with its jobs, its request and its members written, and a start of another process beside it both commit: the start waits for the jobs, its first table, which the apply holds, and holds nothing that the apply still asks for") { admitted(identity) { (store,auth,a,transactions) =>
+    failures(store)
+    val plan=auth.previewMassRetry(a)
+    val request=ClientEnvelope(UUID.randomUUID(),Operation.ApplyMassRetry(plan.targetProfile,plan.selectionHash,true))
+    def waiting: Int = store.db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")(_.getInt(1)).get)
+    val hold=transactions.hold("INSERT INTO ch_mutations")
+    try {
+      val applying=UploadHooks.started("mass-retry-apply")(auth.mutate(a,request))._2
+      assert(UploadHooks.await(hold.standing || applying.isDone) && !applying.isDone,"the apply did not come to its receipt")
+      // The start of a second process of the same configuration, on a pool of its own.
+      val start=UploadHooks.started("mass-retry-start")(Fixtures.initialize(store.config))._2
+      assert(UploadHooks.await(waiting>0 || start.isDone) && !start.isDone,"the start did not come to wait for a table that the apply holds")
+      hold.release()
+      assertEquals(UploadHooks.outcome(applying),Result.MassRetried(MassRetryResult(request.requestId,plan.targetProfile,plan.counts)))
+      UploadHooks.outcome(start)
+    } finally hold.release()
+    assertEquals((auth.receipt(a,request.requestId),auth.reindexStatus(a,request.requestId).total),(Result.MassRetried(MassRetryResult(request.requestId,plan.targetProfile,plan.counts)),1L))
+  }}
 }

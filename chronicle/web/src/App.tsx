@@ -20,7 +20,9 @@ import { DEFAULT_ROUTE, EXPRESSION_PARAM, HashRouter, NO_PARAMS, RouteParams, Ro
 import type { ManagerStats } from './transport/types.ts';
 import { ArchiveReadLane } from './archive-requests.ts';
 import { SessionFindReadGate } from './session-find.ts';
-import { ReindexProgress, useRebuildProgress } from './ReindexProgress.tsx';
+import { MassRetryProgress, ReindexProgress, useRebuildProgress } from './ReindexProgress.tsx';
+import { rebuildCohort } from './reindex-status.ts';
+import { massRetryCohort } from './mass-retry.ts';
 import { Access } from './Access.tsx';
 import { McpTester, useMcpTester } from './McpTester.tsx';
 import { Activity } from './activity/Activity.tsx';
@@ -250,7 +252,11 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
   const tester = useMcpTester(connection, stats, user === null ? null : user.id, route.view === 'mcp');
   const actions = useMutations(connection, identity.data?.id ?? null);
   const canRead = user !== null && user.scopes.includes(Scope.Read);
-  const rebuild = useRebuildProgress(connection, stats, user === null ? null : user.id, canRead, actions.ownerReindexed);
+  const rebuildAccepted = useMemo(() => actions.ownerReindexed === null ? null : rebuildCohort(actions.ownerReindexed), [actions.ownerReindexed]);
+  const rebuild = useRebuildProgress(connection, stats, user === null ? null : user.id, canRead, rebuildAccepted);
+  // The conversations that an accepted mass retry renewed are a cohort as a rebuild's HEADs are: the same observation reads it.
+  const massRetryAccepted = useMemo(() => actions.massRetried === null ? null : massRetryCohort(actions.massRetried), [actions.massRetried]);
+  const massRetry = useRebuildProgress(connection, stats, user === null ? null : user.id, canRead, massRetryAccepted);
   const attention = useResource(connection, stats, `attention:${user === null ? '' : user.id}`, '', canRead, () => read(connection, new Operation_Activity(new ActivityQuery('', ActivityCollectorSort.CollectorId, SortDirection.Asc, undefined, ATTENTION_COLLECTOR_LIMIT)), r => r instanceof Result_Activity ? r.result : null));
   const attentionText = attention.data === null ? null : activityAttention(attention.data);
   const admin = useAccountAdmin(user === null ? null : user.id);
@@ -366,7 +372,7 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
     <header className="masthead"><Brand/>
       {user && <MainNavigation current={accountShown ? null : current} attention={attentionText}/>}
       <div className="masthead-end">{stats.terminal !== 'unauthorized' && <ConnectionHealth connection={connection} stats={stats}/>}<ThemeControl controller={theme}/>{user && <UserMenu user={user} admin={admin}/>}</div></header>
-    <div id={MAIN_CONTENT_ID} className="app-views" tabIndex={-1}><div className="global-mutation-notices"><MutationNotice actions={actions}/><ReindexProgress progress={rebuild}/></div>
+    <div id={MAIN_CONTENT_ID} className="app-views" tabIndex={-1}><div className="global-mutation-notices"><MutationNotice actions={actions}/><MassRetryProgress progress={massRetry}/><ReindexProgress progress={rebuild}/></div>
       {identity.error && stats.terminal !== 'unauthorized' && <div className="page shell-notice"><div className="notice notice-danger" role="alert">{identity.error}</div></div>}
       {renewal.error && <div className="page shell-notice"><div className="notice notice-danger" role="alert"><div>{renewal.error}. Your credentials have not been rejected. <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={renewal.retry}>Retry session renewal</button></div></div></div></div>}
       {stats.terminal === 'unauthorized' ? <main data-account-auth=""/> : stats.terminal === 'update-required' ? <ShellState title="Dashboard update required" status="This dashboard version is no longer supported. Reload to update before checking your session." action="Reload dashboard" run={() => window.location.reload()}/> : identity.data === null ? <ShellState title={identity.error || stats.terminal !== null ? 'Session unavailable' : stats.activeId === null ? 'Reconnecting' : 'Checking session'} status={identity.error || stats.terminal !== null ? 'Session unavailable. Retry without entering credentials.' : stats.activeId === null ? 'Reconnecting and checking your existing session…' : 'Checking your existing session…'} action="Retry session" run={() => connection.retry()}/> : user === null ? <main className="page shell-state"><p className="muted" role="status">Preparing an account-scoped archive…</p></main> : <><div className="app-view" hidden={accountShown}>{views(user)}{sessionPage(user)}</div><div data-account-outlet="" data-account-user-id={user.id} hidden/></>}</div>

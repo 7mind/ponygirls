@@ -185,6 +185,12 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def textVectors: Set[(String,String)]
   /** An owner rebuild: its plan, confirmed. */
   def rebuild(owner: String): OwnerReindexOutcome = { val plan=reindex.preview(owner); reindex(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true) }
+  /** An owner's mass retry of its failed jobs: its plan, confirmed under a request id of its own, in a unit of the
+    * owner's mutations that judges no credential and keeps no receipt ([[mutations]]). */
+  def massRetry(owner: String): MassRetryResult = {
+    val plan=mutations.massRetryPlan(owner)(_ => ())
+    mutations.mutate(owner)(_.massRetry(UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true))
+  }
 
   /** From now on `reader` reads `owner`'s sessions. PostgreSQL shares through a group of the two, so there `owner` reads
     * `reader`'s as well; the in-memory archive shares one way. */
@@ -358,7 +364,8 @@ enum StorePart {
     * steps over them (A3). */
   case Publications
   /** The account plane and the owner's mutations: sharing, an owner's indexing choice, sessions and tokens, purge,
-    * retry, rebuild and the profile switch (A5). */
+    * retry, rebuild and the profile switch (A5). The owner's mass retry is a part of its own
+    * ([[UnchangedEpochCohort]]). */
   case Accounts
   /** Part uploads: the uploads' port with its hooks (ContractStore.uploads, uploadRecord, stagedMessages, held) and
     * the maintenance's sweep of ended attempts (A6). */
@@ -396,6 +403,18 @@ enum StorePart {
     * text of an owner. A case of a space of the form `text` needs it. The in-memory and the PostgreSQL store have
     * it; the store on ClickHouse has none, and that specification builds nothing there (SV.R24). */
   case StoredForm
+  /** A cohort whose members stand at their owner's unchanged target epoch: the owner's mass retry of its failed
+    * jobs (OwnerMutations.massRetryPlan, OwnerUnit.massRetry), which makes the jobs that it renews members of a
+    * rebuild's cohort and moves neither the owner's target profile nor its epoch. A case that reaches one of the
+    * two members names it, in the contracts that register their cases by parts; a case whose apply of a mass retry
+    * is refused by its credential before the operation is dispatched reaches neither, and does not name it. The
+    * in-memory store, the PostgreSQL store and the store on MongoDB have it: the last finds a cohort's member at
+    * every target epoch, 0 too, and reads every member of a session at a claim's target (`storage.mongodb.Rebuilds`,
+    * MongoOwnerReindex.scala), and a case that needs a second embedding space as well ([[SecondSpace]]) is no case
+    * of it. The store on ClickHouse answers `NotBuilt` for the two members: it has neither of the two operations
+    * that the mass retry is made of, and the plan and the apply of the retry of failed jobs and of the rebuild
+    * answer `NotBuilt` there (its slice A5). */
+  case UnchangedEpochCohort
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the

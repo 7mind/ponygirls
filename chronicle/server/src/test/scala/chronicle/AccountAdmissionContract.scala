@@ -68,6 +68,7 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
       def groups(owner: String): GroupsResult = actual.groups(owner)
       def receipt(owner: String,request: UUID): Result = actual.receipt(owner,request)
       def retryFailedPlan(owner: String): RetryFailedPlan = actual.retryFailedPlan(owner)
+      def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = actual.massRetryPlan(owner)(judged)
       def reindexPlan(owner: String)(judge: AccountReading => Unit): OwnerReindexPreview = actual.reindexPlan(owner)(judge)
       def profileSwitchPlan(owner: String)(judge: AccountReading => Unit): OwnerProfileSwitch.Preview = actual.profileSwitchPlan(owner)(judge)
       def reindexStatus(owner: String,request: UUID)(judge: AccountReading => Unit): ReindexStatusResult = actual.reindexStatus(owner,request)(judge)

@@ -1273,7 +1273,10 @@ engine's slot-token invariant (see “What remains believed” in `shared/clickh
 below the floor is refused rather than answered with a partial read. The engine's restart behavior is not a
 power-loss durability guarantee for mutations.
 
-**What is not built.** Bulk retry, rebuild and profile switch remain deferred. A publication's
+**What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
+jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
+`NotBuilt` (A5), and the one contract case that reaches them in a contract with a leg here, `ClaimRuleContract`'s,
+waits on `StorePart.UnchangedEpochCohort`. A publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
 (U7): the rule of a window's decision where a second embedding space of an annotation identity is registered, the
 start's retargeting under another space with its record, and the runs that a run continues (A3-4). A start under
@@ -1373,7 +1376,9 @@ one of them for one of the two values it is written over, whose other case runs)
 decision there until slice A3-4. Or it is a case of the stored form of an embedding space's vectors
 (`StorePart.StoredForm`: four registrations of `SearchIndexContract` and four of `StorageMaintenanceContract`): this
 store keeps a vector for each piece and has no form, and the specification of the forms builds nothing here
-(`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`, SV.R24). A
+(`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`, SV.R24). Or it plans or applies the owner's mass
+retry of its failed jobs (`StorePart.UnchangedEpochCohort`: one registration of `ClaimRuleContract`, which waits for
+accounts as well): this store has neither the bulk retry nor the rebuild that the mass retry is made of (A5). A
 row's numbers need not add up: a registration that is written over several values is several cases, and a PostgreSQL
 leg may have cases of its own. A number written as a sum is of a contract that has two legs on that store.
 
@@ -1393,7 +1398,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClaimOrderQueueContract` | 7 | 7 | 5 | 2: Accounts 2 |
 | `ClaimOrderReplayContract` | 4 | 4 | 1 | 3: Accounts 3 |
 | `ClaimOrderRerunContract` | 5 | 6 | 3 | 2: Accounts 2 |
-| `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
+| `ClaimRuleContract` | 7 | 7 | 4 | 3: Accounts 3, UnchangedEpochCohort 1 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
 | `ExpressionHintsContract` | 11 | 12 | 8 | 3: Accounts 3 |
 | `IndexCheckpointsContract` | 11 | 16 | 7 | 3: Accounts 1, SecondSpace 2 |
@@ -1435,7 +1440,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ReadBudgetClickHouseTest` | 3 |
 
 The ClickHouse lane: 53 suites, 526 cases: 34 legs of 32 contracts with 350 cases, and 19 suites of the storage alone with 176.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, UnchangedEpochCohort 1, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 #### Partial Accounts handoff
@@ -1451,7 +1456,8 @@ This inventory uses registration line numbers in `chronicle/server/src/test/scal
 all its parameter variants and all applicable legs. The middle column needs the Accounts gate and fixture or leg
 wiring, but no additional deferred operation is identified. The last column needs that wiring **and** the reason
 shown: **B** bulk retry, **R** rebuild/retirement, **A** Archive, **U** Uploads, **X** Raw,
-**V** StoredForm, **L** a last publication phase. A request rejected before dispatch does not by itself need the
+**V** StoredForm, **L** a last publication phase, **M** the owner's mass retry (`StorePart.UnchangedEpochCohort`,
+which needs B and R), **S** a second registered embedding space. A request rejected before dispatch does not by itself need the
 implementation of the rejected operation.
 
 | Test file | Accounts gate and wiring | Additional blockers |
@@ -1466,13 +1472,13 @@ implementation of the rejected operation.
 | `ClaimOrderReplayTest.scala` | — | 48, 136, 141 (B) |
 | `ClaimOrderRerunTest.scala` | 75, 86 | — |
 | `ClaimOrderTest.scala` | 80, 101 | — |
-| `ClaimRuleContract.scala` | 104, 116 | — |
+| `ClaimRuleContract.scala` | 104, 116 | 179 (M) |
 | `CredentialsTest.scala` (no leg) | 33, 65, 89, 111, 124, 159, 177, 206, 215, 235, 259, 294, 305 | — |
 | `ExpressionHintsTest.scala` | 86, 108, 124 | — |
 | `IndexCheckpointsTest.scala` | 85 | — |
 | `JobHoldsTest.scala` | 89, 275 | 228 (R) |
 | `MessageContextTest.scala` | 212, 220 | — |
-| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 466, 533, 565, 589 | 253, 312, 360 (B); 389, 410, 423, 449 (R); 482 (U) |
+| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 466, 533, 565, 589 | 253, 312, 360 (B); 389, 410, 423, 449 (R); 482 (U); 696, 740, 797, 825, 838, 863, 916, 949 (M); 758, 889, 929 (M, S) |
 | `ProviderHoldTest.scala` | 366, 378, 436, 443 | 451 (B) |
 | `PublicationTest.scala` | 316, 449 | 346, 431 (R); 394 (R, L) |
 | `RawStoreTest.scala` (no leg) | — | 78, 111, 134, 173, 193, 224, 244, 262, 282, 298, 320, 372, 416, 437 (X) |
@@ -1619,9 +1625,9 @@ generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseA
 set, on the shared store of units of work (`shared/mongodb-runtime`; owner decision Q519). Its design is
 `docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It has archive startup, epochs, content, Find, the context
 of a message, jobs, publications, the search index, Activity, expression hints, collectors, publication upkeep,
-account units, run authorization, owner mutations and rebuild, part uploads and raw files. Not yet built on MongoDB: the archive
-index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the embedding
-parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
+account units, run authorization, owner mutations with the rebuild and the mass retry of failed jobs, part uploads and raw files. Not yet built on MongoDB: the archive
+index, `SearchIndex.embeddingProgress`, the rule of a second registered
+embedding space, the removal of the embedding parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
 `storage: mongodb` is refused; see [Selecting a store](#selecting-a-store).
 
@@ -1651,7 +1657,7 @@ has a part of its own below):
   through them (a job through `JobDocs`, a source through `Sources`, the generation of a view through
   `PublicationPorts.forView`).
 - **What answers `NotBuilt`.** `archiveIndex` and `SearchIndex.embeddingProgress`. (The uploads and the raw files'
-  port, the owner's mutations and the rebuild are built.) And `IndexCheckpoints.windowDecision` does where a second embedding space of the
+  port, the owner's mutations, its mass retry of failed jobs among them, and the rebuild are built.) And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
   rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
   a port is theirs alone: automatic retargeting on a second embedding space and removal of the embedding parts of
@@ -1741,22 +1747,46 @@ has a part of its own below):
   `MongoOwnerReindex` captures a fixed cohort in its receipt's unit. Its runs start from a root and do not reuse
   another run's work. Publication completes the exact member; it fulfills source-level retirement once even if a
   newer revision superseded the member. A same-space profile switch moves the target without queueing backfill.
+  The owner's mass retry of its failed jobs (`OwnerRetry.massPlan`, `OwnerRetry.mass`) selects what the bulk retry
+  selects and queues every selected job as the bulk retry queues one. A job whose recorded failure is
+  `annotation-decision-unmatched` gets another run and no recorded failure and is a member of a cohort under the
+  request's id, kept in the documents of a rebuild's cohort (`Rebuilds.renewed`) at the owner's target profile and
+  epoch as they stand: the mass retry moves neither, so its members can stand at target epoch 0, where no rebuild's
+  member stands. The worker and the publication therefore ask for the member of a job's run at every target epoch
+  (`Rebuilds.exact`: the run of a member takes no other run's work and reads nothing of its source's publication)
+  and read every member of a session at the claim's target (`Rebuilds.requiresRoot`, `Rebuilds.published`): a
+  session has one more each time a mass retry renews a job of it, and the first publication at their revision or a
+  later one, by whichever job, is a root that fulfils every member still waiting and retires the session's earlier
+  publications once. The plan's hash is the contract's formula (`CONTRACT.md`, "Mass retry of failed indexing
+  jobs"), and the apply refuses in the port's order (`OwnerUnit.massRetry`). A request id under which a cohort's
+  request of the owner stands is, where a job is renewed, the storage's own failure of class `Fault` (state
+  `cohort-request-held`), raised before the first write. `MongoMassRetryTest` holds what the contract cases cannot
+  show on this storage: the order of the refusals and what a mass retry leaves, each with the one state planted that
+  the contract's case makes by a process of another embedding space, the hash against the formula, the cohort's
+  documents beside a rebuild's and the two kinds of job as the unit stores them, that failure, what a renewed run
+  takes and reads at target epoch 0 and above, a later revision's publication that fulfils a waiting member, the
+  purge of a source with members of two requests, the two counts of the apply's bounds, and, of a session with
+  several members at one target, that an earlier revision's publication retires no member of a later revision, that
+  a job which is no member publishes a root and reserves that root's retirements at its start while a member of its
+  revision or an earlier one waits, whichever member a read answers first, and that the reservation of its switch
+  counts a document for each member, where the documents alone bind.
   The owner-wide write inventory is:
 
 | Operation | Class and deciding write | Production size ceiling | Owner/operator answer if refused |
 |---|---|---|---|
 | Rebuild | (c) `MongoOwnerReindex.rebuild`: target, rebuild record and receipt (3 documents/5 entries); each head adds a job and a member (2 documents, 8–10 entries), each additional obsolete unfinished job 1 document/7 entries, plus actual ended-window work. | 12,498 sessions with new job rows (documents first); 11,110 replacing fresh queued rows (one changed waiting key); 9,999 replacing rows whose state changes (both queue keys); the latter two hit index entries first. Obsolete jobs or window work reduce these ceilings. | Browser `too-large`. |
 | Same-space profile switch | (c) `MongoOwnerReindex.switch`: target and receipt (2 documents/3 entries), 1 document/7 entries per obsolete unfinished job, plus ended-window work. No backfill or pin retirement. | 14,285 obsolete jobs without window work (index entries first). | REST 413 `too-large`. |
-| Mark old publications retired | (c) `Rebuilds.admitRetirements` checks every source before the owner rebuild commits; the worker checks the same limit before staging. `Publication.admitRetirement` reserves 7 documents and the index entries of a root switch including its member and lineage marker, plus 2 documents/2 entries per allowed tag. `Rebuilds.published` adds 2 documents/4 entries per old pin in the switch. | 496 old publications of one source (documents first, with 12,000 tags reserved); not a limit on the owner's total pins across independent sources. | The entire rebuild returns browser `too-large`; no cohort member or receipt is committed. |
+| Mark old publications retired | (c) `Rebuilds.admitRetirements` checks every source before the owner rebuild commits, and `Rebuilds.admitRenewals` every source whose job a mass retry renews before the mass retry commits; the worker checks the same limit before staging. `Publication.admitRetirement` reserves 7 documents and the index entries of a root switch including its member and lineage marker, plus 2 documents/2 entries per allowed tag, and 1 document/3 entries for each further member of the source that waits for the same publication (a mass retry adds one each time it renews the source's job). Nothing is reserved for a root that retires no publication and writes its one member alone: that is an ordinary root's switch with one document more, checked at the switch as every publication is. `Rebuilds.published` adds 2 documents/4 entries per old pin in the switch. | 496 old publications of one source (documents first, with 12,000 tags reserved), one fewer for every two further members that wait; not a limit on the owner's total pins across independent sources. | The entire rebuild or mass retry returns browser `too-large`; no cohort member or receipt is committed. |
 | Remove retired rows | (b) `Retiring.step`: up to 500 keys per unit, further cut by both bounds; its marker moves in the removal's commit. Ordinary replacement keeps the old pins readable. | No archive-wide size ceiling. | A later pass picks up remaining markers. |
 | Bulk failed-job retry | (c) `OwnerRetry.failed`: receipt (1 document/2 entries), one replacement (1 document/7 entries) per eligible job. Keeps accepted and partial work. | 14,285 jobs (index entries first). | REST 413 or browser `too-large`. |
+| Mass retry of failed jobs | (c) `OwnerRetry.mass`: receipt (1 document/2 entries), one replacement (1 document/7 entries) per selected job; for each renewed job also its member (1 document/3 entries), and the request once where a job is renewed (1 document/2 entries). A re-queued job keeps accepted and partial work; a renewed job's new run takes none. The retirement that a renewed job's publication makes is reserved as well, where it retires a publication or writes another member that waits ("Mark old publications retired"). | 14,285 jobs when none is renewed; 9,999 when all are (index entries first). | Browser `too-large`; no job is queued and no cohort or receipt is committed. |
 | One job retry | (c) `OwnerRetry.one`: the job and receipt plus all kept window and kept-chunk rows (1 document/1 entry each). | 24,998 window and chunk rows (documents first), e.g. 12,499 windows with one chunk each, or 1,470 with 16 each. | REST 413 or browser `too-large`. |
 | Revoke every session | (c) `Accounts.revokeSessions` and `AccountWrites.effects`: 2 documents/4 entries per session (deletion plus epoch advance). | 12,500 browser sessions (documents first) for revocation alone, fewer alongside other writes in the same unit. | Account REST 413 `too-large`; the operation does not take effect. |
 | Revoke every token | (a) `Accounts.revokeTokens` under `OwnerTokens.Gated`: no writes; current owner eligibility gates each token. | No size ceiling for this operation. | No size refusal. |
 | Delete group | (c) at the port: `MongoOwnerMutations.Owning.deleted` removes members (1 document/3 entries each) and writes group deletion, marker, epoch and receipt (4 documents/5 entries). (b) `Sharing.clearDeleted` removes up to 500 retained invitations per unit on the durable marker after they are already hidden. | 24,996 members at the port (documents first). Browser rules admit at most 199 members: fewer than 100 at invite creation and at most 100 more open invitations. | Beyond the port ceiling, browser `too-large`; invitation history does not count towards it. |
 | Shared start installation | (c) `LifecyclePorts.install` and shared `Accounts.install`: see cost below. | E.g. 8,331 newly declared users on an empty store; 25,000 configured token row changes alone; 12,500 swept sessions alone (documents first). | `stage=migrate code=unit-too-large` (no account data); startup ends. |
 | Queue repair at start | (b) `QueueStart.repair`: up to 500 job keys and 4,096 deleted window/chunk rows plus a cleanup list per unit, smaller under scaled bounds. Restarts traverse again, skipping already repaired jobs. | No archive-wide size ceiling. | A later start can resume after interruption. |
-| Sweep expired enrollments | (c) Shared `ImperativeRows.deleteExpiredEnrollments`: one document/four entries per expired row, in the same unit as every request that runs the sweep: a valid signup, enrollment inspect and redeem, and the directory-scoped administration (the lists of users and of enrollments, approve, reject, enable or disable, reset, invite, revoke an enrollment). | 25,000 expired rows when sweeping alone (both limits); less when the request also writes. The store holds at most one enrollment a username, only an administrator creates one, and each of these requests sweeps what has expired, so the limit is met only when more than that many invitations expire between two of them. | Account REST 413 `too-large`; no sweep prefix commits, so repeating the request does not clear the backlog: that needs an authorized offline clean-up of the expired rows. The seven boundary cases do not cover this sweep at scaled limits. |
+| Sweep expired enrollments | (c) Shared `ImperativeRows.deleteExpiredEnrollments`: one document/four entries per expired row, in the same unit as every request that runs the sweep: a valid signup, enrollment inspect and redeem, and the directory-scoped administration (the lists of users and of enrollments, approve, reject, enable or disable, reset, invite, revoke an enrollment). | 25,000 expired rows when sweeping alone (both limits); less when the request also writes. The store holds at most one enrollment a username, only an administrator creates one, and each of these requests sweeps what has expired, so the limit is met only when more than that many invitations expire between two of them. | Account REST 413 `too-large`; no sweep prefix commits, so repeating the request does not clear the backlog: that needs an authorized offline clean-up of the expired rows. The nine boundary cases do not cover this sweep at scaled limits. |
 | Purge one session | (b) `PurgedSources.mark`: the source's tombstone, the cleanup marker and the security epoch (three documents), and, where there are such, the published scope, the ingest's ownership document and the open upload attempt ended `Aborted` (one each, three more), so at most six documents, and the receipt of the owner's request is the seventh; the unit's admission counts those six; `PurgedSources.step` removes dependent rows with the cursor retained until they are gone. | No archive-wide size ceiling. | Logical purge takes effect first; maintenance resumes erasure. |
 
 These are size budgets, not timing guarantees. MongoDB's unit budget is 25,000 documents and 100,000 index entries;
@@ -1800,7 +1830,8 @@ That's at most 4,597 documents and 6,597 entries per batch, regardless of archiv
 as needed. It writes no source, revision or publication. `reseedClaimOrder` is a separate operator command, not startup.
 
 A refusal aborts the transaction including its receipt; no earlier owner mutation unit exists. A rebuild with an
-oversized member retirement is refused before it changes the target epoch, the jobs or either receipt. If a worker
+oversized member retirement is refused before it changes the target epoch, the jobs or either receipt, and a mass
+retry with one before it queues a job or writes its cohort or its receipt. If a worker
 with smaller limits takes a previously accepted claim, its check refuses before writing a staged marker. Physical
 cleanup begins only after the atomic switch. REST `too-large` is HTTP 413 with detail
 `the request changes more than the store takes in one unit of work`. The browser socket sends a request-correlated
@@ -2630,7 +2661,8 @@ each concern in a file of its own (`MongoContentHooks`, `MongoJobHooks`, `MongoP
 of the archive it needs (`StorePart`) and is a case of this backend when `MongoAdapter.parts` holds them. The parts
 are those that the concerns state, each in the file of its hooks: Content, Find and Context
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
-(`MongoSearchHooks.parts`), Uploads and Raw (`MongoFileHooks.parts`) and Accounts. The legs use the same assertions as the other stores. Remaining parts
+(`MongoSearchHooks.parts`), Uploads and Raw (`MongoFileHooks.parts`), Accounts, and a cohort at its owner's
+unchanged target epoch, which is the owner's mass retry (`UnchangedEpochCohort`). The legs use the same assertions as the other stores. Remaining parts
 include the archive index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
 (`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
 last phase is no case of this store, which has none
@@ -2658,13 +2690,13 @@ is several cases.
 
 | Contract | ClickHouse | MongoDB | Registrations that wait on MongoDB, by the part they wait for |
 |---|---|---|---|
-| `AccessEpochsContract` | 3 | 13 | none |
+| `AccessEpochsContract` | 3 | 17 | none |
 | `ActivityClaimOrderContract` | 14 | 18 | none |
 | `ActivityContract` | 20 | 20 | none |
 | `AnnotationAttemptsContract` | 5 | 6 | none |
-| `AnnotationContinuationContract` | 12+12 | 14+14 | none |
+| `AnnotationContinuationContract` | 12+12 | 15+15 | none |
 | `ArchiveContract` | 10 | 10 | none |
-| `ArchiveLifecycleContract` | 7 | 17 | none |
+| `ArchiveLifecycleContract` | 7 | 19 | none |
 | `ClaimOrderColumnsContract` | 2+2 | 8+8 | none |
 | `ClaimOrderLaneContract` | 3 | 4 | none |
 | `ClaimOrderLargeContinuationContract` | 1 | 1 | none |
@@ -2672,11 +2704,11 @@ is several cases.
 | `ClaimOrderQueueContract` | 5 | 7 | none |
 | `ClaimOrderReplayContract` | 1 | 4 | none |
 | `ClaimOrderRerunContract` | 3 | 5 | none |
-| `ClaimRuleContract` | 4 | 6 | none |
-| `CollectorProgressContract` | 2 | 2 | none |
-| `ExpressionHintsContract` | 8 | 11 | none |
+| `ClaimRuleContract` | 4 | 7 | none |
+| `CollectorProgressContract` | 2 | 3 | none |
+| `ExpressionHintsContract` | 8 | 12 | none |
 | `IndexCheckpointsContract` | 7 | 8 | 2: SecondSpace 2 |
-| `JobHoldsContract` | 31 | 34 | none |
+| `JobHoldsContract` | 31 | 35 | none |
 | `MessageContextContract` | 13 | 15 | none |
 | `ProviderBackoffContract` | 8 | 8 | none |
 | `ProviderCoolDownContract` | 9 | 9 | none |
@@ -2686,7 +2718,7 @@ is several cases.
 | `SearchIndexContract` | 26 | 43 | 5: Archive 1, StoredForm 4 |
 | `SessionMessageSearchContract` | 12 | 15 | none |
 | `SessionReadsBoundaryContract` | 2 | 2 | none |
-| `SessionReadsContract` | 22 | 33 | none |
+| `SessionReadsContract` | 22 | 34 | none |
 | `StorageMaintenanceContract` | 3 | 12 | 6: Archive 1, PartRetirement 2, StoredForm 4 (includes overlapping parts; one also needs the last phase) |
 | `StoreFailureContract` | 21 | 26 | 6: PartRetirement 6 |
 | `TransientRecordContract` | 24 | 25 | none |
@@ -2695,10 +2727,10 @@ is several cases.
 
 | `CredentialsContract` | — | 13 | none |
 | `IndexingReadPolicyContract` | — | 1 | 1: Archive |
-| `OwnerMutationsContract` | — | 20 | none |
-| `OwnerOperationBoundContract` | — | 7 | none |
+| `OwnerMutationsContract` | — | 30 | 3: SecondSpace 3 |
+| `OwnerOperationBoundContract` | — | 9 | none |
 | `OwnerProfileContract` | — | 6 | none (includes one MongoDB profile-switch case) |
-| `RebuildRetirementContract` | — | 1 | none |
+| `RebuildRetirementContract` | — | 4 | none |
 | `RunAuthorizationContract` | — | 9 | none |
 
 | Suite of the MongoDB storage alone | Cases |
@@ -2720,6 +2752,7 @@ is several cases.
 | `MongoJobsTest` | 24 |
 | `MongoKeysTest` | 5 |
 | `MongoLedgerTest` | 14 |
+| `MongoMassRetryTest` | 17 |
 | `MongoOwnerAttemptTest` | 2 |
 | `MongoOwnerRebuildCleanupTest` | 2 |
 | `MongoPublicationCostsTest` | 4 |
@@ -2737,8 +2770,8 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 76 suites and 882 cases with the parts Accounts, Uploads and Raw on: 38 suites that are
-legs of contracts with 548 cases, and 38 suites of the storage with 334 (five of these, `MongoIndexingReadPolicyTest`,
+The MongoDB lane registers 77 suites and 927 cases with the parts Accounts, Uploads, Raw and UnchangedEpochCohort on: 38 suites that are
+legs of contracts with 571 cases, and 39 suites of the storage with 356 (five of these, `MongoIndexingReadPolicyTest`,
 `MongoOwnerOperationBoundTest`, `MongoOwnerProfilesTest`, `MongoRebuildRetirementTest` and `MongoRunAuthorizationTest`,
 are counted with their contracts above). Counted from the JUnit XML of a
 run that the gate passed. The cases that still wait depend on parts this store lacks:
@@ -2750,6 +2783,12 @@ run that the gate passed. The cases that still wait depend on parts this store l
   discarded-embedding-parts cases also wait on this phase, independently of Accounts.
 - StoredForm: the per-owner vector ranking case of `SearchIndexContract`; the two purge/erasure cases of
   `StorageMaintenanceContract` (SV.R20 and N4); and its SV.R17 purge-before-maintenance case, which also needs Archive.
+- SecondSpace, of the owner's mass retry: three cases of `OwnerMutationsContract`, each of which needs a second
+  embedding space beside the mass retry's part (`UnchangedEpochCohort`, which this store has): that a mass retry
+  writes nothing but its selection, with a failed job of another profile among what it leaves (K9, MR.R1), and
+  the whole order of the refusals of its apply (MR.R12), both of which `MongoMassRetryTest` holds with that one
+  state planted; and the apply of a plan made before a start under another embedding space moved the owner's
+  target (MR.R12, MR.R16), a state that does not arise on this store, whose start retargets nobody.
 
 Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except
 `RawStoreContract` and `UploadStoreContract`. Counts come from the JUnit XML for the MongoDB lane;

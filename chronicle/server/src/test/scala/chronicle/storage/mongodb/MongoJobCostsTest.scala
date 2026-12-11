@@ -23,6 +23,8 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
   /** The owners that a claim asks: every user with its target, each collection read whole, or one owner's two documents. */
   private val preference = "ponygirls_indexing_preferences query"
   private val marker = "ch_purged_sources query"
+  /** The read that asks whether an unfinished job in its run is a cohort member at its owner's target (Rebuilds.currentMember). */
+  private val member = "ch_rebuild_members query"
   private val everyOwner = List(targets, users) ++ List.fill(Fixtures.config().users.size)(preference) :+ marker
   private val oneOwner = List(users, targets, preference, marker)
   private val today = "IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"
@@ -81,8 +83,10 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       val judging = oneOwner ++ List(jobs, sources, jobs)
       assertEquals(superseding.map(_.named).toList, judging ++ judging ++ written ++ List(revisions) ++ oneOwner ++ poll ++ List(sources) ++ written)
       assertEquals((claim.jobId, jobOf(storage, queued.job).error), (next.job, Some(Jobs.supersededRevision)))
-      // The layout, the count that is admitted, the jobs read whole, the two updates.
-      cost("reseedClaimOrder", List("ch_layout query", marker, "ch_jobs aggregate", jobs, targets, "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
+      // The layout, the count that is admitted, the jobs read whole, their owners' targets, for each job of its
+      // owner's target profile whether it is a cohort member there, by the members' index of job and run, the two updates.
+      val reseeded = cost("reseedClaimOrder", List("ch_layout query", marker, "ch_jobs aggregate", jobs, targets, member, "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
+      assertEquals((reseeded(5).plan, reseeded(5).keys, reseeded(5).answered), (Some("IXSCAN { job: 1, run: 1 }"), 0L, 0L))
     } finally log.close()
   }}
 

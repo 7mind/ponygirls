@@ -18,6 +18,7 @@ function messages(generationId: string | null): JsonObject { return { Messages: 
 function getMessages(generationId: string | null, sessionId: string): JsonObject { return { GetMessages: { sessionId, offset: 0, limit: 20, view: { revision: 4, generationId } } }; }
 const getSession = (sessionId: string): JsonObject => ({ GetSession: { sessionId, view: NO_GENERATION_VIEW } });
 const retryFailed = (targetProfile: string): JsonObject => ({ RetryFailed: { result: { requestId: REQUEST_ID, targetProfile, retried: '1', counts: RETRY_COUNTS } } });
+const massRetried = (targetProfile: string): JsonObject => ({ MassRetried: { result: { requestId: REQUEST_ID, targetProfile, counts: { requeued: '1', renewed: '0', renewedWindows: '0', renewedWithoutWindowCount: '0', retry: RETRY_COUNTS } } } });
 
 function check(request: JsonObject, response: JsonObject): void { validateResponse(decodeOperation(request), decodeWire('Result', response), REQUEST_ID); }
 function assertProtocolError(request: JsonObject, response: JsonObject): void {
@@ -30,6 +31,7 @@ const ACCEPTED: readonly { name: string; request: JsonObject; response: JsonObje
   { name: 'nullable generation absent on both sides', request: getMessages(null, SESSION.toUpperCase()), response: messages(null) },
   { name: 'context session UUID in another case', request: { ReadMessageContext: { sessionId: SESSION.toUpperCase(), view: NO_GENERATION_VIEW, anchor: { messageId: 'MessageCase', start: 0, end: 4 }, beforeBytes: 0, afterBytes: 0 } }, response: { MessageContext: { result: { sessionId: SESSION, view: NO_GENERATION_VIEW, anchor: { messageId: 'MessageCase', messagePosition: 0, start: 0, end: 4 }, excerpts: [{ source: { messageId: 'MessageCase', messagePosition: 0, start: 0, end: 4 }, role: 'user', text: 'case' }], previous: null, next: null } } } },
   { name: 'receipt entity UUID in another case', request: { RevokeToken: { tokenId: OTHER_ID.toUpperCase() } }, response: { Mutation: { receipt: { requestId: REQUEST_ID, operation: 'RevokeToken', entityId: OTHER_ID } } } },
+  { name: 'a mass retry of the requested target profile', request: { ApplyMassRetry: { targetProfile: 'a'.repeat(64), selectionHash: 'b'.repeat(64), confirm: true } }, response: massRetried('a'.repeat(64)) },
 ];
 const REJECTED: readonly { name: string; request: JsonObject; response: JsonObject }[] = [
   { name: 'genuinely different session UUID', request: getSession(DIFFERENT), response: { Session: { result: { session: session(null), chunks: [] } } } },
@@ -37,6 +39,7 @@ const REJECTED: readonly { name: string; request: JsonObject; response: JsonObje
   { name: 'null generation answered with a UUID', request: getMessages(null, SESSION), response: messages(GENERATION) },
   { name: 'UUID generation answered with null', request: getMessages(GENERATION, SESSION), response: messages(null) },
   { name: 'target profile compared case-sensitively', request: { ApplyRetryFailed: { targetProfile: 'a'.repeat(64), selectionHash: 'b'.repeat(64), confirm: true } }, response: retryFailed('A'.repeat(64)) },
+  { name: 'target profile of a mass retry compared case-sensitively', request: { ApplyMassRetry: { targetProfile: 'a'.repeat(64), selectionHash: 'b'.repeat(64), confirm: true } }, response: massRetried('A'.repeat(64)) },
 ];
 
 test('sameUuid compares strings case-insensitively and never equates non-strings', () => {

@@ -163,6 +163,8 @@ root adt Operation {
   data ActivityClaimOrderJobs { query: ActivityClaimOrderJobsQuery }
   data ScopedSearch { query: SearchQuery scope: SearchScope }
   data ScopedFacets { filter: SearchFilter scope: SearchScope }
+  data PreviewMassRetry {}
+  data ApplyMassRetry { targetProfile: str selectionHash: str confirm: bit }
 }
 
 root data ClientEnvelope { requestId: uid operation: Operation }
@@ -206,6 +208,8 @@ root adt Result {
   data McpTestRun { result: McpTestSnapshot }
   data ActivityClaimOrderSummary { result: ActivityClaimOrderSummaryResult }
   data ActivityClaimOrderJobs { result: ActivityClaimOrderJobsResult }
+  data MassRetryPreview { result: MassRetryPlan }
+  data MassRetried { result: MassRetryResult }
 }
 
 root data ServerEnvelope { requestId: uid result: Result }
@@ -470,3 +474,9 @@ enum ArchiveMatchKind { Literal Semantic }
 data ArchiveSourceMatch { view: ContentView span: Span kind: ArchiveMatchKind operand: str summary: opt[str] }
 data ArchiveSearchEvidence { sessionId: uid matches: lst[ArchiveSourceMatch] }
 data ArchiveSearchResult { page: ArchiveResult evidence: lst[ArchiveSearchEvidence] }
+
+data MassRetryCounts { requeued: i64 renewed: i64 renewedWindows: i64 renewedWithoutWindowCount: i64 retry: RetryFailedCounts }
+
+data MassRetryPlan { targetProfile: str selectionHash: str counts: MassRetryCounts }
+
+data MassRetryResult { requestId: uid targetProfile: str counts: MassRetryCounts }
