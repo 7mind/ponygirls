@@ -36,6 +36,7 @@ private[manure] object StoreCollection:
   private final case class PassPrivilege(missing: List[String]) extends RuntimeException
   private final case class SettlementPrivilege(missing: List[String]) extends RuntimeException
   private final class SettlementUnfinished extends RuntimeException
+  private final class RestartRequired extends RuntimeException
   private final class GuardLost extends RuntimeException
 
   private val UnnamedFileAge = 7.days
@@ -53,6 +54,7 @@ private[manure] object StoreCollection:
     case refusal: SettlementPrivilege =>
       ("collection-settle-not-permitted",s"unfinished collection may remain; grant ${refusal.missing.mkString(", ")} and start again")
     case _: SettlementUnfinished => ("collection-settle-unfinished","unfinished collection deletes; wait for them to end and start again")
+    case _: RestartRequired => ("collection-restart-required","an earlier pass may still submit deletes; collection needs a fresh payload writer lease")
     case _: GuardLost => ("collection-guard-lost","the collection pass lost the payload writer lease")
     case DomainError(ClickHousePayloadLease.Busy,_) => (ClickHousePayloadLease.Busy,"the ClickHouse payload writer lease is held")
     case refusal: CollectionConfiguration => ("config",refusal.text)
@@ -80,7 +82,7 @@ private[manure] object StoreCollection:
     new StoreCollection(noticeLoss(lease)(for
       found <- engine.read(view => (storedTables(view),lease.passMark(view).nonEmpty))
       (tables,marked) = found
-      _ <- IO.whenA(marked)(settle(engine,lease,tables,clear = true))
+      _ <- IO.raiseWhen(marked)(new RestartRequired)
       _ <- checkPassGrants(engineConfig(config,endpoint),tables)
       report <- storedPass(engine,lease,tables)
     yield report))
@@ -103,9 +105,12 @@ private[manure] object StoreCollection:
 
   private def settle(engine: ClickHouseEngine,lease: ClickHousePayloadLease,tables: List[StagedTable],clear: Boolean): IO[Unit] =
     engine.read(lease.passMark).flatMap { mark =>
+      // An unacknowledged submission may register after an empty check. Only a different guard makes it inert.
+      val sameHolder = mark.exists(_.body == lease.guard.holder)
       // A server can hide a retired vector table from the catalog. Its absence is not evidence that a delete ended.
       val unseen = mark.toList.flatMap(_.columns.a1).filterNot(name => tables.exists(_.name == name))
-      IO.raiseWhen(unseen.nonEmpty)(SettlementPrivilege(unseen.map(name => s"SHOW TABLES ON $name"))) *>
+      IO.raiseWhen(sameHolder)(new RestartRequired) *>
+        IO.raiseWhen(unseen.nonEmpty)(SettlementPrivilege(unseen.map(name => s"SHOW TABLES ON $name"))) *>
         engine.settleDeletes(tables).attempt.flatMap {
           case Right(true) => if clear then lease.restorePass(None) else engine.read(lease.check)
           case Right(false) => IO.raiseError(new SettlementUnfinished)

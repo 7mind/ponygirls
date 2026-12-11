@@ -371,7 +371,7 @@ For either payload placement, the serving process runs one pass ten minutes afte
 each pass ends. The floor update uses the serving engine's writer queue, alongside metadata, sweeper and indexing
 writes. Removal holds neither that queue nor the artifact gate. See the `manure collection` line on standard
 error for the slot and stage floors, conflicts, removed counts and `ended`/`unfinished` mutations. Partial or
-failed passes wait until the next interval; serving continues. After a ClickHouse restart, the first writer still
+failed passes wait until the next interval unless a store-backed pass needs a fresh lease (below); serving continues. After a ClickHouse restart, the first writer still
 registered with the old server can get `store-unavailable`; if that writer was the collector, it logs the
 failure and waits for the next interval. Shutdown drains an in-flight pass before releasing the engine and root
 claim. There is no single pass deadline: the ten-minute `deleteWait` cutoff applies to **each** mutation wait,
@@ -418,17 +418,22 @@ An in-flight rewrite may already have passed the check; the new holder settles u
 control, index and payload tables before serving. A successful settle clears the mark. On `collection-settle-unfinished`,
 wait for deletes to finish and start again (the settle has one ten-minute cutoff, besides statement time).
 If the identity lacks `SELECT ON system.mutations` or visibility of any target, it can serve only when there
-is no mark. With a mark, `collection-settle-not-permitted` names the missing privileges. Make the marked
-inventory visible (including retired vector tables), then start with the needed privileges to settle and clear
-the mark before restarting with a restricted identity.
+is no mark. With a mark, `collection-settle-not-permitted` names the missing privileges. Settlement checks both
+current and marked targets, including retired vector names; a dropped table does not need to be recreated if
+its absence is visible. Start with the needed privileges to settle and clear the mark before restarting with a
+restricted identity.
+
+If a pass leaves the mark, the same holder reports `collection-restart-required` and sends no more deletes.
+An unacknowledged delete can register after an empty mutation check and still act under the original holder's
+guard. Restart so a fresh holder can settle: any older delete registering after that settle is inert.
 
 Stop old binaries before upgrading. The first store-backed start upgrades the Manure layout from 1 to 2 in
 its lease acquisition unit, preserving the store identity. Older builds refuse layout 2; downgrading the
 binary or using filesystem placement is not supported on that store. Filesystem stores keep layout 1.
 With `files: store`, run `collect-store` only after the serving process has released its lease (or the lease has
 expired after a crash). It refuses a held lease, an empty or unlaid store, a wrong placement, a non-current
-layout and an unfinished import. It claims only the lease of an existing store and settles before collecting;
-it makes no table and chooses no placement. Use the serving schedule for online collection.
+layout and an unfinished import. It claims only the lease of an existing store, settles before collecting, and
+checks the staged tables read-only before recording a new pass mark. It makes no table and chooses no placement. Use the serving schedule for online collection.
 
 The guard and settlement fence deletes, not late receipt publication. Safety assumes one compatible layout
 and collection configuration on the store, a server clock that does not jump forward enough to bypass the age

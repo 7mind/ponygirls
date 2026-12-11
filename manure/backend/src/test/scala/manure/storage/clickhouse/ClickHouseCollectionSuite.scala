@@ -356,6 +356,122 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
+  test("a lost delete submission can register after an empty check; the same holder cannot clear its mark") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val user = db.name + "_writer"
+      val restricted = Resource.make(sql(db,s"CREATE USER $user HOST LOCAL"))(_ => sql(db,s"DROP USER $user"))
+      restricted.use { _ => proxy(db).use { remote =>
+        val held = new Held
+        for
+          settings <- configuration(deployment,db.endpoint,true)
+          cfg <- config(settings)
+          _ <- sql(db,s"GRANT SELECT, INSERT, CREATE TABLE ON ${db.name}.* TO $user")
+          _ <- sql(db,s"GRANT TABLE ENGINE ON Join, TABLE ENGINE ON MergeTree TO $user")
+          denied <- configuration(deployment,db.endpoint.copy(user=user,passwordFile=None),true).flatMap(config)
+          now <- stamp(db)
+          clock <- IO(new AtomicLong(now))
+          _ <- clocked(db,cfg,db.endpoint,clock,None).use(s => layout(s,cfg).use(_ => seed(s)))
+          _ <- IO(clock.set(now + 1.hour.toMillis))
+          _ <- clocked(db,cfg,db.endpoint.copy(uri=remote.uri),clock,None).use { holder =>
+            val pass = StoreCollection.stored(holder,cfg).once
+            (for
+              _ <- IO(remote.arm(deleting,Fault.Hold(held)))
+              failed <- pass.attempt
+              _ <- await(held.arrived)
+              empty <- holder.engine.settleDeletes(Nil)
+              later <- pass.attempt
+              _ <- IO {
+                assert(failed.swap.toOption.flatMap(Engines.storeCode).contains("store-unavailable"),failed)
+                assert(empty)
+                val line = Main.failureLine(later.swap.toOption.get)._2
+                assert(line.contains("code=collection-restart-required"),line)
+              }
+              response <- IO.blocking(held.release())
+              registered <- mutations(db)
+              _ <- IO {
+                assert(response.startsWith("HTTP/1.1 200"),response)
+                assertEquals(registered,1L)
+                assertEquals(remote.calls.count(deleting),1)
+              }
+              _ <- expire(owned)
+              refused <- Main.resources(denied).use(_ => IO.unit).attempt
+              _ <- IO {
+                val line = Main.failureLine(refused.swap.toOption.get)._2
+                assert(line.contains("code=collection-settle-not-permitted"),line)
+              }
+              _ <- Main.resources(cfg).use(_ => IO.unit)
+              _ <- Main.resources(denied).use(_ => IO.unit)
+            yield ()).guarantee(IO(held.abandon()))
+          }
+        yield ()
+      }}
+    }.unsafeRunSync()
+  }
+
+  test("standalone collection refuses absent and incompatible staged tables without writing collection rows") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val parked = "retrieval_parked"
+      def control = IO.blocking {
+        db.rows(s"SELECT toJSONString(tuple(*)) AS row FROM control WHERE kind NOT IN ('commit','${ClickHousePayloadLease.Kind}') " +
+          "ORDER BY seq, kind, key").map(_.text("row"))
+      }
+      def verify(settings: Settings): IO[Unit] = for
+        before <- control
+        result <- command(settings)
+        after <- control
+        _ <- IO {
+          assert(result._1 == ExitCode.Error,result)
+          assertEquals(after,before)
+        }
+      yield ()
+      for
+        settings <- configuration(deployment,db.endpoint,true)
+        cfg <- config(settings)
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        _ <- sql(db,s"DROP TABLE $parked SYNC")
+        _ <- verify(settings)
+        _ <- sql(db,s"CREATE TABLE $parked (value String) ENGINE = MergeTree ORDER BY value")
+        _ <- verify(settings)
+      yield ()
+    }.unsafeRunSync()
+  }
+
+  test("a visible successor settles a pass that marked a retired vector table which was dropped") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val dimensions = 119
+      val retired = StagedTable(s"retrieval_vectors_$dimensions",List(StagedColumn.Vector("embedding",dimensions)))
+      val user = db.name + "_writer"
+      val restricted = Resource.make(sql(db,s"CREATE USER $user HOST LOCAL"))(_ => sql(db,s"DROP USER $user"))
+      restricted.use { _ => for
+        settings <- configuration(deployment,db.endpoint,true)
+        cfg <- config(settings)
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        _ <- sql(db,retired.create)
+        _ <- ClickHouseLeg.engine(db).flatMap(ClickHousePayloadSession.resource).use { holder =>
+          // Equivalent to a crash after arming a pass but before any deletion. No delete is needed on the empty table.
+          holder.lease.beginPass(List(retired.name)).void
+        }
+        _ <- List("control","incarnation",Chunks,"retrieval_parked",ByteTable).traverse_ { name =>
+          sql(db,s"GRANT SELECT, INSERT, CREATE TABLE ON ${db.name}.$name TO $user")
+        }
+        _ <- sql(db,s"GRANT TABLE ENGINE ON Join, TABLE ENGINE ON MergeTree TO $user")
+        _ <- sql(db,s"GRANT SELECT ON system.mutations TO $user")
+        hidden <- configuration(deployment,db.endpoint.copy(user=user,passwordFile=None),true).flatMap(config)
+        denied <- Main.resources(hidden).use(_ => IO.unit).attempt
+        _ <- IO {
+          val line = Main.failureLine(denied.swap.toOption.get)._2
+          assert(line.contains("code=collection-settle-not-permitted") && line.contains(retired.name),line)
+        }
+        _ <- sql(db,s"DROP TABLE ${retired.name} SYNC")
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        _ <- Main.resources(hidden).use(_ => IO.unit)
+      yield () }
+    }.unsafeRunSync()
+  }
+
   test("after an interrupted pass a successor without visibility refuses, and one with visibility settles before serving") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
