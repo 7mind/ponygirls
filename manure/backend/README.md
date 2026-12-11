@@ -411,15 +411,16 @@ the engine subtracts that horizon plus the larger of that horizon and the contro
 bound. The stage floor is shared, so the same seven-day minimum applies to unnamed search-index rows here;
 the ten-minute control horizon is unchanged. The collector does not lock out local uploads.
 
-Each pass runs under the ClickHouse payload writer lease. A durable mark written under the lease precedes the deletes,
-and each delete carries the holder's unique ID, checked by the server where it rewrites a part. Loss of the
+Each pass runs under the ClickHouse payload writer lease. A durable mark records the pass's table inventory
+before it sends deletes, and each delete carries the holder's unique ID, checked by the server where it rewrites a part. Loss of the
 lease stops further deletes, reports `code=collection-guard-lost` and stops serving as on a failed heartbeat.
 An in-flight rewrite may already have passed the check; the new holder settles unfinished deletes across the
 control, index and payload tables before serving. A successful settle clears the mark. On `collection-settle-unfinished`,
 wait for deletes to finish and start again (the settle has one ten-minute cutoff, besides statement time).
 If the identity lacks `SELECT ON system.mutations` or visibility of any target, it can serve only when there
-is no mark. With a mark, `collection-settle-not-permitted` names the missing privileges; start with an identity
-that has them, or use one to settle and clear the mark before restarting with restricted privileges.
+is no mark. With a mark, `collection-settle-not-permitted` names the missing privileges. Make the marked
+inventory visible (including retired vector tables), then start with the needed privileges to settle and clear
+the mark before restarting with a restricted identity.
 
 Stop old binaries before upgrading. The first store-backed start upgrades the Manure layout from 1 to 2 in
 its lease acquisition unit, preserving the store identity. Older builds refuse layout 2; downgrading the

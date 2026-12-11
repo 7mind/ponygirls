@@ -18,11 +18,10 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger,ClickHouseRetrie
   *
   *  - '''`observe`''' is that port's, and this port remembers what it found of the receipt: its plan's hash and its
   *    status, or that the store had none.
-  *  - '''`migrate`''' is that port's (the engine's tables, then the layout's row and the store's number in one
-  *    unit), and then the staged tables of the index (`engine.createTables` with them: several statements, each
-  *    repeatable). The index's tables are made only in a store of this layout: a store that the layout's unit
-  *    refuses gets none, and a call that failed between the two leaves a store that is laid out and whose next
-  *    `migrate`, which every start makes, makes them. Made again it writes nothing and takes no slot.
+  *  - '''`migrate`''' lays out the filesystem store through that port. The store-backed writer already laid out
+  *    or upgraded its store in the lease acquisition unit; here it checks that layout under the lease. Only then
+  *    does it make the index's staged tables (and the payload table for store-backed files). Each statement is
+  *    repeatable: an interrupted start can leave a laid-out store whose next `migrate` makes the missing tables.
   *  - '''`initialize`''' is that port's unit, the same code ([[ClickHouseRootBinding.unit]]), with three things
   *    more in it when `work` has returned, as the port says ("`work` runs first ... then the store prepares what
   *    the search index and the accounts need of it"). They run inside the entry of the root lease in which `work`
@@ -38,7 +37,8 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger,ClickHouseRetrie
   *    a store whose rows this build wrote each is one read, and nothing but the mark is written. When the unit has
   *    committed, the fence is given what the start accepted: that receipt's row; and the binding's row as `work`
   *    last saw it, read or adopted, where `work` asked for the binding at all (a start in a mode that enforces none
-  *    does not, and has none compared).
+  *    does not, and has none compared). With store-backed files, the holder settles earlier collection deletes
+  *    before returning from initialization.
   *  - '''The unit holds its caller''' (`engine.writeHolding`), where that port's own lets a cancelled caller go
   *    (`engine.write`). A start that is cancelled while its unit runs is let go only when the unit has been
   *    answered: when its block is committed and read back, when the unit has failed, or, for a commit in doubt, at
