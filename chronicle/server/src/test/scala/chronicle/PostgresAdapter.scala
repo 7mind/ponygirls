@@ -21,6 +21,19 @@ object SpaceForm {
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
 object PostgresAdapter extends StoreAdapter {
+  // Pieces-sweep race and cost probes, only on the owned preparation fixture's database.
+  private[chronicle] def sweepBlocks(db: Database,pid: Int): Boolean = db.transaction(c =>
+    Sql.one(c,"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))",pid)(_.getBoolean(1)).get)
+
+  private[chronicle] def seedSweepReceipts(db: Database,receipt: PiecesPreparationJournal.Key,count: Int): Unit = db.transaction { c =>
+    Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation
+      SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(a)||jsonb_build_object('candidate',gen_random_uuid()))).*
+      FROM ch_pieces_preparation a CROSS JOIN generate_series(1,?) WHERE a.session_id=? AND a.candidate=? AND a.remaining_epoch IS NOT NULL""",
+      count,receipt.session,receipt.candidate)==count,"internal","sweep measurement receipts not seeded")
+    Sql.exec(c,"ANALYZE ch_pieces_preparation")
+    ()
+  }
+
   /** The variable in which a runner names the JDBC URL of the database it owns. */
   private val runnerDatabase = "CHRONICLE_TEST_JDBC"
   /** How a runner shows which databases are its own, in the form of the ClickHouse fixture's interlock

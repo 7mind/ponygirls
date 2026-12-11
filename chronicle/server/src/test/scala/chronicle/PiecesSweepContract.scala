@@ -1,0 +1,399 @@
+package chronicle
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import java.util.UUID
+import scala.concurrent.duration.*
+import ponygirls.retrieval.*
+
+private[chronicle] object PiecesSweepContract {
+  trait Store {
+    def preparation: PiecesPreparationContract.Fixture
+    def maintenance: StorageMaintenance
+    def sweepOnly: Unit
+    def logs: List[String]
+    def purge(id: UUID): Unit
+    def storedRows: Option[(Int,Int)]
+    def backlog(namespace: PiecesCollection.Namespace): CollectionBacklog
+    def restartSweep(): Unit
+    def observeSweep[A](observe: String => Unit)(run: => A): A
+  }
+  trait Backend {
+    def use(config: Config,budget: Int)(work: Store => Unit): Unit
+  }
+}
+
+abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends munit.FunSuite {
+  import PiecesPreparationContract.{Fixture as PreparationFixture,Owner,claim,request,rows}
+  import PiecesPreparationJournal.*
+  import PiecesSweepContract.Store
+
+  override val munitTimeout=2.minutes
+  private val config=Fixtures.config()
+  private val publicationCount=PiecesPreparation.WorkingRows+23
+  private val manyTags=publicationCount
+  private val leaseVector=List(1.0,0.0,0.0)
+  private val examinationBudget=32
+  private val stopped=new RuntimeException("stop after checkpoint")
+  protected enum Stop {
+    case Draft, Leaf, Seal, Omission
+    def reached(a: Attempt): Boolean = this match {
+      case Draft => a.description.nonEmpty && a.stage.isEmpty
+      case Leaf => a.stage.nonEmpty && a.appended.next>0 && a.state==State.Preparing
+      case Seal => a.state==State.Sealed
+      case Omission => a.state==State.NotIndexable
+    }
+  }
+  private def history(f: PreparationFixture,key: Key): Vector[Attempt] = f.joined((j,_) => j.history(key))
+  protected def hold(f: PreparationFixture,c: Claim,supplied: ProblemRows,stop: Stop): Attempt = {
+    var seen=Option.empty[Attempt]
+    val failure=intercept[RuntimeException] {
+      f.afterCommit(() => history(f,Key(c.sessionId,f.staged(c))).lastOption.filter(stop.reached).foreach { a =>
+        seen=Some(a)
+        throw stopped
+      })(f.archive.publishProblems(c,supplied))
+    }
+    assert(failure eq stopped,s"a committed checkpoint should stop this publication; got $failure: ${Option(failure.getCause)}")
+    seen.get
+  }
+  private def pass(store: Store): Unit = store.maintenance.collectIndex.unsafeRunSync()
+  private def stale(f: PreparationFixture,a: Attempt): Unit = {
+    val refusal=intercept[RetrievalError] { f.joined { (_,index) =>
+      a.stage match {
+        case Some(token) => index.stageStatus(token)
+        case None => index.applyDescription(a.description.get)
+      }
+    }}
+    assertEquals(refusal.code,"stale-claim")
+  }
+  private def installed(f: PreparationFixture,key: Key): Unit = f.joined { (j,index) =>
+    val a=j.history(key).last
+    assertEquals(a.receipt,Some(Receipt.Installed(index.manifestHead(key.session.toString).get.pin)))
+    assert(index.stageStatus(a.stage.get).installed.nonEmpty)
+    val query=RetrievalQuery(SourceAdmission.Reader(Owner),"finding",RetrievalMode.Lexical,Vector.empty,false,0,10,
+      EpochSeconds.fromInstant(MemoryStore.start),None,Some(SourceIds.of(Set(key.session.toString))))
+    assert(index.search(query,None).hits.exists(_.id==key.session.toString))
+  }
+
+  for((stop,transition) <- List((Stop.Draft,"failed"),(Stop.Leaf,"fenced"),(Stop.Seal,"reclaimed")))
+    test(s"a $transition job leaves retired and reclaimed $stop work") { backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val id=f.archive.ingest(Owner,request(publicationCount,None,0)).sessionId
+      val c=claim(f,config)
+      val a=hold(f,c,rows(c,manyTags,leaseVector),stop)
+      val keepLife=f.readIndex((p,_) => p.incarnation(id.toString))
+      val before=store.storedRows
+      if(stop!=Stop.Draft) before.foreach(counts => assert(counts._1>0))
+      transition match {
+        case "failed" => f.archive.fail(c,"model-timeout",IndexingStage.Publication)
+        case "fenced" =>
+          f.archive.fail(c,"model-timeout",IndexingStage.Publication)
+          f.verifyOwners.mutate(Owner)(_.retryJob(c.jobId))
+          val retried=claim(f,config)
+          assertEquals(retried.runId,c.runId)
+          assertNotEquals(retried.fence,c.fence)
+        case "reclaimed" => f.expire(c); assertNotEquals(claim(f,config).fence,c.fence)
+      }
+      pass(store)
+      stale(f,a)
+      assertEquals(history(f,a.key).last.state,State.Abandoned)
+      assertEquals(f.readIndex((p,_) => p.incarnation(id.toString)),keepLife)
+      if(stop!=Stop.Draft) {
+        store.storedRows.foreach(counts => assertEquals(counts._1,0))
+        assert(store.logs.exists(_.matches("index collection: chronicle-pieces .*reclaimedParts=[1-9][0-9]* .*")))
+      }
+      assertEquals(store.backlog(PiecesCollection.Namespace.Pieces).items,0L)
+    }}
+
+  for(stop <- List(Stop.Draft,Stop.Leaf,Stop.Seal,Stop.Omission))
+    test(s"live $stop checkpoint survives maintenance and can switch") { backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val id=f.archive.ingest(Owner,request(publicationCount,None,0)).sessionId
+      val c=claim(f,config)
+      val supplied=rows(c,manyTags,leaseVector)
+      def inLimits(work: => Boolean): Boolean = if(stop==Stop.Omission) f.limitCount(0)(work) else work
+      var a=Option.empty[Attempt]
+      inLimits { a=Some(hold(f,c,supplied,stop)); true }
+      val before=a.get
+      pass(store)
+      assertEquals(history(f,before.key).last,before)
+      assert(!store.logs.exists(_.startsWith("pieces sweep:")))
+      assert(inLimits(f.archive.publishProblems(c,supplied)))
+      if(stop==Stop.Omission) {
+        assert(history(f,before.key).last.receipt.exists(_.isInstanceOf[Receipt.NotIndexed]))
+        assert(f.legacy(id,"finding").nonEmpty)
+      } else installed(f,before.key)
+      assertEquals(f.archive.session(Owner,id).view.generationId,Some(before.key.candidate))
+    }}
+
+  private enum Burst { case Tokens, Omissions }
+  private def distinctRows(c: Claim,n: Int): ProblemRows = rows(c,1,List(1.0,n.toDouble/AttemptsPerCandidate,0.0))
+  private def duplicates(f: PreparationFixture,c: Claim,kind: Burst,supplied: ProblemRows): Attempt = kind match {
+    case Burst.Tokens => hold(f,c,supplied,Stop.Seal)
+    case Burst.Omissions =>
+      var attempt=Option.empty[Attempt]
+      f.limitCount(0) { attempt=Some(hold(f,c,supplied,Stop.Omission)); true }
+      attempt.get
+  }
+  private def invalidate(f: PreparationFixture,c: Claim,kind: Burst): Claim = kind match {
+    case Burst.Tokens => f.archive.discardCheckpoints(c,IndexingStage.Embedding,0); c
+    case Burst.Omissions => f.indexing(false); f.indexing(true); claim(f,config)
+  }
+  for(kind <- Burst.values)
+    test(s"swept $kind do not fill the history and request numbers do not repeat") { backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      f.archive.ingest(Owner,request(2,None,0))
+      var c=claim(f,config)
+      val attempts=Vector.newBuilder[Attempt]
+      val firstRows=distinctRows(c,0)
+      for(n <- 0 until AttemptsPerCandidate+1) {
+        val a=duplicates(f,c,kind,if(n==0) firstRows else distinctRows(c,n))
+        attempts+=a
+        c=invalidate(f,c,kind)
+        pass(store)
+      }
+      val seen=attempts.result()
+      assertEquals(seen.map(_.key).distinct,Vector(seen.head.key))
+      assert(seen.zip(seen.tail).forall((a,b) => a.number<b.number && a.request!=b.request))
+      if(kind==Burst.Tokens) {
+        stale(f,seen.head)
+        assertEquals(store.backlog(PiecesCollection.Namespace.Pieces).items,0L)
+      }
+      assert(f.archive.publishProblems(c,if(kind==Burst.Tokens) firstRows else rows(c,1,leaseVector)))
+      val current=history(f,seen.head.key).last
+      assert(current.number>seen.last.number)
+      if(kind==Burst.Tokens) assertEquals(current.version,seen.head.version)
+      installed(f,seen.head.key)
+    }}
+
+  test("alternating content keeps both exact replacement tokens across collection") { backend.use(config,examinationBudget) { store =>
+    val f=store.preparation
+    f.archive.ingest(Owner,request(2,None,0))
+    val c=claim(f,config)
+    val a=distinctRows(c,1)
+    val b=distinctRows(c,2)
+    val seen=Vector(a,b,a,b).map { supplied =>
+      val attempt=hold(f,c,supplied,Stop.Seal)
+      f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+      pass(store)
+      stale(f,attempt)
+      assertEquals(store.backlog(PiecesCollection.Namespace.Pieces).items,0L)
+      attempt
+    }
+    assertEquals(seen(0).version,seen(2).version)
+    assertEquals(seen(1).version,seen(3).version)
+    assertNotEquals(seen(0).version,seen(1).version)
+    assert(f.archive.publishProblems(c,a))
+    assertEquals(history(f,seen.head.key).last.version,seen.head.version)
+    installed(f,seen.head.key)
+  }}
+
+  test("a burst without maintenance still refuses when every history slot is open") { backend.use(config,examinationBudget) { store =>
+    val f=store.preparation
+    f.archive.ingest(Owner,request(2,None,0))
+    var c=claim(f,config)
+    for(n <- 0 until AttemptsPerCandidate) {
+      duplicates(f,c,Burst.Tokens,distinctRows(c,n))
+      c=invalidate(f,c,Burst.Tokens)
+    }
+    val failure=intercept[StorageFailure](f.archive.publishProblems(c,rows(c,1,List(0.0,1.0,0.0))))
+    assertEquals(failure.failureClass,StorageFailureClass.UnitTooLarge)
+    assert(Option(failure.getCause).exists { case d: DomainError => d.detail.contains("history is full"); case _ => false })
+  }}
+
+  test("lease expiry alone leaves the same running attempt intact") { backend.use(config,examinationBudget) { store =>
+    val f=store.preparation
+    f.archive.ingest(Owner,request(2,None,0))
+    val c=claim(f,config)
+    val supplied=rows(c,1,leaseVector)
+    val a=hold(f,c,supplied,Stop.Seal)
+    val sealedStatus=f.joined((_,i) => i.stageStatus(a.stage.get))
+    f.expire(c)
+    pass(store)
+    assertEquals(history(f,a.key).last,a)
+    assertEquals(f.joined((_,i) => i.stageStatus(a.stage.get)),sealedStatus)
+    val newClaim=claim(f,config)
+    assertNotEquals(newClaim.fence,c.fence)
+    pass(store)
+    stale(f,a)
+    assert(f.archive.publishProblems(newClaim,supplied))
+    installed(f,a.key)
+  }}
+
+  test("an interrupted fill of the still-published generation resumes its checkpoint") { backend.use(config,examinationBudget) { store =>
+    val f=store.preparation
+    val id=f.archive.ingest(Owner,request(3,None,0)).sessionId
+    val c=claim(f,config)
+    assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,1,leaseVector))))
+    val key=Key(id,f.archive.session(Owner,id).view.generationId.get)
+    val hooks=new PiecesFillFixture.Hooks
+    hooks.committed=() => if(history(f,key).lastOption.exists(_.state==State.Sealed)) throw stopped
+    assert(intercept[RuntimeException](f.withFill(hooks)(f.fill(id,RetrievalUnit.MaxManifestPieces))) eq stopped)
+    val a=history(f,key).last
+    assertEquals(a.binding.origin,Origin.PublishedFill)
+    pass(store)
+    assertEquals(history(f,key).last,a)
+    assertEquals(f.fill(id,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Installed)
+    assertEquals(history(f,key).last.copy(receipt=None),a)
+    installed(f,key)
+  }}
+
+  test("purge has already invalidated a detached stage; the sweep calls neither port abandonment") { backend.use(config,examinationBudget) { store =>
+    val f=store.preparation
+    val id=f.archive.ingest(Owner,request(2,None,0)).sessionId
+    val c=claim(f,config)
+    val a=hold(f,c,rows(c,1,leaseVector),Stop.Seal)
+    store.purge(id)
+    stale(f,a)
+    val writes=Vector.newBuilder[String]
+    store.observeSweep(op => if(op.startsWith("abandon")) writes+=op)(pass(store))
+    assertEquals(writes.result(),Vector.empty)
+    assertEquals(history(f,a.key).last.state,State.Abandoned)
+    assertEquals(store.backlog(PiecesCollection.Namespace.Pieces).items,0L)
+  }}
+
+  for(hasInstalled <- List(false,true)) test(s"omission withdrawal with installed predecessor=$hasInstalled handles an older draft") {
+    backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val request1=request(publicationCount,None,0)
+      val id=f.archive.ingest(Owner,request1).sessionId
+      var c=claim(f,config)
+      if(hasInstalled) {
+        assert(f.archive.publishProblems(c,rows(c,1,leaseVector)))
+        f.archive.ingest(Owner,request(publicationCount,Some(request1.source),1))
+        c=claim(f,config)
+      }
+      val supplied=rows(c,manyTags,leaseVector)
+      val a=hold(f,c,supplied,Stop.Draft)
+      f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+      assert(f.limitCount(0)(f.archive.publishProblems(c,supplied)))
+      val before=f.readIndex((i,_) => i.incarnation(id.toString))
+      assertEquals(before.live,!hasInstalled)
+      val writes=Vector.newBuilder[String]
+      store.observeSweep(op => if(op.startsWith("abandon")) writes+=op)(pass(store))
+      assertEquals(writes.result(),if(hasInstalled) Vector.empty else Vector("abandonDescription"))
+      stale(f,a)
+      assert(!history(f,a.key).exists(_.number==a.number))
+      assert(history(f,a.key).last.receipt.exists(_.isInstanceOf[Receipt.NotIndexed]))
+      assertEquals(f.readIndex((i,_) => i.incarnation(id.toString)),before)
+    }
+  }
+
+  test("a claimed omission can still switch after it outlives its incarnation") { backend.use(config,examinationBudget) { store =>
+    val f=store.preparation
+    val first=request(1,None,0)
+    val id=f.archive.ingest(Owner,first).sessionId
+    val parent=claim(f,config)
+    assert(f.archive.publishProblems(parent,rows(parent,1,leaseVector)))
+    val oldLife=f.readIndex((i,_) => i.incarnation(id.toString))
+    f.archive.ingest(Owner,request(1,Some(first.source),1))
+    val c=claim(f,config)
+    var saved=Option.empty[(Attempt,DescriptionToken)]
+    assert(f.refuseSingleton(f.afterCommit(() => if(saved.isEmpty) {
+      val key=Key(id,f.staged(c))
+      history(f,key).lastOption.filter(_.reason.contains(Reason.Piece)).foreach { a =>
+        val draft=f.joined { (_,index) =>
+          index.purgeManifest(id.toString,oldLife)
+          val fresh=index.createIncarnation(id.toString,Incarnation(oldLife.epoch+1,false))(true)
+          index.beginDescription(DescriptionSpec(id.toString,fresh,DescriptionTarget.Install("foreign",None,Set(Owner)),
+            "foreign",ManifestDescription(Vector.empty,Set.empty,true,false,None),1))
+        }
+        saved=Some((a,draft))
+        store.sweepOnly
+        assertEquals(history(f,key).last,a)
+      }
+    })(f.archive.publishProblems(c,rows(c,1,leaseVector)))))
+    val (a,draft)=saved.get
+    assertEquals(history(f,a.key).last.receipt,Some(Receipt.NotIndexed(None,draft.incarnation)))
+    assertEquals(f.joined((_,i) => i.appendDescription(draft,0,Vector(SessionProjection.Keys.publishedTag.pair("foreign")))),1)
+  }}
+
+  test("a refusing port rolls back retirement, but head collection runs and the pass fails") { backend.use(config,examinationBudget) { store =>
+    val f=store.preparation
+    f.archive.ingest(Owner,request(2,None,0))
+    val c=claim(f,config)
+    val a=hold(f,c,rows(c,1,leaseVector),Stop.Seal)
+    f.archive.fail(c,"model-timeout",IndexingStage.Publication)
+    val extra=request(1,None,0)
+    f.archive.ingest(Owner,extra)
+    f.archive.ingest(Owner,request(2,Some(extra.source),1))
+    val before=f.readIndex((_,h) => h.collectionCheckpoint)
+    assert(store.backlog(PiecesCollection.Namespace.Heads).items>0)
+    val refusal=RetrievalError("conflict","planted after abandonment")
+    val seen=intercept[RetrievalError] {
+      store.observeSweep(op => if(op=="abandonStage") throw refusal)(pass(store))
+    }
+    assert(seen eq refusal)
+    assertEquals(history(f,a.key).last,a)
+    assert(f.joined((_,i) => i.stageStatus(a.stage.get)).verification.exists(_.sealedVersion))
+    assert(f.readIndex((_,h) => h.collectionCheckpoint)>before)
+    assertEquals(store.backlog(PiecesCollection.Namespace.Heads).items,0L)
+    assertEquals(store.logs.count(line => line.startsWith("pieces sweep:") && line.contains(a.key.session.toString)),1)
+    assertEquals(store.logs.count(_.startsWith("index collection:")),1)
+    pass(store)
+    stale(f,a)
+  }}
+
+  test("the cursor wraps past live rows within the examination budget and a new sweep starts over") { backend.use(config,2) { store =>
+    val f=store.preparation
+    val batch=Vector.fill(5) {
+      f.archive.ingest(Owner,request(2,None,0))
+      val c=claim(f,config)
+      (c,hold(f,c,rows(c,1,leaseVector),Stop.Seal))
+    }.sortBy(_._2.key.session.toString)
+    def dead(i: Int): Unit = f.archive.fail(batch(i)._1,"model-timeout",IndexingStage.Publication)
+    def retired: Set[Int] = batch.indices.filter(i => history(f,batch(i)._2.key).last.state==State.Abandoned).toSet
+    dead(1); dead(4)
+    pass(store)
+    assertEquals(retired,Set(1))
+    dead(0)
+    store.restartSweep()
+    pass(store)
+    assertEquals(retired,Set(0,1))
+    dead(2)
+    pass(store)
+    assertEquals(retired,Set(0,1,4))
+    dead(3)
+    pass(store)
+    assertEquals(retired,batch.indices.toSet)
+    batch.foreach((_,a) => stale(f,a))
+  }}
+
+  test("verification is clean and the installed parent's earlier retired work does not prevent carry") {
+    val settings=PiecesCarryFixture.config
+    backend.use(settings,examinationBudget) { store =>
+      import PiecesCarryFixture.{Line,OrdinaryVector,Trace}
+      val f=store.preparation
+      val count=620
+      val line=new Line(f,settings,OrdinaryVector,Vector(count,count+30),true)
+      val parent=line.next(1)
+      val supplied=line.root(parent,count,Vector(0,110,156,279,310,602))
+      val changed=new ProblemRows {
+        def parent: Option[PublicationParent] = supplied.parent
+        def passages(from: Int)(write: (Int,ProblemRows.Passages) => Unit): ProblemRows.Replayed = supplied.passages(from)(write)
+        def pieces(from: Int,stored: ProblemRows.Stored)(write: (Int,Vector[ProblemRows.Piece]) => Unit): Unit =
+          supplied.pieces(from,stored)((step,parts) => write(step,parts.map(_.copy(embedded=ProblemRows.Embedded.Accepted(List(0.0,1.0,0.0))))))
+      }
+      val earlier=hold(f,parent,changed,Stop.Seal)
+      f.archive.discardCheckpoints(parent,IndexingStage.Embedding,0)
+      pass(store)
+      stale(f,earlier)
+      assert(f.archive.publishProblems(parent,supplied))
+      val pin=line.head.get.pin
+      assert(history(f,earlier.key).last.receipt.contains(Receipt.Installed(pin)))
+      assertNotEquals(earlier.version,Some(pin.version))
+      assert(f.joined((j,_) => j.replacement(earlier.key,false,earlier.stage.get.version,earlier.stage.get.incarnation))
+        .exists(_.state==State.Abandoned))
+      val child=line.next(2)
+      val trace=new Trace(PiecesCarry.WorkingSlots)
+      assert(f.traceCarry(trace)(f.archive.publishProblems(child,line.child(child,count+30,Vector(0,491,628),Vector(110 until 156,279 until 310)))))
+      assert(trace.begins.exists(_.parent.contains(pin)))
+      assert(trace.parts.exists(_.parentFirst.nonEmpty))
+      pass(store)
+      val lines=Vector.newBuilder[String]
+      val verifier=new SearchVerify(f.verifyLane(f.archive,settings),IO.unit)
+      assert(SearchVerify.reporting(line => { lines+=line; () })(verifier.run(true,_)).unsafeRunSync())
+    }
+  }
+
+}

@@ -1032,6 +1032,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
   }
 
   private final class Fixture(store: PostgresStore,db: Database,probe: Probe) extends PiecesPreparationContract.Fixture {
+    private[PostgresPiecesPreparationFixture] def sweepDatabase: Database = db
     private var carryTrace=Option.empty[PiecesCarryFixture.Trace]
     def traceCarry(trace: PiecesCarryFixture.Trace)(work: => Boolean): Boolean = {
       carryTrace=Some(trace)
@@ -1252,6 +1253,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     * or after JDBC has sent and observed COMMIT (lost response). The reader fault leaves physical rows intact. */
   private final class Probe extends JdbcConnectionFactory {
     var statement: String => Unit = _ => ()
+    var attempting: String => Unit = _ => ()
     var committed: () => Unit = () => ()
     var rolledBack: () => Unit = () => ()
     var stagedCommit: () => Unit = () => ()
@@ -1338,6 +1340,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
             val prepared=result.asInstanceOf[PreparedStatement]
             wrap(classOf[PreparedStatement],prepared) { (method,args) =>
               val executing=method.getName.startsWith("execute")
+              if(executing) attempting(sql)
               if(executing && switching && sql.startsWith("UPDATE ch_jobs SET state='Complete'")) completing(physical)
               val value=call(prepared,method,args)
               if(executing) {
@@ -1390,6 +1393,52 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       kind.cast(Proxy.newProxyInstance(kind.getClassLoader,Array[Class[?]](kind),(_,method,raw) => handle(method,Option(raw).getOrElse(Array.empty[AnyRef]))))
     private def call(target: AnyRef,method: Method,args: Array[AnyRef]): AnyRef =
       try method.invoke(target,args*) catch { case wrapped: InvocationTargetException => throw wrapped.getCause }
+  }
+
+  // Index sweep fixture composition. These are the same joined units as maintenance, with a way to
+  // stop after a statement or a successful port call and before the unit can commit.
+  def sweep(config: Config,budget: Int)(work: (PiecesSweepContract.Store,PostgresStore,SweepProbe) => Unit): Unit =
+    instrumented(config,SpaceForm.Piece) { (fixture,store,probe) =>
+      // Competing maintenance replicas do not share the publication admission permit.
+      Using.resource(Database.withFactory(config,store.catalog,probe)) { sweepConnection =>
+        val log=new WorkerLog
+        val db=sweepConnection.maintenance
+        var observer: String => Unit = _ => ()
+        val units=new PostgresSearchUnits(db,config.indexingPolicy,(ns,op) => if(ns==SessionProjection.piecesNamespace) observer(op))
+        var sweep=PostgresMaintenance.sweep(db,units,budget)
+        val collector=PostgresMaintenance.collection(units,PiecesCollection.stepsPerNamespace,java.time.Clock.systemUTC())
+        val ports=new PiecesSweepContract.Store {
+          val preparation=fixture
+          def maintenance: StorageMaintenance = new PostgresMaintenance(db,log.logger,PostgresMaintenance.partsPerStatement,
+            PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait,collector,sweep)
+          def sweepOnly: Unit = sweep.pass(log.logger)
+          def logs: List[String] = log.lines
+          def purge(id: UUID): Unit = {
+            Check(new PostgresOwnerMutations(new PostgresAccountUnits(fixture.sweepDatabase)).mutate(Owner)(_.purge(id)),"internal","fixture source not found")
+          }
+          def storedRows: Option[(Int,Int)] = Some(store.db.transaction(PostgresPiecesCollectionTest.storedRows))
+          def backlog(namespace: PiecesCollection.Namespace): CollectionBacklog = units.collectionBacklog(namespace)
+          def restartSweep(): Unit = sweep=PostgresMaintenance.sweep(db,units,budget)
+          def observeSweep[A](observe: String => Unit)(run: => A): A = {
+            observer=observe
+            try run finally observer=_ => ()
+          }
+        }
+        work(ports,store,new SweepProbe(probe))
+      }
+    }
+
+  final class SweepProbe private[PostgresPiecesPreparationFixture] (probe: Probe) {
+    def statements: Long = probe.allStatements
+    def backendPid: Int = probe.backendPid
+    def trying[A](at: String => Unit)(run: => A): A = {
+      probe.attempting=at
+      try run finally probe.attempting=_ => ()
+    }
+    def observing[A](at: String => Unit)(run: => A): A = {
+      probe.statement=at
+      try run finally probe.statement=_ => ()
+    }
   }
 
   // Index collection fixture composition.
