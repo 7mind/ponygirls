@@ -15,12 +15,13 @@ final class MongoStorage private[mongodb] (store: MongoStore,root: RootLease,con
   private val projection = new SearchProjection(config)
   private val searching = new MongoSearch(store,root,units,config.indexingPolicy,projection)
   private val storeReceiptCapacity = MongoStorage.uploadReceiptCapacity(store.limits,finishDocumentReserve)
-  private val receiptCapacity = if config.files == ponygirls.storage.Files.InStore then
+  private val stored = config.files == ponygirls.storage.Files.InStore
+  private val receiptCapacity = if stored then
     storeReceiptCapacity.min(MongoPayloads.receiptCapacity(config.limits))
   else storeReceiptCapacity
-  val metadata: Metadata = new MongoMetadata(units,searching.on,projection,receiptCapacity,store.limits)
+  val metadata: Metadata = new MongoMetadata(units,searching.on,projection,receiptCapacity,store.limits,stored)
   val search: SearchStore = searching
-  val binding: RootBindingStore = new MongoRootBinding(store,root,fence,config.files == ponygirls.storage.Files.InStore,searching.initialize)
+  val binding: RootBindingStore = new MongoRootBinding(store,root,fence,stored,searching.initialize)
   /** Serving should end when a writing unit discovers that its root binding or migration receipt changed. */
   def fenced: IO[Unit] = fence.refused
 

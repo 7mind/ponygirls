@@ -208,7 +208,8 @@ the target settings before reservation. Source admission reads version entries, 
 in indexed pages of 1,024; the upload grid is checked against the manifest in memory. An oversized artifact's
 partition never needs an unbounded aggregate or join. In MongoDB the non-pageable deletion tail (artifact,
 values, edits, editing row and external password) must also fit 25,000 documents and 100,000 index entries;
-serving can already remove receipts, grants and snapshots in earlier units. These checks complement manifest
+for store payloads, serving purges the search source and can remove receipts, grants and snapshots in earlier
+units. A later unit can thus spend its full budget on that tail. These checks complement manifest
 validation, edit and grant writers, and `init`'s quota and session checks. The neutral search chunk ceiling is
 also checked; the MongoDB placement's stricter manifest and path bounds constrain valid Manure projections first. The same read-only limit and grid
 refusals above apply. No target write or projection is used for admission.
