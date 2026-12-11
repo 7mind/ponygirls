@@ -75,6 +75,8 @@ private[mongodb] object Units {
   val PublishSwitch = "publishSwitch"
   /** A unit of a retirement, and of the sweep of the staged generations. */
   val Retire = "retire"
+  val RetireParts = "retireParts"
+  val PassOversizedPart = "passOversizedPart"
   val SweepStaged = "sweepStaged"
 }
 

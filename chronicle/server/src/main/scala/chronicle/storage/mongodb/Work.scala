@@ -5,6 +5,7 @@ import com.mongodb.client.model.Filters
 import io.circe.Json
 import java.util.UUID
 import org.bson.BsonDocument
+import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored}
 
 /** Where accepted work stands: at a part of a window of a stage, in a run of a job. */
@@ -60,7 +61,8 @@ private[mongodb] final case class StoredReference(at: Coordinates, input: String
   *
   * The index [[Content]] (`content`, `source`, `_id`) answers the checkpoints that the runs of a source accepted for
   * a content hash, in the order of their keys ([[candidates]]). The store has no partial index, so it holds every
-  * document, a reference and a checkpoint without a content hash under null. */
+  * document, a reference and a checkpoint without a content hash under null. [[EmbeddingOwn]] pages own embedding
+  * parts and [[NamedKey]] probes exact inbound links for [[PartRetiring]]. */
 private[mongodb] object Work {
   private val Id = "_id"
   private val Kind = "kind"
@@ -73,7 +75,16 @@ private[mongodb] object Work {
   private val Chunks = "chunks"
   private val Named = "named"
   val Content: Index = Index("content", Doc(Hashed -> Doc.int(1), Source -> Doc.int(1), Id -> Doc.int(1)), unique = false)
-  val collection: Collection = Collection("ch_work", Vector(Content))
+  val EmbeddingOwn: Index = Index("embedding_own", Doc(Stage -> Doc.int(1), Kind -> Doc.int(1), Id -> Doc.int(1)), unique = false)
+  val NamedKey: Index = Index("named", Doc(Named -> Doc.int(1), Id -> Doc.int(1)), unique = false)
+  val collection: Collection = Collection("ch_work", Vector(Content, EmbeddingOwn, NamedKey))
+
+  def retirementPage(scope: Option[Bson], after: Option[String], limit: Int): Query = {
+    val filters = Vector(Filters.eq(Stage, IndexingStage.Embedding.toString), Filters.eq(Kind, Own)) ++ scope ++ after.map(Filters.gt(Id, _))
+    Query(Filters.and(filters*)).sorted(StoredKeys.ascending).hinted(EmbeddingOwn.keys).limited(limit)
+  }
+  def inbound(at: Coordinates, limit: Int): Query =
+    Query(Filters.eq(Named, at.key)).sorted(StoredKeys.ascending).hinted(NamedKey.keys).limited(limit)
   private def internal(detail: String): Nothing = throw DomainError("internal", detail)
 
   def document(work: StoredWork): BsonDocument = {

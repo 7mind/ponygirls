@@ -25,12 +25,13 @@ import scala.concurrent.duration.FiniteDuration
 private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads with StorageUnits with ClaimUnits {
   /** What the units of the upkeep and of a retirement do ([[Retiring]]). */
   private[mongodb] lazy val retiring: Retiring = new Retiring(this)
+  private lazy val partRetiring = new PartRetiring(this)
   /** One bounded step of the removal of what ended jobs kept for their windows, and whether anything is left after
     * it: the jobs' concern (`CheckpointPorts.clearEnded`), which the upkeep calls. */
   private[mongodb] def clearEnded(): Boolean
   private[mongodb] def purgedSources: PurgedSources
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, purgedSources, () => clearEnded(), new UploadSweep(this))
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, partRetiring, purgedSources, () => clearEnded(), new UploadSweep(this))
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
@@ -213,8 +214,11 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   /** What the switches of the claim's source left without a reader, in bounded units ([[Retiring]]): the search
     * entries and the tag counts of the lineages that a root's switch replaced, and the search entries of the pieces
     * that a version put pieces of its own in the place of. It may fail at any unit and be repeated; the maintenance
-    * completes what it leaves. The embedding parts of the claim's run are not removed on this store. */
-  def retire(claim: Claim): Unit = retiring.left(claim.sessionId, Retiring.switched)
+    * completes what it leaves. Accepted embedding parts are retired separately and only for this claim's ended run. */
+  def retire(claim: Claim): Unit = {
+    retiring.left(claim.sessionId, Retiring.switched)
+    partRetiring.claim(claim)
+  }
 
   /** A page of the passages of the view's generation, by their ordinals, with the count of the generation's
     * passages; a view without a generation has none. The frame of a session read ([[Reads]]): who may read, the
