@@ -1,0 +1,3 @@
+package chronicle
+
+final class PostgresPiecesJobTransitionsTest extends PiecesJobTransitionsContract(PostgresPiecesPreparationFixture)

@@ -100,8 +100,10 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     def readIndex[A](work: (RetrievalReads,RetrievalReads) => A): A = publicationSearchUnits.read((_,pieces,heads) => work(pieces,heads))
     def reindex: OwnerReindex = this
     def retirements: Int = locked(retirementQueue.size)
-    override protected def afterSearchMutation(namespace: String,operation: String): Unit =
+    override protected def afterSearchMutation(namespace: String,operation: String): Unit = {
+      transitionMutation(namespace,operation)
       if(namespace==SessionProjection.piecesNamespace) mutation(operation)
+    }
     override protected def afterPiecesPreparationUnit(): Unit = committed()
     override private[chronicle] def publicationPieces: PublicationPieces = {
       val real=super.publicationPieces
@@ -176,5 +178,55 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       publications.stagingPoints.exists((_,run,point) => point.generation==key.candidate && run.isEmpty)
     }
     def staged(claim: Claim): UUID = locked(publications.stagingPoints.find(_._1==claim.jobId).get._3.generation)
+
+    // Job transition contract.
+    def readTransition[A](work: (Journal,RetrievalReads,RetrievalReads,AnyRef) => A): A = {
+      val seam=publicationSearchUnits
+      seam.writePublicationJoined { (_,_,pieces,heads,journal) =>
+        work(journal,pieces,heads,transitionRowsHeld(seam))
+      }
+    }
+    // The port only reads installed metadata. Use the memory adapter's structural test witness inside the
+    // same lock to observe unassigned drafts too, without adding a product read API for private rows.
+    private def transitionRowsHeld(seam: MemorySearchUnits): AnyRef = {
+      val field=classOf[MemorySearchUnits].getDeclaredField("state")
+      field.setAccessible(true)
+      val state=field.get(seam)
+      val rows=state.getClass.getMethod("rows").invoke(state)
+      val held=classOf[MemoryRetrieval.Rows].getMethod("held",classOf[String])
+      (held.invoke(rows,SessionProjection.piecesNamespace),held.invoke(rows,SessionProjection.headsNamespace))
+    }
+    private var transitionMutation: (String,String) => Unit = (_,_) => ()
+    def observeTransitionWrites[A](observe: (String,String) => Unit)(work: => A): A = {
+      val previous=transitionMutation
+      transitionMutation=observe
+      try work finally transitionMutation=previous
+    }
+    def transitionJob(id: UUID): PiecesPreparationContract.TransitionJob = locked {
+      val row=jobs(id)
+      PiecesPreparationContract.TransitionJob(row.state,row.claim.runId,row.claim.fence,row.claim.indexingEpoch,row.until)
+    }
+    def positionTransitionHold(claim: Claim,pastEnd: Boolean): Unit = locked {
+      val row=jobs(claim.jobId)
+      val until=row.until.get
+      munit.Assertions.assert(row.state==JobState.Queued && clock.instant().isBefore(until))
+      if(pastEnd) clock.advance(java.time.Duration.between(clock.instant(),until).toNanos.nanos+1.nano)
+    }
+    private var loseRecord=Option.empty[MemoryWrite]
+    override protected def write[A](operation: MemoryWrite,changed: A => Option[Boolean])(unit: => A): A = {
+      val answer=super.write(operation,changed)(unit)
+      if(loseRecord.contains(operation)) throw StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("lost hold response"))
+      answer
+    }
+    def loseTransitionRecord[A](provider: Boolean)(work: SessionArchive => A): A = {
+      loseRecord=Some(if(provider) MemoryWrite.HoldProvider else MemoryWrite.HoldTransient)
+      try work(this) finally loseRecord=None
+    }
+    def transitionAuth: Auth = transitionAuthFor(config)
+    private def transitionAuthFor(declared: Config): Auth = Auth.over(accounts,accounts,declared,new JobBudget(JobLimits.production,clock),clock)
+    def startTransitionProfile(declared: Config): (SessionArchive,Auth) = {
+      this.start(ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared)),_ => ())
+      (this,transitionAuthFor(declared))
+    }
   }
 }
