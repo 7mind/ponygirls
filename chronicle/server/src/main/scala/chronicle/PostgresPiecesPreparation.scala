@@ -37,8 +37,16 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
     val stage=Option(r.getString("stage_token")).map(StageToken(namespace,source,indexed.get.incarnation,r.getString("version"),_))
     val reason=Option(r.getString("reason")).map(value => Reason.values.find(reasonName(_)==value)
       .getOrElse(throw DomainError("internal","unknown pieces preparation refusal")))
+    val receipt=Option(r.getString("installed_pin")).map(pin => Receipt.Installed(ManifestPin(r.getString("version"),pin)))
+      .orElse(Option(r.getObject("remaining_epoch")).map { _ =>
+        val detached=Option(r.getObject("detached_epoch")).map { _ =>
+          val pin=Option(r.getString("detached_pin")).map(id => ManifestPin(r.getString("detached_version"),id))
+          Detached(Incarnation(r.getLong("detached_epoch"),true),pin)
+        }
+        Receipt.NotIndexed(detached,Incarnation(r.getLong("remaining_epoch"),false))
+      })
     Attempt(key,r.getInt("attempt"),binding,state(r.getString("state")),reason,description,stage,r.getInt("pairs"),
-      StageProgress(r.getInt("appended"),r.getString("appended_digest")),r.getInt("checked"))
+      StageProgress(r.getInt("appended"),r.getString("appended_digest")),r.getInt("checked"),receipt)
   }
 
   def history(key: Key): Vector[Attempt] = {
@@ -61,7 +69,8 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
         NULLIF(?,''),NULLIF(?,-1),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,NULLIF(?,''),?,?,?,?)
       ON CONFLICT(session_id,candidate,attempt) DO UPDATE SET description_request=excluded.description_request,stage_token=excluded.stage_token,
         state=excluded.state,reason=excluded.reason,pairs=excluded.pairs,appended=excluded.appended,appended_digest=excluded.appended_digest,
-        checked=excluded.checked""",
+        checked=excluded.checked
+      WHERE ch_pieces_preparation.installed_pin IS NULL AND ch_pieces_preparation.remaining_epoch IS NULL""",
       a.key.session,a.key.candidate,a.number,b.job,b.run,b.fence,b.owner,b.targetEpoch,b.indexingEpoch,b.profile,b.revision,b.revisionBinding,
       b.basis.pointer.fold("")(_.toString),b.basis.staged.get,b.count,i.fold(-1L)(_.incarnation.epoch),head.fold("")(_.pin.version),
       head.fold("")(_.pin.id),head.fold("")(_.metadataRevision),i.fold("")(_.form.toString),a.version.getOrElse(""),i.fold("")(_.digest),
@@ -72,6 +81,23 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
       Check(Sql.exec(c,"DELETE FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=? AND stage_token=?",
         a.key.session,a.key.candidate,old.number,old.stage.get.id)==1,"internal","replaced pieces preparation not found")
     }
+  }
+
+  def switched(a: Attempt,receipt: Receipt): Unit = {
+    val key=a.key
+    val count=receipt match {
+      case Receipt.Installed(pin) =>
+        Check(a.version.contains(pin.version),"internal","installed pieces version differs from its binding")
+        Sql.exec(c,"""UPDATE ch_pieces_preparation SET installed_pin=? WHERE session_id=? AND candidate=? AND attempt=?
+          AND state='sealed' AND installed_pin IS NULL""",pin.id,key.session,key.candidate,a.number)
+      case Receipt.NotIndexed(detached,remaining) =>
+        val pin=detached.flatMap(_.pin)
+        Sql.exec(c,"""UPDATE ch_pieces_preparation SET detached_epoch=NULLIF(?,-1),detached_version=NULLIF(?,''),
+          detached_pin=NULLIF(?,''),remaining_epoch=? WHERE session_id=? AND candidate=? AND attempt=?
+          AND state='not-indexable' AND remaining_epoch IS NULL""",detached.fold(-1L)(_.incarnation.epoch),
+          pin.fold("")(_.version),pin.fold("")(_.id),remaining.epoch,key.session,key.candidate,a.number)
+    }
+    Check(count==1,"internal","pieces switch receipt not recorded")
   }
 }
 

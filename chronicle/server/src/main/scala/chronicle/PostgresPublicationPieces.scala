@@ -168,6 +168,24 @@ private[chronicle] object PostgresPublicationPieces {
   final case class StagedWrite(xmin: String,ctid: String) {
     def journalIdentity: String = s"$xmin/$ctid"
   }
+  final case class Witness(count: Int,lineageTags: Boolean)
+  /** One tuple identity, pinned against P0, P2, W and the sweep. P3 and preparation did the coverage work. */
+  def witness(c: Connection,claim: Claim,generation: UUID,parent: Option[PublicationParent],searched: StagedWrite): Witness = {
+    val (count,tags,heldParent,lineage,parentLineage,parentVersion)=Sql.one(c,s"""SELECT (st.resume->>'pieces')::int,
+      coalesce((st.resume->>'lineageTags')::boolean,false),l.parent,g.lineage,p.lineage,p.lineage_version
+      FROM ch_staged_generations st JOIN ch_generations g ON g.id=st.generation
+      LEFT JOIN ch_generation_lineage l ON l.generation=g.id LEFT JOIN ch_generations p ON p.id=l.parent AND NOT p.retired
+      WHERE st.generation=? AND st.job_id=? AND st.run_id=? AND st.phase='Pieces'
+        AND NOT coalesce((st.resume->>'invalid')::boolean,false) AND (st.resume->>'step')::int=(st.resume->>'steps')::int
+        AND st.xmin::text=? AND st.ctid::text=? AND g.session_id=? AND g.revision=? AND g.profile=? AND g.lineage_version IS NULL
+        AND NOT g.retired AND g.passage_format IN ${GenerationRows.formatsSql} FOR UPDATE OF st""",
+      generation,claim.jobId,claim.runId,searched.xmin,searched.ctid,claim.sessionId,claim.revision,claim.profile) { r =>
+      (number(r,1),r.getBoolean(2),uuid(r,3),uuid(r,4),uuid(r,5),number(r,6))
+    }.getOrElse(PiecesSwitch.race("publication stage no longer has the searched write identity"))
+    if(heldParent!=parent.map(_.generation) || parent.exists(p => !lineage.contains(p.lineage) || parentLineage!=lineage || !parentVersion.contains(p.version)))
+      PiecesSwitch.race("publication parent changed after preparation")
+    Witness(count.filter(_>=0).getOrElse(throw DomainError("internal","searched publication stage has no piece count")),tags)
+  }
   // A published generation's pointer is its guard: the product never puts an old generation back in that pointer.
   final case class Snapshot(publication: Identity,profile: String,parent: Option[Identity],count: Option[Int],parentCount: Option[Int],
     pointer: Option[UUID],staged: Option[StagedWrite]) extends State

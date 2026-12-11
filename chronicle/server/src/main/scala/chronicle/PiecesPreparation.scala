@@ -32,19 +32,19 @@ private[chronicle] object PiecesPreparation {
     def advance(page: Vector[ProjectionAttribute]): Cursor = Cursor(first+page.size,page.lastOption.orElse(after))
   }
   private val Start=Cursor(0,None)
-  private final case class Continued(plan: Plan,cursor: Cursor,done: Boolean)
+  private final case class Continued(plan: Plan,cursor: Cursor,terminal: Option[Attempt])
   private enum Page { case Pairs, Leaf }
   private final case class Capacity(binding: Binding,page: Page,rows: Int,error: RetrievalError) extends RuntimeException(error)
 
-  def prepare(claim: Claim,candidate: UUID,lane: Lane): Unit = {
+  def prepare(claim: Claim,candidate: UUID,lane: Lane,countLimit: Int): Option[Attempt] = {
     val key=Key(claim.sessionId,candidate)
     var current=Option.empty[Continued]
     var pairLimit=WorkingRows
     var leafLimit=WorkingRows
     var refused=Option.empty[Binding]
     try {
-      while(!current.exists(_.done)) {
-        try current=Some(lane.unit { scope => step(scope,claim,key,current,pairLimit,leafLimit,refused) })
+      while(!current.exists(_.terminal.nonEmpty)) {
+        try current=Some(lane.unit { scope => step(scope,claim,key,current,pairLimit,leafLimit,refused,countLimit) })
         catch {
           // A joint refusal dooms that entire unit. Never retry a page in the failed scope.
           case Capacity(binding,_,1,_) => refused=Some(binding)
@@ -52,13 +52,14 @@ private[chronicle] object PiecesPreparation {
           case Capacity(_,Page.Leaf,rows,_) => leafLimit=rows/2
         }
       }
+      current.flatMap(_.terminal)
     } catch {
-      case error: DomainError if error.code=="stale-publication" => lane.requireStaging()
+      case error: DomainError if error.code=="stale-publication" => lane.requireStaging(); None
       case error: RetrievalError => throw storageFailure(error)
     }
   }
 
-  private def storageFailure(error: RetrievalError): StorageFailure = {
+  private[chronicle] def storageFailure(error: RetrievalError): StorageFailure = {
     val kind=error match {
       case RetrievalError("unavailable",_,Some(UnavailableReason.DeadlineExceeded)) => StorageFailureClass.DeadlineExceeded
       case RetrievalError("unavailable",_,Some(UnavailableReason.CapacityExceeded)) => StorageFailureClass.UnitTooLarge
@@ -112,13 +113,13 @@ private[chronicle] object PiecesPreparation {
     }
   }
 
-  private def preflight(scope: Scope,claim: Claim,key: Key,metadata: Vector[ProjectionAttribute],seek: Int): (Plan,Cursor) = {
+  private def preflight(scope: Scope,claim: Claim,key: Key,metadata: Vector[ProjectionAttribute],seek: Int,countLimit: Int): (Plan,Cursor) = {
     val read=scope.reader.plan(PublicationPieces.candidate(claim))
     if(read.publication.generation!=key.candidate) PublicationPieces.stale()
     val binding=Binding(claim.jobId,claim.runId,claim.fence,claim.owner,claim.targetEpoch,claim.indexingEpoch,
       claim.profile,claim.revision,claim.revisionBinding.id,read.basis,read.count,None)
     def skip(reason: Reason)=(Plan(read,binding,Some(reason)),Start)
-    if(read.count>RetrievalUnit.MaxSourceChunks) skip(Reason.Count)
+    if(read.count>countLimit) skip(Reason.Count)
     else if(scope.profile.policy!=claim.profile) skip(Reason.Profile)
     else {
       val form=scope.reader.vectorForm(read)
@@ -177,13 +178,13 @@ private[chronicle] object PiecesPreparation {
       throw Capacity(binding,page,n,error)
   }
 
-  private def step(scope: Scope,claim: Claim,key: Key,current: Option[Continued],pairLimit: Int,leafLimit: Int,refused: Option[Binding]): Continued = {
+  private def step(scope: Scope,claim: Claim,key: Key,current: Option[Continued],pairLimit: Int,leafLimit: Int,refused: Option[Binding],countLimit: Int): Continued = {
     val metadata=attributes(claim,key)
     val history=scope.journal.history(key)
     val previous=history.lastOption
     def authorized(): Unit = if(!scope.authorized()) PublicationPieces.stale()
     authorized()
-    val (plan,seek)=current.fold(preflight(scope,claim,key,metadata,previous.fold(0)(_.pairs)))(p => (p.plan,p.cursor))
+    val (plan,seek)=current.fold(preflight(scope,claim,key,metadata,previous.fold(0)(_.pairs),countLimit))(p => (p.plan,p.cursor))
     var lost=false
     def live(): Unit = {
       try { authorized(); scope.reader.recheck(plan.read) }
@@ -301,6 +302,6 @@ private[chronicle] object PiecesPreparation {
     }
     if(!resume.contains(attempt)) scope.journal.record(attempt,retired)
     live()
-    Continued(plan,cursor,attempt.state!=State.Preparing)
+    Continued(plan,cursor,Option.when(attempt.state!=State.Preparing)(attempt))
   }
 }

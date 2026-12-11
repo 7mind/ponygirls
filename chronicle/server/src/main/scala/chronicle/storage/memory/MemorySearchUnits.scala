@@ -61,6 +61,28 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       }
     }
 
+  private[memory] def switchPublicationJoined[A](work: (RetrievalUnit,PiecesPreparationJournal.Journal) => A): A =
+    archive.committed {
+      archive.undoArchive {
+        archive.accounts.read { _ =>
+          scopedRows { (joint,scope) =>
+            refresh(joint)
+            val (pieces,_)=views(joint,scope)
+            work(pieces,new MemoryPiecesPreparation(joint,state.preparation))
+          }
+        }
+      }
+    }
+
+  private[memory] def observePublicationJoined[A](work: (RetrievalReads,PiecesPreparationJournal.Journal) => A): A =
+    archive.committed {
+      archive.accounts.read { _ =>
+        scopedRows { (joint,scope) =>
+          work(scope.reads(joint.view(pieces)),new MemoryPiecesPreparation(joint,state.preparation))
+        }
+      }
+    }
+
   /** Called under the account unit's existing archive lock and both undo scopes. No policy refresh is
     * needed: the only index operations are admission facts, and the next seam read refreshes consent. */
   private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A = scopedRows { (joint,scope) =>

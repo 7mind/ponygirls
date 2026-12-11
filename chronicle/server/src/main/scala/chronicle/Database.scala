@@ -314,7 +314,7 @@ object Jobs {
 final case class WorkerArchive(archive: SessionArchive)
 /** `raws`: the sizes of the windows in which the raw files are served (RawStream.Policy), which this store states in
   * its pins ([[PostgresRawStore]]). The constructors without them take production's. */
-final class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy, raws: RawStream.Policy, logger: logstage.IzLogger) extends SessionArchive with SessionReads with RawStore {
+class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy, raws: RawStream.Policy, logger: logstage.IzLogger) extends SessionArchive with SessionReads with RawStore {
   def this(db: Database,config: Config,layout: RevisionLayoutPolicy) = this(db,config,layout,RawStream.Policy.production,logstage.IzLogger())
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
   private val rawStore=new PostgresRawStore(db,this,config,raws)
@@ -773,7 +773,8 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     if(!(ChronicleIndexing.locked(c,db.indexingDefaultEnabled,claim.owner).admits(claim) && Sql.one(c,s"SELECT 1 FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? FOR ${lock.sql}",generation,claim.jobId,claim.runId)(_ => true).contains(true) &&
       Sql.one(c,s"SELECT 1 FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_ => true).contains(true))) throw new StaleStaging
   }
-  private def preparePieces(claim: Claim,generation: UUID): Unit = PiecesPreparation.prepare(claim,generation,new PiecesPreparation.Lane {
+  protected def piecesCountLimit: Int = ponygirls.retrieval.RetrievalUnit.MaxSourceChunks
+  private def preparePieces(claim: Claim,generation: UUID): Option[PiecesPreparationJournal.Attempt] = PiecesPreparation.prepare(claim,generation,new PiecesPreparation.Lane {
     def unit[A](work: PiecesPreparation.Scope => A): A = db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>
       lockStagingJob(c,claim)
       val reader=new PostgresPublicationPieces(c)
@@ -786,7 +787,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       work(PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,new PostgresPiecesPreparation(c),() => authorized))
     }
     def requireStaging(): Unit = staging(claim,generation,StagedLock.Share)(_ => ())
-  })
+  },piecesCountLimit)
   private enum StagedLock(val sql: String) { case Write extends StagedLock("NO KEY UPDATE"); case Share extends StagedLock("SHARE") }
   /** Streamed publication (ingest-limits spec §5.2.4): P0 finds the run's staged generation or stages a new one; P1 writes
     * the passages, their spans and Context spans, P2 the chunks and pieces, each in committed batches of at most
@@ -803,8 +804,8 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
         val pieces=if(written.invalid) rewritePieces(claim,written) else written
         if(pieces.step<counts.steps) writePieces(claim,pieces,counts,rows)
         val searched=writeSearchRows(claim,staged.generation,counts.pieces,resumed)
-        preparePieces(claim,staged.generation)
-        switch(claim,staged.generation,counts.passages,rows.parent,searched)
+        val prepared=preparePieces(claim,staged.generation)
+        switch(claim,staged.generation,counts.passages,rows.parent,searched,prepared)
     }
   } catch { case _: StaleStaging => false }
   /** Whether the claim's publication may continue the source's published generation incrementally (ingest-limits spec
@@ -961,30 +962,29 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     }
     searched
   }
-  /** The switch, one short transaction (today's tail of the publication): authority, monotonic check (a newer published
-    * revision ends the job superseded and leaves its staged generation to the sweep), the passage count, the staged row,
-    * the published pointer, the rebuild cohort and the job. The replaced generation's search rows are retired afterwards
-    * (`retire`). */
-  private def switch(claim: Claim,generation: UUID,passages: Int,parent: Option[PublicationParent],searched: PostgresPublicationPieces.StagedWrite): Boolean = db.transaction { c =>
-    val authorized=current(c,claim) && lockJob(c,claim) && Sql.one(c,s"SELECT id FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_ => true).contains(true) && revisionMatches(c,claim)
-    // Publication is monotonic: a job never replaces the published generation of a newer revision; it ends superseded.
-    val superseded=authorized && Sql.one(c,"SELECT g.revision>? FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",claim.revision,claim.sessionId)(_.getBoolean(1)).contains(true)
-    val previous=Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",claim.sessionId)(r => Option(r.getObject(1,classOf[UUID]))).flatten
-    PublicationRules.switch(authorized,superseded,previous,parent) match {
-      case PublicationRules.Switch.Superseded => Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding} WHERE $validJob RETURNING id",jobArgs(claim)*); false
-      // An incremental publication whose parent is no longer published is abandoned: the job's next attempt chooses again.
-      case PublicationRules.Switch.Abandoned => PassageStorage.abandon(c,generation); false
-      case PublicationRules.Switch.Refused => false
-      case PublicationRules.Switch.Complete =>
-        // All of the switch or none: its last statement can still find the lease ended.
-        val switching=c.setSavepoint()
-        // Ready P2 rows alone are not proof that this write of the stage completed P3. Compare the write
-        // identity under the switch authority; neither negative branch depends on preparation or readiness.
-        val lineageTags=Sql.one(c,"""DELETE FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? AND phase='Pieces'
-          AND NOT coalesce((resume->>'invalid')::boolean,false) AND (resume->>'step')::int=(resume->>'steps')::int
-          AND xmin::text=? AND ctid::text=?
-          RETURNING coalesce((resume->>'lineageTags')::boolean,false)""",generation,claim.jobId,claim.runId,searched.xmin,searched.ctid)(_.getBoolean(1))
-        val completed=lineageTags.nonEmpty && {
+  /** The switch joins the legacy pointer, its retirement/cohort and job, and the prepared pieces receipt. */
+  private def switch(claim: Claim,generation: UUID,passages: Int,parent: Option[PublicationParent],
+    searched: PostgresPublicationPieces.StagedWrite,prepared: Option[PiecesPreparationJournal.Attempt]): Boolean = PiecesSwitch.run { switching =>
+    db.searchUnits.writeJoined { (c,_,pieces,_) =>
+      lockStagingJob(c,claim)
+      // Take the relation locks in startup order before any authority row lock: the job index migration
+      // can hold SHARE on jobs while asking for chunks, and this unit needs ROW EXCLUSIVE to complete (or supersede).
+      Sql.exec(c,"LOCK TABLE ch_jobs IN ROW EXCLUSIVE MODE")
+      if(parent.nonEmpty) Sql.exec(c,"LOCK TABLE ch_chunks IN ACCESS SHARE MODE")
+      def leased: Boolean = Sql.one(c,s"SELECT 1 FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_ => true).contains(true)
+      val authorized=current(c,claim) && lockJob(c,claim) && leased && revisionMatches(c,claim)
+      val superseded=authorized && Sql.one(c,"SELECT g.revision>? FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",claim.revision,claim.sessionId)(_.getBoolean(1)).contains(true)
+      val previous=Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",claim.sessionId)(r => Option(r.getObject(1,classOf[UUID]))).flatten
+      PublicationRules.switch(authorized,superseded,previous,parent) match {
+        case PublicationRules.Switch.Superseded => Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding} WHERE $validJob RETURNING id",jobArgs(claim)*); false
+        case PublicationRules.Switch.Abandoned => PassageStorage.abandon(c,generation); false
+        case PublicationRules.Switch.Refused => false
+        case PublicationRules.Switch.Complete =>
+          val witness=PostgresPublicationPieces.witness(c,claim,generation,parent,searched)
+          val key=PiecesPreparationJournal.Key(claim.sessionId,generation)
+          switching.install(claim,key,PublicationPieces.Basis(previous,Some(searched.journalIdentity)),witness.count,
+            prepared,new PostgresPiecesPreparation(c),pieces)(leased)
+          if(Sql.exec(c,"DELETE FROM ch_staged_generations WHERE generation=?",generation)!=1) throw new PiecesSwitch.Refused
           Sql.exec(c,"UPDATE ch_generations SET passage_count=? WHERE id=?",passages.toLong,generation)
           parent match {
             // The parent's rows stay members; only its superseded ranges' search rows go (ch_search_retirements).
@@ -993,15 +993,23 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
               previous.foreach { previous =>
                 Sql.exec(c,"INSERT INTO ch_generation_retirements(generation,payload) VALUES(?,false) ON CONFLICT DO NOTHING",previous)
               }
-              PassageStorage.switchRoot(c,generation,previous,lineageTags.get)
+              PassageStorage.switchRoot(c,generation,previous,witness.lineageTags)
           }
           Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",generation,claim.sessionId)
           ReindexCohort.published(c,claim,generation)
-          Sql.exec(c,s"UPDATE ch_jobs SET state='Complete',error=NULL,failure_stage=NULL,lease_until=NULL WHERE $validJob",jobArgs(claim)*)==1
-        }
-        if(!completed) c.rollback(switching)
-        c.releaseSavepoint(switching)
-        completed
+          if(Sql.exec(c,s"UPDATE ch_jobs SET state='Complete',error=NULL,failure_stage=NULL,lease_until=NULL WHERE $validJob",jobArgs(claim)*)!=1)
+            throw new PiecesSwitch.Refused
+          true
+      }
+    }
+  } { (key,attempt) =>
+    db.searchUnits.readJoined { (c,_,pieces,_) =>
+      // A detached connection can have sent COMMIT. Don't mistake an old MVCC snapshot for rollback while that
+      // transaction is finishing: NOWAIT (or a row changed since the RR snapshot) leaves the outcome unresolved.
+      val pointer=Sql.one(c,"SELECT published FROM ch_sources WHERE id=? AND NOT tombstone FOR SHARE NOWAIT",key.session)(
+        r => Option(r.getObject(1,classOf[UUID]))).getOrElse(throw DomainError("internal","publication switch source disappeared"))
+      val job=Sql.one(c,s"SELECT state FROM ch_jobs WHERE $jobIdentity",jobArgs(claim)*)(r => JobState.parse(r.getString(1))).flatten
+      PiecesSwitch.observation(key,attempt,new PostgresPiecesPreparation(c),job,pointer,pieces)
     }
   }
   /** Deletes the search rows of the generations a switch of the claim's source replaced (with every generation of a

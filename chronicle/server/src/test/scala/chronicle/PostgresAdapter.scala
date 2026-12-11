@@ -107,6 +107,10 @@ object PostgresAdapter extends StoreAdapter {
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress,ch_model_minutes,ch_model_hours,ch_model_adoptions CASCADE")
+    // Manifest incarnations have no Chronicle FK. Leave the namespace bindings, but reset data in this owned fixture.
+    Sql.exec(c,"""TRUNCATE pony_retrieval_mf_lives,pony_retrieval_mf_versions,pony_retrieval_mf_stages,pony_retrieval_mf_parts,
+      pony_retrieval_mf_verified,pony_retrieval_mf_descriptions,pony_retrieval_mf_pair_pages,pony_retrieval_mf_pairs,
+      pony_retrieval_mf_heads,pony_retrieval_mf_queue,pony_retrieval_mf_checkpoint CASCADE""")
     unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     unregistered(c,config)
