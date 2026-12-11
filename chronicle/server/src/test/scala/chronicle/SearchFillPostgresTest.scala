@@ -3,7 +3,7 @@ package chronicle
 import cats.effect.{Deferred,IO,Ref}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.api.{IngestReceipt,IngestRequest}
+import chronicle.api.{IngestReceipt,IngestRequest,UploadPhase}
 import io.circe.Json
 import java.time.Instant
 import java.util.UUID
@@ -117,6 +117,20 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assert(f.pins(later)._1.nonEmpty)
   }}
 
+  test("skips a malformed stored projection and repairs the next session") { fixture { f =>
+    List("nectarine","mulberry").foreach(f.ingest("a",_))
+    val List(bad,later)=f.ids(): @unchecked
+    f.drop(bad); f.drop(later)
+    f.db.transaction(c => Sql.exec(c,"UPDATE ch_revision_info SET completion='unrecognized' WHERE session_id=?",bad))
+    val before=f.lives(bad)
+    val result=f.run()
+    check(result,"unrepresentable" -> 1L,"installed" -> 1L)
+    assert(result.lines.exists(_.contains(bad.toString)))
+    assertEquals(f.lives(bad),before)
+    assertEquals(f.pins(bad)._1,None)
+    assert(f.pins(later)._1.nonEmpty)
+  }}
+
   test("rechecks an ingest that commits between observation and the repair unit") { fixture { f =>
     val original=snapshot("nectarine")
     val first=f.store.postgres.ingest("a",original)
@@ -145,29 +159,72 @@ final class SearchFillPostgresTest extends munit.FunSuite {
   }}
 
   test("a held source guard exhausts its tries; the walk continues and a later run repairs it") { fixture { f =>
-    val busy=f.ingest("a","nectarine").sessionId
-    val other=f.ingest("a","mulberry").sessionId
+    List("nectarine","mulberry").foreach(f.ingest("a",_))
+    val List(busy,other)=f.ids(): @unchecked
     f.drop(busy); f.drop(other)
-    val held=new CountDownLatch(1); val release=new CountDownLatch(1)
-    object EndHold extends RuntimeException
-    val (_,holder)=UploadHooks.started("fill-source-guard") {
-      try f.db.searchUnits.write { (_,_,heads) =>
-        val id=busy.toString
-        heads.createIncarnation(id,heads.incarnation(id))(true)
-        held.countDown()
-        Check(release.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","fill did not finish under the guard")
-        throw EndHold
-      } catch { case EndHold => () }
+    def underGuard(run: (() => Unit) => Counts): Counts = {
+      val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+      object EndHold extends RuntimeException
+      val (_,holder)=UploadHooks.started("fill-source-guard") {
+        try f.db.searchUnits.write { (_,_,heads) =>
+          val id=busy.toString
+          heads.createIncarnation(id,heads.incarnation(id))(true)
+          held.countDown()
+          Check(release.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","fill did not finish under the guard")
+          throw EndHold
+        } catch { case EndHold => () }
+      }
+      def end(): Unit = { release.countDown(); UploadHooks.outcome(holder) }
+      try {
+        Check(held.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","guard was not taken")
+        run(() => end())
+      } finally end()
     }
-    val result=try {
-      Check(held.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","guard was not taken")
-      f.run(retries=2)
-    } finally { release.countDown(); UploadHooks.outcome(holder) }
-    check(result,"deferred" -> 1L,"installed" -> 1L)
+    check(underGuard(_ => f.run(retries=2)),"deferred" -> 1L,"installed" -> 1L)
     assertEquals(f.pins(busy)._1,None)
     assert(f.pins(other)._1.nonEmpty)
-    check(f.run(),"installed" -> 1L,"current" -> 1L)
-    assertEquals(f.words("a","nectarine"),Set(busy.toString))
+    var attempted=false
+    val repaired=underGuard { release =>
+      f.run(after = id => if(id==busy) { if(attempted) release() else attempted=true },retries=1)
+    }
+    check(repaired,"installed" -> 1L,"current" -> 1L)
+    assert(f.pins(busy)._1.nonEmpty)
+  }}
+
+  test("a rebuild target does not make fill obstruct status of an open upload") { fixture { f =>
+    val request=snapshot("nectarine")
+    val ingested=f.store.postgres.ingest("a",request)
+    f.drop(ingested.sessionId)
+    val uploads=f.store.uploads(f.config,UploadPolicy.production)
+    val content=UploadFixtures.header(3)++UploadFixtures.pi("u","s","user","replacement",1)
+    val upload=uploads.open("a",UploadFixtures.declaration(request.source,ingested.revision,content,None))
+    val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+    val (_,rebuild)=UploadHooks.started("fill-rebuild-target") {
+      f.db.transaction { c =>
+        OwnerTargets.enabled(c,"a",true)
+        // The lock held throughout ReindexCohort.apply, without doing work whose duration would control the test.
+        Sql.exec(c,"SELECT 1 FROM ch_owner_targets WHERE owner='a' FOR UPDATE")
+        held.countDown()
+        release.await()
+      }
+    }
+    try {
+      assert(held.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS))
+      val (_,fillAndStatus)=UploadHooks.started("fill-beside-rebuild") {
+        var attempted=false
+        var between=Option.empty[UploadPhase]
+        val result=f.run(after = _ => {
+          if(attempted) between=Some(uploads.status("a",upload.uploadId).phase) else attempted=true
+        },retries=1)
+        (result,between)
+      }
+      val (result,status)=try UploadHooks.outcome(fillAndStatus) finally { release.countDown(); UploadHooks.outcome(fillAndStatus) }
+      check(result,"deferred" -> 1L)
+      assertEquals(status,Some(UploadPhase.Open))
+      assertEquals(f.pins(ingested.sessionId)._1,None)
+    } finally { release.countDown(); UploadHooks.outcome(rebuild) }
+    check(f.run(),"installed" -> 1L)
+    assertEquals(uploads.status("a",upload.uploadId).phase,UploadPhase.Open)
   }}
 
   test("two overlapping walks install each head just once") { fixture { f =>
@@ -204,6 +261,21 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     } finally f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",removed))
   }}
 
+  test("refuses a missing intermediate migration even though the latest is present") { fixture { f =>
+    val row=f.ingest("a","nectarine")
+    f.drop(row.sessionId)
+    val before=f.indexRows()
+    val claimOrderMigration=33
+    assertEquals(f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",claimOrderMigration)),1)
+    try {
+      val (exit,_,err)=command(IdentityCases.json(f.config,IdentityCases.declared(f.config)))
+      assertNotEquals(exit,0)
+      assert(err.exists(line => line.contains("search-fill") && line.contains("migration-required")),err.mkString("\n"))
+      assertEquals(f.indexRows(),before)
+      assertEquals(f.pins(row.sessionId)._1,None)
+    } finally f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",claimOrderMigration))
+  }}
+
   test("uses the saved adoption when identity is unavailable and never requests embeddings") { fixture { f =>
     val row=f.ingest("a","nectarine")
     f.drop(row.sessionId)
@@ -225,6 +297,24 @@ final class SearchFillPostgresTest extends munit.FunSuite {
       check(counted(true,sameOut.linesIterator.toList),"current" -> 1L)
       assertEquals(stub.manifestCalls.get,2)
       assertEquals(stub.embeddingCalls.get,0)
+    }}.unsafeRunSync()
+  }}
+
+  test("refuses when a start changes the saved adoption while the command asks for identity") { fixture { f =>
+    val row=f.ingest("a","nectarine")
+    f.drop(row.sessionId)
+    val before=f.indexRows()
+    val changed=IdentityCases.revised(f.config,"adopted-while-fill-asks")
+    ProviderStub.resource.use { stub => IO.blocking {
+      stub.serve(IdentityCases.manifest(f.config))
+      stub.beforeManifest=_ => { f.store.under(changed); () }
+      val original=stub.configure(f.config)
+      val (exit,_,err)=command(IdentityCases.json(original,IdentityCases.reported(original,stub.manifestUrl)))
+      assertEquals(f.db.transaction(EmbeddingLedger.saved).map(_.manifest.id),Some(IdentityCases.manifest(changed).id))
+      assertNotEquals(exit,0)
+      assert(err.exists(line => line.contains("search-fill") && line.contains("config")),err.mkString("\n"))
+      assertEquals(f.indexRows(),before)
+      assertEquals(f.pins(row.sessionId)._1,None)
     }}.unsafeRunSync()
   }}
 

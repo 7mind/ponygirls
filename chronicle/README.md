@@ -271,6 +271,7 @@ new index yet; publication preparation, startup admission and purge are describe
 On PostgreSQL, run `chronicle-server search-fill CONFIG.json` once to backfill existing session heads. It needs a
 schema left by this release's start (or `migrate`) and a configuration that keeps the saved embedding adoption.
 A reported identity is asked for once and can fall back to the saved adoption; there are no embedding requests.
+Before walking any sessions the command checks that no start changed the saved adoption during that check.
 The command takes no start lock, runs no migrations, and keeps no cursor or lease. It can run beside the server
 or another fill. After an interruption, simply run it again. It does not backfill pieces; it only detaches a
 purged session from both namespaces.
@@ -279,8 +280,10 @@ The walk pages by `ch_sources.id`. A read-only snapshot compares the current rev
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
 ingest advisory lock, open upload row if any, owner target (`FOR SHARE`), shared indexing preference, and source
-row (`FOR NO KEY UPDATE`) in ingest order. It reads the state again at Read Committed before using the index's
-incarnation and CAS, taking retrieval guards last, pieces before heads if detaching. Upload completion takes the
+row (`FOR NO KEY UPDATE`) in ingest order. It does not wait on row or preference locks: it rolls back before
+pausing, so a rebuild cannot make the fill hold an upload behind the rebuild's target or source lock. It reads
+the state again at Read Committed before using the index's incarnation and CAS, taking retrieval guards last,
+pieces before heads if detaching. Upload completion takes the
 same locks; purge takes upload and source before either guard and never takes the ingest lock. Publication,
 rebuild and mass retry take target/preference before source and job locks; the fill needs no job row. The relation
 prelude fences startup's DDL before the fill holds a row lock; the fill never waits for the start lock, and start's

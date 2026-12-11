@@ -6,6 +6,7 @@ import chronicle.api.{Completion,ContentView,Metadata,SessionInfo,SourceIdentity
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection,ResultSet}
 import java.time.Instant
+import java.time.format.DateTimeParseException
 import java.util.{Base64,UUID}
 import ponygirls.auth.{IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.{Adoption,RetrievalError,RetrievalReads,UnavailableReason}
@@ -27,7 +28,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
     }
     def page(after: Option[UUID]): IO[Unit] = IO.blocking(readPage(after)).flatMap { rows =>
       rows.traverse_ { (row,needsWrite) =>
-        (if(needsWrite) beforeWrite(row.id) *> reconcile(row,retries) else IO.pure(Current)).flatMap(recorded(row,_))
+        (if(needsWrite) reconcile(row,retries) else IO.pure(Current)).flatMap(recorded(row,_))
       } *> rows.lastOption.fold(IO.unit)(last => IO.defer(page(Some(last._1.id))))
     }
     (IO.blocking(preflight()) *> page(None) *> totals.get.map(_.complete))
@@ -39,7 +40,8 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
       case Adoption.Kept(_) | Adoption.Unverified(_,_) => true
       case Adoption.Adopted(_,_) => false
     }
-    Check(keeps && resolution.saved.exists(_.manifest.id==resolution.manifest.id),"config",startFirst)
+    val saved=resolution.saved.filter(held => keeps && held.manifest.id==resolution.manifest.id)
+      .getOrElse(throw DomainError("config",startFirst))
     try db.searchUnits.readForFill { (c,pieces,heads) =>
       val present=Sql.one(c,"""SELECT count(*) FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace
         WHERE n.nspname=current_schema() AND r.relname IN ('ch_schema_migrations','pony_retrieval_migrations','pony_retrieval_lex_rules')""")(_.getInt(1)).get
@@ -48,6 +50,8 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
       val retrieval=Sql.rows(c,"SELECT version FROM pony_retrieval_migrations")(_.getInt(1)).toSet
       Check(RequiredChronicle.subsetOf(chronicle) && chronicle.max==ChronicleVersion && retrieval==RetrievalVersions,
         "migration-required",startFirst)
+      // A start may have adopted while the identity service was being asked. Verify, never resolve again.
+      Check(EmbeddingLedger.saved(c).contains(saved),"config",startFirst)
       // Validate the startup bindings even on an empty corpus; a missing marker must not be made by the fill.
       val namespaces=List(SessionProjection.piecesNamespace,SessionProjection.headsNamespace)
         .map(name => Base64.getUrlEncoder.withoutPadding.encodeToString(name.getBytes(UTF_8)))
@@ -68,7 +72,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
     rows.map(row => row -> differs(row,pieces,heads))
   }
 
-  private def reconcile(row: Source,left: Int): IO[Outcome] = IO.blocking(write(row)).handleErrorWith {
+  private def reconcile(row: Source,left: Int): IO[Outcome] = beforeWrite(row.id) *> IO.blocking(write(row)).handleErrorWith {
     case busy if StorageFailure.classOf(busy).exists(c => c==StorageFailureClass.ConflictWithWriter || c==StorageFailureClass.LockTimeout) =>
       if(left==0) IO.pure(Deferred) else IO.sleep(retryPause) *> IO.defer(reconcile(row,left-1))
     case _: ProjectionRefused => IO.pure(Unrepresentable)
@@ -80,13 +84,14 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
     Sql.exec(c,"LOCK TABLE ch_jobs IN ROW EXCLUSIVE MODE NOWAIT")
     Sql.exec(c,"LOCK TABLE ch_revision_info, ponygirls_indexing_preferences IN ACCESS SHARE MODE NOWAIT")
     Sql.exec(c,"LOCK TABLE ch_users, ch_uploads, ch_owner_targets, ch_sources IN ROW SHARE MODE NOWAIT")
-    Check(Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? FOR SHARE",walked.owner)(_ => true).nonEmpty,"internal","missing source owner")
+    Check(Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? FOR SHARE NOWAIT",walked.owner)(_ => true).nonEmpty,"internal","missing source owner")
     Sql.lock(c,s"ingest:${walked.owner}:${walked.key}")
-    Sql.one(c,"SELECT 1 FROM ch_uploads WHERE owner=? AND source_key=? AND phase='Open' FOR UPDATE",walked.owner,walked.key)(_ => ())
-    Check(Sql.one(c,"SELECT 1 FROM ch_owner_targets WHERE owner=? FOR SHARE",walked.owner)(_ => true).nonEmpty,"internal","missing owner target profile")
+    Sql.one(c,"SELECT 1 FROM ch_uploads WHERE owner=? AND source_key=? AND phase='Open' FOR UPDATE NOWAIT",walked.owner,walked.key)(_ => ())
+    // A rebuild can hold the target and source over its entire cohort. Yield rather than block the ingest mutex.
+    Check(Sql.one(c,"SELECT 1 FROM ch_owner_targets WHERE owner=? FOR SHARE NOWAIT",walked.owner)(_ => true).nonEmpty,"internal","missing owner target profile")
     if(!IndexingPreferenceSql.tryLockRead(c,IndexingService.Chronicle,List(IndexingPreferenceSql.ownerKey(walked.owner))))
       throw ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.ConflictWithWriter,None)
-    val row=Sql.one(c,s"SELECT $SourceColumns FROM ch_sources WHERE id=? FOR NO KEY UPDATE",walked.id)(source)
+    val row=Sql.one(c,s"SELECT $SourceColumns FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",walked.id)(source)
       .getOrElse(throw DomainError("internal","missing walked source"))
     Check(row.owner==walked.owner && row.key==walked.key,"internal","source identity changed")
     val id=row.id.toString
@@ -111,10 +116,15 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
 
   private def projection(c: Connection,row: Source): ponygirls.retrieval.SourceProjection =
     Sql.one(c,"SELECT metadata,source,completion,redacted,last_timestamp FROM ch_revision_info WHERE session_id=? AND revision=?",row.id,row.revision) { r =>
-      val info=SessionInfo(ContentView(row.revision,None),row.id,row.owner,row.revision,None,
-        Wire.decode(Metadata.codecJson,Sql.json(r,"metadata")),Wire.decode(SourceIdentity.codecJson,Sql.json(r,"source")),
-        Completion.parse(r.getString("completion")).getOrElse(throw DomainError("projection","invalid stored completion")),r.getBoolean("redacted"))
-      SessionProjection.liveHead(info,Option(r.getString("last_timestamp")).map(Instant.parse))
+      try {
+        val info=SessionInfo(ContentView(row.revision,None),row.id,row.owner,row.revision,None,
+          Wire.decode(Metadata.codecJson,Sql.json(r,"metadata")),Wire.decode(SourceIdentity.codecJson,Sql.json(r,"source")),
+          Completion.parse(r.getString("completion")).getOrElse(throw DomainError("projection","invalid stored completion")),r.getBoolean("redacted"))
+        SessionProjection.liveHead(info,Option(r.getString("last_timestamp")).map(Instant.parse))
+      } catch {
+        case bad: DomainError if bad.code=="invalid" || bad.code=="projection" => throw new ProjectionRefused(bad)
+        case bad: DateTimeParseException => throw new ProjectionRefused(bad)
+      }
     }.getOrElse(throw DomainError("projection","missing stored head projection"))
 }
 
@@ -124,8 +134,8 @@ private[chronicle] object SearchFill {
   private val PageSize = 128
   private val ProgressEvery = 1000
   private val ChronicleVersion = 47
-  // 17 and 42 are later startup phases; 36 is the word-list installation, not in the numbered migration block.
-  private val RequiredChronicle = Set(17,36,42,ChronicleVersion)
+  // Only versions that current startup records, including the later phases (17, 36 and 42).
+  private val RequiredChronicle = Set(2,3,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to ChronicleVersion)
   private val RetrievalVersions = (1 to 10).toSet
   private val MissingSchemaState = Set("42P01","42703")
   private val startFirst = "start the server or run migrate under this configuration first"
