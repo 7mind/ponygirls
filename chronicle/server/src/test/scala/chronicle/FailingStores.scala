@@ -117,9 +117,10 @@ final class FailingMaintenance(inner: StorageMaintenance,val failures: ArmedFail
   def tune: IO[Unit] = failures.effect(Tune)(inner.tune)
   def sweepStaged: IO[Unit] = failures.effect(SweepStaged)(inner.sweepStaged)
   def retire: IO[Unit] = failures.effect(RetireLeftovers)(inner.retire)
+  def collectIndex: IO[Unit] = inner.collectIndex
 }
 object FailingMaintenance {
-  /** The steps in the order of a pass (EpochMaintenance). */
+  /** The legacy steps monitored by StoreFailureTest, in pass order. */
   val steps: List[PortOperation] = { import PortOperation.*; List(PruneCandidates,DeletePurged,SweepUploads,Tune,SweepStaged,RetireLeftovers) }
 }
 /** The archive's lifecycle, failing where a case says. Tests only. */

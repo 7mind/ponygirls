@@ -52,7 +52,14 @@ import scala.concurrent.duration.FiniteDuration
   * start locks none of those tables exclusively but in the transaction that creates them (migration 044 the queue
   * and, at its first application alone, `ch_embedding_spaces`; the start that registers a space its two tables), so a
   * unit's order of tables crosses no order of a start's. */
-final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) extends StorageMaintenance {
+final class PostgresMaintenance private[chronicle] (db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection) extends StorageMaintenance {
+  private[chronicle] def this(db: Database,logger: logstage.IzLogger,stepsPerNamespace: Int) =
+    this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,
+      TextVectorErasure.vectorLockWait,new PiecesCollection(stepsPerNamespace,ns => IO.blocking(db.searchUnits.collectIndexStep(ns))))
+  def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,
+      new PiecesCollection(PiecesCollection.stepsPerNamespace,ns => IO.blocking(db.searchUnits.collectIndexStep(ns))))
   /** The production bounds of the removal of embedding parts and of the erasure of unreferenced vectors. */
   def this(db: Database,logger: logstage.IzLogger) = this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait)
   import PostgresMaintenance.rowsPerStatement
@@ -103,6 +110,11 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
       transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn))) *>
       eraseVectors *>
       removeEndedParts
+  def collectIndex: IO[Unit] = indexCollection.run { summary =>
+    val line=summary.line
+    logger.info(s"$line")
+  }
+
   private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_(value => IO(PassageStorage.warn(logger,value,None)))
   /** The vectors of the spaces of the form `text` to which no reference is left
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R19, SV.R20): the first work of `deletePurged`,

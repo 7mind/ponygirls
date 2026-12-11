@@ -2,7 +2,7 @@ package chronicle
 
 import java.sql.Connection
 import ponygirls.auth.{IndexingPolicy,IndexingService}
-import ponygirls.retrieval.{AdmissionEdge,RetrievalReads,RetrievalUnit}
+import ponygirls.retrieval.{AdmissionEdge,ManifestCollection,RetrievalReads,RetrievalUnit}
 import ponygirls.retrieval.postgres.{ManifestNamespace,PostgresRetrieval}
 
 private[chronicle] final class PostgresSearchUnits(db: Database,indexing: IndexingPolicy,afterMutation: (String,String) => Unit) extends SearchUnits {
@@ -87,6 +87,18 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
       val (pieces,heads)=views()
       AccountAdmission.reconcile(enabled,edges,pieces,heads)
     }
+  }
+
+  private[chronicle] def collectIndexStep(namespace: PiecesCollection.Namespace): ManifestCollection = jointWrite { (c,views,_) =>
+    // Serialize Chronicle collectors before reading the cursor; otherwise a concurrent replica can get the
+    // port's replay of another collector's step and count its reclamation twice.
+    Sql.one(c,"SELECT pg_advisory_xact_lock(hashtextextended(?,0))",s"chronicle:index-collection:${namespace.label}")(_ => ())
+    val (pieces,heads)=views()
+    val index=namespace match {
+      case PiecesCollection.Namespace.Pieces => pieces
+      case PiecesCollection.Namespace.Heads => heads
+    }
+    index.collectManifest(index.collectionCheckpoint)
   }
 
   private def jointWrite[A](work: (Connection,() => (RetrievalUnit,RetrievalUnit),SearchUnitsViews.Scope) => A): A = db.transaction { c =>

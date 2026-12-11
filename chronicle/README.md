@@ -2870,8 +2870,8 @@ A live incarnation without a head is detached too; an absent or detached one is 
 enablement and the presence of a publication do not gate erasure. A receipt replay does not run the purge again.
 The detach invalidates the old stages and install receipts without walking them; the Chronicle preparation journal
 is left intact but no longer authorizes work. Legacy maintenance deletes purged data and retires replaced
-generations as before, without writing the index. Physical reclamation by the retrieval collector is separate from
-logical detachment.
+generations as before. The separate [shared-index collection step](#shared-index-collection) reclaims detached
+index storage after logical detachment.
 
 PostgreSQL retains the owner mutation mutex → open upload row → source row → legacy deletions (with security-epoch
 updates) → receipt → pieces then heads order, on the same read-committed connection. The preparation journal’s
@@ -2923,7 +2923,45 @@ word rule and scores apply; vectors are the components stored at the switch. Pub
 indexable count for neither hits, facets nor tags. Rank and admitted value reads use a caller-supplied whole-index
 call deadline. The search contract exercises ranked expiry only on PostgreSQL: memory's deadline lives inside
 its in-process `rank`, which the test cannot hold. A session purge detaches the session from both
-namespaces in the tombstone's own commit. Scheduling bounded collection of abandoned drafts and stages is separate work.
+namespaces in the tombstone's own commit. Finding and abandoning the drafts and stages of ended attempts is separate work.
+
+### Shared-index collection
+
+At the end of each epoch maintenance pass (the loop waits 60 seconds between passes), Chronicle gives
+`chronicle-pieces` and `chronicle-heads` up to 256 collector calls **each**. A call reads the namespace's checkpoint
+and takes one bounded collector step in its own write unit; discovery can advance without reclaiming a part. The
+first idle call, a refused unit, or the budget ends that namespace's work. Both namespaces get their turn before
+any failure is reported; the next pass resumes from the store's checkpoint. PostgreSQL serializes its collectors
+per namespace before reading the checkpoint, so replicas do not count a replay as new work. Memory uses the archive
+lock and the shared index root. MongoDB and ClickHouse do not yet write these indexes, so this step does nothing on them.
+
+PostgreSQL emits one summary if either namespace advanced, for example:
+`index collection: chronicle-pieces steps=256 reclaimedParts=45 behind=true; chronicle-heads steps=3 reclaimedParts=1 behind=false`.
+`steps` includes the final idle probe, if any, but not a failed unit. `behind` means the last call advanced and
+used up the budget, not that the collector measured the remaining queue. If both namespaces are idle on their
+first call, no summary is emitted. Memory computes the same summary for its caller's reporting hook and does not
+write an operator log. Collection follows the port's queue order and preserves parts still reachable from live
+publications or readers. Physical reclamation follows logical removal by the queue's length; purges have no special
+priority or reclamation deadline. PostgreSQL removes the stored rows; reuse of dead tuples and pages follows
+normal vacuuming.
+
+**PostgreSQL collection measurement (768 dimensions, Float32).** `PostgresPiecesCollectionMeasurement` uses
+an owned cluster with the PostgreSQL test runner's non-durable settings. Wall time includes the committed
+collector calls and idle probes, not the setup, ingest, publication or purge. The first run includes JVM/IO warmup;
+WAL is the cluster's insertion-LSN delta. Steps in this table count only advancing calls, by namespace. These
+are single observations, not production ceilings.
+
+| Retired shape | Pieces steps | Heads steps | Wall (ms) | WAL (bytes) | Role `work_mem` | Load (before/after) |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| One superseded head | 0 | 4 | 368.7 | 4,032 | 4 MB | 44.93 / 44.93 |
+| Superseded, 104 pieces | 4 | 0 | 17.6 | 26,176 | 4 MB | 44.93 / 44.93 |
+| Superseded, 2,643 pieces | 28 | 0 | 150.4 | 621,424 | 4 MB | 42.77 / 42.77 |
+| Purged, 2,643 pieces and head | 34 | 10 | 170.9 | 632,848 | 4 MB | 42.22 / 42.22 |
+
+24,000 superseded heads and 24,000 superseded 104-piece publications require 96,000 steps/day in **each**
+namespace at these shapes. The 256-step budget gives about 369,000 steps/day per namespace at one pass a minute,
+or about 351,000 at 63 seconds between pass starts. That leaves margin for the measured workload. Actual
+throughput depends on the work mix, the duration of all maintenance steps and consecutive successful passes.
 
 Bounded PostgreSQL worker lanes claim `FOR UPDATE SKIP LOCKED`, increment a fencing token, renew300s leases every30s and perform bounded requests. Under the default claim order (`indexing.claimOrder` `source-id`: owners by id, then sources by id) a claim that finds a job and cannot take it, because another lane claimed it first or another transaction holds its row, passes it and asks the same owner for its next job; it tries at most eight jobs of one owner (`ClaimOrder.maxProbes`) before it goes on to the next owner. Short of that bound a lane neither idles nor serves a later owner while an earlier owner has work that this lane's claim may take and that stays free for the whole claim. Five automatic job claims maximum for infrastructure recovery; expired last-attempt leases become visible Failed. Annotation validation has its own durable, per-window limit of five rejected responses, rather than spending one job claim for each rejection at a different window. Raw/status reads do not depend on the index. New archive heads fence unfinished older jobs with `superseded-revision`, except a job Running with a valid lease, which finishes and publishes its own revision; the head job of that source and profile waits for it, and the next claim supersedes an older job whose lease ended. A job of an older revision is never queued again (a retryable failure or large-job deferral ends it superseded), and a publication never replaces a newer revision's published generation. A server start supersedes every unfinished older job, as their leases belong to the previous process. Failed retry preserves its run UUID, accepted work and historical error/stage, advances the annotation retry epoch, and retains prior reservation rows for audit; deliberate Complete recompute and confirmed force-all owner rebuild rotate runs. Every checkpoint read/write and final publication rechecks live owner, target/profile/epoch, immutable source binding, job/run/fence and lease. Accepted annotation decisions and exact-source vector batches survive reclaim/restart; response-before-commit crashes can still repeat an uncommitted provider call. Publication, search replacement and one-shot retirement are atomic and roll back together on lease loss. Ordinary future publications preserve current-policy history; explicit accepted rebuilds may retire obsolete derived pins, never raw revisions/receipts/job IDs.
 

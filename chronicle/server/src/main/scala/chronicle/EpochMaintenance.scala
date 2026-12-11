@@ -12,7 +12,7 @@ import scala.concurrent.duration.*
   * keeps the steps after it from running. A failed pass is logged and the next one runs an interval later, so a
   * failure never ends the server. */
 final class EpochMaintenance private (maintenance: StorageMaintenance,logger: logstage.IzLogger,val interval: FiniteDuration) {
-  private def pass: IO[Unit] = maintenance.pruneCandidates *> maintenance.deletePurged *> maintenance.sweepUploads *> maintenance.tune *> maintenance.sweepStaged *> maintenance.retire
+  private def pass: IO[Unit] = maintenance.pruneCandidates *> maintenance.deletePurged *> maintenance.sweepUploads *> maintenance.tune *> maintenance.sweepStaged *> maintenance.retire *> maintenance.collectIndex
   /** A pass whose failure is logged: it ends only that pass. */
   private def attempt: IO[Unit] = pass.handleErrorWith { failure =>
     val error=StorageFailure.reported(failure)

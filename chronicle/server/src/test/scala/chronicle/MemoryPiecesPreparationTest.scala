@@ -176,5 +176,43 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       publications.stagingPoints.exists((_,run,point) => point.generation==key.candidate && run.isEmpty)
     }
     def staged(claim: Claim): UUID = locked(publications.stagingPoints.find(_._1==claim.jobId).get._3.generation)
+
+    // Index collection fixture hooks.
+    var collectionBudget=PiecesCollection.stepsPerNamespace
+    val collectionLines=scala.collection.mutable.ListBuffer.empty[String]
+    override protected def indexCollectionBudget: Int = collectionBudget
+    override protected def reportIndexCollection(summary: PiecesCollection.Summary): Unit = { collectionLines += summary.line; () }
+    def refuseCollection[A](error: RuntimeException)(work: => A): A = {
+      mutation=op => if(op=="collectManifest") throw error
+      try work finally mutation=_ => ()
+    }
   }
+
+  // Index collection fixture composition.
+  def collection(config: Config,budget: Int)(work: PiecesCollectionContract.Store => Unit): Unit =
+    use(config,SpaceForm.Piece) { fixture =>
+      val root=fixture.asInstanceOf[Archive]
+      root.collectionBudget=budget
+      work(new PiecesCollectionContract.Store {
+        val preparation=fixture
+        val maintenance=root
+        val logger=logstage.IzLogger()
+        def lines: List[String] = root.collectionLines.toList
+        def purge(id: UUID): Unit = root.purge(id)
+        def storedRows: Option[(Int,Int)] = None
+        def refuseCollection[A](error: RuntimeException)(work: => A): A = root.refuseCollection(error)(work)
+        def restart(): Unit = root.start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+        def overlapRead(reader: RetrievalReads => Unit)(collect: => Unit): Unit = {
+          val started=new java.util.concurrent.CountDownLatch(1)
+          // Memory's joined read holds the archive lock until it has formed the complete snapshot answer.
+          val task=root.readIndex { (pieces,_) =>
+            val (_,task)=UploadHooks.started("memory collection beside a joined reader") { started.countDown(); collect }
+            munit.Assertions.assert(started.await(UploadHooks.patience.toSeconds,java.util.concurrent.TimeUnit.SECONDS))
+            reader(pieces)
+            task
+          }
+          UploadHooks.outcome(task)
+        }
+      })
+    }
 }

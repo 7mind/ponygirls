@@ -1,0 +1,273 @@
+package chronicle
+
+import cats.effect.{Deferred,IO}
+import cats.effect.std.Queue
+import cats.effect.unsafe.implicits.global
+import java.util.UUID
+import scala.concurrent.duration.*
+import ponygirls.retrieval.*
+
+private[chronicle] object PiecesCollectionContract {
+  trait Store {
+    def preparation: PiecesPreparationContract.Fixture
+    def maintenance: StorageMaintenance
+    def logger: logstage.IzLogger
+    def lines: List[String]
+    def purge(id: UUID): Unit
+    def storedRows: Option[(Int,Int)]
+    def refuseCollection[A](error: RuntimeException)(work: => A): A
+    def restart(): Unit
+    def overlapRead(reader: RetrievalReads => Unit)(collect: => Unit): Unit
+  }
+  trait Backend {
+    def use(config: Config,budget: Int)(work: Store => Unit): Unit
+  }
+}
+
+abstract class PiecesCollectionContract(backend: PiecesCollectionContract.Backend) extends munit.FunSuite {
+  import PiecesCollectionContract.*
+  import PiecesPreparationContract.{Owner,claim,request,rows}
+  import PiecesCarryFixture.{Line,OrdinaryVector,Trace}
+
+  override val munitTimeout=2.minutes
+  private val settings=PiecesCarryFixture.config
+  private val budget=32
+  private val small=2
+  private val summary = raw"index collection: chronicle-pieces steps=(\d+) reclaimedParts=(\d+) behind=(true|false); chronicle-heads steps=(\d+) reclaimedParts=(\d+) behind=(true|false)".r
+  private case class Count(steps: Int,parts: Int,behind: Boolean)
+  private case class Pass(pieces: Count,heads: Count)
+  private case class Version(pin: ManifestPin,pieces: Vector[ManifestPiece])
+
+  private def checkpoint(f: Store): (Long,Long) = f.preparation.readIndex((p,h) => (p.collectionCheckpoint,h.collectionCheckpoint))
+  private def version(index: RetrievalReads,id: UUID): Option[Version] = {
+    val source=id.toString
+    index.manifestRecords(None,16).find(_.source==source).map(r => Version(r.head.pin,index.manifestPieces(source,r.head.pin,0,r.chunkCount)))
+  }
+  private def versions(f: Store,id: UUID): (Option[Version],Option[Version]) = f.preparation.readIndex((p,h) => (version(p,id),version(h,id)))
+  private def found(f: Store,id: UUID,pieces: Boolean,head: Boolean,pieceWord: String="finding"): Unit = f.preparation.readIndex { (p,h) =>
+    def lookup(index: RetrievalReads,word: String): Set[String] = index.search(RetrievalQuery(SourceAdmission.Reader(Owner),word,RetrievalMode.Lexical,
+      Vector.empty,false,0,10,EpochSeconds.fromInstant(MemoryStore.start),None,Some(SourceIds.of(Set(id.toString)))),None).hits.map(_.id).toSet
+    assertEquals(lookup(p,pieceWord),if(pieces) Set(id.toString) else Set.empty[String])
+    assertEquals(lookup(h,"project"),if(head) Set(id.toString) else Set.empty[String])
+  }
+  private def physical(f: Store,pieces: Int,heads: Int): Unit = f.storedRows.foreach(actual => assertEquals(actual,(pieces,heads)))
+  private def logSince(f: Store,before: Int): Option[Pass] = f.lines.drop(before) match {
+    case Nil => None
+    case List(summary(ps,pp,pb,hs,hp,hb)) => Some(Pass(Count(ps.toInt,pp.toInt,pb.toBoolean),Count(hs.toInt,hp.toInt,hb.toBoolean)))
+    case other => fail(s"expected one collection summary, got $other")
+  }
+  private def collect(f: Store): Option[Pass] = {
+    val before=f.lines.size
+    f.maintenance.collectIndex.unsafeRunSync()
+    logSince(f,before)
+  }
+  private def drain(f: Store): (Int,Int) = {
+    var reclaimed=(0,0)
+    var pass=collect(f)
+    while(pass.nonEmpty) {
+      val current=pass.get
+      reclaimed=(reclaimed._1+current.pieces.parts,reclaimed._2+current.heads.parts)
+      pass=collect(f)
+    }
+    reclaimed
+  }
+  private def publish(f: Store,c: Claim,publication: ProblemRows): Trace = {
+    val trace=new Trace(PiecesCarry.WorkingSlots)
+    assert(f.preparation.traceCarry(trace)(f.preparation.archive.publishProblems(c,publication)))
+    trace
+  }
+  private def fresh(trace: Trace): Int = trace.parts.count(_.parentFirst.isEmpty)
+  private def install(f: Store,n: Int): (UUID,Int) = {
+    val r=request(n,None,0)
+    val id=f.preparation.archive.ingest(Owner,r).sessionId
+    val c=claim(f.preparation,settings)
+    assertEquals(c.sessionId,id)
+    (id,fresh(publish(f,c,rows(c,1,OrdinaryVector))))
+  }
+
+  test("a purge reclaims both namespaces and leaves other sessions whole and found") { backend.use(settings,budget) { f =>
+    val (id,parts)=install(f,3)
+    val (other,_)=install(f,2)
+    val (pieces,head)=versions(f,id)
+    val kept=versions(f,other)
+    val keptRows=(kept._1.get.pieces.size,kept._2.get.pieces.size)
+    physical(f,pieces.get.pieces.size+keptRows._1,head.get.pieces.size+keptRows._2)
+    f.purge(id)
+    assertEquals(versions(f,id),(None,None))
+    found(f,id,false,false)
+    physical(f,pieces.get.pieces.size+keptRows._1,head.get.pieces.size+keptRows._2)
+    assertEquals(drain(f),(parts,1))
+    physical(f,keptRows._1,keptRows._2)
+    assertEquals(versions(f,other),kept)
+    found(f,other,true,true)
+  }}
+
+  test("superseded publications and multiple archive heads lose only their own parts") { backend.use(settings,budget) { f =>
+    val r=request(3,None,0)
+    val id=f.preparation.archive.ingest(Owner,r).sessionId
+    val p=claim(f.preparation,settings)
+    val oldParts=fresh(publish(f,p,rows(p,1,OrdinaryVector)))
+    val (first,firstHead)=versions(f,id)
+    f.preparation.archive.ingest(Owner,request(4,Some(r.source),1))
+    val middle=versions(f,id)._2.get
+    f.preparation.archive.ingest(Owner,request(5,Some(r.source),2))
+    val c=claim(f.preparation,settings)
+    publish(f,c,rows(c,1,OrdinaryVector))
+    val latest=versions(f,id)
+    assertNotEquals(latest._1.get.pin,first.get.pin)
+    val head=latest._2.get
+    assertEquals(head.pin.version,"3")
+    assertEquals(latest._1.get.pieces.size,5)
+    physical(f,first.get.pieces.size+5,firstHead.get.pieces.size+middle.pieces.size+head.pieces.size)
+    assertEquals(drain(f),(oldParts,2))
+    physical(f,5,head.pieces.size)
+    assertEquals(versions(f,id),latest)
+    found(f,id,true,true)
+  }}
+
+  test("carried child and grandchild keep their origins until purge reclaims each part once") { backend.use(settings,budget) { f =>
+    val line=new Line(f.preparation,settings,OrdinaryVector,Vector(12,14,17),true)
+    val parentCut=11
+    val childCut=13
+    val a=line.next(1)
+    val root=publish(f,a,line.root(a,12,Vector(parentCut)))
+    val original=versions(f,line.session)._1.get
+    val b=line.next(2)
+    val child=publish(f,b,line.child(b,14,Vector(childCut),Vector.empty))
+    val second=versions(f,line.session)._1.get
+    assert(child.parts.exists(_.parentFirst.nonEmpty))
+    assertEquals(second.pieces.take(parentCut),original.pieces.take(parentCut))
+    assertEquals(second.pieces.size,14)
+    assertEquals(drain(f),(0,1))
+    // The rewritten slot shares a physical leaf with inherited slots and cannot be reclaimed by itself.
+    val childRows=original.pieces.size+child.parts.filter(_.parentFirst.isEmpty).map(_.count).sum
+    physical(f,childRows,versions(f,line.session)._2.get.pieces.size)
+    assertEquals(versions(f,line.session)._1,Some(second))
+    found(f,line.session,true,true,"dense")
+    val c=line.next(3)
+    val grandchild=publish(f,c,line.child(c,17,Vector(16),Vector.empty))
+    val latest=versions(f,line.session)._1.get
+    assert(grandchild.parts.exists(_.parentFirst.nonEmpty))
+    assertEquals(latest.pieces.take(childCut),second.pieces.take(childCut))
+    assertEquals(latest.pieces.size,17)
+    assertEquals(drain(f),(0,1))
+    physical(f,childRows+grandchild.parts.filter(_.parentFirst.isEmpty).map(_.count).sum,versions(f,line.session)._2.get.pieces.size)
+    assertEquals(versions(f,line.session)._1,Some(latest))
+    found(f,line.session,true,true,"dense")
+    f.purge(line.session)
+    assertEquals(drain(f),(List(root,child,grandchild).map(fresh).sum,1))
+    physical(f,0,0)
+    assertEquals(versions(f,line.session),(None,None))
+  }}
+
+  test("committed description, leaf and seal remain usable while maintenance collects") { backend.use(settings,budget) { f =>
+    import PiecesPreparationJournal.{Key,State}
+    for(point <- List("description","leaf","seal")) {
+      val (retired,parts)=install(f,1)
+      f.purge(retired)
+      // More than one metadata page and leaf are needed so they can be observed at separate commits.
+      val count=PiecesPreparation.WorkingRows+1
+      val id=f.preparation.archive.ingest(Owner,request(count,None,0)).sessionId
+      val c=claim(f.preparation,settings)
+      val offered=rows(c,count+1,OrdinaryVector)
+      val stop=new RuntimeException(s"paused at committed $point")
+      var stoppedAt=Option.empty[Key]
+      val interrupted=intercept[RuntimeException] { f.preparation.afterCommit(() => {
+        val key=Key(id,f.preparation.staged(c))
+        val attempt=f.preparation.joined((j,_) => j.history(key)).lastOption
+        if(attempt.exists(a => point match {
+          case "description" => a.description.nonEmpty && a.stage.isEmpty
+          case "leaf" => a.appended.next>0 && a.state==State.Preparing
+          case _ => a.state==State.Sealed
+        })) { stoppedAt=Some(key); throw stop }
+      })(f.preparation.archive.publishProblems(c,offered)) }
+      assert(interrupted eq stop,s"did not stop after $point")
+      val key=stoppedAt.get
+      val pending=f.preparation.joined((j,_) => j.history(key)).last
+      assertEquals(drain(f),(parts,1))
+      assertEquals(f.preparation.joined((j,_) => j.history(key)).last,pending)
+      assert(f.preparation.archive.publishProblems(c,offered))
+      assertEquals(versions(f,id)._1.get.pieces.size,count)
+      found(f,id,true,true)
+    }
+  }}
+
+  test("a joined reader still answers from its snapshot during collection") { backend.use(settings,budget) { f =>
+    val (retired,parts)=install(f,3)
+    val (live,_)=install(f,2)
+    f.purge(retired)
+    val before=versions(f,live)._1
+    f.overlapRead(index => assertEquals(version(index,live),before)) {
+      assertEquals(drain(f),(parts,1))
+    }
+    assertEquals(versions(f,live)._1,before)
+    found(f,live,true,true)
+  }}
+
+  test("both namespaces get the budget per pass, stop at idle and log just one summary") { backend.use(settings,small) { f =>
+    assertEquals(collect(f),None)
+    val purged=List.fill(3)(install(f,2))
+    purged.foreach((id,_) => f.purge(id))
+    val before=checkpoint(f)
+    val logged=f.lines.size
+    // Run the real background pass on a controlled tick, not on elapsed time.
+    val ticks=Queue.unbounded[IO,Deferred[IO,Unit]].unsafeRunSync()
+    EpochMaintenance.resource(f.maintenance,f.logger,EpochMaintenance.interval,_ =>
+      Deferred[IO,Unit].flatMap(tick => ticks.offer(tick) *> tick.get)).use { _ =>
+      ticks.take.flatMap(_.complete(())) *> ticks.take.void
+    }.unsafeRunSync()
+    val first=logSince(f,logged).get
+    assertEquals((first.pieces.steps,first.heads.steps),(small,small))
+    assert(first.pieces.behind && first.heads.behind)
+    assertEquals(checkpoint(f),(before._1+small,before._2+small))
+    val second=collect(f).get
+    assertEquals(checkpoint(f),(before._1+2*small,before._2+2*small))
+    assertEquals((second.pieces.steps,second.heads.steps),(small,small))
+    val rest=drain(f)
+    assertEquals((rest._1+first.pieces.parts+second.pieces.parts,rest._2+first.heads.parts+second.heads.parts),(purged.map(_._2).sum,purged.size))
+    physical(f,0,0)
+    val idle=checkpoint(f)
+    assertEquals(collect(f),None)
+    assertEquals(checkpoint(f),idle)
+    // With only heads queued, the other namespace ends at its first idle probe.
+    val r=request(1,None,0)
+    f.preparation.archive.ingest(Owner,r)
+    f.preparation.archive.ingest(Owner,request(2,Some(r.source),1))
+    val headsOnly=collect(f).get
+    assertEquals(headsOnly.pieces,Count(1,0,false))
+    assertEquals(drain(f),(0,1-headsOnly.heads.parts))
+  }}
+
+  test("a refused pieces step rolls back without skipping heads or swallowing the failure") { backend.use(settings,budget) { f =>
+    val (id,parts)=install(f,2)
+    f.purge(id)
+    val before=checkpoint(f)
+    val logged=f.lines.size
+    val refused=new RuntimeException("collection refusal")
+    val raised=intercept[RuntimeException](f.refuseCollection(refused)(f.maintenance.collectIndex.unsafeRunSync()))
+    assert(raised eq refused)
+    val after=checkpoint(f)
+    assertEquals(after._1,before._1)
+    assert(after._2>before._2)
+    val head=logSince(f,logged).get.heads
+    assertEquals(head.parts,1)
+    assert(!head.behind && head.steps==after._2-before._2+1)
+    assertEquals(drain(f),(parts,0))
+    physical(f,0,0)
+  }}
+
+  test("restart continues both durable checkpoints rather than replaying a last step") { backend.use(settings,small) { f =>
+    val (id,parts)=install(f,3)
+    f.purge(id)
+    val first=collect(f).get
+    val before=checkpoint(f)
+    assert(first.pieces.behind && first.heads.behind)
+    f.restart()
+    assertEquals(checkpoint(f),before)
+    val second=collect(f).get
+    assertEquals(checkpoint(f),(before._1+small,before._2+small))
+    val rest=drain(f)
+    assertEquals((first.pieces.parts+second.pieces.parts+rest._1,first.heads.parts+second.heads.parts+rest._2),(parts,1))
+    physical(f,0,0)
+  }}
+}
