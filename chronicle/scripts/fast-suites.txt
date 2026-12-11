@@ -48,6 +48,7 @@ chronicle.JobHoldsDummyTest
 chronicle.JsonUtf8SizeTest
 chronicle.McpTestWireTest
 chronicle.MemoryEmbeddingStandingTest
+chronicle.MemoryImmutableBytesTest
 chronicle.MemorySearchRulesTest
 chronicle.MemoryHeadDualWriteTest
 chronicle.MemoryAccountAdmissionTest
