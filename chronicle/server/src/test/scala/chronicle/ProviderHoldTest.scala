@@ -159,8 +159,14 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       val id=s.ingest("a",ProviderSources.source(windows*ProblemPassages.maximumWindowFragments))
       s.store.plant(id)(_.copy(waitingSince=Some(since),bulk=Some(false)))
       // Lanes 0 and 1 are large, lane 2 prefers bulk work, lane 3 fresh work. A cool-down far longer than the case, given
-      // through the worker's constructor: lane 0, once paused, stays paused to the case's end.
-      val coolDown=Worker.CoolDown(60.seconds,2,60.seconds)
+      // through the worker's constructor: lane 0, once paused, stays paused to the case's end. Ten minutes (the
+      // coordinator's ruling 6 of unit LL): the case's subject is an order of events, the other large lane has the job
+      // while the lane that ran it is still in its cool-down, and the case never waits for the cool-down's end. With
+      // 60 s here the whole case took 1.3 s in memory, 1.8 s on PostgreSQL, 3.9 s on the MongoDB leg and 27.2 s on
+      // the ClickHouse leg in its lane at a load of about 50: nearly half of the 60 s there, a margin that a loaded
+      // host could have taken alone. No run failed: the value is not made longer to obtain a pass. The production
+      // values of the cool-down are ProviderCoolDownStateTest's and are not touched.
+      val coolDown=Worker.CoolDown(10.minutes,2,10.minutes)
       val w=workerWith(traced,s.config,s.client,s.log.logger,ModelAdmission.make(s.config.indexing).unsafeRunSync(),coolDown)
       val otherLarge=new w.Lane(1); val fresh=new w.Lane(3)
       def total: Option[Int] = s.store.queueRow(id).total
