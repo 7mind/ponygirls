@@ -6,74 +6,109 @@ import java.lang.reflect.{InvocationTargetException,Proxy}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection,DriverManager}
 import java.util.{Base64,Properties,UUID}
-import java.util.concurrent.CountDownLatch
+import java.time.Clock
+import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.util.Using
-import ponygirls.retrieval.RetrievalReads
+import ponygirls.retrieval.{CollectionBacklog,RetrievalReads}
 import ponygirls.runtime.JdbcConnectionFactory
 
 final class PostgresPiecesCollectionTest extends PiecesCollectionContract(PostgresPiecesCollectionTest.Backend) {
-  test("a heads collector already reclaiming a part does not refuse the next ingest") {
+  test("a backlog read failure is reported as unknown and does not replace an earlier failure") {
+    import PiecesCollection.Namespace
     import PiecesPreparationContract.{Owner,request}
-    import PostgresPiecesCollectionTest.storedRows
-    val config=PiecesCarryFixture.config
-    PostgresAdapter.database(config,SpaceForm.Piece) { store =>
-      val archive=store.postgres
-      val first=request(1,None,0)
-      val id=archive.ingest(Owner,first).sessionId
-      archive.ingest(Owner,request(2,Some(first.source),1))
-      val before=store.db.transaction(storedRows)._2
-      val collectorPid=new AtomicInteger
-      val release=new CountDownLatch(1)
-      val factory=new JdbcConnectionFactory {
-        def open(url: String,properties: Properties): Connection = {
-          val physical=DriverManager.getConnection(url,properties)
-          Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[Connection]),(_,method,raw) => {
-            // Pause only the transaction actually reclaiming the retired head's part, before the lock can be released.
-            if(method.getName=="commit" && collectorPid.get()==0 && storedRows(physical)._2<before) {
-              collectorPid.set(physical.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID)
-              assert(release.await(UploadHooks.patience.toSeconds,java.util.concurrent.TimeUnit.SECONDS),"collector was not released")
-            }
-            try method.invoke(physical,Option(raw).getOrElse(Array.empty[AnyRef])*)
-            catch { case error: InvocationTargetException => throw error.getCause }
-          }).asInstanceOf[Connection]
+    for(earlier <- List(false,true)) PostgresPiecesPreparationFixture.collection(PiecesCarryFixture.config) { (f,store) =>
+      val r=request(1,None,0)
+      val stepFailure=new RuntimeException("collector step failed")
+      val readFailure=new RuntimeException("backlog read failed")
+      val seam=store.db.maintenance.searchUnits
+      val collector=new PiecesCollection(1,Clock.systemUTC(),ns => IO.blocking {
+        if(earlier && ns==Namespace.Pieces) throw stepFailure
+        val result=seam.collectIndexStep(ns)
+        // A writer queues work after the idle heads step commits and before backlog is read.
+        if(ns==Namespace.Heads) {
+          f.archive.ingest(Owner,r)
+          f.archive.ingest(Owner,request(2,Some(r.source),1))
         }
-      }
-      Using.resource(Database.withFactory(config,store.catalog,factory)) { collectorDb =>
-        val (_,collecting)=UploadHooks.started("heads collector before ingest") {
-          val units=collectorDb.maintenance.searchUnits
-          while(collectorPid.get()==0 && units.collectIndexStep(PiecesCollection.Namespace.Heads).progressed) ()
-        }
-        val third=request(3,Some(first.source),2)
-        val receipt=try {
-          assert(UploadHooks.await(collectorPid.get()!=0 || collecting.isDone) && collectorPid.get()!=0,"collector did not reach reclamation")
-          val (_,ingesting)=UploadHooks.started("ingest beside a heads collector")(archive.ingest(Owner,third))
-          def waiting: Boolean = store.db.transaction(c => Sql.one(c,
-            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))",collectorPid.get())(_.getBoolean(1)).get)
-          assert(UploadHooks.await(ingesting.isDone || waiting),"ingest did not reach the collector's lock")
-          // Surface a collector-first refusal while the test still holds the collector's transaction open.
-          if(ingesting.isDone) UploadHooks.outcome(ingesting)
-          release.countDown()
-          UploadHooks.outcome(ingesting)
-        } finally {
-          release.countDown()
-          UploadHooks.outcome(collecting)
-        }
-        assertEquals((receipt.sessionId,receipt.revision),(id,3))
-        assertEquals(archive.ingest(Owner,third),receipt)
-        assertEquals(archive.session(Owner,id).revision,3)
-      }
+        result
+      },ns => IO.blocking {
+        if(ns==Namespace.Pieces) throw readFailure
+        seam.collectionBacklog(ns)
+      })
+      val log=new WorkerLog
+      val failure=intercept[RuntimeException](collector.run(log.logger).unsafeRunSync())
+      assert(failure eq (if(earlier) stepFailure else readFailure))
+      if(earlier) assert(failure.getSuppressed.contains(readFailure))
+      val lines=log.lines.filter(_.startsWith("index collection:"))
+      assertEquals(lines.size,1)
+      val line=lines.head
+      assert(line.contains(s"end=${if(earlier) "failed" else "idle"} behind=false backlogItems=unknown;"))
+      val remaining=seam.collectionBacklog(Namespace.Heads)
+      assert(remaining.items>0)
+      assert(line.contains(s"chronicle-heads steps=1 reclaimedParts=0 end=idle behind=false backlogItems=${remaining.items} oldestSeconds="))
     }
   }
 }
 
 private object PostgresPiecesCollectionTest {
-  def storedRows(c: Connection): (Int,Int) = {
-    def count(namespace: String): Int = {
-      val key=Base64.getUrlEncoder.withoutPadding.encodeToString(namespace.getBytes(UTF_8))
-      Sql.one(c,"SELECT count(*) FROM pony_retrieval_mf_pieces WHERE namespace=?",key)(_.getInt(1)).get
+  import PiecesCollection.Namespace
+
+  private def count(c: Connection,namespace: Namespace): Int = {
+    val key=Base64.getUrlEncoder.withoutPadding.encodeToString(namespace.label.getBytes(UTF_8))
+    Sql.one(c,"SELECT count(*) FROM pony_retrieval_mf_pieces WHERE namespace=?",key)(_.getInt(1)).get
+  }
+  def storedRows(c: Connection): (Int,Int) = (count(c,Namespace.Pieces),count(c,Namespace.Heads))
+
+  private def collectorFirst[A](store: PostgresStore,namespace: Namespace)(write: SessionArchive => A): A = {
+    import munit.Assertions.assert
+    val before=store.db.transaction(count(_,namespace))
+    val collectorPid=new AtomicInteger
+    val writerPid=new AtomicInteger
+    val reached=new CountDownLatch(1)
+    val release=new CountDownLatch(1)
+    def observing(visit: (Connection,String) => Unit): JdbcConnectionFactory = new JdbcConnectionFactory {
+      def open(url: String,properties: Properties): Connection = {
+        val physical=DriverManager.getConnection(url,properties)
+        Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[Connection]),(_,method,raw) => {
+          visit(physical,method.getName)
+          try method.invoke(physical,Option(raw).getOrElse(Array.empty[AnyRef])*)
+          catch { case error: InvocationTargetException => throw error.getCause }
+        }).asInstanceOf[Connection]
+      }
     }
-    (count(SessionProjection.piecesNamespace),count(SessionProjection.headsNamespace))
+    def pid(c: Connection): Int = c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID
+    val collectorFactory=observing { (c,call) =>
+      // Gate the COMMIT of the call that actually removed a part, not an earlier discovery step.
+      if(call=="commit" && collectorPid.get()==0 && count(c,namespace)<before) {
+        collectorPid.set(pid(c))
+        reached.countDown()
+        if(!release.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS)) throw new IllegalStateException("collector was not released")
+      }
+    }
+    val writerFactory=observing { (c,call) => if(call=="prepareStatement") writerPid.set(pid(c)) }
+    Using.resources(Database.withFactory(store.config,store.catalog,collectorFactory),Database.withFactory(store.config,store.catalog,writerFactory)) { (collector,writer) =>
+      val archive=new PostgresArchive(writer,store.config)
+      val (_,collecting)=UploadHooks.started("PostgreSQL collector before writer") {
+        val seam=collector.maintenance.searchUnits
+        while(collectorPid.get()==0 && seam.collectIndexStep(namespace).progressed) ()
+      }
+      val writing=try {
+        val paused=reached.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS)
+        assert(paused,"collector did not reach reclamation")
+        val (_,task)=UploadHooks.started("PostgreSQL writer beside collector")(write(archive))
+        def blocked: Boolean = {
+          val waiter=writerPid.get()
+          waiter!=0 && store.db.transaction(c => Sql.one(c,"SELECT ?=ANY(pg_blocking_pids(?))",collectorPid.get(),waiter)(_.getBoolean(1)).get)
+        }
+        var waiting=false
+        PiecesCollectionContract.observed { waiting=blocked; waiting || task.isDone }
+        if(!waiting && task.isDone) UploadHooks.outcome(task) // Surface a refusal rather than a missing wait.
+        assert(waiting,"writer did not wait for the collector on PostgreSQL")
+        task
+      } finally release.countDown()
+      UploadHooks.outcome(collecting)
+      UploadHooks.outcome(writing)
+    }
   }
 
   object Backend extends PiecesCollectionContract.Backend {
@@ -84,16 +119,19 @@ private object PostgresPiecesCollectionTest {
             private val log=new WorkerLog
             val preparation=fixture
             val logger=log.logger
-            private var active=new PostgresMaintenance(store.db.maintenance,logger,budget)
+            val collectionClock=new StoreClock(MemoryStore.start)
+            private var active=new PostgresMaintenance(store.db.maintenance,logger,budget,collectionClock)
             def maintenance: StorageMaintenance = active
             def lines: List[String] = log.lines.filter(_.startsWith("index collection:"))
             def purge(id: UUID): Unit = store.purge(id)
             def storedRows: Option[(Int,Int)] = Some(store.db.transaction(PostgresPiecesCollectionTest.storedRows))
+            def backlog(namespace: Namespace): CollectionBacklog = store.db.maintenance.searchUnits.collectionBacklog(namespace)
+            def collectorFirst[A](namespace: Namespace)(write: SessionArchive => A): A = PostgresPiecesCollectionTest.collectorFirst(store,namespace)(write)
             def refuseCollection[A](error: RuntimeException)(work: => A): A = {
               val db=store.db.maintenance
               val seam=new PostgresSearchUnits(db,config.indexingPolicy,(namespace,operation) =>
                 if(namespace==SessionProjection.piecesNamespace && operation=="collectManifest") throw error)
-              val runner=new PiecesCollection(budget,ns => IO.blocking(seam.collectIndexStep(ns)))
+              val runner=PostgresMaintenance.collection(seam,budget,collectionClock)
               val before=active
               active=new PostgresMaintenance(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,
                 TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait,runner)
@@ -102,7 +140,7 @@ private object PostgresPiecesCollectionTest {
             def restart(): Unit = {
               val reopened=use(new Database(config,store.catalog))
               reopened.initialize()
-              active=new PostgresMaintenance(reopened.maintenance,logger,budget)
+              active=new PostgresMaintenance(reopened.maintenance,logger,budget,collectionClock)
             }
             def overlapRead(reader: RetrievalReads => Unit)(collect: => Unit): Unit = store.db.searchUnits.readJoined { (c,_,pieces,_) =>
               val before=PostgresPiecesCollectionTest.storedRows(c)

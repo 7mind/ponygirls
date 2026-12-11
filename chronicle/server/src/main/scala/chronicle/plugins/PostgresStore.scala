@@ -44,7 +44,7 @@ private[chronicle] object PostgresStore extends ModuleDef {
   make[AccessEpochs].from[PostgresEpochs]
   make[RunAuthorization].from[PostgresRunAuthorization]
   make[UploadStore].from[PostgresUploads]
-  make[StorageMaintenance].from { (db: Database,logger: logstage.IzLogger) => new PostgresMaintenance(db.maintenance,logger) }
+  make[StorageMaintenance].from { (db: Database,logger: logstage.IzLogger,clock: java.time.Clock) => new PostgresMaintenance(db.maintenance,logger,clock) }
 
   /** One session before the pool: the read reuses the wait's answer. The wait publishes the connection where the
     * finalizer can find it even if cancellation arrives as the wait returns. Neither a read nor its failure retries

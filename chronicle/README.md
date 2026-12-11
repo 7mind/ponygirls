@@ -2960,32 +2960,44 @@ namespaces in the tombstone's own commit. Finding and abandoning the drafts and 
 At the end of each epoch maintenance pass (the loop waits 60 seconds between passes), Chronicle gives
 `chronicle-pieces` and `chronicle-heads` up to 256 collector calls **each**. A call reads the namespace's checkpoint
 and takes one bounded collector step in its own write unit; discovery can advance without reclaiming a part. The
-first idle call, a refused unit, or the budget ends that namespace's work. Both namespaces get their turn before
-any failure is reported; the next pass resumes from the store's checkpoint. PostgreSQL serializes its collectors
-per namespace before reading the checkpoint, so replicas do not count a replay as new work. Memory uses the archive
-lock and the shared index root. MongoDB and ClickHouse do not yet write these indexes, so this step does nothing on them.
+first idle call, a refusal, or the budget ends that namespace's work. A writer already holding the target source
+ends that namespace's turn as `busy`, with the checkpoint unchanged. Any other step failure ends the namespace
+as `failed`. Both namespaces get their turn before the first failure is raised.
 
-PostgreSQL and memory emit one summary if either namespace advanced, for example:
-`index collection: chronicle-pieces steps=256 reclaimedParts=45 behind=true; chronicle-heads steps=3 reclaimedParts=1 behind=false`.
-`steps` includes the final idle probe, if any, but not a failed unit. `behind` means the last call advanced and
-used up the budget, not that the collector measured the remaining queue. If both namespaces are idle on their
-first call, no summary is emitted. Collection follows the port's queue order and preserves parts still reachable
-from live publications or readers. Physical reclamation follows logical removal by the queue's length; purges have no special
-priority or reclamation deadline. PostgreSQL removes the stored rows; reuse of dead tuples and pages follows
-normal vacuuming.
+PostgreSQL takes a collector-only namespace lock before reading the checkpoint so replicas do not count a replay
+as new work. No Chronicle lock or writer call follows the collector step in that transaction. The adapter lets a
+writer of the same source wait for one in-flight collector step. Memory serializes both with the archive lock.
+MongoDB and ClickHouse do not yet write these indexes, so this step does nothing on them.
+
+PostgreSQL and memory read `collectionBacklog` once per namespace after both turns, in separate reading units.
+They emit one summary if either namespace advanced, stopped behind or busy, or has queued work. For example:
+
+```
+index collection: chronicle-pieces steps=256 reclaimedParts=45 end=behind behind=true backlogItems=90 oldestSeconds=82 oldestPurgeSeconds=26; chronicle-heads steps=3 reclaimedParts=1 end=idle behind=false backlogItems=0
+```
+
+`steps` counts committed calls, including a final idle probe, but not a refused unit. `behind` means the last
+call advanced at the budget, or the namespace ended busy. Ages use the server clock, in whole seconds and never
+negative; absent origins have no age field. A failed backlog read is reported as `backlogItems=unknown` if a
+summary is due; it does not skip the other read or replace an earlier failure. The summary precedes any pass
+failure report. A pass that makes no progress and finds both namespaces idle and empty emits no summary.
+
+Collection follows the port's queue order and preserves parts still reachable from live publications or readers.
+Physical reclamation follows logical removal by the queue's length; purges have no priority or reclamation
+deadline. PostgreSQL removes the stored rows; reuse of dead tuples and pages follows normal vacuuming.
 
 **PostgreSQL collection measurement (768 dimensions, Float32).** `PostgresPiecesCollectionMeasurement` uses
 an owned cluster with the PostgreSQL test runner's non-durable settings. Wall time includes the committed
-collector calls and idle probes, not the setup, ingest, publication or purge. The first run includes JVM/IO warmup;
+collector calls, idle probes and backlog reads, not the setup, ingest, publication or purge. The first run includes JVM/IO warmup;
 WAL is the cluster's insertion-LSN delta. Steps in this table count only advancing calls, by namespace. These
 are single observations, not production ceilings.
 
 | Retired shape | Pieces steps | Heads steps | Wall (ms) | WAL (bytes) | Role `work_mem` | Load (before/after) |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
-| One superseded head | 0 | 4 | 368.7 | 4,032 | 4 MB | 44.93 / 44.93 |
-| Superseded, 104 pieces | 4 | 0 | 17.6 | 26,176 | 4 MB | 44.93 / 44.93 |
-| Superseded, 2,643 pieces | 28 | 0 | 150.4 | 621,424 | 4 MB | 42.77 / 42.77 |
-| Purged, 2,643 pieces and head | 34 | 10 | 170.9 | 632,848 | 4 MB | 42.22 / 42.22 |
+| One superseded head | 0 | 4 | 270.7 | 4,072 | 4 MB | 53.47 / 53.47 |
+| Superseded, 104 pieces | 4 | 0 | 27.4 | 26,192 | 4 MB | 53.47 / 53.47 |
+| Superseded, 2,643 pieces | 28 | 0 | 153.2 | 621,696 | 4 MB | 51.25 / 51.25 |
+| Purged, 2,643 pieces and head | 34 | 10 | 180.1 | 633,376 | 4 MB | 51.07 / 51.07 |
 
 24,000 superseded heads and 24,000 superseded 104-piece publications require 96,000 steps/day in **each**
 namespace at these shapes. The 256-step budget gives about 369,000 steps/day per namespace at one pass a minute,

@@ -2,7 +2,7 @@ package chronicle
 
 import java.sql.Connection
 import ponygirls.auth.{IndexingPolicy,IndexingService}
-import ponygirls.retrieval.{AdmissionEdge,ManifestCollection,RetrievalReads,RetrievalUnit}
+import ponygirls.retrieval.{AdmissionEdge,CollectionBacklog,ManifestCollection,RetrievalReads,RetrievalUnit}
 import ponygirls.retrieval.postgres.{ManifestNamespace,ManifestRankScan,PostgresRetrieval}
 
 private[chronicle] final class PostgresSearchUnits(db: Database,indexing: IndexingPolicy,afterMutation: (String,String) => Unit) extends SearchUnits {
@@ -107,8 +107,8 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
   }
 
   private[chronicle] def collectIndexStep(namespace: PiecesCollection.Namespace): ManifestCollection = jointWrite { (c,views,_) =>
-    // Serialize Chronicle collectors before reading the cursor; otherwise a concurrent replica can get the
-    // port's replay of another collector's step and count its reclamation twice.
+    // Only collectors take this namespace lock. Take it before reading the cursor so replicas cannot
+    // count a replay twice. The adapter may then take a source gate; take no Chronicle lock after that.
     Sql.one(c,"SELECT pg_advisory_xact_lock(hashtextextended(?,0))",s"chronicle:index-collection:${namespace.label}")(_ => ())
     val (pieces,heads)=views()
     val index=namespace match {
@@ -116,6 +116,15 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
       case PiecesCollection.Namespace.Heads => heads
     }
     index.collectManifest(index.collectionCheckpoint)
+  }
+
+  private[chronicle] def collectionBacklog(namespace: PiecesCollection.Namespace): CollectionBacklog = db.transaction { c =>
+    c.setReadOnly(true)
+    val index=namespace match {
+      case PiecesCollection.Namespace.Pieces => pieces
+      case PiecesCollection.Namespace.Heads => heads
+    }
+    index.reads(c).collectionBacklog
   }
 
   private def jointWrite[A](work: (Connection,() => (RetrievalUnit,RetrievalUnit),SearchUnitsViews.Scope) => A): A = db.transaction { c =>

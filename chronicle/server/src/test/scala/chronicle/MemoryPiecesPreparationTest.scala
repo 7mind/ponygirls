@@ -234,6 +234,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     val collectionLog=new WorkerLog
     override protected def indexCollectionBudget: Int = collectionBudget
     override protected lazy val indexCollectionLogger: logstage.IzLogger = collectionLog.logger
+    def collectionClock: StoreClock = clock
     def refuseCollection[A](error: RuntimeException)(work: => A): A = {
       mutation=op => if(op=="collectManifest") throw error
       try work finally mutation=_ => ()
@@ -252,6 +253,35 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
         def lines: List[String] = root.collectionLog.lines.filter(_.startsWith("index collection:"))
         def purge(id: UUID): Unit = root.purge(id)
         def storedRows: Option[(Int,Int)] = None
+        def collectionClock: StoreClock = root.collectionClock
+        def backlog(namespace: PiecesCollection.Namespace): CollectionBacklog = root.publicationSearchUnits.collectionBacklog(namespace)
+        def collectorFirst[A](namespace: PiecesCollection.Namespace)(write: SessionArchive => A): A = {
+          import java.util.concurrent.{CountDownLatch,TimeUnit}
+          import munit.Assertions.assert
+          val inUnit=new CountDownLatch(1)
+          val release=new CountDownLatch(1)
+          root.observeTransitionWrites { (label,operation) =>
+            if(label==namespace.label && operation=="collectManifest") {
+              inUnit.countDown()
+              if(!release.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS)) throw new IllegalStateException("collector was not released")
+            }
+          } {
+            val (_,collecting)=UploadHooks.started("memory collector before writer") {
+              root.publicationSearchUnits.collectIndexStep(namespace)
+            }
+            val writing=try {
+              val paused=inUnit.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS)
+              assert(paused,"collector did not reach its step")
+              val (thread,task)=UploadHooks.started("memory writer beside collector")(write(root))
+              val seen=PiecesCollectionContract.observed(root.waitingForLock(thread) || task.isDone)
+              assert(seen && root.waitingForLock(thread),"writer did not queue at the archive lock")
+              task
+            } finally release.countDown()
+            val result=UploadHooks.outcome(collecting)
+            assert(result.progressed)
+            UploadHooks.outcome(writing)
+          }
+        }
         def refuseCollection[A](error: RuntimeException)(work: => A): A = root.refuseCollection(error)(work)
         def restart(): Unit = root.start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
         def overlapRead(reader: RetrievalReads => Unit)(collect: => Unit): Unit = {

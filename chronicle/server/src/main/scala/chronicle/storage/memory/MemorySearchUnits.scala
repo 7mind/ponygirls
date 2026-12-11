@@ -2,7 +2,7 @@ package chronicle.storage.memory
 
 import chronicle.*
 import java.time.Clock
-import ponygirls.retrieval.{AdmissionEdge,ManifestCollection,MemoryRetrieval,RetrievalReads,RetrievalUnit}
+import ponygirls.retrieval.{AdmissionEdge,CollectionBacklog,ManifestCollection,MemoryRetrieval,RetrievalReads,RetrievalUnit}
 
 private[chronicle] final class MemorySearchUnits private[memory] (archive: MemoryArchive,profile: IndexProfile,clock: Clock,
     state: MemorySearchUnits.State,afterMutation: (String,String) => Unit) extends SearchUnits {
@@ -125,6 +125,14 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       }
       index.collectManifest(index.collectionCheckpoint)
     }
+  }
+
+  private[chronicle] def collectionBacklog(namespace: PiecesCollection.Namespace): CollectionBacklog = archive.committed {
+    val index=namespace match {
+      case PiecesCollection.Namespace.Pieces => pieces
+      case PiecesCollection.Namespace.Heads => heads
+    }
+    rows.unit(_.view(index).collectionBacklog)
   }
 
   private type ScopedJoint = (Joint,SearchUnitsViews.Scope)

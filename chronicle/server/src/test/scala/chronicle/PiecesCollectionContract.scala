@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.{Deferred,IO}
 import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
+import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.retrieval.*
@@ -15,6 +16,9 @@ private[chronicle] object PiecesCollectionContract {
     def lines: List[String]
     def purge(id: UUID): Unit
     def storedRows: Option[(Int,Int)]
+    def collectionClock: StoreClock
+    def backlog(namespace: PiecesCollection.Namespace): CollectionBacklog
+    def collectorFirst[A](namespace: PiecesCollection.Namespace)(write: SessionArchive => A): A
     def refuseCollection[A](error: RuntimeException)(work: => A): A
     def restart(): Unit
     def overlapRead(reader: RetrievalReads => Unit)(collect: => Unit): Unit
@@ -22,19 +26,26 @@ private[chronicle] object PiecesCollectionContract {
   trait Backend {
     def use(config: Config,budget: Int)(work: Store => Unit): Unit
   }
+  def observed(ready: => Boolean): Boolean = {
+    val deadline=System.nanoTime()+UploadHooks.patience.toNanos
+    var seen=ready
+    while(!seen && System.nanoTime()<deadline) { Thread.onSpinWait(); seen=ready }
+    seen
+  }
 }
 
 abstract class PiecesCollectionContract(backend: PiecesCollectionContract.Backend) extends munit.FunSuite {
   import PiecesCollectionContract.*
   import PiecesPreparationContract.{Owner,claim,request,rows}
   import PiecesCarryFixture.{Line,OrdinaryVector,Trace}
+  import PiecesCollection.Namespace
 
   override val munitTimeout=2.minutes
   private val settings=PiecesCarryFixture.config
   private val budget=32
   private val small=2
-  private val summary = raw"index collection: chronicle-pieces steps=(\d+) reclaimedParts=(\d+) behind=(true|false); chronicle-heads steps=(\d+) reclaimedParts=(\d+) behind=(true|false)".r
-  private case class Count(steps: Int,parts: Int,behind: Boolean)
+  private val fields = raw"(\S+) steps=(\d+) reclaimedParts=(\d+) end=(\S+) behind=(true|false) backlogItems=(\d+|unknown)(?: oldestSeconds=(\d+))?(?: oldestPurgeSeconds=(\d+))?".r
+  private case class Count(steps: Int,parts: Int,end: String,behind: Boolean,items: Option[Long],oldest: Option[Long],oldestPurge: Option[Long])
   private case class Pass(pieces: Count,heads: Count)
   private case class Version(pin: ManifestPin,pieces: Vector[ManifestPiece])
 
@@ -53,7 +64,15 @@ abstract class PiecesCollectionContract(backend: PiecesCollectionContract.Backen
   private def physical(f: Store,pieces: Int,heads: Int): Unit = f.storedRows.foreach(actual => assertEquals(actual,(pieces,heads)))
   private def logSince(f: Store,before: Int): Option[Pass] = f.lines.drop(before) match {
     case Nil => None
-    case List(summary(ps,pp,pb,hs,hp,hb)) => Some(Pass(Count(ps.toInt,pp.toInt,pb.toBoolean),Count(hs.toInt,hp.toInt,hb.toBoolean)))
+    case List(line) if line.startsWith("index collection: ") =>
+      def read(field: String,ns: Namespace): Count = field match {
+        case fields(label,steps,parts,end,behind,items,oldest,purge) if label==ns.label =>
+          Count(steps.toInt,parts.toInt,end,behind.toBoolean,items.toLongOption,Option(oldest).map(_.toLong),Option(purge).map(_.toLong))
+        case _ => fail(s"invalid collection summary fields: $field")
+      }
+      val sections=line.stripPrefix("index collection: ").split("; ")
+      assertEquals(sections.length,2)
+      Some(Pass(read(sections(0),Namespace.Pieces),read(sections(1),Namespace.Heads)))
     case other => fail(s"expected one collection summary, got $other")
   }
   private def collect(f: Store): Option[Pass] = {
@@ -234,7 +253,7 @@ abstract class PiecesCollectionContract(backend: PiecesCollectionContract.Backen
     f.preparation.archive.ingest(Owner,r)
     f.preparation.archive.ingest(Owner,request(2,Some(r.source),1))
     val headsOnly=collect(f).get
-    assertEquals(headsOnly.pieces,Count(1,0,false))
+    assertEquals(headsOnly.pieces,Count(1,0,"idle",false,Some(0L),None,None))
     assertEquals(drain(f),(0,1-headsOnly.heads.parts))
   }}
 
@@ -249,11 +268,95 @@ abstract class PiecesCollectionContract(backend: PiecesCollectionContract.Backen
     val after=checkpoint(f)
     assertEquals(after._1,before._1)
     assert(after._2>before._2)
-    val head=logSince(f,logged).get.heads
+    val summary=logSince(f,logged).get
+    assertEquals(summary.pieces.end,"failed")
+    val head=summary.heads
     assertEquals(head.parts,1)
     assert(!head.behind && head.steps==after._2-before._2+1)
     assertEquals(drain(f),(parts,0))
     physical(f,0,0)
+  }}
+
+  test("a busy pieces step leaves its checkpoint and backlog, without skipping heads or failing") { backend.use(settings,budget) { f =>
+    val (id,parts)=install(f,2)
+    f.purge(id)
+    val before=checkpoint(f)
+    val backlog=f.backlog(Namespace.Pieces)
+    val busy=ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.ConflictWithWriter,None)
+    val summary=f.refuseCollection(busy)(collect(f)).get
+    assertEquals(checkpoint(f)._1,before._1)
+    assert(checkpoint(f)._2>before._2)
+    assertEquals(summary.pieces.end,"busy")
+    assert(summary.pieces.behind)
+    assertEquals(summary.pieces.items,Some(backlog.items))
+    assertEquals(summary.heads.parts,1)
+    assertEquals(drain(f),(parts,0))
+    physical(f,0,0)
+  }}
+
+  test("a pass reports the post-step backlog and ages on the server clock") { backend.use(settings,1) { f =>
+    val r=request(2,None,0)
+    val id=f.preparation.archive.ingest(Owner,r).sessionId
+    val c=claim(f.preparation,settings)
+    publish(f,c,rows(c,1,OrdinaryVector))
+    f.preparation.archive.ingest(Owner,request(3,Some(r.source),1))
+    val oldest=f.backlog(Namespace.Heads).oldest.get
+    assertEquals(f.backlog(Namespace.Heads).oldestPurge,None)
+    def setClock(to: Instant): Unit =
+      f.collectionClock.advance(java.time.Duration.between(f.collectionClock.instant(),to).toNanos.nanos)
+    setClock(oldest.plusSeconds(18))
+    val superseded=collect(f).get.heads
+    assertEquals(superseded.oldest,Some(18L))
+    assertEquals(superseded.oldestPurge,None)
+    assertEquals(superseded.items,Some(f.backlog(Namespace.Heads).items))
+    f.purge(id)
+    val pending=f.backlog(Namespace.Pieces)
+    val purge=pending.oldestPurge.get
+    setClock(purge.plusSeconds(42))
+    val detained=collect(f).get.pieces
+    val after=f.backlog(Namespace.Pieces)
+    assertEquals(detained.items,Some(after.items))
+    assertEquals(detained.oldestPurge,Some(42L))
+    assert(after.items>0L)
+    setClock(after.oldest.get.minusSeconds(1))
+    val future=collect(f).get.pieces
+    assertEquals(future.oldest,Some(0L))
+    assertEquals(future.oldestPurge,Some(0L))
+    drain(f)
+    assertEquals(collect(f),None)
+  }}
+
+  test("a heads collector already in its unit does not refuse the next ingest") { backend.use(settings,budget) { f =>
+    val archive=f.preparation.archive
+    val first=request(1,None,0)
+    val id=archive.ingest(Owner,first).sessionId
+    archive.ingest(Owner,request(2,Some(first.source),1))
+    val third=request(3,Some(first.source),2)
+    val receipt=f.collectorFirst(Namespace.Heads)(_.ingest(Owner,third))
+    assertEquals((receipt.sessionId,receipt.revision),(id,3))
+    assertEquals(archive.ingest(Owner,third),receipt)
+    assertEquals(versions(f,id)._2.get.pin.version,"3")
+  }}
+
+  test("a pieces collector already in its unit does not refuse publication preparation") { backend.use(settings,budget) { f =>
+    val archive=f.preparation.archive
+    val first=request(1,None,0)
+    val id=archive.ingest(Owner,first).sessionId
+    for(revision <- 1 to 2) {
+      if(revision>1) archive.ingest(Owner,request(revision,Some(first.source),revision-1))
+      val c=claim(f.preparation,settings)
+      publish(f,c,rows(c,1,OrdinaryVector))
+    }
+    archive.ingest(Owner,request(3,Some(first.source),2))
+    val c=claim(f.preparation,settings)
+    val published=f.collectorFirst(Namespace.Pieces)(_.publishProblems(c,rows(c,1,OrdinaryVector)))
+    assert(published)
+    val view=archive.session(Owner,id).view
+    assertEquals(view.revision,3)
+    val key=PiecesPreparationJournal.Key(id,view.generationId.get)
+    val history=f.preparation.joined((journal,_) => journal.history(key))
+    assertEquals(history.map(_.receipt),Vector(Some(PiecesPreparationJournal.Receipt.Installed(versions(f,id)._1.get.pin))))
+    found(f,id,true,true)
   }}
 
   test("restart continues both durable checkpoints rather than replaying a last step") { backend.use(settings,small) { f =>

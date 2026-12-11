@@ -1387,7 +1387,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
 
   protected def indexCollectionBudget: Int = PiecesCollection.stepsPerNamespace
   protected lazy val indexCollectionLogger: logstage.IzLogger = logstage.IzLogger()
-  private lazy val indexCollection = new PiecesCollection(indexCollectionBudget,ns => cats.effect.IO.blocking(ingestSearchUnits.collectIndexStep(ns)))
+  private lazy val indexCollection = new PiecesCollection(indexCollectionBudget,clock,
+    ns => cats.effect.IO.blocking(ingestSearchUnits.collectIndexStep(ns)),ns => cats.effect.IO.blocking(ingestSearchUnits.collectionBacklog(ns)))
   def collectIndex: cats.effect.IO[Unit] = indexCollection.run(indexCollectionLogger)
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
