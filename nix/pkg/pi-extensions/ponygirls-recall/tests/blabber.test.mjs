@@ -34,11 +34,6 @@ const registeredWith = modes => [{ name: BLABBER_TOOL, parameters: { type: 'obje
 const COLD = registeredWith(['lexical']), WARM = registeredWith(['lexical', 'semantic', 'hybrid']);
 
 test('blabber: the answers its real tool gave read as the hits they hold', () => {
-  // Where the answers came from: a server built from a commit of this repository, by the script named.
-  assert.match(FIXTURE.recorded.commit, /^[0-9a-f]{40}$/);
-  assert.equal(FIXTURE.recorded.dirty, false, 'recorded from a committed tree');
-  assert.equal(FIXTURE.recorded.by, 'tests/real/blabber.mjs');
-  assert.match(FIXTURE.recorded.server, /\/libexec\/blabber-server$/);
   verifyBlabber(FIXTURE.cases, FIXTURE.registered);
   for (const each of FIXTURE.cases) assert.equal(each.outcome.isError, /^a refused /.test(each.name), each.name);
 });

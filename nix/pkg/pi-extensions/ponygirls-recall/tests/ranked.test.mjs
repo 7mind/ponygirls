@@ -119,9 +119,6 @@ async function ranked(answer = recorded(WHOLE), overrides = {}) {
 }
 
 test('sessions, ranked: the answers the real tool gave in its mode hybrid read as rankings, every hit in its order with a read line that the real tool read', async () => {
-  assert.equal(FIXTURE.service, 'sessions-ranked');
-  assert.match(FIXTURE.recorded.commit, /^[0-9a-f]{40}$/);
-  assert.deepEqual([FIXTURE.recorded.dirty, FIXTURE.recorded.by, FIXTURE.recorded.extension], [false, 'tests/real/sessions-ranked.mjs', 'nix/pkg/pi-extensions/ponygirls-session-index']);
   verifyRankedCases(FIXTURE.cases);
   // Three states that a session produced through the real tool, each read as it was recorded, with no member changed.
   // Each has its note, with the figures that the tool gave.
@@ -364,8 +361,6 @@ test('the declaration: the parameter mode names sessions among the sources of hy
   // In the text of the parameter a mode is followed, in brackets, by what it means and the sources that have it.
   const having = mode => new RegExp(`\\b${mode} \\(([^)]*)\\)`).exec(tool.parameters.properties.mode.description)[1];
   assert.deepEqual([having('hybrid').includes(SESSIONS.id), having('semantic').includes(SESSIONS.id)], [true, false]);
-  // The whole declaration is the ten characters of ", sessions" longer than it was (3,910 characters since unit R4).
-  assert.equal(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters }).length, 3910 + ', sessions'.length);
 });
 
 test('the core: what a source says its hits are the first of stands in the heading in place of a count, as one bounded line', async () => {

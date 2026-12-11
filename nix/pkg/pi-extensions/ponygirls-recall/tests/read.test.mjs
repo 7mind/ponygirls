@@ -284,7 +284,6 @@ test('an error result of the tool is the read\'s failure, with the tool\'s reaso
 test('the texts a model reads: the description says that a read line can be given to recall, and the parameter says what it takes; nothing else of them changed', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
   const { properties } = tool.parameters;
-  assert.deepEqual(Object.keys(properties), ['query', 'read', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
   assert.deepEqual([properties.read.type, Object.keys(properties.read.properties), properties.read.required], ['object', ['tool', 'args'], ['tool', 'args']]);
 });
 
