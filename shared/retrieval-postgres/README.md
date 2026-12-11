@@ -607,9 +607,9 @@ These T3 reads do not change `search`, and require no migration. By default each
 Exact Manifest vector rank materializes the admitted installations once (current scope, consent, and profile/space compatibility). It joins their exact namespace and install keys to the flat ranges, then reads bounded origin slots by namespace and part. It ranks the translated logical ordinal of the current install, not the origin slot. The vector cut carries its references forward without reopening heads through the general chunk view; word evaluation and explicit exclusions read shortlisted payload by exact physical key. Completed still compares the number of resolved logical rows against the sum of the compatible installations' declared counts, so a missing piece anywhere in the admitted universe is not an empty or short answer. Join choice is left to PostgreSQL: a selective scope can seek ranges and slots without scanning the origin table. Ordinary `search`, lexical-only rank, and maintenance use their existing paths.
 
 **Opt-in Manifest completion.** `PostgresRetrieval.manifest(..., ManifestRankScan.Approximate)` selects the
-multi-statement path only for semantic/Hybrid `Completed` rank without explicit `among`. No product caller
-opts in. It requires the caller's existing REPEATABLE READ or SERIALIZABLE transaction (including any earlier
-writes); READ COMMITTED refuses `config`, not a fallback. Explicit `among`, lexical rank and BestEffort keep
+multi-statement path only for semantic/Hybrid `Completed` rank without explicit `among`. It requires the caller's
+existing REPEATABLE READ or SERIALIZABLE transaction (including any earlier writes); READ COMMITTED refuses
+`config`, not a fallback. Explicit `among`, lexical rank and BestEffort keep
 the single-statement exact path, also under READ COMMITTED. No new transaction, connection or write is needed.
 
 Its HNSW origin scan joins ranges against current T2-scoped, consenting, profile-and-space-compatible
@@ -635,6 +635,20 @@ leaves earlier caller writes intact. Failure to restore abandons the caller tran
 Neither exclusions nor words refill the vector leg.
 
 ### Operating the Manifest vector index
+
+**Equal vectors.** The shared index stores a vector per piece, so equal texts can repeat the same index key many
+times. As [measured in Haystack](../../haystack/server/README.md#the-unified-search-on-postgresql), with groups
+of roughly 321 or more equal vectors, a pgvector HNSW scan can reach the group and end without reaching other
+pieces; whether it does depends on the index build, and admission can leave still fewer picks. If both scans
+end short, a broad approximate read refuses with `unavailable` / `Incomplete` (`retrieval candidate window is
+incomplete`); it never returns a shorter candidate window or falls back to exact rank. In the Chronicle fixture,
+20,001 copies of one vector gave 776 of the required 1,000 picks on both scans in one reproduction, and the
+refusal occurred in 4 of 12 fresh builds. In production Chronicle's deployed embedding space (11 December 2026),
+6,973,572 pieces refer to 5,370,611 distinct texts within their owners: 618,874 texts are shared by at least two
+pieces (2,221,835 pieces, 32%), 18,802 by at least 11, 329 by at least 100, 77 by at least 321 (70,257 pieces),
+and 20 by at least 1,000; the largest group has 11,394 pieces. The legacy `text` form stores one vector per
+owner's distinct text and does not have these groups. The approximate path is not fit for a corpus with such
+groups until the shared index holds one vector for equal texts; that is not implemented.
 
 Build after loading the data, before enabling any approximate caller. The adapter does not execute this DDL
 in migrations, initialization or reads. One index serves **all Manifest namespaces of that dimension** in the

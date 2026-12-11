@@ -38,6 +38,13 @@ private[postgres] object ManifestVectorIndexFixture {
   import ManifestRankAdmissionFixture.*
 
   def pad(c: Connection,index: PostgresRetrieval,owner: String): Unit = {
+    fillPadding(c,index,owner,identical=false)
+    ()
+  }
+  def padIdentical(c: Connection,index: PostgresRetrieval,owner: String): ManifestPin =
+    fillPadding(c,index,owner,identical=true)
+
+  private def fillPadding(c: Connection,index: PostgresRetrieval,owner: String,identical: Boolean): ManifestPin = {
     val padding=unit(c,index) { u =>
       u.setAdmissionEnabled(owner,true)
       val rows=Vector(InputChunk("seed","distant",provenance) -> Some(List(-1d,0d,0d)))
@@ -46,15 +53,19 @@ private[postgres] object ManifestVectorIndexFixture {
     }
     val ns=key(index.namespace)
     val count=PostgresCandidatePolicy.exactScanChunks+1
-    // Bulk-fill a single distant range to cross the real branch threshold without making 20,000 staging calls.
+    // Bulk-fill one distant range to cross the real threshold. Vary directions unless the case is about equal keys.
+    val gridSide=math.ceil(math.sqrt(count.toDouble)).toInt
+    val embedding=if(identical) "embedding" else "ARRAY[-1::real,(1+i%side)::real/side,(i/side)::real/side]::vector"
     val part=one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=?",ns,padding.id)(_.getString(1)).get
-    require(exec(c,"""INSERT INTO pony_retrieval_mf_pieces
-      SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,embedding,
+    require(exec(c,s"""INSERT INTO pony_retrieval_mf_pieces
+      SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,$embedding,
         offered,segments,terms,frequencies,lex_keys,plain_starts,plain_places,parts_starts,parts_places
-      FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i WHERE namespace=? AND part=? AND slot=0""",count-1,ns,part)==count-1)
+      FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i CROSS JOIN (SELECT ?::integer AS side) grid
+      WHERE namespace=? AND part=? AND slot=0""",count-1,gridSide,ns,part)==count-1)
     require(exec(c,"UPDATE pony_retrieval_mf_parts SET count=? WHERE namespace=? AND part=?",count,ns,part)==1)
     require(exec(c,"UPDATE pony_retrieval_mf_ranges SET count=? WHERE namespace=? AND token=?",count,ns,padding.id)==1)
     require(exec(c,"UPDATE pony_retrieval_mf_heads SET chunk_count=? WHERE namespace=? AND token=?",count,ns,padding.id)==1)
+    padding
   }
 }
 
@@ -62,7 +73,7 @@ class ManifestVectorIndexTest extends munit.FunSuite {
   import Jdbc.*
   import ManifestRankAdmissionFixture.*
   import ManifestVectorIndex.{State,createSql,name,relation,state}
-  import ManifestVectorIndexFixture.pad
+  import ManifestVectorIndexFixture.{pad,padIdentical}
 
   private val window=2
   private val dimensions=profile.space.dimensions
@@ -71,7 +82,8 @@ class ManifestVectorIndexTest extends munit.FunSuite {
   private val reader="reader"
   private val group="shared"
   private val description=header.copy(attributes=attributes("active"))
-  private def fixture(run: (Connection,String,PostgresRetrieval,PostgresRetrieval) => Unit): Unit = PostgresBackend.tx { c =>
+  private def fixture(run: (Connection,String,PostgresRetrieval,PostgresRetrieval) => Unit): Unit = fixtureAtWindow(window)(run)
+  private def fixtureAtWindow(window: Int)(run: (Connection,String,PostgresRetrieval,PostgresRetrieval) => Unit): Unit = PostgresBackend.tx { c =>
     val schema="rank_completion_"+UUID.randomUUID().toString.replace("-","")
     exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
     exec(c,s"CREATE SCHEMA $schema")
@@ -217,6 +229,35 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         } else sql
       })(_ => ())
       assertEquals(intercept[RetrievalError](approx.rank(duplicatePicks,r,Some(vector))).reason,Some(UnavailableReason.Incomplete))
+    }
+  }
+
+  test("ANN with equal vectors returns a full admitted window or refuses as incomplete") {
+    val legSize=CandidatePolicy.candidatesPerLeg
+    fixtureAtWindow(legSize) { (c,schema,exact,approx) =>
+      val hidden="hidden"
+      unit(c,exact) { u =>
+        u.setAdmissionEnabled(hidden,true)
+        publish(u,hidden,hidden,Vector(row("private","near",vector)))
+      }
+      val admitted=padIdentical(c,exact,reader)
+      exec(c,ManifestVectorIndex.analyzeSql)
+      c.commit()
+      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      exec(c,s"SET LOCAL search_path TO $schema,public")
+
+      // Which outcome occurs depends on the HNSW index build, not on the rank contract.
+      val outcome=try Right(approx.rank(c,request(reader),Some(vector))) catch { case e: RetrievalError => Left(e) }
+      outcome match {
+        case Right(found) =>
+          assertEquals(found.legRows,Some(legSize.toLong))
+          // Grouped witnesses are capped per source, but total counts every selected source.
+          assertEquals(found.total,1L)
+          assertEquals(found.refs.map(_.publication).toSet,Set(Option(admitted.id)))
+        case Left(error) =>
+          assertEquals(error.code,"unavailable")
+          assertEquals(error.reason,Some(UnavailableReason.Incomplete))
+      }
     }
   }
 

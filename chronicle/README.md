@@ -3085,6 +3085,16 @@ statements and index states. `approximate` cannot start unless that index is rea
 semantic or hybrid reads above the exact threshold fail `unavailable`, not fall back to an exact scan. Approximate
 ranking can miss a near piece; lexical, named-session and small-corpus reads still rank exactly.
 
+In production, 6,973,572 pieces refer to 5,370,611 distinct texts within their owners, with 77 texts shared by
+at least 321 pieces and up to 11,394 pieces sharing one text; the shared reader's approximate scan can run out of
+admitted picks at an equal-vector group and refuse with `unavailable: retrieval candidate window is incomplete`,
+not return a short window or fall back to exact rank.
+In the adapter's fixture, 20,001 pieces of one vector gave 776 of the 1,000 picks a read needs, from the first
+scan and from the widened scan alike, and the refusal occurred in 4 of 12 fresh builds of the same rows.
+As the [PostgreSQL adapter's equal-vector measurements](../shared/retrieval-postgres/README.md#operating-the-manifest-vector-index)
+explain, approximate search is not fit for corpora with such groups until the shared index stores one vector for
+equal texts, which is not implemented.
+
 This selects `search_sessions`, `related_sessions`, `list_facets` and `search_tags` in MCP (including the MCP test
 model's tools), and `Search`, `ScopedSearch`, `Related`, `Facets` and `ScopedFacets` on the versioned socket. The
 MCP catalog follows the selected reader. The dashboard's Archive uses its own `ArchiveIndex` and does not follow
