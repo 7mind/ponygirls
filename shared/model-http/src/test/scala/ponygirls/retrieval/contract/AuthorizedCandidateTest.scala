@@ -75,8 +75,9 @@ abstract class AuthorizedCandidateTest extends BackendSuite {
         }
       }
     }
-    // The lexical path is exact, not the candidate-window total, even beyond the window.
-    val lexical=f.index.search(query(RetrievalMode.Lexical))
+    // The exact lexical total includes matches beyond both the page and the candidate window.
+    val lexical=f.index.search(query(RetrievalMode.Lexical).copy(limit=Window))
+    assertEquals(lexical.hits.size,Window)
     assertEquals(lexical.total,(FilteredSources+AuthorizedSources).toLong); assertEquals(lexical.countScope,CountScope.ExactMatches)
   }
 
