@@ -64,7 +64,7 @@ private[clickhouse] object StoreLayout:
     if !found(0).contains(layout) then view.put(layout)
     if found(1).isEmpty then view.put(ManureRows.identity(draw()))
 
-  /** @throws StoreRefusal `store-layout-unknown` when the layout's row is not this build's */
+  /** @throws StoreRefusal `store-layout-unknown` when the layout's row is not the filesystem layout */
   def known(row: Row): Unit = if !ManureRows.current(row) then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
 
   /** The layout's row as a unit read it, for a unit over a store that `migrate` laid out: `unlaid` says what the

@@ -7,12 +7,13 @@ import cats.syntax.all.*
 import io.circe.Json
 import java.net.URI
 import java.net.http.{HttpClient,HttpRequest,HttpResponse}
+import java.time.Clock
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicLong
 import manure.*
 import manure.{api as wire}
-import manure.storage.ImportSource
+import manure.storage.{ImportSource,RootLease}
 import ponygirls.clickhouse.*
 import scala.concurrent.duration.*
 
@@ -23,7 +24,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
   private val Horizon = 4.seconds
   private val Chunk = 256 * 1024
   private val Chunks = "retrieval_chunks"
-  private val Disabled = "manure failure stage=collect-store code=collection-store-payloads error=PayloadBytesInStore message=\"collection disabled: payload bytes are kept in the store\""
+  private val ByteTable = "manure_payload_bytes"
 
   private def configuration(deployment: Deployment,endpoint: Endpoint,inStore: Boolean): IO[Settings] =
     val block = Json.obj((List("url" -> Json.fromString(endpoint.uri.toString),
@@ -97,35 +98,329 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     }}.unsafeRunSync()
   }
 
-  test("store-backed serving and collect-store refuse collection, even if an operator runs the command with filesystem config") {
+  test("store-backed serving schedules a pass; collect-store needs the serving lease released") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
-      proxy(db).use { remote => for
-        settings <- configuration(deployment,db.endpoint.copy(uri=remote.uri),true)
-        seen <- Deferred[IO,String]
-        lines <- Ref.of[IO,Vector[String]](Vector.empty)
-        _ <- serving(settings,IO.raiseError(new AssertionError("store-backed payloads must not schedule passes")),
-          line => lines.update(_ :+ line) *> seen.complete(line).void,identity) { origin => for
-          notice <- seen.get
-          _ <- submit(origin,settings,wire.Command.Whoami())
+      for
+        settings <- configuration(deployment,db.endpoint,true)
+        filesystem <- configuration(deployment,db.endpoint,false)
+        tick <- Queue.unbounded[IO,Unit]
+        reports <- Queue.unbounded[IO,String]
+        _ <- serving(settings,tick.take,reports.offer,identity) { origin => for
           before <- owned.own.read(_.head)
-          storeCommand <- command(settings)
-          filesystem <- configuration(deployment,db.endpoint.copy(uri=remote.uri),false)
-          wrongCommand <- command(filesystem)
+          refused <- command(settings)
+          wrong <- command(filesystem)
           after <- owned.own.read(_.head)
-          floor <- floors(db)
-          deleted <- mutations(db)
           _ <- IO {
-            assertEquals(notice,Disabled)
-            assertEquals(storeCommand,(ExitCode.Error,Vector(Disabled)))
-            assertEquals(wrongCommand,(ExitCode.Error,Vector(Disabled)))
-            assertEquals((after,floor,deleted),(before,0L,0L))
-            assert(!remote.calls.exists(call => call.text.startsWith("CHECK GRANT") || call.text.startsWith("ALTER TABLE")))
+            assert(refused._1 == ExitCode.Error && refused._2.exists(_.contains("code=payload-writer-in-use")),refused)
+            assertEquals(wrong._1,ExitCode.Error)
+            assertEquals(after,before)
           }
+          _ <- tick.offer(())
+          reported <- reports.take
+          _ <- submit(origin,settings,wire.Command.Whoami())
+          floor <- floors(db)
+          _ <- IO { assert(reported.startsWith("manure collection head="),reported); assertEquals(floor,1L) }
         yield () }
-        logged <- lines.get
-        _ <- IO(assertEquals(logged,Vector(Disabled)))
-      yield () }
+        cfg <- config(settings)
+        pass <- StoreCollection.command(cfg)
+        _ <- IO(assert(!pass.guardLost && pass.stageFloor > 0,pass.line))
+      yield ()
+    }.unsafeRunSync()
+  }
+
+  test("store-backed collect-store leaves empty, unlaid, filesystem and importing stores untouched") {
+    def state(db: TestDatabase): IO[(Vector[String],Vector[String])] = IO.blocking {
+      val tables = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
+      val rows = if tables.contains("control") then db.rows("SELECT toJSONString(tuple(*)) AS row FROM control ORDER BY seq, kind, key").map(_.text("row")) else Vector.empty
+      (tables,rows)
+    }
+    def verify(db: TestDatabase,settings: Settings,detail: String): IO[Unit] = for
+      before <- state(db)
+      result <- command(settings)
+      after <- state(db)
+      _ <- IO {
+        assert(result._1 == ExitCode.Error && result._2.exists(line => line.contains("code=config") && line.contains(detail)),result)
+        assertEquals(after,before)
+      }
+    yield ()
+    val emptyAndFilesystem = ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      for
+        settings <- configuration(deployment,db.endpoint,true)
+        fs <- configuration(deployment,db.endpoint,false).flatMap(config)
+        _ <- verify(db,settings,"requires a current ClickHouse store")
+        _ <- owned.own.createTables(Nil)
+        _ <- verify(db,settings,"recorded payload placement")
+        _ <- Main.resources(fs).use(_ => IO.unit)
+        _ <- verify(db,settings,"recorded payload placement")
+      yield ()
+    }
+    val importing = ClickHouseLeg.owned.use { (deployment,owned) => for
+      settings <- configuration(deployment,owned.database.endpoint,true)
+      cfg <- config(settings)
+      _ <- Resource.make(IO(RootLease.processLocal()))(RootDirectories.close).use { root =>
+        val mark = "a" * 64
+        new ClickHouseTransfer(owned.own,cfg,root).begin(ImportSource(mark,mark,mark,mark))
+      }
+      _ <- verify(owned.database,settings,"this store has an unfinished import")
+    yield () }
+    (emptyAndFilesystem *> importing).unsafeRunSync()
+  }
+
+  test("a start raises only the store-backed layout, leaving its identity and excluding the previous layout reader") {
+    List(true,false).traverse_ { inStore => ClickHouseLeg.owned.use { (deployment,owned) =>
+      for
+        settings <- configuration(deployment,owned.database.endpoint,inStore)
+        cfg <- config(settings)
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        original <- owned.own.read(_.get(ManureKinds.Store,ManureKinds.IdentityKey))
+        before <- owned.own.write { view =>
+          view.put(Engines.row(ManureKinds.Layout,ManureKinds.LayoutKey,"1"))
+          view.head + 1
+        }
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        oldReader <- owned.own.read(view => StoreLayout.known(view.get(ManureKinds.Layout,ManureKinds.LayoutKey).get)).attempt
+        after <- owned.own.read { view => (view.head,view.get(ManureKinds.Store,ManureKinds.IdentityKey)) }
+        _ <- IO {
+          assertEquals(after._2,original)
+          assert(after._1 > before)
+          if inStore then assertEquals(oldReader,Left(StoreRefusal(StoreRefusal.Reason.OtherLayout)))
+          else assertEquals(oldReader,Right(()))
+        }
+      yield ()
+    }}.unsafeRunSync()
+  }
+
+  private def clocked(db: TestDatabase,cfg: Config,endpoint: Endpoint,at: AtomicLong,pace: Option[ManualPace]): Resource[IO,ClickHousePayloadSession] =
+    ClickHouseCollectionClock.engine(db,StoreCollection.engineConfig(cfg,endpoint),() => at.get(),pace).flatMap(ClickHousePayloadSession.resource)
+
+  private def layout(session: ClickHousePayloadSession,cfg: Config): Resource[IO,ClickHouseStorage] =
+    Resource.make(IO(RootLease.processLocal()))(RootDirectories.close).evalMap { root =>
+      val storage = new ClickHouseStorage(session.engine,root,cfg,Clock.systemUTC(),Some(session))
+      (storage.binding.migrate() *> storage.binding.initialize(_ => ())).as(storage)
+    }
+
+  private def sql(db: TestDatabase,statement: String): IO[Unit] = IO.blocking(db.command(statement))
+  private def payloads(db: TestDatabase): IO[Set[String]] = IO.blocking {
+    db.rows(s"SELECT payload FROM $ByteTable").map(row => Exact.string(java.util.Base64.getUrlDecoder.decode(row.text("payload")))).toSet
+  }
+  private def stamp(db: TestDatabase): IO[Long] = IO.blocking(db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp").head.whole("stamp"))
+
+  test("named upload bytes survive while abandoned and replaced bytes first become eligible after seven days") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val retained = "replacement"
+      val replaced = "old-version"
+      val abandoned = "abandoned!!"
+      val refused = new IllegalStateException("abandon the chunk before publication")
+      val bytes = Exact.utf8(retained)
+      val receiptHash = SecretCodec.sha256(bytes)
+      val opened = 1700000000.0
+      val a = Artifact(SecretCodec.artifactId(),"collection",ArtifactKind.File,Visibility.Public,"owner","token",
+        Exact.displayTime(opened),opened,None,None,UploadState.Uploading,bytes.length,1,bytes.length,None,opened,
+        Manifest.encode(Vector(ManifestEntry(File,false,bytes.length,receiptHash))),Vector.empty,None,None)
+      val receipt = Receipt(a.id,File,0L,bytes.length,receiptHash)
+      for
+        settings <- configuration(deployment,db.endpoint,true)
+        cfg <- config(settings)
+        staged <- stamp(db)
+        clock <- IO(new AtomicLong(staged))
+        _ <- clocked(db,cfg,db.endpoint,clock,None).flatMap(s => layout(s,cfg)).use { storage =>
+          val p = storage.payloads
+          storage.metadata.transaction { tx =>
+            tx.put(a)
+            p.stage(a)
+          } *> storage.metadata.transaction { tx =>
+            p.write(a,File,0,Exact.utf8(replaced))
+            tx.putReceipt(receipt.copy(sha256=SecretCodec.sha256(Exact.utf8(replaced))))
+          } *> storage.metadata.transaction { tx =>
+            p.write(a,File,0,Exact.utf8(abandoned))
+            tx.deleteReceipt(a.id,File,0L)
+            tx.putReceipt(receipt.copy(sha256=SecretCodec.sha256(Exact.utf8(abandoned))))
+            throw refused
+          }.attempt.flatMap(result => IO(assertEquals(result,Left(refused)))) *> storage.metadata.transaction { tx =>
+            p.write(a,File,0,bytes)
+            tx.deleteReceipt(a.id,File,0L)
+            tx.putReceipt(receipt)
+          }
+        }
+        all = Set(retained,replaced,abandoned)
+        before <- payloads(db)
+        _ <- IO(assertEquals(before,all))
+        _ <- IO(clock.set(staged + 7.days.toMillis - 1))
+        _ <- clocked(db,cfg,db.endpoint,clock,None).use { session => for
+          _ <- StoreCollection.stored(session,cfg).once
+          early <- payloads(db)
+          _ <- IO { assertEquals(early,all); clock.incrementAndGet(); () }
+          _ <- StoreCollection.stored(session,cfg).once
+          exact <- payloads(db)
+          _ <- IO { assertEquals(exact,all); clock.incrementAndGet(); () }
+          pass <- StoreCollection.stored(session,cfg).once
+          left <- payloads(db)
+          _ <- layout(session,cfg).use { storage => for
+            receipts <- storage.metadata.read(_.receipts(a.id,File))
+            body <- IO.blocking(storage.payloads.receiptValid(a,receipt))
+            _ <- IO {
+              assertEquals(pass.staged.get(ByteTable),Some(2L))
+              assertEquals(left,Set(retained))
+              assertEquals(receipts,Vector(receipt))
+              assert(body)
+            }
+          yield () }
+        yield () }
+      yield ()
+    }.unsafeRunSync()
+  }
+
+  private final class HeldDelete(db: TestDatabase,name: String):
+    private var released = false
+    def paused: IO[Unit] = sql(db,s"SYSTEM WAIT FAILPOINT $name PAUSE")
+    def release: IO[Unit] = IO.defer {
+      if released then IO.unit
+      else (sql(db,s"SYSTEM NOTIFY FAILPOINT $name") *> sql(db,s"SYSTEM DISABLE FAILPOINT $name")) *> IO { released = true }
+    }
+
+  private def holdDelete(db: TestDatabase,name: String): Resource[IO,HeldDelete] =
+    Resource.make(sql(db,s"SYSTEM ENABLE FAILPOINT $name").as(new HeldDelete(db,name)))(_.release)
+
+  private def seed(session: ClickHousePayloadSession): IO[Long] =
+    for
+      _ <- session.writing(_.put(Engines.row("test.collect","removed","first")))
+      _ <- session.writing(_.put(Engines.row("test.collect","removed","second")))
+      _ <- session.writing(_.delete("test.collect","removed"))
+      last <- session.writing(view => { view.put(Engines.row("test.collect","retained","live")); view.head + 1 })
+    yield last
+
+  private def expire(owned: ClickHouseDeployment): IO[Unit] = owned.own.write { view =>
+    val lease = view.get(ClickHousePayloadLease.Kind,ClickHousePayloadLease.Key).get
+    view.put(lease.copy(columns=lease.columns.copy(n1=view.stamp - 1)))
+  }
+
+  private def statement(call: WireCall): String = call.parameter("query").getOrElse(call.text)
+  private def deleting(call: WireCall): Boolean = statement(call).startsWith("ALTER TABLE") && statement(call).contains(" DELETE WHERE ")
+
+  test("a parked second delete cannot remove rows after handoff or affect the successor's upload") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val bytes = Exact.utf8("uploaded by the successor")
+      proxy(db).use { remote =>
+        val entered = new CountDownLatch(1)
+        val proceed = new CountDownLatch(1)
+        val deletes = new AtomicLong
+        for
+          settings <- configuration(deployment,db.endpoint,true)
+          cfg <- config(settings)
+          now <- stamp(db)
+          clock <- IO(new AtomicLong(now))
+          base <- clocked(db,cfg,db.endpoint,clock,None).use(s => layout(s,cfg).use(_ => seed(s)))
+          _ <- IO(clock.set(now + 1.hour.toMillis))
+          _ <- clocked(db,cfg,db.endpoint.copy(uri=remote.uri),clock,None).use { old =>
+            val countOld = count(db,s"SELECT count() AS n FROM control WHERE seq <= $base")
+            for
+              before <- countOld
+              _ <- IO(remote.arm(call => deleting(call) && deletes.incrementAndGet() == 2,Fault.Pause(entered,proceed)))
+              _ <- StoreCollection.stored(old,cfg).once.background.use { result =>
+                (await(entered) *> holdDelete(db,"mt_pause_before_register_mutation").use { hold => for
+                  _ <- IO(proceed.countDown())
+                  _ <- hold.paused
+                  first <- countOld
+                  _ <- IO(assert(first < before,(first,before)))
+                  _ <- expire(owned)
+                  _ <- serving(settings,IO.never,_ => IO.unit,identity) { origin => for
+                    id <- init(origin,settings,bytes)
+                    response <- putChunk(origin,id,settings.ownerToken,bytes)
+                    _ <- IO(assertEquals(response.statusCode(),200))
+                    _ <- submit(origin,settings,wire.Command.FinishUpload(id))
+                    _ <- hold.release
+                    pass <- result.flatMap(_.embedNever)
+                    left <- countOld
+                    _ <- IO {
+                      assert(pass.guardLost,pass.line)
+                      assertEquals(left,first)
+                      assertEquals(remote.calls.count(deleting),2)
+                    }
+                    _ <- assertFetched(origin,id,bytes,SecretCodec.sha256(bytes))
+                  yield () }
+                yield () }).guarantee(IO(proceed.countDown()))
+              }
+            yield ()
+          }
+        yield ()
+      }
+    }.unsafeRunSync()
+  }
+
+  test("after an interrupted pass a successor without visibility refuses, and one with visibility settles before serving") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val user = db.name + "_writer"
+      val restricted = Resource.make(sql(db,s"CREATE USER $user HOST LOCAL"))(_ => sql(db,s"DROP USER $user"))
+      val unfinished = count(db,"SELECT count() AS n FROM system.mutations WHERE database = currentDatabase() AND NOT is_done")
+      restricted.use { _ => proxy(db).use { remote =>
+        val entered = new CountDownLatch(1)
+        val proceed = new CountDownLatch(1)
+        val looks = new AtomicLong
+        val pace = new ManualPace
+        for
+          settings <- configuration(deployment,db.endpoint,true)
+          cfg <- config(settings)
+          _ <- Main.resources(cfg).use(_ => IO.unit)
+          _ <- sql(db,s"GRANT SELECT, INSERT, CREATE TABLE ON ${db.name}.* TO $user")
+          _ <- sql(db,s"GRANT TABLE ENGINE ON Join, TABLE ENGINE ON MergeTree TO $user")
+          denied <- configuration(deployment,db.endpoint.copy(user=user,passwordFile=None),true).flatMap(config)
+          _ <- Main.resources(denied).use(_ => IO.unit)
+          withoutPrivileges <- StoreCollection.command(denied).attempt
+          _ <- IO {
+            val line = Main.failureLine(withoutPrivileges.swap.toOption.get)._2
+            assert(line.contains("code=collection-not-permitted") && line.contains("SELECT ON system.mutations"),line)
+          }
+          now <- stamp(db)
+          clock <- IO(new AtomicLong(now))
+          _ <- clocked(db,cfg,db.endpoint,clock,None).use(seed)
+          _ <- IO(clock.set(now + 1.hour.toMillis))
+          _ <- clocked(db,cfg,db.endpoint,clock,Some(pace)).use { old =>
+            holdDelete(db,"mt_mutate_task_pause_in_prepare").use { hold => for
+              _ <- IO(pace.duringNextPause(() => pace.advance(CollectionLimits.production.deleteWait)))
+              _ <- StoreCollection.stored(old,cfg).once.background.use { result =>
+                (hold.paused *> result.flatMap(_.embedNever).flatMap(report => IO(assert(report.unfinished.nonEmpty,report.line))))
+                  .onCancel(hold.release)
+              }
+              _ <- expire(owned)
+              refused <- Main.resources(denied).use(_ => IO.unit).attempt
+              _ <- IO {
+                val line = Main.failureLine(refused.swap.toOption.get)._2
+                assert(line.contains("code=collection-settle-not-permitted") && line.contains("SELECT ON system.mutations"),line)
+              }
+              cutoff <- IO(new ManualPace)
+              _ <- IO(cutoff.duringNextPause(() => cutoff.advance(CollectionLimits.production.deleteWait)))
+              timedOut <- clocked(db,cfg,db.endpoint,clock,Some(cutoff)).flatMap(s => layout(s,cfg)).use(_ => IO.unit).attempt
+              _ <- IO {
+                val line = Main.failureLine(timedOut.swap.toOption.get)._2
+                assert(line.contains("code=collection-settle-unfinished"),line)
+              }
+              successor <- configuration(deployment,db.endpoint.copy(uri=remote.uri),true).flatMap(config)
+              ready <- Deferred[IO,Unit]
+              _ <- IO(remote.arm(call => statement(call).contains("FROM system.mutations") && looks.incrementAndGet() == 2,
+                Fault.Pause(entered,proceed)))
+              _ <- Main.resources(successor).use(_ => ready.complete(())).background.use { result =>
+                (for
+                  _ <- await(entered)
+                  pending <- unfinished
+                  appeared <- ready.tryGet
+                  _ <- IO { assert(pending > 0); assertEquals(appeared,None) }
+                  _ <- hold.release
+                  _ <- IO(proceed.countDown())
+                  _ <- result.flatMap(_.embedNever)
+                  after <- unfinished
+                  _ <- IO(assertEquals(after,0L))
+                yield ()).guarantee(IO(proceed.countDown()))
+              }
+              _ <- Main.resources(denied).use(_ => IO.unit)
+            yield () }
+          }
+        yield ()
+      }}
     }.unsafeRunSync()
   }
 

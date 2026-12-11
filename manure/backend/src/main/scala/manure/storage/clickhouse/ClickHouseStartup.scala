@@ -81,7 +81,9 @@ final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root
   def migrate(): IO[Unit] =
     val migrated = session match
       case None => port.migrate(ClickHousePayloadLease.requireFilesystem)
-      case Some(value) => StoreLayout.readable(engine) *> value.writing(StoreLayout.settle)
+      case Some(value) => value.reading { view =>
+        StoreLayout.payloadLaidOut(view.get(Layout,LayoutKey),throw StoreRefusal(StoreRefusal.Reason.NotLaidOut))
+      }
     val tables = index.tables ++ session.toList.map(_ => ClickHousePayloads.Table)
     migrated *> engine.createTables(tables)
   private def checkReceipt(view: WriteView): Option[Row] =
@@ -107,14 +109,16 @@ final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root
   def initialize(work: RootBindingUnit => Unit): IO[Unit] = IO.defer {
     val prepared = opening.pending
     val schema = if prepared.request.flatten.nonEmpty then engine.createTables(prepared.index.tables.filterNot(index.tables.contains)) else IO.unit
-    schema *> port.unit(work,holding = true) { (view,binding) =>
+    schema *> port.unit(work,holding = true,payloadLayout = session.nonEmpty) { (view,binding) =>
       checkPlacement(view)
       val receipt = checkReceipt(view)
       ClickHouseAccounts.initialize(view)
       opening.prepare(view,prepared)
       RootAccepted(receipt,binding.accepted)
-    }.flatMap { accepted => IO {
-      fence.accept(accepted)
-      opening.accept(prepared)
-    }}
+    }.flatMap { accepted =>
+      session.fold(IO.unit)(StoreCollection.settleAtStart) *> IO {
+        fence.accept(accepted)
+        opening.accept(prepared)
+      }
+    }
   }
