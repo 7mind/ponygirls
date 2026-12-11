@@ -1,0 +1,305 @@
+package chronicle
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import chronicle.api.IngestRequest
+import java.util.UUID
+import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.LexicalRule
+import scala.collection.mutable.ListBuffer
+import scala.concurrent.duration.*
+
+abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
+  import PiecesPreparationContract.{Fixture as PublicationFixture,Owner,claim,request,rows}
+  import PiecesPreparationJournal.*
+  import PiecesCarryFixture.{OrdinaryVector,config}
+  import SearchVerify.Kind
+  import SearchVerify.Kind.*
+
+  override val munitTimeout=2.minutes
+  private def fixture(test: PublicationFixture => Unit): Unit = backend.use(config,SpaceForm.Piece)(test)
+  private def lane(f: PublicationFixture): SearchVerify.Lane = f.verifyLane(f.archive,config)
+  private def ingest(f: PublicationFixture): (UUID,IngestRequest) = {
+    val offered=request(1,None,0)
+    (f.archive.ingest(Owner,offered).sessionId,offered)
+  }
+  private def publish(f: PublicationFixture,count: Int,indexed: Boolean): Key = {
+    val id=f.archive.ingest(Owner,request(count,None,0)).sessionId
+    val c=claim(f,config)
+    assertEquals(c.sessionId,id)
+    def switch(): Boolean = f.archive.publishProblems(c,rows(c,2,OrdinaryVector))
+    assert(if(indexed) switch() else f.withoutPreparation(switch()))
+    Key(id,f.archive.session(Owner,id).view.generationId.get)
+  }
+  private def drop(unit: RetrievalUnit,id: UUID): Unit = { PiecesPurge.detach(unit,id.toString); () }
+  private def withHeads[A](f: PublicationFixture)(work: RetrievalUnit => A): A = f.verifyWrite((_,heads) => work(heads))
+
+  private final case class Report(ok: Boolean,lines: List[String]) {
+    val finalLine=lines.last
+    val counts=finalLine.split(" ").iterator.flatMap { field =>
+      field.split("=",2) match { case Array(k,v) => v.toLongOption.map(k -> _); case _ => None }
+    }.toMap
+    val details=lines.init.filterNot(_.startsWith("search-verify progress"))
+  }
+  private def run(reader: SearchVerify.Lane,pieces: Boolean,pause: IO[Unit]): Report = {
+    val lines=ListBuffer.empty[String]
+    val verifier=new SearchVerify(reader,pause)
+    val ok=SearchVerify.reporting(line => { lines+=line; () })(verifier.run(pieces,_)).unsafeRunSync()
+    Report(ok,lines.toList)
+  }
+  private def verify(f: PublicationFixture,pieces: Boolean): Report = run(lane(f),pieces,IO.unit)
+  private def discrepancies(report: Report,expected: (Kind,Long)*): Unit = {
+    assertEquals(report.counts.filter((k,_) => Kind.values.exists(_.label==k)),
+      Kind.values.map(kind => kind.label -> 0L).toMap++expected.map((kind,n) => kind.label -> n))
+    assertEquals(report.ok,expected.forall(_._2==0L))
+  }
+  private def only(report: Report,kind: Kind,detail: String): Unit = {
+    discrepancies(report,kind -> 1L)
+    assertEquals(report.counts("moving"),0L)
+    assertEquals(report.details.size,1)
+    assert(report.details.head.startsWith(s"search-verify ${kind.label} $detail"),report.details.head)
+  }
+  private def onlySession(report: Report,kind: Kind,id: UUID): Unit = only(report,kind,s"session=$id")
+
+  test("a filled publication, unpublished and tombstoned sessions and a journaled omission are clean") { fixture { f =>
+    val installed=publish(f,3,false)
+    assertEquals(f.fill(installed.session,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Installed)
+    val omitted=publish(f,2,false)
+    assertEquals(f.fill(omitted.session,0),PiecesFill.Outcome.NotIndexed(Reason.Count))
+    val (unpublished,_)=ingest(f)
+    val (gone,_)=ingest(f)
+    f.purgeFilled(gone)
+    def held() = f.readTransition((j,i,h,drafts) => (j.history(installed),j.history(omitted),
+      i.manifestHead(installed.session.toString),h.manifestHead(unpublished.toString),drafts))
+    val before=held()
+    val report=verify(f,true)
+    discrepancies(report)
+    assertEquals(report.details,Nil)
+    assertEquals(report.counts("examined"),4L)
+    assertEquals(report.counts("not-indexable-count"),1L)
+    assertEquals(held(),before)
+  }}
+
+  for((why,reason) <- List(PiecesFill.Hold.EmbeddingSpace -> "embedding-space",PiecesFill.Hold.StoredForm -> "stored-form",
+    PiecesFill.Hold.OwnerDisabled -> "owner-disabled",PiecesFill.Hold.IndexingDisabled -> "indexing-disabled")) {
+    test(s"a published session held by $reason is counted but not a discrepancy") { fixture { f =>
+      val key=publish(f,1,false)
+      val (candidate,settings)=why match {
+        case PiecesFill.Hold.EmbeddingSpace =>
+          val changed=config.copy(embedding=config.embedding.copy(revision="verify-new-space"))
+          (f.startTransitionProfile(changed)._1,changed)
+        case PiecesFill.Hold.OwnerDisabled =>
+          val changed=config.copy(users=config.users.map(u => u.copy(enabled=u.id!=Owner)))
+          (f.startTransitionProfile(changed)._1,changed)
+        case PiecesFill.Hold.StoredForm => f.retireFilled(key.candidate); (f.archive,config)
+        case PiecesFill.Hold.IndexingDisabled => f.indexing(false); (f.archive,config)
+      }
+      val report=run(f.verifyLane(candidate,settings),true,IO.unit)
+      discrepancies(report)
+      assertEquals(report.details,Nil)
+      assertEquals(report.counts(s"held-$reason"),1L)
+    }}
+  }
+
+  test("tombstone-live: a headless live pieces incarnation is still wrong") { fixture { f =>
+    val (id,_)=ingest(f)
+    f.purgeFilled(id)
+    f.verifyWrite((pieces,_) => pieces.createIncarnation(id.toString,pieces.incarnation(id.toString))(true))
+    onlySession(verify(f,false),TombstoneLive,id)
+  }}
+
+  test("head-missing: a live session's head was detached") { fixture { f =>
+    val (id,_)=ingest(f)
+    withHeads(f)(drop(_,id))
+    onlySession(verify(f,false),HeadMissing,id)
+  }}
+
+  test("head-outdated: an installed head names an older revision") { fixture { f =>
+    val (id,original)=ingest(f)
+    assertEquals(f.archive.ingest(Owner,request(2,Some(original.source),1)).sessionId,id)
+    withHeads(f) { h => drop(h,id); HeadDualWrite.install(h,Owner,id,1,original,None) }
+    onlySession(verify(f,false),HeadOutdated,id)
+  }}
+
+  test("pieces-missing: an eligible published generation has not entered the index") { fixture { f =>
+    val key=publish(f,1,false)
+    onlySession(verify(f,true),PiecesMissing,key.session)
+  }}
+
+  test("pieces-other: the installed version names a different generation") { fixture { f =>
+    val key=publish(f,1,false)
+    f.joined((_,unit) => plant(unit,Key(key.session,UUID.randomUUID()),Vector.empty,None))
+    onlySession(verify(f,false),PiecesOther,key.session)
+  }}
+
+  test("pieces-unexpected: a version is installed for an unpublished session") { fixture { f =>
+    val (id,_)=ingest(f)
+    f.joined((_,unit) => plant(unit,Key(id,UUID.randomUUID()),Vector.empty,None))
+    onlySession(verify(f,false),PiecesUnexpected,id)
+  }}
+
+  test("receipt-missing: an installed current generation has no installed journal receipt") { fixture { f =>
+    val key=publish(f,1,false)
+    f.joined((_,unit) => plant(unit,key,Vector.empty,None))
+    onlySession(verify(f,true),ReceiptMissing,key.session)
+  }}
+
+  test("receipt-mismatch: replacing an installation leaves the receipt for the old version, pin and count") { fixture { f =>
+    val key=publish(f,1,true)
+    f.joined { (_,unit) => drop(unit,key.session); plant(unit,key,Vector.empty,None) }
+    onlySession(verify(f,true),ReceiptMismatch,key.session)
+  }}
+
+  test("orphan: an installed head has no Chronicle session") { fixture { f =>
+    val id=UUID.randomUUID()
+    withHeads(f)(h => HeadDualWrite.install(h,Owner,id,1,request(1,None,0),None))
+    onlySession(verify(f,false),Orphan,id)
+  }}
+
+  test("admission-missing: the heads namespace lacks an enabled account") { fixture { f =>
+    withHeads(f)(_.setAdmissionEnabled(Owner,false))
+    only(verify(f,false),AdmissionMissing,s"namespace=${SessionProjection.headsNamespace} account=\"$Owner\" fact=enabled")
+  }}
+
+  test("admission-extra: a pieces membership is independent of enablement") { fixture { f =>
+    val group=UUID.randomUUID()
+    f.joined((_,unit) => unit.setAdmissionMembership(Owner,group.toString,true))
+    only(verify(f,false),AdmissionExtra,s"namespace=${SessionProjection.piecesNamespace} account=\"$Owner\" fact=membership group=\"$group\"")
+  }}
+
+  test("a real membership must be present in both namespaces") { fixture { f =>
+    val group=UUID.randomUUID()
+    val invitation=UUID.randomUUID()
+    val reader="b"
+    val directory=f.verifyOwners
+    directory.mutate(Owner) { unit => unit.created(group,"verify"); unit.invited(invitation,group,reader) }
+    directory.mutate(reader)(_.accepted(invitation,group))
+    discrepancies(verify(f,false))
+    f.joined((_,unit) => unit.setAdmissionMembership(reader,group.toString,false))
+    only(verify(f,false),AdmissionMissing,s"namespace=${SessionProjection.piecesNamespace} account=\"$reader\" fact=membership group=\"$group\"")
+  }}
+
+  test("pieces-content: a matching receipt does not prove a piece's projected content") { fixture { f =>
+    val key=publish(f,3,false)
+    val (plan,payload,form)=f.read { reader =>
+      val plan=reader.plan(PublicationPieces.Target.Fill(key.session,key.candidate))
+      (plan,reader.pieces(plan,0,3,PublicationPieces.Selection.Whole),reader.vectorForm(plan))
+    }
+    val projection=payload.map { piece =>
+      val chunk=piece.value.chunk
+      val changed=if(piece.slot==1) chunk.copy(summary="altered synthetic summary") else chunk
+      (SessionProjection.pieceChunk(changed),Some(piece.vector.widened.map(_.toDouble).toList))
+    }
+    f.joined { (journal,unit) =>
+      val profile=SearchUnits.profile(IndexProfileCatalog.current(config).preferred)
+      val (token,pin,desc,progress)=plant(unit,key,projection,Some(ManifestMode.Vectors(profile,form)))
+      val binding=Binding(Origin.PublishedFill,Owner,0L,0L,config.profile,plan.publication.revision,UUID.randomUUID(),
+        Some(key.candidate),plan.count,Some(Indexed(token.incarnation,None,form,progress.digest,0,Wire.hash(""),None)))
+      val attempt=pending(key,1,binding).copy(state=State.Sealed,description=Some(desc),stage=Some(token),appended=progress,checked=plan.count)
+      journal.beforeNewFill(key)
+      journal.record(attempt,None)
+      journal.switched(attempt,Receipt.Installed(pin))
+    }
+    discrepancies(verify(f,false))
+    only(verify(f,true),PiecesContent,s"session=${key.session} slot=1")
+  }}
+
+  test("fresh second looks suppress a purge and a new publication but keep a stable discrepancy") { fixture { f =>
+    val missing=publish(f,1,false)
+    val next=request(2,Some(f.archive.session(Owner,missing.session).source),1)
+    assertEquals(f.archive.ingest(Owner,next).sessionId,missing.session)
+    val successor=claim(f,config)
+    assertEquals(successor.sessionId,missing.session)
+    val (purged,_)=ingest(f)
+    val (stable,_)=ingest(f)
+    withHeads(f) { h => drop(h,purged); drop(h,stable) }
+    var switched=false
+    val report=run(lane(f),true,IO {
+      if(!switched) {
+        switched=true
+        f.purgeFilled(purged)
+        assert(f.archive.publishProblems(successor,rows(successor,2,OrdinaryVector)))
+      }
+    })
+    discrepancies(report,HeadMissing -> 1L)
+    assertEquals(report.details.size,1)
+    assert(report.details.head.contains(stable.toString))
+    assertEquals(report.counts("moving"),2L)
+    assert(report.finalLine.contains("rerun=settles-moving"))
+  }}
+
+  test("piece readback passes more than one 256-slot page and printed ids are capped without losing counts") { fixture { f =>
+    val key=publish(f,SearchVerify.PiecePage+9,true)
+    val (old,_)=ingest(f)
+    withHeads(f)(drop(_,old))
+    val broken=(0 until SearchVerify.PrintedPerClass).map(_ => ingest(f)._1)
+    withHeads(f)(index => broken.foreach(drop(index,_)))
+    val report=verify(f,true)
+    discrepancies(report,HeadMissing -> (broken.size.toLong+1))
+    assertEquals(report.details.size,SearchVerify.PrintedPerClass)
+    assertEquals(report.counts("examined"),broken.size.toLong+2)
+    assert(!report.details.exists(_.contains(key.session.toString)))
+  }}
+
+  test("plain verification reads no pieces; a pin withdrawn between content pages is moving") { fixture { f =>
+    val key=publish(f,SearchVerify.PiecePage+9,true)
+    val sampled=ListBuffer.empty[(Int,Int)]
+    def observing(afterSample: () => Unit): SearchVerify.Lane = new SearchVerify.Lane {
+      val real=lane(f)
+      def preflight(): Unit = real.preflight()
+      def accountOrder: Ordering[String] = real.accountOrder
+      override def edgeOrder: Ordering[AdmissionEdge] = real.edgeOrder
+      def read[A](work: SearchVerify.Reading => A): A = {
+        var page=Option.empty[(Int,Int)]
+        def observe[B](cls: Class[B],view: B)(seen: (String,Array[AnyRef],AnyRef) => AnyRef): B =
+          cls.cast(java.lang.reflect.Proxy.newProxyInstance(cls.getClassLoader,Array(cls),(_,method,raw) => {
+            val args=Option(raw).getOrElse(Array.empty[AnyRef])
+            val result=try method.invoke(view,args*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+            seen(method.getName,args,result)
+          }))
+        val result=real.read { at =>
+          work(observe(classOf[SearchVerify.Reading],at) { (name,_,value) =>
+            if(name!="index") value else observe(classOf[RetrievalReads],value.asInstanceOf[RetrievalReads]) { (method,args,out) =>
+              if(method=="manifestPieces") {
+                assertEquals(page,None)
+                page=Some((args(2).asInstanceOf[Int],args(3).asInstanceOf[Int]))
+              }
+              out
+            }
+          })
+        }
+        page.foreach { read => sampled+=read; afterSample() }
+        result
+      }
+    }
+    val trace=observing(() => ())
+    discrepancies(run(trace,false,IO.unit))
+    assertEquals(sampled.toList,Nil)
+    discrepancies(run(trace,true,IO.unit))
+    assertEquals(sampled.toList,List((0,SearchVerify.PiecePage),(SearchVerify.PiecePage,9)))
+    sampled.clear()
+    val moving=run(observing(() => f.joined((_,unit) => drop(unit,key.session))),true,IO.unit)
+    discrepancies(moving)
+    assertEquals(sampled.toList,List((0,SearchVerify.PiecePage)))
+    assertEquals(moving.counts("moving"),1L)
+    assert(moving.details.isEmpty)
+  }}
+
+  private def plant(unit: RetrievalUnit,key: Key,pieces: Vector[(InputChunk,Option[List[Double]])],mode: Option[ManifestMode]):
+    (StageToken,ManifestPin,DescriptionToken,StageProgress) = {
+    val id=key.session.toString
+    val life=unit.createIncarnation(id,unit.incarnation(id))(true)
+    val held=unit.manifestHead(id)
+    val progress=pieces.foldLeft(StageProgress.Empty)((p,row) => StageProgress.append(p,row._1,row._2))
+    val version=s"${key.candidate}.${progress.digest}"
+    val authority=ManifestAuthority("verify-contract",None)
+    val owners=Set(Owner)
+    val desc=unit.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,held,owners),UUID.randomUUID().toString,
+      ManifestDescription(Vector.empty,Set.empty,true,false,None),0))
+    val token=unit.beginStage(StageSpec(id,life,version,held,authority,LexicalRule.id,mode.getOrElse(ManifestMode.WordsOnly),
+      pieces.size,desc,owners,Some(Owner),None,progress.digest,None))(Some(authority))
+    if(pieces.nonEmpty) assertEquals(unit.stagePart(token,StagePart.Chunks(0,pieces.map(_._1),pieces.map(_._2)))(Some(authority)),progress)
+    assert(unit.sealStage(token,progress,0)(Some(authority)).sealedVersion)
+    (token,unit.installStage(token)(Some(authority)),desc,progress)
+  }
+}

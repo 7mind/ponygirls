@@ -81,6 +81,7 @@ chronicle.MemoryPiecesPreparationTest
 chronicle.MemoryPiecesCarryTest
 chronicle.MemoryPiecesCollectionTest
 chronicle.MemoryPiecesFillTest
+chronicle.MemorySearchVerifyTest
 chronicle.MemoryPiecesPurgeTest
 chronicle.PublishedDecisionDummyTest
 chronicle.RawStoreDummyTest

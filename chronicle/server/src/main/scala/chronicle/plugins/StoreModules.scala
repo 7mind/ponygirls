@@ -12,7 +12,8 @@ private[chronicle] final class StoreProcess(val waited: Resource[IO,() => Option
     val command: Option[(Config,EmbeddingResolution,String => Unit) => Resource[IO,CommandArchive]])
 
 private[chronicle] final class CommandArchive(val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
-    val count: (List[String],String => Unit) => IO[Boolean],val fill: (String => Unit) => IO[Boolean])
+    val count: (List[String],String => Unit) => IO[Boolean],val fill: (String => Unit) => IO[Boolean],
+    val verify: (Boolean,SearchVerify.Reporting) => IO[Boolean])
 
 private[chronicle] object CommandArchive {
   /** The candidates of the command's arguments: each a profile id of 64 lower-case hexadecimal digits, and none

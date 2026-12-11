@@ -152,6 +152,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   private def headRevision(c: Claim): Int = sources.values.find(_.id==c.sessionId).map(_.revision).getOrElse(0)
   protected val sources = mutable.Map.empty[(String,String),Head]
+  // The verifier's UUID seek is independent of the owner/source-key lookup used by writers.
+  private var searchVerifyIds=scala.collection.immutable.TreeMap.empty[String,(String,String)]
   private val receipts = mutable.Map.empty[(String,String,UUID),(String,IngestReceipt)]
   private val collectorReports=mutable.Map.empty[String,Map[String,(CollectorProgressUpdate,Instant)]]
   private def reports(owner: String): List[(CollectorProgressUpdate,Instant)] =
@@ -598,12 +600,14 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     import MemoryUnit.*
     val (security,indexing,profiles,registered,ready)=(securityEpoch,indexingEpoch,catalog,registry,started)
     val policy=indexingPolicy
+    val verifyIds=searchVerifyIds
     val headers=sources.iterator.map((key,head) => key -> head.copy()).toList
     val cohorts=rebuilds.iterator.map((key,row) => key -> row.copy(completed=mutable.Set.from(row.completed),retirement=mutable.Set.from(row.retirement))).toList
     val attempts=jobs.valuesIterator.collect { case j if j.claim.attempt.isInstanceOf[MemoryAttempt] => attemptOf(j.claim).kept() }.toList
     together(
       () => { securityEpoch=security; indexingEpoch=indexing; catalog=profiles; registry=registered; started=ready; indexingPolicy=policy },
       () => { sources.clear(); sources++=headers; rebuilds.clear(); rebuilds++=cohorts; attempts.foreach(_()) },
+      () => searchVerifyIds=verifyIds,
       keepJobs(),map(users),map(targets),map(indexingChoices),owned.kept(),keepAdditionalSharing(),
       map(receipts),map(collectorReports),map(revisions),map(revisionIdentities),map(rawRevisions),map(waiting),map(failedStages),keepAnnotation(),
       map(published),map(generations),contents(retired),contents(retirementQueue),contents(removed),map(purgedContent),
@@ -739,6 +743,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     * and the receipt is stored under the request id with `digest`. */
   private def switchHead(heads: RetrievalUnit,owner: String,k: String,h: Head,request: IngestRequest,requestId: UUID,digest: String)(layout: => Unit): IngestReceipt = {
     val selected=target(owner)
+    if(h.revision==0) searchVerifyIds=searchVerifyIds.updated(h.id.toString,(owner,k))
     h.request=request; h.revision+=1
     revisions((h.id,h.revision))=h.request; revisionIdentities((h.id,h.revision))=UUID.randomUUID()
     rawRevisions((h.id,h.revision))=h.request.files.map(MemoryRawFile(_))
@@ -1559,6 +1564,26 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
 
   private[memory] def piecesFillCatalog: IndexProfileCatalog = catalog
   private[memory] def piecesFillRegisteredSpace(profile: String): Option[String] = registeredSpace(profile)
+  private def searchVerifyRow(identity: (String,String)): SearchFill.Source = {
+    val h=sources(identity)
+    SearchFill.Source(h.id,h.owner,identity._2,h.revision,removed(h.id),published.get(h.id).flatMap(_._1.generationId))
+  }
+
+  private[memory] def searchVerifySource(id: UUID): Option[SearchFill.Source] =
+    searchVerifyIds.get(id.toString).map(searchVerifyRow)
+
+  private[memory] def searchVerifySources(after: Option[UUID]): List[SearchFill.Source] = {
+    val rows=after.fold(searchVerifyIds.iterator)(id => searchVerifyIds.iteratorFrom(id.toString).dropWhile(_._1==id.toString))
+    rows.take(SearchVerify.SourcePage).map((_,identity) => searchVerifyRow(identity)).toList
+  }
+
+  private[memory] def searchVerifyEnabled(after: Option[String],limit: Int): Vector[String] =
+    MemorySearchVerify.page(users.iterator.collect { case (id,user) if user.enabled => id },after,limit,Ordering.String)
+
+  private[memory] def searchVerifyMemberships(after: Option[ponygirls.retrieval.AdmissionEdge],limit: Int,
+    order: Ordering[ponygirls.retrieval.AdmissionEdge]): Vector[ponygirls.retrieval.AdmissionEdge] =
+    MemorySearchVerify.page(owned.members.iterator.map((group,user) => ponygirls.retrieval.AdmissionEdge(user,group.toString)),after,limit,order)
+
   private[memory] def piecesFillMetadata(session: UUID,revision: Int): Metadata =
     revisions.getOrElse((session,revision),throw DomainError("internal","missing published revision metadata")).metadata
 

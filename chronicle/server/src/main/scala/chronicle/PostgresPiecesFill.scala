@@ -11,9 +11,13 @@ private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID,aft
   import PostgresPublicationPieces.uuid
 
   def read[A](work: PiecesFill.Entrance => A): A = db.searchUnits.readPiecesFill { (c,reader,pieces) =>
+    work(entrance(c,reader,pieces))
+  }
+
+  private[chronicle] def entrance(c: Connection,reader: PublicationPieces,pieces: ponygirls.retrieval.RetrievalReads): PiecesFill.Entrance = {
     val journal=new PostgresPiecesPreparation(c)
-    work(PiecesFill.Entrance(live(c,false),reader,pieces,db.searchUnits.publicationProfile,
-      db.profiles,journal.history,metadata(c,_)))
+    PiecesFill.Entrance(live(c,false),reader,pieces,db.searchUnits.publicationProfile,
+      db.profiles,journal.history,metadata(c,_))
   }
 
   def unit[A](work: PiecesFill.Scope => A): A =

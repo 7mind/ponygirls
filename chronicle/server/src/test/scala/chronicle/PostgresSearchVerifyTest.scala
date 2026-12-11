@@ -1,0 +1,77 @@
+package chronicle
+
+
+final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPiecesPreparationFixture) {
+  import PiecesPreparationContract.{Owner,request,rows}
+  import PiecesCarryFixture.OrdinaryVector
+
+  test("a verifier page is server-enforced read only and an ingest and publication commit while it is open") {
+    val config=PiecesCarryFixture.config
+    PostgresAdapter.database(config) { store =>
+      val db=store.db
+      val resolution=EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved))
+      val lane=new PostgresSearchVerify(db,new SearchFill(db,resolution,SearchFill.Retries,SearchFill.RetryPause))
+      val refused=intercept[StorageFailure] {
+        db.searchUnits.readForFill { (c,_,_) => Sql.exec(c,"UPDATE ch_sources SET revision=revision") }
+      }
+      assertEquals(refused.state,Some("25006"))
+
+      val initial=request(1,None,0)
+      val before=store.postgres.ingest(Owner,initial)
+      val original=store.postgres.claim(Set(config.profile),ClaimScope.Owner(Owner),300).get
+      assert(store.postgres.publishProblems(original,rows(original,2,OrdinaryVector)))
+      val generation=store.postgres.session(Owner,before.sessionId).view.generationId
+      assertEquals(store.postgres.ingest(Owner,request(2,Some(initial.source),1)).sessionId,before.sessionId)
+      val claim=store.postgres.claim(Set(config.profile),ClaimScope.Owner(Owner),300).get
+      assertEquals(claim.sessionId,before.sessionId)
+      val ingested=lane.read { at =>
+        val first=at.sources(None)
+        assertEquals(first.map(_.id),List(before.sessionId))
+        assert(at.expected(first.head).expected.isInstanceOf[PiecesFill.Expected.Install])
+        assertEquals(first.head.published,generation)
+        // These transactions have returned while the verifier's PostgreSQL snapshot is still open.
+        val writer=store.opened()
+        assert(writer.publishProblems(claim,rows(claim,2,OrdinaryVector)))
+        val second=writer.ingest(Owner,request(1,None,0))
+        assertEquals(at.sources(None),first)
+        assert(at.expected(first.head).expected.isInstanceOf[PiecesFill.Expected.Install])
+        second.sessionId
+      }
+      lane.read { at =>
+        assertEquals(at.sources(None).map(_.id).toSet,Set(before.sessionId,ingested))
+        val current=at.source(before.sessionId).get
+        assert(at.expected(current).expected.isInstanceOf[PiecesFill.Expected.Install])
+        assertNotEquals(current.published,generation)
+      }
+    }
+  }
+
+  test("the command exits nonzero for refused preflight or a finding, and always prints final counts") {
+    SearchFillFixture.fixture { f =>
+      val content=IdentityCases.json(f.config,IdentityCases.declared(f.config))
+      def command(name: String,extra: List[String]) = IdentityCases.written(content)(path => IdentityCases.command((name::path::extra)*))
+      def finalLine(output: String) = output.linesIterator.toList.last
+      val row=f.store.postgres.ingest(Owner,request(1,None,0))
+      val (clean,cleanOut,cleanErr)=command("search-verify",List("pieces"))
+      assertEquals(clean,0,cleanErr.mkString("\n"))
+      assert(finalLine(cleanOut).contains("completed=true"))
+      f.drop(row.sessionId)
+      val (dirty,dirtyOut,dirtyErr)=command("search-verify",Nil)
+      assertEquals(dirty,1,dirtyErr.mkString("\n"))
+      assert(dirtyOut.contains(s"search-verify head-missing session=${row.sessionId}"))
+      assert(finalLine(dirtyOut).contains("head-missing=1"))
+      assertEquals(f.pins(row.sessionId)._1,None)
+
+      val marker=f.db.transaction(c => Sql.one(c,"DELETE FROM ch_schema_migrations WHERE version=(SELECT max(version) FROM ch_schema_migrations) RETURNING version")(_.getInt(1)).get)
+      try {
+        val (fillStatus,_,fillErr)=command("search-fill",Nil)
+        val (verifyStatus,out,err)=command("search-verify",Nil)
+        assertEquals(verifyStatus,fillStatus)
+        assertEquals(verifyStatus,1)
+        assert(fillErr.exists(_.contains("code=migration-required")),fillErr.mkString("\n"))
+        assert(err.exists(_.contains("code=migration-required")),err.mkString("\n"))
+        assert(finalLine(out).contains("completed=false"))
+      } finally f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",marker))
+    }
+  }
+}

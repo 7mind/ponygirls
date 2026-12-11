@@ -79,6 +79,11 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       fillHooks=Some(setup)
       try work finally fillHooks=None
     }
+    def verifyLane(candidate: SessionArchive,settings: Config): SearchVerify.Lane =
+      new MemorySearchVerify(candidate.asInstanceOf[MemoryArchive])
+    def verifyWrite[A](work: (RetrievalUnit,RetrievalUnit) => A): A =
+      publicationSearchUnits.write((_,pieces,heads) => work(pieces,heads))
+    def verifyOwners: OwnerMutations = accounts
     def shared: SearchIndex = new MemoryManifestSearch(new MemoryStorage(this,config,catalog,clock,UploadPolicy.production,
       RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock)),ManifestSearchAdapter.contractDeadline,clock)
     def purgeFilled(session: UUID): Unit = {

@@ -38,6 +38,12 @@ object Main extends IOApp {
       stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
         command(file,"search-fill",_ => ()).use(archive => stage("search-fill",archive.fill(line => System.out.println(line))))
       }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
+    case "search-verify"::path::options if options.isEmpty || options==List("pieces") =>
+      SearchVerify.reporting(System.out.println) { report =>
+        stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
+          command(file,"search-verify",_ => ()).use(archive => stage("search-verify",archive.verify(options.nonEmpty,report)))
+        }
+      }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
     case "count-embedding-change"::path::candidates =>
       // The count is no start: it runs no migration, takes no start lock, settles nothing with the ledger and writes
       // nothing. Its candidates are judged before its configuration or the database is read.
@@ -49,7 +55,7 @@ object Main extends IOApp {
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
         served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production)
       }
-    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | search-fill CONFIG.json | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
+    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | search-fill CONFIG.json | search-verify CONFIG.json [pieces] | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
     * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of

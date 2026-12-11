@@ -298,6 +298,33 @@ pause, a still-busy source is deferred and the walk continues. Unrepresentable o
 failure) give an error exit status. A rollback failure carried only inside the origin of a refusal is not
 reported separately: the fill retries or counts the refusal as usual, and nothing of that unit is committed.
 
+Run `chronicle-server search-verify CONFIG.json [pieces]` on PostgreSQL to compare the archive with both
+shared search namespaces. It uses the same schema/adoption preflight as `search-fill`, without starting the
+archive or taking its start lock. Joined read-only snapshots do not take writer row or advisory locks. The walk
+checks all session rows by ID and reads the installed records back for orphans. It also compares enabled accounts
+and membership edges with the directory, in both directions in each namespace.
+
+Heads are compared by revision and tombstones by live incarnation. For pieces, the verifier uses the published
+generation, the fill entrance's space, form and policy checks, the publication's count and the journal's recorded
+omissions. It compares the installed generation and the journal receipt's version, pin and count. It does not
+repeat the fill's full proof: a publication not yet examined by the fill that would turn out not indexable is
+`pieces-missing` until the fill records its reason. After a completed fill every published session is installed,
+held for a cheap reason, or recorded as not indexable; anything else is a discrepancy. Without `pieces` no piece
+payload is read. With `pieces`, matching installations are compared in pages of at most 256 slots, checking the
+slot, chunk ID, vector presence and projected digest of text, summary, tags and vector. A mismatch names the
+first differing slot, never the content.
+
+A finding must still have the same class on a second look in a fresh snapshot; otherwise it is `moving`, as is a
+pin that changes between piece pages. The command prints at most 20 findings per class, progress every 1,000
+sessions and final counts (including held and not-indexable reasons, even on failure). A completed run exits zero
+only when no discrepancy remains; `moving` alone does not fail the run, and a rerun settles it.
+
+The walk does not examine sessions created behind its cursor or inventory drafts or stages of running or ended
+indexing attempts. It cannot see slots beyond a version's declared count. There is no fence: a clean report is a
+statement about each session when it was read, not one instant of the whole store. The command does not run on
+MongoDB or ClickHouse, and repairs nothing. Its memory contract leg uses the same page logic under the archive's
+ordinary lock with read-only views; memory has no persistent one-shot command.
+
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
 | `SessionArchive` | `DummyArchive` in `ArchiveContract.scala`, `MemoryClaims.scala`, `MemoryPublications.scala` → `MemoryArchive` and those helpers | **Stand-in** for the stored literal projection. A refused ingest leaves no head, payload, receipt or job. Store the canonical literal projection with the head switch, including upload commits; today `MemorySearch` computes it at read time. `ArchiveContract`, `ArchiveIndexContract`, publication and worker contracts exercise the real archive. |

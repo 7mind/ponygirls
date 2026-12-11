@@ -588,6 +588,7 @@ object PostgresLifecycle {
     * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
   final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
       val count: List[String] => EmbeddingChangeCount,private[chronicle] val fill: SearchFill) extends AutoCloseable {
+    private[chronicle] val verify=new SearchVerify(new PostgresSearchVerify(db,fill),cats.effect.IO.sleep(SearchVerify.SecondLookPause))
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
