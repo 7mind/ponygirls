@@ -38,8 +38,9 @@ private[chronicle] final class MemoryActivityQueue(snapshot: QueueSnapshot,val v
     *    the sized ones, a bulk lane's the unsized bulk ones, a fresh lane's the unsized fresh ones), in the waiting order
     *    (ClaimRule.laneCandidates); an unclassified unsized candidate, which only a large lane's second step takes, has none.
     *  - SourceId: the rank in today's order over all candidates, owner by owner and within an owner by source id
-    *    (ClaimRule.headCandidates with the permit); with more than one lane only of a candidate that needs the permit
-    *    (ClaimRule.permitOnly), since the other lanes take the others in another order. */
+    *    (ClaimRule.headCandidates with the permit); with more than one lane only of a candidate that needs a permit
+    *    (ClaimRule.permitOnly): a lane without one takes the others in another order, and they are given none either
+    *    where every lane holds a permit (ActivityQueueSql.rank: the rule is by the number of lanes). */
   private val ranks: Map[UUID,Long]=(view.mode match {
     case ClaimOrderMode.Waiting(_,_) =>
       List(ClaimLane.Kind.Large,ClaimLane.Kind.Bulk,ClaimLane.Kind.Fresh).flatMap(kind => ClaimRule.laneCandidates(relieved,pairs,ClaimRule.steps(ClaimLane(0,kind)).head).map(_._1).zipWithIndex)

@@ -160,9 +160,10 @@ private[chronicle] object ActivityQueueSql {
     *   the claim orders them (NULLS LAST). An unclassified job (taken only by a large lane's second step, mixed with every
     *   class): none.
     * - `SourceId` (owner, then source id): with one lane (it holds the large-job permit at every claim) every candidate
-    *   ranks over all; with more, only a job the permit is needed for (sized, or more than LargeJobs.windows) has a
-    *   rank — over all, the order of the lane holding the permit. Another job is taken by lanes with and without the
-    *   permit, whose orders differ: none. */
+    *   ranks over all; with more, only a job a permit is needed for (sized, or more than LargeJobs.windows) has a
+    *   rank — over all, the order of a lane holding a permit. Another job has none: where there are fewer permits than
+    *   lanes it is taken by lanes with and without a permit, whose orders differ, and where every lane holds one
+    *   (`indexing.largeLanes` equal to the lanes) it has none either: the rule is by the number of lanes. */
   def rank(view: ActivityClaimOrderView): String = view.mode match {
     case ClaimOrderMode.Waiting(_,_) =>
       "CASE WHEN step_group IS NOT NULL THEN row_number() OVER (PARTITION BY step_group ORDER BY waiting_since,session_id)-1 END"

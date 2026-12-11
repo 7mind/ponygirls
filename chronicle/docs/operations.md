@@ -2194,8 +2194,11 @@ run can still present a claim.
   the attempt charged. Held = Queued with `lease_until` 1, 2, 4, 8, then 15 minutes ahead by `transient_failures`, the
   count of failures in a row without saved progress shared with database holds; `error` keeps the provider code and
   `failure_stage` its stage; `waiting_since` and `bulk` are kept, so the job returns at its place in the waiting order.
-  A job of more than 100 windows returns without its window count: after the hold a lane that prefers its class counts
-  it and defers it again, or a large lane with no deferred job waiting takes it directly.
+  A job of more than 100 windows returns without its window count: the lane that takes it next counts it again, and
+  defers it again unless it is a lane that runs such jobs (`waiting`: a large lane; `source-id`: a lane holding a
+  large-job permit). Under `waiting` that next lane is a class lane, one that prefers the job's class or one of the
+  other class that borrows it, or a large lane that finds no sized job waiting; until the job is sized again the
+  large lanes take a younger sized job before it.
   RetryJob clears a hold; Retry failed and the mass retry do not touch held (Queued) jobs. Other statuses are
   recorded as before.
 - **Record outcomes and their lines** (logstage renders each field as `name=argument=value`; the native server, e.g.
@@ -2233,19 +2236,23 @@ into the file only when it is not 1. The server's start line names it: `claim or
 largeLanes=N`, or `claim order mode=source-id lanes=L largeLanes=N`.
 
 - **What a large lane is.** Under `indexing.claimOrder` `waiting` the first `largeLanes` lanes are large: each takes the
-  oldest sized job first (a job that a lane of its class counted at more than 100 windows and deferred) and, when none
-  waits, the oldest job of either class. The next `indexing.bulkLanes` lanes prefer bulk work and the rest fresh work;
-  none of those runs a job that indexes more than 100 windows. Under `source-id` the setting is the number of
-  large-job permits: that many lanes at once, whichever they are, run such a job.
+  oldest sized job first (a job that a class lane counted at more than 100 windows and deferred) and, when no sized
+  job waits, the oldest job of all, whatever its class or size. The next `indexing.bulkLanes` lanes prefer bulk work
+  and the rest fresh work: these are the class lanes. Each takes the other class's work when it has none of its own,
+  and none of them runs a job that indexes more than 100 windows: it counts such a job and defers it. The large
+  lanes' preference is for sized jobs: a job of more than 100 windows that no lane has counted yet, or none again
+  since its last hold, is not preferred, and a younger sized job is taken before it. Under `source-id` the setting
+  is the number of large-job permits: that many lanes at once, whichever they are, run such a job.
 - **The bounds**, each refused at start with `config: indexing.largeLanes must be …`: at least 1; under `waiting`
   `largeLanes + bulkLanes` at most `annotationSessions - 1`, so that one lane at least prefers fresh work (with 8
   sessions and 1 bulk lane: 1 to 6); under `source-id` at most `annotationSessions`; an integer. The NixOS module
   refuses the same values at evaluation. There is no other bound.
-- **What a large lane costs.** The lanes are `indexing.annotationSessions`, and the setting adds none: each large lane
-  beyond the first is one lane fewer that prefers fresh work (8 sessions and 1 bulk lane: two large lanes leave five
-  such lanes, four leave three, six leave one). A large lane with no sized job waiting takes other work, so it does
-  not stand idle; while jobs of more than 100 windows wait, the large lanes run those, each for as long as its
-  windows take, and the other work has the other lanes.
+- **What a large lane costs.** The lanes are `indexing.annotationSessions`, and the setting adds none. Under `waiting`
+  each large lane beyond the first is one lane fewer that prefers fresh work (8 sessions and 1 bulk lane: two large
+  lanes leave five such lanes, four leave three, six leave one). A large lane with no sized job waiting takes other
+  work, so it does not stand idle; while sized jobs wait, the large lanes run those, each for as long as its windows
+  take, and the other work has the other lanes. Under `source-id` no lane is set aside: the setting bounds how many
+  lanes run such a job at once.
 - **Memory, as measured** on 2026-12-11: scripted models that answer at once; a scratch archive made to production's
   sizes of a window, with eight conversations of 518 to 1,531 windows; the claim order `waiting`; 1, 2, 3, 4 and 6
   large lanes; a server bounded as the production pod is (8 GiB, a heap of at most 6,553 MiB). What the server held
@@ -2258,15 +2265,25 @@ largeLanes=N`, or `claim order mode=source-id lanes=L largeLanes=N`.
   work beside the large jobs; `source-id`; a provider that answers as a real one does (the scripted models answer at
   once, so the server collected far more often than it does on production); anything beyond minutes.
 - **Holds and cool-downs** ("Provider back-off"): a held job is held for every lane. After its hold a job of more
-  than 100 windows is counted and deferred again by a lane of its class, or taken directly by a large lane with no
-  deferred job waiting; any large lane may take it, also while the lane that ran it is still in its cool-down.
-- **A restart while such a job publishes.** With more large lanes a restart meets a publication of a job of more than
-  100 windows more often. What follows is read from the code and from the sections named, and was not tried for this
-  setting: a publication is one call of the worker that a stop does not interrupt, so the server ends when that call
-  has ended, or is ended by its supervisor at the stop's time limit (60 s in the NixOS unit). A job whose publication
-  was cut keeps its lease, is claimed again once the lease has ended (300 s after its last renewal), and its
-  publication goes on from the staged generation ("Upgrading to streamed indexing", "Publication after a database
-  restart").
+  than 100 windows has no window count. Under `waiting` a class lane counts it and defers it again, one that prefers
+  its class or one of the other class that borrows it, or a large lane that finds no sized job waiting takes it as
+  it takes any job then, the oldest first. Once the job is sized again any large lane may take it, also while the
+  lane that ran it is still in its cool-down; until then the large lanes take a younger sized job before it.
+- **A restart while such a job publishes.** A restart can meet a publication of a job of more than 100 windows, and
+  with several large lanes several can be in flight at once. A publication is one call of the worker that a stop does
+  not interrupt (read from the code), so the server ends when the publications in flight have ended, or is ended by
+  its supervisor at the stop's time limit (60 s in the NixOS unit). **Measured** on 2026-12-11, in the runs of the
+  memory measurement above (scripted models, the scratch archive; nine servers stopped by SIGTERM): with no
+  publication in flight the server ended within 2 s; in two stops with one in flight it ended at about the time
+  that publication was due to end, 7 s and 65 s after the stop was asked; in four stops with one to three in flight
+  it had not ended after 120 s and was killed. **Not measured:** whether a publication so waited for was switched,
+  and a stop with several in flight waited for to its end. What follows is read from the code and from the sections
+  named, and was not tried for this setting. A job whose publication was cut stays Running until its lease ends
+  (300 s after its last renewal) and may then be claimed again, unless the cut attempt was the last of its five:
+  the next claim then ends that job Failed (`lease-exhausted`), and it runs again only after a retry. The
+  publication of a job that is claimed again goes on from the staged generation of its run where the staging had
+  been committed; where the stop came before that, it starts from its beginning ("Upgrading to streamed indexing",
+  "Publication after a database restart").
 - **Before a deployment sets it above 1**, the deployment's rollout tool must know the key.
 - **Rolling back.** Rolling back only the image needs no order: a release before the setting ignores the key and runs
   one large lane. Rolling back the NixOS module itself needs the option removed from the host configuration before or
