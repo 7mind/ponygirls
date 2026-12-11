@@ -128,4 +128,29 @@ UPDATE pony_retrieval_mf_queue SET from_purge=true WHERE kind IN ('detach','deta
 ALTER TABLE pony_retrieval_mf_queue ALTER COLUMN origin_at DROP DEFAULT, ALTER COLUMN from_purge DROP DEFAULT;
 """
 
+  // Take the lock that the ALTER will need before the probe. An older transaction snapshot could miss a writer
+  // that committed before the lock was granted, so the probe must run at read committed.
+  val annDdl = s"""
+LOCK TABLE pony_retrieval_mf_pieces IN ACCESS EXCLUSIVE MODE;
+DO $$$$
+BEGIN
+  IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN
+    RAISE EXCEPTION 'Manifest ANN migration requires read committed isolation';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pony_retrieval_mf_pieces WHERE embedding IS NOT NULL) THEN
+    RAISE EXCEPTION 'Manifest ANN migration requires no existing Manifest piece with a vector; no conversion performed.';
+  END IF;
+END $$$$;
+CREATE TABLE ${ManifestAnn.Entries} (
+  namespace text NOT NULL, id bigint GENERATED ALWAYS AS IDENTITY, profile text NOT NULL, space text NOT NULL,
+  digest bytea NOT NULL, embedding vector NOT NULL,
+  CONSTRAINT ${ManifestAnn.EntryPrimaryKey} PRIMARY KEY(namespace,id),
+  CONSTRAINT ${ManifestAnn.EntryKey} UNIQUE(namespace,profile,space,digest)
+);
+ALTER TABLE pony_retrieval_mf_pieces ADD COLUMN ${ManifestAnn.EntryId} bigint,
+  ADD FOREIGN KEY(namespace,${ManifestAnn.EntryId}) REFERENCES ${ManifestAnn.Entries}(namespace,id) ON DELETE RESTRICT;
+CREATE INDEX ${ManifestAnn.Refs} ON pony_retrieval_mf_pieces(namespace,${ManifestAnn.EntryId},part,slot)
+  WHERE ${ManifestAnn.EntryId} IS NOT NULL;
+"""
+
 }
