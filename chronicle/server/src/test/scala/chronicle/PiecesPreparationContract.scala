@@ -28,6 +28,7 @@ private[chronicle] object PiecesPreparationContract {
     def competing: SessionArchive
     def legacy(id: UUID,text: String): List[(ContentView,UUID)]
     def removedTagsPage(work: => Boolean): Boolean
+    def traceCarry(trace: PiecesCarryFixture.Trace)(work: => Boolean): Boolean
     def read[A](work: PublicationPieces => A): A
     def joined[A](work: (Journal,RetrievalUnit) => A): A
     /** Test-only stops, on the actual retrieval mutation or just before the journal write. */
@@ -42,6 +43,7 @@ private[chronicle] object PiecesPreparationContract {
     def refuseSingleton(work: => Boolean): Boolean
     def reindex: OwnerReindex
     def retirements: Int
+    def heldIndex[A](work: RetrievalUnit => A): A
     def readIndex[A](work: (RetrievalReads,RetrievalReads) => A): A
     def expireAtCompletion(claim: Claim)(work: => Boolean): Boolean
     def readWithFault(fault: ReaderFault)(work: => Boolean): Boolean

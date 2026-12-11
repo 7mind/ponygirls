@@ -44,6 +44,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected def afterHeadWrite(): Unit = ()
   protected def afterSearchMutation(namespace: String,operation: String): Unit = ()
   protected def afterPiecesPreparationUnit(): Unit = ()
+  protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane = lane
   protected def piecesCountLimit: Int = RetrievalUnit.MaxManifestPieces
   protected def afterPiecesSwitchUnit(): Unit = ()
   protected def installPreparedPieces(work: => Unit): Unit = work
@@ -1006,7 +1007,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def current(claim: Claim): Boolean = valid(claim)
     def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Option[PiecesPreparationJournal.Attempt] = {
       val units=publicationSearchUnits
-      PiecesPreparation.prepare(claim,generation,new PiecesPreparation.Lane {
+      PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.Lane {
         def unit[A](work: PiecesPreparation.Scope => A): A = {
           val answer=units.writePublicationJoined { (reader,_,pieces,_,journal) =>
             guard()
@@ -1017,7 +1018,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
           answer
         }
         def requireStaging(): Unit = guard()
-      },piecesCountLimit)
+      }),piecesCountLimit)
     }
     def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean = {
       val seam=publicationSearchUnits

@@ -11,6 +11,12 @@ import scala.concurrent.duration.*
 import ponygirls.runtime.JdbcConnectionFactory
 import ponygirls.retrieval.*
 
+final class PostgresPiecesCarryTest extends PiecesCarryContract(PostgresPiecesPreparationFixture) {
+  test("a different finite stored origin vector cannot be carried into a new version") {
+    PostgresPiecesPreparationFixture.corruptOriginVector()
+  }
+}
+
 final class PostgresPiecesPreparationTest extends PiecesPreparationContract(PostgresPiecesPreparationFixture) {
   test("a joined reader still sees the previous publication after install, until the switch commits") {
     PostgresPiecesPreparationFixture.beforeSwitchCommit()
@@ -35,6 +41,10 @@ final class PostgresPiecesPreparationTest extends PiecesPreparationContract(Post
   }
 }
 
+object PostgresPiecesCarryMeasurement {
+  def main(args: Array[String]): Unit = PostgresPiecesPreparationFixture.measureCarry(args.map(_.toInt).toSet)
+}
+
 private object PostgresPiecesPreparationFixture extends PiecesPreparationContract.Backend {
   import PiecesPreparationContract.{Owner,ReaderFault,Step,SwitchStop,WidePiece}
   import PiecesPreparationJournal.Journal
@@ -52,6 +62,32 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
         work(fixture,store,probe)
       }
     }
+
+  def corruptOriginVector(): Unit = {
+    import munit.Assertions.*
+    import PiecesCarryFixture.{Line,Trace,OrdinaryVector,config as settings}
+    val config=settings
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val line=new Line(f,config,OrdinaryVector,Vector(200,206),true)
+      val parent=line.next(1)
+      assert(f.archive.publishProblems(parent,line.root(parent,200,Vector(193))))
+      val pin=line.head.get.pin
+      val child=line.next(2)
+      val rows=line.child(child,206,Vector.empty,Vector.empty)
+      val source=line.session.toString
+      val before=f.heldIndex(_.manifestPieces(source,pin,0,1)).head
+      store.changePiecesOriginVector(pin,"[0.125,0.5,0.25]")
+      val changed=f.heldIndex(_.manifestPieces(source,pin,0,1)).head
+      assert(changed.hasVector)
+      assertNotEquals(changed.digest,before.digest)
+      val trace=new Trace(47)
+      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assertEquals(StorageFailure.classOf(error),Some(StorageFailureClass.Fault))
+      assertEquals(line.view.revision,1)
+      assertEquals(line.head.map(_.pin),Some(pin))
+      assert(trace.begins.isEmpty)
+    }
+  }
 
   def beforeSwitchCommit(): Unit = {
     import PiecesPreparationContract.{claim as take,request,rows}
@@ -338,6 +374,69 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       finally store.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0 WHERE owner=?",config.profile,Owner))
     }
 
+  def measureCarry(shapes: Set[Int]): Unit = {
+    import PiecesCarryFixture.{Line,Trace,config as settings}
+    import PiecesPreparationJournal.{Key,State}
+    import munit.Assertions.*
+    final class Prepared extends RuntimeException(null,null,false,false)
+    val dimensions=768
+    val base=settings
+    val config=base.copy(embedding=base.embedding.copy(dimensions=dimensions))
+    val vector=List.tabulate(dimensions)(i => ((i*13)%127-64)/64.0)
+    val workloads=List(
+      (2643,Vector(2511),Vector.empty[Range]),
+      (20000,Vector(0,3123,3189,9911,9978,19933),Vector(3123 until 3189,9911 until 9978)),
+      (80096,Vector(79760),Vector.empty[Range]))
+    workloads.filter(w => shapes.isEmpty || shapes(w._1)).foreach { (count,cut,rewritten) =>
+      instrumented(config,SpaceForm.Piece) { (f,store,probe) =>
+        def load(): Double = Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.takeWhile(_!=' ').toDouble)
+        def waitForLoad(): Unit = while(load()>90) Thread.sleep(15000L)
+        waitForLoad()
+        val line=new Line(f,config,vector,Vector(1,2),false)
+        val root=line.next(1)
+        assert(f.archive.publishProblems(root,line.root(root,cut.last+1,cut)))
+        val parent=line.key
+        val child=line.next(2)
+        val rows=line.child(child,count,Vector.empty,rewritten)
+        val workMem=store.db.transaction(c => Sql.one(c,"SHOW work_mem")(_.getString(1)).get)
+        def lsn(): String = store.db.transaction(c => Sql.one(c,"SELECT pg_current_wal_insert_lsn()::text")(_.getString(1)).get)
+        var whole=Option.empty[PiecesPreparationJournal.Attempt]
+        for(carried <- List(false,true)) {
+          val trace=new Trace(PiecesCarry.WorkingSlots)
+          trace.journal = a => if(!carried && a.key==parent) a.copy(receipt=None)
+            else if(carried && whole.contains(a)) a.copy(state=State.Abandoned) else a
+          var start=0L
+          var wal=""
+          var loadBefore=0.0
+          var statements=0L
+          trace.before=() => if(start==0L) {
+            waitForLoad()
+            loadBefore=load(); wal=lsn(); statements=probe.statements; start=System.nanoTime()
+          }
+          trace.committed=() => if(trace.sealedVersion) {
+            val wallMs=(System.nanoTime()-start)/1000000L
+            val loadAfter=load()
+            val bytes=store.db.transaction(c => Sql.one(c,"SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),?::pg_lsn)",wal)(_.getLong(1)).get)
+            val fresh=trace.parts.filter(_.parentFirst.isEmpty).map(_.count).sum
+            assertEquals(fresh,if(carried) count-cut.last+rewritten.map(_.size).sum else count)
+            println(s"PIECES CARRY: count=$count carried=$carried fresh=$fresh units=${trace.units} statements=${probe.statements-statements} " +
+              s"wallMs=$wallMs walBytes=$bytes work_mem=$workMem load=$loadBefore/$loadAfter")
+            if(!carried) throw new Prepared
+          }
+          if(carried) {
+            assert(f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+            val after=line.history(line.key).last
+            assertEquals(after.version,whole.get.version)
+            assertEquals(after.appended,whole.get.appended)
+          } else {
+            intercept[Prepared](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+            whole=line.history(Key(line.session,f.staged(child))).lastOption
+          }
+        }
+      }
+    }
+  }
+
   def large(count: Int,tags: Int): Unit = {
     PostgresAdapter.required()
     val base=Fixtures.config()
@@ -382,10 +481,17 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
   }
 
   private final class Fixture(store: PostgresStore,db: Database,probe: Probe) extends PiecesPreparationContract.Fixture {
+    private var carryTrace=Option.empty[PiecesCarryFixture.Trace]
+    def traceCarry(trace: PiecesCarryFixture.Trace)(work: => Boolean): Boolean = {
+      carryTrace=Some(trace)
+      try work finally carryTrace=None
+    }
     private var countLimit=RetrievalUnit.MaxManifestPieces
     private var catchRefusal=false
     private var skipInstall=false
     val archive=new PostgresArchive(db,store.config) {
+      override protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane =
+        carryTrace.fold(lane)(_.lane(lane))
       override protected def piecesCountLimit: Int = countLimit
       override protected def installPreparedPieces(work: => Unit): Unit =
         if(!skipInstall) try work catch { case e: RetrievalError if catchRefusal && e.code=="stale-claim" => () }
@@ -417,6 +523,13 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     def refuseSingleton(work: => Boolean): Boolean = {
       probe.statement=sql => if(sql.contains("INSERT INTO pony_retrieval_mf_parts")) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
       try work finally probe.statement=_ => ()
+    }
+    def heldIndex[A](work: RetrievalUnit => A): A = store.db.transaction { c =>
+      import ponygirls.auth.IndexingService
+      import ponygirls.retrieval.postgres.PostgresRetrieval
+      val index=PostgresRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(store.catalog.preferred)),
+        SearchPolicy.candidatesPerLeg,Some(IndexingService.Chronicle -> store.config.indexingPolicy))
+      PostgresRetrieval.joint(c,Seq(index))(joint => work(joint.view(index)))
     }
     def readIndex[A](work: (RetrievalReads,RetrievalReads) => A): A = store.db.searchUnits.read((_,pieces,heads) => work(pieces,heads))
     def reindex: OwnerReindex = store.reindex
