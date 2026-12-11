@@ -49,7 +49,7 @@ private[chronicle] object PiecesFill {
 
   private def settled(a: Attempt,index: IndexPoint): Option[Outcome] = a.receipt.flatMap {
     case Receipt.Installed(pin) =>
-      Option.when(index.head.exists(_.pin==pin) && a.binding.indexed.exists(_.incarnation==index.life))(AlreadyInstalled)
+      Option.when(recorded(a,pin).matches(index.head,index.life))(AlreadyInstalled)
     case Receipt.NotIndexed(_,remaining) =>
       Option.when(index==IndexPoint(remaining,None))(NotIndexed(a.reason.get))
   }
@@ -60,7 +60,16 @@ private[chronicle] object PiecesFill {
     case NotIndexable(why: Reason)
     case Install(plan: PublicationPieces.Plan)
   }
-  final case class Expectation(expected: Expected,installed: Option[(ManifestPin,Int)])
+  final case class Installation(pin: ManifestPin,count: Int,incarnation: Option[Incarnation]) {
+    def matches(head: Option[ManifestHead],life: => Incarnation): Boolean = head.exists(_.pin==pin) && incarnation.contains(life)
+  }
+  private def recorded(attempt: Attempt,pin: ManifestPin): Installation =
+    Installation(pin,attempt.binding.count,attempt.binding.indexed.map(_.incarnation))
+  private def installed(attempt: Attempt): Option[Installation] =
+    attempt.receipt.collect { case Receipt.Installed(pin) => recorded(attempt,pin) }
+  final case class Expectation(expected: Expected,installed: Option[Installation],lastInstalled: Option[Installation],readable: Boolean) {
+    def alreadyInstalled(head: Option[ManifestHead],life: => Incarnation): Boolean = lastInstalled.exists(_.matches(head,life))
+  }
 
   private def hold(scope: Authority,p: Publication): Option[Hold] =
     if(!scope.matchesSpace(p.profile)) Some(Hold.EmbeddingSpace)
@@ -74,13 +83,14 @@ private[chronicle] object PiecesFill {
 
   /** The part of the entrance's decision that requires neither index occupancy nor a piece payload. */
   def expected(session: UUID,scope: Authority,countLimit: Int): Expectation = scope.publication match {
-    case None => Expectation(Expected.Absent,None)
+    case None => Expectation(Expected.Absent,None,None,false)
     case Some(p) =>
-      val last=scope.history(Key(session,p.generation)).reverseIterator.find(_.receipt.nonEmpty)
-      val installed=last.flatMap(a => a.receipt.collect { case Receipt.Installed(pin) => (pin,a.binding.count) })
+      val history=scope.history(Key(session,p.generation))
+      val terminal=history.reverseIterator.find(a => a.state==State.NotIndexable || a.state==State.Sealed)
+      val receipt=history.reverseIterator.flatMap(installed).nextOption()
       val answer=hold(scope,p) match {
         case Some(why) => Expected.Held(why)
-        case None => last match {
+        case None => terminal match {
           case Some(a) if a.state==State.NotIndexable => Expected.NotIndexable(a.reason.get)
           case _ => try {
             val plan=publishedPlan(scope,session,p)
@@ -88,7 +98,7 @@ private[chronicle] object PiecesFill {
           } catch { case _: PublicationPieces.NotDense => Expected.Held(Hold.StoredForm) }
         }
       }
-      Expectation(answer,installed)
+      Expectation(answer,receipt,history.lastOption.flatMap(installed),p.current)
   }
 
   def run(session: UUID,lane: Lane,countLimit: Int): Outcome = try {

@@ -285,6 +285,85 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     assert(moving.details.isEmpty)
   }}
 
+  test("a committed terminal omission counts before the fill writes its switch receipt") { fixture { f =>
+    val key=publish(f,1,false)
+    val hooks=new PiecesFillFixture.Hooks
+    var sawTerminal=false
+    hooks.refuseLeaf=true
+    hooks.committed=() => {
+      val attempt=f.readTransition((j,_,_,_) => j.history(key).lastOption)
+      if(!sawTerminal && attempt.exists(a => a.state==State.NotIndexable && a.receipt.isEmpty)) {
+        sawTerminal=true
+        assertEquals(attempt.flatMap(_.reason),Some(Reason.Piece))
+        val report=verify(f,false)
+        discrepancies(report)
+        assertEquals(report.counts("not-indexable-piece"),1L)
+      }
+    }
+    assertEquals(f.withFill(hooks)(f.fill(key.session,RetrievalUnit.MaxManifestPieces)),PiecesFill.Outcome.NotIndexed(Reason.Piece))
+    assert(sawTerminal)
+  }}
+
+  test("turning indexing off retains a settled installation, as the fill recognizes") { fixture { f =>
+    val key=publish(f,1,true)
+    f.indexing(false)
+    assertEquals(f.fill(key.session,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.AlreadyInstalled)
+    val report=verify(f,true)
+    discrepancies(report)
+    assertEquals(report.counts("held-indexing-disabled"),0L)
+    assertEquals(report.counts("retained-installations"),1L)
+  }}
+
+  test("an orphan displaced from the first record page is still confirmed") { fixture { f =>
+    val last=UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
+    val recordPage=SearchVerify.RecordPage
+    (1 until recordPage).foreach(_ => ingest(f))
+    withHeads(f)(h => HeadDualWrite.install(h,Owner,last,1,request(1,None,0),None))
+    var displaced=false
+    val report=run(lane(f),false,IO {
+      if(!displaced) {
+        displaced=true
+        assert(ingest(f)._1.toString < last.toString)
+      }
+    })
+    assert(displaced)
+    onlySession(report,Orphan,last)
+  }}
+
+  test("a receipt finding displaced by a new installed record is still confirmed") { fixture { f =>
+    val recordPage=SearchVerify.RecordPage
+    val published=List.fill(recordPage)(publish(f,0,true))
+    val last=published.maxBy(_.session.toString)
+    f.joined { (_,unit) => drop(unit,last.session); plant(unit,Key(last.session,last.candidate),Vector.empty,None) }
+    val earlier=UUID.fromString("00000000-0000-0000-0000-000000000000")
+    var displaced=false
+    val report=run(lane(f),false,IO {
+      if(!displaced) {
+        displaced=true
+        f.joined((_,unit) => plant(unit,Key(earlier,UUID.randomUUID()),Vector.empty,None))
+      }
+    })
+    assert(displaced)
+    onlySession(report,ReceiptMismatch,last.session)
+  }}
+
+  test("an extra edge displaced by a legitimate membership is still confirmed") { fixture { f =>
+    val factPage=SearchVerify.AdmissionRows
+    val extra=UUID.fromString("ffffffff-ffff-ffff-ffff-fffffffffffe")
+    val last=UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
+    val directory=f.verifyOwners
+    def join(group: UUID): Unit = directory.mutate(Owner)(_.created(group,"verify displacement"))
+    (1 until factPage).foreach(i => join(new UUID(0L,i.toLong)))
+    join(last)
+    f.joined((_,unit) => unit.setAdmissionMembership(Owner,extra.toString,true))
+    var displaced=false
+    val report=run(lane(f),false,IO {
+      if(!displaced) { displaced=true; join(new UUID(0L,0L)) }
+    })
+    assert(displaced)
+    only(report,AdmissionExtra,s"namespace=${SessionProjection.piecesNamespace} account=\"$Owner\" fact=membership group=\"$extra\"")
+  }}
+
   private def plant(unit: RetrievalUnit,key: Key,pieces: Vector[(InputChunk,Option[List[Double]])],mode: Option[ManifestMode]):
     (StageToken,ManifestPin,DescriptionToken,StageProgress) = {
     val id=key.session.toString

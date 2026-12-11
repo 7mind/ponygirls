@@ -1,5 +1,8 @@
 package chronicle
 
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.Base64
+
 
 final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPiecesPreparationFixture) {
   import PiecesPreparationContract.{Owner,request,rows}
@@ -29,6 +32,10 @@ final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPieces
         assertEquals(first.map(_.id),List(before.sessionId))
         assert(at.expected(first.head).expected.isInstanceOf[PiecesFill.Expected.Install])
         assertEquals(first.head.published,generation)
+        SearchVerify.Namespace.values.foreach { ns =>
+          assert(at.index(ns).manifestHead(before.sessionId.toString).nonEmpty)
+          assert(at.index(ns).manifestRecords(None,1).exists(_.source==before.sessionId.toString))
+        }
         // These transactions have returned while the verifier's PostgreSQL snapshot is still open.
         val writer=store.opened()
         assert(writer.publishProblems(claim,rows(claim,2,OrdinaryVector)))
@@ -78,4 +85,36 @@ final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPieces
       } finally f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",marker))
     }
   }
+
+  test("a tombstone with an installed pieces head is wrong even with a dead incarnation") {
+    SearchFillFixture.fixture { f =>
+      val offered=request(1,None,0)
+      val id=f.store.postgres.ingest(Owner,offered).sessionId
+      f.purge(Owner,id)
+      f.db.searchUnits.write((_,pieces,_) => HeadDualWrite.install(pieces,Owner,id,1,offered,None))
+      val namespace=Base64.getUrlEncoder.withoutPadding.encodeToString(SessionProjection.piecesNamespace.getBytes(UTF_8))
+      assertEquals(f.db.transaction(c => Sql.exec(c,"UPDATE pony_retrieval_mf_lives SET live=false WHERE namespace=?",namespace)),1)
+      val contents=IdentityCases.json(f.config,IdentityCases.declared(f.config))
+      val (exit,out,err)=IdentityCases.written(contents)(path => IdentityCases.command("search-verify",path))
+      assertEquals(exit,1,err.mkString("\n"))
+      assert(out.contains(s"search-verify pieces-unexpected session=$id reason=tombstone"),out)
+      assert(out.linesIterator.toList.last.contains("tombstone-live=0"))
+    }
+  }
+
+  test("a missing middle Chronicle slot is confirmed as pieces-content") {
+    val config=PiecesCarryFixture.config
+    PostgresAdapter.database(config,SpaceForm.Piece) { store =>
+      val id=store.postgres.ingest(Owner,request(3,None,0)).sessionId
+      val claim=store.postgres.claim(Set(config.profile),ClaimScope.Owner(Owner),300).get
+      assert(store.postgres.publishProblems(claim,rows(claim,2,OrdinaryVector)))
+      val generation=store.postgres.session(Owner,id).view.generationId.get
+      assertEquals(store.db.transaction(c => Sql.exec(c,"DELETE FROM ch_chunks WHERE generation=? AND ordinal=1",generation)),1)
+      val contents=IdentityCases.json(config,IdentityCases.declared(config))
+      val (exit,out,err)=IdentityCases.written(contents)(path => IdentityCases.command("search-verify",path,"pieces"))
+      assertEquals(exit,1,err.mkString("\n"))
+      assert(out.contains(s"search-verify pieces-content session=$id slot=1"),out)
+    }
+  }
+
 }

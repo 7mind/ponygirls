@@ -304,20 +304,31 @@ archive or taking its start lock. Joined read-only snapshots do not take writer 
 checks all session rows by ID and reads the installed records back for orphans. It also compares enabled accounts
 and membership edges with the directory, in both directions in each namespace.
 
-Heads are compared by revision and tombstones by live incarnation. For pieces, the verifier uses the published
-generation, the fill entrance's space, form and policy checks, the publication's count and the journal's recorded
-omissions. It compares the installed generation and the journal receipt's version, pin and count. It does not
-repeat the fill's full proof: if only that proof would show that an unexamined publication is not indexable, the
-verifier reports `pieces-missing` until the fill records its reason. After a completed fill every published session is installed,
-held for a cheap reason, or recorded as not indexable; anything else is a discrepancy. Without `pieces` no piece
-payload is read. With `pieces`, matching installations are compared in pages of at most 256 slots, checking the
-slot, chunk ID, vector presence and projected digest of text, summary, tags and vector. A mismatch names the
-first differing slot, never the content.
+Heads are compared by revision. A tombstone must have no live incarnation in either namespace and no installed
+pieces version, even if its incarnation is already dead. For pieces, the verifier uses the published generation,
+the fill entrance's space, form and policy checks, the publication's count and the journal's recorded omissions.
+A terminal not-indexable record counts before the fill writes the omission's switch receipt. The verifier compares
+the installed generation and the journal receipt's version, pin and count. When the receipt, pin and incarnation
+agree for the published generation, turning off indexing does not make the installation unexpected; it counts as
+`retained-installations`. The verifier does not repeat the fill's full proof: if only that proof would show that an
+unexamined publication is not indexable, the verifier reports `pieces-missing` until the fill records its reason.
+After a completed fill every published session is installed, held for a cheap reason, or recorded as not indexable;
+anything else is a discrepancy. Without `pieces` no piece payload is read. With `pieces`, matching installations
+whose stored form can be read are compared in pages of at most 256 slots, checking the slot, chunk ID, vector
+presence and projected digest of text, summary, tags and vector. A mismatch or missing slot names the first
+differing slot, never the content.
 
-A finding must still have the same class on a second look in a fresh snapshot; otherwise it is `moving`, as is a
-pin that changes between piece pages. The command prints at most 20 findings per class, progress every 1,000
-sessions and final counts (including held and not-indexable reasons, even on failure). A completed run exits zero
+A finding must still have the same class for the original key on a second look in a fresh snapshot; displacement
+by a new record or admission fact does not clear it. A changed finding or a pin that changes between piece pages
+counts as `moving`. The command prints at most 20 findings per class, progress every 1,000 sessions and final counts
+(including retained installations and held and not-indexable reasons, even on failure). A completed run exits zero
 only when no discrepancy remains; `moving` alone does not fail the run, and a rerun settles it.
+
+The page limits apply to records delivered to the verifier, not all the work done by a read. On PostgreSQL,
+`manifestRecords` reads each selected head's whole description. The admission comparison reads Chronicle's
+whole directory for each page on both stores; startup reconciliation also reads it in full. The in-memory index's
+admission read sorts the remaining facts. On memory a writer waits for a directory-sized read per page; on
+PostgreSQL a writer does not wait for these reads.
 
 The walk does not examine sessions created behind its cursor or inventory drafts or stages of running or ended
 indexing attempts. It cannot see slots beyond a version's declared count. There is no fence: a clean report is a
