@@ -14,6 +14,7 @@ import java.time.Duration
 import org.http4s.HttpApp
 import org.http4s.client.Client
 import ponygirls.storage.Store
+import scala.concurrent.duration.*
 import scala.util.Using
 
 final class StoreProcessTest extends munit.FunSuite {
@@ -23,6 +24,7 @@ final class StoreProcessTest extends munit.FunSuite {
   private val modelsPath=ponygirls.retrieval.ModelsPlane.Root
   private val requestBound=Duration.ofSeconds(10)
   private val word="synthetic"
+  private val maximumSearchDeadlineMs=Long.MaxValue.nanos.toMillis
   private def archive(expression: String): Operation = Operation.Archive(ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,10,false))
   private def memory(config: Config,embedding: Json,keepDatabase: Boolean): Json = json(config,embedding).mapObject { fields =>
     (if(keepDatabase) fields else databaseKeys.foldLeft(fields)((obj,key) => obj.remove(key))).add("storage",Json.fromString("memory"))
@@ -195,20 +197,21 @@ final class StoreProcessTest extends munit.FunSuite {
   }
 
   test("invalid search selection is refused in config, before embedding identity resolution") {
-    import SearchSelectionCases.{selected,shared}
+    import SearchSelectionCases.{legacy,selected,shared}
     val config=local
     val base=memory(config,reported(config,"http://127.0.0.1:1/manifest"),false)
     val invalidIndex="search.index must be 'legacy' or 'shared'"
-    val invalidDeadline="search.indexDeadlineMs must be a positive integer in milliseconds"
+    val invalidDeadline=s"search.indexDeadlineMs must be an integer in 1..$maximumSearchDeadlineMs"
     val failures=List(
       Json.Null -> "search must be an object",
       Json.obj("index"->Json.fromString("unknown")) -> invalidIndex,
       Json.obj("index"->Json.fromInt(1)) -> invalidIndex,
-      shared.mapObject(_.remove("indexDeadlineMs")) -> "search.indexDeadlineMs is required with search.index 'shared'",
-      Json.obj("index"->Json.fromString("legacy"),"indexDeadlineMs"->Json.fromString("100")) -> invalidDeadline,
-      shared.mapObject(_.add("indexDeadlineMs",Json.fromInt(0))) -> invalidDeadline,
-      shared.mapObject(_.add("indexDeadlineMs",Json.fromBigDecimal(BigDecimal("1.5")))) -> invalidDeadline
-    )
+      shared.mapObject(_.remove("indexDeadlineMs")) -> "search.indexDeadlineMs is required with search.index 'shared'"
+    ) ++ (for {
+      selection <- List(legacy,shared)
+      deadline <- List(Json.fromLong(maximumSearchDeadlineMs+1),Json.fromInt(0),Json.fromInt(-1),
+        Json.fromBigDecimal(BigDecimal("1.5")),Json.fromString("100"))
+    } yield selection.mapObject(_.add("indexDeadlineMs",deadline)) -> invalidDeadline)
     failures.foreach { (value,message) => written(selected(base,value))(path => assertEquals(command("serve",path),refusal("config","config",message))) }
   }
 
@@ -218,7 +221,8 @@ final class StoreProcessTest extends munit.FunSuite {
       val config=stub.configure(local)
       val base=memory(config,declared(config),false)
       val source=ManifestSearchAdapter.namedPieces(Fixtures.snapshot(),List("sprinters running"))
-      List(base -> false,selected(base,legacy) -> false,selected(base,shared) -> true).foreach { (content,stemming) =>
+      def atMaximum(selection: Json): Json = selected(base,selection.mapObject(_.add("indexDeadlineMs",Json.fromLong(maximumSearchDeadlineMs))))
+      List(base -> false,atMaximum(legacy) -> false,atMaximum(shared) -> true).foreach { (content,stemming) =>
         written(content) { path => serving(path,true) { Using.resource(HttpClient.newHttpClient()) { client =>
           browser(config,signIn(client,config)) { socket =>
             val token=socket.request(Operation.MintToken("search-selection",List(Scope.Ingest,Scope.Read))).asInstanceOf[Result.Token].result.secret.get

@@ -1,7 +1,12 @@
 package chronicle
 
+import cats.effect.{Deferred,IO}
+import cats.effect.unsafe.implicits.global
 import chronicle.api.*
+import chronicle.plugins.StoreModules
+import distage.*
 import io.circe.Json
+import izumi.logstage.api.Log
 import java.net.URI
 import java.net.http.{HttpClient,HttpRequest,HttpResponse}
 import java.time.Duration
@@ -93,13 +98,23 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
         previous
       }
       val content=selected(settings(config),shared)
-      try IdentityCases.written(content) { path =>
-        val (exit,out,errors)=IdentityCases.command("serve-standby",path)
-        assertEquals(exit,1)
-        assert(!out.contains("chronicle listening"))
-        assert(!errors.exists(_.contains("chronicle listening")))
-        assert(errors.exists(_.contains("stage=migrate code=config")),errors.mkString("\n"))
-        assert(errors.exists(_.contains("lexical rule missing or incompatible in namespace chronicle-pieces")),errors.mkString("\n"))
+      try {
+        val result=Deferred[IO,Unit].flatMap { listening =>
+          val logger=logstage.IzLogger(Log.Level.Info,List(new izumi.logstage.api.logger.LogSink {
+            def flush(entry: Log.Entry): Unit =
+              if(entry.message.template.parts.mkString.startsWith("chronicle listening address=")) listening.complete(()).void.unsafeRunSync()
+          }))
+          val graph=StoreModules.production.overriddenBy(new ModuleDef { make[logstage.IzLogger].fromValue(logger) })
+          val serve=Main.served(ConfigFile.parse(content),false,EmbeddingIdentity.Watch.production,graph)
+          IO.race(serve.attempt,listening.get)
+        }.timeout(IdentityCases.bound).unsafeRunSync()
+        val diagnostic=result match {
+          case Left(Left(error)) => Main.failureLine(error)
+          case Left(Right(code)) => fail(s"server succeeded unexpectedly: $code")
+          case Right(()) => fail("server listened on an incompatible pieces namespace")
+        }
+        assert(diagnostic.contains("stage=migrate code=config"),diagnostic)
+        assert(diagnostic.contains("lexical rule missing or incompatible in namespace chronicle-pieces"),diagnostic)
       } finally store.db.transaction(c => Sql.exec(c,"UPDATE pony_retrieval_lex_rules SET name=? WHERE namespace=?",old,namespace))
       val token=IdentityCases.readToken(store.db,config,"a")
       IdentityCases.standby(ConfigFile.parse(content)) { running =>

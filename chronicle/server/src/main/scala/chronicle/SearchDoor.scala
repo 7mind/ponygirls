@@ -28,10 +28,10 @@ object SearchDoor extends Axis {
 
   private val invalidSection = "search must be an object"
   private val invalidIndex = s"""search.index must be "$legacyWord" or "$sharedWord""""
-  private val invalidDeadline = "search.indexDeadlineMs must be a positive integer in milliseconds"
+  private val maxDeadlineMs = Long.MaxValue / NANOSECONDS.convert(1L,MILLISECONDS)
+  private val invalidDeadline = s"search.indexDeadlineMs must be an integer in 1..$maxDeadlineMs"
   private val missingDeadline = s"""search.indexDeadlineMs is required with search.index "$sharedWord""""
   val namedFailures: Set[String] = Set(invalidSection,invalidIndex,invalidDeadline,missingDeadline)
-  private val maxDeadlineMs = Long.MaxValue / NANOSECONDS.convert(1L,MILLISECONDS)
 
   def read(cursor: HCursor): Decoder.Result[Settings] = {
     val section=cursor.downField("search")
@@ -41,9 +41,9 @@ object SearchDoor extends Axis {
       _ <- Either.cond(section.focus.forall(_.isObject),(),DecodingFailure(invalidSection,section.history))
       choice <- index.focus.fold[Decoder.Result[AxisChoiceDef]](Right(Legacy))(_.asString.flatMap(words.get)
         .toRight(DecodingFailure(invalidIndex,index.history)))
-      within <- deadline.focus.fold[Decoder.Result[Option[FiniteDuration]]](Right(None))(_.asNumber.flatMap(_.toLong)
-        .filter(ms => ms>0 && ms<=maxDeadlineMs).map(ms => Some(ms.millis)).toRight(DecodingFailure(invalidDeadline,deadline.history)))
-      settings <- if(choice==Legacy) Right(LegacyIndex) else within.map(SharedIndex.apply)
+      milliseconds <- deadline.focus.fold[Decoder.Result[Option[Long]]](Right(None))(_.asNumber.flatMap(_.toLong)
+        .filter(ms => ms>0 && ms<=maxDeadlineMs).map(Some(_)).toRight(DecodingFailure(invalidDeadline,deadline.history)))
+      settings <- if(choice==Legacy) Right(LegacyIndex) else milliseconds.map(ms => SharedIndex(ms.millis))
         .toRight(DecodingFailure(missingDeadline,deadline.history))
     } yield settings
   }

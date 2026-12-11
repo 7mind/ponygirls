@@ -2926,8 +2926,10 @@ its in-process `rank`, which the test cannot hold. A session purge detaches the 
 namespaces in the tombstone's own commit. Scheduling bounded collection of abandoned drafts and stages is separate work.
 
 In a hand-written server configuration, `search.index` selects `legacy` (the default) or `shared` at process start.
-`shared` requires `search.indexDeadlineMs`, a positive integer in milliseconds with no default; `legacy` validates
-but does not use it, so switching back requires changing only `search.index`. There is no per-request fallback.
+`search.indexDeadlineMs` is an integer from 1 to 9,223,372,036,854 milliseconds (the largest whole millisecond
+value representable by the reader’s duration type), with no default. It is required for `shared`. `legacy` validates
+the same range but does not use the deadline, so switching back requires changing only `search.index`. There is no
+per-request fallback.
 The shared reader uses the same `chronicle-pieces` namespace and deployment profile that the existing archive start
 initializes and checks on PostgreSQL and prepares in the same archive on memory; a fresh empty index can serve.
 On PostgreSQL an incompatible namespace marker or profile prevents startup before listening. A successful shared
