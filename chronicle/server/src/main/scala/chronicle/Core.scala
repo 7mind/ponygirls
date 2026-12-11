@@ -520,7 +520,8 @@ enum ClaimScope {
 }
 /** Whether a claim may take a large job (more than LargeJobs.windows): a claim that may not passes one it knows by and
   * defers one it finds while running; the job waits in the queue for a claim that may. Large jobs share lane time, not
-  * heap: a job's heap is one window whatever its size (ingest-limits spec §5.2.7). */
+  * heap: whatever its size, a job holds a window while it indexes and a batch while it publishes (ingest-limits spec
+  * §5.2.7; what was measured of it: ModelAdmission.largeJob). */
 enum LargeJobs {
   case Admitted
   case Skipped
