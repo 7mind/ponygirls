@@ -167,8 +167,17 @@ final class MongoWorkTest extends MongoCheckpointCases {
     val third = claimed(storage, source, 3)
     assertEquals(storage.windowWork(third.claim, decision(third.claim, 0)), Some(WindowWork.Reused(value("first 0"))))
     assertEquals(held(storage, third.claim, decision(third.claim, 0)).collect { case taken: StoredReference => taken.named }, Some(reference.named))
-    // An embedding key that carries a content hash is looked up as any key, among the work of its stage.
-    assertEquals(storage.windowWork(next.claim, part(next.claim, 5, 0).copy(contentHash = embedded.contentHash)), Some(WindowWork.Reused(value("an embedding part"))))
+    // A legacy hashed part is still readable at its exact coordinates but never reused across runs.
+    val after = (kept(fixture), head(storage))
+    assertEquals(refusal(storage.windowWork(next.claim, part(next.claim, 5, 0).copy(contentHash = embedded.contentHash))).code, "internal")
+    assertEquals(storage.checkpoint(first.claim, embedded), Some(value("an embedding part")))
+    assertEquals((kept(fixture), head(storage)), after)
+    // The old release's exact embedding reference remains readable, but does not permit another part reuse.
+    val legacy = part(next.claim, 5, 0).copy(contentHash = embedded.contentHash)
+    storage.writing(Work.inserting(StoredReference(at(next.claim, legacy), legacy.inputHash, hash(value("an embedding part")), source,
+      profile, 2, at(first.claim, embedded))).write)
+    assertEquals(storage.checkpoint(next.claim, legacy), Some(value("an embedding part")))
+    assertEquals(storage.windowWork(next.claim, legacy.copy(contentHash = None)), Some(WindowWork.Accepted(value("an embedding part"))))
   }}
 
   test("the order of reusable work: of the key's stage and never of the claim's own run; first what the published lineage accepted, then the newest revision's, then in the order of job, run, window and part") {

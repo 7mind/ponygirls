@@ -17,6 +17,13 @@ final class ClaimOrderLargeMongoTest extends ClaimOrderLargeContract(MongoAdapte
 final class ClaimOrderQueueMongoTest extends ClaimOrderQueueContract(MongoAdapter)
 final class ClaimOrderRerunMongoTest extends ClaimOrderRerunContract(MongoAdapter)
 final class ClaimRuleMongoTest extends ClaimRuleContract(MongoAdapter)
-final class IndexCheckpointsMongoTest extends IndexCheckpointsContract(MongoAdapter)
+private object MongoCheckpointAdapter extends StoreAdapter {
+  override def parts: Set[StorePart] = MongoAdapter.parts + StorePart.SecondSpace
+  def store(config: Config)(run: ContractStore => Unit): Unit = MongoAdapter.store(config)(run)
+  def unstarted(config: Config)(run: (ArchiveLifecycle, AccessEpochs) => Unit): Unit = MongoAdapter.unstarted(config)(run)
+  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MongoAdapter.activity(seed)(run)
+  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = MongoAdapter.hints(seed)(run)
+}
+final class IndexCheckpointsMongoTest extends IndexCheckpointsContract(MongoCheckpointAdapter)
 final class JobHoldsMongoTest extends JobHoldsContract(MongoAdapter)
 final class WindowReuseMongoTest extends WindowReuseContract(MongoAdapter)
