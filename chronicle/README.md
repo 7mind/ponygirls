@@ -248,6 +248,12 @@ The `config` refusals for the unfinished stores list the remaining work:
 - **ClickHouse:** accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement, second-space rules and stored vector forms; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
 - **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement, second-space rules and stored vector forms; bounded Activity and hints; serving wiring.
 
+The dashboard's Search that is answered by clauses
+([contract](CONTRACT.md#search-by-clauses-current-19-no-change-of-the-model); `ArchiveIndex.searchRanking`, and the
+answer by clauses of `ArchiveIndex.sourceSearch`) is built in memory and on PostgreSQL. The two unfinished stores do
+not have it until their archive index is built, and its contract suite, `ArchiveClauseSearchContract`, has no leg on
+either.
+
 Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts
 that are already built and the limits that remain.
 
@@ -267,7 +273,7 @@ through the surfaces below.
 | `RawStore` | `DummyArchive.raws` in `ArchiveContract.scala` → `MemoryArchive.raws` | **Whole**: file lengths and sparse UTF-8 offsets are computed on write; `raw` checks its size bound first and each window encodes only the requested span (rounding out to whole scalars before slicing bytes). Pinning retains no payload; every window rechecks authority. `RawStoreContract` and the memory allocation cases. |
 | `UploadStore` | `DummyArchive.uploads` in `ArchiveContract.scala`, `MemoryUploads.scala` → `MemoryArchive.uploads`, `MemoryUploads` | **Whole**: parts, leases, replay and the shared head switch are implemented. Refusals leave no changes except the expired and failed dispositions named by the port. A committed append releases its base and staging data but keeps the receipt and replay metadata. `UploadStoreContract`, including contention. |
 | `SearchIndex` | `MemorySearch.scala`, mixed into `DummyArchive` → `MemorySearch` over the same archive | **Stand-in** against the campaign's common lexical rule. `search` uses folded unstemmed words, no syntax, and its own score; lexical and hybrid must use the shared terms, query syntax, stemming, and stop words. `SearchIndexContract` and `EmbeddingSpaceSearchContract`; `MemorySearchRulesTest` (the “words: a piece matches…” and “scores: semantic…” cases) pins today's behavior. |
-| `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and the memory-specific leg-count ranking and cursor; move both doors to the shared retrieval rule and use the persisted revision projection wherever required. `ArchiveIndexContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
+| `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and the memory-specific leg-count ranking and cursor; move both doors to the shared retrieval rule and use the persisted revision projection wherever required. `ArchiveIndexContract`, `ArchiveClauseSearchContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
 | `ActivityIndex` | `MemoryActivity.scala` and seed-backed `DummyActivity` → `MemoryActivity` over the archive | **Whole**: owner authority, the stored target and profile, live heads, jobs and revisions, publications and collector reports share one snapshot. The claim-order views use the same snapshot with the deployment's claim rules; receipt order and cursors use PostgreSQL's microsecond precision. `ActivityContract` and `ActivityClaimOrderContract` exercise this index. |
 | `ExpressionHintIndex` | Seed-backed `DummyHints` → `CorpusExpressionHintIndex` over `MemoryExpressionHints` | **Whole**: authorized live head metadata and generated tags, owner reports and collector assignment, and scoped job descriptions are read from the archive. Candidates are bounded and ordered by fold, then by their stored value. `ExpressionHintsContract` exercises the product index, including a live ingest. |
 | `CollectorProgressStore` | `DummyCollectorProgressStore` in `CollectorProgressTest.scala` → the archive's `collectors` port | **Whole**: enabled-owner admission, per-owner capacity and monotone sequences are checked in one write unit. `status` reads the reports Activity and hints use, under the archive's lock. `CollectorProgressContract` covers authority and report rules. |
@@ -1426,7 +1432,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 
 The ClickHouse lane: 53 suites, 526 cases: 34 legs of 32 contracts with 350 cases, and 19 suites of the storage alone with 176.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, UnchangedEpochCohort 1, Uploads 4.
-Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+Contract suites without a leg on ClickHouse: `ArchiveClauseSearchContract`, `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 #### Partial Accounts handoff
 
@@ -1493,7 +1499,7 @@ operation. The standalone `ClickHousePurgeTest` checks their purge-specific beha
 Three requested legs also have cases **without** an Accounts gate and remain unregistered because the legs do not
 exist: `OwnerProfilesTest.scala:16,32,58,72` need rebuild; `:50` tests forged claims without a rebuild.
 `RunAuthorizationTest.scala:25,35,50,62,76` need a fixture including sharing, revocation and purge. The checked-clock prerequisite applies to expiring sessions independently of that
-fixture. `IndexingReadPolicyTest.scala:50` needs Archive; `:82` can use the existing fixture's raw read and needs
+fixture. `IndexingReadPolicyTest.scala:60` needs Archive; `:92` can use the existing fixture's raw read and needs
 the account hooks. Profile-switch implementation remains deferred; the signed-out assertion at
 `OwnerMutationsTest.scala:253` tests its credential check, not a successful switch.
 
