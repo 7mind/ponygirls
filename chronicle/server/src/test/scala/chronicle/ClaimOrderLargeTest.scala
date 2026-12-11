@@ -22,7 +22,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   private def on(needed: StorePart*)(options: munit.TestOptions)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(options)(body)
   import ClaimOrderFixtures.*
   /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]],
-    * [[restartFlagOnBound]], [[workerRunBound]]). */
+    * [[restartFlagOnBound]], [[workerRunBound]], [[twoLargeLanesBound]]). */
   private val startingBound=new ThreadLocal[Duration]
   /** The bound of a case of this suite: the suite's own, 5 minutes (sources of up to 9,600 messages indexed through
     * the worker, and queues of 702 sources), or, for a case that a leg gives a bound of its own, that bound;
@@ -424,4 +424,28 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
     * before the bound has passed: it is the bound that fails a slow run of the case. */
   private val workerRunOnClickHouse: FiniteDuration=10.minutes
   override protected def workerRunBound: Option[FiniteDuration] = Some(workerRunOnClickHouse)
+  /** The bound of "large lanes, the server's loader on a configuration with indexing.largeLanes 2: …" on this leg: 15
+    * minutes, by the owner's standing rule for a contract case that does not fit this leg's bound (Q328: "that one case
+    * gets a declared bound there of three times its time measured at a load of about 50, rounded up to a multiple of 5
+    * minutes, stated beside it with the measurement"), applied to this case by the coordinator's ruling 3 of unit LL.
+    *
+    * Measured on 2026-12-11 at f003c7648, the case run alone on this leg and to its end under a scratch bound of 30
+    * minutes, where it passed: 225.9 s at a 1-minute load of 30.3 to 54.6 during the case, with a median of 37.7:
+    * below the rule's "about 50". One run; it was not repeated for a load nearer 50. Three times 225.9 s is 678 s: 15
+    * minutes. The rule gives 15 minutes for every measured time above 200 s and up to 300 s, so the load's shortfall
+    * would change the bound only if the case took more than 300 s at a load of 50, a third longer than measured.
+    *
+    * In that run the case ended inside the suite's 5 minutes, with a quarter of them left, alone and below the rule's
+    * load: it is given the bound as "T5 worker run" above was, which took half to six tenths of them in the lane. The
+    * case has a worker of five lanes index and publish three jobs of 101 windows, two of them at once and the third
+    * after them, where that case has one such job. Nothing of the case's body is changed for the bound; the
+    * in-memory, the PostgreSQL and the MongoDB leg keep the suite's bound (on the MongoDB leg the case took 16.8 s
+    * in a run of the same hour, at a load of 38 to 42).
+    *
+    * Each of the case's waits for the worker has a bound of its own in the case, two minutes and, for the publication
+    * of the three jobs, five, which only ends a hung run (`awaited`). On this leg each of them is this bound
+    * (`StoreAdapter.caseWait`): a wait begins after the case has begun, so none ends by its time before the bound has
+    * passed, and it is the bound that fails a slow run of the case. */
+  private val twoLargeLanesOnClickHouse: FiniteDuration=15.minutes
+  override protected def twoLargeLanesBound: Option[FiniteDuration] = Some(twoLargeLanesOnClickHouse)
 }
