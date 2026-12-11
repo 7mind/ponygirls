@@ -222,7 +222,7 @@ final class MongoPurgeTest extends munit.FunSuite {
         "windowDecision" -> (() => stale(storage.windowDecision(claim, key, false))),
         "publishedContent" -> (() => stale(storage.publishedContent(claim))),
         "discardCheckpoints" -> (() => stale(storage.discardCheckpoints(claim, stage, 0))))),
-      classOf[ArchiveLifecycle] -> (Set("activeImperativeAccounts", "imperativeAccountsSealedByAnotherKey"), List(
+      classOf[ArchiveLifecycle] -> (Set("activeImperativeAccounts", "imperativeAccountsSealedByAnotherKey", "requireApproximateSearch"), List(
         "start" -> (() => {
           storage.start(declaration, line => assertEquals(line, ArchiveLifecycle.startFillLine(0)))
           assertEquals(storage.reading(unit => JobDocs.read(unit, JobDocs.Unfinished)), Vector.empty)
