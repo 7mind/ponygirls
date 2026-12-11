@@ -425,22 +425,28 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
   private val workerRunOnClickHouse: FiniteDuration=10.minutes
   override protected def workerRunBound: Option[FiniteDuration] = Some(workerRunOnClickHouse)
   /** The bound of "large lanes, the server's loader on a configuration with indexing.largeLanes 2: …" on this leg: 15
-    * minutes, by the owner's standing rule for a contract case that does not fit this leg's bound (Q328: "that one case
-    * gets a declared bound there of three times its time measured at a load of about 50, rounded up to a multiple of 5
-    * minutes, stated beside it with the measurement"), applied to this case by the coordinator's ruling 3 of unit LL.
+    * minutes. It is declared ahead of a failure, not after one: the case fit this leg's 5 minutes in both of its
+    * measurements. So it is no instance of the owner's standing rule, which is for a contract case that does not
+    * fit a leg's bound (Q328: "that one case gets a declared bound there of three times its time measured at a load
+    * of about 50, rounded up to a multiple of 5 minutes, stated beside it with the measurement"). It takes its value
+    * from that rule's arithmetic and is declared by the precedent of "T5 worker run" above (the coordinator's
+    * rulings 3 and 5 of unit LL, open to the owner's objection: the alternative is no declared bound, and the case
+    * then fails by the leg's bound alone when the host is loaded).
     *
-    * Measured on 2026-12-11 at f003c7648, the case run alone on this leg and to its end under a scratch bound of 30
-    * minutes, where it passed: 225.9 s at a 1-minute load of 30.3 to 54.6 during the case, with a median of 37.7:
-    * below the rule's "about 50". One run; it was not repeated for a load nearer 50. Three times 225.9 s is 678 s: 15
-    * minutes. The rule gives 15 minutes for every measured time above 200 s and up to 300 s, so the load's shortfall
-    * would change the bound only if the case took more than 300 s at a load of 50, a third longer than measured.
+    * Measured on 2026-12-11, passing each time. Alone on this leg at f003c7648, to its end under a scratch bound of
+    * 30 minutes: 225.9 s, at a 1-minute load of 30.3 to 54.6 during the case with a median of 37.7, below the rule's
+    * "about 50"; one run, not repeated. In this leg's whole lane at 4638db9fd, under this bound: 240.0 s; the lane
+    * ran from 15:23:44 to 15:58:01 UTC, began at a load of 47 and ended at 58, with one reading of 85 between. Three
+    * times either time (678 s, 720 s), rounded up to a multiple of 5 minutes, is 15 minutes.
     *
-    * In that run the case ended inside the suite's 5 minutes, with a quarter of them left, alone and below the rule's
-    * load: it is given the bound as "T5 worker run" above was, which took half to six tenths of them in the lane. The
-    * case has a worker of five lanes index and publish three jobs of 101 windows, two of them at once and the third
-    * after them, where that case has one such job. Nothing of the case's body is changed for the bound; the
-    * in-memory, the PostgreSQL and the MongoDB leg keep the suite's bound (on the MongoDB leg the case took 16.8 s
-    * in a run of the same hour, at a load of 38 to 42).
+    * Why it is declared although the case fit: in the lane, at a load of about 50, the case took four fifths of the
+    * 5 minutes; the note of "T11 … flag on" above records 406.8 s in a lane at a load of 60 to 128 for a case of
+    * 282.6 s alone, a ratio by which this case would not fit; and "T5 worker run" above was given its bound in the
+    * same position (148 to 178 s in the lane, each run inside the 5 minutes). The case has a worker of five lanes
+    * index and publish three jobs of 101 windows, two of them at once and the third after them, where that case has
+    * one such job. Nothing of the case's body is changed for the bound; the in-memory, the PostgreSQL and the
+    * MongoDB leg keep the suite's bound (on the MongoDB leg the case took 16.8 s alone and 22.9 s in that leg's
+    * lane).
     *
     * Each of the case's waits for the worker has a bound of its own in the case, two minutes and, for the publication
     * of the three jobs, five, which only ends a hung run (`awaited`). On this leg each of them is this bound
