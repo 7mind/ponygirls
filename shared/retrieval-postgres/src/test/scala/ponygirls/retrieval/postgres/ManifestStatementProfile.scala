@@ -239,7 +239,13 @@ private[postgres] object ManifestStatementProfile {
     private val send=new Frames(frontend=true)
     private val receive=new Frames(frontend=false)
     private var active=false
+    private var counting=false
     private var previousEnd=Long.MinValue
+    private var requests=0L
+    def requestCount: Long = requests
+    // Count frontend executions, including a request the server refuses, without retaining binds or SQL.
+    def startCounting(): Unit = { require(!active); counting=true }
+
     var union=0L
     private[ManifestStatementProfile] val totals=mutable.Map.empty[String,Totals]
     def start(names: Iterable[(String,String)]): Unit = {
@@ -247,7 +253,9 @@ private[postgres] object ManifestStatementProfile {
       active=true
     }
     def stop(): Unit = { active=false; require(pending.isEmpty,"incomplete wire trace") }
-    def sent(bytes: Array[Byte],off: Int,len: Int): Unit = if(active) send.feed(bytes,off,len,System.nanoTime())
+    def sent(bytes: Array[Byte],off: Int,len: Int): Unit =
+      if(counting) send.feed(bytes,off,len,0L)
+      else if(active) send.feed(bytes,off,len,System.nanoTime())
     def got(bytes: Array[Byte],off: Int,len: Int): Unit = if(active && len>0) receive.feed(bytes,off,len,System.nanoTime())
 
     private final class Frames(frontend: Boolean) {
@@ -268,7 +276,8 @@ private[postgres] object ManifestStatementProfile {
               kind=header(0).toChar
               left=java.nio.ByteBuffer.wrap(header,1,4).getInt-4
               require(left>=0,"invalid PostgreSQL message length")
-              fields=if(frontend) kind match {
+              if(frontend && counting && (kind=='E' || kind=='Q')) requests+=1
+              fields=if(frontend && !counting) kind match {
                 case 'P' | 'B' => 2
                 case 'Q' | 'E' => 1
                 case _ => 0
