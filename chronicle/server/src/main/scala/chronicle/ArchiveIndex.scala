@@ -768,8 +768,8 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * to its bound and tests those rows by the same select ([[PieceRetrieval.candidates]]). The count and the
     * statement that ranks a clause's pieces exactly read the relation, with the select or without it. A clause
     * with `tag:` has no select, and its walk asks the relation for each row's session: the select would build the
-    * session's whole tag list ([[tagList]]) for each tested row for which the tag's condition is evaluated, where
-    * the relation builds it at most once a session. */
+    * session's whole tag list ([[tagList]]) for each tested row for which a tag's condition is evaluated, where
+    * the relation evaluates a tag's condition for a session and not for each walked piece. */
   private[chronicle] def admitted(reader: String,filter: ArchiveExpression): Admission = {
     val asked=fields(filter)
     val described=asked.exists { case ArchivePredicate.User(_) => false; case _ => true }
