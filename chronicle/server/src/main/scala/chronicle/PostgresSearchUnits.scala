@@ -69,6 +69,13 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
       work(c,scope.writeAccount(account),pieces,heads)
     }
 
+  /** The fill compares Chronicle and Manifest from the same snapshot. It is not a reader-authorized delivery. */
+  private[chronicle] def readForFill[A](work: (Connection,RetrievalReads,RetrievalReads) => A): A = db.transaction { c =>
+    c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+    c.setReadOnly(true)
+    SearchUnitsViews.scoped(scope => work(c,scope.reads(pieces.reads(c)),scope.reads(heads.reads(c))))
+  }
+
   private[chronicle] def writePublicationJoined[A](work: (Connection,AccountReading,RetrievalUnit,RetrievalUnit) => A): A =
     // The pool starts in READ COMMITTED; the extended lane has already set its local timeout. The JDBC driver
     // cannot set the isolation again once that statement has started the transaction.

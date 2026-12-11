@@ -585,12 +585,14 @@ object PostgresLifecycle {
     * with what `config` declares, under the embedding identity `config` was resolved to; `told` as the lifecycle's.
     * `count`: the count before a change of the embedding space on that pool, for the candidates it is given
     * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
-  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val count: List[String] => EmbeddingChangeCount) extends AutoCloseable {
+  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
+      val count: List[String] => EmbeddingChangeCount,private[chronicle] val fill: SearchFill) extends AutoCloseable {
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
     val catalog=IndexProfileCatalog.current(config)
     val db=Database.command(config,catalog)
-    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once))
+    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),
+      new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once),new SearchFill(db,identity,SearchFill.Retries,SearchFill.RetryPause))
   }
 }

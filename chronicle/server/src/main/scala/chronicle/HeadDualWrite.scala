@@ -13,14 +13,17 @@ private[chronicle] object HeadDualWrite {
 
   def install(heads: RetrievalUnit,owner: String,id: UUID,revision: Int,request: IngestRequest,lastTimestamp: Option[Instant]): Unit = {
     val info=SessionInfo(ContentView(revision,None),id,owner,revision,None,request.metadata,request.source,request.completion,request.redacted)
-    val head=SessionProjection.liveHead(info,lastTimestamp)
-    // The enabled owner and the live revision were checked by the caller and remain locked until the joint exit.
+    install(heads,SessionProjection.liveHead(info,lastTimestamp),request.requestId.toString)
+  }
+
+  /** The caller holds the authority for this live revision until the joint unit exits. */
+  def install(heads: RetrievalUnit,head: SourceProjection,requestId: String): Unit = {
     val held=heads.incarnation(head.id)
     val live=if(held.live) held else heads.createIncarnation(head.id,held)(true)
     val expected=heads.manifestHead(head.id)
     val header=ManifestDescription(Vector.empty,head.audience,head.eligible,head.archived,head.expiresAt)
     val description=heads.beginDescription(DescriptionSpec(head.id,live,DescriptionTarget.Install(head.version,expected,head.owners),
-      request.requestId.toString,header,head.attributes.size))
+      requestId,header,head.attributes.size))
     val pairs=heads.appendDescription(description,0,head.attributes)
     Check(pairs==head.attributes.size,"internal","incomplete head description")
     val chunks=head.chunks.toVector

@@ -34,8 +34,9 @@ private[chronicle] object PiecesPurge {
     }
   }
 
-  private def detach(unit: RetrievalUnit,id: String): Unit = {
+  def detach(unit: RetrievalUnit,id: String): Boolean = {
     val held=unit.incarnation(id)
     if(held.live) unit.purgeManifest(id,held)
+    held.live
   }
 }
