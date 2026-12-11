@@ -254,6 +254,38 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     val within=door(s,bounded(4))(d => searched(d.index,card("copper")))
     assertEquals((ids(within).toSet,within.page.total),(Set(w.embedded,w.both,w.waiting,w.last),4L),"at the bound every one is found")
   }}
+  test("F8 (OR.R52; the owner's answer Q142), who may be found where a clause's statement reads the relation of the admitted sessions: a session that waits after a change of the embedding space, of an owner whom the reader may not read, is no row and is not counted, although its piece holds the word and its head has the field's project: the request is answered with the reader's own two sessions, the one that is embedded again and the one that waits and is found by its words; under a project, where the clause is counted and then ranked exactly through its sessions, and without a field, where the clause's walk comes back short and the count and the exact ranking follow it; the owner of the hidden session finds it under the project, and neither of the reader's; in the default mode") { PostgresAdapter.database(Fixtures.config(),form) { first =>
+    // Published under the first space, each of one piece that holds the word, in one project: two sessions of the
+    // reader's own, and one of an owner whom the reader may not read.
+    val own=publish(first,"a",head("kettle notes",List("a copper kettle"),project="rare"),_ => east)
+    val mine=publish(first,"a",head("lamp notes",List("a copper lamp"),project="rare"),_ => east)
+    val hidden=publish(first,"c",head("coin notes",List("a copper coin"),project="rare"),_ => east)
+    // The start under another embedding space queues every session again: one of the reader's is embedded again,
+    // and the other two sessions fail and wait.
+    val s=first.under(EmbeddingSpaceCases.space(first.config,"space-2"))
+    for(owner <- List("a","c")) Iterator.continually(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner(owner),300)).takeWhile(_.nonEmpty).flatten.foreach { taken =>
+      if(taken.sessionId==own) assert(s.postgres.publish(taken,Fragments.split(taken.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=own,summary=passage),at(0.3)))))
+      else s.postgres.fail(taken,"annotation-decision-unmatched",IndexingStage.Annotation)
+    }
+    assertEquals((s.search.embeddingProgress("a"),s.search.embeddingProgress("c")),(EmbeddingProgress(1,0,1),EmbeddingProgress(0,0,1)))
+    // For the walk that comes back short, the device of the case B3 above: twice a batch of the vector index's scan
+    // of pieces that the reader may not read, embedded under the new space, each of a text of its own and nearer the
+    // query than the reader's one embedded piece: a walk that ends after one batch reaches none of the reader's.
+    val batch=ponygirls.retrieval.CandidatePolicy.efSearch
+    (0 until 2).foreach(n => publish(s,"c",head(s"nearer $n",List.tabulate(batch)(i => s"nearer session $n passage $i")),i => at(0.002+0.1*(n*batch+i)/(2*batch))))
+    s.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    // Under the project the clause is counted and ranked exactly, under the product's budget. Without a field it
+    // walks, and under a first pass of one tuple its walk ends after the first batch, short of the reader's piece.
+    val (fielded,sentFielded)=door(s)(d => d.sent(answer(searched(d.index,card("project:rare copper")))))
+    val (unfielded,sentUnfielded)=door(s,budget=SemanticLegBudget.production.copy(firstScanTuples=1))(d => d.sent(answer(searched(d.index,card("copper")))))
+    // The answers, before anything of the statements.
+    val due: Answer=Right((List(own,mine),2L,false))
+    assertEquals((fielded,unfielded),(due,due),s"`project:rare copper` and `copper`: the reader's own two sessions, the embedded one first, and a total of 2; not the session that the reader may not read, $hidden")
+    assertEquals((clauseStatements(sentFielded),clauseStatements(sentUnfielded)),(List("count","sessions"),List("index","count","sessions")),
+      "`project:rare copper`: the count and the exact ranking; `copper`: the walk, which comes back short, the count and the exact ranking")
+    // The owner of the session that reader a may not read finds it, by its words: it is hidden from a, not lost.
+    assertEquals(answer(search(s,card("project:rare copper"),reader="c")),Right((List(hidden),1L,false)),"the owner of the hidden session, under the project")
+  }}
 
   // ---- What a request sends beside its clauses' statements ----
 
@@ -683,6 +715,50 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     }}
   }}
 
+  test("unit SD (the second deployment's line), who may be found under a user where the word leg of a walked clause does not take its bounded read: with the bound 3 of a clause's word leg and four lists of the archive that hold the word, a clause under a user that is counted and then walked through the vector index finds that user's session alone, counted once, which is the row and the total of the same request ranked exactly through its sessions. A session of the reader's own is no row and is not counted, although its piece holds the word and lies nearer the query than every piece of the user's, and although the same text without the field finds it; nor is the session of an owner whom the reader may not read, whose two pieces hold the word and lie nearer too; the walk is whole in its first pass; in the default mode") { database { s =>
+    // The case's pieces lie on a spiral around the query's vector, as those of the case above: the piece of a
+    // smaller place is the nearer.
+    val places=3+beyondWindow
+    def placed(place: Int): List[Double] = {
+      val theta=1.3/math.sqrt(places.toDouble)*math.sqrt(place.toDouble); val turn=place*2.399
+      List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
+    }
+    /** A session of `owner`, of one message, with a piece for each of `texts` at the places from `first` on. No
+      * metadata value of the head holds the word. */
+    def planted(owner: String,title: String,first: Int,texts: List[String]): UUID = {
+      val session=s.archive.ingest(owner,head(title,List(s"needle, the one message of the session $title of this case"))).sessionId
+      val taken=claim(s,owner); assertEquals(taken.sessionId,session)
+      s.storePublication(taken,texts.zipWithIndex.map((text,index) => IndexedChunk(Chunk(UUID.randomUUID(),session,text,passage,Nil,List(Span("m0",0,text.length)),0.0),placed(first+index))))
+      session
+    }
+    // The reader's own session: one piece, which holds the word, the nearest of all. The session of an owner whom
+    // the reader may not read: two pieces that hold the word, the next nearest. The user's session, which the
+    // reader may read: more pieces than a window, each with a text of its own, of which the first holds the word.
+    val own=planted("a","own",1,List("needle own 0"))
+    val hidden=planted("c","hidden",2,List("needle hidden 0","needle hidden 1"))
+    s.share("b","a")
+    val theirs=planted("b","their",4,List.tabulate(beyondWindow)(index => if(index==0) "needle their 0" else s"kettle their $index"))
+    // The bound of the word leg is 3. Four lists of the archive hold the word, so the leg's bounded read, which
+    // reads the lists of every session, whoever may read it, finds more than the bound, and the leg reads the
+    // pieces of the clause's admitted sessions that hold the word: one. Of the sessions that the reader may read
+    // two pieces hold it, within the bound: a leg that read those would give the reader's own piece as a candidate.
+    assertEquals(s.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_search_words WHERE words @@ to_tsquery('english','needle')")(_.getLong(1))),Some(4L),"the state: the lists of the archive that hold the word")
+    // The exact bound of the walking door is below the user's pieces; the product's is above them.
+    val walking=SemanticLegBudget.production.copy(exactScanChunks=100)
+    door(s,bounded(3),walking) { walked => door(s,bounded(3)) { ranked =>
+      val typed="user:b needle"
+      val (found,sent)=walked.sent(searched(walked.index,card(typed)))
+      val (exact,exactly)=ranked.sent(searched(ranked.index,card(typed)))
+      // The answers, before anything of the statements.
+      assertEquals((ids(found).toSet,found.page.total),(Set(theirs),1L),s"`$typed`: the user's session and no other, counted once; not the reader's own, $own, nor the one that the reader may not read, $hidden")
+      assertEquals((ids(found).toSet,found.page.total),(ids(exact).toSet,exact.page.total),s"`$typed`: the walk's rows and total are the exact ranking's")
+      // Without the field the same text finds the reader's own session too, and not the one that the reader may not read.
+      val unfielded=searched(walked.index,card("needle"))
+      assertEquals((ids(unfielded).toSet,unfielded.page.total),(Set(own,theirs),2L),"`needle`: the sessions that the reader may read and that hold the word")
+      assertEquals((clauseStatements(sent),clauseStatements(exactly)),(List("count","index"),List("count","sessions")),s"`$typed`: the count and the walk, whole in its first pass; under the product's budget the count and the exact ranking")
+    }}
+  }}
+
   // ---- Unit WW (the web's wide field): under a field a walk tests each row by the clause's select for one session ----
 
   test("unit WW (the web's wide field), WW.R4, WW.R5, WW.R7, WW.R12 and WW.R14, a walk under a field of each kind: where the pieces under a clause's field are more than the exact bound the clause is counted and then walked through the vector index, and its rows, its total and by meaning its order are those of the same request ranked exactly through its sessions, the sessions that the field admits and no other; under a field of each kind that reads a session's source, its head's row or its head's job, under a negated field, under fields joined by AND and by OR, and under the kind that is given no select, `tag:`, alone, negated and joined with another field. A field is of the head: a session of the reader's own that is published at its first revision, with a later head that is not published and differs from that revision in its project, its branch, its producer, its model and its last timestamp, and whose job waits where the published revision's is complete, and whose pieces lie nearer the query than every other, is a row under the head's values and none under the published revision's. The answers are compared before anything of the statements; then: under a field without `tag:` the clause's admission has the select for one session, each walk tests a row by it and by meaning holds no relation of the admitted sessions, and under `tag:` the admission has none and each walk holds the relation; the lock statement goes before the count and the count before the walk; no statement of either request names a column `superseded`; by meaning and in the default mode") { database { s =>
@@ -779,6 +855,47 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
           assert(0<=lock && lock<count && count<walk,s"`$typed`: the lock statement, then the count, then the walk: at $lock, $count and $walk of the request's statements")
           assertEquals((clauseStatements(sent),clauseStatements(exactly)),(List("count","index"),List("count","sessions")),s"`$typed`: the count and the walk, whole in its first pass; under the product's budget the count and the exact ranking")
         }
+      }
+    }}
+  }}
+
+  test("unit WW (the web's wide field), a walk under a project that is typed in another letter case than a session's head has it: of two sessions of the reader's own whose heads have one project in two letter cases, one of more pieces than a window and one of five pieces that lie nearer the query than every piece of the first, a clause under that project that is counted and then walked through the vector index finds both, each counted once, which are the rows and the total of the same request ranked exactly through its sessions; by meaning in that ranking's order, the session of the nearest pieces first; with the project typed as the larger session's head has it, as the smaller one's has it and as neither has it; each walk is whole in its first pass; by meaning and in the default mode") { database { s =>
+    // The case's pieces lie on a spiral around the query's vector, as those of the cases above: the piece of a
+    // smaller place is the nearer.
+    val places=5+beyondWindow
+    def placed(place: Int): List[Double] = {
+      val theta=1.3/math.sqrt(places.toDouble)*math.sqrt(place.toDouble); val turn=place*2.399
+      List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
+    }
+    /** A session of reader a whose head has the project as `project` writes it, of one message, with `pieces`
+      * pieces at the places from `first` on. Each piece holds the word and has a text of its own. */
+    def worded(title: String,project: String,first: Int,pieces: Int): UUID = {
+      val session=s.archive.ingest("a",head(title,List(s"needle, the one message of the session $title of this case"),project)).sessionId
+      val taken=claim(s,"a"); assertEquals(taken.sessionId,session)
+      s.storePublication(taken,List.tabulate(pieces) { index =>
+        val text=s"needle $title $index"
+        IndexedChunk(Chunk(UUID.randomUUID(),session,text,passage,Nil,List(Span("m0",0,text.length)),0.0),placed(first+index))
+      })
+      session
+    }
+    // The smaller session's five pieces are the nearest of all, and the larger session has more pieces than a
+    // window. The first typing is the one that tells by its rows: a walk that passed the pieces of a session whose
+    // project is written as it is typed, and no other, would come back full of the larger session's pieces, and
+    // nothing completes a full walk. Under the other two typings such a walk would come back short and be
+    // completed by the exact ranking: the same rows, after a second pass, which the last comparison tells.
+    val (small,large)=(worded("small","Rare",1,5),worded("large","rare",6,beyondWindow))
+    // The exact bound of the walking door is below the pieces under the project; the product's is above them.
+    val walking=SemanticLegBudget.production.copy(exactScanChunks=100)
+    door(s,budget=walking) { walked => door(s) { ranked =>
+      for(mode <- List("","mode:semantic "); project <- List("rare","Rare","RARE")) {
+        val typed=s"${mode}project:$project needle"
+        val (found,sent)=walked.sent(searched(walked.index,card(typed)))
+        val (exact,exactly)=ranked.sent(searched(ranked.index,card(typed)))
+        // The answers, before anything of the statements.
+        assertEquals((ids(found).toSet,found.page.total),(Set(small,large),2L),s"`$typed`: both sessions of the project, each counted once")
+        assertEquals((ids(found).toSet,found.page.total),(ids(exact).toSet,exact.page.total),s"`$typed`: the walk's rows and total are the exact ranking's")
+        if(mode.nonEmpty) assertEquals((ids(found),ids(exact)),(List(small,large),List(small,large)),s"`$typed`: by meaning, the session of the nearest pieces first, by the walk and by the exact ranking")
+        assertEquals((clauseStatements(sent),clauseStatements(exactly)),(List("count","index"),List("count","sessions")),s"`$typed`: the count and the walk, whole in its first pass; under the product's budget the count and the exact ranking")
       }
     }}
   }}
