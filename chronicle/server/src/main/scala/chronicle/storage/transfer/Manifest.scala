@@ -9,6 +9,7 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.{Base64, HexFormat, UUID}
 import ponygirls.auth.AccountRecord
+import ponygirls.retrieval.lexical.RuleId
 import scala.util.control.NonFatal
 
 /** Chronicle's logical transfer format. Numbers assigned here are wire IDs, unrelated to store layout numbers. */
@@ -90,7 +91,8 @@ private[chronicle] object Manifest {
     case IndexPiece extends Kind(53, Family.Search)
     case AdmissionAccount extends Kind(54, Family.Search) // actual pony_retrieval_enabled_accounts in both namespaces
     case AdmissionMember extends Kind(55, Family.Search) // actual pony_retrieval_memberships; source admission is on IndexInstallation/Expectation
-    case ValueBlock extends Kind(56, Family.Search) // auxiliary payloads after all parents, never a physical TOAST/ch_values row
+    case IndexOmission extends Kind(56, Family.Search) // 060–064: terminal receipt of the current noninstalled candidate only
+    case ValueBlock extends Kind(57, Family.Search) // auxiliary payloads after all parents, never a physical TOAST/ch_values row
   }
 
   enum Placement { case Store; case Files(root: RootBinding) }
@@ -107,7 +109,10 @@ private[chronicle] object Manifest {
   final case class AttemptWindow(run: Run, retry: Long, window: Int)
   final case class GenerationId(session: UUID, id: UUID)
   final case class PieceId(origin: UUID, ordinal: Int, id: UUID)
-  final case class IndexId(namespace: String, session: UUID, publication: UUID, version: String)
+  enum IndexSubject { case Head(revision: Int); case Publication(generation: UUID) }
+  final case class IndexId(namespace: String, session: UUID, subject: IndexSubject, version: String)
+  /** Logical vector form required by the shared restore proof, independent of how the archive stores vectors. */
+  enum HeldVectorForm { case Float32, Float16 }
   enum SegmentKind { case Piece, Passage, Span, Context }
   final case class Position(major: Int, minor: Long)
   object Position {
@@ -132,6 +137,18 @@ private[chronicle] object Manifest {
     * physical stage cursors. Replace native pin tokens in a restore proof with the logical installation key. */
   final case class IndexBinding(revision: RevisionId, revisionBinding: UUID, targetEpoch: Long, indexingEpoch: Long,
     previous: Option[IndexId], resumed: Option[Run], fence: Option[Long], appended: Int, appendedDigest: Option[Digest], checked: Int)
+  final case class IndexLife(epoch: Long, live: Boolean)
+  /** Version and any independently available logical publication/description identity, never a native pin token.
+    * An old detached pin may survive only as a version in the retained receipt. */
+  final case class LogicalPin(version: String, publication: Option[UUID], descriptionDigest: Option[Digest])
+  final case class OmissionIndex(life: IndexLife, expected: Option[LogicalPin], form: HeldVectorForm, version: String,
+    digest: Digest, pairCount: Int, pairDigest: Digest, carryParent: Option[LogicalPin])
+  enum PreparationOrigin { case PublishedFill; case Claimed(run: Run, fence: Long) }
+  final case class OmissionBinding(origin: PreparationOrigin, owner: String, revision: RevisionId, revisionBinding: UUID,
+    profile: String, targetEpoch: Long, indexingEpoch: Long, previousPublication: Option[UUID], pieceCount: Int,
+    indexed: Option[OmissionIndex])
+  final case class Detached(life: IndexLife, pin: Option[LogicalPin])
+  final case class OmissionReceipt(detached: Option[Detached], remaining: IndexLife)
   final case class ValueRef(length: Long, sha256: Digest) {
     demand(length >= 0, Refusal.InvalidRecord)
   }
@@ -156,21 +173,27 @@ private[chronicle] object Manifest {
   final case class CountedWord(word: String, count: Long)
   /** Source computes expected terms from the source rules; target reads actual postings. Order is not part of posting
     * identity, but duplicate keys, missing counts and zero counts are invalid. Ownership is stored, not inferred. */
-  final case class PostingEvidence(owner: String, session: UUID, origin: UUID, piece: UUID, terms: Long,
+  final case class PostingEvidence(owner: String, session: UUID, origin: IndexSubject, chunk: String, terms: Long,
     occurrences: Long, digest: Digest) {
     override def toString: String = "PostingEvidence(<redacted>)"
   }
   object PostingEvidence {
-    def fromWords(owner: String, session: UUID, origin: UUID, piece: UUID, words: Vector[CountedWord]): PostingEvidence = {
+    /** In a publication the posting's origin is the generation that wrote the immutable piece, not necessarily
+      * the installed publication. A head posting uses the revision and the actual (possibly non-UUID) chunk ID. */
+    def fromWords(owner: String, session: UUID, origin: IndexSubject, chunk: String, words: Vector[CountedWord]): PostingEvidence = {
       val ordered = words.sortBy(_.word)(using textOrder)
       demand(ordered.forall(w => w.word.nonEmpty && w.count > 0) && ordered.map(_.word).distinct.size == ordered.size, Refusal.InvalidPosting)
       val digest = Digest.hash(binary { w =>
-        w.text("chronicle-transfer-postings-v1"); w.text(owner); w.uuid(session); w.uuid(origin); w.uuid(piece)
+        w.text("chronicle-transfer-postings-v1"); w.text(owner); w.uuid(session); w.subject(origin); w.text(chunk)
         w.seq(ordered)(x => { w.text(x.word); w.long(x.count) })
       })
-      PostingEvidence(owner, session, origin, piece, ordered.size.toLong, ordered.foldLeft(0L)((n, w) => Math.addExact(n, w.count)), digest)
+      PostingEvidence(owner, session, origin, chunk, ordered.size.toLong, ordered.foldLeft(0L)((n, w) => Math.addExact(n, w.count)), digest)
     }
   }
+
+  /** A legacy search row can exist without any shared installation and its rank can be NULL. Its physical row ID
+    * is the chunk ID; vector and postings evidence come independently from the legacy search projection. */
+  final case class LegacySearch(rank: Option[Int], vector: VectorBits, postings: PostingEvidence)
 
   /** A closed logical schema. The field order in each case is its v1 payload order after removing the key fields. */
   enum Record(val kind: Kind) {
@@ -226,7 +249,7 @@ private[chronicle] object Manifest {
     case Passage(origin: UUID, position: Int, id: UUID, initialSummary: Value, payload: Value, spanCount: Long) extends Record(Kind.Passage)
     case Span(origin: UUID, passage: UUID, position: Long, bytes: SpanBytes) extends Record(Kind.Span)
     case Context(origin: UUID, position: Long, bytes: SpanBytes) extends Record(Kind.Context)
-    case Piece(id: PieceId, payload: Value, vector: VectorBits, legacyPostings: Option[PostingEvidence]) extends Record(Kind.Piece)
+    case Piece(id: PieceId, payload: Value, vector: VectorBits, legacySearch: Option[LegacySearch]) extends Record(Kind.Piece)
     case PieceLink(origin: UUID, id: UUID, position: Int, passageOrdinal: Int) extends Record(Kind.PieceLink)
     case PublicationTag(generation: UUID, tag: String) extends Record(Kind.PublicationTag)
     case LineageTag(lineage: UUID, tag: String, pieces: Long) extends Record(Kind.LineageTag)
@@ -234,13 +257,16 @@ private[chronicle] object Manifest {
     case IndexExpectation(namespace: String, session: UUID, incarnation: Long, live: Boolean, owner: Option[String],
       publication: Option[UUID], profile: Option[String], policy: IndexPolicy, installation: Option[IndexId],
       description: Option[Description]) extends Record(Kind.IndexExpectation)
-    case IndexInstallation(id: IndexId, incarnation: Long, profile: String, space: Option[String], owners: Vector[String],
+    case IndexInstallation(id: IndexId, incarnation: Long, profile: Option[String], space: Option[String], owners: Vector[String],
       admissionOwner: Option[String], state: InstallationState, pieceCount: Int, projectionDigest: Digest, description: Description,
-      binding: Option[IndexBinding]) extends Record(Kind.IndexInstallation)
-    case IndexPiece(installation: IndexId, slot: Int, id: UUID, piece: PieceId, rank: Option[Int], legacyTie: Boolean, vector: VectorBits,
+      binding: Option[IndexBinding], rule: RuleId, vectorForm: Option[HeldVectorForm]) extends Record(Kind.IndexInstallation)
+    // Only publication pieces link an archive Piece. Revision head metadata carries a string ID and no such link.
+    case IndexPiece(installation: IndexId, slot: Int, id: String, piece: Option[PieceId], rank: Option[Int], legacyTie: Boolean, vector: VectorBits,
       body: Value, provenance: Value, segments: Value, postings: PostingEvidence) extends Record(Kind.IndexPiece)
     case AdmissionAccount(namespace: String, account: String) extends Record(Kind.AdmissionAccount)
     case AdmissionMember(namespace: String, account: String, group: String) extends Record(Kind.AdmissionMember)
+    case IndexOmission(namespace: String, session: UUID, candidate: UUID, attempt: Int, binding: OmissionBinding,
+      reason: Omission, receipt: OmissionReceipt) extends Record(Kind.IndexOmission)
     case ValueBlock(parent: Key, field: ValueField, offset: Long, bytes: Bytes) extends Record(Kind.ValueBlock)
     final override def toString: String = s"Record($kind,<redacted>)"
   }
@@ -255,6 +281,7 @@ private[chronicle] object Manifest {
     case OptionalNum(value: Option[Int])
     case OptionalId(value: Option[UUID])
     case Parent(value: Key)
+    case Subject(value: IndexSubject)
   }
   final case class Key(kind: Kind, parts: Vector[Part]) {
     override def toString: String = s"Key($kind,<redacted>)"
@@ -269,7 +296,7 @@ private[chronicle] object Manifest {
     def window(id: AttemptWindow): Vector[Part] = run(id.run) ++ Vector(Num(id.retry), Num(id.window))
     def generation(id: GenerationId): Vector[Part] = Vector(Id(id.session), Id(id.id))
     def piece(id: PieceId): Vector[Part] = Vector(Id(id.origin), Num(id.ordinal), Id(id.id))
-    def index(id: IndexId): Vector[Part] = Vector(Text(id.namespace), Id(id.session), Id(id.publication), Text(id.version))
+    def index(id: IndexId): Vector[Part] = Vector(Text(id.namespace), Id(id.session), Subject(id.subject), Text(id.version))
   }
   def key(row: Record): Key = {
     import Part.*
@@ -322,9 +349,10 @@ private[chronicle] object Manifest {
       case r: Record.TagDelta => Vector(Id(r.generation), Text(r.tag))
       case r: Record.IndexExpectation => Vector(Text(r.namespace), Id(r.session))
       case r: Record.IndexInstallation => index(r.id)
-      case r: Record.IndexPiece => index(r.installation) ++ Vector(Num(r.slot), Id(r.id))
+      case r: Record.IndexPiece => index(r.installation) ++ Vector(Num(r.slot), Text(r.id))
       case r: Record.AdmissionAccount => Vector(Text(r.namespace), Text(r.account))
       case r: Record.AdmissionMember => Vector(Text(r.namespace), Text(r.account), Text(r.group))
+      case r: Record.IndexOmission => Vector(Text(r.namespace), Id(r.session), Id(r.candidate), Num(r.attempt))
       case r: Record.ValueBlock => Vector(Parent(r.parent), Num(r.field.ordinal), Num(r.offset))
     }
     Key(row.kind, parts)
@@ -360,6 +388,7 @@ private[chronicle] object Manifest {
     case _: Part.OptionalNum => 6
     case _: Part.OptionalId => 7
     case _: Part.Parent => 8
+    case _: Part.Subject => 9
   }
   private val partOrder: Ordering[Part] = (a, b) => (a, b) match {
     case (Part.Num(l), Part.Num(r)) => java.lang.Long.compare(l, r)
@@ -374,6 +403,10 @@ private[chronicle] object Manifest {
     case (Part.OptionalNum(l), Part.OptionalNum(r)) => Ordering.Option[Int].compare(l, r)
     case (Part.OptionalId(l), Part.OptionalId(r)) => Ordering.Option[UUID](using idOrder).compare(l, r)
     case (Part.Parent(l), Part.Parent(r)) => keyOrder.compare(l, r)
+    case (Part.Subject(IndexSubject.Head(l)), Part.Subject(IndexSubject.Head(r))) => Integer.compare(l, r)
+    case (Part.Subject(IndexSubject.Publication(l)), Part.Subject(IndexSubject.Publication(r))) => idOrder.compare(l, r)
+    case (Part.Subject(_: IndexSubject.Head), Part.Subject(_: IndexSubject.Publication)) => -1
+    case (Part.Subject(_: IndexSubject.Publication), Part.Subject(_: IndexSubject.Head)) => 1
     case _ => Integer.compare(partTag(a), partTag(b))
   }
   val keyOrder: Ordering[Key] = (a, b) => first(Integer.compare(a.kind.id, b.kind.id), {
@@ -407,13 +440,14 @@ private[chronicle] object Manifest {
     case Kind.Interval => "inNInn"
     case Kind.Passage | Kind.Piece => "ini"
     case Kind.Span => "iin"
-    case Kind.IndexInstallation => "tiit"
-    case Kind.IndexPiece => "tiitni"
+    case Kind.IndexInstallation => "tist"
+    case Kind.IndexPiece => "tistnt"
+    case Kind.IndexOmission => "tiin"
     case Kind.AdmissionMember => "ttt"
     case Kind.ValueBlock => "pnn"
   }
   private def checkKey(key: Key): Unit = {
-    demand(shape(key.kind) == key.parts.map(p => " ntihaNIp".charAt(partTag(p))).mkString, Refusal.InvalidRecord, Some(key.kind))
+    demand(shape(key.kind) == key.parts.map(p => " ntihaNIps".charAt(partTag(p))).mkString, Refusal.InvalidRecord, Some(key.kind))
     key.parts.foreach {
       case Part.Parent(parent) =>
         demand(parent.kind != Kind.ValueBlock && parent.kind.accountKind.isEmpty, Refusal.InvalidRecord, Some(key.kind))
@@ -485,7 +519,28 @@ private[chronicle] object Manifest {
     def run(id: Run): Unit = { uuid(id.job); uuid(id.run) }
     def checkpoint(id: CheckpointId): Unit = { run(id.run); byte(id.stage.ordinal); int(id.window); int(id.part) }
     def piece(id: PieceId): Unit = { uuid(id.origin); int(id.ordinal); uuid(id.id) }
-    def index(id: IndexId): Unit = { text(id.namespace); uuid(id.session); uuid(id.publication); text(id.version) }
+    def subject(s: IndexSubject): Unit = s match {
+      case IndexSubject.Head(r) => byte(0); int(r)
+      case IndexSubject.Publication(g) => byte(1); uuid(g)
+    }
+    def index(id: IndexId): Unit = { text(id.namespace); uuid(id.session); subject(id.subject); text(id.version) }
+    def life(l: IndexLife): Unit = { long(l.epoch); flag(l.live) }
+    def logicalPin(p: LogicalPin): Unit = { text(p.version); opt(p.publication)(uuid); opt(p.descriptionDigest)(digest) }
+    def omissionBinding(b: OmissionBinding): Unit = {
+      b.origin match {
+        case PreparationOrigin.PublishedFill => byte(0)
+        case PreparationOrigin.Claimed(r, fence) => byte(1); run(r); long(fence)
+      }
+      text(b.owner); revision(b.revision); uuid(b.revisionBinding); text(b.profile); long(b.targetEpoch); long(b.indexingEpoch)
+      opt(b.previousPublication)(uuid); int(b.pieceCount)
+      opt(b.indexed) { i =>
+        life(i.life); opt(i.expected)(logicalPin); byte(i.form.ordinal); text(i.version); digest(i.digest)
+        int(i.pairCount); digest(i.pairDigest); opt(i.carryParent)(logicalPin)
+      }
+    }
+    def omissionReceipt(r: OmissionReceipt): Unit = {
+      opt(r.detached)(d => { life(d.life); opt(d.pin)(logicalPin) }); life(r.remaining)
+    }
     def ref(v: ValueRef): Unit = { long(v.length); digest(v.sha256) }
     def value(v: Value): Unit = v match {
       case Value.Opaque(b) =>
@@ -524,7 +579,7 @@ private[chronicle] object Manifest {
       case IndexPolicy.MetadataOnly(why) => byte(3); byte(why.ordinal)
     }
     def postings(p: PostingEvidence): Unit = {
-      text(p.owner); uuid(p.session); uuid(p.origin); uuid(p.piece); long(p.terms); long(p.occurrences); digest(p.digest)
+      text(p.owner); uuid(p.session); subject(p.origin); text(p.chunk); long(p.terms); long(p.occurrences); digest(p.digest)
     }
     def objectId(id: ObjectId): Unit = { long(id.high); long(id.low) }
     def part(p: Part): Unit = {
@@ -538,6 +593,7 @@ private[chronicle] object Manifest {
         case Part.OptionalNum(v) => opt(v)(int)
         case Part.OptionalId(v) => opt(v)(uuid)
         case Part.Parent(v) => bytes(encodeKey(v))
+        case Part.Subject(v) => subject(v)
       }
     }
   }
@@ -550,6 +606,14 @@ private[chronicle] object Manifest {
   }
 
   def encode(row: Record): Bytes = binary { w =>
+    values(row).foreach { (field, value) =>
+      val actual = value match {
+        case _: Value.Opaque => ValueForm.Opaque
+        case _: Value.SemanticJson => ValueForm.SemanticJson
+        case Value.Blocked(form, _) => form
+      }
+      demand(valueForm(row.kind, field) == actual, Refusal.InvalidRecord, Some(row.kind))
+    }
     w.bytes(binary(_.int(row.kind.id)))
     w.bytes(encodeKey(key(row)))
     w.bytes(binary(p => payload(row, p)))
@@ -604,7 +668,6 @@ private[chronicle] object Manifest {
       w.int(r.revision); w.run(r.run); w.long(r.targetEpoch); w.opt(r.previous)(w.uuid); w.opt(r.completed)(w.uuid); w.opt(r.retirement)(w.uuid)
     case r: Record.Continuation => w.run(r.ended)
     case r: Record.Checkpoint =>
-      demand(r.payload match { case Value.Opaque(_) | Value.Blocked(ValueForm.Opaque, _) => true; case _ => false }, Refusal.InvalidRecord, Some(r.kind))
       w.text(r.inputHash); w.text(r.outputHash); w.opt(r.contentHash)(w.text); w.value(r.payload)
     case r: Record.CheckpointRef => w.checkpoint(r.source); w.text(r.inputHash); w.text(r.outputHash)
     case r: Record.Attempt =>
@@ -621,7 +684,7 @@ private[chronicle] object Manifest {
     case r: Record.Passage => w.value(r.initialSummary); w.value(r.payload); w.long(r.spanCount)
     case r: Record.Span => w.span(r.bytes)
     case r: Record.Context => w.span(r.bytes)
-    case r: Record.Piece => w.value(r.payload); w.vector(r.vector); w.opt(r.legacyPostings)(w.postings)
+    case r: Record.Piece => w.value(r.payload); w.vector(r.vector); w.opt(r.legacySearch)(s => { w.opt(s.rank)(w.int); w.vector(s.vector); w.postings(s.postings) })
     case r: Record.PieceLink => w.int(r.position); w.int(r.passageOrdinal)
     case _: Record.PublicationTag => ()
     case r: Record.LineageTag => w.long(r.pieces)
@@ -630,14 +693,48 @@ private[chronicle] object Manifest {
       w.long(r.incarnation); w.flag(r.live); w.opt(r.owner)(w.text); w.opt(r.publication)(w.uuid); w.opt(r.profile)(w.text)
       w.indexPolicy(r.policy); w.opt(r.installation)(w.index); w.opt(r.description)(w.description)
     case r: Record.IndexInstallation =>
-      w.long(r.incarnation); w.text(r.profile); w.opt(r.space)(w.text); w.strings(r.owners); w.opt(r.admissionOwner)(w.text)
+      val validMode = r.id.subject match {
+        case IndexSubject.Head(revision) => r.id.version == revision.toString && r.vectorForm.isEmpty && r.profile.isEmpty &&
+          r.space.isEmpty && r.state == InstallationState.Installed
+        case _: IndexSubject.Publication => r.vectorForm.nonEmpty && r.profile.nonEmpty && r.space.nonEmpty
+      }
+      demand(validMode, Refusal.InvalidRecord, Some(r.kind))
+      w.long(r.incarnation); w.opt(r.profile)(w.text); w.opt(r.space)(w.text); w.strings(r.owners); w.opt(r.admissionOwner)(w.text)
       w.byte(r.state.ordinal); w.int(r.pieceCount); w.digest(r.projectionDigest); w.description(r.description); w.opt(r.binding)(w.indexBinding)
+      w.text(r.rule.name); w.int(r.rule.revision); w.text(r.rule.specSha256); w.opt(r.vectorForm)(f => w.byte(f.ordinal))
     case r: Record.IndexPiece =>
-      w.piece(r.piece); w.opt(r.rank)(w.int); w.flag(r.legacyTie); w.vector(r.vector); w.value(r.body); w.value(r.provenance)
+      val validOrigin = r.installation.subject match {
+        case IndexSubject.Head(revision) => r.piece.isEmpty && r.rank.isEmpty && !r.legacyTie && r.vector == VectorBits.Absent &&
+          r.postings.origin == IndexSubject.Head(revision)
+        case _: IndexSubject.Publication => r.piece.exists(p => p.id.toString == r.id && r.postings.origin == IndexSubject.Publication(p.origin))
+      }
+      demand(validOrigin && r.postings.chunk == r.id && r.postings.session == r.installation.session, Refusal.InvalidPosting, Some(r.kind))
+      w.opt(r.piece)(w.piece); w.opt(r.rank)(w.int); w.flag(r.legacyTie); w.vector(r.vector); w.value(r.body); w.value(r.provenance)
       w.value(r.segments); w.postings(r.postings)
     case _: Record.AdmissionAccount | _: Record.AdmissionMember => ()
+    case r: Record.IndexOmission =>
+      demand(r.attempt > 0 && r.binding.revision.session == r.session && r.receipt.detached.forall { d =>
+        d.life.live && !r.receipt.remaining.live && d.life.epoch < Long.MaxValue && r.receipt.remaining.epoch == d.life.epoch + 1
+      }, Refusal.InvalidRecord, Some(r.kind))
+      w.omissionBinding(r.binding); w.byte(r.reason.ordinal); w.omissionReceipt(r.receipt)
     case r: Record.ValueBlock =>
       checkBlock(r.offset, r.bytes, r.kind); w.bytes(r.bytes)
+  }
+
+  /** The native column's representation is irrelevant except where exact bytes are product data. Adoption
+    * document text, initial summaries, checkpoint lexemes and retrieval bodies are exact. JSON objects/arrays
+    * everywhere else (including retrieval attributes, provenance and ordered segments) are semantic. */
+  def valueForm(kind: Kind, field: ValueField): ValueForm = {
+    import ValueField.*
+    (kind, field) match {
+      case (Kind.Adoption, Document) | (Kind.Passage, Summary) | (Kind.Checkpoint, Payload) | (Kind.IndexPiece, Body) => ValueForm.Opaque
+      case (Kind.Mutation | Kind.IngestReceipt | Kind.CohortRequest, Result) |
+          (Kind.Space | Kind.Profile, Descriptor) | (Kind.Revision, Envelope) | (Kind.Message, Message) |
+          (Kind.TerminalUpload, Declaration | Receipt) | (Kind.Collector, Report) | (Kind.StagedGeneration, Resume) |
+          (Kind.Generation, Cut) | (Kind.Passage | Kind.Piece, Payload) | (Kind.Partial, Kept) |
+          (Kind.IndexExpectation | Kind.IndexInstallation, Attributes) | (Kind.IndexPiece, Provenance | Segments) => ValueForm.SemanticJson
+      case _ => throw TransferFailure(Refusal.InvalidRecord, Some(kind))
+    }
   }
 
   /** Block discovery is typed; bytes are read by (parent key, field, offset), never by a native blob name. */
@@ -730,9 +827,13 @@ private[chronicle] object Manifest {
       case r: Record.LineageTag => Vector(Link.Generation(r.lineage))
       case r: Record.TagDelta => Vector(Link.Generation(r.generation))
       case r: Record.IndexExpectation => Vector(src(r.session)) ++ r.installation.map(installation)
-      case r: Record.IndexInstallation => Vector(Link.Exact(Key(Kind.Generation, generation(GenerationId(r.id.session, r.id.publication))))) ++
-        r.binding.toVector.map(b => revision(b.revision))
-      case r: Record.IndexPiece => Vector(installation(r.installation), Link.Exact(Key(Kind.Piece, piece(r.piece))))
+      case r: Record.IndexInstallation => Vector(r.id.subject match {
+        case IndexSubject.Head(number) => revision(RevisionId(r.id.session, number))
+        case IndexSubject.Publication(id) => Link.Exact(Key(Kind.Generation, generation(GenerationId(r.id.session, id))))
+      }) ++ r.binding.toVector.map(b => revision(b.revision))
+      case r: Record.IndexPiece => Vector(installation(r.installation)) ++ r.piece.map(p => Link.Exact(Key(Kind.Piece, piece(p))))
+      case r: Record.IndexOmission => Vector(Link.Exact(Key(Kind.Generation, generation(GenerationId(r.session, r.candidate)))),
+        revision(r.binding.revision), user(r.binding.owner))
       case r: Record.ValueBlock => Vector(Link.Exact(r.parent))
       case _ => Vector.empty
     }
@@ -843,6 +944,11 @@ private[chronicle] object Manifest {
       case 1 => ArchiveOrigin.Legacy(RevisionId(uuid(), int()))
       case _ => throw TransferFailure(Refusal.InvalidCursor)
     }
+    def subject(): IndexSubject = byte() match {
+      case 0 => IndexSubject.Head(int())
+      case 1 => IndexSubject.Publication(uuid())
+      case _ => throw TransferFailure(Refusal.InvalidCursor)
+    }
     def key(parentAllowed: Boolean): Key = {
       val k = kind(int())
       val n = int()
@@ -856,6 +962,7 @@ private[chronicle] object Manifest {
         case 6 => Part.OptionalNum(optional(int()))
         case 7 => Part.OptionalId(optional(uuid()))
         case 8 if parentAllowed => Part.Parent(new Input(framed()).key(false))
+        case 9 => Part.Subject(subject())
         case _ => throw TransferFailure(Refusal.InvalidCursor)
       }}
       val got = Key(k, parts)

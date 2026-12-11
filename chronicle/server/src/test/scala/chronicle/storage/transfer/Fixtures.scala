@@ -40,8 +40,8 @@ private[chronicle] object Fixtures {
   val checkpointRef = checkpoint.copy(run = job.copy(run = id(26)))
   val waitTime: Instant = now.minusSeconds(30)
   val holdTime: Instant = now.plusSeconds(60)
-  val installation = IndexId("chronicle-pieces", session, gen, "version")
-  val held = installation.copy(publication = newer, version = "held")
+  val installation = IndexId("chronicle-pieces", session, IndexSubject.Publication(gen), "version")
+  val held = installation.copy(subject = IndexSubject.Publication(newer), version = "held")
   val vector = VectorBits.Present(2, Vector(0x80000000, 0x3eaaa000))
   val rawPath = "out.jsonl"
   val fileRoot = RootBinding(FileLayout.Version, id(1), id(3), 9, 17)
@@ -80,7 +80,7 @@ private[chronicle] object Fixtures {
     val terminal = id(70)
     val span = SpanBytes(message, 0, 0, 1)
     def prefix(b: Bytes): Prefix = Prefix(1, 1, b.size.toLong, 4, 1, Vector.fill(40)(1.toByte), hash, Some(now))
-    def posting(p: PieceId): PostingEvidence = PostingEvidence.fromWords(owner, session, p.origin, p.id, expectedWords)
+    def posting(p: PieceId): PostingEvidence = PostingEvidence.fromWords(owner, session, IndexSubject.Publication(p.origin), p.id.toString, expectedWords)
     val fileRecords = placement match {
       case Placement.Store => bytes.grouped(BlockBytes).zipWithIndex.map { (block, i) => Record.FileBlock(file, i.toLong * BlockBytes, block) }.toVector
       case Placement.Files(root) => Vector(Record.FileExtent(file, 0, objectId, 2, bytes.size.toLong, ref(bytes).sha256, root))
@@ -120,20 +120,21 @@ private[chronicle] object Fixtures {
       Record.Interval(gen, SegmentKind.Piece, Some(0), Some(gen), Position(0, 0), gen, None, Position(0, 2)),
       Record.Passage(gen, 0, firstPassage, value("s"), nil, 1), Record.Passage(gen, 3, otherPassage, value("s"), nil, 1),
       Record.Span(gen, firstPassage, 0, span), Record.Span(gen, otherPassage, 0, span), Record.Context(gen, 0, span),
-      Record.Piece(first, value(text), vector, Some(posting(first))), Record.Piece(second, value(text), vector, Some(posting(second))),
+      Record.Piece(first, value(text), vector, Some(LegacySearch(None, vector, posting(first)))), Record.Piece(second, value(text), vector, Some(LegacySearch(Some(1), vector, posting(second)))),
       Record.PieceLink(gen, first.id, 0, 0), Record.PieceLink(gen, second.id, 1, 3), Record.PublicationTag(gen, "zebra"),
       Record.LineageTag(gen, "zebra", 2), Record.TagDelta(staged, "quartz", -1),
       Record.IndexExpectation("chronicle-heads", session, 1, true, Some(owner), Some(newer), Some(profile),
         IndexPolicy.MetadataOnly(Omission.Vector), None, Some(description)),
       Record.IndexExpectation(held.namespace, session, 1, true, Some(owner), Some(newer), Some(profile),
         IndexPolicy.Held(Hold.IndexingDisabled), Some(held), Some(description)),
-      Record.IndexInstallation(installation, 1, profile, Some(space), Vector(owner), Some(owner), InstallationState.Installed, 2, hash, description, None),
-      Record.IndexInstallation(held, 1, profile, Some(space), Vector(owner), Some(owner), InstallationState.Held, 2, hash, description,
-        Some(IndexBinding(revision, id(14), 2, 1, Some(installation), None, None, 2, Some(hash), 2))),
+      Record.IndexInstallation(installation, 1, Some(profile), Some(space), Vector(owner), Some(owner), InstallationState.Installed, 2, hash, description, None, ponygirls.retrieval.lexical.LexicalRule.id, Some(HeldVectorForm.Float32)),
+      Record.IndexInstallation(held, 1, Some(profile), Some(space), Vector(owner), Some(owner), InstallationState.Held, 2, hash, description,
+        Some(IndexBinding(revision, id(14), 2, 1, Some(installation), None, None, 2, Some(hash), 2)),
+        ponygirls.retrieval.lexical.LexicalRule.id, Some(HeldVectorForm.Float16)),
       Record.AdmissionAccount(held.namespace, owner), Record.AdmissionAccount("chronicle-heads", owner),
       Record.AdmissionMember(held.namespace, owner, group.toString), Record.AdmissionMember("chronicle-heads", owner, group.toString))
     val indexPieces = for { install <- Vector(installation, held); p <- Vector(first, second) } yield
-      Record.IndexPiece(install, p.ordinal, p.id, p, Option.when(p.ordinal == 1)(87), true, vector, value(text), nil, nil, posting(p))
+      Record.IndexPiece(install, p.ordinal, p.id.toString, Some(p), Option.when(p.ordinal == 1)(87), true, vector, value(text), nil, nil, posting(p))
     val legacyRows = Vector(Record.Source(legacySession, owner, "legacy", 1, None, false),
       Record.Revision(legacyRevision, id(91), legacy, Some(ref(Vector.empty).sha256.hex), nil, None, 0, 1),
       Record.Origin(legacy, legacySession, None, 0, 0), Record.RevisionFile(legacyRevision, 0, fileEmpty, "empty", ref(Vector.empty)),
@@ -228,7 +229,7 @@ private[chronicle] object Fixtures {
   def memory(seed: Seed, options: Options): Resource[IO, Pair] = Resource.eval(accounts.map(a => new InMemory(seed, options, a)))
 
   private final case class NativePosting(owner: String, session: UUID, origin: UUID, id: UUID, words: Vector[CountedWord]) {
-    def evidence: PostingEvidence = PostingEvidence.fromWords(owner, session, origin, id, words)
+    def evidence: PostingEvidence = PostingEvidence.fromWords(owner, session, IndexSubject.Publication(origin), id.toString, words)
   }
   private final class InMemory(seed: Seed, options: Options, sourceAccounts: Vector[AccountRecord]) extends Pair {
     private val lock = new Object
@@ -526,7 +527,7 @@ private[chronicle] object Fixtures {
     private def observed(): Vector[Record] = {
       val read = product.iterator.map {
         case (k, p: Record.IndexPiece) => p.copy(postings = words.getOrElse(k, throw TransferFailure(Refusal.InvalidPosting, Some(p.kind))).evidence)
-        case (k, p: Record.Piece) => p.copy(legacyPostings = words.get(k).map(_.evidence))
+        case (k, p: Record.Piece) => p.copy(legacySearch = p.legacySearch.flatMap(s => words.get(k).map(w => s.copy(postings = w.evidence))))
         case (_, r) => r
       }.toVector
       demand(words.keysIterator.forall(product.contains), Refusal.InvalidPosting)
@@ -542,12 +543,12 @@ private[chronicle] object Fixtures {
       }
       val sources = linked.valuesIterator.collect { case s: Record.Source => s.session -> s.owner }.toMap
       row match {
-        case p: Record.Piece if p.legacyPostings.nonEmpty =>
+        case p: Record.Piece if p.legacySearch.nonEmpty =>
           val source = linked.valuesIterator.collectFirst { case g: Record.Generation if g.id.id == p.id.origin => g.id.session }.get
           Some(NativePosting(sources(source), source, p.id.origin, p.id.id, counted(p.payload)))
         case p: Record.IndexPiece =>
           val owner = linked.valuesIterator.collectFirst { case i: Record.IndexInstallation if i.id == p.installation => i.admissionOwner }.flatten.get
-          Some(NativePosting(owner, p.installation.session, p.piece.origin, p.id, counted(p.body)))
+          Some(NativePosting(owner, p.installation.session, p.piece.get.origin, UUID.fromString(p.id), counted(p.body)))
         case _ => None
       }
     }

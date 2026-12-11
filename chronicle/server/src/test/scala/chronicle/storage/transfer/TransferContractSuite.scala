@@ -47,9 +47,7 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
     _ <- copyAndFill(p, prepared.reservation)
   } yield prepared
   private def readback(p: StoreImport, ready: Prepared, bounds: Bounds = many): IO[ReadbackWitness] =
-    p.exporting(bounds) { view => ExportView.scan(view, bounds).map { observed =>
-      ReadbackWitness.compare(ready.manifest, observed, view.witness.asInstanceOf[ExportWitness.Target])
-    }}
+    p.exporting(bounds)(ReadbackWitness.scan(ready.manifest, _, bounds))
   private def records(view: ExportView, kind: Kind, after: Option[Cursor] = None): IO[Vector[Record]] =
     view.page(kind, after).flatMap(p => p.next.fold(IO.pure(p.records))(c => records(view, kind, Some(c)).map(p.records ++ _)))
 

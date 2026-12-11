@@ -92,7 +92,9 @@ private[chronicle] trait ExportView {
     * stagedBy), tied piece ordinals, non-dense logical versions, broken links/hashes, and missing/extra data.
     *
     * Check typed closure plus same-session/owner/version bindings, vector width/reference resolution, actual
-    * admission, stable receipt facts, whole-value length and hashes and every referenced byte. Legacy stages get
+    * admission, stable receipt facts, whole-value length and hashes and every referenced byte. Revision-file origins
+    * must belong to that revision and session, even when the foreign file has identical bytes. Check flat publications
+    * against their own resolved pieces and links. Hash blocked semantic fields over canonical JSON bytes. Legacy stages get
     * only their linked logical payload. Retired identity-only rows are not grounds for resurrecting dead payload.
     * File checks cover origin and each prefix; filesystem checks independently read each extent under same root
     * and hash its slice, not paths or an object/extent digest echoed by metadata. Do the checks with bounded
@@ -118,7 +120,10 @@ private[chronicle] object ExportView {
   /** Complete independent scan. Partial range states are never serialized. A runner that persists completed ranges
     * can use KindAccumulator.completed and restart an ordered kind with the corresponding keyset cursor; skipped
     * checkpoints must bind this exact witness. An account kind ends only after its opaque stream is exhausted. */
-  def scan(view: ExportView, bounds: Bounds): IO[SealedManifest] = for {
+  def scan(view: ExportView, bounds: Bounds): IO[SealedManifest] = IO.defer(scanAt(view, bounds, view.witness))
+
+  private[transfer] def scanAt(view: ExportView, bounds: Bounds, at: ExportWitness): IO[SealedManifest] = for {
+    _ <- IO(demand(view.witness == at, Refusal.TargetChanged))
     _ <- view.requireUnchanged
     _ <- view.validateClosure
     kinds <- Kind.values.toVector.traverse { kind =>
@@ -126,14 +131,14 @@ private[chronicle] object ExportView {
         val acc = new KindAccumulator(kind)
         def loop(after: Option[Cursor]): IO[KindSummary] = for {
           page <- view.page(kind, after)
-          _ <- IO { page.check(kind, after, view.witness.snapshot, bounds); page.records.foreach(acc.add) }
+          _ <- IO { demand(view.witness == at, Refusal.TargetChanged); page.check(kind, after, at.snapshot, bounds); page.records.foreach(acc.add) }
           result <- page.next.fold(IO(acc.finish()))(c => loop(Some(c)))
         } yield result
         loop(None)
       }
     }
     _ <- view.requireUnchanged
-    sealedManifest <- IO(seal(view.witness.header, kinds))
+    sealedManifest <- IO { demand(view.witness == at, Refusal.TargetChanged); seal(at.header, kinds) }
   } yield sealedManifest
 }
 
@@ -306,11 +311,18 @@ private[chronicle] final case class JournalEntry(reservation: Reservation, expec
   * sample search may smoke-test serving, but neither a sampled answer nor exact-score/tie parity is this proof. */
 private[chronicle] final class ReadbackWitness private (val reservation: Reservation, val readHead: NativeHead)
 private[chronicle] object ReadbackWitness {
-  def compare(expected: SealedManifest, observed: SealedManifest, at: ExportWitness.Target): ReadbackWitness = {
-    at.reservation.matches(expected)
-    demand(at.head.target == at.reservation.target, Refusal.TargetChanged)
-    expected.requireSame(observed)
-    new ReadbackWitness(at.reservation, at.head)
+  /** The same view supplies the observation and the head. No constructor accepts a detached manifest and head. */
+  def scan(expected: SealedManifest, view: ExportView, bounds: Bounds): IO[ReadbackWitness] = IO.defer {
+    view.witness match {
+      case at: ExportWitness.Target =>
+        at.reservation.matches(expected)
+        demand(at.head.target == at.reservation.target, Refusal.TargetChanged)
+        ExportView.scanAt(view, bounds, at).map { observed =>
+          expected.requireSame(observed)
+          new ReadbackWitness(at.reservation, at.head)
+        }
+      case _ => IO.raiseError(TransferFailure(Refusal.WrongReservation))
+    }
   }
 }
 private[chronicle] final case class Verified(reservation: Reservation, readHead: NativeHead, verifiedHead: NativeHead)
@@ -333,8 +345,8 @@ private[chronicle] trait StoreImport extends StoreExport {
   /** One bounded link/fill unit at the supplied position. Link only closed verified references, regenerate product
     * projections, no embedding/forged consent; no new omissions. Replaying a committed position yields its entry. */
   def fill(reservation: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry]
-  /** Permanently record a negative reservation even on Empty. Not allowed after the source has retired: the caller
-    * must first win beginCancel; the cancellation and retirement paths are serialized by the source marker. */
+  /** Permanently record a negative reservation even on Empty or matching Verified. The caller must first win
+    * beginCancel; only retirement closes cancellation. Verify/complete cannot serve a disabled reservation. */
   def disable(cancelling: Cancelling): IO[Disabled]
   /** CAS Ready at H to Verified; store both H and the head *this transition produces*. No import/fill after Verified.
     * A lost reply is recovered from the matching standing; an exact retry is read-only. */
