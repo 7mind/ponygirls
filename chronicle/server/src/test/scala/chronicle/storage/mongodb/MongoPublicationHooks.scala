@@ -85,6 +85,7 @@ object MongoPublicationHooks {
     * publications leave. The removal of the embedding parts of ended runs is a part of its own
     * (`StorePart.PartRetirement`), which is not built on MongoDB. */
   val parts: Set[StorePart] = Set(StorePart.Publications)
+    + StorePart.PartRetirement
   /** The entries that one statement of a hook reads. */
   private val Page = 1000
 }

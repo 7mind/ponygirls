@@ -59,7 +59,7 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
           held ++ List(read(generations), read(deltas), read(members), put(generations), put("ch_sources"), put(published), insert(counts), remove(deltas), remove(staged), put("ch_jobs"), head))(
         assert(storage.publishProblems(first, rootRows(first, root))))
       cost("publishProblems, a claim whose job is Complete", authority :+ read(staged))(assert(!storage.publishProblems(first, rootRows(first, root))))
-      cost("retire, a source whose switches left nothing", List(read(leftovers)))(storage.retire(first))
+      cost("retire, a source whose switches left nothing", List(read(leftovers), read("ch_work")))(storage.retire(first))
       val asked = cost("publicationParent, a source without a later revision's claim", List(read("ch_sources"), read(members), read(members), read(generations), read("ch_revisions"), read(generations)))(assert(storage.publicationParent(first).nonEmpty))
       assertEquals(List(asked(1), asked(2)).map(read => (read.plan, read.keys, read.answered)), List((Some(memberRun), 0L, 0L), (Some(sourceMembers), 0L, 0L)),
         "the claim's run is no member's and its source has none: asked by the members' index of job and run, then by the one of source and epoch")
@@ -77,8 +77,8 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
           held ++ List(read(generations), read(generations), read(generations), read(deltas), read(counts), read(published), read(members), put(generations), put("ch_sources"), put(published), put(counts), put(counts), insert(counts),
             remove(deltas), put(leftovers), remove(staged), put("ch_jobs"), head))(
         assert(storage.publishProblems(next, written)))
-      cost("retire, the pieces that a version wrote again", List(read(leftovers), read(leftovers), s"$words aggregate", remove(words), remove(vectors), read(vectors), remove(leftovers), head))(storage.retire(next))
-      cost("StorageMaintenance.retire and sweepStaged, a store without work", List(read(leftovers), read("ch_window_leftovers"), read("ch_ended_windows"), s"$staged aggregate", read(leftovers))) {
+      cost("retire, the pieces that a version wrote again", List(read(leftovers), read(leftovers), s"$words aggregate", remove(words), remove(vectors), read(vectors), remove(leftovers), head, read("ch_work")))(storage.retire(next))
+      cost("StorageMaintenance.retire and sweepStaged, a store without work", List(read(leftovers), read("ch_window_leftovers"), read("ch_ended_windows"), read("ch_part_retirement"), read("ch_work"), s"$staged aggregate", read(leftovers))) {
         import cats.effect.unsafe.implicits.global
         storage.maintenance.retire.unsafeRunSync(); storage.maintenance.sweepStaged.unsafeRunSync()
       }
