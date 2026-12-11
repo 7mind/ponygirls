@@ -140,9 +140,10 @@ object Database {
   /** How many characters of a row's project the first key of [[projectIndex]] holds, `left(metadata->>'project',257)`:
     * one more than the 256 that the project of a search's filter may have ([[SearchPolicy.validate]]).
     *
-    * The key is bounded because a stored project is not, within what a B-tree takes: a whole ingest asks of a
-    * project only that it has an exact UTF-8 encoding ([[UploadValidation.metadata]]), the declaration of an upload
-    * also that it has at most 4,096 bytes ([[UploadPolicy.maxDeclarationFieldBytes]]), and PostgreSQL refuses a
+    * The key is bounded because a stored project is not, within what a B-tree takes: a whole ingest and the
+    * declaration of an upload take a project of at most 8,192 bytes of UTF-8 ([[UploadValidation.metadata]]), and
+    * a release before that bound asked of a whole ingest's project only that it has an exact UTF-8 encoding and of
+    * a declaration's at most 4,096 bytes, so a stored project can be longer; and PostgreSQL refuses a
     * B-tree entry of more than 2,704 bytes on its page of 8 kB. With the whole text as the key, a project that is
     * long and that PostgreSQL's compression of an entry does not shorten stopped the build of the index on an
     * archive that holds such a row, and every insert of such a row after the build. `left` counts characters, and

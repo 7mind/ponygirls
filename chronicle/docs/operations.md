@@ -1510,9 +1510,11 @@ the rows that are not marked, by no key. Nothing of this section has been tried 
   has the sessions' rows in the two relations again, and the passes after it mark again whatever may be marked. Say what
   was found to whoever maintains the service: the state is one that no release was seen to reach.
 - **The index's first key, and why it is bounded.** The key is the first 257 characters of a row's project and not
-  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest asks of a project
-  only that it has an exact UTF-8 encoding, the declaration of an upload also that it has at most 4,096 bytes, and
-  PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB. With the whole text as the key, one
+  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest and the
+  declaration of an upload take a project of at most 8,192 bytes of UTF-8, and a release before that bound asked of a
+  whole ingest's project only that it has an exact UTF-8 encoding and of a declaration's at most 4,096 bytes, so a
+  stored project can be longer; and PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB.
+  With the whole text as the key, one
   row whose project is long and does not compress would stop the build of the index, and after the build every insert
   of such a row, the release before's too (`index row size … exceeds btree version 4 maximum 2704 for index
   "ch_revision_info_project"`). 257 characters are at most 1,028 bytes, so the index takes every row. They are
@@ -4032,8 +4034,9 @@ run" or "a run" without one of the two names is of an earlier run.
     ranking of the same pieces such an answer held 7.70 in the `text` space and 7.67 in the `piece` space, at the mean
     of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
     which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
-  - *A filter that leaves too few pieces for a first pass.* A first pass that returns fewer than 1,000 pieces has its
-    leg's visible set counted, up to 125,001 pieces. Where the pass has returned as many pieces as the set holds, the
+  - *A filter that leaves too few pieces for a first pass.* A first pass (here and below of the session search of
+    `search.index: legacy`, the default) that returns fewer than 1,000 pieces has its leg's visible set counted, up
+    to 125,001 pieces. Where the pass has returned as many pieces as the set holds, the
     answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 125,000 pieces, the
     statement is run again with an exact ranking of the set; where the set is larger, it is run again through the
     index under the wider budget, as for the one search of the `piece` space above. A leg that is still short after
@@ -4080,8 +4083,7 @@ run" or "a run" without one of the two names is of an earlier run.
     leg that is still short after it, or whose pass its 5 s ended, is counted once more and ranked exactly as above
     (the specification of the one retrieval, section 4.8, "The sequence, and what completes a leg"). So an answer
     can differ from the one that the release before gave, whose bound of the exact ranking was 20,000 pieces:
-    where a filter of `search_sessions` (here and below the session search of `search.index: legacy`, the default)
-    without a scope leaves 20,001 to 125,000 pieces (the 33,402 of "A filter
+    where a filter of `search_sessions` without a scope leaves 20,001 to 125,000 pieces (the 33,402 of "A filter
     that leaves a fiftieth" above
     are such a set), that release answered from a pass through the index or refused the search as incomplete, and
     this one ranks the set exactly where the recorded numbers are within 125,000, so that the hits, the pieces
