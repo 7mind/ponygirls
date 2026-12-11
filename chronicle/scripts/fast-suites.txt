@@ -50,6 +50,7 @@ chronicle.MemoryEmbeddingStandingTest
 chronicle.MemorySearchRulesTest
 chronicle.MemoryHeadDualWriteTest
 chronicle.MemoryAccountAdmissionTest
+chronicle.MemoryStartAdmissionTest
 chronicle.MemorySearchUnitsTest
 chronicle.MessageContextDummyTest
 chronicle.MessageContextFailureTest

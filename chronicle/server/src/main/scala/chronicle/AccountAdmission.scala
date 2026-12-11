@@ -1,7 +1,8 @@
 package chronicle
 
 import java.util.UUID
-import ponygirls.retrieval.{RetrievalError,RetrievalUnit}
+import ponygirls.retrieval.{AdmissionEdge,AdmissionPage,RetrievalError,RetrievalUnit}
+import scala.annotation.tailrec
 
 /** Admission changes are facts, not source rewrites. A serving unit queues them until it is done with its
   * legacy locks, savepoints and receipt. The queue belongs to that unit and is flushed inside its joint scope. */
@@ -25,6 +26,35 @@ private[chronicle] object AccountAdmission {
       val (pieces,heads)=views
       facts.foreach { fact => fact.write(pieces); fact.write(heads) }
     }
+  }
+
+  private def readFacts[A](fetch: (Option[A],Int) => AdmissionPage[A]): Set[A] = {
+    val facts=Set.newBuilder[A]
+    @tailrec def read(after: Option[A]): Unit = {
+      val page=fetch(after,AdmissionPage.MaxLimit)
+      facts++=page.rows
+      page.next match {
+        case Some(cursor) => read(Some(cursor))
+        case None => ()
+      }
+    }
+    read(None)
+    facts.result()
+  }
+
+  /** The caller excludes serving admission writers until its first start unit commits. Unknown and disabled
+    * accounts are both represented by absence; edges are independent of enablement. */
+  def reconcile(enabled: Set[String],edges: Set[AdmissionEdge],pieces: RetrievalUnit,heads: RetrievalUnit): Unit = {
+    def reconcileNamespace(unit: RetrievalUnit): Unit = {
+      val heldEnabled=readFacts(unit.admissionAccounts)
+      val heldEdges=readFacts(unit.admissionMemberships)
+      (heldEnabled -- enabled).foreach(unit.setAdmissionEnabled(_,false))
+      (enabled -- heldEnabled).foreach(unit.setAdmissionEnabled(_,true))
+      (heldEdges -- edges).foreach(edge => unit.setAdmissionMembership(edge.account,edge.group,false))
+      (edges -- heldEdges).foreach(edge => unit.setAdmissionMembership(edge.account,edge.group,true))
+    }
+    reconcileNamespace(pieces)
+    reconcileNamespace(heads)
   }
 
   def boundary[A](work: => A): A = try work catch {

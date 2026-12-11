@@ -516,6 +516,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       case _ => 0
     }
     settled=Some(EmbeddingLedger.Settled(identity.decision,stranded))
+    // Migration 009 drops and recreates triggers on ch_users and ch_members at every start. Its
+    // table locks last through commit and exclude serving writers (which must write those rows
+    // before their admission facts), so these READ COMMITTED pages cannot race their changes.
+    db.searchUnits.reconcileAdmission(c)
     }
     ArchiveProjection.backfill(db)
     db.transaction { c =>
