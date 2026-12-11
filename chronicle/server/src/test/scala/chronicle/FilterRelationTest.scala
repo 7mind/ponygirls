@@ -611,7 +611,7 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     answers(s,d,alpha,Set(mine,theirs),Set(mine,foreign,gone),"the groups again")
   }}}
 
-  test("FR2.R8, a wrong mark: the row of a session's published revision marked by hand, as no statement of the server marks one: the invariant's reading counts it; under a filter the session is in the statement of before and in neither relation, and the facets, the tag catalog, a lexical search for many matches and a search by meaning that ranks exactly leave it out, while a lexical search within its number of matches and the walk of the vector index, which test a row's session themselves, find it, and so does a Hybrid search by its vector leg, which is the walk or the ranking of a scope around the session, beside a word leg that lost it; under that scope and the filter the facets, the tag catalog and a lexical search for many matches are empty; without a filter every read finds it; the operator's unmarking of the rows that the reading counts changes that row alone, the reading is 0 and every read under the filter finds the session again") { archive { planted => door(planted.s) { d =>
+  test("FR2.R8, a wrong mark: the row of a session's published revision marked by hand, as no statement of the server marks one: the invariant's reading counts it; under a filter the session is in the statement of before and in neither relation, and the facets, the tag catalog, a lexical search for many matches and a search by meaning that ranks exactly leave it out, while a lexical search within its number of matches and the walk of the vector index, which test a row's session themselves, find it, and so does a Hybrid search by its vector leg, which is the walk or the ranking of a scope around the session (no word leg runs beside it: the fixture's vector leg has less than a full window); under that scope and the filter the facets, the tag catalog and a lexical search for many matches are empty; without a filter every read finds it; the operator's unmarking of the rows that the reading counts changes that row alone, the reading is 0 and every read under the filter finds the session again") { archive { planted => door(planted.s) { d =>
     val s=planted.s
     val kept=planted.session("a","kept",said("alpha","main","01-10","red"))
     planted.published("a",kept)
@@ -633,12 +633,12 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((facets(index,alpha,Set.empty),tags(index,alpha,Set.empty)),listed(index,Set(kept)),"under the filter: the facets and the tag catalog")
     // What tests a row's session itself reads no mark, and finds it.
     assertEquals((search(index,"finding",SearchMode.Lexical,alpha),search(d.search(walked._2),"",SearchMode.Semantic,alpha)),(both,both),"under the filter: a lexical search within its number of matches, and the walk")
-    // In Hybrid the candidates are the two legs' union: the vector leg by the walk finds the session whatever the word
-    // leg read.
+    // In Hybrid the candidates are the two legs' rows together, and the vector leg by the walk has the session. No word
+    // leg runs here: it starts only beside a full window of the vector leg, which this fixture does not fill.
     assertEquals(search(d.search(walked._2),"finding",SearchMode.Hybrid,alpha),both,"under the filter: hybrid, its vector leg by the walk")
     // Under a scope around the session, and the filter of its project (ruling 2 of the unit, after the review): the
     // scope's ranking by meaning asks for the scope's sessions itself and reads no mark, so a search by meaning finds
-    // the session, a Hybrid one does beside its word leg, which reads the relation, and so does a lexical search
+    // the session, a Hybrid one does by that same vector leg (again no word leg runs), and so does a lexical search
     // within its number of matches. What reads the relations has no row: the facets, the tag catalog and a lexical
     // search for many matches.
     def scoped(index: PostgresSearch,text: String,mode: SearchMode): Set[UUID] =
