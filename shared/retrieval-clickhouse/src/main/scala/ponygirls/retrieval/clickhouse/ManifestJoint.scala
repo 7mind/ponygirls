@@ -52,6 +52,8 @@ private[clickhouse] final class ManifestJointView(view: RetrievalUnit, checkOpen
     try work catch { case error: (RetrievalError | StageTooOld) => refused(error); throw error }
   }
   override def layout: RetrievalLayout = view.layout
+  override def admissionAccounts(after: Option[String],limit: Int): AdmissionPage[String] = call(view.admissionAccounts(after,limit))
+  override def admissionMemberships(after: Option[AdmissionEdge],limit: Int): AdmissionPage[AdmissionEdge] = call(view.admissionMemberships(after,limit))
   override def incarnation(id: String): Incarnation = call(view.incarnation(id))
   override def manifestHead(id: String): Option[ManifestHead] = call(view.manifestHead(id))
   override def stageStatus(token: StageToken): StageStatus = call(view.stageStatus(token))

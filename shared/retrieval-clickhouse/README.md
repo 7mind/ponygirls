@@ -49,6 +49,30 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
   query's id prefixes").
 - **Durable when the unit ends**, against a crash of the server process (the engine; power loss was not tested).
 
+### Admission readback
+
+`admissionAccounts` lists enabled accounts; `admissionMemberships` lists stored edges, even for
+accounts that are disabled. Direct and Manifest reads use the same rows, without binding or
+checking a layout. All pages in one reading unit see its opening snapshot (or the engine refuses
+an expired or collected snapshot); in a writing unit they also see that unit's changes.
+
+The order is ascending ASCII of the stored key after the namespace prefix: unpadded base64url
+of the account, or `base64url(account)/base64url(group)` for edges. This is not raw UTF-8 order
+or a tuple comparison of the two encoded components: `-` sorts before the edge separator.
+The cursor encodes to a strict `key > after` bound, whether or not its row still exists.
+
+A page takes one ascending engine range on `control`, with an exact kind, namespace prefix and
+exclusive bound on the `(kind, key, seq)` sort key. ClickHouse can prune earlier granules, but the
+runtime still resolves versions of keys in the remaining range before limiting the answer; the
+limit does not cap rows scanned. The range asks for one extra fact to detect continuation. Pages
+hold at most 1,024 facts and 1 MiB of decoded keys; a smaller engine answer budget can shorten
+them further. When two maximum-width range rows cannot fit, a compact snapshot query reads the
+namespace's versions and projects one fact and whether a successor exists, followed by the engine's
+floor check. It can return a short fact even when the successor would not fit. At the maximum limit
+and production budget, enumerating 10,000 accounts and 10,000 edges takes 10 range statements each
+with short keys, or 79 and 157 respectively with maximum-width keys, plus one opening statement if
+both enumerations run in the same unit.
+
 ## What it owns
 
 Rows of the service's `control` table. Every kind begins with `retrieval.`; source keys begin with the base64url form

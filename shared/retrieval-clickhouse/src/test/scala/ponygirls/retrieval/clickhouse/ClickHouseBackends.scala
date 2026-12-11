@@ -36,6 +36,11 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
   override def manifestFixture(profile: RetrievalProfile, window: Int, initial: ManifestCallerRows): ManifestFixture =
     new ClickHouseManifestFixture(db, engine, profile, window, initial)
+  override def admissionManifest(namespace: String): RetrievalStore = {
+    val index = new ClickHouseRetrieval(namespace, None, CandidatePolicy.candidatesPerLeg, None, ponygirls.retrieval.RetrievalLayout.Manifest)
+    engine.createTables(index.tables).unsafeRunSync()
+    index.units(engine)
+  }
   private var created = Set.empty[StagedTable]
   private var opened = Set.empty[String]
   /** The namespaces that indexes were opened over since the last call. */
@@ -152,6 +157,7 @@ private[clickhouse] object ClickHouseBackend {
 /** The cases of a contract suite on ClickHouse: one database of the owned server and one engine for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[clickhouse] trait OnClickHouse extends BackendSuite {
+  override protected def admissionReadback: Boolean = true
   override protected def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
   private var opened = Option.empty[(ClickHouseBackend, IO[Unit])]
   /** The suite's backend, opened by its first case. */
