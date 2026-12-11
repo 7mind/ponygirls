@@ -44,6 +44,10 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   def transaction[A](f: Connection => A): A = PostgresFailures.boundary(admitted(publicationTimeout)(transactions.transaction(f)))
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = PostgresFailures.boundary(admitted(publicationTimeout)(transactions.extendedTransaction(timeout)(f)))
   def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = PostgresFailures.boundary(admitted(deadline.timeLeft.min(publicationTimeout))(transactions.transactionWithin(deadline)(f)))
+  /** Index sweep work must leave a busy publication gate to the actors already using it. */
+  private[chronicle] def trySweepTransaction[A](f: Connection => A): Option[A] = PostgresFailures.boundary {
+    if(lane==Database.Lane.Gated) gate.tryRun(transactions.transaction(f)) else Some(transactions.transaction(f))
+  }
   /** The background admission's shared permits. */
   lazy val background: Database = new Database(config,profiles,runtime,Database.Lane.Background,gate)
   /** Long background work (PostgresMaintenance, retirements, abandoned generations): each transaction takes a publication gate
@@ -164,6 +168,13 @@ object Database {
     * connection (`staging`, PostgresMaintenance's and PassageStorage's steps). */
   private[chronicle] final class PublicationGate(val permits: Int) {
     private val semaphore=new java.util.concurrent.Semaphore(permits,true)
+    def tryRun[A](work: => A): Option[A] = {
+      // A zero-time try preserves the gate's FIFO order, unlike Semaphore.tryAcquire().
+      val acquired=try semaphore.tryAcquire(0L,java.util.concurrent.TimeUnit.NANOSECONDS) catch {
+        case _: InterruptedException => Thread.currentThread().interrupt(); throw ponygirls.runtime.RuntimeFailure("admission-interrupted")
+      }
+      if(!acquired) None else try Some(work) finally semaphore.release()
+    }
     def run[A](wait: FiniteDuration)(work: => A): A = {
       val acquired=try semaphore.tryAcquire(wait.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS) catch {
         case _: InterruptedException => Thread.currentThread().interrupt(); throw ponygirls.runtime.RuntimeFailure("admission-interrupted")

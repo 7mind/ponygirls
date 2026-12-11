@@ -1398,9 +1398,16 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
   // Index sweep fixture composition. These are the same joined units as maintenance, with a way to
   // stop after a statement or a successful port call and before the unit can commit.
   def sweep(config: Config,budget: Int)(work: (PiecesSweepContract.Store,PostgresStore,SweepProbe) => Unit): Unit =
+    sweepWith(config,budget,sameAdmission=false)(work)
+
+  def sweepSameAdmission(config: Config,budget: Int)(work: (PiecesSweepContract.Store,PostgresStore,SweepProbe) => Unit): Unit =
+    sweepWith(config,budget,sameAdmission=true)(work)
+
+  private def sweepWith(config: Config,budget: Int,sameAdmission: Boolean)(work: (PiecesSweepContract.Store,PostgresStore,SweepProbe) => Unit): Unit =
     instrumented(config,SpaceForm.Piece) { (fixture,store,probe) =>
-      // Competing maintenance replicas do not share the publication admission permit.
-      Using.resource(Database.withFactory(config,store.catalog,probe)) { sweepConnection =>
+      Using.Manager { use =>
+        // Replicas contend on SQL locks but not on the process's publication permit.
+        val sweepConnection=if(sameAdmission) fixture.sweepDatabase else use(Database.withFactory(config,store.catalog,probe))
         val log=new WorkerLog
         val db=sweepConnection.maintenance
         var observer: String => Unit = _ => ()
@@ -1425,7 +1432,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
           }
         }
         work(ports,store,new SweepProbe(probe))
-      }
+      }.get
     }
 
   final class SweepProbe private[PostgresPiecesPreparationFixture] (probe: Probe) {

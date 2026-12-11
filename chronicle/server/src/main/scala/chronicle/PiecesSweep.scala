@@ -32,15 +32,13 @@ private[chronicle] object PiecesSweep {
   /** The lane holds Chronicle's guards and has reread the selected open row. */
   def examine(a: Attempt,latest: Attempt,index: RetrievalUnit,continues: => Boolean,
     anchor: => Boolean)(settle: (Boolean,Boolean) => Unit): Result = {
-    lazy val life=index.incarnation(a.key.session.toString)
-    val detached=a.binding.indexed.exists(_.incarnation!=life)
     val last=a.number==latest.number
-    // A claimed omission can still complete on a foreign headless incarnation.
-    val omission=a.state==State.NotIndexable && a.binding.origin!=Origin.PublishedFill
-    if(last && (!detached || omission) && continues) Result.Unchanged
+    // A worker still entitled to finish must see its exact checkpoint and report any index race itself.
+    if(last && continues) Result.Unchanged
     else {
-      val stageAnchor = !detached && a.stage.nonEmpty && anchor
-      val portWork = !detached && (a.stage.nonEmpty || a.description.nonEmpty)
+      val namedLife=a.stage.map(_.incarnation).orElse(a.description.map(_.incarnation))
+      val portWork=namedLife.exists(_==index.incarnation(a.key.session.toString))
+      val stageAnchor=portWork && a.stage.nonEmpty && anchor
       if(portWork) try {
         a.stage match {
           case Some(token) => index.abandonStage(token)

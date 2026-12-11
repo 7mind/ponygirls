@@ -10,10 +10,10 @@ private[chronicle] final class PostgresPiecesSweep(db: Database,units: PostgresS
   import PostgresPiecesSweep.*
 
   def seek(after: Option[Position],through: Option[Position],limit: Int): Option[Vector[Selected]] = try {
-    Some(db.transaction { c =>
+    db.trySweepTransaction { c =>
       Sql.exec(c,"LOCK TABLE ch_pieces_preparation IN ACCESS SHARE MODE NOWAIT")
       new PostgresPiecesPreparation(c).seek(after,through,limit)
-    })
+    }
   } catch { case error if busy(error) => None }
 
   def examine(selected: Selected): Result = try units.writeSweepJoined(lockWait) { (c,index) =>
@@ -57,7 +57,7 @@ private[chronicle] final class PostgresPiecesSweep(db: Database,units: PostgresS
           }
       }
     }
-  } catch {
+  }.getOrElse(Result.Busy) catch {
     case refused: PortRefused if busy(refused.error) => Result.Busy
     case error if busy(error) => Result.Busy
   }

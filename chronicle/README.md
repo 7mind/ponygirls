@@ -3103,13 +3103,13 @@ namespaces in the tombstone's own commit without scanning the preparation journa
 Under either `search.index` setting, PostgreSQL and memory sweep the pieces preparation journal before collecting
 index work. An older checkpoint without a receipt cannot resume after a newer row is recorded. For the last row,
 the sweep requires permanent loss of authority: a missing, ended or refenced job, a missing or rewritten staged
-write, a detached index incarnation, or (for a fill) a different published generation. A claimed omission can
-still switch in a headless incarnation, so detach alone does not end it. Lease expiry does not retire a dead
-worker's attempt: its job must be reclaimed or otherwise lose authority. A newer ingest or a change to head
-metadata is not enough. An interrupted fill of a still-published generation can still resume.
+write, or (for a fill) a different published generation. A changed index incarnation does not end the latest
+checkpoint: the pending switch must be able to report the race, and an omission can still finish. Lease expiry
+does not retire a dead worker's attempt: its job must be reclaimed or otherwise lose authority. A newer ingest
+or a change to head metadata is not enough. An interrupted fill of a still-published generation can still resume.
 
-Each pass examines up to 32 open rows in key order and wraps at the end; busy Chronicle locks are tried, not waited
-on. Each retirement commits the journal change with abandonment of the stage or draft through the index port.
+Each pass examines up to 32 open rows in key order and wraps at the end. It tries Chronicle's publication permit
+and locks without waiting. Each retirement commits the journal change with abandonment of the stage or draft through the index port.
 Detached work is already queued for collection, so no abandonment call is made for it. Collection still runs if
 retirement fails. The `pieces sweep:` line reports examined, retired, removed and busy counts if work was done or
 passed over; a port refusal logs the session ID, never its content.

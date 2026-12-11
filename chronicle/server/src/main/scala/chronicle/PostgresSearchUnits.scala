@@ -106,12 +106,15 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
     }
   }
 
-  private[chronicle] def writeSweepJoined[A](lockWait: scala.concurrent.duration.FiniteDuration)(work: (Connection,RetrievalUnit) => A): A =
-    jointWrite { (c,views,_) =>
+  private[chronicle] def writeSweepJoined[A](lockWait: scala.concurrent.duration.FiniteDuration)(work: (Connection,RetrievalUnit) => A): Option[A] =
+    db.trySweepTransaction { c =>
+      c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
       import ponygirls.runtime.ServerTimeout
       Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Lock),lockWait.toMillis)
-      val (pieces,_)=views()
-      work(c,pieces)
+      jointOn(c) { (_,views,_) =>
+        val (pieces,_)=views()
+        work(c,pieces)
+      }
     }
 
   private[chronicle] def collectIndexStep(namespace: PiecesCollection.Namespace): ManifestCollection = jointWrite { (c,views,_) =>

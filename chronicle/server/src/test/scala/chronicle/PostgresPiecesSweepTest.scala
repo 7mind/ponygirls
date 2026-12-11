@@ -24,6 +24,45 @@ final class PostgresPiecesSweepTest extends PiecesSweepContract(PostgresPiecesSw
   }
   private def checkpoint(f: PiecesPreparationContract.Fixture,key: Key): Attempt = f.joined((j,_) => j.history(key).last)
 
+  for(examine <- List(false,true)) test(s"sweep ${if(examine) "examination" else "seek"} defers when preparation holds the process publication permit") {
+    PostgresPiecesPreparationFixture.sweepSameAdmission(settings,2) { (store,_,probe) =>
+      val f=store.preparation
+      val id=f.archive.ingest(Owner,request(2,None,0)).sessionId
+      val c=claim(f,settings)
+      val supplied=rows(c,1,vector)
+      val a=hold(f,c,supplied,Stop.Seal)
+      val db=f.archive.asInstanceOf[PostgresArchive].db.maintenance
+      val lane=new PostgresPiecesSweep(db,db.searchUnits)
+      val selected=lane.seek(None,None,2).get.head
+      val gate=new Gate
+      val trace=new PiecesCarryFixture.Trace(PiecesCarry.WorkingSlots)
+      trace.status=(_,work) => { gate.stop(); work() }
+      val (_,preparation)=UploadHooks.started("preparation holding the local publication permit") {
+        f.traceCarry(trace)(f.archive.publishProblems(c,supplied))
+      }
+      try {
+        gate.await()
+        val prior=probe.statements
+        val (thread,sweeping)=UploadHooks.started("sweep at the local publication gate") {
+          if(examine) Some(lane.examine(selected)) else { store.sweepOnly; None }
+        }
+        def waiting: Boolean = thread.getState==Thread.State.TIMED_WAITING && thread.getStackTrace.exists(frame =>
+          frame.getClassName==classOf[Database.PublicationGate].getName)
+        var queued=false
+        val observed=PiecesCollectionContract.observed { queued=waiting; queued || sweeping.isDone }
+        assert(observed)
+        assert(!queued,"sweep queued behind preparation at Chronicle's publication gate")
+        val result=UploadHooks.outcome(sweeping)
+        if(examine) assertEquals(result,Some(PiecesSweep.Result.Busy))
+        else assert(store.logs.exists(_.contains("busy=1")))
+        assertEquals(probe.statements,prior)
+      } finally gate.open()
+      assert(UploadHooks.outcome(preparation))
+      assert(checkpoint(f,a.key).receipt.exists(_.isInstanceOf[Receipt.Installed]))
+      assertEquals(f.archive.session(Owner,id).view.generationId,Some(a.key.candidate))
+    }
+  }
+
   for(actor <- Actor.values; sweepFirst <- List(false,true)) test(s"$actor and sweep serialize (sweep first: $sweepFirst)") {
     PostgresPiecesPreparationFixture.sweep(settings,2) { (store,db,probe) =>
       val f=store.preparation
