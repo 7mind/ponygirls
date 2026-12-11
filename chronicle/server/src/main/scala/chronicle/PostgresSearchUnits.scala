@@ -106,6 +106,17 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
     }
   }
 
+  private[chronicle] def writeSweepJoined[A](lockWait: scala.concurrent.duration.FiniteDuration)(work: (Connection,RetrievalUnit) => A): Option[A] =
+    db.trySweepTransaction { c =>
+      c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
+      import ponygirls.runtime.ServerTimeout
+      Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Lock),lockWait.toMillis)
+      jointOn(c) { (_,views,_) =>
+        val (pieces,_)=views()
+        work(c,pieces)
+      }
+    }
+
   private[chronicle] def collectIndexStep(namespace: PiecesCollection.Namespace): ManifestCollection = jointWrite { (c,views,_) =>
     // Only collectors take this namespace lock. Take it before reading the cursor so replicas cannot
     // count a replay twice. The adapter may then take a source gate; take no Chronicle lock after that.

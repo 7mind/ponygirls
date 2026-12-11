@@ -6,6 +6,8 @@ import ponygirls.retrieval.*
 
 private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends PiecesPreparationJournal.Journal {
   import PiecesPreparationJournal.*
+  import PostgresPiecesPreparation.{Open,origin}
+  import PiecesSweep.{Position,Selected}
 
   private def state(value: String): State = value match {
     case "preparing" => State.Preparing
@@ -30,12 +32,7 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
         r.getString("content_digest"),r.getInt("pair_count"),r.getString("pair_digest"),
         Option(r.getString("carry_parent_pin")).map(id => ManifestPin(expected.get.pin.version,id)))
     }
-    val origin=r.getString("binding_kind") match {
-      case "claimed" => Origin.Claimed(r.getObject("job_id",classOf[UUID]),r.getObject("run_id",classOf[UUID]),r.getLong("fence"),r.getString("staged_identity"))
-      case "published-fill" => Origin.PublishedFill
-      case _ => throw DomainError("internal","unknown pieces preparation binding kind")
-    }
-    val binding=Binding(origin,r.getString("owner"),r.getLong("target_epoch"),r.getLong("indexing_epoch"),r.getString("profile"),
+    val binding=Binding(origin(r),r.getString("owner"),r.getLong("target_epoch"),r.getLong("indexing_epoch"),r.getString("profile"),
       r.getInt("revision"),r.getObject("revision_binding",classOf[UUID]),Option(r.getObject("legacy_head",classOf[UUID])),r.getInt("piece_count"),indexed)
     val description=Option(r.getString("description_request")).map(DescriptionToken(namespace,source,indexed.get.incarnation,_))
     val stage=Option(r.getString("stage_token")).map(StageToken(namespace,source,indexed.get.incarnation,r.getString("version"),_))
@@ -53,11 +50,48 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
       StageProgress(r.getInt("appended"),r.getString("appended_digest")),r.getInt("checked"),receipt)
   }
 
-  def history(key: Key): Vector[Attempt] = {
-    val held=Sql.rows(c,"SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? ORDER BY attempt LIMIT ?",
-      key.session,key.candidate,AttemptsPerCandidate+1)(attempt(key,_)).toVector
-    Check(held.size<=AttemptsPerCandidate,"internal","unbounded pieces preparation history")
-    held
+  def latest(key: Key): Option[Attempt] = Sql.one(c,
+    "SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? ORDER BY attempt DESC LIMIT 1",
+    key.session,key.candidate)(attempt(key,_))
+
+  def history(key: Key): Vector[Attempt] = Sql.rows(c,"""WITH last AS (
+      SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? ORDER BY attempt DESC LIMIT 1)
+    SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND state<>'abandoned'
+    UNION ALL SELECT * FROM last WHERE state='abandoned' ORDER BY attempt""",
+    key.session,key.candidate,key.session,key.candidate)(attempt(key,_)).toVector
+
+  def openCount(key: Key): Int = Sql.one(c,s"SELECT count(*) FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND $Open",
+    key.session,key.candidate)(_.getInt(1)).get
+
+  def replacement(key: Key,fill: Boolean,version: String,life: Incarnation): Option[Attempt] = Sql.one(c,
+    """SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND binding_kind=? AND version=?
+      AND incarnation=? AND stage_token IS NOT NULL ORDER BY attempt DESC LIMIT 1""",
+    key.session,key.candidate,if(fill) "published-fill" else "claimed",version,life.epoch)(attempt(key,_))
+
+  def seek(after: Option[Position],through: Option[Position],limit: Int): Vector[Selected] = {
+    def bound(operator: String,p: Option[Position]): (String,List[Sql.Param]) = p match {
+      case None => ("",Nil)
+      case Some(Position(key,n)) => (s"AND (session_id,candidate,attempt)$operator(?,?,?)",List(key.session,key.candidate,n))
+    }
+    val (lower,a)=bound(">",after)
+    val (upper,b)=bound("<=",through)
+    Sql.rows(c,s"""SELECT session_id,candidate,attempt,binding_kind,job_id,run_id,fence,staged_identity
+      FROM ch_pieces_preparation WHERE $Open $lower $upper ORDER BY session_id,candidate,attempt LIMIT ?""",
+      (a++b:+limit)*)(r => Selected(Position(Key(r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID])),r.getInt(3)),origin(r))).toVector
+  }
+
+  def lockOpen(p: Position): Option[Attempt] = Sql.one(c,s"""SELECT * FROM ch_pieces_preparation
+    WHERE session_id=? AND candidate=? AND attempt=? AND $Open FOR UPDATE NOWAIT""",
+    p.key.session,p.key.candidate,p.number)(attempt(p.key,_))
+
+  def settle(a: Attempt,keepLatest: Boolean,keepStage: Boolean): Unit = {
+    val where=s"WHERE session_id=? AND candidate=? AND attempt=? AND $Open"
+    val key=a.key
+    val count=if(keepLatest || keepStage) Sql.exec(c,s"""UPDATE ch_pieces_preparation SET state='abandoned',reason=NULL,
+      description_request=NULL,stage_token=CASE WHEN ? THEN stage_token ELSE NULL END $where""",
+      keepStage,key.session,key.candidate,a.number)
+    else Sql.exec(c,s"DELETE FROM ch_pieces_preparation $where",key.session,key.candidate,a.number)
+    Check(count==1,"internal","swept pieces preparation disappeared")
   }
 
   private var fillInsert=Option.empty[Key]
@@ -68,6 +102,7 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
 
   def record(a: Attempt,replaced: Option[Attempt]): Unit = {
     if(a.binding.origin!=Origin.PublishedFill) PostgresPiecesPreparation.lockSession(c,a.key.session)
+    val previous=latest(a.key)
     val b=a.binding
     val i=b.indexed
     val head=i.flatMap(_.expected)
@@ -81,7 +116,7 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
       val updated=Sql.exec(c,"""UPDATE ch_pieces_preparation SET description_request=NULLIF(?,''),stage_token=NULLIF(?,''),
         state=?,reason=NULLIF(?,''),pairs=?,appended=?,appended_digest=?,checked=?
         WHERE session_id=? AND candidate=? AND attempt=? AND binding_kind='published-fill'
-        AND installed_pin IS NULL AND remaining_epoch IS NULL""",a.description.fold("")(_.request),a.stage.fold("")(_.id),
+        AND installed_pin IS NULL AND remaining_epoch IS NULL AND state<>'abandoned'""",a.description.fold("")(_.request),a.stage.fold("")(_.id),
         stateName(a.state),a.reason.fold("")(reasonName),a.pairs,a.appended.next,a.appended.digest,a.checked,a.key.session,a.key.candidate,a.number)
       if(updated!=1) PublicationPieces.stale()
     } else {
@@ -95,7 +130,8 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
           state=excluded.state,reason=excluded.reason,pairs=excluded.pairs,appended=excluded.appended,appended_digest=excluded.appended_digest,
           checked=excluded.checked
         WHERE ch_pieces_preparation.binding_kind=excluded.binding_kind
-          AND ch_pieces_preparation.installed_pin IS NULL AND ch_pieces_preparation.remaining_epoch IS NULL""",
+          AND ch_pieces_preparation.installed_pin IS NULL AND ch_pieces_preparation.remaining_epoch IS NULL
+          AND ch_pieces_preparation.state<>'abandoned'""",
         a.key.session,a.key.candidate,a.number,job,run,fence,b.owner,b.targetEpoch,b.indexingEpoch,b.profile,b.revision,b.revisionBinding,
         b.pointer.fold("")(_.toString),staged,b.count,i.fold(-1L)(_.incarnation.epoch),head.fold("")(_.pin.version),
         head.fold("")(_.pin.id),head.fold("")(_.metadataRevision),i.fold("")(_.form.toString),a.version.getOrElse(""),i.fold("")(_.digest),
@@ -107,6 +143,11 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
       Check(Sql.exec(c,"DELETE FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=? AND stage_token=?",
         a.key.session,a.key.candidate,old.number,old.stage.get.id)==1,"internal","replaced pieces preparation not found")
     }
+    previous.filter(old => old.number<a.number && old.state==State.Abandoned && old.stage.isEmpty).foreach { marker =>
+      Sql.exec(c,"DELETE FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=? AND state='abandoned' AND stage_token IS NULL",
+        a.key.session,a.key.candidate,marker.number)
+    }
+
   }
 
   def switched(a: Attempt,receipt: Receipt): Unit = {
@@ -128,6 +169,13 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
 }
 
 private[chronicle] object PostgresPiecesPreparation {
+  import PiecesPreparationJournal.Origin
+  private val Open="installed_pin IS NULL AND remaining_epoch IS NULL AND state<>'abandoned'"
+  private def origin(r: ResultSet): Origin = r.getString("binding_kind") match {
+      case "claimed" => Origin.Claimed(r.getObject("job_id",classOf[UUID]),r.getObject("run_id",classOf[UUID]),r.getLong("fence"),r.getString("staged_identity"))
+      case "published-fill" => Origin.PublishedFill
+      case _ => throw DomainError("internal","unknown pieces preparation binding kind")
+    }
   /** Keep lookup of the registered profile behind the reader's table prelude. Never wait here for a rebuild:
     * while blocked on its target, our chunk lock could block a start holding SHARE on the rebuild's job table. */
   def target(c: Connection,owner: String): Option[OwnerTarget] = noWait {

@@ -123,6 +123,12 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
     }
   }
 
+  /** The sweep already tried and holds the archive lock; use the same cell as the product writers. */
+  private[memory] def sweepJoined[A](work: (RetrievalUnit,MemoryPiecesPreparation) => A): A = scopedRows { (joint,scope) =>
+    val (pieces,_)=views(joint,scope)
+    work(pieces,new MemoryPiecesPreparation(joint,state.preparation))
+  }
+
   private[chronicle] def collectIndexStep(namespace: PiecesCollection.Namespace): ManifestCollection = archive.committed {
     scopedRows { (joint,scope) =>
       val (pieces,heads)=views(joint,scope)
@@ -157,7 +163,7 @@ private[chronicle] object MemorySearchUnits {
   private[memory] final class State {
     import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
     private[MemorySearchUnits] val rows=new MemoryRetrieval.Rows
-    private[MemorySearchUnits] val preparation=rows.cell(Map.empty[PiecesPreparationJournal.Key,Vector[PiecesPreparationJournal.Attempt]])
+    private[MemorySearchUnits] val preparation=rows.cell(MemoryPiecesPreparation.State.empty)
     // Derived from the archive's preferences under its lock, at entry and on preference writes. Enablement
     // and groups are admission facts, not inputs to Manifest's consent check.
     private[MemorySearchUnits] val policy=rows.cell(ManifestPolicy(OwnerPolicy(false,0L),Map.empty))

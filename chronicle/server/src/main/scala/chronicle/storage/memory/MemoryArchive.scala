@@ -1394,7 +1394,11 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected lazy val indexCollectionLogger: logstage.IzLogger = logstage.IzLogger()
   private lazy val indexCollection = new PiecesCollection(indexCollectionBudget,clock,
     ns => cats.effect.IO.blocking(ingestSearchUnits.collectIndexStep(ns)),ns => cats.effect.IO.blocking(ingestSearchUnits.collectionBacklog(ns)))
-  def collectIndex: cats.effect.IO[Unit] = indexCollection.run(indexCollectionLogger)
+  protected def indexSweepBudget: Int = PiecesSweep.attemptsPerPass
+  protected final def newIndexSweep(budget: Int): PiecesSweep = new PiecesSweep(new MemoryPiecesSweep(this),budget)
+  private lazy val defaultIndexSweep=newIndexSweep(indexSweepBudget)
+  protected def indexSweep: PiecesSweep = defaultIndexSweep
+  def collectIndex: cats.effect.IO[Unit] = PiecesSweep.beforeCollection(indexSweep.run(indexCollectionLogger),indexCollection.run(indexCollectionLogger))
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
   // later phases are PostgreSQL's own. The users, the sessions, the configured tokens and the imperative accounts are
@@ -1586,5 +1590,24 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
 
   private[memory] def piecesFillMetadata(session: UUID,revision: Int): Metadata =
     revisions.getOrElse((session,revision),throw DomainError("internal","missing published revision metadata")).metadata
+
+  private[memory] def trySweep[A](work: => A): Option[A] = {
+    if(!lock.tryLock()) None
+    else try {
+      accounts.refuseArchiveCallDuringWrite()
+      units.requireCommitted()
+      Some(work)
+    } finally lock.unlock()
+  }
+
+  private[memory] def continuesPiecesAttempt(a: PiecesPreparationJournal.Attempt): Boolean = {
+    import PiecesPreparationJournal.Origin
+    a.binding.origin match {
+      case Origin.PublishedFill => published.get(a.key.session).exists(_._1.generationId.contains(a.key.candidate))
+      case Origin.Claimed(job,run,fence,stamp) =>
+        jobs.get(job).exists(j => j.state==JobState.Running && j.claim.runId==run && j.claim.fence==fence) &&
+          publications.pieceStage(job,run).exists(st => st.point.generation==a.key.candidate && st.stamp.toString==stamp)
+    }
+  }
 
 }
