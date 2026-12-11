@@ -16,7 +16,9 @@
 -- When the preflight lists non-downgradable revisions, dry-run and apply refuse before any change unless the operator
 -- chooses to purge those sources whole (irreversible for them; another owner's sources need that owner's consent):
 --   -v purge_non_downgradable=yes -v confirm_purge_sources=<S of DOWN024.non_downgradable|R|sources=S>
--- The other choice is not to run apply and stay on S1. There is no per-revision skip.
+-- If any selected source has a live Chronicle manifest incarnation, the offline purge refuses. Purge those sessions
+-- through the running server first, then stop it and start the rollback sequence again. The other choice is not to
+-- run apply and stay on S1. There is no per-revision skip.
 -- Output: DOWN024.<key>|<value> lines (ids, counts and sizes, never content); the last one is DOWN024.result|<outcome>.
 -- Exit 0 for preflight-complete, dry-run-rolled-back, applied and already-applied; 3 for every refusal and an incomplete
 -- run (ON_ERROR_STOP).
@@ -255,10 +257,48 @@ SELECT set_config('down024.commit', 'off', false), set_config('down024.max_sourc
 BEGIN;
 \endif
 
--- The chosen purge, as the owner's Purge does it (tombstone, generations, jobs, revisions), in the first transaction.
+-- Offline purge of non-downgradable sources in the first transaction. Only the server can detach live manifests.
 \if :d_purge
 \if :d_apply
 BEGIN;
+\endif
+-- An earlier release may have no manifest relation. Check every schema, not the operator's search path.
+-- The retrieval adapter stores unpadded base64url UTF-8 keys. A draft can be live without a head.
+DO $$
+DECLARE
+  remaining text[] := ARRAY(
+    SELECT DISTINCT translate(encode(convert_to(split_part(l, '|', 1)::uuid::text, 'UTF8'), 'base64'), '+/=', '-_')
+    FROM regexp_split_to_table(current_setting('down024.rejected'), E'\n') l WHERE l <> '');
+  selected_count integer := cardinality(remaining);
+  namespaces text[] := ARRAY(
+    SELECT translate(encode(convert_to(name, 'UTF8'), 'base64'), '+/=', '-_')
+    FROM (VALUES ('chronicle-heads'), ('chronicle-pieces')) n(name));
+  lives record;
+  previous_row_security text := current_setting('row_security');
+BEGIN
+  -- A role that cannot see the whole relation must fail, not count only the rows its policy admits.
+  PERFORM set_config('row_security', 'off', true);
+  FOR lives IN
+    SELECT n.nspname, c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = 'pony_retrieval_mf_lives'
+  LOOP
+    IF lives.relkind NOT IN ('r', 'p') THEN
+      RAISE EXCEPTION 'down-024 refused: % is not an incarnation table', format('%I.%I', lives.nspname, lives.relname);
+    END IF;
+    -- Keep only unmatched keys so a source in both namespaces or in several schemas counts once.
+    EXECUTE format($read$
+      SELECT ARRAY(SELECT s.id FROM unnest($1::text[]) s(id) WHERE NOT EXISTS (
+        SELECT 1 FROM %I.%I l WHERE l.live AND l.namespace = ANY($2) AND l.source_id = s.id))
+    $read$, lives.nspname, lives.relname) INTO remaining USING remaining, namespaces;
+  END LOOP;
+  PERFORM set_config('row_security', previous_row_security, true);
+  PERFORM set_config('down024.live_sources', (selected_count - cardinality(remaining))::text, false);
+END $$;
+SELECT sources AS d_live_sources, sources > 0 AS d_has_live_sources
+FROM (SELECT current_setting('down024.live_sources')::integer AS sources) checked \gset
+\if :d_has_live_sources
+\echo DOWN024.result|refused-live-incarnations|sources=:d_live_sources
+DO $$ BEGIN RAISE EXCEPTION 'down-024 refused: purge the selected sessions with live manifest incarnations through the running Chronicle server before downgrade'; END $$;
 \endif
 CREATE TEMPORARY TABLE down024_purged ON COMMIT DROP AS
   SELECT DISTINCT split_part(l, '|', 1)::uuid AS id FROM regexp_split_to_table(current_setting('down024.rejected'), E'\n') l WHERE l <> '';

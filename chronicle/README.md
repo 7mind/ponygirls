@@ -266,7 +266,7 @@ PostgreSQL prepares the retrieval schema at startup. Its one head part and one p
 adapter's 8 MiB encoded limit, including framing and (for the part) lexical analysis; the largest field varies
 with the rest of the head. Capacity refusal leaves both stores of the revision unchanged and returns store
 unavailability, without truncating fields. Memory has no encoded-byte ceiling. Neither search door reads the
-new index yet; publication pieces, the startup directory mirror, purge and filling existing sources are separate work.
+new index yet; publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery). Filling existing sources is separate work.
 
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
@@ -2864,6 +2864,29 @@ Groups grant only direct same-group read visibility, never transitive access. Au
 
 Purge is owner-only, deletes raw/messages/index/jobs and leaves an irreversible source tombstone; a stale collector cannot recreate it. Existing receipts remain to resolve lost acknowledgements. To deliberately restore, change collector namespace and use a new request ID.
 
+On memory and PostgreSQL, the owner unit (with or without a mutation receipt) also detaches the live incarnations
+in `chronicle-pieces` and `chronicle-heads` in that commit. The memory archive’s direct purge uses the same detach.
+A live incarnation without a head is detached too; an absent or detached one is not written. Consent, admission,
+enablement and the presence of a publication do not gate erasure. A receipt replay does not run the purge again.
+The detach invalidates the old stages and install receipts without walking them; the Chronicle preparation journal
+is left intact but no longer authorizes work. Legacy maintenance deletes purged data and retires replaced
+generations as before, without writing the index. Physical reclamation by the retrieval collector is separate from
+logical detachment.
+
+PostgreSQL retains the owner mutation mutex → open upload row → source row → legacy deletions (with security-epoch
+updates) → receipt → pieces then heads order, on the same read-committed connection. The preparation journal’s
+source key-share is no-wait when it conflicts with a source lock; a purge never holds retrieval source guards while
+waiting for legacy rows. Startup checks the compatible namespace markers without taking source guards. Its
+admission reconciliation holds the directory’s locks and writes only admission facts, not source incarnations. In
+memory, the archive lock and undo scope (with account undo for an owner unit) enclose the retrieval rows unit; no
+nested commit is used. A rolled-back owner step discards its pending detach, and a refusal of either namespace
+aborts the whole joint unit.
+
+The offline PostgreSQL purge in `chronicle/scripts/down-024-epoch-layout.sql` refuses before writing if a selected
+source still has a live incarnation in either namespace. It reads `pony_retrieval_mf_lives` in every schema
+(including headless incarnations), regardless of the operator’s search path. Purge those sessions through the
+current server before following the [rollback sequence](docs/operations.md#upgrading-to-streamed-indexing-migration-026).
+
 ## Indexing and recovery
 
 On memory and PostgreSQL, every start (`serve`, `serve-standby`, and PostgreSQL `migrate`) reconciles admission in `chronicle-heads` and `chronicle-pieces` in the same first unit that installs the account directory. Each namespace ends with exactly the final enabled accounts and every group membership, including disabled accounts' edges. The start reads the index through pages of at most 1,024 facts and adds or removes only differences. An unchanged index gets no admission writes. The memory archive lock, or PostgreSQL's existing migration 009 table locks on `ch_users` and `ch_members`, exclude serving admission writers until this unit ends. Failure in the first unit leaves the directory and both namespaces unchanged; later PostgreSQL phases do not undo a committed first unit.
@@ -2899,8 +2922,8 @@ publication, installation pin and piece slot checks, and delivery. A mismatch fa
 word rule and scores apply; vectors are the components stored at the switch. Publications recorded as not
 indexable count for neither hits, facets nor tags. Rank and admitted value reads use a caller-supplied whole-index
 call deadline. The search contract exercises ranked expiry only on PostgreSQL: memory's deadline lives inside
-its in-process `rank`, which the test cannot hold. Session purge and bounded collection of abandoned drafts and
-stages are separate work.
+its in-process `rank`, which the test cannot hold. A session purge detaches the session from both
+namespaces in the tombstone's own commit. Scheduling bounded collection of abandoned drafts and stages is separate work.
 
 Bounded PostgreSQL worker lanes claim `FOR UPDATE SKIP LOCKED`, increment a fencing token, renew300s leases every30s and perform bounded requests. Under the default claim order (`indexing.claimOrder` `source-id`: owners by id, then sources by id) a claim that finds a job and cannot take it, because another lane claimed it first or another transaction holds its row, passes it and asks the same owner for its next job; it tries at most eight jobs of one owner (`ClaimOrder.maxProbes`) before it goes on to the next owner. Short of that bound a lane neither idles nor serves a later owner while an earlier owner has work that this lane's claim may take and that stays free for the whole claim. Five automatic job claims maximum for infrastructure recovery; expired last-attempt leases become visible Failed. Annotation validation has its own durable, per-window limit of five rejected responses, rather than spending one job claim for each rejection at a different window. Raw/status reads do not depend on the index. New archive heads fence unfinished older jobs with `superseded-revision`, except a job Running with a valid lease, which finishes and publishes its own revision; the head job of that source and profile waits for it, and the next claim supersedes an older job whose lease ended. A job of an older revision is never queued again (a retryable failure or large-job deferral ends it superseded), and a publication never replaces a newer revision's published generation. A server start supersedes every unfinished older job, as their leases belong to the previous process. Failed retry preserves its run UUID, accepted work and historical error/stage, advances the annotation retry epoch, and retains prior reservation rows for audit; deliberate Complete recompute and confirmed force-all owner rebuild rotate runs. Every checkpoint read/write and final publication rechecks live owner, target/profile/epoch, immutable source binding, job/run/fence and lease. Accepted annotation decisions and exact-source vector batches survive reclaim/restart; response-before-commit crashes can still repeat an uncommitted provider call. Publication, search replacement and one-shot retirement are atomic and roll back together on lease loss. Ordinary future publications preserve current-policy history; explicit accepted rebuilds may retire obsolete derived pins, never raw revisions/receipts/job IDs.
 

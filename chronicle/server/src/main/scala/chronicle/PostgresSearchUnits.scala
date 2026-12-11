@@ -67,9 +67,12 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
       work(connection,scope.readAccount(accounts.reading(connection)),pieces,heads)
     })
 
-  private[chronicle] def writeAdmission[A](work: (Connection,AccountAdmission.Pending) => A): A = AccountAdmission.boundary {
+  private[chronicle] def writeAdmission[A](work: (Connection,AccountAdmission.Pending) => A): A =
+    writeOwner((c,pending) => work(c,pending.admission))
+
+  private[chronicle] def writeOwner[A](work: (Connection,PiecesPurge.Pending) => A): A = AccountAdmission.boundary {
     jointWrite { (c,views,_) =>
-      val pending=new AccountAdmission.Pending
+      val pending=new PiecesPurge.Pending
       val answer=work(c,pending)
       pending.flush(views())
       answer

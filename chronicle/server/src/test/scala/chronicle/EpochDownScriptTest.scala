@@ -5,6 +5,9 @@ import io.circe.Json
 import java.nio.file.{Files,Path}
 import java.sql.{Connection,DriverManager}
 import java.util.{Properties,UUID}
+import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.*
+import ponygirls.retrieval.postgres.RetrievalTables
 import scala.concurrent.duration.*
 
 /** The S1 down-script scripts/down-024-epoch-layout.sql, run as the operator runs it (psql -f), on copies of one fresh
@@ -12,7 +15,7 @@ import scala.concurrent.duration.*
 final class EpochDownScriptTest extends munit.FunSuite {
   override val munitTimeout=3.minutes
   private val script=Path.of("scripts","down-024-epoch-layout.sql")
-  private val original=Fixtures.config()
+  private val original=Fixtures.config().copy(indexingPolicy=IndexingPolicy(defaultEnabled=true,allowOptIn=true,allowOptOut=true))
   private def url(database: String): String = original.jdbcUrl.take(original.jdbcUrl.lastIndexOf('/')+1)+database
   private val maintenance=original.jdbcUrl.drop(original.jdbcUrl.lastIndexOf('/')+1)
   private def connected[A](database: String)(f: Connection => A): A = {
@@ -29,8 +32,15 @@ final class EpochDownScriptTest extends munit.FunSuite {
       val created="down024_"+UUID.randomUUID().toString.replace("-","")
       admin(maintenance,s"CREATE DATABASE $created"); name=Some(created)
       admin(created,"CREATE EXTENSION vector","CREATE EXTENSION pg_trgm")
-      val config=original.copy(jdbcUrl=url(created)); val db=new Database(config,IndexProfileCatalog.current(config))
-      try db.initialize() finally db.close()
+      withDatabase(created) { (config,db) =>
+        // A space registered before vector forms existed is piece-form and can be downgraded.
+        val space=EmbeddingSpaceDescriptor.from(config.embedding)
+        db.transaction { c =>
+          Sql.exec(c,"CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY,descriptor jsonb NOT NULL)")
+          Sql.exec(c,"INSERT INTO ch_embedding_spaces VALUES(?,?::jsonb)",space.id,space.json.noSpaces)
+        }
+        db.initialize()
+      }
     }
     override def afterAll(): Unit = name.foreach(created => admin(maintenance,s"DROP DATABASE $created WITH (FORCE)"))
   }
@@ -40,19 +50,28 @@ final class EpochDownScriptTest extends munit.FunSuite {
     admin(maintenance,s"CREATE DATABASE $name TEMPLATE ${fresh()}")
     try body(name) finally admin(maintenance,s"DROP DATABASE $name WITH (FORCE)")
   }
+  private def withDatabase[A](database: String)(f: (Config,Database) => A): A = {
+    val config=original.copy(jdbcUrl=url(database)); val db=new Database(config,IndexProfileCatalog.current(config))
+    try f(config,db) finally db.close()
+  }
   /** The current binary on the database: its start-up, an Epochs archive and a Legacy one; closed afterwards, so the
     * script sees no other client, and followed by the S2 down-script, which the operator runs before this one. */
-  private def binary[A](database: String)(f: (PostgresArchive,PostgresArchive) => A): A = {
-    val config=original.copy(jdbcUrl=url(database)); val db=new Database(config,IndexProfileCatalog.current(config))
-    try { db.initialize(); f(new PostgresArchive(db,config,RevisionLayoutPolicy.Epochs),new PostgresArchive(db,config,RevisionLayoutPolicy.Legacy)) } finally { db.close(); uploadsDown(database) }
-  }
-  private def uploadsDown(database: String): Unit = {
+  private def binary[A](database: String)(f: (PostgresArchive,PostgresArchive) => A): A = try {
+    withDatabase(database) { (config,db) =>
+      db.initialize()
+      f(new PostgresArchive(db,config,RevisionLayoutPolicy.Epochs),new PostgresArchive(db,config,RevisionLayoutPolicy.Legacy))
+    }
+  } finally uploadsDown(database)
+
+  private def uploadsDown(database: String): Unit = confirmedDown(database,"down-025-uploads.sql","DOWN025")
+  private def stagedDown(database: String): Unit = confirmedDown(database,"down-026-staged-generations.sql","DOWN026")
+  private def confirmedDown(database: String,file: String,label: String): Unit = {
     def down(variables: (String,String)*): List[String] = {
-      val ran=psql(database,Path.of("scripts","down-025-uploads.sql"),variables*)
+      val ran=psql(database,Path.of("scripts",file),variables*)
       assertEquals(ran.exit,0,ran.out+ran.err); ran.out.linesIterator.toList
     }
-    val plan=down().collectFirst { case line if line.startsWith("DOWN025.plan|") => line.stripPrefix("DOWN025.plan|") }.get
-    assertEquals(down("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->plan).last,"DOWN025.result|applied")
+    val plan=down().collectFirst { case line if line.startsWith(s"$label.plan|") => line.stripPrefix(s"$label.plan|") }.get
+    assertEquals(down("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->plan).last,s"$label.result|applied")
   }
 
   private final case class Ran(exit: Int,lines: List[String],err: String) {
@@ -169,11 +188,7 @@ final class EpochDownScriptTest extends munit.FunSuite {
     assertEquals(binary(database)((epochs,_) => reads(epochs,"a",epochSession)++reads(epochs,"a",tinySession)),before)
   }}
 
-  test("a revision above the jsonb cap (its raw path): listed, every change refused before it starts until the purge of its source is chosen with its count; then exactly that source is purged and the rest converted") { copy { database =>
-    val (kept,purged)=binary(database) { (epochs,_) =>
-      def session(text: String): UUID = epochs.ingest("a",request(SourceIdentity(UUID.randomUUID().toString,"native",SourceFormat.Pi,"session",None),0,List("u1"->text))).sessionId
-      (session("kept"),session("purged"))
-    }
+  private def tooLarge(database: String,purged: UUID): Unit = {
     // Revision 2 of `purged`: its first revision's rows in an epoch whose raw path alone exceeds the jsonb string cap.
     admin(database,
       s"INSERT INTO ch_epochs(id,session_id,raw_path) SELECT '00000000-0000-4000-8000-0000000000e2',session_id,repeat('p',268435456) FROM ch_epochs WHERE session_id='$purged'",
@@ -184,6 +199,18 @@ final class EpochDownScriptTest extends munit.FunSuite {
       s"""INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,last_timestamp,last_timestamp_order,message_count,lexical_version)
         SELECT session_id,2,metadata,source,completion,redacted,last_timestamp,last_timestamp_order,message_count,lexical_version FROM ch_revision_info WHERE session_id='$purged' AND revision=1""",
       s"UPDATE ch_sources SET revision=2 WHERE id='$purged'")
+  }
+
+  test("a revision above the jsonb cap (its raw path): listed, every change refused before it starts until the purge of its source is chosen with its count; then exactly that source is purged and the rest converted") { copy { database =>
+    val (kept,purged)=binary(database) { (epochs,_) =>
+      def session(text: String): UUID = epochs.ingest("a",request(SourceIdentity(UUID.randomUUID().toString,"native",SourceFormat.Pi,"session",None),0,List("u1"->text))).sessionId
+      val kept=session("kept")
+      val purged=session("purged")
+      // Preserve coverage of offline purging a source with no live index incarnation.
+      epochs.db.searchUnits.write { (_,_,heads) => heads.purgeManifest(purged.toString,heads.incarnation(purged.toString)) }
+      (kept,purged)
+    }
+    tooLarge(database,purged)
     val listed=preflight(database)
     val List(session,revision,_,exact)=(listed.values("non_downgradable").filter(_.contains('-')) match { case List(one) => one.split('|').toList; case other => fail(other.toString) }): @unchecked
     assertEquals((UUID.fromString(session),revision,exact),(purged,"2","rejected:54000"))
@@ -205,6 +232,73 @@ final class EpochDownScriptTest extends munit.FunSuite {
       assertEquals(Sql.one(c,"SELECT tombstone FROM ch_sources WHERE id=?",kept)(_.getBoolean(1)),Some(false))
       assertEquals(count("SELECT count(*) FROM ch_revisions WHERE session_id=? AND snapshot IS NOT NULL",kept),Some(1))
       assertEquals(count("SELECT count(*) FROM ch_jobs WHERE session_id=?",kept),Some(1))
+    }
+  }}
+
+  for(indexSchema <- List("public","idx")) test(s"offline purge refuses an indexed oversize source in $indexSchema; joint owner purge allows rollback") { copy { database =>
+    val separate=indexSchema!="public"
+    def servicePath(): Unit = if(separate) admin(database,s"ALTER ROLE CURRENT_USER IN DATABASE $database SET search_path TO $indexSchema, public")
+    if(separate) {
+      // Keep the migration ledger in public so startup can restore earlier down-script objects there. All
+      // index data and views are reached through the service's search path, but the operator's psql path omits idx.
+      val tables=RetrievalTables.tables - "pony_retrieval_migrations"
+      val moves=tables.toList.sorted.map(t => s"ALTER TABLE public.$t SET SCHEMA $indexSchema") ++
+        RetrievalTables.views.toList.sorted.map(v => s"ALTER VIEW public.$v SET SCHEMA $indexSchema")
+      admin(database,(s"CREATE SCHEMA $indexSchema" :: moves)*)
+      servicePath()
+    }
+    val owner="a"
+    val title="orchard"
+    def put(archive: PostgresArchive,text: String): UUID = {
+      val identity=SourceIdentity(UUID.randomUUID().toString,"native",SourceFormat.Pi,"session",None)
+      val r=request(identity,0,List("u1"->text))
+      archive.ingest(owner,r.copy(metadata=r.metadata.copy(title=text))).sessionId
+    }
+    val (kept,purged)=withDatabase(database) { (config,db) =>
+      val archive=new PostgresArchive(db,config,RevisionLayoutPolicy.Epochs)
+      (put(archive,"kept"),put(archive,title))
+    }
+    def indexed(db: Database): (Incarnation,Option[ManifestHead],List[String]) = db.searchUnits.read { (_,_,heads) =>
+      val id=purged.toString
+      val query=RetrievalQuery(SourceAdmission.Reader(owner),title,RetrievalMode.Lexical,Vector.empty,false,0,10,
+        EpochSeconds.fromInstant(java.time.Instant.EPOCH),None,Some(SourceIds.of(Set(id))))
+      (heads.incarnation(id),heads.manifestHead(id),heads.search(query,None).hits.map(_.id))
+    }
+    tooLarge(database,purged)
+    stagedDown(database)
+    uploadsDown(database)
+    val listed=preflight(database)
+    val before=census(database)
+    val held=withDatabase(database)((_,db) => indexed(db))
+    assert(held._1.live && held._2.nonEmpty)
+    assertEquals(held._3,List(purged.toString))
+    assertEquals(listed.values("non_downgradable").last,"1|sources=1")
+    val options=Seq("purge_non_downgradable"->"yes","confirm_purge_sources"->"1")
+    refused(apply(database,listed.value("plan"),options*),"refused-live-incarnations|sources=1")
+    refused(run(database,(Seq("mode"->"dry-run")++options)*),"refused-live-incarnations|sources=1")
+    assertEquals(census(database),before)
+    assertEquals(withDatabase(database)((_,db) => indexed(db)),held)
+
+    if(separate) admin(database,s"ALTER ROLE CURRENT_USER IN DATABASE $database SET search_path TO public, $indexSchema")
+    withDatabase(database)((_,db) => db.initialize())
+    servicePath()
+    withDatabase(database) { (config,db) =>
+      val auth=new Auth(db,config)
+      val actor=Identity(UserInfo(owner,owner,List(Scope.Read)),true,"")
+      val id=UUID.randomUUID()
+      assertEquals(auth.mutate(actor,ClientEnvelope(id,Operation.Purge(purged))),Result.Mutation(MutationReceipt(id,"Purge",Some(purged))))
+      assertEquals(indexed(db),(Incarnation(held._1.epoch+1,false),None,Nil))
+    }
+    stagedDown(database)
+    uploadsDown(database)
+    val next=preflight(database)
+    assertEquals(next.value("non_downgradable"),"0|sources=0")
+    val applied=apply(database,next.value("plan"))
+    assertEquals((applied.exit,applied.last,applied.value("converted_sources")),(0,"DOWN024.result|applied","1"),applied.err)
+    downgraded(database)
+    connected(database) { c =>
+      assertEquals(Sql.one(c,"SELECT tombstone FROM ch_sources WHERE id=?",purged)(_.getBoolean(1)),Some(true))
+      assertEquals(Sql.one(c,"SELECT count(*) FROM ch_revisions WHERE session_id=? AND snapshot IS NOT NULL",kept)(_.getInt(1)),Some(1))
     }
   }}
 }

@@ -563,7 +563,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def indexingPreferences: IndexingPreferences = MemoryArchive.this.indexingPreferences
     def targeted(owner: String): Unit = { target(owner); () }
     def atomic[A](work: => A): A = undoArchive(work)
-    private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A = ingestSearchUnits.writeAdmission(work)
+    private[memory] def writeOwner[A](work: PiecesPurge.Pending => A): A = ingestSearchUnits.writeOwner(work)
     def owned: MemoryOwnerRows = MemoryArchive.this.owned
     def retryJob(owner: String,job: UUID): Unit = retryOwned(owner,job)
     def retryFailedPlan(owner: String): RetryFailedPlan = retryPlan(owner)
@@ -620,7 +620,16 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     * staged ones too, its jobs and its revisions deleted, with all that hangs on them (accepted work and references,
     * the annotation ledger, partial answers, retirements). The revisions' stored content stays for `deletePurged`. The
     * tombstone and each deleted revision and generation advance the security epoch. */
-  def purge(id: UUID): Unit = atomic(purgeSource(id))
+  def purge(id: UUID): Unit = AccountAdmission.boundary {
+    committed {
+      undoArchive {
+        ingestSearchUnits.writeOwner { pending =>
+          purgeSource(id)
+          pending.purge(id)
+        }
+      }
+    }
+  }
   private def purgeSource(id: UUID): Unit = {
     val ((owner,key),source)=sources.find(_._2.id==id).getOrElse(throw new NoSuchElementException("no such source"))
     // First the source's live upload, as the owner's purge does (Auth, Operation.Purge): it ends Aborted, `purged`.

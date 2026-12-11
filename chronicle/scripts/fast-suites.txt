@@ -78,6 +78,7 @@ chronicle.PublicationDummyTest
 chronicle.MemoryPublicationPiecesTest
 chronicle.MemoryPiecesPreparationTest
 chronicle.MemoryPiecesCarryTest
+chronicle.MemoryPiecesPurgeTest
 chronicle.PublishedDecisionDummyTest
 chronicle.RawStoreDummyTest
 chronicle.ReadBudgetTest

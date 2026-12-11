@@ -150,7 +150,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   /** The unit of one owner's mutations ([[OwnerUnit]]): the account unit with the owner's part, over the archive's
     * rows of receipts, groups and invitations and its operations on the owner's jobs and sources. Every member asks
     * first whether the unit has ended, as the account unit's do. */
-  private final class Owning(owner: String,pending: AccountAdmission.Pending) extends Writing(() => (),pending.add) with OwnerUnit {
+  private final class Owning(owner: String,pending: PiecesPurge.Pending) extends Writing(() => (),pending.add) with OwnerUnit {
     private def owned: MemoryOwnerRows = { live(); archive.owned }
     def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted = owned.receipt(owner,request) match {
       case Some(stored) => OwnerMutations.bound(stored.digest,digest); Receipted(stored.answered,true,stored.token)
@@ -230,7 +230,10 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult = { live(); archive.massRetry(owner,request,targetProfile,selectionHash,confirm) }
     def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = { live(); archive.reindex(owner,request,targetProfile,selectionHash,confirm) }
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = { live(); archive.profileSwitch(owner,request) }
-    def purge(source: UUID): Boolean = { live(); archive.purge(owner,source) }
+    def purge(source: UUID): Boolean = {
+      live()
+      archive.purge(owner,source) && { pending.purge(source); true }
+    }
   }
   /** The account library saves its rows inside the same archive unit. */
   private def keeping[A](work: => A): A = archive.atomic(rows.unit(work))
@@ -241,8 +244,8 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       if(view.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept))
       answer
     } finally view.end()
-  private def serving[A](work: AccountAdmission.Pending => A): A = AccountAdmission.boundary {
-    writing(keeping(archive.writeAdmission(work)))
+  private def serving[A](work: PiecesPurge.Pending => A): A = AccountAdmission.boundary {
+    writing(keeping(archive.writeOwner(work)))
   }
   def write[A](work: AccountUnit => A): A = serving(pending => complete(new Writing(() => (),pending.add))(work))
   /** Open the joined scope inside both undo scopes, and check/close the account view before the joined scope exits. */
@@ -318,7 +321,7 @@ object MemoryAccountUnits {
     def users: mutable.LinkedHashMap[String,User]
     /** A write unit over the archive's state; a throw restores the state at its entry. */
     def atomic[A](work: => A): A
-    private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A
+    private[memory] def writeOwner[A](work: PiecesPurge.Pending => A): A
     /** A change of the security epoch's list took effect. */
     def secured(): Unit
     def indexingPreferences: IndexingPreferences

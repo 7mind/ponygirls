@@ -99,10 +99,10 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       }
     }
 
-  /** Called under the account unit's existing archive lock and both undo scopes. No policy refresh is
-    * needed: the only index operations are admission facts, and the next seam read refreshes consent. */
-  private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A = scopedRows { (joint,scope) =>
-    val pending=new AccountAdmission.Pending
+  /** The caller holds the archive lock and undo scope (also the account undo for owner units).
+    * Neither admission changes nor detachment consult consent, so no policy refresh is needed. */
+  private[memory] def writeOwner[A](work: PiecesPurge.Pending => A): A = scopedRows { (joint,scope) =>
+    val pending=new PiecesPurge.Pending
     val answer=work(pending)
     pending.flush(views(joint,scope))
     answer
