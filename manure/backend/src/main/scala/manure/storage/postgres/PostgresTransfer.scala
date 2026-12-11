@@ -18,6 +18,7 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
     val fence = None
     def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = run.transaction { c =>
       if stored && kind == TransferKind.Root then TransferPage(Vector.empty,None)
+      else if stored && kind == TransferKind.Extras then PostgresPayloadExport.extras(c,after)
       else PostgresTransfer.page(c,kind,after)
     }
     def artifact(id: String): IO[Artifact] = run.transaction { c =>
@@ -26,7 +27,9 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
         .headOption.getOrElse(throw TransferFailure.Invalid)
     }
     def tree(a: Artifact): IO[PayloadTree] = PostgresPayloadExport.tree(run,a)
-    def admission(a: Artifact,limits: Limits): IO[PayloadAdmission] = run.transaction(PostgresPayloadExport.admission(_,a,limits))
+    def admission(a: Artifact,limits: Limits,receiptCapacity: Long): IO[PayloadAdmission] =
+      run.transaction(PostgresPayloadExport.admission(_,a,limits,receiptCapacity))
+    def metadataShape(a: Artifact): IO[PayloadMetadataShape] = run.transaction(PostgresPayloadExport.metadataShape(_,a))
     def storeAdmission(limits: Limits): IO[Vector[(PayloadLimit,Long)]] = run.transaction(PostgresPayloadExport.storeAdmission(_,limits))
     def validateReceipts: IO[Unit] =
       def loop(after: Option[String]): IO[Unit] = run.transaction { c =>
@@ -103,7 +106,7 @@ private[manure] object PostgresTransfer:
   private val Shared = Accounts ++ RetrievalTables.tables + Ledger
 
   def schemaLock(c: Connection): Unit = Jdbc.exec(c,"SELECT pg_advisory_xact_lock(71393722)")
-  private[postgres] def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
+  private def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
     val id = Exact.utf8(a.id)
     if a.state == UploadState.Ready then
       val (stored,maxLength) = Jdbc.rows(c,"SELECT count(*),coalesce(max(length),0) FROM manure.receipts WHERE artifact_id=?",id) { r =>

@@ -159,8 +159,8 @@ the portable root-identity marker: changing the physical identity is still a sep
 
 #### Transfer store-backed payloads from PostgreSQL to ClickHouse
 
-Use `files: store` and `storage: clickhouse` with both database sections and no filesystem settings. An empty
-PostgreSQL store is valid. Both mixed placements are refused; MongoDB still supports only the filesystem transfer.
+Use `files: store` and `storage: clickhouse` (or `storage: mongodb`, below) with both database sections and no
+filesystem settings. An empty PostgreSQL store is valid. Both mixed placements are refused.
 The metadata inventory above still applies except there is no filesystem binding, receipt or hand-over. The transfer
 carries Ready live trees and Uploading staged trees, including explicit directories, zero-length files, unwritten
 files, sparse ranges and bytes not yet receipted. It preserves receipts; normal startup repair may truncate an
@@ -196,6 +196,74 @@ Read-back at one ClickHouse head uses the production payload decoders, hashes ea
 SHA-256, checks Ready manifest digests, and compares topology, lengths and file digests along with the metadata
 fingerprint against the frozen PostgreSQL source. Only that verified head can complete. A failed stage INSERT can
 leave unnamed physical bytes; they stay. Collection remains disabled for this placement.
+
+#### Transfer store-backed payloads from PostgreSQL to MongoDB
+
+Use `files: store`, `storage: mongodb` and the same PostgreSQL source section. The inventory, freeze and
+configured limits above apply. The MongoDB `files: store` placement additionally admits:
+
+| Limit | Where serving enforces it |
+| --- | --- |
+| Lesser of **256 MiB** and `max_file_bytes` per file, **2,304** or `max_files_per_artifact` manifest entries, and **8 MiB** or `max_request_body_bytes` of manifest UTF-8 | Request/manifest checks, `MongoPayloads.stage` and the version document |
+| At most **1,024 receipts** per artifact, reduced by the configured artifact/file-count envelope; existing receipts plus every missing slot must fit, and the declared files' slots at 256 KiB must fit the placement envelope | `MongoPayloads.stage`, `MongoStorage`'s receipt capacity at PUT, finish and repair; existing receipt length at most `chunk_bytes` |
+| **16 MiB** of projection path budget (512 bytes per path, plus twice its UTF-8 length and 80 per Unicode scalar) | `MongoPayloads.stage`; keeps room for non-path chunks and the finish receipts in the MongoDB retrieval unit |
+| **16 MiB BSON** per document; metadata page at most **25,000 documents / 100,000 index entries** including its cursor | MongoDB document bound and the runtime admission that also bounds serving writes |
+
+The `metadata extras size` admission limit is **16 MiB of encoded BSON** for one artifact's values, external
+password and editing row combined: the size of one maximum MongoDB document. One artifact's Extras and the
+transfer's cursor commit together, in one writing unit of at most five calls (the marker's read, the two optional
+inserts, one insert of the values, the cursor's write), then the runtime's fence and the commit. The transfer does
+not split one artifact's Extras.
+
+**Deployment assumption.** That unit must reach its commit within the runtime's 45 seconds and commit within the
+runtime's 10. At the ceiling the payload alone takes 8 seconds on a link of 2 MiB/s to the primary, which leaves
+37 seconds for everything else in the five calls and the fence (about 6 seconds a call). A deployment that is
+slower than that for a ceiling-sized artifact cannot commit its Extras: the unit ends without committing
+anything, PostgreSQL stays retired, and a rerun of the command retries the same unit, which succeeds only once the
+deployment meets the assumption again. The default 1 MiB and 256-key limits on values fit even with BSON framing
+and both optional documents, so this cap refuses nothing at default service limits, and at those limits the unit
+carries about 1 MiB.
+
+Declared and actual lengths, artifact bytes, manifest entries/bytes, values (key count, bytes per value, total
+bytes), edit history (count and bytes), per-artifact content grants, quota and session counts are checked against
+the target settings before reservation. Source admission reads version entries, values, edit keys and receipt keys
+in indexed pages of 1,024; the upload grid is checked against the manifest in memory. An oversized artifact's
+partition never needs an unbounded aggregate or join. In MongoDB the non-pageable deletion tail (artifact,
+values, edits, editing row and external password) must also fit 25,000 documents and 100,000 index entries;
+for store payloads, serving purges the search source and can remove receipts, grants and snapshots in earlier
+units. A later unit can thus spend its full budget on that tail. These checks complement manifest
+validation, edit and grant writers, and `init`'s quota and session checks. The neutral search chunk ceiling is
+also checked; the MongoDB placement's stricter manifest and path bounds constrain valid Manure projections first. The same read-only limit and grid
+refusals above apply. No target write or projection is used for admission.
+
+Before the durable reservation the command can leave only the runtime's own head document
+(`ponygirls_store/_id=head`, `n=0`, `layout=1`) and the ordinary empty metadata collections and indexes
+prepared at startup. No service document, payload document, payload collection or companion database exists
+from the transfer at that point. A preparation-only target is empty to both a rerun and a server's start.
+After reservation the target refuses serving and schema migration, even with a different placement. MongoDB
+is not a `collect-store` target. A majority/journal-confirmed reservation authorizes PostgreSQL retirement.
+After retirement the command prepares the companion database, copies payloads, then metadata, then verifies
+and completes. The values for an artifact's metadata page use bulk insert in the same unit as its editing row,
+password and cursor; the unit does not spend a round trip per value. Keep **both** MongoDB databases on resume
+or when backing up the completed target.
+
+A payload page is a tree header, entry, or at most **1 MiB raw**. A block commits up to four 256 KiB piece
+documents with its one cursor document (five documents and five `_id` entries, plus the runtime head write).
+A dense, aligned GiB costs 1,024 source copy range SELECTs (plus PostgreSQL's per-unit guard checks), 4,096
+piece documents in 1,024 batched inserts, and 1,024 cursor writes, head updates and commits. Per block there
+are up to six point reads on copy (including the reservation), plus a range read and four point reads on
+read-back; admission reads the source bytes once more, plus acknowledged ranges. Bytes are BSON binary,
+roughly 1 GiB sent and read back for a dense GiB, excluding framing. Holes need no piece writes; file tails
+round up to a page. An unknown page outcome leaves either all its pieces and new cursor or none of them:
+a rerun reads the owner and last committed cursor and does not replace an artifact. Normal orphan cleanup
+can reclaim detached versions after cut-over, but a failed page never leaves loose pieces or a candidate chunk
+for cleanup; the committed prefix stays attached for resume. Abandoning a failed transfer requires keeping
+or discarding the two target databases together, not deleting parts from the quarantined target.
+
+Verification uses the production MongoDB manifest, length and sparse-range decoders, checking the companion
+head and the metadata head and witness. It hashes the logical bytes of every file and stage with SHA-256,
+checks Ready manifest digests, and compares topology and metadata fingerprints against frozen PostgreSQL.
+A mismatch leaves the source retired and the target unservable; resume never silently overwrites bad bytes.
 
 `Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
 bounded offset reads and close, and remains readable after deletion.
