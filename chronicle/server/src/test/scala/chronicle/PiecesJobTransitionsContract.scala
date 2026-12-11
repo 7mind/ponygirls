@@ -135,7 +135,10 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
       val record=after.pieces.records.find(_.source==c.sessionId.toString).get
       assertNotEquals(before.pieces.records.find(_.source==record.source).map(_.head.pin),Some(record.head.pin))
       val saved=after.journal(key).last
-      assertEquals((saved.binding.job,saved.binding.run,saved.binding.fence),(c.jobId,c.runId,c.fence))
+      saved.binding.origin match {
+        case PiecesPreparationJournal.Origin.Claimed(job,run,fence,_) => assertEquals((job,run,fence),(c.jobId,c.runId,c.fence))
+        case _ => fail("expected the job to resume its claimed preparation")
+      }
       assertEquals(saved.receipt,Some(Receipt.Installed(record.head.pin)))
       assertEquals(after.heads,before.heads,"publication must not replace the independently installed head metadata")
     }

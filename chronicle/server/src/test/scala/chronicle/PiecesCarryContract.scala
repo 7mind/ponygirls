@@ -23,6 +23,7 @@ private[chronicle] object PiecesCarryFixture {
     var part: (Append,() => StageProgress) => StageProgress = (_,write) => write()
     var status: (StageToken,() => StageStatus) => StageStatus = (_,read) => read()
     var before: () => Unit = () => ()
+    var beforeDescription: () => Unit = () => ()
     var refused: () => Unit = () => ()
     var committed: () => Unit = () => ()
     var seals=0
@@ -39,6 +40,7 @@ private[chronicle] object PiecesCarryFixture {
         before()
         val answer=try real.unit { scope =>
           val index=proxy(classOf[RetrievalUnit],scope.index) { (name,args,run) => name match {
+            case "beginDescription" => beforeDescription(); run()
             case "beginStage" => begins+=args(0).asInstanceOf[StageSpec]; run()
             case "stageStatus" => status(args(0).asInstanceOf[StageToken],() => run().asInstanceOf[StageStatus])
             case "manifestPieces" => sample(args(2).asInstanceOf[Int],args(3).asInstanceOf[Int],() => run().asInstanceOf[Vector[ManifestPiece]])

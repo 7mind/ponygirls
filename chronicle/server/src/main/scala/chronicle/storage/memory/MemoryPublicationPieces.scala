@@ -3,10 +3,9 @@ package chronicle.storage.memory
 import chronicle.*
 import java.util.UUID
 
-/** Under the archive lock. A page copies only its own rows; seeking into the existing published linked list costs
-  * O(first). Staged tag pages stream the logical sequence (one scan per page, at most limit + 1 keys retained), since memory
-  * does not maintain a staged tag index. Parent tags contribute keys even when removed. Published tag pages scan
-  * the existing tag index with the same bounded accumulator. */
+/** Under the archive lock. Published pieces and generated tags have indexed seeks. Staged tag pages stream the
+  * logical sequence (one scan per page, at most limit + 1 keys retained), since memory does not maintain a staged
+  * tag index. Parent tags contribute keys even when removed. */
 private[memory] final class MemoryPublicationPieces(publications: MemoryPublications,archive: MemoryPublications.Archive) extends PublicationPieces {
   import PublicationPieces.*
   import MemoryPublicationPieces.*
@@ -26,11 +25,15 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
           val pin=current(p.lineage); pin.copy(version=pin.version+1)
         }
         (Snapshot(publications,Identity(point.generation,claim.revision,Some(lineage)),claim.profile,parent,counts.pieces,published.map(_.generation),Some(point)),Some(stage))
-      case Target.Published(_,generation) =>
-        val p=current(published.filter(p => p.generation==generation && !p.retired && p.current))
-        val version=current(publications.pieceVersion(generation))
-        (Snapshot(publications,identity(p),p.profile,None,version.pieces,Some(generation),None),None)
+      case Target.Published(_,generation) => (publishedState(published,generation),None)
+      case Target.Fill(_,generation) => (publishedState(published,generation),None)
     }
+  }
+  private def publishedState(value: Option[MemoryPublications.Published],generation: UUID): Snapshot = {
+    val p=current(value.filter(p => p.generation==generation && !p.retired && p.current))
+    val version=current(publications.pieceVersion(generation))
+    val identity=Identity(generation,p.revision,Some(SessionProjection.LineagePin(version.lineage,version.version)))
+    Snapshot(publications,identity,p.profile,None,version.pieces,Some(generation),None)
   }
   private def checked(plan: Plan): (Snapshot,Option[publications.PieceStage]) = {
     val found=state(plan.target)
@@ -42,6 +45,11 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
   def recheck(plan: Plan): Unit = { checked(plan); () }
   def plan(target: Target): Plan = {
     val (snapshot,staged)=state(target)
+    if(target.isInstanceOf[Target.Fill]) {
+      if(content(snapshot.publication.generation).chunkSlots.size!=snapshot.count) throw new NotDense
+      return Plan(target,snapshot.publication,None,snapshot.count,
+        cover(snapshot.count,Iterator.single((0L,snapshot.count.toLong))),Basis(snapshot.pointer,None),snapshot)
+    }
     val parent=snapshot.parent.orElse {
       snapshot.publication.lineage.filter(_ => staged.isEmpty).filter(_.version>0).map { pin =>
         // The lineage is linear. Memory keeps the publisher's job with every version.
@@ -73,8 +81,7 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
   private def content(generation: UUID): MemoryPublication = current(archive.content(generation))
   private def rows(plan: Plan,stage: Option[publications.PieceStage],first: Int,end: Int,selection: Selection): Iterator[Row] = {
     val published=stage.fold(Some(plan.publication.generation))(_ => plan.parent.map(_.generation))
-    // Stream forward once within a page; do not seek the linked list again for each inherited run.
-    lazy val chunks=published.iterator.flatMap(id => content(id).chunks.drop(first).iterator)
+    lazy val chunks=published.iterator.flatMap(id => content(id).chunkSlots.slice(first,end).iterator)
     var at=first
     windows(plan,first,end,selection).flatMap { range =>
       stage match {
@@ -124,7 +131,12 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
       }
     }
     stage match {
-      case None => counted(plan.publication.lineage.get).foreach(offer(_,true))
+      case None =>
+        val keys=publications.tagCounts.get(plan.publication.lineage.get.id).iterator.flatMap { tags =>
+          after.fold(tags.keysIterator)(key => tags.keysIteratorFrom(key).dropWhile(_==key))
+        }
+        val bounded=if(limit==Int.MaxValue) keys else keys.take(limit+1)
+        return tagPage(bounded.map(_ -> true).toVector,limit)
       case Some(_) =>
         plan.parent.iterator.flatMap(_.lineage).flatMap(counted).foreach(offer(_,false))
         rows(plan,stage,0,plan.count,Selection.Whole).flatMap(_.chunk.tags).foreach(offer(_,true))

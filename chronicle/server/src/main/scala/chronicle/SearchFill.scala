@@ -142,7 +142,7 @@ private[chronicle] object SearchFill {
   private val RepairLockTimeout = 100.millis
   private val PageSize = 128
   private val ProgressEvery = 1000
-  private val ChronicleVersion = 47
+  private val ChronicleVersion = 48
   // Includes marker 6 from ArchiveProjection.backfill and marker 36 from PostgresLifecycle.wordLists.
   private val RequiredChronicle = Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to ChronicleVersion)
   private val RetrievalVersions = ponygirls.retrieval.postgres.PostgresRetrieval.migrationVersions.toSet

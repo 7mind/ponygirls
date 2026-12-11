@@ -1185,4 +1185,8 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
     db.profiles.resolve(OwnerTargets.read(c,owner,true).profile)
     Jobs.retry(c,owner,id,db.indexingDefaultEnabled)
   }
+  protected def piecesFillLane(lane: PiecesFill.Lane): PiecesFill.Lane = lane
+  private[chronicle] def fillPieces(session: UUID,countLimit: Int): PiecesFill.Outcome =
+    PiecesFill.run(session,piecesFillLane(new PostgresPiecesFill(db,session)),countLimit)
+
 }

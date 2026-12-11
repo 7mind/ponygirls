@@ -194,11 +194,11 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     * published generation without an entry is found by no search. */
   private[chronicle] val entries=mutable.Map.empty[UUID,UUID]
   /** A lineage's pieces per tag at its latest version. */
-  private[chronicle] val tagCounts=mutable.Map.empty[UUID,Map[String,Long]]
+  private[chronicle] val tagCounts=mutable.Map.empty[UUID,scala.collection.immutable.TreeMap[String,Long]]
   private def counts(pieces: Iterable[IndexedChunk]): Map[String,Long] = pieces.toList.flatMap(_.chunk.tags.distinct).groupMapReduce(identity)(_ => 1L)(_+_)
   def searchable(chunk: UUID): Boolean = entries.contains(chunk)
   /** The generated tags of a published generation (GenerationRows.tags): its lineage's tags that a piece carries. */
-  def generatedTags(generation: UUID): List[String] = versions.get(generation).toList.flatMap(version => tagCounts.getOrElse(version.lineage,Map.empty).keys)
+  def generatedTags(generation: UUID): List[String] = versions.get(generation).toList.flatMap(version => tagCounts.get(version.lineage).toList.flatMap(_.keys))
   /** The search entries a retirement of a source is to remove (PassageStorage.retire, retireRange): those of its
     * generations `origins` that are no piece in `kept`, the pieces its published generation holds. */
   private[chronicle] def superseded(origins: Set[UUID],kept: Set[UUID]): Set[UUID] = entries.collect { case (chunk,origin) if origins(origin) && !kept(chunk) => chunk }.toSet
@@ -578,7 +578,7 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
         if(!archive.switch(claim,generation,rows)) throw new PiecesSwitch.Refused
         versions(generation)=Version(claim.sessionId,claim.jobId,claim.runId,parent.fold(generation)(_.lineage),parent.fold(0)(_.version+1),parent.fold(0)(_.cut.window),staging.cut,rows.chunks.size)
         // A lineage's counts at its latest version: the tags of the pieces that version holds.
-        tagCounts(parent.fold(generation)(_.lineage))=counts(rows.chunks)
+        tagCounts(parent.fold(generation)(_.lineage))=scala.collection.immutable.TreeMap.from(counts(rows.chunks))(using TextOrder.codePoints)
         if(parent.isEmpty) published.foreach(previous => archive.replaced(previous.generation))
         stagings.remove(generation)
         archive.completePublication(claim)

@@ -140,4 +140,12 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
         work(c,() => views(),scope)
       }
     }
+
+  private[chronicle] def readPiecesFill[A](work: (Connection,PostgresPublicationPieces,RetrievalReads) => A): A = db.transaction { c =>
+    c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+    val reader=new PostgresPublicationPieces(c)
+    reader.lockTables()
+    // This maintenance read delivers no indexed content. The write units recheck authority under their own locks.
+    SearchUnitsViews.scoped(scope => work(c,reader,scope.reads(pieces.reads(c))))
+  }
 }

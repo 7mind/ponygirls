@@ -1530,4 +1530,36 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = locked {
     requireStarted(); accounts.imperativeSealedByAnotherKey(keyId)
   }
+  protected def piecesFillLane(lane: PiecesFill.Lane): PiecesFill.Lane = lane
+  private[chronicle] def fillPieces(session: UUID,countLimit: Int): PiecesFill.Outcome =
+    PiecesFill.run(session,piecesFillLane(new MemoryPiecesFill(this,session)),countLimit)
+
+  private[memory] def piecesFillPublication(session: UUID): Option[PiecesFill.Publication] = for {
+    (view,_,profile) <- published.get(session) if !removed(session)
+    generation <- view.generationId
+    source=sources.valuesIterator.find(_.id==session).getOrElse(throw DomainError("internal","published source is missing"))
+    kept=generations.getOrElse(generation,throw DomainError("internal","published generation is missing"))
+    (on,epoch)=eligibility(source.owner)
+    ownerTarget=Option.when(enabled(source.owner))(targets.getOrElse(source.owner,throw DomainError("internal","missing owner target profile")))
+  } yield PiecesFill.Publication(source.owner,generation,view.revision,revisionIdentities.get((session,view.revision)),profile,
+    !retired(generation) && kept.format.contains(PassageFormat.ContextAwareProblems) && kept.problems.isDefined,
+    ownerTarget,ChronicleIndexing.Eligibility(on,epoch))
+
+  /** The per-call entrance already knows the immutable owner; seek the same source by its stored identity. */
+  private[memory] def piecesFillPublication(session: UUID,owner: String): Option[PiecesFill.Publication] = for {
+    (view,request,profile) <- published.get(session) if !removed(session)
+    generation <- view.generationId
+    source=sources.get((owner,key(request))).filter(_.id==session).getOrElse(throw DomainError("internal","published source is missing"))
+    kept=generations.getOrElse(generation,throw DomainError("internal","published generation is missing"))
+    (on,epoch)=eligibility(source.owner)
+    ownerTarget=Option.when(enabled(source.owner))(targets.getOrElse(source.owner,throw DomainError("internal","missing owner target profile")))
+  } yield PiecesFill.Publication(source.owner,generation,view.revision,revisionIdentities.get((session,view.revision)),profile,
+    !retired(generation) && kept.format.contains(PassageFormat.ContextAwareProblems) && kept.problems.isDefined,
+    ownerTarget,ChronicleIndexing.Eligibility(on,epoch))
+
+  private[memory] def piecesFillCatalog: IndexProfileCatalog = catalog
+  private[memory] def piecesFillRegisteredSpace(profile: String): Option[String] = registeredSpace(profile)
+  private[memory] def piecesFillMetadata(session: UUID,revision: Int): Metadata =
+    revisions.getOrElse((session,revision),throw DomainError("internal","missing published revision metadata")).metadata
+
 }
