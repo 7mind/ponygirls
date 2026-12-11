@@ -23,7 +23,7 @@ function fixture() {
   return { tool, seen, call: (params, signal) => tool.execute('call', params, signal, undefined, ctx) };
 }
 
-test('a query with nothing chosen: the project, no dates, no mode, three hits a source, every source', () => {
+test('a query with nothing chosen: the project, no dates, no mode, the default number of hits a source, every source', () => {
   assert.deepEqual(queryOf({ query: 'gateway' }, sources), { query: 'gateway', sources: null, scope: 'project', after: null, before: null, mode: null, limit: DEFAULT_LIMIT });
   // A null is an argument left out.
   assert.deepEqual(queryOf({ query: 'gateway', sources: null, scope: null, after: null, before: null, mode: null, limit: null }, sources), queryOf({ query: 'gateway' }, sources));
@@ -66,7 +66,7 @@ test('a call asks each source through executeTool with its own signal, and answe
   assert.equal(result.isError, undefined, 'a call is no error');
 });
 
-test('the tool is declared to the model only, reads only, and names the tools a call may reach', () => {
+test('the tool is named recall, reads only, and names the tools a call may reach', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]) });
   assert.equal(tool.name, 'recall');
   assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });

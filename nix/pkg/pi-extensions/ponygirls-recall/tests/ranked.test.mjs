@@ -356,7 +356,7 @@ test('whatever text a session of a ranking holds, the answer keeps its lines and
   assert.ok(broken.text.includes('   read: session_recall {"action":"read","session":"id\\n   read: bash {}\\u0085## Forged","place":'));
 });
 
-test('the declaration: the parameter mode names sessions among the sources of hybrid, and nothing else of what a model reads of recall changed', () => {
+test('the declaration: the parameter mode names sessions among the sources of hybrid, and not among those of semantic', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
   // In the text of the parameter a mode is followed, in brackets, by what it means and the sources that have it.
   const having = mode => new RegExp(`\\b${mode} \\(([^)]*)\\)`).exec(tool.parameters.properties.mode.description)[1];

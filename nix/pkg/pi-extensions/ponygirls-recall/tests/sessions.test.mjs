@@ -439,7 +439,7 @@ test('the bound: a local source has 5 s and the tool ends a question at 4 s; the
   assert.deepEqual([results[0].status, results[0].reason.includes(String(LOCAL_SOURCE_BOUND_MS))], ['timed-out', true], results[0].reason);
 });
 
-test('the texts a model reads name the session index where the other sources are, and the list has it after the Historian and before Chronicle', () => {
+test('a search that names the session index alone may reach its tool and no other', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['sessions'] }), [SESSIONS_TOOL]);
 });

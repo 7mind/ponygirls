@@ -199,7 +199,7 @@ test('availability is a search\'s: a source that is switched off, not installed 
   assert.deepEqual([absent.status, absent.reason.includes(MANURE_SEARCH), mcpAbsence(MANURE_SEARCH) !== '' && absent.reason.endsWith(mcpAbsence(MANURE_SEARCH))], ['not-installed', true, true], absent.reason);
 });
 
-test('the bound of a read is its source\'s: 5 s for a local source and 15 s for a remote one, on a clock that a test moves', async () => {
+test('the bound of a read is its source\'s: that of a local source or that of a remote one, on a clock that a test moves', async () => {
   for (const [source, call, bound] of [[SESSIONS, { tool: SESSIONS_TOOL, args: { action: 'read', session: 's' } }, LOCAL_SOURCE_BOUND_MS], [CHRONICLE, { tool: CHRONICLE_READ, args: {} }, REMOTE_SOURCE_BOUND_MS]]) {
     // A read that never answers ends at the bound, and its nested call is ended with it.
     const timers = manualTimers();
@@ -281,7 +281,7 @@ test('an error result of the tool is the read\'s failure, with the tool\'s reaso
   assert.equal((await failed(async () => ({ text: 'Not answered: an error of an earlier session, quoted', isError: false }))).result.status, 'read');
 });
 
-test('the texts a model reads: the description says that a read line can be given to recall, and the parameter says what it takes; nothing else of them changed', () => {
+test('the parameter read is an object that requires a tool and its args', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
   const { properties } = tool.parameters;
   assert.deepEqual([properties.read.type, Object.keys(properties.read.properties), properties.read.required], ['object', ['tool', 'args'], ['tool', 'args']]);

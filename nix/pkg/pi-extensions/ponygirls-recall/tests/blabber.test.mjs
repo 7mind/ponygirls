@@ -85,7 +85,7 @@ test('modes: the adapter asks for a mode only where the registered tool lists it
   }
 });
 
-test('no hit has a read line: the tool\'s read takes no room, so a call of it could show another room than the hit\'s; the hit names its room and says so', () => {
+test('no hit has a read line: the tool\'s read takes no room, so a call of it could show another room than the hit\'s; the hit names its room', () => {
   const reading = BLABBER.read(recorded('lexical'), SOURCE_QUERY);
   assert.equal(reading.kind, 'hits');
   assert.equal(reading.hits.length, 3);
@@ -128,7 +128,7 @@ test('an answer in another form than the adapter reads fails the source and show
     { kind: 'failed', reason: 'unavailable: this session is not attached to room deploy-sync yet, so nothing was sent' });
 });
 
-test('the texts a model reads name Blabber where the other sources are, and say what is true of it', () => {
+test('a search that names Blabber alone may reach its tool and no other', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: [BLABBER.id] }), [BLABBER_TOOL]);
 });
