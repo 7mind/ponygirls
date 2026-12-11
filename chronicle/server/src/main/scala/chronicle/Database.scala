@@ -199,6 +199,7 @@ object PostgresArchive {
     * P0 takes it exclusively, before anything else, so it waits only for staging transactions of the job's earlier attempts
     * (the attempt's own start after it; a later attempt exists only once this claim is stale). */
   def stagingLock(claim: Claim): String = s"staging:${claim.jobId}"
+  private[chronicle] def stagingLock(job: UUID): String = s"staging:$job"
 }
 /** One claimed attempt as the PostgreSQL archive keeps it with its claim (restart-robustness spec §4): the first search-row
   * range of the statement its job's last transient failure stopped in (`transient_range`), the range it stops in itself,

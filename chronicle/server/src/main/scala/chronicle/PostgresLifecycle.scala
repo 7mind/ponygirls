@@ -461,6 +461,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"060_pieces_preparation.sql")
     migrate(c,"061_pieces_switch.sql")
     migrate(c,"062_pieces_carry.sql")
+    migrate(c,PostgresLifecycle.piecesFillMigration)
     migrate(c,PostgresLifecycle.searchFillSchema._1)
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
@@ -566,10 +567,11 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = db.transaction(Database.imperativeAccountsSealedByAnotherKey(_,keyId))
 }
 object PostgresLifecycle {
+  private val piecesFillMigration="063_pieces_fill.sql"
   // The final registered migration and all markers a completed start leaves, including those from
   // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
   private[chronicle] val searchFillSchema = {
-    val latest="063_pieces_fill.sql"
+    val latest="064_pieces_sweep.sql"
     val version=latest.takeWhile(_!='_').toInt
     (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 44) ++ (60 to version))
   }

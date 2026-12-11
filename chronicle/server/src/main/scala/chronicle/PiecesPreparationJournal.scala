@@ -4,8 +4,7 @@ import java.util.UUID
 import ponygirls.retrieval.*
 
 private[chronicle] object PiecesPreparationJournal {
-  // A confirmed same-version replacement compacts its predecessor. Never discard an independent draft or
-  // open (possibly sealed) stage to make room. K4g can reclaim ended ones later.
+  // Receipts and retired replacement anchors do not take a place in the open history.
   val AttemptsPerCandidate=16
   enum State { case Preparing, Sealed, NotIndexable, Abandoned }
   enum Reason { case Count, Piece, Vector, Profile }
@@ -44,6 +43,8 @@ private[chronicle] object PiecesPreparationJournal {
     }
     def version: Option[String] = binding.indexed.map(i => s"${key.candidate}.${i.digest}")
     def request: String = s"chronicle-pieces/${key.candidate}/$number"
+    def open: Boolean = receipt.isEmpty && state!=State.Abandoned
+    def retired(keepStage: Boolean): Attempt = copy(state=State.Abandoned,reason=None,description=None,stage=stage.filter(_ => keepStage))
     def notIndexable(reason: Reason): Attempt = copy(state=State.NotIndexable,reason=Some(reason))
   }
   def pending(key: Key,number: Int,binding: Binding): Attempt =
@@ -51,7 +52,11 @@ private[chronicle] object PiecesPreparationJournal {
 
   /** A caller view of the same unit as the pieces index. Only the owner of the recorded authority may append/update this history. */
   trait Journal {
+    /** Non-inert rows and the latest row (even if inert) for the switch, carry and fill. */
     def history(key: Key): Vector[Attempt]
+    def latest(key: Key): Option[Attempt]
+    def openCount(key: Key): Int
+    def replacement(key: Key,fill: Boolean,version: String,life: Incarnation): Option[Attempt]
     /** Before acquiring index write guards for an attempt that will need a new checkpoint row. */
     def beforeNewFill(key: Key): Unit = ()
     def record(attempt: Attempt,replaced: Option[Attempt]): Unit
