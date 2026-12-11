@@ -458,6 +458,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"045_pieces_preparation.sql")
     migrate(c,"046_pieces_switch.sql")
     migrate(c,"047_pieces_carry.sql")
+    migrate(c,"048_pieces_fill.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).

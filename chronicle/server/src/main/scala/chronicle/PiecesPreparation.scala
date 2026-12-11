@@ -41,8 +41,27 @@ private[chronicle] object PiecesPreparation {
   private final case class ReadCapacity(at: Entrance,slots: Int,error: RetrievalError) extends RuntimeException(error)
   private final case class Capacity(binding: Binding,page: Page,rows: Int,error: RetrievalError) extends RuntimeException(error)
 
+  private final case class Subject(key: Key,owner: String,metadata: api.Metadata,revision: Int,
+    read: Scope => PublicationPieces.Plan,bind: PublicationPieces.Plan => Binding,fill: Boolean)
+
   def prepare(claim: Claim,candidate: UUID,lane: Lane,countLimit: Int): Option[Attempt] = {
     val key=Key(claim.sessionId,candidate)
+    val subject=Subject(key,claim.owner,claim.snapshot.metadata,claim.revision,_.reader.plan(PublicationPieces.candidate(claim)),
+      read => claimed(claim,read.basis,read.count,None),false)
+    try Some(prepare(subject,lane,countLimit)) catch {
+      case error: DomainError if error.code=="stale-publication" => lane.requireStaging(); None
+      case error: RetrievalError => throw storageFailure(error)
+    }
+  }
+
+  def preparePublished(read: PublicationPieces.Plan,metadata: api.Metadata,binding: Binding,lane: Lane,countLimit: Int): Attempt = {
+    val key=Key(read.target.session,read.publication.generation)
+    Check(binding.origin==Origin.PublishedFill && binding.basis==read.basis && binding.count==read.count && binding.indexed.isEmpty,
+      "internal","invalid published pieces preparation binding")
+    prepare(Subject(key,binding.owner,metadata,binding.revision,_ => read,_ => binding,true),lane,countLimit)
+  }
+
+  private def prepare(subject: Subject,lane: Lane,countLimit: Int): Attempt = {
     var current=Option.empty[Continued]
     var pairLimit=WorkingRows
     var leafLimit=WorkingRows
@@ -52,36 +71,31 @@ private[chronicle] object PiecesPreparation {
     var readRetry=Option.empty[ReadCapacity]
     var writeRetry=Option.empty[Binding]
     var refused=Option.empty[Binding]
-    try {
-      while(!current.exists(_.terminal.nonEmpty)) {
-        try current=Some(lane.unit { scope => step(scope,claim,key,current,pairLimit,leafLimit,carryLimit,readRetry,writeRetry,refused,countLimit) })
-        catch {
-          // A joint refusal dooms that entire unit. Never retry a page in the failed scope.
-          case e: ReadCapacity => readRetry=Some(e)
-          case e: PiecesCarry.ProofRefusal =>
-            // A refused status dooms its joint scope. Observe the pin again only after that scope rolls back.
-            val changed=lane.unit { scope =>
-              if(!scope.authorized()) PublicationPieces.stale()
-              scope.index.incarnation(e.source)!=e.life || !scope.index.manifestHead(e.source).exists(_.pin==e.pin)
-            }
-            if(changed) PublicationPieces.stale()
-            throw e.error
-          case Capacity(binding,page,rows,error) =>
-            if(current.isEmpty && binding.indexed.exists(_.carryParent.nonEmpty)) writeRetry=Some(binding)
-            (page,rows) match {
-              case (Page.Carry,1) => throw error
-              case (Page.Carry,n) => carryLimit=n/2
-              case (_,1) => refused=Some(binding)
-              case (Page.Pairs,n) => pairLimit=n/2
-              case (Page.Leaf,n) => leafLimit=n/2
-            }
-        }
+    while(!current.exists(_.terminal.nonEmpty)) {
+      try current=Some(lane.unit { scope => step(scope,subject,current,pairLimit,leafLimit,carryLimit,readRetry,writeRetry,refused,countLimit) })
+      catch {
+        // A joint refusal dooms that entire unit. Never retry a page in the failed scope.
+        case e: ReadCapacity => readRetry=Some(e)
+        case e: PiecesCarry.ProofRefusal =>
+          // A refused status dooms its joint scope. Observe the pin again only after that scope rolls back.
+          val changed=lane.unit { scope =>
+            if(!scope.authorized()) PublicationPieces.stale()
+            scope.index.incarnation(e.source)!=e.life || !scope.index.manifestHead(e.source).exists(_.pin==e.pin)
+          }
+          if(changed) PublicationPieces.stale()
+          throw e.error
+        case Capacity(binding,page,rows,error) =>
+          if(current.isEmpty && binding.indexed.exists(_.carryParent.nonEmpty)) writeRetry=Some(binding)
+          (page,rows) match {
+            case (Page.Carry,1) => throw error
+            case (Page.Carry,n) => carryLimit=n/2
+            case (_,1) => refused=Some(binding)
+            case (Page.Pairs,n) => pairLimit=n/2
+            case (Page.Leaf,n) => leafLimit=n/2
+          }
       }
-      current.flatMap(_.terminal)
-    } catch {
-      case error: DomainError if error.code=="stale-publication" => lane.requireStaging(); None
-      case error: RetrievalError => throw storageFailure(error)
     }
+    current.get.terminal.get
   }
 
   private[chronicle] def storageFailure(error: RetrievalError): StorageFailure = {
@@ -96,8 +110,8 @@ private[chronicle] object PiecesPreparation {
     StorageFailure(kind,None,error)
   }
 
-  private def attributes(claim: Claim,key: Key): Vector[ProjectionAttribute] =
-    SessionProjection.publishedAttributes(SessionProjection.Publication(key.candidate,claim.revision,None,claim.snapshot.metadata,Nil))
+  private def attributes(subject: Subject): Vector[ProjectionAttribute] =
+    SessionProjection.publishedAttributes(SessionProjection.Publication(subject.key.candidate,subject.revision,None,subject.metadata,Nil))
       .sorted(using ProjectionAttribute.ordering)
 
   /** The reader's continuation, not a survivor, advances the underlying tag scan. A unit carries no buffered page. */
@@ -138,15 +152,15 @@ private[chronicle] object PiecesPreparation {
     }
   }
 
-  private def preflight(scope: Scope,claim: Claim,key: Key,metadata: Vector[ProjectionAttribute],previous: Option[Attempt],retry: Option[ReadCapacity],writeRetry: Option[Binding],countLimit: Int): (Plan,Cursor) = {
-    val read=scope.reader.plan(PublicationPieces.candidate(claim))
+  private def preflight(scope: Scope,subject: Subject,metadata: Vector[ProjectionAttribute],previous: Option[Attempt],retry: Option[ReadCapacity],writeRetry: Option[Binding],countLimit: Int): (Plan,Cursor) = {
+    val key=subject.key
+    val read=subject.read(scope)
     if(read.publication.generation!=key.candidate) PublicationPieces.stale()
-    val binding=Binding(claim.jobId,claim.runId,claim.fence,claim.owner,claim.targetEpoch,claim.indexingEpoch,
-      claim.profile,claim.revision,claim.revisionBinding.id,read.basis,read.count,None)
+    val binding=subject.bind(read)
     if(retry.exists(_.at.binding!=binding) || writeRetry.exists(_.copy(indexed=None)!=binding)) PublicationPieces.stale()
     def skip(reason: Reason)=(Plan(read,binding,Some(reason)),Start)
     if(read.count>countLimit) skip(Reason.Count)
-    else if(!scope.matchesSpace(claim.profile)) skip(Reason.Profile)
+    else if(!subject.fill && !scope.matchesSpace(binding.profile)) skip(Reason.Profile)
     else {
       val form=scope.reader.vectorForm(read)
       val source=key.session.toString
@@ -160,8 +174,8 @@ private[chronicle] object PiecesPreparation {
       // call, even when its first unit rolled back, still belongs to the exact entrance that refused.
       if(saved.exists(i => i.carryParent.nonEmpty && (i.incarnation!=before || i.carryParent!=expected.map(_.pin))) ||
         retained.exists(i => i.incarnation!=before || i.expected!=expected || i.form!=form)) PublicationPieces.stale()
-      val parent=if(saved.exists(i => i.carryParent.isEmpty && i.incarnation==live && i.expected==expected && i.form==form)) None
-        else PiecesCarry.proven(scope,key,read,before,expected,claim.owner,form)
+      val parent=if(subject.fill || saved.exists(i => i.carryParent.isEmpty && i.incarnation==live && i.expected==expected && i.form==form)) None
+        else PiecesCarry.proven(scope,key,read,before,expected,subject.owner,form)
       val pin=parent.map(_.pin)
       if(saved.flatMap(_.carryParent).exists(p => !pin.contains(p)) || retained.exists(_.carryParent!=pin)) PublicationPieces.stale()
       val entrance=Entrance(binding,before,expected,pin)
@@ -261,13 +275,17 @@ private[chronicle] object PiecesPreparation {
       throw Capacity(binding,page,n,error)
   }
 
-  private def step(scope: Scope,claim: Claim,key: Key,current: Option[Continued],pairLimit: Int,leafLimit: Int,carryLimit: Int,readRetry: Option[ReadCapacity],writeRetry: Option[Binding],refused: Option[Binding],countLimit: Int): Continued = {
-    val metadata=attributes(claim,key)
+  private def step(scope: Scope,subject: Subject,current: Option[Continued],pairLimit: Int,leafLimit: Int,carryLimit: Int,readRetry: Option[ReadCapacity],writeRetry: Option[Binding],refused: Option[Binding],countLimit: Int): Continued = {
+    val key=subject.key
+    val metadata=attributes(subject)
     val history=scope.journal.history(key)
     val previous=history.lastOption
     def authorized(): Unit = if(!scope.authorized()) PublicationPieces.stale()
     authorized()
-    val (plan,seek)=current.fold(preflight(scope,claim,key,metadata,previous,readRetry,writeRetry,countLimit))(p => (p.plan,p.cursor))
+    if(previous.exists(a => (a.binding.origin==Origin.PublishedFill)!=subject.fill || (subject.fill && a.receipt.nonEmpty)))
+      PublicationPieces.stale()
+    if(subject.fill) scope.reader.recheck(subject.read(scope))
+    val (plan,seek)=current.fold(preflight(scope,subject,metadata,previous,readRetry,writeRetry,countLimit))(p => (p.plan,p.cursor))
     val source=key.session.toString
     val carry=plan.binding.indexed.flatMap(_.carryParent)
     var lost=false
@@ -281,8 +299,6 @@ private[chronicle] object PiecesPreparation {
         PublicationPieces.stale()
       }
     }
-    def probe: Option[ManifestAuthority] = try { live(); requireParent(); Some(plan.binding.authority) }
-      catch { case e: DomainError if e.code=="stale-publication" => None }
     live()
     val resume=previous.filter(p => p.binding==plan.binding && p.state!=State.Abandoned)
     var attempt=resume.getOrElse {
@@ -290,6 +306,8 @@ private[chronicle] object PiecesPreparation {
         DomainError("internal","publication preparation history is full"))
       pending(key,previous.fold(1)(a => Math.addExact(a.number,1)),plan.binding)
     }
+    def probe: Option[ManifestAuthority] = try { live(); requireParent(); Some(attempt.authority) }
+      catch { case e: DomainError if e.code=="stale-publication" => None }
     if(attempt.state==State.NotIndexable) {
       // A singleton capacity refusal is durable for the exact indexed binding; the other reasons must
       // agree with this preflight, not merely share its absent index binding.
@@ -320,7 +338,7 @@ private[chronicle] object PiecesPreparation {
                 val created=scope.index.createIncarnation(source,incarnation)(probe.nonEmpty)
                 Check(created==indexed.incarnation,"internal","unexpected pieces index incarnation")
               }
-              val target=DescriptionTarget.Install(version,indexed.expected,Set(claim.owner))
+              val target=DescriptionTarget.Install(version,indexed.expected,Set(subject.owner))
               live()
               val token=scope.index.beginDescription(DescriptionSpec(source,indexed.incarnation,target,attempt.request,Header,indexed.pairCount))
               live()
@@ -348,9 +366,9 @@ private[chronicle] object PiecesPreparation {
             }
             if(attempt.pairs==indexed.pairCount) {
               if(attempt.stage.isEmpty) {
-                val replaces=history.reverseIterator.find(a => a.version==Some(version) && a.stage.exists(_.incarnation==indexed.incarnation))
-                val spec=StageSpec(source,indexed.incarnation,version,indexed.expected,plan.binding.authority,LexicalRule.id,
-                  ManifestMode.Vectors(scope.profile,indexed.form),expected.next,attempt.description.get,Set(claim.owner),Some(claim.owner),indexed.carryParent,expected.digest,replaces.flatMap(_.stage))
+                val replaces=history.reverseIterator.find(a => (a.binding.origin==Origin.PublishedFill)==subject.fill && a.version==Some(version) && a.stage.exists(_.incarnation==indexed.incarnation))
+                val spec=StageSpec(source,indexed.incarnation,version,indexed.expected,attempt.authority,LexicalRule.id,
+                  ManifestMode.Vectors(scope.profile,indexed.form),expected.next,attempt.description.get,Set(subject.owner),Some(subject.owner),indexed.carryParent,expected.digest,replaces.flatMap(_.stage))
                 attempt=attempt.copy(stage=Some(scope.index.beginStage(spec)(probe)))
                 // The port retired the predecessor AND its assigned description. Drop only that confirmed
                 // predecessor, atomically with the new reference; unrelated versions and drafts stay named.

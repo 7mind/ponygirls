@@ -6,6 +6,8 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.retrieval.*
 
+final class MemoryPiecesFillTest extends PiecesFillContract(MemoryPiecesPreparationFixture)
+
 final class MemoryPiecesCarryTest extends PiecesCarryContract(MemoryPiecesPreparationFixture)
 
 final class MemoryPiecesPreparationTest extends PiecesPreparationContract(MemoryPiecesPreparationFixture)
@@ -53,7 +55,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       try work finally carryTrace=None
     }
     override protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane =
-      carryTrace.fold(lane)(_.lane(lane))
+      if(omitPreparation) PiecesFillFixture.noPreparation(lane) else carryTrace.fold(lane)(_.lane(lane))
     private var countLimit=RetrievalUnit.MaxManifestPieces
     override protected def piecesCountLimit: Int = countLimit
     override protected def afterPiecesSwitchUnit(): Unit = switchCommitted()
@@ -64,6 +66,26 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       skipInstall=true
       try work finally skipInstall=false
     }
+    private var omitPreparation=false
+    def withoutPreparation(work: => Boolean): Boolean = withoutIndexInstall {
+      omitPreparation=true
+      try work finally omitPreparation=false
+    }
+    private var fillHooks=Option.empty[PiecesFillFixture.Hooks]
+    override protected def piecesFillLane(lane: PiecesFill.Lane): PiecesFill.Lane = fillHooks.fold(lane)(_.lane(lane))
+    def fill(session: UUID,limit: Int): PiecesFill.Outcome = fillPieces(session,limit)
+    def fillFrom(archive: SessionArchive,session: UUID,limit: Int): PiecesFill.Outcome = archive.asInstanceOf[MemoryArchive].fillPieces(session,limit)
+    def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A = {
+      fillHooks=Some(setup)
+      try work finally fillHooks=None
+    }
+    def shared: SearchIndex = new MemoryManifestSearch(new MemoryStorage(this,config,catalog,clock,UploadPolicy.production,
+      RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock)),ManifestSearchAdapter.contractDeadline,clock)
+    def purgeFilled(session: UUID): Unit = {
+      Check(accounts.mutate(Owner)(_.purge(session)),"test","purge did not remove the session")
+    }
+    def retireFilled(generation: UUID): Unit = locked { retired+=generation; () }
+    def attemptsUsed(job: UUID): Int = locked(jobs(job).attempts)
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
       catchRefusal=true; completing=continued
       try work finally { catchRefusal=false; completing=() => () }

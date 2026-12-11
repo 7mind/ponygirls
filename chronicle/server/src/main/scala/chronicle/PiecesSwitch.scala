@@ -11,11 +11,11 @@ private[chronicle] object PiecesSwitch {
   import PiecesPreparationJournal.*
 
   final class Refused extends RuntimeException("publication did not complete its switch",null,false,false)
-  private final class Raced(message: String) extends RuntimeException(message,null,false,false)
+  final class Raced(message: String) extends RuntimeException(message,null,false,false)
   def race(message: String): Nothing = throw new Raced(message)
 
   final case class IndexPoint(life: Incarnation,head: Option[ManifestHead])
-  private def point(index: RetrievalReads,source: String): IndexPoint = IndexPoint(index.incarnation(source),index.manifestHead(source))
+  def point(index: RetrievalReads,source: String): IndexPoint = IndexPoint(index.incarnation(source),index.manifestHead(source))
   final case class Observation(attempt: Option[Attempt],job: Option[JobState],pointer: Option[UUID],index: IndexPoint)
   def observation(key: Key,attempt: Int,journal: Journal,job: Option[JobState],pointer: Option[UUID],index: RetrievalReads): Observation =
     Observation(journal.history(key).find(_.number==attempt),job,pointer,point(index,key.session.toString))
@@ -26,6 +26,22 @@ private[chronicle] object PiecesSwitch {
     if(before.life.live && (before.head.nonEmpty || ownsDraft))
       Receipt.NotIndexed(Some(Detached(before.life,before.head.map(_.pin))),Incarnation(Math.addExact(before.life.epoch,1L),false))
     else Receipt.NotIndexed(None,before.life)
+  }
+
+  def installSealed(a: Attempt,before: IndexPoint,index: RetrievalUnit)(probe: => Option[ManifestAuthority]): Receipt.Installed = {
+    val source=a.key.session.toString
+    val i=a.binding.indexed.getOrElse(throw DomainError("internal","sealed pieces lack an index binding"))
+    val token=a.stage.getOrElse(throw DomainError("internal","sealed pieces lack a stage token"))
+    val version=a.version.get
+    val progress=StageProgress(a.binding.count,i.digest)
+    Check(token.namespace==SessionProjection.piecesNamespace && token.source==source && token.incarnation==i.incarnation &&
+      i.incarnation.live && token.version==version && a.description.contains(DescriptionToken(token.namespace,source,i.incarnation,a.request)) &&
+      a.pairs==i.pairCount && a.appended==progress && a.checked==a.binding.count,"internal","inconsistent sealed pieces binding")
+    if(before.life!=i.incarnation || before.head!=i.expected) race("pieces incarnation, pin or metadata changed after preparation")
+    Check(index.stageStatus(token)==StageStatus(progress,Some(SealProgress(a.binding.count,true)),None),"internal","sealed pieces checkpoint changed")
+    val pin=index.installStage(token)(probe)
+    Check(pin.version==version && pin.id.nonEmpty,"internal","pieces install returned a different version")
+    Receipt.Installed(pin)
   }
 
   private final case class Pending(attempt: Attempt,before: IndexPoint)
@@ -41,8 +57,7 @@ private[chronicle] object PiecesSwitch {
       Check(a==ready && a.key==key && a.receipt.isEmpty,"internal","terminal pieces preparation binding changed")
       val b=a.binding
       if(b.basis!=basis) race("prepared publication stage or predecessor changed")
-      Check(b==Binding(claim.jobId,claim.runId,claim.fence,claim.owner,claim.targetEpoch,claim.indexingEpoch,
-        claim.profile,claim.revision,claim.revisionBinding.id,basis,count,b.indexed),"internal","terminal pieces preparation does not bind this claim and count")
+      Check(b==claimed(claim,basis,count,b.indexed),"internal","terminal pieces preparation does not bind this claim and count")
       val source=key.session.toString
       val before=point(index,source)
       pending=Some(Pending(a,before))
@@ -51,25 +66,13 @@ private[chronicle] object PiecesSwitch {
       var lost=false
       def probe: Option[ManifestAuthority] = {
         lost = !live
-        Option.unless(lost)(ManifestAuthority(s"chronicle-pieces/${claim.profile}/${claim.targetEpoch}/${claim.indexingEpoch}",
-          Some(s"${claim.jobId}/${claim.runId}/${claim.fence}")))
+        Option.unless(lost)(a.authority)
       }
       val receipt=(a.state,a.reason) match {
         case (State.Sealed,None) =>
-          val i=b.indexed.getOrElse(throw DomainError("internal","sealed pieces lack an index binding"))
-          val token=a.stage.getOrElse(throw DomainError("internal","sealed pieces lack a stage token"))
-          val version=a.version.get
-          val progress=StageProgress(count,i.digest)
-          Check(token.namespace==SessionProjection.piecesNamespace && token.source==source && token.incarnation==i.incarnation &&
-            i.incarnation.live && token.version==version && a.description.contains(DescriptionToken(token.namespace,source,i.incarnation,a.request)) &&
-            a.pairs==i.pairCount && a.appended==progress && a.checked==count,"internal","inconsistent sealed pieces binding")
-          if(before.life!=i.incarnation || before.head!=i.expected) race("pieces incarnation, pin or metadata changed after preparation")
-          Check(index.stageStatus(token)==StageStatus(progress,Some(SealProgress(count,true)),None),"internal","sealed pieces checkpoint changed")
-          val pin=try index.installStage(token)(probe) catch {
+          try installSealed(a,before,index)(probe) catch {
             case failure: RetrievalError if failure.code=="stale-claim" && lost => race("publication authority expired at install")
           }
-          Check(pin.version==version && pin.id.nonEmpty,"internal","pieces install returned a different version")
-          Receipt.Installed(pin)
         case (State.NotIndexable,Some(reason)) =>
           Check((reason==Reason.Piece)==b.indexed.nonEmpty,"internal","not-indexable reason does not match its preparation binding")
           before.head.foreach { head =>

@@ -86,14 +86,17 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
     val original=PublicationFixtures.request(List(PublicationFixtures.message("n0-initial",0,"installed finding")))
     val first=archive.ingest(Owner,original)
     val id=first.sessionId
-    // Exercise the real worker, including its selected claim entrance, to leave a known installed publication.
+    // Leave a filled predecessor under the same observations as each claimed candidate's preparation.
     val worker=ModelFixtures.worker(archive,new PublicationFixtures.Scripted(),new PublicationFixtures.Vectors,config,logstage.IzLogger())
-    val produced=config.indexing.claimOrder match {
-      case ClaimOrderSetting.SourceId => worker.once.unsafeRunSync()
-      case ClaimOrderSetting.Waiting => worker.onceInLane(lane).unsafeRunSync()
+    val produced=f.withoutPreparation {
+      config.indexing.claimOrder match {
+        case ClaimOrderSetting.SourceId => worker.once.unsafeRunSync()
+        case ClaimOrderSetting.Waiting => worker.onceInLane(lane).unsafeRunSync()
+      }
     }
     assert(produced)
     assertEquals(f.job(first.jobId),JobState.Complete)
+    assertEquals(f.fill(id,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Installed)
     val predecessor=Key(id,archive.session(Owner,id).view.generationId.get)
     private var keys=List(predecessor)
     val incoming=archive.ingest(Owner,request(count,Some(original.source),1))
@@ -135,7 +138,10 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
       val record=after.pieces.records.find(_.source==c.sessionId.toString).get
       assertNotEquals(before.pieces.records.find(_.source==record.source).map(_.head.pin),Some(record.head.pin))
       val saved=after.journal(key).last
-      assertEquals((saved.binding.job,saved.binding.run,saved.binding.fence),(c.jobId,c.runId,c.fence))
+      saved.binding.origin match {
+        case PiecesPreparationJournal.Origin.Claimed(job,run,fence,_) => assertEquals((job,run,fence),(c.jobId,c.runId,c.fence))
+        case _ => fail("expected the job to resume its claimed preparation")
+      }
       assertEquals(saved.receipt,Some(Receipt.Installed(record.head.pin)))
       assertEquals(after.heads,before.heads,"publication must not replace the independently installed head metadata")
     }

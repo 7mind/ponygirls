@@ -11,6 +11,19 @@ import scala.concurrent.duration.*
 import ponygirls.runtime.JdbcConnectionFactory
 import ponygirls.retrieval.*
 
+final class PostgresPiecesFillTest extends PiecesFillContract(PostgresPiecesPreparationFixture) {
+  test("legacy null ranking ordinals are held without rewriting storage order") {
+    PostgresPiecesPreparationFixture.nonDenseFill()
+  }
+  test("pre-fill journal rows preserve their claimed authority, seal, carry and withdrawal") {
+    PostgresPiecesPreparationFixture.upgradeFillJournal()
+  }
+}
+
+object PostgresPiecesFillMeasurement {
+  def main(args: Array[String]): Unit = PostgresPiecesPreparationFixture.measureFill()
+}
+
 final class PostgresPiecesCarryTest extends PiecesCarryContract(PostgresPiecesPreparationFixture) {
   test("a different finite stored origin vector cannot be carried into a new version") {
     PostgresPiecesPreparationFixture.corruptOriginVector()
@@ -374,6 +387,109 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       finally store.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0 WHERE owner=?",config.profile,Owner))
     }
 
+  def nonDenseFill(): Unit = {
+    import munit.Assertions.*
+    import PiecesPreparationContract.{request,rows,claim}
+    import PiecesPreparationJournal.Key
+    val config=PiecesCarryFixture.config
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val source=f.archive.ingest(Owner,request(1,None,0)).sessionId
+      val c=claim(f,config)
+      assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,2,PiecesCarryFixture.OrdinaryVector))))
+      val key=Key(source,f.archive.session(Owner,source).view.generationId.get)
+      store.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=NULL WHERE generation=?",key.candidate),1))
+      def read = f.readTransition((j,i,h,drafts) => (j.history(key),PiecesSwitch.point(i,source.toString),PiecesSwitch.point(h,source.toString),drafts))
+      val before=read
+      for(_ <- 1 to 2) assertEquals(f.fill(source,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Held(PiecesFill.Hold.StoredForm))
+      assertEquals(read,before)
+    }
+  }
+
+  def upgradeFillJournal(): Unit = {
+    import munit.Assertions.*
+    import PiecesCarryFixture.{Line,OrdinaryVector,config}
+    import PiecesPreparationJournal.*
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val line=new Line(f,config,OrdinaryVector,Vector(12,15,18),true)
+      val c1=line.next(1)
+      assert(f.archive.publishProblems(c1,line.root(c1,12,Vector(0,10))))
+      val root=line.history(line.key).last
+      val c2=line.next(2)
+      assert(f.archive.publishProblems(c2,line.child(c2,15,Vector(0,13),Vector.empty)))
+      val carried=line.history(line.key).last
+      assert(carried.binding.indexed.exists(_.carryParent.nonEmpty))
+      val c3=line.next(3)
+      assert(f.limitCount(0)(f.archive.publishProblems(c3,line.child(c3,18,Vector.empty,Vector.empty))))
+      val withdrawn=line.history(line.key).last
+      assert(withdrawn.receipt.exists(_.isInstanceOf[Receipt.NotIndexed]))
+      Fixtures.ownSchema(config,store.catalog) { (_,db) => db.transaction { c =>
+        def execute(sql: String): Unit = { Using.resource(c.createStatement())(_.execute(sql)); () }
+        def migration(resource: String): Unit = execute(Using.resource(scala.io.Source.fromInputStream(PostgresPiecesPreparationFixture.getClass.getResourceAsStream(resource),"UTF-8"))(_.mkString))
+        def beforeFill(a: Attempt): Unit = assertEquals(Sql.exec(c,"""INSERT INTO ch_pieces_preparation
+          SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(legacy))).*
+          FROM public.ch_pieces_preparation legacy WHERE session_id=? AND candidate=? AND attempt=?""",a.key.session,a.key.candidate,a.number),1)
+        execute("CREATE TABLE ch_sources(id uuid PRIMARY KEY)")
+        execute("CREATE TABLE ch_schema_migrations(version integer PRIMARY KEY)")
+        Sql.exec(c,"INSERT INTO ch_sources(id) VALUES(?)",line.session)
+        migration("/045_pieces_preparation.sql")
+        beforeFill(root)
+        migration("/046_pieces_switch.sql")
+        beforeFill(withdrawn)
+        migration("/047_pieces_carry.sql")
+        beforeFill(carried)
+        migration("/048_pieces_fill.sql")
+        val journal=new PostgresPiecesPreparation(c)
+        for(expected <- List(root.copy(receipt=None),withdrawn,carried)) {
+          val actual=journal.history(expected.key).last
+          assertEquals(actual,expected)
+          assertEquals(actual.authority,expected.authority)
+        }
+      }}
+    }
+  }
+
+  def measureFill(): Unit = {
+    import PiecesCarryFixture.{Line,Trace,config as settings}
+    import munit.Assertions.*
+    final class Prepared extends RuntimeException(null,null,false,false)
+    val base=settings
+    val dimensions=768
+    val config=base.copy(embedding=base.embedding.copy(dimensions=dimensions))
+    val vector=List.tabulate(dimensions)(i => ((i*13)%127-64)/64.0)
+    for(count <- List(104,2643,20000)) instrumented(config,SpaceForm.Piece) { (f,store,probe) =>
+      val whole=new Line(f,config,vector,Vector(1),false)
+      val c=whole.next(1)
+      val legacy=new Line(f,config,vector,Vector(1),false)
+      val old=legacy.next(1)
+      assert(f.withoutPreparation(f.archive.publishProblems(old,legacy.root(old,count,Vector.empty))))
+      val workMem=store.db.transaction(c => Sql.one(c,"SHOW work_mem")(_.getString(1)).get)
+      def lsn(): String = store.db.transaction(c => Sql.one(c,"SELECT pg_current_wal_insert_lsn()::text")(_.getString(1)).get)
+      def load(): Double = Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.takeWhile(_!=' ').toDouble)
+      def start(): (Long,String,Long,Long,Double) = {
+        while(load()>90) Thread.sleep(15000L)
+        val wal=lsn()
+        (System.nanoTime(),wal,probe.allUnits,probe.allStatements,load())
+      }
+      def end(mode: String,before: (Long,String,Long,Long,Double)): Unit = {
+        val (started,wal,units,statements,loadBefore)=before
+        val wallMs=(System.nanoTime()-started)/1000000L
+        val loadAfter=load()
+        val bytes=store.db.transaction(c => Sql.one(c,"SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),?::pg_lsn)",wal)(_.getLong(1)).get)
+        println(s"PIECES FILL: count=$count mode=$mode units=${probe.allUnits-units} statements=${probe.allStatements-statements} " +
+          s"wallMs=$wallMs walBytes=$bytes work_mem=$workMem load=$loadBefore/$loadAfter")
+      }
+      val trace=new Trace(PiecesCarry.WorkingSlots)
+      var before=Option.empty[(Long,String,Long,Long,Double)]
+      trace.before=() => if(before.isEmpty) before=Some(start())
+      trace.committed=() => if(trace.sealedVersion) { end("whole",before.get); throw new Prepared }
+      intercept[Prepared](f.traceCarry(trace)(f.archive.publishProblems(c,whole.root(c,count,Vector.empty))))
+      val opened=start()
+      assertEquals(f.fill(legacy.session,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Installed)
+      end("fill",opened)
+      assertEquals(legacy.history(legacy.key).last.appended.next,count)
+    }
+  }
+
   def measureCarry(shapes: Set[Int]): Unit = {
     import PiecesCarryFixture.{Line,Trace,config as settings}
     import PiecesPreparationJournal.{Key,State}
@@ -489,10 +605,11 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     private var countLimit=RetrievalUnit.MaxManifestPieces
     private var catchRefusal=false
     private var skipInstall=false
-    val archive=new PostgresArchive(db,store.config) {
+    val archive: PostgresArchive = new PostgresArchive(db,store.config) {
       override protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane =
-        carryTrace.fold(lane)(_.lane(lane))
+        if(omitPreparation) PiecesFillFixture.noPreparation(lane) else carryTrace.fold(lane)(_.lane(lane))
       override protected def piecesCountLimit: Int = countLimit
+      override protected def piecesFillLane(lane: PiecesFill.Lane): PiecesFill.Lane = fillHooks.fold(lane)(_.lane(lane))
       override protected def installPreparedPieces(work: => Unit): Unit =
         if(!skipInstall) try work catch { case e: RetrievalError if catchRefusal && e.code=="stale-claim" => () }
     }
@@ -500,6 +617,23 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       skipInstall=true
       try work finally skipInstall=false
     }
+    private var omitPreparation=false
+    def withoutPreparation(work: => Boolean): Boolean = withoutIndexInstall {
+      omitPreparation=true
+      try work finally omitPreparation=false
+    }
+    private var fillHooks=Option.empty[PiecesFillFixture.Hooks]
+    def fill(session: UUID,limit: Int): PiecesFill.Outcome = archive.fillPieces(session,limit)
+    def fillFrom(archive: SessionArchive,session: UUID,limit: Int): PiecesFill.Outcome = archive.asInstanceOf[PostgresArchive].fillPieces(session,limit)
+    def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A = {
+      fillHooks=Some(setup)
+      try work finally fillHooks=None
+    }
+    def shared: SearchIndex = new PostgresManifestSearch(archive,SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,
+      SearchDoor.Scan.Exact),ManifestSearchAdapter.clock)
+    def purgeFilled(session: UUID): Unit = store.purge(session)
+    def retireFilled(generation: UUID): Unit = store.retire(generation)
+    def attemptsUsed(job: UUID): Int = store.job(job).attempts
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
       catchRefusal=true; probe.completing=_ => continued()
       try work finally { catchRefusal=false; probe.completing=_ => () }
@@ -670,6 +804,8 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     var fault=Option.empty[ReaderFault]
     var offerRemoved=false
     var sawRemoved=false
+    var allUnits=0L
+    var allStatements=0L
     var units=0
     var statements=0L
     var nanos=0L
@@ -703,6 +839,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
           case "setAutoCommit" if args(0)==java.lang.Boolean.FALSE => started=System.nanoTime(); sent=0; snapshot=false; switchKind="root"; result
           case "setTransactionIsolation" => snapshot=args(0)==Integer.valueOf(Connection.TRANSACTION_REPEATABLE_READ); result
           case "commit" =>
+            allUnits+=1L; allStatements+=sent
             val notify=preparation
             val notifyStaged=stagedWrite
             val notifySwitch=switching

@@ -37,6 +37,14 @@ private[chronicle] object PiecesPreparationContract {
     def afterCommit(action: () => Unit)(work: => Boolean): Boolean
     /** Reproduce publication by the preparation-only build, leaving its committed seal uninstalled. */
     def withoutIndexInstall(work: => Boolean): Boolean
+    def withoutPreparation(work: => Boolean): Boolean
+    def fill(session: UUID,limit: Int): PiecesFill.Outcome
+    def fillFrom(archive: SessionArchive,session: UUID,limit: Int): PiecesFill.Outcome
+    def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A
+    def shared: SearchIndex
+    def purgeFilled(session: UUID): Unit
+    def retireFilled(generation: UUID): Unit
+    def attemptsUsed(job: UUID): Int
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean
     def atSwitch(stop: SwitchStop)(action: () => Unit)(work: => Boolean): Boolean
     def limitCount(limit: Int)(work: => Boolean): Boolean
@@ -167,7 +175,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         assertEquals(visiblePieces(index,key.session),before)
         val token=attempt.stage.get
         assertEquals(index.stageStatus(token),StageStatus(progress,Some(SealProgress(plan.count,true)),None))
-        val pin=index.installStage(token)(Some(attempt.binding.authority))
+        val pin=index.installStage(token)(Some(attempt.authority))
         val actual=index.manifestRecords(None,16).find(_.source==key.session.toString).get
         assertEquals(actual.description.attributes,pairs)
         assertEquals(actual.head.pin,pin)

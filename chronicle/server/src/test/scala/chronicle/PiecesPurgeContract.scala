@@ -140,7 +140,7 @@ abstract class PiecesPurgeContract extends munit.FunSuite {
   private def stale(work: => Any): Unit = assertEquals(intercept[RetrievalError](work).code,"stale-claim")
   private def oldTokens(f: Store,attempt: Attempt,headDraft: StageToken): Unit = {
     val token=attempt.stage.get
-    val authority=Some(attempt.binding.authority)
+    val authority=Some(attempt.authority)
     stale(f.index.read((_,pieces,_) => pieces.stageStatus(token)))
     stale(f.index.read((_,_,heads) => heads.stageStatus(headDraft)))
     // Each refusal ends its view, so test these in separate units. Even a matching old probe cannot help.
@@ -366,7 +366,7 @@ abstract class PiecesPurgeContract extends munit.FunSuite {
         purge(f,envelope(id),owner)
         detached(f,id,before)
         assertEquals(f.history(key),Vector(attempt))
-        stale(f.index.write((_,pieces,_) => pieces.installStage(attempt.stage.get)(Some(attempt.binding.authority))))
+        stale(f.index.write((_,pieces,_) => pieces.installStage(attempt.stage.get)(Some(attempt.authority))))
       }
       assertEquals(switched,!beforeSwitch)
       assertEquals(code(f.archive.session(owner,id)),"not-found")
@@ -428,7 +428,7 @@ abstract class PiecesPurgeContract extends munit.FunSuite {
     f.retire()
     assertEquals(f.retirements,0)
     assertEquals(inspect(f,id,owner),before)
-    stale(f.index.write((_,pieces,_) => pieces.installStage(old.stage.get)(Some(old.binding.authority))))
+    stale(f.index.write((_,pieces,_) => pieces.installStage(old.stage.get)(Some(old.authority))))
     val replay=f.index.write((_,pieces,_) => pieces.installStage(current.stage.get)(None))
     assertEquals(current.receipt,Some(Receipt.Installed(replay)))
     assertEquals(before.pieces.head.map(_.pin),Some(replay))

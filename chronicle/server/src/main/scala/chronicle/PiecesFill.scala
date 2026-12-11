@@ -1,0 +1,147 @@
+package chronicle
+
+import chronicle.api.Metadata
+import java.util.UUID
+import ponygirls.retrieval.*
+import scala.util.control.NonFatal
+
+/** Populate the pieces index of a live published generation, without taking any job authority. */
+private[chronicle] object PiecesFill {
+  import PiecesPreparationJournal.*
+  import PiecesSwitch.{IndexPoint,Observation,point}
+
+  enum Hold { case EmbeddingSpace, StoredForm, OwnerDisabled, IndexingDisabled }
+  enum Outcome {
+    case Installed, AlreadyInstalled, Stale, Absent
+    case NotIndexed(reason: Reason)
+    case Held(why: Hold)
+  }
+  import Outcome.*
+
+  final case class Publication(owner: String,generation: UUID,revision: Int,revisionBinding: Option[UUID],profile: String,
+    current: Boolean,target: Option[OwnerTarget],indexing: ChronicleIndexing.Eligibility) {
+    def bind(plan: PublicationPieces.Plan): Binding = {
+      val identity=revisionBinding.getOrElse(throw DomainError("internal","missing published revision binding"))
+      Check(plan.basis.pointer.contains(generation) && plan.publication.revision==revision,"internal","published pieces header disagrees with plan")
+      Binding(Origin.PublishedFill,owner,target.get.epoch,indexing.epoch,profile,revision,identity,Some(generation),plan.count,None)
+    }
+  }
+  final case class Entrance(publication: Option[Publication],reader: PublicationPieces,index: RetrievalReads,
+    profile: RetrievalProfile,history: Key => Vector[Attempt],registeredSpace: String => Option[String],dense: PublicationPieces.Plan => Boolean,metadata: Publication => Metadata)
+  final case class Scope(pieces: PiecesPreparation.Scope,publication: Option[Publication])
+  trait Lane {
+    def read[A](work: Entrance => A): A
+    /** Lock the publication's owner authority and source before the callback can use index guards. */
+    def unit[A](work: Scope => A): A
+    def finish[A](work: Scope => A): A
+    def observe(key: Key,attempt: Int): Observation
+  }
+  private final case class Ready(publication: Publication,plan: PublicationPieces.Plan,binding: Binding,
+    metadata: Metadata,profile: RetrievalProfile,index: IndexPoint)
+
+  private def settled(a: Attempt,index: IndexPoint): Option[Outcome] = a.receipt.flatMap {
+    case Receipt.Installed(pin) =>
+      Option.when(index.head.exists(_.pin==pin) && a.binding.indexed.exists(_.incarnation==index.life))(AlreadyInstalled)
+    case Receipt.NotIndexed(_,remaining) =>
+      Option.when(index==IndexPoint(remaining,None))(NotIndexed(a.reason.get))
+  }
+
+  def run(session: UUID,lane: Lane,countLimit: Int): Outcome = try {
+    Check(countLimit>=0 && countLimit<=RetrievalUnit.MaxManifestPieces,"invalid","invalid published pieces count limit")
+    val source=session.toString
+    def open(scope: Entrance): Either[Outcome,Ready] = scope.publication match {
+      case None => Left(Absent)
+      case Some(p) =>
+        val index=point(scope.index,source)
+        val last=scope.history(Key(session,p.generation)).lastOption
+        last.flatMap(settled(_,index)) match {
+          case Some(outcome) => Left(outcome)
+          case _ if !scope.registeredSpace(p.profile).contains(scope.profile.space.id) => Left(Held(Hold.EmbeddingSpace))
+          case _ if !p.current => Left(Held(Hold.StoredForm))
+          case _ if p.target.isEmpty => Left(Held(Hold.OwnerDisabled))
+          case _ if !p.indexing.enabled => Left(Held(Hold.IndexingDisabled))
+          case _ if index.head.nonEmpty || last.exists(a => a.binding.origin!=Origin.PublishedFill || a.receipt.nonEmpty) => Left(Stale)
+          case _ =>
+            val plan=scope.reader.plan(PublicationPieces.Target.Published(session,p.generation))
+            if(!scope.dense(plan)) Left(Held(Hold.StoredForm))
+            else Right(Ready(p,plan,p.bind(plan),scope.metadata(p),scope.profile,index))
+        }
+    }
+    lane.read(open) match {
+      case Left(outcome) => outcome
+      case Right(ready) =>
+        def validates(scope: Scope): Boolean = scope.publication.contains(ready.publication) && scope.pieces.profile==ready.profile
+        val prepared=PiecesPreparation.preparePublished(ready.plan,ready.metadata,ready.binding,new PiecesPreparation.Lane {
+          def unit[A](work: PiecesPreparation.Scope => A): A = lane.unit { scope =>
+            if(!validates(scope)) PublicationPieces.stale()
+            val index=point(scope.pieces.index,source)
+            if(index.head!=ready.index.head || index.life.epoch!=ready.index.life.epoch) PublicationPieces.stale()
+            work(scope.pieces)
+          }
+          def requireStaging(): Unit = PublicationPieces.stale()
+        },countLimit)
+        switch(lane,ready,prepared,validates)
+    }
+  } catch {
+    case error: DomainError if error.code=="stale-publication" => Stale
+    case _: PiecesSwitch.Raced => Stale
+    case error: RetrievalError => throw PiecesPreparation.storageFailure(error)
+  }
+
+  private def switch(lane: Lane,ready: Ready,prepared: Attempt,validates: Scope => Boolean): Outcome = {
+    var pending=Option.empty[IndexPoint]
+    var expectedReceipt=Option.empty[Receipt]
+    try lane.finish { scope =>
+      if(!validates(scope)) PublicationPieces.stale()
+      val p=scope.pieces
+      p.reader.recheck(ready.plan)
+      val key=prepared.key
+      val index=point(p.index,key.session.toString)
+      p.journal.history(key).lastOption match {
+        case Some(a) if a.copy(receipt=None)==prepared =>
+          settled(a,index).getOrElse {
+            if(a.receipt.nonEmpty || a.binding.copy(indexed=None)!=ready.binding) PublicationPieces.stale()
+            pending=Some(index)
+            val (receipt,answer)=a.state match {
+              case State.Sealed =>
+                // The locked product binding and exact journal checkpoint above authorize just this fill proof.
+                (PiecesSwitch.installSealed(a,index,p.index)(Some(a.authority)),Installed)
+              case State.NotIndexable =>
+                val expected=a.description.fold(ready.index)(d => IndexPoint(d.incarnation,ready.index.head))
+                if(index!=expected || index.head.nonEmpty) PublicationPieces.stale()
+                // Never detach this incarnation: a different (ordinary) generation can have a draft in it.
+                (Receipt.NotIndexed(None,index.life),NotIndexed(a.reason.get))
+              case _ => throw DomainError("internal","published pieces preparation is not terminal")
+            }
+            expectedReceipt=Some(receipt)
+            p.journal.switched(a,receipt)
+            answer
+          }
+        case _ => Stale
+      }
+    } catch {
+      case error: RetrievalError if pending.nonEmpty && Set("conflict","stale-claim")(error.code) =>
+        val seen=observe(lane,prepared,error)
+        if(!seen.pointer.contains(prepared.key.candidate) || seen.index!=pending.get) Stale else throw error
+      case NonFatal(error) if pending.nonEmpty && StorageFailure.classOf(error).exists(c =>
+        c==StorageFailureClass.OutcomeUnknown || c==StorageFailureClass.Unavailable) =>
+        val before=pending.get
+        val seen=observe(lane,prepared,error)
+        val committed=seen.attempt.filter(a => a.copy(receipt=None)==prepared && a.receipt.nonEmpty && expectedReceipt.forall(a.receipt.contains))
+        if(seen.pointer.contains(prepared.key.candidate) && committed.nonEmpty) {
+          settled(committed.get,seen.index) match {
+            case Some(AlreadyInstalled) => Installed
+            case Some(answer) => answer
+            case None => throw error
+          }
+        } else if(seen.pointer.contains(prepared.key.candidate) && seen.attempt.contains(prepared) && seen.index==before) Stale
+        else throw error
+    }
+  }
+
+  private def observe(lane: Lane,attempt: Attempt,error: Throwable): Observation =
+    try lane.observe(attempt.key,attempt.number) catch {
+      case NonFatal(read) => if(read ne error) error.addSuppressed(read); throw error
+    }
+
+}
