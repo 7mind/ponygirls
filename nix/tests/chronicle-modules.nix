@@ -237,6 +237,10 @@ assert ownAssertions (waitingWith { annotationSessions = 5; bulkLanes = 2; large
 assert ownAssertions (waitingWith { annotationSessions = 5; bulkLanes = 2; largeLanes = 3; }) != [ ];
 assert ownAssertions (sourceIdWith { annotationSessions = 2; largeLanes = 2; }) == [ ];
 assert ownAssertions (sourceIdWith { annotationSessions = 2; largeLanes = 3; }) != [ ];
+# The largest integer there is: refused by the module's own assertion, which compares the large lanes with what the bulk
+# lanes leave of the sessions and does not add two given numbers (their sum would be no integer).
+assert ownAssertions (waitingWith { annotationSessions = 5; largeLanes = 9223372036854775807; }) != [ ];
+assert ownAssertions (sourceIdWith { annotationSessions = 2; largeLanes = 9223372036854775807; }) != [ ];
 assert builtins.elem "network-online.target" enabledServer.systemd.services.chronicle.after;
 assert enabledServer.systemd.services.chronicle.wants == [ "network-online.target" ];
 assert enabledServer.systemd.services.chronicle.requires == [ "chronicle-migrate.service" ];

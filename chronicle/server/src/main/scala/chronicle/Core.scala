@@ -190,11 +190,12 @@ final case class IndexingCapacity(annotationSessions: Int,embeddingRequests: Int
     Check(bulkLanes>=1,"config","indexing.bulkLanes must be at least 1")
     Check(largeLanes>=1,"config","indexing.largeLanes must be at least 1")
     // The first `largeLanes` lanes run large jobs, `bulkLanes` lanes prefer bulk work and at least one prefers fresh work
-    // (spec R5).
+    // (spec R5). The large lanes are compared with what the checks before leave of the sessions (1 to 6), not added to the
+    // bulk lanes: a sum of two given numbers can be no Int.
     if(claimOrder==ClaimOrderSetting.Waiting) {
       Check(annotationSessions>=3,"config","indexing.claimOrder \"waiting\" needs indexing.annotationSessions of at least 3")
       Check(bulkLanes<=annotationSessions-2,"config","indexing.bulkLanes must be 1..annotationSessions-2 with indexing.claimOrder \"waiting\"")
-      Check(largeLanes+bulkLanes<=annotationSessions-1,"config","indexing.largeLanes must be 1..annotationSessions-bulkLanes-1 with indexing.claimOrder \"waiting\"")
+      Check(largeLanes<=annotationSessions-bulkLanes-1,"config","indexing.largeLanes must be 1..annotationSessions-bulkLanes-1 with indexing.claimOrder \"waiting\"")
     }
     // Under today's order a large-job permit is held by an iteration of any lane: no more permits than lanes.
     else Check(largeLanes<=annotationSessions,"config","indexing.largeLanes must be 1..annotationSessions with indexing.claimOrder \"source-id\"")

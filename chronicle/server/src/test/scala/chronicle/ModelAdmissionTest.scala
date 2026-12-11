@@ -113,8 +113,9 @@ class ModelAdmissionTest extends munit.FunSuite {
     def sourceId(sessions: Int,large: Int) = Json.obj("claimOrder"->Json.fromString("source-id"),"annotationSessions"->Json.fromInt(sessions),"largeLanes"->Json.fromInt(large))
     try {
       // Outside the bounds: no large lane; under the waiting order no lane left that prefers fresh work; under today's
-      // order more permits than lanes.
-      List(Json.obj("largeLanes"->Json.fromInt(0)),waiting(8,1,0),waiting(8,1,7),waiting(4,2,2),waiting(3,1,2),sourceId(2,3),sourceId(8,9)).foreach { indexing =>
+      // order more permits than lanes. The largest Int too, under either order: with one bulk lane its sum with the bulk
+      // lanes is no Int.
+      List(Json.obj("largeLanes"->Json.fromInt(0)),waiting(8,1,0),waiting(8,1,7),waiting(4,2,2),waiting(3,1,2),waiting(5,1,Int.MaxValue),sourceId(2,3),sourceId(8,9),sourceId(8,Int.MaxValue)).foreach { indexing =>
         val failure=intercept[DomainError](load(indexing))
         assertEquals(failure.code,"config",indexing.noSpaces)
         assert(failure.detail.startsWith("indexing.largeLanes"),s"${indexing.noSpaces}: ${failure.detail}")
