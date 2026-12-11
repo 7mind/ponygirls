@@ -15,6 +15,28 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
   private val group = "group"
   private val metadata = ManifestDescription(Vector.empty, Set.empty, eligible = true, archived = false, None)
 
+  store.test("a carried tail fits the million-piece header, but a slot past it or a wrapped end refuses") { db =>
+    val staged = new ClickHouseRetrieval("carry-bound", None, 1, None, RetrievalLayout.Manifest)
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
+      val store = staged.units(engine)
+      val token = store.unit { u =>
+        val life = u.createIncarnation(source, Incarnation.Initial)(true)
+        val d = u.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install("tail", None, Set.empty), "tail", metadata, 0))
+        val digest = RetrievalChecks.hash("header-only carried tail")
+        u.beginStage(StageSpec(source, life, "tail", None, authority, LexicalRule.id, ManifestMode.WordsOnly, 1000000, d,
+          Set.empty, None, None, digest, None))(Some(authority))
+      }.unsafeRunSync()
+      def refusal(first: Int, count: Int): String = intercept[RetrievalError] {
+        store.unit(_.stagePart(token, StagePart.Carried(first, count, 0))(Some(authority))).unsafeRunSync()
+      }.code
+      // The exact tail passes extent validation and reaches the dense-prefix check.
+      assertEquals(refusal(999424, 576), "conflict")
+      assertEquals(refusal(999424, 577), "invalid")
+      assertEquals(refusal(Int.MaxValue, 2), "invalid")
+      assertEquals(store.read(_.stageStatus(token)).unsafeRunSync(), StageStatus(StageProgress.Empty, None, None))
+    } })
+  }
+
   store.test("admission through an already-open Direct handle is effective before and after Manifest binding") { db =>
     val direct = new ClickHouseRetrieval("admission", None, 1, None)
     val staged = new ClickHouseRetrieval(direct.namespace, None, 1, None, RetrievalLayout.Manifest)
