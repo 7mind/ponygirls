@@ -3,6 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.{StorageFailure, StorageFailureClass}
 import chronicle.storage.files.*
 import com.mongodb.client.model.Filters
+import java.io.{ByteArrayOutputStream, DataOutputStream}
 import java.security.MessageDigest
 import java.util.UUID
 import org.bson.BsonDocument
@@ -152,13 +153,52 @@ private[mongodb] object MongoExtentRows {
     value
   }
 
+  /** The seal of an object row: SHA-256 over the byte root, the object it names, its tail and source, its start and
+    * length and its proof, each field length-prefixed under a domain tag. It is computed whenever the row is
+    * written, inside the unit that names (or rewrites) the object, from the fields written, and verified by
+    * every reader of the row before a field of it is used. The row's state and claim are outside the seal: they
+    * change in the claim and acknowledgement units, which reseal the row they rewrite.
+    *
+    * It detects a row whose position (tail, start, length, object) or proof was altered without its seal, and a
+    * row copied or moved to another tail, start, object or root: a seek then refuses with
+    * `ByteFailure.Invalid`, however consistent the remaining rows look. Each row is judged alone, so the cost is
+    * the hash of the row's own fields (the proof is at most `MaxObjectBytes / ProofBlockBytes` hashes) and the
+    * 32 bytes of the seal; nothing is read beyond the rows a seek reads anyway.
+    *
+    * What no read can detect: a store rewritten consistently, seals included (the seal is an unkeyed digest, not
+    * authority); rows whose absence is not seen. Absent rows are not trusted: a gap, a missing anchor or a
+    * predecessor that does not end where the anchor starts still refuses, and sealed rows of one tail cannot
+    * overlap because naming appends at the tail's end. A state or claim rolled back with the row otherwise intact
+    * is a different fault, checked against the tail's frontiers and the claim's ticket, not by this seal. */
+  def seal(root: RootBinding, objectId: Array[Byte], source: String, tail: String, start: Long, length: Long,
+      proof: Array[Byte]): Array[Byte] = {
+    val out = new ByteArrayOutputStream
+    val data = new DataOutputStream(out)
+    def field(bytes: Array[Byte]): Unit = { data.writeInt(bytes.length); data.write(bytes) }
+    field("chronicle/extent-row/1".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    field(root.encode)
+    field(objectId)
+    field(source.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    field(tail.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    data.writeLong(start)
+    data.writeLong(length)
+    field(proof)
+    data.flush()
+    MessageDigest.getInstance("SHA-256").digest(out.toByteArray)
+  }
+  private def sealOf(root: RootBinding, s: Stored): Array[Byte] =
+    seal(root, s.bytes("object"), s.text("source"), s.text("tail"), s.long("start"), s.long("length"), s.bytes("proof"))
+
   def obj(root: RootBinding, value: Held): BsonDocument = doc(root, value.id.hex,
     "object" -> Doc.bytes(value.id.bytes), "source" -> Doc.text(value.source.toString), "tail" -> Doc.text(value.tail.toString),
     "start" -> Doc.long(value.start), "length" -> Doc.long(value.length), "sha256" -> Doc.text(value.sha256.hex),
-    "proof" -> Doc.bytes(value.proof), "generation" -> Doc.text(value.generation.value.toString), "state" -> Doc.text(value.state.toString),
+    "proof" -> Doc.bytes(value.proof),
+    "seal" -> Doc.bytes(seal(root, value.id.bytes, value.source.toString, value.tail.toString, value.start, value.length, value.proof)),
+    "generation" -> Doc.text(value.generation.value.toString), "state" -> Doc.text(value.state.toString),
     "claim" -> Doc.optional(value.claim)(id => Doc.text(id.toString)))
   def obj(root: RootBinding, raw: BsonDocument): Held = {
     val s = row(Objects, root, raw)
+    if (!MessageDigest.isEqual(sealOf(root, s), s.bytes("seal"))) invalid("extent object position does not match its seal")
     val value = Held(ObjectId.fromBytes(s.bytes("object")), uuid(s, "source"), uuid(s, "tail"), s.long("start"), s.long("length"),
       Sha256(s.text("sha256")), s.bytes("proof"), WriterGeneration(uuid(s, "generation")), enumValue(s, "state", ObjectState.values),
       s.textOption("claim").map(uuid(s, "claim", _)))
@@ -176,8 +216,10 @@ private[mongodb] object MongoExtentRows {
   def segmentAt(r: ReadUnit, root: RootBinding, file: FileKey, at: Long): Option[Segment] =
     Segments.in(r).first(Query(Filters.and(Filters.eq("file", file.key), Filters.lte("start", at)))
       .sorted(descending).hinted(byFileStart)).map(segment(root, file, _))
-  /** The seek anchor and its immediate predecessor, newest first. The predecessor checks that the anchor does not
-    * shadow bytes from an earlier extent, without replaying the tail from its base. */
+  /** The seek anchor and its immediate predecessor, newest first: at most two rows whatever the tail's length. Each
+    * is decoded by `obj`, so its seal is verified before the seek reads a byte. The predecessor's adjacency
+    * catches a missing or hidden row; the seals make the rows that are present the ones that were written, so a
+    * row cannot be moved to make a neighbour agree while a covering extent goes unseen. */
   def objectAt(r: ReadUnit, root: RootBinding, tail: Tail, at: Long): Vector[Held] =
     Objects.in(r).all(Query(Filters.and(under(tail), Filters.lte("start", at)))
       .sorted(descending).hinted(byTailStart).limited(2)).map(obj(root, _))

@@ -29,6 +29,13 @@ final class MongoExtentPlacementTest extends munit.FunSuite {
     BoundedBlocks(bytes.length.toLong, None, Iterator.single(bytes))
   }
   private def string(bytes: Array[Byte]): String = new String(bytes, UTF_8)
+  /** The row as an attacker who also knows the seal's construction would leave it: structural checks still apply. */
+  private def resealed(root: RootBinding, row: BsonDocument): BsonDocument = {
+    val s = Stored(Objects.name, row)
+    val out = row.clone()
+    out.put("seal", Doc.bytes(seal(root, s.bytes("object"), s.text("source"), s.text("tail"), s.long("start"), s.long("length"), s.bytes("proof"))))
+    out
+  }
 
   private final class Setup(val fixture: MongoFixture) {
     val observed = ObservedImmutableBytes.memory()
@@ -203,7 +210,7 @@ final class MongoExtentPlacementTest extends munit.FunSuite {
     val view = View.Committed(primary.publish(o, t, 4))
     val original = rows(Objects).find(_.getString("_id").getValue == second.hex).get
     def change(field: String, replacement: org.bson.BsonValue): Unit = store.write { w =>
-      val row = original.clone(); row.put(field, replacement); Objects.in(w).put(row)
+      val row = original.clone(); row.put(field, replacement); Objects.in(w).put(resealed(binding, row))
     }
     val before = observed.operations
     change("object", Doc.bytes(Array[Byte](1, 2, 3)))
@@ -225,6 +232,70 @@ final class MongoExtentPlacementTest extends munit.FunSuite {
     intercept[ByteFailure.Short](primary.window(view, 2, 4))
     assertEquals(primary.window(view, 0, 2), "ab")
     assert(phys().contains(first))
+  }}
+
+  test("a stored row whose position was altered never yields bytes: the seek refuses before reading any") { setup { s =>
+    import s.*
+    def rowOf(id: ObjectId): BsonDocument = rows(Objects).find(_.getString("_id").getValue == id.hex).get
+    def put(row: BsonDocument): Unit = store.write(w => Objects.in(w).put(row))
+    def drop(id: ObjectId): Unit = store.write(w => { Objects.in(w).delete(id.hex); () })
+    def refused(view: View, from: Long, until: Long): Unit = {
+      val before = observed.operations
+      intercept[ByteFailure.Invalid](primary.window(view, from, until))
+      assertEquals(observed.operations, before)
+    }
+    def build(texts: String*): (ExtentOwner, WriterToken, UUID, Vector[ObjectId]) = {
+      val o = owner(); val t = token(o); mark(o)
+      val id = primary.reserve(o, t, prefix.copy(epoch = uid()), None)
+      var at = 0L
+      val made = texts.map { text => val made = primary.append(o, t, at, text); at += text.length; made }.toVector
+      (o, t, id, made)
+    }
+    def shifted(row: BsonDocument, by: Long): BsonDocument = {
+      val out = row.clone(); out.put("start", Doc.long(Stored(Objects.name, row).long("start") - by)); out
+    }
+
+    // The reviewer's sequence: abcdef, GH, IJ at 0, 6, 8; the last two stored starts reduced by 5, bytes and proofs untouched.
+    val (o, t, id, Vector(a, g, i)) = build("abcdef", "GH", "IJ")
+    val view = View.Private(o, t, id, 10)
+    val (ga, ia) = (rowOf(g), rowOf(i))
+    assertEquals(primary.window(view, 3, 4), "d")
+    put(shifted(ga, 5)); put(shifted(ia, 5))
+    refused(view, 3, 4)
+    // A window across rows may read the bytes of an earlier, intact row before it meets the altered one; none is returned.
+    intercept[ByteFailure.Invalid](primary.window(view, 0, 10))
+    put(ga); put(ia)
+    assertEquals(primary.window(view, 3, 4), "d")
+    assertEquals(primary.window(view, 0, 10), "abcdefGHIJ")
+
+    // Either altered row alone: the covering row, and the neighbour a seek checks adjacency against.
+    put(shifted(ia, 5)); refused(view, 3, 4); refused(view, 9, 10); put(ia)
+    put(shifted(ga, 5)); refused(view, 3, 4); refused(view, 7, 8); put(ga)
+    assertEquals(primary.window(view, 0, 10), "abcdefGHIJ")
+
+    // An altered length on the covering row, where the seek's bytes would still be the published ones.
+    val aa = rowOf(a)
+    val shorter = aa.clone(); shorter.put("length", Doc.long(4)); put(shorter)
+    refused(view, 1, 2)
+    put(aa)
+    assertEquals(primary.window(view, 1, 2), "b")
+
+    // An altered object ID: the row names another object whose own proof it carries.
+    val (_, _, _, Vector(decoy)) = build("zzzzzz")
+    val decoyRaw = rowOf(decoy)
+    val decoyRow = Stored(Objects.name, decoyRaw)
+    val renamed = aa.clone()
+    renamed.put("_id", Doc.text(decoy.hex)); renamed.put("object", Doc.bytes(decoy.bytes)); renamed.put("proof", Doc.bytes(decoyRow.bytes("proof")))
+    store.write { w => Objects.in(w).delete(decoy.hex); Objects.in(w).delete(a.hex); Objects.in(w).insert(renamed) }
+    refused(view, 3, 4)
+    store.write { w => Objects.in(w).delete(decoy.hex); Objects.in(w).insert(aa); Objects.in(w).insert(decoyRaw) }
+    assertEquals(primary.window(view, 3, 4), "d")
+
+    // A row moved to another tail: that tail's own bytes and proof, at the start the covering row held.
+    val (_, _, _, Vector(_, kl)) = build("abcdef", "KL")
+    val moved = rowOf(kl).clone(); moved.put("tail", Doc.text(id.toString))
+    store.write { w => Objects.in(w).delete(kl.hex); Objects.in(w).delete(g.hex); Objects.in(w).insert(moved) }
+    refused(view, 6, 8)
   }}
 
   test("authority and a takeover on a second store are rechecked after preparation") { setup { s =>
