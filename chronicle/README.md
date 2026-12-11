@@ -314,6 +314,24 @@ separate per-session diagnostics name unrepresentable heads, `StoredForm` holds 
 An unrepresentable head, a deferred session, a session still stale on revisit, or a failed command gives an error
 exit status. Held and not-indexed pieces do not: the ordinary writer would not index those publications either.
 
+**Corpus measurement.** `Test/runMain chronicle.SearchFillMeasurement` used an owned PostgreSQL runner with
+`pg_stat_statements` preloaded (runner durability disabled), the role's `work_mem` of 4 MB, and 768-dimensional
+synthetic vectors in the legacy text-vector form. The 500 sessions had 81,920 pieces: 250 sessions of 64, 220
+of 160 and 30 of 1,024. The first command installed all 500 heads and pieces publications. The rerun found all 500 current in
+both namespaces. Statements exclude transaction control; units are committed transactions, including reads.
+
+| Run | Wall time | Statements | WAL bytes | Units | One-minute load, start → end |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fill | 143.129 s | 186,244 | 695,396,472 | 5,463 | 40.76 → 36.88 |
+| Rerun | 0.182 s | 1,074 | 0 | 13 | 36.88 → 36.88 |
+
+The lineage count returned zero; its `EXPLAIN (ANALYZE, BUFFERS)` scanned 2,000 interval rows (500 piece
+intervals), taking 0.535 ms of execution and 0.436 ms of planning. At 22,624 sessions and 6.88 million pieces,
+a simple projection multiplying the measured costs by the piece ratio (83.98×) gives 3 h 20 min, 15.64 million
+statements, 58.4 GB of WAL and about 459,000 units for the fill. The same arithmetic gives 15.2 s, 90,200
+statements, zero WAL and 1,092 units for a rerun. These are projections, not production timings: reruns scan
+sessions and interval headers, not piece payloads, and contention, durability and corpus shape change the costs.
+
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
 | `SessionArchive` | `DummyArchive` in `ArchiveContract.scala`, `MemoryClaims.scala`, `MemoryPublications.scala` → `MemoryArchive` and those helpers | **Stand-in** for the stored literal projection. A refused ingest leaves no head, payload, receipt or job. Store the canonical literal projection with the head switch, including upload commits; today `MemorySearch` computes it at read time. `ArchiveContract`, `ArchiveIndexContract`, publication and worker contracts exercise the real archive. |
