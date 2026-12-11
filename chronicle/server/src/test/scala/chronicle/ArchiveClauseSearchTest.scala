@@ -783,6 +783,47 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     }}
   }}
 
+  test("unit WW (the web's wide field), a walk under a project that is typed in another letter case than a session's head has it: of two sessions of the reader's own whose heads have one project in two letter cases, one of more pieces than a window and one of five pieces that lie nearer the query than every piece of the first, a clause under that project that is counted and then walked through the vector index finds both, each counted once, which are the rows and the total of the same request ranked exactly through its sessions; by meaning in that ranking's order, the session of the nearest pieces first; with the project typed as the larger session's head has it, as the smaller one's has it and as neither has it; each walk is whole in its first pass; by meaning and in the default mode") { database { s =>
+    // The case's pieces lie on a spiral around the query's vector, as those of the cases above: the piece of a
+    // smaller place is the nearer.
+    val places=5+beyondWindow
+    def placed(place: Int): List[Double] = {
+      val theta=1.3/math.sqrt(places.toDouble)*math.sqrt(place.toDouble); val turn=place*2.399
+      List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
+    }
+    /** A session of reader a whose head has the project as `project` writes it, of one message, with `pieces`
+      * pieces at the places from `first` on. Each piece holds the word and has a text of its own. */
+    def worded(title: String,project: String,first: Int,pieces: Int): UUID = {
+      val session=s.archive.ingest("a",head(title,List(s"needle, the one message of the session $title of this case"),project)).sessionId
+      val taken=claim(s,"a"); assertEquals(taken.sessionId,session)
+      s.storePublication(taken,List.tabulate(pieces) { index =>
+        val text=s"needle $title $index"
+        IndexedChunk(Chunk(UUID.randomUUID(),session,text,passage,Nil,List(Span("m0",0,text.length)),0.0),placed(first+index))
+      })
+      session
+    }
+    // The smaller session's five pieces are the nearest of all, and the larger session has more pieces than a
+    // window. The first typing is the one that tells by its rows: a walk that passed the pieces of a session whose
+    // project is written as it is typed, and no other, would come back full of the larger session's pieces, and
+    // nothing completes a full walk. Under the other two typings such a walk would come back short and be
+    // completed by the exact ranking: the same rows, after a second pass, which the last comparison tells.
+    val (small,large)=(worded("small","Rare",1,5),worded("large","rare",6,beyondWindow))
+    // The exact bound of the walking door is below the pieces under the project; the product's is above them.
+    val walking=SemanticLegBudget.production.copy(exactScanChunks=100)
+    door(s,budget=walking) { walked => door(s) { ranked =>
+      for(mode <- List("","mode:semantic "); project <- List("rare","Rare","RARE")) {
+        val typed=s"${mode}project:$project needle"
+        val (found,sent)=walked.sent(searched(walked.index,card(typed)))
+        val (exact,exactly)=ranked.sent(searched(ranked.index,card(typed)))
+        // The answers, before anything of the statements.
+        assertEquals((ids(found).toSet,found.page.total),(Set(small,large),2L),s"`$typed`: both sessions of the project, each counted once")
+        assertEquals((ids(found).toSet,found.page.total),(ids(exact).toSet,exact.page.total),s"`$typed`: the walk's rows and total are the exact ranking's")
+        if(mode.nonEmpty) assertEquals((ids(found),ids(exact)),(List(small,large),List(small,large)),s"`$typed`: by meaning, the session of the nearest pieces first, by the walk and by the exact ranking")
+        assertEquals((clauseStatements(sent),clauseStatements(exactly)),(List("count","index"),List("count","sessions")),s"`$typed`: the count and the walk, whole in its first pass; under the product's budget the count and the exact ranking")
+      }
+    }}
+  }}
+
   test("unit WW (the web's wide field), WW.R13, one snapshot for a walk under a field: a publication and a tombstone that are committed after the count of a clause under a field and before its walk change nothing of the answer: the session that is published meanwhile, whose piece is the nearest of all and holds the word, is no row, and the session that is a tombstone meanwhile stays the row that it was; the next search has the first and not the second; by meaning and in the default mode") { database { s =>
     // Under the field: more pieces than the walking door's exact bound, each with a text of its own.
     publish(s,"a",head("kept",List.tabulate(150)(index => s"needle kept passage $index"),project="rare"),index => at(0.3+0.001*index))
