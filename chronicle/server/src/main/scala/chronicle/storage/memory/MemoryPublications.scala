@@ -570,8 +570,10 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
             !versions.get(p.generation).exists(v => v.lineage==p.lineage && v.version==p.version)))
           PiecesSwitch.race("publication stage no longer has the searched write identity or parent")
         val key=PiecesPreparationJournal.Key(claim.sessionId,generation)
-        switching.install(claim,key,PublicationPieces.Basis(published.map(_.generation),Some(stamp.toString)),searched.counts.get.pieces,
-          prepared,journal,pieces)(archive.current(claim))
+        archive.installPieces {
+          switching.install(claim,key,PublicationPieces.Basis(published.map(_.generation),Some(stamp.toString)),searched.counts.get.pieces,
+            prepared,journal,pieces)(archive.current(claim))
+        }
         val rows=parent.fold(root(staging))(version(staging,_))
         if(!archive.switch(claim,generation,rows)) throw new PiecesSwitch.Refused
         versions(generation)=Version(claim.sessionId,claim.jobId,claim.runId,parent.fold(generation)(_.lineage),parent.fold(0)(_.version+1),parent.fold(0)(_.cut.window),staging.cut,rows.chunks.size)
@@ -600,6 +602,7 @@ private[chronicle] object MemoryPublications {
     def current(claim: Claim): Boolean
     def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Option[PiecesPreparationJournal.Attempt]
     def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,ponygirls.retrieval.RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean
+    def installPieces(work: => Unit): Unit
     def completePublication(claim: Claim): Unit
     /** The claim's job is Running under the claim's fence and run with the lease not ended. */
     def leased(claim: Claim): Boolean

@@ -46,6 +46,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected def afterPiecesPreparationUnit(): Unit = ()
   protected def piecesCountLimit: Int = RetrievalUnit.MaxSourceChunks
   protected def afterPiecesSwitchUnit(): Unit = ()
+  protected def installPreparedPieces(work: => Unit): Unit = work
   protected def beforePiecesSwitchCompletion(): Unit = ()
   private[chronicle] def publicationSearchUnits: MemorySearchUnits = searchUnits(catalog.preferred)
   private def writeHead[A](work: RetrievalUnit => A): A = HeadDualWrite.boundary {
@@ -983,6 +984,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         }
       }
     }
+    def installPieces(work: => Unit): Unit = installPreparedPieces(work)
     def completePublication(claim: Claim): Unit = {
       beforePiecesSwitchCompletion()
       if(!valid(claim)) throw new PiecesSwitch.Refused

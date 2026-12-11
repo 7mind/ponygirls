@@ -773,6 +773,8 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
     if(!(ChronicleIndexing.locked(c,db.indexingDefaultEnabled,claim.owner).admits(claim) && Sql.one(c,s"SELECT 1 FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? FOR ${lock.sql}",generation,claim.jobId,claim.runId)(_ => true).contains(true) &&
       Sql.one(c,s"SELECT 1 FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_ => true).contains(true))) throw new StaleStaging
   }
+  protected def beforePiecesRewrite(): Unit = ()
+  protected def installPreparedPieces(work: => Unit): Unit = work
   protected def piecesCountLimit: Int = ponygirls.retrieval.RetrievalUnit.MaxSourceChunks
   private def preparePieces(claim: Claim,generation: UUID): Option[PiecesPreparationJournal.Attempt] = PiecesPreparation.prepare(claim,generation,new PiecesPreparation.Lane {
     def unit[A](work: PiecesPreparation.Scope => A): A = db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>
@@ -797,11 +799,11 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   def publishProblems(claim: Claim,rows: ProblemRows): Boolean = try {
     stage(claim,rows.parent) match {
       case None => false
-      case Some((staged,abandoned,resumed)) =>
+      case Some((staged,abandoned,resumed,invalidWrite)) =>
         abandoned.foreach(PassageStorage.deleteAbandoned(db.maintenance,_))
         val written=if(staged.phase==StagedPhase.Passages) writePassages(claim,staged,rows) else staged
         val counts=written.counts.getOrElse(throw DomainError("internal","staged generation without its counts"))
-        val pieces=if(written.invalid) rewritePieces(claim,written) else written
+        val pieces=invalidWrite.fold(written)(identity => rewritePieces(claim,written,identity))
         if(pieces.step<counts.steps) writePieces(claim,pieces,counts,rows)
         val searched=writeSearchRows(claim,staged.generation,counts.pieces,resumed)
         val prepared=preparePieces(claim,staged.generation)
@@ -834,7 +836,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
     * staging transactions of the job's earlier attempts still in PostgreSQL, and a lock timeout there is
     * `PostgresFailures.leftover` (restart-robustness spec §4), the storage failure LeftoverStaging. Whether the run's
     * staged generation is resumed comes with it. */
-  private def stage(claim: Claim,parent: Option[PublicationParent]): Option[(StagedGeneration,List[UUID],Boolean)] = db.transaction { c =>
+  private def stage(claim: Claim,parent: Option[PublicationParent]): Option[(StagedGeneration,List[UUID],Boolean,Option[PostgresPublicationPieces.StagedWrite])] = db.transaction { c =>
     try Sql.lock(c,PostgresArchive.stagingLock(claim)) catch {
       case timeout: java.sql.SQLException if PostgresFailures.lockTimeout(timeout) => throw PostgresFailures.leftover()
     }
@@ -846,7 +848,11 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       val other=current.filterNot(PublicationRules.continues(_,parent,horizon))
       other.foreach(value => PassageStorage.abandon(c,value.generation))
       val resumed=current.filter(_ => other.isEmpty)
-      (resumed.getOrElse(parent.fold(PassageStorage.stage(c,claim,horizon))(PassageStorage.stageIncremental(c,claim,_,horizon))),abandoned++other.map(_.generation),resumed.nonEmpty)
+      val staged=resumed.getOrElse(parent.fold(PassageStorage.stage(c,claim,horizon))(PassageStorage.stageIncremental(c,claim,_,horizon)))
+      val invalidWrite=Option.when(staged.invalid)(Sql.one(c,"SELECT xmin::text,ctid::text FROM ch_staged_generations WHERE generation=?",
+        staged.generation)(r => PostgresPublicationPieces.StagedWrite(r.getString(1),r.getString(2)))
+        .getOrElse(throw DomainError("internal","locked invalid publication stage disappeared")))
+      (staged,abandoned++other.map(_.generation),resumed.nonEmpty,invalidWrite)
     }
   }
   private def writePassages(claim: Claim,staged: StagedGeneration,rows: ProblemRows): StagedGeneration = {
@@ -871,13 +877,23 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   }
   /** Phase W discarded embedding parts the staged chunks may have been written from: every staged chunk (with its search
     * row and piece) and the lineage tag counts of them are deleted in bounded statements, then P2 starts again at step 0. */
-  private def rewritePieces(claim: Claim,staged: StagedGeneration): StagedGeneration = {
+  private def rewritePieces(claim: Claim,staged: StagedGeneration,invalidWrite: PostgresPublicationPieces.StagedWrite): StagedGeneration = {
+    beforePiecesRewrite()
+    // The invalidation can be cleared or replaced between units, including by another caller on this same claim.
+    // Check under the stage lock before every delete and before recording the new resume point.
+    def rewriting[A](work: Connection => A): A = staging(claim,staged.generation,StagedLock.Write) { c =>
+      if(Sql.one(c,"""SELECT 1 FROM ch_staged_generations WHERE generation=? AND phase='Pieces'
+        AND (resume->>'invalid')::boolean AND xmin::text=? AND ctid::text=?""",
+        staged.generation,invalidWrite.xmin,invalidWrite.ctid)(_ => true).isEmpty)
+        throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,DomainError("stale-publication","invalidated staged write changed during rewrite"))
+      work(c)
+    }
     // The staged chunks themselves, from the first one on (an incremental publication's start at its tail).
-    while(staging(claim,staged.generation,StagedLock.Write)(c => Sql.exec(c,"""DELETE FROM ch_chunks WHERE generation=? AND ordinal>=(SELECT min(ordinal) FROM ch_chunks WHERE generation=?)
+    while(rewriting(c => Sql.exec(c,"""DELETE FROM ch_chunks WHERE generation=? AND ordinal>=(SELECT min(ordinal) FROM ch_chunks WHERE generation=?)
       AND ordinal<(SELECT min(ordinal) FROM ch_chunks WHERE generation=?)+?""",staged.generation,staged.generation,staged.generation,PassageStorage.rowsPerStatement))>0) {}
-    while(staging(claim,staged.generation,StagedLock.Write)(PassageStorage.deleteLineageTagsStep(_,staged.generation))) {}
+    while(rewriting(PassageStorage.deleteLineageTagsStep(_,staged.generation))) {}
     val next=staged.copy(step=0,invalid=false)
-    staging(claim,staged.generation,StagedLock.Write)(c => Check(PassageStorage.resume(c,claim,next),"internal","staged generation resume point not recorded"))
+    rewriting(c => Check(PassageStorage.resume(c,claim,next),"internal","staged generation resume point not recorded"))
     next
   }
   private def writePieces(claim: Claim,staged: StagedGeneration,counts: ProblemRows.Counts,rows: ProblemRows): Unit = {
@@ -982,8 +998,10 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
         case PublicationRules.Switch.Complete =>
           val witness=PostgresPublicationPieces.witness(c,claim,generation,parent,searched)
           val key=PiecesPreparationJournal.Key(claim.sessionId,generation)
-          switching.install(claim,key,PublicationPieces.Basis(previous,Some(searched.journalIdentity)),witness.count,
-            prepared,new PostgresPiecesPreparation(c),pieces)(leased)
+          installPreparedPieces {
+            switching.install(claim,key,PublicationPieces.Basis(previous,Some(searched.journalIdentity)),witness.count,
+              prepared,new PostgresPiecesPreparation(c),pieces)(leased)
+          }
           if(Sql.exec(c,"DELETE FROM ch_staged_generations WHERE generation=?",generation)!=1) throw new PiecesSwitch.Refused
           Sql.exec(c,"UPDATE ch_generations SET passage_count=? WHERE id=?",passages.toLong,generation)
           parent match {
@@ -1003,7 +1021,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       }
     }
   } { (key,attempt) =>
-    db.searchUnits.readJoined { (c,_,pieces,_) =>
+    db.searchUnits.observePublicationSwitch { (c,pieces) =>
       // A detached connection can have sent COMMIT. Don't mistake an old MVCC snapshot for rollback while that
       // transaction is finishing: NOWAIT (or a row changed since the RR snapshot) leaves the outcome unresolved.
       val pointer=Sql.one(c,"SELECT published FROM ch_sources WHERE id=? AND NOT tombstone FOR SHARE NOWAIT",key.session)(

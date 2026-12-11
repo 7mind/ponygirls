@@ -199,6 +199,12 @@ private[chronicle] object PiecesPreparation {
         DomainError("internal","publication preparation history is full"))
       pending(key,previous.fold(1)(a => Math.addExact(a.number,1)),plan.binding)
     }
+    if(attempt.state==State.NotIndexable) {
+      // A singleton capacity refusal is durable for the exact indexed binding; the other reasons must
+      // agree with this preflight, not merely share its absent index binding.
+      val proved=plan.skip.orElse(Option.when(plan.binding.indexed.nonEmpty)(Reason.Piece))
+      Check(proved.nonEmpty && attempt.reason==proved,"internal","stored pieces refusal contradicts preflight")
+    }
     var cursor=if(attempt.pairs==seek.first) seek else if(attempt.pairs==0) Start else
       Cursor(attempt.pairs,pairs(scope.reader,plan.read,metadata,None).drop(attempt.pairs-1).nextOption())
     Check(cursor.first==0 || cursor.after.nonEmpty,"internal","incomplete publication pair checkpoint")

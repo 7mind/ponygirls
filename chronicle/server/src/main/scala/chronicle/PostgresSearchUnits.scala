@@ -23,10 +23,23 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
 
   def read[A](work: (AccountReading,RetrievalReads,RetrievalReads) => A): A =
     readJoined((_,account,pieces,heads) => work(account,pieces,heads))
-  private[chronicle] def readJoined[A](work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A = {
+  private[chronicle] def readJoined[A](work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A =
+    readAfter(_ => ())(work)
+
+  private[chronicle] def observePublicationSwitch[A](work: (Connection,RetrievalReads) => A): A =
+    readAfter { c =>
+      // Startup upgrades the jobs relation before locking sources or the security epoch. Take both relations
+      // before the epoch snapshot, and do not wait if startup is already holding either of them.
+      Sql.exec(c,"LOCK TABLE ch_jobs IN ACCESS SHARE MODE NOWAIT")
+      Sql.exec(c,"LOCK TABLE ch_sources IN ROW SHARE MODE NOWAIT")
+      ()
+    }((c,_,pieces,_) => work(c,pieces))
+
+  private def readAfter[A](beforeSnapshot: Connection => Unit)(work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A = {
     val (answer,observed)=db.transaction { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      // Setting the isolation level does not establish a PostgreSQL snapshot; the epoch query does.
+      beforeSnapshot(c)
+      // Neither setting isolation nor acquiring relation locks establishes the snapshot; the epoch query does.
       val observed=IndexedRead.epoch(c)
       val answer=SearchUnitsViews.scoped(scope => work(c,scope.readAccount(accounts.reading(c)),scope.reads(pieces.reads(c)),scope.reads(heads.reads(c))))
       (answer,observed)

@@ -64,12 +64,24 @@ private[chronicle] object PiecesSwitch {
           Receipt.Installed(pin)
         case (State.NotIndexable,Some(reason)) =>
           Check((reason==Reason.Piece)==b.indexed.nonEmpty,"internal","not-indexable reason does not match its preparation binding")
-          before.head.foreach { head =>
-            val predecessor=basis.pointer.toVector.flatMap(generation => journal.history(Key(key.session,generation)))
-              .lastOption.getOrElse(throw DomainError("internal","pieces predecessor has no journal binding"))
-            Check(predecessor.receipt.contains(Receipt.Installed(head.pin)) && predecessor.binding.indexed.exists(_.incarnation==before.life),
-              "internal","pieces predecessor does not own the current pin")
-          }
+          if(before.life.live) {
+            val predecessor=basis.pointer.flatMap(generation => journal.history(Key(key.session,generation)).lastOption)
+            val installed=predecessor.flatMap(_.receipt.collect { case Receipt.Installed(pin) => pin })
+            // A successor can be open without a head. The predecessor's receipt fences its incarnation even then.
+            // Without a predecessor pin, only this preparation's own live draft can authorize a detach.
+            installed match {
+              case Some(pin) =>
+                val held=predecessor.flatMap(_.binding.indexed).getOrElse(throw DomainError("internal","installed predecessor lacks an incarnation"))
+                if(before.life!=held.incarnation || !before.head.exists(_.pin==pin)) race("pieces predecessor incarnation or pin changed before detach")
+              case None =>
+                Check(before.head.isEmpty,"internal","pieces predecessor has no journal binding for the current pin")
+                if(!b.indexed.exists(i => i.incarnation==before.life && i.expected.isEmpty &&
+                  a.description.contains(DescriptionToken(SessionProjection.piecesNamespace,source,i.incarnation,a.request))))
+                  race("headless pieces incarnation is not bound to this preparation")
+            }
+            if(b.indexed.exists(i => i.incarnation!=before.life || i.expected.map(_.pin)!=before.head.map(_.pin)))
+              race("prepared pieces incarnation or pin changed before detach")
+          } else Check(before.head.isEmpty,"internal","detached pieces incarnation has a pin")
           if(!live) throw new Refused
           if(before.life.live) {
             index.purgeManifest(source,before.life)

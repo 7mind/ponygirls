@@ -43,10 +43,17 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     private var fault=Option.empty[ReaderFault]
     private var switchCommitted: () => Unit = () => ()
     private var completing: () => Unit = () => ()
+    private var catchRefusal=false
     private var countLimit=RetrievalUnit.MaxSourceChunks
     override protected def piecesCountLimit: Int = countLimit
     override protected def afterPiecesSwitchUnit(): Unit = switchCommitted()
     override protected def beforePiecesSwitchCompletion(): Unit = completing()
+    override protected def installPreparedPieces(work: => Unit): Unit =
+      try work catch { case e: RetrievalError if catchRefusal && e.code=="stale-claim" => () }
+    def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
+      catchRefusal=true; completing=continued
+      try work finally { catchRefusal=false; completing=() => () }
+    }
     def atSwitch(stop: SwitchStop)(action: () => Unit)(work: => Boolean): Boolean = stop match {
       case SwitchStop.Written =>
         mutation=op => if(op=="installStage") action()
