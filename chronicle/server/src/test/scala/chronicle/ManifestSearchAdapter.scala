@@ -124,4 +124,28 @@ private[chronicle] object ManifestSearchAdapter {
 }
 
 final class SearchIndexManifestDummyTest extends SearchIndexContract(ManifestSearchAdapter.Memory)
-final class SearchIndexManifestPostgresTest extends SearchIndexContract(ManifestSearchAdapter.Postgres)
+final class SearchIndexManifestPostgresTest extends SearchIndexContract(ManifestSearchAdapter.Postgres) {
+  test("a fresh PostgreSQL store does not inherit the previous store's sharing") {
+    val leg=ManifestSearchAdapter.Postgres
+    val config=Fixtures.config()
+    val reader="a"; val owner="b"
+    val query=SearchQuery("needle",SearchMode.Lexical,SearchFilter(None,None,None,None,Nil),10,0)
+    def publish(s: ContractStore): UUID =
+      leg.publish(s,owner,Fixtures.snapshot(),List(ManifestSearchAdapter.Piece("needle",Nil,ProblemPublicationFixtures.vector))).sessionId
+    def found(s: ContractStore,by: String): List[UUID] =
+      leg.searchIndex(s).search(by,query,None).hits.map(_.session.id)
+
+    PostgresAdapter.database(config) { s =>
+      s.share(owner,reader)
+      val shared=publish(s)
+      // A start picks up fixture sharing, which was arranged directly in the directory.
+      s.db.initialize()
+      assertEquals(found(s,reader),List(shared))
+    }
+    PostgresAdapter.database(config) { s =>
+      val privateSession=publish(s)
+      assertEquals(found(s,owner),List(privateSession))
+      assertEquals(found(s,reader),Nil)
+    }
+  }
+}

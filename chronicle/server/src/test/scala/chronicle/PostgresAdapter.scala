@@ -114,6 +114,8 @@ object PostgresAdapter extends StoreAdapter {
     unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     unregistered(c,config)
+    // Startup reconciled admission before this reset changed the directory.
+    db.searchUnits.reconcileAdmission(c)
   }
   /** Removes what starts under other configurations than `config` left for a start and a job of this one to act on:
     * every registered profile but `config`'s one, every embedding space but that profile's, and the records of a
