@@ -1,7 +1,7 @@
 -- Published fills have their own port proof and have never owned a staged generation or job.
 DO $$
 BEGIN
-IF NOT EXISTS (SELECT 1 FROM ch_schema_migrations WHERE version=48) THEN
+IF NOT EXISTS (SELECT 1 FROM ch_schema_migrations WHERE version=63) THEN
 ALTER TABLE ch_pieces_preparation
   ADD COLUMN binding_kind text NOT NULL DEFAULT 'claimed',
   ALTER COLUMN job_id DROP NOT NULL,
@@ -19,4 +19,4 @@ ALTER TABLE ch_pieces_preparation
 END IF;
 END;
 $$;
-INSERT INTO ch_schema_migrations VALUES(48) ON CONFLICT DO NOTHING;
+INSERT INTO ch_schema_migrations VALUES(63) ON CONFLICT DO NOTHING;

@@ -862,13 +862,13 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
         execute("CREATE TABLE ch_sources(id uuid PRIMARY KEY)")
         execute("CREATE TABLE ch_schema_migrations(version integer PRIMARY KEY)")
         Sql.exec(c,"INSERT INTO ch_sources(id) VALUES(?)",line.session)
-        migration("/045_pieces_preparation.sql")
+        migration("/060_pieces_preparation.sql")
         beforeFill(root)
-        migration("/046_pieces_switch.sql")
+        migration("/061_pieces_switch.sql")
         beforeFill(withdrawn)
-        migration("/047_pieces_carry.sql")
+        migration("/062_pieces_carry.sql")
         beforeFill(carried)
-        migration("/048_pieces_fill.sql")
+        migration("/063_pieces_fill.sql")
         val journal=new PostgresPiecesPreparation(c)
         for(expected <- List(root.copy(receipt=None),withdrawn,carried)) {
           val actual=journal.history(expected.key).last

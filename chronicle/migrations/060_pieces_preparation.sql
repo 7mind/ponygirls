@@ -1,3 +1,5 @@
+-- Migrations 060-063 are the shared search index's preparation journal. The numbers 045-059 are left to the
+-- embedding-models line of work, whose branches already use 045.
 -- Attempt rows deliberately outlive staged and legacy generations. Tombstoning does not remove a
 -- session identity; its tokens remain available to bounded retirement until the session itself is removed.
 CREATE TABLE IF NOT EXISTS ch_pieces_preparation(
@@ -36,4 +38,4 @@ CREATE TABLE IF NOT EXISTS ch_pieces_preparation(
   PRIMARY KEY(session_id,candidate,attempt),
   CHECK((state='not-indexable')=(reason IS NOT NULL)),
   CHECK(state<>'sealed' OR (stage_token IS NOT NULL AND checked=piece_count AND appended=piece_count AND appended_digest=content_digest)));
-INSERT INTO ch_schema_migrations VALUES(45) ON CONFLICT DO NOTHING;
+INSERT INTO ch_schema_migrations VALUES(60) ON CONFLICT DO NOTHING;
