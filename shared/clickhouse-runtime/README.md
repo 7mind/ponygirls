@@ -20,6 +20,8 @@ engine.writeHolding[A](work: WriteView => A): IO[A]                // the same, 
 engine.read[A](work: ReadView => A): IO[A]                         // a unit that only reads
 engine.staging[A](work: Staging => A): IO[A]                       // staging outside a unit
 engine.collect(staged: List[StagedTable]): IO[Collected]           // one collection pass: removes what no unit can read any more
+engine.collect(staged: List[StagedTable], guard: PassGuard): IO[Collected]
+engine.settleDeletes(staged: List[StagedTable]): IO[Boolean]        // after taking the lease, before serving
 engine.faulted: IO[Unit]                                           // ends once the engine met its fault: the service stops
 view.head; view.stamp                                              // the snapshot: the head and the server's clock
 view.get(kind, key): Option[Row]; view.range(KeyRange(kind, prefix, beyond, limit, reverse)): Vector[Row]
@@ -36,12 +38,13 @@ stage.insert(rows: Seq[StagedRow]); stage.rows; stage.id
 StagedTable(name, columns: List[StagedColumn], named: List[StageNames]) // Text, SearchableText, Vector(dimension)
 StageNames(kind, stages); StageNames.s1(kind), .a1(kind), .bodyField(kind, field) // which rows name a table's stages
 CollectionLimits(horizon, stagingHorizon, versionsPerDelete, buckets, deleteWait, pollPause, floorAttempts)
-Collected(head, floorBefore, floorAfter, horizon, floorConflicts, superseded, tombstones, headers, staged, stageFloor, ended, unfinished, …)
+PassGuard(kind, key, holder)                                       // newest live control row; body = holder, n1 = expiry in ms
+Collected(head, floorBefore, floorAfter, horizon, floorConflicts, superseded, tombstones, headers, staged, stageFloor, ended, unfinished, …, guardLost)
 StageTooOld(age, most, stageFloor, ahead)                          // record's refusal of a stage: older than the staging horizon (stageFloor is None),
                                                                    // or, where its age passes, opened before the stage floor of the unit's head (stageFloor is
                                                                    // that instant; ahead: that instant less the stamp of the unit's opening read, 0
                                                                    // where the stamp is not below it: of that read, not of the clock when record runs)
-CollectionNotPermitted(missing: List[String])                      // a pass's refusal of a user that lacks what its deletes need; nothing was written
+CollectionNotPermitted(missing: List[String])                      // privilege refusal from a pass or settleDeletes
 ClickHouseWait.await(endpoint, bound, report: String => Unit): Unit // a start's bounded wait for the server
 ClickHouseStart.known: StartFailure.Known                          // the module's failures for a start's line
 ```
@@ -287,7 +290,8 @@ its user holds what its deletes need ("Who can run a pass"): a user that does no
    and its deletes and runs the longer one after it); or an earlier pass's, only where its own lost its slot every
    time. Without a recorded stage floor nothing staged is removed.
 
-Each delete is an `ALTER TABLE … DELETE WHERE <condition>`. The pass first counts by the same condition and sends the
+Each delete is an `ALTER TABLE … DELETE WHERE <condition>`. The pass first counts by the garbage condition
+(without any guard) and sends the
 delete only when there is something; it then waits until the server's list of unfinished deletes
 (`system.mutations`) shows none for the table, counts again, and only then sends the table's next delete. The wait
 has a cutoff, `deleteWait`, which is no bound on the clock ("For whoever schedules a pass").
@@ -296,6 +300,33 @@ delete of this pass and no second count. What `Collected` reports as removed is 
 where that is above nothing (for a staged table, the sum of its buckets' differences where that is above nothing): a
 net observation, and no account of what a delete did. An engine that saw every delete of `control`
 remove what it named at a floor does not look there again while the floor stays.
+
+**A guarded pass and the handoff.** `collect(staged, PassGuard(kind, key, holder))` asks whether the newest
+version of that `control` row is live, names the nonempty holder in `body`, and has `n1` (expiry in server-clock
+milliseconds) strictly after the server's clock. An absent, malformed, deleted, expired or differently owned
+row at the first look refuses the pass: no floor unit and no delete. Otherwise the pass looks again right
+before each nonempty delete and after the last, including when there was no delete. It sends no more deletes once a look
+finds the guard gone. `Collected.guardLost` reports any such look, including one after the last delete; the
+log line includes `guard-lost=true` only when true. The guard adds no grant, row kind, table or engine layout
+number. The unguarded overload sends the same statements as before.
+
+Each delete carries the guard in its condition. The server answers it where it rewrites a part: a delete sent
+while the guard held removes nothing in a rewrite whose condition is evaluated after the guard lapsed. A
+rewrite that already evaluated its condition ends as it began. The guard alone is not a handoff barrier.
+A successor calls `settleDeletes(staged)` after taking the lease and before serving. It waits for the server's
+list to show no unfinished delete on `control` or the supplied staged tables, ending failed deletes as a pass
+does, with `deleteWait` as the cutoff per wait. It returns `true` when none is unfinished and `false` when a
+wait still found one at its cutoff. It refuses a user without `SELECT ON system.mutations` with
+`CollectionNotPermitted`, naming that grant. Ending failed deletes requires `ALTER DELETE` on the affected
+table. Together, a successful settle has waited for earlier registered deletes, and the guard makes a delete
+of the previous holder registered after the settle inert. A calling service must never reuse holder names, must not serve if the settle fails
+or returns `false`, and must refuse older binaries that do not settle by its service layout number. An older
+engine's pass carries no guard. Guard identifiers are not secrets: ClickHouse can record their values in the
+mutation condition.
+
+For a guarded pass that keeps its guard and submits `D` deletes, the extra requests within `collect` are
+`D + 2`: the first look, one before each submission and the final look. An early loss stops submissions.
+The server's checks in the mutation conditions are not client requests; request counts do not measure latency.
 
 **What units are promised beside a pass and after it.**
 
@@ -466,8 +497,7 @@ holds the token of the block's slot (`CollectionSuite`: a naming block that is j
 of its slot forgotten and the table without its two bounds against the clock, as under a clock set back). **For a
 block that the server judged while the block's `prev` was the head and publishes after the head has moved,
 nothing keeps it but the token of the slot the block was sent for**, under which the server drops a second
-block: that is the proviso, and it stays open until a pass waits for the commits in flight before it reclaims
-(a later slice). The server forgets a token in two ways
+block: that is the proviso, which a guarded pass does not close. The server forgets a token in two ways
 ("The life of a slot's token"), and the two need different things:
 
 - *The token leaves the window*, once the window has taken 100 000 later entries: the blocks that landed after it
@@ -478,8 +508,8 @@ block: that is the proviso, and it stays open until a pass waits for the commits
   emptied. How old the stage must be for a pass to take it is that pass's rule and no wait of the block's: a
   collector whose staging horizon is shorter than the writer's can take a stage that the writer has just recorded.
 - *The slot's part is deleted.* A pass whose floor is above the slot removes its header and its rows; the server
-  drops the emptied part, and its token with it, half a minute later, and the held block is published in the
-  collected slot. Only this way waits for the collector's horizon: the block's slot has to be taken by another
+  drops the emptied part and its token (35 to 45 s after the delete in the observed runs, not a bound), and the
+  held block can be published in the collected slot. Only this way waits for the collector's horizon: the block's slot has to be taken by another
   unit, and a later header has to become a pass's floor, once its stamp is a horizon old.
 
 No constraint stands in for the token. The check of the head and `not_stale` judge a block when the server
@@ -487,9 +517,7 @@ evaluates its constraints and not when it publishes it, so a block that was judg
 the head, and is held afterwards is past both. In each of the two ways the row that the block wrote names a
 stage whose rows the pass removed, at
 a head where every read sees it. They are beliefs about the server and no property of the chain. Their
-conditions, with the figures, are the first entry of "What remains believed". **No fence is built for them in
-this engine**: the one that closes them is a later slice's (the pass waits for the commits in flight before it
-reclaims).
+conditions and their separate figures are in "What remains believed". **No pass fences late publication.**
 
 *What the stage floor did remove.* A clock's judgement of a stage, at two places. Before it, `record` judged a
 stage by its engine's staging horizon and a pass by its own, each against the clock: two engines whose staging
@@ -504,7 +532,13 @@ of that horizon and the stale bound of the `control` its engine verified (`Colle
 honest writer records a stage within its staging horizon and its block lands within the table's bound after that;
 twice that horizon wherever it is at least the bound. What the pass records is the greater of the stage floor
 recorded before and its candidate (`Collector.move`): a longer staging horizon gives a pass, and every later one
-once it is recorded, an earlier candidate, and lowers no stage floor that is recorded. Chosen too early for a writer
+once it is recorded, an earlier candidate, and lowers no stage floor that is recorded. In symbols, for pass
+stamp `P`, effective staging horizon `H = max(configured, recorded)` and table stale bound `B`, the candidate is
+`P - H - max(H, B)` and the new floor is `max(previous floor, candidate)`. An unnamed stage stamped `S`
+is eligible only when `S < stage floor`. With steady time, production throughout (`H = 3,600 s`, `B = 60 s`) and
+no higher floor already recorded, this requires a pass stamped **strictly after `S + 7,200 s`**. For a service to
+require an age of at least seven days by this formula, use `stagingHorizon = 84 hours` (for `B` no greater than
+that) and ensure no existing stage floor admits younger stages for deletion. Chosen too early for a writer
 whose staging horizon is longer than the pass's, that writer is
 refused, where it records, a stage it would have recorded. A writer that had recorded
 the stage at a head below `C`, and whose block the server publishes late, is refused nothing where it records:
@@ -1062,8 +1096,8 @@ it is about to delete at the floor it recorded.
   `x` lands in an earlier slot, and a read of `x` at the same head, which was answered that `x` is absent, is
   answered the row. So what a unit at or above the floor is answered is the state at its head provided no block
   is published after the server has forgotten the token of the slot it was sent for. The server's check of the
-  head keeps out every block that it judges after the head has moved; for one that it judged before, a later
-  slice's wait is to enforce the proviso (the pass waits for the commits in flight before it reclaims). The staged rows have
+  head keeps out every block that it judges after the head has moved; the proviso still applies to one that it
+  judged before. The staged rows have
   the same proviso and no other ("The stage floor"): a row comes to name a stage whose rows a pass has taken
   only by such a block, and that block need not land in a collected slot: where the window has passed the
   token of its slot it is published in that slot, and a pass over staged tables alone
@@ -1161,102 +1195,42 @@ for that `retrieve`).
 **What remains believed**, beside what the engine believed before. Each entry says what holds whatever the
 belief, and what follows where it fails.
 
-- *No block is published after the server has forgotten the token of the slot it was sent for.* Then every
-  header that is published names as its `prev` the newest header below its own slot, and no slot holds more than
-  one, which is what the chain, a unit's state at or above a floor and the stage floor argue from. The engine keeps
-  it in what it sends while a
-  caller waits, and not after (`Commit.attempts`, `Commit.emptied`; "The stage floor", "What it rests on", has
-  the rule in full). A unit's block goes to the slot after the head the unit read, never past a slot in which it
-  finds a header, and to the next slot, with the same `prev`, only after it was acknowledged and its slot read
-  back empty. While the caller waits, that slot is read once more with the recorded floor, and the block goes on
-  only where no floor is above it (a token used up without a block), and to no slot where one is (a pass may
-  have emptied it). After the caller was told `outcome-unknown` at its deadline, the block goes on by the empty
-  read-back alone; what then keeps it from being published past a slot that a pass emptied is the server's
-  check of the head, and not the
-  engine. Where the server publishes the block, nothing but the token of that slot keeps it out of a slot that
-  another unit took: the check of the head, `not_stale` and `lease` judged it earlier, when the server evaluated
-  its constraints.
-  So the belief fails by one thing, **an `INSERT` that the server holds between its constraints and its
-  publication until it has forgotten the token of the block's slot**, and the server forgets a token in two ways
-  ("The life of a slot's token") that need different things:
-  - *The window has passed the token*: it has taken 100 000 later entries, blocks that landed and tokens used up
-    without a block alike (200 s where entries come at the 500 a second that the window's relation allows for; 31
-    to 44 min where they come at the rates of blocks that a chain of this engine's writers reached). Nothing
-    need have been collected and no horizon is waited for: the block is published in its slot, beside the header
-    of whatever unit took that slot meanwhile, or alone where the slot's token had been used up without a block
-    and another unit committed beyond it with the same `prev`.
-  - *The slot's part was deleted*: a pass's floor passed the slot, the pass removed its header and its rows, and
-    the server dropped the emptied part with its token 35 to 40 s after the delete (measured on 26.10.4.207).
-    Only this way needs the collector's horizon. The slot has to be taken by another unit and a later header to
-    become a pass's floor: a floor is the newest header whose stamp is a horizon old, that stamp is of a reading
-    after the opening read of the held block's unit, and the held block was judged at most the table's stale bound
-    after its own unit opened. So here the `INSERT` is held for longer than the collector's horizon less the table's
-    stale bound,
-    and then the half minute.
-
-  Two things follow from the one failure:
-  - *A late row, visible at a head that read otherwise before.* By the second way, in a collected slot: the block
-    is published in the slot that another unit held and a pass emptied; its writer reads it back and reports the
-    unit committed, two units have committed from one head (I6), and a unit at or above the floor reads what
-    that block put below it. The floor's check does not refuse that reader, whose head is not below the floor
-    ("What the check is not"). By the first way: beside the header that took the slot, two headers in one slot
-    (I2); alone in a slot that was passed over, a header below one that names the same `prev` (I3). On either a
-    fresh writer's check of the chain fails `store-fault` (`FaultSuite` has the first with a window of three
-    entries).
-  - *A committed row that names a stage whose rows a pass removed.* The held block names a stage; a pass found the
-    stage unnamed and below its stage floor and removed its rows. By the first way no slot is collected: the
-    block's slot is taken by the pass's own unit (a pass over staged tables alone, which empties no part) or by
-    another unit with the pass's unit after it, or was passed over with the pass's unit beyond it, and the block
-    is published in that slot when the window has passed the token. By the second way the block's slot was taken
-    by another unit and emptied by a pass.
-    Either way the stage has to be old enough for the pass that takes it, which is that pass's rule and no wait
-    of the block's own: opened before the stage floor that the pass goes by, which where no higher one is
-    recorded is the pass's stamp less its staging horizon and the longer of that and the table's bound ("The
-    stage floor"). A collector whose staging horizon is shorter than the writer's, on a store that records no
-    longer one, can take a stage that the writer has just recorded; with one configuration a stage is that old only when the block
-    that names it has been held for the collector's staging horizon less the bound at the least.
-
-  The figures. The late row in a collected slot, production: a horizon of 600 s against a bound of 60 s, so 540 s
-  inside the server and then the half minute. The row that names removed rows: until the token of the block's slot is
-  forgotten by either way (the window's time; or those 540 s and the half minute), and with one configuration besides
-  for as long as a stage takes to become a pass's, production's staging horizon of 3 600 s against 60 s, so 3 540 s at
-  the least (a stage recorded at the end of its hour; 7 140 s for one recorded at once). A collector whose staging
-  horizon is shorter than the writer's needs no such time. The suites' small engines: a table and units of 1 s under
-  horizons of 2 s, where the two are 1 s and 3 s, seconds, before the half minute of an emptied part (the second
-  review's schedule of the stage floor: a naming `INSERT` parked after its constraints, its slot taken and its row
-  superseded, a pass after four seconds, the emptied part dropped, and the parked block published). `FaultSuite` holds
-  an `INSERT` there, by a bound on the bytes a second that its statement may write: while the token of its slot
-  is retained the held block is dropped, and on a window of three entries, which another writer exhausts
-  meanwhile, it is published beside the header that took its slot. The cases of collection hold none there: a
-  proxy holds a request before the server has it whole, which is before its
-  constraints, and the cases of a block published late lift the constraints instead; the cases of the slot's token
-  release the block while the token is retained. What closes it is a later slice's, to be shown on a server
-  that really holds an `INSERT` between its constraints and its publication: the pass waits for the commits in flight
-  before it reclaims. **Nothing in this engine closes it: no margin, no wait, no retained header and no bound is built for it.**
-
-  Short of that condition a block that is published late costs no correctness. For as long as the server took
-  over the floor's own block a unit can hold a head below a floor ("Every read checks the floor"; the second
-  review's schedule with a steady clock, `CollectionSuite`).
-  The horizon is held to twice the table's stale bound and to no more:
-  production's leaves 480 s beyond twice its bound (600 against 2 x 60), and a configuration at exactly twice,
-  which is accepted and which the short engines of the suites have, leaves none. A margin was not made a rule: the
-  allowance of the window's relation (`ControlTable.PublicationSeconds`, 40 s) is no measured bound, and every
-  suite that waits for a floor in real time would wait it out as well.
-- *The server's clock does not step forward under a pass over staged tables by more than that pass's offset* (the
-  staging horizon the pass goes by, the longer of the store's and its own, and the longer of that and the table's
-  bound: "The stage floor", how `T` is chosen). By the step itself no row is lost and no
-  row comes to name removed rows; what it costs is every stage whose opening stamp is below the stage floor that the
-  pass recorded, which `record` refuses in a unit whose head has that floor (the stage is spent, and the unit is
-  not failed), as every stamp is that is read from the clock while it is behind that floor:
-  one read once the clock has reached the floor is not below it, and nothing lowers the floor before. A stamp that an open unit or a staging call kept from the
-  stepped clock can be at or above that floor and is not guaranteed to be: `record` checks the age first and then
-  compares the stamp itself with the stage floor of the unit's head, where an equal stamp passes, and passing one
-  says nothing of the other, for the stage of a retry either ("The stage floor": how long, what shows it, what a
-  refusal says and does not say, and that an operator has no remedy until the command to lower it exists). This
-  rules out nothing of the entry above. Under a stepped clock
-  a pass can take a stage of any age, and the newest header there is for its floor: a block that the server had judged then needs only
-  to be published after the token of its slot was forgotten to
-  name removed rows or to land in a collected slot; it need not have been held for a staging horizon first.
+- *No block is published after the server has forgotten its slot's token.* The chain argument (including the
+  stage-floor proviso) needs each published header to name the newest header below its slot, and only one
+  header to land per slot. The server checks the head, `not_stale` and `lease` when it judges a block, not when
+  it publishes it. A block judged before the head moved can be published late if the server has forgotten its
+  token. This can change the rows visible at a retained head or let a row name a stage whose rows are gone.
+  The engine's sending rules while a caller waits and after `outcome-unknown` are in "The stage floor".
+  The two ways of losing a token need different things:
+  - *The window passes it*: 100,000 later entries in production, including tokens used up without a block.
+    No collection is needed. At 500 entries/s that is 200 s, not a minimum token lifetime: the server does
+    not enforce that entry rate. The measured writer rates of 38 to 54 blocks/s would take 31 to 44 minutes
+    at those rates.
+  - *The server drops the emptied part*: a pass's floor must pass the slot, the pass must empty its part, and
+    the server must drop that part. With a steady clock and production settings, the slot and the later floor
+    header need time to age: the horizon of 600 s less the table's stale bound of 60 s gives 540 s from a
+    held block's judgement to floor eligibility at least, before the part drop. The drop was observed
+    35 to 45 s after the delete on 26.10.4.207; that delay is not a server-enforced minimum.
+- *The age of an unnamed stage is a separate condition for removal.* With a steady clock and production settings
+  throughout, its stamp `S` must be below a stage floor from a pass stamped strictly after `S + 7,200 s`:
+  3,600 s + max(3,600 s, 60 s), as derived above. That is not time spent inside the server and is not the
+  token's lifetime. To name rows that were removed, a block must publish late enough for **both** token loss
+  and removal of its unnamed stage. Different staging horizons can change when a stage becomes eligible;
+  they do not change either rule for losing the token.
+- *The server's clock does not step far enough forward to bypass those age conditions.* A sufficiently large
+  forward step can make a stage of any age eligible and move the slot floor to the newest header. The stage-age
+  and slot-horizon delays then give no protection; the window still counts entries, and a collected slot's
+  emptied part still has to be dropped. A step does not by itself publish a late block. A recorded slot floor
+  still refuses snapshots below it. A stage floor left ahead of the clock still refuses stage stamps below it
+  even after the clock is corrected ("Every read checks the floor" and "The stage floor").
+- *A statement that the server judged is published within its statement bound or refused.* Production's
+  `max_execution_time` is 20 s; `EngineConfig` allows at most 40 s. This behavior was observed only for a
+  throttled write: ClickHouse refused the write that exceeded its bound (`TIMEOUT_EXCEEDED`, HTTP 408,
+  code 159), leaving nothing published. Nothing establishes this for another kind of delay, or shows a
+  server-enforced publication deadline. Evidence commit `1902a9878` has T1 (the throttled write) and L1/L2
+  (late publication modelled by holding a block at the proxy and releasing it with constraints lifted, once
+  its token was lost by each route). These are characterisations, not acceptance cases. Passes do not wait
+  for commits in flight and neither the guard nor the settle prevents late publication.
 - *No statement of an adapter's reads the server's list of running statements for the mark of its own sending.*
   The engine's refusal of a snapshot is told from a statement's own error by a mark that the client draws for
   each sending, and the server's list shows a running statement its own text with that mark in it
@@ -1821,8 +1795,8 @@ published: the token of the block's slot is all that the server asks then.
   table is without its bounds against the clock and the token of its slot is forgotten (`CollectionSuite`).
 - *Open: a block that the server judged while its `prev` was the head and publishes after the head has moved.*
   It is dropped under its slot's token while the server retains that, and published where the server has
-  forgotten it ("The relation"; "Collection", "What remains believed"). What closes it for a slot that a pass
-  collects is a later slice's: the pass waits for the commits in flight before it reclaims.
+  forgotten it ("The relation"; "Collection", "What remains believed"). A pass does not wait for commits
+  in flight before removing rows.
 
 ### A void header only in the slot after the head
 
@@ -2838,9 +2812,8 @@ what a cut does to a `CREATE TABLE` was not tested.
   and runs nothing by itself (slice X1b of the Chronicle design's X1, Haystack first). A pass over stores of tens of
   GiB was not run.
 - A fence where a block is published. The server checks the head where it judges a block ("The server's check
-  of the head"), and holds what it publishes later against the token of the block's slot alone. A pass that
-  waits for the commits in flight before it reclaims is a later slice's. Until then a block that the server
-  holds from its constraints until the token of its slot is forgotten is published all the same
+  of the head"), and holds what it publishes later against the token of the block's slot alone. A block that the
+  server holds from its constraints until the token of its slot is forgotten can be published all the same
   ("Collection", "What remains believed").
 - A command that lowers the stage floor. No pass lowers it and nothing else writes it: where the recorded stage
   floor is ahead of the server's clock, `record` refuses, in every unit whose head has that floor, every stage

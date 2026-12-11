@@ -151,9 +151,16 @@ object Floor {
   }
 }
 
+/** The `control` row that authorizes a guarded pass. Its newest version must be live, name the nonempty
+  * `holder` in `body` and have an expiry in `n1` (server-clock milliseconds) strictly after the server's clock.
+  * A service must never reuse a holder name. These are identifiers, not secrets: the server can record a
+  * mutation's condition. */
+final case class PassGuard(kind: String, key: String, holder: String)
+
 /** What one collection pass did ([[ClickHouseEngine.collect]]). Its counts are net observations, and no account of
-  * what a delete did: the pass counts by the condition of a delete right before it sends the delete and again once
-  * the server's list shows no unfinished delete of the table, and reports the first count less the second where that
+  * what a delete did: the pass counts rows eligible for collection before it sends a delete and again once the
+  * server's list shows no unfinished delete of the table. The counts do not test the pass guard. The pass reports
+  * the first count less the second where that
   * is above nothing; for a staged table, the sum of its buckets' differences where that is above nothing. Two passes
   * that run at once may both report the same rows. Its floors are those this pass went by, read in its own unit or,
   * where that lost its slot every time, after it ([[Collector.recorded]]): a pass that ran beside this one may have
@@ -187,10 +194,12 @@ object Floor {
   *   collects and the floor's unit, with that unit's wait in the writers' queue and every making of it, are in it
   * @param controlTime how long the deletes of `control` took, counts and waits included
   * @param stagedTime the same for the staged tables
+  * @param guardLost a guarded pass found its guard gone, including at the first or final look; false for an
+  *   unguarded pass. On loss at the first look, the floors are read from the store without a floor unit.
   */
 final case class Collected(head: Long, floorBefore: Long, floorAfter: Long, horizon: FiniteDuration, floorConflicts: Int, superseded: Map[String, Long],
   tombstones: Map[String, Long], headers: Long, staged: Map[String, Long], stageFloor: Long, ended: List[Collected.Ended], unfinished: List[String],
-  floorTime: FiniteDuration, controlTime: FiniteDuration, stagedTime: FiniteDuration) {
+  floorTime: FiniteDuration, controlTime: FiniteDuration, stagedTime: FiniteDuration, guardLost: Boolean) {
   /** The sum of the pass's counts, of rows of `control` and of staged tables: net observations, as said above. */
   def removed: Long = superseded.values.sum + tombstones.values.sum + headers + staged.values.sum
   /** One line for a log: counts and names of tables and kinds, no key and no text of the server. */
@@ -198,7 +207,7 @@ final case class Collected(head: Long, floorBefore: Long, floorAfter: Long, hori
     def byName(counts: Map[String, Long]): String = counts.toList.sortBy(_._1).map((name, count) => s"$name:$count").mkString("[", " ", "]")
     s"head=$head floor=$floorBefore..$floorAfter horizon-ms=${horizon.toMillis} conflicts=$floorConflicts superseded=${byName(superseded)} tombstones=${byName(tombstones)} " +
       s"headers=$headers staged=${byName(staged)} stage-floor=$stageFloor ended=${ended.map(end => s"${end.table}:${end.exception.fold("none")(_.toString)}").mkString("[", " ", "]")} " +
-      s"unfinished=${unfinished.mkString("[", " ", "]")} ms=${floorTime.toMillis}+${controlTime.toMillis}+${stagedTime.toMillis}"
+      s"unfinished=${unfinished.mkString("[", " ", "]")} ms=${floorTime.toMillis}+${controlTime.toMillis}+${stagedTime.toMillis}" + (if (guardLost) " guard-lost=true" else "")
   }
 }
 object Collected {
@@ -217,6 +226,7 @@ object Collected {
   * `SELECT ON system.mutations`, by which a pass waits for a delete and ends one the server cannot finish. The pass
   * asked the server first, and sent nothing else: no floor is recorded, no slot is taken, no delete is sent. Nothing
   * is wrong with the store or with the engine's units; the pass is for another identity to run.
+  * [[ClickHouseEngine.settleDeletes]] also uses this refusal when the user cannot read `system.mutations`.
   *
   * @param missing the privileges the user lacks, each as the server names it in a grant (`ALTER DELETE ON
   *   <database>.<table>`, `SELECT ON system.mutations`): names of the engine's making, no text of the server
@@ -241,12 +251,14 @@ final class CollectionNotPermitted private[clickhouse] (val missing: List[String
   * What no clause reaches is how the server reads the rows of the part it rewrites; the provider's own server has an
   * empty default profile, which its provisioning checks.
   *
-  * No key, body or id of a service enters the text of a delete: the server keeps that text in a file, shows it in
-  * `system.mutations` and writes it to its log when the delete fails. A delete is bounded by a hash of its keys, never
+  * No data key, body or id of a service enters the text of an unguarded delete. A guarded one also carries its
+  * guard's identifiers as parameters. The server keeps the mutation condition in a file, shows it in
+  * `system.mutations` and can write it to its log when the delete fails. A delete is bounded by a hash of its keys, never
   * by a range of them.
   */
 private[clickhouse] object Collecting {
   val Control = "control"
+  val ReadMutations = "SELECT ON system.mutations"
   private val Point = List("max_threads" -> "1")
   /** Written into every subquery of a delete: a limit is an error and never a shorter answer, no filter of a profile
     * hides a row, and an aggregate is what the statement says. */
@@ -261,7 +273,7 @@ private[clickhouse] object Collecting {
     * table the pass collects (one that declares what names its stages), and the server's list of unfinished
     * deletes. */
   def needed(database: String, tables: List[StagedTable]): List[String] =
-    (Control :: tables.filter(_.named.nonEmpty).map(_.name)).distinct.map(table => s"ALTER DELETE ON $database.$table") :+ "SELECT ON system.mutations"
+    (Control :: tables.filter(_.named.nonEmpty).map(_.name)).distinct.map(table => s"ALTER DELETE ON $database.$table") :+ ReadMutations
   /** Whether the server's user holds all of `privileges`: one row, `result` 1 or 0. The server answers for the
     * user as it is signed in, roles included, and writes nothing. It takes no `FORMAT` clause, so the format of its
     * answer travels as a setting; sent with `readonly` it would answer 0 for every `ALTER`. */
@@ -332,6 +344,17 @@ private[clickhouse] object Collecting {
   def foundLone(floor: Long, bucket: Bucket): (Statement, Statement) = (found(lone(bucket), at(floor, bucket)), total(lone(bucket), at(floor, bucket)))
   def foundHeaders(floor: Long): (Statement, Statement) = (found(headers, below(floor)), total(headers, below(floor)))
   private def below(floor: Long): List[(String, Parameter)] = List("below" -> Parameter.Text(Rows.slotKey(floor)))
+
+  // Test the newest version before testing its fields. A deleted or expired version must not expose an older lease.
+  private val GuardCondition = "(SELECT countIf(notEmpty(body) AND body = {guard_holder:String} AND deleted = 0 " +
+    "AND n1 > toUnixTimestamp64Milli(now64(3))) FROM (SELECT body, deleted, n1 FROM control " +
+    s"WHERE kind = {guard_kind:String} AND key = {guard_key:String} ORDER BY seq DESC LIMIT 1) $Pinned)"
+  private def guardParameters(guard: PassGuard): List[(String, Parameter)] =
+    List("guard_kind" -> Parameter.Text(guard.kind), "guard_key" -> Parameter.Text(guard.key), "guard_holder" -> Parameter.Text(guard.holder))
+  def guardHeld(guard: PassGuard): Statement =
+    Statement(s"SELECT $GuardCondition AS counted FORMAT JSONEachRow", guardParameters(guard), Statements.ByParts, Payload.Alone)
+  def guardedDelete(delete: Statement, guard: PassGuard): Statement =
+    delete.copy(text = s"${delete.text} AND $GuardCondition", parameters = delete.parameters ++ guardParameters(guard))
 
   private def delete(table: String, condition: String, parameters: List[(String, Parameter)]): Statement =
     Statement(s"ALTER TABLE $table DELETE WHERE $condition", parameters, Sent, Payload.Alone)
@@ -478,17 +501,23 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * floor's unit, so that a pass which could not remove anything records no floor either; a user that lacks one is
     * then asked for each, so that the refusal names what is missing ([[CollectionNotPermitted]]). */
   def permitted(database: String, tables: List[StagedTable]): Unit = {
-    def holds(privileges: List[String]): Boolean = one(Collecting.granted(privileges))(_.whole("result")) match {
-      case 1L => true
-      case 0L => false
-      case _ => throw Statements.unavailable(Answer.Unreadable)
-    }
     val needed = Collecting.needed(database, tables)
     if (!holds(needed)) {
       val missing = needed.filterNot(privilege => holds(List(privilege)))
       // Granted between the two questions: the pass goes on.
       if (missing.nonEmpty) throw new CollectionNotPermitted(missing)
     }
+  }
+
+  private def holds(privileges: List[String]): Boolean = one(Collecting.granted(privileges))(_.whole("result")) match {
+    case 1L => true
+    case 0L => false
+    case _ => throw Statements.unavailable(Answer.Unreadable)
+  }
+  def guardHeld(guard: PassGuard): Boolean = counted(Collecting.guardHeld(guard)) match {
+    case 1L => true
+    case 0L => false
+    case _ => throw Statements.unavailable(Answer.Unreadable)
   }
 
   private def done[A](answer: Answer[A]): Vector[A] = answer match {
@@ -537,8 +566,9 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * none ended: `Yes` on an empty list, and `Running`, the delete left to the server, at a look that still shows
     * one that long after the wait began. Otherwise a pause of [[CollectionLimits.pollPause]] and the next look. So
     * the cutoff is read only after a look, and is no bound on the clock. Only `Yes` lets the pass go on with the
-    * table ([[Table]]): an empty list after a delete was ended is `Ended`. */
-  private def quiet(table: String): Quiet = {
+    * table ([[Table]]): an empty list after a delete was ended is `Ended`. A successor settling deletes instead
+    * keeps waiting for an empty list, whether or not a failed delete was ended. */
+  private def quiet(table: String, stopAfterEnding: Boolean): Quiet = {
     val start = pace.nanos()
     def waited: Boolean = pace.nanos() - start >= limits.deleteWait.toNanos
     var ended: Option[Option[Int]] = None
@@ -554,26 +584,44 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
         }
         ended = Some(code)
       }
-      // After a delete was ended the pass stays until the server's list no longer shows a failed one, or until the
-      // cutoff.
-      else if (ended.nonEmpty && (failed == 0 || waited)) result = Some(Quiet.Ended(ended.flatten))
-      else if (ended.isEmpty && unfinished == 0) result = Some(Quiet.Yes)
-      else if (ended.isEmpty && waited) result = Some(Quiet.Running)
+      else if (stopAfterEnding && ended.nonEmpty && (failed == 0 || waited)) result = Some(Quiet.Ended(ended.flatten))
+      else if (unfinished == 0) result = Some(Quiet.Yes)
+      else if (waited) result = Some(Quiet.Running)
       else pace.pause(limits.pollPause)
     }
     result.get
   }
 
+  def settle(tables: List[StagedTable]): Boolean = {
+    val privileges = List(Collecting.ReadMutations)
+    if (!holds(privileges)) throw new CollectionNotPermitted(privileges)
+    (Collecting.Control :: tables.map(_.name)).distinct.map(quiet(_, stopAfterEnding = false)).forall(_ == Quiet.Yes)
+  }
+
+  private final class Pass(val guard: Option[PassGuard]) {
+    private var lost = false
+    def guardLost: Boolean = lost
+    def look(): Unit = guard.foreach { g => if (!guardHeld(g)) lost = true }
+    def submit(delete: Statement): Boolean = {
+      look()
+      if (lost) false
+      else {
+        send(guard.fold(delete)(Collecting.guardedDelete(delete, _)))
+        true
+      }
+    }
+  }
+
   /** The deletes of one table, in order: each is counted by its own condition, sent when the count is not nothing,
     * and waited for before the next. Stops at a wait that answers `Ended` or `Running` ([[quiet]]). */
-  private final class Table(name: String) {
+  private final class Table(name: String, pass: Pass) {
     var ended: Option[Collected.Ended] = None
     var running = false
     /** A delete was sent, the list showed it gone, and rows it names are still there: somebody ended it. */
     var left = false
-    def open: Boolean = ended.isEmpty && !running
+    def open: Boolean = ended.isEmpty && !running && !pass.guardLost
     private def settle(): Boolean = {
-      quiet(name) match {
+      quiet(name, stopAfterEnding = true) match {
         case Quiet.Yes => ()
         case Quiet.Ended(exception) => ended = Some(Collected.Ended(name, exception))
         case Quiet.Running => running = true
@@ -581,9 +629,9 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
       open
     }
     /** Before the first delete: a delete of an earlier pass, or of another one, may still run. */
-    def begin(): Boolean = settle()
+    def begin(): Boolean = open && settle()
     /** True when the delete was sent and the server's list shows it ended. */
-    def remove(delete: Statement): Boolean = open && { send(delete); settle() }
+    def remove(delete: Statement): Boolean = open && pass.submit(delete) && settle()
   }
 
   /** Counts by `found`, sends `delete` when there is something, waits, and counts again: what went, by kind. None
@@ -613,8 +661,8 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
 
   /** The deletes of `control` at `floor`, sent as [[Table]] sends them: for each bucket the superseded versions and
     * then the deletes left alone; then the headers below the floor. */
-  private def control(floor: Long): (Map[String, Long], Map[String, Long], Long, Table) = {
-    val table = new Table(Collecting.Control)
+  private def control(floor: Long, pass: Pass): (Map[String, Long], Map[String, Long], Long, Table) = {
+    val table = new Table(Collecting.Control, pass)
     var (superseded, tombstones, headers) = (Map.empty[String, Long], Map.empty[String, Long], 0L)
     if (floor > settled && table.begin()) {
       Collecting.Bucket.all(counted(Collecting.judged(floor)), limits.versionsPerDelete, limits.buckets).foreach { bucket =>
@@ -631,8 +679,8 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
   }
 
   /** The rows of the stages of one staged table that nothing names, opened before `before`. */
-  private def staged(staged: StagedTable, before: String): (Long, Table) = {
-    val table = new Table(staged.name)
+  private def staged(staged: StagedTable, before: String, pass: Pass): (Long, Table) = {
+    val table = new Table(staged.name, pass)
     var rows = 0L
     if (table.begin()) {
       val old = counted(Collecting.judgedStages(staged, before))
@@ -678,6 +726,12 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
   private[clickhouse] def unnamedBefore(stamp: Long, stagingHorizon: Long): Long = {
     val bound = stale().getOrElse(throw ClickHouseFailure(ClickHouseFailure.Kind.Layout)) * 1000
     stamp - stagingHorizon - stagingHorizon.max(bound)
+  }
+
+  def skipped(floorTime: FiniteDuration): Collected = {
+    val moved = recorded()
+    Collected(moved.head, moved.before, moved.after, moved.horizon.millis, 0, Map.empty, Map.empty, 0L, Map.empty,
+      moved.stages, Nil, Nil, floorTime, Duration.Zero, Duration.Zero, guardLost = true)
   }
 
   /** Everything of a pass after its floor: the deletes of `control` at the recorded floor, then those of the staged
@@ -760,21 +814,22 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * server's check of the head and `not_stale` judged the block earlier, when its constraints were evaluated,
     * while its `prev` was the head. In each case the row
     * that the block wrote names a stage whose rows are gone. The conditions and their figures are in the README
-    * ("What remains believed", the first entry). What closes them is a later slice's: the pass waits for the
-    * commits in flight before it reclaims. What the stage floor did remove is the clock's judgement
-    * of a stage: the staging horizons of two engines need not agree, and what a pass may take is no cutoff by the
-    * time at which a block was judged. */
-  def remove(moved: Moved, conflicts: Int, floorTime: FiniteDuration, tables: List[StagedTable]): Collected = {
+    * ("What remains believed"). No pass waits for commits in flight. What the stage floor did remove is the
+    * clock's judgement of a stage: the staging horizons of two engines need not agree, and what a pass may
+    * take is no cutoff by the time at which a block was judged. */
+  def remove(moved: Moved, conflicts: Int, floorTime: FiniteDuration, tables: List[StagedTable], guard: Option[PassGuard]): Collected = {
+    val pass = new Pass(guard)
     val start = pace.nanos()
-    val (superseded, tombstones, headers, log) = if (moved.after > 0) control(moved.after) else (Map.empty[String, Long], Map.empty[String, Long], 0L, new Table(Collecting.Control))
+    val (superseded, tombstones, headers, log) = if (moved.after > 0) control(moved.after, pass) else (Map.empty[String, Long], Map.empty[String, Long], 0L, new Table(Collecting.Control, pass))
     val middle = pace.nanos()
     // Without a recorded stage floor nothing staged is the pass's to remove.
     val before = Stage.before(moved.stages)
-    val removed = if (moved.stages > 0) tables.filter(_.named.nonEmpty).map(table => table.name -> staged(table, before)) else Nil
+    val removed = if (moved.stages > 0) tables.filter(_.named.nonEmpty).map(table => table.name -> staged(table, before, pass)) else Nil
+    pass.look()
     val all = log :: removed.map(_._2._2)
     val unfinished = Option.when(log.running)(Collecting.Control).toList ++ removed.collect { case (name, (_, table)) if table.running => name }
     Collected(moved.head, moved.before, moved.after, moved.horizon.millis, conflicts, superseded, tombstones, headers,
       removed.collect { case (name, (rows, _)) if rows > 0 => name -> rows }.toMap, moved.stages, all.flatMap(_.ended), unfinished,
-      floorTime, (middle - start).nanos, (pace.nanos() - middle).nanos)
+      floorTime, (middle - start).nanos, (pace.nanos() - middle).nanos, pass.guardLost)
   }
 }

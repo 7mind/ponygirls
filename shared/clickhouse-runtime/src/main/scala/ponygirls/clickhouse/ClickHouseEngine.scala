@@ -383,7 +383,28 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * the server's clock means that no stage whose opening stamp is read while the clock is behind it is recorded
     * by a unit whose head has it.
     */
-  def collect(staged: List[StagedTable]): IO[Collected] = passes.permit.use { _ =>
+  def collect(staged: List[StagedTable]): IO[Collected] = collectPass(staged, None)
+
+  /** A pass guarded by a lease row ([[PassGuard]]). It looks before moving the floor, before each delete and
+    * after the last (also when it sent none), and reports a guard found gone as [[Collected.guardLost]]. Each
+    * delete carries the guard in its condition, which the server answers where it rewrites a part: a delete
+    * sent while the guard held removes nothing in a rewrite that evaluates the condition after it lapsed.
+    * A rewrite that already evaluated its condition ends as it began. The guard is not a handoff barrier on
+    * its own: a successor settles deletes before serving. A successful settle has waited for earlier registered
+    * deletes; a guarded delete of the previous holder registered after it removes nothing. An older engine's
+    * pass carries no guard.
+    */
+  def collect(staged: List[StagedTable], guard: PassGuard): IO[Collected] = collectPass(staged, Some(guard))
+
+  /** A service calls this after taking its lease and before serving. True when the server's list shows no
+    * unfinished delete on `control` or the supplied staged tables; waits with [[CollectionLimits.deleteWait]]
+    * as the cutoff for each table's wait, ending failed deletes as a pass does. A missing `SELECT ON
+    * system.mutations` fails with [[CollectionNotPermitted]]. The service must not serve if this returns false
+    * or fails, and must refuse older binaries that do not settle by its own layout number.
+    */
+  def settleDeletes(staged: List[StagedTable]): IO[Boolean] = IO.blocking(collector.settle(staged))
+
+  private def collectPass(staged: List[StagedTable], guard: Option[PassGuard]): IO[Collected] = passes.permit.use { _ =>
     // A pass over staged tables records its stage floor in the floor's unit, before it looks at a staged row.
     val collects = staged.exists(_.named.nonEmpty)
     def floor(attempt: Int): IO[(Moved, Int)] = own(collector.move(_, collects), IO.unit).map(_ -> (attempt - 1)).recoverWith {
@@ -396,8 +417,9 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
       _ <- IO.blocking(collector.permitted(config.endpoint.database, staged))
       // The staged tables a pass deletes from are the engine's, as the tables of every start are.
       _ <- IO.blocking(tables.verify(staged.filter(_.named.nonEmpty), made = false))
-      moved <- floor(1)
-      collected <- IO.blocking(collector.remove(moved._1, moved._2, (pace.nanos() - start).nanos, staged))
+      held <- IO.blocking(guard.forall(collector.guardHeld))
+      collected <- if (!held) IO.blocking(collector.skipped((pace.nanos() - start).nanos)) else
+        floor(1).flatMap { (moved, conflicts) => IO.blocking(collector.remove(moved, conflicts, (pace.nanos() - start).nanos, staged, guard)) }
     } yield collected
   }
 }
