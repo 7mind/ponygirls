@@ -2917,7 +2917,7 @@ The switch pins the exact sealed version and records its pin on that attempt in 
 The carried rows include the parent verification: the preflight unit reads every slot of the parent at its pin in pages of 256 (10, 78 and 312 reads for these parents), folds them against the digest the parent's receipt committed, and takes the inherited digests from the same pass. That adds no unit. Its reads replace the reads of the inherited slots alone that carry made before the verification; the statement counts of the three shapes are the same to within one statement, the added reads being the few slots the child replaces or omits. These runs took more units and statements for carry, but less wall time and WAL. Seal still visits the whole logical version; these observations are not ceilings or production latency estimates.
 
 Oversized counts or indivisible rows, invalid stored vectors, and claims whose profile does not resolve to the handle's embedding space are not indexable; otherwise authorized publications still publish to the legacy store. The same switch detaches the published predecessor’s pieces incarnation after checking its pin, or detaches a headless incarnation in which this preparation holds its own draft (whichever attempt opened it). A headless incarnation that holds no draft of this preparation stays intact with its drafts: neither serves message content. The journal records the reason, any detachment, and the resulting fence. The next indexable publication stages a whole version, reusing the incarnation if it stayed live. Neither outcome changes `chronicle-heads`. The shared reader for memory and PostgreSQL implements the same
-`SearchIndex` port over `chronicle-pieces` only: one joined snapshot for the exact rank or value selection, the
+`SearchIndex` port over `chronicle-pieces` only: one joined snapshot for rank or value selection, the
 publication, installation pin and piece slot checks, and delivery. A mismatch fails the whole search. The shared
 word rule and scores apply; vectors are the components stored at the switch. Publications recorded as not
 indexable count for neither hits, facets nor tags. Rank and admitted value reads use a caller-supplied whole-index
@@ -2927,15 +2927,22 @@ namespaces in the tombstone's own commit. Scheduling bounded collection of aband
 
 In a hand-written server configuration, `search.index` selects `legacy` (the default) or `shared` at process start.
 `search.indexDeadlineMs` is an integer from 1 to 9,223,372,036,854 milliseconds (the largest whole millisecond
-value representable by the reader’s duration type), with no default. It is required for `shared`. `legacy` validates
-the same range but does not use the deadline, so switching back requires changing only `search.index`. There is no
-per-request fallback.
+value representable by the reader’s duration type), with no default. It is required for `shared`. `search.indexScan`
+is `exact` (the default) or `approximate`. `legacy` validates both settings but uses neither, so switching back
+requires changing only `search.index`. There is no per-request fallback.
 The shared reader uses the same `chronicle-pieces` namespace and deployment profile that the existing archive start
-initializes and checks on PostgreSQL and prepares in the same archive on memory; a fresh empty index can serve.
-On PostgreSQL an incompatible namespace marker or profile prevents startup before listening. A successful shared
-start logs `search index=shared indexDeadlineMs=<value>`. The shared reader uses exact ranking, not the legacy
-vector candidate scan. Its lexical rule matches Unicode words rather than substrings, applies English stemming and
-stop words, and understands quoted phrases, `or`, and leading minus.
+initializes and checks on PostgreSQL and prepares in the same archive on memory; an exact reader can serve a fresh
+empty index. On PostgreSQL an incompatible namespace marker or profile prevents startup before listening. A successful
+shared start logs `search index=shared indexDeadlineMs=<value> indexScan=<scan>`. Its lexical rule matches Unicode
+words rather than substrings, applies English stemming and stop words, and understands quoted phrases, `or`, and
+leading minus.
+
+For PostgreSQL `shared` search, fill the shared index, build the Manifest vector index for the deployment's embedding
+dimension, analyze the pieces table, select `search.indexScan: approximate`, then restart. See the [PostgreSQL
+adapter's index instructions](../shared/retrieval-postgres/README.md#operating-the-manifest-vector-index) for the
+statements and index states. `approximate` cannot start unless that index is ready; losing it at runtime makes broad
+semantic or hybrid reads above the exact threshold fail `unavailable`, not fall back to an exact scan. Approximate
+ranking can miss a near piece; lexical, named-session and small-corpus reads still rank exactly.
 
 This selects `search_sessions`, `related_sessions`, `list_facets` and `search_tags` in MCP (including the MCP test
 model's tools), and `Search`, `ScopedSearch`, `Related`, `Facets` and `ScopedFacets` on the versioned socket. The

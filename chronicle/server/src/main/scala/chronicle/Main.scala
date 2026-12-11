@@ -144,7 +144,11 @@ object Main extends IOApp {
             val checked=config.search match {
               case SearchDoor.LegacyIndex => initialize
               case settings: SearchDoor.SharedIndex =>
-                initialize.adaptError(sharedIndexStartFailure) *> IO(line(settings.startLine))
+                val preflight=settings.scan match {
+                  case SearchDoor.Scan.Exact => IO.unit
+                  case SearchDoor.Scan.Approximate => stage("search-index",IO.blocking(services.lifecycle.requireApproximateSearch()))
+                }
+                initialize.adaptError(sharedIndexStartFailure) *> preflight *> IO(line(settings.startLine))
             }
             checked *>
               transitions(events,services.logger).background.surround(IO.defer(serve(config,services,workersEnabled,started.toArray(Array.empty[String]).toList)))

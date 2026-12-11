@@ -92,7 +92,7 @@ private[chronicle] object ManifestSearchAdapter {
   }
   object Postgres extends ManifestSearchAdapter(PostgresAdapter) {
     private def postgres(s: ContractStore): PostgresStore = s.asInstanceOf[PostgresStore]
-    def index(s: ContractStore,within: FiniteDuration): SearchIndex = new PostgresManifestSearch(postgres(s).postgres,within,clock)
+    def index(s: ContractStore,within: FiniteDuration): SearchIndex = new PostgresManifestSearch(postgres(s).postgres,SearchDoor.SharedIndex(within,SearchDoor.Scan.Exact),clock)
     def units(s: ContractStore): SearchUnits = postgres(s).db.searchUnits
     def publishWithLimit(s: ContractStore,taken: Claim,chunks: List[IndexedChunk],maximum: Int): Boolean =
       new PostgresArchive(postgres(s).db,s.config) { override protected def piecesCountLimit: Int = maximum }
@@ -111,7 +111,7 @@ private[chronicle] object ManifestSearchAdapter {
       } finally java.sql.DriverManager.deregisterDriver(probe)
     }
     def probeWithin(s: ContractStore,within: FiniteDuration)(run: (SearchIndex,() => List[String]) => Unit): Unit = trace(s) { (archive,probe) =>
-      val search=new PostgresManifestSearch(archive,within,clock)
+      val search=new PostgresManifestSearch(archive,SearchDoor.SharedIndex(within,SearchDoor.Scan.Exact),clock)
       val delivered=scala.collection.mutable.ListBuffer.empty[String]
       probe.afterBytes(column => if(column=="value") { delivered += "values"; () })
       def fetched(): List[String] = probe.observations.collect {

@@ -34,9 +34,7 @@ private[chronicle] object PostgresStore extends ModuleDef {
   make[SessionReads].from { (archive: PostgresArchive) => archive }
   make[RawStore].from { (archive: PostgresArchive) => archive }
   make[SearchIndex].from[PostgresSearch].tagged(SearchDoor.Legacy)
-  make[PostgresManifestSearch].from { (archive: PostgresArchive,settings: SearchDoor.SharedIndex,clock: java.time.Clock) =>
-    new PostgresManifestSearch(archive,settings.within,clock)
-  }.tagged(SearchDoor.Shared)
+  make[PostgresManifestSearch].tagged(SearchDoor.Shared)
   make[SearchIndex].using[PostgresManifestSearch].tagged(SearchDoor.Shared)
   make[ArchiveIndex].from[PostgresArchiveIndex]
   make[ActivityIndex].from { (db: Database,clock: java.time.Clock,config: Config) => new PostgresActivity(db,clock,ActivityClaimOrderView.of(config)) }

@@ -215,6 +215,23 @@ final class StoreProcessTest extends munit.FunSuite {
     failures.foreach { (value,message) => written(selected(base,value))(path => assertEquals(command("serve",path),refusal("config","config",message))) }
   }
 
+  test("an invalid index scan or approximate shared search on memory is refused before identity resolution") {
+    import SearchSelectionCases.{legacy,selected,shared,withScan}
+    val base=memory(local,reported(local,"http://127.0.0.1:1/manifest"),false)
+    for (door <- List(legacy,shared); bad <- List(Json.fromString("unknown"),Json.fromInt(1))) {
+      written(selected(base,door.mapObject(_.add("indexScan",bad)))) { path =>
+        val (exit,_,errors)=command("serve",path)
+        assertEquals(exit,1)
+        assert(errors.exists(line => line.contains("stage=config code=config") && line.contains("search.indexScan")),errors.toString)
+      }
+    }
+    written(selected(base,withScan(shared,"approximate"))) { path =>
+      val (exit,_,errors)=command("serve",path)
+      assertEquals(exit,1)
+      assert(errors.exists(line => line.contains("stage=config code=config") && line.contains("in-memory")),errors.toString)
+    }
+  }
+
   test("memory defaults to the legacy word rule and switches to shared stemming without changing MCP result shapes") {
     import SearchSelectionCases.{hits,legacy,selected,shared,values}
     ProviderStub.resource.use { stub => IO.blocking {
