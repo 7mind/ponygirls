@@ -739,8 +739,9 @@ for required grants, restart steps and the limits of protection against a clock 
 
 #### Store cut-over
 
-1. Upgrade and start PostgreSQL with the transfer build once. Stop every Manure process and maintenance job that
-   could use either store or the payload root. Take a consistent PostgreSQL backup **before retirement** and back
+1. The source must have the current Manure and account schemas, and a complete retrieval layout at its current or
+   immediately preceding checksummed ledger. The transfer does not upgrade the source. Stop every Manure process and
+   maintenance job that could use either store or the payload root. Take a consistent PostgreSQL backup **before retirement** and back
    up the same payload root, including staged uploads, plus any offline import control directory and relevant
    credential configuration. Protect the backups as secrets. The PostgreSQL role running transfer must be able to
    install triggers on every table; use an authorized migration role if an offline receipt table has another owner.

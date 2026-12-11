@@ -13,7 +13,7 @@ import io.circe.Json
 import io.circe.syntax.*
 import ponygirls.auth.{AccountSession,AttemptLimiter}
 import ponygirls.retrieval.{EmbeddingManifest,EmbeddingSpace,ManifestSource}
-import ponygirls.retrieval.postgres.RetrievalTables
+import ponygirls.retrieval.postgres.{PostgresRetrieval,RetrievalTables}
 import ponygirls.runtime.JdbcDatabase
 import ponygirls.storage.Files as PayloadFiles
 
@@ -56,6 +56,11 @@ private[manure] object TransferPostgresFixture:
         layout.relations
       }
   }
+
+  def removeAnn(c: Connection): Unit =
+    Jdbc.exec(c,"ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN ann_entry_id")
+    Jdbc.exec(c,"DROP TABLE pony_retrieval_mf_ann_entries")
+    Jdbc.exec(c,"DELETE FROM pony_retrieval_migrations WHERE version=?",PostgresRetrieval.migrationVersions.last)
 
   private[manure] def cleanup(c: Connection,known: Map[String,Long]): Unit =
     val layout = PostgresTransfer.layout(c)
@@ -180,6 +185,35 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
       lexical = found.hits.map(_.artifact.artifactId)
       _ = assertEquals(lexical,List(id))
     yield Seed(id,uploading.artifact.id,identity,external.externalPassword.get,session,lexical)
+  }
+
+  transferTest("a transfer retired under the preceding retrieval schema resumes with the same content") { source =>
+    (source,target).tupled.use { case ((config,token,_),to) =>
+      for
+        _ <- seed(config,token)
+        current <- JdbcDatabase.resource(config.database).use { db =>
+          for
+            seen <- IO.ref(Vector.empty[TransferDigest.Kind])
+            // Read the current layout's export and abort the snapshot before installing retirement.
+            result <- new PostgresTransfer(db,config).freeze { (_,_,view,_) =>
+              TransferDigest.read(view,_ => ()).flatMap(seen.set) *> IO.raiseError(Interrupted)
+            }.attempt
+            _ = assertEquals(result,Left(Interrupted))
+            content <- seen.get
+            _ = assert(content.forall(_.count > 0) && content.nonEmpty)
+            _ <- db.transaction(TransferPostgresFixture.removeAnn)
+          yield content
+        }
+        stopped <- run(config,to,step => IO.raiseWhen(step == TransferStep.Retired)(Interrupted)).attempt
+        _ = assertEquals(stopped,Left(Interrupted))
+        restart <- started(config)
+        _ = assertEquals(code(restart),TransferFailure.Retired.code)
+        _ <- run(config,to,_ => IO.unit)
+        stored <- RootDirectories.resource(config,true).use(files =>
+          to.open(config.copy(store=to.settings),files.lease).use(_.exporting(view => TransferDigest.read(view,_ => ()))))
+        _ = assertEquals(stored,current)
+      yield ()
+    }.unsafeToFuture()
   }
 
   transferTest("every step resumes; the verified head completes once, and the same files, credentials and metadata still work") { source =>
