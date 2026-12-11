@@ -16,13 +16,14 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
     * both orders, the operations of a claim, the failure records and holds, the annotation ledger and the accepted
     * work of a run (slice A2); publications, the generations a read selects, retirement and the maintenance over
     * them (slice A3); Find within a session and the context of a message (slice A4a); the search index with
-    * what it keeps of a published generation (slice A4b-1). Not yet: the archive index (A4b-2), the account plane
-    * (A5), uploads (A6), the removal of the embedding parts of ended runs (StorePart.PartRetirement) and what a
+    * what it keeps of a published generation (slice A4b-1); accounts, sharing and the built owner mutations (A5).
+    * Not yet: the archive index (A4b-2), bulk retry, owner rebuild, owner profile switch, the unchanged-epoch cohort,
+    * uploads (A6), the removal of the embedding parts of ended runs (StorePart.PartRetirement) and what a
     * store does where a second embedding space of an annotation identity is registered (StorePart.SecondSpace,
     * slice A3-4: this storage refuses the read of a window's decision there). And in no slice: the stored form of
     * a space's vectors (StorePart.StoredForm): this storage keeps a vector for each piece, and the specification of
     * the forms builds nothing here (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24). */
-  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search)
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search, StorePart.Accounts)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
   def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = ClickHouseFixture { fixture =>
@@ -30,16 +31,43 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
     run(storage,storage)
   }
 
-  def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
-    // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
-    val faults = new StoreFaults
-    def opened(): ClickHouseStorage = fixture.storage(fixture.engine(), config, fixture.limits, faults)
-    // Another deployment on the store: a storage of another catalog over the same database, which no start of its own
-    // prepared (ContractStore.activityOf).
-    val store = new ClickHouseStore(config, opened(), () => opened(), faults, catalog => new ClickHouseStorage(fixture.engine(), config, catalog, global, fixture.limits, faults))
-    store.lifecycle.start(store.declaration(config), _ => ())
-    run(store)
+  def store(config: Config)(run: ContractStore => Unit): Unit = withStore(config)(run)
+
+  private[clickhouse] def withStore(config: Config)(run: ClickHouseStore => Unit): Unit = ClickHouseFixture { fixture =>
+    run(started(open(fixture, config, new StoreFaults, identity)))
   }
+
+  private def started(store: ClickHouseStore): ClickHouseStore = {
+    store.lifecycle.start(store.declaration(store.config), _ => ())
+    store
+  }
+
+  private def open(fixture: ClickHouseFixture, config: Config, faults: StoreFaults,
+      settings: ponygirls.clickhouse.EngineConfig => ponygirls.clickhouse.EngineConfig): ClickHouseStore = {
+    def storage(catalog: IndexProfileCatalog): (ClickHouseStorage, ponygirls.clickhouse.ClickHouseEngine) = {
+      val (engine, limits) = fixture.configured(settings)
+      new ClickHouseStorage(engine, config, catalog, global, limits, faults) -> engine
+    }
+    val catalog = IndexProfileCatalog.current(config)
+    val (primary, engine) = storage(catalog)
+    // All the deployments on this database share the same fault seam, even after a start with a new declaration.
+    new ClickHouseStore(config, primary, () => storage(catalog)._1, faults, executed => storage(executed)._1,
+      Some(ClickHouseAccountHooks.waiting(engine)), Some(declared => started(open(fixture, declared, faults, settings))))
+  }
+
+  override val ownerOperationBound: Option[OwnerOperationBound] = Some(new OwnerOperationBound {
+    private val rows = 18
+    // Only the three Accounts cases are enabled here; the other sizes belong to unbuilt operation families.
+    val sizes = OwnerOperationSizes(rebuild = 0, switch = 0, bulkRetry = 0, massRetry = 0, sessionRevocation = 5,
+      groupMembers = 2, retryWindows = 11, retirement = 0)
+    def store(initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = ClickHouseFixture { fixture =>
+      val faults = new StoreFaults
+      val seed = started(open(fixture, initial, faults, identity))
+      if (initial != deployed) started(open(fixture, deployed, faults, identity))
+      val limited = open(fixture, deployed, faults, settings => settings.copy(units = settings.units.copy(rows = rows)))
+      run(BoundedOwnerStore(seed, limited, seed.storage))
+    }
+  })
 
   /** The bound of a case of a contract suite on this leg: 5 minutes (owner decision Q323: the bound of Chronicle's
     * contract suites is a value of the leg, munit's 30 s on the in-memory and the PostgreSQL leg as before, and on this
@@ -76,7 +104,9 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the
   * storage's own units and building blocks, in its hook traits and not in the suites. */
 final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, private[clickhouse] val another: () => ClickHouseStorage, private[clickhouse] val faults: StoreFaults = new StoreFaults,
-  private[clickhouse] val deployment: IndexProfileCatalog => ClickHouseStorage = _ => throw new IllegalStateException("this store's fixture opens no other deployment")) extends ContractStore
+  private[clickhouse] val deployment: IndexProfileCatalog => ClickHouseStorage = _ => throw new IllegalStateException("this store's fixture opens no other deployment"),
+  private[clickhouse] val queuedWriters: Option[() => Int] = None,
+  private[clickhouse] val redeploy: Option[Config => ClickHouseStore] = None) extends ContractStore
     with ClickHouseContentHooks with ClickHouseJobHooks with ClickHouseCheckpointHooks with ClickHousePublicationHooks
     with ClickHouseSearchHooks with ClickHouseActivityHooks with ClickHouseAccountHooks with ClickHouseFaultHooks with ClickHouseUnbuiltHooks {
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)

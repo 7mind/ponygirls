@@ -8,18 +8,25 @@ import ponygirls.clickhouse.ReadView
 import scala.concurrent.duration.FiniteDuration
 
 trait ClickHouseJobHooks { self: ClickHouseStore =>
-  /** The jobs with their sources and the users as owners, each with its target, at one head. No owner has made an
-    * indexing choice: the account plane is not built, so every owner's indexing is the configuration's default. */
+  /** The live jobs with their sources and the users as owners, each with its target and indexing choice, at one head. */
   def queue: QueueSnapshot = storage.reading { view =>
     val targets = Users.rest(view, TargetRow.kind, view.range(TargetRow.kind.page()(None, Users.PageRows))).map(TargetRow.value).toMap
-    val owners = Users.all(view).flatMap(user => targets.get(user.id).map(target =>
-      user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, config.indexingPolicy.defaultEnabled, 0L)))
+    val users = Users.all(view)
+    val preferences = OwnerAccess.preferences(view, users.map(_.id), storage.indexingPolicy)
+    val owners = users.flatMap(user => targets.get(user.id).map { target =>
+      val choice = preferences(user.id)
+      user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, choice.allowed, choice.epoch)
+    })
     val sources = Users.rest(view, SrcRow.kind, view.range(SrcRow.kind.page()(None, Users.PageRows))).map(SrcRow.value).map(source => source.id -> source).toMap
     val jobs = Users.rest(view, JobRows.kind, view.range(JobRows.kind.page()(None, Users.PageRows))).map(row => JobRows.value(JobRows.kind, row.body))
     def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
-    QueueSnapshot(instant(view.stamp), jobs.toList.map { job =>
-      val source = sources(job.source)
-      QueueSnapshot.Row(job.ruled, source.owner, source.head, source.tombstone)
+    QueueSnapshot(instant(view.stamp), jobs.toList.flatMap { job =>
+      val source = sources.get(job.source)
+      if (source.isEmpty) {
+        val tombstone = ChronicleKinds.Tombstone
+        Check(view.get(tombstone.name, tombstone.key(job.source)).nonEmpty, "test", "job has no source or tombstone")
+      }
+      source.map(head => QueueSnapshot.Row(job.ruled, head.owner, head.head, head.tombstone))
     }, owners.toMap, Claims.textOrder)
   }
 

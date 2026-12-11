@@ -34,5 +34,5 @@ trait ClickHouseCheckpointHooks { self: ClickHouseStore =>
     val rows = ledgerOf(view, job)
     WorkerEvidence(stored(view, job).attempts, rows.size, rows.count(_.reason.nonEmpty))
   }
-  def run(job: UUID): UUID = later("the runs that a run continues", "A3-4")
+  def run(job: UUID): UUID = storage.reading(view => stored(view, job).run)
 }

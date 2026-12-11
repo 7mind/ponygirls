@@ -4,12 +4,16 @@ import chronicle.*
 import chronicle.api.*
 import java.util.UUID
 
-trait ClickHouseUnbuiltHooks {
+trait ClickHouseUnbuiltHooks { self: ClickHouseStore =>
   protected def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
 
   // A change of the embedding space (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R27): it
   // is not built on this store, so its start retargets nobody, and the contracts of a change have no leg here.
-  def under(declared: Config): ContractStore = later("a process of another embedding space", "A3-4")
+  def under(declared: Config): ContractStore = {
+    if (IndexProfileCatalog.current(declared).preferred.embedding.id != catalog.preferred.embedding.id)
+      later("a process of another embedding space", "A3-4")
+    else redeploy.getOrElse(throw DomainError("test", "this fixture opens no other configuration"))(declared)
+  }
   def register(declared: Config): Unit = later("a second registered embedding space", "A3-4")
   def continuations: Map[(UUID, UUID), (UUID, UUID)] = later("the runs that a run continues", "A3-4")
   def spaceChanges: List[EmbeddingSpaceChange.Record] = later("the record of a retargeting", "A3-4")

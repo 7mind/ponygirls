@@ -1590,6 +1590,35 @@ The ClickHouse lane: 53 suites, 526 cases: 34 legs of 32 contracts with 350 case
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, UnchangedEpochCohort 1, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
+#### Built account contracts (H1)
+
+The ClickHouse test adapter now declares `Accounts`, not `BulkRetry`, `OwnerRebuild`, `OwnerProfileSwitch` or
+`UnchangedEpochCohort`. The existing account-dependent legs use real permissions, preferences, epochs and mutations.
+The six new legs cover Credentials (13 cases), OwnerMutations (12), RunAuthorization (9), IndexingReadPolicy (the
+historical-pin and raw-read case), OwnerProfile (forged claims), and OwnerOperationBound (3). The standalone refusal
+to capture authority for an expiring session is unchanged. This tests the built storage; it does not enable serving.
+
+The bound contract uses an 18-row ClickHouse unit (including its commit header) over the normally seeded database.
+The tested neighbors were 5 vs. 6 sessions revoked together, 2 vs. 3 remaining group members for the contract's
+invitation history, and 11 vs. 12 kept windows on a single retry. The larger inputs refused as `UnitTooLarge`
+without any partial effect; the smaller inputs committed. These are fixture measurements, not arbitrary-input or
+production ceilings. The runtime production block limits are 1,048,448 rows and 268,402,943 bytes.
+
+Remaining account-related registrations, by owner (line numbers in `chronicle/server/src/test/scala/chronicle/`,
+including every variant of a listed registration):
+
+| Unit | Registrations still waiting |
+|---|---|
+| H2 — bulk retry | `ClaimOrderColumnsTest:162`, `ClaimOrderReplayTest:48,136,141`, `ProviderHoldTest:451`, `OwnerMutationsTest:301,360,408`, `OwnerOperationBoundTest:84`. |
+| H3 — rebuild/retirement | `ArchiveLifecycleTest:151,173`, `ClaimOrderColumnsTest:171`, `JobHoldsTest:228`, `OwnerMutationsTest:437,458,471,482,508`, `OwnerProfilesTest:18,34,61,75`, `OwnerOperationBoundTest:43,215`, `PublicationTest:346,394,431`, `SessionReadsTest:498,663`, `WindowReuseTest:108,149`, `RebuildRetirementTest:17` and `SearchMaintenanceTest:161`. Publication at 394 also needs a last phase; search maintenance also needs Archive. |
+| H4 — profile switch and mass retry | `ClaimRuleContract:179`, `OwnerMutationsTest:255,696,740,758,797,825,838,872,889,916,929,949`, `OwnerOperationBoundTest:62,109,266`, `RebuildRetirementTest:34,93,124`. The change at 872 is seven cases; 758, 889 and 929 still need `SecondSpace` (H7a/H7b). Cohort/status cases retain the H2/H3 guards they name. |
+| H5 — raw windows | `RawStoreTest:78,111,134,173,193,224,244,262,282,298,320,372,416,437`. The historical-pin case uses the prior fixture read, not the RawStore port. |
+| H6 — uploads | `OwnerMutationsTest:541`, the atomic compound write with an open upload. |
+| H10b — Archive | `IndexingReadPolicyTest:50`, `SearchIndexTest:901`, `SearchMaintenanceTest:114,161,189,216`. The first and third search maintenance registrations also need a last phase. |
+| Q596 — no `StoredForm` on ClickHouse | `SearchIndexTest:1015`, `StorageMaintenanceTest:438,465,482`; 482 also needs Archive. |
+
+The partial handoff below records the state before H1.
+
 #### Partial Accounts handoff
 
 The adapter still omits `StorePart.Accounts`, so **all** registrations below wait, even when the product behavior is

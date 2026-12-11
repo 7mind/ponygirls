@@ -22,8 +22,8 @@ trait ClickHouseHintSeed { self: StoreAdapter =>
     * every revision's description and time (a tombstoned one is not listed under its owner), its jobs with their
     * reasons, its collectors' reports, every user of the seed with the seed's target profile, the disabled ones disabled; and
     * for a head with published tags a published generation of its first revision with the rows a switch writes for
-    * search (slice A4b-1). Not planted: what is shared (groups, slice A5); the cases that assert it are registered
-    * with that part. The index observes at the seed's instant. */
+    * search (slice A4b-1). Sharing changes use the same membership rows and epochs as the account hooks.
+    * The index observes at the seed's instant. */
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = ClickHouseFixture { fixture =>
     val config = Fixtures.config()
     val catalog = IndexProfileCatalog.current(config)
@@ -66,13 +66,14 @@ trait ClickHouseHintSeed { self: StoreAdapter =>
       seed.reports.foreach(report => reported(view, report.owner, report.collector, report.received))
     }
     seed.disabled.foreach(user => storage.writing(Users.enable(_, user, false)))
+    seed.shared.foreach((reader, owner) => ClickHouseAccountHooks.sharing(storage, owner, reader, enabled = true))
     var heads = seed.heads.map(head => head.id -> head).toMap
     run(new HintFixture {
       val index: ExpressionHintIndex = new CorpusExpressionHintIndex(new ClickHouseExpressionHints(storage, new ClickHouseActivity(storage, catalog, ActivityClaimOrderView.of(config), clock), clock))
       def ingest(owner: String, request: IngestRequest): chronicle.api.IngestReceipt = storage.ingest(owner, request)
-      def sharing(reader: String, owner: String, enabled: Boolean): Unit = throw new NotBuilt("groups and their members", "A5")
+      def sharing(reader: String, owner: String, enabled: Boolean): Unit = ClickHouseAccountHooks.sharing(storage, owner, reader, enabled)
       def enabled(user: String, value: Boolean): Unit = storage.writing(Users.enable(_, user, value))
-      def purge(id: UUID): Unit = throw new NotBuilt("OwnerMutations.purge", "A5")
+      def purge(id: UUID): Unit = ClickHouseAccountHooks.purge(storage, id)
       def append(id: UUID, project: String): Unit = {
         val head = heads(id)
         val next = head.current.copy(number = head.current.number + 1, metadata = head.current.metadata.copy(project = Some(project)))
