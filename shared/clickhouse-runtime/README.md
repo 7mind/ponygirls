@@ -23,6 +23,7 @@ engine.collect(staged: List[StagedTable]): IO[Collected]           // one collec
 engine.faulted: IO[Unit]                                           // ends once the engine met its fault: the service stops
 view.head; view.stamp                                              // the snapshot: the head and the server's clock
 view.get(kind, key): Option[Row]; view.range(KeyRange(kind, prefix, beyond, limit, reverse)): Vector[Row]
+view.hasAnyKind(kinds: Set[String]): Boolean                      // one statement for a nonempty set; no row data returned
 view.getAll(keys: Seq[(kind, key)], ranges: Seq[KeyRange]): Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
 AnswerTooLarge(measured, most)                                     // getAll's refusal of rows too many for one answer
 RequestLimits.server                                               // what the server takes of one request: beyond it a statement is refused unsent
@@ -901,7 +902,7 @@ deadline does:
 
 | Read | How it checks | Statements |
 |---|---|---|
-| `get`, `range`, `getAll`; a page of a writer's chain check; the two reads of a pass's own unit (the newest header older than the horizon; the engine's row); the read of the engine's row by a unit that records a stage whose age passes | in its own statement: a scalar subquery beside the deadline's, `(SELECT throwIf(max(n1) > {head:UInt64}, {snapshot_collected:String}) FROM control WHERE kind = 'engine.floor' AND key = 'floor') = 0`, its message a parameter that the client fills at each sending | as before |
+| `get`, `range`, `hasAnyKind` (nonempty set), `getAll`; a page of a writer's chain check; the two reads of a pass's own unit (the newest header older than the horizon; the engine's row); the read of the engine's row by a unit that records a stage whose age passes | in its own statement: a scalar subquery beside the deadline's, `(SELECT throwIf(max(n1) > {head:UInt64}, {snapshot_collected:String}) FROM control WHERE kind = 'engine.floor' AND key = 'floor') = 0`, its message a parameter that the client fills at each sending | as before |
 | `staged`; an adapter's statement (`select`) | by a statement of its own that follows it, `SELECT <the same subquery> AS kept`: one row, which lets the read go on as it was (its rows, or its own failure), or the refusal, `unit-too-long`; with any other answer, or none, the read fails `store-unavailable`. It follows a statement that was answered with its rows, one whose answer was longer than the engine takes, and one that the server answered with an error that is not the unit's end already. It does not follow the refusal by the snapshot's deadline or, for a statement with a time bound of its own, its end at that bound (each ends the unit, `unit-too-long`), nor a statement that had no answer | one more each, where it follows |
 
 `max(n1)` over the versions of the engine's row is the newest floor because no version carries a lower floor

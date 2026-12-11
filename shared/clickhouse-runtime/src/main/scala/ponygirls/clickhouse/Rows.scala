@@ -147,6 +147,18 @@ private[clickhouse] object Rows {
     lines.map(_ + "\n").mkString.getBytes(StandardCharsets.UTF_8)
   }
 
+  /** All requested kinds' own versions, without bodies or columns: only a key and its deletion flag affect presence. */
+  def presenceOverlay(changes: Vector[Change]): ExternalTable = {
+    val lines = changes.iterator.map { change =>
+      val deleted = change match {
+        case Change.Put(_) => 0
+        case Change.Delete(_, _) => 1
+      }
+      Json.obj("kind" -> Json.fromString(change.kind), "key" -> Json.fromString(change.key), "deleted" -> Json.fromInt(deleted)).noSpaces + "\n"
+    }.mkString.getBytes(StandardCharsets.UTF_8)
+    ExternalTable("overlay", "kind String, key String, deleted UInt8", lines)
+  }
+
   /** The unit's own row versions of one kind, as the table a set read takes beside `control` (design 5.5).
     * @throws ponygirls.storage.StorageFailure `unit-too-large` when the line of a row is beyond `most` ([[bounded]]) */
   val OverlayStructure = "seq UInt64, key String, deleted UInt8, body String, s1 String, s2 String, n1 Int64, n2 Int64, t1 Int64, a1 Array(String), a2 Array(String)"
