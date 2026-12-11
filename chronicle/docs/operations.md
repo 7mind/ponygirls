@@ -1038,8 +1038,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     (`CONTRACT.md`, "Archive-expression source cards") and not these 64 MB; where its word leg reads (the clause's
     text has a word after its normalization) it chooses between the two ways by the same conditions, so where the
     transaction's `work_mem` is below 64 MB (the session's value, raised to that floor where it is less) it reads
-    through the word index; and under a field it has no bounded read of the word index first (*Where that time
-    goes*, as above). Production's role has 64 MB. Keep it so,
+    through the word index; and under a field, in the statement of the clause's walk, its word leg first has the
+    bounded read of the word index that `search_sessions` has under a filter, unless a field of the clause is
+    `tag:` (*Where that time goes*, as above). Production's role has 64 MB. Keep it so,
     and give the
     service's role 64 MB elsewhere: with less, the bitmaps of these statements keep whole pages and every list on such a
     page is read and tested again. On the copy, single runs: a hybrid search under 16 MB took 25.9 s through the index
@@ -4038,12 +4039,26 @@ run" or "a run" without one of the two names is of an earlier run.
     each list row against the relation's ids, or through both indexes for the relation's sessions.
     A clause of a dashboard Search that is answered by clauses (`CONTRACT.md`, "Search by clauses") is answered
     by the statements of the same retrieval over the sessions that pass its fields, and what the statement of its
-    walk holds depends on its fields: without a field the list of ids, as that of `search_sessions`; under a field the
-    clause's own relation of the sessions that pass its fields, which every statement of the clause then holds:
-    the statement of its walk asks that relation's ids for the session of each row that the walk is given, where
-    that of `search_sessions` tests the row itself, and in the hybrid mode, where the clause's text still has a
-    word after its normalization, its word leg reads the word lists in one of the two ways over the relation, with
-    no bounded read of the word index before.
+    walk holds depends on its fields: without a field the list of ids, as that of `search_sessions`. Under a field
+    of any kind but `tag:` it builds no relation for the walk and tests each row that the walk is given against
+    the row's own session, as that of `search_sessions` does under a filter. For that row it asks for the
+    session's row and its published generation's, for the row of the session's head revision unless every field
+    of the clause is `user:` (a clause's fields are of the head, where the filter of `search_sessions` is of the
+    published generation's revision), and under `status:` for the owner's target and the head revision's job
+    (for a job that is running also for the owner's indexing preference); each by the columns of its primary
+    key, the job by those of its unique key. It tests there that the source is
+    no tombstone and its owner one of the owners whose sessions the index shows the reader, who are selected once
+    for each place of the statement that tests a row; the clause's fields; and that the row is a piece of the
+    published generation. In the hybrid mode, where the clause's text still has a word after its normalization,
+    the walk's statement also holds the clause's own relation of the sessions that pass its fields, and its word
+    leg first has the bounded read of the word index, as above, whose rows it tests in the same way; the relation
+    is read where more lists hold the words than the bound or the text has no indexable part, in one of the two
+    ways. The count that goes before a clause's walk and the statement that ranks a clause's pieces exactly hold
+    the relation and read through it, under a field of any kind. A clause that has a field `tag:` anywhere holds
+    the relation in every statement: the statement of its walk asks that relation's ids for the session of each
+    row that the walk is given, and in the hybrid mode its word leg reads the word lists in one of the two ways
+    over the relation, with no bounded read of the word index before; a test of the row itself would build the
+    session's whole tag list for each tested row for which the tag's condition is evaluated.
     The list's sessions are those of the relation without a filter and a scope in every state in which each
     published generation that is set names a row of the generations, which every writer of the server keeps; the
     pointer itself has no constraint. In the

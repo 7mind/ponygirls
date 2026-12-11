@@ -37,7 +37,10 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
   private def bounded(pieces: Int): LexicalRanking = LexicalRanking.production.copy(hybridPieces=pieces)
 
   // The parts of a statement's text by which a case tells what it is.
-  /** The relation of the sessions that a clause admits: every statement of a clause's retrieval begins with it. */
+  /** The relation of the sessions that a clause admits. The count of a clause with a field and the statement that
+    * ranks its pieces exactly begin with it, and so does a walk whose word leg may read it; a walk by meaning
+    * under a field whose rows the clause's select for one session tests holds none (unit WW, the web's wide
+    * field). */
   private val admitted="admitted AS MATERIALIZED("
   /** The vector leg of a clause's statement. */
   private val leg="ann AS MATERIALIZED("
@@ -50,9 +53,12 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
   private def throughIndex(sql: String): Boolean = sql.contains("ORDER BY l2_normalize(ch.embedding)::halfvec(") || sql.contains(" v CROSS JOIN LATERAL(SELECT ch.* FROM ch_text_pieces_")
   /** The head's metadata lists (ch_revision_info.words), which the statement of the heads reads. */
   private val metadataLists="i.words"
-  /** The statements of the clauses' retrievals among `sent`, each by its kind. */
-  private def clauseStatements(sent: List[String]): List[String] = sent.filter(_.contains(admitted)).map { sql =>
-    if(!sql.contains(leg)) { assert(sql.contains(counted),sql); "count" }
+  /** The statements of the clauses' retrievals among `sent`, each by its kind. Unit WW (the web's wide field) edits
+    * how one is told: until that unit by the relation's text, with which every statement of a clause began; since
+    * it a walk by meaning under a field holds no relation, and this recognizer left it out. A clause's statement is
+    * told by what it is itself: the count of the admitted sessions' pieces, or a statement with a vector leg. */
+  private def clauseStatements(sent: List[String]): List[String] = sent.filter(sql => sql.contains(counted) || sql.contains(leg)).map { sql =>
+    if(!sql.contains(leg)) "count"
     else if(throughIndex(sql)) "index"
     else { assert(sql.contains(throughSessions),sql); "sessions" }
   }
@@ -675,6 +681,151 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
         }
       }
     }}
+  }}
+
+  // ---- Unit WW (the web's wide field): under a field a walk tests each row by the clause's select for one session ----
+
+  test("unit WW (the web's wide field), WW.R4, WW.R5, WW.R7, WW.R12 and WW.R14, a walk under a field of each kind: where the pieces under a clause's field are more than the exact bound the clause is counted and then walked through the vector index, and its rows, its total and by meaning its order are those of the same request ranked exactly through its sessions, the sessions that the field admits and no other; under a field of each kind that reads a session's source, its head's row or its head's job, under a negated field, under fields joined by AND and by OR, and under the kind that is given no select, `tag:`, alone, negated and joined with another field. A field is of the head: a session of the reader's own that is published at its first revision, with a later head that is not published and differs from that revision in its project, its branch, its producer, its model and its last timestamp, and whose job waits where the published revision's is complete, and whose pieces lie nearer the query than every other, is a row under the head's values and none under the published revision's. The answers are compared before anything of the statements; then: under a field without `tag:` the clause's admission has the select for one session, each walk tests a row by it and by meaning holds no relation of the admitted sessions, and under `tag:` the admission has none and each walk holds the relation; the lock statement goes before the count and the count before the walk; no statement of either request names a column `superseded`; by meaning and in the default mode") { database { s =>
+    // The case's pieces lie on a spiral around the query's vector, as those of the case above: the piece of a
+    // smaller place is the nearer.
+    val places=beyondWindow+10+2*SearchPolicy.candidatesPerLeg
+    def placed(place: Double): List[Double] = {
+      val theta=1.3/math.sqrt(places.toDouble)*math.sqrt(place); val turn=place*2.399
+      List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
+    }
+    val (later,between)=("2026-06-01T00:00:00Z","2026-03-01T00:00:00Z")
+    def message(title: String): List[String] = List(s"needle, the one message of the session $title of this case")
+    /** `request` with the values of the case's fields that a head's metadata holds: beside the project `rare` and a
+      * last timestamp after `between`, which its maker gives it. */
+    def within(request: IngestRequest): IngestRequest = request.copy(metadata=request.metadata.copy(gitBranch=Some("wide"),producer="wwproducer",model=Some("wwmodel")))
+    /** The head of a session inside every field of the case: those values, and a source of another format, of a
+      * subagent, found under a recorded profile. */
+    def inside(title: String): IngestRequest = {
+      val base=within(head(title,message(title),"rare",Some(later)))
+      base.copy(source=base.source.copy(discoveryRootId="yolo:wwprofile",format=SourceFormat.Claude,subagentId=Some("wwsub")))
+    }
+    /** The publication of `request` of `owner`, whose one job is claimed: `pieces` pieces at the places `at`, each
+      * holding the word, with a text of its own and the generated tags `tags`. */
+    def storedAt(owner: String,request: IngestRequest,title: String,tags: List[String],pieces: Int,at: Int => Double): UUID = {
+      val session=s.archive.ingest(owner,request).sessionId
+      val taken=claim(s,owner); assertEquals(taken.sessionId,session)
+      s.storePublication(taken,List.tabulate(pieces) { index =>
+        val text=s"needle $title $index"
+        IndexedChunk(Chunk(UUID.randomUUID(),session,text,passage,tags,List(Span("m0",0,text.length)),0.0),placed(at(index)))
+      })
+      session
+    }
+    // Outside the fields: the reader's own, with what a head has unless a case gives it more (the project `other`,
+    // the branch `main`, the producer `pi`, no model, the format `pi`, a main session, the earlier time), more
+    // pieces than a window. Inside them: a few pieces of the reader's own and twice a window of an owner whom the
+    // reader may read.
+    val outer=head("outside",message("outside"),"other")
+    val outside=storedAt("a",outer,"outside",List("wwother"),beyondWindow,index => 1.0+index)
+    val own=storedAt("a",inside("own"),"own",List("wwtag"),5,index => beyondWindow+1.0+index)
+    s.share("b","a")
+    val theirs=storedAt("b",inside("their"),"their",List("wwtag"),2*SearchPolicy.candidatesPerLeg,index => beyondWindow+6.0+index)
+    // The session whose head is ahead of its publication: published at its first revision with the values of
+    // `outside`, five pieces nearer the query than every other piece of the case, no tag; its head, a second
+    // revision with the values of a head inside the fields, is not published, and its job waits. The session
+    // outside gets a second revision too, with the values of its first, so that its head's job waits as well: a
+    // field of the job's state then admits the two sessions inside the fields or the two whose heads wait, and
+    // either pair has pieces in the walk's window. Both are made last, so that no later claim of their owner meets
+    // those jobs.
+    val first=head("ahead",message("ahead"),"other")
+    val ahead=storedAt("a",first,"ahead",Nil,5,index => 0.5+index)
+    assertEquals(s.archive.ingest("a",within(head("ahead later",message("ahead later"),"rare",Some(later))).copy(source=first.source,expectedRevision=1)).sessionId,ahead)
+    assertEquals(s.archive.ingest("a",head("outside later",message("outside later"),"other").copy(source=outer.source,expectedRevision=1)).sessionId,outside)
+    assertEquals(s.db.transaction(c => Sql.one(c,"""SELECT s.revision,g.revision,h.metadata->>'project',p.metadata->>'project',(SELECT j.state FROM ch_jobs j WHERE j.session_id=s.id AND j.revision=s.revision)
+      FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info h ON h.session_id=s.id AND h.revision=s.revision JOIN ch_revision_info p ON p.session_id=s.id AND p.revision=g.revision WHERE s.id=?""",ahead)(r => (r.getInt(1),r.getInt(2),r.getString(3),r.getString(4),r.getString(5)))),
+      Some((2,1,"rare","other","Queued")),"the state: the head is the second revision, of the project rare, and its job waits; the publication is of the first, of the project other")
+    // The fields that are given the select, each with the sessions that it admits; and those that are not.
+    val fielded=List("project:rare" -> List(own,theirs,ahead),"project:other" -> List(outside),"branch:wide" -> List(own,theirs,ahead),"branch:main" -> List(outside),"producer:wwproducer" -> List(own,theirs,ahead),"producer:pi" -> List(outside),
+      "model:wwmodel" -> List(own,theirs,ahead),s"after:$between" -> List(own,theirs,ahead),s"before:$between" -> List(outside),"status:complete" -> List(own,theirs),"status:queued" -> List(outside,ahead),
+      "format:claude" -> List(own,theirs),"agent:subagent" -> List(own,theirs),"yolo-profile:wwprofile" -> List(own,theirs),"user:b" -> List(theirs),
+      "NOT project:other" -> List(own,theirs,ahead),"NOT model:wwmodel" -> List(outside),"(project:rare OR user:b)" -> List(own,theirs,ahead),"project:rare user:b" -> List(theirs))
+    val tagged=List("tag:wwtag" -> List(own,theirs),"NOT tag:wwother" -> List(own,theirs,ahead),"project:rare tag:wwtag" -> List(own,theirs),"(user:b OR tag:wwtag)" -> List(own,theirs))
+    // The exact bound of the walking door is below the pieces under each field; the product's is above them.
+    val walking=SemanticLegBudget.production.copy(exactScanChunks=100)
+    door(s,budget=walking) { walked => door(s) { ranked =>
+      /** How a walk tests a row by the select for one session of the admission of the one clause of `typed`, as
+        * the retrieval builds the test from the select; none where the admission has no select. */
+      def tested(typed: String): Option[String] = {
+        val q=card(typed)
+        ArchiveClauses.route(q,ArchiveExpression.parse(q.expression)) match {
+          case ClauseRoute.Clauses(List(one)) => walked.index.admitted("a",one.filter).session.map(select => s"(${select("ch.session_id").sql} AND ")
+          case other => fail(s"`$typed`: not one clause: $other")
+        }
+      }
+      for(mode <- List("","mode:semantic ")) {
+        // Without a field the same text finds the session ahead and the session outside: by meaning the first two.
+        val unfielded=ids(searched(walked.index,card(s"${mode}needle")))
+        assert(Set(ahead,outside).subsetOf(unfielded.toSet) && (mode.isEmpty || unfielded.take(2)==List(ahead,outside)),s"`${mode}needle`: the session ahead and the session outside are found, by meaning first: $unfielded")
+        for(((field,under),selected) <- tagged.map(_ -> false)++fielded.map(_ -> true)) {
+          val typed=s"$mode$field needle"
+          val (found,sent)=walked.sent(searched(walked.index,card(typed)))
+          val (exact,exactly)=ranked.sent(searched(ranked.index,card(typed)))
+          // The answers, before anything of the statements.
+          assertEquals((ids(found).toSet,found.page.total),(under.toSet,under.size.toLong),s"`$typed`: the sessions under the field and no other, each counted once")
+          assertEquals((ids(found).toSet,found.page.total),(ids(exact).toSet,exact.page.total),s"`$typed`: the walk's rows and total are the exact ranking's")
+          if(mode.nonEmpty) assertEquals(ids(found),ids(exact),s"`$typed`: by meaning, the walk's rows in the exact ranking's order")
+          assertEquals((sent++exactly).filter(_.contains("superseded")),Nil,s"`$typed`: a statement of the request names a column superseded")
+          // How the request is sent: a walk, which tests a row by the select or asks the relation; the sequence.
+          val walks=sent.filter(throughIndex)
+          assert(walks.nonEmpty && !exactly.exists(throughIndex),s"`$typed`: the walking door sends a statement that is ordered through the vector index, and the product's door none")
+          val select=tested(typed)
+          assertEquals((select.isDefined,walks.forall(sql => select.exists(sql.contains)),walks.forall(_.contains(admitted))),(selected,selected,!selected || mode.isEmpty),
+            s"`$typed`: whether the clause's admission has the select for one session; whether each walk tests a row by it; whether each walk holds the relation of the admitted sessions")
+          val (lock,count,walk)=(sent.indexWhere(_.startsWith("LOCK TABLE ")),sent.indexWhere(_.contains(counted)),sent.indexWhere(throughIndex))
+          assert(0<=lock && lock<count && count<walk,s"`$typed`: the lock statement, then the count, then the walk: at $lock, $count and $walk of the request's statements")
+          assertEquals((clauseStatements(sent),clauseStatements(exactly)),(List("count","index"),List("count","sessions")),s"`$typed`: the count and the walk, whole in its first pass; under the product's budget the count and the exact ranking")
+        }
+      }
+    }}
+  }}
+
+  test("unit WW (the web's wide field), WW.R13, one snapshot for a walk under a field: a publication and a tombstone that are committed after the count of a clause under a field and before its walk change nothing of the answer: the session that is published meanwhile, whose piece is the nearest of all and holds the word, is no row, and the session that is a tombstone meanwhile stays the row that it was; the next search has the first and not the second; by meaning and in the default mode") { database { s =>
+    // Under the field: more pieces than the walking door's exact bound, each with a text of its own.
+    publish(s,"a",head("kept",List.tabulate(150)(index => s"needle kept passage $index"),project="rare"),index => at(0.3+0.001*index))
+    val walking=SemanticLegBudget.production.copy(exactScanChunks=100)
+    for((mode,turn) <- List("","mode:semantic ").zipWithIndex) {
+      val q=card(s"${mode}project:rare needle")
+      val doomed=publish(s,"a",head(s"doomed $turn",List(s"needle doomed $turn"),project="rare"),_ => at(0.01+0.001*turn))
+      val (steady,sent)=door(s,budget=walking)(d => d.sent(searched(d.index,q)))
+      assertEquals((ids(steady).contains(doomed),clauseStatements(sent)),(true,List("count","index")),s"${mode}the steady answer: the session is a row, by the count and the walk")
+      var late=Option.empty[UUID]
+      val acting=new ActingOnce(_.contains(counted),() => {
+        late=Some(publish(s,"a",head(s"late $turn",List(s"needle needle needle late $turn"),project="rare"),_ => at(0.001+0.0001*turn)))
+        s.db.transaction(c => Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",doomed))
+        ()
+      })
+      val result=door(s,budget=walking,connections=_ => acting)(d => searched(d.index,q))
+      assertEquals((acting.acted.get()>=1,late.isDefined),(true,true),s"${mode}the count was sent, and the publication and the tombstone were made after it")
+      assertEquals(result,steady,s"${mode}the answer of the snapshot")
+      val next=ids(door(s,budget=walking)(d => searched(d.index,q)))
+      assertEquals((next.contains(doomed),late.exists(next.contains)),(false,true),s"${mode}the next search: $next")
+    }
+  }}
+
+  test("unit WW (the web's wide field), WW.R15, the values of a walk under fields: no typed value of a field, of the clause's item or of an excluded word stands in the text of a statement of a request whose clause is walked under fields, and in the walk's own statement each field's value is the value of a parameter once for each place that tests a session by it: the select of the walk's test by meaning; in the default mode that, the select of the bounded read's test and the clause's relation; by meaning and in the default mode") { database { s =>
+    val (project,branch,producer)=("projectq7w3z","branchh4k9d","producerm2x8c")
+    val request={ val base=head("tokens",List.tabulate(150)(index => s"needle thread token5y2b passage $index"),project=project); base.copy(metadata=base.metadata.copy(gitBranch=Some(branch),producer=producer)) }
+    val session=publish(s,"a",request,index => at(0.001*index))
+    val other=publish(s,"a",head("others",List("needle thread plain")),_ => at(0.2))
+    val tokens=List("token5y2b","vetoq4r7",project,branch,producer,session.toString,other.toString)
+    door(s,budget=SemanticLegBudget.production.copy(exactScanChunks=100)) { d =>
+      for(mode <- List("","mode:semantic ")) {
+        val expression=s"${mode}project:$project branch:$branch producer:$producer needle token5y2b NOT vetoq4r7"
+        val (found,sent)=d.executed(searched(d.index,card(expression)))
+        assertEquals(ids(found),List(session),expression)
+        for(statement <- sent; token <- tokens) assert(!statement.sql.toLowerCase.contains(token),s"$expression: the typed value $token stands in a statement's text:\n${statement.sql}")
+        val walks=sent.filter(statement => throughIndex(statement.sql))
+        assert(walks.nonEmpty,s"$expression: the clause is walked")
+        for(walk <- walks; token <- List(project,branch,producer))
+          assertEquals(walk.bound.count(_.value.toLowerCase.contains(token)),if(mode.isEmpty) 3 else 1,s"$expression: the places of the walk's statement that have the field's value $token as a parameter's value")
+        val values=sent.flatMap(_.bound.map(_.value.toLowerCase))
+        for(token <- List("vetoq4r7",session.toString,project,branch,producer)++(if(mode.isEmpty) List("token5y2b") else Nil)) assert(values.exists(_.contains(token)),s"$expression: $token is the value of no parameter")
+      }
+    }
   }}
 }
 class ArchiveClauseSearchTest extends ArchiveClauseSearchCases(SpaceForm.Text)

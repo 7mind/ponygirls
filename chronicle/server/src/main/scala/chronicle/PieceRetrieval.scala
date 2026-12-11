@@ -76,9 +76,10 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     * ([[Admission.session]]): the row is tested itself, by that select for the row's session with one condition
     * more, that the row is a piece of the session's published generation ([[GenerationRows.piece]]), behind a
     * fence (OFFSET 0): a scalar subquery, which the planner does not make a join, so that the scan that returns
-    * `row` stays the access path. It reads no relation of the statement. For each row that comes to it it asks
-    * for the session's row, its published generation's and the row of that generation's revision, each by the
-    * columns of its primary key. The owners inside it do not depend on the row, and are selected once for each
+    * `row` stays the access path. It reads no relation of the statement. What it asks for each row that comes
+    * to it is what the door's select names ([[PostgresSearch.admitted]] for the agents' search;
+    * [[PostgresArchiveIndex.admitted]] for a clause of the web's Search, whose fields are of the session's
+    * head). The owners inside it do not depend on the row, and are selected once for each
     * place of a statement that tests a row so, not once for each row: the walk's test, and in a statement whose
     * word leg has a first branch over its bounded read that branch's own ([[wordLeg]]), each with a selection of
     * its own. Its arguments are the select's. */

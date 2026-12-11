@@ -752,8 +752,25 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * gives the list of ids ([[Admission.ids]]), by the agents' own builder ([[PostgresSearch.admittedIds]]: one
     * text in both doors), which the clause's walk of the vector index takes in the place of the relation. Under a
     * field, of any kind, it gives none: the list holds every session that the reader is admitted to, and the walk
-    * and the word leg would read it in the place of the clause's sessions. It gives no select for one session
-    * ([[Admission.session]]) for any clause: under a field the walk asks the relation for each row's session. */
+    * and the word leg would read it in the place of the clause's sessions.
+    *
+    * Under a field it gives the relation's select for one session ([[Admission.session]]), but for a clause that
+    * has a field `tag:` anywhere in its formula. The select is the relation's inner select for the one session,
+    * built from the relation's own columns, joins and condition. Beside the source `s` and its published
+    * generation `g`, which the retrieval's test of a piece names ([[PieceRetrieval]]), it has the row `c` as a
+    * lateral select of those columns, so the clause's condition is one text in the relation and in the select. A
+    * field is of the session's head in it as in the relation: both take one value of the joins (the agents'
+    * filter is of the published generation's revision, [[PostgresSearch.admitted]]). It asks the owner of the
+    * owners whose sessions the index shows the reader ([[PostgresArchive.indexedOwners]]) and the source for no
+    * tombstone, which is what the relation asks of a source ([[PostgresArchive.indexVisible]]). Its arguments are
+    * the relation's. With it a clause's walk of the vector index tests each row itself and reads no relation; the
+    * walk's statement holds the relation only with a word leg, whose first branch, behind the leg's gate and where
+    * the text has an indexable part, reads the word index up to one list more than its bound and, where the lists
+    * are at most the bound, tests those rows by the same select ([[PieceRetrieval.candidates]]). The count and the
+    * statement that ranks a clause's pieces exactly read the relation, with the select or without it. A clause
+    * with `tag:` has no select, and its walk asks the relation for each row's session: the select would build the
+    * session's whole tag list ([[tagList]]) for each tested row for which a tag's condition is evaluated, where
+    * the relation evaluates a tag's condition for a session and not for each walked piece. */
   private[chronicle] def admitted(reader: String,filter: ArchiveExpression): Admission = {
     val asked=fields(filter)
     val described=asked.exists { case ArchivePredicate.User(_) => false; case _ => true }
@@ -762,8 +779,10 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       (if(tags) s",${tagList("i.metadata","g.id","g.lineage","g.lineage_version")} AS tags" else "")+(if(jobs) ",j.id AS job_id,effective.state AS job_state" else "")
     val joins=(if(described) " JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision" else "")+(if(jobs) jobJoins("s.id","s.owner","s.revision",archive.indexingAllowed) else "")
     val passed=condition(filter)
+    val one=Option.when(filter!=True && !tags)((id: String) => SearchStatement(s"SELECT true FROM ch_sources s JOIN ch_generations g ON g.id=s.published$joins CROSS JOIN LATERAL(SELECT $columns) c WHERE s.id=$id AND s.owner=ANY(ARRAY(${archive.indexedOwners})) AND NOT s.tombstone AND (${passed.text})",
+      List[Sql.Param](reader,reader,reader)++passed.args))
     Admission(SearchStatement(s"admitted AS MATERIALIZED(SELECT c.id,c.published,c.lineage,c.lineage_version FROM (SELECT $columns FROM ch_sources s JOIN ch_generations g ON g.id=s.published$joins WHERE ${archive.indexVisible}) c WHERE (${passed.text}))",
-      List[Sql.Param](reader,reader,reader)++passed.args),filtered=filter!=True,scope=None,ids=Option.when(filter==True)(PostgresSearch.admittedIds(archive,reader)),session=None)
+      List[Sql.Param](reader,reader,reader)++passed.args),filtered=filter!=True,scope=None,ids=Option.when(filter==True)(PostgresSearch.admittedIds(archive,reader)),session=one)
   }
   /** The final select of a clause's statement, after the relations of the retrieval of pieces: of each session its
     * [[ArchiveSearchPolicy.maximumMatches]] best pieces, in the order of the retrieval's own ties, each with its

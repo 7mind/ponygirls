@@ -47,6 +47,15 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def bounded(pieces: Int): LexicalRanking = LexicalRanking.production.copy(hybridPieces=pieces)
   private def literal(ids: Iterable[UUID]): String = ids.map(_.toString).toList.sorted.mkString("{",",","}")
   private def admission(s: PostgresStore,reader: String,filter: SearchFilter=none,scope: Option[Iterable[UUID]]=None): Admission = s.search.admitted(reader,filter,scope.map(literal))
+  /** The admission of the one clause of the typed expression `typed` at the web's door
+    * ([[PostgresArchiveIndex.admitted]]). */
+  private def clauseAdmission(s: PostgresStore,reader: String,typed: String): Admission = {
+    val query=ArchiveQuery(typed,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+    ArchiveClauses.route(query,ArchiveExpression.parse(typed)) match { case ClauseRoute.Clauses(List(one)) => s.archiveIndex.admitted(reader,one.filter); case other => fail(s"$reader, `$typed`: not one clause: $other") }
+  }
+  /** How a statement tests the row `row` by the select for one session `select` of an admission: the beginning of
+    * the test, which the retrieval builds from the select ([[PieceRetrieval]]). */
+  private def testedBy(select: String => SearchStatement,row: String): String = s"(${select(s"$row.session_id").sql} AND "
   private val semantic=PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,Nil)
   /** A text in hybrid mode without a word. */
   private val wordless=PieceText(SearchMode.Hybrid,east,None,WordReach.Embedded,Nil)
@@ -476,7 +485,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val tested=admissions.collect { case (label,built) if built.session.isDefined => label }
       assertEquals(tested,List("a project","a tag","a project and a branch"))
       // The statements of before the unit are not dead text: the retrieval builds them wherever a door gives no
-      // select for one session, as the web's door does until its own unit gives one. So what the unit changes in a
+      // select for one session, as the web's door gives none for a clause with a field `tag:` (unit WW, the web's
+      // wide field, gives it for every other clause under a field). So what the unit changes in a
       // statement is what the member brings and nothing else: with the member not given, each digest of an
       // admission under a filter without a scope is the one that stood before the unit
       // (PieceRetrievalPins.byRelation).
@@ -496,6 +506,37 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         def text(built: Admission): String = sha256(retrieval(s).candidates(built,hybrid("copper"),stored(s),VectorWay.Index).sql)
         assertEquals((text(door),text(door.copy(session=None))),("99af4b1bb009c6f01a9828f5cc889f453d8cb58d04ee98dcfae63776154388ac","c499f7bf88e09c085ad869b96ff1a86f057bd1a7863a6b9eb757c9bc89582141"))
       }
+    }
+  }
+
+  test("specified: unit WW (the web's wide field), WW.R10 (c3): where the sessions have many revisions each, here twelve sessions of 21 revisions with the tables analyzed, the test of a walked row reads one row of the revisions for the row: in the executed plan of a walk under a field of the head's metadata each scan of ch_revision_info inside the walk is by the table's primary key, with the session and the revision in the index's condition, and reads at most one row for each of its executions; by meaning and in hybrid mode without a word, planned with values and generic, under 64 MB and 4 MB") {
+    PostgresAdapter.database(Fixtures.config(),form) { s =>
+      val revisions=21
+      val sessions=List.tabulate(12) { n =>
+        val first=snapshot(s"many $n","kept",List(s"needle thread many $n, revision 1"))
+        val session=s.postgres.ingest("a",first).sessionId
+        val last=(1 until revisions).foldLeft(first) { (_,revision) =>
+          val next=snapshot(s"many $n","kept",List(s"needle thread many $n, revision ${revision+1}")).copy(source=first.source,expectedRevision=revision)
+          s.postgres.ingest("a",next)
+          next
+        }
+        assert(s.postgres.publish(claim(s,"a",session),pieces(session,last,0.1+0.01*n,0.001)))
+        session
+      }
+      s.db.transaction(c => Sql.exec(c,"ANALYZE"))
+      assertEquals(s.db.transaction(c => Sql.rows(c,"SELECT count(*) FROM ch_revision_info WHERE session_id=ANY(?::uuid[]) GROUP BY session_id",literal(sessions))(_.getInt(1))),List.fill(sessions.size)(revisions),"the revisions of each session")
+      val web=clauseAdmission(s,"a","project:kept needle")
+      assert(web.session.isDefined,"the admission has the select for one session")
+      val module=retrieval(s); val vectors=stored(s)
+      val found=new Findings
+      for(text <- List(semantic,wordless); (generic,memory) <- kinds) {
+        val executed=plan(s,module.candidates(web,text,vectors,VectorWay.Index),everything,generic,memory)
+        val label=s"${text.mode}, generic $generic, $memory"
+        val read=of(RankedSearches.placed(executed),"ann").filter(node => str(node,"Relation Name")=="ch_revision_info")
+        found.check(read.exists(loops(_)>0) && read.filter(loops(_)>0).forall(node => byKey(node) && str(node,"Index Cond").contains("session_id") && str(node,"Index Cond").contains("revision") && examined(node)<=loops(node)),"(c3)",label,
+          s"the revisions are not read by both columns of their key, one row for a tested row: ${if(read.isEmpty) "no scan of them in the walk" else read.map(node => s"${str(node,"Node Type")} ${str(node,"Index Name")}, ${str(node,"Index Cond")}, ${loops(node)} loops, ${examined(node)} rows read").mkString("; ")}",executed)
+      }
+      found.assertNone()
     }
   }
 
@@ -557,7 +598,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       try assertEquals((sessions("a","needle"),sessions("b","needle")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
       assertEquals(sessions("a","needle"),f.admitted)
     },
-    "specified: unit SD (the second deployment's line), the web's door, the member: the admission of a clause of the web's Search has a list of ids exactly where the clause has no field, and it is the agents' list, text and arguments, for each reader; under a field of each kind that an expression has, under a negated field and under fields joined by AND and by OR it has none; and it has no select for one session for any clause. So a clause without a field sends in way Index the statements that the agents' door sends without a filter, over the list, and its count and way Sessions read the clause's relation; a clause under a field sends in every way the statements of the relation, whose walk asks the relation for a row's session" -> { (s,f) =>
+    "specified: unit SD (the second deployment's line) and unit WW (the web's wide field: WW.R1, WW.R7, WW.R8), the web's door, the member: the admission of a clause of the web's Search has a list of ids exactly where the clause has no field, and it is the agents' list, text and arguments, for each reader; it has the select for one session exactly where the clause has a field and no field `tag:`, under a field of each kind that an expression has, under a negated field and under fields joined by AND and by OR, and never both; the select's arguments are the relation's. So a clause without a field sends in way Index the statements that the agents' door sends without a filter, over the list, and its count and way Sessions read the clause's relation; a clause under a field without `tag:` sends in way Index a walk that tests a row by the select, which by meaning holds no relation and with a word has the bounded read of the word index, and its count and its statements of way Sessions are those of the admission without the select; a clause with `tag:` sends in every way the statements of the relation, whose walk asks the relation for a row's session" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       /** The admission of the one clause of `typed`, and whether the clause has a field. */
       def built(reader: String,typed: String): (Admission,Boolean) = {
@@ -584,19 +625,43 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         }
         assert(module.count(web,form).sql.startsWith(s"WITH ${web.relation.sql}") && !module.count(web,form).sql.contains(agents.sql),s"$label: the count reads the relation")
       }
-      // Under a field: a field of each kind (ArchivePredicate), a negated one, and fields joined by AND and by OR.
+      // Under a field: a field of each kind (ArchivePredicate), a negated one, and fields joined by AND and by OR;
+      // and the kind that is given no select, `tag:`, negated and joined with a given kind by AND and by OR.
       val fields=List("user:b","tag:wordtag","project:main","branch:main","producer:pi","model:m","yolo-profile:p","agent:main","format:pi","status:complete","status:unscheduled","after:2000-01-01T00:00:00Z","before:2100-01-01T00:00:00Z",
-        "NOT user:b","NOT project:main","project:main user:b","(project:main OR user:b)","NOT (project:main OR user:b)")
+        "NOT user:b","NOT project:main","project:main user:b","(project:main OR user:b)","NOT (project:main OR user:b)","NOT tag:wordtag","project:main tag:wordtag","(project:main OR tag:wordtag)")
+      def same(left: SearchStatement,right: SearchStatement): Boolean = left.sql==right.sql && left.args==right.args
       for(reader <- List("a","b"); field <- fields; typed <- List(s"$field needle",s"mode:semantic $field needle")) {
         val label=s"$reader, `$typed`"
         val (web,fielded)=built(reader,typed)
         assertEquals(fielded,true,label)
-        assertEquals((web.ids,web.session.isDefined,web.filtered,web.scope),(None,false,true,None),s"$label: no list of ids, no select for one session, a filter, no scope")
-        for(text <- texts; way <- List(VectorWay.Index,VectorWay.Sessions)) {
-          val statement=module.candidates(web,text,form,way)
-          assert(begins(statement,web.relation),s"$label, ${said(text)}, $way: the statement begins with the clause's relation")
-          if(way==VectorWay.Index) assert(statement.sql.contains("CASE WHEN ch.session_id IN (SELECT a.id FROM admitted a) THEN ") && !statement.sql.contains("lineages") && !statement.sql.contains("lists AS MATERIALIZED("),
-            s"$label, ${said(text)}: the walk asks the relation for a row's session, and the statement has neither the list's lineages nor a bounded read")
+        // Unit WW (the web's wide field) edits what this case asserted here, that the admission has no select for
+        // one session for any clause, and below, that every walk under a field asks the relation for a row's
+        // session: by the unit's design the web's door gives the select under a field of every kind but `tag:`.
+        val selects= !field.contains("tag:")
+        assertEquals((web.ids,web.session.isDefined,web.filtered,web.scope),(None,selects,true,None),s"$label: no list of ids, the select for one session exactly where the clause has no field `tag:`, a filter, no scope")
+        web.session.foreach(select => assertEquals(select("x.id").args,web.relation.args,s"$label: the select's arguments are the relation's"))
+        // The member moves the statements of way Index alone: the count and each statement of way Sessions are those
+        // of the same admission without it, and read the relation.
+        val bare=web.copy(session=None)
+        assert(same(module.count(web,form),module.count(bare,form)) && module.count(web,form).sql.startsWith(s"WITH ${web.relation.sql}"),s"$label: the count is that of the admission without the select, over the relation")
+        for(text <- texts) {
+          val (ranked,walk)=(module.candidates(web,text,form,VectorWay.Sessions),module.candidates(web,text,form,VectorWay.Index))
+          assert(same(ranked,module.candidates(bare,text,form,VectorWay.Sessions)) && begins(ranked,web.relation),s"$label, ${said(text)}, Sessions: the statement is that of the admission without the select, and begins with the clause's relation")
+          web.session match {
+            case Some(select) =>
+              // The walk tests a row by the select, once, and is not the walk of the admission without it; with a
+              // word the rows of the word leg's bounded read are tested by the same select, once, and the
+              // statement begins with the clause's relation, which the word leg's two forms read; by meaning the
+              // statement holds no relation.
+              val worded=text.words.nonEmpty
+              assertEquals((times(walk.sql,testedBy(select,"ch")),times(walk.sql,testedBy(select,"w")),same(walk,module.candidates(bare,text,form,VectorWay.Index))),(1,if(worded) 1 else 0,false),
+                s"$label, ${said(text)}: the walk tests a row by the select, and with a word the rows of the bounded read by it too")
+              assertEquals((walk.sql.contains(web.relation.sql),begins(walk,web.relation)),(worded,worded),s"$label, ${said(text)}: the relation stands in the walk's statement with a word alone")
+            case None =>
+              assert(begins(walk,web.relation),s"$label, ${said(text)}, Index: the statement begins with the clause's relation")
+              assert(walk.sql.contains("CASE WHEN ch.session_id IN (SELECT a.id FROM admitted a) THEN ") && !walk.sql.contains("lineages") && !walk.sql.contains("lists AS MATERIALIZED("),
+                s"$label, ${said(text)}: the walk asks the relation for a row's session, and the statement has neither the list's lineages nor a bounded read")
+          }
         }
       }
       // The fields above are of the twelve kinds that an expression has at this unit (ArchivePredicate), each as
@@ -610,6 +675,73 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       }
       assertEquals(fields.flatMap(field => kinds(ArchiveExpression.parse(s"$field needle").expression)).toSet,
         Set("User","Tag","Project","Branch","Producer","Model","YoloProfile","Agent","Format","Status","After","Before"))
+    },
+    "specified: unit WW (the web's wide field), WW.R3 and WW.R2: the select for one session of a clause's admission has the relation's arguments, and a row for a session exactly where the clause's relation has a row of it: asked for every source of the fixture (among them a session whose head is ahead of its publication, one whose generation was replaced, one without a publication, a head without one, a tombstone, the sessions of an owner who shares a group with the reader and of one who does not), for each clause of the member's case that has the select, for each reader; with an owner's indexing off, with an owner disabled, with the reader disabled, and for a reader of the other owner's group alone" -> { (s,f) =>
+      val fields=List("user:b","project:main","project:rare","branch:main","producer:pi","model:m","yolo-profile:p","agent:main","format:pi","status:complete","status:queued","status:unscheduled","after:2000-01-01T00:00:00Z","before:2100-01-01T00:00:00Z",
+        "NOT user:b","NOT project:main","project:main user:b","(project:main OR user:b)","NOT (project:main OR user:b)")
+      /** The sessions, of every source of the store, for which the select of the clause under `field` has a row:
+        * they are the sessions of the clause's relation. */
+      def selected(reader: String,field: String,state: String): Set[UUID] = {
+        val label=s"$state, $reader, `$field`"
+        val built=clauseAdmission(s,reader,s"$field needle")
+        val one=built.session.getOrElse(fail(s"$label: the admission has no select for one session"))("x.id")
+        assertEquals(one.args,built.relation.args,s"$label: the select's arguments are the relation's")
+        val rows=s.db.transaction(c => Sql.rows(c,s"SELECT x.id FROM ch_sources x WHERE (${one.sql})",one.args*)(uuid(_,1))).toSet
+        assertEquals(rows,admittedRows(s,built).keySet,s"$label: the sessions of the select and those of the relation")
+        rows
+      }
+      def compared(readers: List[String],state: String): Unit = for(reader <- readers; field <- fields) selected(reader,field,state)
+      // The plain state. A field is of the head: the head of `plain` is of the project `rare`, its publication of
+      // `main`. No session that the fixture hides is a row.
+      compared(List("a","b","c"),"the plain state")
+      assertEquals((selected("a","project:main","the plain state"),selected("a","project:rare","the plain state"),selected("a","user:b","the plain state"),selected("c","project:main","the plain state")),
+        (Set(f.again,f.shared),Set(f.plain,f.rare,f.sharedRare),Set(f.shared,f.sharedRare),Set(f.unread)))
+      s.chooseIndexing("b",false)
+      try { compared(List("a","b"),"b's indexing off"); assertEquals(selected("a","project:rare","b's indexing off"),Set(f.plain,f.rare)) } finally s.chooseIndexing("b",true)
+      s.disable("b")
+      try { compared(List("a","b"),"b disabled"); assertEquals((selected("a","project:rare","b disabled"),selected("b","project:rare","b disabled")),(Set(f.plain,f.rare),Set.empty[UUID])) } finally s.enable("b")
+      s.disable("a")
+      try { compared(List("a","b"),"a disabled"); assertEquals((selected("a","project:rare","a disabled"),selected("b","project:rare","a disabled")),(Set.empty[UUID],Set(f.sharedRare))) } finally s.enable("a")
+      fourth(s) { compared(List("d"),"a reader of the other owner's group"); assertEquals(selected("d","project:main","a reader of the other owner's group"),Set(f.unread)) }
+    },
+    "specified: unit WW (the web's wide field), WW.R6 and WW.R5, who may be found by a walk under a field, through the web's door: with an exact bound below the field's pieces a clause under a project is counted and then walked, and its rows and its total are the sessions of the fixture's list and those of the same request under the product's budget, which ranks the field's pieces exactly: nothing of an owner whom the reader may not read, of a tombstone, of a session without a publication or of a replaced generation, where rows of an unread owner and of a tombstone lie nearer the query than every piece that the reader may find and hold the word; a session whose head is of another project than its publication is found under its head's project, by its published pieces, and not under its publication's; a reader of no session under the field has no row; with an owner's indexing off and with that owner disabled, nothing of the owner's; the walk tests a row by the select for one session of the clause's admission; by meaning and in the default mode" -> { (s,f) =>
+      assertEquals(hidden(s,List(f.unread,f.gone),oracle(s,"a").head.distance),(50,50),"the hidden pieces: nearer the query than every admitted piece, and holding the word")
+      val recorded=new RecordedStatements(None)
+      val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),recorded)
+      try {
+        // An exact bound below the pieces under each field of the case that has any; the product's is above them.
+        val walked=new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config,SemanticLegBudget.production.copy(exactScanChunks=5))
+        /** The sessions of the request's page and its total, or its refusal. */
+        def answered(index: ArchiveIndex,reader: String,typed: String): Either[(String,String),(List[UUID],Long)] = {
+          val q=ArchiveQuery(typed,ArchiveSort.LastTimestamp,SortDirection.Desc,None,ArchiveSearchPolicy.maximumPageSize,true); val parsed=ArchiveExpression.parse(typed)
+          Try(index.sourceSearch(reader,q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other }
+            .map(result => (result.page.rows.map(_.head.id),result.page.total))
+        }
+        def held(state: String,reader: String,field: String,expected: Set[UUID],walks: Boolean): Unit = for(mode <- List("","mode:semantic ")) {
+          val typed=s"$mode$field needle"; val label=s"$state, $reader, `$typed`"
+          recorded.taken()
+          val found=answered(walked,reader,typed)
+          val sent=recorded.taken()
+          val exact=answered(s.archiveIndex,reader,typed)
+          assertEquals(found.map((rows,total) => (rows.toSet,total)),Right((expected,expected.size.toLong)),s"$label: the sessions of the fixture's list and no other, each counted once")
+          assertEquals(found.map((rows,total) => (rows.toSet,total)),exact.map((rows,total) => (rows.toSet,total)),s"$label: the walk's rows and total are the exact ranking's")
+          if(mode.nonEmpty) assertEquals(found,exact,s"$label: by meaning, in the exact ranking's order")
+          // Whether the clause was walked: a statement of the request tests a row by the select of the clause's
+          // admission, which a statement of way Index alone does.
+          val select=clauseAdmission(s,reader,typed).session.getOrElse(fail(s"$label: the admission has no select for one session"))
+          assertEquals(sent.exists(_.contains(testedBy(select,"ch"))),walks,s"$label: whether a statement of the request tests a row by the select for one session")
+        }
+        for(reader <- List("a","b")) {
+          held("the plain state",reader,"project:main",Set(f.again,f.shared),true)
+          held("the plain state",reader,"project:rare",Set(f.plain,f.rare,f.sharedRare),true)
+        }
+        held("the plain state","c","project:main",Set(f.unread),true)
+        held("the plain state","c","project:rare",Set.empty,false)
+        s.chooseIndexing("b",false)
+        try { held("b's indexing off","a","project:main",Set(f.again),true); held("b's indexing off","a","project:rare",Set(f.plain,f.rare),true) } finally s.chooseIndexing("b",true)
+        s.disable("b")
+        try { held("b disabled","a","project:main",Set(f.again),true); held("b disabled","a","project:rare",Set(f.plain,f.rare),true) } finally s.enable("b")
+      } finally db.close()
     },
     "specified: unit AL (the admitted list), C1: the sessions that the statement of way Index has in admitted, without a filter and without a scope, are the sessions of the relation and of today's corpus, one row a session: by meaning, in hybrid mode without a word and with one; for each reader, with an owner's indexing off, with an owner disabled and with the reader disabled; and with an owner who is a member of another group alone, with a third user: nothing of that owner's is listed for the reader, is a candidate or is on the reader's page, by meaning and in hybrid mode with a word that the owner's pieces hold, and the third user, a member of both groups, has the sessions of both" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
@@ -1842,6 +1974,120 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",held,repointed)
         Sql.exec(c,"DELETE FROM ch_sources WHERE id=ANY(?::uuid[])",literal(further))
       }
+    },
+    "specified: unit WW (the web's wide field), WW.R10 (a), (b), (c1), (c2), (d), the plan of a walk under a field of the web's Search: the walked piece is tested itself by the select for one session of the clause's admission, and no relation of the admitted sessions is in the statement; the users, the members and the indexing preferences are read at most once a user, however many pieces the walk tests; of the piece's session the walk reads what the clause's fields read, each at most once a piece that it tests, and nothing of the reader or of a session is read outside the walk: under `user:` the session's row and its published generation's, under a field of the head's metadata the head's row too, under `status:` the owner's target and the job besides; in the plan that the planner makes where it is not offered a sequential scan each of those is read by the table's primary key, the job by its unique key, and the owner's target through an index of its table with the owner in the index's condition, at most one row for each execution; and the vector index is the ordered access path under the limit, with no sort between, and the leg has a window; by meaning and in hybrid mode without a word; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s); val (relation,index)=vectorAccess(s)
+      val users=count(s,"SELECT count(*) FROM ch_users").toLong
+      // A field of each class of cost, with the tables that the test of one row reads of the row's session under
+      // it. The archive has no job: every session of an owner with a target is unscheduled.
+      val (targets,jobs)=("ch_owner_targets","ch_jobs")
+      val ofSource=Set("ch_sources","ch_generations")
+      val classes=List("user:a" -> ofSource,"project:rare" -> (ofSource+"ch_revision_info"),"status:unscheduled" -> (ofSource++Set("ch_revision_info",targets,jobs)))
+      /** Whether `index` is the primary key of its table, or (`unique`) a unique index of it. */
+      def keyOf(index: String,unique: Boolean): Boolean = count(s,s"SELECT count(*) FROM pg_index WHERE indexrelid=?::regclass AND ${if(unique) "indisunique" else "indisprimary"}",index)==1
+      /** Whether a scan serves the test of one row by a key: through the table's primary key; the job through its
+        * unique key; the owner's target (ruling 11 of the unit's brief) through an index of its table with the
+        * owner in the index's condition: its primary key, or the index of a profile's owners, which holds the two
+        * columns that the select reads of a target and which PostgreSQL 18 searches by the owner. */
+      def indexed(node: Json): Boolean = Set("Index Scan","Index Only Scan")(str(node,"Node Type")) && (str(node,"Relation Name") match {
+        case `targets` => str(node,"Index Cond").contains("owner")
+        case `jobs` => keyOf(str(node,"Index Name"),true)
+        case _ => keyOf(str(node,"Index Name"),false)
+      })
+      val ofJobs=Set(targets,jobs)
+      val found=new Findings
+      for((field,tables) <- classes; text <- List(semantic,wordless); (generic,memory) <- kinds) {
+        val web=clauseAdmission(s,"a",s"$field needle")
+        assert(web.session.isDefined,s"`$field`: the admission has the select for one session")
+        val statement=module.candidates(web,text,form,VectorWay.Index)
+        val executed=plan(s,statement,everything,generic,memory)
+        val label=s"`$field`, ${text.mode}, generic $generic, $memory"
+        val placed=RankedSearches.placed(executed)
+        val leg=of(placed,"ann"); val tested=walkTested(s,placed)
+        // (a) No relation of the admitted sessions: none in the statement, so none in the plan.
+        val admitted=placed.map(_._2).filter(node => str(node,"Subplan Name")=="CTE admitted" || str(node,"CTE Name")=="admitted")
+        found.check(admitted.isEmpty && !statement.sql.contains("admitted"),"(a)",label,s"a relation of the admitted sessions is in the statement: ${told(admitted)}",executed)
+        // (b) The owners are selected once for the walk's test, not once for each row.
+        val owners=leg.filter(node => ofOwners(str(node,"Relation Name")))
+        found.check(owners.exists(node => str(node,"Relation Name")=="ch_users" && loops(node)>0) && owners.forall(loops(_)<=users),"(b)",label,
+          s"the users, the members and the indexing preferences are not each read at most once a user, of $users users: ${told(owners.filter(loops(_)>0))}",executed)
+        // (c1) What the fields read of the row's session, each at most once a tested row; nothing of it elsewhere.
+        val read=leg.filter(node => (ofSession++ofJobs--ofOwners)(str(node,"Relation Name")))
+        found.check(read.filter(loops(_)>0).map(str(_,"Relation Name")).toSet==tables && read.forall(loops(_)<=tested),"(c1)",label,
+          s"the walk does not read ${tables.toList.sorted.mkString(", ")} and nothing else of a session, each at most once a tested row, of $tested rows: ${told(read)}",executed)
+        val outside=placed.collect { case (where,node) if where!="ann" && (ofSession++ofJobs)(str(node,"Relation Name")) && loops(node)>0 => node }
+        found.check(outside.isEmpty,"(c1)",label,s"a relation of the reader or of a session is read outside the walk: ${told(outside)}",executed)
+        // (c2) The tables can serve the test: the plan that the planner makes where it is not offered a sequential scan.
+        val planned=keyed(s,statement,everything,generic,memory)
+        val served=of(RankedSearches.placed(planned),"ann").filter(node => tables(str(node,"Relation Name")))
+        def said(nodes: List[Json]): String = if(nodes.isEmpty) "none" else nodes.map(node => s"${str(node,"Node Type")} of ${str(node,"Relation Name")} ${str(node,"Index Name")}, ${str(node,"Index Cond")}, ${num(node,"Actual Rows")} rows, ${loops(node)} loops").mkString("; ")
+        found.check(served.map(str(_,"Relation Name")).toSet==tables && served.forall(indexed),"(c2), no sequential scan offered",label,s"not each by its key: ${said(served)}",planned)
+        // And executed so, the owner's target gives at most one row for each execution of its scan.
+        if(tables(targets)) {
+          val ran=explained(s,statement,everything,generic,memory,"ANALYZE,FORMAT JSON",List("SET LOCAL enable_seqscan = off")).mkString("\n")
+          val target=of(RankedSearches.placed(ran),"ann").filter(node => str(node,"Relation Name")==targets)
+          found.check(target.exists(loops(_)>0) && target.forall(node => indexed(node) && num(node,"Actual Rows")<=1),"(c2), the owner's target, no sequential scan offered, executed",label,
+            s"not through an index by the owner, at most one row for each execution: ${said(target)}",ran)
+        }
+        // (d) What the case of OR.R3 and OR.R6 holds of the walk itself.
+        found.check(Try(orderedWalk(placed,relation,index,label)).isSuccess,"(d)",label,"the vector index is not the ordered access path under the limit, with no sort between and a window of rows",executed)
+      }
+      found.assertNone()
+    },
+    "specified: unit WW (the web's wide field), WW.R11, the word leg of a walk under a field of the web's Search, under the web's reach: for a word that at most the bound's lists of the archive hold, the relation of the admitted sessions, the choice of the form and the read through both indexes are not executed; the bounded read is executed once, through the word index alone; the lists of the pieces that pass the select are read by their keys, and matched is the pieces that the exact search admits under the field and whose words satisfy the text; with the bound 3, a text that three lists of the archive hold is read by the bounded read and one that four hold by one of the two forms over the relation: where the four are of pieces under the field the leg has no candidate of its own, and where three are of pieces under the field and one is of a piece that the reader may read outside it the three are the leg's candidates; in each the word leg's rows, the vector leg's number of rows and the candidates beside them, each with its ranks and its score, are those of the statement that ranks the field's pieces exactly; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val web=clauseAdmission(s,"a","project:rare needle")
+      assert(web.session.isDefined,"the admission has the select for one session")
+      // The field's sessions are those of the agents' filter in this archive, whose heads are their publications:
+      // the oracle of the exact search under the project. Three of the reader's pieces under it hold the word, of
+      // 3,023 lists of the archive that do.
+      val truth=matching(s,"a",project("rare"),"trio")
+      assertEquals((truth.size,count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ to_tsquery('english','trio')")),(3,3023),"the reader's pieces under the field that hold the word, and the lists of the archive that hold it")
+      val found=new Findings
+      for((generic,memory) <- kinds) {
+        val executed=plan(s,module.candidates(web,reaching("trio",WordReach.Every),form,VectorWay.Index),everything,generic,memory)
+        val label=s"`trio`, generic $generic, $memory"
+        val placed=RankedSearches.placed(executed)
+        def ran(relation: String): Option[Long] = placed.map(_._2).find(node => str(node,"Subplan Name")==s"CTE $relation").map(loops)
+        found.check((ran("admitted"),ran("form"),ran("reached"))==(Some(0L),Some(0L),Some(0L)),"the relation's forms",label,s"the relation admitted, the choice of the form and the read through both indexes are executed ${(ran("admitted"),ran("form"),ran("reached"))} times",executed)
+        val through=of(placed,"lists").filter(node => str(node,"Index Name").startsWith("ch_search_words") && loops(node)>0).map(str(_,"Index Name")).toSet
+        found.check(ran("lists").contains(1L) && through==Set(Database.wordIndex),"the bounded read",label,s"it is not one read through the word index alone: executed ${ran("lists")} times, through ${through.toList.sorted.mkString(", ")}",executed)
+        val fetched=of(placed,"matched").filter(node => str(node,"Relation Name")=="ch_search_words" && byKey(node) && loops(node)>0)
+        found.check(fetched.map(node => (str(node,"Node Type"),loops(node)))==List(("Index Scan",truth.size.toLong)),"matched",label,s"the lists of the pieces that passed are not read by their keys, ${truth.size} of them: ${told(fetched)}",executed)
+      }
+      found.assertNone()
+      for(memory <- List(roomy,tight)) {
+        val rows=relations(s,module.candidates(web,reaching("trio",WordReach.Every),form,VectorWay.Index),memory,"matched","lexical")
+        assertEquals((rows("matched").toSet,rows("lexical").toSet),(truth.toSet,truth.toSet),s"`trio`, $memory: the pieces that the exact search admits under the field and whose words satisfy the text")
+      }
+      // The bound is the word leg's own (the case P3 of unit WF, for the web's admission): four pieces of the last
+      // session of the field's project, which lies outside every window, and one of a session of the reader's own
+      // in another project, each with a word that no other piece of the archive holds.
+      val narrow=retrieval(s,bounded(3))
+      def unique(key: String,ordinal: Int): (UUID,String) =
+        s.db.transaction(c => Sql.one(c,"SELECT ch.id,substring(ch.value->>'text' from 'u[0-9]+$') FROM ch_chunks ch JOIN ch_sources src ON src.published=ch.generation WHERE src.source_key=? AND ch.ordinal=?",key,ordinal)(r => (uuid(r,1),r.getString(2)))).getOrElse(fail(s"no piece $ordinal of $key"))
+      val own=List(100,101,102,104).map(unique("piece-plan-4-29",_))
+      val (outside,elsewhere)=unique("piece-plan-1-0",5)
+      assertEquals((matching(s,"a",none,elsewhere),matching(s,"a",project("rare"),elsewhere)),(List(outside),Nil),"the piece outside the field: the reader may read it, by its word, and the field does not admit it")
+      // (the text's words; the reader's pieces under the field that hold it)
+      val texts=List("three lists, of pieces under the field" -> (own.take(3).map(_._2),own.take(3).map(_._1)),"four lists, of pieces under the field" -> (own.map(_._2),own.map(_._1)),
+        "four lists, three of pieces under the field and one of a piece that the reader may read outside it" -> (own.take(3).map(_._2):+elsewhere,own.take(3).map(_._1)))
+      for((stated,(words,under)) <- texts; memory <- List(roomy,tight)) {
+        val text=reaching(words.mkString(" or "),WordReach.Every); val label=s"$stated, $memory"
+        val (walk,exact)=(narrow.candidates(web,text,form,VectorWay.Index),narrow.candidates(web,text,form,VectorWay.Sessions))
+        assertEquals(read(s,walk,"SELECT (SELECT count(*) FROM lists),(SELECT f.yes FROM few f)",memory)(r => (r.getInt(1),r.getBoolean(2))),List((words.size,words.size<=3)),s"$label: the rows of the bounded read, and whether they are at most the bound")
+        val (walked,ranked)=(relations(s,walk,memory,"ann","matched","lexical"),relations(s,exact,memory,"ann","matched","lexical"))
+        assertEquals((walked("matched").toSet,walked("lexical").toSet),(ranked("matched").toSet,ranked("lexical").toSet),s"$label: the word leg's rows are those of the statement that ranks exactly")
+        // The leg's rows are the reader's pieces under the field that hold the text, and no piece outside it; at
+        // most the bound of them are its candidates, and more give it none.
+        val candidates=if(under.size<=3) under.toSet else Set.empty[UUID]
+        assertEquals((walked("matched").toSet,walked("lexical").toSet),(under.toSet,candidates),s"$label: the reader's pieces under the field that hold the text, and the leg's candidates among them")
+        // What the statement returns beside the vector leg's window: the candidates that the words give, each with
+        // its two ranks and its score, as the statement that ranks exactly returns them.
+        def beside(statement: SearchStatement,ann: List[UUID]): List[(UUID,UUID,Long,Option[Long],Double)] = fused(s,statement,memory).filterNot(piece => ann.toSet(piece.id)).sortBy(_.id.toString).map(piece => (piece.id,piece.session,piece.lr,piece.vr,piece.score))
+        assertEquals((walked("ann").size,beside(walk,walked("ann"))),(ranked("ann").size,beside(exact,ranked("ann"))),s"$label: the vector leg's rows in number, and the candidates beside them with their ranks and scores, are those of the statement that ranks exactly")
+        assertEquals((walked("ann").size,beside(walk,walked("ann")).map(_._1).toSet),(window,candidates),s"$label: a window of the vector leg, and the leg's candidates beside it")
+      }
     }
   )
 
@@ -2369,6 +2615,26 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((row(project("narrow"),900),row(project("narrow"),899)),((900L,true),(900L,false)))
         assertEquals((row(project("rare"),9000),row(project("rare"),8999)),((9003L,true),(9003L,false)))
       }}
+    },
+    "specified: unit WW (the web's wide field), WW.R11, a waiting session under a field of the web's Search: in a walk under a field, under the web's reach, the pieces of a session that is published under another embedding space are rows of the word leg by their words where the session passes the field, through the bounded read and the select for one session, and none where it does not; and no piece that the reader may not find is a row, where each holds the word more often than any piece of the reader's; under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      /** Of the walk under `field` for the word `wide`: whether the bounded read's rows are at most the bound, and
+        * the pieces of matched with their sessions. */
+      def rows(field: String,memory: String): (List[Boolean],Set[UUID],Set[UUID]) = {
+        val web=clauseAdmission(s,"a",s"$field wide")
+        assert(web.session.isDefined,s"`$field`: the admission has the select for one session")
+        val walk=module.candidates(web,reaching("wide",WordReach.Every),form,VectorWay.Index)
+        val matched=read(s,walk,"SELECT id,session_id FROM matched",memory)(r => uuid(r,1) -> uuid(r,2))
+        (read(s,walk,"SELECT f.yes FROM few f",memory)(_.getBoolean(1)),matched.map(_._1).toSet,matched.map(_._2).toSet)
+      }
+      for(memory <- List(roomy,tight)) {
+        // The fixture: `wide` in eight admitted pieces under the project `rare`, of the waiting session, of the
+        // shared one and of `mixed`, and in one of `aside`, under `narrow`.
+        val (few,pieces,sessions)=rows("project:rare",memory)
+        assertEquals((few,pieces.size,sessions,pieces.intersect(f.hiddenPieces)),(List(true),8,Set(f.added.waiting,f.added.shared,f.added.mixed),Set.empty[UUID]),s"$memory, under the project of the waiting session")
+        val (_,aside,under)=rows("project:narrow",memory)
+        assertEquals((aside.size,under),(1,Set(f.added.aside)),s"$memory, under the other project")
+      }
     }
   )
 
