@@ -5,12 +5,19 @@ import chronicle.api.JobState
 import java.lang.reflect.{InvocationTargetException,Method,Proxy}
 import java.sql.{Connection,PreparedStatement,ResultSet}
 import java.util.{Properties,UUID}
+import java.util.concurrent.{Callable,CountDownLatch,Executors,TimeUnit}
 import scala.util.Using
 import scala.concurrent.duration.*
 import ponygirls.runtime.JdbcConnectionFactory
 import ponygirls.retrieval.*
 
 final class PostgresPiecesPreparationTest extends PiecesPreparationContract(PostgresPiecesPreparationFixture) {
+  test("a singleton refusal cannot mark a rewritten candidate unindexable") {
+    PostgresPiecesPreparationFixture.capacityRewrite()
+  }
+  test("preparation does not wait on a rebuild while start waits for the chunks table") {
+    PostgresPiecesPreparationFixture.lockOrder()
+  }
   for((count,tags) <- List((104,8),(2643,104),(20000,104))) test(s"768 dimensions: sealed whole preparation of $count pieces and $tags generated tags") {
     PostgresPiecesPreparationFixture.large(count,tags)
   }
@@ -21,12 +28,108 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
   import PiecesPreparationJournal.Journal
 
   def use(config: Config,form: SpaceForm)(work: PiecesPreparationContract.Fixture => Unit): Unit =
+    instrumented(config,form)((fixture,_,_) => work(fixture))
+
+  private def instrumented(config: Config,form: SpaceForm)(work: (Fixture,PostgresStore,Probe) => Unit): Unit =
     PostgresAdapter.database(config,form) { store =>
       val probe=new Probe
       Using.resource(Database.withFactory(config,store.catalog,probe)) { db =>
-        work(new Fixture(store,db,probe))
+        val fixture=new Fixture(store,db,probe)
+        // Startup projection of existing admission is a separate unit. These search oracles use a live admitted reader.
+        fixture.joined((_,index) => index.setAdmissionEnabled(Owner,true))
+        work(fixture,store,probe)
       }
     }
+
+  def capacityRewrite(): Unit = {
+    import PiecesPreparationContract.{claim as take,request,rows}
+    import PiecesPreparationJournal.{Key,State}
+    import munit.Assertions.*
+    val config=Fixtures.config()
+    instrumented(config,SpaceForm.Piece) { (f,store,probe) =>
+      f.archive.ingest(Owner,request(1,None,0))
+      val claim=take(f,config)
+      val offered=rows(claim,1,List(1.0,0.0,0.0))
+      val stopped=new RuntimeException("stop after begin")
+      assert(intercept[RuntimeException] {
+        f.readWithFault(ReaderFault.Oversized)(f.afterCommit(() => throw stopped)(f.archive.publishProblems(claim,offered)))
+      } eq stopped)
+      val key=Key(claim.sessionId,f.staged(claim))
+      def history=f.joined((journal,_) => journal.history(key))
+      val earlier=history.last
+      assert(earlier.stage.nonEmpty)
+      var rewritten=false
+      probe.rolledBack=() => {
+        assert(!rewritten)
+        rewritten=true
+        probe.fault=None
+        // The rejected leaf's preparation is rolled back. A different lane now does W and real P2/P3
+        // under the same claim/generation, then rolls back its own preparation before its journal write.
+        store.postgres.discardCheckpoints(claim,IndexingStage.Embedding,0)
+        val stop=new Probe
+        val failure=RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+        stop.statement=sql => if(sql.startsWith("INSERT INTO ch_pieces_preparation")) throw failure
+        Using.resource(Database.withFactory(config,store.catalog,stop)) { db =>
+          val replay=new PostgresArchive(db,config)
+          assertEquals(intercept[StorageFailure](replay.publishProblems(claim,offered)).failureClass,StorageFailureClass.DeadlineExceeded)
+        }
+      }
+      try assert(f.readWithFault(ReaderFault.Oversized)(f.archive.publishProblems(claim,offered)))
+      finally probe.rolledBack=() => ()
+      assert(rewritten)
+      val after=history
+      assertEquals(after.head,earlier)
+      assertNotEquals(after.last.version,earlier.version)
+      assertEquals(after.last.state,State.Sealed)
+    }
+  }
+
+  def lockOrder(): Unit = {
+    import PiecesPreparationContract.{claim as take,request,rows}
+    import munit.Assertions.*
+    val config=Fixtures.config()
+    instrumented(config,SpaceForm.Piece) { (f,store,probe) =>
+      f.archive.ingest(Owner,request(1,None,0))
+      val claim=take(f,config)
+      val offered=rows(claim,1,List(1.0,0.0,0.0))
+      val target=new CountDownLatch(1)
+      val jobs=new CountDownLatch(1)
+      val pool=Executors.newFixedThreadPool(2)
+      // These two transactions model the locks that confirmed rebuild and start take around their contested writes.
+      def rebuild(): Unit = store.db.transaction { c =>
+        Sql.exec(c,"SELECT 1 FROM ch_owner_targets WHERE owner=? FOR UPDATE",Owner)
+        target.countDown()
+        assert(jobs.await(10,TimeUnit.SECONDS))
+        Sql.exec(c,"UPDATE ch_jobs SET error=error WHERE id=?",claim.jobId)
+        ()
+      }
+      def start(): Unit = store.db.transaction { c =>
+        Sql.exec(c,"LOCK TABLE ch_jobs IN SHARE MODE")
+        jobs.countDown()
+        Sql.exec(c,"LOCK TABLE ch_chunks IN ACCESS EXCLUSIVE MODE")
+        ()
+      }
+      def waits(relation: String,mode: String): Boolean = store.db.transaction(c => Sql.one(c,
+        "SELECT 1 FROM pg_locks WHERE relation=?::regclass AND mode=? AND NOT granted",relation,mode)(_ => true).nonEmpty)
+      var workers=List.empty[java.util.concurrent.Future[Unit]]
+      probe.statement=sql => if(sql=="LOCK TABLE ch_chunks,ch_search_chunks,ch_sources IN ACCESS SHARE MODE") {
+        workers=List(pool.submit(new Callable[Unit] { def call(): Unit = rebuild() }))
+        assert(target.await(10,TimeUnit.SECONDS))
+        workers=pool.submit(new Callable[Unit] { def call(): Unit = start() })::workers
+        val deadline=10.seconds.fromNow
+        while(deadline.hasTimeLeft() && !(waits("ch_chunks","AccessExclusiveLock") && waits("ch_jobs","RowExclusiveLock"))) { () }
+        assert(waits("ch_chunks","AccessExclusiveLock") && waits("ch_jobs","RowExclusiveLock"))
+      }
+      try {
+        val refused=intercept[StorageFailure](f.archive.publishProblems(claim,offered))
+        assertEquals(refused.failureClass,StorageFailureClass.ConflictWithWriter)
+        workers.foreach(_.get(10,TimeUnit.SECONDS))
+        probe.statement=_ => ()
+        assert(f.archive.renew(claim,300))
+        assert(f.archive.publishProblems(claim,offered))
+      } finally pool.shutdownNow()
+    }
+  }
 
   def withAlternate(config: Config,catalog: IndexProfileCatalog)(work: PiecesPreparationContract.Fixture => Unit): Unit =
     PostgresAdapter.database(config,SpaceForm.Piece) { store =>
@@ -83,6 +186,16 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     val archive=new PostgresArchive(db,store.config)
     // The test observes physical COMMIT before the original callback releases its lane permit.
     def competing: SessionArchive = store.postgres
+    private val search=new PostgresSearch(store.db,store.postgres,store.config)
+    def legacy(id: UUID,text: String): List[(chronicle.api.ContentView,UUID)] = PiecesPreparationContract.searchLegacy(search,id,text)
+    def removedTagsPage(work: => Boolean): Boolean = {
+      probe.offerRemoved=true; probe.sawRemoved=false
+      try {
+        val answer=work
+        munit.Assertions.assert(probe.sawRemoved,"preparation did not read the removed parent tag page")
+        answer
+      } finally probe.offerRemoved=false
+    }
     def read[A](work: PublicationPieces => A): A = store.db.transaction(c => work(new PostgresPublicationPieces(c)))
     def joined[A](work: (Journal,RetrievalUnit) => A): A = store.db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>
       work(new PostgresPiecesPreparation(c),pieces)
@@ -137,7 +250,10 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
   private final class Probe extends JdbcConnectionFactory {
     var statement: String => Unit = _ => ()
     var committed: () => Unit = () => ()
+    var rolledBack: () => Unit = () => ()
     var fault=Option.empty[ReaderFault]
+    var offerRemoved=false
+    var sawRemoved=false
     var units=0
     var statements=0L
     var nanos=0L
@@ -147,7 +263,18 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       var started=0L
       var sent=0
       wrap(classOf[Connection],physical) { (method,args) =>
-        val result=call(physical,method,args)
+        val tagPage=method.getName=="prepareStatement" && offerRemoved && args(0).toString.startsWith("WITH parent_page AS MATERIALIZED") &&
+          !args(0).toString.contains("AND tag>?")
+        val actual=if(!tagPage) args else {
+          // Feed the real candidate reader a full page of removed parent keys before its surviving rows.
+          val statement=args(0).toString.replace("SELECT coalesce(p.tag,d.tag) AS tag,coalesce(p.pieces,0)+coalesce(d.delta,0)>0", """SELECT tag,present FROM (
+            SELECT coalesce(p.tag,d.tag) AS tag,coalesce(p.pieces,0)+coalesce(d.delta,0)>0 AS present""")
+            .replace("ON p.tag=d.tag ORDER BY tag LIMIT ?",s"""ON p.tag=d.tag
+              UNION ALL SELECT '${PiecesPreparationContract.RemovedTagPrefix}'||lpad(n::text,8,'0'),false
+              FROM generate_series(1,${PiecesPreparation.WorkingRows}) n) tags ORDER BY tag LIMIT ?""")
+          Array[AnyRef](statement)++args.drop(1)
+        }
+        val result=call(physical,method,actual)
         method.getName match {
           case "setAutoCommit" if args(0)==java.lang.Boolean.FALSE => started=System.nanoTime(); sent=0; result
           case "commit" =>
@@ -158,14 +285,18 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
               committed()
             }
             result
-          case "rollback" if args.isEmpty => preparation=false; result
+          case "rollback" if args.isEmpty =>
+            val notify=preparation
+            preparation=false
+            if(notify) rolledBack()
+            result
           case "prepareStatement" =>
             val sql=args(0).toString
             if(sql.startsWith("SELECT * FROM ch_pieces_preparation WHERE")) preparation=true
             val prepared=result.asInstanceOf[PreparedStatement]
             wrap(classOf[PreparedStatement],prepared) { (method,args) =>
               val value=call(prepared,method,args)
-              if(method.getName.startsWith("execute")) { sent+=1; statement(sql) }
+              if(method.getName.startsWith("execute")) { sent+=1; statement(sql); if(tagPage) sawRemoved=true }
               val piecePage=sql.startsWith("WITH slots AS MATERIALIZED")
               val stageState=sql.startsWith("SELECT g.id,g.revision,g.profile,g.lineage,st.resume")
               val searched=sql.startsWith("SELECT count(*) FROM ch_chunks ch JOIN ch_search_chunks s ON s.id=ch.id")

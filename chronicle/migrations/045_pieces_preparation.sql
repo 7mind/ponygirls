@@ -33,8 +33,6 @@ CREATE TABLE IF NOT EXISTS ch_pieces_preparation(
   appended integer NOT NULL,
   appended_digest text NOT NULL,
   checked integer NOT NULL,
-  largest_leaf integer NOT NULL,
-  largest_leaf_bytes bigint NOT NULL,
   PRIMARY KEY(session_id,candidate,attempt),
   CHECK((state='not-indexable')=(reason IS NOT NULL)),
   CHECK(state<>'sealed' OR (stage_token IS NOT NULL AND checked=piece_count AND appended=piece_count AND appended_digest=content_digest)));

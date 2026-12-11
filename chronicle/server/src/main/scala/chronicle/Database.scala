@@ -778,19 +778,14 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       lockStagingJob(c,claim)
       val reader=new PostgresPublicationPieces(c)
       reader.lockTables()
-      val target=OwnerTargets.eligible(c,claim.owner)
+      val target=PostgresPiecesPreparation.target(c,claim.owner)
       PostgresArchive.this.requireStaging(c,claim,generation,StagedLock.Write)
       // Owner, target and preference are held. Neither the immutable revision nor the source and job need a row lock.
       val authorized=target.contains(OwnerTarget(claim.profile,claim.targetEpoch)) && claim.revisionBinding.matches(claim) &&
         Sql.one(c,"SELECT 1 FROM ch_revisions WHERE session_id=? AND revision=? AND binding_id=?",claim.sessionId,claim.revision,claim.revisionBinding.id)(_ => true).contains(true)
       work(PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,new PostgresPiecesPreparation(c),() => authorized))
     }
-    def requireStaging(): Unit = staging(claim,generation,StagedLock.Share) { c =>
-      // Do not switch a candidate dirtied by W while a preparation unit was between commits.
-      if(!Sql.one(c,"""SELECT 1 FROM ch_staged_generations WHERE generation=? AND phase='Pieces'
-        AND NOT coalesce((resume->>'invalid')::boolean,false) AND (resume->>'step')::int=(resume->>'steps')::int""",generation)(_ => true).contains(true))
-        throw new StaleStaging
-    }
+    def requireStaging(): Unit = staging(claim,generation,StagedLock.Share)(_ => ())
   })
   private enum StagedLock(val sql: String) { case Write extends StagedLock("NO KEY UPDATE"); case Share extends StagedLock("SHARE") }
   /** Streamed publication (ingest-limits spec §5.2.4): P0 finds the run's staged generation or stages a new one; P1 writes
@@ -976,7 +971,11 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       case PublicationRules.Switch.Complete =>
         // All of the switch or none: its last statement can still find the lease ended.
         val switching=c.setSavepoint()
-        val lineageTags=Sql.one(c,"DELETE FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? RETURNING coalesce((resume->>'lineageTags')::boolean,false)",generation,claim.jobId,claim.runId)(_.getBoolean(1))
+        // W can dirty a stage after P3. Only the positive branch needs rows ready to switch;
+        // supersession and abandonment above are determined under the live switch authority.
+        val lineageTags=Sql.one(c,"""DELETE FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? AND phase='Pieces'
+          AND NOT coalesce((resume->>'invalid')::boolean,false) AND (resume->>'step')::int=(resume->>'steps')::int
+          RETURNING coalesce((resume->>'lineageTags')::boolean,false)""",generation,claim.jobId,claim.runId)(_.getBoolean(1))
         val completed=lineageTags.nonEmpty && {
           Sql.exec(c,"UPDATE ch_generations SET passage_count=? WHERE id=?",passages.toLong,generation)
           parent match {

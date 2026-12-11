@@ -20,12 +20,24 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     val clock=new StoreClock(MemoryStore.start)
     val archive=new Archive(config,catalog,clock,if(form==SpaceForm.Piece) MemoryVectorForm.Piece else MemoryVectorForm.Text)
     archive.start(ArchiveDeclaration.of(config,catalog),_ => ())
+    archive.joined((_,index) => index.setAdmissionEnabled(Owner,true))
     work(archive)
   }
   private final class Archive(config: Config,catalog: IndexProfileCatalog,clock: StoreClock,form: MemoryVectorForm)
       extends MemoryArchive(config,catalog,clock,form) with PiecesPreparationContract.Fixture {
     def archive: SessionArchive & SessionReads = this
     def competing: SessionArchive = this
+    def legacy(id: UUID,text: String): List[(chronicle.api.ContentView,UUID)] = PiecesPreparationContract.searchLegacy(this,id,text)
+    private var removedPage=Option.empty[() => Unit]
+    def removedTagsPage(work: => Boolean): Boolean = {
+      var observed=false
+      removedPage=Some(() => observed=true)
+      try {
+        val answer=work
+        munit.Assertions.assert(observed,"preparation did not read the removed parent tag page")
+        answer
+      } finally removedPage=None
+    }
     private var mutation: String => Unit = _ => ()
     private var committed: () => Unit = () => ()
     private var fault=Option.empty[ReaderFault]
@@ -34,26 +46,34 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     override protected def afterPiecesPreparationUnit(): Unit = committed()
     override private[chronicle] def publicationPieces: PublicationPieces = {
       val real=super.publicationPieces
-      fault.fold(real) { damage => new PublicationPieces {
+      if(fault.isEmpty && removedPage.isEmpty) real else new PublicationPieces {
         import PublicationPieces.*
         def plan(target: Target): Plan = {
           val plan=real.plan(target)
-          if(damage==ReaderFault.OverCount) plan.copy(count=RetrievalUnit.MaxSourceChunks+1) else plan
+          if(fault.contains(ReaderFault.OverCount)) plan.copy(count=RetrievalUnit.MaxSourceChunks+1) else plan
         }
         def vectorForm(plan: Plan): ManifestVectorForm = real.vectorForm(plan)
         def recheck(plan: Plan): Unit = real.recheck(plan)
-        def tags(plan: Plan,after: Option[String],limit: Int): TagPage = real.tags(plan,after,limit)
+        def tags(plan: Plan,after: Option[String],limit: Int): TagPage = removedPage match {
+          case Some(observe) if plan.parent.nonEmpty && after.isEmpty =>
+            val surviving=real.tags(plan,None,limit).tags
+            Check(surviving.nonEmpty,"test","removed parent tags must precede a surviving tag")
+            observe()
+            tagPage(Vector.tabulate(limit)(i => (PiecesPreparationContract.removedTag(i+1),false))++surviving.map(_ -> true),limit)
+          case _ => real.tags(plan,after,limit)
+        }
         def facts(plan: Plan): Facts = real.facts(plan)
         def pieces(plan: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece] = real.pieces(plan,first,limit,selection).map { p =>
-          damage match {
-            case ReaderFault.NonFinite => p.copy(vector=VectorBits.Piece(Vector(java.lang.Float.floatToRawIntBits(Float.NaN),0,0)))
-            case ReaderFault.Oversized => p.copy(value=p.value.copy(chunk=p.value.chunk.copy(text=WidePiece)))
-            case ReaderFault.OverCount => throw new AssertionError("pieces read despite the count refusal")
+          fault match {
+            case Some(ReaderFault.NonFinite) => p.copy(vector=VectorBits.Piece(Vector(java.lang.Float.floatToRawIntBits(Float.NaN),0,0)))
+            case Some(ReaderFault.Oversized) => p.copy(value=p.value.copy(chunk=p.value.chunk.copy(text=WidePiece)))
+            case Some(ReaderFault.OverCount) => throw new AssertionError("pieces read despite the count refusal")
+            case None => p
           }
         }
-      }}
+      }
     }
-    def read[A](work: PublicationPieces => A): A = locked(work(publicationPieces))
+    def read[A](work: PublicationPieces => A): A = locked(work(super.publicationPieces))
     def joined[A](work: (Journal,RetrievalUnit) => A): A = locked {
       publicationSearchUnits.writePublicationJoined((_,_,pieces,_,journal) => work(journal,pieces))
     }

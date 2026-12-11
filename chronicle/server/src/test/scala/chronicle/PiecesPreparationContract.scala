@@ -2,7 +2,7 @@ package chronicle
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
-import chronicle.api.{ContentView,IngestRequest,JobState,SourceIdentity}
+import chronicle.api.{ContentView,IngestRequest,JobState,SearchFilter,SearchMode,SearchQuery,SourceIdentity}
 import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.retrieval.*
@@ -11,6 +11,13 @@ private[chronicle] object PiecesPreparationContract {
   import PiecesPreparationJournal.*
 
   val Owner="a"
+  val Marker="firstwinner"
+  def finding(i: Int): String = s"original finding $i"+(if(i==0) s" $Marker" else "")
+  val RemovedTagPrefix="!removed-"
+  def removedTag(n: Int): String = f"$RemovedTagPrefix$n%08d"
+  def searchLegacy(search: SearchIndex,id: UUID,text: String): List[(ContentView,UUID)] =
+    search.search(Owner,SearchQuery(text,SearchMode.Lexical,SearchFilter(None,None,None,None,Nil),10,0),
+      SessionScope(List(id),Nil),None,ReadBudget.unrestricted).hits.flatMap(hit => hit.chunks.map(chunk => (hit.session.view,chunk.id)))
   enum Step { case Begin, Pairs, Leaf, Seal, Record }
   enum ReaderFault { case NonFinite, OverCount, Oversized }
   // The text is both a body and a segment; PostgreSQL's 8 MiB leaf cannot hold it alone.
@@ -18,6 +25,8 @@ private[chronicle] object PiecesPreparationContract {
   trait Fixture {
     def archive: SessionArchive & SessionReads
     def competing: SessionArchive
+    def legacy(id: UUID,text: String): List[(ContentView,UUID)]
+    def removedTagsPage(work: => Boolean): Boolean
     def read[A](work: PublicationPieces => A): A
     def joined[A](work: (Journal,RetrievalUnit) => A): A
     /** Test-only stops, on the actual retrieval mutation or just before the journal write. */
@@ -52,7 +61,7 @@ private[chronicle] object PiecesPreparationContract {
 
   def claim(f: Fixture,config: Config): Claim = f.archive.claim(Set(config.profile),ClaimScope.Owner(Owner),300).get
   def request(count: Int,source: Option[SourceIdentity],previous: Int): IngestRequest = {
-    val data=if(count==0) List(PublicationFixtures.context(0)) else List.tabulate(count)(i => PublicationFixtures.message(s"n$i",i,s"original finding $i"))
+    val data=if(count==0) List(PublicationFixtures.context(0)) else List.tabulate(count)(i => PublicationFixtures.message(s"n$i",i,finding(i)))
     val base=PublicationFixtures.request(data,source,previous)
     base.copy(metadata=base.metadata.copy(project=Some(s"project of revision ${previous+1}"),tags=List("tag0","\uE000","\uD800\uDC00")))
   }
@@ -78,9 +87,11 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
   import PiecesPreparationJournal.*
   override val munitTimeout=2.minutes
 
+  private def piecesQuery(id: UUID): RetrievalQuery = RetrievalQuery(SourceAdmission.Reader(Owner),"finding",RetrievalMode.Lexical,
+    Vector.empty,false,0,10,EpochSeconds.fromInstant(MemoryStore.start),None,Some(SourceIds.of(Set(id.toString))))
   private def checkUninstalled(index: RetrievalReads,id: UUID): Unit = {
     assertEquals(index.manifestHead(id.toString),None)
-    assert(!index.manifestRecords(None,16).exists(_.source==id.toString))
+    assertEquals(index.search(piecesQuery(id),None).total,0L)
   }
   private def history(f: PiecesPreparationContract.Fixture,key: Key): Vector[Attempt] = f.joined((journal,_) => journal.history(key))
   private final class ReadBack extends RuntimeException(null,null,false,false)
@@ -114,6 +125,8 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         assertEquals(actual.head.pin,pin)
         assertEquals(actual.chunkCount,plan.count)
         assertEquals(actual.digest,progress.digest)
+        // Positive control: the same query can reach the pieces when the fixture installs them.
+        assertEquals(index.search(piecesQuery(key.session),None).total,if(plan.count==0) 0L else 1L)
         assertEquals(actual.mode,ManifestMode.Vectors(SearchUnits.profile(IndexProfileCatalog.current(Fixtures.config()).preferred),storedForm))
         throw new ReadBack
       }
@@ -133,11 +146,17 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         f.archive.ingest(Owner,request(0,Some(snapshot.source),1))
         val offered=if(i==1) List(0.0,1.0,0.0) else List(1.0,0.0,0.0)
         var observed=Option.empty[Attempt]
+        var expectedHit=Option.empty[UUID]
         // Observe once all preparation units have committed, without handing a view across units.
         assert(f.afterCommit(() => {
           val key=Key(current.sessionId,f.staged(current))
           if(history(f,key).lastOption.exists(_.state==State.Sealed)) {
             assertEquals(f.archive.session(Owner,current.sessionId).view.generationId,None)
+            assertEquals(f.legacy(current.sessionId,Marker),Nil)
+            expectedHit=f.read { reader =>
+              val plan=reader.plan(PublicationPieces.candidate(current))
+              reader.pieces(plan,0,1,PublicationPieces.Selection.Whole).headOption.map(_.id)
+            }
             observed=Some(receipt(f,current,key))
             if(i==1) {
               val actual=f.read { reader => val plan=reader.plan(PublicationPieces.candidate(current)); reader.pieces(plan,0,1,PublicationPieces.Selection.Whole).head }
@@ -148,7 +167,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         })(f.archive.publishProblems(current,rows(current,if(i==1) 280 else 1,offered))))
         val prepared=observed.get
         assertEquals(f.archive.session(Owner,current.sessionId).view,ContentView(1,Some(prepared.key.candidate)))
-        assertEquals(f.archive.pageChunks(Owner,current.sessionId,0,10,None).total,if(i==2) 0 else snapshot.messages.size)
+        assertEquals(f.legacy(current.sessionId,Marker),expectedHit.toList.map(id => (ContentView(1,Some(prepared.key.candidate)),id)))
         assertEquals(history(f,prepared.key),Vector(prepared))
         f.joined((_,index) => checkUninstalled(index,current.sessionId))
         // Remove the queued newer head's job from the next fixture claim order.
@@ -214,11 +233,59 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       assertNotEquals(next.fence,old.fence)
       assert(f.archive.publishProblems(next,supplied))
       val attempts=history(f,key)
-      assertEquals(attempts.map(_.version),Vector.fill(2)(Some(token.version)))
-      assertEquals(attempts.map(_.state),Vector(State.Preparing,State.Sealed))
-      assertEquals(attempts.head.stage,Some(token))
+      assertEquals(attempts.map(_.version),Vector(Some(token.version)))
+      assertEquals(attempts.map(_.state),Vector(State.Sealed))
+      assertEquals(attempts.head.number,2)
       assertNotEquals(attempts.last.stage,Some(token))
       assertEquals(intercept[RetrievalError](f.joined((_,index) => index.stageStatus(token))).code,"stale-claim")
+    }
+  }
+
+  test("confirmed same-version replacements free room beyond the bounded history") {
+    val config=Fixtures.config()
+    backend.use(config,SpaceForm.Piece) { f =>
+      f.archive.ingest(Owner,request(PiecesPreparation.WorkingRows+23,None,0))
+      var current=claim(f,config)
+      val supplied=rows(current,2,List(1.0,0.0,0.0))
+      val interrupted=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("interrupted preparation"))
+      var previous=Option.empty[Attempt]
+      for(number <- 1 to AttemptsPerCandidate+1) {
+        assert(intercept[StorageFailure](f.afterCommit(() => throw interrupted)(f.archive.publishProblems(current,supplied))) eq interrupted)
+        val key=Key(current.sessionId,f.staged(current))
+        val now=history(f,key).last
+        assertEquals(now.number,number)
+        previous.foreach { held =>
+          assertEquals(now.key,held.key)
+          assertEquals(now.version,held.version)
+          assertNotEquals(now.request,held.request)
+          assertEquals(intercept[RetrievalError](f.joined((_,index) => index.stageStatus(held.stage.get))).code,"stale-claim")
+        }
+        previous=Some(now)
+        f.indexing(false); f.indexing(true)
+        val next=claim(f,config)
+        assertEquals(next.runId,current.runId)
+        current=next
+      }
+      assert(f.archive.publishProblems(current,supplied))
+      assertEquals(history(f,previous.get.key).last.state,State.Sealed)
+    }
+  }
+
+  test("the journal commits each seal page even when both leaves fit the row budget together") {
+    val config=Fixtures.config()
+    backend.use(config,SpaceForm.Piece) { f =>
+      val count=PiecesPreparation.WorkingRows/2+20
+      f.archive.ingest(Owner,request(count,None,0))
+      val current=claim(f,config)
+      val checkpoints=Vector.newBuilder[(Int,Int,State)]
+      assert(f.afterCommit(() => {
+        val attempt=history(f,Key(current.sessionId,f.staged(current))).last
+        checkpoints+=((attempt.appended.next,attempt.checked,attempt.state))
+      })(f.archive.publishProblems(current,rows(current,count,List(1.0,0.0,0.0)))))
+      val Vector((first,0,State.Preparing),second,last)=checkpoints.result(): @unchecked
+      assert(first>0 && first<count)
+      assertEquals(second,(count,first,State.Preparing))
+      assertEquals(last,(count,count,State.Sealed))
     }
   }
 
@@ -245,7 +312,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       val current=claim(f,config)
       assert(f.readWithFault(fault)(f.archive.publishProblems(current,rows(current,1,List(1.0,0.0,0.0)))))
       val legacy=f.archive.pageChunks(Owner,source.sessionId,0,10,None)
-      assertEquals(legacy.chunks.map(_.text),List("original finding 0"))
+      assertEquals(legacy.chunks.map(_.text),List(finding(0)))
       val key=Key(source.sessionId,legacy.view.generationId.get)
       val actual=history(f,key).last
       val reason=if(fault==ReaderFault.OverCount) Some(Reason.Count) else Option.when(f.byteCeiling)(Reason.Piece)
@@ -325,6 +392,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         if(replaceParent) {
           assert(!f.afterCommit(() => if(held.isEmpty) {
             held=history(f,Key(candidate.sessionId,f.staged(candidate))).lastOption
+            f.archive.discardCheckpoints(candidate,IndexingStage.Embedding,0)
             val other=middle.get
             assert(f.competing.publishProblems(other,rows(other,1,List(1.0,0.0,0.0))))
           })(f.archive.publishProblems(candidate,supplied)))
@@ -334,15 +402,23 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           assertEquals(history(f,held.get.key),Vector(held.get))
           false
         } else {
-          assert(f.afterCommit(() => {
-            val key=Key(candidate.sessionId,f.staged(candidate))
-            if(history(f,key).last.state==State.Sealed) {
-              assertEquals(f.archive.session(Owner,candidate.sessionId).view,parent)
-              val actual=f.read(_.plan(PublicationPieces.candidate(candidate)))
-              assert(actual.ranges.exists(_.kind==PublicationPieces.RangeKind.Inherited))
-              held=Some(receipt(f,candidate,key))
-            }
-          })(f.archive.publishProblems(candidate,supplied)))
+          val before=f.legacy(candidate.sessionId,"dense finding 0")
+          assert(before.nonEmpty)
+          assert(f.removedTagsPage {
+            f.afterCommit(() => {
+              val key=Key(candidate.sessionId,f.staged(candidate))
+              if(history(f,key).last.state==State.Sealed) {
+                assertEquals(f.archive.session(Owner,candidate.sessionId).view,parent)
+                assertEquals(f.legacy(candidate.sessionId,"dense finding 0"),before)
+                val actual=f.read(_.plan(PublicationPieces.candidate(candidate)))
+                assert(actual.ranges.exists(_.kind==PublicationPieces.RangeKind.Inherited))
+                held=Some(receipt(f,candidate,key))
+              }
+            })(f.archive.publishProblems(candidate,supplied))
+          })
+          val after=f.legacy(candidate.sessionId,"dense finding 0")
+          assertEquals(after,before.map((_,id) => (ContentView(2,Some(held.get.key.candidate)),id)))
+          f.joined((_,index) => checkUninstalled(index,candidate.sessionId))
           assertEquals(f.archive.session(Owner,first.sessionId).view,ContentView(2,Some(held.get.key.candidate)))
           assertEquals(held.get.appended.next,count+1)
           true
@@ -362,6 +438,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       var newer=Option.empty[ContentView]
       assert(!f.afterCommit(() => if(earlier.isEmpty) {
         earlier=history(f,Key(old.sessionId,f.staged(old))).lastOption
+        f.archive.discardCheckpoints(old,IndexingStage.Embedding,0)
         f.archive.ingest(Owner,request(2,Some(source.source),1))
         val next=f.overlapping(old)(claim(f,config))
         assertEquals(next.revision,2)

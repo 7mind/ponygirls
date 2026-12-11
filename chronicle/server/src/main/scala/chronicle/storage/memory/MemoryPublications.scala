@@ -342,7 +342,6 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
         archive.preparePieces(claim,staging.point.generation,() => {
           if(!stagings.get(staging.point.generation).contains(staging)) throw new Stale
           owned(claim,staging)
-          if(staging.point.invalid || staging.point.phase!=StagedPhase.Pieces || staging.point.step!=counts.steps) throw new Stale
         })
         archive.unit(switch(claim,staging,rows.parent))
     }
@@ -555,7 +554,8 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
       case PublicationRules.Switch.Refused => false
       case PublicationRules.Switch.Superseded => archive.supersede(claim); false
       case PublicationRules.Switch.Abandoned => staging.run=None; false
-      case PublicationRules.Switch.Complete => staging.run.contains(claim.runId) && {
+      case PublicationRules.Switch.Complete => staging.run.contains(claim.runId) &&
+        staging.point.phase==StagedPhase.Pieces && !staging.point.invalid && staging.point.counts.exists(_.steps==staging.point.step) && {
         val generation=staging.point.generation
         val rows=parent.fold(root(staging))(version(staging,_))
         archive.switch(claim,generation,rows) && {
