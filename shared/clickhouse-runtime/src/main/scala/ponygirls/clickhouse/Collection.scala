@@ -221,16 +221,11 @@ object Collected {
   final case class Ended(table: String, exception: Option[Int])
 }
 
-/** A collection pass was asked of an engine whose user at the server lacks what the pass's deletes need
-  * ([[ClickHouseEngine.collect]]): `ALTER DELETE` on `control` and on each staged table the pass would collect, and
-  * `SELECT ON system.mutations`, by which a pass waits for a delete and ends one the server cannot finish. The pass
-  * asked the server first, and sent nothing else: no floor is recorded, no slot is taken, no delete is sent. Nothing
-  * is wrong with the store or with the engine's units; the pass is for another identity to run.
-  * [[ClickHouseEngine.settleDeletes]] also uses this refusal when the user cannot read `system.mutations` or
-  * cannot see the mutations of a target table.
+/** The engine cannot admit collection or establish the access required for a mutation observation. A refusal
+  * during a pass's admission records no floor and sends no delete. Settlement, and the waits of an already
+  * admitted pass with a before-delete effect, can also refuse a mutation list that is not proven unfiltered.
   *
-  * @param missing the privileges the user lacks, each as the server names it in a grant (`ALTER DELETE ON
-  *   <database>.<table>`, `SELECT ON system.mutations`, `SHOW TABLES ON <database>.<table>`): names of the engine's making, no text of the server
+  * @param missing the grants or visibility the user needs: names of the engine's making, no text of the server
   */
 final class CollectionNotPermitted private[clickhouse] (val missing: List[String])
   extends IllegalStateException(s"a collection pass needs privileges this store's user does not hold: ${missing.mkString(", ")}")
@@ -260,6 +255,8 @@ final class CollectionNotPermitted private[clickhouse] (val missing: List[String
 private[clickhouse] object Collecting {
   val Control = "control"
   val ReadMutations = "SELECT ON system.mutations"
+  val ExplainMutations = "CREATE TEMPORARY TABLE ON *.*"
+  val UnfilteredMutations = "unfiltered SELECT ON system.mutations (no applicable row policy)"
   val AccessDenied = 497
   private val Point = List("max_threads" -> "1")
   /** Written into every subquery of a delete: a limit is an error and never a shorter answer, no filter of a profile
@@ -276,6 +273,30 @@ private[clickhouse] object Collecting {
     * deletes. */
   def needed(database: String, tables: List[StagedTable]): List[String] =
     (Control :: tables.filter(_.named.nonEmpty).map(_.name)).distinct.map(table => s"ALTER DELETE ON $database.$table") :+ ReadMutations
+  def guardedNeeds(database: String, tables: List[StagedTable]): List[String] =
+    needed(database, tables) ++ List(ExplainMutations, s"SELECT ON $database.$Control") ++
+      tables.filter(_.named.nonEmpty).map(table => s"SELECT(stage) ON $database.${table.name}").distinct
+
+  // Inspect the unoptimized scan in the same query context as the mutation-list read, not a separately
+  // privilege-filtered catalog of row policies. Accept only a reader with projection steps above it.
+  private val MutationProof = "(SELECT if(count() = 1, any(explain), '') FROM viewExplain('EXPLAIN PLAN', " +
+    "'json=1, optimize=0', (SELECT database FROM system.mutations))) AS mutation_plan"
+  val MutationScope: Statement = Statement(s"SELECT $MutationProof FORMAT JSONEachRow", Nil, Point, Payload.Alone)
+  val MutationPlanAnswerBytes = 8192L
+  def unfilteredMutationScan(text: String): Boolean = {
+    def unfiltered(plan: io.circe.Json): Boolean = {
+      val node = plan.hcursor
+      (node.get[String]("Node Type").toOption, node.get[Option[Vector[io.circe.Json]]]("Plans").toOption) match {
+        case (Some("Expression"), Some(Some(Vector(child)))) => unfiltered(child)
+        case (Some("ReadFromSystemOneBlock"), Some(None | Some(Vector()))) => true
+        case _ => false
+      }
+    }
+    io.circe.parser.parse(text).toOption.flatMap(_.asArray).exists {
+      case Vector(root) => root.hcursor.downField("Plan").focus.exists(unfiltered)
+      case _ => false
+    }
+  }
   /** Whether the server's user holds all of `privileges`: one row, `result` 1 or 0. The server answers for the
     * user as it is signed in, roles included, and writes nothing. It takes no `FORMAT` clause, so the format of its
     * answer travels as a setting; sent with `readonly` it would answer 0 for every `ALTER`. */
@@ -400,8 +421,8 @@ private[clickhouse] object Collecting {
     * failed). One row of three numbers, whatever the deletes are and however long the server's reasons: a reason is
     * the server's own text, of any length, and the pass needs its code alone. It needs `SELECT ON
     * system.mutations`, which shows a user the deletes of its own tables. */
-  def unfinished(table: String): Statement = Statement(
-    "SELECT count() AS unfinished, countIf(latest_fail_reason != '') AS failed, " +
+  def unfinished(table: String, proveVisibility: Boolean): Statement = Statement(
+    (if (proveVisibility) s"SELECT $MutationProof, " else "SELECT ") + "count() AS unfinished, countIf(latest_fail_reason != '') AS failed, " +
       "toInt64OrZero(extract(argMinIf(latest_fail_reason, create_time, latest_fail_reason != ''), 'Code: (\\\\d+)')) AS code FROM system.mutations " +
       "WHERE database = currentDatabase() AND table = {table:String} AND NOT is_done FORMAT JSONEachRow", List("table" -> Parameter.Text(table)), Point, Payload.Alone)
   /** Ends the deletes of a table that the server could not finish. Its answer is a row for each delete it ended, with
@@ -428,8 +449,8 @@ private[clickhouse] object Collecting {
     val confirmation: Statement = Statement(s"SELECT $hidden, count() AS pending $listed", parameters, Point, Payload.Alone)
     lazy val namedUnfinished: Statement = Statement(
       s"WITH minIf(tuple(indexOf([$targets], table), mutation_id), latest_fail_reason != '') AS failed " +
-        s"SELECT $absent, count() AS pending, failed.1 AS target, failed.2 AS id $listed", parameters, Point, Payload.Alone)
-    lazy val namedConfirmation: Statement = Statement(s"SELECT $absent, count() AS pending $listed", parameters, Point, Payload.Alone)
+        s"SELECT $MutationProof, $absent, count() AS pending, failed.1 AS target, failed.2 AS id $listed", parameters, Point, Payload.Alone)
+    lazy val namedConfirmation: Statement = Statement(s"SELECT $MutationProof, $absent, count() AS pending $listed", parameters, Point, Payload.Alone)
     def end(table: String, id: String): Statement = Statement(
       s"KILL MUTATION WHERE $pending AND table = {table:String} AND mutation_id = {id:String} FORMAT JSONEachRow",
       List("table" -> Parameter.Text(table), "id" -> Parameter.Text(id)), Nil, Payload.Alone)
@@ -528,6 +549,10 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * floor's unit, so that a pass which could not remove anything records no floor either; a user that lacks one is
     * then asked for each, so that the refusal names what is missing ([[CollectionNotPermitted]]). */
   def permitted(database: String, tables: List[StagedTable]): Unit = requireGrants(Collecting.needed(database, tables))
+  def permittedWithMark(database: String, tables: List[StagedTable]): Unit = {
+    requireGrants(Collecting.guardedNeeds(database, tables))
+    provingVisibility(Collecting.MutationScope, Statements.OneRowAnswer)(_ => ())
+  }
 
   private def requireGrants(needed: List[String]): Unit = {
     if (!holds(needed)) {
@@ -565,6 +590,12 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     case Answer.Done(_) | Answer.Beyond => throw Statements.unavailable(Answer.Unreadable)
     case other => throw Statements.unavailable(other)
   }
+  private def provingVisibility[A](statement: Statement, most: Long)(decode: Record => A): A =
+    one(statement, most + Collecting.MutationPlanAnswerBytes) { row =>
+      if (!Collecting.unfilteredMutationScan(row.text("mutation_plan")))
+        throw new CollectionNotPermitted(List(Collecting.UnfilteredMutations))
+      decode(row)
+    }
   private def counted(statement: Statement): Long = one(statement)(_.whole("counted"))
   /** What a delete names, by kind (`found._1`): an answer that grows with the store's kinds, under a bound of its
     * own ([[Collecting.KindsAnswer]]). Where the kinds' names are more than that, the pass counts what the delete
@@ -584,8 +615,11 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
   private enum Quiet { case Yes; case Ended(exception: Option[Int]); case Running }
   /** The unfinished deletes of `table`: how many, how many of them failed, and the server's code for the oldest
     * failed one, where its reason names one. */
-  private def waiting(table: String): (Long, Long, Option[Int]) =
-    one(Collecting.unfinished(table))(record => (record.whole("unfinished"), record.whole("failed"), Some(record.whole("code").toInt).filter(_ > 0)))
+  private def waiting(table: String, proveVisibility: Boolean): (Long, Long, Option[Int]) = {
+    def decode(record: Record) = (record.whole("unfinished"), record.whole("failed"), Some(record.whole("code").toInt).filter(_ > 0))
+    val query = Collecting.unfinished(table, proveVisibility)
+    if (proveVisibility) provingVisibility(query, Statements.OneRowAnswer)(decode) else one(query)(decode)
+  }
   /** One wait for the server's list to show no unfinished delete of `table`, this pass's or another's; what it
     * answers is the rule below. A delete that the server could not finish would keep every later delete of the
     * table from ending (observed), and a wait ends the failed ones as that rule says. Each such
@@ -596,13 +630,13 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * one that long after the wait began. Otherwise a pause of [[CollectionLimits.pollPause]] and the next look. So
     * the cutoff is read only after a look, and is no bound on the clock. Only `Yes` lets the pass go on with the
     * table ([[Table]]): an empty list after a delete was ended is `Ended`. */
-  private def quiet(table: String): Quiet = {
+  private def quiet(table: String, proveVisibility: Boolean): Quiet = {
     val start = pace.nanos()
     def waited: Boolean = pace.nanos() - start >= limits.deleteWait.toNanos
     var ended: Option[Option[Int]] = None
     var result: Option[Quiet] = None
     while (result.isEmpty) {
-      val (unfinished, failed, code) = waiting(table)
+      val (unfinished, failed, code) = waiting(table, proveVisibility)
       if (failed > 0 && ended.isEmpty) {
         endFailed(Collecting.end(table))
         ended = Some(code)
@@ -615,10 +649,12 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     result.get
   }
 
-  private def endFailed(statement: Statement): Unit = {
+  private def endFailed(statement: Statement, privilege: Option[String] = None): Unit = {
     // The server's answer contains the killed mutations' text: an answer of any length says that it ran.
     client.bounded(statement, Statements.OneRowAnswer)(_ => ()) match {
       case Answer.Done(_) | Answer.Beyond => ()
+      case Answer.Failed(_, Some(Collecting.AccessDenied)) if privilege.nonEmpty =>
+        throw new CollectionNotPermitted(privilege.toList)
       case other => throw Statements.unavailable(other)
     }
   }
@@ -634,6 +670,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     val tables = (Collecting.Control :: names).distinct.toVector
     def visibility(table: String): String = s"SHOW TABLES ON $database.$table"
     requireGrants(Collecting.ReadMutations :: tables.toList.map(visibility))
+    if (allowAbsent) requireGrants(List(Collecting.ExplainMutations))
     val deletes = new Collecting.Settlement(tables.toList)
     def tableAt(index: Long): String =
       if (index >= 1 && index <= tables.size) tables(index.toInt - 1) else throw Statements.unavailable(Answer.Unreadable)
@@ -645,7 +682,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     // Named looks add at most one JSON integer (including framing) per target.
     val namedAnswerBytes = Statements.OneRowAnswer + 24L * tables.size
     def namedLook[A](statement: Statement)(decode: Record => A): A = {
-      val (absent, result) = one(statement, namedAnswerBytes)(row => (row.wholes("absent").map(tableAt), decode(row)))
+      val (absent, result) = provingVisibility(statement, namedAnswerBytes)(row => (row.wholes("absent").map(tableAt), decode(row)))
       if (absent.nonEmpty) {
         requireGrants(s"SHOW TABLES ON $database.*" :: absent.toList.map(visibility))
         // Unlike system.tables, EXISTS fails if the caller can't see the target. Recheck each absent name with
@@ -673,9 +710,11 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
       if (unfinished == 0) result = Some(true)
       else if (target != 0) {
         val table = tableAt(target)
+        val needed = Option.when(allowAbsent)(s"ALTER DELETE ON $database.$table")
+        if (needed.nonEmpty) requireGrants(needed.toList)
         // A successful KILL removes the mutation from the list. Do not send it twice if the server still lists it.
         if (!ended.add((table, id))) throw Statements.unavailable(Answer.Unreadable)
-        endFailed(deletes.end(table, id))
+        endFailed(deletes.end(table, id), needed)
         if (waited) {
           val remaining = if (allowAbsent) namedLook(deletes.namedConfirmation)(_.whole("pending"))
           else one(deletes.confirmation)(checked)
@@ -688,12 +727,19 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     result.get
   }
 
-  private final class Pass(val guard: Option[PassGuard]) {
+  private final class Pass(val guard: Option[PassGuard], beforeFirstDelete: Option[() => Unit]) {
+    val proveVisibility: Boolean = beforeFirstDelete.nonEmpty
+    private var before = beforeFirstDelete
     private var lost = false
     def guardLost: Boolean = lost
     def look(): Unit = guard.foreach { g => if (!guardHeld(g)) lost = true }
     def submit(delete: Statement): Boolean = {
       look()
+      if (!lost) before.foreach { effect =>
+        before = None
+        effect()
+        look()
+      }
       if (lost) false
       else {
         send(guard.fold(delete)(Collecting.guardedDelete(delete, _)))
@@ -711,7 +757,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     var left = false
     def open: Boolean = ended.isEmpty && !running && !pass.guardLost
     private def settle(): Boolean = {
-      quiet(name) match {
+      quiet(name, pass.proveVisibility) match {
         case Quiet.Yes => ()
         case Quiet.Ended(exception) => ended = Some(Collected.Ended(name, exception))
         case Quiet.Running => running = true
@@ -907,8 +953,9 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * ("What remains believed"). No pass waits for commits in flight. What the stage floor did remove is the
     * clock's judgement of a stage: the staging horizons of two engines need not agree, and what a pass may
     * take is no cutoff by the time at which a block was judged. */
-  def remove(moved: Moved, conflicts: Int, floorTime: FiniteDuration, tables: List[StagedTable], guard: Option[PassGuard]): Collected = {
-    val pass = new Pass(guard)
+  def remove(moved: Moved, conflicts: Int, floorTime: FiniteDuration, tables: List[StagedTable], guard: Option[PassGuard],
+    beforeFirstDelete: Option[() => Unit]): Collected = {
+    val pass = new Pass(guard, beforeFirstDelete)
     val start = pace.nanos()
     val (superseded, tombstones, headers, log) = if (moved.after > 0) control(moved.after, pass) else (Map.empty[String, Long], Map.empty[String, Long], 0L, new Table(Collecting.Control, pass))
     val middle = pace.nanos()

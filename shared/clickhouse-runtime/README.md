@@ -315,6 +315,17 @@ finds the guard gone. `Collected.guardLost` reports any such look, including one
 log line includes `guard-lost=true` only when true. The guard adds no grant, row kind, table or engine layout
 number. The unguarded overload sends the same statements as before.
 
+`collect(staged, guard, beforeFirstDelete)` admits a guarded pass and runs the caller's effect at most once,
+after the grant and table checks and a successful guard look, immediately before the first delete it would send.
+The effect can commit a mark in a writing unit on this engine; the floor's unit has finished. It must not call
+collection recursively, change the target tables or their ownership, or submit its own deletes. It must return
+only once its work is durable. A failure propagates and no delete is sent; a pass with nothing to delete never
+runs the effect (it can still record its floor). The engine rechecks the guard after the effect; if it is gone,
+no delete is submitted, `guardLost` is reported, and a successor must settle any mark the effect left. With a
+no-op effect and a retained guard, the pass collects the same rows as the two-argument overload. This overload
+also admits `SELECT(stage)` on each staged target, `SELECT` on `control`, and uses the unfiltered mutation-list
+check below both before running a pass and in its waits.
+
 Each delete carries the guard in its condition. The server answers it where it rewrites a part: a delete sent
 while the guard held removes nothing in a rewrite whose condition is evaluated after the guard lapsed. A
 rewrite that already evaluated its condition ends as it began. The guard alone is not a handoff barrier.
@@ -339,10 +350,15 @@ recorded inventory as well as current declarations. It counts unfinished deletes
 For a name absent from the visible catalog in that look, it additionally requires `CHECK GRANT SHOW TABLES ON
 <database>.*` and a successful `EXISTS TABLE <database>.<target>` returning false. The database-wide grant
 establishes inventory visibility; `EXISTS TABLE` checks access to the target itself, so a hidden table does not
-masquerade as a dropped one. A privilege or visibility denial is `CollectionNotPermitted`. This does not alter
-the wait cutoff or the strict requirement in `settleDeletes(staged)` that supplied tables be visible.
+masquerade as a dropped one. A privilege or visibility denial is `CollectionNotPermitted`. `SELECT ON
+system.mutations` is not proof of unfiltered access. The named overload includes an unoptimized `viewExplain`
+scan of `system.mutations` in the same list query, accepts only the system reader with projection steps above
+it, and refuses a row policy or unrecognized plan. ClickHouse requires `CREATE TEMPORARY TABLE ON *.*` for
+that proof; it creates no persistent table. An observed failed delete requires `ALTER DELETE` on its target,
+which named settlement checks and names on denial; that grant is not required merely to observe a healthy
+delete. This does not change `settleDeletes(staged)` or the wait cutoff.
 
-For a guarded pass that keeps its guard and submits `D` deletes, the extra requests within `collect` are
+For a two-argument guarded pass that keeps its guard and submits `D` deletes, the extra requests within `collect` are
 `D + 2`: the first look, one before each submission and the final look. An early loss stops submissions.
 The server's checks in the mutation conditions are not client requests; request counts do not measure latency.
 

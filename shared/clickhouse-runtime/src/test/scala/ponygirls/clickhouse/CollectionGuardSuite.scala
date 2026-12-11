@@ -347,6 +347,192 @@ final class CollectionGuardSuite extends ServerSuite {
     })
   }
 
+  store.test("the before-delete effect commits through the writer and runs once across multiple deletes") { db =>
+    plant(db)
+    val calls = new AtomicInteger
+    val (parked, wireGate) = (new CountDownLatch(1), new CountDownLatch(1))
+    run(proxy(db).use { wire => (engine(db, db.wire(wire.uri), Pace.system, Nil), engine(db)).tupled.use { (holder, observer) =>
+      (for {
+        _ <- holder.write(acquire(First))
+        _ <- IO(wire.arm(deleting, Fault.Pause(parked, wireGate)))
+        pass <- holder.collect(Nil, Guard, holder.write { view =>
+          calls.incrementAndGet()
+          view.put(Engines.row("case.intent", "mark", "written"))
+        }).start
+        _ <- IO.blocking(Engines.await(parked))
+        mark <- observer.read(_.get("case.intent", "mark"))
+        _ = assert(mark.nonEmpty, "the first submit sees a committed mark")
+        _ <- IO(wireGate.countDown())
+        report <- pass.joinWithNever
+      } yield {
+        assertEquals(calls.get(), 1)
+        assert(wire.calls.count(deleting) > 1)
+        assertEquals(report.removed > 0, true)
+        assertEquals(versions(db), RetainedVersions)
+      }).guarantee(IO(wireGate.countDown()))
+    }})
+  }
+
+  store.test("before-delete failure is propagated without submitting any delete") { db =>
+    plant(db)
+    val refused = new IllegalStateException("durable mark refused")
+    run(proxy(db).use { wire => engine(db, db.wire(wire.uri), Pace.system, Nil).use { holder =>
+      for {
+        _ <- holder.write(acquire(First))
+        answer <- holder.collect(Nil, Guard, IO.raiseError(refused)).attempt
+      } yield {
+        assertEquals(answer, Left(refused))
+        assert(!wire.calls.exists(deleting))
+        assertEquals(versions(db), OldVersions)
+      }
+    }})
+  }
+
+  store.test("before-delete does not run on an empty pass, a missing table or an already lost guard") { db =>
+    val calls = new AtomicInteger
+    val effect = IO(calls.incrementAndGet()).void
+    run(engine(db).use { holder =>
+      for {
+        emptyLost <- holder.collect(Nil, Guard, effect)
+        _ <- holder.write(acquire(First))
+        empty <- holder.collect(Nil, Guard, effect)
+        missing <- Engines.code(holder.collect(List(Staged), Guard, effect))
+      } yield {
+        assert(emptyLost.guardLost)
+        assertEquals(empty.removed, 0L)
+        assert(!empty.guardLost)
+        assertEquals(missing, Left("store-unavailable"))
+        assertEquals(calls.get(), 0)
+      }
+    })
+  }
+
+  store.test("the guard is checked again after the before-delete effect") { db =>
+    plant(db)
+    run(proxy(db).use { wire => engine(db, db.wire(wire.uri), Pace.system, Nil).use { holder =>
+      for {
+        _ <- holder.write(acquire(First))
+        report <- holder.collect(Nil, Guard, holder.write(expire))
+      } yield {
+        assert(report.guardLost)
+        assert(!wire.calls.exists(deleting))
+        assertEquals(versions(db), OldVersions)
+      }
+    }})
+  }
+
+  store.test("a no-op before-delete effect preserves what a guarded pass collects") { db =>
+    def pass(on: TestDatabase, effect: Boolean): IO[(Long, Long, Boolean, Long)] = IO.blocking(plant(on)) *> engine(on).use { holder =>
+      holder.write(acquire(First)) *> (if (effect) holder.collect(Nil, Guard, IO.unit) else holder.collect(Nil, Guard)).flatMap { report =>
+        IO.blocking((report.floorAfter, report.removed, report.guardLost, versions(on)))
+      }
+    }
+    run(Resource.make(IO.blocking(new TestDatabase(db.server)))(other => IO.blocking(other.close())).use { other =>
+      for {
+        before <- pass(db, false)
+        after <- pass(other, true)
+      } yield {
+        assertEquals(after, before)
+        assertEquals(after._4, RetainedVersions)
+      }
+    })
+  }
+
+  private def mutationObserver(db: TestDatabase, pace: Pace, grants: String): Resource[IO, (String, ClickHouseEngine)] = {
+    val user = "observer_" + java.util.UUID.randomUUID().toString.replace("-", "")
+    val config = Engines.config(db, Engines.Units)
+    for {
+      _ <- Resource.make(IO.blocking(db.command(s"CREATE USER $user IDENTIFIED WITH no_password")))(_ => IO.blocking(db.command(s"DROP USER $user")))
+      _ <- Resource.eval(IO.blocking(db.command(s"GRANT SELECT ON system.mutations, CREATE TEMPORARY TABLE ON *.*, $grants TO $user")))
+      wire <- Resource.fromAutoCloseable(IO(HttpWire(config.endpoint.copy(user = user, passwordFile = None), config.connectTimeout, config.maxAnswerBytes)))
+      observer <- ClickHouseEngine.over(wire, config, pace)
+    } yield (user, observer)
+  }
+
+  private def refusedGrants(answer: Either[Throwable, Boolean]): List[String] = answer match {
+    case Left(error: CollectionNotPermitted) => error.missing
+    case other => fail(s"expected CollectionNotPermitted, got $other")
+  }
+
+  store.test("a privilege refusal never invokes the before-delete effect") { db =>
+    plant(db)
+    val calls = new AtomicInteger
+    run(engine(db).use { holder =>
+      holder.write(acquire(First)) *> mutationObserver(db, Pace.system, s"SELECT ON ${db.name}.control").use { (_, observer) =>
+        observer.collect(Nil, Guard, IO(calls.incrementAndGet()).void).attempt.map { answer =>
+          answer match {
+            case Left(error: CollectionNotPermitted) => assertEquals(error.missing, List(s"ALTER DELETE ON ${db.name}.control"))
+            case other => fail(s"expected admission to refuse, got $other")
+          }
+          assertEquals(calls.get(), 0)
+        }
+      }
+    })
+  }
+
+  store.test("named settlement refuses a row policy that hides a held delete despite SELECT and inventory grants") { db =>
+    val pace = new ManualPace
+    val policy = "hide_" + db.name
+    run((engine(db, db.wire(), Pace.system, List(Staged)) *> mutationObserver(db, pace, s"SHOW TABLES ON ${db.name}.*")).use { (user, successor) =>
+      failpoint(db, BeforeRewrite).use { hold =>
+        Resource.make(IO.blocking(db.command(s"CREATE ROW POLICY $policy ON system.mutations FOR SELECT USING database != '${db.name}' TO $user")))(
+          _ => IO.blocking(db.command(s"DROP ROW POLICY IF EXISTS $policy ON system.mutations"))).use { _ =>
+          for {
+            _ <- IO.blocking(oldStage(db))
+            _ <- delete(db, Staged.name, "1", guarded = false)
+            _ <- hold.paused
+            legacy <- successor.settleDeletes(List(Staged))
+            answer <- successor.settleNamedDeletes(List(Staged.name)).attempt
+            _ = assert(legacy, "the legacy overload observes the filtered list unchanged")
+            _ = assertEquals(refusedGrants(answer), List(Collecting.UnfilteredMutations))
+            _ <- IO.blocking(db.command(s"DROP ROW POLICY $policy ON system.mutations"))
+            _ <- IO(pace.duringNextPause(() => pace.advance(Cutoff)))
+            pending <- successor.settleNamedDeletes(List(Staged.name))
+            _ <- hold.release
+            settled <- successor.settleNamedDeletes(List(Staged.name))
+          } yield {
+            assert(!pending)
+            assert(settled)
+          }
+        }
+      }
+    })
+  }
+
+  store.test("a named observe-only successor needs ALTER DELETE only to end a failed delete") { db =>
+    val pace = new ManualPace
+    val alter = s"ALTER DELETE ON ${db.name}.${Staged.name}"
+    run((engine(db, db.wire(), Pace.system, List(Staged)) *> mutationObserver(db, pace, s"SHOW TABLES ON ${db.name}.*")).use { (user, successor) =>
+      failpoint(db, BeforeRewrite).use { hold =>
+        for {
+          _ <- IO.blocking(oldStage(db))
+          _ <- delete(db, Staged.name, "throwIf(payload = 'bytes') = 0", guarded = false)
+          _ <- hold.paused
+          _ <- IO(pace.duringNextPause(() => pace.advance(Cutoff)))
+          pending <- successor.settleNamedDeletes(List(Staged.name))
+          _ <- hold.release
+          _ <- IO.blocking {
+            val started = System.nanoTime()
+            while (count(db, s"${mutations(Staged.name)} AND NOT is_done AND latest_fail_reason != ''") == 0L) {
+              assert(System.nanoTime() - started < ServerSuite.TestBound.toNanos, "the DELETE never failed on the server")
+              Thread.`yield`()
+            }
+          }
+          refused <- successor.settleNamedDeletes(List(Staged.name)).attempt
+          remains <- IO.blocking(unfinished(db, Staged.name))
+          _ <- IO.blocking(db.command(s"GRANT $alter TO $user"))
+          settled <- successor.settleNamedDeletes(List(Staged.name))
+        } yield {
+          assert(!pending)
+          assertEquals(refusedGrants(refused), List(alter))
+          assertEquals(remains, 1L)
+          assert(settled)
+          assertEquals(count(db, Staged.name), 1L)
+        }
+      }
+    })
+  }
+
   store.test("collection table verification agrees with collect on missing or incompatible definitions without writing") { db =>
     def snapshot = IO.blocking {
       val tables = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
@@ -395,7 +581,7 @@ final class CollectionGuardSuite extends ServerSuite {
           _ <- IO.blocking {
             oldStage(db)
             db.command(s"DROP TABLE ${Other.name} SYNC")
-            db.command(s"GRANT SELECT ON system.mutations, SHOW TABLES ON $database.control, SHOW TABLES ON $database.${Other.name} TO $user")
+            db.command(s"GRANT SELECT ON system.mutations, CREATE TEMPORARY TABLE ON *.*, SHOW TABLES ON $database.control, SHOW TABLES ON $database.${Other.name} TO $user")
           }
           unproven <- next.settleNamedDeletes(List(Other.name)).attempt
           hidden <- next.settleNamedDeletes(List(Staged.name)).attempt

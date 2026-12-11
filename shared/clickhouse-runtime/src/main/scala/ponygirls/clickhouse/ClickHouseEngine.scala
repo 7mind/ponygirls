@@ -4,7 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.util.concurrent.{ArrayBlockingQueue, CompletableFuture, RejectedExecutionException, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import cats.effect.std.Semaphore
+import cats.effect.std.{Dispatcher, Semaphore}
 import ponygirls.runtime.{Admission, AdmissionConfig, RuntimeFailure}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
@@ -383,7 +383,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * the server's clock means that no stage whose opening stamp is read while the clock is behind it is recorded
     * by a unit whose head has it.
     */
-  def collect(staged: List[StagedTable]): IO[Collected] = collectPass(staged, None)
+  def collect(staged: List[StagedTable]): IO[Collected] = collectPass(staged, None, None)
 
   /** A pass guarded by a lease row ([[PassGuard]]). It looks before moving the floor, before each delete and
     * after the last (also when it sent none), and reports a guard found gone as [[Collected.guardLost]]. Each
@@ -394,7 +394,18 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * deletes; a guarded delete of the previous holder registered after it removes nothing. An older engine's
     * pass carries no guard.
     */
-  def collect(staged: List[StagedTable], guard: PassGuard): IO[Collected] = collectPass(staged, Some(guard))
+  def collect(staged: List[StagedTable], guard: PassGuard): IO[Collected] = collectPass(staged, Some(guard), None)
+
+  /** A guarded pass that can durably record its intent before its first delete. The effect runs at most once,
+    * after admission and a successful guard look, only when there is a delete to send. Its failure is the pass's
+    * failure and no delete was submitted. The effect may use the writer queue, but must not call collect on
+    * this engine or change the targets or their ownership. A fresh guard look follows it before any submission.
+    * This overload checks staged read privileges and unfiltered mutation visibility as part of admission.
+    */
+  def collect(staged: List[StagedTable], guard: PassGuard, beforeFirstDelete: IO[Unit]): IO[Collected] =
+    Dispatcher.sequential[IO].use { dispatcher =>
+      collectPass(staged, Some(guard), Some(() => dispatcher.unsafeRunSync(beforeFirstDelete)))
+    }
 
   /** A service calls this after taking its lease and before serving. True when one look at the server's
     * list shows no unfinished collection delete and confirms visibility of `control` and all supplied staged
@@ -417,7 +428,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
   def verifyCollectionTables(staged: List[StagedTable]): IO[Unit] =
     IO.blocking(tables.verify(staged.filter(_.named.nonEmpty), made = false))
 
-  private def collectPass(staged: List[StagedTable], guard: Option[PassGuard]): IO[Collected] = passes.permit.use { _ =>
+  private def collectPass(staged: List[StagedTable], guard: Option[PassGuard], beforeFirstDelete: Option[() => Unit]): IO[Collected] = passes.permit.use { _ =>
     // A pass over staged tables records its stage floor in the floor's unit, before it looks at a staged row.
     val collects = staged.exists(_.named.nonEmpty)
     def floor(attempt: Int): IO[(Moved, Int)] = own(collector.move(_, collects), IO.unit).map(_ -> (attempt - 1)).recoverWith {
@@ -427,12 +438,17 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     for {
       start <- IO(pace.nanos())
       // First, and before anything is written: a user that cannot delete records no floor either.
-      _ <- IO.blocking(collector.permitted(config.endpoint.database, staged))
+      _ <- IO.blocking {
+        if (beforeFirstDelete.nonEmpty) collector.permittedWithMark(config.endpoint.database, staged)
+        else collector.permitted(config.endpoint.database, staged)
+      }
       // The staged tables a pass deletes from are the engine's, as the tables of every start are.
       _ <- verifyCollectionTables(staged)
       held <- IO.blocking(guard.forall(collector.guardHeld))
       collected <- if (!held) IO.blocking(collector.skipped((pace.nanos() - start).nanos)) else
-        floor(1).flatMap { (moved, conflicts) => IO.blocking(collector.remove(moved, conflicts, (pace.nanos() - start).nanos, staged, guard)) }
+        floor(1).flatMap { (moved, conflicts) =>
+          IO.blocking(collector.remove(moved, conflicts, (pace.nanos() - start).nanos, staged, guard, beforeFirstDelete))
+        }
     } yield collected
   }
 }
