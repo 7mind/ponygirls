@@ -34,7 +34,16 @@ import scala.util.control.NonFatal
   * among them, or one without a registry) the tool refuses at its start by a code of its own,
   * `diagnostic-database-before-044`, before it reads the form or creates its output (the same specification, section
   * 17, A23); the remedy is one start of this release's server on the database. Without the refusal such a run ended
-  * `external-or-io-error` on PostgreSQL's undefined column. */
+  * `external-or-io-error` on PostgreSQL's undefined column.
+  *
+  * The same holds of the column `superseded` of `ch_revision_info`, which migration 045 adds and which the relation
+  * of the admitted sessions names under a filter ([[PostgresSearch.statement]]): PostgreSQL resolves the name
+  * whatever rows the filter admits. So beside the registry's column the start asks for that one, in the same
+  * transaction, and where it is missing (a database on which the last server to start was of the release that
+  * brought migration 044) the tool refuses by `diagnostic-database-before-045`, whatever the request, before it
+  * reads the form or creates its output; the remedy is the same start. Without the refusal a Hybrid capture under a
+  * filter on such a database ended `external-or-io-error` on the undefined column after the tool had created its
+  * output file, which it left empty and which a second run does not overwrite. */
 object SearchDiagnostics {
   private val dimensions = 768
   private val maximumInputBytes = 16L * 1024 * 1024
@@ -196,11 +205,13 @@ object SearchDiagnostics {
     input.cases.foreach(r => SearchPolicy.vector(r.vector, config))
     val db = new Database(config, IndexProfileCatalog.current(config))
     // A database on which a server of this release has started, and of the stored form `piece` alone (the head of this
-    // file): the catalogue is asked for the registry's column of forms before the form is read, in one transaction. A
-    // space without a row is left to each case's own check.
+    // file): the catalogue is asked for the registry's column of forms and for the revisions' column of marks before
+    // the form is read, in one transaction. A space without a row is left to each case's own check.
     db.transaction { c =>
       Check(Sql.one(c, "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('ch_embedding_spaces') AND attname='vector_form' AND NOT attisdropped)")(_.getBoolean(1)).contains(true),
         "diagnostic-database-before-044", "the registry of embedding spaces has no column vector_form: a server of this release has not started on the database")
+      Check(Sql.one(c, "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('ch_revision_info') AND attname='superseded' AND NOT attisdropped)")(_.getBoolean(1)).contains(true),
+        "diagnostic-database-before-045", "the rows of the revisions have no column superseded: a server of this release has not started on the database")
       StoredVector.of(c, EmbeddingSpaceDescriptor.from(config.embedding).id)
     }.filter(_ != StoredVector.Piece)
       .foreach(stored => throw DomainError(s"diagnostic-space-form-${stored.form}", "the diagnostics are of an embedding space of the stored form piece"))
