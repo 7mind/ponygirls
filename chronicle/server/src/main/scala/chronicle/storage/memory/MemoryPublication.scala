@@ -10,6 +10,7 @@ import java.util.UUID
 final case class ProblemPieceLink(chunkId: UUID,passageOrdinal: Int,source: ProblemPassages.SourceSpan)
 final case class ProblemSourceSpan(passageOrdinal: Int,ordinal: Long,source: ProblemPassages.SourceSpan)
 final class MemoryPublication private[chronicle] (val chunks: List[IndexedChunk],val passages: Vector[ProblemPassages.Passage],val spans: Vector[ProblemSourceSpan],val links: Vector[ProblemPieceLink],val context: Vector[ProblemPassages.SourceSpan]) {
+  private[memory] val chunkSlots=chunks.toVector
   /** Against the claim's messages, read through `source`. */
   def validate(claim: Claim,dimensions: Int,source: ProblemPassages.Source): Unit = {
     Check(passages.map(_.ordinal)==passages.indices.toVector && passages.map(_.id).distinct.size==passages.size,"invalid","publication passage order/identity")

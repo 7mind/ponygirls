@@ -12,8 +12,14 @@ import ponygirls.runtime.JdbcConnectionFactory
 import ponygirls.retrieval.*
 
 final class PostgresPiecesFillTest extends PiecesFillContract(PostgresPiecesPreparationFixture) {
+  test("installing a fill after the child's head check costs only one ordinary repeat") {
+    PostgresPiecesPreparationFixture.overtakenDescription()
+  }
   test("legacy null ranking ordinals are held without rewriting storage order") {
     PostgresPiecesPreparationFixture.nonDenseFill()
+  }
+  test("fill omissions cannot name a profile refusal or a detachment") {
+    PostgresPiecesPreparationFixture.refuseInvalidFillOmissions()
   }
   test("pre-fill journal rows preserve their claimed authority, seal, carry and withdrawal") {
     PostgresPiecesPreparationFixture.upgradeFillJournal()
@@ -387,6 +393,53 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       finally store.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0 WHERE owner=?",config.profile,Owner))
     }
 
+  def overtakenDescription(): Unit = {
+    import cats.effect.IO
+    import munit.Assertions.*
+    import PiecesCarryFixture.{Line,OrdinaryVector,Trace,config}
+    import PiecesFill.Outcome
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val line=new Line(f,config,OrdinaryVector,Vector(12,15),true)
+      val c1=line.next(1)
+      assert(f.withoutPreparation(f.archive.publishProblems(c1,line.root(c1,12,Vector(0,10)))))
+      val parent=line.key
+      val child=line.next(2)
+      val offered=line.child(child,15,Vector.empty,Vector.empty)
+      val hooks=new PiecesFillFixture.Hooks
+      val paused=new RuntimeException("stop after sealing the fill")
+      hooks.committed=() => if(line.history(parent).lastOption.exists(_.state==PiecesPreparationJournal.State.Sealed)) throw paused
+      val fillingArchive=new PostgresArchive(store.db,config) {
+        override protected def piecesFillLane(lane: PiecesFill.Lane): PiecesFill.Lane = hooks.lane(lane)
+      }
+      assert(intercept[RuntimeException](fillingArchive.fillPieces(line.session,RetrievalUnit.MaxManifestPieces)) eq paused)
+      assertEquals(line.history(parent).last.state,PiecesPreparationJournal.State.Sealed)
+      hooks.committed=() => ()
+      val trace=new Trace(PiecesCarry.WorkingSlots)
+      var fillDone=false
+      trace.beforeDescription=() => if(!fillDone) {
+        assertEquals(fillingArchive.fillPieces(line.session,RetrievalUnit.MaxManifestPieces),Outcome.Installed)
+        assertEquals(store.archive.session(Owner,line.session).view.generationId,Some(parent.candidate))
+        fillDone=true
+      }
+      var calls=0
+      val paid=f.attemptsUsed(child.jobId)
+      val ordinary=IO {
+        calls+=1
+        f.traceCarry(trace)(f.archive.publishProblems(child,offered))
+      }.handleErrorWith { failure => IO {
+        assertEquals(StorageFailure.classOf(failure),Some(StorageFailureClass.ConflictWithWriter),failure.toString)
+        assertEquals(f.job(child.jobId),JobState.Running)
+        assertEquals(f.attemptsUsed(child.jobId),paid)
+        throw failure
+      }}
+      assert(StoreUnits.unrefused(StoreUnits.Repeats.production)(ordinary).unsafeRunSync())
+      assert(fillDone)
+      assertEquals(calls,2)
+      assertEquals(f.job(child.jobId),JobState.Complete)
+      assertEquals(f.attemptsUsed(child.jobId),paid)
+    }
+  }
+
   def nonDenseFill(): Unit = {
     import munit.Assertions.*
     import PiecesPreparationContract.{request,rows,claim}
@@ -402,6 +455,29 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       val before=read
       for(_ <- 1 to 2) assertEquals(f.fill(source,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Held(PiecesFill.Hold.StoredForm))
       assertEquals(read,before)
+    }
+  }
+
+  def refuseInvalidFillOmissions(): Unit = {
+    import munit.Assertions.*
+    import PiecesPreparationContract.{request,rows,claim}
+    import PiecesPreparationJournal.{Key,Reason}
+    val config=PiecesCarryFixture.config
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val id=f.archive.ingest(Owner,request(1,None,0)).sessionId
+      val c=claim(f,config)
+      assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,1,PiecesCarryFixture.OrdinaryVector))))
+      val key=Key(id,f.archive.session(Owner,id).view.generationId.get)
+      assertEquals(f.fill(id,0),PiecesFill.Outcome.NotIndexed(Reason.Count))
+      val before=f.joined((j,_) => j.history(key))
+      def reject(work: Connection => Unit): Unit = {
+        val failure=intercept[StorageFailure](store.db.transaction(work))
+        assertEquals(StorageFailure.state(failure),Some("23514"))
+        assertEquals(f.joined((j,_) => j.history(key)),before)
+      }
+      reject(c => { Sql.exec(c,"UPDATE ch_pieces_preparation SET reason='profile' WHERE session_id=? AND candidate=?",id,key.candidate); () })
+      reject(c => { Sql.exec(c,"""UPDATE ch_pieces_preparation SET detached_epoch=remaining_epoch,remaining_epoch=remaining_epoch+1
+        WHERE session_id=? AND candidate=?""",id,key.candidate); () })
     }
   }
 
@@ -898,6 +974,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
                   val value=call(rows,method,args)
                   val position=args.headOption
                   fault match {
+                    case Some(ReaderFault.Absent) if piecePage && method.getName=="getBytes" && position.contains(Integer.valueOf(6)) => null
                     case Some(ReaderFault.NonFinite) if piecePage && method.getName=="getBytes" && position.contains(Integer.valueOf(6)) =>
                       val bytes=value.asInstanceOf[Array[Byte]].clone()
                       java.nio.ByteBuffer.wrap(bytes).putInt(2*java.lang.Short.BYTES,java.lang.Float.floatToRawIntBits(Float.NaN))

@@ -2904,20 +2904,24 @@ Definite capacity refusals split the offered page in a new unit, without advanci
 The switch pins the exact sealed version and records its pin on that attempt in the same unit as the legacy pointer, retirement, cohort and job. It compares a bounded witness of the staged write and the index fences; it does not reread pieces or metadata pairs. Inherited content remains readable through the child's pin after legacy retirement: its ranges name the immutable origins rather than following publication ancestry. If a switch response is lost, a fresh joint snapshot must confirm the receipt, job, pointer and index before acknowledging it. A known rollback may repeat the publication under live authority; a mixed or unavailable observation does not authorize another switch.
 
 The memory and PostgreSQL archives also offer an internal `fillPieces(session, countLimit)` for a session's current
-published generation. It does not enumerate sources or take a job. It uses the same whole-preparation projection,
-version and seal, then compares the named publication and the index fences under the owner target, preference and
-source locks. The installed pin and its receipt commit together. Migration 048 distinguishes claimed attempts from
+published generation. It does not enumerate sources or take a job. Density, vector and description preflight seek
+one bounded page per read unit; only the folds and seek positions cross units. The same whole-preparation projection,
+version and seal apply. Preparation takes no source writer lock: its pointer probes must still name that publication.
+Only the installing unit compares the publication and the index fences under the owner target, preference and source
+locks. The installed pin and its receipt commit together. Migration 048 distinguishes claimed attempts from
 published fills: only claims name a job, run, fence and staged tuple. A fill's port proof names its own attempt; no job
 transition takes ownership of that token. An ordinary successor can carry from the filled parent or withdraw its pin
-if the successor is not indexable. A sealed ordinary candidate overtaken by a fill repeats its publication on the same
-claim when its index compare-and-swap is refused.
+if the successor is not indexable. An ordinary candidate overtaken by a fill repeats its publication on the same claim when its index compare-and-swap
+is refused, or when a refused preparation write is explained by a freshly witnessed change of the index point.
 
-A fill holds publications of another or unregistered embedding space, ones not in the current dense format (in
+A fill holds publications whose profile is not executable in the deployment's embedding space (including retained
+registry profiles that this deployment does not execute), ones not in the current dense format (in
 PostgreSQL, a missing or different legacy ranking ordinal is not a dense slot), disabled owners, and owners whose
 indexing preference is off. Holds write nothing; so do an absent publication or tombstone and a confirmed installed
 pin. Counts, singleton capacity refusals and invalid vectors can leave a `NotIndexed` receipt with no pieces head;
 this never detaches a headless incarnation that another candidate may already share. The heads index, jobs and
-legacy published pointer are unchanged. A lost switch reply is resolved only by fresh joint observation.
+legacy published pointer are unchanged. A lost switch reply is resolved only by fresh joint observation; a proved
+rollback with unchanged authority is retryable.
 
 **PostgreSQL preparation measurement (768 dimensions, Float32).** `PostgresPiecesCarryMeasurement` uses an owned test cluster with the PostgreSQL runner's non-durable settings. A pair uses the same legacy candidate and parent: stage and seal it whole with the receipt hidden, then replace that uninstalled attempt with a carried one. Both yield the same version and digest. Time is wall time from preparation entry through seal commit, excluding legacy staging and the switch. Statements count JDBC prepared executions; WAL bytes are the cluster's insertion-LSN delta. Carry runs second (potentially warmer), and its numbers include replacing the uninstalled whole attempt. One observation per mode and shape; load is the host's one-minute load at start/end.
 
@@ -2940,9 +2944,12 @@ from both. Fill runs second. These are individual observations, not latency or W
 
 | Pieces | Whole units / statements / ms / WAL bytes | Fill units / statements / ms / WAL bytes | Whole / Fill load (start → end) |
 | ---: | --- | --- | --- |
-| 104 | 1 / 86 / 711 / 557,952 | 3 / 121 / 422 / 577,312 | 76.10 → 76.10 / 76.10 → 76.10 |
-| 2,643 | 49 / 1,628 / 5,129 / 14,280,648 | 51 / 1,759 / 4,382 / 14,313,152 | 76.28 → 76.42 / 76.42 → 77.91 |
-| 20,000 | 373 / 12,038 / 32,731 / 112,278,176 | 375 / 12,817 / 28,730 / 109,897,688 | 71.42 → 73.92 / 73.92 → 67.99 |
+| 104 | 1 / 86 / 464 / 557,888 | 7 / 155 / 269 / 574,760 | 78.51 → 78.51 / 78.51 → 78.51 |
+| 2,643 | 49 / 1,628 / 3,925 / 14,304,616 | 65 / 1,657 / 3,198 / 14,303,632 | 74.87 → 74.87 / 74.87 → 83.37 |
+| 20,000 | 373 / 12,038 / 24,363 / 110,854,240 | 457 / 11,801 / 21,906 / 109,793,512 | 76.21 → 69.41 / 69.41 → 60.00 |
+
+The bounded-fill contract observed at most 256 legacy rows returned in one unit on either store, whether pieces or
+attribute pairs' generated tags (a tag seek can examine one additional key for continuation).
 
 Oversized counts or indivisible rows, invalid stored vectors, and claims whose profile does not resolve to the handle's embedding space are not indexable; otherwise authorized publications still publish to the legacy store. The same switch detaches the published predecessor’s pieces incarnation after checking its pin, or detaches a headless incarnation in which this preparation holds its own draft (whichever attempt opened it). A headless incarnation that holds no draft of this preparation stays intact with its drafts: neither serves message content. The journal records the reason, any detachment, and the resulting fence. The next indexable publication stages a whole version, reusing the incarnation if it stayed live. Neither outcome changes `chronicle-heads`. The shared reader for memory and PostgreSQL implements the same
 `SearchIndex` port over `chronicle-pieces` only: one joined snapshot for rank or value selection, the

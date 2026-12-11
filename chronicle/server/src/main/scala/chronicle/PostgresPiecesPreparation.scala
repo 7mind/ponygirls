@@ -61,7 +61,7 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
   }
 
   def record(a: Attempt,replaced: Option[Attempt]): Unit = {
-    PostgresPiecesPreparation.lockSession(c,a.key.session)
+    if(a.binding.origin!=Origin.PublishedFill) PostgresPiecesPreparation.lockSession(c,a.key.session)
     val b=a.binding
     val i=b.indexed
     val head=i.flatMap(_.expected)

@@ -39,7 +39,11 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
         val lineage=uuid(r,4).filter(_ => parent.nonEmpty || r.getBoolean(5)).map(id => SessionProjection.LineagePin(id,parent.fold(0)(_.lineage.get.version+1)))
         Snapshot(Identity(r.getObject(1,classOf[UUID]),r.getInt(2),lineage),r.getString(3),parent,number(r,6),number(r,12),uuid(r,7),Some(StagedWrite(r.getString(13),r.getString(14))))
       })
-      case Target.Published(session,generation) => current(Sql.one(c,s"""SELECT g.revision,g.profile,g.lineage,g.lineage_version,l.pieces,
+      case Target.Published(session,generation) => publishedState(session,generation)
+      case Target.Fill(session,generation) => publishedState(session,generation)
+    }
+  }
+  private def publishedState(session: UUID,generation: UUID): Snapshot = current(Sql.one(c,s"""SELECT g.revision,g.profile,g.lineage,g.lineage_version,l.pieces,
         p.id,p.revision,p.lineage,p.lineage_version,pl.pieces
         FROM ch_sources s JOIN ch_generations g ON g.id=s.published LEFT JOIN ch_generation_lineage l ON l.generation=g.id
         LEFT JOIN ch_generations p ON p.id=l.parent LEFT JOIN ch_generation_lineage pl ON pl.generation=p.id
@@ -48,8 +52,6 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
         val parent=uuid(r,6).map(id => Identity(id,r.getInt(7),Some(SessionProjection.LineagePin(r.getObject(8,classOf[UUID]),r.getInt(9)))))
         Snapshot(Identity(generation,r.getInt(1),lineage),r.getString(2),parent,number(r,5),number(r,10),Some(generation),None)
       })
-    }
-  }
   private def checked(plan: Plan): Snapshot = {
     val observed=state(plan.target)
     if(observed!=plan.state) stale()
@@ -58,6 +60,17 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
   def recheck(plan: Plan): Unit = { checked(plan); () }
   def plan(target: Target): Plan = {
     val snapshot=state(target); val publication=snapshot.publication
+    if(target.isInstanceOf[Target.Fill]) {
+      // A pre-lineage root has no count header. Seek to each end of its ordinal index; page validation
+      // below detects holes and legacy null ranking ordinals without an aggregate over the root.
+      val count=snapshot.count.getOrElse {
+        val minimum=Sql.one(c,"SELECT ordinal FROM ch_chunks WHERE generation=? ORDER BY ordinal LIMIT 1",publication.generation)(_.getLong(1))
+        if(minimum.exists(_!=0L)) throw new NotDense
+        Sql.one(c,"SELECT ordinal FROM ch_chunks WHERE generation=? ORDER BY ordinal DESC LIMIT 1",publication.generation)(r =>
+          Math.toIntExact(Math.incrementExact(r.getLong(1)))).getOrElse(0)
+      }
+      return Plan(target,publication,None,count,cover(count,Iterator.single((0L,count.toLong))),Basis(snapshot.pointer,None),snapshot)
+    }
     val count=snapshot.count.getOrElse(GenerationRows.pieceCount(c,publication.generation))
     val own=snapshot.parent match {
       case None => Iterator.single((0L,count.toLong))
@@ -112,7 +125,10 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
         case text: StoredVector.Text => ("halfvec_send(v.embedding)",s"LEFT JOIN ${text.pieces} ref ON ref.chunk=ch.id LEFT JOIN ${text.vectors} v ON v.owner=ref.owner AND v.text_key=ref.text_key")
       }
       val publication=plan.publication
-      val inherited=publication.lineage.filter(_ => ranges.exists(_.kind==RangeKind.Inherited)).map(_.id)
+      val filling=plan.target.isInstanceOf[Target.Fill]
+      val searchGeneration=if(filling) " AND s.generation=ch.generation" else ""
+      val seekAll=filling && publication.lineage.exists(_.version>0)
+      val inherited=publication.lineage.filter(_ => seekAll || ranges.exists(_.kind==RangeKind.Inherited)).map(_.id)
       val membership=inherited.fold("SELECT slots.o, ?::uuid AS origin FROM slots") { _ =>
         """SELECT slots.o, ?::uuid AS origin FROM slots WHERE slots.fresh UNION ALL
           SELECT slots.o,m.origin FROM slots CROSS JOIN LATERAL (SELECT origin,lo FROM ch_lineage_segments
@@ -120,16 +136,18 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
             ORDER BY hi_major,hi LIMIT 1) m WHERE NOT slots.fresh AND m.lo<=slots.o"""
       }
       val args=List[Sql.Param](ranges.iterator.map(_.first).mkString("{",",","}"),ranges.iterator.map(_.end-1).mkString("{",",","}"),
-        ranges.iterator.map(_.kind==RangeKind.Fresh).mkString("{",",","}"),publication.generation)++inherited
+        ranges.iterator.map(r => !seekAll && r.kind==RangeKind.Fresh).mkString("{",",","}"),publication.generation)++inherited
       val result=Sql.rows(c,s"""WITH slots AS MATERIALIZED(SELECT r.fresh, o FROM unnest(?::int[],?::int[],?::boolean[]) r(lo,hi,fresh)
         CROSS JOIN LATERAL generate_series(r.lo,r.hi) o), members AS MATERIALIZED($membership)
         SELECT members.o,ch.generation,ch.ordinal,s.ordinal,ch.value,$bytes FROM members
         JOIN ch_chunks ch ON ch.generation=members.origin AND ch.ordinal=members.o
-        LEFT JOIN ch_search_chunks s ON s.id=ch.id $refs ORDER BY members.o""",args*) { r =>
+        LEFT JOIN ch_search_chunks s ON s.id=ch.id$searchGeneration $refs ORDER BY members.o""",args*) { r =>
         piece(r.getInt(1),r.getObject(2,classOf[UUID]),r.getInt(3),number(r,4),Wire.decode(Chunk.codecJson,Sql.json(r,"value")),vector(stored,r.getBytes(6)))
       }.toVector
       recheck(plan)
-      Check(result.iterator.map(_.slot).sameElements(ranges.iterator.flatMap(r => r.first until r.end)),"internal","publication page does not cover its logical slots")
+      val complete=result.iterator.map(_.slot).sameElements(ranges.iterator.flatMap(r => r.first until r.end))
+      if(filling && (!complete || result.exists(p => !p.value.pin.rankingOrdinal.contains(p.slot)))) throw new NotDense
+      Check(complete,"internal","publication page does not cover its logical slots")
       result
     }
   }

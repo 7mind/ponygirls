@@ -12,19 +12,26 @@ private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID) ex
   def read[A](work: PiecesFill.Entrance => A): A = db.searchUnits.readPiecesFill { (c,reader,pieces) =>
     val journal=new PostgresPiecesPreparation(c)
     work(PiecesFill.Entrance(live(c,false),reader,pieces,db.searchUnits.publicationProfile,
-      journal.history,registeredSpace(c,_),dense(c,_),metadata(c,_)))
+      db.profiles,journal.history,metadata(c,_)))
   }
 
   def unit[A](work: PiecesFill.Scope => A): A =
-    db.searchUnits.writePublicationJoined((c,_,pieces,_) => writing(c,pieces)(work))
+    db.searchUnits.writePublicationJoined((c,_,pieces,_) => writing(c,pieces,false)(work))
 
   def finish[A](work: PiecesFill.Scope => A): A =
-    db.searchUnits.writeJoined((c,_,pieces,_) => writing(c,pieces)(work))
+    db.searchUnits.writeJoined((c,_,pieces,_) => writing(c,pieces,true)(work))
 
-  private def writing[A](c: Connection,pieces: RetrievalUnit)(work: PiecesFill.Scope => A): A = {
+  private def writing[A](c: Connection,pieces: RetrievalUnit,installing: Boolean)(work: PiecesFill.Scope => A): A = {
     val reader=new PostgresPublicationPieces(c)
     reader.lockTables()
-    val publication=live(c,true)
+    val publication=live(c,installing)
+    publication.foreach { p =>
+      // A short checkpoint's serialization, disjoint from all ordinary source/owner guards. In particular
+      // the digest reads never take it; two fills may compute the same temporary preflight concurrently.
+      val locked=Sql.one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))",
+        s"chronicle-pieces-fill:$session/${p.generation}")(_.getBoolean(1)).get
+      if(!locked) PublicationPieces.stale()
+    }
     val preparation=PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,db.profiles,
       new PostgresPiecesPreparation(c),() => publication.nonEmpty)
     work(PiecesFill.Scope(preparation,publication))
@@ -52,27 +59,13 @@ private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID) ex
     }
   }
 
-  private def registeredSpace(c: Connection,profile: String): Option[String] = Sql.one(c,s"""SELECT p.embedding_space,e.descriptor
-    FROM ch_index_profiles p JOIN ch_embedding_spaces e ON e.id=p.embedding_space WHERE p.profile=? AND p.policy IN (${IndexProfiles.executablePolicies})""",profile) { r =>
-    val id=r.getString(1)
-    IndexProfiles.verifiedSpace(id,Sql.json(r,"descriptor"))
-    id
-  }
-
-  private def dense(c: Connection,plan: PublicationPieces.Plan): Boolean = {
-    val members=GenerationRows.members(GenerationRows.Kind.Piece)
-    // Migration 028 left earlier ranking ordinals NULL. Normal append would silently replace these ties with slots.
-    Sql.one(c,s"""SELECT count(*)=? AND coalesce(bool_and(ch.ordinal>=0 AND ch.ordinal<? AND s.ordinal IS NOT DISTINCT FROM ch.ordinal),true)
-      FROM ($members) m JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi
-      LEFT JOIN ch_search_chunks s ON s.id=ch.id AND s.generation=ch.generation""",plan.count,plan.count,plan.publication.generation)(_.getBoolean(1)).get
-  }
-
   private def metadata(c: Connection,publication: PiecesFill.Publication): Metadata =
     Sql.one(c,"SELECT metadata FROM ch_revision_info WHERE session_id=? AND revision=?",session,publication.revision)(r =>
       Wire.decode(Metadata.codecJson,Sql.json(r,"metadata"))).getOrElse(throw DomainError("internal","missing published revision metadata"))
 
-  def observe(key: Key,attempt: Int): PiecesSwitch.Observation = db.searchUnits.readPiecesFill { (c,_,pieces) =>
+  def observe(key: Key,attempt: Int): PiecesFill.Observed = db.searchUnits.readPiecesFill { (c,_,pieces) =>
     val pointer=Sql.one(c,"SELECT published FROM ch_sources WHERE id=? AND NOT tombstone FOR SHARE NOWAIT",session)(uuid(_,1)).flatten
-    PiecesSwitch.observation(key,attempt,new PostgresPiecesPreparation(c),None,pointer,pieces)
+    val witness=PiecesSwitch.observation(key,attempt,new PostgresPiecesPreparation(c),None,pointer,pieces)
+    PiecesFill.Observed(live(c,false),db.searchUnits.publicationProfile,witness)
   }
 }

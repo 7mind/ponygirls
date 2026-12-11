@@ -27,17 +27,20 @@ private[chronicle] object PiecesFill {
     }
   }
   final case class Entrance(publication: Option[Publication],reader: PublicationPieces,index: RetrievalReads,
-    profile: RetrievalProfile,history: Key => Vector[Attempt],registeredSpace: String => Option[String],dense: PublicationPieces.Plan => Boolean,metadata: Publication => Metadata)
+    profile: RetrievalProfile,catalog: IndexProfileCatalog,history: Key => Vector[Attempt],metadata: Publication => Metadata) {
+    def matchesSpace(id: String): Boolean = PiecesPreparation.matchesSpace(catalog,profile,id)
+  }
   final case class Scope(pieces: PiecesPreparation.Scope,publication: Option[Publication])
+  final case class Observed(publication: Option[Publication],profile: RetrievalProfile,witness: Observation)
   trait Lane {
     def read[A](work: Entrance => A): A
-    /** Lock the publication's owner authority and source before the callback can use index guards. */
     def unit[A](work: Scope => A): A
+    /** Lock the publication's owner authority and source before the callback can install. */
     def finish[A](work: Scope => A): A
-    def observe(key: Key,attempt: Int): Observation
+    def observe(key: Key,attempt: Int): Observed
   }
   private final case class Ready(publication: Publication,plan: PublicationPieces.Plan,binding: Binding,
-    metadata: Metadata,profile: RetrievalProfile,index: IndexPoint)
+    metadata: Metadata,profile: RetrievalProfile,index: IndexPoint,previous: Option[Attempt])
 
   private def settled(a: Attempt,index: IndexPoint): Option[Outcome] = a.receipt.flatMap {
     case Receipt.Installed(pin) =>
@@ -57,38 +60,46 @@ private[chronicle] object PiecesFill {
         val terminal=last.flatMap(settled(_,index))
         terminal match {
           case Some(AlreadyInstalled) => Left(AlreadyInstalled)
-          case _ if !scope.registeredSpace(p.profile).contains(scope.profile.space.id) => Left(Held(Hold.EmbeddingSpace))
+          case _ if !scope.matchesSpace(p.profile) => Left(Held(Hold.EmbeddingSpace))
           case _ if !p.current => Left(Held(Hold.StoredForm))
           case _ if p.target.isEmpty => Left(Held(Hold.OwnerDisabled))
           case _ if !p.indexing.enabled => Left(Held(Hold.IndexingDisabled))
+          case Some(outcome) => Left(outcome)
+          case _ if index.head.nonEmpty || last.exists(a => a.binding.origin!=Origin.PublishedFill || a.receipt.nonEmpty) => Left(Stale)
           case _ =>
-            val plan=scope.reader.plan(PublicationPieces.Target.Published(session,p.generation))
-            if(!scope.dense(plan)) Left(Held(Hold.StoredForm))
-            else terminal match {
-              case Some(outcome) => Left(outcome)
-              case _ if index.head.nonEmpty || last.exists(a => a.binding.origin!=Origin.PublishedFill || a.receipt.nonEmpty) => Left(Stale)
-              case _ => Right(Ready(p,plan,p.bind(plan),scope.metadata(p),scope.profile,index))
-            }
+            val plan=scope.reader.plan(PublicationPieces.Target.Fill(session,p.generation))
+            Right(Ready(p,plan,p.bind(plan),scope.metadata(p),scope.profile,index,last))
         }
     }
-    lane.read(open) match {
+    val entrance=try lane.read(open) catch { case _: PublicationPieces.NotDense => Left(Held(Hold.StoredForm)) }
+    entrance match {
       case Left(outcome) => outcome
       case Right(ready) =>
-        def validates(scope: Scope): Boolean = scope.publication.contains(ready.publication) && scope.pieces.profile==ready.profile
-        val prepared=PiecesPreparation.preparePublished(ready.plan,ready.metadata,ready.binding,new PiecesPreparation.Lane {
-          def unit[A](work: PiecesPreparation.Scope => A): A = lane.unit { scope =>
+        def validates(scope: Scope): Boolean = scope.publication.contains(ready.publication) && scope.pieces.profile==ready.profile &&
+          scope.pieces.matchesSpace(ready.publication.profile)
+        val prepared=PiecesPreparation.preparePublished(ready.plan,ready.metadata,ready.binding,new PiecesPreparation.PublishedLane {
+          def read[A](work: PublicationPieces => A): A = lane.read { scope =>
+            if(!scope.publication.contains(ready.publication) || scope.profile!=ready.profile || !scope.matchesSpace(ready.publication.profile))
+              PublicationPieces.stale()
+            scope.reader.recheck(ready.plan)
+            work(scope.reader)
+          }
+          def unit[A](work: PiecesPreparation.Scope => A): A = try lane.unit { scope =>
             if(!validates(scope)) PublicationPieces.stale()
             val index=point(scope.pieces.index,source)
             if(index.head!=ready.index.head || index.life.epoch!=ready.index.life.epoch) PublicationPieces.stale()
             work(scope.pieces)
+          } catch {
+            case failure if StorageFailure.classOf(failure).contains(StorageFailureClass.ConflictWithWriter) => PublicationPieces.stale()
           }
           def requireStaging(): Unit = PublicationPieces.stale()
-        },countLimit)
-        switch(lane,ready,prepared,validates)
+        },countLimit,ready.profile,ready.index,ready.previous)
+        prepared.fold[Outcome](Held(Hold.StoredForm))(switch(lane,ready,_,validates))
     }
   } catch {
     case error: DomainError if error.code=="stale-publication" => Stale
     case _: PiecesSwitch.Raced => Stale
+    case _: PublicationPieces.NotDense => throw DomainError("internal","published pieces layout changed inside a preparation")
     case error: RetrievalError => throw PiecesPreparation.storageFailure(error)
   }
 
@@ -125,12 +136,13 @@ private[chronicle] object PiecesFill {
       }
     } catch {
       case error: RetrievalError if pending.nonEmpty && Set("conflict","stale-claim")(error.code) =>
-        val seen=observe(lane,prepared,error)
+        val seen=observe(lane,prepared,error).witness
         if(!seen.pointer.contains(prepared.key.candidate) || seen.index!=pending.get) Stale else throw error
       case NonFatal(error) if pending.nonEmpty && StorageFailure.classOf(error).exists(c =>
         c==StorageFailureClass.OutcomeUnknown || c==StorageFailureClass.Unavailable) =>
         val before=pending.get
-        val seen=observe(lane,prepared,error)
+        val observed=observe(lane,prepared,error)
+        val seen=observed.witness
         val committed=seen.attempt.filter(a => a.copy(receipt=None)==prepared && a.receipt.nonEmpty && expectedReceipt.forall(a.receipt.contains))
         if(seen.pointer.contains(prepared.key.candidate) && committed.nonEmpty) {
           settled(committed.get,seen.index) match {
@@ -138,12 +150,14 @@ private[chronicle] object PiecesFill {
             case Some(answer) => answer
             case None => throw error
           }
-        } else if(seen.pointer.contains(prepared.key.candidate) && seen.attempt.contains(prepared) && seen.index==before) Stale
+        } else if(seen.pointer.contains(prepared.key.candidate) && seen.attempt.contains(prepared) && seen.index==before &&
+          observed.publication.contains(ready.publication) && observed.profile==ready.profile)
+          throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,error)
         else throw error
     }
   }
 
-  private def observe(lane: Lane,attempt: Attempt,error: Throwable): Observation =
+  private def observe(lane: Lane,attempt: Attempt,error: Throwable): Observed =
     try lane.observe(attempt.key,attempt.number) catch {
       case NonFatal(read) => if(read ne error) error.addSuppressed(read); throw error
     }

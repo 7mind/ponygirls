@@ -8,9 +8,8 @@ private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUI
   def read[A](work: PiecesFill.Entrance => A): A = archive.committed {
     val units=archive.publicationSearchUnits
     units.observePublicationJoined { (pieces,journal) =>
-      // MemoryPublicationPieces reads the ordered list of chunks, and its Row assigns the slot as ranking ordinal.
       work(PiecesFill.Entrance(archive.piecesFillPublication(session),archive.publicationPieces,pieces,units.publicationProfile,
-        journal.history,archive.piecesFillRegisteredSpace,_ => true,p => archive.piecesFillMetadata(session,p.revision)))
+        archive.piecesFillCatalog,journal.history,p => archive.piecesFillMetadata(session,p.revision)))
     }
   }
 
@@ -25,9 +24,12 @@ private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUI
 
   def finish[A](work: PiecesFill.Scope => A): A = unit(work)
 
-  def observe(key: Key,attempt: Int): PiecesSwitch.Observation = archive.committed {
-    archive.publicationSearchUnits.observePublicationJoined { (pieces,journal) =>
-      PiecesSwitch.observation(key,attempt,journal,None,archive.piecesFillPublication(session).map(_.generation),pieces)
+  def observe(key: Key,attempt: Int): PiecesFill.Observed = archive.committed {
+    val units=archive.publicationSearchUnits
+    units.observePublicationJoined { (pieces,journal) =>
+      val published=archive.piecesFillPublication(session)
+      val witness=PiecesSwitch.observation(key,attempt,journal,None,published.map(_.generation),pieces)
+      PiecesFill.Observed(published,units.publicationProfile,witness)
     }
   }
 }

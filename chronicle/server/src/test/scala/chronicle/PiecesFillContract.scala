@@ -18,33 +18,50 @@ private[chronicle] object PiecesFillFixture {
   final class Hooks {
     var committed: () => Unit = () => ()
     var refuseLeaf=false
+    var loseInstall=false
+    var measureReads=false
     var observations=0
+    val readPages=scala.collection.mutable.ArrayBuffer.empty[(Int,Int)]
+
+    private def instrument[A](cls: Class[A],real: A)(handle: (String,Array[AnyRef],() => AnyRef) => AnyRef): A =
+      cls.cast(Proxy.newProxyInstance(cls.getClassLoader,Array(cls),(_,method,passed) => {
+        val args=Option(passed).getOrElse(Array.empty[AnyRef])
+        handle(method.getName,args,() => try method.invoke(real,args*) catch { case e: InvocationTargetException => throw e.getCause })
+      }))
+    private def measure[A](work: (PublicationPieces => PublicationPieces) => A): A = {
+      var pieces=0
+      var tags=0
+      def trace(real: PublicationPieces): PublicationPieces = if(!measureReads) real else instrument(classOf[PublicationPieces],real) { (name,args,run) =>
+        val out=run()
+        if(name=="pieces") pieces+=out.asInstanceOf[Vector[PublicationPieces.Piece]].size
+        if(name=="tags") tags+=out.asInstanceOf[PublicationPieces.TagPage].tags.size
+        out
+      }
+      try work(trace) finally if(measureReads) readPages+=((pieces,tags))
+    }
+    private def write[A](run: (PiecesFill.Scope => A) => A)(work: PiecesFill.Scope => A): A = {
+      val answer=measure(trace => run { scope =>
+        val index=if(!refuseLeaf && !loseInstall) scope.pieces.index else
+          instrument(classOf[RetrievalUnit],scope.pieces.index) { (name,_,execute) =>
+            if(name=="stagePart" && refuseLeaf) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+            val result=execute()
+            if(name=="installStage" && loseInstall)
+              throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("install answer lost before commit"))
+            result
+          }
+        work(scope.copy(pieces=scope.pieces.copy(reader=trace(scope.pieces.reader),index=index)))
+      })
+      committed()
+      answer
+    }
     def lane(real: PiecesFill.Lane): PiecesFill.Lane = new PiecesFill.Lane {
-      def read[A](work: PiecesFill.Entrance => A): A = real.read(work)
-      def observe(key: PiecesPreparationJournal.Key,attempt: Int): PiecesSwitch.Observation = {
+      def read[A](work: PiecesFill.Entrance => A): A = measure(trace => real.read(scope => work(scope.copy(reader=trace(scope.reader)))))
+      def observe(key: PiecesPreparationJournal.Key,attempt: Int): PiecesFill.Observed = {
         observations+=1
         real.observe(key,attempt)
       }
-      def unit[A](work: PiecesFill.Scope => A): A = {
-        val answer=real.unit { scope =>
-          if(!refuseLeaf) work(scope) else {
-            val cls=classOf[RetrievalUnit]
-            val index=cls.cast(Proxy.newProxyInstance(cls.getClassLoader,Array(cls),(_,method,args) => {
-              if(method.getName=="stagePart") throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
-              try method.invoke(scope.pieces.index,Option(args).getOrElse(Array.empty[AnyRef])*)
-              catch { case e: InvocationTargetException => throw e.getCause }
-            }))
-            work(scope.copy(pieces=scope.pieces.copy(index=index)))
-          }
-        }
-        committed()
-        answer
-      }
-      def finish[A](work: PiecesFill.Scope => A): A = {
-        val answer=real.finish(work)
-        committed()
-        answer
-      }
+      def unit[A](work: PiecesFill.Scope => A): A = write[A](real.unit[A])(work)
+      def finish[A](work: PiecesFill.Scope => A): A = write[A](real.finish[A])(work)
     }
   }
 }
@@ -139,6 +156,9 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
         assertEquals(actual.flatMap(_.chunks.map(_.text)),ordinary.flatMap(_.chunks.map(_.text)))
         assertEquals(actual.map(_.session.metadata),ordinary.map(_.session.metadata))
         assertEquals(search(f,"b",filled.session,mode,vector),Nil)
+        val broad=SearchQuery("firstwinner",mode,SearchFilter(None,None,None,None,Nil),10,0)
+        assert(f.shared.search(Owner,broad,SessionScope(Nil,Nil),vector,ReadBudget.unrestricted).hits.exists(_.session.id==filled.session))
+        assertEquals(f.shared.search("b",broad,SessionScope(Nil,Nil),vector,ReadBudget.unrestricted).hits,Nil)
       }
       assertEquals(unchanged(f,filled)(f.fill(filled.session,Limit)),AlreadyInstalled)
     }
@@ -233,7 +253,7 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val proceed=new CountDownLatch(1)
       val pool=Executors.newSingleThreadExecutor()
       val hooks=new PiecesFillFixture.Hooks
-      hooks.committed=() => if(ready.getCount!=0L) {
+      hooks.committed=() => if(ready.getCount!=0L && history(f,filled).lastOption.exists(_.state==State.Sealed)) {
         ready.countDown()
         assert(proceed.await(10,TimeUnit.SECONDS))
       }
@@ -259,6 +279,66 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       assertEquals(f.withFill(hooks)(f.fill(filled.session,Limit)),Installed)
       assertEquals(hooks.observations,1)
       assertEquals(unchanged(f,filled)(f.fill(filled.session,Limit)),AlreadyInstalled)
+    }
+  }
+
+  test("a lost install that rolled back is retryable, and leaves its seal untouched") {
+    fixture { f =>
+      val (filled,_)=legacy(f,config,1,OrdinaryVector)
+      val hooks=new PiecesFillFixture.Hooks
+      hooks.loseInstall=true
+      val failed=intercept[StorageFailure](f.withFill(hooks)(f.fill(filled.session,Limit)))
+      assertEquals(failed.failureClass,StorageFailureClass.ConflictWithWriter)
+      assertEquals(hooks.observations,1)
+      assertEquals(head(f,filled.session),None)
+      val sealedFill=history(f,filled).last
+      assertEquals(sealedFill.state,State.Sealed)
+      assertEquals(sealedFill.receipt,None)
+      assertEquals(f.fill(filled.session,Limit),Installed)
+      assertEquals(history(f,filled).last.copy(receipt=None),sealedFill)
+    }
+  }
+
+  test("a different count limit can replace an interrupted refusal before the receipt") {
+    fixture { f =>
+      val (filled,_)=legacy(f,config,1,OrdinaryVector)
+      val hooks=new PiecesFillFixture.Hooks
+      val stopped=new RuntimeException("stop between refusal and receipt")
+      hooks.committed=() => throw stopped
+      assert(intercept[RuntimeException](f.withFill(hooks)(f.fill(filled.session,0))) eq stopped)
+      val omitted=history(f,filled).last
+      assertEquals(omitted.reason,Some(Reason.Count))
+      assertEquals(omitted.receipt,None)
+      f.readWithFault(PiecesPreparationContract.ReaderFault.Absent) {
+        assertEquals(f.fill(filled.session,1),NotIndexed(Reason.Vector))
+        true
+      }
+      val after=history(f,filled)
+      assertEquals(after.head,omitted)
+      assertEquals(after.last.reason,Some(Reason.Vector))
+      assert(after.last.receipt.exists(_.isInstanceOf[Receipt.NotIndexed]))
+      assertEquals(head(f,filled.session),None)
+    }
+  }
+
+  test("a fill seeks and folds at most one bounded legacy page per unit") {
+    fixture { f =>
+      val count=PiecesPreparation.WorkingRows*2+17
+      val id=f.archive.ingest(Owner,request(count,None,0)).sessionId
+      val c=claim(f,config)
+      // Each piece has a separate generated tag, so both dimensions necessarily cross units.
+      assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,count+1,OrdinaryVector))))
+      val published=key(f,id)
+      val hooks=new PiecesFillFixture.Hooks
+      hooks.measureReads=true
+      assertEquals(f.withFill(hooks)(f.fill(id,Limit)),Installed)
+      val loads=hooks.readPages.toVector
+      val largest=loads.map((pieces,tags) => pieces+tags).max
+      println(s"PIECES FILL BOUNDED: ${getClass.getSimpleName} maxLegacyRows=$largest, maxPieces=${loads.map(_._1).max}, maxTags=${loads.map(_._2).max}")
+      assert(largest<=PiecesPreparation.WorkingRows)
+      assert(loads.map(_._1).sum>=count*2,"density/digest preflight and append must both have read the content")
+      assert(loads.map(_._2).sum>=count*2,"both tag passes must use the generated tags")
+      assertEquals(history(f,published).last.appended.next,count)
     }
   }
 
@@ -323,6 +403,17 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     }
   }
 
+  test("a retained same-space registry profile is held once no longer executable") {
+    val settings=config
+    fixture { f =>
+      val (published,_)=legacy(f,settings,1,OrdinaryVector)
+      val next=settings.copy(annotation=settings.annotation.copy(model="superseding-annotation"))
+      val (archive,_)=f.startTransitionProfile(next)
+      assertEquals(unchanged(f,published)(f.fillFrom(archive,published.session,Limit)),Held(Hold.EmbeddingSpace))
+      assertEquals(history(f,published),Vector.empty)
+    }
+  }
+
   test("a registered annotation profile in the same embedding space does not have to be the owner's target") {
     val settings=config
     val (catalog,earlier)=PiecesPreparationContract.alternateAnnotation(settings)
@@ -350,12 +441,41 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     }
   }
 
+  test("an owner rebuild and its replay preserve the jobless installed receipt") {
+    fixture { f =>
+      val (published,_)=legacy(f,config,1,OrdinaryVector)
+      assertEquals(f.fill(published.session,Limit),Installed)
+      val auth=f.transitionAuth
+      val (_,owner)=AccountFixtures.session(auth,Owner)
+      val preview=auth.previewOwnerReindex(owner)
+      val envelope=chronicle.api.ClientEnvelope(UUID.randomUUID(),chronicle.api.Operation.ApplyOwnerReindex(preview.targetProfile,preview.selectionHash,true))
+      unchanged(f,published) {
+        val rebuild=auth.mutate(owner,envelope)
+        assert(rebuild.isInstanceOf[chronicle.api.Result.OwnerReindexed])
+        assertEquals(auth.mutate(owner,envelope),rebuild)
+        assertEquals(f.fill(published.session,Limit),AlreadyInstalled)
+      }
+    }
+  }
+
+  test("an unexplained port conflict during ordinary preparation is still a fault") {
+    fixture { f =>
+      val id=f.archive.ingest(Owner,request(1,None,0)).sessionId
+      val c=claim(f,config)
+      val trace=new Trace(PiecesCarry.WorkingSlots)
+      trace.beforeDescription=() => throw RetrievalError("conflict","synthetic description conflict at the unchanged point")
+      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(c,rows(c,2,OrdinaryVector))))
+      assertEquals(error.failureClass,StorageFailureClass.Fault)
+      assertEquals(head(f,id),None)
+    }
+  }
+
   test("a job's retry, reclaim, renewal and failure do not own a fill's stage") {
     fixture { f =>
       val (filled,original)=legacy(f,config,1,OrdinaryVector)
       val hooks=new PiecesFillFixture.Hooks
       val interrupted=new RuntimeException("pause after seal")
-      hooks.committed=() => throw interrupted
+      hooks.committed=() => if(history(f,filled).lastOption.exists(_.state==State.Sealed)) throw interrupted
       assert(intercept[RuntimeException](f.withFill(hooks)(f.fill(filled.session,Limit))) eq interrupted)
       val sealedFill=history(f,filled).last
       assert(sealedFill.stage.nonEmpty && sealedFill.receipt.isEmpty)

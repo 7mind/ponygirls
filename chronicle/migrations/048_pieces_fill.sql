@@ -11,7 +11,10 @@ ALTER TABLE ch_pieces_preparation
   ADD CHECK (
     (binding_kind='claimed' AND job_id IS NOT NULL AND run_id IS NOT NULL AND fence IS NOT NULL AND staged_identity IS NOT NULL)
     OR (binding_kind='published-fill' AND job_id IS NULL AND run_id IS NULL AND fence IS NULL AND staged_identity IS NULL
-      AND legacy_head IS NOT NULL AND legacy_head=candidate AND carry_parent_pin IS NULL));
+      AND legacy_head IS NOT NULL AND legacy_head=candidate AND carry_parent_pin IS NULL
+      AND expected_version IS NULL AND expected_pin IS NULL AND expected_metadata IS NULL
+      AND (state<>'not-indexable' OR (reason<>'profile' AND (reason='piece')=(incarnation IS NOT NULL)))
+      AND detached_epoch IS NULL AND detached_version IS NULL AND detached_pin IS NULL));
 END IF;
 END;
 $$;

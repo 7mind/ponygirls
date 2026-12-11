@@ -148,6 +148,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
         def facts(plan: Plan): Facts = real.facts(plan)
         def pieces(plan: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece] = real.pieces(plan,first,limit,selection).map { p =>
           fault match {
+            case Some(ReaderFault.Absent) => p.copy(vector=VectorBits.Absent)
             case Some(ReaderFault.NonFinite) => p.copy(vector=VectorBits.Piece(Vector(java.lang.Float.floatToRawIntBits(Float.NaN),0,0)))
             case Some(ReaderFault.Oversized) => p.copy(value=p.value.copy(chunk=p.value.chunk.copy(text=WidePiece)))
             case Some(ReaderFault.OverCount) => throw new AssertionError("pieces read despite the count refusal")

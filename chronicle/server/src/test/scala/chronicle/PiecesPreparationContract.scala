@@ -20,7 +20,7 @@ private[chronicle] object PiecesPreparationContract {
       SessionScope(List(id),Nil),None,ReadBudget.unrestricted).hits.flatMap(hit => hit.chunks.map(chunk => (hit.session.view,chunk.id)))
   enum Step { case Begin, Pairs, Leaf, Seal, Record }
   enum SwitchStop { case Written, Committed }
-  enum ReaderFault { case NonFinite, OverCount, Oversized }
+  enum ReaderFault { case Absent, NonFinite, OverCount, Oversized }
   // The text is both a body and a segment; PostgreSQL's 8 MiB leaf cannot hold it alone.
   lazy val WidePiece: String = " "*(4*1024*1024)+"very wide piece"
   trait Fixture {

@@ -34,6 +34,8 @@ private[chronicle] object PublicationPieces {
   enum Target(val session: UUID) {
     case Candidate(claim: Claim) extends Target(claim.sessionId)
     case Published(source: UUID,generation: UUID) extends Target(source)
+    /** Seek logical slots only. Do not materialize the published lineage's origin ranges. */
+    case Fill(source: UUID,generation: UUID) extends Target(source)
   }
   def candidate(claim: Claim): Target.Candidate = Target.Candidate(claim)
   final case class Identity(generation: UUID,revision: Int,lineage: Option[SessionProjection.LineagePin])
@@ -81,6 +83,8 @@ private[chronicle] object PublicationPieces {
   }
   final case class TagPage(tags: Vector[String],next: Option[String])
   final case class Facts(largestPieceBytes: Long,absent: Int,nonFinite: Int,zero: Int)
+
+  final class NotDense extends RuntimeException(null,null,false,false)
 
   def stale(): Nothing = throw DomainError("stale-publication","the named publication state is no longer available")
   def current[A](value: Option[A]): A = value.getOrElse(stale())
