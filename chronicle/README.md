@@ -296,6 +296,12 @@ The server runs `lifecycle.start` before serving. Requests and the worker share 
 a restart. `Database` itself is a PostgreSQL resource, not a port. The serving graph reaches the memory store
 through the surfaces below.
 
+The in-memory archive defaults to keeping raw files and accepted part bytes as strings. A constructor-selected,
+not yet deployment-selectable placement instead keeps ordered manifests, extents and upload validation facts in
+memory and places the raw bytes in a supplied immutable byte store. It removes known private tails and purged
+objects only after claiming them; failed writes can leave unnamed bytes for later orphan recovery, not an inline
+unlink. The byte root belongs to that archive instance and must not be reused to recover its lost metadata.
+
 Snapshot ingest and upload commit on memory and PostgreSQL install the new revision's metadata in `chronicle-heads`
 in the same unit as the legacy revision, job and receipt. The head stores metadata values and folded head tags,
 not status, generated tags or messages. An indexing opt-out hides word matches, not fields of an admitted head.

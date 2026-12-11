@@ -627,6 +627,11 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
 }
 object MemoryStore {
+  def withPlacement(config: Config,form: SpaceForm,placement: chronicle.storage.memory.MemoryFilePlacement.Selection): (MemoryStore,DummyArchive) = {
+    val clock=new StoreClock(start)
+    val archive=new DummyArchive(config,IndexProfileCatalog.current(config),clock,form,placement)
+    (new MemoryStore(config,clock,archive),archive)
+  }
   /** Where an in-memory store's clock starts: an instant of its own, so that no case reads it as this process's time, and
     * one after every time the suites plant as a past one (since when a job waits), as PostgreSQL's clock is. */
   val start: Instant = Instant.parse("2030-01-01T00:00:00Z")
