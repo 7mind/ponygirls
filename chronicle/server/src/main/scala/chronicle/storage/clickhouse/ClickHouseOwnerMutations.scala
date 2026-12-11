@@ -17,7 +17,7 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
   def groups(user: String): GroupsResult = storage.reading(Sharing.list(_, user))
   def receipt(owner: String, request: UUID): Result = storage.reading(view =>
     MutationRow.get(view, owner, request).map(_.result).getOrElse(throw OwnerMutations.noReceipt))
-  def retryFailedPlan(owner: String): RetryFailedPlan = throw new NotBuilt("OwnerMutations.retryFailedPlan", "A5")
+  def retryFailedPlan(owner: String): RetryFailedPlan = storage.reading(OwnerRetries.plan(_, owner, catalog, storage.indexingPolicy))
   def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = throw new NotBuilt("OwnerMutations.massRetryPlan", "A5")
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = throw new NotBuilt("OwnerMutations.reindexPlan", "A5")
   def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = throw new NotBuilt("OwnerMutations.profileSwitchPlan", "A5")
@@ -25,13 +25,19 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
 
   private final class Owning(view: AccountWrites, unit: AccountUnit, owner: String) extends OwnerUnit {
     export unit.*
+    private var enclosingReceipt = Option.empty[(UUID, String, Option[UUID])]
+    private def receiptRow(request: UUID, digest: String, token: Option[UUID], result: Result): Row =
+      MutationRow.row(owner, request, StoredMutation(digest, OwnerMutations.kept(result), token))
+
     def receipted(request: UUID, digest: String, token: Option[UUID])(execute: => Result): Receipted = MutationRow.get(view, owner, request) match {
       case Some(prior) =>
         OwnerMutations.bound(prior.digest, digest)
         Receipted(prior.result, true, prior.token)
       case None =>
-        val response = execute
-        view.required(view.put(MutationRow.row(owner, request, StoredMutation(digest, OwnerMutations.kept(response), token))))
+        val enclosing = enclosingReceipt
+        enclosingReceipt = Some((request, digest, token))
+        val response = try execute finally enclosingReceipt = enclosing
+        view.required(view.put(receiptRow(request, digest, token, response)))
         Receipted(response, false, token)
     }
     def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = try view.attempt(step) catch {
@@ -58,7 +64,16 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
     def deleted(group: UUID): Unit = Sharing.delete(view, group)
     def retryJob(job: UUID): Unit = OwnerRetries.one(view, owner, job, catalog, storage.indexingPolicy)
     def retryFailed(request: UUID, profile: String, selectionHash: String, confirm: Boolean): RetryFailedResult =
-      throw new NotBuilt("OwnerUnit.retryFailed", "A5")
+      OwnerRetries.bulk(view, owner, request, profile, selectionHash, confirm, catalog, storage.indexingPolicy, {
+        // An arbitrary receipt callback need not return this operation's result. Only the RPC envelope fixes its shape.
+        enclosingReceipt match {
+          case None => OwnerRetries.Overhead.Direct
+          case Some((id, digest, token)) if request == id &&
+              digest == Wire.hash(Wire.canonical(Wire.encode(Operation.codecJson, Operation.ApplyRetryFailed(profile, selectionHash, confirm)))) =>
+            OwnerRetries.Overhead.Receipted(result => receiptRow(request, digest, token, Result.RetryFailed(result)))
+          case Some(_) => OwnerRetries.Overhead.Engine
+        }
+      })
     def massRetry(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): MassRetryResult = throw new NotBuilt("OwnerUnit.massRetry", "A5")
     def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = throw new NotBuilt("OwnerUnit.reindex", "A5")
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = throw new NotBuilt("OwnerUnit.profileSwitch", "A5")

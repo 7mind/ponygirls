@@ -1424,6 +1424,32 @@ engine's slot-token invariant (see “What remains believed” in `shared/clickh
 below the floor is refused rather than answered with a partial read. The engine's restart behavior is not a
 power-loss durability guarantee for mutations.
 
+**ClickHouse bulk retry (A5 handoff).** This supersedes the bulk-retry deferral immediately below, not the deferrals
+of mass retry, rebuild or profile switch. The preview joins owned job-index rows to the owner's live heads before
+counting; it streams the selected IDs and fences in key order into the owner/profile/indexing-epoch hash. Counts
+for the other populations are not hashed. Apply repeats the selection inside the joined owner mutation, checks
+the canonical jobs in bounded groups, and reuses the established digest-bound receipt: the account fence, jobs
+and receipt commit together. The global writer head fences a commit that would otherwise use a superseded snapshot.
+The WebSocket's existing retry of a definitively refused browser writer conflict is unchanged; neither the bearer
+path nor this operation automatically repeats an execution of uncertain outcome.
+
+For *N* jobs, a normal receipted apply has `4N + 3` row versions: job by ID, owner, and source, and its queue row,
+plus the account fence, receipt, and header. The measured size is 512 bytes for the header plus `Measure.of`
+for each of the other versions (512 bytes and UTF-8 field bytes per version, with 16 extra bytes per array item).
+The ordinary request preflights those actual versions before buffering the jobs. The engine is authoritative over
+the whole block and its row JSON lines. The 1,048,448-version cap would allow 262,111 jobs alone, but even the fixed
+row overhead would exceed the 268,402,943-byte cap there. Two owned samples of a three-job bearer apply with a
+multibyte failure code used 15 versions, 14,524 measured bytes and 11,615 HTTP body bytes, in 544–627 ms end to end
+(not including preview). On scaled engines the same work fit at 15 versions or 14,524 measured bytes and was
+refused whole with one fewer version or byte, respectively. These samples are not a throughput guarantee.
+
+Production allows 30 s to enter the engine queue, a 60 s unit window from the opening snapshot, and individual
+statement caps of 20 s on the server and 25 s on the client. A preview returns a single counts row and pages of
+up to 256 compact selections; apply also fetches up to 256 canonical jobs at a time, keeping each read within
+the engine's answer budget. Those pages share a snapshot, but the join scans the owner's jobs, including history,
+so reads or work can hit the deadline well before the byte cap. A read or deadline failure is not a partial plan
+or a stale-selection receipt. See `CONTRACT.md` for the whole-refusal result.
+
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
 `NotBuilt` (A5), and the one contract case that reaches them in a contract with a leg here, `ClaimRuleContract`'s,
