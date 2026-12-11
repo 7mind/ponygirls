@@ -280,20 +280,31 @@ object MeasurePieceBound {
       }
       // This owned database uses the minimum two-unit-duration horizons, not the production 10 min/1 h.
       phase("floor-wait")(_ => Thread.sleep((FloorDelay + 1.second).toMillis))
-      def physicalRows(): Vector[(String, Long)] = db.rows("SELECT name, total_rows FROM system.tables WHERE database = currentDatabase() " +
-        "AND startsWith(name, 'retrieval_manifest_') ORDER BY name").map(r => r.text("name") -> r.whole("total_rows"))
-      phase("physical-inventory") { p =>
-        val tables = p.step(engine.read(CollectionTables.in(_, index.namespace)).unsafeRunSync())
-        println(s"collector inventory: ${tables.map(_.name).mkString(",")}")
-        println(p.step(engine.collect(tables).unsafeRunSync()).line)
-        println(s"physical rows after current inventory: ${p.step(physicalRows())}")
+      val manifestTables = index.tables
+      def physicalRows(): List[(String, Long)] = manifestTables.map { table =>
+        table.name -> db.rows(s"SELECT count() AS n FROM ${table.name}").head.whole("n")
       }
+      phase("physical-inventory") { p =>
+        val inventory = p.step(engine.read(CollectionTables.in(_, index.namespace)).attempt.unsafeRunSync())
+        inventory match {
+          case Right(tables) =>
+            println(s"collector inventory: ${tables.map(_.name).mkString(",")}")
+            println(p.step(engine.collect(tables).unsafeRunSync()).line)
+          case Left(error: IllegalStateException) if error.getMessage == "collection requires a laid-out retrieval index" =>
+            println(s"collector inventory refused: ${error.getClass.getSimpleName}: ${error.getMessage}")
+          case Left(error) => throw error
+        }
+      }
+      // Only the disposable fixture supplies its Manifest tables explicitly. This is not the service inventory.
+      val before = phase("physical-before")(p => p.step(physicalRows()))
+      println(s"physical rows before explicit test inventory: $before")
       phase("physical-explicit") { p =>
-        val result = p.step(engine.collect(index.tables).unsafeRunSync())
+        val result = p.step(engine.collect(manifestTables).unsafeRunSync())
         println(result.line)
         val rows = p.step(physicalRows())
         println(s"physical rows after explicit test inventory: $rows")
-        require(result.unfinished.isEmpty && rows.forall(_._2 == 0), "physical pass left staged rows")
+        require(result.unfinished.isEmpty && result.ended.forall(_.exception.isEmpty) && rows.forall(_._2 == 0),
+          "physical pass left staged rows or failed to collect a table")
       }
     }
   }
