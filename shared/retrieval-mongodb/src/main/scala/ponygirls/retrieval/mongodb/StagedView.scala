@@ -441,15 +441,20 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
       val prepared = try {
         SourceAdmission.checkKey(offered.id); opaque(offered.version)
         offered.owners.foreach(SourceAdmission.checkKey); offered.admissionOwner.foreach(SourceAdmission.checkKey)
-        invalid(offered.chunks.size <= RetrievalUnit.MaxSourceChunks && offered.chunks.map(_.id).distinct.size == offered.chunks.size, "invalid manifest projection")
-        offered.chunks.foreach(valid)
-        Some(valid(desc))
+        val count = offered.chunks.size
+        invalid(count <= RetrievalUnit.MaxManifestPieces, "invalid manifest projection")
+        val ids = scala.collection.mutable.HashSet.empty[String]
+        offered.chunks.foreach { c =>
+          invalid(ids.add(c.id), "invalid manifest projection")
+          valid(c)
+        }
+        Some(valid(desc) -> count)
       } catch { case e: RetrievalError if e.code == "invalid" => None }
-      !prepared.exists { supplied =>
+      !prepared.exists { (supplied, count) =>
         read.row(keys.head(offered.id)).exists { current =>
           val identity = current.nested("identity")
           rootHead(current).pin.version == offered.version && owners(current) == offered.owners &&
-            identity.textOption("admissionOwner") == offered.admissionOwner && identity.int("count") == offered.chunks.size &&
+            identity.textOption("admissionOwner") == offered.admissionOwner && identity.int("count") == count &&
             (binding(current) == ManifestMode.WordsOnly || index.profile.exists(compatible(current, _))) &&
             header(current.nested("header")) == desc.copy(attributes = Vector.empty) && pairs(current, read, None).sameElements(supplied.iterator) && {
               var same = true

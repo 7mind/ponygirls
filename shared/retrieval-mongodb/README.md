@@ -503,7 +503,8 @@ unsigned UTF-8 order and independently digests actual pinned pieces and validate
 Encoded traversal sorts the namespace's head range for each bounded seek; the BSON budget measures replies, not the
 server work of those sorts.
 
-Staged resource bounds (in addition to the logical maximum of 100,000 pieces per version):
+Staged resource bounds (in addition to `RetrievalUnit.MaxManifestPieces`, provisionally 1,000,000 pieces per
+version for ordinary staging and restore; Direct still checks `MaxSourceChunks`, 100,000):
 
 | Operation | Documents and `_id` entries | Counted new BSON and inputs |
 |---|---:|---|
@@ -543,6 +544,144 @@ a one-hit lexical search of the two-range head sent the same 25 aggregates and n
 layout binding, three for the head scan (including its empty tail), ten for ranges, origin headers and projected
 pieces, eight for delivery through the child's head and checked id. Each nonempty read measures BSON before
 fetching.
+
+### Whole-version count audit
+
+Paths in this table are under `src/main/scala/ponygirls/retrieval/mongodb/`. Bounds on source and chunk IDs,
+owners, dimensions, and per-unit document/byte counts are independent of the piece declaration. Seal shares
+one cursor across payload ranges and metadata pages.
+
+| Path | Dependency on the count |
+|---|---|
+| `StagedDocuments.scala:13–20,40–49,106–150` | BSON int32 counts, slots, progress and optional legacy ties; seek keys use 19-digit nonnegative numbers. The stage, version binding, head, restore proof identity and receipt store scalar counts/digests, not slot or range arrays. A restore checkpoint is a header field, not a list. |
+| `StagedWrites.scala:155–238,289–359` | Begin and restore validate the same declaration before authority/proof, then write bounded headers only. A fresh append widens `first + count` before checking it against the declaration, writes at most one leaf's payload, and keeps only that leaf in memory. Replay reads only the original leaf. |
+| `StagedWrites.scala:382–459` | Carry widens the parent end, leaf end, and origin offset check; the child end has already passed the widened append check. It seeks at most 33 ranges to admit 32, hashes 32,768 slots at most (1,024 for restore) and keeps only bounded summaries and current cursor batches. Per-origin refcounts count references across versions, not pieces; an increment that would overflow int32 is refused. |
+| `StagedWrites.scala:465–549` | Seal advances an int32 *step* cursor, not a slot cursor. Each range and each metadata page consumes one step against the same `Int.MaxValue` ceiling. One range has at most 1,024 payloads and checked IDs, and the digest chain retains one count and digest. At a million fresh pieces in 977 packed leaves, a live version has `2 × 1,000,000 + 2 × 977` payload/checked-ID/origin/range documents, plus bounded headers. One-piece leaves instead give up to a million range steps. |
+| `StagedWrites.scala:624–685,708–797` | Install/restore switch and purge reserve seven writes independent of count; purge detaches without enumerating versions. The long checkpoint advances on each collector step: one range (bulk-delete at most 1,024 origin slots when its last reference goes), a batch of at most 1,024 checked IDs subject to its byte bound, or metadata/discovery. A fully packed fresh million needs at least 1,954 range/ID steps before metadata/discovery; overlapping versions share carried payload, not their checked IDs. |
+| `StagedView.scala:210–255,471–539` | Readback and export widen the caller's end before entering the walker; the walker only narrows admitted slot ends and walks 128 ranges or 128 origin slots per batch. A call returns at most 1,024 rows, with 64 MiB total measured BSON for inventory, 16 MiB for export (or a smaller configured bound). Export reconstructs and proves one identity per call; readback recomputes from actual payload. Full-page traversal of a packed million needs 977 calls in separate units. |
+| `StagedView.scala:436–469`; `RetrievalViews.scala:262` | Manifest `outstanding` validates to 1,000,000, keeping the caller's full input and a temporary exact-ID set; invalid projections, including over-count, are still mismatches, not exceptions. If the installed header agrees it scans actual chunk fields, with the cumulative meter; it can refuse a comparison below the declaration ceiling. Direct validation is unchanged. |
+| `StagedView.scala:134–162,257–264,341–434,548–564`; `RetrievalRanking.scala:76–178` | Word, exact/hybrid rank and membership can scan every piece of one source, even with one returned hit or witness. Only semantic/hybrid keep a source-sized distance array (8 MB for a million slots); other pieces are handled in batches and ranking retains bounded cuts. Point visibility seeks checked ID then one origin slot; values/facets and metadata inventory visit roots/pair pages only. The 64 MiB meter and runtime deadlines are not raised. |
+
+The combined seal limit is **2,147,483,647 steps**; an empty version with no metadata still takes one step.
+For example, `StagedWrites.scala:562,602–614` admits 2,147,383,647 distinct, ordered pairs in singleton pages.
+With 100,000 one-piece ranges the combined count just fits; with 100,001 it does not. The next advancing seal
+step at `Int.MaxValue` refuses `unavailable/capacity-exceeded` without writing (`StagedWrites.scala:524–545`),
+even if that individual step fits the unit's document and byte limits.
+
+### Million-piece measurement
+
+The adapter kept **1,000,000 pieces per version** with no layout change on the lane's owned one-member MongoDB
+8.3.17 (1 GiB cache). This is a staged storage bound for versions whose range and metadata pages fit the combined
+seal-step ceiling, **not** a promise that a broad query can read that version.
+The workload uses one source, unique fixed-width IDs and three binary32 coordinates per piece, with nonzero
+vector norms. The whole version has 977 leaves; its child carries 999,424 slots in 31 slices and appends 576 fresh ones. The restore writes all pieces again and uses explicit held ordinals. Each readback
+checks every actual slot, ID and piece digest, and recombines the version digest. Held export also checks every
+ordinal and component bit. No collector runs during the three installs.
+
+Reproduce from the repository root:
+
+```bash
+nix develop .#chronicle --command bash shared/retrieval-mongodb/scripts/measure-manifest-bound.sh
+# Membership did not saturate the 100,000-piece 768d sample; run its boundary sweep separately.
+nix develop .#chronicle --command bash shared/retrieval-mongodb/scripts/measure-manifest-bound.sh members-768
+```
+
+Wall time includes local preparation/checking within the phase, not fixture setup or the caller's separate
+calculation of the offered digest. Longest is a single store unit; load is the host's one-minute load at the
+start/end of each phase. Requests are owned-server command deltas (including
+cursor continuations, runtime transaction commands and BSON accounting probes). Write bytes are uncompressed
+adapter BSON for inserted/replaced documents, including guards, excluding deletes, wire framing and storage
+write amplification. Peak is sampled allocated `dbpath` bytes, including indexes, journal and oplog; it is not
+just the active version's size. Timings are indicative, not a latency or disk-reclamation guarantee.
+
+| 3d phase | Units / requests | Wall / longest (s) | New BSON (bytes) | Sampled peak (bytes) | Load (1m) |
+|---|---:|---:|---:|---:|---:|
+| whole begin | 3 / 35 | 0.096 / 0.032 | 3,271 | 210,423,808 | 143.19/143.19 |
+| whole append | 977 / 13,678 | 55.585 / 0.278 | 305,550,499 | 348,127,232 | 143.19/95.93 |
+| whole seal | 978 / 17,597 | 49.035 / 0.186 | 137,256,730 | 424,943,616 | 95.93/100.99 |
+| whole switch | 1 / 17 | 0.060 / 0.010 | 1,650 | 424,943,616 | 100.99/100.99 |
+| whole manifestPieces all | 977 / 35,160 | 37.685 / 0.108 | 0 | 424,943,616 | 100.99/90.36 |
+| carry begin | 3 / 38 | 0.030 / 0.011 | 5,071 | 427,175,936 | 83.97/83.97 |
+| carry append | 32 / 5,327 | 25.271 / 1.921 | 673,920 | 436,879,360 | 83.97/99.90 |
+| carry seal | 978 / 17,599 | 52.309 / 0.145 | 137,473,067 | 618,594,304 | 99.90/90.19 |
+| carry switch | 1 / 28 | 0.012 / 0.009 | 3,281 | 618,594,304 | 90.19/90.19 |
+| carry manifestPieces all | 977 / 35,161 | 38.459 / 0.043 | 0 | 620,765,184 | 90.19/80.15 |
+| restore begin | 3 / 35 | 0.038 / 0.012 | 4,987 | 516,165,632 | 76.76/76.76 |
+| restore append | 977 / 13,678 | 58.423 / 0.241 | 325,268,594 | 617,078,784 | 76.76/86.27 |
+| restore seal | 978 / 17,597 | 55.123 / 0.147 | 137,975,560 | 664,793,088 | 86.27/97.40 |
+| restore switch | 1 / 28 | 0.015 / 0.013 | 4,630 | 664,793,088 | 97.40/97.40 |
+| restore manifestPieces all | 977 / 35,160 | 50.946 / 0.070 | 0 | 665,636,864 | 97.40/104.92 |
+| restore publishedVectors all | 977 / 39,068 | 16.242 / 0.047 | 0 | 667,521,024 | 104.92/102.78 |
+| purge | 1 / 12 | 0.010 / 0.009 | 248 | 667,529,216 | 96.13/96.13 |
+| collect | 5,880 / 75,417 | 129.627 / 0.164 | 376,321 | 866,942,976 | 96.13/84.32 |
+
+Collection reclaimed 1,955 origins in 5,879 advancing steps and one terminal probe; the staged collection retained
+only the detached lifetime fence and the collection checkpoint. The owned database and its data directory were
+removed by the fixture.
+
+#### 768-dimensional BSON sample
+
+The 100,000-piece sample uses deterministic non-repetitive 1,300-byte bodies and independently generated binary32
+components. Each piece supplies the same short explicit lexical segment (`cobalt`), so the lexical scan's input
+shape is controlled separately from body and vector bytes.
+
+| 768d phase | Units / requests | Wall / longest (s) | New BSON (bytes) | Sampled peak (bytes) | Load (1m) |
+|---|---:|---:|---:|---:|---:|
+| begin | 3 / 35 | 0.035 / 0.023 | 3,271 | 867,041,280 | 85.18/85.18 |
+| append | 98 / 1,372 | 21.328 / 0.440 | 467,355,526 | 2,093,019,136 | 85.18/88.53 |
+| seal | 99 / 1,775 | 12.404 / 0.162 | 13,727,215 | 2,115,256,320 | 88.53/85.29 |
+| switch | 1 / 17 | 0.023 / 0.010 | 1,650 | 2,115,256,320 | 85.29/85.29 |
+
+At the same packed density, `begin + switch + (append + seal) × (1,000,000 / 100,000)` projects
+481,087,662 measured bytes to about 4,810,832,331 bytes (4.48 GiB) of new BSON. Binary32 components alone are
+`1,000,000 × 768 × 4` bytes (2.86 GiB). This is an extrapolation for the whole write path, not a measured
+768d million or a disk estimate; byte limits can change packing and retained versions affect disk use.
+
+#### Reads and first refusals
+
+`capacity` means `unavailable/capacity-exceeded`; no partial answer. Each cell gives wall seconds and start/end
+one-minute load in parentheses. The ranks are exact semantic and hybrid T3 `Completed` with a chunk window, a
+one-row page, and the production leg size. The membership clause is over heads. The accepted word/rank pages and
+membership witness name `old-0000000`.
+
+| Read | Actual installed million, 3d | Actual installed 100,000, 768d |
+|---|---|---|
+| word search | capacity, 0.621 (102.78/102.78) | capacity, 0.443 (85.29/83.26) |
+| exact rank | capacity, 8.607 (102.78/132.98) | capacity, 1.270 (83.26/83.26) |
+| hybrid rank | capacity, 8.487 (132.98/142.11) | capacity, 0.741 (83.26/83.26) |
+| members | capacity, 6.009 (142.11/153.91) | one witness at slot 0, 1.068 (83.26/83.26) |
+| values | one `cobalt` value, count 1, 0.031 (153.91/153.91) | one `cobalt` value, count 1, 0.009 (83.26/83.26) |
+| facets | one `cobalt` bucket, count 1, 0.017 (153.91/153.91) | one `cobalt` bucket, count 1, 0.008 (83.26/83.26) |
+| manifestPieces / 1024 | 1,024 pieces, 0.047 (153.91/153.91) | 1,024 pieces, 0.118 (83.26/83.26) |
+| publishedVectors / 1024 | 1,024 vectors, 0.023 (153.91/153.91) | 1,024 vectors, 0.038 (83.26/83.26) |
+| manifestPieces / 1025 | capacity, 0.001 (153.91/153.91) | capacity, 0.001 (83.26/83.26) |
+| publishedVectors / 1025 | capacity, 0.000 (153.91/153.91) | capacity, 0.000 (83.26/83.26) |
+
+To find scan boundaries, the benchmark changes only the test head's scalar count between reads and clips the
+walk to prefixes of the same installed range/piece data; it restores that header afterward. The full installs,
+digest checks and export above do not use synthetic headers. The piece count immediately below each reported
+first refusal answered successfully. Limits are exact for these fixtures, not universal piece-count gates. A
+different ID length, posting shape, projection, tie encoding, or scope changes the bytes.
+
+| Scan | 3d first refusal (seconds; load) | 768d first refusal (seconds; load) |
+|---|---:|---:|
+| word search | 32,769 (0.499; 153.91/153.91) | 32,769 (0.434; 83.26/83.26) |
+| exact rank | 265,951 (6.698; 183.86/186.12) | 20,377 (2.100; 85.15/85.15) |
+| hybrid rank | 239,387 (4.509; 101.82/98.64) | 20,205 (1.013; 83.50/82.18) |
+| members | 415,100 (3.324; 96.13/96.13) | 470,387 (8.516; 98.46/96.70) |
+
+The 768d membership sweep used a separate installed 600,000-piece version of the same shape. That full scan
+refused in 8.611 s at load 99.27/97.65; peak allocated data during its setup was 6,808,338,432 bytes. Membership
+projects no vectors. The 3d fixture's explicit legacy ordinal is present in its per-piece projection, unlike
+in the dense 768d fixture; the membership boundary difference is not a vector-dimension cost.
+
+Word search hits the 32,768 ordinary candidate limit; the other broad scans hit the shared 64 MiB total-read
+budget first in these runs, not a whole-version BSON document limit. At 768d the components alone predict a
+refusal no later than `floor(64 MiB / (768 × 4)) + 1 = 21,846`; BSON overhead and the separate chunk-identity scan
+reduce the measured exact rank boundary to 20,377. Hybrid also reads lexical analysis, and refuses earlier.
+Values/facets have no piece-count-dependent cut. Both maintenance reads refused at 1,025 **per page**, not per
+version; larger piece/ID payloads can additionally hit the byte bound at a smaller page. Smaller pages do not
+make a full semantic scan fit: it uses the one cumulative meter, not a budget per leaf.
 
 ### Carried versus whole at 80,096 pieces
 

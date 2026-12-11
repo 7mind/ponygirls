@@ -178,7 +178,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     SourceAdmission.checkKey(spec.source); opaque(spec.version); opaque(spec.authority.build); spec.authority.claim.foreach(opaque)
     spec.owners.foreach(SourceAdmission.checkKey); spec.admissionOwner.foreach(SourceAdmission.checkKey)
     spec.expected.foreach(valid); spec.parent.foreach(valid); spec.replaces.foreach(token); token(spec.description)
-    invalid(spec.chunkCount >= 0 && spec.chunkCount <= RetrievalUnit.MaxSourceChunks, "invalid manifest chunk count")
+    invalid(spec.chunkCount >= 0 && spec.chunkCount <= RetrievalUnit.MaxManifestPieces, "invalid manifest chunk count")
     validDigest(spec.contentDigest)
     live(spec.source, spec.incarnation)
     executable(spec.rule, spec.mode, restore.nonEmpty)
