@@ -1360,7 +1360,11 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       users.keys.foreach(owner => targets.getOrElseUpdate(owner,OwnerTarget(declaration.profiles.preferred.profile,0)))
       retarget(declaration.profiles.preferred.profile)
       started=true
-      ArchiveLifecycle.startFillLine(filled.size)
+      val line=ArchiveLifecycle.startFillLine(filled.size)
+      val enabled=users.iterator.collect { case (id,user) if user.enabled => id }.toSet
+      val edges=owned.members.iterator.map((group,user) => ponygirls.retrieval.AdmissionEdge(user,group.toString)).toSet
+      searchUnits(catalog.preferred).reconcileAdmission(enabled,edges)
+      line
     }
     report(line)
   }

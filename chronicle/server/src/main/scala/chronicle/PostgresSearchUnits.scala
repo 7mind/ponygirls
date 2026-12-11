@@ -2,7 +2,7 @@ package chronicle
 
 import java.sql.Connection
 import ponygirls.auth.{IndexingPolicy,IndexingService}
-import ponygirls.retrieval.{RetrievalReads,RetrievalUnit}
+import ponygirls.retrieval.{AdmissionEdge,RetrievalReads,RetrievalUnit}
 import ponygirls.retrieval.postgres.{ManifestNamespace,PostgresRetrieval}
 
 private[chronicle] final class PostgresSearchUnits(db: Database,indexing: IndexingPolicy,afterMutation: (String,String) => Unit) extends SearchUnits {
@@ -60,6 +60,16 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
       val answer=work(c,pending)
       pending.flush(views())
       answer
+    }
+  }
+
+  /** Last action in the start's first transaction, after installation of the directory. */
+  private[chronicle] def reconcileAdmission(c: Connection): Unit = AccountAdmission.boundary {
+    jointOn(c) { (_,views,_) =>
+      val enabled=Sql.rows(c,"SELECT id FROM ch_users WHERE enabled")(_.getString(1)).toSet
+      val edges=Sql.rows(c,"SELECT user_id,group_id::text FROM ch_members")(r => AdmissionEdge(r.getString(1),r.getString(2))).toSet
+      val (pieces,heads)=views()
+      AccountAdmission.reconcile(enabled,edges,pieces,heads)
     }
   }
 

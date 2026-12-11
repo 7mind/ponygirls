@@ -2,7 +2,7 @@ package chronicle.storage.memory
 
 import chronicle.*
 import java.time.Clock
-import ponygirls.retrieval.{MemoryRetrieval,RetrievalReads,RetrievalUnit}
+import ponygirls.retrieval.{AdmissionEdge,MemoryRetrieval,RetrievalReads,RetrievalUnit}
 
 private[chronicle] final class MemorySearchUnits private[memory] (archive: MemoryArchive,profile: IndexProfile,clock: Clock,
     state: MemorySearchUnits.State,afterMutation: (String,String) => Unit) extends SearchUnits {
@@ -68,6 +68,14 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
     val answer=work(pending)
     pending.flush(views(joint,scope))
     answer
+  }
+
+  /** The start owns the archive lock and both undo scopes; committing the retrieval root is its last effect. */
+  private[memory] def reconcileAdmission(enabled: Set[String],edges: Set[AdmissionEdge]): Unit = AccountAdmission.boundary {
+    scopedRows { (joint,scope) =>
+      val (pieces,heads)=views(joint,scope)
+      AccountAdmission.reconcile(enabled,edges,pieces,heads)
+    }
   }
 
   private type ScopedJoint = (Joint,SearchUnitsViews.Scope)

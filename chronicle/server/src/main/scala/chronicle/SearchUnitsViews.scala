@@ -44,6 +44,8 @@ private[chronicle] object SearchUnitsViews {
 
   private class Reading(view: => RetrievalReads) extends RetrievalReads {
     override def layout: RetrievalLayout = view.layout
+    override def admissionAccounts(after: Option[String],limit: Int): AdmissionPage[String] = view.admissionAccounts(after,limit)
+    override def admissionMemberships(after: Option[AdmissionEdge],limit: Int): AdmissionPage[AdmissionEdge] = view.admissionMemberships(after,limit)
     override def incarnation(id: String): Incarnation = view.incarnation(id)
     override def manifestHead(id: String): Option[ManifestHead] = view.manifestHead(id)
     override def stageStatus(token: StageToken): StageStatus = view.stageStatus(token)
