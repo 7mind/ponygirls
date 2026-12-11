@@ -10,12 +10,16 @@
 # The suites run in groups, side by side: one owned server and one forked test JVM a group, the suites of a group one
 # after the other on its server. CHRONICLE_CLICKHOUSE_TEST_GROUPS is the number of groups (1: the serial lane); without
 # it there are as many as processors (NIX_BUILD_CORES, else nproc), at most max_groups. The number is taken only as
-# decimal digits and from 1 to 64: a group is a server and a JVM (about 1.3 GiB), the default is at most 6, and two
+# decimal digits and from 1 to 64: a group is a server and a JVM (about 1.3 GiB), the default is at most 16, and two
 # digits keep every later arithmetic on it far from an overflow. Anything else is refused (status 2) before the lane's
 # lock is taken and before the earlier reports are moved. Which suites share a group is
 # sbt's, and so is the one group that runs while no other does, before the others or after them: the group of the suite
 # with a case that comes near its bound beside them (chronicleClickHouseSerialSuites in build.sbt, with what was
 # measured). The servers of the groups that have ended stay, idle, until the lane ends.
+# Every run of the fixture gets lane_seconds as its bound on a command, in place of the fixture's default of an hour:
+# the bound is the guard against a lane that never ends, and the suites alone come near an hour once the account legs
+# run (11 December, host load 100 to 150, six groups: 8,843 s of suites beside the serial one, 2,506 s in the fullest
+# of the five side-by-side groups, then the serial suite's 958 to 1,283 s). Groups are filled by name, not by time.
 #
 # A server is one run of the fixture (nix/tests/with-owned-clickhouse.py): it starts the server, gives it to one command
 # and removes it when that command has ended, after it has stopped whatever the command left running. This script
@@ -83,7 +87,8 @@ usage='Usage: chronicle/scripts/test-clickhouse.sh [--docker]'
 owner=()
 if (( $# == 1 )) && [[ $1 == --docker ]]; then owner=(--docker); elif (( $# != 0 )); then echo "$usage" >&2; exit 2; fi
 if (( ${#owner[@]} == 0 )); then : "${CLICKHOUSE_BIN:?use the pinned shell (nix develop .#chronicle), or pass --docker}"; fi
-max_groups=6
+max_groups=16
+lane_seconds=7200
 if [[ -v CHRONICLE_CLICKHOUSE_TEST_GROUPS ]]; then
   groups=$CHRONICLE_CLICKHOUSE_TEST_GROUPS
 else
@@ -188,10 +193,10 @@ end_by() {
 start_run() {
   if [[ -n $signalled ]]; then trap - EXIT; exit 0; fi
   if (( $1 == 0 )); then
-    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" 0 "$groups" \
+    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "--child-timeout-seconds=$lane_seconds" "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" 0 "$groups" \
       bash scripts/backend-sbt.sh 'chronicleServer/ClickHouseSuites/testFull' >&"$log" 2>&1 {log}>&- {hold}>&- {held}<&-
   else
-    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" "$1" "$groups" \
+    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "--child-timeout-seconds=$lane_seconds" "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" "$1" "$groups" \
       <&"$held" >&"$log" 2>&1 {log}>&- {hold}>&- {held}<&- {lane}>&-
   fi
 }
