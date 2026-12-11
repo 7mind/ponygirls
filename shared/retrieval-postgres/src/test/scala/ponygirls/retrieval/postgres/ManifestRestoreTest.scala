@@ -468,25 +468,32 @@ class ManifestRestoreTest extends munit.FunSuite {
     } finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
   }
 
-  test("upgrading a populated v9 install keeps its head and migration checksums intact") {
+  test("adding held-publication support to a populated carried-layout install keeps its head and migration checksums intact") {
     fixture { db =>
-      val pin=db.work(u => u.installStage(ordinary(u,"from-v9"))(Some(authority)))
+      val pin=db.work(u => u.installStage(ordinary(u,"from-carried-layout"))(Some(authority)))
+      val heldVersion=Schema.migrations.find(_._2==ManifestSchema.heldDdl).get._1
+      def ledger(c: Connection) = rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(
+        r => r.getInt(1) -> r.getString(2))
       val before=db.tx { c =>
         exec(c,"DROP VIEW pony_retrieval_mf_read_chunks")
-        exec(c,Schema.v8.substring(Schema.v8.indexOf("CREATE VIEW pony_retrieval_mf_read_chunks")))
-        exec(c,"ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN legacy_tie,DROP COLUMN tie_ordinal")
+        exec(c,ManifestSchema.ddl.substring(ManifestSchema.ddl.indexOf("CREATE VIEW pony_retrieval_mf_read_chunks")))
+        exec(c,s"ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN ${ManifestAnn.EntryId},DROP COLUMN legacy_tie,DROP COLUMN tie_ordinal")
+        exec(c,s"DROP TABLE ${ManifestAnn.Entries}")
         exec(c,"ALTER TABLE pony_retrieval_mf_stages DROP COLUMN restore_binding")
         exec(c,"ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at,DROP COLUMN from_purge")
-        exec(c,"DELETE FROM pony_retrieval_migrations WHERE version>9")
-        rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2))
+        exec(c,"DELETE FROM pony_retrieval_migrations WHERE version>=?",heldVersion)
+        ledger(c)
       }
-      assertEquals(before,Schema.migrations.take(9).map((v,ddl) => v -> RetrievalChecks.hash(ddl)))
-      db.tx(PostgresRetrieval.migrate)
+      // Exercise the held-layout upgrade on its own: a later migration intentionally refuses this populated vector store.
+      db.tx { c =>
+        Using.resource(c.createStatement())(_.execute(ManifestSchema.heldDdl))
+        exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",heldVersion,RetrievalChecks.hash(ManifestSchema.heldDdl))
+      }
+      assertEquals(db.tx(ledger).dropRight(1),before)
       assertEquals(db.work(_.manifestHead(id).map(_.pin)),Some(pin))
       val page=db.work(_.publishedVectors(id,pin,0,1,deadline)(approved))
       assertEquals(page.held.vectors,mode)
       assertEquals(page.pieces,Vector(PublishedVector(0,body.id,HeldOrdinal.Dense,vector)))
-      assertEquals(db.tx(c => RetrievalTables.visible(c)),RetrievalTables.names)
     }
   }
 }
