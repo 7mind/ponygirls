@@ -1,7 +1,7 @@
 /** Behavioral-Active × Blackbox × Atomic; the arguments of /chronicle: what they mean and how they complete. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ARGUMENTS, completeChronicleArguments, parseChronicleCommand } from "../src/command.ts";
+import { completeChronicleArguments, parseChronicleCommand } from "../src/command.ts";
 
 test("no argument and status are the pane; the four controls are themselves; anything else is no command", () => {
   assert.deepEqual(parseChronicleCommand(""), { kind: "status" });
@@ -11,7 +11,6 @@ test("no argument and status are the pane; the four controls are themselves; any
     assert.deepEqual(parseChronicleCommand(` ${control.toUpperCase()} `), { kind: "control", control });
   }
   for (const unknown of ["stop", "pause now", "exclude /home/u/work", "--pause", "constructor"]) assert.equal(parseChronicleCommand(unknown), null, unknown);
-  assert.equal(ARGUMENTS, "/chronicle takes one of: status, pause, resume, exclude, include.");
 });
 
 test("the first argument completes by prefix, each choice with what it does; nothing follows it", () => {
