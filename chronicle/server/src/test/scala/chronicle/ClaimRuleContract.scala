@@ -176,6 +176,28 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(inLane(s,lane0).map(claim => (claim.jobId,claim.facts.map(_.step))),Some((sizedSmall,Some(ClaimStep.Preferred))),"sized whatever the count")
     assertEquals(inLane(s,lane0),None)
   }}
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.UnchangedEpochCohort)("MR.R14: the jobs that an owner's mass retry queues, the renewed one and the re-queued one alike, are bulk work that waits from the apply's one time: in the waiting order the bulk lane takes one of them before a fresh job, a fresh lane takes the fresh job before the other, though that one waits longer, and takes it once no fresh job waits") { withStore { s =>
+    val failed=List(UnmatchedDecision.code,"model-http").map { code =>
+      val job=s.archive.ingest("a",Fixtures.snapshot()).jobId
+      s.plant(job)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(code)))
+      job
+    }
+    val earliest=s.now
+    val applied=s.massRetry("a")
+    assertEquals((applied.counts.renewed,applied.counts.requeued),(1L,1L))
+    val rows=failed.map(s.queueRow)
+    assertEquals((rows.map(_.state),rows.map(_.bulk),rows.map(_.waitingSince).distinct.size),(List.fill(2)(JobState.Queued),List.fill(2)(Option(true)),1))
+    val since=rows.head.waitingSince.getOrElse(fail("the queued jobs wait since no time"))
+    assert(!since.isBefore(earliest) && !since.isAfter(s.now),s"the jobs wait from the apply's time: $since")
+    // A fresh job that began to wait a minute after them.
+    val fresh=s.archive.ingest("b",Fixtures.snapshot()).jobId
+    s.plant(fresh)(_.copy(waitingSince=Some(since.plusSeconds(60)),bulk=Some(false)))
+    val first=inLane(s,bulkLane).map(_.jobId)
+    assert(first.exists(failed.contains),s"the bulk lane takes bulk work first: $first")
+    assertEquals(inLane(s,freshLane).map(_.jobId),Some(fresh),"a fresh lane takes the fresh job before the bulk one that waits longer")
+    assertEquals(inLane(s,freshLane).map(_.jobId).toSet++first.toSet,failed.toSet,"with no fresh job left, a fresh lane takes the bulk one")
+    assertEquals(List(bulkLane,freshLane).map(inLane(s,_)),List(None,None))
+  }}
   on(StorePart.Content,StorePart.Jobs)("a claim's supersession is a unit of its own: it stays when the store refuses the claim's take, which ends no job lease-exhausted and takes none") { withStore { s =>
     val a=s.archive; val request=Fixtures.snapshot()
     val older=a.ingest("a",request).jobId

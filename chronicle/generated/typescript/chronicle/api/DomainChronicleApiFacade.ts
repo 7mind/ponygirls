@@ -64,6 +64,9 @@ import { JobState, JobState_JsonCodec } from './JobState.js';
 import { ListedToken, ListedToken_JsonCodec } from './ListedToken.js';
 import { LoginRequest, LoginRequest_JsonCodec } from './LoginRequest.js';
 import { LoginResponse, LoginResponse_JsonCodec } from './LoginResponse.js';
+import { MassRetryCounts, MassRetryCounts_JsonCodec } from './MassRetryCounts.js';
+import { MassRetryPlan, MassRetryPlan_JsonCodec } from './MassRetryPlan.js';
+import { MassRetryResult, MassRetryResult_JsonCodec } from './MassRetryResult.js';
 import { McpTestCatalog, McpTestCatalog_JsonCodec } from './McpTestCatalog.js';
 import { McpTestEvent, McpTestEvent_JsonCodec } from './McpTestEvent.js';
 import { McpTestItem, McpTestItem_JsonCodec } from './McpTestItem.js';
@@ -196,6 +199,9 @@ class DomainChronicleApiV1_9_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ListedToken_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ListedToken_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(LoginRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => LoginRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(LoginResponse_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => LoginResponse_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(MassRetryCounts_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => MassRetryCounts_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(MassRetryPlan_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => MassRetryPlan_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(MassRetryResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => MassRetryResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(McpTestCatalog_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => McpTestCatalog_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(McpTestEvent_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => McpTestEvent_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(McpTestItem_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => McpTestItem_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -341,6 +347,9 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#ListedToken": ['1.9.0'],
         "chronicle.api/:#LoginRequest": ['1.9.0'],
         "chronicle.api/:#LoginResponse": ['1.9.0'],
+        "chronicle.api/:#MassRetryCounts": ['1.9.0'],
+        "chronicle.api/:#MassRetryPlan": ['1.9.0'],
+        "chronicle.api/:#MassRetryResult": ['1.9.0'],
         "chronicle.api/:#McpTestCatalog": ['1.9.0'],
         "chronicle.api/:#McpTestEvent": ['1.9.0'],
         "chronicle.api/:#McpTestItem": ['1.9.0'],
@@ -430,6 +439,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Operation]#ActivityClaimOrderJobs": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#ActivityClaimOrderSummary": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#ActivityJobs": ['1.9.0'],
+        "chronicle.api/[chronicle.api/:#Operation]#ApplyMassRetry": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#ApplyOwnerReindex": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#ApplyRetryFailed": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#Archive": ['1.9.0'],
@@ -460,6 +470,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Operation]#ModelUsage": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#Ping": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#Pong": ['1.9.0'],
+        "chronicle.api/[chronicle.api/:#Operation]#PreviewMassRetry": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#PreviewOwnerReindex": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#PreviewRetryFailed": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#Purge": ['1.9.0'],
@@ -490,6 +501,8 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Result]#Groups": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#Hello": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#LocatedMessage": ['1.9.0'],
+        "chronicle.api/[chronicle.api/:#Result]#MassRetried": ['1.9.0'],
+        "chronicle.api/[chronicle.api/:#Result]#MassRetryPreview": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#McpTestRun": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#McpTestTools": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Result]#MessageContext": ['1.9.0'],
@@ -577,6 +590,9 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#ListedToken": { '1.9.0': 'identical' },
         "chronicle.api/:#LoginRequest": { '1.9.0': 'identical' },
         "chronicle.api/:#LoginResponse": { '1.9.0': 'identical' },
+        "chronicle.api/:#MassRetryCounts": { '1.9.0': 'identical' },
+        "chronicle.api/:#MassRetryPlan": { '1.9.0': 'identical' },
+        "chronicle.api/:#MassRetryResult": { '1.9.0': 'identical' },
         "chronicle.api/:#McpTestCatalog": { '1.9.0': 'identical' },
         "chronicle.api/:#McpTestEvent": { '1.9.0': 'identical' },
         "chronicle.api/:#McpTestItem": { '1.9.0': 'identical' },
@@ -666,6 +682,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Operation]#ActivityClaimOrderJobs": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#ActivityClaimOrderSummary": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#ActivityJobs": { '1.9.0': 'identical' },
+        "chronicle.api/[chronicle.api/:#Operation]#ApplyMassRetry": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#ApplyOwnerReindex": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#ApplyRetryFailed": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#Archive": { '1.9.0': 'identical' },
@@ -696,6 +713,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Operation]#ModelUsage": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#Ping": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#Pong": { '1.9.0': 'identical' },
+        "chronicle.api/[chronicle.api/:#Operation]#PreviewMassRetry": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#PreviewOwnerReindex": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#PreviewRetryFailed": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#Purge": { '1.9.0': 'identical' },
@@ -726,6 +744,8 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Result]#Groups": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#Hello": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#LocatedMessage": { '1.9.0': 'identical' },
+        "chronicle.api/[chronicle.api/:#Result]#MassRetried": { '1.9.0': 'identical' },
+        "chronicle.api/[chronicle.api/:#Result]#MassRetryPreview": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#McpTestRun": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#McpTestTools": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Result]#MessageContext": { '1.9.0': 'identical' },

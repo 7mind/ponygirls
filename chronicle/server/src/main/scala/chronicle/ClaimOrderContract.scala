@@ -7,7 +7,7 @@ import java.util.UUID
   * fe4f69f7 (owner, then source id, the large-job permit taken per iteration); `Waiting` orders candidates by
   * `ch_jobs.waiting_since` within the lanes of their class (`bulkLanes` lanes prefer bulk work, lane 0 runs sized jobs).
   * Whatever the mode, every write path maintains `waiting_since` and `bulk` (Jobs.successorOrder, Jobs.retry,
-  * RetryFailedJobs, ReindexCohort): switching the mode never needs a reseed. */
+  * RetryFailedJobs, MassRetry, ReindexCohort): switching the mode never needs a reseed. */
 enum ClaimOrderMode {
   case SourceId
   case Waiting(bulkLanes: Int)

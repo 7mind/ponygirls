@@ -397,8 +397,8 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
   def collect(staged: List[StagedTable], guard: PassGuard): IO[Collected] = collectPass(staged, Some(guard))
 
   /** A service calls this after taking its lease and before serving. True when one look at the server's
-    * list shows no unfinished collection delete across `control` and all supplied staged tables. The wait
-    * has one [[CollectionLimits.deleteWait]] cutoff and ends failed deletes, not other mutations. It requires
+    * list shows no unfinished collection delete and confirms visibility of `control` and all supplied staged
+    * tables. The wait has one [[CollectionLimits.deleteWait]] cutoff and ends failed deletes, not other mutations. It requires
     * `SELECT ON system.mutations` and visibility (`SHOW TABLES`) of every target; missing privileges fail
     * with [[CollectionNotPermitted]]. The service must not serve if this returns false or fails, and must
     * refuse older binaries that do not settle by its own layout number.

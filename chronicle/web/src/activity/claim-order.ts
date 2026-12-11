@@ -38,7 +38,7 @@ export const NOT_RECORDED_NOTE = 'class not recorded: the job finished before th
 export interface ClassLabel { readonly text: string; readonly title: string; readonly chip: string }
 const CLASS_LABELS: Readonly<Record<JobClass, ClassLabel>> = {
   fresh: { text: 'fresh', title: 'fresh: uploads and individual retries', chip: 'chip chip-info' },
-  bulk: { text: 'bulk', title: 'bulk: retry-all and rebuild', chip: 'chip' },
+  bulk: { text: 'bulk', title: 'bulk: retry-all, mass retry and rebuild', chip: 'chip' },
   unclassified: { text: 'unclassified', title: `unclassified: ${UNCLASSIFIED_NOTE}`, chip: 'chip chip-outline' },
 };
 export function classLabel(row: JobRow): ClassLabel {

@@ -2,7 +2,7 @@ package chronicle.storage.memory
 
 import chronicle.*
 
-import chronicle.api.{GroupsResult,ReindexStatusResult,Result,RetryFailedPlan,RetryFailedResult}
+import chronicle.api.{GroupsResult,MassRetryPlan,MassRetryResult,ReindexStatusResult,Result,RetryFailedPlan,RetryFailedResult}
 import java.nio.file.Files
 import java.time.Clock
 import java.util.UUID
@@ -207,6 +207,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def deleted(group: UUID): Unit = owned.delete(group)
     def retryJob(job: UUID): Unit = { live(); archive.retryJob(owner,job) }
     def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = { live(); archive.retryFailed(owner,request,targetProfile,selectionHash,confirm) }
+    def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult = { live(); archive.massRetry(owner,request,targetProfile,selectionHash,confirm) }
     def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = { live(); archive.reindex(owner,request,targetProfile,selectionHash,confirm) }
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = { live(); archive.profileSwitch(owner,request) }
     def purge(source: UUID): Boolean = { live(); archive.purge(owner,source) }
@@ -229,6 +230,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   def groups(user: String): GroupsResult = reading(archive.owned.listed(user))
   def receipt(owner: String,request: UUID): Result = reading(archive.owned.receipt(owner,request).fold(throw OwnerMutations.noReceipt)(_.answered))
   def retryFailedPlan(owner: String): RetryFailedPlan = reading(archive.retryFailedPlan(owner))
+  def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = judging(judged)(archive.massRetryPlan(owner))
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = judging(judged)(archive.reindexPlan(owner))
   def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = judging(judged)(archive.profileSwitchPlan(owner))
   def reindexStatus(owner: String,request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = judging(judged)(archive.reindexStatus(owner,request))
@@ -302,6 +304,8 @@ object MemoryAccountUnits {
     def retryJob(owner: String,job: UUID): Unit
     def retryFailedPlan(owner: String): RetryFailedPlan
     def retryFailed(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
+    def massRetryPlan(owner: String): MassRetryPlan
+    def massRetry(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult
     def reindexPlan(owner: String): OwnerReindexPreview
     def reindex(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome
     def reindexStatus(owner: String,request: UUID): ReindexStatusResult

@@ -315,11 +315,15 @@ while the guard held removes nothing in a rewrite whose condition is evaluated a
 rewrite that already evaluated its condition ends as it began. The guard alone is not a handoff barrier.
 A successor calls `settleDeletes(staged)` after taking the lease and before serving. It waits for the server's
 list to show no unfinished `ALTER TABLE … DELETE WHERE` on `control` or any supplied staged table in one
-look, with a single `deleteWait` cutoff for the whole wait. A look at or after the cutoff still answers `true`
-if there is no unfinished delete, and `false` if one remains after handling failed deletes. It ignores other
-mutations. It refuses a user without `SELECT ON system.mutations` or visibility (`SHOW TABLES`) of any target
-with `CollectionNotPermitted`, naming the missing privileges. Observing a delete does not require `ALTER DELETE`;
-ending a failed one does. Together, a successful settle has waited for earlier registered deletes, and the guard
+look, with a single `deleteWait` cutoff for the whole wait. The same query checks target visibility at every
+look; a hidden target is refused immediately with `CollectionNotPermitted`, naming its `SHOW TABLES` privilege.
+A user without `SELECT ON system.mutations` when the settle begins is refused the same way. Known limit: if that
+privilege is withdrawn while a settle is waiting, the settle fails with the store's `unavailable` failure and does
+not name the privilege; it does not answer `true` either way. The wait ends observed failed deletes individually,
+by table and mutation id, one a look, and ignores other mutations. A look at or after the cutoff still answers
+`true` if no unfinished delete remains. Known limit: such a look ends at most one failed delete and answers
+`false` if any other delete is still unfinished, a failed one included; the next settle ends those. Observing a delete does not require `ALTER DELETE`; ending a
+failed one does. Together, a successful settle has waited for earlier registered deletes, and the guard
 makes a delete of the previous holder registered after the settle inert. A calling service must never reuse holder
 names, must not serve if the settle fails or returns `false`, and must refuse older binaries that do not settle by
 its service layout number. An older engine's pass carries no guard. Guard identifiers are not secrets: ClickHouse
