@@ -16,19 +16,27 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
   def read[A](work: (AccountReading,RetrievalReads,RetrievalReads) => A): A =
     readJoined((_,account,pieces,heads) => work(account,pieces,heads))
   private[chronicle] def readJoined[A](work: (MemoryArchive,AccountReading,RetrievalReads,RetrievalReads) => A): A =
-    readJoinedWithHistory(() => ())((archive,account,pieces,heads,_) => work(archive,account,pieces,heads))
+    readJoinedUsing(this,() => ()) { (selected,account,joint,scope) =>
+      work(archive,account,scope.reads(joint.view(selected.pieces)),scope.reads(joint.view(selected.heads)))
+    }
 
-  private[memory] def readJoinedWithHistory[A](beforeFence: () => Unit)(work: (MemoryArchive,AccountReading,RetrievalReads,RetrievalReads,
-      PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A = {
+  private[memory] def readManifestJoined[A](beforeFence: () => Unit)(work: (MemoryArchive,RetrievalReads,
+      PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A =
+    readJoinedUsing(archive.publicationSearchUnits,beforeFence) { (selected,_,joint,scope) =>
+      val journal=new MemoryPiecesPreparation(joint,state.preparation)
+      work(archive,scope.reads(joint.view(selected.pieces)),journal.history)
+    }
+
+  private def readJoinedUsing[A](selected: => MemorySearchUnits,beforeFence: () => Unit)
+      (work: (MemorySearchUnits,AccountReading,Joint,SearchUnitsViews.Scope) => A): A = {
     val (answer,observed)=archive.committed {
       archive.accounts.read { account =>
         val observed=archive.searchIndexingEpoch
+        // The archive's deployment can change at start; pick its pieces handle under the same lock as standing.
+        val handle=selected
         val answer=rows.unit { joint =>
           refresh(joint)
-          SearchUnitsViews.scoped { scope =>
-            val journal=new MemoryPiecesPreparation(joint,state.preparation)
-            work(archive,scope.readAccount(account),scope.reads(joint.view(pieces)),scope.reads(joint.view(heads)),journal.history)
-          }
+          SearchUnitsViews.scoped(scope => work(handle,scope.readAccount(account),joint,scope))
         }
         (answer,observed)
       }

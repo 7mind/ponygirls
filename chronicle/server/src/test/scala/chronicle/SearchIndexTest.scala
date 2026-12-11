@@ -53,15 +53,14 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   private def binary(values: List[String]): List[String] = values.sortWith((a,b) => java.util.Arrays.compareUnsigned(a.getBytes(UTF_8),b.getBytes(UTF_8))<0)
   private def tagged(tags: List[String]): IngestRequest = { val original=Fixtures.snapshot(); original.copy(metadata=original.metadata.copy(tags=tags)) }
   private def claim(s: Store,owner: String): Claim = s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
-  private def stored(s: Store,owner: String,request: IngestRequest,tags: List[List[String]],historical: Boolean=false): IngestReceipt = {
-    val groups=tags.flatMap(values => if(values.isEmpty) List(Nil) else values.grouped(ProblemPassages.maximumTags).toList)
-    val pieces=groups.map(ManifestSearchAdapter.Piece("synthetic tag source",_,ProblemPublicationFixtures.vector))
-    synthetic(s,owner,request,pieces,historical)
+  private def stored(s: Store,owner: String,request: IngestRequest,tags: List[List[String]]): IngestReceipt = {
+    val pieces=tags.map(ManifestSearchAdapter.Piece("synthetic tag source",_,ProblemPublicationFixtures.vector))
+    synthetic(s,owner,request,pieces)
   }
   private def storedPieces(s: Store,owner: String,count: Int,vector: Int => List[Double]): UUID =
-    synthetic(s,owner,Fixtures.snapshot(),List.tabulate(count)(i => ManifestSearchAdapter.Piece("synthetic piece",Nil,vector(i))),false).sessionId
-  private def synthetic(s: Store,owner: String,request: IngestRequest,pieces: List[ManifestSearchAdapter.Piece],historical: Boolean): IngestReceipt = manifest match {
-    case Some(leg) => leg.publish(s.underlying,owner,request,pieces,historical)
+    synthetic(s,owner,Fixtures.snapshot(),List.tabulate(count)(i => ManifestSearchAdapter.Piece("synthetic piece",Nil,vector(i)))).sessionId
+  private def synthetic(s: Store,owner: String,request: IngestRequest,pieces: List[ManifestSearchAdapter.Piece]): IngestReceipt = manifest match {
+    case Some(leg) => leg.publish(s.underlying,owner,request,pieces)
     case None =>
       val receipt=s.archive.ingest(owner,request)
       s.storePublication(claim(s,owner),pieces.map(p => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,p.text,"synthetic",p.tags,Nil,0.0),p.vector)))
@@ -516,11 +515,21 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   on(searched++List(StorePart.Accounts)*)("a read fails unavailable when an owner's indexing is switched while it runs, and answers when a choice switches nothing") { withStore { s =>
     published(s,"a",List("needle"),List(east),_.copy(tags=List("tag")))
     var change=Option.empty[() => Unit]
-    def commitChoice(): Unit = { change.foreach(_()); change=None }
-    val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit =
-      if(!adapter.refusesNestedSearchWrite) commitChoice()
+    var queued=Option.empty[Arrival[Unit]]
+    val budget=ReadBudget.admitted(new ReadAdmission {
+      def consume(bytes: Long): Unit = {
+        change.foreach { write =>
+          if(adapter.refusesNestedSearchWrite) queued=Some(s.arriving(write())) else write()
+        }
+        change=None
+      }
     })
-    val index=if(adapter.refusesNestedSearchWrite) manifest.get.preferenceDuring(s.underlying,() => commitChoice()) else s.search
+    def awaitChoice(): Unit = {
+      assert(queued.nonEmpty,"the admitted read must queue its writer before leaving the snapshot")
+      queued.foreach(_.outcome)
+      queued=None
+    }
+    val index=if(adapter.refusesNestedSearchWrite) manifest.get.preferenceDuring(s.underlying,() => awaitChoice()) else s.search
     val reads: List[(String,() => Any)]=List(
       "search" -> (() => index.search("a",lexical(""),None,budget)),
       "facets" -> (() => index.facets("a",none,budget)),
@@ -673,7 +682,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   on(searched*)("tag catalog: full public tag positions including long normalized values are traversable without a byte cap") { withStore { s =>
     val long="\\u0000"*128
     val values=List(long,"😀"*128,"z"*2048,"zz")
-    stored(s,"a",tagged(Nil),List(values),historical=true)
+    stored(s,"a",tagged(Nil),List(values))
     val search=s.search; val expected=binary(values)
     expected.foreach(value => assertEquals(search.tags("a",tagQuery("",Some(value),100)),expected.dropWhile(_!=value).drop(1).map(Facet(_,1))))
     assertEquals(search.tags("a",tagQuery("z"*2048,None,1)),List(Facet("z"*2048,1)))
@@ -682,7 +691,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
 
   on(searched*)("tag catalog: legacy generated tags longer than the query bound remain exact reusable public positions") { withStore { s =>
     val firstTag="a"*2049; val secondTag="a"*4096
-    stored(s,"a",tagged(Nil),List(List(firstTag,secondTag,"z")),historical=true)
+    stored(s,"a",tagged(Nil),List(List(firstTag,secondTag,"z")))
     val search=s.search
     val first=search.tags("a",tagQuery("",None,1))
     assertEquals(first,List(Facet(firstTag,1)))
@@ -1087,6 +1096,52 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     import scala.concurrent.duration.*
     import ManifestSearchAdapter.Piece
 
+    if(leg eq ManifestSearchAdapter.Memory) test("an existing reader follows a same-width embedding-space start") { withStore { s =>
+      val (id,_)=published(s,"a",List("old needle"),List(east))
+      val index=s.search
+      val modes=List(SearchMode.Semantic,SearchMode.Hybrid)
+      def semantic(mode: SearchMode): SearchResult = index.search("a",SearchQuery("",mode,none,10,0),Some(east))
+      modes.foreach(mode => assertEquals(ids(semantic(mode)),List(id)))
+      val next=s.config.copy(embedding=s.config.embedding.copy(revision="same-width-new-space"))
+      val process=new Store(s.under(next))
+      val waiting=claim(process,"a")
+      assertEquals(waiting.sessionId,id)
+      process.archive.fail(waiting,"annotation-decision-unmatched",IndexingStage.Annotation)
+      assertEquals(index.embeddingProgress("a"),EmbeddingProgress(0,0,1))
+      assertEquals(ids(index.search("a",lexical("old"),None)),List(id))
+      modes.foreach(mode => assertEquals(semantic(mode).total,0))
+      val request=Fixtures.snapshot().copy(source=s.headSnapshot("a",id).source,expectedRevision=1)
+      process.archive.ingest("a",ManifestSearchAdapter.namedPieces(request,List("new needle")))
+      val taken=claim(process,"a")
+      assert(process.archive.publish(taken,ManifestSearchAdapter.chunks(taken,List(Piece("new needle",Nil,east)))))
+      modes.foreach(mode => assertEquals(semantic(mode).hits.map(h => (h.session.view.revision,h.chunks.head.text)),List((2,"new needle"))))
+    }}
+
+    if(!adapter.searchIndexMapsProfileIdAsPolicy) test("a change of annotation profile alone retains both semantic windows") { withStore { s =>
+      val (id,_)=published(s,"a",List("needle"),List(east))
+      val next=s.config.copy(annotation=s.config.annotation.copy(model="same-space-new-annotation"))
+      val process=new Store(s.under(next))
+      assertEquals(process.search.embeddingProgress("a"),EmbeddingProgress(1,0,0))
+      List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+        val result=process.search.search("a",SearchQuery("",mode,none,10,0),Some(east))
+        assertEquals((ids(result),result.total),(List(id),1))
+      }
+    }}
+
+    test("a reader key that cannot name an account sees the ordinary empty corpus and charges") { withStore { s =>
+      published(s,"a",List("needle"),List(east),_.copy(tags=List("tag")))
+      def effects(read: ReadBudget => Any): (Any,List[Long]) = {
+        val charges=ListBuffer.empty[Long]
+        (read(recording(charges)),charges.toList)
+      }
+      assertEquals(effects(s.search.search("",lexical("needle"),None,_)),effects(s.search.search("missing",lexical("needle"),None,_)))
+      assertEquals(effects(s.search.facets("",none,_)),effects(s.search.facets("missing",none,_)))
+      assertEquals(effects(s.search.tags("",tagQuery("",None,10),_)),effects(s.search.tags("missing",tagQuery("",None,10),_)))
+      val invalid=none.copy(tags=List(""))
+      assertEquals(intercept[DomainError](s.search.facets("",invalid)).code,"invalid")
+      assertEquals(intercept[DomainError](s.search.search("",meaning(invalid),Some(east))).code,"unauthorized")
+    }}
+
     test("a replacement leaves the ranked publication whole, and only the next read sees the new pin") { withStore { s =>
       val initial="running through the old garden"
       val updated="waiting at the new station"
@@ -1147,12 +1202,36 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     test("an expired index deadline refuses the page") { withStore { s =>
       val (id,_)=published(s,"a",List("needle"),List(east))
       assertEquals(ids(s.search.search("a",lexical("needle"),None)),List(id))
-      val deadline=1.nano
-      val short=leg.index(s.underlying,deadline)
-      val began=System.nanoTime()
-      val error=intercept[DomainError](short.search("a",lexical("needle"),None))
+      val expired=leg.index(s.underlying,1.nano)
+      assertEquals(intercept[DomainError](expired.search("a",lexical("needle"),None)).code,"unavailable")
+
+      // Admission runs inside a timed index call. With the same deadline, a prompt charge answers;
+      // one held until the interval elapses must have reached admission and then refuse delivery.
+      val deadline=1.second
+      val index=leg.index(s.underlying,deadline)
+      val query=tagQuery("",None,10)
+      val prompt=recording(ListBuffer.empty)
+      val expected=index.tags("a",query)
+      assert(expected.nonEmpty)
+      assertEquals(index.tags("a",query,prompt),expected)
+      var entered=Option.empty[Long]
+      val held=ReadBudget.admitted(new ReadAdmission {
+        def consume(bytes: Long): Unit = {
+          val before=System.nanoTime()
+          entered=Some(before)
+          var left=deadline.toNanos-(System.nanoTime()-before)
+          while(left>0L) {
+            java.util.concurrent.locks.LockSupport.parkNanos(left)
+            left=deadline.toNanos-(System.nanoTime()-before)
+          }
+        }
+      })
+      val (error,ended)=try {
+        index.tags("a",query,held)
+        fail("an expired selection returned its values")
+      } catch { case e: DomainError => (e,System.nanoTime()) }
       assertEquals(error.code,"unavailable")
-      assert(System.nanoTime()-began>=deadline.toNanos)
+      assert(entered.exists(before => ended-before>=deadline.toNanos),"refused before the charged selection's deadline")
     }}
 
     test("a refused admission fetches neither descriptions and chunks nor facet values") { withStore { s =>

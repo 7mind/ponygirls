@@ -66,7 +66,8 @@ import ponygirls.retrieval.postgres.{CandidateSql,PostgresCandidatePolicy}
   *    (the lexical query language), every score and, where a text matches very many pieces, which of a session's
   *    matching pieces its score is taken from and whether Hybrid's lexical part adds pieces of its own (PostgreSQL:
   *    [[LexicalRanking]]), and so which piece represents a session, where a hit stands and which sessions a Hybrid
-  *    window holds beside its nearest pieces.
+  *    window holds beside its nearest pieces. The pieces-index implementation uses the shared retrieval word rule
+  *    (words, quoted phrases, `or`, `-word`, English stemming and stop words) and the shared index's scores.
   *    Two backends may answer one text with different sessions in a different order; what follows holds for each of
   *    them. No value of this port carries a backend's ranking from one read to the next: a page of [[search]] is an
   *    offset into the order of the backend that answers, in the state of that read, and means nothing to another

@@ -16,7 +16,7 @@ private[chronicle] class MemoryManifestSearch(storage: MemoryStorage,within: Fin
   protected def fetched(selection: String): Unit = ()
 
   protected def joined[A](budget: ReadBudget)(work: Snapshot => A): A =
-    storage.searchUnits.readJoinedWithHistory(() => beforeFence())((archive,_,pieces,_,history) => work(new Reading(archive,pieces,history,budget)))
+    storage.searchUnits.readManifestJoined(() => beforeFence())((archive,pieces,history) => work(new Reading(archive,pieces,history,budget)))
 
   private final class Reading(archive: MemoryArchive,val pieces: RetrievalReads,history: Key => Vector[Attempt],budget: ReadBudget)
       extends Snapshot {

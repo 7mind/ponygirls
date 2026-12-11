@@ -2,6 +2,7 @@ package chronicle
 
 import chronicle.api.*
 import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Clock
 import java.util.UUID
 import ponygirls.retrieval.*
@@ -23,11 +24,17 @@ private[chronicle] abstract class ManifestSearch(within: FiniteDuration,clock: C
       case None => throw DomainError("projection","search index could not confirm its projection")
     }
   }
-  private def scope(state: Snapshot,reader: String,filter: SearchFilter,asked: SessionScope): RetrievalScope = {
+  // An impossible account key is an empty corpus, not an invalid request to this door.
+  private def readerKey(reader: String): Boolean = reader.nonEmpty && !reader.contains('\u0000') &&
+    RetrievalChecks.idWithinBound(reader) && UTF_8.newEncoder().canEncode(reader)
+
+  private def scope(state: Snapshot,reader: String,filter: SearchFilter,asked: SessionScope): Option[RetrievalScope] = {
     SessionScopePolicy.validate(asked)
     val filters=SessionProjection.publishedFilters(filter)
-    val among=SessionProjection.among(asked,if(asked.isEmpty) Set.empty else state.resolve(reader,asked))
-    RetrievalScope(SourceAdmission.Reader(reader),filters,false,EpochSeconds.fromInstant(clock.instant()),among)
+    Option.when(readerKey(reader)) {
+      val among=SessionProjection.among(asked,if(asked.isEmpty) Set.empty else state.resolve(reader,asked))
+      RetrievalScope(SourceAdmission.Reader(reader),filters,false,EpochSeconds.fromInstant(clock.instant()),among)
+    }
   }
   private def valuesBudget(budget: ReadBudget): ValuesBudget = budget match {
     case ReadBudget.Unrestricted => ValuesBudget.Unrestricted
@@ -41,7 +48,10 @@ private[chronicle] abstract class ManifestSearch(within: FiniteDuration,clock: C
         case SearchMode.Semantic => RetrievalMode.Semantic
         case SearchMode.Hybrid => RetrievalMode.Hybrid
       }
-      val stored=Option.when(mode!=RetrievalMode.Lexical)(state.semantic(reader))
+      val stored=Option.when(mode!=RetrievalMode.Lexical) {
+        Check(readerKey(reader),"unauthorized","owner disabled")
+        state.semantic(reader)
+      }
       val in=scope(state,reader,q.filter,asked)
       val wanted=stored.map { (form,dimensions) =>
         val values=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
@@ -51,9 +61,11 @@ private[chronicle] abstract class ManifestSearch(within: FiniteDuration,clock: C
         }
       }
       val words=Option.when(mode!=RetrievalMode.Semantic)(LexicalRule.compileWeb(q.query))
-      val request=RankRequest(in,mode,words,Vector.empty,HybridReach.Embedded,WordCandidates.BoundedPieces,
-        SemanticWindow.Chunks,RankRequest.SemanticScan.Completed,SourceOrder.Utf8,1,RankPage.Page(q.offset,q.limit),ReadDeadline.Within(within))
-      val ranked=state.index(_.rank(request,wanted))
+      val ranked=in.fold(Ranked(Nil,0L,CountScope.ExactMatches,None,None)) { selected =>
+        val request=RankRequest(selected,mode,words,Vector.empty,HybridReach.Embedded,WordCandidates.BoundedPieces,
+          SemanticWindow.Chunks,RankRequest.SemanticScan.Completed,SourceOrder.Utf8,1,RankPage.Page(q.offset,q.limit),ReadDeadline.Within(within))
+        state.index(_.rank(request,wanted))
+      }
       val total=TagSearchPolicy.count(ranked.total)
       val refs=ranked.refs.map { ref =>
         val session=uuid(ref.source)
@@ -73,22 +85,26 @@ private[chronicle] abstract class ManifestSearch(within: FiniteDuration,clock: C
 
   def embeddingProgress(reader: String): EmbeddingProgress = read(ReadBudget.unrestricted)(_.progress(reader))
   def facets(reader: String,f: SearchFilter,asked: SessionScope,budget: ReadBudget): FacetsResult = read(budget) { state =>
-    state.requireCurrent(reader)
+    if(readerKey(reader)) state.requireCurrent(reader)
     val in=scope(state,reader,f,asked)
     import SessionProjection.Keys.*
     val fields=Vector(publishedProject,publishedBranch,publishedTag).zipWithIndex.map((key,kind) => FacetField(kind,key.key,SearchPolicy.facetValuesPerField))
-    val rows=state.values(_.facets(FacetsQuery(in,ValueCorpus.Publications,fields,valuesBudget(budget))))
+    val rows=in.fold { budget.admit(0L); List.empty[FacetValueCount] } { selected =>
+      state.values(_.facets(FacetsQuery(selected,ValueCorpus.Publications,fields,valuesBudget(budget))))
+    }
     def values(kind: Int): List[Facet] = rows.collect { case row if row.kind==kind => Facet(row.value.value,TagSearchPolicy.count(row.count)) }
     FacetsResult(values(0),values(1),values(2))
   }
   def tags(reader: String,q: TagSearchQuery,budget: ReadBudget): List[Facet] = {
     TagSearchPolicy.validate(q); SearchPolicy.validate(q.filter); SessionScopePolicy.validate(q.scope)
     read(budget) { state =>
-      state.requireCurrent(reader)
+      if(readerKey(reader)) state.requireCurrent(reader)
       val in=scope(state,reader,q.filter,q.scope)
       val after=q.afterTag.map(raw => ValueCursor.ByValue(AttributeValue(raw)))
-      state.values(_.values(ValuesQuery(in,ValueCorpus.Publications,SessionProjection.Keys.publishedTag.key,ValueOrder.ByValue,
-        after,Some(q.query),q.limit,valuesBudget(budget)))).map(row => Facet(row.value.value,TagSearchPolicy.count(row.count)))
+      in.fold { budget.admit(0L); List.empty[Facet] } { selected =>
+        state.values(_.values(ValuesQuery(selected,ValueCorpus.Publications,SessionProjection.Keys.publishedTag.key,ValueOrder.ByValue,
+          after,Some(q.query),q.limit,valuesBudget(budget)))).map(row => Facet(row.value.value,TagSearchPolicy.count(row.count)))
+      }
     }
   }
 }

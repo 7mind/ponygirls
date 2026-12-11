@@ -11,6 +11,7 @@ import ponygirls.retrieval.*
 private[chronicle] abstract class ManifestSearchAdapter(base: StoreAdapter) extends StoreAdapter {
   import ManifestSearchAdapter.*
   override def detachesSearchIndexOnPurge: Boolean = false
+  override def searchIndexMapsProfileIdAsPolicy: Boolean = true
   def store(config: Config)(run: ContractStore => Unit): Unit = base.store(config)(run)
   def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = base.unstarted(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = base.activity(seed)(run)
@@ -22,13 +23,15 @@ private[chronicle] abstract class ManifestSearchAdapter(base: StoreAdapter) exte
   def preferenceDuring(s: ContractStore,change: () => Unit): SearchIndex = searchIndex(s)
   def publishWithLimit(s: ContractStore,taken: Claim,chunks: List[IndexedChunk],maximum: Int): Boolean
 
-  def publish(s: ContractStore,owner: String,original: IngestRequest,parts: List[Piece],historical: Boolean): IngestReceipt = {
+  def publish(s: ContractStore,owner: String,original: IngestRequest,parts: List[Piece]): IngestReceipt = {
     val request=namedPieces(original,parts.map(_.text))
     val receipt=s.archive.ingest(owner,request)
     val taken=s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
-    val kept=chunks(taken,parts.map(p => p.copy(tags=if(historical) p.tags.filter(legalTag) else p.tags)))
-    Check(s.archive.publish(taken,kept),"test","synthetic corpus did not publish")
-    if(historical) {
+    // Keep one piece per historical row. The publication writer only accepts modern annotations;
+    // restore any historical excess as raw attributes on the exact pin that this publication installed.
+    val legal=parts.map(p => p.copy(tags=p.tags.filter(legalTag).take(ProblemPassages.maximumTags)))
+    Check(s.archive.publish(taken,chunks(taken,legal)),"test","synthetic corpus did not publish")
+    if(legal!=parts) {
       val view=s.archive.session(owner,receipt.sessionId).view
       val publication=SessionProjection.Publication(view.generationId.get,view.revision,None,request.metadata,parts.flatMap(_.tags))
       units(s).write { (_,pieces,_) =>
