@@ -3,6 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.{StorageFailure, StorageFailureClass}
 import chronicle.storage.files.*
 import com.mongodb.client.model.Filters
+import java.security.MessageDigest
 import java.util.UUID
 import org.bson.BsonDocument
 import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, Query, ReadUnit, Stored, WriteUnit}
@@ -41,12 +42,46 @@ private[mongodb] object MongoExtentRows {
   final case class Epoch(file: FileKey, end: Long, published: Boolean, retired: Boolean)
   final case class Segment(file: FileKey, start: Long, end: Long, tail: UUID)
   final case class Held(id: ObjectId, source: UUID, tail: UUID, start: Long, length: Long, sha256: Sha256,
-      generation: WriterGeneration, state: ObjectState, claim: Option[UUID]) {
+      proof: Array[Byte], generation: WriterGeneration, state: ObjectState, claim: Option[UUID]) {
     def end: Long = checkedEnd(start, length)
     def extent: FileExtent = FileExtent(start, length, id, 0L)
   }
 
   def invalid(detail: String): Nothing = throw ByteFailure.Invalid(detail)
+
+  // Snapshot readers can outlive an erase. Authenticating the blocks that contain their window avoids both
+  // trusting a newly installed file under the old ID and rereading/hashing the entire old object for a late seek.
+  val ProofBlockBytes = 1024 * 1024
+  private def proofBytes(length: Long): Int = {
+    if (length <= 0 || length > ImmutableBytes.MaxObjectBytes) invalid("invalid extent object length")
+    (((length - 1) / ProofBlockBytes + 1) * Sha256.Size).toInt
+  }
+  final class ObjectProof(length: Long) {
+    private val hashes = new Array[Byte](proofBytes(length))
+    private val digest = MessageDigest.getInstance("SHA-256")
+    private var consumed = 0L
+    private var nextHash = 0
+    def block(input: Array[Byte]): Array[Byte] = {
+      if (input.isEmpty || input.length > ImmutableBytes.MaxBlockBytes || input.length > length - consumed)
+        invalid("invalid extent byte block")
+      var offset = 0
+      while (offset < input.length) {
+        val step = math.min(input.length - offset, ProofBlockBytes - (consumed % ProofBlockBytes).toInt)
+        digest.update(input, offset, step)
+        offset += step
+        consumed += step
+        if (consumed == length || consumed % ProofBlockBytes == 0) {
+          digest.digest(hashes, nextHash, Sha256.Size)
+          nextHash += Sha256.Size
+        }
+      }
+      input
+    }
+    def result(): Array[Byte] = {
+      if (consumed != length || nextHash != hashes.length) invalid("incomplete extent object proof")
+      hashes
+    }
+  }
   def checkedEnd(start: Long, length: Long): Long = {
     if (start < 0 || length < 0 || start > Long.MaxValue - length) invalid("invalid extent range")
     start + length
@@ -120,16 +155,17 @@ private[mongodb] object MongoExtentRows {
   def obj(root: RootBinding, value: Held): BsonDocument = doc(root, value.id.hex,
     "object" -> Doc.bytes(value.id.bytes), "source" -> Doc.text(value.source.toString), "tail" -> Doc.text(value.tail.toString),
     "start" -> Doc.long(value.start), "length" -> Doc.long(value.length), "sha256" -> Doc.text(value.sha256.hex),
-    "generation" -> Doc.text(value.generation.value.toString), "state" -> Doc.text(value.state.toString),
+    "proof" -> Doc.bytes(value.proof), "generation" -> Doc.text(value.generation.value.toString), "state" -> Doc.text(value.state.toString),
     "claim" -> Doc.optional(value.claim)(id => Doc.text(id.toString)))
   def obj(root: RootBinding, raw: BsonDocument): Held = {
     val s = row(Objects, root, raw)
     val value = Held(ObjectId.fromBytes(s.bytes("object")), uuid(s, "source"), uuid(s, "tail"), s.long("start"), s.long("length"),
-      Sha256(s.text("sha256")), WriterGeneration(uuid(s, "generation")), enumValue(s, "state", ObjectState.values),
+      Sha256(s.text("sha256")), s.bytes("proof"), WriterGeneration(uuid(s, "generation")), enumValue(s, "state", ObjectState.values),
       s.textOption("claim").map(uuid(s, "claim", _)))
     same(s.id, value.id.hex, "wrong extent object key")
-    if (value.length <= 0 || value.length > ImmutableBytes.MaxObjectBytes || (value.state == ObjectState.Named) != value.claim.isEmpty)
-      invalid("invalid extent object metadata")
+    val bytes = proofBytes(value.length)
+    if (value.proof.length != (if (value.state == ObjectState.Erased) 0 else bytes) ||
+      (value.state == ObjectState.Named) != value.claim.isEmpty) invalid("invalid extent object metadata")
     value.end
     value
   }
@@ -140,9 +176,11 @@ private[mongodb] object MongoExtentRows {
   def segmentAt(r: ReadUnit, root: RootBinding, file: FileKey, at: Long): Option[Segment] =
     Segments.in(r).first(Query(Filters.and(Filters.eq("file", file.key), Filters.lte("start", at)))
       .sorted(descending).hinted(byFileStart)).map(segment(root, file, _))
-  def objectAt(r: ReadUnit, root: RootBinding, tail: Tail, at: Long): Option[Held] =
-    Objects.in(r).first(Query(Filters.and(under(tail), Filters.lte("start", at)))
-      .sorted(descending).hinted(byTailStart)).map(obj(root, _))
+  /** The seek anchor and its immediate predecessor, newest first. The predecessor checks that the anchor does not
+    * shadow bytes from an earlier extent, without replaying the tail from its base. */
+  def objectAt(r: ReadUnit, root: RootBinding, tail: Tail, at: Long): Vector[Held] =
+    Objects.in(r).all(Query(Filters.and(under(tail), Filters.lte("start", at)))
+      .sorted(descending).hinted(byTailStart).limited(2)).map(obj(root, _))
   def objectPage(r: ReadUnit, root: RootBinding, tail: Tail, from: Long, until: Long, limit: Int): Vector[Held] =
     Objects.in(r).all(Query(Filters.and(under(tail), Filters.gte("start", from), Filters.lt("start", until)))
       .sorted(ascending).hinted(byTailStart).limited(limit)).map(obj(root, _))

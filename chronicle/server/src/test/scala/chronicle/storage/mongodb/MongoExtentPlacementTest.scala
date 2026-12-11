@@ -3,12 +3,14 @@ package chronicle.storage.mongodb
 import chronicle.{StorageFailure, StorageFailureClass, UploadHooks}
 import chronicle.storage.files.{Candidate as ByteCandidate, *}
 import chronicle.storage.files.ObservedImmutableBytes.Operation
+import com.mongodb.client.MongoClients
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import org.bson.{BsonDocument, RawBsonDocument}
 import org.bson.codecs.BsonDocumentCodec
 import ponygirls.mongodb.{Doc, MongoStore, ReadUnit, Stored, WriteUnit}
+import scala.jdk.CollectionConverters.*
 import MongoExtentPlacement.*
 import MongoExtentRows.*
 
@@ -142,22 +144,55 @@ final class MongoExtentPlacementTest extends munit.FunSuite {
     val first = primary.reserve(o, a, prefix, None)
     primary.append(o, a, 0, "a")
     val base = primary.publish(o, a, 1)
-    def selects(view: LogicalView, at: Long, expected: String): Long = {
-      val before = fixture.db.ran("find")
-      assertEquals(primary.window(View.Committed(view), at, at + 1), expected)
-      fixture.db.ran("find") - before
-    }
-    val few = selects(base, 0, "a")
     val b = token(o)
-    primary.reserve(o, b, base, Some(first))
+    val tail = primary.reserve(o, b, base, Some(first))
     var at = 1L
     "bcdefghijklmnopqrstuvwxyz".foreach { ch => primary.append(o, b, at, ch.toString); at += 1 }
     val before = rows(Objects)
     val small = opened(fixture.store(), Budget(UnitBounds(3, 10), normal.bytes), binding)
-    val later = small.publish(o, b, at)
-    assertEquals(rows(Objects), before)
-    assertEquals(selects(later, at - 1, "z"), few)
-    assertEquals(primary.window(View.Committed(later), 20, at), "uvwxyz")
+    val client = MongoClients.create(fixture.db.server.uri)
+    try {
+      val database = client.getDatabase(fixture.db.name)
+      database.runCommand(Doc("profile" -> Doc.int(2)))
+      val profile = database.getCollection("system.profile", classOf[BsonDocument])
+      def readCommands(): Vector[BsonDocument] = {
+        val cursor = profile.find().sort(Doc("$natural" -> Doc.int(1))).iterator()
+        try cursor.asScala.filter { entry =>
+          val command = entry.getDocument("command", new BsonDocument())
+          command.containsKey("find") || command.containsKey("aggregate") || command.containsKey("getMore")
+        }.toVector finally cursor.close()
+      }
+      def on(log: Vector[BsonDocument], c: Collection): Vector[BsonDocument] =
+        log.filter(_.getString("ns").getValue == s"${fixture.db.name}.${c.name}")
+      val initial = readCommands().size
+      val later = small.publish(o, b, at)
+      val published = readCommands()
+      assert(on(published.drop(initial), Tails).nonEmpty)
+      assert(on(published.drop(initial), Objects).isEmpty)
+      assertEquals(primary.window(View.Committed(later), at - 1, at), "z")
+      val sought = on(readCommands().drop(published.size), Objects)
+      assert(sought.nonEmpty)
+      assert(sought.map(_.getNumber("docsExamined").longValue).sum < before.size / 2)
+      assert(sought.map(_.getNumber("keysExamined").longValue).sum < before.size / 2)
+      val keys = fixture.indexes(Objects.name).map(_._2)
+      def terms(filter: BsonDocument): Vector[BsonDocument] = Option(filter.getArray("$and", null)) match {
+        case None => Vector(filter)
+        case Some(and) => and.getValues.asScala.toVector.flatMap(clause => terms(clause.asDocument()))
+      }
+      val bounds = sought.flatMap { entry =>
+        assert(entry.getString("planSummary").getValue.startsWith("IXSCAN"))
+        val command = entry.getDocument("command")
+        assert(keys(command.getDocument("hint")))
+        assert(command.getNumber("limit").intValue <= 2)
+        val filters = terms(command.getDocument("filter"))
+        assert(filters.exists(_.get("source") == Doc.text(source.toString)))
+        assert(filters.exists(_.get("tail") == Doc.text(tail.toString)))
+        filters.flatMap(f => Option(f.getDocument("start", null)))
+      }
+      assert(bounds.exists(term => Option(term.getNumber("$lte", null)).exists(_.longValue == at - 1)))
+      assertEquals(rows(Objects), before)
+      assertEquals(primary.window(View.Committed(later), 20, at), "uvwxyz")
+    } finally client.close()
   }}
 
   test("malformed object IDs and ranges, gaps, and missing or short physical bytes fail closed") { setup { s =>
@@ -176,6 +211,9 @@ final class MongoExtentPlacementTest extends munit.FunSuite {
     change("length", Doc.long(Long.MaxValue))
     intercept[ByteFailure.Invalid](primary.window(view, 2, 4))
     assertEquals(observed.operations, before)
+    change("start", Doc.long(1))
+    intercept[ByteFailure.Invalid](primary.window(view, 1, 2))
+    intercept[ByteFailure.Invalid](primary.window(view, 0, 2))
     change("start", Doc.long(3))
     intercept[ByteFailure.Invalid](primary.window(view, 0, 4))
     store.write(w => Objects.in(w).put(original))
@@ -371,6 +409,60 @@ final class MongoExtentPlacementTest extends munit.FunSuite {
     }
     assertEquals(reopened.reclaim(id, Some(t.generation)), ReclaimResult.Skipped)
     assertEquals(phys(), Set(id, neighbor))
+  }}
+
+  test("an in-flight window cannot return bytes from an erased ID that was prepared again") { setup { s =>
+    import s.*
+    val o = owner(); val t = token(o); mark(o)
+    val tail = primary.reserve(o, t, prefix, None)
+    val id = primary.append(o, t, 0, "gone")
+    val second = another()
+    val replacement = owner(); val fresh = token(replacement); mark(replacement)
+    second.reserve(replacement, fresh, prefix, None)
+    val reached = new CountDownLatch(1); val release = new CountDownLatch(1)
+    observed.before = {
+      case Operation.Read(`id`, _, _) =>
+        reached.countDown()
+        if (!release.await(UploadHooks.patience.toMillis, TimeUnit.MILLISECONDS)) throw new IllegalStateException("read was not released")
+      case _ => ()
+    }
+    val (_, task) = UploadHooks.started("mongo-extent-paused-read") {
+      primary.window(View.Private(o, t, tail, 4), 0, 4)
+    }
+    try {
+      if (!reached.await(UploadHooks.patience.toMillis, TimeUnit.MILLISECONDS)) fail("window did not reach the byte read")
+      second.retire(o)
+      assertEquals(second.reclaim(id, Some(t.generation)), ReclaimResult.Erased)
+      observed.chooseId = _ => Some(id)
+      second.place.staging(fresh) {
+        val made = second.place.prepare(fresh, blocks("resurrection"))
+        intercept[ByteFailure.Collision](second.unit(w => second.place.name(w, replacement, 0, made)))
+      }
+      assert(phys()(id))
+    } finally release.countDown()
+    intercept[ByteFailure.Invalid](UploadHooks.outcome(task))
+  }}
+
+  test("partial reads authenticate only the proof blocks that intersect the window") { setup { s =>
+    import s.*
+    val o = owner(); val t = token(o); mark(o)
+    primary.reserve(o, t, prefix, None)
+    val before = Array.fill[Byte](ProofBlockBytes - 2)('L'.toByte)
+    val across = "ABCD".getBytes(UTF_8)
+    val after = Array.fill[Byte](ProofBlockBytes + 3)('Z'.toByte)
+    val length = before.length.toLong + across.length + after.length
+    val p = primary.place
+    p.staging(t) {
+      val made = p.prepare(t, BoundedBlocks(length, None, Iterator(before, across, after)))
+      primary.unit(w => p.name(w, o, 0, made))
+    }
+    val view = View.Committed(primary.publish(o, t, length))
+    assertEquals(primary.window(view, before.length, before.length + across.length), "ABCD")
+    val prior = observed.operations.size
+    assertEquals(primary.window(view, length - 1L, length), "Z")
+    val ranges = observed.operations.drop(prior).collect { case Operation.Read(_, at, count) => (at, count) }
+    val lastBlock = (length % ProofBlockBytes).toInt
+    assertEquals(ranges, Vector((length - lastBlock, lastBlock)))
   }}
 
   test("a joined write refuses document, old-and-new index, and BSON excess before sending any switch writes") { setup { s =>

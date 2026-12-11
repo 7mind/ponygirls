@@ -1,7 +1,8 @@
 package chronicle.storage.mongodb
 
 import chronicle.storage.files.{Candidate as _, Prepared as BytePreparation, *}
-import java.util.UUID
+import java.security.MessageDigest
+import java.util.{Arrays, UUID}
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
 import MongoExtentRows.*
 
@@ -51,7 +52,7 @@ private[mongodb] final class MongoExtentPlacement(binding: RootBinding, bytes: I
 
   type Extent = View
   final class Prepared private[MongoExtentPlacement] (private[MongoExtentPlacement] val scope: Staging,
-      private[MongoExtentPlacement] val value: BytePreparation)
+      private[MongoExtentPlacement] val value: BytePreparation, private[MongoExtentPlacement] val proof: Array[Byte])
   private sealed trait Scope
   private final class Staging(val token: WriterToken) extends Scope
   private final class Reclaim(val id: ObjectId) extends Scope { var erased = Option.empty[EraseClaim.Ticket] }
@@ -71,11 +72,11 @@ private[mongodb] final class MongoExtentPlacement(binding: RootBinding, bytes: I
     if (plan.get() != null) throw ByteFailure.Busy("byte preparation inside extent writes")
     scope.get() match {
       case staging: Staging if staging.token == token =>
-        if (blocks.length <= 0 || blocks.length > ImmutableBytes.MaxObjectBytes) invalid("invalid extent preparation length")
-        val made = bytes.put(token, blocks)
+        val proof = new ObjectProof(blocks.length)
+        val made = bytes.put(token, blocks.copy(blocks = blocks.blocks.map(proof.block)))
         if (made.id.shard != token.shard || made.length != blocks.length || blocks.expectedSha256.exists(_ != made.sha256))
           invalid("byte preparation does not match its declaration")
-        new Prepared(staging, made)
+        new Prepared(staging, made, proof.result())
       case _ => throw ByteFailure.Busy("no matching extent staging scope")
     }
   }
@@ -180,7 +181,7 @@ private[mongodb] final class MongoExtentPlacement(binding: RootBinding, bytes: I
       throw ByteFailure.Collision(made.id)
     }
     edit.put(Objects, obj(binding, Held(made.id, held.file.source, held.id, logicalOffset, made.length, made.sha256,
-      token.generation, ObjectState.Named, None)))
+      prepared.proof, token.generation, ObjectState.Named, None)))
     edit.put(Tails, tail(binding, held.copy(end = end)))
   }
 
@@ -238,26 +239,52 @@ private[mongodb] final class MongoExtentPlacement(binding: RootBinding, bytes: I
     }
     if (until > end) invalid("extent window exceeds the view")
     val result = new Array[Byte]((until - from).toInt)
+    lazy val digest = MessageDigest.getInstance("SHA-256")
     var at = from
     def fill(tail: Tail, stop: Long): Unit = {
-      def read(value: Held, first: Boolean): Unit = {
+      def named(value: Held): Unit = {
         contains(tail, value)
+        if (value.state != ObjectState.Named) invalid("extent object is not named")
+      }
+      val anchors = objectAt(r, binding, tail, at)
+      val first = anchors.headOption.getOrElse(invalid("missing extent at window start"))
+      val predecessorEnd = anchors.lift(1).fold(tail.base) { previous => named(previous); previous.end }
+      if (predecessorEnd != first.start) invalid("overlap or gap at extent seek")
+      def read(value: Held): Unit = {
+        named(value)
         val e = value.extent
-        if (value.state != ObjectState.Named || e.offset > at || (!first && e.offset != at) || value.end <= at)
-          invalid("extent objects do not cover the requested range")
+        if (e.offset > at || value.end <= at) invalid("extent objects do not cover the requested range")
         val next = math.min(value.end, stop)
-        val count = (next - at).toInt
-        val part = bytes.read(e.objectId, checkedEnd(e.objectOffset, at - e.offset), count)
-        if (part.length != count) throw ByteFailure.Short(e.objectId)
-        System.arraycopy(part, 0, result, (at - from).toInt, count)
-        at = next
+        while (at < next) {
+          val offset = checkedEnd(e.objectOffset, at - e.offset)
+          val block = offset / ProofBlockBytes
+          val base = block * ProofBlockBytes
+          val size = math.min(ProofBlockBytes.toLong, value.length - base).toInt
+          val part = bytes.read(e.objectId, base, size)
+          if (part.length != size) throw ByteFailure.Short(e.objectId)
+          val hash = digest.digest(part)
+          val proofOffset = (block * Sha256.Size).toInt
+          if (!Arrays.equals(hash, 0, Sha256.Size, value.proof, proofOffset, proofOffset + Sha256.Size))
+            invalid("physical extent bytes do not match the named object proof")
+          val inside = (offset - base).toInt
+          val count = math.min(next - at, (size - inside).toLong).toInt
+          System.arraycopy(part, inside, result, (at - from).toInt, count)
+          at = checkedEnd(at, count.toLong)
+        }
       }
-      read(objectAt(r, binding, tail, at).getOrElse(invalid("missing extent at window start")), first = true)
-      while (at < stop) {
-        val page = objectPage(r, binding, tail, at, stop, pageSize)
-        if (page.isEmpty) invalid("gap between extents")
-        page.foreach(read(_, first = false))
+      read(first)
+      // Page by consecutive starts, not by the bytes already read. An extent starting inside those bytes
+      // would be silently skipped by a lower bound of `at`, even if the request fits within the first extent.
+      var lower = checkedEnd(first.start, 1)
+      while (lower < stop) {
+        val page = objectPage(r, binding, tail, lower, stop, pageSize)
+        page.foreach { value =>
+          if (value.start != at) invalid("overlap or gap between extents")
+          read(value)
+        }
+        lower = if (page.size < pageSize) stop else checkedEnd(page.last.start, 1)
       }
+      if (at != stop) invalid("gap at end of extent window")
     }
     val prefix = privateTail.fold(end)(_.base)
     while (at < until && at < prefix) {
@@ -350,7 +377,7 @@ private[mongodb] final class MongoExtentPlacement(binding: RootBinding, bytes: I
     if (value.state != ObjectState.Erased) {
       if (value.state != ObjectState.Claimed || !atCursor(w, value)) invalid("extent claim cannot be acknowledged")
       val held = readTail(w, value.tail)
-      edit.put(Objects, obj(binding, value.copy(state = ObjectState.Erased)))
+      edit.put(Objects, obj(binding, value.copy(state = ObjectState.Erased, proof = Array.emptyByteArray)))
       edit.put(Tails, tail(binding, held.copy(clean = value.end)))
     }
   }
