@@ -38,7 +38,7 @@ final class StoreProcessTest extends munit.FunSuite {
     val config=Fixtures.config()
     val input=Main.servingGraph(StoreModules.production,config,Client.fromHttpApp[IO](HttpApp.notFound[IO]),ModelFixtures.declared(config))
     def planned(file: ConfigFile): Set[DIKey] =
-      ChronicleInjector().plan(PlannerInput(input,Roots(DIKey[RuntimeServices]),Store.activation(file.storage))).fold(problem => fail(problem.toString),_.keys.toSet)
+      ChronicleInjector().plan(PlannerInput(input,Roots(DIKey[RuntimeServices]),Main.servingActivation(file))).fold(problem => fail(problem.toString),_.keys.toSet)
     val database=DIKey[Database]
     val memoryStorage=DIKey[chronicle.storage.memory.MemoryStorage]
     val postgres=planned(IdentityCases.declaredFile(config))
@@ -192,6 +192,53 @@ final class StoreProcessTest extends munit.FunSuite {
         assertEquals(stub.manifestCalls.get,0,"declared identity does not ask a provider for its manifest")
       }}.unsafeRunSync()
     }
+  }
+
+  test("invalid search selection is refused in config, before embedding identity resolution") {
+    import SearchSelectionCases.{selected,shared}
+    val config=local
+    val base=memory(config,reported(config,"http://127.0.0.1:1/manifest"),false)
+    val invalidIndex="search.index must be 'legacy' or 'shared'"
+    val invalidDeadline="search.indexDeadlineMs must be a positive integer in milliseconds"
+    val failures=List(
+      Json.Null -> "search must be an object",
+      Json.obj("index"->Json.fromString("unknown")) -> invalidIndex,
+      Json.obj("index"->Json.fromInt(1)) -> invalidIndex,
+      shared.mapObject(_.remove("indexDeadlineMs")) -> "search.indexDeadlineMs is required with search.index 'shared'",
+      Json.obj("index"->Json.fromString("legacy"),"indexDeadlineMs"->Json.fromString("100")) -> invalidDeadline,
+      shared.mapObject(_.add("indexDeadlineMs",Json.fromInt(0))) -> invalidDeadline,
+      shared.mapObject(_.add("indexDeadlineMs",Json.fromBigDecimal(BigDecimal("1.5")))) -> invalidDeadline
+    )
+    failures.foreach { (value,message) => written(selected(base,value))(path => assertEquals(command("serve",path),refusal("config","config",message))) }
+  }
+
+  test("memory defaults to the legacy word rule and switches to shared stemming without changing MCP result shapes") {
+    import SearchSelectionCases.{hits,legacy,selected,shared,values}
+    ProviderStub.resource.use { stub => IO.blocking {
+      val config=stub.configure(local)
+      val base=memory(config,declared(config),false)
+      val source=ManifestSearchAdapter.namedPieces(Fixtures.snapshot(),List("sprinters running"))
+      List(base -> false,selected(base,legacy) -> false,selected(base,shared) -> true).foreach { (content,stemming) =>
+        written(content) { path => serving(path,true) { Using.resource(HttpClient.newHttpClient()) { client =>
+          browser(config,signIn(client,config)) { socket =>
+            val token=socket.request(Operation.MintToken("search-selection",List(Scope.Ingest,Scope.Read))).asInstanceOf[Result.Token].result.secret.get
+            val response=send(client,config,"/api/ingest",Some(Wire.encode(IngestRequest.codecJson,source).noSpaces),"Authorization"->s"Bearer $token")
+            assertEquals(response.statusCode(),200,response.body())
+            val id=Wire.decode(IngestReceipt.codecJson,Wire.parse(response.body())).sessionId
+            IdentityCases.awaited("the worker published the session") {
+              socket.request(Operation.GetSession(id,None)).asInstanceOf[Result.Session].result.session.view.generationId.nonEmpty
+            }
+            def search(word: String) = socket.request(Operation.Search(SearchQuery(word,SearchMode.Lexical,
+              SearchFilter(None,None,None,None,Nil),10,0))).asInstanceOf[Result.Search].result.hits.map(_.session.id).toSet
+            assertEquals(search("running"),Set(id))
+            val expected=Option.when(stemming)(id).toSet
+            assertEquals(search("run"),expected)
+            assertEquals(hits(config.listenPort,token,"run"),expected)
+            values(config.listenPort,token,"project","synthetic")
+          }
+        }}}
+      }
+    }}.unsafeRunSync()
   }
 
   test("reported memory identity asks on every start and cannot fall back to another process's answer") {

@@ -97,6 +97,7 @@ chronicle.StorageFailureTest
 chronicle.StorageMaintenanceDummyPieceTest
 chronicle.StorageMaintenanceDummyTest
 chronicle.StoreFailureDummyTest
+chronicle.StoreProcessTest
 chronicle.TextFoldTest
 chronicle.TimingDefaultsTest
 chronicle.TransientRecordDummyTest
