@@ -949,7 +949,7 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
     val group=UUID.randomUUID()
     def inside(unit: => Any)(using munit.Location): Unit = refused(MemoryAccountUnits.nested)(unit)
     val units=List[() => Any](() => s.mutations.mutate("a")(_.owns(group)),() => s.mutations.groups("a"),() => s.mutations.receipt("a",UUID.randomUUID()),() => s.mutations.retryFailedPlan("a"),
-      () => s.mutations.reindexPlan("a")(_ => ()),() => s.mutations.reindexStatus("a",UUID.randomUUID())(_ => ()),() => auth.mutate(a,ClientEnvelope(UUID.randomUUID(),Operation.CreateGroup("inside"))))
+      () => s.mutations.massRetryPlan("a")(_ => ()),() => s.mutations.reindexPlan("a")(_ => ()),() => s.mutations.reindexStatus("a",UUID.randomUUID())(_ => ()),() => auth.mutate(a,ClientEnvelope(UUID.randomUUID(),Operation.CreateGroup("inside"))))
     s.accounts.write(_ => units.foreach(unit => inside(unit())))
     s.accounts.read(_ => units.foreach(unit => inside(unit())))
     val returned=s.mutations.mutate("a") { unit =>
@@ -966,7 +966,7 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
       List[() => Any](() => unit.receipted(UUID.randomUUID(),"a digest",None)(Result.Pong("late")),() => unit.attempt(())(PartialFunction.empty),() => unit.memberships("a"),() => unit.created(UUID.randomUUID(),"late"),
         () => unit.held(group),() => unit.owns(group),() => unit.members(group),() => unit.invitations(group),() => unit.invited(UUID.randomUUID(),group,"b"),() => unit.invitation(UUID.randomUUID()),
         () => unit.accepted(UUID.randomUUID(),group),() => unit.removed(group,"a"),() => unit.deleted(group),() => unit.retryJob(UUID.randomUUID()),() => unit.retryFailed(UUID.randomUUID(),s.config.profile,"0"*64,true),
-        () => unit.reindex(UUID.randomUUID(),s.config.profile,"0"*64,true),() => unit.profileSwitch(OwnerProfileSwitch.Apply(UUID.randomUUID(),"0"*64,"0"*64)),() => unit.purge(UUID.randomUUID()),
+        () => unit.massRetry(UUID.randomUUID(),s.config.profile,"0"*64,true),() => unit.reindex(UUID.randomUUID(),s.config.profile,"0"*64,true),() => unit.profileSwitch(OwnerProfileSwitch.Apply(UUID.randomUUID(),"0"*64,"0"*64)),() => unit.purge(UUID.randomUUID()),
         () => unit.enabled("a"),() => unit.mutex("a"),() => unit.accounts).foreach(use => refused(MemoryAccountUnits.ended)(use()))
     }
     assertEquals((s.epochs.security(),auth.groups(a),s.receipts("a")),before)
