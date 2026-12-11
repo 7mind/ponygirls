@@ -874,7 +874,7 @@ SUBCMD="$1"; shift
 CMD_ARGS=("$@")
 
 # Host-side resources removed on exit (composed credential and hook files, the
-# token copies, the synthesized ssh_config, the clipboard broker,
+# token copies, the SSH config overlays, the clipboard broker,
 # --auth-override placeholders). When credential files will be written, the
 # cleanup is installed here, before the first of them exists, and fatal
 # signals exit through it (an untrapped TERM/HUP/INT would skip the EXIT trap).
@@ -882,10 +882,12 @@ STAGING_DIR=""
 SECRET_TMPFILE=""
 SANDBOX_HOOKS_TMPFILE=""
 SSH_CONFIG_TMPFILE=""
+SSH_CONFIG_DROPINS=""
 CLIP_BROKER_PID=""
 CLIP_PROXY_DIR=""
 _yolo_cleanup() {
   rm -f "$SANDBOX_HOOKS_TMPFILE" "$SSH_CONFIG_TMPFILE"
+  [[ -n "$SSH_CONFIG_DROPINS" ]] && rm -rf -- "$SSH_CONFIG_DROPINS"
   [[ -n "$STAGING_DIR" ]] && rm -rf -- "$STAGING_DIR"
   local _placeholder
   for _placeholder in "${AUTH_PLACEHOLDERS[@]}"; do
@@ -1221,6 +1223,33 @@ EOF
     SSH_CONFIG_ARGS+=(--ro-bind "$SSH_CONFIG_TMPFILE,${_ssh_cfg_dest}")
   fi
   unset _ssh_cfg_dest
+elif [[ -d /etc/ssh/ssh_config.d && ! -L /etc/ssh/ssh_config.d && -r /etc/ssh/ssh_config ]] \
+   && grep -iqE '^[[:space:]]*Include[[:space:]]+/etc/ssh/ssh_config\.d/\*\.conf([[:space:]]*(#.*)?)?$' /etc/ssh/ssh_config; then
+  # Debian-style system config includes regular root-owned drop-ins. Preserve
+  # their settings and include order; only replace the unmapped ownership.
+  read -r _ssh_uid _ssh_mode <<< "$(stat -c '%u %a' /etc/ssh/ssh_config.d)"
+  if [[ $_ssh_uid == 0 && -n $_ssh_mode ]] && (( (8#$_ssh_mode & 8#022) == 0 )); then
+    for _ssh_dropin in /etc/ssh/ssh_config.d/*.conf; do
+      [[ -f $_ssh_dropin && ! -L $_ssh_dropin && -r $_ssh_dropin ]] || continue
+      read -r _ssh_uid _ssh_mode <<< "$(stat -c '%u %a' -- "$_ssh_dropin")"
+      [[ $_ssh_uid == 0 && -n $_ssh_mode ]] && (( (8#$_ssh_mode & 8#022) == 0 )) || continue
+      if [[ ${_ssh_dropin##*/} == *,* ]]; then
+        echo "yolo: cannot overlay SSH drop-in with a comma in its name: $_ssh_dropin" >&2
+        exit 1
+      fi
+      if [[ -z "$SSH_CONFIG_DROPINS" ]]; then
+        SSH_CONFIG_DROPINS="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/yolo-ssh-dropins.XXXXXX")" || exit 1
+        trap '_yolo_cleanup' EXIT
+        trap 'exit 143' TERM
+        trap 'exit 130' INT
+        trap 'exit 129' HUP
+      fi
+      _ssh_copy="$SSH_CONFIG_DROPINS/${_ssh_dropin##*/}"
+      install -m 0600 -- "$_ssh_dropin" "$_ssh_copy" || exit 1
+      SSH_CONFIG_ARGS+=(--ro-bind "$_ssh_copy,$_ssh_dropin")
+    done
+  fi
+  unset _ssh_uid _ssh_mode _ssh_dropin _ssh_copy
 fi
 
 # Extra packages exposed only inside the sandbox (smind.hm.dev.llm.yolo.packages
@@ -1930,7 +1959,7 @@ _yolo_entrypoint="$YOLO_SANDBOX_ENTRYPOINT"
 # the foreground behind a trap rather than exec'ing when any of them is active.
 # The entrypoint layer is added only when secrets/hooks are in play — the
 # ssh_config bind and clipboard broker socket are plain binds.
-if [[ -n "$STAGING_DIR" || -n "$SANDBOX_HOOKS_TMPFILE" || -n "$SSH_CONFIG_TMPFILE" || -n "$CLIP_BROKER_PID" || ${#AUTH_PLACEHOLDERS[@]} -gt 0 ]]; then
+if [[ -n "$STAGING_DIR" || -n "$SANDBOX_HOOKS_TMPFILE" || -n "$SSH_CONFIG_TMPFILE" || -n "$SSH_CONFIG_DROPINS" || -n "$CLIP_BROKER_PID" || ${#AUTH_PLACEHOLDERS[@]} -gt 0 ]]; then
   trap '_yolo_cleanup' EXIT
   # Fatal signals must also pass through cleanup (an untrapped TERM/INT/HUP
   # would skip the EXIT trap). A trapped signal only interrupts a `wait`
