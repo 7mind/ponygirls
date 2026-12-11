@@ -19,6 +19,7 @@
   validatedSessionVariables ? { },
   sandboxPackages ? [ ],
   sessionVariables ? { },
+  profileSessionVarsJson ? "",
 }:
 
 let
@@ -146,6 +147,7 @@ pkgs.writeShellScriptBin "yolo" ''
   ${validatedVarsExports}
   ${sandboxBinExports}
   ${sessionVarsExports}
+  export YOLO_PROFILE_SESSION_VARS_JSON=${lib.escapeShellArg profileSessionVarsJson}
   ${promptJsonExports}
   ${prehooksJsonExports}
   ${sandboxHooksJsonExports}
