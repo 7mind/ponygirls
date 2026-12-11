@@ -309,6 +309,20 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     }
   }
 
+  test("a legacy profile omission remains held when its published embedding space is not executable") {
+    val settings=config
+    val (catalog,earlier)=PiecesPreparationContract.alternate(settings)
+    backend.withAlternate(settings,catalog) { f =>
+      f.retarget(earlier.profile,1L)
+      val source=f.archive.ingest(Owner,request(1,None,0)).sessionId
+      val c=f.archive.claim(Set(earlier.profile),ClaimScope.Owner(Owner),300).get
+      assert(f.archive.publishProblems(c,rows(c,2,OrdinaryVector)))
+      val omitted=key(f,source)
+      assertEquals(history(f,omitted).last.reason,Some(Reason.Profile))
+      assertEquals(unchanged(f,omitted)(f.fill(source,Limit)),Held(Hold.EmbeddingSpace))
+    }
+  }
+
   test("a registered annotation profile in the same embedding space does not have to be the owner's target") {
     val settings=config
     val (catalog,earlier)=PiecesPreparationContract.alternateAnnotation(settings)

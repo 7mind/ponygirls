@@ -54,17 +54,21 @@ private[chronicle] object PiecesFill {
       case Some(p) =>
         val index=point(scope.index,source)
         val last=scope.history(Key(session,p.generation)).lastOption
-        last.flatMap(settled(_,index)) match {
-          case Some(outcome) => Left(outcome)
+        val terminal=last.flatMap(settled(_,index))
+        terminal match {
+          case Some(AlreadyInstalled) => Left(AlreadyInstalled)
           case _ if !scope.registeredSpace(p.profile).contains(scope.profile.space.id) => Left(Held(Hold.EmbeddingSpace))
           case _ if !p.current => Left(Held(Hold.StoredForm))
           case _ if p.target.isEmpty => Left(Held(Hold.OwnerDisabled))
           case _ if !p.indexing.enabled => Left(Held(Hold.IndexingDisabled))
-          case _ if index.head.nonEmpty || last.exists(a => a.binding.origin!=Origin.PublishedFill || a.receipt.nonEmpty) => Left(Stale)
           case _ =>
             val plan=scope.reader.plan(PublicationPieces.Target.Published(session,p.generation))
             if(!scope.dense(plan)) Left(Held(Hold.StoredForm))
-            else Right(Ready(p,plan,p.bind(plan),scope.metadata(p),scope.profile,index))
+            else terminal match {
+              case Some(outcome) => Left(outcome)
+              case _ if index.head.nonEmpty || last.exists(a => a.binding.origin!=Origin.PublishedFill || a.receipt.nonEmpty) => Left(Stale)
+              case _ => Right(Ready(p,plan,p.bind(plan),scope.metadata(p),scope.profile,index))
+            }
         }
     }
     lane.read(open) match {
