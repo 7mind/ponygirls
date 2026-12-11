@@ -281,11 +281,9 @@ memory, and `retrieval.embedding` (declared or reported) works as on every store
 manifest in the shared in-memory ledger, and the process's worker embeds through the shared in-memory index. What it is
 not: durable, shared between processes, or bounded (no store limit and no admission). Its units are serialized in the
 process by one lock, the worker's and the searches' included, so a unit waits for the unit that holds the lock; that is
-no database lock wait: nothing waits for a transaction's row locks, and no unit fails by the store itself. Its limits in
-the contract suites: the index start contract runs on it for three of its eleven cases; the eight that need an
-inspection of the store and an injected profile refusal are not registered on it, split off as a follow-up unit after
-the branch that rewrites the shared in-memory index is merged. The models' readings
-are not kept, so there is no Models view (the start says so). A configuration
+no database lock wait: nothing waits for a transaction's row locks, and no unit fails by the store itself.
+All eleven cases of the index start contract run on it. The models' readings are not kept, so there is no Models
+view (the start says so). A configuration
 without `storage` is a PostgreSQL configuration, as every configuration was before the key existed. Credential files
 are named by absolute paths. A refusal names the member, never its value.
 
@@ -2110,7 +2108,7 @@ message searchable from the commit that stores it and not before; a store withou
 nothing; a scope that changes while a page is read; the configuration's answer off in every mode with its retention,
 and the answer turned off between two starts; the order of equal scores by meaning (F5); a start that refuses a
 message the chunk size cannot project (F10); hidden sources beyond the ranking window (U13-01, U13-07); the two
-admissions of the endpoint (U13-02); one chunk beyond the library's bound (U13-06). Of
+admissions of the endpoint (U13-02). Of
 `PostgresIndexingPreferenceSuite`: a pause after the embedding keeps every row and a resume sends nothing again;
 nobody finds a paused account's messages as a party or an administrator either; a request waiting at the change is
 not sent and an answer arriving after it is neither accepted nor published; no answer differs for a hidden message.
@@ -2120,8 +2118,11 @@ units, a preference that parks and frees a job, a message that expires while its
 what the index holds otherwise.
 
 **The start of the index with an embedding endpoint** ("Search", "The identity of the embedding service") is one
-contract, `IndexStartContract`, with a class for each durable store: `PostgresIndexStartSuite` (the PostgreSQL lane)
-and `ClickHouseIndexStartSuite` (the ClickHouse lane). Its cases run the code `Main` starts with (`IndexStart`: the
+contract, `IndexStartContract`, with eleven cases on each store: `MemoryIndexStartSuite` and
+`PostgresIndexStartSuite` in the JVM lane, `MongoIndexStartSuite` in the MongoDB lane, and
+`ClickHouseIndexStartSuite` in the ClickHouse lane. The in-memory leg reads a snapshot of the jobs and publications;
+it has no stored profile registration or incompatible layout, so the test opening provokes the profile refusal
+inside the real ledger unit. Its cases run the code `Main` starts with (`IndexStart`: the
 store's record of manifests, the shared embedding service over HTTP, the storage it builds, the worker and the query
 client it makes) against a controlled embedding service on a loopback port (`support.ManifestServer`), which reports
 the manifest a case gives it, embeds in that manifest's dimensions and stamps its answers; a case is a store and one
@@ -2198,9 +2199,13 @@ nix develop .#backend --command blabber/scripts/test-postgres.sh
 ```
 
 `domain.OutlookRuleSuite` is the table of ruling R25 over `Outlook.of`, every row and the precedence between rows.
-Search: `application.SearchContract` (both stores, by words; the in-memory store's index is the library's own
-`MemoryRetrieval`, which every chat unit of that store writes as one unit of it) holds the visibility table (every
-kind of caller against every kind of message, direct messages in an archived room included, with the service's
+Search: `application.SearchContract` runs on memory, PostgreSQL, MongoDB and ClickHouse. The batching pull suite
+also registers it, using the plain memory fixture for the cases that open a profiled store. The contract covers the
+query's room id-prefix hints and their role in delivery checks, a profiled index's refusal of a source with one chunk
+beyond the library's bound (U13-06), and startup reprojection when indexing switches from off to on with an
+embedding profile. The configuration and chunking sides of U13-06 stay in `ConfigSuite` and
+`retrieval.ProjectionSuite`, which need no store. Whether the index prunes out-of-prefix rows is store-specific:
+`storage.clickhouse.ClickHouseSearchSuite` checks ClickHouse's pruning for a narrowed hint. The contract also holds the visibility table (every kind of caller against every kind of message, direct messages in an archived room included, with the service's
 `othersDirect` setting on and off, `total` and `pending` included), the comparison of every answer a non-party gets with
 and without a direct message between others, the order of the refusals (R38), the scope limit, paging, expiry and
 retention, a rolled-back post, the configured answer off, blankness and NUL (R37), the units of work of a start and the one call
@@ -2218,10 +2223,10 @@ the worker's back-off on the service's clock, a server without an endpoint, the 
 document slot held on a scripted transport, the configured answer off (nobody finds or counts, nothing sent, and off
 after an earlier run that indexed), equal scores of Semantic and Hybrid across a digit boundary (F5), a start refused by a retained
 message the configured chunk size cannot project (F10), the recheck of the caller after the query's wait, the fixed `unavailable` texts, commits during the query's embedding and between the scope's
-reads, the projection at start and the schema's installation by a role without superuser rights. A service clock that
+reads, and the schema's installation by a role without superuser rights. A service clock that
 drives the worker starts at the time of the run (the library judges a claim's expiry by the real clock). One
-behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
-in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
+behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against all four stores,
+with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
 two admissions); the refusal of a row that breaks an invariant by itself is asked of every store through the port
 (`ChatStoreContract`: every such departure that a primitive can ask for, each refused and nothing of its unit kept) and of the shared checks

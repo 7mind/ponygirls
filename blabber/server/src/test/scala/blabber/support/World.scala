@@ -5,14 +5,14 @@ import blabber.domain.*
 import blabber.http.LiveCommits
 import blabber.retrieval.{MessageIndexer, PartBounds, ProjectionPolicy}
 import blabber.auth.Standing
-import blabber.storage.{ChatReads, ChatStore, ChatTransaction, MemoryBlabberStorage, PostgresBlabberStorage, PostgresChatStore, RoomSummary}
+import blabber.storage.{BlabberStorage, ChatReads, ChatStore, ChatTransaction, MemoryBlabberStorage, MemorySearchRestart, PostgresBlabberStorage, PostgresChatStore, RoomSummary}
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 import java.nio.file.Path
 import java.time.{Duration, Instant}
 import java.util.concurrent.atomic.AtomicLong
 import ponygirls.auth.IndexingPolicy
-import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, RetrievalMode, RetrievalStore}
+import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, EmbeddingSpace, RetrievalMode, RetrievalStore}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables, RetrievalTransactions}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
@@ -153,6 +153,8 @@ trait StoreAdapter {
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore]
   /** The example configuration's policy: every account's messages found. */
   def store: Resource[IO, ChatStore] = store(IndexingPolicy.defaults)
+  /** A lexical start and the next open over the same data, with a new indexing policy and an embedding profile. */
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])]
   /** For a case that puts a test store of its own on the adapter's (`inside`: one that fails where the case says):
     * the store the case's service or pulls get, and that test store. Where the adapter's store is itself a store
     * around another, `inside` goes under it, so that what it does meets the units the outer store makes. */
@@ -168,6 +170,8 @@ object MemoryAdapter extends StoreAdapter {
   def storage(indexing: IndexingPolicy): MemoryBlabberStorage =
     MemoryBlabberStorage.indexing(java.time.Clock.systemUTC(), _ => indexing.defaultEnabled, NoAccounts)
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = Resource.eval(IO(storage(indexing).chat))
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    MemorySearchRestart.open(from, to, space)
 }
 /** The production adapter on an owned synthetic database. Without the environment of `blabber/scripts/test-postgres.sh`
   * its cases fail: they never skip. */
@@ -212,6 +216,11 @@ object PostgresAdapter extends StoreAdapter {
       } finally statement.close()
       ()
     })
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    database(config).map { db =>
+      val next = PostgresBlabberStorage.index(Fixtures.Projection, Some(space), to)
+      (storage(db, PostgresBlabberStorage.index(Fixtures.Projection, None, from)), registered(next)(db).as(storage(db, next)))
+    }
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] =
     database(config).map(chatStore(_, PostgresBlabberStorage.index(Fixtures.Projection, None, indexing)))
 }

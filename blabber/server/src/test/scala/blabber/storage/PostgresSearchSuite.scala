@@ -2,7 +2,7 @@ package blabber.storage
 
 import blabber.application.{Found, PostLimiter, SearchPage}
 import blabber.domain.*
-import blabber.retrieval.{EmbeddingClients, MessageProjection, ProjectionPolicy, SearchIndex}
+import blabber.retrieval.{EmbeddingClients, ProjectionPolicy, SearchIndex}
 import blabber.support.*
 import blabber.support.Fixtures.*
 import blabber.support.SearchScenario.*
@@ -226,40 +226,6 @@ final class PostgresSearchSuite extends ChatSuite {
       } yield () }
     })
   }
-  test("the projection at start applies the current policy and profile to every retained message: what a first run under the answer off kept is found and embedded under it on") {
-    run(embeddedDatabase { database =>
-      val offLexical = PostgresBlabberStorage.index(Projection, None, Off)
-      for {
-        // A first run whose answer is off and which has no endpoint: the messages are projected, nobody finds them.
-        at <- start
-        first <- World.create(PostgresAdapter.chatStore(database, offLexical), PostgresAdapter.chatStore(database.background, offLexical), limits, PostLimiter.Capacity,
-          othersDirectAllowed = true, SearchSetup(None, CandidatePolicy.candidatesPerLeg, Projection), at)
-        _ <- first.attach(Alice, "pi:a1", "api")
-        _ <- first.attach(Bob, "pi:b1", "reviewer")
-        _ <- first.post(Alice, "pi:a1", "harbour first run")
-        _ <- first.post(Bob, "pi:b1", "harbour first run for alice", to = Vector("alice/api"))
-        _ <- first.attach(Bob, "pi:b1", "reviewer", topic = Some("harbour topic"))
-        before <- first.find(Alice, "harbour")
-        _ = assertEquals(before.total, 0L)
-        // The next start: the answer on, and an endpoint, whose profile the start registered.
-        _ <- withEmbedded(database, PostgresAdapter.chatStore(database, embeddedIndex), othersDirectAllowed = true) { e => for {
-          _ <- e.world.search.reproject
-          lexical <- e.world.find(Alice, "harbour")
-          _ = assertEquals(lexical.total, 2L)
-          pending <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-          _ = assertEquals((pending.total, pending.pending), (0L, 2L))
-          _ <- e.drain
-          semantic <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-          _ = assertEquals((semantic.total, semantic.pending), (2L, 0L))
-          // Projecting again changes nothing and queues nothing.
-          _ <- e.world.search.reproject
-          again <- e.drain
-          _ = assertEquals((again, e.embedding.sent.size), (0, 2))
-        } yield () }
-      } yield ()
-    })
-  }
-
   test("the library's schema is installed by the fixture's role without superuser rights; the vector extension was created by the provisioning") {
     run(embeddedDatabase(database => database.transaction { c =>
       assertEquals(rows(c, "SELECT rolsuper::text FROM pg_roles WHERE rolname=current_user")(_.getString(1)), Vector("false"))
@@ -356,14 +322,6 @@ final class PostgresSearchSuite extends ChatSuite {
         } yield ()
       }
     })
-  }
-
-  test("U13-06: the library refuses one chunk more than the bound the configuration's check uses") {
-    run(embeddedDatabase(database => database.transaction { c =>
-      val chunks = (0 to blabber.retrieval.MessageProjection.MaxSourceChunks).map(i => InputChunk(i.toString, "x", ChunkProvenance("body", None, Some(i), Some(i + 1)))).toList
-      val refused = intercept[RetrievalError](embeddedIndex.put(c, SourceProjection("bound/1", "v", chunks, Vector.empty, Set("r:bound"), true, false, None)))
-      assertEquals(refused.code, "invalid")
-    }))
   }
 
   test("U13-01: a semantic and a hybrid query choose no path by a count of the namespace and walk no approximate index") {

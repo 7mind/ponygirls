@@ -6,7 +6,7 @@ import cats.effect.IO
 
 /** The behavioural contract of the service, written once and run against every [[StoreAdapter]]: the hand-written
   * in-memory store and the production PostgreSQL store. */
-abstract class ContractBase(adapter: StoreAdapter) extends ChatSuite {
+abstract class ContractBase(protected val adapter: StoreAdapter) extends ChatSuite {
   /** The bound of a case is the leg's (owner decision Q297). */
   override protected def bound: scala.concurrent.duration.FiniteDuration = adapter.bound
   def check(name: String)(body: World => IO[Unit]): Unit = checkWith(name, Fixtures.limits)(body)
