@@ -3196,7 +3196,8 @@ retargeting's own statement and with a job's own read of a published decision, o
     fails. The first publication of a renewed session under the unchanged target profile and epoch, at the member's
     revision or a later one, retires every other generation of that session, once, and their exact pins then
     answer `indexed-view-retired`. Usually the member's own job publishes it. Where the session gets a new revision
-    first, the member counts as superseded, and where that revision's job publishes, its publication retires the
+    first, the member counts as superseded, unless its job is still running under a lease that has not ended: such a
+    member stays pending and may still complete. Where the new revision's job publishes, its publication retires the
     earlier generations all the same. It can where the session's content was replaced. After an append it depends
     on the window that did not verify ("The session meanwhile" above). For as long as that window holds published
     content alone, the new revision's job fails at it as before, and the next mass retry renews that job. Where
@@ -3216,7 +3217,7 @@ retargeting's own statement and with a job's own read of a published decision, o
     mass retry. The time depends on the lanes and the claim order, on the fresh work that arrives meanwhile, on the
     large-job lane, on rejected answers and on the provider's back-off.
   - *Failing again, and repeating.* A renewed job cannot fail `annotation-decision-unmatched`. One that fails with
-    another code stays the member that it is: a later mass retry, **Retry failed** and **Retry indexing job** queue
+    another code stays the member that it is: a later mass retry, **Retry failed** and **Retry indexing** queue
     it with its run, and it resumes from the windows that the run accepted. A re-queued job whose window of
     published content does not verify fails `annotation-decision-unmatched` on that pass, and the next mass retry
     renews it. A confirmed request is applied once: sent again under its id it is answered what was stored, and a
