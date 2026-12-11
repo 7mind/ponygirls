@@ -7,6 +7,7 @@ import java.sql.{Connection,DriverManager}
 import java.util.{Properties,UUID}
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
+import ponygirls.retrieval.postgres.RetrievalTables
 import scala.concurrent.duration.*
 
 /** The S1 down-script scripts/down-024-epoch-layout.sql, run as the operator runs it (psql -f), on copies of one fresh
@@ -234,7 +235,18 @@ final class EpochDownScriptTest extends munit.FunSuite {
     }
   }}
 
-  test("offline purge refuses an indexed oversize source; joint owner purge allows rollback") { copy { database =>
+  for(indexSchema <- List("public","idx")) test(s"offline purge refuses an indexed oversize source in $indexSchema; joint owner purge allows rollback") { copy { database =>
+    val separate=indexSchema!="public"
+    def servicePath(): Unit = if(separate) admin(database,s"ALTER ROLE CURRENT_USER IN DATABASE $database SET search_path TO $indexSchema, public")
+    if(separate) {
+      // Keep the migration ledger in public so startup can restore earlier down-script objects there. All
+      // index data and views are reached through the service's search path, but the operator's psql path omits idx.
+      val tables=RetrievalTables.tables - "pony_retrieval_migrations"
+      val moves=tables.toList.sorted.map(t => s"ALTER TABLE public.$t SET SCHEMA $indexSchema") ++
+        RetrievalTables.views.toList.sorted.map(v => s"ALTER VIEW public.$v SET SCHEMA $indexSchema")
+      admin(database,(s"CREATE SCHEMA $indexSchema" :: moves)*)
+      servicePath()
+    }
     val owner="a"
     val title="orchard"
     def put(archive: PostgresArchive,text: String): UUID = {
@@ -243,7 +255,6 @@ final class EpochDownScriptTest extends munit.FunSuite {
       archive.ingest(owner,r.copy(metadata=r.metadata.copy(title=text))).sessionId
     }
     val (kept,purged)=withDatabase(database) { (config,db) =>
-      db.initialize()
       val archive=new PostgresArchive(db,config,RevisionLayoutPolicy.Epochs)
       (put(archive,"kept"),put(archive,title))
     }
@@ -268,8 +279,10 @@ final class EpochDownScriptTest extends munit.FunSuite {
     assertEquals(census(database),before)
     assertEquals(withDatabase(database)((_,db) => indexed(db)),held)
 
+    if(separate) admin(database,s"ALTER ROLE CURRENT_USER IN DATABASE $database SET search_path TO public, $indexSchema")
+    withDatabase(database)((_,db) => db.initialize())
+    servicePath()
     withDatabase(database) { (config,db) =>
-      db.initialize()
       val auth=new Auth(db,config)
       val actor=Identity(UserInfo(owner,owner,List(Scope.Read)),true,"")
       val id=UUID.randomUUID()

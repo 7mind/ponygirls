@@ -262,27 +262,43 @@ BEGIN;
 \if :d_apply
 BEGIN;
 \endif
--- An earlier release may have no manifest relation. If it exists, inspect incarnations rather than heads:
--- a draft may be live without a head. The retrieval adapter stores unpadded base64url UTF-8 keys.
-SELECT to_regclass('public.pony_retrieval_mf_lives') IS NOT NULL AS d_manifest_lives \gset
-\if :d_manifest_lives
-WITH selected AS (
-  SELECT DISTINCT split_part(l, '|', 1)::uuid AS id FROM regexp_split_to_table(current_setting('down024.rejected'), E'\n') l WHERE l <> ''
-), namespaces AS (
-  SELECT translate(encode(convert_to(name, 'UTF8'), 'base64'), '+/=', '-_') AS key
-  FROM (VALUES ('chronicle-heads'), ('chronicle-pieces')) n(name)
-)
-SELECT count(*) AS d_live_sources, count(*) > 0 AS d_has_live_sources
-FROM selected s
-WHERE EXISTS (
-  SELECT 1 FROM public.pony_retrieval_mf_lives l WHERE l.live
-  AND l.namespace IN (SELECT key FROM namespaces)
-  AND l.source_id = translate(encode(convert_to(s.id::text, 'UTF8'), 'base64'), '+/=', '-_')
-) \gset
+-- An earlier release may have no manifest relation. Check every schema, not the operator's search path.
+-- The retrieval adapter stores unpadded base64url UTF-8 keys. A draft can be live without a head.
+DO $$
+DECLARE
+  remaining text[] := ARRAY(
+    SELECT DISTINCT translate(encode(convert_to(split_part(l, '|', 1)::uuid::text, 'UTF8'), 'base64'), '+/=', '-_')
+    FROM regexp_split_to_table(current_setting('down024.rejected'), E'\n') l WHERE l <> '');
+  selected_count integer := cardinality(remaining);
+  namespaces text[] := ARRAY(
+    SELECT translate(encode(convert_to(name, 'UTF8'), 'base64'), '+/=', '-_')
+    FROM (VALUES ('chronicle-heads'), ('chronicle-pieces')) n(name));
+  lives record;
+  previous_row_security text := current_setting('row_security');
+BEGIN
+  -- A role that cannot see the whole relation must fail, not count only the rows its policy admits.
+  PERFORM set_config('row_security', 'off', true);
+  FOR lives IN
+    SELECT n.nspname, c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = 'pony_retrieval_mf_lives'
+  LOOP
+    IF lives.relkind NOT IN ('r', 'p') THEN
+      RAISE EXCEPTION 'down-024 refused: % is not an incarnation table', format('%I.%I', lives.nspname, lives.relname);
+    END IF;
+    -- Keep only unmatched keys so a source in both namespaces or in several schemas counts once.
+    EXECUTE format($read$
+      SELECT ARRAY(SELECT s.id FROM unnest($1::text[]) s(id) WHERE NOT EXISTS (
+        SELECT 1 FROM %I.%I l WHERE l.live AND l.namespace = ANY($2) AND l.source_id = s.id))
+    $read$, lives.nspname, lives.relname) INTO remaining USING remaining, namespaces;
+  END LOOP;
+  PERFORM set_config('row_security', previous_row_security, true);
+  PERFORM set_config('down024.live_sources', (selected_count - cardinality(remaining))::text, false);
+END $$;
+SELECT sources AS d_live_sources, sources > 0 AS d_has_live_sources
+FROM (SELECT current_setting('down024.live_sources')::integer AS sources) checked \gset
 \if :d_has_live_sources
 \echo DOWN024.result|refused-live-incarnations|sources=:d_live_sources
 DO $$ BEGIN RAISE EXCEPTION 'down-024 refused: purge the selected sessions with live manifest incarnations through the running Chronicle server before downgrade'; END $$;
-\endif
 \endif
 CREATE TEMPORARY TABLE down024_purged ON COMMIT DROP AS
   SELECT DISTINCT split_part(l, '|', 1)::uuid AS id FROM regexp_split_to_table(current_setting('down024.rejected'), E'\n') l WHERE l <> '';

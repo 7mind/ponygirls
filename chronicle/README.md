@@ -2844,9 +2844,9 @@ nested commit is used. A rolled-back owner step discards its pending detach, and
 aborts the whole joint unit.
 
 The offline PostgreSQL purge in `chronicle/scripts/down-024-epoch-layout.sql` refuses before writing if a selected
-source still has a live incarnation in either namespace. Its only retrieval dependency is a read of
-`public.pony_retrieval_mf_lives` (including headless incarnations). Purge those sessions through the current server
-before following the [rollback sequence](docs/operations.md#upgrading-to-streamed-indexing-migration-026).
+source still has a live incarnation in either namespace. It reads `pony_retrieval_mf_lives` in every schema
+(including headless incarnations), regardless of the operator’s search path. Purge those sessions through the
+current server before following the [rollback sequence](docs/operations.md#upgrading-to-streamed-indexing-migration-026).
 
 ## Indexing and recovery
 
