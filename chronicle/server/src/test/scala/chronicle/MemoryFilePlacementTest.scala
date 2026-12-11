@@ -8,6 +8,7 @@ import chronicle.storage.files.ObservedImmutableBytes.Operation
 import chronicle.storage.memory.{MemoryArchive,MemoryFilePlacement,MemoryVectorForm}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
+import java.util.concurrent.FutureTask
 
 private[chronicle] object MemoryBytesLegs {
   def selected(bytes: ImmutableBytes): MemoryFilePlacement.OnBytes =
@@ -214,6 +215,60 @@ final class MemoryFilePlacementTest extends munit.FunSuite {
     assertEquals(uploads.status("a",kept),before)
     assertEquals(uploads.commit("a",kept).revision,2)
     assertEquals(s.raw("a",first.sessionId,2).files.head.content,(base++tail).raw)
+  }}
+
+  List(false,true).foreach { purge =>
+    test(s"one ${if(purge) "purge cleanup" else "upload sweep"} removes all 257 stored parts") { fixture { (s,_,bytes) =>
+      val count=257
+      val uploads=s.uploads(s.config,UploadPolicy.production)
+      val line="{}"
+      val chunk=Content(List(line),Nil)
+      val whole=Content(List.fill(count)(line),Nil)
+      val attempt=uploads.open("a",declaration(source(),0,whole,None)).uploadId
+      var installed=Vector.empty[ObjectId]
+      bytes.afterPrepare=p => installed :+= p.id
+      (0 until count).foreach(index => send(uploads,"a",attempt,part(index,chunk)))
+      assertEquals(installed.size,count)
+      installed.foreach(id => assertEquals(physical(bytes,id).toList,raw(line).take(1)))
+      if(purge) {
+        s.purge(uploads.commit("a",attempt).sessionId)
+        s.maintenance.deletePurged.unsafeRunSync()
+      } else {
+        uploads.abort("a",attempt)
+        s.maintenance.sweepUploads.unsafeRunSync()
+      }
+      installed.foreach(noObject(bytes,_))
+      assertEquals(s.uploadRecord(attempt).map(_.cleaned),Some(true))
+    }}
+  }
+
+  test("an append admitted while reclaim holds the shard succeeds without a caller retry") { fixture { (s,_,bytes) =>
+    val identity=source()
+    val original=s.archive.ingest("a",request(identity,0,base))
+    val uploads=s.uploads(s.config,UploadPolicy.production)
+    def open(): UUID = uploads.open("a",declaration(identity,1,base++tail,Some(base))).uploadId
+    val input=part(0,tail)
+    val discarded=open()
+    var removed=Option.empty[ObjectId]
+    bytes.afterPrepare=p => removed=Some(p.id)
+    send(uploads,"a",discarded,input)
+    bytes.afterPrepare=_ => ()
+    uploads.abort("a",discarded)
+    val next=open()
+    var writer=Option.empty[FutureTask[UploadState]]
+    bytes.before={
+      case Operation.Erase(id) if removed.contains(id) =>
+        val (thread,task)=UploadHooks.started("append-beside-reclaim")(send(uploads,"a",next,input))
+        writer=Some(task)
+        // A broken writer can fail outright; otherwise it must reach the lock before this hook returns.
+        assert(UploadHooks.await(task.isDone || thread.getState==Thread.State.WAITING),"writer reached the reclaim scope")
+      case _ => ()
+    }
+    s.maintenance.sweepUploads.unsafeRunSync()
+    assertEquals(UploadHooks.outcome(writer.get).receivedParts,1)
+    noObject(bytes,removed.get)
+    val receipt=uploads.commit("a",next)
+    assertEquals(s.raw("a",original.sessionId,receipt.revision).files.head.content,(base++tail).raw)
   }}
 
   test("purge rollback erases nothing; purge beside a part removes its objects without losing committed receipts") { fixture { (s,a,bytes) =>

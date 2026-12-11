@@ -38,7 +38,7 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
 private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm,placement: MemoryFilePlacement.Selection) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
   def this(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm) =
     this(config,built,clock,vectorForm,MemoryFilePlacement.Native)
-  import chronicle.storage.files.{EraseClaim,OwnerIdentity,OwnerScope}
+  import chronicle.storage.files.{EraseClaim,OwnerIdentity,OwnerScope,Shard}
   private val externalFiles=placement match {
     case MemoryFilePlacement.Native => None
     case selected: MemoryFilePlacement.OnBytes => Some(new MemoryFilePlacement.External(selected))
@@ -665,19 +665,32 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   private def eraseRaw(files: MemoryFilePlacement.External,purge: Boolean): Unit = {
     def rawUnit[A](work: => A): A = committed(units.run(files.kept())(work))
-    val batch=committed(files.batch(purge))
-    batch.foreach { (group,work) =>
-      work.foreach { (id,generation) =>
-        files.reclaim(id.shard) {
-          rawUnit(files.claimForErase((),id,Some(generation))) match {
-            case EraseClaim.Skip => ()
-            case ticket: EraseClaim.Ticket =>
-              files.erase(id)
-              rawUnit { files.ackErased((),ticket); afterRawEraseAck() }
+    val groups=committed(files.cleanupGroups(purge))
+    val busy=mutable.Set.empty[Shard]
+    groups.foreach { group =>
+      var batch=committed(files.batch(purge,group))
+      while(batch.nonEmpty) {
+        // Each group uses one shard. Leave a busy shard for the next step, not the next batch.
+        val drained=batch.forall { (id,generation) =>
+          val shard=id.shard
+          if(busy(shard)) false
+          else {
+            val acquired=files.reclaim(shard) {
+              rawUnit(files.claimForErase((),id,Some(generation))) match {
+                case EraseClaim.Skip => ()
+                case ticket: EraseClaim.Ticket =>
+                  files.erase(id)
+                  rawUnit { files.ackErased((),ticket); afterRawEraseAck() }
+              }
+            }
+            if(!acquired) busy+=shard
+            acquired
           }
         }
+        // A drained batch's objects were acknowledged here or were already removed by a concurrent pass.
+        batch=if(drained) committed(files.batch(purge,group)) else Vector.empty
       }
-      rawUnit(files.rotate(purge,group))
+      rawUnit(files.finishCleanup(purge,group))
     }
   }
   /** The purge of a unit of the owner's mutations (OwnerUnit.purge): whether the source is the owner's, purged or

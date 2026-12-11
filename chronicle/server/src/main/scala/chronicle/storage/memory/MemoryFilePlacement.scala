@@ -6,7 +6,9 @@ import chronicle.storage.files.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.UUID
-import scala.collection.immutable.{Queue,TreeMap,TreeSet}
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import scala.collection.immutable.{TreeMap,TreeSet}
 
 private[chronicle] object MemoryFilePlacement {
   sealed trait Selection
@@ -103,7 +105,7 @@ private[chronicle] object MemoryFilePlacement {
   private given Ordering[ObjectId] = Ordering.by(id => (id.high,id.low))
   private val NoObjects=TreeSet.empty[ObjectId]
   private final case class Rows(objects: Map[ObjectId,ObjectRow],sources: Map[UUID,TreeSet[ObjectId]],attempts: Map[UUID,TreeSet[ObjectId]],
-      purged: Set[UUID],retired: Set[UUID],purgeQueue: Queue[UUID],uploadQueue: Queue[UUID],tickets: Map[ObjectId,EraseClaim.Ticket],fenced: Set[ObjectId])
+      purged: Set[UUID],retired: Set[UUID],purgeWork: Set[UUID],uploadWork: Set[UUID],tickets: Map[ObjectId,EraseClaim.Ticket],fenced: Set[ObjectId])
   private val EraseBatch=256
 
   final class External(resource: OnBytes) extends ExtentPlacement[Unit,Naming] with EraseClaims[Unit] {
@@ -111,15 +113,20 @@ private[chronicle] object MemoryFilePlacement {
     type Extent = FileExtent
     private val bytes=resource.bytes
     private val activeWriter=new ThreadLocal[WriterToken]()
-    private var rows=Rows(Map.empty,Map.empty,Map.empty,Set.empty,Set.empty,Queue.empty,Queue.empty,Map.empty,Set.empty)
+    // Same-archive reclaim may delay staging, not refuse it. Both locks precede the archive writer;
+    // the byte store's own scopes still exclude users outside this adapter.
+    private val localShards=Array.fill(256)(new ReentrantReadWriteLock(true))
+    private var rows=Rows(Map.empty,Map.empty,Map.empty,Set.empty,Set.empty,Set.empty,Set.empty,Map.empty,Set.empty)
     def kept(): () => Unit = { val saved=rows; () => rows=saved }
     def fresh(owner: OwnerIdentity): WriterToken =
       WriterToken(owner,WriterGeneration(UUID.randomUUID()),Shard(owner.source.hashCode() & 255))
     def staging[A](token: WriterToken)(work: => A): A = boundary {
-      bytes.withStaging(token) {
+      val staging=localShards(token.shard.value).readLock()
+      staging.lock()
+      try bytes.withStaging(token) {
         activeWriter.set(token)
         try work finally activeWriter.remove()
-      }
+      } finally staging.unlock()
     }
     def prepare(token: WriterToken,blocks: BoundedBlocks): FilePreparation = FilePreparation(token,bytes.put(token,blocks))
     def name(w: Naming,owner: ExtentOwner,logicalOffset: Long,prepared: FilePreparation): Unit = {
@@ -221,7 +228,7 @@ private[chronicle] object MemoryFilePlacement {
     def retire(w: Naming,owner: ExtentOwner): Unit = {
       val attempt=owner.identity.scopeId
       if(pending(attempt) && !rows.retired(attempt))
-        rows=rows.copy(retired=rows.retired+attempt,uploadQueue=rows.uploadQueue.enqueue(attempt))
+        rows=rows.copy(retired=rows.retired+attempt,uploadWork=rows.uploadWork+attempt)
     }
     def retireAttempt(source: UUID,attempt: UUID): Unit = {
       val identity=OwnerIdentity(source,OwnerScope.Attempt,attempt)
@@ -229,10 +236,10 @@ private[chronicle] object MemoryFilePlacement {
       retire(Naming(fresh(identity),_ => ()),ExtentOwner(identity,0))
     }
     def purge(source: UUID): Unit = if(!rows.purged(source)) {
-      val next=if(rows.sources.contains(source)) rows.purgeQueue.enqueue(source) else rows.purgeQueue
-      rows=rows.copy(purged=rows.purged+source,purgeQueue=next)
+      val next=if(rows.sources.contains(source)) rows.purgeWork+source else rows.purgeWork
+      rows=rows.copy(purged=rows.purged+source,purgeWork=next)
     }
-    def pendingPurge: Boolean = rows.purgeQueue.nonEmpty
+    def pendingPurge: Boolean = rows.purgeWork.nonEmpty
     private def eligible(row: ObjectRow): Boolean = {
       val owner=row.owner.identity
       rows.purged(owner.source) || (owner.scope==OwnerScope.Attempt && rows.retired(owner.scopeId) && rows.attempts.contains(owner.scopeId))
@@ -258,28 +265,26 @@ private[chronicle] object MemoryFilePlacement {
       rows=rows.copy(objects=rows.objects-id,tickets=rows.tickets-id,sources=remove(rows.sources,owner.source),attempts=remove(rows.attempts,owner.scopeId))
     }
 
-    private def queue(purge: Boolean): Queue[UUID] = if(purge) rows.purgeQueue else rows.uploadQueue
-    def batch(purge: Boolean): Vector[(UUID,Vector[(ObjectId,WriterGeneration)])] = {
+    // Iterate the immutable set as it stood when this step started, not work added during the pass.
+    def cleanupGroups(purge: Boolean): Iterator[UUID] = (if(purge) rows.purgeWork else rows.uploadWork).iterator
+    def batch(purge: Boolean,group: UUID): Vector[(ObjectId,WriterGeneration)] = {
       val index=if(purge) rows.sources else rows.attempts
-      var remaining=EraseBatch
-      queue(purge).iterator.take(EraseBatch).takeWhile(_ => remaining>0).map { group =>
-        val objects=index.getOrElse(group,NoObjects).iterator.take(remaining).filter { id =>
-          purge || !rows.purged(rows.objects(id).owner.identity.source)
-        }.map(id => (id,rows.objects(id).generation)).toVector
-        remaining-=math.max(1,objects.size)
-        (group,objects)
-      }.toVector
+      index.getOrElse(group,NoObjects).iterator.take(EraseBatch).filter { id =>
+        // All the objects of an attempt have one source. Purged attempts are left to deletePurged.
+        purge || !rows.purged(rows.objects(id).owner.identity.source)
+      }.map(id => (id,rows.objects(id).generation)).toVector
     }
-    def rotate(purge: Boolean,group: UUID): Unit = {
-      val work=queue(purge)
-      // A concurrent pass may already have advanced this cursor; neither pass can discard other's IDs.
-      if(work.headOption.contains(group)) {
-        if(purge) rows=rows.copy(purgeQueue=if(rows.sources.contains(group)) work.tail.enqueue(group) else work.tail)
-        else if(pending(group)) rows=rows.copy(uploadQueue=work.tail.enqueue(group))
-        else rows=rows.copy(uploadQueue=work.tail,retired=rows.retired-group)
-      }
+    def finishCleanup(purge: Boolean,group: UUID): Unit = {
+      if(purge) {
+        if(!rows.sources.contains(group)) rows=rows.copy(purgeWork=rows.purgeWork-group)
+      } else if(!pending(group)) rows=rows.copy(uploadWork=rows.uploadWork-group,retired=rows.retired-group)
     }
-    def reclaim(shard: Shard)(work: => Unit): Unit = boundary { bytes.tryReclaim(shard)(work); () }
+    def reclaim(shard: Shard)(work: => Unit): Boolean = boundary {
+      val reclaim=localShards(shard.value).writeLock()
+      // Do not wait for staging or bypass a writer already waiting for this shard.
+      if(!reclaim.tryLock(0L,TimeUnit.NANOSECONDS)) false
+      else try bytes.tryReclaim(shard)(work).nonEmpty finally reclaim.unlock()
+    }
     def erase(id: ObjectId): Unit = boundary(bytes.erase(id))
   }
 }
