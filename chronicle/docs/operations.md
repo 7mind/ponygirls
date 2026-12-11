@@ -2896,10 +2896,10 @@ retargeting's own statement and with a job's own read of a published decision, o
   above 0 is a retried one. `RetryJob` advances the count whatever the job's state was (the dashboard offers
   **Retry indexing** on a failed job only; the command-line client's `jobs retry` sends it for the job that it is
   given): it queues a queued or a running job again too, so an owner who retries the change's own unfinished job
-  makes that session a waiting one. **Retry failed** advances it for every failed job that it queues. A start that
-  retargets and an owner's rebuild write the count 0 on a row that they write again, and nothing else writes it: an
-  attempt that fails and is queued again by the server, a deferral, a hold and a reclaimed lease are no retries.
-  A mass retry is a retry in this: it advances the count for every job that it queues, renewed and re-queued alike.
+  makes that session a waiting one. **Retry failed** advances it for every failed job that it queues. A mass retry
+  advances it for every job that it queues, renewed and re-queued alike. A start that retargets and an owner's
+  rebuild write the count 0 on a row that they write again, and nothing else writes it: an attempt that fails and is
+  queued again by the server, a deferral, a hold and a reclaimed lease are no retries.
 
   While one of them is pending, that reader's semantic and hybrid search (the dashboard's search, the MCP tool
   `search_sessions`, the command-line client's `search`) and its archive search with a text operand in the Semantic
