@@ -32,6 +32,19 @@ private[postgres] object ManifestWrite {
   val SourceGuardSeed = 71393781L
   private val CollectorGuardSeed = 71393782L
   private val BindingGuardSeed = 71393783L
+  private val CollectionUnitSetting = "pony_retrieval.collecting"
+  // The two-int space is disjoint from the source guards; negative classes are reserved for these gates.
+  private val GateClass = "(code >> 32 | (-2147483648))::integer"
+  private val GateKey = "(code << 32 >> 32)::integer"
+  private val SourceCode = "SELECT hashtextextended(?,?) AS code"
+  private val TrySharedGate = s"pg_try_advisory_xact_lock_shared($GateClass,$GateKey)"
+  private val TryCollectorGate = s"SELECT pg_try_advisory_xact_lock($GateClass,$GateKey) FROM ($SourceCode) k"
+  private val WriterGuards = s"""WITH gate AS MATERIALIZED (
+    SELECT code,CASE WHEN current_setting(?,true)='on' THEN $TrySharedGate
+      ELSE EXISTS (SELECT 1 FROM pg_advisory_xact_lock_shared($GateClass,$GateKey)) END AS acquired FROM ($SourceCode) k)
+    SELECT CASE WHEN acquired THEN pg_try_advisory_xact_lock(code) ELSE false END FROM gate"""
+  val ExportGuards = s"""SELECT CASE WHEN $TrySharedGate THEN pg_try_advisory_xact_lock_shared(code) ELSE false END
+    FROM ($SourceCode) k"""
 
   private def busy(): Nothing = throw StorageFailure(StorageFailureClass.ConflictWithWriter,None)
   private val CapacityState = "54000"
@@ -81,11 +94,15 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     }
   }
   private def guard(value: String,seed: Long): Unit = {
-    val acquired=one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,?))",value,seed)(_.getBoolean(1)).get
-    if(!acquired) busy()
+    if(!one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,?))",value,seed)(_.getBoolean(1)).get) busy()
+  }
+  private def collectSubject(value: String): Unit = {
+    if(!one(c,TryCollectorGate,value,SourceGuardSeed)(_.getBoolean(1)).get) busy()
   }
   private def subject(raw: String): String = {
-    val id=source(raw); guard(ns+":"+id,SourceGuardSeed); id
+    val id=source(raw)
+    if(!one(c,WriterGuards,CollectionUnitSetting,ns+":"+id,SourceGuardSeed)(_.getBoolean(1)).get) busy()
+    id
   }
   def incarnation(id: String): Incarnation = {
     val encoded=source(id)
@@ -764,6 +781,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   def collect(cursor: Long): ManifestCollection = mutation {
     check(cursor>=0,"invalid","negative manifest collection cursor")
     guard(ns,CollectorGuardSeed)
+    one(c,"SELECT set_config(?,'on',true)",CollectionUnitSetting)(_ => ())
     val last=one(c,checkpoint,ns)(readCollection).getOrElse(ManifestCollection(0L,false,0))
     if(cursor==last.next-1) last
     else {
@@ -772,8 +790,8 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         r => (r.getLong(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5))) match {
         case None => ManifestCollection(cursor,false,0)
         case Some((number,kind,id,epoch,item)) =>
-          // Retirement, parent-pin release and origin unlink share the same source guard as pinning.
-          if(kind==DetachedWork || kind==StageWork) guard(ns+":"+id,SourceGuardSeed)
+          // Retirement, parent-pin release and origin unlink exclude pinning via the gate alone.
+          if(kind==DetachedWork || kind==StageWork) collectSubject(ns+":"+id)
           val reclaimed=kind match {
             case DetachedWork =>
               one(c,"""SELECT token FROM pony_retrieval_mf_stages WHERE namespace=? AND source_id=? AND epoch=? AND NOT retired
