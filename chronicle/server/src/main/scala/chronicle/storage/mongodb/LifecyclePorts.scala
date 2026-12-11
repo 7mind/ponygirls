@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, OwnerTarget,
+import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingSpaceChange, OwnerTarget,
   PostgresLifecycle, StorageFailure, StorageFailureClass}
 import java.time.{Clock, Instant}
 import ponygirls.auth.{AccountFailure, ManagedToken}
@@ -19,24 +19,25 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
   def activeImperativeAccounts(): Int = reading(view => MongoAccounts.reading(view, Clock.systemUTC(), ChronicleAccounts.rules)(_.activeImperativeUsers()))
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = reading(MongoAccountLifecycle.imperativeAccountsSealedByAnotherKey(_, keyId))
 
-  /** Prepare the catalogue, install the directory and its authorization projection together, then repair the queue.
-    * Layout preparation is idempotent. Queue repair only writes missing values and ends obsolete jobs with their
-    * cleanup cursor; an interrupted start runs the scan again and leaves repaired jobs alone. */
+  /** Prepare the catalogue, install and retarget in one unit, then repair the queue. The installation has a name
+    * for fault tests; the serving process's seam runs it as the same ordinary writer. Layout preparation is
+    * idempotent. Queue repair only writes missing values and ends obsolete jobs with their cleanup cursor; an
+    * interrupted start runs the scan again and leaves repaired jobs alone. */
   def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
     direct(_.prepare())
     reading(unit => Layout.held(unit).foreach(Layout.admit))
     direct(Catalogue.ensure)
     prepareAccounts()
-    val at = writing(install(_, declaration))
+    val (at, changed) = unit(LifecyclePorts.Install)(install(_, declaration))
     report(ArchiveLifecycle.startFillLine(startJobs(at)))
+    changed.foreach(record => report(record.line))
   }
 
   /** The shared installation and the projection must agree in every snapshot: an older process reads `ch_users`
     * to authorize sharing and to gate tokens, even when its own declaration still enables a removed owner. The
     * projection must therefore enable/disable its owners in the installation transaction and create targets for new
-    * owners before readers can see them enabled. The security epoch reflects those changes in the same commit.
-    * This unit is bounded by the installed directory, not by the number of sources or jobs in the archive. */
-  private def install(unit: WriteUnit, declaration: ArchiveDeclaration): Instant = {
+    * owners before readers can see them enabled. The registry and any owner retarget are in that same commit. */
+  private def install(unit: WriteUnit, declaration: ArchiveDeclaration): (Instant, Option[EmbeddingSpaceChange.Record]) = {
     // 1. The layout, before anything else of the store is read.
     val held = Layout.held(unit)
     held.foreach(Layout.admit)
@@ -55,6 +56,7 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
       ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
     val writes = new AccountWrites(unit, limits.unit)
 
+    var projection = Option.empty[(Map[String, OwnerTarget], () => Unit)]
     def project(): Unit = {
       // The shared installation has ruled out imperative name collisions before judging retained projection logins.
       val known = Users.all(unit).map(user => user.id -> user).toMap
@@ -79,28 +81,38 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
       val untargeted = users.map(_.id).filterNot(targets.contains)
       val written = (if (laidOut) Vector.empty else LifecyclePorts.laying) ++ registered.map(_._1) ++ differing.map(_ => Users.collection) ++
         (if (changes > 0) Vector(Epochs.collection) else Vector.empty) ++ untargeted.map(_ => Targets.collection)
-      writes.admit(written.size, written.map(_.entries.toLong).sum)
-
+      val changingLogins = differing.count(user => known.get(user.id).exists(_.login != user.login))
+      writes.admit(written.size, written.map(_.entries.toLong).sum + changingLogins)
+      // Account installation may end sessions after this hook. The Chronicle layout, projection and security counter
+      // must be present for those effects, but target/job writes wait for every admission in this unit.
       if (!laidOut) {
         Layout.write(unit)
         Epochs.lay(unit)
       }
-      registered.foreach((collection, document) => collection.in(unit).insert(document))
       differing.foreach(user => Users.put(unit, known.get(user.id), user))
       Epochs.secure(unit, changes)
-      untargeted.foreach(owner => Targets.put(unit, owner, preferred))
+      projection = Some((targets ++ untargeted.map(_ -> preferred)) -> (() => {
+        registered.foreach((collection, document) => collection.in(unit).insert(document))
+        untargeted.foreach(owner => Targets.put(unit, owner, preferred))
+      }))
     }
     try {
       MongoAccounts.initializeLayout(unit)
       MongoAccounts.writing(unit, Clock.systemUTC(), identity, ChronicleAccounts.rules, writes.effects(() => project()))(
         _.install(accountsEnabled, directory, directory.users, Some(managed)))
     } catch { case failure: AccountFailure => throw DomainError(failure.code, PostgresLifecycle.installationRefused) }
-    unit.now
+    val (targets, writeProjection) = projection.getOrElse(throw DomainError("internal", "account installation did not project the directory"))
+    val changed = EmbeddingSpaceRetarget.plan(unit, writes, profiles, targets, limits.jobs.checkpoints.superseded)
+    writeProjection()
+    changed.foreach((_, write) => write(unit))
+    unit.now -> changed.map(_._1).orElse(SpaceChanges.latest(unit))
   }
 }
 private[mongodb] object LifecyclePorts {
   /** The collections of the start and the epochs. */
-  val collections: Vector[Collection] = Vector(Layout.collection, Epochs.collection, Users.collection, Targets.collection, Registry.profiles, Registry.spaces)
+  val collections: Vector[Collection] = Vector(Layout.collection, Epochs.collection, Users.collection, Targets.collection, Registry.profiles, Registry.spaces,
+    ContinuedRuns.collection, SpaceChanges.collection)
+  val Install = "installArchive"
   /** The collections of the documents that laying a store out writes: the layout's and the two counters. */
   private val laying: Vector[Collection] = Vector(Layout.collection, Epochs.collection, Epochs.collection)
   /** The state of the store's refusal of a login that another user holds. */

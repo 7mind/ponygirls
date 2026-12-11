@@ -70,28 +70,53 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
     }
   }
 
+  private type Miss = (Held, Matched, Boolean)
+
+  private def held(of: StoredJob, run: UUID, binding: UUID, digest: String, key: CheckpointKey): Either[Miss, StoredCheckpoint] = {
+    def missed(held: Held, matched: Matched, keyed: Boolean) = Left((held, matched, keyed))
+    val at = Coordinates(of.id, run, IndexingStage.Annotation, key.window, 0)
+    def input(work: StoredWork): Boolean = matches(work, of, binding, digest, key.input)
+    Work.get(unit, at) match {
+      case None => missed(Held.Nothing, Matched.Nothing, false)
+      case Some(own: StoredCheckpoint) =>
+        if (input(own)) Right(own) else missed(Held.Own, Matched.Nothing, own.content.nonEmpty)
+      case Some(reference: StoredReference) =>
+        val named = Work.get(unit, reference.named).collect { case own: StoredCheckpoint => own }
+        val keyed = named.exists(_.content.nonEmpty)
+        if (!input(reference)) missed(Held.Reference, Matched.Nothing, keyed)
+        else named.filter(verifies(_, key.input)) match {
+          case None => missed(Held.Reference, Matched.Input, keyed)
+          case Some(own) if own.output != reference.output => missed(Held.Reference, Matched.Named, keyed)
+          case Some(own) => Right(own)
+        }
+    }
+  }
+
   private def positional(point: PublishedGeneration, generation: StoredGeneration, key: CheckpointKey): Either[UnmatchedDecision, StoredCheckpoint] =
     governing(point, generation, key.window) match {
       case None => Left(UnmatchedDecision(generation.id, None, Held.Nothing, Matched.Nothing, false))
-      case Some(version) =>
-        def missed(held: Held, matched: Matched, keyed: Boolean) = Left(UnmatchedDecision(generation.id, Some(version.generation.version.getOrElse(0)), held, matched, keyed))
-        val at = Coordinates(version.job.id, version.generation.run, IndexingStage.Annotation, key.window, 0)
-        def input(work: StoredWork): Boolean = matches(work, version.job, version.binding, version.digest, key.input)
-        Work.get(unit, at) match {
-          case None => missed(Held.Nothing, Matched.Nothing, false)
-          case Some(own: StoredCheckpoint) =>
-            if (input(own)) Right(own) else missed(Held.Own, Matched.Nothing, own.content.nonEmpty)
-          case Some(reference: StoredReference) =>
-            val named = Work.get(unit, reference.named).collect { case own: StoredCheckpoint => own }
-            val keyed = named.exists(_.content.nonEmpty)
-            if (!input(reference)) missed(Held.Reference, Matched.Nothing, keyed)
-            else named.filter(verifies(_, key.input)) match {
-              case None => missed(Held.Reference, Matched.Input, keyed)
-              case Some(own) if own.output != reference.output => missed(Held.Reference, Matched.Named, keyed)
-              case Some(own) => Right(own)
-            }
-        }
+      case Some(version) => held(version.job, version.generation.run, version.binding, version.digest, key).left.map { (found, matched, keyed) =>
+        UnmatchedDecision(generation.id, Some(version.generation.version.getOrElse(0)), found, matched, keyed)
+      }
     }
+
+  private def continued(key: CheckpointKey): Option[StoredCheckpoint] = {
+    val start = claim.jobId -> claim.runId
+    val seen = scala.collection.mutable.HashSet(start)
+    var next = ContinuedRuns.get(unit, claim.sessionId, start)
+    while (next.nonEmpty) {
+      val (id, run) = next.get
+      if (!seen.add(id -> run)) return None
+      val decision = for {
+        of <- job(id)
+        (binding, digest) <- stamp(of)
+        decision <- held(of, run, binding, digest, key).toOption
+      } yield decision
+      if (decision.nonEmpty) return decision
+      next = ContinuedRuns.get(unit, claim.sessionId, id -> run)
+    }
+    None
+  }
 
   /** Keyset-page each compatible profile's content index range. Only the best metadata survives a page;
     * the caller materializes just that winner. Root references are ranking evidence, not candidate work. */
@@ -151,7 +176,7 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
     compared match {
       case Some(Right(found)) => Right(found)
       case Some(Left(missed)) if published => Left(WindowDecision.Unmatched(missed))
-      case _ => byContent(point, generation, key, pageSize).toRight(WindowDecision.Undecided)
+      case _ => Option.when(!published)(continued(key)).flatten.orElse(byContent(point, generation, key, pageSize)).toRight(WindowDecision.Undecided)
     }
   }
 }

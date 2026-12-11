@@ -7,10 +7,7 @@ import chronicle.{ArchiveIndex, EmbeddingProgress, SearchIndex}
   *  - how far the reader's sessions are embedded again after a change of the embedding model
   *    (`SearchIndex.embeddingProgress`).
   *
-  * Two rules are not built either, inside members that other concerns build, which say so where the rule would
-  * apply: what a store does where a second embedding space of an annotation identity is registered
-  * (`IndexCheckpoints.windowDecision`; a start retargets nobody), and the removal of the embedding parts of ended runs
-  * by the retirement. */
+  * The retirement of embedding parts of ended runs is also not built, in the publication concern. */
 private[mongodb] trait UnbuiltPorts extends SearchIndex {
   private def unbuilt(what: String): Nothing = throw new NotBuilt(what, None)
   def embeddingProgress(reader: String): EmbeddingProgress = unbuilt("SearchIndex.embeddingProgress")

@@ -5,19 +5,17 @@ import java.util.UUID
 import org.bson.BsonDocument
 import ponygirls.mongodb.{Doc, WriteUnit}
 
-/** Native cases of the registry-activated decision rule, including states not reachable through MongoDB start yet.
-  * PublishedDecisionContract remains unregistered until start can retarget owners. */
+/** Native cases of the registry-activated decision rule, including states not reached through the start. */
 final class MongoDecisionsTest extends MongoCheckpointCases {
   /** The suite's configuration under another embedding space of its annotation identity, and under another
     * annotation identity on its embedding space: each declares one profile, as every configuration does. */
   private val spaced: Config = config.copy(embedding = config.embedding.copy(revision = "another-space"))
   private val annotated: Config = config.copy(annotation = config.annotation.copy(model = "another-annotation-model"))
   private def profileOf(of: Config): IndexProfile = IndexProfileCatalog.current(of).preferred
-  /** A storage of a process of `of` on the fixture's database, started: its start registers its profile and its
-    * embedding space, and retargets nobody on this store. */
+  /** A process registered on the fixture's database without fencing its current claims. */
   private def deployed(fixture: MongoFixture, of: Config): MongoStorage = {
     val storage = fixture.storage(fixture.store(), of, Limits.production, UnitSeam.none)
-    storage.start(declared(of), _ => ())
+    register(storage, of)
     storage
   }
   private val noDecision = DomainError("internal", "a window's decision is read by a decision's key")
@@ -119,7 +117,7 @@ final class MongoDecisionsTest extends MongoCheckpointCases {
     storage.writing(_.in("ch_profiles").put(registered(profileOf(config), "a-second-profile-of-the-space")))
     val second = published("a-second-profile-of-the-space")
     assertEquals((storage.publishedContent(own.claim), storage.windowDecision(own.claim, decision(own.claim, 0), true)), (Some(PublishedContent(second, 1, 0)), WindowDecision.Undecided))
-    // A start under another embedding space of the annotation identity registers its profile: the publication is
+    // Register the other embedding space of the annotation identity without moving the target: the publication is
     // answered as before, for the claim of the publication's own profile and for a claim of the other space, and a
     // missing published decision matters only to a reader on the other space, for expected content.
     val moved = deployed(fixture, spaced)
