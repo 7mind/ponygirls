@@ -486,6 +486,52 @@ final class CollectionGuardSuite extends ServerSuite {
     })
   }
 
+  List(true, false).foreach { revoke =>
+    val scenario = if (revoke) "names a denied staged delete" else "keeps a lost staged delete answer uncertain"
+    store.test(s"checked collection $scenario") { db =>
+      val (entered, proceed, answered) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+      val grant = s"ALTER DELETE ON ${db.name}.${Staged.name}"
+      val core = s"SELECT, INSERT, ALTER DELETE ON ${db.name}.control, SELECT, INSERT ON ${db.name}.incarnation, " +
+        s"SELECT(stage) ON ${db.name}.${Staged.name}, $grant"
+      def submission(call: WireCall): Boolean = deleting(call) && statement(call).startsWith(s"ALTER TABLE ${Staged.name} ")
+      run(proxy(db).use { wire =>
+        val fixtures = engine(db, db.wire(), Pace.system, List(Staged)).flatMap { holder =>
+          mutationObserver(db, Pace.system, core, wire.uri).map((user, observer) => (holder, user, observer))
+        }
+        fixtures.use { (holder, user, observer) =>
+          val mark = observer.write(_.put(Engines.row("case.intent", "mark", "written")))
+          for {
+            _ <- IO.blocking(oldStage(db))
+            _ <- holder.write(acquire(First))
+            _ <- IO(wire.arm(submission, if (revoke) Fault.Pause(entered, proceed) else Fault.DropAnswer(() => answered.countDown())))
+            result <- observer.collectChecked(List(Staged), Guard, mark).attempt.background.use { answer =>
+              val interrupt = if (revoke) IO.blocking {
+                Engines.await(entered)
+                db.command(s"REVOKE $grant FROM $user")
+                proceed.countDown()
+              } else IO.blocking(Engines.await(answered))
+              (interrupt *> answer.flatMap(_.embedNever)).guarantee(IO(proceed.countDown()))
+            }
+            retained <- holder.read(_.get("case.intent", "mark"))
+          } yield {
+            result match {
+              case Left(CollectionInterrupted(writes, reason)) =>
+                assertEquals(writes, CollectionWrites(CollectionWrite.Written, CollectionWrite.Written))
+                if (revoke) reason match {
+                  case denied: CollectionNotPermitted => assertEquals(denied.missing, List(grant))
+                  case other => fail(s"expected the target grant denial, got $other")
+                }
+                else assertEquals(reason, ClickHouseFailure(ClickHouseFailure.Kind.Unavailable))
+              case other => fail(s"expected an interrupted checked pass, got $other")
+            }
+            assert(retained.nonEmpty)
+            assertEquals(wire.calls.count(submission), 1)
+          }
+        }
+      })
+    }
+  }
+
   store.test("named settlement refuses a row policy that hides a held delete despite SELECT and inventory grants") { db =>
     val pace = new ManualPace
     val policy = "hide_" + db.name

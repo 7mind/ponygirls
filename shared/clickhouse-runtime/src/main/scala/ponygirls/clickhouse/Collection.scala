@@ -283,11 +283,13 @@ private[clickhouse] object Collecting {
     * two other settings keep a profile from evaluating a part of the condition where the statement is sent. */
   val Sent: List[(String, String)] = List("mutations_sync" -> "0", "mutations_execute_subqueries_on_initiator" -> "0", "mutations_execute_nondeterministic_on_initiator" -> "0")
 
+  def deletePrivilege(database: String, table: String): String = s"ALTER DELETE ON $database.$table"
+
   /** What a pass needs of the server's user, each as a grant names it: `ALTER DELETE` on `control` and on each staged
     * table the pass collects (one that declares what names its stages), and the server's list of unfinished
     * deletes. */
   def needed(database: String, tables: List[StagedTable]): List[String] =
-    (Control :: tables.filter(_.named.nonEmpty).map(_.name)).distinct.map(table => s"ALTER DELETE ON $database.$table") :+ ReadMutations
+    (Control :: tables.filter(_.named.nonEmpty).map(_.name)).distinct.map(deletePrivilege(database, _)) :+ ReadMutations
   def guardedNeeds(database: String, tables: List[StagedTable]): List[String] = {
     val staged = tables.filter(_.named.nonEmpty).map(_.name).distinct
     needed(database, tables) ++ List(ExplainMutations, ReadInventory, s"SELECT ON $database.$Control") ++
@@ -640,7 +642,12 @@ private[clickhouse] final class Collector(client: ClickHouseClient, database: St
     case Answer.Done(_) => throw Statements.unavailable(Answer.Unreadable)
     case other => throw Statements.unavailable(other)
   }
-  private def send(statement: Statement): Unit = { done(client.command(statement)); () }
+  private def sendDelete(table: String, statement: Statement, checked: Boolean): Unit = client.command(statement) match {
+    // Only the server's definite answer identifies a missing grant. A lost answer still leaves submission uncertain.
+    case Answer.Failed(_, Some(Collecting.AccessDenied)) if checked =>
+      throw new CollectionNotPermitted(List(Collecting.deletePrivilege(database, table)))
+    case answer => done(answer); ()
+  }
 
   private enum Quiet { case Yes; case Ended(exception: Option[Int]); case Running }
   /** The unfinished deletes of `table`: how many, how many of them failed, and the server's code for the oldest
@@ -766,7 +773,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, database: St
     private var lost = false
     def guardLost: Boolean = lost
     def look(): Unit = guard.foreach { g => if (!guardHeld(g)) lost = true }
-    def submit(delete: Statement): Boolean = {
+    def submit(table: String, delete: Statement): Boolean = {
       look()
       if (!lost) before.foreach { effect =>
         before = None
@@ -775,7 +782,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, database: St
       }
       if (lost) false
       else {
-        send(guard.fold(delete)(Collecting.guardedDelete(delete, _)))
+        sendDelete(table, guard.fold(delete)(Collecting.guardedDelete(delete, _)), proveVisibility)
         true
       }
     }
@@ -800,7 +807,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, database: St
     /** Before the first delete: a delete of an earlier pass, or of another one, may still run. */
     def begin(): Boolean = open && settle()
     /** True when the delete was sent and the server's list shows it ended. */
-    def remove(delete: Statement): Boolean = open && pass.submit(delete) && settle()
+    def remove(delete: Statement): Boolean = open && pass.submit(name, delete) && settle()
   }
 
   /** Counts by `found`, sends `delete` when there is something, waits, and counts again: what went, by kind. None

@@ -516,6 +516,45 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     sql(db,s"INSERT INTO $ByteTable VALUES ('manure.payload', 'old', '$opened-old', 0, 'Yg==')")
   }
 
+  List(true,false).foreach { revoke =>
+    val scenario = if revoke then "names a denied payload delete" else "keeps a lost payload delete answer uncertain"
+    test(s"standalone collection $scenario") {
+      ClickHouseLeg.owned.use { (deployment,owned) =>
+        val db = owned.database
+        val dimensions = 139
+        val retired = StagedTable(s"retrieval_vectors_$dimensions",List(StagedColumn.Vector("embedding",dimensions)))
+        val grant = s"ALTER DELETE ON ${db.name}.$ByteTable"
+        val (entered,proceed,answered) = (new CountDownLatch(1),new CountDownLatch(1),new CountDownLatch(1))
+        def submission(call: WireCall): Boolean = deleting(call) && statement(call).startsWith(s"ALTER TABLE $ByteTable ")
+        for
+          cfg <- configuration(deployment,db.endpoint,true).flatMap(config)
+          _ <- Main.resources(cfg).use(_ => IO.unit)
+          _ <- oldPayload(db)
+          _ <- retiredCollector(db,retired).use { user => proxy(db).use { remote => for
+            _ <- sql(db,s"GRANT SELECT(stage) ON ${db.name}.${retired.name} TO $user")
+            settings <- configuration(deployment,db.endpoint.copy(uri=remote.uri,user=user,passwordFile=None),true)
+            _ <- IO(remote.arm(submission,if revoke then Fault.Pause(entered,proceed) else Fault.DropAnswer(() => answered.countDown())))
+            result <- command(settings).background.use { response =>
+              val interrupt = if revoke then await(entered) *> sql(db,s"REVOKE $grant FROM $user") *> IO(proceed.countDown())
+                else await(answered)
+              (interrupt *> response.flatMap(_.embedNever)).guarantee(IO(proceed.countDown()))
+            }
+            floor <- floors(db)
+            marks <- count(db,"SELECT count() AS n FROM control WHERE kind = 'manure.payload.collection' AND NOT deleted")
+            _ <- IO {
+              assertEquals(result._1,ExitCode.Error)
+              val line = result._2.head
+              assert(line.contains("code=collection-interrupted") && line.contains("floor=written mark=written"),line)
+              if revoke then assert(line.contains("reason=collection-not-permitted") && line.contains(s"missing $grant"),line)
+              else assert(line.contains("reason=store-unavailable") && !line.contains("ALTER DELETE"),line)
+              assertEquals((floor,marks,remote.calls.count(submission)),(1L,1L,1))
+            }
+          yield () }}
+        yield ()
+      }.unsafeRunSync()
+    }
+  }
+
   test("lease loss after the floor commits but before the first delete reports an interrupted command and only writes the floor") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
