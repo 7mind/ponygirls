@@ -231,6 +231,25 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     for((ranking,value) <- rankings) assertEquals(sessions(d.search(value).search("a",lexical,within(scope),None,ReadBudget.unrestricted)),named,s"$label, under a scope: lexical, $ranking")
     assertEquals((facets(index,filter,scope),tags(index,filter,scope)),listed(index,named),s"$label, under a scope: the facets and the tag catalog")
   }
+  /** The two lexical reads of reader `a` under `filter` that hold neither relation, and that [[answers]] does not
+    * have: a word within its number of matches, whose statement tests the session of each matching list row itself,
+    * and the empty text, whose statement tests the session of each search row so. Each finds `expected`, each
+    * session counted once, and answers what the statement of before answers; under the scope `scope` each finds
+    * the sessions of `expected` that the scope names. */
+  private def testedByRow(s: PostgresStore,d: Door,filter: SearchFilter,expected: Set[UUID],scope: Set[UUID],label: String): Unit = {
+    assert(scope.nonEmpty,"a scope of no session is no scope")
+    // The product's ranking: the cases' word, which each planted piece holds, is within its number of matches.
+    val index=d.search(SemanticLegBudget.production)
+    val named=expected.intersect(scope)
+    for((read,text) <- List("lexical, a word within its number of matches" -> "finding","lexical, the empty text" -> "")) {
+      val q=SearchQuery(text,SearchMode.Lexical,filter,50,0)
+      val found=index.search("a",q,None)
+      assertEquals((found.hits.map(_.session.id).toSet,found.total),(expected,expected.size),s"$label: $read")
+      same(found,s.search.searchLegacy("a",q,None),s"$label: $read")
+      val scoped=index.search("a",q,within(scope),None,ReadBudget.unrestricted)
+      assertEquals((scoped.hits.map(_.session.id).toSet,scoped.total),(named,named.size),s"$label, under a scope: $read")
+    }
+  }
 
   // ---- Plans ----
 
@@ -543,7 +562,7 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     state("the later head published with its retirement",List(Set.empty[UUID],Set(other),Set(ahead),Set.empty[UUID],Set.empty[UUID],Set.empty[UUID]),Set((ahead,1),(ahead,2)))
   }}}
 
-  test("FR2.R3 (d): the two bounds' tie: a filter's project has at most 256 characters and the index's first key holds 257, and a filter of a project of 255, of 256 and of 256 characters of several bytes finds the session of exactly that project, beside sessions whose projects go on after it, to 257 and to 300 characters, two of them equal in their first 257; no project of more than 256 characters is a filter, and no filter of the first 256 or 255 characters of a longer project finds its session") { archive { planted => door(planted.s) { d =>
+  test("FR2.R3 (d): the two bounds' tie: a filter's project has at most 256 characters and the index's first key holds 257, and a filter of a project of 255, of 256 and of 256 characters of several bytes finds the session of exactly that project, beside sessions whose projects go on after it, to 257 and to 300 characters, two of them equal in their first 257; so do the two lexical reads that hold neither relation and test each row's session themselves, a word within its number of matches and the empty text, without a scope and under one that names the projects of 256 characters and those that go on after them; no project of more than 256 characters is a filter, and no filter of the first 256 or 255 characters of a longer project finds its session") { archive { planted => door(planted.s) { d =>
     val s=planted.s
     def legal(name: String): Boolean = try { SearchPolicy.validate(project(name)); true } catch { case refused: DomainError if refused.code=="invalid" => false }
     // The filter's bound and the index's differ by one.
@@ -569,6 +588,10 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     s.db.transaction(c => Sql.exec(c,"ANALYZE"))
     // A legal filter finds the session of exactly its project.
     for((name,value) <- projects if legal(value)) answers(s,d,project(value),Set(sessions(value)),Set(sessions(exact),sessions(longer)),s"the project of $name characters")
+    // So do the two lexical reads that hold neither relation and test a row's session by the filter themselves;
+    // under a scope too, which names the projects of 256 characters and those that go on after them.
+    val tied=Set(exact,longer,long,twin,wide,wider).map(sessions)
+    for((name,value) <- projects if legal(value)) testedByRow(s,d,project(value),Set(sessions(value)),tied,s"the project of $name characters")
     // A longer project is no filter, and the filters of its first characters find other sessions than its own.
     for((name,value) <- projects if !legal(value)) {
       val refused=intercept[DomainError](d.search(exactly._2).search("a",SearchQuery("",SearchMode.Semantic,project(value),10,0),Some(east)))
