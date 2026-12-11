@@ -13,10 +13,11 @@ import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
 import ponygirls.storage.{Files as PayloadFiles,StorageFailure,StorageFailureClass}
 
 private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
+  protected final case class ProjectionBoundary(entries: Int, path: Int => String, extra: ManifestEntry, limit: PayloadLimit)
   protected final case class Target(settings: StoreConfig,open: Config => Resource[IO,PayloadStoreImport],
-    head: IO[Option[Long]],payloadTable: IO[Boolean],corrupt: String => IO[Unit],settingsFile: (Config,String) => IO[Path])
+    head: IO[Option[Long]],payloadTable: IO[Boolean],corrupt: String => IO[Unit],settingsFile: (Config,String) => IO[Path],fileCeiling: Long,projection: ProjectionBoundary)
   protected def target: Resource[IO,Target]
-  private case object Interrupted extends RuntimeException("interrupted at payload transfer checkpoint")
+  protected case object Interrupted extends RuntimeException("interrupted at payload transfer checkpoint")
   private val targetId = "e" * 64
   private val page = PayloadTransfer.PageBytes
   private val path = "directory/deeper/file.txt"
@@ -27,19 +28,19 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
   private val tailAt = 2L * page + 19
   private val small = Exact.utf8("unchanged receipts and metadata")
 
-  private def check(name: String)(run: (Config,String,Target) => IO[Unit]): Unit =
+  protected def check(name: String)(run: (Config,String,Target) => IO[Unit]): Unit =
     TransferPostgresFixture.sources.foreach { (shape,source) =>
       test(s"$name [$shape]") { (source,target).tupled.use { case ((config,token,_),to) => run(config,token,to) }.unsafeToFuture() }
     }
-  private def stored(config: Config): Config =
+  protected def stored(config: Config): Config =
     config.copy(files=PayloadFiles.InStore,payloadDirectory=None,nativeMode="linked",posixLibrary=None)
-  private def transfer(source: Config,to: Target,limits: Limits)(at: TransferStep => IO[Unit]): IO[Unit] =
+  protected def transfer(source: Config,to: Target,limits: Limits)(at: TransferStep => IO[Unit]): IO[Unit] =
     (JdbcDatabase.resource(source.database),to.open(source.copy(store=to.settings,limits=limits))).tupled.use { (db,out) =>
       new StorePayloadMigration(new PostgresTransfer(db,source),out,targetId,at).run
     }
   private def quiet(source: Config,to: Target): IO[Unit] = transfer(source,to,source.limits)(_ => IO.unit)
-  private def sql[A](source: Config)(f: java.sql.Connection => A): IO[A] = JdbcDatabase.resource(source.database).use(_.transaction(f))
-  private def failure(result: Either[Throwable,?]): (String,String) = result match
+  protected def sql[A](source: Config)(f: java.sql.Connection => A): IO[A] = JdbcDatabase.resource(source.database).use(_.transaction(f))
+  protected def failure(result: Either[Throwable,?]): (String,String) = result match
     case Left(error) => Main.failureLine(error) match
       case (f: TransferFailure,_) => (f.code,f.detail)
       case (DomainError(code,_),_) => (code,code)
@@ -52,15 +53,18 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
     _ <- IO {
       assertEquals(failure(served)._1,"store-importing")
       assertEquals(failure(migrated)._1,"store-importing")
-      assert(collected.left.toOption.exists(error => Main.failureLine(error)._2.contains("code=collection-store-payloads")))
+      val collectionCode = target.store match
+        case _: StoreConfig.ClickHouse => "collection-store-payloads"
+        case _ => "config" // MongoDB has no collect-store command; serving owns its payload cleanup.
+      assert(collected.left.toOption.exists(error => Main.failureLine(error)._2.contains(s"code=$collectionCode")))
     }
   yield ()
-  private def start(service: RuntimeServices,identity: Identity,name: String,files: Vector[ManifestEntry]): IO[Artifact] =
+  protected def start(service: RuntimeServices,identity: Identity,name: String,files: Vector[ManifestEntry]): IO[Artifact] =
     service.artifacts.init(identity,InitUpload(name,ArtifactKind.Directory,Visibility.Public,files,None,Vector.empty,None,None)).map(_.artifact)
   private def write(service: RuntimeServices,id: Identity,a: Artifact,p: String,offset: Int,data: Array[Byte]): IO[Long] =
     service.artifacts.putChunk(id,a.id,p,offset.toLong,data,SecretCodec.sha256(data))
   private def manifest(p: String,data: Array[Byte]): ManifestEntry = ManifestEntry(p,false,data.length,SecretCodec.sha256(data))
-  private def bearer(service: RuntimeServices,token: String): IO[Identity] = service.accounts.bearer(token).map(_.get)
+  protected def bearer(service: RuntimeServices,token: String): IO[Identity] = service.accounts.bearer(token).map(_.get)
 
   check("payload and metadata resume a lost page answer, then the upload continues") { (base,token,to) =>
     val source = stored(base)
@@ -240,7 +244,9 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
         assertEquals(after,before)
         assert(!table,"the refused reservation changed the filesystem target's physical schema")
       }
-      _ <- StoreCollection.command(filesystem)
+      _ <- filesystem.store match
+        case _: StoreConfig.ClickHouse => StoreCollection.command(filesystem).void
+        case _ => StoreCollection.command(filesystem).attempt.flatMap(r => IO(assert(r.left.toOption.exists(error => Main.failureLine(error)._2.contains("code=config")))))
       _ <- sql(source)(PostgresTransfer.requireActive)
     yield ()
   }
@@ -269,7 +275,7 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
 
   check("admission counts oversize artifacts and checks the actual unreceipted length") { (base,token,to) =>
     val source = stored(base)
-    val physicalLimit = 64L * page
+    val physicalLimit = to.fileCeiling
     val entries = Vector(manifest(path,small),manifest(empty,Array.emptyByteArray))
     def at(limits: Limits): IO[Unit] = transfer(source,to,limits)(step => IO.whenA(step == TransferStep.Validated)(IO.raiseError(Interrupted)))
       .attempt.flatMap(r => IO(assertEquals(r,Left(Interrupted))))
@@ -384,27 +390,28 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
     yield ()
   }
 
-  check("projection admission counts the artifact name as well as its paths") { (base,token,to) =>
+  check("projection admission includes the whole serving projection at its target boundary") { (base,token,to) =>
     val source = stored(base)
-    val maximum = RetrievalUnit.MaxSourceChunks
-    val limits = source.limits.copy(maxFilesPerArtifact=maximum)
-    def shape(c: java.sql.Connection,a: Artifact,first: Int,last: Int): Unit =
-      val manifest = Vector.tabulate(last)(n => ManifestEntry(s"d${n+1}",true))
+    val boundary = to.projection
+    val limits = source.limits.copy(maxFilesPerArtifact=boundary.entries+1)
+    val atLimit = Vector.tabulate(boundary.entries)(n => ManifestEntry(boundary.path(n+1),true))
+    def shape(c: java.sql.Connection,a: Artifact,manifest: Vector[ManifestEntry],added: Vector[ManifestEntry]): Unit =
       Jdbc.exec(c,"UPDATE manure.artifacts SET manifest_json=?,file_count=? WHERE id=?",
-        Exact.utf8(Manifest.encode(manifest)),last.toLong,Exact.utf8(a.id))
+        Exact.utf8(Manifest.encode(manifest)),manifest.size.toLong,Exact.utf8(a.id))
       Jdbc.exec(c,"""INSERT INTO manure.payload_entries(version,path_key,path,directory)
         SELECT v.version,sha256(p.path),p.path,true FROM manure.payload_versions v
-        CROSS JOIN (SELECT convert_to('d'||n::text,'UTF8') AS path FROM generate_series(?,?) n) p
-        WHERE v.artifact=? AND v.state=0""",first,last,a.id)
-      Jdbc.exec(c,"UPDATE manure.payload_versions SET entries=? WHERE artifact=? AND state=0",last,a.id)
+        CROSS JOIN (SELECT convert_to(path,'UTF8') AS path FROM jsonb_to_recordset(?::jsonb) AS d(path text)) p
+        WHERE v.artifact=? AND v.state=0""",Manifest.encode(added),a.id)
+      Jdbc.exec(c,"UPDATE manure.payload_versions SET entries=? WHERE artifact=? AND state=0",manifest.size,a.id)
     for
       a <- Main.resources(source).use(service => bearer(service,token).flatMap(start(service,_,"projection ceiling",Vector.empty)))
-      _ <- sql(source)(shape(_,a,1,maximum-1))
+      _ <- sql(source)(shape(_,a,atLimit,atLimit))
       at <- transfer(source,to,limits)(step => IO.whenA(step == TransferStep.Validated)(IO.raiseError(Interrupted))).attempt
       _ <- IO(assertEquals(at,Left(Interrupted)))
-      _ <- sql(source)(shape(_,a,maximum,maximum))
+      _ <- sql(source)(shape(_,a,atLimit :+ boundary.extra,Vector(boundary.extra)))
       over <- transfer(source,to,limits)(_ => IO(fail("projection overflow passed admission"))).attempt
-      _ <- IO(assertEquals(failure(over),("transfer-payload-limit",s"search projection: 1 affected artifact(s), limit $maximum chunks")))
+      expected = boundary.limit
+      _ <- IO(assertEquals(failure(over),("transfer-payload-limit",s"${expected.name}: 1 affected artifact(s), limit ${expected.maximum} ${expected.unit}")))
       _ <- sql(source)(PostgresTransfer.requireActive)
       h <- to.head
       _ <- IO(assertEquals(h,None))

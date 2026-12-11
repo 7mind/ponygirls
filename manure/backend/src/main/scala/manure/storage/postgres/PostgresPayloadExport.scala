@@ -47,20 +47,30 @@ private[postgres] object PostgresPayloadExport:
     val size = Option.unless(r.wasNull())(bytes)
     PayloadNode(Exact.string(path),r.getBoolean("directory"),size,r.getLong("entry").toString)
 
-  def admission(c: Connection,a: Artifact,limits: Limits): PayloadAdmission =
+  def admission(c: Connection,a: Artifact,limits: Limits,receiptCapacity: Long): PayloadAdmission =
     if a.state == UploadState.Publishing then throw TransferFailure.PayloadState
     val files = a.manifest.filterNot(_.directory)
     val id = Exact.utf8(a.id)
     val versionState = if a.state == UploadState.Ready then Live else Staged
-    val (actualMax,actualTotal) = Jdbc.rows(c,"""SELECT coalesce(max(e.size),0),coalesce(sum(e.size),0) FROM manure.payload_entries e
-      JOIN manure.payload_versions v ON v.version=e.version WHERE v.artifact=? AND v.state=?""",a.id,versionState) { r =>
-      (r.getLong(1),BigInt(r.getBigDecimal(2).toBigIntegerExact))
-    }.head
-    val budget = PostgresTransfer.uploadBudget(c,a,limits.chunkBytes)
-    val (valueCount,valueMax,valueTotal) = Jdbc.rows(c,"""SELECT count(*),coalesce(max(octet_length(value)),0),
-      coalesce(sum(octet_length(key)::bigint+octet_length(value)),0) FROM manure.artifact_values WHERE artifact_id=?""",id) { r =>
-      (r.getLong(1),r.getLong(2),r.getLong(3))
-    }.head
+    var actualMax = 0L
+    var actualTotal = BigInt(0)
+    versions(c,a.id).collectFirst { case (version,`versionState`) => version }.foreach { version =>
+      owned[Long](c,"payload_entries","version",version,"entry",Vector("size"))(_.getLong(1),value => value) { r =>
+        val size = r.getLong("size") // NULL is a directory or an unwritten file; neither contributes bytes.
+        actualMax = actualMax.max(size)
+        actualTotal += size
+      }
+    }
+    val budget = uploadBudget(c,a.state,id,files,limits.chunkBytes)
+    var valueCount = 0L
+    var valueMax = 0L
+    var valueTotal = BigInt(0)
+    valueKeys(c,id,Vector("octet_length(value) AS bytes","octet_length(key) AS key_bytes")) { r =>
+      val bytes = r.getLong("bytes")
+      valueCount = Math.incrementExact(valueCount)
+      valueMax = valueMax.max(bytes)
+      valueTotal += r.getLong("key_bytes") + bytes
+    }
     val (edits,historyBytes) = Jdbc.rows(c,"SELECT revision,history_bytes FROM manure.artifact_editing WHERE artifact_id=?",id) { r =>
       (r.getLong(1),r.getLong(2))
     }.headOption.getOrElse((0L,0L))
@@ -71,7 +81,7 @@ private[postgres] object PostgresPayloadExport:
       ("artifact size",limits.maxArtifactBytes,"bytes",actualTotal.max(declared).max(BigInt(a.reservedBytes)).max(BigInt(a.totalBytes)) > limits.maxArtifactBytes),
       ("manifest entries",limits.maxFilesPerArtifact.toLong,"entries",a.manifest.size.toLong.max(a.fileCount) > limits.maxFilesPerArtifact),
       ("manifest size",limits.maxRequestBodyBytes.toLong,"bytes",Exact.utf8(a.manifestJson).length > limits.maxRequestBodyBytes),
-      ("receipt count",limits.receiptsPerArtifact,"receipts",budget.required > limits.receiptsPerArtifact),
+      ("receipt count",receiptCapacity,"receipts",budget.required > receiptCapacity),
       ("receipt length",limits.chunkBytes.toLong,"bytes",budget.maxReceiptBytes > limits.chunkBytes),
       ("value count",limits.maxValueKeys.toLong,"keys",valueCount > limits.maxValueKeys),
       ("value size",limits.maxValueBytes.toLong,"bytes",valueMax > limits.maxValueBytes),
@@ -83,23 +93,89 @@ private[postgres] object PostgresPayloadExport:
     if violations.isEmpty then
       try Manifest.validate(a.manifest,a.kind,limits)
       catch case _: DomainError => throw TransferFailure.PayloadState
-    PayloadAdmission(violations,budget.compatible)
+    PayloadAdmission(violations,budget.compatible,valueCount)
 
   private val AdmissionPage = 1024
-  // Both key columns are primary keys. Fold only the narrow columns at the frozen source, with no global sort,
-  // OFFSET scan, temporary table, or scan of the grants heap for each artifact.
-  private def scan(c: Connection,table: String,key: String,columns: String)(visit: ResultSet => Unit): Unit =
-    var after = Option.empty[Array[Byte]]
+  private def pages[K](page: Option[K] => Vector[K]): Unit =
+    var after = Option.empty[K]
     var more = true
     while more do
-      val condition = if after.isEmpty then "" else s" WHERE $key>?"
-      val params: Vector[Jdbc.Param] = after.toVector :+ AdmissionPage
-      val keys = Jdbc.rows(c,s"SELECT $key,$columns FROM manure.$table$condition ORDER BY $key LIMIT ?",params*) { r =>
-        visit(r)
-        r.getBytes(1)
-      }
+      val keys = page(after)
       after = keys.lastOption
       more = keys.size == AdmissionPage
+
+  // Ranges inside the (owner,key) indexes; the bound applies before any in-process aggregate.
+  private def owned[K](c: Connection,table: String,ownerKey: String,owner: Jdbc.Param,key: String,columns: Vector[String])
+    (cursor: ResultSet => K,param: K => Jdbc.Param)(visit: ResultSet => Unit): Unit = pages[K] { after =>
+    val condition = if after.isEmpty then "" else s" AND $key>?"
+    val select = (key +: columns).mkString(",")
+    Jdbc.rows(c,s"SELECT $select FROM manure.$table WHERE $ownerKey=?$condition ORDER BY $key LIMIT ?",
+      (Vector(owner) ++ after.map(param) :+ AdmissionPage)*) { r =>
+      visit(r)
+      cursor(r)
+    }
+  }
+
+  private def valueKeys(c: Connection,id: Array[Byte],columns: Vector[String])(visit: ResultSet => Unit): Unit =
+    owned[Array[Byte]](c,"artifact_values","artifact_id",id,"key",columns)(_.getBytes(1),key => key)(visit)
+
+  def metadataShape(c: Connection,a: Artifact): PayloadMetadataShape =
+    val id = Exact.utf8(a.id)
+    val (editing,password) = Jdbc.rows(c,"""SELECT EXISTS(SELECT 1 FROM manure.artifact_editing WHERE artifact_id=?),
+      EXISTS(SELECT 1 FROM manure.external_passwords WHERE artifact_id=?)""",id,id)(r => (r.getBoolean(1),r.getBoolean(2))).head
+    var edits = 0L
+    owned[Long](c,"artifact_edits","artifact_id",id,"revision",Vector.empty)(_.getLong(1),rev => rev) { _ =>
+      edits = Math.incrementExact(edits)
+    }
+    PayloadMetadataShape(edits,editing,password)
+
+  def extras(c: Connection,after: Option[String]): TransferPage =
+    val reads = new PostgresReads(c)
+    val kind = TransferKind.Extras
+    TransferPage.ordered(kind,reads.ids(after,kind.limit).map { id =>
+      val values = Vector.newBuilder[ValueEntry]
+      valueKeys(c,Exact.utf8(id),Vector("value")) { r => values += ValueEntry(Jdbc.text(r,"key"),Jdbc.text(r,"value")); () }
+      id -> TransferRow.Extras(id,reads.externalPassword(id),reads.editing(id),values.result())
+    })
+
+  private def uploadBudget(c: Connection,state: UploadState,id: Array[Byte],files: Vector[ManifestEntry],chunkBytes: Int): UploadBudget =
+    val ready = state == UploadState.Ready
+    val sizes = if ready then Map.empty[String,Long] else files.iterator.map(e => e.path -> e.size).toMap
+    val required = sizes.valuesIterator.foldLeft(0L) { (count,size) =>
+      Math.addExact(count,if size == 0 then 0L else 1 + (size-1)/chunkBytes)
+    }
+    var stored = 0L
+    var compatible = 0L
+    var maxLength = 0L
+    // The (artifact,path,offset) primary key orders the probe. Match the grid against the manifest in memory,
+    // rather than joining the entire receipts partition and expanding the manifest on every statement.
+    pages[(Array[Byte],Long)] { after =>
+      val condition = if after.isEmpty then "" else " AND (path,\"offset\")>(?,?)"
+      val params: Vector[Jdbc.Param] = Vector(id) ++ after.toVector.flatMap((p,o) => Vector[Jdbc.Param](p,o)) :+ AdmissionPage
+      Jdbc.rows(c,s"""SELECT path,"offset",length FROM manure.receipts WHERE artifact_id=?$condition
+        ORDER BY path,"offset" LIMIT ?""",params*) { r =>
+        val path = r.getBytes(1)
+        val offset = r.getLong(2)
+        val length = r.getLong(3)
+        stored = Math.incrementExact(stored)
+        maxLength = maxLength.max(length)
+        if ready || (offset >= 0 && offset % chunkBytes == 0 && sizes.get(Exact.string(path)).exists(size =>
+          offset < size && length == (size-offset).min(chunkBytes.toLong))) then compatible = Math.incrementExact(compatible)
+        (path,offset)
+      }
+    }
+    UploadBudget(stored,if ready then stored else Math.addExact(stored,required-compatible),stored==compatible,maxLength)
+
+  // Both key columns are primary keys. Fold only the narrow columns at the frozen source, with no global sort,
+  // OFFSET scan, temporary table, or scan of the grants heap for each artifact.
+  private def scan(c: Connection,table: String,key: String,columns: String)(visit: ResultSet => Unit): Unit = pages[Array[Byte]] { after =>
+    val condition = if after.isEmpty then "" else s" WHERE $key>?"
+    val params: Vector[Jdbc.Param] = after.toVector :+ AdmissionPage
+    Jdbc.rows(c,s"SELECT $key,$columns FROM manure.$table$condition ORDER BY $key LIMIT ?",params*) { r =>
+      visit(r)
+      r.getBytes(1)
+    }
+  }
 
   def storeAdmission(c: Connection,limits: Limits): Vector[(PayloadLimit,Long)] =
     var bytes = BigInt(0)

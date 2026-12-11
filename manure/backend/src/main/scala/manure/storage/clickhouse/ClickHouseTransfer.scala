@@ -142,7 +142,7 @@ private[manure] final class ClickHouseTransfer(engine: ClickHouseEngine,config: 
       def tree(a: Artifact): IO[PayloadTree] =
         if !stored then IO.raiseError(TransferFailure.Invalid)
         else ClickHousePayloadTransfer.tree(engine,verifiedHead,a)
-      val fence = Some(TransferFence(verifiedHead,None))
+      val fence = Some(TransferFence(verifiedHead,None,None))
       def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = engine.read { view =>
         if view.head != verifiedHead then throw TransferFailure.Changed
         root.validate()

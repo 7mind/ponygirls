@@ -121,15 +121,17 @@ object StoreModules:
     make[StoreProcess].from { (inputs: StoreInputs) =>
       val section = mongoConfig(inputs.config)
       val store = MongoStore.resource(section.endpoint,MongoLimits.production,"manure")
+      val stored = inputs.config.files == Files.InStore
+      val opened = store.evalTap(value => IO.whenA(stored)(IO.blocking(value.read(MongoTransfer.requireServingPlacement(_,true)))))
       new StoreProcess(RootLeaseKind.Shared,MongoReadiness.await(section.endpoint,section.startWait),
-        store.map(connected(Store.Mongo,_)),persistent = true)
+        opened.map(connected(Store.Mongo,_)),persistent = true)
     }
     make[RootMigrationStore].fromResource { (config: Config) =>
       val endpoint = mongoConfig(config).endpoint
       resource(MongoStore.resource(endpoint,MongoLimits.production,"manure").map(store => new MongoRootMigration(store,endpoint): RootMigrationStore))
     }
     make[StoreImport].fromResource { (config: Config,root: RootLease) =>
-      resource(MongoStore.resource(mongoConfig(config).endpoint,MongoLimits.production,"manure").map(store => new MongoTransfer(store,config,root): StoreImport))
+      resource(MongoTransfer.resource(config,root).map(value => value: StoreImport))
     }
     make[MongoStorage].from((store: MongoStore,root: RootLease,config: Config) => new MongoStorage(store,root,config,Clock.systemUTC()))
     make[Metadata].from((store: MongoStorage) => store.metadata)
@@ -177,8 +179,8 @@ object StoreModules:
     make[StoreFiles].from { () =>
       new StoreFiles(Resource.make(IO(RootLease.processLocal()))(RootDirectories.close),new ModuleDef {
         tag(Store.Mongo,Files.InStore)
-        make[Payloads].fromResource { (config: Config) =>
-          resource[Payloads](MongoPayloads.resource(mongoConfig(config).endpoint,config.limits))
+        make[Payloads].fromResource { (store: MongoStore, config: Config) =>
+          resource[Payloads](MongoPayloads.serving(store,mongoConfig(config).endpoint,config.limits))
         }
       })
     }

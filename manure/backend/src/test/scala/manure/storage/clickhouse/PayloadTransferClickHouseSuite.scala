@@ -7,9 +7,10 @@ import io.circe.Json
 import io.circe.syntax.*
 import manure.*
 import manure.{api as wire}
-import manure.storage.{ImportState,PayloadTransferContract,RootLease,TransferPostgresFixture}
+import manure.storage.{ImportState,PayloadLimit,PayloadTransferContract,RootLease,TransferPostgresFixture}
 import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,OwnedServer,TestDatabase}
 import ponygirls.runtime.DatabaseWait
+import ponygirls.retrieval.RetrievalUnit
 import ponygirls.storage.{Files as PayloadFiles,Store}
 
 final class PayloadTransferClickHouseSuite extends PayloadTransferContract:
@@ -47,7 +48,9 @@ final class PayloadTransferClickHouseSuite extends PayloadTransferContract:
         .add("passwordFile",config.database.passwordFile.toString.asJson))
       json.remove("data_dir").remove("native_mode").remove("posix_library").add("files","store".asJson)
         .add("database",database).add("storage","clickhouse".asJson).add("clickhouse",section(db))
-    }).map(_.path))
+    }).map(_.path),ClickHousePayloads.effectiveFileBytes(Limits()),
+    ProjectionBoundary(RetrievalUnit.MaxSourceChunks-1,n => s"d$n",ManifestEntry(s"d${RetrievalUnit.MaxSourceChunks}",true),
+      PayloadLimit("search projection",RetrievalUnit.MaxSourceChunks,"chunks")))
 
   test("empty engine tables allow store transfer and filesystem serving") {
     def prepare(db: TestDatabase,engine: ClickHouseEngine): IO[Unit] = engine.createTables(Nil) *> IO.blocking {

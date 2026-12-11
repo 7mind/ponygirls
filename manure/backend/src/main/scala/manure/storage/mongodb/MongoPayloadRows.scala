@@ -1,7 +1,7 @@
 package manure.storage.mongodb
 
 import com.mongodb.client.model.{Filters,Projections,Sorts}
-import manure.{DomainError,Exact,Require,SecretCodec}
+import manure.{DomainError,Exact,ManifestEntry,Require,SecretCodec}
 import org.bson.BsonDocument
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc,MongoEndpoint,MongoStore,Query,ReadUnit,Stored}
@@ -115,3 +115,29 @@ private[mongodb] object MongoPayloadRows:
     if bytes.isEmpty || bytes.length > PieceBytes then throw DomainError("unavailable")
     bytes
   def pieceRow(id: String,bytes: Array[Byte]): BsonDocument = Doc(Id -> Doc.text(id),Data -> Doc.bytes(bytes))
+
+  def versionManifest(unit: ReadUnit,version: String): Vector[ManifestEntry] =
+    val marker = unit.in(Versions.collection).get(version).getOrElse(throw DomainError("unavailable"))
+    manure.Manifest.decode(Versions.stored(marker).text(MongoPayloadRows.Manifest))
+  def manifestFile(unit: ReadUnit,version: String,path: String): Option[ManifestEntry] =
+    versionManifest(unit,version).find(e => e.path == path && !e.directory)
+  def visibleChunk(unit: ReadUnit): Option[Chunk] =
+    chunk(unit).filter(_.accepted)
+  def size(unit: ReadUnit,file: String,entry: ManifestEntry,overlay: Option[Chunk]): Option[Long] =
+    overlay.filter(_.file == file).map(_.length).orElse(length(unit,file)).orElse(Option.when(entry.size == 0)(0L))
+
+  def fill(unit: ReadUnit,file: String,offset: Long,target: Array[Byte],start: Int,count: Int,
+                   overlay: Option[Chunk]): Unit =
+    if count > 0 then
+      val until = offset + count
+      val filter = between(pieceId(file,offset / PieceBytes),pieceId(file,(until-1L) / PieceBytes + 1L))
+      def read(rows: Documents): Unit =
+        unit.in(rows.collection).foreach(Query(filter).sorted(Sorts.ascending(Id)).hinted(Sorts.ascending(Id))) { row =>
+          val base = pieceNumber(rows.stored(row).id) * PieceBytes
+          val bytes = piece(row)
+          val from = base.max(offset)
+          val end = (base + bytes.length).min(until)
+          if end > from then Array.copy(bytes,(from-base).toInt,target,start+(from-offset).toInt,(end-from).toInt)
+        }
+      read(Pieces)
+      if overlay.exists(_.file == file) then read(CandidatePieces)
