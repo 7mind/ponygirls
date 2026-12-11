@@ -175,4 +175,30 @@ final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPieces
     }
   }
 
+  for((name,missing) <- List(
+    "live epoch drift and a missing archive slot report both receipt-mismatch and pieces-content" -> Some(1),
+    "live epoch drift alone reports receipt-mismatch" -> None
+  )) test(name) {
+    val config=PiecesCarryFixture.config
+    PostgresAdapter.database(config,SpaceForm.Piece) { store =>
+      val (id,generation)=flatPublication(store)
+      val encoding=Base64.getUrlEncoder.withoutPadding
+      val namespace=encoding.encodeToString(SessionProjection.piecesNamespace.getBytes(UTF_8))
+      val source=encoding.encodeToString(id.toString.getBytes(UTF_8))
+      store.db.transaction { c =>
+        assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_lives SET epoch=epoch+1 WHERE namespace=? AND source_id=? AND live",namespace,source),1)
+        missing.foreach(slot => assertEquals(Sql.exec(c,"DELETE FROM ch_chunks WHERE generation=? AND ordinal=?",generation,slot),1))
+      }
+      val contents=IdentityCases.json(config,IdentityCases.declared(config))
+      val (exit,out,err)=IdentityCases.written(contents)(path => IdentityCases.command("search-verify",path,"pieces"))
+      assertEquals(exit,1,err.mkString("\n"))
+      val lines=out.linesIterator.toList
+      val findings=lines.init
+      assertEquals(findings.size,1+missing.size,out)
+      assert(findings.exists(_.startsWith(s"search-verify receipt-mismatch session=$id ")),out)
+      missing.foreach(slot => assert(findings.contains(s"search-verify pieces-content session=$id slot=$slot"),out))
+      assert(lines.last.contains("retained-installations=0"),out)
+    }
+  }
+
 }

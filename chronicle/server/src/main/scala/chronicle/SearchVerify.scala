@@ -129,7 +129,7 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
             // A disagreement with an installed receipt for this generation belongs to the receipt check,
             // not to the policy hold. Without that receipt the installation is still unexpected.
             val receiptDiffers=row.published.exists(g => names(h.pin,g) &&
-              expected.installed.exists(r => names(r.pin,g) && r.pin!=h.pin))
+              expected.installed.exists(r => names(r.pin,g) && !r.matches(Some(h),pieces.incarnation(source))))
             if(!receiptDiffers) add(PiecesUnexpected,s"reason=$reason installed=${quoted(h.pin.version)}")
           }
           Some(reason)
@@ -153,14 +153,20 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
         val expected=at.expected(row)
         val actual=record.head.pin
         val generation=row.published.get
-        lazy val life=at.index(namespace).incarnation(source)
         expected.installed match {
           case None if expected.expected.isInstanceOf[Expected.Install] => finding(ReceiptMissing,s"generation=$generation")
-          case Some(receipt) if receipt.pin!=actual || receipt.count!=record.chunkCount =>
-            finding(ReceiptMismatch,s"generation=$generation installed=${quoted(actual.version)} pin=${quoted(actual.id)} count=${record.chunkCount} " +
-              s"receipt=${quoted(receipt.pin.version)} receipt-pin=${quoted(receipt.pin.id)} receipt-count=${receipt.count}")
-          case Some(receipt) if readback && expected.readable && receipt.matches(Some(record.head),life) && life.live =>
-            clear.copy(content=Some(Content(PublicationPieces.Target.Verify(row.id,generation),actual,life,record.chunkCount)))
+          case Some(receipt) =>
+            val life=at.index(namespace).incarnation(source)
+            val samePinAndCount=receipt.pin==actual && receipt.count==record.chunkCount
+            val result=if(samePinAndCount && receipt.incarnation.contains(life)) clear else {
+              def incarnation(i: Incarnation): String = s"${i.epoch}:${i.live}"
+              finding(ReceiptMismatch,s"generation=$generation installed=${quoted(actual.version)} pin=${quoted(actual.id)} count=${record.chunkCount} " +
+                s"incarnation=${incarnation(life)} receipt=${quoted(receipt.pin.version)} receipt-pin=${quoted(receipt.pin.id)} " +
+                s"receipt-count=${receipt.count} receipt-incarnation=${receipt.incarnation.fold("missing")(incarnation)}")
+            }
+            // The head and receipt pin the content independently of an incarnation discrepancy.
+            result.copy(content=Option.when(readback && expected.readable && samePinAndCount)(
+              Content(PublicationPieces.Target.Verify(row.id,generation),actual,record.chunkCount)))
           case _ => clear
         }
       case _ => clear
@@ -170,8 +176,7 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
   private def verifyContent(content: Content,report: Reporting): IO[Unit] = {
     import CheckedContent.*
     val source=content.target.session.toString
-    def current(index: RetrievalReads): Boolean = index.manifestHead(source).exists(_.pin==content.pin) &&
-      index.incarnation(source)==content.life
+    def current(index: RetrievalReads): Boolean = index.manifestHead(source).exists(_.pin==content.pin)
     def scanPlan(plan: PublicationPieces.Plan): IO[CheckedContent] = {
       val sharedCount=plan.count.min(content.count)
       def narrow(first: Int,count: Int): IO[CheckedContent] = {
@@ -300,7 +305,7 @@ private[chronicle] object SearchVerify {
   }
   final case class Finding(kind: Kind,detail: String)
   private final case class SessionLook(findings: List[Finding],summary: Option[String])
-  private final case class Content(target: PublicationPieces.Target.Verify,pin: ManifestPin,life: Incarnation,count: Int)
+  private final case class Content(target: PublicationPieces.Target.Verify,pin: ManifestPin,count: Int)
   private final case class RecordLook(source: String,finding: Option[Finding],content: Option[Content])
   private enum CheckedContent {
     case Equal,Moved
