@@ -46,12 +46,16 @@ private[postgres] object ManifestVectorIndexFixture {
     }
     val ns=key(index.namespace)
     val count=PostgresCandidatePolicy.exactScanChunks+1
-    // Bulk-fill a single distant range to cross the real branch threshold without making 20,000 staging calls.
+    // Bulk-fill one distant range to cross the real threshold. Vary directions so the padding does not
+    // collapse into identical index keys; a real HNSW scan can exhaust that graph before filling its window.
+    val gridSide=math.ceil(math.sqrt(count.toDouble)).toInt
     val part=one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=?",ns,padding.id)(_.getString(1)).get
     require(exec(c,"""INSERT INTO pony_retrieval_mf_pieces
-      SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,embedding,
+      SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,
+        ARRAY[-1::real,(1+i%side)::real/side,(i/side)::real/side]::vector,
         offered,segments,terms,frequencies,lex_keys,plain_starts,plain_places,parts_starts,parts_places
-      FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i WHERE namespace=? AND part=? AND slot=0""",count-1,ns,part)==count-1)
+      FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i CROSS JOIN (SELECT ?::integer AS side) grid
+      WHERE namespace=? AND part=? AND slot=0""",count-1,gridSide,ns,part)==count-1)
     require(exec(c,"UPDATE pony_retrieval_mf_parts SET count=? WHERE namespace=? AND part=?",count,ns,part)==1)
     require(exec(c,"UPDATE pony_retrieval_mf_ranges SET count=? WHERE namespace=? AND token=?",count,ns,padding.id)==1)
     require(exec(c,"UPDATE pony_retrieval_mf_heads SET chunk_count=? WHERE namespace=? AND token=?",count,ns,padding.id)==1)
