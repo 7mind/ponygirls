@@ -36,8 +36,9 @@ private[retrieval] final class ManualClock(start: Instant) {
 }
 
 private[retrieval] final case class ManifestCapabilities(stagedVersions: Boolean,carriedRanges: Boolean,e13: Boolean,
-  raisedPieceLimit: Boolean=false) {
-  require(stagedVersions || (!carriedRanges && !e13 && !raisedPieceLimit),"carried ranges, E13 and the raised piece limit require staged versions")
+  raisedPieceLimit: Boolean=false,collectionBacklog: Boolean=false) {
+  require(stagedVersions || (!carriedRanges && !e13 && !raisedPieceLimit && !collectionBacklog),
+    "carried ranges, E13, the raised piece limit and collection backlog require staged versions")
 }
 private[retrieval] object ManifestCapabilities {
   val Neither: ManifestCapabilities = ManifestCapabilities(false,false,false)
@@ -55,6 +56,7 @@ private[retrieval] trait ManifestFixture {
   def publishedVectorPagePieces: Int = throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
   def maxSealSteps(logicalPieces: Int): Int
   def maxCollectionSteps: Int
+  def storeTime(): Instant = throw RetrievalError.unavailable(UnavailableReason.CollectionBacklogNotImplemented)
   def descriptionPagePairs: Int
   def hasDescriptionPage(token: DescriptionToken,first: Int): Boolean
   def hasPart(token: StageToken,first: Int): Boolean
@@ -98,7 +100,7 @@ private[retrieval] trait Backend {
 /** The in-memory index: rows of its own for each backend, preferences kept as the account library keeps them, and the
   * system clock moved ahead by what a case lets pass. */
 private[retrieval] object MemoryBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities(true,true,true,raisedPieceLimit=true)
+  val capabilities: ManifestCapabilities = ManifestCapabilities(true,true,true,raisedPieceLimit=true,collectionBacklog=true)
 }
 private[retrieval] final class MemoryBackend extends Backend {
   def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities
@@ -107,8 +109,10 @@ private[retrieval] final class MemoryBackend extends Backend {
     private val cell=rows.cell(initial)
     private def preference(value: ManifestCallerRows): ManifestPolicy = ManifestPolicy(OwnerPolicy(value.allowed,value.policyEpoch),Map.empty)
     private val policy=rows.cell(preference(initial))
+    private val clock=new AtomicReference(now())
+    override def storeTime(): Instant = clock.updateAndGet(_.plusMillis(1))
     private def index(namespace: String,space: RetrievalProfile): MemoryRetrieval =
-      MemoryRetrieval.manifest(namespace,Some(space),window,rows,() => now(),Some(policy))
+      MemoryRetrieval.manifest(namespace,Some(space),window,rows,() => clock.get(),Some(policy))
     private val left=index(s"manifest-${UUID.randomUUID()}",profile)
     private val right=index(s"manifest-${UUID.randomUUID()}",profile)
     def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = run(right)(work)

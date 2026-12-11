@@ -63,10 +63,20 @@ private[retrieval] object MemoryManifest {
     case Reclaim(token: StageToken)
     case ReclaimDescription(token: DescriptionToken)
   }
+  final case class RetirementOrigin(at: Instant,purge: Boolean)
+  final case class Queued(work: Work,origin: RetirementOrigin)
   final case class State(lives: Map[String,SourceLife],heads: TreeMap[String,Installed],stages: Map[StageToken,Stage],
     subjects: Map[Subject,TreeSet[StageToken]],parts: Map[Origin,Part],
     descriptions: Map[DescriptionToken,DescriptionDraft],descriptionSubjects: Map[Subject,Set[DescriptionToken]],
-    work: TreeMap[Long,Work],tail: Long,collected: ManifestCollection) {
+    work: TreeMap[Long,Queued],tail: Long,collected: ManifestCollection) {
+    def collectionBacklog: CollectionBacklog = {
+      val (oldest,oldestPurge)=work.valuesIterator.map(_.origin).foldLeft((Option.empty[Instant],Option.empty[Instant])) {
+        case ((oldest,oldestPurge),origin) =>
+          def earlier(at: Option[Instant]): Option[Instant] = at.filterNot(origin.at.isBefore).orElse(Some(origin.at))
+          (earlier(oldest),if(origin.purge) earlier(oldestPurge) else oldestPurge)
+      }
+      CollectionBacklog(work.size.toLong,oldest,oldestPurge)
+    }
     def fence(id: String): Incarnation = lives.get(id).fold(Incarnation.Initial)(_.fence)
     def head(id: String): Option[ManifestHead] = heads.get(id).map(_.record.head)
     def status(namespace: String,token: StageToken): StageStatus = {
@@ -268,7 +278,7 @@ private[retrieval] object MemoryManifest {
           restore.foreach((binding,proof) => authorize(binding,proof))
           val token=StageToken(namespace,spec.source,spec.incarnation,spec.version,newId())
           val opened=Stage(token,spec,root.policy,StageProgress.Empty,TreeMap.empty,Map.empty,None,false,parent.map(_.token),0,binding)
-          previous.foreach(retire)
+          previous.foreach(retire(_,freshRetirement))
           parent.foreach(old => update(old.copy(pins=old.pins+1)))
           state=state.copy(lives=state.lives.updated(spec.source,source.copy(versions=source.versions.updated(spec.version,Version(identity,token,false)))),
             stages=state.stages.updated(token,opened),
@@ -399,7 +409,7 @@ private[retrieval] object MemoryManifest {
           completeDescription(held.spec.description)
         }
         update(held.copy(verified=Some(Verification(progress,ids,checked,complete)),parent=if(complete) None else held.parent))
-        if(complete) held.parent.foreach(unpin)
+        if(complete) held.parent.foreach(unpin(_,freshRetirement))
         SealProgress(progress.next,complete)
       }
     }
@@ -433,7 +443,11 @@ private[retrieval] object MemoryManifest {
           val version=source.versions(spec.version)
           state=state.copy(heads=state.heads.updated(spec.source,Installed(record,token,Some(spec.description))),
             lives=state.lives.updated(spec.source,source.copy(versions=source.versions.updated(spec.version,version.copy(installed=true)))))
-          previous.foreach { old => retire(state.stages(old.stage)); old.prepared.foreach(retireDescription) }
+          previous.foreach { old =>
+            val origin=freshRetirement
+            retire(state.stages(old.stage),origin)
+            old.prepared.foreach(retireDescription(_,origin))
+          }
           pin
       }
     }
@@ -445,7 +459,7 @@ private[retrieval] object MemoryManifest {
         if(current.record.description!=prepared) {
           val record=current.record.copy(head=expected.copy(metadataRevision=newId()),description=prepared)
           state=state.copy(heads=state.heads.updated(id,current.copy(record=record,prepared=None)))
-          current.prepared.foreach(retireDescription)
+          current.prepared.foreach(retireDescription(_,freshRetirement))
         }
       }
     }
@@ -525,7 +539,7 @@ private[retrieval] object MemoryManifest {
         val head=before.copy(metadataRevision=held.revision)
         val record=current.record.copy(head=head,description=held.spec.header.copy(attributes=held.attributes))
         state=state.copy(heads=state.heads.updated(token.source,current.copy(record=record,prepared=Some(token))))
-        current.prepared.foreach(retireDescription)
+        current.prepared.foreach(retireDescription(_,freshRetirement))
         head
       }
     }
@@ -534,12 +548,12 @@ private[retrieval] object MemoryManifest {
       if(state.fence(token.source)==token.incarnation) {
         check(!state.heads.get(token.source).exists(_.prepared.contains(token)) &&
           !state.descriptions.get(token).exists(d => !d.retired && d.assigned.nonEmpty),"conflict","cannot abandon current or attached metadata root")
-        retireDescription(token)
+        retireDescription(token,freshRetirement)
       }
     }
-    private def retireDescription(token: DescriptionToken): Unit = state.descriptions.get(token).filterNot(_.retired).foreach { draft =>
+    private def retireDescription(token: DescriptionToken,origin: RetirementOrigin): Unit = state.descriptions.get(token).filterNot(_.retired).foreach { draft =>
       state=state.copy(descriptions=state.descriptions.updated(token,draft.copy(retired=true,attributes=Vector.empty)))
-      enqueue(Work.ReclaimDescription(token))
+      enqueue(Work.ReclaimDescription(token),origin)
     }
     private def forgetDescription(token: DescriptionToken): Unit = {
       val subject=descriptionSubject(token)
@@ -552,7 +566,7 @@ private[retrieval] object MemoryManifest {
       checkToken(namespace,token)
       if(state.fence(token.source)==token.incarnation) state.stages.get(token).foreach { held =>
         check(!state.heads.get(token.source).exists(_.stage==token) && (held.retired || held.pins==0),"conflict","manifest stage is current or pinned")
-        retire(held)
+        retire(held,freshRetirement)
       }
     }
     def purge(id: String,expected: Incarnation): Unit = {
@@ -563,20 +577,22 @@ private[retrieval] object MemoryManifest {
       check(current==expected || current==detached,"stale-claim","purge incarnation changed")
       if(current==expected) {
         state=state.copy(lives=state.lives.updated(id,SourceLife(detached,Map.empty,Set.empty)),heads=state.heads-id)
-        enqueue(Work.Detach(Subject(id,expected)))
+        enqueue(Work.Detach(Subject(id,expected)),RetirementOrigin(clock(),purge=true))
       }
     }
-    private def enqueue(work: Work): Unit = state=state.copy(work=state.work.updated(state.tail,work),tail=Math.addExact(state.tail,1L))
-    private def retire(held: Stage): Unit = if(!held.retired) {
+    private def freshRetirement: RetirementOrigin = RetirementOrigin(clock(),purge=false)
+    private def enqueue(work: Work,origin: RetirementOrigin): Unit =
+      state=state.copy(work=state.work.updated(state.tail,Queued(work,origin)),tail=Math.addExact(state.tail,1L))
+    private def retire(held: Stage,origin: RetirementOrigin): Unit = if(!held.retired) {
       update(held.copy(retired=true))
-      retireDescription(held.spec.description)
-      if(held.pins==0) enqueue(Work.Reclaim(held.token))
+      retireDescription(held.spec.description,origin)
+      if(held.pins==0) enqueue(Work.Reclaim(held.token),origin)
     }
-    private def unpin(token: StageToken): Unit = {
+    private def unpin(token: StageToken,origin: RetirementOrigin): Unit = {
       val old=state.stages(token)
       require(old.pins>0,"manifest parent pin underflow")
       update(old.copy(pins=old.pins-1))
-      if(old.retired && old.pins==1) enqueue(Work.Reclaim(token))
+      if(old.retired && old.pins==1) enqueue(Work.Reclaim(token),origin)
     }
     private def forget(token: StageToken): Unit = {
       val named=subject(token)
@@ -591,17 +607,18 @@ private[retrieval] object MemoryManifest {
       if(cursor!=previous.next && cursor==previous.next-1) previous
       else {
         check(cursor==previous.next,"conflict","manifest collection cursor changed")
-        val next=state.work.headOption.fold(ManifestCollection(cursor,false,0)) { (number,work) =>
+        val next=state.work.headOption.fold(ManifestCollection(cursor,false,0)) { (number,queued) =>
+          val Queued(work,origin)=queued
           state=state.copy(work=state.work-number)
           val reclaimed=work match {
             case Work.Detach(named) =>
               state.subjects.get(named) match {
                 case Some(tokens) =>
                   val token=tokens.head
-                  forget(token); retire(state.stages(token)); enqueue(work)
+                  forget(token); retire(state.stages(token),origin); enqueue(work,origin)
                 case None => state.descriptionSubjects.get(named).foreach { tokens =>
                   val token=tokens.head
-                  forgetDescription(token); retireDescription(token); enqueue(work)
+                  forgetDescription(token); retireDescription(token,origin); enqueue(work,origin)
                 }
               }
               0
@@ -611,7 +628,7 @@ private[retrieval] object MemoryManifest {
               old.pages.headOption match {
                 case Some((first,_)) =>
                   state=state.copy(descriptions=state.descriptions.updated(token,old.copy(pages=old.pages-first)))
-                  enqueue(work)
+                  enqueue(work,origin)
                 case None =>
                   forgetDescription(token)
                   state=state.copy(descriptions=state.descriptions-token)
@@ -627,10 +644,10 @@ private[retrieval] object MemoryManifest {
                   require(part.references>0,"manifest part reference underflow")
                   state=state.copy(parts=if(gone) state.parts-r.origin else state.parts.updated(r.origin,part.copy(references=part.references-1)))
                   update(old.copy(ranges=old.ranges-first,appends=old.appends-first))
-                  enqueue(work)
+                  enqueue(work,origin)
                   if(gone) 1 else 0
                 case None =>
-                  old.parent.foreach(unpin)
+                  old.parent.foreach(unpin(_,origin))
                   forget(token)
                   state=state.copy(stages=state.stages-token)
                   0

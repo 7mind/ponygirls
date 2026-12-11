@@ -120,6 +120,122 @@ private[retrieval] trait ManifestContract extends BackendSuite {
     step.next
   }
 
+  private val idleBacklog=CollectionBacklog(0L,None,None)
+  private def backlog(f: ManifestFixture): CollectionBacklog = f.unit((l,_,_) => l.collectionBacklog)
+  private def bracketed(f: ManifestFixture)(write: => Unit)(origin: => Option[Instant]): Instant = {
+    val before=f.storeTime()
+    write
+    val after=f.storeTime()
+    val at=origin.getOrElse(fail("expected a retirement origin"))
+    assert(!at.isBefore(before) && !at.isAfter(after),s"$at is outside the store-clock bracket [$before, $after]")
+    at
+  }
+
+  if(manifestCapabilities.collectionBacklog) {
+    test("T4 collection backlog is empty when idle") {
+      val f=pair()
+      f.unit { (l,_,_) =>
+        val cursor=l.collectionCheckpoint
+        assertEquals(l.collectionBacklog,idleBacklog)
+        assertEquals(l.collectionBacklog,idleBacklog)
+        assertEquals(l.collectionCheckpoint,cursor)
+      }
+      refusalIs("config")(fixture(None).index.unit(_.collectionBacklog))
+    }
+
+    test("T4 collection backlog keeps a replacement's origin when it requeues") {
+      val f=pair()
+      val prior=prepare(f,projection("1","old"),vectorMode,vectors)
+      install(f,prior)
+      val replacement=prepare(f,projection("2","new"),vectorMode,vectors)
+      assertEquals(backlog(f),idleBacklog)
+      val at=bracketed(f) { install(f,replacement); () }(backlog(f).oldest)
+      val initial=backlog(f)
+      assert(initial.items>0)
+      assertEquals(initial.oldestPurge,None)
+      var cursor=f.unit((l,_,_) => l.collectionCheckpoint)
+      var previous=initial
+      var requeued=false
+      Iterator.range(0,f.maxCollectionSteps).takeWhile(_ => previous.items>0).foreach { _ =>
+        val step=f.unit((l,_,_) => l.collectManifest(cursor))
+        assert(step.progressed)
+        cursor=step.next
+        val next=backlog(f)
+        assert(next.items<=previous.items)
+        assertEquals(next.oldestPurge,None)
+        if(next.items==previous.items) {
+          requeued=true
+          assertEquals(next.oldest,previous.oldest)
+        }
+        if(next.items==initial.items) assertEquals(next.oldest,Some(at))
+        previous=next
+      }
+      assert(requeued,"a retirement should take more than one step")
+      assertEquals(previous,idleBacklog)
+      assert(!f.hasPart(prior,0))
+      assert(f.hasPart(replacement,0))
+    }
+
+    test("T4 collection backlog carries the purge origin through derived work") {
+      val f=pair()
+      val p=projection("1","parent")
+      val parent=prepare(f,p,vectorMode,vectors)
+      val pin=install(f,parent)
+      val child=begin(f,p.copy(version="2"),vectorMode,Option.when(manifestCapabilities.carriedRanges)(pin),vectors)
+      append(f,child,Chunks(0,Vector(p.chunks.head),vectors.take(1)))
+      append(f,child,Chunks(1,Vector(p.chunks.last),vectors.drop(1)))
+      assertEquals(backlog(f),idleBacklog)
+      val at=bracketed(f)(f.purge(id,parent.incarnation,both=false))(backlog(f).oldestPurge)
+      val detached=CollectionBacklog(1L,Some(at),Some(at))
+      assertEquals(backlog(f),detached)
+      f.purge(id,parent.incarnation,both=false)
+      assertEquals(backlog(f),detached)
+      var cursor=f.unit((l,_,_) => l.collectionCheckpoint)
+      var seenDerived=false
+      var pending=backlog(f)
+      Iterator.range(0,f.maxCollectionSteps).takeWhile(_ => pending.items>0).foreach { _ =>
+        assertEquals(pending.oldest,Some(at))
+        assertEquals(pending.oldestPurge,Some(at))
+        seenDerived=seenDerived || pending.items>1
+        val step=f.unit((l,_,_) => l.collectManifest(cursor))
+        assert(step.progressed)
+        cursor=step.next
+        pending=backlog(f)
+      }
+      assert(seenDerived,"the detach should queue derived work")
+      assertEquals(pending,idleBacklog)
+      assert(!f.hasPart(parent,0) && !f.hasPart(child,0) && !f.hasPart(child,1))
+    }
+
+    test("T4 collection backlog distinguishes an earlier replacement from a purge") {
+      val f=pair()
+      val old=prepare(f,projection("1","old"),vectorMode,vectors)
+      install(f,old)
+      val replacement=prepare(f,projection("2","new"),vectorMode,vectors)
+      val replacedAt=bracketed(f) { install(f,replacement); () }(backlog(f).oldest)
+      val purgedAt=bracketed(f)(f.purge(id,old.incarnation,both=false))(backlog(f).oldestPurge)
+      assert(replacedAt.isBefore(purgedAt))
+      assertEquals(backlog(f).oldest,Some(replacedAt))
+    }
+
+    test("T4 collection backlog is independent across namespaces") {
+      val f=pair()
+      val life=f.unit((l,_,_) => l.createIncarnation(id,Incarnation.Initial)(true))
+      f.purge(id,life,both=false)
+      val left=backlog(f)
+      assert(left.items>0 && left.oldestPurge.nonEmpty)
+      f.unit { (l,r,_) =>
+        assertEquals(r.collectionBacklog,idleBacklog)
+        r.purgeManifest(id,r.createIncarnation(id,Incarnation.Initial)(true))
+        assertEquals(l.collectionBacklog,left)
+      }
+      val right=f.unit((_,r,_) => r.collectionBacklog)
+      assert(right.items>0 && right.oldestPurge.nonEmpty)
+      drain(f,0L)
+      assertEquals(f.unit((l,r,_) => (l.collectionBacklog,r.collectionBacklog)),(idleBacklog,right))
+    }
+  }
+
   private def declaredPieceLimit: Int =
     if(manifestCapabilities.raisedPieceLimit) RetrievalUnit.MaxManifestPieces else RetrievalUnit.MaxSourceChunks
   private def countedHeader(f: ManifestFixture,p: SourceProjection,mode: ManifestMode): StageSpec = f.unit { (l,_,c) =>

@@ -2,6 +2,7 @@ package ponygirls.retrieval.postgres
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection,ResultSet,SQLException}
+import java.time.OffsetDateTime
 import org.postgresql.util.{PSQLException,PSQLState}
 import ponygirls.retrieval.*
 import ponygirls.auth.IndexingPreferenceSql
@@ -14,6 +15,12 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
   import Jdbc.*
   import ManifestEncoding.*
   import ManifestWrite.{ExportGuards,ReadAnalysis,ReadOrdinal,ReadPiece,SourceGuardSeed,analysisMatches,validStored}
+
+  def collectionBacklog: CollectionBacklog = index.checkedManifestOne(c,"""SELECT count(*),min(origin_at),
+    min(origin_at) FILTER (WHERE from_purge) FROM pony_retrieval_mf_queue WHERE namespace=?""",ns) { r =>
+    def origin(column: Int) = Option(r.getObject(column,classOf[OffsetDateTime])).map(_.toInstant)
+    CollectionBacklog(r.getLong(1),origin(2),origin(3))
+  }.get
 
   private def read[A](plan: RetrievalPlan,order: String)(next: ResultSet => Option[A]): List[A] = {
     check(!c.getAutoCommit,"config","retrieval requires caller transaction")

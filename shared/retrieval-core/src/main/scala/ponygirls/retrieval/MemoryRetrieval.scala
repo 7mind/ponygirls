@@ -166,6 +166,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     override def manifestHead(id: String): Option[ManifestHead] = { SourceAdmission.checkKey(id); manifest.head(id) }
     override def stageStatus(token: StageToken): StageStatus = manifest.status(namespace,token)
     override def collectionCheckpoint: Long = manifest.collected.next
+    override def collectionBacklog: CollectionBacklog = manifest.collectionBacklog
     override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = manifest.records(after,limit)
     override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = manifest.sample(id,pin,first,count)
     override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = {
@@ -1011,6 +1012,7 @@ object MemoryRetrieval {
     override def manifestHead(id: String): Option[ManifestHead] = call(view.manifestHead(id))
     override def stageStatus(token: StageToken): StageStatus = call(view.stageStatus(token))
     override def collectionCheckpoint: Long = call(view.collectionCheckpoint)
+    override def collectionBacklog: CollectionBacklog = call(view.collectionBacklog)
     override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = call(view.manifestRecords(after,limit))
     override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = call(view.manifestPieces(id,pin,first,count))
     override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =

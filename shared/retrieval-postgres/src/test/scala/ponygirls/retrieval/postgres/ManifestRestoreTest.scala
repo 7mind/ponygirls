@@ -423,6 +423,43 @@ class ManifestRestoreTest extends munit.FunSuite {
     }
   }
 
+  test("a pre-backlog retirement uses the migration time and remains collectible") {
+    val schema="backlog_v10_"+UUID.randomUUID().toString.replace("-","")
+    val db=new Database(schema)
+    PostgresBackend.tx { c => PostgresRetrieval.migrate(c); exec(c,s"CREATE SCHEMA $schema") }
+    def time(c: Connection): Instant = one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[java.time.OffsetDateTime]).toInstant).get
+    try {
+      db.tx { c =>
+        exec(c,"CREATE TABLE pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
+        Schema.migrations.takeWhile(_._1<=10).foreach { (version,ddl) =>
+          exec(c,ddl); exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,RetrievalChecks.hash(ddl))
+        }
+        exec(c,"INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item) VALUES(?,?,?,?,?)",
+          key(db.exact.namespace),"detach",key(id),1L,"")
+      }
+      val (before,after)=db.tx { c =>
+        val before=time(c)
+        db.exact.initialize(c)
+        (before,time(c))
+      }
+      val migrated=PostgresBackend.tx { c =>
+        c.setReadOnly(true)
+        exec(c,s"SET LOCAL search_path TO $schema,public")
+        db.exact.reads(c).collectionBacklog
+      }
+      assertEquals(migrated.items,1L)
+      assertEquals(migrated.oldestPurge,None)
+      assert(migrated.oldest.exists(at => !at.isBefore(before) && !at.isAfter(after)))
+      var cursor=0L
+      Iterator.range(0,8).takeWhile(_ => db.work(_.collectionBacklog.items)>0).foreach { _ =>
+        val step=db.work(_.collectManifest(cursor)); assert(step.progressed); cursor=step.next
+        val pending=db.work(_.collectionBacklog)
+        if(pending.items>0) assertEquals(pending,migrated)
+      }
+      assertEquals(db.work(_.collectionBacklog),CollectionBacklog(0L,None,None))
+    } finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
+  }
+
   test("v10 leaves a populated v9 install and migration checksums intact") {
     fixture { db =>
       val pin=db.work(u => u.installStage(ordinary(u,"from-v9"))(Some(authority)))
@@ -432,7 +469,7 @@ class ManifestRestoreTest extends munit.FunSuite {
         exec(c,"ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN legacy_tie,DROP COLUMN tie_ordinal")
         exec(c,"ALTER TABLE pony_retrieval_mf_stages DROP COLUMN restore_binding")
         assertEquals(exec(c,"DELETE FROM pony_retrieval_migrations WHERE version=10"),1)
-        rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2))
+        rows(c,"SELECT version,digest FROM pony_retrieval_migrations WHERE version<10 ORDER BY version")(r => r.getInt(1) -> r.getString(2))
       }
       assertEquals(before,Schema.migrations.take(9).map((v,ddl) => v -> RetrievalChecks.hash(ddl)))
       db.tx(PostgresRetrieval.migrate)
