@@ -373,6 +373,38 @@ class ManifestRestoreTest extends munit.FunSuite {
     }
   }
 
+  test("vector export and collection refuse each other without waiting") {
+    fixture { db =>
+      db.work { u => u.installStage(ordinary(u,"retired"))(Some(authority)) }
+      val current=db.work { u => u.installStage(ordinary(u,"current"))(Some(authority)) }
+      assert(db.work(_.collectManifest(0L)).progressed) // Drain the retired parent's description.
+      def read(c: Connection) = db.exact.on(c).publishedVectors(id,current,0,1,deadline)(approved)
+      def refused(run: => Any): Unit = {
+        val failure=intercept[StorageFailure](run)
+        assertEquals(failure.failureClass,StorageFailureClass.ConflictWithWriter)
+        assertEquals(failure.origin,None)
+      }
+      db.tx { c =>
+        assertEquals(read(c).pieces.map(_.chunkId),Vector(body.id))
+        refused(db.tx { collector =>
+          exec(collector,"SET LOCAL lock_timeout='250ms'")
+          unit(collector,db.exact)(_.collectManifest(1L))
+        })
+        assertEquals(db.exact.on(c).collectionCheckpoint,1L)
+      }
+      db.tx { reader =>
+        exec(reader,"SET LOCAL lock_timeout='250ms'")
+        db.tx { c =>
+          assertEquals(unit(c,db.exact)(_.collectManifest(1L)),ManifestCollection(2L,true,1))
+          refused(read(reader))
+        }
+        assert(db.work(_.collectManifest(2L)).progressed)
+        db.work(ordinary(_,"after-refusal")) // The refused reader is still open, but holds neither source lock.
+      }
+      assertEquals(db.tx(read).pieces.map(_.chunkId),Vector(body.id))
+    }
+  }
+
   for(wrongPin <- List(true,false)) test(s"refused default export (wrong pin=$wrongPin) does not block purge while reader remains open") {
     fixture { db =>
       val data=Vector(RestorePiece(body,HeldOrdinal.Dense,Some(vector)))

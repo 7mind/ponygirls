@@ -13,7 +13,7 @@ import scala.util.control.NonFatal
 private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieval,ns: String,allowed: String => String) {
   import Jdbc.*
   import ManifestEncoding.*
-  import ManifestWrite.{ReadAnalysis,ReadOrdinal,ReadPiece,SourceGuardSeed,analysisMatches,validStored}
+  import ManifestWrite.{ExportGuards,ReadAnalysis,ReadOrdinal,ReadPiece,SourceGuardSeed,analysisMatches,validStored}
 
   private def read[A](plan: RetrievalPlan,order: String)(next: ResultSet => Option[A]): List[A] = {
     check(!c.getAutoCommit,"config","retrieval requires caller transaction")
@@ -137,9 +137,8 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
       check(!c.getAutoCommit,"config","retrieval requires caller transaction")
       exportScope(time) { bounded =>
         // Read committed must keep the header authorized by the proof current through the page query.
-        // Like stage/collect, this only takes the source's guard and refuses rather than waiting on it.
         bounded(() => {
-          val locked=one(c,"SELECT pg_try_advisory_xact_lock_shared(hashtextextended(?,?))",ns+":"+encoded,SourceGuardSeed)(_.getBoolean(1)).get
+          val locked=one(c,ExportGuards,ns+":"+encoded,SourceGuardSeed)(_.getBoolean(1)).get
           if(!locked) throw StorageFailure(StorageFailureClass.ConflictWithWriter,None)
         })
         val current=bounded(() => index.checkedManifestOne(c,"""SELECT h.*,s.spec,s.restore_binding,s.sealed,s.retired,s.checked,s.checked_digest,

@@ -74,27 +74,30 @@ several owners uses the same service/key order for its whole transaction. Keep l
 serving units, and don't race a Direct and a Manifest bootstrap for one namespace. If a scope includes writes of shared
 admission facts, serialize them with the caller's other row work in a common order.
 
-Within the adapter use the shared marker, then the incarnation guard, the current head/attempt and shared indexing owner
-guards (the same keys as Direct and the account writer). Manifest tries incarnation, first-binding, owner and collector
-advisory locks without waiting, even across scopes with different source, owner or namespace orders. A busy guard normally
+Within the adapter use the shared marker, then the per-source gate and source guard, the current head/attempt and shared
+indexing owner guards (the same keys as Direct and the account writer). Manifest tries source, first-binding, owner and
+collector advisory guards without waiting, even across scopes with different source, owner or namespace orders. A busy try
 refuses `StorageFailure(conflict-with-writer)` and nothing of that unit commits. Direct's marker → source row → owner guards →
-job order is unchanged and never takes a Manifest guard. Serving readers take no writer guards; an export page still tries
-its shared source guard without waiting, so it can be refused by collection and read again.
+job order is unchanged and never takes a Manifest guard. Serving readers take no writer guards. An export page tries both
+the gate and the source guard in shared mode without waiting; it can be refused by collection and read again.
 
-Run one collector step in a unit of its own. Stage retirement and range unlinking try an exclusive per-source collector
-gate as well as the usual source guard. Only after a failed source try does a writer check the holder; if collection is in
-the way, it takes the gate in shared mode before trying the source guard again, never waiting on a writer or export. A role
-lock timeout or caller deadline ends the wait with the usual failure and rolls back the writer's unit. Collection that meets
-a writer is still refused without moving the queue or checkpoint.
+Run one collector step in a unit of its own. Stage retirement and range unlinking try just the exclusive per-source gate.
+PostgreSQL can release advisory locks one after another at transaction end, so collection never holds the source guard a
+writer would try after waking. In one statement a writer waits for the shared gate, then tries the source guard exclusively;
+writers and exports hold compatible gates but do not wait on one another's source guard. A shared waiter cannot be passed
+by a successor collector's exclusive try. A role lock timeout or caller deadline ends the wait with the usual failure and
+rolls back the writer's unit. A refused writer or export rolls back the locks it newly took; if the transaction already held
+a shared gate, that gate survives and can only refuse collection on that source. Collection that meets a writer or export
+is still refused without moving the queue or checkpoint.
 
 The collector never waits on an advisory lock, takes no owner or service locks, and shares the compatible lexical marker
 (keep layout administration and DDL outside serving units). Its checkpoint row and consumed queue row are collector-only,
 with new unique queue entries; detached versions and detached or retired descriptions, pair pages and pairs are unreachable
-by writers. The source guard excludes writes to the retired or detached stage, its description, verified IDs, ranges and
-carried receipts, and same-source parent/origin foreign-key references and cascaded pieces, so a writer can hold guards
-and rows of other sources and namespaces without blocking collection. A mixed unit that collects and then writes still tries
-its guards without waiting; if it instead takes a blocking service lock that a waiting writer holds, it is outside the guarantee
-and PostgreSQL's deadlock detection and the usual failure mapping apply.
+by writers. Its exclusive gate excludes writes to the retired or detached stage, its description, verified IDs, ranges and
+carried receipts, and same-source parent/origin foreign-key references and cascaded pieces, so a writer can hold gates,
+guards and rows of other sources and namespaces without blocking collection. A mixed unit that collects and then writes
+tries its gate and guard without waiting; if it instead takes a blocking service lock that a waiting writer holds, it is outside
+the guarantee and PostgreSQL's deadlock detection and the usual failure mapping apply.
 
 A retired parent is queued for range collection only after its last temporary pin is gone. Each unlink deletes an origin
 only if no range still names it. Purge detaches by incarnation, and PostgreSQL MVCC preserves already-open snapshots,
@@ -444,9 +447,9 @@ can replay after `describe` without authority or proof; a caught refusal still d
 | `publishedVectors` | 1,024 logical pieces, 8 MiB of encoded chunk IDs, binary vector bytes and 128 B/piece framing. The database preflights this charge before returning components. `(0,0)` is reserved for an empty vector install. |
 
 Over-budget pages or headers/pages that exceed the connection's pgjdbc result buffer refuse
-`unavailable/capacity-exceeded`. Export takes the same source guard in shared
-non-waiting mode to keep its verified live header valid through the caller's proof and the page read. Even an
-untimed refusal rewinds its savepoint so it does not leave a newly acquired guard behind. It checks
+`unavailable/capacity-exceeded`. Export tries the gate and then the source guard, both shared, to keep its
+verified live header valid through the caller's proof and the page read. Even an untimed refusal rewinds its
+savepoint so it does not leave a newly acquired lock behind. It checks
 the exact pin, incarnation, stage binding and seal against the head and resolves one complete page through flat
 ranges. Missing required data refuses `unavailable/incomplete`. Caller deadlines cover proof and decoding as
 well as SQL; timed reads tighten the server statement timeout without loosening a stricter one. The trusted proof

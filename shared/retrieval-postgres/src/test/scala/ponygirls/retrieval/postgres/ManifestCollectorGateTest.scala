@@ -1,6 +1,7 @@
 package ponygirls.retrieval.postgres
 
-import java.sql.{Connection,SQLException}
+import java.lang.reflect.{InvocationTargetException,Proxy}
+import java.sql.{Connection,PreparedStatement,ResultSet,SQLException}
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture,CountDownLatch,ExecutionException,FutureTask,TimeUnit}
 import ponygirls.retrieval.*
@@ -64,23 +65,51 @@ final class ManifestCollectorGateTest extends munit.FunSuite {
     out.setDaemon(true)
     out
   }
+  private def await(latch: CountDownLatch): Unit = assert(latch.await(waitBound.toSeconds,TimeUnit.SECONDS))
+  private def observeWait(c: Connection,behind: CompletableFuture[Int],writer: FutureTask[?]): Unit = {
+    val ahead=pid(c)
+    val waiter=behind.get(waitBound.toSeconds,TimeUnit.SECONDS)
+    val deadline=waitBound.fromNow
+    def blocked: Boolean = one(c,"SELECT ?=ANY(pg_blocking_pids(?))",ahead,waiter)(_.getBoolean(1)).get
+    var waiting=blocked
+    while(!waiting && !writer.isDone && deadline.hasTimeLeft()) waiting=blocked
+    if(!waiting && writer.isDone) result(writer) // Surface a refusal rather than a missing wait.
+    assert(waiting,"the writer must wait for the open collector transaction")
+  }
   private def besideCollector[A](held: Connection => Unit)(write: Connection => A): A = {
     val behind=new CompletableFuture[Int]()
     val writer=new FutureTask[A](() => tx { c => behind.complete(pid(c)); write(c) })
     val writing=thread("manifest-writer",writer)
     try tx { c =>
       held(c)
-      val ahead=pid(c)
       writing.start()
-      val waitingPid=behind.get(waitBound.toSeconds,TimeUnit.SECONDS)
-      val deadline=waitBound.fromNow
-      def blocked: Boolean = one(c,"SELECT ?=ANY(pg_blocking_pids(?))",ahead,waitingPid)(_.getBoolean(1)).get
-      var waiting=blocked
-      while(!waiting && !writer.isDone && deadline.hasTimeLeft()) waiting=blocked
-      if(!waiting && writer.isDone) result(writer) // Surface a refusal rather than a missing wait.
-      assert(waiting,"the writer must wait for the open collector transaction")
+      observeWait(c,behind,writer)
     } catch { case e: Throwable => writer.cancel(true); throw e }
     result(writer)
+  }
+
+  // Yield after the server decided a false guard result, before the call handles that result.
+  private def afterRefusal(c: Connection)(run: => Unit): Connection = {
+    def tap[A <: AnyRef](api: Class[A],value: A)(after: (String,AnyRef) => AnyRef): A =
+      api.cast(Proxy.newProxyInstance(api.getClassLoader,Array(api),(_,m,args) => {
+        val out=try m.invoke(value,Option(args).getOrElse(Array.empty[Object])*)
+          catch { case e: InvocationTargetException => throw e.getCause }
+        after(m.getName,out)
+      }))
+    tap(classOf[Connection],c) { (call,out) =>
+      if(call!="prepareStatement") out
+      else tap(classOf[PreparedStatement],out.asInstanceOf[PreparedStatement]) { (call,out) =>
+        if(call!="executeQuery") out
+        else tap(classOf[ResultSet],out.asInstanceOf[ResultSet]) { (call,out) =>
+          if(call=="getBoolean" && out==java.lang.Boolean.FALSE) run
+          out
+        }
+      }
+    }
+  }
+  private def conflict(failure: StorageFailure): Unit = {
+    assertEquals(failure.failureClass,StorageFailureClass.ConflictWithWriter)
+    assertEquals(failure.origin,None)
   }
 
   test("a new version's description waits for stage retirement and commits") {
@@ -132,6 +161,99 @@ final class ManifestCollectorGateTest extends munit.FunSuite {
     assertEquals(unit(index)(_.manifestPieces(source,newer.pin,0,1)).map(_.chunkId),Vector(piece.id))
   }
 
+  test("a writer remains refused when the ordinary holder commits after the server decides") {
+    val index=fresh(); val (old,_)=prepareRetirement(index)
+    val denied=unit(index)(description(_,source,"denied"))
+    tx { first =>
+      in(first,index)(u => u.beginDescription(description(u,source,"first")))
+      tx { second =>
+        var released=false
+        val paused=afterRefusal(second) { first.commit(); released=true }
+        conflict(intercept[StorageFailure](in(paused,index)(_.beginDescription(denied))))
+        assert(released)
+        tx(collectRetirement(_,index,old)) // The refused caller is still open, but its gate was rolled back.
+      }
+    }
+    assert(!tx(c => one(c,"SELECT 1 FROM pony_retrieval_mf_descriptions WHERE namespace=? AND request_key=?",
+      key(index.namespace),RetrievalChecks.hash(denied.request))(_ => true).contains(true)))
+  }
+
+  test("two queued writers decide while the winning transaction is still open") {
+    val index=fresh(); val (old,_)=prepareRetirement(index)
+    val finish=new CountDownLatch(1)
+    type Decision = Either[StorageFailure,DescriptionToken]
+    def contender(version: String,behind: CompletableFuture[Int],returned: CompletableFuture[Decision]) = new FutureTask[Unit](() => {
+      try tx { c =>
+        behind.complete(pid(c))
+        val outcome=try Right(in(c,index)(u => u.beginDescription(description(u,source,version))))
+          catch { case e: StorageFailure => Left(e) }
+        returned.complete(outcome)
+        await(finish)
+        outcome.left.foreach(throw _)
+      } catch { case _: StorageFailure => () } // Already delivered; the refused transaction has rolled back.
+    })
+    val leftPid=new CompletableFuture[Int](); val rightPid=new CompletableFuture[Int]()
+    val leftCall=new CompletableFuture[Decision](); val rightCall=new CompletableFuture[Decision]()
+    val left=contender("queued-left",leftPid,leftCall); val right=contender("queued-right",rightPid,rightCall)
+    try {
+      tx { c =>
+        collectRetirement(c,index,old)
+        thread("manifest-queued-left",left).start(); thread("manifest-queued-right",right).start()
+        observeWait(c,leftPid,left); observeWait(c,rightPid,right)
+      }
+      val outcomes=Vector(leftCall,rightCall).map(_.get(waitBound.toSeconds,TimeUnit.SECONDS))
+      val successes=outcomes.collect { case Right(draft) => draft }
+      assertEquals(successes.size,1)
+      outcomes.collect { case Left(failure) => conflict(failure) }
+      finish.countDown()
+      result(left); result(right)
+      val winner=successes.head
+      val head=unit(index) { u => install(u,begin(u,source,winner.request,None,winner,StageProgress.Empty),StageProgress.Empty) }
+      assertEquals(head.pin.version,winner.request)
+    } finally { finish.countDown(); left.cancel(true); right.cancel(true) }
+  }
+
+  test("a successor collector cannot pass the writer queued behind the first step") {
+    val index=fresh()
+    unit(index) { u => create(u,source); val t=stage(u,"parent",None); install(u,t,append(u,t)) }
+    unit(index) { u => val t=stage(u,"child",None); install(u,t,append(u,t)) }
+    assert(unit(index)(_.collectManifest(0L)).progressed) // Drain the retired parent's description.
+    val beforeUnlink=1L; val afterUnlink=2L
+    val behind=new CompletableFuture[Int]()
+    val arrived=new CountDownLatch(1); val firstCommitted=new CountDownLatch(1); val letWriterCommit=new CountDownLatch(1)
+    val writer=new FutureTask[DescriptionToken](() => tx { c =>
+      behind.complete(pid(c))
+      val draft=in(c,index)(u => u.beginDescription(description(u,source,"queued-writer")))
+      await(letWriterCommit)
+      draft
+    })
+    val successor=new FutureTask[StorageFailure](() => intercept[StorageFailure](tx { c =>
+      exec(c,"SET LOCAL lock_timeout='250ms'")
+      val view=index.on(c)
+      assertEquals(view.collectionCheckpoint,beforeUnlink)
+      arrived.countDown()
+      await(firstCommitted)
+      assertEquals(view.collectionCheckpoint,afterUnlink)
+      in(c,index)(_.collectManifest(afterUnlink))
+    }))
+    try {
+      tx { c =>
+        assertEquals(in(c,index)(_.collectManifest(beforeUnlink)),ManifestCollection(afterUnlink,true,1))
+        thread("manifest-queued-writer",writer).start()
+        observeWait(c,behind,writer)
+        thread("manifest-successor",successor).start()
+        await(arrived)
+      }
+      firstCommitted.countDown()
+      conflict(result(successor))
+      assertEquals(unit(index)(_.collectionCheckpoint),afterUnlink)
+      letWriterCommit.countDown()
+      val draft=result(writer)
+      unit(index)(u => begin(u,source,"queued-writer",None,draft,StageProgress.Empty))
+      assert(unit(index)(_.collectManifest(afterUnlink)).progressed)
+    } finally { letWriterCommit.countDown(); writer.cancel(true); successor.cancel(true) }
+  }
+
   test("a collector refuses an open writer without waiting or moving the queue and checkpoint") {
     val index=fresh(); val (old,_)=prepareRetirement(index)
     def queue(c: Connection) = rows(c,"SELECT number,kind,epoch,item FROM pony_retrieval_mf_queue WHERE namespace=? ORDER BY number",
@@ -150,6 +272,17 @@ final class ManifestCollectorGateTest extends munit.FunSuite {
       assertEquals(retired(c,old),Some(false))
     }}
     tx(collectRetirement(_,index,old))
+  }
+
+  test("a mixed unit can write on the source whose collector gate it already holds") {
+    val index=fresh(); prepareRetirement(index)
+    val draft=unit(index) { u =>
+      assertEquals(u.collectManifest(0L),ManifestCollection(1L,true,0))
+      u.beginDescription(description(u,source,"mixed-writer"))
+    }
+    val head=unit(index) { u => install(u,begin(u,source,"mixed-writer",None,draft,StageProgress.Empty),StageProgress.Empty) }
+    assertEquals(head.pin.version,"mixed-writer")
+    assertEquals(unit(index)(_.collectionCheckpoint),1L)
   }
 
   test("two joint units that collect and then write across namespaces refuse both writes without waiting") {
