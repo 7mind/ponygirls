@@ -1,0 +1,384 @@
+package chronicle.storage.transfer
+
+import cats.effect.{IO, Resource}
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
+import Fixtures.*
+import Manifest.*
+
+/** A pair of independently backed ports; native legs seed the same logical facts and supply equivalent fault hooks.
+  * The memory leg does not claim PostgreSQL fencing, runtime durability, GC integration or native serving evidence. */
+private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
+  protected def pair(seed: Seed, options: Options): Resource[IO, Pair]
+  protected def backend: Backend = Backend.MongoDB
+  private val one = Bounds(1, Bounds.Production.bytes)
+  private val many = Bounds(11, Bounds.Production.bytes)
+  private final case class Prepared(request: FreezeRequest, manifest: SealedManifest, reservation: Reservation)
+  private def check[A](run: IO[A], code: Refusal): IO[Unit] = run.attempt.map {
+    case Left(e: TransferFailure) => assertEquals(e.code, code)
+    case Left(other) => throw other
+    case Right(_) => fail(s"expected refusal $code")
+  }
+  private def request(p: Pair, s: Seed): FreezeRequest = FreezeRequest(FreezeId(s.header.freeze), p.targetId, s.header.placement)
+  private def exercise(name: String, data: => Seed = seed(), options: Options = Options(backend = backend))(work: (Pair, Seed) => IO[Unit]): Unit =
+    test(name) { IO(data).flatMap(s => pair(s, options).use(p => work(p, s))).unsafeToFuture() }
+  private def prepare(p: Pair, s: Seed, bounds: Bounds = many): IO[Prepared] = for {
+    f <- p.source.freeze(request(p, s))
+    m <- p.source.exporting(bounds)(ExportView.scan(_, bounds))
+  } yield Prepared(f.request, m, Reservation(f, m.root))
+  private def admission(p: Pair, ready: Prepared): IO[Admission] =
+    p.source.exporting(many)(p.target.preflight(ready.reservation, ready.manifest, _))
+  private def copyUnit(p: Pair, r: Reservation, progress: Progress, bounds: Bounds): IO[ImportUnit] = progress.phase match {
+    case Phase.Copy(kind, after) => p.source.exporting(bounds)(_.page(kind, after)).map(ImportUnit.prepare(r, progress, _, bounds))
+    case _ => IO.raiseError(TransferFailure(Refusal.NotImporting))
+  }
+  private def copyAndFill(p: Pair, r: Reservation, bounds: Bounds = many): IO[Unit] = {
+    def loop(at: Progress): IO[Unit] = at.phase match {
+      case _: Phase.Copy => copyUnit(p, r, at, bounds).flatMap(p.target.commit).flatMap(e => loop(e.next))
+      case _: Phase.Link | _: Phase.Fill => p.target.fill(r, at, bounds).flatMap(e => loop(e.next))
+      case Phase.Ready => IO.unit
+    }
+    p.target.journal(r).flatMap(loop)
+  }
+  private def imported(p: Pair, s: Seed): IO[Prepared] = for {
+    prepared <- prepare(p, s)
+    a <- admission(p, prepared)
+    _ <- p.target.reserve(a)
+    _ <- copyAndFill(p, prepared.reservation)
+  } yield prepared
+  private def readback(p: StoreImport, ready: Prepared, bounds: Bounds = many): IO[ReadbackWitness] =
+    p.exporting(bounds) { view => ExportView.scan(view, bounds).map { observed =>
+      ReadbackWitness.compare(ready.manifest, observed, view.witness.asInstanceOf[ExportWitness.Target])
+    }}
+  private def records(view: ExportView, kind: Kind, after: Option[Cursor] = None): IO[Vector[Record]] =
+    view.page(kind, after).flatMap(p => p.next.fold(IO.pure(p.records))(c => records(view, kind, Some(c)).map(p.records ++ _)))
+
+  exercise("varied bounds and account order yield the same sealed content, with installed and held rank/bits", seed(large = true)) { (p, s) =>
+    for {
+      ready <- prepare(p, s, one)
+      wide <- p.source.exporting(many)(ExportView.scan(_, many))
+      _ <- IO {
+        ready.manifest.requireSame(wide)
+        val inputCounts = s.records.groupMapReduce(_.kind)(_ => 1L)(_ + _)
+        val observed = ready.manifest.kinds.filter(_.kind.accountKind.isEmpty).map(k => k.kind -> k.count).toMap
+        inputCounts.foreach((kind, count) => assertEquals(observed(kind), count))
+        assert(ready.manifest.kinds.filter(_.kind.accountKind.nonEmpty).forall(_.count > 0))
+      }
+      a <- admission(p, ready)
+      _ <- p.target.reserve(a)
+      _ <- copyAndFill(p, ready.reservation, one)
+      reopened <- p.reopenTarget
+      _ <- readback(reopened, ready, many)
+      actual <- reopened.exporting(one)(records(_, Kind.IndexPiece))
+      _ <- IO(assertEquals(actual.collect { case r: Record.IndexPiece => (r.installation, r.slot, r.rank, r.vector) }.toSet,
+        s.records.collect { case r: Record.IndexPiece => (r.installation, r.slot, r.rank, r.vector) }.toSet))
+      bytes <- reopened.exporting(one)(_.fileWindow(file, BlockBytes - 1L, 3))
+      _ <- IO(assertEquals(bytes, utf8("€")))
+      holes <- p.emptyNonfinalPages
+      _ <- IO(assert(holes > 0))
+    } yield ()
+  }
+
+  exercise("interval positions, staged identity and versions survive a one-row seek; cursors are bound") { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      cursor <- p.source.exporting(one) { v => for {
+        a <- v.page(Kind.Interval, None)
+        position <- IO(decodeCursor(encodeCursor(a.next.get)))
+        rest <- records(v, Kind.Interval, Some(position))
+        _ <- IO(assertEquals(a.records ++ rest, s.records.filter(_.kind == Kind.Interval).sortBy(key)(using keyOrder)))
+        _ <- check(v.page(Kind.Context, Some(position)), Refusal.InvalidCursor)
+      } yield position }
+      a <- admission(p, ready)
+      _ <- p.target.reserve(a)
+      _ <- copyAndFill(p, ready.reservation)
+      _ <- p.target.exporting(one)(v => check(v.page(Kind.Interval, Some(cursor)), Refusal.InvalidCursor))
+    } yield ()
+  }
+
+  exercise("completed ranges resume while a partially read range is scanned again",
+    seed().copy(records = seed().records ++ Vector(Record.User("α", "alpha", false, "hash"), Record.User("ω", "omega", false, "hash")))) { (p, s) =>
+    prepare(p, s).flatMap { prepared => p.source.exporting(one) { v =>
+      val partial = new KindAccumulator(Kind.User)
+      for {
+        rows <- records(v, Kind.User)
+        _ <- IO(rows.dropRight(1).foreach(partial.add))
+        completed <- IO(partial.completed)
+        _ <- IO(assert(completed.nonEmpty && completed.map(_.summary.count).sum < rows.size - 1))
+        after = Cursor(Kind.User, v.witness.snapshot, CursorPosition.Keyset(completed.last.last))
+        remaining <- records(v, Kind.User, Some(after))
+        _ <- IO {
+          val resumed = new KindAccumulator(Kind.User, completed)
+          remaining.foreach(resumed.add)
+          assertEquals(resumed.finish(), prepared.manifest.kinds.find(_.kind == Kind.User).get)
+        }
+      } yield ()
+    }}
+  }
+
+  exercise("checkpoint opaque lexemes and nullable content hash remain distinct from both ref hashes") { (p, s) =>
+    for {
+      ready <- imported(p, s)
+      _ <- readback(p.target, ready)
+      actual <- p.target.exporting(one)(v => (records(v, Kind.Checkpoint), records(v, Kind.CheckpointRef)).mapN(_ ++ _))
+      _ <- IO(assertEquals(actual.toSet, s.records.filter(r => r.kind == Kind.Checkpoint || r.kind == Kind.CheckpointRef).toSet))
+    } yield ()
+  }
+
+  private def rejectsSeed(name: String, seed: => Seed, code: Refusal): Unit =
+    exercise(name, seed) { (p, s) => check(prepare(p, s, one), code) }
+  rejectsSeed("duplicate interval keys refuse before keyset can conceal them", seed().copy(records = seed().records :+ spanIntervals.head), Refusal.Duplicate)
+  rejectsSeed("overlapping spans of the same visible version refuse even when staged identity differs",
+    seed().copy(records = seed().records :+ spanIntervals.head.copy(stagedBy = Some(staged), lo = Position(1, 0))), Refusal.InvalidInterval)
+  rejectsSeed("chunk ordinal ties are rejected despite distinct stable IDs", seed().copy(records = seed().records :+
+    seed().records.collectFirst { case p: Record.Piece => p.copy(id = p.id.copy(id = id(217))) }.get), Refusal.InvalidDensity)
+  rejectsSeed("a sparse publication cannot seal", seed().copy(records = seed().records.filter {
+    case p: Record.Piece => p.id.ordinal != 1
+    case p: Record.PieceLink => p.position != 1
+    case _: Record.IndexPiece | _: Record.IndexInstallation | _: Record.IndexExpectation => false
+    case _ => true
+  }), Refusal.InvalidDensity)
+  rejectsSeed("broken passage link cannot seal", seed().replace { case r: Record.PieceLink => r.copy(passageOrdinal = 25) }, Refusal.MissingLink)
+  rejectsSeed("piece bytes of a referenced value cannot silently disappear", seed(large = true).copy(records = seed(large = true).records.filter {
+    case b: Record.ValueBlock => b.offset == 0
+    case _ => true
+  }), Refusal.InvalidBytes)
+  rejectsSeed("replacement bytes of equal length fail the whole-file proof", seed().replace {
+    case b: Record.FileBlock => b.copy(bytes = b.bytes.updated(0, 0.toByte))
+  }, Refusal.InvalidBytes)
+
+  exercise("failure before commit and lost reply are distinguished across reopen; reject gaps and divergence") { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      a <- admission(p, ready)
+      r = ready.reservation
+      _ <- p.target.reserve(a)
+      _ <- check(p.ordinaryWrite, Refusal.NotReady)
+      initial <- p.target.journal(r)
+      item <- copyUnit(p, r, initial, one)
+      _ <- p.interrupt(FailurePoint.BeforeCommit)
+      _ <- check(p.target.commit(item), Refusal.Interrupted)
+      target <- p.reopenTarget
+      untouched <- target.journal(r)
+      absent <- target.committed(r, initial.sequence)
+      _ <- IO { assertEquals(untouched, initial); assertEquals(absent, None) }
+      gap = initial.copy(sequence = initial.sequence.next)
+      absentUnit = ImportUnit.prepare(r, gap, item.page, one)
+      _ <- check(target.commit(absentUnit), Refusal.JournalGap)
+      _ <- p.interrupt(FailurePoint.LostReply)
+      _ <- check(target.commit(item), Refusal.Interrupted)
+      reopened <- p.reopenTarget
+      entry <- reopened.committed(r, initial.sequence).map(_.get)
+      replay <- reopened.commit(item)
+      changed = item.page.copy(records = item.page.records.map { case u: Record.User => u.copy(enabled = !u.enabled); case r => r })
+      _ <- check(reopened.commit(item.copy(page = changed)), Refusal.JournalDivergence)
+      _ <- check(reopened.commit(ImportUnit.prepare(r, initial, changed, one)), Refusal.JournalDivergence)
+      _ <- check(reopened.journal(r.copy(root = hash)), Refusal.WrongReservation)
+      later <- reopened.journal(r)
+      _ <- IO { assertEquals(entry, replay); assertEquals(later, item.next) }
+      _ <- copyAndFill(p, r)
+      _ <- readback(reopened, ready)
+    } yield ()
+  }
+
+  exercise("bounded link/fill progress is durable and replayable, not an instruction to relink the same data") { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      a <- admission(p, ready)
+      r = ready.reservation
+      _ <- p.target.reserve(a)
+      beforeLink <- {
+        def toLink(at: Progress): IO[Progress] = at.phase match {
+          case _: Phase.Link => IO.pure(at)
+          case _ => copyUnit(p, r, at, many).flatMap(p.target.commit).flatMap(e => toLink(e.next))
+        }
+        toLink(Progress.Initial)
+      }
+      _ <- p.interrupt(FailurePoint.BeforeCommit)
+      _ <- check(p.target.fill(r, beforeLink, one), Refusal.Interrupted)
+      held <- p.target.journal(r)
+      _ <- IO(assertEquals(held, beforeLink))
+      _ <- p.interrupt(FailurePoint.LostReply)
+      _ <- check(p.target.fill(r, beforeLink, one), Refusal.Interrupted)
+      reopened <- p.reopenTarget
+      stored <- reopened.committed(r, beforeLink.sequence).map(_.get)
+      replay <- reopened.fill(r, beforeLink, one)
+      _ <- IO(assertEquals(replay, stored))
+      _ <- copyAndFill(p, r, one)
+      _ <- readback(reopened, ready)
+    } yield ()
+  }
+
+  exercise("opaque account import refuses a different fingerprint sharing the same native key, atomically") { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      r = ready.reservation
+      a <- admission(p, ready)
+      _ <- p.target.reserve(a)
+      at <- {
+        def toAccounts(at: Progress): IO[Progress] = at.phase match {
+          case Phase.Copy(Kind.Fingerprint, _) => IO.pure(at)
+          case _ => copyUnit(p, r, at, many).flatMap(p.target.commit).flatMap(e => toAccounts(e.next))
+        }
+        toAccounts(Progress.Initial)
+      }
+      genuine <- p.source.exporting(many)(records(_, Kind.Fingerprint))
+      duplicate <- differentOwnerFingerprint
+      bad = ImportUnit.prepare(r, at, Page(genuine :+ Record.Account(duplicate), None), many)
+      _ <- check(p.target.commit(bad), Refusal.Duplicate)
+      unchanged <- p.target.journal(r)
+      _ <- IO(assertEquals(unchanged, at))
+      _ <- copyAndFill(p, r)
+      _ <- readback(p.target, ready)
+    } yield ()
+  }
+
+  private def refusesForeign(backend: Backend): Unit = exercise(s"$backend reserve rechecks unrecognized runtime objects even at pristine head",
+    seed(), Options(backend = backend)) { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      delayed <- admission(p, ready)
+      _ <- p.foreign
+      _ <- check(p.target.reserve(delayed), Refusal.TargetOccupied)
+      _ <- check(admission(p, ready), Refusal.TargetOccupied)
+      standing <- p.target.standing()
+      _ <- IO(assertEquals(standing, TargetStanding.Occupied))
+    } yield ()
+  }
+  refusesForeign(backend)
+
+  exercise("cancel against an empty target wins against a delayed reservation; thaw requires the stored disable") { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      delayed <- admission(p, ready)
+      c <- p.source.beginCancel(ready.request.id)
+      _ <- check(p.source.thaw(c, Disabled(FreezeId(id(1601)), p.targetId, id(1001)), None), Refusal.Disabled)
+      d <- p.target.disable(c)
+      reopened <- p.reopenTarget
+      before <- reopened.standing(Some(c.frozen.request.id))
+      _ <- check(reopened.reserve(delayed), Refusal.Disabled)
+      thawed <- p.source.thaw(c, d, None)
+      _ <- IO {
+        assertEquals(before, TargetStanding.Disabled(d)); assertEquals(thawed, SourceStanding.Active(ready.manifest.header.archive))
+      }
+      _ <- check(p.source.exporting(one)(_.requireUnchanged), Refusal.SourceChanged)
+    } yield ()
+  }
+
+  exercise("native head changes invalidate a live read view and an already-scanned CAS witness") { (p, s) =>
+    for {
+      ready <- imported(p, s)
+      at <- readback(p.target, ready)
+      _ <- p.target.exporting(one) { v => v.page(Kind.User, None).flatMap { page =>
+        p.mutate(Mutation.MoveHead) *> check(v.page(Kind.User, page.next), Refusal.TargetChanged)
+      }}
+      _ <- check(p.target.verifyAt(ready.reservation, at), Refusal.TargetChanged)
+      rescanned <- readback(p.target, ready)
+      _ <- p.target.verifyAt(ready.reservation, rescanned)
+    } yield ()
+  }
+
+  exercise("Verified persists both heads and fences writes; matching Complete ignores later serving writes") { (p, s) =>
+    for {
+      ready <- prepare(p, s)
+      r = ready.reservation
+      first <- copyUnit(p, r, Progress.Initial, one)
+      a <- admission(p, ready)
+      _ <- p.target.reserve(a)
+      _ <- copyAndFill(p, r)
+      at <- readback(p.target, ready)
+      v <- p.target.verifyAt(r, at)
+      reopened <- p.reopenTarget
+      state <- reopened.standing(Some(r.id))
+      _ <- IO { assertEquals(state, TargetStanding.Verified(v)); assertEquals(v.readHead, at.readHead); assert(v.readHead != v.verifiedHead) }
+      _ <- check(reopened.commit(first), Refusal.NotImporting)
+      progress <- reopened.journal(r)
+      _ <- check(reopened.fill(r, progress, many), Refusal.NotImporting)
+      _ <- check(reopened.complete(v, Retirement(r.copy(root = hash), v, id(909)), None), Refusal.WrongRetirement)
+      _ <- check(p.source.retire(r.copy(root = hash), v), Refusal.WrongRetirement)
+      retirement <- p.source.retire(r, v)
+      _ <- check(p.source.beginCancel(r.id), Refusal.SourceChanged)
+      _ <- check(reopened.complete(v.copy(verifiedHead = v.readHead), retirement, None), Refusal.WrongRetirement)
+      completed <- reopened.complete(v, retirement, None)
+      _ <- p.ordinaryWrite
+      _ <- check(readback(reopened, ready), Refusal.ManifestMismatch)
+      retry <- reopened.complete(v, retirement, None)
+      _ <- IO(assertEquals(retry, completed))
+    } yield ()
+  }
+
+  Vector(
+    Mutation.SubstitutePosting -> Refusal.ManifestMismatch, Mutation.SubstituteOwner -> Refusal.ManifestMismatch,
+    Mutation.RemovePiece -> Refusal.InvalidDensity, Mutation.ExtraPosting -> Refusal.InvalidPosting,
+    Mutation.RemoveAdmission -> Refusal.ManifestMismatch, Mutation.SetEligibility -> Refusal.ManifestMismatch
+  ).foreach { (change, code) =>
+    exercise(s"independent native observation detects $change without comparing journal echoes") { (p, s) =>
+      for {
+        ready <- imported(p, s)
+        _ <- p.mutate(change)
+        _ <- check(readback(p.target, ready), code)
+      } yield ()
+    }
+  }
+
+  /** Only the capability double can switch precision at will. Native legs exercise the queue layout they ship with. */
+  protected final def precisionCases(): Unit = {
+    val second = jobRow(job.copy(job = id(501), run = id(502))).copy(revision = legacyRevision,
+      waitingSince = Some(waitTime.plusNanos(100000)), holdUntil = Some(holdTime.plusNanos(100000)))
+    def collisions: Seed = seed().copy(records = seed().records :+ second)
+    refusesForeign(Backend.ClickHouse)
+    exercise("ClickHouse preflight refuses order-decisive submillisecond times on a coarse queue",
+      collisions, Options(backend = Backend.ClickHouse, precision = QueuePrecision.Milliseconds)) { (p, s) =>
+      for {
+        prepared <- prepare(p, s)
+        _ <- check(admission(p, prepared), Refusal.QueuePrecision)
+        standing <- p.target.standing()
+        _ <- IO(assert(standing.isInstanceOf[TargetStanding.Empty]))
+      } yield ()
+    }
+    exercise("the same seal can round-trip both exact times on a microsecond queue", collisions,
+      Options(backend = Backend.ClickHouse, precision = QueuePrecision.Microseconds)) { (p, s) =>
+      imported(p, s).flatMap(r => readback(p.target, r)).void
+    }
+  }
+
+  exercise("placement changes refuse before reservation", seed(), Options(backend = backend, targetPlacement = Some(Placement.Files(fileRoot)))) { (p, s) =>
+    prepare(p, s).flatMap(r => check(admission(p, r), Refusal.Placement))
+  }
+  exercise("differently bound filesystem root refuses even with the same archive UUID", seed(Placement.Files(fileRoot)),
+    Options(backend = backend, targetPlacement = Some(Placement.Files(fileRoot.copy(inode = 35))))) { (p, s) =>
+    p.roots.exclusively(request(p, s))(_ => prepare(p, s).flatMap(r => check(admission(p, r), Refusal.Placement)))
+  }
+  exercise("filesystem import carries extent maps, re-reads bytes and completes only with a matching root handoff", seed(Placement.Files(fileRoot))) { (p, s) =>
+    p.roots.exclusively(request(p, s)) { root => for {
+      prepared <- imported(p, s)
+      extent <- p.target.exporting(one)(records(_, Kind.FileExtent))
+      blocks <- p.target.exporting(one)(records(_, Kind.FileBlock))
+      _ <- IO { assertEquals(extent, s.records.filter(_.kind == Kind.FileExtent)); assert(blocks.isEmpty) }
+      at <- readback(p.target, prepared)
+      verified <- p.target.verifyAt(prepared.reservation, at)
+      retired <- p.source.retire(prepared.reservation, verified)
+      _ <- check(p.target.complete(verified, retired, None), Refusal.RootAuthority)
+      handoff <- root.handoff(retired)
+      _ <- p.target.complete(verified, retired, Some(handoff))
+    } yield () }
+  }
+  exercise("missing or changed disk bytes cannot pass readback by echoing the extent metadata", seed(Placement.Files(fileRoot))) { (p, s) =>
+    p.roots.exclusively(request(p, s)) { _ => for {
+      prepared <- imported(p, s)
+      _ <- p.mutate(Mutation.DamageObject)
+      _ <- check(readback(p.target, prepared), Refusal.InvalidBytes)
+    } yield () }
+  }
+  exercise("filesystem cancel needs reclaim after durable disable", seed(Placement.Files(fileRoot))) { (p, s) =>
+    p.roots.exclusively(request(p, s)) { root => for {
+      prepared <- prepare(p, s)
+      cancelling <- p.source.beginCancel(prepared.request.id)
+      disabled <- p.target.disable(cancelling)
+      _ <- check(p.source.thaw(cancelling, disabled, None), Refusal.RootAuthority)
+      proof <- root.reclaim(cancelling, disabled)
+      thaw <- p.source.thaw(cancelling, disabled, Some(proof))
+      _ <- IO(assertEquals(thaw, SourceStanding.Active(s.header.archive)))
+    } yield () }
+  }
+}
