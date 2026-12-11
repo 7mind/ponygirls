@@ -28,7 +28,8 @@ class ClickHouseIndexingPreferenceGateTest extends IndexingPreferenceGateTest wi
   })
 }
 class ClickHouseAuthorizedCandidateTest extends AuthorizedCandidateTest with ManyUnits {
-  protected def chunksPerCandidate: Int = 4
+  // The exact scan groups by source before taking the window, without an ANN chunk oversampling window.
+  protected def chunksPerCandidate: Int = 1
   protected def parkedHeads(namespace: String): Option[Set[String]] = Some(clickhouse.sources(namespace).collect { case (id, source) if source.parked => id }.toSet)
 }
 class ClickHouseSemanticWindowTest extends SemanticWindowTest with OnClickHouse {
