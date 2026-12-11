@@ -15,7 +15,6 @@ import scala.jdk.CollectionConverters.*
 private[manure] object StoreCommands:
   def migrate(config: Config,selected: Activation): IO[Unit] = IO.defer {
     val stored = config.files == Files.InStore
-    if stored && !config.store.isInstanceOf[StoreConfig.ClickHouse] then throw TransferFailure.Filesystem
     if stored then config.validate()
     if !Config.hasPostgres(config) then throw TransferFailure.Configuration
     Require(config.rootBinding != RootBindingMode.UnsafeOff,"root-binding-policy")
@@ -38,13 +37,12 @@ private[manure] object StoreCommands:
       _ <- (source,StoreModules.transfer(config,selected,lease)).tupled.use(migrate.tupled)
     yield ()
     if stored then
-      config.limits.within(UnitBound.Engine)
       // A store transfer can resume only with the same placement and serving admission policy.
       val target = SecretCodec.sha256(Exact.utf8(s"store-v1\n$address\n${config.limits}"))
       Resource.make(IO(RootLease.processLocal()))(RootDirectories.close).use { lease =>
         run(lease) { (from,to) => to match
           case payload: PayloadStoreImport => new StorePayloadMigration(from,payload,target,_ => IO.unit).run
-          case _ => IO.raiseError(TransferFailure.Filesystem)
+          case _ => IO.raiseError(TransferFailure.Configuration)
         }
       }
     else

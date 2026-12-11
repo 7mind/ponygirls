@@ -32,16 +32,28 @@ object MongoPayloads:
   private def projectionPathBytes(path: String): Long =
     2L * Exact.utf8(path).length + ProjectionWordsPerScalar * path.codePointCount(0,path.length) + ProjectionFramingPerPath
 
+  private[mongodb] def manifestReceipts(entries: Vector[ManifestEntry]): Long =
+    entries.iterator.filterNot(_.directory).map(e => minimumChunkCount(e.size)).sum
+  private[mongodb] def manifestPathCost(entries: Vector[ManifestEntry]): Long = entries.iterator.map(e => projectionPathBytes(e.path)).sum
+
   private def checkEnvelope(entries: Vector[ManifestEntry],limits: Limits): Unit =
     Require(entries.size <= MaximumManifestEntries,"invalid-manifest")
     Require(entries.forall(e => e.directory || e.size <= MaximumFileBytes.min(limits.maxFileBytes)),"invalid-manifest")
-    Require(entries.iterator.filterNot(_.directory).map(e => minimumChunkCount(e.size)).sum <= receiptCapacity(limits),"invalid-manifest")
-    Require(entries.iterator.map(e => projectionPathBytes(e.path)).sum <= MaximumProjectionPathBytes,"invalid-manifest")
+    Require(manifestReceipts(entries) <= receiptCapacity(limits),"invalid-manifest")
+    Require(manifestPathCost(entries) <= MaximumProjectionPathBytes,"invalid-manifest")
 
   /** A companion database has its own runtime head and writer. Payload commits never invalidate or wait for the
     * metadata transaction that called the port. Both use the same replica set and durability guarantees. */
   def resource(main: MongoEndpoint,limits: Limits): Resource[IO,MongoPayloads] =
     MongoStore.resource(endpoint(main),MongoLimits.production,"manure-payloads").flatMap(guarded(_,limits))
+
+  private[manure] def serving(metadata: MongoStore,main: MongoEndpoint,limits: Limits): Resource[IO,MongoPayloads] =
+    Resource.eval(IO.blocking(metadata.read(MongoTransfer.servingPayloadOwner))).flatMap { imported =>
+      MongoStore.resource(endpoint(main),MongoLimits.production,"manure-payloads").flatMap { store =>
+        val check = imported.fold(IO.unit)(owner => IO.blocking(store.read(MongoPayloadTransfer.requireComplete(_,owner))))
+        Resource.eval(check).flatMap(_ => guarded(store,limits))
+      }
+    }
 
   private[mongodb] def guarded(store: MongoStore,limits: Limits): Resource[IO,MongoPayloads] =
     guarded(store,limits,() => ())
@@ -100,16 +112,6 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     val id = artifactId(a.id)
     writing { unit => ensureStage(unit,a,id,pointers(unit,id)); () }
   }
-
-  private def versionManifest(unit: ReadUnit,version: String): Vector[ManifestEntry] =
-    val marker = unit.in(Versions.collection).get(version).getOrElse(throw DomainError("unavailable"))
-    manure.Manifest.decode(Versions.stored(marker).text(MongoPayloadRows.Manifest))
-  private def manifestFile(unit: ReadUnit,version: String,path: String): Option[ManifestEntry] =
-    versionManifest(unit,version).find(e => e.path == path && !e.directory)
-  private def visibleChunk(unit: ReadUnit): Option[Chunk] =
-    chunk(unit).filter(_.accepted)
-  private def size(unit: ReadUnit,file: String,entry: ManifestEntry,overlay: Option[Chunk]): Option[Long] =
-    overlay.filter(_.file == file).map(_.length).orElse(length(unit,file)).orElse(Option.when(entry.size == 0)(0L))
 
   /** Success requires a checkpoint commit acknowledged by a majority from the journal; an unknown outcome of
     * either unit fails the call and the same range may be sent again or rewritten. The durable checkpoint alone
@@ -190,22 +192,6 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
         Require(unit.in(Chunks.collection).delete(c.id),"unavailable")
       }
     }
-
-  private def fill(unit: ReadUnit,file: String,offset: Long,target: Array[Byte],start: Int,count: Int,
-                   overlay: Option[Chunk]): Unit =
-    if count > 0 then
-      val until = offset + count
-      val filter = between(pieceId(file,offset / PieceBytes),pieceId(file,(until-1L) / PieceBytes + 1L))
-      def read(rows: Documents): Unit =
-        unit.in(rows.collection).foreach(Query(filter).sorted(Sorts.ascending(Id)).hinted(Sorts.ascending(Id))) { row =>
-          val base = pieceNumber(rows.stored(row).id) * PieceBytes
-          val bytes = piece(row)
-          val from = base.max(offset)
-          val end = (base + bytes.length).min(until)
-          if end > from then Array.copy(bytes,(from-base).toInt,target,start+(from-offset).toInt,(end-from).toInt)
-        }
-      read(Pieces)
-      if overlay.exists(_.file == file) then read(CandidatePieces)
 
   def receiptValid(a: Artifact,r: Receipt): Boolean = synchronized {
     if r.artifactId != a.id || r.length <= 0 || r.length > limits.chunkBytes || r.offset < 0 then false

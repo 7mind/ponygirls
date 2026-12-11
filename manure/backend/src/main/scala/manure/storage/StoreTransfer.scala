@@ -53,7 +53,7 @@ private[manure] object TransferPage:
     case _ => throw new IllegalStateException("not an artifact transfer page")
 
 /** A head whose snapshot can authorize completion. MongoDB also checks the majority-committed witness. */
-private[manure] final case class TransferFence(head: Long,witness: Option[String])
+private[manure] final case class TransferFence(head: Long,witness: Option[String],payloadHead: Option[Long])
 
 private[manure] trait ExportView:
   def fence: Option[TransferFence]
@@ -114,7 +114,7 @@ private[manure] trait StoreRetirement extends StoreExport:
 
 private[manure] final class TransferFailure(val code: String,val detail: String) extends RuntimeException(code)
 private[manure] object TransferFailure:
-  def Filesystem = new TransferFailure("configuration","migrate-store requires files: filesystem; payloads in the store are not supported")
+  def Filesystem = new TransferFailure("configuration","migrate-store with files: filesystem cannot carry store-backed payloads")
   def StorePlacement = new TransferFailure("payload-placement-conflict","migrate-store requires matching files placement; filesystem and store placements cannot be mixed")
   def PayloadState = new TransferFailure("transfer-payload-state","the source has publishing or inconsistent payloads; serve PostgreSQL once to recover, then stop it and retry")
   def PayloadChunks = new TransferFailure("transfer-upload-chunk-size","unfinished upload receipts do not fit the configured chunk grid")
