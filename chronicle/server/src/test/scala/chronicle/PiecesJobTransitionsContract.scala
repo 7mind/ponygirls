@@ -14,6 +14,7 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
   override val munitTimeout=2.minutes
 
   private val lease=300
+  private val extendedLease=2*lease
   private val pageSize=64
   private val count=PiecesPreparation.WorkingRows+23
   private val vector=List(1.0,0.0,0.0)
@@ -24,9 +25,10 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
   private val lane=ClaimLane.of(0,1)
 
   private enum Stop {
-    case Draft, Appended, Sealed
+    case Draft, OpenStage, Appended, Sealed
     def reached(a: Attempt): Boolean = this match {
       case Draft => a.description.nonEmpty && a.stage.isEmpty && a.pairs>0 && a.pairs<a.binding.indexed.get.pairCount
+      case OpenStage => a.stage.nonEmpty && a.appended.next>0 && a.appended.next<a.binding.count
       case Appended => a.stage.nonEmpty && a.appended.next==a.binding.count && a.state==State.Preparing
       case Sealed => a.state==State.Sealed && a.receipt.isEmpty
     }
@@ -34,7 +36,7 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
   private case class Namespace(incarnation: Incarnation,head: Option[ManifestHead],records: List[ManifestRecord],
     pieces: Vector[(String,Vector[ManifestPiece])],accounts: Vector[String],memberships: Vector[AdmissionEdge],collection: Long)
   private case class Observed(pieces: Namespace,heads: Namespace,journal: Map[Key,Vector[Attempt]],
-    stages: Map[StageToken,StageStatus])
+    stages: Map[StageToken,StageStatus],storedDrafts: AnyRef)
 
   private def pages[A](fetch: Option[A] => AdmissionPage[A]): Vector[A] =
     Iterator.unfold(Option(Option.empty[A]))(_.map { cursor =>
@@ -51,14 +53,14 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
     Namespace(index.incarnation(id),index.manifestHead(id),records,pieces,
       pages(index.admissionAccounts(_,pageSize)),pages(index.admissionMemberships(_,pageSize)),index.collectionCheckpoint)
   }
-  private def observe(f: PreparationFixture,id: UUID,keys: List[Key]): Observed = f.readTransition { (journal,pieces,heads) =>
+  private def observe(f: PreparationFixture,id: UUID,keys: List[Key]): Observed = f.readTransition { (journal,pieces,heads,storedDrafts) =>
     val history=keys.map(key => key -> journal.history(key)).toMap
     val stages=history.valuesIterator.flatten.filter { a => a.receipt match {
       // A successful switch can retire its predecessor's installed token. Its journal receipt is still compared.
       case Some(Receipt.Installed(pin)) => pieces.manifestHead(a.key.session.toString).exists(_.pin==pin)
       case _ => true
     }}.flatMap(_.stage).map(token => token -> pieces.stageStatus(token)).toMap
-    Observed(namespace(pieces,id.toString),namespace(heads,id.toString),history,stages)
+    Observed(namespace(pieces,id.toString),namespace(heads,id.toString),history,stages,storedDrafts)
   }
 
   private def take(archive: SessionArchive,config: Config): Option[Claim] = {
@@ -106,7 +108,12 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
     def snapshot: Observed = observe(f,id,keys)
     def unchanged[A](action: String)(run: => A): A = {
       val before=snapshot
-      try run finally assertEquals(snapshot,before,action)
+      val writes=Vector.newBuilder[(String,String)]
+      try f.observeTransitionWrites((namespace,operation) => { writes+=((namespace,operation)); () })(run)
+      finally {
+        assertEquals(writes.result(),Vector.empty,s"$action must not invoke a retrieval write")
+        assertEquals(snapshot,before,action)
+      }
     }
     def claimed(): Claim = unchanged("claim") {
       val c=take(jobs,config).getOrElse(fail("expected a queued job"))
@@ -196,8 +203,12 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
       val current=s.claimed()
       s.kept(stop,current) { _ =>
         assert(s.unchanged("progress")(s.jobs.progress(current,1,2)))
-        assert(s.unchanged("renewal")(s.jobs.renew(current,lease)))
-        assertEquals(s.f.job(current.jobId),JobState.Running)
+        val before=s.f.transitionJob(current.jobId)
+        assert(s.unchanged("renewal")(s.jobs.renew(current,extendedLease)))
+        val renewed=s.f.transitionJob(current.jobId)
+        assert(renewed.until.get.isAfter(before.until.get),"renewal did not extend the stored lease")
+        assertEquals(renewed.copy(until=before.until),before)
+        assertEquals(renewed.state,JobState.Running)
       }
     }
 
@@ -276,6 +287,22 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
       s.installed(s.claimed(),s.jobs)
     }
 
+    on(setting,stop,"consent off and on invalidates an otherwise unchanged Running claim before reclaim") { s =>
+      val old=s.claimed()
+      s.revoked(stop,old) { _ =>
+        val before=s.f.transitionJob(old.jobId)
+        assertEquals((before.state,before.run,before.fence,before.indexingEpoch),
+          (JobState.Running,old.runId,old.fence,old.indexingEpoch))
+        s.unchanged("turn indexing off")(s.f.indexing(false))
+        s.unchanged("turn indexing on again")(s.f.indexing(true))
+        assertEquals(s.f.transitionJob(old.jobId),before,"no park, retry or reclaim changed the old lease")
+      }
+      val next=s.claimed()
+      assertEquals((next.jobId,next.runId),(old.jobId,old.runId))
+      assert(next.indexingEpoch>old.indexingEpoch && next.fence>old.fence)
+      s.installed(next,s.jobs)
+    }
+
     for(provider <- List(false,true)) on(setting,stop,if(provider) "provider back-off and lost answer" else "transient hold and lost answer") { s =>
       val old=s.claimed()
       val fault=ProviderFailure(retryable,publication,ProviderFailureClass.Charged,None)
@@ -293,9 +320,10 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
           case other => fail(s"first failure was not held: $other")
         }
         assertEquals(s.unchanged("replay of the record again")(record(s.jobs)),result)
+        s.f.positionTransitionHold(old,pastEnd=false)
         assertEquals(s.unchanged("hold prevents a claim")(take(s.jobs,s.config)),None)
       }
-      s.f.advanceTransitionClock(Jobs.transientBackoff.cap)
+      s.f.positionTransitionHold(old,pastEnd=true)
       val next=s.claimed()
       assertEquals(s.unchanged("a late record cannot affect its successor")(record(s.jobs)),if(provider) ProviderOutcome.Ended else TransientOutcome.Ended)
       s.installed(next,s.jobs)

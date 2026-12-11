@@ -57,8 +57,10 @@ private[chronicle] object PiecesPreparationContract {
     def abandoned(key: Key): Boolean
 
     // Job transition contract: observe the journal and both namespaces in a single owning unit.
-    def readTransition[A](work: (Journal,RetrievalReads,RetrievalReads) => A): A
-    def advanceTransitionClock(by: FiniteDuration): Unit
+    def readTransition[A](work: (Journal,RetrievalReads,RetrievalReads,AnyRef) => A): A
+    def observeTransitionWrites[A](observe: (String,String) => Unit)(work: => A): A
+    def transitionJob(id: UUID): TransitionJob
+    def positionTransitionHold(claim: Claim,pastEnd: Boolean): Unit
     def loseTransitionRecord[A](provider: Boolean)(work: SessionArchive => A): A
     def transitionAuth: Auth
     def startTransitionProfile(config: Config): (SessionArchive,Auth)
@@ -98,6 +100,9 @@ private[chronicle] object PiecesPreparationContract {
         base.pieces(from,stored)((step,parts) => write(step,parts.map(_.copy(embedded=ProblemRows.Embedded.Accepted(vector)))))
     }
   }
+
+  // Job transition contract.
+  final case class TransitionJob(state: JobState,run: UUID,fence: Long,indexingEpoch: Long,until: Option[java.time.Instant])
 }
 
 abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Backend) extends munit.FunSuite {
