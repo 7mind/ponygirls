@@ -35,8 +35,9 @@ private[retrieval] final class ManualClock(start: Instant) {
   def advance(by: FiniteDuration): Unit = current.updateAndGet(_.plusNanos(by.toNanos))
 }
 
-private[retrieval] final case class ManifestCapabilities(stagedVersions: Boolean,carriedRanges: Boolean,e13: Boolean) {
-  require(stagedVersions || (!carriedRanges && !e13),"carried ranges and E13 require staged versions")
+private[retrieval] final case class ManifestCapabilities(stagedVersions: Boolean,carriedRanges: Boolean,e13: Boolean,
+  raisedPieceLimit: Boolean=false) {
+  require(stagedVersions || (!carriedRanges && !e13 && !raisedPieceLimit),"carried ranges, E13 and the raised piece limit require staged versions")
 }
 private[retrieval] object ManifestCapabilities {
   val Neither: ManifestCapabilities = ManifestCapabilities(false,false,false)
@@ -97,7 +98,7 @@ private[retrieval] trait Backend {
 /** The in-memory index: rows of its own for each backend, preferences kept as the account library keeps them, and the
   * system clock moved ahead by what a case lets pass. */
 private[retrieval] object MemoryBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities(true,true,true)
+  val capabilities: ManifestCapabilities = ManifestCapabilities(true,true,true,raisedPieceLimit=true)
 }
 private[retrieval] final class MemoryBackend extends Backend {
   def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities

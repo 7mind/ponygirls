@@ -376,6 +376,8 @@ object RetrievalUnit {
   val MaxFilters = 64
   val MaxQueryLength = 2048
   val MaxSourceChunks = 100000
+  /** Declared piece count of a Manifest version, including restore. Provisional pending capacity measurements on the stores. */
+  val MaxManifestPieces = 1000000
   val MaxLeaseSeconds = 86400
   /** A failed attempt n is retried no earlier than min(RetryBase*2^(n-1), RetryCap) later; no attempt count is terminal. */
   val RetryBase: FiniteDuration = 2.seconds

@@ -229,7 +229,7 @@ private[retrieval] object MemoryManifest {
       spec.owners.foreach(key); spec.admissionOwner.foreach(key)
       spec.expected.foreach(checkHead); spec.parent.foreach(checkPin); digest(spec.contentDigest)
       spec.replaces.foreach(checkToken(namespace,_))
-      check(spec.chunkCount>=0 && spec.chunkCount<=RetrievalUnit.MaxSourceChunks,"invalid","invalid manifest chunk count")
+      check(spec.chunkCount>=0 && spec.chunkCount<=RetrievalUnit.MaxManifestPieces,"invalid","invalid manifest chunk count")
       guard(spec,authority,restore.nonEmpty)
       val binding=restore.map(_._1)
       checkDescriptionToken(spec.description)
