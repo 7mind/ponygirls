@@ -5,6 +5,10 @@ killed when a test fails and survives when all pass. The run answers one
 question: would the tests notice if a stated requirement stopped holding?
 Nothing here grants authority.
 
+A mutation breaks a rule. A changed wording, default or other value that the
+code merely states removes no behaviour and is never an entry: a test that
+would kill it only repeats the value.
+
 ## 1. When, and when not
 
 All of these hold: one change; production-facing; no human will read it line
