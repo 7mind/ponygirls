@@ -31,10 +31,12 @@ object ArchiveRanking {
     * PostgresArchiveIndex.ranking), with scores as decimal fractions of at most 40 digits. */
   val unnamed: ArchiveRanking = new ArchiveRanking(3,None,"0(\\.[0-9]{1,40})?")
 }
-/** The archive: every session a reader may read, by its head, with what is published of it ([[browse]]), and the same
-  * page with the places in the sources that made each row a result ([[sourceSearch]]). Unlike [[SearchIndex]], whose
-  * corpus is what is published, the archive lists heads whether or not anything is published of them. Whatever its
-  * backend:
+/** The archive: every session a reader may read, by its head, with what is published of it ([[browse]]), and a search
+  * of it with the places in the sources that made each row a result ([[sourceSearch]]: [[browse]]'s page, or, by
+  * clauses, a page of its own). Unlike [[SearchIndex]], whose corpus is what is published, the archive lists heads
+  * whether or not anything is published of them. The expression, the count and `matchedView` below are said of
+  * [[browse]] and of a [[sourceSearch]] that is not answered by clauses ([[ArchiveClauses.route]]); what a search by
+  * clauses selects, counts and shows is said at [[sourceSearch]]. Whatever its backend:
   *
   *  - '''One state.''' The universe, the page, its count and its evidence come from one state of the store. A read fails
   *    `unavailable`, "indexing policy changed during read; retry the request", when an owner's indexing was switched off
@@ -107,13 +109,22 @@ object ArchiveRanking {
 trait ArchiveIndex {
   /** The rule that ranks this index's relevance-ordered pages, as its cursors name it. */
   def ranking: ArchiveRanking
+  /** The rule that ranks this index's pages of a search that is answered by clauses ([[sourceSearch]]), as their
+    * cursors name it: its scores are of another rule than [[ranking]]'s, so a cursor of the one is refused,
+    * `invalid`, where the other ranks the page, and the page is asked again from its start. */
+  def searchRanking: ArchiveRanking
   /** One page of the archive: at most `query.limit` rows (1 to 100, else `invalid`) after the cursor's position.
     * `parsed` is `query.expression` parsed; `vectors` holds the vector of the text of each of its terms
     * (`parsed.textOperands`) when its mode is not `Lexical`. Charges nothing. */
   def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult
-  /** The page [[browse]] answers for the same arguments (at most [[ArchiveSearchPolicy.maximumPageSize]] rows, else
-    * `invalid`), with one entry of evidence for each of its rows, in their order: at most
-    * [[ArchiveSearchPolicy.maximumMatches]] places in the session's sources where a text operand that is not negated
+  /** A search of the archive: a page (at most [[ArchiveSearchPolicy.maximumPageSize]] rows, else `invalid`) with one
+    * entry of evidence for each of its rows, in their order: at most [[ArchiveSearchPolicy.maximumMatches]] places in
+    * the session's sources. [[ArchiveClauses.route]] says how a request is answered: by the statements of its whole
+    * expression, or by its clauses.
+    *
+    * '''Not by clauses''' (`Lexical`, a request that does not prefer relevance, a clause without a text, more clauses
+    * or a longer text than the route's bounds). The page [[browse]] answers for the same arguments, with the places
+    * where a text operand that is not negated
     * was found. A row of an owner whose indexing is off, and a row that no such operand selected, has none.
     *
     *  - ''Literal'' evidence (`Lexical` mode): of the head's messages that contain an operand under Find's rule
@@ -134,12 +145,48 @@ trait ArchiveIndex {
     *  - Word or literal places first, then semantic pieces not already shown, up to the bound. The operand a place
     *    shows is the text of its term.
     *
+    * '''By clauses''' ([[ClauseRoute.Clauses]]: `Semantic` or `Hybrid`, by relevance, every clause with a text). The
+    * page is of its own rule, and `vectors` holds the vector of each clause's text ([[ArchiveClause.text]]:
+    * `unavailable` without one; an expression of which no clause is left needs none and is answered with no row and a
+    * total of zero). The read fails as [[SearchIndex.search]] does for a reader that is no enabled user, while a
+    * session of the reader is pending after a change of the embedding model, and for a profile that is not registered.
+    *
+    *  - ''A clause's candidates'', among the pieces of the published generations of the sessions that the reader
+    *    may read, whose owner's indexing is on and whose head passes the clause's fields ([[ArchiveRows.holds]]): at
+    *    most [[SearchPolicy.candidatesPerLeg]] pieces nearest to the vector of the clause's text and, in `Hybrid`,
+    *    pieces that hold every item of the clause in the backend's language of words; each has the score that
+    *    [[SearchIndex.search]] gives a piece of such a window in the expression's mode. Every score
+    *    is the backend's, and so is whether its lexical part adds pieces of its own where very many match
+    *    (PostgreSQL: [[LexicalRanking]]; the in-memory index always adds its best). A piece that holds every item of
+    *    a text the clause excludes is no candidate. In `Hybrid` a piece of a session that waits after a change of
+    *    the embedding model (published, without a vector of the deployed space) stays a candidate by its words
+    *    alone, scored by its lexical part ([[WordReach.Every]]; owner's answer Q142); in `Semantic` it is none.
+    *  - ''The match by a head's metadata'' (`Hybrid` alone): a head, published or not, whose owner's indexing is
+    *    on and that passes the clause's fields, is the clause's match when ONE of its metadata values holds every
+    *    item of the clause and none holds every item of an excluded text.
+    *  - ''The score and the rows.'' A row is a session with a candidate of a clause or a head that is a clause's
+    *    match. Its score is, over the clauses, the largest of its best candidate's score and, where its head is the
+    *    clause's match, the backend's flat score of a metadata match: matching more clauses, or by a piece and by a
+    *    metadata value, adds nothing. The page is `relevanceOrdered`, in the order the header says, and its cursor
+    *    names [[searchRanking]]. `total` counts those sessions; `textScope` is `BoundedCandidateSets` with
+    *    `annChunkLimitPerOperand`.
+    *  - ''`matchedView` and the evidence.'' A row with a candidate is matched in its published view, and its
+    *    evidence is of its best candidates, a piece that several clauses found once, at its best score: a piece that
+    *    holds its clause's items (`Hybrid`) is one place of kind `Literal`, found as the word evidence above finds a
+    *    term's place in a piece, without a summary; any other piece gives its spans in their order with its summary;
+    *    up to the bound. The operand a place shows is its clause's text. A piece is read through the row's published
+    *    view and checked as a witness above is; one that fails a check fails the read `projection`, and so does a
+    *    candidate whose score is no finite number. A row that only its head's metadata selected is matched in the
+    *    head's view and has no evidence.
+    *
     * Budget: every charge is made to a budget of the read's own of at most [[ArchiveSearchPolicy.maximumSourceBytes]],
     * whatever the caller's, and passed on to `readBudget`; a refusal of either fails the read `read-budget` with
     * nothing returned. Charged, each before it leaves the store: what the backend selects for the page with its
     * lookahead (of a session's tags the list its row carries, [[ArchiveRows.shown]], once, whatever the backend) and
     * for a cursor's anchor, the view of each session evidence is read from ([[SessionReads]]) and the
-    * rows of the evidence. The measure is the port's ([[ReadBudget.bytes]], [[JsonUtf8Size]]) and so is the bound; which
+    * rows of the evidence; by clauses the page's rows alone, which have no lookahead and no anchor, with the views and
+    * the rows of the evidence, and nothing for the candidates and the heads that never leave the read. The measure is
+    * the port's ([[ReadBudget.bytes]], [[JsonUtf8Size]]) and so is the bound; which
     * rows a backend selects to build a page is its own, so two backends may charge one search differently, while one
     * store charges the same search of the same state the same. The serialized result is at most
     * [[ArchiveSearchPolicy.maximumResultBytes]] (`read-budget`). A read the store cannot finish within
@@ -267,11 +314,32 @@ object PostgresArchiveIndex {
     * at most 40 digits. Its predecessor `postgres-words-1` summed the same for every item of what is now one term: a
     * cursor that names it is of another rule, and is refused. */
   val ranking: ArchiveRanking = ArchiveRanking.named("postgres-terms-1",ArchiveRanking.unnamed.score)
+  /** PostgreSQL's ranking of a page of a search by clauses, `postgres-clauses-1`
+    * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 6.4): a session's score is the largest, over its
+    * clauses, of its best piece's score of the clause as the retrieval of pieces scores a piece ([[PieceRetrieval]]:
+    * in `Semantic` 1 less the cosine distance, in `Hybrid` the fused reciprocal ranks) and, where a metadata value
+    * of its head matches the clause, the flat 1/61. A cursor carries the score's plain decimal text: a number
+    * between -1 and 1 of at most 40 fraction digits. */
+  val searchRanking: ArchiveRanking = ArchiveRanking.named("postgres-clauses-1","-?[01](\\.[0-9]{1,40})?")
+  /** The lock statement of a search by clauses, sent before the first statement of the retrieval of pieces (the
+    * same specification, 4.9), by the expression's mode. A start of another process locks the tables in the order
+    * of its migrations, and the statements of a search by clauses name these three in another order than a source
+    * search of the release before the stored forms did: this statement names them in that release's order first
+    * (StartLockOrderTest pins it for each mode), so that a search and a start wait for each other in no cycle. The
+    * mode is the one a read of them takes. */
+  private[chronicle] val semanticLocks = "LOCK TABLE ch_revision_info,ch_search_chunks,ch_lineage_segments IN ACCESS SHARE MODE"
+  private[chronicle] val hybridLocks = "LOCK TABLE ch_revision_info,ch_lineage_segments,ch_search_chunks IN ACCESS SHARE MODE"
 }
-final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends ArchiveIndex {
+/** `lexical`: the numbers of PostgreSQL's choice of lexical candidates ([[LexicalRanking]]), of which a search by
+  * clauses takes the bound of a clause's word leg, as [[PostgresSearch]] takes it; the product's unless a suite
+  * gives its own. */
+final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget,lexical: LexicalRanking) extends ArchiveIndex {
+  def this(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) = this(db,archive,config,budget,LexicalRanking.production)
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   import ArchiveExpression.*
   val ranking: ArchiveRanking = PostgresArchiveIndex.ranking
+  val searchRanking: ArchiveRanking = PostgresArchiveIndex.searchRanking
+  private val retrieval=new PieceRetrieval(config,budget,lexical)
   private val unicode = "COLLATE \"pg_unicode_fast\""
   /** What a page row carries of the corpus, in every statement: its columns without the metadata lists, which only the
     * word parts of a statement read, and without the session's tags, of which a row carries the first
@@ -411,17 +479,38 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   // Keep source metadata in the ACL-visible corpus. Only the indexed publication and text memberships are gated.
   /** `tags`: whether the corpus builds each session's whole tag list, as the column `tags` ([[tagsInCorpus]]).
     * `lists`: the head's metadata lists as a further column, in a statement with a hybrid text operand that has a word;
-    * in every other statement nothing, and the corpus is the text it was before the lists existed. */
-  private def corpus(tags: Boolean,lists: String=""): String = s"""corpus AS MATERIALIZED(SELECT s.id,s.owner,s.revision,g.id AS published,i.metadata,i.source,i.completion,i.redacted,i.last_timestamp,i.last_timestamp_order,i.message_count,g.revision AS indexed_revision,g.id AS generation,g.passage_format AS published_format,g.lineage,g.lineage_version,policy.indexing_allowed$lists,
+    * in every other statement nothing, and the corpus is the text it was before the lists existed.
+    * `named`: the corpus is of the sessions that the statement names, by one more condition whose argument, the
+    * sessions' ids as one `uuid[]` literal, follows the reader's three: the rows of a page of a search by clauses
+    * ([[pageRows]]). Without it the text is the list's. */
+  private def corpus(tags: Boolean,lists: String="",named: Boolean): String = s"""corpus AS MATERIALIZED(SELECT s.id,s.owner,s.revision,g.id AS published,i.metadata,i.source,i.completion,i.redacted,i.last_timestamp,i.last_timestamp_order,i.message_count,g.revision AS indexed_revision,g.id AS generation,g.passage_format AS published_format,g.lineage,g.lineage_version,policy.indexing_allowed$lists,
       j.id AS job_id,effective.state AS job_state,effective.attempts AS job_attempts,j.error AS job_error,j.failure_stage,effective.completed_windows,effective.total_windows${if(tags) s",\n      ${tagList("i.metadata","g.id","g.lineage","g.lineage_version")} AS tags" else ""}
       FROM ch_sources s JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision
       CROSS JOIN LATERAL (SELECT ${archive.indexingAllowed} AS indexing_allowed OFFSET 0) policy
       JOIN ch_owner_targets profile ON profile.owner=s.owner LEFT JOIN ch_generations g ON g.id=s.published AND policy.indexing_allowed
       LEFT JOIN ch_jobs j ON j.session_id=s.id AND j.revision=s.revision AND j.profile=profile.profile
-      CROSS JOIN ${IndexedJobRead.effective("j","s.owner","policy.indexing_allowed")} effective WHERE ${archive.visible})"""
+      CROSS JOIN ${IndexedJobRead.effective("j","s.owner","policy.indexing_allowed")} effective WHERE ${archive.visible}${if(named) " AND s.id=ANY(?::uuid[])" else ""})"""
   private def annRows(index: Int): String = s"ann_rows_$index"
-  /** A search row `ch` that is a piece of the published generation of corpus row `c` (which holds its lineage and version). */
-  private val published=s"(c.indexing_allowed AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","ch")})"
+  /** What a term's leg carries of a search row `ch`. */
+  private val legRow="ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal"
+  /** The rows of a term's visible set, from the sessions' side: the admitted sessions `c`, the rows of the page's
+    * `corpus` whose owner's indexing is on and that pass `restrictions`, the expression's required fields; and of
+    * each, in a lateral subquery, its search rows `ch`, asked for by the session's id, that are pieces of its
+    * published generation (the corpus's row holds its lineage and version), are of a profile of the configured
+    * space and, of the form `piece`, hold a vector of the configured dimensions. `columns`: what the subquery gives
+    * of a row. `reach`: the joins by which a reader reaches something of each such row.
+    *
+    * `OFFSET 0` keeps the subquery one of its own: it is executed for an admitted session and for no other, at most
+    * once a session, whatever is estimated of the corpus, and what admits a session names `c` alone and is decided
+    * once a session. Written as a join of the corpus with the search rows, the planner was free to scan every search
+    * row of the table and to hash the sessions against them, and did so on an archive of a size, where a restriction
+    * admitted a few sessions. How a session's rows are reached stays the planner's choice by cost; for a condition
+    * on the session's id it is the sessions' index, `ch_search_session`, unless the table is cheaper to scan.
+    * Arguments: the space, then those of `restrictions`. */
+  private def visibleRows(columns: String,stored: StoredVector,reach: String,restrictions: String): String = {
+    val sized=stored match { case StoredVector.Piece => s" AND vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)}"; case _: StoredVector.Text => "" }
+    s"corpus c CROSS JOIN LATERAL(SELECT $columns FROM ch_search_chunks ch WHERE ch.session_id=c.id AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","ch")} AND ${IndexProfiles.compatibleSql("ch.profile")}$sized OFFSET 0) ch$reach WHERE c.indexing_allowed AND ($restrictions)"
+  }
   /** What the index pass of a semantic leg asks of each row `ch` the vector index returns, beside its profile: that its
     * session is one of the corpus whose owner's indexing is on and that passes the metadata restrictions, and then that
     * the row is a piece of that session's published generation. The same rows as `EXISTS corpus c: c.id=ch.session_id
@@ -438,24 +527,29 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   private def indexPassTests(restrictions: String): String =
     s"CASE WHEN ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND ($restrictions)) THEN ${GenerationRows.publishedPiece("ch")} END"
   /** The semantic operands' visible set (it is the same for every operand): pieces of the corpus's published generations
-    * passing the metadata restrictions, of a compatible profile, counted up to the second pass's cap. Of the form
+    * passing the metadata restrictions, of a compatible profile, counted up to `cap`. Of the form
     * `piece` the rows that hold a vector of the configured dimensions; of the form `text` every such search row,
     * with or without a reference, so that a served piece that has lost its reference makes a leg short
-    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12). */
-  private def visibleCount(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,stored: StoredVector): Long = {
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12): the count reads no reference and no
+    * vector. It reads the corpus, and then the search rows of the admitted sessions, session by session
+    * ([[visibleRows]]), until as many as the cap have passed. What is bounded is the number counted: a row of an
+    * admitted session that fails a row's test is read and does not count. */
+  private def visibleCount(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,stored: StoredVector,cap: Int): Long = {
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
-    val vector=stored match { case StoredVector.Piece => s"vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)} AND "; case _: StoredVector.Text => "" }
-    Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed))} SELECT count(*) FROM (SELECT 1 FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE $vector${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) LIMIT ?) visible",
-      (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(SemanticLeg.visibleCap(budget)))*)(_.getLong(1)).get
+    Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed),named=false)} SELECT count(*) FROM (SELECT 1 FROM ${visibleRows("1",stored,"",restrictions.text)} LIMIT ?) visible",
+      (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(cap))*)(_.getLong(1)).get
   }
 
   /** `passes`: the terms (by index) whose windows are evaluated otherwise than by the first pass through the index.
     * `stored`: the stored form of the vectors of the configured embedding space. Of the form `piece` an operand's leg
-    * is the statement of the release before the form `text`. Of the form `text` its index pass scans the space's vector
-    * table and takes each entry's pieces that pass the leg's tests ([[StoredVector.Text.nearest]]), and its exact
-    * pass reaches each piece's vector through its reference; in both an operand's `distance`, by which its sessions
-    * are ranked, is the operator's between the stored vector and the query's converted one, never a value of the
-    * index's own arithmetic (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R11, SV.R15). */
+    * through the index is the statement of the release before the form `text`. Of the form `text` its index pass scans
+    * the space's vector table and takes each entry's pieces that pass the leg's tests ([[StoredVector.Text.nearest]]).
+    * An exact pass, of either form, ranks the term's visible set as it is read from the sessions' side
+    * ([[visibleRows]]): of the form `piece` by each row's own vector, of the form `text` by the vector that the row's
+    * reference names, each read by its key for a row that passed ([[StoredVector.Text.keyed]]). In both forms an
+    * operand's `distance`, by which its sessions are ranked, is the operator's between the stored vector and the
+    * query's converted one, never a value of the index's own arithmetic
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R11, SV.R15). */
   private def compile(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],witnesses: Boolean,stored: Option[StoredVector],passes: Map[Int,LegPass]=Map.empty): ArchiveSql = {
     val ranked=relevanceOrdered(query,parsed)
     val semantic=parsed.mode!=SearchMode.Lexical
@@ -463,7 +557,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val hybrid=parsed.mode==SearchMode.Hybrid
     val words=wordQueries(parsed)
     val inCorpus=tagsInCorpus(query,parsed)
-    val ctes=List.newBuilder[String]; ctes+=corpus(inCorpus,if(words.isEmpty) "" else ",i.words AS metadata_words")
+    val ctes=List.newBuilder[String]; ctes+=corpus(inCorpus,if(words.isEmpty) "" else ",i.words AS metadata_words",named=false)
     val args=List.newBuilder[Sql.Param]; args++=List(reader,reader,reader)
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
     parsed.terms.zipWithIndex.foreach { case (term,index) =>
@@ -503,13 +597,13 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
             ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND ${indexPassTests(restrictions.text)} ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args; args+=value
           case (StoredVector.Piece,LegPass.Exact) =>
-            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) ORDER BY distance,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})"
+            ctes+=s"a$index AS MATERIALIZED(SELECT $legRow,ch.embedding <=> ?::vector AS distance FROM ${visibleRows(s"$legRow,ch.embedding",StoredVector.Piece,"",restrictions.text)} ORDER BY distance,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args
           case (text: StoredVector.Text,LegPass.Index) =>
             ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,${text.output("v.embedding")} AS distance FROM ${text.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND ${indexPassTests(restrictions.text)}",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args; args+=value
           case (text: StoredVector.Text,LegPass.Exact) =>
-            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.distance FROM ${text.exact("ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal",s"corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published${text.referred("ch.id")} WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text})",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
+            ctes+=s"a$index AS MATERIALIZED(SELECT $legRow,ch.distance FROM ${text.exact(legRow,visibleRows(legRow,text,text.keyed("ch.id"),restrictions.text),SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args
         }
       }
@@ -605,7 +699,17 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   def sourceSearch(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],readBudget: ReadBudget): ArchiveSearchResult = {
     ArchiveSearchPolicy.page(query.limit)
     val bounded=ReadMaterialization(ArchiveSearchPolicy.budget(readBudget))
-    try IndexedRead.transaction(db) { c =>
+    // Every statement of either route is sent inside this one mapping of a statement that its deadline ended.
+    try ArchiveClauses.route(query,parsed) match {
+      case ClauseRoute.Clauses(clauses) => searchByClauses(reader,query,parsed,clauses,vectors,bounded)
+      case ClauseRoute.Statements => searchByStatements(reader,query,parsed,vectors,bounded)
+    } catch {
+      case error if PostgresFailures.statementCancelled(error) => throw DomainError("deadline","archive search statement deadline exceeded")
+    }
+  }
+  /** A search that is not answered by clauses: [[browse]]'s page of the whole expression, with its evidence. */
+  private def searchByStatements(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],bounded: ReadMaterialization): ArchiveSearchResult =
+    IndexedRead.transaction(db) { c =>
       Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),ArchiveSearchPolicy.statementDeadlineMillis)
       val (page,selected)=execute(c,reader,query,parsed,vectors,Some(bounded))
       // The items whose place is sought in a term's piece are those the word match asks for (OperandWords.asked). A
@@ -619,8 +723,178 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
         ArchiveSearchEvidence(value.value.head.id,ArchiveSearchWitnesses.read(c,archive,reader,value.value,parsed,value.witnesses,value.literalPositions,value.wordWitnesses.map(witness => ArchiveWordPlace(witness,sought(witness.operand))),value.indexingAllowed,bounded))
       }
       ArchiveSearchPolicy.result(ArchiveSearchResult(page,evidence))
-    } catch {
-      case error if PostgresFailures.statementCancelled(error) => throw DomainError("deadline","archive search statement deadline exceeded")
+    }
+
+  // Search by clauses (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, section 6).
+  /** The fields of a formula of fields. */
+  private def fields(filter: ArchiveExpression): List[ArchivePredicate] = filter match {
+    case Field(field) => List(field)
+    case And(left,right) => fields(left)++fields(right)
+    case Or(left,right) => fields(left)++fields(right)
+    case Not(nested) => fields(nested)
+    case _ => Nil
+  }
+  private def tagged(filters: List[ArchiveExpression]): Boolean = filters.flatMap(fields).exists { case ArchivePredicate.Tag(_) => true; case _ => false }
+  private def staged(filters: List[ArchiveExpression]): Boolean = filters.flatMap(fields).exists { case ArchivePredicate.Status(_) => true; case _ => false }
+  /** A clause's fields as a condition on a row `c` ([[predicate]]). */
+  private def condition(filter: ArchiveExpression): ArchiveSql = expression(filter,_ => throw DomainError("internal","a text among the fields of a clause"))
+  /** The joins of the job of a head revision under its owner's target profile, as [[corpus]] has them: of the
+    * session, owner and head revision given as SQL expressions, and of the SQL expression of whether the owner's
+    * indexing is on. They give `j` and `effective`. */
+  private def jobJoins(session: String,owner: String,revision: String,allowed: String): String =
+    s" JOIN ch_owner_targets profile ON profile.owner=$owner LEFT JOIN ch_jobs j ON j.session_id=$session AND j.revision=$revision AND j.profile=profile.profile CROSS JOIN ${IndexedJobRead.effective("j",owner,allowed)} effective"
+  /** The admission of a clause for the retrieval of pieces ([[PieceRetrieval]]; the specification's 4.2): the
+    * relation `admitted`, one row a session the reader may read whose owner's indexing is on, that has a published
+    * generation and whose head passes the clause's fields. The fields are [[predicate]]'s conditions on a row `c`,
+    * so an inner select gives `c` the columns that the clause's fields read and no other: without a field the
+    * relation reads no revision's row; with any field but `user:` the head's row; with `tag:` the session's whole
+    * tag list ([[tagList]]); with `status:` the job of the head revision. For a clause without a field it also
+    * gives the list of ids ([[Admission.ids]]), by the agents' own builder ([[PostgresSearch.admittedIds]]: one
+    * text in both doors), which the clause's walk of the vector index takes in the place of the relation. Under a
+    * field, of any kind, it gives none: the list holds every session that the reader is admitted to, and the walk
+    * and the word leg would read it in the place of the clause's sessions. It gives no select for one session
+    * ([[Admission.session]]) for any clause: under a field the walk asks the relation for each row's session. */
+  private[chronicle] def admitted(reader: String,filter: ArchiveExpression): Admission = {
+    val asked=fields(filter)
+    val described=asked.exists { case ArchivePredicate.User(_) => false; case _ => true }
+    val tags=tagged(List(filter)); val jobs=staged(List(filter))
+    val columns="s.id,s.owner,g.id AS published,g.lineage,g.lineage_version"+(if(described) ",i.metadata,i.source,i.last_timestamp_order" else "")+
+      (if(tags) s",${tagList("i.metadata","g.id","g.lineage","g.lineage_version")} AS tags" else "")+(if(jobs) ",j.id AS job_id,effective.state AS job_state" else "")
+    val joins=(if(described) " JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision" else "")+(if(jobs) jobJoins("s.id","s.owner","s.revision",archive.indexingAllowed) else "")
+    val passed=condition(filter)
+    Admission(SearchStatement(s"admitted AS MATERIALIZED(SELECT c.id,c.published,c.lineage,c.lineage_version FROM (SELECT $columns FROM ch_sources s JOIN ch_generations g ON g.id=s.published$joins WHERE ${archive.indexVisible}) c WHERE (${passed.text}))",
+      List[Sql.Param](reader,reader,reader)++passed.args),filtered=filter!=True,scope=None,ids=Option.when(filter==True)(PostgresSearch.admittedIds(archive,reader)),session=None)
+  }
+  /** The final select of a clause's statement, after the relations of the retrieval of pieces: of each session its
+    * [[ArchiveSearchPolicy.maximumMatches]] best pieces, in the order of the retrieval's own ties, each with its
+    * score's text and whether its list satisfies the clause's word query; and the vector leg's row count on every
+    * row, by an outer join, so that a clause without a candidate has one row. */
+  private val best=s" SELECT n.ann_rows,p.session_id,p.id,p.ordinal,p.score::text AS score,p.lex>0 AS worded FROM (SELECT count(*) AS ann_rows FROM ann) n LEFT JOIN LATERAL("+
+    s"SELECT x.* FROM (SELECT s.session_id,s.id,s.ordinal,s.score,s.lex,row_number() OVER(PARTITION BY s.session_id ORDER BY s.score DESC,${SearchPolicy.tieBreakSql("s.")}) AS place FROM scored s) x WHERE x.place<=${ArchiveSearchPolicy.maximumMatches}) p ON true"
+  /** A clause as the store is asked for it. `words`: its word query, in `Hybrid` mode, for a clause with a word.
+    * `excluded`: the word queries of its excluded terms that have a word, in the order of the terms' names. */
+  private final case class AskedClause(clause: ArchiveClause,words: Option[ArchiveSql],excluded: List[ArchiveSql])
+  /** The statement of the heads (6.4), sent once a request after the last clause, with the clauses (by place, from
+    * 0) of which a row says whether the head is their metadata match (`m1`, ...: the place and one).
+    *
+    * Where a clause has a word query: one pass over the heads the reader may read. A row for every head that is a
+    * metadata match of a clause and for every head of `candidates`, with the order's second key, the matches, and
+    * the flat score as PostgreSQL's `numeric` gives it. A head is the metadata match of a clause when its owner's
+    * indexing is on, it passes the clause's fields, ONE of its metadata values holds every item of the clause (its
+    * word list satisfies the clause's word query) and no metadata value of it satisfies the word query of an
+    * excluded term of the clause. Each head's row of `ch_revision_info` is read once, by its key, whatever the
+    * number of clauses, and the candidates' ids are one hashed set.
+    *
+    * Else (`Semantic`, and `Hybrid` where no clause has a word): the heads of `candidates` by their keys, with the
+    * order's second key; no head is a metadata match. */
+  private def heads(reader: String,asked: List[AskedClause],candidates: List[UUID]): (ArchiveSql,List[Int]) = {
+    val ids=candidates.map(_.toString).distinct.sorted.mkString("{",",","}")
+    val worded=asked.zipWithIndex.collect { case (AskedClause(clause,Some(words),excluded),place) => (place,clause,words,excluded) }
+    if(worded.isEmpty) (ArchiveSql(s"SELECT s.id,i.last_timestamp_order::text AS last_timestamp FROM ch_sources s JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision WHERE s.id=ANY(?::uuid[]) AND ${archive.visible}",List(ids,reader,reader,reader)),Nil)
+    else {
+      val filters=worded.map(_._2.filter)
+      val tags=tagged(filters); val jobs=staged(filters)
+      val columns="h.id,h.owner,h.indexing_allowed,i.metadata,i.source,i.last_timestamp_order,i.words AS metadata_words"+
+        (if(tags) s",${tagList("i.metadata","g.id","g.lineage","g.lineage_version")} AS tags" else "")+(if(jobs) ",j.id AS job_id,effective.state AS job_state" else "")
+      val joins=(if(tags) " LEFT JOIN ch_generations g ON g.id=h.published AND h.indexing_allowed" else "")+(if(jobs) jobJoins("h.id","h.owner","h.revision","h.indexing_allowed") else "")
+      val queries=worded.flatMap((place,_,words,excluded) => (s"${words.text} AS q${place+1}",words.args)::excluded.zipWithIndex.map((query,index) => (s"${query.text} AS x${place+1}_${index+1}",query.args)))
+      def value(test: String): String = s"EXISTS(SELECT 1 FROM unnest(c.metadata_words) value(list) WHERE $test)"
+      val matches=asked.indices.toList.map { place =>
+        worded.find(_._1==place) match {
+          case None => (s"false AS m${place+1}",List.empty[Sql.Param])
+          case Some((_,clause,_,excluded)) =>
+            val passed=condition(clause.filter)
+            val unmade=excluded.indices.map(index => s"value.list @@ (SELECT a.x${place+1}_${index+1} FROM asked a)")
+            (s"(c.indexing_allowed AND (${passed.text}) AND ${value(s"value.list @@ (SELECT a.q${place+1} FROM asked a)")}${if(unmade.isEmpty) "" else s" AND NOT ${value(unmade.mkString(" OR "))}"}) AS m${place+1}",passed.args)
+        }
+      }
+      val places=asked.indices.toList.map(place => s"r.m${place+1}")
+      (ArchiveSql(s"WITH heads AS MATERIALIZED(SELECT s.id,s.owner,s.revision,s.published,${archive.indexingAllowed} AS indexing_allowed FROM ch_sources s WHERE ${archive.visible}),"+
+        s"c AS MATERIALIZED(SELECT $columns FROM heads h CROSS JOIN LATERAL(SELECT i.metadata,i.source,i.last_timestamp_order,i.words FROM ch_revision_info i WHERE i.session_id=h.id AND i.revision=h.revision OFFSET 0) i$joins),"+
+        s"asked AS MATERIALIZED(SELECT ${queries.map(_._1).mkString(",")}) "+
+        s"SELECT r.id,r.last_timestamp_order::text AS last_timestamp,${places.mkString(",")},(1.0/(${SearchPolicy.reciprocalRankConstant}+1))::text AS flat FROM (SELECT c.id,c.last_timestamp_order,${matches.map(_._1).mkString(",")} FROM c OFFSET 0) r "+
+        s"WHERE ${places.mkString(" OR ")} OR r.id IN (SELECT x.id FROM unnest(?::uuid[]) x(id))",
+        List[Sql.Param](reader,reader,reader)++queries.flatMap(_._2)++matches.flatMap(_._2)++List[Sql.Param](ids)),asked.indices.toList)
+    }
+  }
+  private val pageCursor="ch_archive_search_rows"
+  /** The statement of a page's rows (6.5): the list's row ([[corpus]], [[pageColumns]], [[tagList]], [[shownTags]])
+    * of the sessions it names, each with the tags its row carries, built from the row's own columns, and without a
+    * matched view, which the merge decides. Its first row carries no session but the bytes that the rows are
+    * charged: of each row what a page relation is charged ([[execute]]), every column but `indexing_allowed`. So
+    * one statement reads the rows, and what they are charged is known before one of them is fetched. Arguments:
+    * the reader's three, then the sessions' ids as one `uuid[]` literal. */
+  private val pageRows=s"WITH ${corpus(false,named=true)},page AS MATERIALIZED(SELECT $pageColumns,${shownTags(s"(${tagList("c.metadata","c.generation","c.lineage","c.lineage_version")})")} AS tag_values,NULL::integer AS matched_revision,NULL::uuid AS matched_generation FROM corpus c) "+
+    "SELECT framed.* FROM (SELECT 0 AS frame,measured.page_bytes,page.* FROM (SELECT coalesce(sum(octet_length(convert_to((to_jsonb(p)-ARRAY['indexing_allowed']::text[])::text,'UTF8'))::numeric),0) AS page_bytes FROM page p) measured LEFT JOIN page ON false "+
+    "UNION ALL SELECT 1,NULL::numeric,page.* FROM page) framed ORDER BY framed.frame"
+  /** A search that is answered by clauses (6.2 to 6.6). Before the store is read: a cursor of another reader,
+    * expression, order or ranking is refused. In one transaction, a statement at most
+    * [[ArchiveSearchPolicy.statementDeadlineMillis]]: what a semantic leg needs of the reader
+    * ([[IndexProfiles.semantic]]); the vector of each clause's text; the lock statement of the mode; for each clause
+    * in order one retrieval of pieces, under the clause's fields, in `Hybrid` with the wider reach of the word leg
+    * for a clause with a word ([[WordReach.Every]]: a session that waits after a change of the embedding model stays
+    * found by the words of its pieces); the statement of the heads; the merge, which orders and counts the
+    * sessions and takes the page after the cursor's position; the statement of the page's rows; and each row's
+    * places. A request whose every clause was dropped is answered empty after the checks of the reader, with no
+    * statement of a leg. */
+  private def searchByClauses(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,clauses: List[ArchiveClause],vectors: List[ArchiveVector],bounded: ReadMaterialization): ArchiveSearchResult = {
+    val position=ArchivePaging.decode(query,reader,true,searchRanking)
+    IndexedRead.transaction(db) { c =>
+      Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),ArchiveSearchPolicy.statementDeadlineMillis)
+      val hybrid=parsed.mode==SearchMode.Hybrid
+      // The floor of the lists' working memory, as a search that is not answered by clauses has it for a term.
+      if(hybrid && clauses.nonEmpty) ArchiveSearchPolicy.configureLexical(c)
+      val stored=IndexProfiles.semantic(c,reader,archive,IndexProfileCatalog.current(config).preferred)
+      val sessions=if(clauses.isEmpty) Nil else {
+        SemanticLeg.configure(c,budget)
+        val asked=clauses.map(clause => AskedClause(clause,if(hybrid) OperandWords.query(TextTerm(clause.items)) else None,clause.excluded.toList.sortBy(_.name).flatMap(OperandWords.query(_: TextTerm))))
+        // What a search refuses before it reads a piece is refused before its lock statement: a missing vector, a malformed one.
+        val texts=asked.map { one =>
+          val vector=vectors.find(_.operand==one.clause.text).getOrElse(throw DomainError("unavailable","query embedding unavailable"))
+          PostgresSearch.queryVector(stored,vector.values,config)
+          PieceText(parsed.mode,vector.values,one.words.map(words => WordQuery(words.text,words.args)),if(one.words.isDefined) WordReach.Every else WordReach.Embedded,one.excluded.map(words => WordQuery(words.text,words.args)))
+        }
+        Sql.exec(c,if(hybrid) PostgresArchiveIndex.hybridLocks else PostgresArchiveIndex.semanticLocks)
+        val pieces=asked.zip(texts).zipWithIndex.flatMap { case ((one,text),place) =>
+          def read(r: ResultSet): (Long,Option[ArchiveClausePiece]) = (r.getLong("ann_rows"),Option(r.getObject("session_id",classOf[UUID])).map { session =>
+            val piece=r.getObject("id",classOf[UUID])
+            val ordinal=r.getInt("ordinal"); val placed=if(r.wasNull()) None else Some(ordinal)
+            ArchiveClausePiece(place,session,piece,placed,ArchiveClauseMerge.score(r.getString("score"),session,piece),r.getBoolean("worded"))
+          })
+          retrieval.run(c,admitted(reader,one.clause.filter),text,stored)(plan => SearchStatement(plan.sql+best,plan.args,plan.ann))(read)(_.head._1).flatMap(_._2)
+        }
+        // The rows of the heads are ids, numbers and flags that never leave the read: not charged.
+        val (statement,matchable)=heads(reader,asked,pieces.map(_.session))
+        val found=Sql.rows(c,statement.text,statement.args*) { r =>
+          val matched=matchable.filter(place => r.getBoolean(s"m${place+1}")).toSet
+          ArchiveClauseHead(r.getObject("id",classOf[UUID]),Option(r.getString("last_timestamp")),matched,Option.when(matched.nonEmpty)(new java.math.BigDecimal(r.getString("flat"))))
+        }
+        ArchiveClauseMerge.sessions(pieces,found)
+      }
+      val remaining=position.fold(sessions)(cursor => sessions.filter(ArchiveClauseMerge.after(cursor)))
+      val selected=remaining.take(query.limit)
+      val next=if(remaining.size>query.limit) selected.lastOption.map(last => ArchivePaging.relevanceCursor(query,reader,searchRanking,last.score.toPlainString,last.lastTimestamp,last.id)) else None
+      val shown=if(selected.isEmpty) Map.empty[UUID,ArchiveRow] else {
+        Sql.exec(c,s"DECLARE $pageCursor NO SCROLL CURSOR FOR $pageRows",reader,reader,reader,selected.map(_.id.toString).mkString("{",",","}"))
+        bounded.admit(Sql.one(c,s"FETCH FORWARD 1 FROM $pageCursor")(r => ReadSources.checked(r.getBigDecimal("page_bytes"))).getOrElse(throw DomainError("projection","archive search rows without their measure")))
+        val rows=Sql.rows(c,s"FETCH FORWARD ${selected.size} FROM $pageCursor")(row)
+        Sql.exec(c,s"CLOSE $pageCursor")
+        rows.map(value => value.head.id -> value).toMap
+      }
+      // A row is matched in its published view where a piece of its session was found, else in the head's: only a
+      // metadata value selected it.
+      val page=selected.map { session =>
+        val value=shown.getOrElse(session.id,throw DomainError("projection",s"the session ${session.id} of an archive search page has no row"))
+        value.copy(matchedView=Some(if(session.pieces.isEmpty) value.head.view else value.publishedView.getOrElse(throw DomainError("projection","archive search piece without a published view"))))
+      }
+      // The items whose place is sought in a clause's piece are those the word match asks for (OperandWords.asked). A
+      // clause of one item is asked for whole. Of the clauses of several items the store is asked once a search, in
+      // one statement, when the first word place of such a clause is read; what it answers is not charged.
+      val several=selected.flatMap(_.pieces.take(ArchiveSearchPolicy.maximumMatches)).filter(_.worded).map(_.clause).distinct.filter(place => clauses(place).items.size>1)
+      lazy val wanted=OperandWords.asked(c,several.flatMap(place => clauses(place).items))
+      def sought(place: Int): List[String] = { val items=clauses(place).items; if(items.size==1) items else items.filter(wanted) }
+      val evidence=selected.zip(page).map((session,value) => ArchiveSearchEvidence(session.id,ArchiveSearchWitnesses.places(c,archive,reader,value,session.pieces,place => clauses(place).text,sought,bounded)))
+      ArchiveSearchPolicy.result(ArchiveSearchResult(ArchiveResult(page,sessions.size.toLong,next,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg),true),evidence))
     }
   }
   private[chronicle] def execute(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],materialization: Option[ReadMaterialization]): (ArchiveResult,List[PageRow]) = {
@@ -637,7 +911,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val ranked=relevanceOrdered(query,parsed)
     val position=ArchivePaging.decode(query,reader,ranked,ranking).map(resolve(c,reader,query,_,materialization))
     val legs=if(bounded) parsed.terms.indices.toList else Nil
-    lazy val visible=visibleCount(c,reader,query,parsed,PostgresSearch.compared(stored))
+    // One count for all the terms at each cap: their visible set is the same.
+    val counts=scala.collection.mutable.Map.empty[Int,Long]
+    def visible(cap: Int): Long = counts.getOrElseUpdate(cap,visibleCount(c,reader,query,parsed,PostgresSearch.compared(stored),cap))
     def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,stored,passes)
     def legRows(r: ResultSet): Map[Int,Long] = legs.map(index => index -> r.getLong(annRows(index))).toMap
     val literal=if(materialization.isEmpty) Nil else literalCandidates(parsed)
@@ -653,7 +929,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     }
     val rows=materialization match {
       case None =>
-        SemanticLeg.complete(c,budget,legs) { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2)(_ => visible).map(_._1)
+        SemanticLeg.complete(c,budget,legs) { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2)((_,cap) => visible(cap)).map(_._1)
       case Some(admission) =>
         // Keep the page in a transaction-local relation so witnesses and the count come from the same ANN execution.
         SemanticLeg.complete(c,budget,legs) { passes =>
@@ -661,7 +937,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
           Sql.exec(c,"DROP TABLE IF EXISTS pg_temp.ch_archive_search_page")
           Sql.exec(c,"CREATE TEMP TABLE ch_archive_search_page ON COMMIT DROP AS "+sql.text,sql.args*)
           if(legs.isEmpty) Map.empty[Int,Long] else Sql.one(c,s"SELECT ${legs.map(annRows).mkString(",")} FROM ch_archive_search_page LIMIT 1")(legRows).get
-        }(identity)(_ => visible)
+        }(identity)((_,cap) => visible(cap))
         // The literal positions are bounded by construction (at most maximumMatches per row and operand), checked here
         // before any is decoded, and not charged: the page admits the bytes it admitted before they existed (nor are the
         // semantic legs' row counts, which only SemanticLeg reads).

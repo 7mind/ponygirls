@@ -131,11 +131,20 @@ object StoredVector {
       * (SV.R11): the reference of the piece whose chunk's id is the SQL expression `chunk`, and by its owner and
       * its key the owner's vector of the text. A piece without a reference joins nothing. */
     def referred(chunk: String): String = s" JOIN $pieces referred ON referred.chunk=$chunk JOIN $vectors v ON v.owner=referred.owner AND v.text_key=referred.text_key"
+    /** [[referred]] as two lookups by key, for a statement that asks for the pieces of the sessions it admits,
+      * session by session, and ranks them exactly: the reference of the piece whose chunk's id is the SQL expression
+      * `chunk`, by that key, and then the owner's vector of the text, by the owner and the text's key, as
+      * `v.embedding`. Each is a lateral subquery that `OFFSET 0` keeps a subquery of its own, so each is asked for
+      * a piece that the statement kept and for no other, at most once a piece, whatever is estimated of the pieces;
+      * the two joins of [[referred]] leave it to that estimate whether the reference table is scanned whole and
+      * hashed. A piece without a reference gives no row: neither lookup is an outer join. */
+    def keyed(chunk: String): String =
+      s" CROSS JOIN LATERAL(SELECT p.owner,p.text_key FROM $pieces p WHERE p.chunk=$chunk OFFSET 0) referred CROSS JOIN LATERAL(SELECT t.embedding FROM $vectors t WHERE t.owner=referred.owner AND t.text_key=referred.text_key OFFSET 0) v"
     /** The exact ranking of a set of pieces by their stored vectors (SV.R11): the exact pass of a leg, and a
       * scope's ranking. `rows` is the set, a FROM clause with its conditions in which the pieces' search rows are
-      * `ch` and their vectors are reached by [[referred]] (`v`); `columns` are what the statement reads of each
-      * piece. The relation that this gives, named `ch`, has those columns and `distance`, the nearest `limit` of the
-      * set by the distance and then by `ties` (columns of `ch`).
+      * `ch` and their vectors are reached by [[referred]] or by [[keyed]] (`v`); `columns` are what the statement
+      * reads of each piece. The relation that this gives, named `ch`, has those columns and `distance`, the nearest
+      * `limit` of the set by the distance and then by `ties` (columns of `ch`).
       *
       * The distance is computed for every row of the set, behind `OFFSET 0`, and the rows are sorted outside it. The
       * stored type is the type of the space's vector index, so the order of the distance alone is one that the index

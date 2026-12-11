@@ -93,7 +93,7 @@ final class Application(archive: SessionReads,rawArchive: RawStore,searchIndex: 
       case Operation.ScopedFacets(f,scope) => facets(access,f,named(scope))
       case Operation.ArchiveSearch(q) =>
         ArchiveSearchPolicy.page(q.limit)
-        access.identity.flatMap(i => archivePlan(i.user.id,q)).flatMap { (parsed,values) =>
+        access.identity.flatMap(i => searchPlan(i.user.id,q)).flatMap { (parsed,values) =>
           access.blocking(i => Result.ArchiveSearch(archiveIndex.sourceSearch(i.user.id,q,parsed,values,budget)))
         }
       case Operation.GetSession(id,view) => access.blocking(i => Result.Session(archive.readSession(i.user.id,id,view,budget)))
@@ -121,6 +121,21 @@ final class Application(archive: SessionReads,rawArchive: RawStore,searchIndex: 
     val vectors=if(parsed.mode==SearchMode.Lexical || parsed.textOperands.isEmpty) IO.pure(List.empty[ArchiveVector])
       else parsed.textOperands.traverse(text => embedder.query(reader,text).map(values => ArchiveVector(text,values))).handleErrorWith(_ => IO.raiseError(DomainError("unavailable","query embedding unavailable")))
     vectors.map(values => (parsed,values))
+  }
+  /** The plan of `ArchiveSearch` (ArchiveIndex.sourceSearch): the expression parsed, and the vectors that its route
+    * asks for (ArchiveClauses.route). A request that is answered by clauses: its cursor is one of the ranking of
+    * such a search (ArchiveIndex.searchRanking), and each distinct clause's text is embedded once; a negated text
+    * is no clause's text and is not embedded. Any other request: the list's plan ([[archivePlan]]). A cursor is
+    * refused before anything is embedded. */
+  private def searchPlan(reader: String,q: ArchiveQuery): IO[(ParsedArchiveExpression,List[ArchiveVector])] = IO.defer {
+    val parsed=ArchiveExpression.parse(q.expression)
+    ArchiveClauses.route(q,parsed) match {
+      case ClauseRoute.Statements => archivePlan(reader,q)
+      case ClauseRoute.Clauses(clauses) =>
+        ArchivePaging.decode(q,reader,true,archiveIndex.searchRanking)
+        clauses.map(_.text).distinct.traverse(text => embedder.query(reader,text).map(values => ArchiveVector(text,values))).handleErrorWith(_ => IO.raiseError(DomainError("unavailable","query embedding unavailable")))
+          .map(values => (parsed,values))
+    }
   }
   private def query(access: ReadAccess,q: SearchQuery,scope: SessionScope): IO[SearchResult] = IO.defer {
     SearchPolicy.validateQuery(q,false)

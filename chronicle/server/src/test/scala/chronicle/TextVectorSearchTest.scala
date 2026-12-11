@@ -132,7 +132,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val recorded=new RecordedStatements
     Using.resource(Database.withFactory(store.config,IndexProfileCatalog.current(store.config),recorded)) { db =>
       val archive=new PostgresArchive(db,store.config)
-      val budget=SemanticLegBudget(1,50,10000,64,5000)
+      val budget=SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50)
       val search=new PostgresSearch(db,archive,store.config,budget,LexicalRanking.production)
       // This ranking sent a hybrid search the statement for many matches that reads every matching row. No ranking
       // chooses a statement of a hybrid search any more: its search sends the hybrid statements pinned for `search`.
@@ -159,11 +159,33 @@ final class TextVectorSearchTest extends munit.FunSuite {
       }
       def browse(expression: String): ArchiveResult = { val (query,parsed,vectors)=operands(expression,100); index.browse("a",query,parsed,vectors) }
       assertEquals(browse("mode:semantic needle").rows.size,2)
-      val (query,parsed,vectors)=operands("mode:semantic needle",ArchiveSearchPolicy.maximumPageSize)
-      assertEquals(index.sourceSearch("a",query,parsed,vectors,ReadBudget.unrestricted).page.rows.size,2)
+      val (query,parsed,_)=operands("mode:semantic needle",ArchiveSearchPolicy.maximumPageSize)
+      assertEquals(index.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted).page.rows.size,2)
       assertEquals(browse("project:main needle").rows.size,2)
     }
     assertEquals(vectorStatements(recorded.taken()),PieceSearchStatements.sent)
+  }}
+
+  test("unit NF, ruling 7: in a space of the form text a list request whose operand's first pass came back short sends the pass through the space's index, the count and the page once more with the operand ranked exactly, and that last statement is the pinned text, whole: the search rows of the admitted sessions, session by session, a passing row's reference and its vector each by its key, and the owner's indexing asked of the session") { text { (store,space) =>
+    // N7's fixture in the other form: twice a batch of the index's scan of pieces that the reader may not read,
+    // nearest to the query, so that a first pass that ends after one batch is short; ten pieces of the reader's own.
+    (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",CandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
+    (0 until 2).foreach(session => publish(store,"a","main",spread(s"main $session",5,0.3+0.02*session,0.31+0.02*session)))
+    store.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    val recorded=new RecordedStatements
+    Using.resource(Database.withFactory(store.config,IndexProfileCatalog.current(store.config),recorded)) { db =>
+      val index=new PostgresArchiveIndex(db,new PostgresArchive(db,store.config),store.config,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50))
+      val query=ArchiveQuery("mode:semantic needle",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
+      recorded.taken()
+      assertEquals(index.browse("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,east))).rows.size,2)
+    }
+    // What the request sent of its operand, in order: the page statements, which have the relation of the operand's
+    // leg, and the count of the leg's visible set.
+    val leg=",a0 AS MATERIALIZED("
+    val sent=recorded.taken().map(PieceStatements.text).filter(statement => statement.contains(leg) || statement.contains(") SELECT count(*) FROM (SELECT 1 FROM corpus c "))
+    assertEquals(sent.map(statement => (statement.contains(leg),statement.contains(s"${space.vectors} v CROSS JOIN LATERAL("))),List((true,true),(false,false),(true,false)),
+      s"the pass through the space's index, the count, and the page once more:\n${sent.mkString("\n")}")
+    assertEquals(sent.last,PieceSearchStatements.archiveExactOfText)
   }}
 
   test("N2, SV.R10: the rows of a leg through the index are of the sessions that the reader's search reaches and of no other: more pieces than a window holds of another owner, nearer to the query and one of them of the reader's own text, leave the reader's one piece the leg's one row; a filter and a scope each leave out a session of the reader's own with that text") { text { (store,space) =>
@@ -343,6 +365,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val (owner,key)=store.db.transaction(c => Sql.one(c,s"DELETE FROM ${space.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => unavailable(store.search.search("a",meaning(mode,none),Some(east)),mode.toString))
     unavailable(browse(store.archiveIndex,"mode:semantic anything",east),"an Archive operand")
+    unavailable(browse(store.archiveIndex,"project:main mode:semantic anything",east),"an Archive operand under a restriction that admits the session")
     assertEquals(store.search.search("a",SearchQuery("",SearchMode.Lexical,none,100,0),None).total,1,"the lexical mode reads no vector")
     store.db.transaction(c => Sql.exec(c,s"INSERT INTO ${space.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
     assertEquals(store.search.search("a",semantic,Some(east)).total,1)
@@ -404,7 +427,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val recorded=new RecordedStatements
     Using.resource(Database.withFactory(store.config,IndexProfileCatalog.current(store.config),recorded)) { db =>
       val archive=new PostgresArchive(db,store.config)
-      val search=new PostgresSearch(db,archive,store.config,SemanticLegBudget(1,50,10000,64,5000),LexicalRanking.production)
+      val search=new PostgresSearch(db,archive,store.config,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50),LexicalRanking.production)
       recorded.taken()
       assertEquals(search.search("a",semantic,Some(east)).total,1)
       val sent=vectorStatements(recorded.taken())
@@ -433,7 +456,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val query=ArchiveQuery("mode:semantic anything",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
     assertEquals(store.archiveIndex.browse("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,asked))).rows.map(_.head.id),expected.map((piece,_) => sessions(sessions.indexWhere(session => pieces(store,session).contains(piece)))))
     // The exact pass of a leg that came back short has the same distances: a budget whose first pass is one entry.
-    val exact=new PostgresArchiveIndex(store.db,store.postgres,store.config,SemanticLegBudget(1,50,10000,64,5000))
+    val exact=new PostgresArchiveIndex(store.db,store.postgres,store.config,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50))
     assertEquals(exact.browse("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,asked))).rows.map(_.head.id).toSet,sessions.toSet)
   }}
 
@@ -456,7 +479,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
       }.toMap
     }
     val query=ArchiveQuery("mode:semantic anything",ArchiveSort.LastTimestamp,SortDirection.Desc,None,ArchiveSearchPolicy.maximumPageSize,true); val parsed=ArchiveExpression.parse(query.expression)
-    val found=store.archiveIndex.sourceSearch("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,asked)),ReadBudget.unrestricted)
+    val found=store.archiveIndex.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,asked)),ReadBudget.unrestricted)
     assertEquals(found.page.rows.map(_.head.id).toSet,sessions.toSet)
     found.page.rows.zip(found.evidence).foreach((row,evidence) => assertEquals(evidence.matches.map(_.span.messageId),nearest(row.head.id),s"the witnesses of ${row.head.id}"))
   }}

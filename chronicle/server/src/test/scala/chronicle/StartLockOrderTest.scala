@@ -250,7 +250,7 @@ final class StartLockOrderTest extends munit.FunSuite {
   /** A budget whose first pass meets one tuple (SemanticLegBudgetTest's device): beside another owner's pieces nearest
     * the query a leg through the index of the search rows comes back short, and the transaction goes on to the count
     * of the visible set and the exact pass. */
-  private val onePass=SemanticLegBudget(1,50,10000,64,5000)
+  private val onePass=SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50)
   /** What the reads below read: two sessions of another owner whose pieces are nearest the query, twice a batch of the
     * index's scan; a session of the reader with three stored pieces, farther; a session of the reader that the worker
     * published. Returns the reader's two sessions. */
@@ -320,12 +320,48 @@ final class StartLockOrderTest extends munit.FunSuite {
       val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
       assertEquals(parsed.textOperands.size,operands,s"the operands of `$expression`")
       val vectors=parsed.textOperands.map(ArchiveVector(_,vector))
-      val taken=orders(transactions) { if(source) assert(index.sourceSearch("a",q,parsed,vectors,ReadBudget.unrestricted).page.rows.nonEmpty,expression) else assert(index.browse("a",q,parsed,vectors).rows.nonEmpty,expression) }
+      // A source search is given the vectors of its route's texts: of `needle AND own` the one of the clause `needle own`.
+      val taken=orders(transactions) { if(source) assert(index.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted).page.rows.nonEmpty,expression) else assert(index.browse("a",q,parsed,vectors).rows.nonEmpty,expression) }
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> taken
     }
     val pinned=for((budget,_) <- budgets; (expression,_,order) <- expressions; source <- List(false,true)) yield
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> List(if(source) order.init++evidence else order,verified)
     assertEquals(obtained.toMap,pinned.toMap)
+  }}
+
+  // Unit MF (the medium filter). A leg that is short after its second pass is counted once more and ranked exactly:
+  // two more statements, of texts that the transaction has sent, in a transaction of the release before the forms.
+  /** A budget under which the reader's legs are above the exact bound and short after both passes through the
+    * index, each of one tuple (SemanticLegBudgetTest's device), and within the completion's bound. */
+  private val completed=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=0)
+  /** The statements of a recorded transaction that count a visible set: the retrieval's count, and the list's. */
+  private def counts(statements: List[String]): Int = statements.count(statement => statement.endsWith("(SELECT g.few FROM gate g)") || statement.endsWith("LIMIT ?) visible"))
+
+  for(form <- List(SpaceForm.Piece,SpaceForm.Text))
+  test(s"unit MF (the medium filter): a search by meaning and an Archive read whose leg is counted once more and ranked exactly after its second pass, on a space of the form ${form.toString.toLowerCase}, ask for the tables that a start locks in the order of the release before the forms: the two statements that complete a leg name no such table first") { reading(form) { (store,db,transactions) =>
+    searchable(store,db)
+    val vector=turned(0.0,0.0)
+    /** The transactions of `read`, each as the tables that a start locks in the order of their first naming, after
+      * the check that the read's own transaction counted a visible set twice: before the second pass, and after it. */
+    def completing(label: String)(read: => Any): List[List[String]] = {
+      transactions.taken(); read
+      val taken=transactions.taken()
+      assertEquals(taken.map(counts),List(2,0),s"$label: the counts of the read's transaction and of the one that verifies it")
+      taken.map(StartLocks.named)
+    }
+    val index=new PostgresSearch(db,store.postgres,store.config,completed)
+    for((name,mode,filter) <- List(("semantic",SearchMode.Semantic,everything),("hybrid",SearchMode.Hybrid,everything),("hybrid with a filter",SearchMode.Hybrid,everything.copy(project=Some("project")))))
+      assertEquals(completing(name)(assert(index.search("a",SearchQuery(if(mode==SearchMode.Hybrid) "needle" else "",mode,filter,10,0),Some(vector)).hits.nonEmpty,name)),List(searchOrder,verified),name)
+    val archive=new PostgresArchiveIndex(db,store.postgres,store.config,completed)
+    for((expression,order) <- List("mode:semantic needle" -> browseSemanticOrder,"project:project mode:semantic needle" -> browseSemanticOrder,"needle" -> browseHybridOrder); source <- List(false,true)) {
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
+      val label=s"${if(source) "a source search" else "a browse"} of `$expression`"
+      val taken=completing(label) {
+        if(source) assert(archive.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted).page.rows.nonEmpty,label)
+        else assert(archive.browse("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,vector))).rows.nonEmpty,label)
+      }
+      assertEquals(taken,List(if(source) order.init++evidence else order,verified),label)
+    }
   }}
 
   // Slice 6. A maintenance pass is six steps, each a chain of transactions that the release before the forms had.

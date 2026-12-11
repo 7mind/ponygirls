@@ -4,17 +4,70 @@ import java.sql.Connection
 import ponygirls.retrieval.CandidatePolicy
 import ponygirls.runtime.ServerTimeout
 
-/** Budgets of a semantic (ANN) leg and of the second pass that completes a short one. The leg's per-tuple filter
-  * (authorization, publication, metadata filters) spends the scan budget on every index entry it rejects: rows of other
-  * owners or filters, staged, in-flight and not yet vacuumed rows. */
-final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,secondScanTuples: Int,secondScanMemoryMultiplier: Int,secondPassMillis: Int) {
-  Check(firstScanTuples>=1 && exactScanChunks>=0 && secondScanTuples>=firstScanTuples && secondScanMemoryMultiplier>=1 && secondPassMillis>=1,"config","invalid semantic leg budget")
+/** Budgets of a semantic (ANN) leg, of the exact ranking that stands in its place or completes it, and of the second
+  * pass that completes a short one. The leg's per-tuple filter (authorization, publication, metadata filters) spends
+  * the scan budget on every index entry it rejects: rows of other owners or filters, staged, in-flight and not yet
+  * vacuumed rows.
+  *
+  * `exactScanChunks`: the pieces up to which a visible set is ranked exactly, in the place of a walk of the index
+  * where the set is counted first, and in the place of the second pass where a walk came back short.
+  * `gatePieces`, `gatedScanChunks`: the count that precedes a walk is sent by every request under a filter, so
+  * where the pieces that the publications of the filter's sessions recorded under the served embedding space sum
+  * to more than `gatePieces` it stops at `gatedScanChunks`+1, and a set within `gatedScanChunks` is ranked
+  * exactly. `completedScanChunks`: the pieces up to which a leg that is still short after its second pass is
+  * ranked exactly ([[SemanticLeg.complete]]); a budget in which it is no more than the exact bound completes
+  * nothing. */
+final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,secondScanTuples: Int,secondScanMemoryMultiplier: Int,secondPassMillis: Int,gatePieces: Int,gatedScanChunks: Int,completedScanChunks: Int) {
+  Check(firstScanTuples>=1 && exactScanChunks>=0 && secondScanTuples>=firstScanTuples && secondScanMemoryMultiplier>=1 && secondPassMillis>=1 && gatePieces>=0 && gatedScanChunks>=0 && completedScanChunks>=0,
+    "config","invalid semantic leg budget")
 }
 object SemanticLegBudget {
-  /** The first pass is today's scan; a visible set of at most `exactScanChunks` is ranked exactly; a larger one by an
-    * iterative scan of up to 1,000,000 index entries with 64 times `work_mem` of scan memory (≈ 200 B per entry) for at
-    * most 5 s, which completes ≈ 600,000 rejected entries ahead of the visible ones. */
-  val production: SemanticLegBudget = SemanticLegBudget(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks,1000000,64,5000)
+  /** The pieces up to which a visible set is ranked exactly and not walked (owner decision Q556 of 2026-12-09).
+    * Chronicle's own: Haystack and Manure choose their scan by the shared `CandidatePolicy.exactScanChunks`. Under a
+    * filter a walk needs about 1,000 times the archive's pieces over the filter's to fill a window with an evenly
+    * spread text, and the second pass cannot complete what the filter left short. Measured on production that day,
+    * read-only, with the product's statements: under a project of 99,905 pieces the walk refused two texts of four
+    * after 15 to 20 s and answered the others in 1.4 to 3.1 s, where the exact ranking answered every text in 1.8
+    * to 2.4 s; under one of 203,569 pieces the walk answered every text in 0.5 to 1.7 s and the exact ranking took
+    * 3.3 to 3.9 s. 125,000 pieces are about 2.5 s of exact ranking, half of the shortest statement deadline that a
+    * search meets (5 s), and about where the two routes cross on an archive of 6.8 million pieces. */
+  val exactPieces = 125000
+  /** The sum, over a filter's sessions, of the pieces that their publications recorded under the served embedding
+    * space up to which the count before a walk is taken to [[exactPieces]]: that bound itself, so that the long
+    * count is sent where the recorded numbers say that the set can be within the bound, and nowhere else.
+    * Measured on production (2026-12-09): under the two largest projects a count to 125,001 takes 0.25 to 0.47 s
+    * where the count to 20,001 takes 0.03 to 0.05 s, on every request. The limit was first chosen by the number of
+    * the filter's sessions (1,000), which made every count read the whole relation of the admitted sessions (about
+    * 200 ms of a count under a project of 663 sessions) and took a filter of many small sessions for a large one.
+    * Measured on production (2026-12-10, read-only, one reader, a diagnostic statement that puts this gate around
+    * the count of before): in the seven projects read the recorded numbers of the served space summed to the
+    * visible pieces exactly; the count took 43 ms under a project of 663 sessions where it took 38 to 39 without a
+    * gate, 58 to 66 ms under one of 1,281 sessions where it took 20, and 113 to 121 ms under one of 7,113 sessions
+    * where it took 23 to 27. The sum itself cost 1.5 ms there: the rest is the relation of the admitted sessions,
+    * which the gate reads as far as the sum needs (135 sessions) and the count alone 19 sessions far.
+    *
+    * An estimate that chooses the count's limit and nothing else: no constraint holds a recorded number equal to
+    * the search rows, and a publication of a release before the number was recorded (migration 028) has none and
+    * counts as none. The numbers change the limit only where their sum and the rows lie on two sides of
+    * `gatePieces`. Where the sum is at most `gatePieces` and the rows are more (the numbers say less), the count
+    * runs to the larger limit, where a true sum would have stopped it at the smaller one. Where the sum is above
+    * `gatePieces` and the rows are within it (the numbers say more), the count stops at the smaller limit, and a
+    * set above that is walked, and completed where the walk comes back short. Numbers that say less or more than
+    * the rows on one side of `gatePieces` choose the limit that the rows would: numbers below the rows and above
+    * `gatePieces` still choose the smaller one. The count decides in every case. */
+  val gatePieces = exactPieces
+  /** The pieces up to which a leg that is still short after its second pass is ranked exactly (the same decision):
+    * about 10 s at the measured rate of 16 to 20 µs a piece, a third of the 30 s of a session's statement timeout
+    * and of the web's statement deadline. Under an admitted read's 5 s a statement the ranking of more than about
+    * 250,000 pieces is ended. */
+  val completedPieces = 500000
+  /** The first pass is today's scan; a visible set of at most `exactScanChunks` is ranked exactly, before a walk
+    * where it is counted first and after a short one otherwise; a larger one by an iterative scan of up to
+    * 1,000,000 index entries with 64 times `work_mem` of scan memory (≈ 200 B per entry) for at most 5 s, which
+    * completes ≈ 600,000 rejected entries ahead of the visible ones; under a filter whose sessions' recorded
+    * pieces sum to more than `gatePieces` the set is ranked exactly before a walk up to the shared exact bound, as
+    * it was; a leg that the second pass leaves short is ranked exactly up to `completedScanChunks`. */
+  val production: SemanticLegBudget = SemanticLegBudget(CandidatePolicy.maxScanTuples,exactPieces,1000000,64,5000,gatePieces,CandidatePolicy.exactScanChunks,completedPieces)
 }
 
 /** How one execution evaluates a leg: through the HNSW index (the first pass, or the second pass's iterative scan under
@@ -38,48 +91,91 @@ private[chronicle] object SemanticLeg {
     SearchPolicy.configure(c)
     Sql.exec(c,s"SET LOCAL hnsw.max_scan_tuples = ${budget.firstScanTuples}")
   }
-  /** Where the bounded count of a leg's visible set stops: enough to tell an exact-scan set and a full window. */
-  def visibleCap(budget: SemanticLegBudget): Int = math.max(budget.exactScanChunks,SearchPolicy.candidatesPerLeg)+1
+  /** Where the bounded count of a visible set stops that is read against the exact bound `exact`: enough to tell a
+    * set within the bound and a full window. A count that stopped there is above the bound. */
+  def visibleCap(exact: Int): Int = math.max(exact,SearchPolicy.candidatesPerLeg)+1
+  /** Where the bounded count of a leg's visible set stops that follows a short first pass. */
+  def visibleCap(budget: SemanticLegBudget): Int = visibleCap(budget.exactScanChunks)
   private def needed(visible: Long): Long = math.min(SearchPolicy.candidatesPerLeg.toLong,visible)
+  private def incomplete: Nothing = throw DomainError("unavailable",incompleteDetail)
   /** `execute(passes)` runs the statement (legs absent from `passes` through the index) and reports each leg's rows by
-    * key; `visible(key)` counts a leg's visible set up to `visibleCap`, in the same snapshot. Short legs are run again:
-    * exactly when their visible set is small, else through the index under the second pass's budget and deadline.
-    * The second execution repeats every leg, and index entries published meanwhile can make a leg that was full come
-    * back short (the snapshot freezes rows, not the index traversal): every leg of it is checked, and one still short
-    * fails the whole request — never a silently partial window. */
-  def complete[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K])(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long])(visible: K => Long): A = {
+    * key; `visible(key,cap)` counts a leg's visible set up to `cap`, in the same snapshot. The legs that the first
+    * execution left short are counted up to [[visibleCap]] and run again, and completed where they stay short
+    * ([[again]]). */
+  def complete[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K])(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long])(visible: (K,Int) => Long): A = {
     val first=execute(Map.empty)
     val counted=rows(first)
-    val sizes=legs.filter(leg => counted(leg)<SearchPolicy.candidatesPerLeg).map(leg => leg -> visible(leg)).toMap
+    val sizes=legs.filter(leg => counted(leg)<SearchPolicy.candidatesPerLeg).map(leg => leg -> visible(leg,visibleCap(budget))).toMap
     val short=sizes.filter((leg,size) => counted(leg)<needed(size))
-    if(short.isEmpty) first else {
-      val passes=short.map((leg,size) => leg -> (if(size<=budget.exactScanChunks) LegPass.Exact else LegPass.Index))
-      val second=if(passes.values.exists(_==LegPass.Index)) secondPass(c,budget)(execute(passes)) else execute(passes)
-      val recounted=rows(second)
-      val incomplete=legs.exists(leg => recounted(leg)<SearchPolicy.candidatesPerLeg && recounted(leg)<needed(sizes.getOrElse(leg,visible(leg))))
-      if(incomplete) throw DomainError("unavailable",incompleteDetail)
-      second
-    }
+    if(short.isEmpty) first else again(c,budget,legs,budget.exactScanChunks,sizes,short)(execute)(rows)(visible)
   }
-  /** A leg whose visible set was counted before its first execution, `visible` of it up to [[visibleCap]] (a leg
-    * under a filter, docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.8): `execute(pass)` runs the
-    * statement with the leg in that pass, `rows` reports the leg's rows. It makes no count and decides as
-    * [[complete]] decides once it has one. A set of at most `exactScanChunks` is ranked exactly, and no index pass
-    * is sent. A larger one goes through the index, and once more under the second pass's budget and deadline
-    * where the leg came back short. A leg that is short in its last execution fails the request: never a
+  /** A leg whose visible set was counted before its first execution (a leg under a filter,
+    * docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.8): `visible` of it, counted up to [[visibleCap]]
+    * of `exact`, the exact bound that the count was taken against: the budget's `exactScanChunks`, or its
+    * `gatedScanChunks` where the count's statement found that the pieces which the admitted sessions' publications
+    * recorded sum to more than `gatePieces`. The statement says which limit it applied, and the caller gives the
+    * bound of that limit: a count that stopped at its limit is above that bound, and is never read as a set within
+    * another. `execute(pass)` runs the statement with the leg in that pass, `rows` reports the leg's rows,
+    * `recount(cap)` counts the set again up to `cap`. A set of at most `exact` is ranked exactly, and no index pass
+    * is sent. A larger one goes through the index, and where the leg came back short it is run again and completed
+    * as [[complete]] does ([[again]]). A leg that is short in its last execution fails the request: never a
     * silently partial window. */
-  def counted[A](c: Connection,budget: SemanticLegBudget,visible: Long)(execute: LegPass => A)(rows: A => Long): A = {
-    def whole(result: A): Boolean = rows(result)>=needed(visible)
-    val last=if(visible<=budget.exactScanChunks) execute(LegPass.Exact) else {
+  def counted[A](c: Connection,budget: SemanticLegBudget,visible: Long,exact: Int)(recount: Int => Long)(execute: LegPass => A)(rows: A => Long): A =
+    if(visible<=exact) {
+      val only=execute(LegPass.Exact)
+      if(rows(only)<needed(visible)) incomplete
+      only
+    } else {
       val first=execute(LegPass.Index)
-      if(whole(first)) first else secondPass(c,budget)(execute(LegPass.Index))
+      val sizes=Map(() -> visible)
+      if(rows(first)>=needed(visible)) first
+      else again(c,budget,List(()),exact,sizes,sizes)(passes => execute(passes(())))(result => Map(() -> rows(result)))((_,cap) => recount(cap))
     }
-    if(!whole(last)) throw DomainError("unavailable",incompleteDetail)
-    last
+  /** What follows a first execution that left the legs of `short` short, each with the size of its visible set as
+    * counted up to [[visibleCap]] of `exact`; `sizes`: every size counted so far.
+    *
+    * The second execution ranks exactly the short legs whose set is within `exact`, and sends the others through
+    * the index under the second pass's budget and deadline. It repeats every leg, and index entries published
+    * meanwhile can make a leg that was full come back short (the snapshot freezes rows, not the index traversal):
+    * every leg of it is checked.
+    *
+    * Where the second pass leaves a leg short, or its deadline ends it, the legs that it walked are counted once
+    * more, up to [[visibleCap]] of `completedScanChunks`, and where each of those sets is within that bound a third
+    * execution ranks them exactly, under the transaction's own statement timeout and scan settings: a filter leaves
+    * a walk short however far it goes, and the ranking of such a set is certain and linear in it. Nothing is
+    * completed after an exact ranking that was itself short (it reads every counted piece: of the form `text` one
+    * has lost its reference), nor where `completedScanChunks` is no more than `exact`: the first count has then
+    * shown more pieces than the completion's bound, and no further statement is sent.
+    *
+    * Every leg of the last execution is checked, and one still short fails the whole request — never a silently
+    * partial window. */
+  private def again[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K],exact: Int,sizes: Map[K,Long],short: Map[K,Long])(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long])(visible: (K,Int) => Long): A = {
+    val passes=short.map((leg,size) => leg -> (if(size<=exact) LegPass.Exact else LegPass.Index))
+    val walked=passes.collect { case (leg,LegPass.Index) => leg }.toList
+    // The legs of an execution that are short; one that was full until then is counted now.
+    def lacking(result: A,known: Map[K,Long]): List[K] = {
+      val counted=rows(result)
+      legs.filter(leg => counted(leg)<SearchPolicy.candidatesPerLeg && counted(leg)<needed(known.getOrElse(leg,visible(leg,visibleCap(exact)))))
+    }
+    val second=if(walked.isEmpty) Some(execute(passes)) else secondPass(c,budget)(execute(passes))
+    val left=second.map(lacking(_,sizes))
+    (second,left) match {
+      case (Some(whole),Some(Nil)) => whole
+      case _ =>
+        // What the second pass left short; where its deadline ended it, every leg that it walked.
+        val open=left.getOrElse(walked)
+        if(walked.isEmpty || budget.completedScanChunks<=exact || open.exists(leg => passes.get(leg).contains(LegPass.Exact))) incomplete
+        val recounted=(walked++open).distinct.map(leg => leg -> visible(leg,visibleCap(budget.completedScanChunks))).toMap
+        if(recounted.values.exists(_>budget.completedScanChunks)) incomplete
+        val last=execute((passes.keys++open).map(_ -> LegPass.Exact).toMap)
+        if(lacking(last,sizes++recounted).nonEmpty) incomplete
+        last
+    }
   }
   /** The second pass's index scan: larger tuple and memory budgets under its own deadline, in a savepoint so that a
-    * cancelled pass leaves the transaction usable; the settings are restored afterwards. */
-  private def secondPass[A](c: Connection,budget: SemanticLegBudget)(run: => A): A = {
+    * cancelled pass leaves the transaction usable; the settings are restored afterwards. None where the pass's
+    * deadline ended it: the rollback to the savepoint has given the transaction its own settings back. */
+  private def secondPass[A](c: Connection,budget: SemanticLegBudget)(run: => A): Option[A] = {
     val settings=List("statement_timeout","hnsw.max_scan_tuples","hnsw.scan_mem_multiplier")
     val saved=settings.map(name => name -> Sql.one(c,"SELECT current_setting(?)",name)(_.getString(1)).get)
     val savepoint=c.setSavepoint()
@@ -90,11 +186,11 @@ private[chronicle] object SemanticLeg {
       val result=run
       c.releaseSavepoint(savepoint)
       saved.foreach((name,value) => Sql.exec(c,"SELECT set_config(?,?,true)",name,value))
-      result
+      Some(result)
     } catch {
       case error if PostgresFailures.statementCancelled(error) =>
         c.rollback(savepoint)
-        throw DomainError("unavailable",incompleteDetail)
+        None
     }
   }
 }

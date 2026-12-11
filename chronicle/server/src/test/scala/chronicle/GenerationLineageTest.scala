@@ -435,9 +435,11 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
               FROM (SELECT i,gen_random_uuid() AS id FROM generate_series(1,?) i) x,(SELECT value,document,embedding FROM ch_chunks WHERE generation=? ORDER BY ordinal LIMIT 1) model""",generation,count,generation)
           // Of the form `text` a copy has a text of its own: copies of one text would be one entry of the space's
           // index, and the hidden ones are to be more entries than a first pass meets. The model's vector is read
-          // where the form keeps it.
+          // where the form keeps it. A copy is a piece as the product writes one (Fragments.split): its one span has
+          // the length of its own text, so that a search which shows it as a word's place passes the place's check.
           case text: StoredVector.Text =>
-            Sql.exec(c,s"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT x.id,?,model.value||jsonb_build_object('id',x.id,'text',(model.value->>'text')||' copy '||x.i),model.document,model.embedding,1000+x.i
+            Sql.exec(c,s"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT x.id,?,model.value||jsonb_build_object('id',x.id,'text',(model.value->>'text')||' copy '||x.i,
+                'spans',jsonb_build_array(jsonb_set(model.value#>'{spans,0}','{end}',to_jsonb((model.value#>>'{spans,0,start}')::integer+octet_length((model.value->>'text')||' copy '||x.i))))),model.document,model.embedding,1000+x.i
               FROM (SELECT i,gen_random_uuid() AS id FROM generate_series(1,?) i) x,(SELECT ch.value,ch.document,${PostgresAdapter.vectorText(text,"ch")}::vector AS embedding FROM ch_chunks ch WHERE ch.generation=? ORDER BY ch.ordinal LIMIT 1) model""",generation,count,generation)
         }
         Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=1000",generation)
@@ -600,14 +602,14 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     // The leg comes back short (the control below holds that), and the second pass is exact (visible set within
     // the exact limit) or the wider index scan (exact limit 0). Under production's budget ("index") the first pass
     // goes on to the visible rows and is whole.
-    val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000),"wider"->SemanticLegBudget(1,0,10000,64,5000))
+    val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000,SemanticLegBudget.gatePieces,10000,10000),"wider"->SemanticLegBudget(1,0,10000,64,5000,SemanticLegBudget.gatePieces,0,0))
     // That each label's pass runs is proved twice. By a control: under a budget without an exact ranking and with a
     // second scan no wider than the first, the search is refused as incomplete, so the first pass through the index
     // is short on this fixture, and so is the control's second execution, the index pass again under that budget (a
     // fault of the second index execution that does not depend on the budget's size shows there too). And by what
     // each search sent (`r`'s pool keeps it): the executions of its page statement, each as the index pass or the
     // exact one, and the scan budgets set before and between them.
-    val control=SemanticLegBudget(1,0,1,64,5000)
+    val control=SemanticLegBudget(1,0,1,64,5000,SemanticLegBudget.gatePieces,0,0)
     def scanBudget(tuples: Int): String = s"SET LOCAL hnsw.max_scan_tuples = $tuples"
     /** What the search of a label sends under its budget: the policy's scan budget and the first pass's, the index
       * pass, and then nothing more ("index"), the exact pass ("exact"), or the second pass's scan budget and the
@@ -652,15 +654,15 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     }
     def archiveSearch(budget: SemanticLegBudget,expression: String,reader: String): ArchiveSearchResult = {
       val parsed=ArchiveExpression.parse(expression)
-      val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,hiddenVector))
-      new PostgresArchiveIndex(r.db,r.archive,r.config,budget).sourceSearch(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadBudget.unrestricted)
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+      new PostgresArchiveIndex(r.db,r.archive,r.config,budget).sourceSearch(reader,q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,hiddenVector)),ReadBudget.unrestricted)
     }
-    /** The archive's page statement fills the page's table. Its text is not to be had for a pass
-      * ([[PostgresArchiveIndex.statement]] gives the index pass's, without the witnesses): a pass is known by how its
-      * leg reaches the search rows, the index pass by the test of each row the index returns
-      * (`PostgresArchiveIndex.indexPassTests`) and the exact pass from the corpus. */
-    def archivePage(text: String): Option[String] = Option.when(text.startsWith("CREATE TEMP TABLE ch_archive_search_page")) {
-      (text.contains("CASE WHEN ch.session_id IN"),text.contains("FROM corpus c JOIN ch_search_chunks ch")) match { case (true,false) => "index pass"; case (false,true) => "exact pass"; case _ => text }
+    /** A search that is answered by clauses sends, for its one clause, the statements of the retrieval of pieces
+      * ([[PieceRetrieval]]), each with the vector leg `ann`, and no page statement of the list. A pass is known by how
+      * its leg reaches the search rows: the pass through the index by the test of each row the index returns (the
+      * row's session among the admitted ones), the exact pass from the admitted sessions' pieces. */
+    def archivePage(text: String): Option[String] = Option.when(text.contains("ann AS MATERIALIZED(")) {
+      (text.contains("CASE WHEN ch.session_id IN (SELECT a.id FROM admitted a)"),text.contains(" FROM admitted c CROSS JOIN LATERAL(")) match { case (true,false) => "index pass"; case (false,true) => "exact pass"; case _ => text }
     }
     val legged=List("mode:semantic goal","goal")
     for(expression <- legged) incomplete(s"control $expression")(archiveSearch(control,expression,"a"))
@@ -678,11 +680,13 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
       // What the reader is given as evidence. A match does not carry its piece's id; a semantic one carries the
       // piece's summary, and of the fixture's pieces the hidden ones, and they alone, hold the word in theirs (the
       // lists that hold it are those of `invisible`, asserted in `hidden`). No summary given holds the word; and
-      // under a leg each row is given a piece's summary (the matches of the lexical expression carry none): the
-      // comparison is of something.
+      // by meaning each row is given a piece's summary: the comparison is of something. In the default mode the two
+      // best pieces of each row hold the searched word, and a word's place carries no summary, as the matches of the
+      // lexical expression carry none.
       val shown=found.evidence.map(evidence => evidence.sessionId -> evidence.matches.flatMap(_.summary))
-      assertEquals((shown.flatMap(_._2).filter(_.contains(hiddenWord)),shown.filter(_._2.nonEmpty).map(_._1).toSet),(List.empty[String],if(legged.contains(expression)) Set(h.s1,h.s2) else Set.empty[UUID]),
+      assertEquals((shown.flatMap(_._2).filter(_.contains(hiddenWord)),shown.filter(_._2.nonEmpty).map(_._1).toSet),(List.empty[String],if(expression=="mode:semantic goal") Set(h.s1,h.s2) else Set.empty[UUID]),
         s"$pass $expression: the summaries of hidden pieces among the evidence given to the reader (none), and the rows given a piece's summary")
+      if(expression=="goal") assertEquals(found.evidence.map(_.matches.map(_.kind)),List.fill(2)(List.fill(ArchiveSearchPolicy.maximumMatches)(ArchiveMatchKind.Literal)),s"$pass $expression: each row's two best pieces hold the word")
       assertEquals(archive("c").page.rows.map(_.head.id),List(h.secret),s"$pass $expression")
     }
   }}}

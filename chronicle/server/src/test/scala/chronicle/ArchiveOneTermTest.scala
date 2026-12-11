@@ -65,7 +65,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   private def query(expression: String,relevance: Boolean=false,limit: Int=100): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,relevance)
   private def vectors(parsed: ParsedArchiveExpression): List[ArchiveVector] = if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,west))
   private def browse(s: PostgresStore,q: ArchiveQuery): ArchiveResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.browse("a",q,parsed,vectors(parsed)) }
-  private def search(s: PostgresStore,q: ArchiveQuery,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.sourceSearch("a",q,parsed,vectors(parsed),budget) }
+  private def search(s: PostgresStore,q: ArchiveQuery,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,west)),budget) }
   private def rows(s: PostgresStore,expression: String): List[ArchiveRow] = browse(s,query(expression)).rows
   /** The corpus of a membership case: the filler, which the window of every term selects and nothing else. */
   private final class Corpus(val s: PostgresStore) {
@@ -122,12 +122,48 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(asked(sentence,operation),List(sentence),"the default mode")
       assertEquals(asked("mode:semantic "+sentence,operation),List(sentence),"mode:semantic")
       assertEquals(asked(sentence+" mode:hybrid project:project",operation),List(sentence),"a directive and a field are not part of the text")
-      assertEquals(asked("alpha AND beta",operation),List("alpha","beta"))
+      // The list embeds each term; a search that is answered by clauses the one text of each clause, and no negated text.
+      assertEquals(asked("alpha AND beta",operation),if(operation) List("alpha beta") else List("alpha","beta"))
+      assertEquals(asked("alpha NOT beta",operation),if(operation) List("alpha") else List("alpha","beta"))
       assertEquals(asked("alpha beta OR gamma delta",operation),List("alpha beta","gamma delta"))
       assertEquals(asked("lenses "+literal("code quality")+" reviews",operation),List("lenses code quality reviews"),"a quoted item without its quotation marks")
       assertEquals(asked("(alpha beta) OR "+literal("alpha beta"),operation),List("alpha beta"),"two terms of one text are embedded once")
       assertEquals(asked("mode:lexical "+sentence,operation),Nil)
     }
+    // A cursor of the other ranking is refused before anything is embedded: the list's by a search that is answered
+    // by clauses, and that search's by the list.
+    val q=query("alpha AND beta",relevance=true,limit=10)
+    def positioned(ranking: ArchiveRanking): ArchiveQuery = q.copy(cursor=Some(ArchivePaging.relevanceCursor(q,"a",ranking,"0.01639344262295081967",None,UUID.randomUUID())))
+    embedder.queries=Nil
+    val refusals=List(
+      intercept[DomainError](app.read(ReadAccess.current(reader),Operation.ArchiveSearch(positioned(PostgresArchiveIndex.ranking))).unsafeRunSync()),
+      intercept[DomainError](app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(positioned(ArchiveRanking.named("postgres-clauses-1",ArchiveRanking.unnamed.score))))).unsafeRunSync()))
+    assertEquals((refusals.map(refused => (refused.code,refused.detail)),embedder.queries),(List.fill(2)(("invalid","invalid archive cursor")),Nil))
+  }}
+
+  /** An embedding service that fails: every request of a query's vector is counted and refused. */
+  private final class FailingEmbedder extends Embedder {
+    var queries=List.empty[String]
+    def query(owner: String,text: String): IO[List[Double]] = IO { queries=queries:+text }.flatMap(_ => IO.raiseError(new RuntimeException("the embedding service is down")))
+    def documents(owner: String,texts: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("an archive read must not embed documents"))
+  }
+  test("ruling 6 of unit D of the one retrieval (6.2, OR.R40): a search whose every clause is dropped asks for no embedding: `alpha AND NOT alpha` is answered through the application with no row and a total of zero and sends the embedding service no request, and with an embedding service that fails the answer is the same and not `unavailable`; the list of the same expression embeds its term, and the search of `alpha` is refused `unavailable` by that service") { database { s =>
+    val db=s.db; val archive=s.postgres; val config=s.config
+    def application(embedder: Embedder): Application = new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    stored(s,"alpha and beta")
+    val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
+    val q=query("alpha AND NOT alpha",relevance=true,limit=10)
+    assertEquals(ArchiveClauses.route(q,ArchiveExpression.parse(q.expression)),ClauseRoute.Clauses(Nil))
+    val empty=Result.ArchiveSearch(ArchiveSearchResult(ArchiveResult(Nil,0L,None,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg),true),Nil))
+    def searched(app: Application,asked: ArchiveQuery): Either[(String,String),Result] =
+      try Right(app.read(ReadAccess.current(reader),Operation.ArchiveSearch(asked)).unsafeRunSync()) catch { case refused: DomainError => Left((refused.code,refused.detail)) }
+    val counting=new CountingEmbedder; val failing=new FailingEmbedder
+    assertEquals((searched(application(counting),q),counting.queries,searched(application(failing),q),failing.queries),(Right(empty),Nil,Right(empty),Nil))
+    // The controls: the list of the same expression is not answered by clauses and embeds its term; a search with a
+    // clause asks the failing service for the clause's text and is refused.
+    application(counting).operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(q))).unsafeRunSync()
+    assertEquals(counting.queries,List("alpha"))
+    assertEquals((searched(application(failing),query("alpha",relevance=true,limit=10)),failing.queries),(Left(("unavailable","query embedding unavailable")),List("alpha")))
   }}
 
   test("specified: the statement of a sentence has one window and one rank, and in the default mode one word relation and one metadata relation") { database { s =>
@@ -208,7 +244,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(rows(s,"which on through").map(_.head.id),List(corpus.filler),"found by its window alone")
   }}
 
-  test("specified: a term has one word place: the passage of the lowest ordinal that holds all its items, and in it the first item that stands there; then semantic pieces; the operand shown is the term's text") { database { s =>
+  test("specified: a search's places are the session's best passages: one that holds all the items of its clause is a word place, at the first item that stands there, any other a semantic piece; the operand shown is the clause's text") { database { s =>
     val request=snapshot("stored",List("alpha only","beta then alpha","alpha beta","one bridge and beta","bridge works"))
     // The piece of ordinal 2 is at every term's vector, the others farther from it in their order.
     val id=publish(s,"a",request,ordinal => if(ordinal==2) west else List(-1.0,0.1*(ordinal+1),0.0))
@@ -219,21 +255,25 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     def evidence(expression: String): List[ArchiveSourceMatch] = search(s,query(expression,relevance=true,limit=10)).evidence.head.matches
     def word(operand: String,position: Int,start: Int,end: Int): ArchiveSourceMatch = ArchiveSourceMatch(view,Span(s"m$position",start,end),ArchiveMatchKind.Literal,operand,None)
     def piece(operand: String,position: Int): ArchiveSourceMatch = ArchiveSourceMatch(view,whole(position),ArchiveMatchKind.Semantic,operand,Some("a passage"))
-    assertEquals(evidence("alpha beta"),List(word("alpha beta",1,10,15),piece("alpha beta",2)),"the first passage that holds both, the place of the first item; then the nearest piece")
-    assertEquals(evidence("beta alpha"),List(word("beta alpha",1,0,4),piece("beta alpha",2)),"the first item in typed order")
-    assertEquals(evidence(literal("alpha beta")+" alpha"),List(word("alpha beta alpha",2,0,10),piece("alpha beta alpha",0)),"a quoted item's place is its phrase; the nearest piece is shown already")
-    assertEquals(evidence("bridges beta"),List(word("bridges beta",3,15,19),piece("bridges beta",2)),"the first item stands there by its stem only: the place of the next")
+    // Two passages hold both words. The one at the vector is the first by the vector and, whichever of the two the
+    // store ranks first by the words, the better of the two; the other, third by the vector, is the second best.
+    assertEquals(evidence("alpha beta"),List(word("alpha beta",2,0,5),word("alpha beta",1,10,15)),"the two passages that hold both, the nearest first; in each the place of the first item")
+    assertEquals(evidence("beta alpha"),List(word("beta alpha",2,6,10),word("beta alpha",1,0,4)),"the first item in typed order")
+    assertEquals(evidence(literal("alpha beta")+" alpha"),List(word("alpha beta alpha",2,0,10),piece("alpha beta alpha",0)),"a quoted item's place is its phrase; one passage holds the phrase, and the next best is the next nearest")
+    assertEquals(evidence("bridges beta"),List(word("bridges beta",3,15,19),piece("bridges beta",2)),"the first item stands there by its stem only: the place of the next; then the nearest piece")
     assertEquals(evidence("bridges working"),List(ArchiveSourceMatch(view,whole(4),ArchiveMatchKind.Literal,"bridges working",None),piece("bridges working",2)),"no item stands there as typed: the passage")
-    assertEquals(evidence("alpha beta OR bridge"),List(word("alpha beta",1,10,15),word("bridge",3,4,10)),"one place a term, in the terms' order, two in all")
-    assertEquals(evidence("alpha AND beta"),List(word("alpha",0,0,5),word("beta",1,0,4)),"terms of one item, as before")
+    // Two clauses: the passage at the vector that holds the first clause's words, then the nearer of the two that
+    // hold the second's (first by the word, fourth by the vector), which scores above the first clause's second.
+    assertEquals(evidence("alpha beta OR bridge"),List(word("alpha beta",2,0,5),word("bridge",3,4,10)),"the two best passages over the clauses, each with its clause's text")
+    assertEquals(evidence("alpha AND beta"),evidence("alpha beta"),"a written AND between texts is the clause of both")
     assertEquals(evidence("mode:semantic alpha beta"),List(piece("alpha beta",2),piece("alpha beta",0)))
-    // The session whose words stand in two passages is no word match of the term: its pieces lie in the term's window
-    // (every piece of a corpus smaller than a window does), which returns it, with no word place.
+    // The session whose words stand in two passages is no word match of the clause: its pieces lie in the clause's
+    // window (every piece of a corpus smaller than a window does), which returns it, with no word place.
     val both=search(s,query("alpha beta",relevance=true,limit=10))
     assertEquals(both.page.rows.map(_.head.id),List(id,apart))
     assertEquals(both.page.rows(1).matchedView,both.page.rows(1).publishedView)
     assertEquals(both.evidence(1).matches.map(_.kind).distinct,List(ArchiveMatchKind.Semantic))
-    assertEquals(search(s,query("alpha AND beta",relevance=true,limit=10)).evidence(1).matches.map(found => (found.kind,found.operand)),List((ArchiveMatchKind.Literal,"alpha"),(ArchiveMatchKind.Literal,"beta")),"each word by itself has its place there")
+    assertEquals(search(s,query("alpha AND beta",relevance=true,limit=10)).evidence(1).matches.map(found => (found.kind,found.operand)),List.fill(2)((ArchiveMatchKind.Semantic,"alpha beta")),"the written AND finds it as the two words typed together do")
   }}
 
   test("specified: a term's word place is that of the first item the word match asks for: not of an item without a word, and not of one whose words the store drops") { database { s =>
@@ -383,78 +423,109 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     }
     uuid.replaceAllIn(text+"\u0000"+bound.mkString("\u0000"),"<uuid>")
   }
-  /** The texts and bound values of every statement the archive index sends for an expression: its list page ordered by
-    * a column and by relevance, and its search page with the evidence. One SHA-256 over all of them. */
-  private def sentDigest(recorded: Recorded,expression: String): String = {
-    val parsed=ArchiveExpression.parse(expression)
-    val sent=recorded.sent { index =>
-      index.browse("a",query(expression,relevance=false),parsed,vectors(parsed))
-      index.browse("a",query(expression,relevance=true),parsed,vectors(parsed))
-      index.sourceSearch("a",query(expression,relevance=true,limit=10),parsed,vectors(parsed),ReadBudget.unrestricted)
-    }
+  /** One SHA-256 over the texts and bound values of the statements `read` sends. */
+  private def sentDigest(recorded: Recorded,expression: String)(read: PostgresArchiveIndex => Unit): String = {
+    val sent=recorded.sent(read)
     assert(sent.exists(_._1.contains(pageColumns)),expression)
     Wire.hash(sent.map((sql,bound) => subject(sql,bound)).mkString("\u0001"))
   }
-  /** Expressions whose every term has one item, with the digest of what this tree sends for each over this case's
-    * corpus: the statements of the tree before terms (aff4db316), except that since unit D4 an expression that neither
-    * filters by `tag:` nor is ordered by Tags builds the tag lists for the page's rows and not in `corpus`; the entry
-    * with `tag:` kept its value. A digest that differs is printed with its expression. That tree's statements are of
-    * vectors stored with each piece, so the case's store states the stored form `piece`, in the class of either
-    * form: in a space of the form `text`, as a new database's is on this tree, the window of a term is another
-    * statement (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22).
+  /** The digest of every statement the archive index sends for the list of an expression: its page ordered by a
+    * column and its page ordered by relevance. */
+  private def listDigest(recorded: Recorded,expression: String): String = {
+    val parsed=ArchiveExpression.parse(expression)
+    sentDigest(recorded,expression) { index =>
+      index.browse("a",query(expression,relevance=false),parsed,vectors(parsed))
+      index.browse("a",query(expression,relevance=true),parsed,vectors(parsed))
+    }
+  }
+  /** The digest of every statement the archive index sends for a search of an expression, its page with the
+    * evidence; none for a search that is answered by clauses, whose statements are no statements of the list. */
+  private def searchDigest(recorded: Recorded,expression: String): Option[String] = {
+    val q=query(expression,relevance=true,limit=10); val parsed=ArchiveExpression.parse(expression)
+    Option.when(ArchiveClauses.route(q,parsed)==ClauseRoute.Statements)(sentDigest(recorded,expression)(_.sourceSearch("a",q,parsed,vectors(parsed),ReadBudget.unrestricted)))
+  }
+  /** Expressions whose every term has one item, with the digests of what this tree sends for each over this case's
+    * corpus: for its list, and for its search where the search is not answered by clauses (ArchiveClauses.route).
+    * They are the statements of the tree before terms (aff4db316), except that since unit D4 an expression that
+    * neither filters by `tag:` nor is ordered by Tags builds the tag lists for the page's rows and not in `corpus`,
+    * and that since unit NF of the campaign of the embedding models the count of a term's visible set asks for the
+    * search rows of the admitted sessions, session by session (PostgresArchiveIndex.visibleRows). A read sends that
+    * count for a leg of fewer rows than a window, as every leg is here: the digests of the eleven expressions with
+    * a leg, for the list and of three for the search too, are of that unit's tree, and each is the digest that
+    * stood here before it once the count's rows are written as they were. And since unit MF of the same campaign
+    * (the medium filter) that count stops at the cap of the product's exact bound of 125,000 pieces, its last bound
+    * value, where it stopped at 20,001: the same fourteen digests are of that unit's tree, and each is the digest
+    * that stood here before it once the count's cap is 20,001 again.
+    * Until the search by clauses one digest held the three reads of an expression; the two that replace it were
+    * taken on the tree before that search, where the one digest held too
+    * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, OR.R25, OR.R36). A search that is answered by
+    * clauses sends statements of its own, which are ArchiveClauseSearchTest's: it has no digest here. A digest that
+    * differs is printed with its expression. That tree's statements are of vectors stored with each piece, so the
+    * case's store states the stored form `piece`, in the class of either form: in a space of the form `text`, as a
+    * new database's is on this tree, the window of a term is another statement
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22).
     *
     * And since unit WR (the waiting rule, the owner's decision of 2026-12-09) one statement is not that tree's:
     * [[IndexProfiles.visible]], the read of what the index shows the reader of a change of the embedding space,
     * which a search by meaning sends before its pages (IndexProfiles.semantic). Its lateral `underway` has the
     * fragment ` AND g.revision=s.revision AND j.annotation_retry_epoch=0` (IndexProfiles.asItStands), and it differs
-    * by nothing else. The eleven entries whose expression is searched by meaning, in the default mode or in
-    * `mode:semantic`, were taken again with it; the two of `mode:lexical` and the two without a text send no such
-    * statement and kept their values. With that fragment taken out of that one statement each of the fifteen is
-    * the digest that it was before the unit: every other statement is the one sent before terms. */
-  private val oneItemTerms=List(
-    "needle" -> "5c7628e7527d9e657bfdf20d93b458d2445d3f4a483f3a7b700d73e45a163f09",
-    "\"copper bridge\"" -> "4f6d6aa67621a552a1a9aa7b59b8a63c71bb373f297372f97230a9a346bfa84f",
-    "ArchiveIndex" -> "c2e2884da9d6c6e75a0c4137fd3722725c11724eece226ef8936d32059c6394e",
-    "needle AND amber" -> "f1f3e5f576a27146a070d1813c9f49364af1d6efc62747894cf763d7071872fb",
-    "needle OR NOT amber" -> "fb73ada4c45899f8adff4099070e087eda0b5a62876e3a01f2f384c72b77f95f",
-    "NOT needle" -> "cd230b47c25553c84468c89fa0a0fc1ad6ce9550ab601aca89423505195a7d89",
-    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> "19e5f65a84d17bd1d3bbea4f61dc66c010583a561f59aab791aab8f9f501d9ea",
-    "\"->\" OR needle" -> "c1d7885783f264599d63ed27e74e9ce1fcbfa9b3775a881184d6a69bd9508473",
-    "which" -> "c2a48be0774c60b2e6eae1c0ff10fc31b8546c06274bf55bcc55246d9e2faae7",
-    "mode:semantic needle AND amber" -> "5f3a2c67adfc4cf5af03021a9f0c511fe789a8766624a6e17c6a9b2326fd5aaa",
-    "mode:semantic NOT needle" -> "275c695da6cdf25a107b12d68f7434ce62c561dcf83d721969cf8a8827807584",
-    "mode:lexical needle AND amber" -> "3d051be77ca4dfcd8f0dd17c549e0121d2716040e17b90c65f8c438b031d8ccc",
-    "mode:lexical (ne OR \"copper bridge\")" -> "1a82fa4b119b3b2027105616da79cdc3d4237fb160bc1df57e084055a4b410c6",
-    "project:project" -> "de1f480997a76222a177a250467ac3db08f42dc7b272f60c374cad8a85f59478",
-    "" -> "fd0ab7452168f8031cb8c9433c23eac634a004c8378707e6f2f60f51fe933299")
-  test("specified: for an expression whose every term has one item every statement sent is the one that was sent before terms") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { s =>
+    * by nothing else. That unit was on this line before the search by clauses, unit NF and unit MF came onto it
+    * (unit SD, the second deployment's line: its merges of units D, NF and MF), so the digests here were taken
+    * again at each of the three merges, where the units meet: the fourteen of the eleven expressions that are
+    * searched by meaning, in the default mode or in `mode:semantic` (each one's list, and the search of the three
+    * among them that are not answered by clauses); the eight of the two of `mode:lexical` and of the two without
+    * a text, which send no such statement, are those of the three units' own trees. With that fragment taken out
+    * of that one statement each of the twenty-two is the digest of unit MF's tree, as it was that of unit NF's
+    * tree and of unit D's before the next merge: every other statement is the one which that tree sends. */
+  private val oneItemTerms: List[(String,(String,Option[String]))]=List(
+    "needle" -> ("5bbb2c200f912db457794150fbd623f988bb114dad74aa3b7934e9533662259f",None),
+    "\"copper bridge\"" -> ("f904e8218543a82efa0587bd6d26e4cb8e963b279a9c43ebeb32221719af8e56",None),
+    "ArchiveIndex" -> ("9d113e33fcd6e81e3f06be29db8ad257da08112b89722425a251fc0f20995bb9",None),
+    "needle AND amber" -> ("c93d8e0553235d184390d2792811682c1741f71ee8200d0abbb61a31b671520d",None),
+    "needle OR NOT amber" -> ("0c99e761e16378f71eff63dda8a8a8d80d5230da0b9ee6d2cbbe888d373f4c9a",Some("d9dc5ed84864cd86a4c0c397e46abf4d84edcc49bb6a773875e6a112712cfead")),
+    "NOT needle" -> ("a609df832aa4661ecb071a52151bd4bf116db98620e8d035d90f92f72537cbbd",Some("1e2774a63cc4eea16dbe29a0a80d7b7f9d906e46bc081d3f3cdc4e173adceccb")),
+    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> ("11615990046a91a080cf0485fec7d42fc2ae80631f6154d27c57dfcd79778c84",None),
+    "\"->\" OR needle" -> ("f478fdd4af17425748c9c064d57ae1c1fad7b9ceb0d8568f749f843b48a18f23",None),
+    "which" -> ("71c8b9d3b315d10fec1f4bb4fc22c91245c8916a38658919d89ed6c51ae16ba8",None),
+    "mode:semantic needle AND amber" -> ("f69ae3a8cce0599dc8edc99a7040aeebb73857c356a55b0e2fd75ddbe554a254",None),
+    "mode:semantic NOT needle" -> ("4b44bae711cb72bb492ff04d6cf39e1f0fe3cdfafcb099f83d3dc3292e53cecb",Some("6f8affdab14513e153a678e749990b079bce65c0f905f9ef105bff6ff65db43e")),
+    "mode:lexical needle AND amber" -> ("9a3fcc5a783305a5fd0e85cc3d9e4d7555893d0741e0cabdccdaed4a498c5466",Some("f6c21d934e2c093e353e89d58091d6ed326688a72ca140b022cf6d56fecf9f68")),
+    "mode:lexical (ne OR \"copper bridge\")" -> ("7f1de402cf51b4f3142baf98ab0e162158c142117e1b5d50c7bf2c9fb7cb326e",Some("ec37a5b1cc3a1c6afbc61036dcc9bd832732a8bce03b040bc3cdbcfc15903cc7")),
+    "project:project" -> ("3cbb4780b3583784ae51784b1f74a57eed80e834c8e9597ffefe29129c8cdfe4",Some("2a98fd8b14767d5558b6382a587902eb9042218647851fdb3b033a9b3adae731")),
+    "" -> ("b367a85c432eba274644f9a1011e33354e94721ee3ce5c31823869eb69112b64",Some("74449cb12bda92ce0097a595acf33c6649d368b913f14cc03617a7580ac8ddf6")))
+  test("specified: for an expression whose every term has one item every statement sent for its list, and for its search where that is not answered by clauses, is the one that was sent before terms") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { s =>
     val request=snapshot("needle ledger",List("a needle here","amber and a copper bridge","the ArchiveIndex of needles"))
     publish(s,"a",request,ordinal => List(-1.0,0.1*ordinal,0.0))
     val recorded=new Recorded(s)
     try {
-      val digests=oneItemTerms.map((expression,_) => expression -> sentDigest(recorded,expression))
-      assertEquals(digests.map(_._2),oneItemTerms.map(_._2),digests.map((expression,digest) => s"${literal(expression)} -> \"$digest\"").mkString("\n","\n","\n"))
-      // The same expression sends the same statements again: the digest is of the statements, not of a run.
-      assertEquals(sentDigest(recorded,"needle AND amber"),digests.toMap.apply("needle AND amber"))
+      val digests=oneItemTerms.map((expression,_) => expression -> (listDigest(recorded,expression),searchDigest(recorded,expression)))
+      assertEquals(digests.map(_._2),oneItemTerms.map(_._2),digests.map { case (expression,(list,search)) => s"${literal(expression)} -> (\"$list\",${search.fold("None")(value => s"Some(\"$value\")")})" }.mkString("\n","\n","\n"))
+      // The same expression sends the same statements again: a digest is of the statements, not of a run.
+      assertEquals(listDigest(recorded,"needle AND amber"),digests.toMap.apply("needle AND amber")._1)
+      assertEquals(searchDigest(recorded,"needle OR NOT amber"),digests.toMap.apply("needle OR NOT amber")._2)
       // And an expression with a term of two items sends others than the same items with a written AND.
-      assertNotEquals(sentDigest(recorded,"needle amber"),digests.toMap.apply("needle AND amber"))
+      assertNotEquals(listDigest(recorded,"needle amber"),digests.toMap.apply("needle AND amber")._1)
     } finally recorded.db.close()
   }}
 
-  test("specified: which items the store drops is asked once a search, in one statement that reads no table, and only when the page has the word place of a term of several items") { database { s =>
+  test("specified: which items the store drops is asked once a search, in one statement that reads no table, and only when the page has the word place of a clause of several items") { database { s =>
     (0 until 3).foreach(index => publish(s,"a",snapshot(s"stored $index",List("a zebra beside a quince")),_ => west))
     val recorded=new Recorded(s)
     try {
+      // The statement that asks is told by its whole text: one Boolean an item, of no table. The statements of a
+      // clause's retrieval ask the same of their own queries, among their relations.
       def asked(expression: String): List[String] = {
-        val parsed=ArchiveExpression.parse(expression)
-        recorded.sent(_.sourceSearch("a",query(expression,relevance=true,limit=10),parsed,vectors(parsed),ReadBudget.unrestricted)).map(_._1).filter(_.contains("numnode("))
+        val q=query(expression,relevance=true,limit=10); val parsed=ArchiveExpression.parse(expression)
+        recorded.sent(_.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,west)),ReadBudget.unrestricted)).map(_._1).filter(sql => sql.startsWith("SELECT numnode(") && !sql.contains(" FROM "))
       }
+      def one(items: Int): List[String] = List(List.fill(items)("numnode(phraseto_tsquery('english',?))>0").mkString("SELECT ",",",""))
       val several=asked("a zebra and a quince")
       // Three rows with a word place each, two distinct items with a word and a stop word typed twice: one statement.
-      assertEquals(several,List("SELECT numnode(phraseto_tsquery('english',?))>0,numnode(phraseto_tsquery('english',?))>0,numnode(phraseto_tsquery('english',?))>0,numnode(phraseto_tsquery('english',?))>0"))
-      assertEquals(asked("zebra quince OR quince zebra").size,1,"two terms of several items: still one statement")
-      assertEquals((asked("zebra"),asked("zebra AND quince"),asked(literal("zebra beside")),asked("mode:semantic a zebra and a quince"),asked("mode:lexical zebra quince")),(Nil,Nil,Nil,Nil,Nil),"no term of several items with a word place: nothing is asked")
-      assertEquals(asked("absentterm otherabsent"),Nil,"a term of several items without a word place on the page: nothing is asked")
+      assertEquals(several,one(4))
+      assertEquals(asked("zebra quince OR quince zebra"),one(2),"two clauses of several items, of the same two: still one statement")
+      assertEquals(asked("zebra AND quince"),one(2),"a written AND between texts is one clause of both items")
+      assertEquals((asked("zebra"),asked(literal("zebra beside")),asked("mode:semantic a zebra and a quince"),asked("mode:lexical zebra quince")),(Nil,Nil,Nil,Nil),"no clause of several items with a word place: nothing is asked")
+      assertEquals(asked("absentterm otherabsent"),Nil,"a clause of several items without a word place on the page: nothing is asked")
     } finally recorded.db.close()
   }}
 
