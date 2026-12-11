@@ -37,6 +37,11 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
       else store
     }}
 
+  private def saved(settings: Settings): IO[Settings] = IO.blocking {
+    val path = java.nio.file.Files.createTempFile(settings.path.getParent,"collect-",".json")
+    java.nio.file.Files.copy(settings.path,path,java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    settings.copy(path=path)
+  }
   private def config(settings: Settings): IO[Config] = IO.blocking(Config.load(settings.path))
   private def command(settings: Settings): IO[(ExitCode,Vector[String])] = for
     lines <- Ref.of[IO,Vector[String]](Vector.empty)
@@ -102,7 +107,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
       for
-        settings <- configuration(deployment,db.endpoint,true)
+        settings <- configuration(deployment,db.endpoint,true).flatMap(saved)
         filesystem <- configuration(deployment,db.endpoint,false)
         tick <- Queue.unbounded[IO,Unit]
         reports <- Queue.unbounded[IO,String]
@@ -120,7 +125,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
           reported <- reports.take
           _ <- submit(origin,settings,wire.Command.Whoami())
           floor <- floors(db)
-          _ <- IO { assert(reported.startsWith("manure collection head="),reported); assertEquals(floor,1L) }
+          _ <- IO { assert(field(reported,"stage-floor").toLong > 0,reported); assertEquals(floor,1L) }
         yield () }
         cfg <- config(settings)
         pass <- StoreCollection.command(cfg)
@@ -147,7 +152,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     val emptyAndFilesystem = ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
       for
-        settings <- configuration(deployment,db.endpoint,true)
+        settings <- configuration(deployment,db.endpoint,true).flatMap(saved)
         fs <- configuration(deployment,db.endpoint,false).flatMap(config)
         _ <- verify(db,settings,"requires a current ClickHouse store")
         _ <- owned.own.createTables(Nil)
