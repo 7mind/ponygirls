@@ -37,7 +37,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
       .guarantee(totals.get.flatMap(report => IO(print(s"search-fill ${report.counts}"))))
   }
 
-  private def preflight(): Unit = {
+  private[chronicle] def preflight(): Unit = {
     val keeps=resolution.decision match {
       case Adoption.Kept(_) | Adoption.Unverified(_,_) => true
       case Adoption.Adopted(_,_) => false
@@ -69,9 +69,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
   }
 
   private def readPage(after: Option[UUID]): List[(Source,Boolean)] = db.searchUnits.readForFill { (c,pieces,heads) =>
-    val seek=if(after.nonEmpty) " WHERE id>?" else ""
-    val rows=Sql.rows(c,s"SELECT $SourceColumns FROM ch_sources$seek ORDER BY id LIMIT ?",(after.toList :+ PageSize)*)(source)
-    rows.map(row => row -> differs(row,pieces,heads))
+    readSources(c,after).map(row => row -> differs(row,pieces,heads))
   }
 
   private def reconcile(row: Source,left: Int): IO[Outcome] = beforeWrite(row.id) *> IO.blocking(write(row)).handleErrorWith {
@@ -148,14 +146,19 @@ private[chronicle] object SearchFill {
   private val RetrievalVersions = ponygirls.retrieval.postgres.PostgresRetrieval.migrationVersions.toSet
   private val MissingSchemaState = Set("42P01","42703")
   private val startFirst = "start the server or run migrate under this configuration first"
-  private val SourceColumns = "id,owner,source_key,revision,tombstone"
+  private val SourceColumns = "id,owner,source_key,revision,tombstone,published"
 
-  private final case class Source(id: UUID,owner: String,key: String,revision: Int,tombstone: Boolean) {
+  private[chronicle] def readSources(c: Connection,after: Option[UUID]): List[Source] = {
+    val seek=if(after.nonEmpty) " WHERE id>?" else ""
+    Sql.rows(c,s"SELECT $SourceColumns FROM ch_sources$seek ORDER BY id LIMIT ?",(after.toList :+ PageSize)*)(source)
+  }
+
+  private[chronicle] final case class Source(id: UUID,owner: String,key: String,revision: Int,tombstone: Boolean,published: Option[UUID]) {
     def version: String = revision.toString
   }
   private def source(row: ResultSet): Source = Source(row.getObject("id",classOf[UUID]),row.getString("owner"),row.getString("source_key"),
-    row.getInt("revision"),row.getBoolean("tombstone"))
-  private def differs(row: Source,pieces: RetrievalReads,heads: RetrievalReads): Boolean = {
+    row.getInt("revision"),row.getBoolean("tombstone"),Option(row.getObject("published",classOf[UUID])))
+  private[chronicle] def differs(row: Source,pieces: RetrievalReads,heads: RetrievalReads): Boolean = {
     val id=row.id.toString
     if(row.tombstone) pieces.incarnation(id).live || heads.incarnation(id).live
     else !heads.manifestHead(id).exists(_.pin.version==row.version)
