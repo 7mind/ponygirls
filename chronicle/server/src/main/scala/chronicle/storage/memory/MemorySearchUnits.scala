@@ -15,17 +15,25 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
 
   def read[A](work: (AccountReading,RetrievalReads,RetrievalReads) => A): A =
     readJoined((_,account,pieces,heads) => work(account,pieces,heads))
-  private[chronicle] def readJoined[A](work: (MemoryArchive,AccountReading,RetrievalReads,RetrievalReads) => A): A = {
+  private[chronicle] def readJoined[A](work: (MemoryArchive,AccountReading,RetrievalReads,RetrievalReads) => A): A =
+    readJoinedWithHistory(() => ())((archive,account,pieces,heads,_) => work(archive,account,pieces,heads))
+
+  private[memory] def readJoinedWithHistory[A](beforeFence: () => Unit)(work: (MemoryArchive,AccountReading,RetrievalReads,RetrievalReads,
+      PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A = {
     val (answer,observed)=archive.committed {
       archive.accounts.read { account =>
         val observed=archive.searchIndexingEpoch
         val answer=rows.unit { joint =>
           refresh(joint)
-          SearchUnitsViews.scoped(scope => work(archive,scope.readAccount(account),scope.reads(joint.view(pieces)),scope.reads(joint.view(heads))))
+          SearchUnitsViews.scoped { scope =>
+            val journal=new MemoryPiecesPreparation(joint,state.preparation)
+            work(archive,scope.readAccount(account),scope.reads(joint.view(pieces)),scope.reads(joint.view(heads)),journal.history)
+          }
         }
         (answer,observed)
       }
     }
+    beforeFence()
     Check(archive.indexing()==observed,"unavailable",AccessEpochs.indexingChanged)
     answer
   }

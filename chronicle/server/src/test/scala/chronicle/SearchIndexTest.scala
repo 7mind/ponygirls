@@ -22,7 +22,26 @@ import scala.collection.mutable.ListBuffer
   * The cases named "tag catalog" came whole from TagSearchTest, which keeps the cases of PostgreSQL's statements. */
 abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
-  private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
+  private val manifest=adapter match { case leg: ManifestSearchAdapter => Some(leg); case _ => None }
+  private final class Store(val underlying: ContractStore) {
+    export underlying.{search as _, share as _, revokeSharing as _, disable as _, enable as _, *}
+    lazy val search: SearchIndex = adapter.searchIndex(underlying)
+    def share(owner: String,reader: String): Unit = manifest match {
+      case Some(_) => ManifestSearchAdapter.share(underlying,owner,reader)
+      case None => underlying.share(owner,reader)
+    }
+    def revokeSharing(owner: String,reader: String): Unit = manifest match {
+      case Some(_) => ManifestSearchAdapter.revoke(underlying,owner,reader)
+      case None => underlying.revokeSharing(owner,reader)
+    }
+    private def setEnabled(user: String,value: Boolean): Unit = manifest match {
+      case Some(_) => ManifestSearchAdapter.enable(underlying,user,value)
+      case None => if(value) underlying.enable(user) else underlying.disable(user)
+    }
+    def disable(user: String): Unit = setEnabled(user,false)
+    def enable(user: String): Unit = setEnabled(user,true)
+  }
+  private def withStore(f: Store => Unit): Unit = adapter.store(Fixtures.config())(s => f(new Store(s)))
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   /** What every case here needs of its store: sessions, their jobs, publications and the search index. */
@@ -33,22 +52,23 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   private def tagQuery(text: String,after: Option[String],limit: Int): TagSearchQuery = TagSearchQuery(text,none,after,limit,SessionScope.none)
   private def binary(values: List[String]): List[String] = values.sortWith((a,b) => java.util.Arrays.compareUnsigned(a.getBytes(UTF_8),b.getBytes(UTF_8))<0)
   private def tagged(tags: List[String]): IngestRequest = { val original=Fixtures.snapshot(); original.copy(metadata=original.metadata.copy(tags=tags)) }
-  private def claim(s: ContractStore,owner: String): Claim = s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
-  /** TagSearchTest's publication: one stored chunk for each list of generated tags. */
-  private def stored(s: ContractStore,owner: String,request: IngestRequest,tags: List[List[String]]): IngestReceipt = {
-    val receipt=s.archive.ingest(owner,request)
-    s.storePublication(claim(s,owner),tags.map(values => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic tag source","synthetic",values,Nil,0.0),ProblemPublicationFixtures.vector)))
-    receipt
+  private def claim(s: Store,owner: String): Claim = s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
+  private def stored(s: Store,owner: String,request: IngestRequest,tags: List[List[String]],historical: Boolean=false): IngestReceipt = {
+    val groups=tags.flatMap(values => if(values.isEmpty) List(Nil) else values.grouped(ProblemPassages.maximumTags).toList)
+    val pieces=groups.map(ManifestSearchAdapter.Piece("synthetic tag source",_,ProblemPublicationFixtures.vector))
+    synthetic(s,owner,request,pieces,historical)
   }
-  /** A session of `count` stored pieces, each with the vector `vector` gives its index: more pieces than a publication
-    * of a case's own messages has, at the cost of one statement a piece. */
-  private def storedPieces(s: ContractStore,owner: String,count: Int,vector: Int => List[Double]): UUID = {
-    val receipt=s.archive.ingest(owner,Fixtures.snapshot())
-    s.storePublication(claim(s,owner),List.tabulate(count)(index => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic piece","synthetic",Nil,Nil,0.0),vector(index))))
-    receipt.sessionId
+  private def storedPieces(s: Store,owner: String,count: Int,vector: Int => List[Double]): UUID =
+    synthetic(s,owner,Fixtures.snapshot(),List.tabulate(count)(i => ManifestSearchAdapter.Piece("synthetic piece",Nil,vector(i))),false).sessionId
+  private def synthetic(s: Store,owner: String,request: IngestRequest,pieces: List[ManifestSearchAdapter.Piece],historical: Boolean): IngestReceipt = manifest match {
+    case Some(leg) => leg.publish(s.underlying,owner,request,pieces,historical)
+    case None =>
+      val receipt=s.archive.ingest(owner,request)
+      s.storePublication(claim(s,owner),pieces.map(p => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,p.text,"synthetic",p.tags,Nil,0.0),p.vector)))
+      receipt
   }
   /** A session of one message a piece, each published with its vector; the pieces as they were published. */
-  private def published(s: ContractStore,owner: String,texts: List[String],vectors: List[List[Double]],change: Metadata => Metadata=identity,generated: List[String]=Nil,source: SourceIdentity => SourceIdentity=identity): (UUID,List[Chunk]) = {
+  private def published(s: Store,owner: String,texts: List[String],vectors: List[List[Double]],change: Metadata => Metadata=identity,generated: List[String]=Nil,source: SourceIdentity => SourceIdentity=identity): (UUID,List[Chunk]) = {
     val base=Fixtures.snapshot()
     val messages=texts.zipWithIndex.map((text,index) => Message(s"m$index",None,"user",text,None,index))
     val raw=messages.map(value => Wire.encode(Message.codecJson,value).noSpaces).mkString("","\n","\n")
@@ -61,7 +81,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   }
   private def ids(result: SearchResult): List[UUID] = result.hits.map(_.session.id)
   /** Every page of a query, in order, with the totals the pages reported. */
-  private def pages(s: ContractStore,reader: String,q: SearchQuery,vector: Option[List[Double]]): (List[SearchHit],Set[Int]) = {
+  private def pages(s: Store,reader: String,q: SearchQuery,vector: Option[List[Double]]): (List[SearchHit],Set[Int]) = {
     val hits=ListBuffer.empty[SearchHit]; val totals=ListBuffer.empty[Int]; var offset=0; var more=true
     while(more) { val page=s.search.search(reader,q.copy(offset=offset),vector); hits++=page.hits; totals+=page.total; offset+=q.limit; more=page.hits.nonEmpty }
     (hits.toList,totals.toSet)
@@ -85,7 +105,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   }
   /** Every read of the port under a filter, by its name: search in each mode for the empty text (hits and count),
     * the facets and the first page of the tag catalog. */
-  private def reads(s: ContractStore,reader: String,filter: SearchFilter): List[(String,() => Any)] =
+  private def reads(s: Store,reader: String,filter: SearchFilter): List[(String,() => Any)] =
     SearchMode.all.map(mode => s"search $mode" -> (() => { val result=s.search.search(reader,SearchQuery("",mode,filter,100,0),Option.when(mode!=SearchMode.Lexical)(east)); (ids(result).toSet,result.total) }))++
       List[(String,() => Any)]("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,100,SessionScope.none))))
   private def shown(filter: SearchFilter): String =
@@ -139,9 +159,11 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(found("a"),all(Set(own)),"a disabled owner's sessions are no one's corpus")
     s.enable("b")
     assertEquals(found("a"),all(Set(own,shared)))
-    s.purge(shared)
-    assertEquals(found("a"),all(Set(own)))
-    assertEquals(s.search.facets("a",none).projects,List(Facet("project",1)))
+    if(adapter.detachesSearchIndexOnPurge) {
+      s.purge(shared)
+      assertEquals(found("a"),all(Set(own)))
+      assertEquals(s.search.facets("a",none).projects,List(Facet("project",1)))
+    }
   }}
 
   on(searched*)("authorization precedes a semantic leg's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the vector, take no place in the reader's window") { withStore { s =>
@@ -336,7 +358,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     val own=published("a",placed)
     val newerHead=published("a",placed)
     val replaced=published("a",texts(0)); published("a",placed,Some((replaced,1)))
-    val purged=published("a",texts(1)); s.purge(purged)
+    if(adapter.detachesSearchIndexOnPurge) { val purged=published("a",texts(1)); s.purge(purged) }
     val shared=published("b",texts(2)); ingest("b",texts(3))
     // Both ways on both stores: PostgreSQL shares through a group of the two.
     s.share("b","a"); s.share("a","b")
@@ -494,11 +516,15 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   on(searched++List(StorePart.Accounts)*)("a read fails unavailable when an owner's indexing is switched while it runs, and answers when a choice switches nothing") { withStore { s =>
     published(s,"a",List("needle"),List(east),_.copy(tags=List("tag")))
     var change=Option.empty[() => Unit]
-    val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } })
+    def commitChoice(): Unit = { change.foreach(_()); change=None }
+    val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit =
+      if(!adapter.refusesNestedSearchWrite) commitChoice()
+    })
+    val index=if(adapter.refusesNestedSearchWrite) manifest.get.preferenceDuring(s.underlying,() => commitChoice()) else s.search
     val reads: List[(String,() => Any)]=List(
-      "search" -> (() => s.search.search("a",lexical(""),None,budget)),
-      "facets" -> (() => s.search.facets("a",none,budget)),
-      "tags" -> (() => s.search.tags("a",tagQuery("",None,10),budget)))
+      "search" -> (() => index.search("a",lexical(""),None,budget)),
+      "facets" -> (() => index.facets("a",none,budget)),
+      "tags" -> (() => index.tags("a",tagQuery("",None,10),budget)))
     reads.foreach { (name,read) =>
       change=Some(() => s.chooseIndexing("c",false))
       val failure=intercept[DomainError](read()); assertEquals(failure.code,"unavailable",name); assert(failure.detail.contains("indexing policy changed"),name)
@@ -511,14 +537,28 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   on(searched++List(StorePart.Accounts)*)("one state: what a read's own budget changes while it is charged is not in its answer, and is in the next one") { withStore { s =>
     val (shared,_)=published(s,"a",List("needle"),List(east),_.copy(tags=List("visible")),List("also-visible"))
     s.share("a","b")
-    var change=Option.empty[() => Unit]
-    def budget(): ReadBudget = { change=Some(() => s.revokeSharing("a","b")); ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } }) }
-    assertEquals(s.search.tags("b",tagQuery("",None,2),budget()),List(Facet("also-visible",1),Facet("visible",1)))
-    assertEquals(change,None); assertEquals(s.search.tags("b",tagQuery("",None,2)),Nil)
+    def reading[A](read: ReadBudget => A): A = {
+      var change=Option(() => s.revokeSharing("a","b"))
+      var queued=Option.empty[Arrival[Unit]]
+      val budget=ReadBudget.admitted(new ReadAdmission {
+        def consume(bytes: Long): Unit = {
+          change.foreach { write =>
+            if(adapter.refusesNestedSearchWrite) queued=Some(s.arriving(write())) else write()
+          }
+          change=None
+        }
+      })
+      val answer=read(budget)
+      queued.foreach(_.outcome)
+      assertEquals(change,None)
+      answer
+    }
+    assertEquals(reading(s.search.tags("b",tagQuery("",None,2),_)),List(Facet("also-visible",1),Facet("visible",1)))
+    assertEquals(s.search.tags("b",tagQuery("",None,2)),Nil)
     s.share("a","b")
-    assertEquals(ids(s.search.search("b",lexical(""),None,budget())),List(shared)); assertEquals(s.search.search("b",lexical(""),None).total,0)
+    assertEquals(ids(reading(s.search.search("b",lexical(""),None,_))),List(shared)); assertEquals(s.search.search("b",lexical(""),None).total,0)
     s.share("a","b")
-    assertEquals(s.search.facets("b",none,budget()).tags,List(Facet("also-visible",1),Facet("visible",1))); assertEquals(s.search.facets("b",none).tags,Nil)
+    assertEquals(reading(s.search.facets("b",none,SessionScope.none,_)).tags,List(Facet("also-visible",1),Facet("visible",1))); assertEquals(s.search.facets("b",none).tags,Nil)
   }}
 
   on(searched*)("a published leftover in an old format makes facets, the tag catalog and the search that returns it unavailable; a retired publication fails the search that returns it") { withStore { s =>
@@ -633,7 +673,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   on(searched*)("tag catalog: full public tag positions including long normalized values are traversable without a byte cap") { withStore { s =>
     val long="\\u0000"*128
     val values=List(long,"😀"*128,"z"*2048,"zz")
-    stored(s,"a",tagged(Nil),List(values))
+    stored(s,"a",tagged(Nil),List(values),historical=true)
     val search=s.search; val expected=binary(values)
     expected.foreach(value => assertEquals(search.tags("a",tagQuery("",Some(value),100)),expected.dropWhile(_!=value).drop(1).map(Facet(_,1))))
     assertEquals(search.tags("a",tagQuery("z"*2048,None,1)),List(Facet("z"*2048,1)))
@@ -642,7 +682,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
 
   on(searched*)("tag catalog: legacy generated tags longer than the query bound remain exact reusable public positions") { withStore { s =>
     val firstTag="a"*2049; val secondTag="a"*4096
-    stored(s,"a",tagged(Nil),List(List(firstTag,secondTag,"z")))
+    stored(s,"a",tagged(Nil),List(List(firstTag,secondTag,"z")),historical=true)
     val search=s.search
     val first=search.tags("a",tagQuery("",None,1))
     assertEquals(first,List(Facet(firstTag,1)))
@@ -669,7 +709,12 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     s.archive.ingest("a",pending)
     val search=s.search
     assertEquals(search.tags("a",tagQuery("",None,100)),List(Facet("old-generation",1),Facet("published-metadata",1)))
-    s.storePublication(claim(s,"a"),List(IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic","synthetic",List("new-generation"),Nil,0.0),ProblemPublicationFixtures.vector)))
+    val taken=claim(s,"a")
+    manifest match {
+      case Some(_) => assert(s.archive.publish(taken,List(IndexedChunk(Fragments.split(taken.messages.decoded).head.copy(sessionId=receipt.sessionId,
+        summary="synthetic",tags=List("new-generation")),ProblemPublicationFixtures.vector))))
+      case None => s.storePublication(taken,List(IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic","synthetic",List("new-generation"),Nil,0.0),ProblemPublicationFixtures.vector)))
+    }
     assertEquals(search.tags("a",tagQuery("",None,100)),List(Facet("new-generation",1),Facet("pending-head",1)))
     assertEquals(search.tags("a",tagQuery("old-generation",None,100)),Nil)
     assertEquals(search.tags("a",tagQuery("published-metadata",None,100)),Nil)
@@ -705,8 +750,10 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     s.disable("b")
     assertEquals(search.tags("a",tagQuery("shared",None,100)),Nil)
     s.enable("b")
-    s.purge(shared.sessionId)
-    assertEquals(search.tags("a",tagQuery("shared",None,100)),Nil)
+    if(adapter.detachesSearchIndexOnPurge) {
+      s.purge(shared.sessionId)
+      assertEquals(search.tags("a",tagQuery("shared",None,100)),Nil)
+    }
     s.disable("a")
     assertEquals(search.tags("a",tagQuery("",None,100)),Nil)
   }}
@@ -734,12 +781,12 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   /** A published session of one piece whose source carries the producer's session id `producer` and the subagent id
     * `subagent`. Every session of these suites has a collector namespace of its own (Fixtures.snapshot), so two sessions
     * of one owner may carry one producer's id. */
-  private def carrying(s: ContractStore,owner: String,producer: String,subagent: Option[String],text: String): UUID =
+  private def carrying(s: Store,owner: String,producer: String,subagent: Option[String],text: String): UUID =
     published(s,owner,List(text),List(east),source=_.copy(producerSessionId=producer,subagentId=subagent))._1
   /** What a reader finds under a scope and a filter: of each mode's search of the empty text the sessions and the total,
     * the facets' projects, and the tag catalog. */
   private final case class Found(search: Map[SearchMode,(Set[UUID],Int)],projects: List[Facet],tags: List[Facet])
-  private def found(s: ContractStore,reader: String,within: SessionScope,filter: SearchFilter=none): Found = Found(
+  private def found(s: Store,reader: String,within: SessionScope,filter: SearchFilter=none): Found = Found(
     SearchMode.all.map { mode =>
       val result=s.search.search(reader,SearchQuery("",mode,filter,100,0),within,Option.when(mode!=SearchMode.Lexical)(east),ReadBudget.unrestricted)
       mode -> (ids(result).toSet,result.total)
@@ -799,7 +846,9 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   on(searched++List(StorePart.Accounts)*)("a scope names no session the reader may not read: the id of another owner's session, of a purged session and of no session, and a producer's id that only such sessions carry, each leave the same empty corpus in every read; shared, the session is in the scope") { withStore { s =>
     val (own,_)=published(s,"a",List("needle own"),List(east))
     val foreign=published(s,"b",List("needle foreign"),List(east),source=_.copy(producerSessionId="foreign-producer"))._1
-    val (gone,_)=published(s,"a",List("needle gone"),List(east),source=_.copy(producerSessionId="gone-producer")); s.purge(gone)
+    val gone=if(adapter.detachesSearchIndexOnPurge) {
+      val (id,_)=published(s,"a",List("needle gone"),List(east),source=_.copy(producerSessionId="gone-producer")); s.purge(id); id
+    } else UUID.randomUUID()
     val unknown=UUID.randomUUID()
     def answers(reader: String,within: SessionScope): (List[SearchResult],FacetsResult,List[Facet]) = (
       SearchMode.all.flatMap(mode => List("","needle").map(text => s.search.search(reader,SearchQuery(text,mode,none,100,0),within,Option.when(mode!=SearchMode.Lexical)(east),ReadBudget.unrestricted))),
@@ -973,19 +1022,21 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertScored(s.search.search("a",SearchQuery("",SearchMode.Hybrid,none,100,0),Some(north)),List(first -> 1.0/61),"a, hybrid: the one candidate, at rank 1 whatever its distance")
     // After owner a's purge, before the pass that erases a's vector and after it (SV.R17, SV.R20): owner b's piece is
     // ranked by b's vector as before, under a scope and through the index, and owner a finds nothing.
-    val both=Set("a","b").map(owner => (owner,StoredVector.key("a text of two owners")))
-    s.purge(first)
-    def after(clue: String): Unit = {
-      assertScored(s.search.search("b",meaning(),SessionScope(List(second),Nil),Some(east),ReadBudget.unrestricted),List(second -> 0.0),s"b under a scope of its session, $clue")
-      assertScored(s.search.search("b",meaning(),Some(east)),List(second -> 0.0),s"b through the index, $clue")
-      assertScored(s.search.search("b",meaning(),Some(north)),List(second -> 1.0),s"b, its own vector, $clue")
-      assertScored(s.search.search("a",meaning(),Some(east)),Nil,s"a, $clue")
+    if(adapter.detachesSearchIndexOnPurge) {
+      val both=Set("a","b").map(owner => (owner,StoredVector.key("a text of two owners")))
+      s.purge(first)
+      def after(clue: String): Unit = {
+        assertScored(s.search.search("b",meaning(),SessionScope(List(second),Nil),Some(east),ReadBudget.unrestricted),List(second -> 0.0),s"b under a scope of its session, $clue")
+        assertScored(s.search.search("b",meaning(),Some(east)),List(second -> 0.0),s"b through the index, $clue")
+        assertScored(s.search.search("b",meaning(),Some(north)),List(second -> 1.0),s"b, its own vector, $clue")
+        assertScored(s.search.search("a",meaning(),Some(east)),Nil,s"a, $clue")
+      }
+      after("after a's purge and before the pass")
+      assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both else Set.empty,"a purge erases nothing")
+      s.maintenance.deletePurged.unsafeRunSync()
+      after("after the pass")
+      assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both.filter(_._1=="b") else Set.empty,"the pass erases the purged owner's vector alone")
     }
-    after("after a's purge and before the pass")
-    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both else Set.empty,"a purge erases nothing")
-    s.maintenance.deletePurged.unsafeRunSync()
-    after("after the pass")
-    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both.filter(_._1=="b") else Set.empty,"the pass erases the purged owner's vector alone")
   }}
 
   on(searched++List(StorePart.StoredForm)*)("N2, SV.R10: of one text in a session that a reader's search reaches and in one that it does not, only the first's piece is returned and counted: another owner's private session, a session that the reader's filter leaves out, and one outside the reader's scope") { withStore { s =>
@@ -1029,6 +1080,168 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       }
     }
   }}
+
+  manifest.foreach { leg =>
+    import ponygirls.retrieval.{DescriptionSpec,DescriptionTarget,ManifestAuthority,ManifestDescription,ManifestMode,ManifestVectorForm,StagePart,StageProgress,StageSpec}
+    import ponygirls.retrieval.lexical.LexicalRule
+    import scala.concurrent.duration.*
+    import ManifestSearchAdapter.Piece
+
+    test("a replacement leaves the ranked publication whole, and only the next read sees the new pin") { withStore { s =>
+      val initial="running through the old garden"
+      val updated="waiting at the new station"
+      val (id,old)=published(s,"a",List(initial),List(east))
+      val oldView=s.archive.session("a",id).view
+      val request=Fixtures.snapshot().copy(source=s.headSnapshot("a",id).source,expectedRevision=1)
+      s.archive.ingest("a",ManifestSearchAdapter.namedPieces(request,List(updated)))
+      val taken=claim(s,"a")
+      val next=ManifestSearchAdapter.chunks(taken,List(Piece(updated,List("new"),east)))
+      def replace(): Unit = assert(s.archive.publish(taken,next))
+      var ran=false
+      var writer=Option.empty[Arrival[Unit]]
+      val budget=ReadBudget.admitted(new ReadAdmission {
+        def consume(n: Long): Unit = if(!ran) {
+          ran=true
+          if(adapter.refusesNestedSearchWrite) writer=Some(s.arriving(replace())) else replace()
+        }
+      })
+      val answer=s.search.search("a",lexical("garden"),None,budget)
+      writer.foreach(_.outcome)
+      assert(ran)
+      assertEquals(answer.hits.map(h => (h.session.view,h.chunks.head.id,h.chunks.head.text)),List((oldView,old.head.id,initial)))
+      assertEquals(s.search.search("a",lexical("garden"),None).total,0)
+      val newView=s.archive.session("a",id).view
+      assertNotEquals(newView,oldView)
+      assertEquals(s.search.search("a",lexical("station"),None).hits.map(h => (h.session.view,h.chunks.head.id,h.chunks.head.text)),
+        List((newView,next.head.chunk.id,updated)))
+    }}
+
+    test("a ranked installation that Chronicle did not switch refuses the whole page") { withStore { s =>
+      val (changed,_)=published(s,"a",List("needle changed"),List(east))
+      val (untouched,_)=published(s,"a",List("needle unchanged"),List(east))
+      val generation=s.archive.session("a",changed).view.generationId.get
+      val form=if(s.form==SpaceForm.Text) ManifestVectorForm.Float16 else ManifestVectorForm.Float32
+      leg.units(s.underlying).write { (_,pieces,_) =>
+        val id=changed.toString
+        val before=pieces.manifestHead(id)
+        val version=s"$generation.disagreement"
+        val owners=Set("a")
+        val authority=ManifestAuthority("test disagreement",None)
+        val incarnation=pieces.incarnation(id)
+        val head=ManifestDescription(Vector.empty,Set.empty,true,false,None)
+        val description=pieces.beginDescription(DescriptionSpec(id,incarnation,DescriptionTarget.Install(version,before,owners),
+          UUID.randomUUID().toString,head,0))
+        val input=SessionProjection.pieceChunk(Chunk(UUID.randomUUID(),changed,"needle changed","test",Nil,Nil,0.0))
+        val vector=Some(east)
+        val progress=StageProgress.append(StageProgress.Empty,input,vector)
+        val stage=pieces.beginStage(StageSpec(id,incarnation,version,before,authority,LexicalRule.id,
+          ManifestMode.Vectors(SearchUnits.profile(s.catalog.preferred),form),1,description,owners,Some("a"),None,progress.digest,None))(Some(authority))
+        pieces.stagePart(stage,StagePart.Chunks(0,Vector(input),Vector(vector)))(Some(authority))
+        assert(pieces.sealStage(stage,progress,0)(Some(authority)).sealedVersion)
+        pieces.installStage(stage)(Some(authority)); ()
+      }
+      assertEquals(ids(s.search.search("a",lexical("needle"),scope(untouched),None,ReadBudget.unrestricted)),List(untouched))
+      assertEquals(intercept[DomainError](s.search.search("a",lexical("needle"),None)).code,"projection")
+    }}
+
+    test("an expired index deadline refuses the page") { withStore { s =>
+      val (id,_)=published(s,"a",List("needle"),List(east))
+      assertEquals(ids(s.search.search("a",lexical("needle"),None)),List(id))
+      val deadline=1.nano
+      val short=leg.index(s.underlying,deadline)
+      val began=System.nanoTime()
+      val error=intercept[DomainError](short.search("a",lexical("needle"),None))
+      assertEquals(error.code,"unavailable")
+      assert(System.nanoTime()-began>=deadline.toNanos)
+    }}
+
+    test("a refused admission fetches neither descriptions and chunks nor facet values") { withStore { s =>
+      published(s,"a",List("needle"),List(east),_.copy(tags=List("test")))
+      leg.probe(s.underlying) { (index,fetches) =>
+        def refusal(at: Int): ReadBudget = ReadBudget.admitted(new ReadAdmission {
+          private var charges=0
+          def consume(bytes: Long): Unit = { charges+=1; if(charges==at) throw DomainError("read-budget","refused selection") }
+        })
+        assertEquals(intercept[DomainError](index.search("a",lexical("needle"),None,refusal(3))).code,"read-budget")
+        assertEquals(fetches(),Nil)
+        assertEquals(intercept[DomainError](index.facets("a",none,SessionScope.none,refusal(1))).code,"read-budget")
+        assertEquals(fetches(),Nil)
+        assertEquals(index.search("a",lexical("needle"),None).total,1)
+        assert(fetches().exists(_.contains("description"))); assert(fetches().exists(_.contains("chunk")))
+        assertEquals(index.facets("a",none,SessionScope.none,recording(ListBuffer.empty)).tags,List(Facet("test",1)))
+        assert(fetches().contains("values"))
+      }
+    }}
+
+    test("a not-indexable publication is absent until the next fitting switch") { withStore { s =>
+      val (id,_)=published(s,"a",List("first"),List(east),_.copy(tags=List("first")))
+      def replace(revision: Int,tags: List[String],words: List[String]): (Claim,List[IndexedChunk]) = {
+        val original=Fixtures.snapshot()
+        val next=original.copy(source=s.headSnapshot("a",id).source,expectedRevision=revision,metadata=original.metadata.copy(tags=tags))
+        s.archive.ingest("a",ManifestSearchAdapter.namedPieces(next,words))
+        val taken=claim(s,"a")
+        (taken,ManifestSearchAdapter.chunks(taken,words.map(Piece(_,Nil,east))))
+      }
+      val (oversize,big)=replace(1,List("absent"),List("oversize one","oversize two"))
+      assert(leg.publishWithLimit(s.underlying,oversize,big,1))
+      assertEquals(s.archive.session("a",id).view.revision,2)
+      reads(s,"a",none).foreach { (name,run) =>
+        val empty=name match { case "facets" => FacetsResult(Nil,Nil,Nil); case "tags" => Nil; case _ => (Set.empty[UUID],0) }
+        assertEquals(run(),empty,name)
+      }
+      val (fits,one)=replace(2,List("returns"),List("fitting"))
+      assert(s.archive.publish(fits,one))
+      assertEquals(s.search.search("a",lexical("fitting"),None).hits.map(_.session.view.revision),List(3))
+      assertEquals(s.search.facets("a",none).tags,List(Facet("returns",1)))
+      assertEquals(s.search.tags("a",tagQuery("",None,10)),List(Facet("returns",1)))
+    }}
+
+    test("the next read loses a shared publication on membership removal and owner disabling") { withStore { s =>
+      val (id,_)=published(s,"a",List("needle"),List(east),_.copy(tags=List("shared")))
+      def visible(): Unit = {
+        assertEquals(ids(s.search.search("b",lexical("needle"),None)),List(id))
+        assertEquals(s.search.facets("b",none).tags,List(Facet("shared",1)))
+        assertEquals(s.search.tags("b",tagQuery("",None,10)),List(Facet("shared",1)))
+      }
+      def absent(): Unit = {
+        assertEquals(s.search.search("b",lexical("needle"),None).total,0)
+        assertEquals(s.search.facets("b",none).tags,Nil)
+        assertEquals(s.search.tags("b",tagQuery("",None,10)),Nil)
+      }
+      s.share("a","b"); visible()
+      s.revokeSharing("a","b"); absent()
+      s.share("a","b"); visible()
+      s.disable("a"); absent()
+    }}
+
+    test("the pieces word rule stems and interprets phrase, or and minus") { withStore { s =>
+      val (stem,_)=published(s,"a",List("running in the park"),List(east))
+      val (phrase,_)=published(s,"a",List("blue sky"),List(east))
+      published(s,"a",List("blue wide sky"),List(east))
+      val (minus,_)=published(s,"a",List("running with scissors"),List(east))
+      assertEquals(ids(s.search.search("a",lexical("runs"),None)).toSet,Set(stem,minus))
+      assertEquals(ids(s.search.search("a",lexical("\"blue sky\" or running -scissors"),None)).toSet,Set(stem,phrase))
+    }}
+
+    if(leg eq ManifestSearchAdapter.Postgres) test("paired PostgreSQL calls return the same single session in each mode") { withStore { s =>
+      val (id,_)=published(s,"a",List("needle"),List(east))
+      ManifestSearchAdapter.Postgres.trace(s.underlying) { (archive,trace) =>
+        val indexes=List("legacy" -> new PostgresSearch(archive.db,archive,s.config),
+          "manifest" -> new PostgresManifestSearch(archive,ManifestSearchAdapter.contractDeadline,ManifestSearchAdapter.clock))
+        for(mode <- SearchMode.all; (label,index) <- indexes) {
+          val before=trace.observations.size
+          val answer=index.search("a",SearchQuery("needle",mode,none,10,0),Option.when(mode!=SearchMode.Lexical)(east))
+          assertEquals(ids(answer),List(id))
+          val statements=trace.observations.drop(before).count {
+            case SourceEvent.Statement(_,sql) => sql!=Fixtures.runtimeSetupSql
+            case _ => false
+          }
+          println(s"SEARCH STATEMENTS $label $mode $statements")
+        }
+      }
+    }}
+  }
+
 }
 final class SearchIndexDummyTest extends SearchIndexContract(MemoryAdapter)
 final class SearchIndexPostgresTest extends SearchIndexContract(PostgresAdapter)

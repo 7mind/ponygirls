@@ -18,7 +18,9 @@ import ponygirls.retrieval.postgres.{CandidateSql,PostgresCandidatePolicy}
   *    generation's revision, and the session's tags, which are that metadata's tags and the tags of the generation's
   *    pieces. Nothing else contributes a hit, a count, a facet value, a tag, or a place in a candidate window or under a
   *    limit: not another reader's session, not a head newer than the publication or its metadata, not a generation that
-  *    was replaced or is still staged. The corpus of a reader that is not an enabled user is empty.
+  *    was replaced or is still staged. The pieces-index implementation also excludes a publication recorded as not
+  *    indexable, from hits, facets and tags alike. Its next indexable publication is eligible again. The corpus of a
+  *    reader that is not an enabled user is empty.
   *  - '''Filters.''' A [[chronicle.api.SearchFilter]] narrows the corpus before ranking, counting and limits, as
   *    authorization does: `project` and `gitBranch` are the metadata's values, exactly; `after` and `before` bound its
   *    `startedAt`, both inclusively, and a session without one passes neither; each of `tags` is one of the session's
@@ -91,7 +93,9 @@ trait SearchIndex {
     *    to any query and one score in a semantic leg, among which the order of exact ties decides
     *    ([[SearchPolicy.tieBreak]]); pieces of one text of two owners have each owner's own vector. ''Nearest'' is
     *    then by the cosine distance between that stored vector, of 2-byte floats, and the query's vector as the store
-    *    converts it once: scaled to unit length and rounded to the stored type. `total` is the count of distinct
+    *    converts it once: scaled to unit length and rounded to the stored type. The pieces-index implementation
+    *    compares the components stored with the publication's version at its switch, not a live lookup of its text's
+    *    vector. Its exact ties are ordered by source key, ordinal and chunk id. `total` is the count of distinct
     *    sessions in the window, not of
     *    the corpus (`CandidateWindow`, `rankingLimit` the window's bound in pieces, [[SearchPolicy.rankingLimit]]); an
     *    `offset` at or above that bound is `invalid`. A semantic leg is complete or the read fails: when the corpus
@@ -99,7 +103,7 @@ trait SearchIndex {
     *    with a piece in the configured space is found and counted; a backend that cannot give a leg its nearest pieces
     *    fails `unavailable` and returns no partial window. A backend whose leg is ''exact'' (it compares every piece
     *    of the filtered corpus with the vector: the in-memory index, a store without a vector index) is complete by
-    *    construction and never fails so. These modes also fail `unauthorized` for a reader that is not
+    *    construction when answered; a missed deadline can still refuse the whole read. These modes also fail `unauthorized` for a reader that is not
     *    an enabled user, and, under a scope as without one, for two states of the sessions that the reader may read
     *    and whose owner's indexing is on, published or not: `unavailable` while one of them is published under a
     *    profile that is not registered, or has an owner without a target of a registered profile; and otherwise
@@ -118,6 +122,8 @@ trait SearchIndex {
     *    The view is selected as a session read selects a view it is given: what that read refuses of it fails the
     *    search that would return the hit (`indexed-view-retired` for a generation that an explicit rebuild retired,
     *    `unavailable` for one that is not in the current passage format), and a page without that hit is answered.
+    *    In the pieces index, Chronicle's current publication, its installed pin and the hit's chunk at its slot must
+    *    agree in the same snapshot; a disagreement fails the entire read as `projection`.
     *  - '''Order.''' Hits are ordered by score descending, hits of equal score by session id ascending (as unsigned
     *    bytes, the order of the ids' texts): [[SearchPolicy.hitOrder]]. Among pieces of one session with the best score
     *    the one of the lowest ordinal represents it. The page is the `limit` hits from the `offset`-th of that order

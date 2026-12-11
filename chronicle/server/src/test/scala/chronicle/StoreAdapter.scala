@@ -403,6 +403,11 @@ enum StorePart {
   * for each case, whatever ran before it. The two seeded entries plant rows that no port writes (jobs in a given state,
   * revisions without content, collector reports) for the suites of the indexes that read them. */
 trait StoreAdapter {
+  def searchIndex(store: ContractStore): SearchIndex = store.search
+  /** The new pieces reader has no index detachment at purge until the purge unit lands. */
+  def detachesSearchIndexOnPurge: Boolean = true
+  /** The memory pieces reader cannot open a new joined unit inside its callback. */
+  def refusesNestedSearchWrite: Boolean = false
   /** The scaled write capacities used by the bounded owner-operation contract. Unbounded stores have no such leg. */
   def ownerOperationBound: Option[OwnerOperationBound] = None
   /** The parts of the archive this backend has: all of them, unless the backend says otherwise. */
@@ -477,7 +482,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   /** The same with the spaces of the archive in `form`. */
   def this(config: Config,form: SpaceForm) = this(config,new StoreClock(MemoryStore.start),form)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
-  private val storage=new MemoryStorage(value,config,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
+  private[chronicle] val storage=new MemoryStorage(value,config,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
   def collectors: CollectorProgressStore = storage.collectors
   def archive: SessionArchive & SessionReads = storage.archive
   def opened(): SessionArchive = storage.archive
