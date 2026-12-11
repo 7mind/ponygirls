@@ -5,8 +5,9 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.{IngestReceipt,IngestRequest,UploadPhase}
 import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
-import java.util.UUID
+import java.util.{Base64,UUID}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
@@ -131,6 +132,27 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assert(f.pins(later)._1.nonEmpty)
   }}
 
+  test("a missing current revision projection stays unrepresentable across runs") { fixture { f =>
+    List("nectarine","mulberry").foreach(f.ingest("a",_))
+    val List(missing,later)=f.ids(): @unchecked
+    f.drop(missing); f.drop(later)
+    val stored=f.db.transaction(c => Sql.one(c,"DELETE FROM ch_revision_info WHERE session_id=? RETURNING to_jsonb(ch_revision_info)::text",missing)(_.getString(1)).get)
+    try {
+      val before=f.lives(missing)
+      val first=f.run()
+      check(first,"unrepresentable" -> 1L,"installed" -> 1L)
+      assert(first.lines.exists(_.contains(missing.toString)))
+      val repaired=f.pins(later)._1
+      assert(repaired.nonEmpty)
+      val again=f.run()
+      check(again,"unrepresentable" -> 1L,"current" -> 1L)
+      assert(again.lines.exists(_.contains(missing.toString)))
+      assertEquals(f.lives(missing),before)
+      assertEquals(f.pins(missing)._1,None)
+      assertEquals(f.pins(later)._1,repaired)
+    } finally f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_revision_info SELECT * FROM jsonb_populate_record(NULL::ch_revision_info,?::jsonb)",stored))
+  }}
+
   test("rechecks an ingest that commits between observation and the repair unit") { fixture { f =>
     val original=snapshot("nectarine")
     val first=f.store.postgres.ingest("a",original)
@@ -227,6 +249,72 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assertEquals(uploads.status("a",upload.uploadId).phase,UploadPhase.Open)
   }}
 
+  test("purge cleanup's ingest mutex does not keep a serving request off the owner row") { fixture { f =>
+    val request=snapshot("nectarine")
+    val row=f.store.postgres.ingest("a",request)
+    f.drop(row.sessionId)
+    val purged=new CountDownLatch(1); val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+    val key=f.store.postgres.sourceKey(request)
+    val (_,cleanup)=UploadHooks.started("fill-purged-source-mutex") {
+      Check(purged.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","purge did not commit")
+      f.db.transaction { c =>
+        Check(PostgresMaintenance.ingestLock(c,"a",key),"test","cleanup did not get the mutex")
+        held.countDown()
+        release.await()
+      }
+    }
+    val (_,fillAndAccount)=UploadHooks.started("fill-beside-cleanup") {
+      var ownerRequested=false
+      val result=f.run(after=id => {
+        if(purged.getCount!=0) {
+          f.purge("a",id)
+          purged.countDown()
+          Check(held.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","cleanup did not take the mutex")
+        } else {
+          ownerRequested=f.store.accounts.write(_.taken("a").nonEmpty)
+        }
+      },retries=1)
+      (result,ownerRequested)
+    }
+    val (result,ownerRequested)=try UploadHooks.outcome(fillAndAccount) finally {
+      purged.countDown(); release.countDown()
+      UploadHooks.outcome(cleanup); UploadHooks.outcome(fillAndAccount)
+    }
+    assert(ownerRequested)
+    check(result,"deferred" -> 1L)
+    check(f.run(),"current" -> 1L)
+    assertEquals(f.pins(row.sessionId),(None,None))
+  }}
+
+  test("a held index rule row times out each attempt before the holder lets go") { fixture { f =>
+    val row=f.ingest("a","nectarine")
+    f.drop(row.sessionId)
+    val namespace=Base64.getUrlEncoder.withoutPadding.encodeToString(SessionProjection.headsNamespace.getBytes(UTF_8))
+    val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+    val (_,holder)=UploadHooks.started("fill-rule-lock") {
+      f.db.transaction { c =>
+        Check(Sql.one(c,"SELECT 1 FROM pony_retrieval_lex_rules WHERE namespace=? FOR UPDATE",namespace)(_ => true).contains(true),
+          "test","head namespace rule was not found")
+        held.countDown()
+        release.await()
+      }
+    }
+    val (result,retried)=try {
+      assert(held.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS))
+      val (_,fill)=UploadHooks.started("fill-beside-rule-lock") {
+        var attempts=List.empty[UUID]
+        val result=f.run(after=id => attempts=id::attempts,retries=1)
+        (result,attempts)
+      }
+      try UploadHooks.outcome(fill) finally { release.countDown(); UploadHooks.outcome(fill) }
+    } finally { release.countDown(); UploadHooks.outcome(holder) }
+    assertEquals(retried,List(row.sessionId,row.sessionId))
+    check(result,"deferred" -> 1L)
+    assertEquals(f.pins(row.sessionId)._1,None)
+    check(f.run(),"installed" -> 1L)
+    assert(f.pins(row.sessionId)._1.nonEmpty)
+  }}
+
   test("two overlapping walks install each head just once") { fixture { f =>
     val sessions=List("nectarine","mulberry","raspberry").map(f.ingest("a",_).sessionId)
     sessions.foreach(f.drop)
@@ -234,8 +322,10 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     val (a,b)=(for {
       arrivals <- Ref.of[IO,Int](0)
       ready <- Deferred[IO,Unit]
+      committed <- Deferred[IO,Unit]
       gate=(id: UUID) => if(id==first) arrivals.updateAndGet(_+1).flatMap(n => if(n==2) ready.complete(()).void else ready.get) else IO.unit
-      results <- (f.fill(gate,0),f.fill(gate,0)).parTupled.timeout(UploadHooks.patience.toNanos.nanos)
+      // Both walks observe the gaps. Order the repairs so the second walk can recheck without a busy refusal.
+      results <- (f.fill(gate,0) <* committed.complete(()),f.fill(id => gate(id) *> committed.get,0)).parTupled.timeout(UploadHooks.patience.toNanos.nanos)
     } yield results).unsafeRunSync()
     assert(a.complete && b.complete)
     assertEquals(a.values("installed")+b.values("installed"),sessions.size.toLong)
@@ -261,20 +351,30 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     } finally f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",removed))
   }}
 
-  test("refuses a missing intermediate migration even though the latest is present") { fixture { f =>
-    val row=f.ingest("a","nectarine")
-    f.drop(row.sessionId)
-    val before=f.indexRows()
-    val claimOrderMigration=33
-    assertEquals(f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",claimOrderMigration)),1)
-    try {
-      val (exit,_,err)=command(IdentityCases.json(f.config,IdentityCases.declared(f.config)))
-      assertNotEquals(exit,0)
-      assert(err.exists(line => line.contains("search-fill") && line.contains("migration-required")),err.mkString("\n"))
-      assertEquals(f.indexRows(),before)
-      assertEquals(f.pins(row.sessionId)._1,None)
-    } finally f.db.transaction(c => Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",claimOrderMigration))
-  }}
+  test("refuses each missing migration marker of a freshly started store before writing") {
+    PostgresAdapter.required()
+    val config=Fixtures.config()
+    val catalog=IndexProfileCatalog.current(config)
+    Fixtures.ownSchema(config,catalog) { (_,db) =>
+      db.initialize()
+      val f=new SearchFillFixture.Fixture(new PostgresStore(config,catalog,db))
+      val row=f.ingest("a","nectarine")
+      f.drop(row.sessionId)
+      val before=f.indexRows()
+      val markers=db.transaction(c => Sql.rows(c,"SELECT version FROM ch_schema_migrations ORDER BY version")(_.getInt(1)))
+      assert(markers.nonEmpty)
+      println(s"SEARCH FILL: checking ${markers.size} startup markers")
+      markers.foreach { version =>
+        assertEquals(db.transaction(c => Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",version)),1)
+        try {
+          assertEquals(intercept[DomainError](f.run()).code,"migration-required",s"missing marker $version")
+          assertEquals(f.indexRows(),before)
+          assertEquals(f.pins(row.sessionId)._1,None)
+        } finally db.transaction(c => Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",version))
+      }
+      check(f.run(),"installed" -> 1L)
+    }
+  }
 
   test("uses the saved adoption when identity is unavailable and never requests embeddings") { fixture { f =>
     val row=f.ingest("a","nectarine")

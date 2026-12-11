@@ -280,11 +280,11 @@ The walk pages by `ch_sources.id`. A read-only snapshot compares the current rev
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
 ingest advisory lock, open upload row if any, owner target (`FOR SHARE`), shared indexing preference, and source
-row (`FOR NO KEY UPDATE`) in ingest order. It does not wait on row or preference locks: it rolls back before
-pausing, so a rebuild cannot make the fill hold an upload behind the rebuild's target or source lock. It reads
-the state again at Read Committed before using the index's incarnation and CAS, taking retrieval guards last,
-pieces before heads if detaching. Upload completion takes the
-same locks; purge takes upload and source before either guard and never takes the ingest lock. Publication,
+row (`FOR NO KEY UPDATE`) in ingest order. The fill never waits for a Chronicle lock while holding a lock, and
+waits at most `IndexLockTimeout` (100 ms) per lock inside the shared index writer; a busy attempt rolls back
+before pausing. It reads the state again at Read Committed before using the index's incarnation and CAS, taking
+retrieval guards last, pieces before heads if detaching. Upload completion takes the same locks; purge takes
+upload and source before either guard and never takes the ingest lock. Publication,
 rebuild and mass retry take target/preference before source and job locks; the fill needs no job row. The relation
 prelude fences startup's DDL before the fill holds a row lock; the fill never waits for the start lock, and start's
 admission reconciliation does not take source guards. There is no reverse lock edge. A concurrent ingest behind

@@ -4,12 +4,14 @@ import cats.effect.{IO,Ref}
 import cats.syntax.all.*
 import chronicle.api.{Completion,ContentView,Metadata,SessionInfo,SourceIdentity}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.sql.{Connection,ResultSet}
+import java.sql.{Connection,ResultSet,SQLException}
 import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.util.{Base64,UUID}
 import ponygirls.auth.{IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.{Adoption,RetrievalError,RetrievalReads,UnavailableReason}
+import ponygirls.runtime.ServerTimeout
+import ponygirls.storage.{StorageFailure as IndexFailure,StorageFailureClass as IndexFailureClass}
 import scala.concurrent.duration.*
 
 /** A bounded keyset walk; only discrepancies leave its read-only snapshots and enter an ingest unit. */
@@ -73,9 +75,9 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
   }
 
   private def reconcile(row: Source,left: Int): IO[Outcome] = beforeWrite(row.id) *> IO.blocking(write(row)).handleErrorWith {
-    case busy if StorageFailure.classOf(busy).exists(c => c==StorageFailureClass.ConflictWithWriter || c==StorageFailureClass.LockTimeout) =>
+    case error if busy(error) =>
       if(left==0) IO.pure(Deferred) else IO.sleep(retryPause) *> IO.defer(reconcile(row,left-1))
-    case _: ProjectionRefused => IO.pure(Unrepresentable)
+    case refused: ProjectionRefused if refused.getSuppressed.isEmpty => IO.pure(Unrepresentable)
     case error => IO.raiseError(error)
   }
 
@@ -85,15 +87,16 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
     Sql.exec(c,"LOCK TABLE ch_revision_info, ponygirls_indexing_preferences IN ACCESS SHARE MODE NOWAIT")
     Sql.exec(c,"LOCK TABLE ch_users, ch_uploads, ch_owner_targets, ch_sources IN ROW SHARE MODE NOWAIT")
     Check(Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? FOR SHARE NOWAIT",walked.owner)(_ => true).nonEmpty,"internal","missing source owner")
-    Sql.lock(c,s"ingest:${walked.owner}:${walked.key}")
+    if(!PostgresMaintenance.ingestLock(c,walked.owner,walked.key)) throw new Busy
     Sql.one(c,"SELECT 1 FROM ch_uploads WHERE owner=? AND source_key=? AND phase='Open' FOR UPDATE NOWAIT",walked.owner,walked.key)(_ => ())
     // A rebuild can hold the target and source over its entire cohort. Yield rather than block the ingest mutex.
     Check(Sql.one(c,"SELECT 1 FROM ch_owner_targets WHERE owner=? FOR SHARE NOWAIT",walked.owner)(_ => true).nonEmpty,"internal","missing owner target profile")
     if(!IndexingPreferenceSql.tryLockRead(c,IndexingService.Chronicle,List(IndexingPreferenceSql.ownerKey(walked.owner))))
-      throw ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.ConflictWithWriter,None)
+      throw new Busy
     val row=Sql.one(c,s"SELECT $SourceColumns FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",walked.id)(source)
       .getOrElse(throw DomainError("internal","missing walked source"))
     Check(row.owner==walked.owner && row.key==walked.key,"internal","source identity changed")
+    Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Lock),IndexLockTimeout.toMillis)
     val id=row.id.toString
     if(row.tombstone) {
       val detachedPieces=PiecesPurge.detach(pieces,id)
@@ -114,8 +117,8 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
     }
   }
 
-  private def projection(c: Connection,row: Source): ponygirls.retrieval.SourceProjection =
-    Sql.one(c,"SELECT metadata,source,completion,redacted,last_timestamp FROM ch_revision_info WHERE session_id=? AND revision=?",row.id,row.revision) { r =>
+  private def projection(c: Connection,row: Source): ponygirls.retrieval.SourceProjection = {
+    val projected=Sql.rows(c,"SELECT metadata,source,completion,redacted,last_timestamp FROM ch_revision_info WHERE session_id=? AND revision=? LIMIT 2",row.id,row.revision) { r =>
       try {
         val info=SessionInfo(ContentView(row.revision,None),row.id,row.owner,row.revision,None,
           Wire.decode(Metadata.codecJson,Sql.json(r,"metadata")),Wire.decode(SourceIdentity.codecJson,Sql.json(r,"source")),
@@ -125,17 +128,23 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
         case bad: DomainError if bad.code=="invalid" || bad.code=="projection" => throw new ProjectionRefused(bad)
         case bad: DateTimeParseException => throw new ProjectionRefused(bad)
       }
-    }.getOrElse(throw DomainError("projection","missing stored head projection"))
+    }
+    projected match {
+      case head::Nil => head
+      case _ => throw new ProjectionRefused(DomainError("projection","expected one stored head projection"))
+    }
+  }
 }
 
 private[chronicle] object SearchFill {
   val Retries = 4
   val RetryPause = 100.millis
+  private val IndexLockTimeout = 100.millis
   private val PageSize = 128
   private val ProgressEvery = 1000
   private val ChronicleVersion = 47
-  // Only versions that current startup records, including the later phases (17, 36 and 42).
-  private val RequiredChronicle = Set(2,3,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to ChronicleVersion)
+  // Includes marker 6 from ArchiveProjection.backfill and marker 36 from PostgresLifecycle.wordLists.
+  private val RequiredChronicle = Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to ChronicleVersion)
   private val RetrievalVersions = (1 to 10).toSet
   private val MissingSchemaState = Set("42P01","42703")
   private val startFirst = "start the server or run migrate under this configuration first"
@@ -152,6 +161,17 @@ private[chronicle] object SearchFill {
     else !heads.manifestHead(id).exists(_.pin.version==row.version)
   }
 
+  private final class Busy extends RuntimeException
+  private def busy(error: Throwable): Boolean = error.getSuppressed.isEmpty && (error match {
+    case _: Busy => true
+    // NOWAIT and the index writer's namespace rule lock both reach the JDBC boundary as 55P03.
+    case failure: StorageFailure => failure.failureClass==StorageFailureClass.LockTimeout
+    // Inside its savepoint the writer groups 55P03 with deadlocks and serialization failures. Retry only the former.
+    case IndexFailure(IndexFailureClass.ConflictWithWriter,None) => true
+    case IndexFailure(IndexFailureClass.ConflictWithWriter,Some(sql: SQLException)) =>
+      sql.getSuppressed.isEmpty && PostgresFailures.lockTimeout(sql)
+    case _ => false
+  })
   private final class ProjectionRefused(cause: Throwable) extends RuntimeException(cause)
   private enum Outcome { case Installed,Replaced,Current,Detached,Unrepresentable,Deferred }
   private final case class Report(installed: Long=0,replaced: Long=0,current: Long=0,detached: Long=0,unrepresentable: Long=0,deferred: Long=0) {
