@@ -1,7 +1,7 @@
 -- A receipt extends the exact terminal attempt, whose immutable binding is left intact.
 DO $$
 BEGIN
-IF NOT EXISTS (SELECT 1 FROM ch_schema_migrations WHERE version=46) THEN
+IF NOT EXISTS (SELECT 1 FROM ch_schema_migrations WHERE version=61) THEN
 ALTER TABLE ch_pieces_preparation
   ADD COLUMN installed_pin text,
   ADD COLUMN detached_epoch bigint,
@@ -21,4 +21,4 @@ ALTER TABLE ch_pieces_preparation
 END IF;
 END;
 $$;
-INSERT INTO ch_schema_migrations VALUES(46) ON CONFLICT DO NOTHING;
+INSERT INTO ch_schema_migrations VALUES(61) ON CONFLICT DO NOTHING;

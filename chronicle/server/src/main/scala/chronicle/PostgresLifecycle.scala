@@ -457,9 +457,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // The old search columns (word-search specification R24): the index ch_search_fts goes, both document columns are nullable.
     migrate(c,"043_old_search_columns.sql")
     migrate(c,"044_text_vectors.sql")
-    migrate(c,"045_pieces_preparation.sql")
-    migrate(c,"046_pieces_switch.sql")
-    migrate(c,"047_pieces_carry.sql")
+    // 045-059 are left to the embedding-models line of work (its branches use 045): the search index's journal is 060-063.
+    migrate(c,"060_pieces_preparation.sql")
+    migrate(c,"061_pieces_switch.sql")
+    migrate(c,"062_pieces_carry.sql")
     migrate(c,PostgresLifecycle.searchFillSchema._1)
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
@@ -568,9 +569,9 @@ object PostgresLifecycle {
   // The final registered migration and all markers a completed start leaves, including those from
   // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
   private[chronicle] val searchFillSchema = {
-    val latest="048_pieces_fill.sql"
+    val latest="063_pieces_fill.sql"
     val version=latest.takeWhile(_!='_').toInt
-    (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to version))
+    (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 44) ++ (60 to version))
   }
   /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
     * library refused, or whose account tables are of a schema this release does not know. The library refuses with
