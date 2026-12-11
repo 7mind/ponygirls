@@ -1432,13 +1432,10 @@ marked (below), so each of the two relations has a row for exactly the sessions 
 project has at most 256 characters, for which the first 257 characters of a row's project equal it exactly where the
 whole project does. A superseded row that is not marked yet is one more row of its project in the index: a search under
 that project reads it and finds no session that publishes it. **A wrong mark would cost answers**: a session whose
-published revision's row were marked has no row in either relation, under any filter. A facet list and a tag catalog
-under a filter then leave the session out, and so do a lexical search for many matches and a search by meaning that
-ranks the filter's sessions exactly, whose count leaves its pieces out too. A statement that tests a row's session
-itself reads no mark and still finds it: a lexical search within its number of matches, and the walk of the vector
-index under a filter that leaves more pieces than the exact bound. The same requests without a filter find it, as they
-read no mark. No statement of the server writes such a mark; the reading of the invariant (below) finds one and says
-what to do.
+published revision's row were marked has no row in either relation, under any filter. A statement that reads a relation
+then leaves the session out, a statement that tests a row's session by itself reads no mark and still finds it, and a
+request without a filter reads no mark at all. Which request takes which statement is said route by route with the
+reading of the invariant (below), which finds such a mark and says what to do. No statement of the server writes one.
 
 What this release adds is the column, the index, the marking and those two relations' use of them, with what they cost
 (below). Read on production on 2026-12-10 (read-only, counts and sizes; the embedding-models campaign's reading 109):
@@ -1472,18 +1469,27 @@ the rows that are not marked, by no key. Nothing of this section has been tried 
   It returns 0 in every state that the server reaches (each case of the unit's suite of the marks reads it when it
   ends). **When it is not 0** some row is marked that may not be. No statement of the server writes such a mark: it
   comes from a write by hand (of a source's `published`, of the flag) or from tables restored from different moments.
-  Where the row is the one of its session's published revision, the session is missing under every filter from the
-  facets, the tag catalog and the searches that read the two relations (above), while the same request without a
-  filter finds it: a session that is found without a filter and lost under one that it passes is the sign. Where the
-  row is of a later revision, or of a session without a publication, nothing is lost until that revision is published.
-  Unmark the rows that the reading counts, beside the serving release:
+  Where the row is the one of its session's published revision, the session has no row in either relation under any
+  filter (above), and what a request loses under a filter that the session passes depends on its statements. **Lost:**
+  in the facets and in the tag catalog, with a scope as without one; in a search by meaning without a scope, Semantic or
+  Hybrid, whose count finds the filter's pieces within the exact bound, so that the relation's sessions are ranked
+  exactly (the count reads the relation too and does not count the session's pieces); in a lexical search whose text
+  takes the statement for many matches. **Still found, by a statement that tests a row's session by itself and reads no
+  mark:** by the walk of the vector index, which a search by meaning without a scope takes above the exact bound (where
+  a walk comes back short and the leg is then ranked exactly, that statement reads the relation, which has no row of the
+  session); by the ranking by meaning of a scope's sessions; by a lexical search within its number of matches; and in
+  Hybrid by the vector leg in either of these two ways, beside a word leg that read the relation and lost the session,
+  since the candidates are the two legs' union. **So a search's result neither shows nor excludes the state.** The sign
+  is in the facets: a session that they count without a filter and not under a filter that it passes. The proof is the
+  reading above. Where the row is of a later revision, or of a session without a publication, nothing is lost until that
+  revision is published. Unmark the rows that the reading counts, beside the serving release:
 
   ```
   UPDATE ch_revision_info r SET superseded=false FROM ch_sources s LEFT JOIN ch_generations g ON g.id=s.published
    WHERE s.id=r.session_id AND r.superseded AND (g.id IS NULL OR r.revision>=g.revision);
   ```
 
-  It changes the counted rows and no other (a case holds that), the reading is 0 after it, the next search under a
+  It changes the counted rows and no other (a case holds that), the reading is 0 after it, the next read under a
   filter finds the sessions again, and the passes after it mark again whatever may be marked. Say what was found to
   whoever maintains the service: the state is one that no release was seen to reach.
 - **The index's first key, and why it is bounded.** The key is the first 257 characters of a row's project and not
