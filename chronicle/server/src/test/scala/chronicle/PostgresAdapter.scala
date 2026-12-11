@@ -25,6 +25,34 @@ object PostgresAdapter extends StoreAdapter {
   private[chronicle] def sweepBlocks(db: Database,pid: Int): Boolean = db.transaction(c =>
     Sql.one(c,"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))",pid)(_.getBoolean(1)).get)
 
+  private[chronicle] def hasPiecesPrune(db: Database,session: java.util.UUID): Boolean = db.transaction(c =>
+    Sql.one(c,"SELECT 1 FROM ch_pieces_prune WHERE session_id=? LIMIT 1",session)(_ => true).nonEmpty)
+
+  private[chronicle] def removePruneSchema(db: Database): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Sql.exec(c,"DROP TRIGGER ch_pieces_prune_notice ON ch_sources")
+    Sql.exec(c,"DROP FUNCTION ch_pieces_prune_notice()")
+    Sql.exec(c,"DROP INDEX ch_pieces_preparation_prunable")
+    Sql.exec(c,"DROP TABLE ch_pieces_prune,ch_pieces_prune_seed")
+    Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.searchFillSchema._2)
+    ()
+  }
+
+  private[chronicle] def seedRetainedPruneReceipts(db: Database,key: PiecesPreparationJournal.Key,count: Int): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.exec(c,"""WITH keys AS MATERIALIZED(SELECT gen_random_uuid() AS session,gen_random_uuid() AS generation FROM generate_series(1,?)),
+        template AS (SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND remaining_epoch IS NOT NULL),
+        sources AS (INSERT INTO ch_sources(id,owner,source_key,published,revision)
+          SELECT k.session,t.owner,k.session::text,k.generation,t.revision FROM keys k CROSS JOIN template t),
+        generations AS (INSERT INTO ch_generations(id,session_id,revision,profile)
+          SELECT k.generation,k.session,t.revision,t.profile FROM keys k CROSS JOIN template t)
+      INSERT INTO ch_pieces_preparation
+      SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(t)||jsonb_build_object('session_id',k.session,'candidate',k.generation))).*
+      FROM keys k CROSS JOIN template t""",count,key.session,key.candidate)==count,"internal","retained prune measurement receipts not seeded")
+    Sql.exec(c,"ANALYZE ch_pieces_preparation")
+    ()
+  }
+
   private[chronicle] def seedSweepReceipts(db: Database,receipt: PiecesPreparationJournal.Key,count: Int): Unit = db.transaction { c =>
     Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation
       SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(a)||jsonb_build_object('candidate',gen_random_uuid()))).*
@@ -120,6 +148,7 @@ object PostgresAdapter extends StoreAdapter {
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress,ch_model_minutes,ch_model_hours,ch_model_adoptions CASCADE")
+    Sql.exec(c,"TRUNCATE ch_pieces_prune,ch_pieces_prune_seed")
     // Manifest incarnations have no Chronicle FK. Leave the namespace bindings, but reset data in this owned fixture.
     Sql.exec(c,"""TRUNCATE pony_retrieval_mf_lives,pony_retrieval_mf_versions,pony_retrieval_mf_stages,pony_retrieval_mf_parts,
       pony_retrieval_mf_verified,pony_retrieval_mf_descriptions,pony_retrieval_mf_pair_pages,pony_retrieval_mf_pairs,

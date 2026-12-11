@@ -462,7 +462,12 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"061_pieces_switch.sql")
     migrate(c,"062_pieces_carry.sql")
     migrate(c,PostgresLifecycle.piecesFillMigration)
-    migrate(c,PostgresLifecycle.searchFillSchema._1)
+    migrate(c,PostgresLifecycle.piecesSweepMigration)
+    val (pruneMigration,pruneVersion,_)=PostgresLifecycle.searchFillSchema
+    if(Sql.one(c,"SELECT 1 FROM ch_schema_migrations WHERE version=?",pruneVersion)(_ => true).isEmpty) {
+      migrate(c,pruneMigration)
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",pruneVersion)
+    }
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
@@ -568,10 +573,11 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
 }
 object PostgresLifecycle {
   private val piecesFillMigration="063_pieces_fill.sql"
+  private val piecesSweepMigration="064_pieces_sweep.sql"
   // The final registered migration and all markers a completed start leaves, including those from
   // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
   private[chronicle] val searchFillSchema = {
-    val latest="064_pieces_sweep.sql"
+    val latest="065_pieces_prune.sql"
     val version=latest.takeWhile(_!='_').toInt
     (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 44) ++ (60 to version))
   }

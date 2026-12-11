@@ -3137,17 +3137,23 @@ checkpoint: the pending switch must be able to report the race, and an omission 
 does not retire a dead worker's attempt: its job must be reclaimed or otherwise lose authority. A newer ingest
 or a change to head metadata is not enough. An interrupted fill of a still-published generation can still resume.
 
-Each pass examines up to 32 open rows in key order and wraps at the end. It tries Chronicle's publication permit
-and locks without waiting. Each retirement commits the journal change with abandonment of the stage or draft through the index port.
-Detached work is already queued for collection, so no abandonment call is made for it. Collection still runs if
-retirement fails. The `pieces sweep:` line reports examined, retired, removed and busy counts if work was done or
-passed over; a port refusal logs the session ID, never its content.
+Each pass first examines up to 32 prune notices, then up to 32 open rows, in key order with wrap at the end.
+A pointer switch or tombstone queues a notice in its own commit; PostgreSQL upgrades also seed past changes in
+bounded, resumable pages. Under the source guard a notice prunes one installed or omission receipt, or one
+tokenless retired ordinal, of a superseded publication or a tombstoned source. It changes no index data. A later
+retirement that leaves such a marker queues it again, including if a fill checkpoint committed after the notice
+was acknowledged. The current publication's receipts stay, including when indexing is held or its pin has changed.
 
-Only open attempts count against the 16-place history limit. The sweep retains the latest request ordinal and one
-inert replacement token per version staged in the live incarnation, including after index collection: a retry of
-the same content needs that token. Installed and omission receipts (including superseded publications) and inert
-anchors whose life later detaches are left for later journal pruning. Empty live incarnations stay open for the
-next preparation.
+The sweep tries Chronicle's publication permit and locks without waiting. Each open retirement commits the journal
+change with abandonment of the stage or draft through the index port. Detached work is already queued for collection,
+so no abandonment call is made for it. Collection still runs if either sweep phase fails. The `pieces sweep:` line
+reports pruning separately from open retirement and busy work; a port refusal logs the session ID, never its content.
+
+Only open attempts count against the 16-place history limit. The sweep retains the working candidate's latest
+request ordinal and one inert replacement token per version staged in the live incarnation, including after index
+collection: a retry of the same content needs that token. Inert stage anchors (including those whose life later
+detaches) and ordinal markers of never-published, non-purged candidates still await pruning. Empty live incarnations
+stay open for the next preparation.
 
 ### Shared-index collection
 

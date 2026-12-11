@@ -601,6 +601,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val (security,indexing,profiles,registered,ready)=(securityEpoch,indexingEpoch,catalog,registry,started)
     val policy=indexingPolicy
     val verifyIds=searchVerifyIds
+    val pruneNotices=piecesPruneNotices
     val headers=sources.iterator.map((key,head) => key -> head.copy()).toList
     val cohorts=rebuilds.iterator.map((key,row) => key -> row.copy(completed=mutable.Set.from(row.completed),retirement=mutable.Set.from(row.retirement))).toList
     val attempts=jobs.valuesIterator.collect { case j if j.claim.attempt.isInstanceOf[MemoryAttempt] => attemptOf(j.claim).kept() }.toList
@@ -608,6 +609,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       () => { securityEpoch=security; indexingEpoch=indexing; catalog=profiles; registry=registered; started=ready; indexingPolicy=policy },
       () => { sources.clear(); sources++=headers; rebuilds.clear(); rebuilds++=cohorts; attempts.foreach(_()) },
       () => searchVerifyIds=verifyIds,
+      () => piecesPruneNotices=pruneNotices,
       keepJobs(),map(users),map(targets),map(indexingChoices),owned.kept(),keepAdditionalSharing(),
       map(receipts),map(collectorReports),map(revisions),map(revisionIdentities),map(rawRevisions),map(waiting),map(failedStages),keepAnnotation(),
       map(published),map(generations),contents(retired),contents(retirementQueue),contents(removed),map(purgedContent),
@@ -638,6 +640,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val ((owner,key),source)=sources.find(_._2.id==id).getOrElse(throw new NoSuchElementException("no such source"))
     // First the source's live upload, as the owner's purge does (Auth, Operation.Purge): it ends Aborted, `purged`.
     memoryUploads.purged(owner,key)
+    if(!removed(id)) piecesPruneNotices+=PiecesSweep.PruneKey(id,None)
     if(removed.add(id)) secured()
     published.remove(id); source.indexed=None
     source.request=source.request.copy(messages=Nil,files=Nil)
@@ -1149,6 +1152,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       if(!valid(c)) false else if(published.get(c.sessionId).exists(_._1.revision>c.revision)) { supersede(jobs(c.jobId)); false } else {
         val h=head(c.owner,c.sessionId); h.indexed=Some(c.revision)
         val view=ContentView(c.revision,Some(generation))
+        published.get(h.id).flatMap(_._1.generationId).filter(_!=generation).foreach { previous =>
+          piecesPruneNotices+=PiecesSweep.PruneKey(h.id,Some(previous))
+        }
         published(h.id)=(view,c.snapshot,c.profile)
         generations(generation)=Publication(c.sessionId,view,Some(format),chunks,problems)
         val captures=rebuilds.iterator.collect { case ((owner,_),value) if owner==c.owner && value.epoch==c.targetEpoch && value.members.exists(member => member.jobId==c.jobId && member.runId==c.runId && member.revision==c.revision) => value }.toList
@@ -1598,6 +1604,37 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       units.requireCommitted()
       Some(work)
     } finally lock.unlock()
+  }
+
+  private var piecesPruneNotices=scala.collection.immutable.TreeSet.empty[PiecesSweep.PruneKey]
+  private[memory] def seekPiecesPrunes(after: Option[PiecesSweep.PruneKey],through: Option[PiecesSweep.PruneKey],
+    limit: Int): Vector[PiecesSweep.PruneKey] = {
+    val order=summon[Ordering[PiecesSweep.PruneKey]]
+    after.fold(piecesPruneNotices.iterator)(key => piecesPruneNotices.iteratorFrom(key).dropWhile(_==key))
+      .takeWhile(key => through.forall(order.gteq(_,key))).take(limit).toVector
+  }
+  private[memory] def canPrunePieces(key: PiecesSweep.PruneKey): Boolean = piecesPruneNotices(key) && {
+    removed(key.session) || key.candidate.exists { old =>
+      // Only a switched staging enters generations. A later stage always gets a fresh id.
+      generations.get(old).exists(_.sessionId==key.session) && !published.get(key.session).exists(_._1.generationId.contains(old))
+    }
+  }
+  private[memory] def acknowledgePiecesPrune(key: PiecesSweep.PruneKey): Unit = { piecesPruneNotices-=key }
+  private[memory] def withPruneNoticeUndo[A](work: => A): A = {
+    val before=piecesPruneNotices
+    var committed=false
+    try {
+      val answer=work
+      committed=true
+      answer
+    } finally if(!committed) piecesPruneNotices=before
+  }
+  private[memory] def retiredPiecesMarker(a: PiecesPreparationJournal.Attempt): Unit = {
+    val key=a.key
+    if(removed(key.session)) piecesPruneNotices+=PiecesSweep.PruneKey(key.session,None)
+    else if(!published.get(key.session).exists(_._1.generationId.contains(key.candidate)) &&
+      (a.binding.origin==PiecesPreparationJournal.Origin.PublishedFill || generations.get(key.candidate).exists(_.sessionId==key.session)))
+      piecesPruneNotices+=PiecesSweep.PruneKey(key.session,Some(key.candidate))
   }
 
   private[memory] def continuesPiecesAttempt(a: PiecesPreparationJournal.Attempt): Boolean = {

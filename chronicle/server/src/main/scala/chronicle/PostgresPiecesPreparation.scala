@@ -7,7 +7,7 @@ import ponygirls.retrieval.*
 private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends PiecesPreparationJournal.Journal {
   import PiecesPreparationJournal.*
   import PostgresPiecesPreparation.{Open,origin}
-  import PiecesSweep.{Position,Selected}
+  import PiecesSweep.{Position,PruneKey,PruneResult,Selected}
 
   private def state(value: String): State = value match {
     case "preparing" => State.Preparing
@@ -78,6 +78,23 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
     Sql.rows(c,s"""SELECT session_id,candidate,attempt,binding_kind,job_id,run_id,fence,staged_identity
       FROM ch_pieces_preparation WHERE $Open $lower $upper ORDER BY session_id,candidate,attempt LIMIT ?""",
       (a++b:+limit)*)(r => Selected(Position(Key(r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID])),r.getInt(3)),origin(r))).toVector
+  }
+
+  def prune(key: PruneKey): PruneResult = {
+    val membership=if(key.candidate.isDefined) "session_id=? AND candidate=?" else "session_id=?"
+    val ids=List(key.session)++key.candidate
+    val row=Sql.one(c,s"""SELECT candidate,attempt FROM ch_pieces_preparation WHERE $membership AND ${PostgresPiecesPreparation.Prunable}
+      ORDER BY candidate,attempt LIMIT 1 FOR UPDATE NOWAIT""",ids*)(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
+    row match {
+      case Some((candidate,number)) =>
+        Check(Sql.exec(c,"DELETE FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=?",
+          key.session,candidate,number)==1,"internal","pruned pieces checkpoint disappeared")
+        PruneResult.Removed
+      case None =>
+        if(Sql.one(c,s"SELECT 1 FROM ch_pieces_preparation WHERE $membership AND $Open LIMIT 1",ids*)(_ => true).nonEmpty)
+          PruneResult.Deferred
+        else PruneResult.Unchanged
+    }
   }
 
   def lockOpen(p: Position): Option[Attempt] = Sql.one(c,s"""SELECT * FROM ch_pieces_preparation
@@ -171,6 +188,7 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
 private[chronicle] object PostgresPiecesPreparation {
   import PiecesPreparationJournal.Origin
   private val Open="installed_pin IS NULL AND remaining_epoch IS NULL AND state<>'abandoned'"
+  private val Prunable="(installed_pin IS NOT NULL OR remaining_epoch IS NOT NULL OR (state='abandoned' AND stage_token IS NULL AND description_request IS NULL))"
   private def origin(r: ResultSet): Origin = r.getString("binding_kind") match {
       case "claimed" => Origin.Claimed(r.getObject("job_id",classOf[UUID]),r.getObject("run_id",classOf[UUID]),r.getLong("fence"),r.getString("staged_identity"))
       case "published-fill" => Origin.PublishedFill
