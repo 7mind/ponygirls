@@ -287,6 +287,46 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     assert(!index.visible(query(RetrievalMode.Lexical),"mine"))
   }
 
+  /** Writes admission facts in several units: one unit of some thousand single-fact writes is longer than a unit may
+    * last on a store that bounds a unit's duration. */
+  private def plantFacts(index: IndexUnderTest,accounts: Set[String],edges: Set[AdmissionEdge]): Unit = {
+    accounts.grouped(256).foreach(part => index.unit(u => part.foreach(u.setAdmissionEnabled(_,true))))
+    edges.grouped(256).foreach(part => index.unit(u => part.foreach(e => u.setAdmissionMembership(e.account,e.group,true))))
+  }
+
+  /** [[readFacts]] through several reading units of at most 256 pages each. No writer runs between them, which is what
+    * T2 asks of a caller that has no single snapshot; a store may bound how long one unit lasts. */
+  private def readFactsAcross[A](index: IndexUnderTest,expected: Set[A],limit: Int)(
+    pick: RetrievalReads => (Option[A],Int) => AdmissionPage[A]): Vector[A] = {
+    val out=Vector.newBuilder[A]
+    var seen=Set.empty[A]
+    var after=Option.empty[A]
+    var more=true
+    while(more) index.read { u =>
+      val read=pick(u)
+      var pages=0
+      while(more && pages<256) {
+        val page=read(after,limit)
+        assert(page.rows.size<=limit)
+        page.rows.foreach { row =>
+          assert(expected(row) && !seen(row),"unexpected or repeated admission fact")
+          seen+=row
+          out+=row
+        }
+        if(page.next.nonEmpty) {
+          assert(page.rows.nonEmpty)
+          assertEquals(page.next,page.rows.lastOption)
+          assert(seen.size<expected.size,"continuation with no more facts")
+        }
+        after=page.next
+        more=after.nonEmpty
+        pages+=1
+      }
+    }
+    assertEquals(seen,expected)
+    out.result()
+  }
+
   private def readFacts[A](expected: Set[A],limit: Int)(read: (Option[A],Int) => AdmissionPage[A]): Vector[A] = {
     val out=Vector.newBuilder[A]
     var seen=Set.empty[A]
@@ -344,20 +384,19 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       val index=fixture(None).index
       val max=AdmissionPage.MaxLimit
       val special=Set("a","ab","a:b","é","猫","a\u0000")
-      val accounts=(0 to 3*max).map(i => s"account-$i").toSet++special
+      // Every key is a cursor: some hundred facts are read a fact a page, two a page and all in one page. (A fact
+      // costs a request on a store without a bulk write and a page costs one everywhere, so the set that is read a
+      // fact a page is small; the page boundaries of the largest page have the larger set below.)
+      val accounts=(0 until 256).map(i => s"account-$i").toSet++special
       // Many groups of a single account exercise the raw group tie-breaker within one account hash.
       val edges=accounts.map(AdmissionEdge(_,"g"))++special.map(AdmissionEdge("a",_))
-      // The fixture's some six thousand single-fact writes go in several units: the subject is the seek, and one unit
-      // of them is longer than a unit may be on a store that bounds a unit's duration (ClickHouse: 60 s, a read a fact).
-      accounts.grouped(256).foreach(part => index.unit(u => part.foreach(u.setAdmissionEnabled(_,true))))
-      edges.grouped(256).foreach(part => index.unit(u => part.foreach(e => u.setAdmissionMembership(e.account,e.group,true))))
-      val (accountCursor,edgeCursor,tailAccounts,tailEdges)=index.read { u =>
-        val order=for(limit <- Vector(1,2,max)) yield (
-          readFacts(accounts,limit)(u.admissionAccounts),readFacts(edges,limit)(u.admissionMemberships))
-        assert(order.forall(_==order.head),"page size changes the adapter's order")
-        val (orderedAccounts,orderedEdges)=order.head
+      plantFacts(index,accounts,edges)
+      val order=for(limit <- Vector(1,2,max)) yield (
+        readFactsAcross(index,accounts,limit)(_.admissionAccounts),readFactsAcross(index,edges,limit)(_.admissionMemberships))
+      assert(order.forall(_==order.head),"page size changes the adapter's order")
+      val (orderedAccounts,orderedEdges)=order.head
+      val (accountCursor,edgeCursor,tailAccounts,tailEdges)=
         (orderedAccounts(1),orderedEdges(1),orderedAccounts.slice(2,4),orderedEdges.slice(2,4))
-      }
       index.unit { u =>
         u.setAdmissionEnabled(accountCursor,false)
         u.setAdmissionMembership(edgeCursor.account,edgeCursor.group,false)
@@ -366,6 +405,15 @@ private[retrieval] trait ScopeContract extends BackendSuite {
         assertEquals(u.admissionAccounts(Some(accountCursor),2),AdmissionPage(tailAccounts,tailAccounts.lastOption))
         assertEquals(u.admissionMemberships(Some(edgeCursor),2),AdmissionPage(tailEdges,tailEdges.lastOption))
       }
+      // More than two of the largest pages, read at that size and at one that does not divide them.
+      val more=(256 to 2*max).map(i => s"account-$i").toSet
+      plantFacts(index,more,more.map(AdmissionEdge(_,"g")))
+      val manyAccounts=accounts-accountCursor++more
+      val manyEdges=edges-edgeCursor++more.map(AdmissionEdge(_,"g"))
+      assert(manyAccounts.size>2*max && manyEdges.size>2*max)
+      val largeOrder=for(limit <- Vector(max,257)) yield (
+        readFactsAcross(index,manyAccounts,limit)(_.admissionAccounts),readFactsAcross(index,manyEdges,limit)(_.admissionMemberships))
+      assert(largeOrder.forall(_==largeOrder.head),"page size changes the adapter's order")
     }
 
     test("T2 admission readback: maximum-byte keys fit and continue from shorter pages") {
