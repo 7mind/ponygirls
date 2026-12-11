@@ -128,19 +128,19 @@ UPDATE pony_retrieval_mf_queue SET from_purge=true WHERE kind IN ('detach','deta
 ALTER TABLE pony_retrieval_mf_queue ALTER COLUMN origin_at DROP DEFAULT, ALTER COLUMN from_purge DROP DEFAULT;
 """
 
-  // Take the lock that the ALTER will need before the probe. An older transaction snapshot could miss a writer
-  // that committed before the lock was granted, so the probe must run at read committed.
+  // Constraint validation scans with a fresh snapshot even if the caller's repeatable-read snapshot predates
+  // the last writer. Keep writes locked out through validation and the rest of the migration.
+  private val NoExistingVectors = "pony_retrieval_mf_ann_no_existing_vectors"
   val annDdl = s"""
 LOCK TABLE pony_retrieval_mf_pieces IN ACCESS EXCLUSIVE MODE;
+ALTER TABLE pony_retrieval_mf_pieces ADD CONSTRAINT $NoExistingVectors CHECK (embedding IS NULL) NOT VALID;
 DO $$$$
 BEGIN
-  IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN
-    RAISE EXCEPTION 'Manifest ANN migration requires read committed isolation';
-  END IF;
-  IF EXISTS (SELECT 1 FROM pony_retrieval_mf_pieces WHERE embedding IS NOT NULL) THEN
-    RAISE EXCEPTION 'Manifest ANN migration requires no existing Manifest piece with a vector; no conversion performed.';
-  END IF;
+  ALTER TABLE pony_retrieval_mf_pieces VALIDATE CONSTRAINT $NoExistingVectors;
+EXCEPTION WHEN check_violation THEN
+  RAISE EXCEPTION 'Manifest ANN migration requires no existing Manifest piece with a vector; no conversion performed.';
 END $$$$;
+ALTER TABLE pony_retrieval_mf_pieces DROP CONSTRAINT $NoExistingVectors;
 CREATE TABLE ${ManifestAnn.Entries} (
   namespace text NOT NULL, id bigint GENERATED ALWAYS AS IDENTITY, profile text NOT NULL, space text NOT NULL,
   digest bytea NOT NULL, embedding vector NOT NULL,

@@ -26,7 +26,10 @@ final class ManifestAnnContract extends munit.FunSuite {
     val manifest=PostgresRetrieval.manifest("manifest",None,CandidatePolicy.candidatesPerLeg,None)
     val direct=new PostgresRetrieval("direct",Some(profile),CandidatePolicy.candidatesPerLeg,SemanticScan.Exact)
     val ns=key(manifest.namespace)
-    def work[A](f: Connection => A): A = tx { c =>
+    def work[A](f: Connection => A): A = transaction(Connection.TRANSACTION_READ_COMMITTED)(f)
+    def repeatable[A](f: Connection => A): A = transaction(Connection.TRANSACTION_REPEATABLE_READ)(f)
+    private def transaction[A](isolation: Int)(f: Connection => A): A = tx { c =>
+      c.setTransactionIsolation(isolation)
       exec(c,s"SET LOCAL search_path TO $schema,public")
       f(c)
     }
@@ -94,18 +97,20 @@ final class ManifestAnnContract extends munit.FunSuite {
     }
   }
 
-  test("a stale transaction snapshot is not allowed to check for existing vectors") {
+  test("a repeatable-read upgrade sees the vector committed after its snapshot and leaves the store unchanged") {
     legacy { store =>
-      store.work { c =>
-        exec(c,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        val prior=store.snapshot(c)
-        store.work(other => appendLegacyVector(store,other))
-        assertEquals(store.snapshot(c),prior)
-        val failure=intercept[SQLException](PostgresRetrieval.migrate(c))
-        assert(failure.getMessage.contains("requires read committed isolation"),failure.getMessage)
-        c.rollback()
+      var committed=Option.empty[SchemaSnapshot]
+      val error=intercept[SQLException] {
+        store.repeatable { c =>
+          val prior=store.snapshot(c)
+          store.work(other => appendLegacyVector(store,other))
+          committed=Some(store.work(store.snapshot))
+          assertEquals(store.snapshot(c),prior)
+          PostgresRetrieval.migrate(c)
+        }
       }
-      vectorRefusal(intercept[SQLException](store.migrate()))
+      vectorRefusal(error)
+      assertEquals(Some(store.work(store.snapshot)),committed)
     }
   }
 
@@ -139,7 +144,7 @@ final class ManifestAnnContract extends munit.FunSuite {
     }
   }
 
-  test("a Direct publication retains its rows and semantic results through the migration") {
+  test("a repeatable-read upgrade preserves a Direct publication's rows and semantic results") {
     legacy { store =>
       store.work { c =>
         store.direct.put(c,source(sourceId,piece.text,Set("reader")))
@@ -151,7 +156,10 @@ final class ManifestAnnContract extends munit.FunSuite {
       def read = store.work(c => store.direct.search(c,query(RetrievalMode.Semantic),Some(vector)))
       val before=data; val page=read; val prior=store.work(store.ledger)
       assertEquals(page.hits.map(_.id),List(sourceId))
-      store.migrate()
+      store.repeatable { c =>
+        assertEquals(store.ledger(c),prior)
+        PostgresRetrieval.migrate(c)
+      }
       assertApplied(store,prior)
       assertEquals(data,before)
       assertEquals(read,page)
