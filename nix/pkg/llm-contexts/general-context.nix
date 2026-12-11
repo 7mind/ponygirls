@@ -105,9 +105,15 @@
           '';
         }
         {
-          rule = "test-before-done";
+          rule = "verify-before-done";
           text = ''
-            - **Test before done**: Test your code before declaring it done.
+            - **Verify before done**: Before declaring a change done, observe that it does what was intended: run it, build it, render it, or read the result where it is used. Say which command you ran and what it showed. Verifying a change is not the same as adding a test: every change is verified; the next rule says which changes also get a test.
+          '';
+        }
+        {
+          rule = "tests-catch-mistakes";
+          text = ''
+            - **Tests catch mistakes, not edits**: Add a test when you can name a mistake that would make it fail: a broken rule (a condition, a derivation, the route of a value from where it is set to where it is used, a parser, an effect on an external system), two places that stopped agreeing, or a dependency that changed its behaviour. Do not add a test that repeats what the code states (a sentence, a default, a version, a hash, a list of names): it fails only when that value is edited on purpose, and then the test is edited to match. Text written for a model or a person is not tested by matching its wording. Give a test its own inputs, or take a value from its definition by name, so that a rewording or a new default leaves the test green; compare two cases that must differ rather than one output with a copy of it. When your own edit of a text or a value breaks a test that only repeats it, do not copy the new value into the test: make the test take the value from its definition or check the rule behind it, or remove the assertion, and name in your report every assertion you changed or removed and why. To check a test, break the rule and see it fail; then change a wording or a default and see it pass.
           '';
         }
         {
@@ -283,6 +289,7 @@
           rule = "success-criteria";
           text = ''
             - "Refactor X" → "Ensure tests pass before and after"
+            - "Reword a text, change a default or a name" → "Build or render it and read the result where it is used; add no test that repeats the new value"
 
           '';
         }

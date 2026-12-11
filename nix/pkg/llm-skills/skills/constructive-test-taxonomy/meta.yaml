@@ -1,8 +1,12 @@
 name: constructive-test-taxonomy
 description: >-
-  Multi-axis classification of tests (Intention × Encapsulation × Isolation) for
-  evaluating test quality and steering test-writing decisions. Replaces fuzzy
-  Unit/Integration/E2E vocabulary with precise tags and a maintenance-cost
-  heuristic. TRIGGER when: writing new tests, reviewing a test suite, deciding
-  what to test or at what level, discussing mocks vs. real dependencies,
-  classifying tests, or arguing about test coverage or test-strategy tradeoffs.
+  When a change needs a test and what makes a test worth keeping, then a
+  multi-axis classification of tests (Intention × Encapsulation × Isolation)
+  with a maintenance-cost heuristic that replaces the fuzzy Unit/Integration/E2E
+  vocabulary. Opens with the check that a test can catch a mistake at all: tests
+  that repeat what the code states (wording, defaults, versions, hashes) or
+  cannot fail are not tests. TRIGGER when: writing new tests, deciding whether
+  a change of text, configuration or a constant needs a test, reviewing a test
+  suite, deciding what to test or at what level, discussing mocks vs. real
+  dependencies, classifying tests, or arguing about test coverage or
+  test-strategy tradeoffs.

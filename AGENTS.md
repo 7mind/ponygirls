@@ -39,6 +39,13 @@ limitation: the Chromium suites fail intermittently under heavy host load; repor
   Do not add lists of expected test names, receipts, evidence files, or tests whose subject is test tooling.
   Cheap tests of fixture safety interlocks (a fixture refusing a database or process it does not own) are the
   exception.
+- Do not add assertions that repeat what the code states: the wording of text for models or people (agent
+  contexts, skills, prompts, tool and parameter descriptions, notices, help, unit descriptions), defaults read
+  back, versions, hashes, lists of names. In a module or evaluation check, vary an option and compare two
+  evaluations, feed the test's own text, or take a text from its definition (`contexts.sections.<name>.text`, an
+  exported constant); `nix/tests/general-context-hm-eval.nix` shows the form. A change of wording or of a default
+  is verified by building what ships it and reading the result; it gets no new test. The production timing
+  default that the timing rule below asks for is the one ordered exception.
 - PostgreSQL tests run one suite at a time per database. Parallel groups use separate databases or clusters;
   never point two concurrent suites at the same database.
 - Timing rule. A test may exercise a timeout, heartbeat, back-off or expiry mechanism with a controlled clock,
