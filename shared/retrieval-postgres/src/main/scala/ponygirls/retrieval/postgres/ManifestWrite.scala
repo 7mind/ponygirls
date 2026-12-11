@@ -1,6 +1,7 @@
 package ponygirls.retrieval.postgres
 
 import java.sql.{Connection,ResultSet,SQLException}
+import java.time.{Instant,OffsetDateTime}
 import java.util.UUID
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
@@ -32,6 +33,12 @@ private[postgres] object ManifestWrite {
   val SourceGuardSeed = 71393781L
   private val CollectorGuardSeed = 71393782L
   private val BindingGuardSeed = 71393783L
+  private final case class QueueOrigin(at: Option[Instant],purge: Boolean) {
+    def sql: String = at.fold("clock_timestamp(),?")(_ => "?,?")
+    def args: List[Jdbc.Value] = at.toList :+ purge
+  }
+  private val FreshRetirement = QueueOrigin(None,false)
+  private val FreshPurge = QueueOrigin(None,true)
   private val CollectionUnitSetting = "pony_retrieval.collecting"
   // The two-int space is disjoint from the source guards; negative classes are reserved for these gates.
   private val GateClass = "(code >> 32 | (-2147483648))::integer"
@@ -284,7 +291,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       }
       restore.foreach((r,proof) => HeldAccess.Import(r).requireProof(proof))
       val token=UUID.randomUUID().toString
-      latest.foreach(t => { retireStage(id,s.incarnation.epoch,t.id); () })
+      latest.foreach(t => { retireStage(id,s.incarnation.epoch,t.id,FreshRetirement); () })
       val open="""INSERT INTO pony_retrieval_mf_stages(namespace,token,source_id,epoch,spec,policy_epoch,description,digest,checked_digest,parent_pin,restore_binding)
         VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''::bytea))"""
       val stageArgs=List[Value](ns,token,id,s.incarnation.epoch,data,epoch,draft.root,StageProgress.Empty.digest,
@@ -523,7 +530,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         requireComplete(loadDraft(id,held.spec.description,t.incarnation))
         exec(c,"""UPDATE pony_retrieval_mf_stages SET checked=?,checked_digest=?,previous=?,sealed=true,parent_pin=NULL
           WHERE namespace=? AND token=?""",progress.next,progress.digest,checked,ns,t.id)
-        held.parentPin.foreach(releaseParent(id,t.incarnation.epoch,_))
+        held.parentPin.foreach(releaseParent(id,t.incarnation.epoch,_,FreshRetirement))
       } else {
         val plan=ids.getOrElse(throw new IllegalStateException("missing IDs on a nonfinal seal page"))
         verifyIds(RetrievalPlan(s"""WITH verified AS (${plan.sql} RETURNING 1)
@@ -576,8 +583,8 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         ns,id,bytes(t.source),t.incarnation.epoch,t.id,key(t.version),held.root,owners,spec.admissionOwner.nonEmpty,
         bytes(spec.admissionOwner.getOrElse("")),profile,space,spec.chunkCount,spec.contentDigest,RetrievalChecks.hash(t.version))
       before.foreach { old =>
-        val retiredRoot=retireStage(id,old.epoch,old.token)
-        if(!retiredRoot.contains(old.root)) retireDescription(id,old.epoch,old.root)
+        val retiredRoot=retireStage(id,old.epoch,old.token,FreshRetirement)
+        if(!retiredRoot.contains(old.root)) retireDescription(id,old.epoch,old.root,FreshRetirement)
       }
     }
     pin
@@ -677,7 +684,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       requireComplete(held)
       if(policy(before.ownerKeys)._1!=held.epoch) stale
       exec(c,"UPDATE pony_retrieval_mf_heads SET root=? WHERE namespace=? AND source_id=?",held.root,ns,id)
-      retireDescription(id,t.incarnation.epoch,before.pin.metadataRevision)
+      retireDescription(id,t.incarnation.epoch,before.pin.metadataRevision,FreshRetirement)
       before.pin.copy(metadataRevision=held.root)
     }
   }
@@ -703,43 +710,45 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         putDescription(id,previous.epoch,root,prepared.attributes.size,prepared,None,0L)
         pages.zipWithIndex.foreach((page,i) => putPairs(root,i*PageRows,page))
         exec(c,"UPDATE pony_retrieval_mf_heads SET root=? WHERE namespace=? AND source_id=?",root,ns,id)
-        retireDescription(id,previous.epoch,previous.pin.metadataRevision)
+        retireDescription(id,previous.epoch,previous.pin.metadataRevision,FreshRetirement)
       }
     }
   }
 
-  private def enqueue(kind: String,id: String,epoch: Long,item: String): Unit = {
-    exec(c,"INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item) VALUES(?,?,?,?,?)",ns,kind,id,epoch,item)
+  private def enqueue(kind: String,id: String,epoch: Long,item: String,origin: QueueOrigin): Unit = {
+    exec(c,s"INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge) VALUES(?,?,?,?,?,${origin.sql})",
+      (List[Value](ns,kind,id,epoch,item)++origin.args)*)
     ()
   }
-  private def retireDescription(id: String,epoch: Long,root: String): Unit = {
-    exec(c,"""WITH retired AS (UPDATE pony_retrieval_mf_descriptions SET retired=true
+  private def retireDescription(id: String,epoch: Long,root: String,origin: QueueOrigin): Unit = {
+    exec(c,s"""WITH retired AS (UPDATE pony_retrieval_mf_descriptions SET retired=true
       WHERE namespace=? AND root=? AND NOT retired RETURNING root)
-      INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item) SELECT ?,?,?,?,root FROM retired""",
-      ns,root,ns,DescriptionWork,id,epoch)
+      INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge)
+        SELECT ?,?,?,?,root,${origin.sql} FROM retired""",(List[Value](ns,root,ns,DescriptionWork,id,epoch)++origin.args)*)
     ()
   }
   private def pinned(token: String): Boolean = one(c,"""SELECT 1 FROM pony_retrieval_mf_stages
     WHERE namespace=? AND parent_pin=? LIMIT 1""",ns,token)(_ => true).contains(true)
-  private def releaseParent(id: String,epoch: Long,token: String): Unit = {
-    one(c,"""WITH parent AS MATERIALIZED (SELECT namespace,token,retired FROM pony_retrieval_mf_stages WHERE namespace=? AND token=?),
-      queued AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item)
-        SELECT p.namespace,?,?,?,p.token FROM parent p WHERE p.retired AND NOT EXISTS(
+  private def releaseParent(id: String,epoch: Long,token: String,origin: QueueOrigin): Unit = {
+    one(c,s"""WITH parent AS MATERIALIZED (SELECT namespace,token,retired FROM pony_retrieval_mf_stages WHERE namespace=? AND token=?),
+      queued AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge)
+        SELECT p.namespace,?,?,?,p.token,${origin.sql} FROM parent p WHERE p.retired AND NOT EXISTS(
           SELECT 1 FROM pony_retrieval_mf_stages child WHERE child.namespace=p.namespace AND child.parent_pin=p.token))
-      SELECT 1 FROM parent""",ns,token,StageWork,id,epoch)(_ => ()).getOrElse(throw new IllegalStateException("missing pinned manifest parent"))
+      SELECT 1 FROM parent""",(List[Value](ns,token,StageWork,id,epoch)++origin.args)*)(_ => ()).getOrElse(throw new IllegalStateException("missing pinned manifest parent"))
   }
-  private def retireStage(id: String,epoch: Long,token: String): Option[String] = {
+  private def retireStage(id: String,epoch: Long,token: String,origin: QueueOrigin): Option[String] = {
     // The RETURNING chain orders the stage, description, then queue changes. Retirement does not clear parent_pin.
-    one(c,"""WITH retired AS (UPDATE pony_retrieval_mf_stages SET retired=true
+    one(c,s"""WITH retired AS (UPDATE pony_retrieval_mf_stages SET retired=true
         WHERE namespace=? AND token=? AND NOT retired RETURNING namespace,token,description),
       description AS (UPDATE pony_retrieval_mf_descriptions d SET retired=true FROM retired s
         WHERE d.namespace=s.namespace AND d.root=s.description AND NOT d.retired RETURNING d.namespace,d.root),
-      metadata_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item)
-        SELECT namespace,?,?,?,root FROM description RETURNING 1),
-      stage_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item)
-        SELECT s.namespace,?,?,?,s.token FROM retired s CROSS JOIN (SELECT count(*) FROM metadata_work) m(n)
+      metadata_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge)
+        SELECT namespace,?,?,?,root,${origin.sql} FROM description RETURNING 1),
+      stage_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge)
+        SELECT s.namespace,?,?,?,s.token,${origin.sql} FROM retired s CROSS JOIN (SELECT count(*) FROM metadata_work) m(n)
         WHERE m.n>=0 AND NOT EXISTS(SELECT 1 FROM pony_retrieval_mf_stages child WHERE child.namespace=s.namespace AND child.parent_pin=s.token))
-      SELECT description FROM retired""",ns,token,DescriptionWork,id,epoch,StageWork,id,epoch)(_.getString(1))
+      SELECT description FROM retired""",(List[Value](ns,token,DescriptionWork,id,epoch)++origin.args++
+      List[Value](StageWork,id,epoch)++origin.args)*)(_.getString(1))
   }
   def abandonDescription(t: DescriptionToken): Unit = mutation {
     descriptionToken(t); val id=subject(t.source)
@@ -747,7 +756,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       val held=try Some(loadDraft(id,t,t.incarnation)) catch { case e: RetrievalError if e.code=="stale-claim" => None }
       held.foreach { draft =>
         if(draft.assigned.nonEmpty || current(id).exists(_.pin.metadataRevision==draft.root)) conflict
-        retireDescription(id,t.incarnation.epoch,draft.root)
+        retireDescription(id,t.incarnation.epoch,draft.root,FreshRetirement)
       }
     }
   }
@@ -758,7 +767,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       val held=try Some(loadStage(id,t)) catch { case e: RetrievalError if e.code=="stale-claim" => None }
       held.foreach { _ =>
         if(pinned(t.id)) conflict
-        retireStage(id,t.incarnation.epoch,t.id)
+        retireStage(id,t.incarnation.epoch,t.id,FreshRetirement)
         ()
       }
     }
@@ -771,7 +780,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       if(held!=expected) stale
       exec(c,"UPDATE pony_retrieval_mf_lives SET epoch=?,live=false WHERE namespace=? AND source_id=?",detached.epoch,ns,id)
       exec(c,"DELETE FROM pony_retrieval_mf_heads WHERE namespace=? AND source_id=?",ns,id)
-      enqueue(DetachedWork,id,expected.epoch,"")
+      enqueue(DetachedWork,id,expected.epoch,"",FreshPurge)
     }
   }
 
@@ -786,18 +795,19 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     if(cursor==last.next-1) last
     else {
       if(cursor!=last.next) conflict
-      one(c,"SELECT number,kind,source_id,epoch,item FROM pony_retrieval_mf_queue WHERE namespace=? ORDER BY number LIMIT 1",ns)(
-        r => (r.getLong(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5))) match {
+      one(c,"""SELECT number,kind,source_id,epoch,item,origin_at,from_purge FROM pony_retrieval_mf_queue
+        WHERE namespace=? ORDER BY number LIMIT 1""",ns)(r => (r.getLong(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),
+        QueueOrigin(Some(r.getObject(6,classOf[OffsetDateTime]).toInstant),r.getBoolean(7)))) match {
         case None => ManifestCollection(cursor,false,0)
-        case Some((number,kind,id,epoch,item)) =>
+        case Some((number,kind,id,epoch,item,origin)) =>
           // Retirement, parent-pin release and origin unlink exclude pinning via the gate alone.
           if(kind==DetachedWork || kind==StageWork) collectSubject(ns+":"+id)
           val reclaimed=kind match {
             case DetachedWork =>
               one(c,"""SELECT token FROM pony_retrieval_mf_stages WHERE namespace=? AND source_id=? AND epoch=? AND NOT retired
                 ORDER BY token LIMIT 1""",ns,id,epoch)(_.getString(1)) match {
-                case Some(token) => retireStage(id,epoch,token); enqueue(kind,id,epoch,item)
-                case None => enqueue(DetachedDescriptions,id,epoch,"")
+                case Some(token) => retireStage(id,epoch,token,origin); enqueue(kind,id,epoch,item,origin)
+                case None => enqueue(DetachedDescriptions,id,epoch,"",origin)
               }
               0
             case DetachedDescriptions =>
@@ -807,16 +817,16 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
                   val held=one(c,"SELECT retired,drained FROM pony_retrieval_mf_descriptions WHERE namespace=? AND root=?",ns,root)(
                     r => r.getBoolean(1) -> r.getBoolean(2)).get
                   if(held._2) exec(c,"DELETE FROM pony_retrieval_mf_descriptions WHERE namespace=? AND root=?",ns,root)
-                  else if(!held._1) retireDescription(id,epoch,root)
-                  enqueue(kind,id,epoch,item)
-                case None => enqueue(DetachedVersions,id,epoch,"")
+                  else if(!held._1) retireDescription(id,epoch,root,origin)
+                  enqueue(kind,id,epoch,item,origin)
+                case None => enqueue(DetachedVersions,id,epoch,"",origin)
               }
               0
             case DetachedVersions =>
               one(c,"""SELECT version_key FROM pony_retrieval_mf_versions WHERE namespace=? AND source_id=? AND epoch=?
                 ORDER BY version_key LIMIT 1""",ns,id,epoch)(_.getString(1)).foreach { v =>
                 exec(c,"DELETE FROM pony_retrieval_mf_versions WHERE namespace=? AND source_id=? AND epoch=? AND version_key=?",ns,id,epoch,v)
-                enqueue(kind,id,epoch,item)
+                enqueue(kind,id,epoch,item,origin)
               }
               0
             case StageWork =>
@@ -824,14 +834,14 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
                 WHERE namespace=? AND token=? ORDER BY first LIMIT 1""",ns,item)(r => (r.getInt(1),r.getInt(2),r.getString(3)))
               range.fold {
                 one(c,"DELETE FROM pony_retrieval_mf_stages WHERE namespace=? AND token=? AND retired RETURNING parent_pin",
-                  ns,item)(r => Option(r.getString(1))).flatten.foreach(releaseParent(id,epoch,_))
+                  ns,item)(r => Option(r.getString(1))).flatten.foreach(releaseParent(id,epoch,_,origin))
                 0
               } { (first,count,part) =>
                 exec(c,"DELETE FROM pony_retrieval_mf_verified WHERE namespace=? AND token=? AND ordinal>=? AND ordinal<?",ns,item,first,first+count)
                 exec(c,"DELETE FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=?",ns,item,first)
                 val gone=exec(c,"""DELETE FROM pony_retrieval_mf_parts p WHERE p.namespace=? AND p.part=? AND NOT EXISTS (
                   SELECT 1 FROM pony_retrieval_mf_ranges r WHERE r.namespace=p.namespace AND r.part=p.part)""",ns,part)
-                enqueue(kind,id,epoch,item)
+                enqueue(kind,id,epoch,item,origin)
                 gone
               }
             case DescriptionWork =>
@@ -841,7 +851,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
                 case Some((first,count)) =>
                   exec(c,"DELETE FROM pony_retrieval_mf_pairs WHERE namespace=? AND root=? AND ordinal>=? AND ordinal<?",ns,item,first,first+count)
                   exec(c,"DELETE FROM pony_retrieval_mf_pair_pages WHERE namespace=? AND root=? AND first=?",ns,item,first)
-                  enqueue(kind,id,epoch,item)
+                  enqueue(kind,id,epoch,item,origin)
                 case None =>
                   exec(c,"DELETE FROM pony_retrieval_mf_descriptions WHERE namespace=? AND root=? AND retired AND request_key IS NULL",ns,item)
                   exec(c,"""UPDATE pony_retrieval_mf_descriptions SET drained=true,spec=NULL,audience='{}',expires_at=NULL,assigned=NULL

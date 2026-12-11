@@ -1,6 +1,7 @@
 package ponygirls.retrieval.postgres
 
 import java.sql.Connection
+import java.time.{Instant,OffsetDateTime}
 import java.util.UUID
 import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreferenceSql}
 import ponygirls.retrieval.*
@@ -68,6 +69,7 @@ private[postgres] final class ManifestPgFixture(profile: RetrievalProfile,window
   override def publishedVectorPagePieces: Int = ManifestEncoding.PageRows
   def maxSealSteps(logicalPieces: Int): Int = math.max(1,logicalPieces)
   def maxCollectionSteps: Int = 128
+  override def storeTime(): Instant = tx(c => one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get)
   def descriptionPagePairs: Int = ManifestEncoding.PageRows
   def hasDescriptionPage(token: DescriptionToken,first: Int): Boolean = tx { c =>
     one(c,"""SELECT 1 FROM pony_retrieval_mf_descriptions d JOIN pony_retrieval_mf_pair_pages p

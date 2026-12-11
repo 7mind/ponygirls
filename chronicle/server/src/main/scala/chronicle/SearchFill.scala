@@ -145,7 +145,7 @@ private[chronicle] object SearchFill {
   private val ChronicleVersion = 47
   // Includes marker 6 from ArchiveProjection.backfill and marker 36 from PostgresLifecycle.wordLists.
   private val RequiredChronicle = Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to ChronicleVersion)
-  private val RetrievalVersions = (1 to 10).toSet
+  private val RetrievalVersions = ponygirls.retrieval.postgres.PostgresRetrieval.migrationVersions.toSet
   private val MissingSchemaState = Set("42P01","42703")
   private val startFirst = "start the server or run migrate under this configuration first"
   private val SourceColumns = "id,owner,source_key,revision,tombstone"

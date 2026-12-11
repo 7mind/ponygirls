@@ -13,7 +13,7 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, OwnedServer, TestDatabase, UnitLimits}
-import ponygirls.retrieval.postgres.RetrievalTables
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -225,12 +225,14 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(answered.map(_._1), Vector(200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 409, 404, 400))
     val before = physical(at)
     assertEquals(before.map(_._2), Vector(6L, 10L, 13L, 1L, 7L, 2L, 1L, 1L, 0L, 0L, 0L))
-    // Reproduce a served v7 source: v8 and v9 added these relations and recorded their migrations, with no change to the v7 data.
+    // Reproduce a served v7 source: the staged layout added these relations and recorded its migrations, with no change to the v7 data.
     at.database.transaction { c =>
       val staged = RetrievalTables.tables.filter(_.startsWith("pony_retrieval_mf_")).toVector.sorted
       Sql.update(c, s"DROP VIEW ${RetrievalTables.views.toVector.sorted.mkString(",")}")
       Sql.update(c, s"DROP TABLE ${staged.mkString(",")}")
-      assertEquals(Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version>=8"), 3)
+      val firstStagedVersion = 8
+      assertEquals(Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version>=?", firstStagedVersion),
+        PostgresRetrieval.migrationVersions.count(_ >= firstStagedVersion))
     }.unsafeRunSync()
     val notCurrent = failure("source", "source-not-current", "TransferRefused", "the source is not laid out as this binary reads it: run migrate on it with this binary first")
     assertEquals(command(at, "migrate-store", onPostgres), (1, List(notCurrent), ""))

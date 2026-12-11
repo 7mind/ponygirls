@@ -21,6 +21,7 @@ enum UnavailableReason(val id: String, val text: String) {
   case ManifestNotImplemented extends UnavailableReason("manifest-not-implemented","retrieval manifest capability not implemented by this adapter")
   case RestoreNotImplemented extends UnavailableReason("restore-not-implemented","held publication maintenance is not implemented by this adapter")
   case ScopeNotImplemented extends UnavailableReason("scope-not-implemented","retrieval scope capability not implemented by this adapter")
+  case CollectionBacklogNotImplemented extends UnavailableReason("collection-backlog-not-implemented","retrieval collection backlog is not implemented by this adapter")
   case AdmissionReadbackNotImplemented extends UnavailableReason("admission-readback-not-implemented","retrieval admission readback is not implemented by this adapter")
 }
 /** Safe codes/messages only: never include provider bodies, credentials or indexed content. */

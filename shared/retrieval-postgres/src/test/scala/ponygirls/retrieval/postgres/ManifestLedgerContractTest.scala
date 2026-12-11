@@ -99,9 +99,10 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
     9 -> "64b8bbf49dc3021cf658b7b3ed8d71b09e6af84e6ffcefc1425f7785da05629b",
     10 -> "4e4e781aefc753fb54b31330346b6bbef8586c8a24ac502b2cd4d035bfc14c2a")
 
-  test("ML: the text of each migration has the SHA-256 that databases recorded when they applied it, and the migrations are these ten in their order") {
-    assertEquals(Schema.migrations.map((version,ddl) => version -> RetrievalChecks.hash(ddl)),applied)
-    assertEquals(Schema.migrations.map(_._2),List(Schema.v1,Schema.v2,Schema.v3,Schema.v4,Schema.v5,Schema.v6,Schema.v7,Schema.v8,Schema.v9,Schema.v10))
+  private def currentMigrations = Schema.migrations.map((version,ddl) => version -> RetrievalChecks.hash(ddl))
+
+  test("ML: upgraded adapters keep the original migration checksums and order") {
+    assertEquals(currentMigrations.take(applied.size),applied)
   }
 
   test("ML: PostgreSQL keeps a row for each adoption: its place in their order from 1, the manifest's id, its document without spaces, its source and its time") {
@@ -155,11 +156,11 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
         }
         assertEquals((s.migrations,s.tables.contains("pony_retrieval_manifests")),(applied.take(3),false))
         s.tx(next)
-        assertEquals((s.migrations,s.tables.contains("pony_retrieval_manifests")),(applied,true))
+        assertEquals((s.migrations,s.tables.contains("pony_retrieval_manifests")),(currentMigrations,true))
         assertEquals(s.tx(c => ledger.on(c).current),None)
         val adopted=s.tx(c => ledger.on(c).adopt(first,Reported,start))
         s.tx(PostgresRetrieval.migrate); s.tx(fresh.initialize)
-        assertEquals(s.migrations,applied)
+        assertEquals(s.migrations,currentMigrations)
         assertEquals(s.tx(c => ledger.on(c).history(ManifestLedger.MaxHistory)),List(adopted))
         assertEquals(s.tx(c => LegacyLexicalFixture.body(c,index.namespace)),"alpha")
         assertEquals(intercept[RetrievalError](s.tx(index.initialize)).code,"config")
@@ -182,7 +183,7 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
       assertEquals(s.tables,Nil)
       val (adopted,index)=s.tx(begin)
       assertEquals(adopted,AdoptedManifest(first,Reported,start))
-      assertEquals(s.migrations,applied)
+      assertEquals(s.migrations,currentMigrations)
       assertEquals(s.tx(c => index.claim(c,30,Instant.now())).map(claim => (claim.sourceId,claim.profile)),Some(("one",RetrievalProfile(first.space,profile.policy).id)))
       // The next start reads the adoption and keeps it.
       assertEquals(s.tx(begin)._1,adopted)
