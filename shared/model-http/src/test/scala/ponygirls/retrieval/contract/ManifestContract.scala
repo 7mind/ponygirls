@@ -186,25 +186,43 @@ private[retrieval] trait ManifestContract extends BackendSuite {
       append(f,child,Chunks(1,Vector(p.chunks.last),vectors.drop(1)))
       assertEquals(backlog(f),idleBacklog)
       val at=bracketed(f)(f.purge(id,parent.incarnation,both=false))(backlog(f).oldestPurge)
-      val detached=CollectionBacklog(1L,Some(at),Some(at))
-      assertEquals(backlog(f),detached)
+      val detached=backlog(f)
+      assert(detached.items>0)
+      assertEquals(detached.oldest,Some(at))
+      assertEquals(detached.oldestPurge,Some(at))
       f.purge(id,parent.incarnation,both=false)
       assertEquals(backlog(f),detached)
       var cursor=f.unit((l,_,_) => l.collectionCheckpoint)
-      var seenDerived=false
       var pending=backlog(f)
       Iterator.range(0,f.maxCollectionSteps).takeWhile(_ => pending.items>0).foreach { _ =>
         assertEquals(pending.oldest,Some(at))
         assertEquals(pending.oldestPurge,Some(at))
-        seenDerived=seenDerived || pending.items>1
         val step=f.unit((l,_,_) => l.collectManifest(cursor))
         assert(step.progressed)
         cursor=step.next
         pending=backlog(f)
       }
-      assert(seenDerived,"the detach should queue derived work")
       assertEquals(pending,idleBacklog)
       assert(!f.hasPart(parent,0) && !f.hasPart(child,0) && !f.hasPart(child,1))
+    }
+
+    test("T4 collection backlog keeps the purge origin while empty-detach discovery is queued") {
+      val f=pair()
+      val life=f.unit((l,_,_) => l.createIncarnation(id,Incarnation.Initial)(true))
+      val at=bracketed(f)(f.purge(id,life,both=false))(backlog(f).oldestPurge)
+      def assertPurgeOrigin(pending: CollectionBacklog): Unit = {
+        assert(pending.items>0)
+        assertEquals(pending.oldest,Some(at))
+        assertEquals(pending.oldestPurge,Some(at))
+      }
+      assertPurgeOrigin(backlog(f))
+      val cursor=f.unit((l,_,_) => l.collectionCheckpoint)
+      val step=f.unit((l,_,_) => l.collectManifest(cursor))
+      assert(step.progressed)
+      val pending=backlog(f)
+      if(pending.items==0) assertEquals(pending,idleBacklog) else assertPurgeOrigin(pending)
+      drain(f,step.next)
+      assertEquals(backlog(f),idleBacklog)
     }
 
     test("T4 collection backlog distinguishes an earlier replacement from a purge") {

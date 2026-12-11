@@ -94,7 +94,7 @@ final case class StageStatus(appended: StageProgress,verification: Option[SealPr
   * Non-idle progress may just retire a header or release a reference rather than erase payload. */
 final case class ManifestCollection(next: Long,progressed: Boolean,reclaimedParts: Int)
 
-/** Unfinished queued retirements, the oldest origin time overall and the oldest origin time from a purge.
+/** Unfinished queued retirements in the store's own units of work, the oldest origin time overall and the oldest from a purge.
   * An origin is the store's time at first enqueue; work queued again or derived from it inherits the time and purge
   * mark. A retirement already queued before a purge of its source keeps its own origin and is not marked as purge. */
 final case class CollectionBacklog(items: Long,oldest: Option[Instant],oldestPurge: Option[Instant])

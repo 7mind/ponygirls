@@ -100,10 +100,12 @@ tries its gate and guard without waiting; if it instead takes a blocking service
 the guarantee and PostgreSQL's deadlock detection and the usual failure mapping apply.
 
 `collectionBacklog` reads the namespace's count and two oldest origin times in one statement, without taking a
-collection or writer guard. V11 adds `origin_at` and `from_purge` to the queue. Fresh entries use PostgreSQL's
-`clock_timestamp()`, as the manifest install expiry check does, and only a purge starts with the purge mark.
-Requeued and derived entries inherit both values. Entries already queued at migration receive the migration
-statement's time and no purge mark: `oldest` understates their age, and they do not contribute to `oldestPurge`.
+collection or writer guard. The count is in the store's own units of work: PostgreSQL queues each detach discovery
+phase, which the in-memory reference need not do. V11 adds `origin_at` and `from_purge` to the queue. Fresh entries
+use PostgreSQL's `clock_timestamp()`, as the manifest install expiry check does, and only a purge starts with the
+purge mark. Requeued and derived entries inherit both values. Entries already queued receive the migration statement's
+time, understating their age. The migration marks the three detach phases as purge work because their kind proves
+provenance; other legacy kinds can also come from non-purge work, so they do not contribute to `oldestPurge`.
 On an owned PostgreSQL 18.7 cluster with 100,000 queued items in one namespace (10% purge-marked) and the
 `postgres` role's `work_mem=4MB`, 21 warm JDBC calls took a median of 15.138 ms (12.993–22.730 ms), excluding
 transaction setup and commit. The 1-minute host load was 83.48 at both ends of the sample.

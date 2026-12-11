@@ -36,7 +36,8 @@ trait RetrievalReads {
   def stageStatus(token: StageToken): StageStatus = throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
   /** Persisted namespace-wide collection cursor, including during purge. */
   def collectionCheckpoint: Long = throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
-  /** Read the Manifest namespace's collection backlog without taking a guard or changing the queue or cursor. */
+  /** Read the Manifest namespace's collection backlog in the store's own units of work,
+    * without taking a guard or changing the queue or cursor. */
   def collectionBacklog: CollectionBacklog = throw RetrievalError.unavailable(UnavailableReason.CollectionBacklogNotImplemented)
   /** Seek the actual installed heads in unsigned UTF-8 order, including hidden and empty heads. */
   def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] =

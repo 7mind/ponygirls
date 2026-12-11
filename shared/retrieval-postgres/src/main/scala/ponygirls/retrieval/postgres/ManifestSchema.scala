@@ -124,6 +124,7 @@ CREATE OR REPLACE VIEW pony_retrieval_mf_read_chunks AS
   val backlogDdl = """
 ALTER TABLE pony_retrieval_mf_queue ADD COLUMN origin_at timestamptz NOT NULL DEFAULT statement_timestamp(),
   ADD COLUMN from_purge boolean NOT NULL DEFAULT false;
+UPDATE pony_retrieval_mf_queue SET from_purge=true WHERE kind IN ('detach','detach-descriptions','detach-versions');
 ALTER TABLE pony_retrieval_mf_queue ALTER COLUMN origin_at DROP DEFAULT, ALTER COLUMN from_purge DROP DEFAULT;
 """
 
