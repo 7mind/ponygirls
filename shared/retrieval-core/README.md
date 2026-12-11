@@ -29,7 +29,7 @@ MongoDB and ClickHouse can install Manifest versions, but that does not make bro
 | Store | Word search | Vector search | Physical collection of Manifest data |
 |---|---|---|---|
 | Memory | Exact; limited by process memory. | Exact scan, for local use. | Deletes unreferenced data in a bounded step; units run one at a time. |
-| [PostgreSQL](../retrieval-postgres/README.md#operating-the-manifest-vector-index) | Exact, no candidate cap on ordinary word search. | With approximate mode enabled: exact through **20,000 pieces** and on named sessions; approximate above with the required index. | Bounded delete under the source guard; MVCC protects snapshots, vacuum reclaims disk. |
+| [PostgreSQL](../retrieval-postgres/README.md#operating-the-manifest-vector-index) | Exact, no candidate cap on ordinary word search. | Only opted-in broad `Completed` rank switches from exact through **20,000 admitted pieces** to approximate above, with the required index. Ordinary Manifest vector search, `BestEffort` rank and named-session rank stay exact. | Bounded delete under the source guard; MVCC protects snapshots, vacuum reclaims disk. |
 | [MongoDB](../retrieval-mongodb/README.md#what-this-store-cannot-serve) | Ordinary search refuses by **32,769 scanned pieces**. | Exact; refuses by **21,846 compatible pieces** at 768 dimensions, often sooner. | Transaction deletes the last unreferenced origin; collection beside writers not shown. |
 | [ClickHouse](../retrieval-clickhouse/README.md#what-this-store-cannot-serve) | Ordinary search refuses by **8,193 candidates**, earlier for wide rows. | Exact scan; no production-corpus threshold established. | Logical unlink built; normal inventory omits Manifest payload. Collection beside writers not shown. |
 
