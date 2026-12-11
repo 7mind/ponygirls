@@ -8,7 +8,7 @@ import haystack.storage.{ExportView, HaystackStorage, ImportProgress, ImportSour
 import java.time.Clock
 import ponygirls.auth.{AccountRecord, AccountStorage, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.{AccountKinds, ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
-import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, ReadView, Row, WriteView}
 import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, RetrievalError, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval, PreferenceRows}
 
@@ -235,11 +235,11 @@ object ClickHouseStorage {
       case Some(_) => throw Fault("config", UnknownLayout)
     }
   }
-  /** Whether the unit's state has no row of a kind the storage keeps: of Haystack's own, of the accounts, of the index
-    * and of the index's adopted manifests (the ledger's kind is none of the index's own). One bounded read for each
-    * kind. A store that holds an adoption and nothing else is therefore not empty: no start of a server leaves one
+  private val importKinds = (HaystackKinds.All ++ AccountKinds.All ++ ClickHouseRetrieval.Kinds :+ ClickHouseManifestLedger.Kind).toSet
+  /** One read asks whether the unit's state has no row of a kind the storage keeps: of Haystack's own, of the
+    * accounts, of the index and of the index's adopted manifests (the ledger's kind is none of the index's own).
+    * A store that holds an adoption and nothing else is therefore not empty: no start of a server leaves one
     * (`migrate` writes the layout's row before a start adopts), so its adoptions are of an index this store does not
     * hold, and an import that began on it would start its first server under a manifest nobody adopted for it. */
-  private def holdsNothing(view: ReadView): Boolean =
-    (HaystackKinds.All ++ AccountKinds.All ++ ClickHouseRetrieval.Kinds :+ ClickHouseManifestLedger.Kind).forall(kind => view.range(KeyRange(kind, "", None, 1, reverse = false)).isEmpty)
+  private def holdsNothing(view: ReadView): Boolean = !view.hasAnyKind(importKinds)
 }

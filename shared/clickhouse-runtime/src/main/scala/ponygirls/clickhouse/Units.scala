@@ -187,7 +187,7 @@ object SnapshotQuery {
   * unit `store-unavailable`; a unit whose read failed never commits, whatever its `work` returns.
   *
   * The floor of collection. A read gives a unit rows of the store only where a check of the recorded floor found no
-  * floor above the unit's head, whatever the clock says ([[get]], [[range]] and [[getAll]] in their own statement;
+  * floor above the unit's head, whatever the clock says ([[get]], [[range]], [[hasAnyKind]] and [[getAll]] in their own statement;
   * [[staged]] and [[select]] by a statement of the engine that follows them), and a read that this check refuses
   * fails `unit-too-long`, which ends the unit as a read after the deadline does. A read that the unit's own writes
   * answer is not checked: it tells nothing of the store's history, and sends
@@ -209,6 +209,10 @@ trait ReadView {
   /** The rows of a range in the unit's state, in key order. Its kind, its prefix and its bound travel as the kind and
     * the key of [[get]] do, within the same limit. */
   def range(range: KeyRange): Vector[Row]
+  /** Whether any requested kind has a row in the unit's state, as a one-row [[range]] of that kind would find.
+    * The engine sends one statement for a nonempty set, subject to [[RequestLimits]], without returning row data.
+    * An empty set answers false without a statement. */
+  def hasAnyKind(kinds: Set[String]): Boolean = kinds.exists(kind => range(KeyRange(kind, "", None, 1, reverse = false)).nonEmpty)
   /** Several reads in one statement: every key of `keys` (a kind and a key each) as [[get]] reads it and every range of
     * `ranges` as [[range]] reads it, in the unit's state. A writing unit's own puts and deletes are applied as `get`
     * and `range` apply them: a key the unit wrote is answered by that write, and a range holds the unit's puts and
@@ -760,6 +764,20 @@ private[clickhouse] object Statements {
       if (own.isEmpty) Payload.Alone else Payload.Tables(List(ExternalTable("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own, limits.rowJson)))))
   }
 
+  /** One scalar answer, even when no requested kind has a live key. The unit's own versions need only carry the
+    * key and its deletion flag; their slot is above every committed version the snapshot sees. */
+  def hasAnyKind(at: Snapshot, kinds: Vector[String], own: Vector[Change]): Statement = {
+    val names = kinds.indices.map(index => s"kind$index")
+    val wanted = names.map(name => s"{$name:String}").mkString(", ")
+    val committed = s"SELECT kind, key, seq, deleted FROM control WHERE kind IN ($wanted) AND seq <= {head:UInt64} AND $Alive AND $Kept"
+    val versions = if (own.isEmpty) committed else s"$committed UNION ALL SELECT kind, key, {own_slot:UInt64} AS seq, deleted FROM overlay"
+    val payload = if (own.isEmpty) Payload.Alone else Payload.Tables(List(Rows.presenceOverlay(own)))
+    val parameters = names.zip(kinds).map((name, kind) => name -> Parameter.Text(kind)).toList ++ snapshot(at) ++
+      Option.when(own.nonEmpty)("own_slot" -> Parameter.Whole(at.head + 1))
+    Statement(s"SELECT count() AS present FROM (SELECT 1 FROM ($versions) GROUP BY kind, key HAVING argMax(deleted, seq) = 0 LIMIT 1) FORMAT JSONEachRow",
+      parameters, OneState, payload)
+  }
+
   /** The newest header at the snapshot whose stamp (`issued_at`) is before `before` (the server's clock,
     * milliseconds): what a collection pass takes for the candidate of its floor. A unit's header carries its opening
     * read, a void header the reading of the close's round that sent it. One row with the slot, or with none. */
@@ -1067,6 +1085,11 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     case _ => failed(Answer.Unreadable)
   }
   def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(beside(Statements.range(at, range, own, units)))(row(range.kind, _))
+  def hasAnyKind(kinds: Vector[String], own: Vector[Change]): Boolean = one(Statements.hasAnyKind(at, kinds, own))(_.whole("present")) match {
+    case Vector(0L) => false
+    case Vector(1L) => true
+    case _ => failed(Answer.Unreadable)
+  }
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
     require(limit >= 1, "a staged read is bounded")
     val found = followed(Statements.staged(at, table, namespace, source, stage, from, limit)) { record =>
@@ -1129,6 +1152,11 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
     live()
     range.validate()
     reads.range(range, ownOf(range.kind))
+  }
+  override def hasAnyKind(kinds: Set[String]): Boolean = {
+    live()
+    kinds.foreach(Rows.requireName)
+    kinds.nonEmpty && reads.hasAnyKind(kinds.toVector.sorted, own.valuesIterator.map(_.change).filter(change => kinds(change.kind)).toVector)
   }
   def getAll(keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found = {
     live()

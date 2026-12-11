@@ -704,6 +704,56 @@ final class EngineSuite extends ServerSuite {
     })
   }
 
+  private def kindPresentByRange(unit: ReadView, kinds: Set[String]): Boolean = kinds.exists(kind => unit.range(all(kind).copy(limit = 1)).nonEmpty)
+
+  store.test("kind presence matches one-row ranges at the view's head, in one request per nonempty set") { db =>
+    val wire = new RecordingWire(db.wire())
+    val asks = Vector(Set("absent", "gone"), Set("absent", "rewritten"), Set("absent", "live"), Set("absent", "later"), Set.empty[String])
+    def seen(unit: ReadView): Vector[Boolean] = asks.map { kinds =>
+      val before = wire.requests.size
+      val present = unit.hasAnyKind(kinds)
+      assertEquals(wire.requests.size - before, if (kinds.isEmpty) 0 else 1, kinds.toString)
+      assertEquals(present, kindPresentByRange(unit, kinds), kinds.toString)
+      present
+    }
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      val (reading, moved) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- engine.write { unit => List("gone", "rewritten", "live", "unasked").foreach(kind => unit.put(row(kind, "key", "first"))) }
+        _ <- engine.write { unit => unit.delete("gone", "key"); unit.delete("rewritten", "key") }
+        _ <- engine.write(_.put(row("rewritten", "key", "back")))
+        reader <- engine.read { unit => reading.countDown(); await(moved); seen(unit) }.start
+        _ <- IO.blocking(await(reading))
+        _ <- engine.write { unit => unit.delete("live", "key"); unit.put(row("later", "key", "new")) }.guarantee(IO(moved.countDown()))
+        snapshot <- reader.joinWithNever
+        latest <- engine.read(seen)
+      } yield {
+        assertEquals(snapshot, Vector(false, true, true, false, false))
+        assertEquals(latest, Vector(false, true, false, true, false))
+      }
+    })
+  }
+
+  store.test("kind presence sees the writing unit's own versions, without conflating equal keys of different kinds") { db =>
+    val wire = new RecordingWire(db.wire())
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write { unit => unit.put(row("removed", "shared", "old")); unit.put(row("kept", "shared", "old")) }
+        results <- engine.write { unit =>
+          unit.delete("removed", "shared")
+          unit.put(row("added", "shared", "new"))
+          Vector(Set("removed", "missing"), Set("removed", "kept"), Set("removed", "added")).map { kinds =>
+            val before = wire.requests.size
+            val present = unit.hasAnyKind(kinds)
+            assertEquals(wire.requests.size - before, 1, kinds.toString)
+            assertEquals(present, kindPresentByRange(unit, kinds), kinds.toString)
+            present
+          }
+        }
+      } yield assertEquals(results, Vector(false, true, true))
+    })
+  }
+
   // Several reads in one statement (ReadView.getAll).
 
   /** The same keys and ranges read one by one. */
