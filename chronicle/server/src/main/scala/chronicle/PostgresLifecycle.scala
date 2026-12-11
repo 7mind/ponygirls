@@ -11,8 +11,10 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * word lists a start builds itself; `startupEmbeddingPartIndexBytes` is the largest heap of accepted work a start
   * builds the index of the embedding parts on; `startupSearchIndexBytes` is the largest table of search rows a start
   * builds the vector index of the configured dimensions on; `startupPlaceIndexBytes` is the largest heap of word lists
-  * a start builds the index of a list's place on. `identity` is the embedding identity the process is built
-  * under, and `told` receives what the start settled about it with the ledger of adopted manifests (below).
+  * a start builds the index of a list's place on; `startupProjectIndexBytes` is the largest table of revisions' rows
+  * a start builds the index of the rows that are not marked superseded on. `identity` is the embedding identity the
+  * process is built under, and `told` receives what the start settled about it with the ledger of adopted manifests
+  * (below).
   *
   * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
   * backfill, is a transaction that checks and can refuse the start, then one committed transaction for each batch of
@@ -42,6 +44,11 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * another statistics target, or with statistics that an `ANALYZE` stored, it sets the target and removes the
   * statistics, and `report` receives a line for each once the whole start succeeded, as it receives the start's
   * other progress lines. An earlier release serves unchanged on a database that has the index.
+  *
+  * The first phase also makes the flag of a superseded revision and the index of the revisions' rows that are not
+  * marked (migration 045, `projectIndex`), each where the catalog lacks it, the index on a table within
+  * `startupProjectIndexBytes` ([[requireProjectIndex]]). It marks no row. An earlier release serves unchanged on a
+  * database that has both: its statements name neither.
   *
   * The first phase runs at READ COMMITTED, which it sets itself before it takes the start lock: what it reads after the
   * lock is what the starts before it committed, under any default level of the database or the role.
@@ -85,7 +92,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * registration: a start that finds another form there than it decided on fails, `internal`, and leaves nothing.
   * Migration 044 makes what a space of either form needs of the schema; a database on which no space is of the form
   * `text` is one that the release before this migration serves. */
-final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long,startupPlaceIndexBytes: Long) extends ArchiveLifecycle {
+final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long,startupPlaceIndexBytes: Long,startupProjectIndexBytes: Long) extends ArchiveLifecycle {
+  def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long,startupPlaceIndexBytes: Long) =
+    this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,startupSearchIndexBytes,startupPlaceIndexBytes,Database.startupProjectIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) =
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,startupSearchIndexBytes,Database.startupPlaceIndexBytes)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) =
@@ -323,6 +332,42 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Check(index!="invalid","migration-required",s"index ${Database.placeIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.placeIndex}; $build")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_search_words has $bytes bytes, more than the $inlineBytes a start builds index ${Database.placeIndex} on; before starting this release, $psql $build")
   }
+  /** Migration 045 builds [[Database.projectIndex]] inside the start's transaction only on a table of revisions'
+    * rows of at most `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing index, and an
+    * invalid one (an interrupted concurrent build) at any size, refuse the start with the operator's psql commands.
+    * The build evaluates the index's expression, the first characters of the project of a row's `metadata`
+    * ([[Database.projectKeyCharacters]]), for every row that is not marked, which reads that value where the row
+    * keeps it, out of line where the row is large. So the size
+    * measured is the table's with its out-of-line values and without its indexes (`pg_table_size`, as
+    * [[requireSearchIndex]] measures; 0 where the start's schema has no such table yet). The index and the table
+    * are looked for in the schema where the start makes its relations ([[indexAndSize]]).
+    *
+    * The commands for a missing index are two, since the index's predicate names the flag, which the database of a
+    * release before the migration lacks: the column ([[Database.supersededColumn]]), then the build
+    * ([[Database.projectIndexBuild]]). The column's command changes the catalog alone, but asks for the table's
+    * `ACCESS EXCLUSIVE` lock, and every later statement on the table waits behind its request: it is printed with
+    * a lock timeout of 5 s (as chronicle/scripts/build-036-search-words.sql gives the `ALTER TABLE` of the same
+    * table), after which it fails and has changed nothing, and the build with none. For an invalid index the
+    * column is there: the commands are the drop and the build.
+    *
+    * Asked twice, under the start lock both times, as [[requireEmbeddingPartIndex]] is. The first ask, before the
+    * start's first migration, refuses a start before it has taken a table: the read of the size locks the table
+    * only while it reads. The second, immediately before migration 045, applies the rule to what is there then: an
+    * index dropped or left invalid, and a table grown across the bound, since the first ask refuse the start by
+    * it, and its transaction rolls back, with what its migrations did. No lock is taken for it: every start holds
+    * the table exclusively from migration 006's `ALTER TABLE` on, to the end of its transaction
+    * (StartLockOrderTest's StartLocks), so between the second ask and the build no other transaction writes a
+    * row of the table, builds or drops an index of it or leaves one invalid, and the bound is of the table as the
+    * second ask measures it.
+    *
+    * The index is found by its name and its validity: a valid index of the name with another definition is not
+    * detected, nor a column of the name with another definition. */
+  private def requireProjectIndex(c: Connection,inlineBytes: Long): Unit = {
+    val (index,bytes)=indexAndSize(c,Database.projectIndex,"ch_revision_info","pg_table_size")
+    val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0;"
+    Check(index!="invalid","migration-required",s"index ${Database.projectIndex} is invalid (an interrupted concurrent build); before starting this release, $psql SET lock_timeout=0; DROP INDEX CONCURRENTLY ${Database.projectIndex}; ${Database.projectIndexBuild};")
+    Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_revision_info has $bytes bytes, more than the $inlineBytes a start builds index ${Database.projectIndex} on; before starting this release, $psql SET lock_timeout='5s'; ${Database.supersededColumn}; SET lock_timeout=0; ${Database.projectIndexBuild};")
+  }
   /** The index of a list's place (migration 042) and the state the statements that read through it need of it: no
     * planner statistics of its expression, now and after any `ANALYZE`. Returns the lines of what it corrected.
     *
@@ -413,6 +458,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val (form,registers)=configuredForm(c,space)
     if(form==StoredVector.Piece) requireSearchIndex(c,dimensions,startupSearchIndexBytes)
     requirePlaceIndex(c,startupPlaceIndexBytes)
+    requireProjectIndex(c,startupProjectIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
     requireRetiredModelIdentityMigrated(c)
     migrate(c,"021_model_identity_retired.sql")
@@ -439,6 +485,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // The old search columns (word-search specification R24): the index ch_search_fts goes, both document columns are nullable.
     migrate(c,"043_old_search_columns.sql")
     migrate(c,"044_text_vectors.sql")
+    // Again: the index can have been dropped or left invalid, and the table have grown, since the first ask. Within
+    // the bound, or the index is there: the flag and the index where the catalog lacks them, or nothing.
+    requireProjectIndex(c,startupProjectIndexBytes)
+    migrate(c,"045_superseded_revisions.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).

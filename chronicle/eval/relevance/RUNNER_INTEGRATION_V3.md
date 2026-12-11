@@ -63,8 +63,11 @@ identical absolute project paths. An archived ELF can use a private frozen
 codec project; historical codecs need not exist in the current repository.
 Hello uses that project's loaded `ClientEnvelope.BaboonDomainVersion` only.
 
-The original full-state fingerprint function remains byte-identical (16 tables,
-six selected jobs columns). Its wrapper adds `policy: full-state-v1` outside the
+The original full-state fingerprint function remains as it was (16 tables,
+six selected jobs columns, the same statements) but for one member: it drops
+`superseded` (migration 045, the server's upkeep) from each parsed row of
+`ch_revision_info`, so its hashed state is what it was before that migration.
+Its wrapper adds `policy: full-state-v1` outside the
 original hashed state. Trusted digest fingerprints use `digest-state-v3` and
 must not be compared to old full-state hashes. Summaries, fresh prepared proofs
 and before/after publication artifacts name the policy. Old unlabelled seeds

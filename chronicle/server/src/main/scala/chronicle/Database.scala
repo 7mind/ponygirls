@@ -118,6 +118,52 @@ object Database {
     * [[startupCandidateIndexBytes]]. The build reads the table's main heap; the lists are out of line unless they
     * are short. A threshold of cost. */
   val startupPlaceIndexBytes: Long = 1024L*1024*1024
+  /** The index of migration 045 over the rows of `ch_revision_info` that are not marked superseded: the first
+    * [[projectKeyCharacters]] characters of the project of a row's metadata, its session and its revision. A row
+    * is marked (`superseded`) only while a later revision of its session is the published one; the index holds the
+    * others, whatever their project: the row of each published revision, the rows of heads ahead of their
+    * publication, the rows of sessions without one, and what has not been marked yet. Under a filter the relation
+    * of the admitted sessions and the corpus of the agents' search read the revisions' rows that are not marked
+    * ([[PostgresSearch]], `unmarked`), so the planner can reach them through this index: a project by its first
+    * key, another filter's rows by its predicate. The marking looks for the rows that are not marked
+    * ([[SupersededRevisions.mark]]). No statement of a release before the migration names the flag, so none
+    * implies the index's predicate and none can use the index: the operator can build it beside a serving release. */
+  val projectIndex = "ch_revision_info_project"
+  /** How many characters of a row's project the first key of [[projectIndex]] holds, `left(metadata->>'project',257)`:
+    * one more than the 256 that the project of a search's filter may have ([[SearchPolicy.validate]]).
+    *
+    * The key is bounded because a stored project is not, within what a B-tree takes: a whole ingest asks of a
+    * project only that it has an exact UTF-8 encoding ([[UploadValidation.metadata]]), the declaration of an upload
+    * also that it has at most 4,096 bytes ([[UploadPolicy.maxDeclarationFieldBytes]]), and PostgreSQL refuses a
+    * B-tree entry of more than 2,704 bytes on its page of 8 kB. With the whole text as the key, a project that is
+    * long and that PostgreSQL's compression of an entry does not shorten stopped the build of the index on an
+    * archive that holds such a row, and every insert of such a row after the build. `left` counts characters, and
+    * a character is at most four bytes: the key is at most 1,028 bytes, which with the session's id and the
+    * revision is an entry within the bound for every text.
+    *
+    * It is 257 and not 256 so that a statement can ask the index for a filter's project and find what the equality
+    * finds. For a text `v` of at most 256 characters, `left(p,257)=v` holds exactly when `p=v`: a `p` of at most 257
+    * characters is its own first 257, and a longer one has a first 257 characters, which no such `v` equals. A
+    * filter's project is at most 256 characters as PostgreSQL counts them: `Check.text(_,256)` bounds the length of
+    * the Java string, which is no less than the number of its characters. With 256, a row whose project goes on
+    * after the filter's 256 characters would be found under a project that it does not have. */
+  val projectKeyCharacters: Int = 257
+  /** The operator's command that adds the flag of migration 045 beside a serving release, before the build of
+    * [[projectIndex]], whose predicate names it (psql, autocommit). It changes the catalog alone: the default is a
+    * constant, which PostgreSQL keeps there, and no row is rewritten. It takes the table's `ACCESS EXCLUSIVE` lock
+    * for that moment, and waits for it behind every transaction that holds the table, with every later statement
+    * on the table behind itself: so the refusal that prints it gives it a lock timeout ([[PostgresLifecycle]]). */
+  val supersededColumn = "ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false"
+  /** The operator's build of [[projectIndex]] beside a serving release (psql, autocommit), after [[supersededColumn]].
+    * The migration's file states the same index, with the number of [[projectKeyCharacters]] written out (a
+    * migration is SQL that a start sends as it is): SupersededRevisionsMigrationTest compares what the catalog
+    * prints after each with one text. */
+  val projectIndexBuild = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $projectIndex ON ch_revision_info(left(metadata->>'project',$projectKeyCharacters),session_id,revision) WHERE NOT superseded"
+  /** The largest ch_revision_info, as `pg_table_size` measures it (the heap and the out-of-line values, without the
+    * indexes), on which a start builds [[projectIndex]] inside its transaction, by the rule of
+    * [[startupCandidateIndexBytes]]. The build evaluates the index's expression for every row that is not marked,
+    * which reads the row's `metadata`, stored out of line where the row is large. A threshold of cost. */
+  val startupProjectIndexBytes: Long = 1024L*1024*1024
   /** Startup diagnostics of imperative accounts: the active ones, which are suspended while the master switch
     * is off, and the rows whose TOTP secret was sealed with a key other than `keyId`. */
   def activeImperativeAccounts(c: Connection): Int = Sql.one(c,"SELECT count(*) FROM ponygirls_imperative_users WHERE status='active'")(_.getInt(1)).getOrElse(0)
@@ -969,7 +1015,22 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * goes on to the others. Then the embedding parts of the claim's own run, if
     * that run has ended (after its switch it has; IndexCheckpoints, ''What is kept''): removal units of at most
     * PostgresMaintenance.partsPerStatement parts, each a transaction of its own, until one removes fewer. Of the claim's
-    * run alone: the parts of the source's other ended runs are the maintenance's, which paces them. */
+    * run alone: the parts of the source's other ended runs are the maintenance's, which paces them.
+    *
+    * Last, the marks of the claim's session ([[SupersededRevisions]]; migration 045): the rows of its revisions that
+    * are below the revision of the generation that is published when the statement runs, whichever job published
+    * it and whatever became of the claim's own job, in statements of at most PostgresMaintenance.rowsPerStatement
+    * rows, each a transaction of its own behind the publication gate, until one marks fewer. Never in the switch's
+    * transaction, which names `ch_revision_info` nowhere. It is the last step so that the retirement before it does
+    * not depend on it. A marking that fails fails the call, as every step of it does: the worker logs the failure
+    * and goes on (`retirement left to maintenance`), and its job is Complete since the switch whatever the
+    * retirement does. Of a statement that the database refused, or that failed before its commit was sent, nothing
+    * stays, and the row stays unmarked until the maintenance pass, or a later retirement of its session, marks it,
+    * whichever comes first: a retirement's statement marks every row of its session that is below the revision
+    * then published. A statement can also be reported failed after its commit was sent (the answer lost, or the
+    * connection failing as it is given back; ponygirls.runtime.JdbcTransactionEngine): its rows may then be
+    * marked, all of them and rightly, and whichever comes next finds them marked. A step before it that fails
+    * leaves the marking to the pass, or to a later retirement, as well. */
   def retire(claim: Claim): Unit = {
     def warn(kept: Option[PassageStorage.Kept]): Unit = kept.foreach(PassageStorage.warn(logger,_,Some(claim.jobId)))
     db.transaction(c => PassageStorage.retiringLineages(c,Some(claim.sessionId))).foreach(PassageStorage.retireLineage(db.maintenance,_))
@@ -977,6 +1038,8 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     db.transaction(c => PassageStorage.retiringRanges(c,Some(claim.sessionId))).foreach((origin,lo) => warn(PassageStorage.retireRange(db.maintenance,origin,lo)))
     val bound=PostgresMaintenance.partsPerStatement
     while(db.maintenance.transaction(IndexCheckpoints.removeEnded(_,Some((claim.jobId,claim.runId)),bound)).parts==bound) {}
+    val rows=PostgresMaintenance.rowsPerStatement
+    while(db.maintenance.transaction(SupersededRevisions.mark(_,Some(claim.sessionId),rows))==rows) {}
   }
   def fail(claim: Claim,code: String): Unit = failAt(claim,code,None)
   def fail(claim: Claim,code: String,stage: IndexingStage): Unit = failAt(claim,code,Some(stage))

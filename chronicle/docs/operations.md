@@ -1398,6 +1398,251 @@ commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's he
     hardware. Not run anywhere: two server processes at once, a native image on the way back, the sequence after an
     invalid index. Not tried on production: all of it.
 
+## The marks of superseded revisions (migration 045)
+
+A session has a row of `ch_revision_info` for every revision that it ever had, and a search under a filter reads one of
+them: the row of the revision of the session's published generation. Nothing in the schema said which row that is, so no
+index could leave the others out, and a search under a project filter read the rows of every revision that names the
+project. From this release on a row has a flag, `superseded`, and the table has a third index,
+`ch_revision_info_project`: the first 257 characters of the project of a row's metadata
+(`left(metadata->>'project',257)`), its session and its revision, over the rows that are not marked.
+
+**Which statements read the flag.** Under a filter (a project, a branch, a start after or before a time, a tag) two
+relations of the search of the operations `Search` and `Facets` and of the tag catalog (the MCP tools `search_sessions`,
+`list_facets` and `search_tags`) take the row of a session's published revision only where it is not marked (`AND NOT
+r.superseded` in the join, which is the index's predicate) and ask a project of the first 257 characters of the row's
+project (`left(r.metadata->>'project',257)=?`, the index's first key):
+
+- the relation of the sessions that a search by meaning admits. The count that such a search sends first under a filter
+  without a scope holds it, and so does the statement that ranks the admitted sessions' pieces exactly; in hybrid mode,
+  for a text with a word, also the statement that walks the vector index and, under a scope, the scope's ranking: both
+  for their word leg;
+- the relation of the reader's sessions in a lexical search whose text takes the statement for many matches, in the
+  facets and in the tag catalog.
+
+In both, what the visibility asks of a session's owner is asked once a statement, of the users' rows, where it was
+asked of every session. So PostgreSQL can reach a project's rows through `ch_revision_info_project`, and it meets no
+marked row there. No other statement names the flag: none without a filter; under a filter not the test of one session
+that the walk of the vector index makes of each row that it returns, not the test of a row in a lexical search within
+its number of matches or of the empty text, not the test of a piece's session in the ranking of a scope; no statement
+of the dashboard's Search and of the Archive; and the marking, which looks for the rows that are not marked.
+
+**No answer changes with it, and a missing mark costs time only.** The row of a session's published revision is never
+marked (below), so each of the two relations has a row for exactly the sessions that it had one for; and a filter's
+project has at most 256 characters, for which the first 257 characters of a row's project equal it exactly where the
+whole project does. A superseded row that is not marked yet is one more row of its project in the index: a search under
+that project reads it and finds no session that publishes it. **A wrong mark would cost answers**: a session whose
+published revision's row were marked has no row in either relation, under any filter. What reads a relation then does
+not have the session; what tests a row's session by itself reads no mark and still has it; one statement of a search can
+do both, in two legs whose rows it takes together; and a request without a filter reads no mark at all. What that means
+for a request is said with the reading of the invariant (below), which finds such a mark and says what to do. No
+statement of the server writes one.
+
+What this release adds is the column, the index, the marking and those two relations' use of them, with what they cost
+(below). Read on production on 2026-12-10 (read-only, counts and sizes; the embedding-models campaign's reading 109):
+115,165 rows for 23,592 sessions in a heap of 139 MB (153 MB with its two indexes), half of the sessions with one row
+and one in a hundred with 51 or more; 90,431 of the rows were below their session's published revision.
+
+**What is called measured below** was measured by the unit's author on 2026-12-10 on a scratch PostgreSQL 18.7 of the
+unit's host: a synthetic archive of the shape of that reading (115,161 rows in 138 MB, 90,328 of them below a
+publication), the statements typed through psql and not sent by the server, the deployment's planner and write-ahead-log
+settings on the server's command line, a host under foreign load, once. Its times are that host's and say nothing of
+production's; its sizes and its plans are what the shape gives. The figures of the index's builds and sizes are of a
+second run of that day on the same archive, with the index's first key as it is now; the figures of the marking are of
+the first run, when the key was the whole project, and were not measured again: a marking reads the index as the list of
+the rows that are not marked, by no key. Nothing of this section has been tried on production.
+
+- **What a mark means.** A row may be marked only while its session has a published generation and that generation's
+  revision is greater than the row's. Never marked: the row of the published generation's revision; a row of a later
+  revision (a head ahead of its publication); any row of a session without a published generation. Nothing unmarks a
+  row, and a mark that is right stays right: a session's published revision never falls (the switch of a publication
+  ends a job superseded whose revision is below it, under the source's row lock), and only a purge clears a publication,
+  in the transaction that deletes the session's revisions and with them their rows here. A mark that is late or missing
+  is no fault: the row is one more that is not marked.
+- **The reading of the invariant.** As the table's owner or any role that reads the three tables, beside a serving
+  release at any time; it reads and locks nothing for longer than its own statement:
+
+  ```
+  SELECT count(*) FROM ch_revision_info r JOIN ch_sources s ON s.id=r.session_id LEFT JOIN ch_generations g ON g.id=s.published
+   WHERE r.superseded AND (g.id IS NULL OR r.revision>=g.revision);
+  ```
+
+  It returns 0 in every state that the server reaches (each case of the unit's suite of the marks reads it when it
+  ends). **When it is not 0** some row is marked that may not be. No statement of the server writes such a mark: it
+  comes from a write by hand (of a source's `published`, of the flag) or from tables restored from different moments.
+  Where the row is the one of its session's published revision, the session has no row in either relation under any
+  filter (above). The facets and the tag catalog under a filter that the session passes then leave it out, with a scope
+  as without one. A search under such a filter can lose the session or still find it, and its result does not say which:
+  some of its statements and legs read the relation (the count of a filter's pieces and the exact ranking of the
+  filter's sessions among them), others test a row's session by itself and read no mark (the walk of the vector index
+  and the ranking by meaning of a scope's sessions among them), and a Hybrid search ranks the rows of its two legs
+  together, so that the session can be in its result where either leg has it. **So a search's result neither shows nor
+  excludes the state.** The sign is in the facets: a session that they count without a filter and not under a filter
+  that it passes. The proof is the reading above. Where the row is of a later revision, or of a session without a
+  publication, nothing is lost until that revision is published. Unmark the rows that the reading counts, beside the
+  serving release:
+
+  ```
+  UPDATE ch_revision_info r SET superseded=false FROM ch_sources s LEFT JOIN ch_generations g ON g.id=s.published
+   WHERE s.id=r.session_id AND r.superseded AND (g.id IS NULL OR r.revision>=g.revision);
+  ```
+
+  It changes the counted rows and no other (a case holds that), the reading is 0 after it, a read that begins after it
+  has the sessions' rows in the two relations again, and the passes after it mark again whatever may be marked. Say what
+  was found to whoever maintains the service: the state is one that no release was seen to reach.
+- **The index's first key, and why it is bounded.** The key is the first 257 characters of a row's project and not
+  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest asks of a project
+  only that it has an exact UTF-8 encoding, the declaration of an upload also that it has at most 4,096 bytes, and
+  PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB. With the whole text as the key, one
+  row whose project is long and does not compress would stop the build of the index, and after the build every insert
+  of such a row, the release before's too (`index row size … exceeds btree version 4 maximum 2704 for index
+  "ch_revision_info_project"`). 257 characters are at most 1,028 bytes, so the index takes every row. They are
+  one more than the 256 characters that the project of a search's filter may have: for such a project the first 257
+  characters of a row's project equal it exactly when the row's whole project does. The index so lists every row that
+  is not marked, whatever its project, and a statement can ask it for a filter's project and find what the equality
+  finds. Two cases hold the first: a start on an archive that holds a row whose project is 3,840 bytes that do not
+  compress, and the product's insert of such a row after the migration.
+- **Migration 045 and a start.** The migration file adds the column where the catalog lacks it (`boolean NOT NULL
+  DEFAULT false`: PostgreSQL keeps the default in the catalog, no row is rewritten, and every row that exists reads
+  `false`) and builds the index where it is missing. It marks no row. Ledger row 45 records the file; whether the column
+  and the index exist a start reads in the catalog, at every start, and where both are there the file takes no lock of
+  the archive's tables but the ledger's. A start builds the index itself, inside its first transaction, only while the
+  table measures at most 1 GiB (1,073,741,824 bytes of `pg_table_size`: the heap with its out-of-line values, without
+  the indexes). On a larger table without the index it refuses with `migration-required`, and it refuses an invalid
+  index (an interrupted concurrent build) at any size. It asks before its first migration and again immediately before
+  migration 045; a start that is refused leaves nothing. Every start holds the table exclusively from the statement of
+  migration 006 to the end of its first transaction, whatever it finds there, so a start that builds the index keeps the
+  table's readers and writers waiting for the time of the build longer than a start that does not. Production's table is
+  far below the bound (139 MB on 2026-12-10): the first start of this release there adds the column and builds the index
+  itself. Measured: the file's two statements took 5 ms and 149 ms inside one transaction, as a start applies them, and
+  the index was 10.0 MB (9,961,472 bytes: every row is in it, since nothing is marked at the migration).
+- **The commands, before the upgrade of an archive above the bound.** The refusal names them. For a missing index it
+  reads `ch_revision_info has <bytes> bytes, more than the 1073741824 a start builds index ch_revision_info_project on;
+  before starting this release, in psql as the table's owner (the serving release may keep running):` and goes on, on
+  the same line, with the commands:
+
+  ```
+  SET statement_timeout=0; SET lock_timeout='5s';
+  ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false;
+  SET lock_timeout=0;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;
+  ```
+
+  Run them in this order, in one psql session in autocommit, as the owner of the table, while the release before keeps
+  serving. The index's predicate names the column, so the column comes first. Its command changes the catalog alone, but
+  it needs the table's `ACCESS EXCLUSIVE` lock for that moment: it waits behind every transaction that holds the table,
+  and every later statement on the table waits behind it. Hence the lock timeout: after 5 s without the lock the command
+  fails and has changed nothing, and it is run again. The build waits, as every concurrent build, for the transactions
+  that have written the table. For an invalid index the refusal reads `index ch_revision_info_project is invalid (an
+  interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release may
+  keep running):` and names, after `SET statement_timeout=0; SET lock_timeout=0;`, the drop and the build:
+
+  ```
+  DROP INDEX CONCURRENTLY ch_revision_info_project;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;
+  ```
+
+  The commands may be run on an archive of any size, whatever the projects of its rows (the key is bounded), before the
+  upgrade: a start that finds the column and a valid index makes neither. A case runs each list as printed, writes rows
+  as the release before writes them, and starts this release after it. They have not been run on production. Measured,
+  with no other session: the column's command 3.0 ms, the concurrent build 0.19 s; a build beside writers was not run.
+- **Who marks.** Two callers of one statement. *The worker*, right after the switch of a publication, as the last step
+  of its retirement and in transactions of its own, never in the switch's: the rows of its job's session that are below
+  the revision that is published when the statement runs. *The maintenance pass*, which begins a minute after the one
+  before it ended, after it has merged the fragment index's pending list: the rows of every session that are below their
+  session's published revision and not marked. These are what no worker marked: the publications of a release before
+  this one, a worker that stopped between its switch and its retirement, a retirement that failed, a row that a marking
+  passed over. A marking statement locks the rows that it marks and no source and no generation, and it passes over a
+  row that another transaction holds (another marking, a purge that deletes the row) instead of waiting for it.
+- **How much a pass marks, and the first marking.** A statement marks at most 10,000 rows, in a transaction of its own;
+  a pass makes at most 8 of them and stops at the first that marks fewer, so a pass marks at most 80,000 rows and the
+  next pass goes on. A pass that marked any row logs one line, `superseded revisions marked rows=<n>`; a pass that
+  marked none logs nothing. After the first start of this release nothing is marked: the passes mark what the releases
+  before it superseded. On production that was 90,431 rows on 2026-12-10, so two passes, the first of 80,000 rows and
+  the second of the rest, about two minutes after the server's start. Measured: the two passes marked 90,328 rows in ten
+  statements, 0.3 to 0.5 s a statement of 10,000 rows and 3.8 s in all.
+- **What a mark costs.** A mark writes a new version of its row (the flag is in an index's predicate, so PostgreSQL
+  makes it no heap-only update) and an entry for it in the table's two other indexes; the earlier version and its
+  entries go with the next vacuum, and the heap keeps the space for later rows. Measured: a statement of 10,000 marks
+  wrote 21 to 26 MB of write-ahead log with page images compressed (lz4, the deployment's setting) and 28 to 40 MB
+  without; the first marking wrote 203 MB (281 MB without compression) and grew the heap from 138 MB to 247 MB, each of
+  the 90,328 rows written once more; the vacuum after it took 0.6 s. Of a pass with nothing to mark the marking is one
+  statement, and the next figures are of that statement alone, typed on the scratch archive: not of `tune` with its
+  merge of the pending list, nor of a pass with its other steps. After that vacuum and its analyze it read the rows
+  that are not marked through the new index and took about 40 ms; before them it read the whole heap and took 150 to
+  180 ms. The worker's statement for its one session, likewise alone, took under 1 ms for a session of one revision or
+  of five, and 2 to 3 ms for one of 2,008 (5 to 6 ms before the vacuum). The index keeps the size of its first build,
+  10.0 MB, with a fifth of its entries left after that vacuum; built anew over the marked archive it was 2.2 MB.
+- **When a marking fails.** *In a pass* a statement that fails ends the marking of that pass and nothing else of it:
+  the pass logs what its earlier statements marked, then one line at WARN, and goes on to its later steps, the removal
+  of abandoned staged generations and the retirements; the next pass, a minute later, marks again. What the failed
+  statement left depends on how it failed. A statement that the database refused, or that failed before its commit was
+  sent, has changed nothing. A statement can also be reported failed after its commit was sent, when the answer to the
+  commit is lost or the connection fails as it is given back to the server's pool: its rows, at most 10,000, may then be
+  marked, all of them or none, and rightly, since a marking only ever marks rows below their session's published
+  revision. Such rows are not in the count of the pass's line `superseded revisions marked rows=<n>`, which is of the
+  statements that answered. Either way the next pass goes on from what it finds: it marks the rows that are not marked.
+  The code's text of the WARN line is `marking of superseded revisions failed, left to the next pass: <failure>`, with
+  the failure as the line of a failed pass has it. In the unit's case, whose store refuses the statement as PostgreSQL
+  refuses one that waited too long for a lock, the line is
+
+  ```
+  marking of superseded revisions failed, left to the next pass: ponygirls.runtime.JdbcFailure: database-unavailable
+  ```
+
+  as the case's log has it, which keeps a line as the code makes it; the server's log prints each value after the name
+  of the expression that it is of, as in its other lines. Nothing but time is lost meanwhile: a row that stays
+  unmarked changes no answer, the rows stay unmarked or are marked rightly, and the pass is not logged as failed. The
+  marks are an optimisation, and the steps after `tune` are those whose delay can refuse a search by meaning, so a
+  marking is not allowed to keep them from running. Such a line in pass after pass says that the passes' marking
+  does not get through: the workers go on marking their own sessions, the rows that an earlier release superseded
+  stay in the index, and a search under a filter goes on reading them (below, "Until the passes have marked"). The
+  cause is to be found. A pass whose merge of the fragment index's pending list fails is another matter: it fails at
+  that step as before (`epoch maintenance pass failed, next pass in 60 seconds: …`), and it marks nothing either. *In
+  a worker's retirement* the worker logs
+  `retirement left to maintenance jobId=<id> exceptionClass=<class> sqlState=<state>` and goes on; its job is `Complete`
+  since the switch, and a row that the failed statement left unmarked is marked by the pass or by a later retirement
+  of its session, whichever comes first: a retirement's statement marks every row of its session that is below the
+  revision then published. What the statement left is as in a pass: nothing where the database refused it, and
+  possibly its rows marked, rightly, where it failed after its commit was sent.
+- **Until the passes have marked, and after.** A start that applies the migration marks nothing: every row is in the
+  index, and what a search under a filter gains waits for the passes, two of them for production's archive (above). The
+  figures here are of the scratch measurement described above, of the relation of the admitted sessions read whole,
+  planned with its values, three executions each; they say nothing of production's times. *After the marks*, under the
+  largest project of that archive (7,127 published sessions, 7,850 rows that are not marked): 330 to 349 ms for the
+  relation of the release before, 39 to 44 ms for the relation as this release sends it (39 to 40 ms with a generic
+  plan), which read the project's 7,850 rows through the index where the other read 30,743 rows and then the 115,161
+  rows of the table to find them. *Before the marks* the statement that was measured is the relation of the release
+  before with the flag's condition added, which still asks the visibility of every session: not to the letter what this
+  release sends. Under a project it was no slower than without the condition: under the largest, 251 to 281 ms and after
+  an `ANALYZE` of the table 142 to 148 ms, against 299 to 303 ms. **Under a filter without a project it was slower while
+  nothing was marked**: under a branch alone 90 to 114 ms (88 to 99 ms after the analyze) against 67 ms, and 28 to 29 ms
+  once the rows were marked; under a tag alone 349 to 359 ms (463 to 652 ms after the analyze) against 305 to 318 ms,
+  and 228 to 235 ms once marked. So a search under a filter without a project can be slower than the release before's
+  from the start that applies the migration until the passes have marked, about two minutes on production's archive; and
+  again after a way back and forward, for as long as the rows that the release before superseded meanwhile are unmarked.
+  A time alone was not measured, nor the relation as this release sends it before the marks.
+- **The statistics of the index's expression.** The expression keeps the default statistics target: migration 045 and
+  the operator's commands set none, and a start settles nothing about it. The planner was not seen to read the
+  statistics of this index's expression, which is the expression of a partial index. Measured: with the statistics
+  stored and with the target 0 it expected the same number of rows under every project, 0.5% of the rows that are not
+  marked, and the 192 plans of the measurement's statements under a filter had the same shape under both. (That was
+  with the whole project as the key. With the key as it is now and its statistics stored, the second run's plans
+  expected one number of rows again under each of the three projects that it read; the target 0 was not measured
+  again.) So the second command and the start's correction that the place index of migration 042 needs have nothing
+  to do here. An `ANALYZE` stores one row of statistics for the index, which no plan was seen to use.
+- **The release before, and the way back.** The release before this one needs nothing. It starts and serves on a
+  database that has the column, the index and ledger row 45: its statement that inserts a revision's row names its
+  columns and not the flag, so every row that it writes is born unmarked; none of its statements reads or writes the
+  flag; none names the flag, so none implies the index's predicate and none can use the index; it keeps the index with
+  the rows that it inserts, whatever their project, since the index's key is bounded; and no statement of it reads
+  ledger row 45. It marks nothing: what its publications
+  supersede stays unmarked, which is the state after the migration, and the reading above stays 0. Migration 045 has no
+  down-script. After the way forward again the passes mark what the window left, in the bounds above, and until they
+  have a search under a filter reads those rows too ("Until the passes have marked", above). The rollback
+  rehearsal (`chronicle/scripts/test-rollback-rehearsal.sh`) has the migration in its table of ways back, with no
+  script.
+
 ## Embedding parts of ended runs (migration 038)
 
 An *embedding part* is a row of `ch_index_checkpoints` with the stage `Embedding`: one batch of a window's accepted

@@ -42,6 +42,12 @@ package chronicle
   * filter) the count of the retrieval of pieces, places 9, 11 and 27 ([[counted]]), chooses its limit by the
   * pieces that the publications of the admitted sessions recorded and says which limit it applied: the one text
   * that stood in the three places is in the unit's record, with the difference, which is that gate alone.
+  * And since unit FR of that campaign (the filter's relation, its second group; migration 045) the two statements
+  * of the search under a filter, the count and the exact pass, places 11 and 12, have the relation of the admitted
+  * sessions in the form that reads the marks of superseded revisions ([[admittedFiltered]]): the join takes the
+  * revision's row that is not marked, the owners are asked once as the list of ids asks them, and the project is
+  * asked of the first 257 characters of the row's project. Each is its text of before once those three are undone
+  * in that relation, and no other of the 31 differs.
   *
   * One statement here is of a space of the form `text` and no member of [[sent]]: [[archiveExactOfText]], the page
   * statement of an Archive operand ranked exactly in that form (unit NF, the coordinator's ruling 7 after the fault
@@ -55,8 +61,10 @@ private[chronicle] object PieceSearchStatements {
   private val indexVisible = "(EXISTS(SELECT 1 FROM ch_users ou WHERE ou.id=s.owner AND ou.enabled) AND EXISTS(SELECT 1 FROM ch_users ru WHERE ru.id=? AND ru.enabled) AND (s.owner=? OR EXISTS(SELECT 1 FROM ch_members a JOIN ch_members b ON a.group_id=b.group_id WHERE a.user_id=? AND b.user_id=s.owner)) AND NOT s.tombstone) AND (cardinality((ARRAY[encode(sha256(convert_to((s.owner),'UTF8')),'hex')]))>0 AND NOT EXISTS( SELECT 1 FROM unnest((ARRAY[encode(sha256(convert_to((s.owner),'UTF8')),'hex')])) AS indexing_owner(owner_key) LEFT JOIN ponygirls_indexing_preferences AS indexing_pref ON indexing_pref.service='chronicle' AND indexing_pref.owner_key=indexing_owner.owner_key WHERE indexing_owner.owner_key IS NULL OR NOT COALESCE(indexing_pref.admin_override,indexing_pref.user_choice,true)))"
   /** IndexProfiles.compatibleSql of the row's profile. */
   private val compatible = "EXISTS(SELECT compatible.embedding_space FROM ch_index_profiles compatible WHERE compatible.profile=ch.profile AND compatible.policy IN('ContextAwareProblemsV1') AND compatible.embedding_space=? OFFSET 0)"
-  /** The case's filter, a project, a start and a tag, asked of an admitted session's published generation `g`. */
-  private val filtered = " AND r.metadata->>'project'=? AND CASE WHEN pg_input_is_valid(r.metadata->>'startedAt','timestamptz') THEN (r.metadata->>'startedAt')::timestamptz END>=?::timestamptz AND ((r.metadata->'tags') @> ?::jsonb OR EXISTS(SELECT 1 FROM (SELECT held_t.tag FROM ch_lineage_tags held_t WHERE held_t.lineage=g.lineage AND g.lineage_version IS NOT NULL UNION ALL SELECT held_t.tag FROM ch_generation_tags held_t WHERE held_t.generation=g.id AND g.lineage_version IS NULL) tagged WHERE tagged.tag=?))"
+  /** The case's filter, a project, a start and a tag, asked of an admitted session's published generation `g` as the
+    * relation of the admitted sessions asks it: the project of the first 257 characters of the revision's project,
+    * the first key of the index of the revisions' rows that are not marked (PostgresSearch.filter, `keyed`). */
+  private val filtered = " AND left(r.metadata->>'project',257)=? AND CASE WHEN pg_input_is_valid(r.metadata->>'startedAt','timestamptz') THEN (r.metadata->>'startedAt')::timestamptz END>=?::timestamptz AND ((r.metadata->'tags') @> ?::jsonb OR EXISTS(SELECT 1 FROM (SELECT held_t.tag FROM ch_lineage_tags held_t WHERE held_t.lineage=g.lineage AND g.lineage_version IS NOT NULL UNION ALL SELECT held_t.tag FROM ch_generation_tags held_t WHERE held_t.generation=g.id AND g.lineage_version IS NULL) tagged WHERE tagged.tag=?))"
   /** CandidateSql.rerankCtes up to the score. */
   private val ranked = ",ranked AS(SELECT *,CASE WHEN document @@ websearch_to_tsquery('english',?) THEN ts_rank_cd(document,websearch_to_tsquery('english',?)) ELSE 0 END AS lex,embedding <=> ?::vector AS distance FROM candidates),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,session_id,ordinal,id) AS lr,row_number() OVER(ORDER BY distance,session_id,ordinal,id) AS vr FROM ranked)"
   /** Its last relation: a session's best piece. */
@@ -75,9 +83,8 @@ private[chronicle] object PieceSearchStatements {
   private def compatibleOf(row: String): String = compatible.replace("compatible.profile=ch.profile",s"compatible.profile=${row}.profile")
   /** PieceRetrieval's relation of the sessions a search admits, up to its condition. */
   private val admittedOf = "admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published"
-  /** The relation without a filter, under the case's filter and under the case's scope. */
+  /** The relation without a filter and under the case's scope. */
   private val admitted = s"""${admittedOf} WHERE ${indexVisible})"""
-  private val admittedFiltered = s"""${admittedOf} JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${indexVisible}${filtered})"""
   private val admittedScoped = s"""${admittedOf} WHERE ${indexVisible} AND s.id=ANY(?::uuid[]))"""
   /** PostgresArchive.indexedOwners: the owners whose sessions the index shows a reader, with [[indexVisible]]'s
     * conditions on an owner asked of the user's own row. */
@@ -85,6 +92,10 @@ private[chronicle] object PieceSearchStatements {
   /** PostgresSearch.admittedIds: the relation without a filter and a scope as a list of ids, in the statements that
     * ask of it only whether a session is one of it. */
   private val admittedIds = s"""admitted AS MATERIALIZED(SELECT s.id,s.published FROM ch_sources s WHERE s.published IS NOT NULL AND s.owner=ANY(ARRAY(${indexedOwners})) AND NOT s.tombstone)"""
+  /** The relation under the case's filter (PostgresSearch.admitted, `unmarked`): the revision's row of a session's
+    * published generation where it is not marked superseded, and the owners asked once, as [[admittedIds]] asks
+    * them. */
+  private val admittedFiltered = s"""${admittedOf} JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision AND NOT r.superseded WHERE s.owner=ANY(ARRAY(${indexedOwners})) AND NOT s.tombstone${filtered})"""
   /** The admitted sessions' pieces of a compatible profile: the count's rows and the exact leg's. */
   private val admittedPieces = s"""admitted c CROSS JOIN LATERAL(SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.embedding FROM ch_search_chunks ch WHERE ch.session_id=c.id AND (c.published=ch.generation OR ${held("c","ch")}) AND ${compatible} AND vector_dims(ch.embedding)=3 OFFSET 0) ch"""
   /** The vector leg's three ways (VectorWay): through the index, exactly over the admitted sessions, exactly in a scope. */

@@ -14,9 +14,12 @@ query embeddings generated separately using that configuration's actual model.
 
 The tool of this release reads a database on which a server of this release has
 started (its registry of embedding spaces has the column `vector_form`, which
-migration 044 adds) and whose configured space is of the form `piece`; another
-is refused (`diagnostic-database-before-044`, `diagnostic-space-form-text`), and
-the remedy for an earlier database is one start of this release's server on it.
+migration 044 adds, and the rows of its revisions have the column `superseded`,
+which migration 045 adds) and whose configured space is of the form `piece`;
+another is refused at the tool's start, whatever the request and before an
+output file is created (`diagnostic-database-before-044`,
+`diagnostic-database-before-045`, `diagnostic-space-form-text`), and the remedy
+for an earlier database is one start of this release's server on it.
 
 Two limits of the inputs, as read in the code and not repaired here. The
 configuration must declare its embedding identity in the file: the tool reads it

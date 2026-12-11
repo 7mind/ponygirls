@@ -1493,11 +1493,11 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     val filtered=unfiltered.copy(project=Some("alpha"),tags=List("gen-tag"),after=Some("2026-01-01T00:00:00Z"))
     val pinned=List[(String,SearchStatement,String)](
       ("lexical",product.statement("a",lexical("\"copper bridge\""),None,None,LegPass.Index,None,true),"8871d224c7d194f1a95949a5e6a974d157377451a8348805e00de2e13e230074"),
-      ("lexical, a filter",product.statement("a",lexical("\"copper bridge\"",filtered),None,None,LegPass.Index,None,true),"727b2a4175b98e626872aebf711188f89912990073374d410a290b2debfbce8f"),
+      ("lexical, a filter",product.statement("a",lexical("\"copper bridge\"",filtered),None,None,LegPass.Index,None,true),"07d0e6d32f715aa12dcd83ba125e5951187a01131640308156d741cbe7519664"),
       ("lexical, a scope",product.statement("a",lexical("-copper"),None,None,LegPass.Index,Some(literal),true),"dcc5e4230d093e826ae4ef827c8a74e7a559e55256dabb2787202eb994d541d2"),
       // The statement for few matches without a scope, and the count's first column, limit and source.
       ("few, lexical",product.statement("a",lexical("copper"),None,None),"965b4ac0c28cbe1effaeda99aa1c1d6bd695d2d060091960995c3b647041a69f"),
-      ("few, hybrid",product.statement("a",hybrid("copper",filtered),Some(east),searches.stored(hybrid("copper",filtered))),"384ebc7ba9498cf936530ff17d923d122daf090bbd2ef0425c403c89f1cbfae7"))
+      ("few, hybrid",product.statement("a",hybrid("copper",filtered),Some(east),searches.stored(hybrid("copper",filtered))),"99af4b1bb009c6f01a9828f5cc889f453d8cb58d04ee98dcfae63776154388ac"))
       // The hybrid statement is the retrieval's since the agents' door stands on it
       // (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 10.2: pinned again there; OneRetrievalTest keeps
       // the digest of the statement of before under the same arguments). Its digest is of a space of the form
@@ -1507,6 +1507,12 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
       // under a filter without a scope, tests each row itself and its word leg begins with a bounded read of the
       // word index; PieceRetrievalTest (unit WF, the member) holds that without the admission's select for one
       // session the retrieval builds the statement of the digest that stood here, b670cf94….
+      // Since unit FR of that campaign (the filter's relation; migration 045) the two statements under a filter
+      // read the marks of superseded revisions: the corpus of "lexical, a filter" and the relation of the admitted
+      // sessions of "few, hybrid" join the revision's row that is not marked, ask the owners once and ask the
+      // project of the first 257 characters of the row's project. Each of the two digests is the one that stood
+      // here (727b2a41…, 384ebc7b…) once those three are undone in the statement's text, and so is the digest
+      // without the select that PieceRetrievalTest holds. The three digests without a filter are as they were.
       .filter((name,_,_) => form==SpaceForm.Piece || !name.contains("hybrid"))
     assertEquals(pinned.map((name,statement,_) => name -> sha256(statement.sql)),pinned.map((name,_,digest) => name -> digest))
     assertEquals(product.statement("a",lexical("\"copper bridge\""),None,None,LegPass.Index,None,true).args,List[Sql.Param]("a","a","a","\"copper bridge\"",200000,200000,200000,200000,8,8,8,"\"copper bridge\""))
