@@ -289,7 +289,7 @@ object ManifestPieceBoundMeasurement {
           state=next
         }
       }
-      val tables=List("heads","stages","pieces","parts","ranges","verified","descriptions","pair_pages","pairs","versions","carried_appends","queue")
+      val tables=List("heads","stages","pieces","parts","ranges","verified","descriptions","pair_pages","pairs","versions","carried_appends","queue","ann_entries")
       tables.foreach { table =>
         require(!one(c,s"SELECT EXISTS(SELECT 1 FROM pony_retrieval_mf_$table WHERE namespace=?)",ns)(_.getBoolean(1)).get,s"$table not drained")
       }
