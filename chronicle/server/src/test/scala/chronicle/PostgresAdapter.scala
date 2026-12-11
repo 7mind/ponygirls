@@ -552,6 +552,11 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
     ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   }
   def leftBehind(source: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get)
+  def changePiecesOriginVector(pin: ponygirls.retrieval.ManifestPin,components: String): Unit = db.transaction { c =>
+    Check(Sql.exec(c,"""UPDATE pony_retrieval_mf_pieces p SET embedding=?::vector FROM pony_retrieval_mf_ranges r
+      WHERE r.token=? AND r.first=0 AND p.namespace=r.namespace AND p.part=r.part AND p.slot=r.part_first""",components,pin.id)==1,
+      "test","the owned fixture could not locate the first installed origin")
+  }
   def retirements: Int = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_generation_retirements)+(SELECT count(*) FROM ch_lineage_retirements)+(SELECT count(*) FROM ch_search_retirements)")(_.getInt(1)).get)
   def searchRows: SearchRows = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_search_chunks),(SELECT count(*) FROM ch_lineage_tags)+(SELECT count(*) FROM ch_generation_tags t JOIN ch_generations g ON g.id=t.generation WHERE g.lineage IS NULL)")(r => SearchRows(r.getInt(1),r.getInt(2))).get)
   /** Of the search rows that hold a vector, the vector's width; and of those that have a reference in a registered

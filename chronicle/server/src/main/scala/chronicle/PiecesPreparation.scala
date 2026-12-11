@@ -7,7 +7,7 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
 
 /** Prepare before (not during) the legacy switch. Each loop owns exactly one publication/index/journal transaction.
-  * Only an observed plan, a scalar pair seek and adapter-independent bounds cross a unit boundary. */
+  * Only plan and proof identities, a scalar pair seek and adapter-independent bounds cross a unit boundary. */
 private[chronicle] object PiecesPreparation {
   import PiecesPreparationJournal.*
 
@@ -48,18 +48,31 @@ private[chronicle] object PiecesPreparation {
     Check(carrySlots>0 && carrySlots<=PiecesCarry.WorkingSlots,"internal","invalid carried append working bound")
     var carryLimit=carrySlots
     var readRetry=Option.empty[ReadCapacity]
+    var writeRetry=Option.empty[Binding]
     var refused=Option.empty[Binding]
     try {
       while(!current.exists(_.terminal.nonEmpty)) {
-        try current=Some(lane.unit { scope => step(scope,claim,key,current,pairLimit,leafLimit,carryLimit,readRetry,refused,countLimit) })
+        try current=Some(lane.unit { scope => step(scope,claim,key,current,pairLimit,leafLimit,carryLimit,readRetry,writeRetry,refused,countLimit) })
         catch {
           // A joint refusal dooms that entire unit. Never retry a page in the failed scope.
           case e: ReadCapacity => readRetry=Some(e)
-          case Capacity(_,Page.Carry,1,error) => throw error
-          case Capacity(_,Page.Carry,rows,_) => carryLimit=rows/2
-          case Capacity(binding,_,1,_) => refused=Some(binding)
-          case Capacity(_,Page.Pairs,rows,_) => pairLimit=rows/2
-          case Capacity(_,Page.Leaf,rows,_) => leafLimit=rows/2
+          case e: PiecesCarry.ProofRefusal =>
+            // A refused status dooms its joint scope. Observe the pin again only after that scope rolls back.
+            val changed=lane.unit { scope =>
+              if(!scope.authorized()) PublicationPieces.stale()
+              scope.index.incarnation(e.source)!=e.life || !scope.index.manifestHead(e.source).exists(_.pin==e.pin)
+            }
+            if(changed) PublicationPieces.stale()
+            throw e.error
+          case Capacity(binding,page,rows,error) =>
+            if(current.isEmpty && binding.indexed.exists(_.carryParent.nonEmpty)) writeRetry=Some(binding)
+            (page,rows) match {
+              case (Page.Carry,1) => throw error
+              case (Page.Carry,n) => carryLimit=n/2
+              case (_,1) => refused=Some(binding)
+              case (Page.Pairs,n) => pairLimit=n/2
+              case (Page.Leaf,n) => leafLimit=n/2
+            }
         }
       }
       current.flatMap(_.terminal)
@@ -123,11 +136,12 @@ private[chronicle] object PiecesPreparation {
     }
   }
 
-  private def preflight(scope: Scope,claim: Claim,key: Key,metadata: Vector[ProjectionAttribute],previous: Option[Attempt],retry: Option[ReadCapacity],countLimit: Int): (Plan,Cursor) = {
+  private def preflight(scope: Scope,claim: Claim,key: Key,metadata: Vector[ProjectionAttribute],previous: Option[Attempt],retry: Option[ReadCapacity],writeRetry: Option[Binding],countLimit: Int): (Plan,Cursor) = {
     val read=scope.reader.plan(PublicationPieces.candidate(claim))
     if(read.publication.generation!=key.candidate) PublicationPieces.stale()
     val binding=Binding(claim.jobId,claim.runId,claim.fence,claim.owner,claim.targetEpoch,claim.indexingEpoch,
       claim.profile,claim.revision,claim.revisionBinding.id,read.basis,read.count,None)
+    if(retry.exists(_.at.binding!=binding) || writeRetry.exists(_.copy(indexed=None)!=binding)) PublicationPieces.stale()
     def skip(reason: Reason)=(Plan(read,binding,Some(reason)),Start)
     if(read.count>countLimit) skip(Reason.Count)
     else if(scope.profile.policy!=claim.profile) skip(Reason.Profile)
@@ -139,25 +153,46 @@ private[chronicle] object PiecesPreparation {
       val expected=scope.index.manifestHead(source)
       val same=previous.filter(_.binding.copy(indexed=None)==binding).filter(_.state!=State.Abandoned)
       val saved=same.flatMap(_.binding.indexed)
-      // A restart of the same attempt must not turn a replaced parent into a clean preflight miss.
-      if(saved.exists(i => i.carryParent.nonEmpty && (i.incarnation!=before || i.expected!=expected))) PublicationPieces.stale()
+      val retained=writeRetry.flatMap(_.indexed)
+      // A fresh call can rebind a metadata-only CAS change at the same installed parent. A retry in this
+      // call, even when its first unit rolled back, still belongs to the exact entrance that refused.
+      if(saved.exists(i => i.carryParent.nonEmpty && (i.incarnation!=before || i.carryParent!=expected.map(_.pin))) ||
+        retained.exists(i => i.incarnation!=before || i.expected!=expected || i.form!=form)) PublicationPieces.stale()
       val parent=if(saved.exists(i => i.carryParent.isEmpty && i.incarnation==live && i.expected==expected && i.form==form)) None
         else PiecesCarry.proven(scope,key,read,before,expected,claim.owner,form)
-      if(saved.exists(i => i.carryParent.nonEmpty && i.carryParent!=parent)) PublicationPieces.stale()
-      val entrance=Entrance(binding,before,expected,parent)
+      val pin=parent.map(_.pin)
+      if(saved.flatMap(_.carryParent).exists(p => !pin.contains(p)) || retained.exists(_.carryParent!=pin)) PublicationPieces.stale()
+      val entrance=Entrance(binding,before,expected,pin)
       if(retry.exists(_.at!=entrance)) PublicationPieces.stale()
       val readLimit=retry.fold(WorkingRows)(_.slots/2)
       val carry=parent.filter(_ => readLimit>0)
-      var content=StageProgress.Empty
-      var invalid=false
-      while(content.next<read.count && !invalid) {
-        val range=PiecesCarry.range(read,content.next,carry)
-        if(range.kind==PublicationPieces.RangeKind.Inherited) {
-          val slots=range.count.min(readLimit)
-          try content=PiecesCarry.digest(scope.index,source,carry.get,content,slots) catch {
-            case error: RetrievalError if isCapacity(error) && (slots>1 || !saved.exists(_.carryParent.nonEmpty)) =>
+      val samples=carry.map { proved =>
+        Iterator.unfold(0) { first => Option.when(first<proved.progress.next) {
+          val slots=(proved.progress.next-first).min(readLimit)
+          val page=try PiecesCarry.sample(scope.index,source,proved.pin,first,slots) catch {
+            case error: RetrievalError if isCapacity(error) &&
+              (slots>1 || (retained.isEmpty && !saved.exists(_.carryParent.nonEmpty))) =>
               throw ReadCapacity(entrance,slots,error)
           }
+          (page,first+slots)
+        }}.flatten
+      }
+      var content=StageProgress.Empty
+      var parentContent=StageProgress.Empty
+      def foldParent(until: Int,inherit: Boolean): Unit = {
+        val pieces=samples.get
+        while(parentContent.next<until) {
+          val piece=pieces.next()
+          parentContent=StageProgress.combine(parentContent,piece.digest)
+          if(inherit) content=StageProgress.combine(content,piece.digest)
+        }
+      }
+      var invalid=false
+      while(content.next<read.count && !invalid) {
+        val range=PiecesCarry.range(read,content.next,carry.map(_.pin))
+        if(range.kind==PublicationPieces.RangeKind.Inherited) {
+          foldParent(range.first,false)
+          foldParent(range.end,true)
         } else {
           val count=range.count.min(WorkingRows)
           val selection=if(carry.nonEmpty) PublicationPieces.Selection.Fresh else PublicationPieces.Selection.Whole
@@ -173,6 +208,12 @@ private[chronicle] object PiecesPreparation {
           }
         }
       }
+      carry.foreach { p =>
+        // Append and seal would hash the same stored bytes into the child's own summaries: only the parent's
+        // committed digest says what its stored content was sealed as.
+        foldParent(p.progress.next,false)
+        if(parentContent!=p.progress) throw RetrievalError("incomplete-generation","installed parent content differs from its receipt")
+      }
       if(invalid) skip(Reason.Vector) else {
         val digest=MessageDigest.getInstance("SHA-256")
         var cursor=Start
@@ -187,7 +228,7 @@ private[chronicle] object PiecesPreparation {
           count=Math.addExact(count,1)
           if(previous.exists(_.pairs==count)) cursor=Cursor(count,Some(pair))
         }
-        val indexed=Indexed(live,expected,form,content.digest,count,HexFormat.of().formatHex(digest.digest()),carry)
+        val indexed=Indexed(live,expected,form,content.digest,count,HexFormat.of().formatHex(digest.digest()),carry.map(_.pin))
         (Plan(read,binding.copy(indexed=Some(indexed)),None),cursor)
       }
     }
@@ -218,13 +259,13 @@ private[chronicle] object PiecesPreparation {
       throw Capacity(binding,page,n,error)
   }
 
-  private def step(scope: Scope,claim: Claim,key: Key,current: Option[Continued],pairLimit: Int,leafLimit: Int,carryLimit: Int,readRetry: Option[ReadCapacity],refused: Option[Binding],countLimit: Int): Continued = {
+  private def step(scope: Scope,claim: Claim,key: Key,current: Option[Continued],pairLimit: Int,leafLimit: Int,carryLimit: Int,readRetry: Option[ReadCapacity],writeRetry: Option[Binding],refused: Option[Binding],countLimit: Int): Continued = {
     val metadata=attributes(claim,key)
     val history=scope.journal.history(key)
     val previous=history.lastOption
     def authorized(): Unit = if(!scope.authorized()) PublicationPieces.stale()
     authorized()
-    val (plan,seek)=current.fold(preflight(scope,claim,key,metadata,previous,readRetry,countLimit))(p => (p.plan,p.cursor))
+    val (plan,seek)=current.fold(preflight(scope,claim,key,metadata,previous,readRetry,writeRetry,countLimit))(p => (p.plan,p.cursor))
     val source=key.session.toString
     val carry=plan.binding.indexed.flatMap(_.carryParent)
     var lost=false

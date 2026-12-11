@@ -11,7 +11,11 @@ import scala.concurrent.duration.*
 import ponygirls.runtime.JdbcConnectionFactory
 import ponygirls.retrieval.*
 
-final class PostgresPiecesCarryTest extends PiecesCarryContract(PostgresPiecesPreparationFixture)
+final class PostgresPiecesCarryTest extends PiecesCarryContract(PostgresPiecesPreparationFixture) {
+  test("a different finite stored origin vector cannot be carried into a new version") {
+    PostgresPiecesPreparationFixture.corruptOriginVector()
+  }
+}
 
 final class PostgresPiecesPreparationTest extends PiecesPreparationContract(PostgresPiecesPreparationFixture) {
   test("a joined reader still sees the previous publication after install, until the switch commits") {
@@ -58,6 +62,32 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
         work(fixture,store,probe)
       }
     }
+
+  def corruptOriginVector(): Unit = {
+    import munit.Assertions.*
+    import PiecesCarryFixture.{Line,Trace,OrdinaryVector,config as settings}
+    val config=settings
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val line=new Line(f,config,OrdinaryVector,Vector(200,206),true)
+      val parent=line.next(1)
+      assert(f.archive.publishProblems(parent,line.root(parent,200,Vector(193))))
+      val pin=line.head.get.pin
+      val child=line.next(2)
+      val rows=line.child(child,206,Vector.empty,Vector.empty)
+      val source=line.session.toString
+      val before=f.heldIndex(_.manifestPieces(source,pin,0,1)).head
+      store.changePiecesOriginVector(pin,"[0.125,0.5,0.25]")
+      val changed=f.heldIndex(_.manifestPieces(source,pin,0,1)).head
+      assert(changed.hasVector)
+      assertNotEquals(changed.digest,before.digest)
+      val trace=new Trace(47)
+      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assertEquals(StorageFailure.classOf(error),Some(StorageFailureClass.Fault))
+      assertEquals(line.view.revision,1)
+      assertEquals(line.head.map(_.pin),Some(pin))
+      assert(trace.begins.isEmpty)
+    }
+  }
 
   def beforeSwitchCommit(): Unit = {
     import PiecesPreparationContract.{claim as take,request,rows}

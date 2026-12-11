@@ -21,7 +21,9 @@ private[chronicle] object PiecesCarryFixture {
     var journal: Attempt => Attempt = identity
     var sample: (Int,Int,() => Vector[ManifestPiece]) => Vector[ManifestPiece] = (_,_,read) => read()
     var part: (Append,() => StageProgress) => StageProgress = (_,write) => write()
+    var status: (StageToken,() => StageStatus) => StageStatus = (_,read) => read()
     var before: () => Unit = () => ()
+    var refused: () => Unit = () => ()
     var committed: () => Unit = () => ()
     var seals=0
     var sealedVersion=false
@@ -35,9 +37,10 @@ private[chronicle] object PiecesCarryFixture {
       def requireStaging(): Unit = real.requireStaging()
       def unit[A](work: PiecesPreparation.Scope => A): A = {
         before()
-        val answer=real.unit { scope =>
+        val answer=try real.unit { scope =>
           val index=proxy(classOf[RetrievalUnit],scope.index) { (name,args,run) => name match {
             case "beginStage" => begins+=args(0).asInstanceOf[StageSpec]; run()
+            case "stageStatus" => status(args(0).asInstanceOf[StageToken],() => run().asInstanceOf[StageStatus])
             case "manifestPieces" => sample(args(2).asInstanceOf[Int],args(3).asInstanceOf[Int],() => run().asInstanceOf[Vector[ManifestPiece]])
             case "stagePart" =>
               val append=args(1).asInstanceOf[StagePart] match {
@@ -66,6 +69,7 @@ private[chronicle] object PiecesCarryFixture {
           }
           work(scope.copy(reader=read,index=index,journal=j))
         }
+        catch { case scala.util.control.NonFatal(error) => refused(); throw error }
         units+=1
         committed()
         answer
@@ -271,7 +275,7 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
   }
 
   for(miss <- List("no inherited slots","no receipt","not-indexable parent","restored parent","different pin","different incarnation",
-    "different owner","different executable profile","different form","parent count too small")) test(s"$miss stages whole") {
+    "different owner","different executable profile","different form","compatible parent too short")) test(s"$miss stages whole") {
     fixture(SpaceForm.Piece) { (f,line) =>
       if(miss=="not-indexable parent") f.limitCount(0) { parent(f,line,Cut); true }
       else if(miss=="no receipt" || miss=="restored parent") f.withoutIndexInstall { parent(f,line,Cut); true }
@@ -279,13 +283,20 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       val parentKey=line.key
       if(miss=="different pin" || miss=="restored parent") replacePin(f,line,miss=="restored parent")
       if(miss=="restored parent") assert(line.head.isDefined)
+      val short=Option.when(miss=="compatible parent too short") {
+        val shortVersion=s"${parentKey.candidate}.${StageProgress.Empty.digest}"
+        installAlternative(f,line,false,shortVersion)
+      }
       val trace=new Trace(Working)
       trace.journal = a => if(a.key!=parentKey) a else miss match {
         case "different incarnation" => a.copy(binding=a.binding.copy(indexed=a.binding.indexed.map(i => i.copy(incarnation=i.incarnation.copy(epoch=i.incarnation.epoch+1)))))
         case "different owner" => a.copy(binding=a.binding.copy(owner="another owner"))
         case "different executable profile" => a.copy(binding=a.binding.copy(profile="another profile"))
         case "different form" => a.copy(binding=a.binding.copy(indexed=a.binding.indexed.map(_.copy(form=ManifestVectorForm.Float16))))
-        case "parent count too small" => a.copy(binding=a.binding.copy(count=0))
+        case "compatible parent too short" =>
+          val (token,pin)=short.get
+          a.copy(binding=a.binding.copy(count=0,indexed=a.binding.indexed.map(_.copy(digest=StageProgress.Empty.digest))),
+            stage=Some(token),appended=StageProgress.Empty,checked=0,receipt=Some(Receipt.Installed(pin)))
         case _ => a
       }
       val child=line.next(2)
@@ -296,10 +307,14 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
   }
 
   private def replacePin(f: PublicationFixture,line: Line,restored: Boolean): Unit = {
+    installAlternative(f,line,restored,s"other-${UUID.randomUUID()}")
+    ()
+  }
+
+  private def installAlternative(f: PublicationFixture,line: Line,restored: Boolean,version: String): (StageToken,ManifestPin) = {
     val old=line.head
     val source=line.session.toString
     val profile=SearchUnits.profile(IndexProfileCatalog.current(config).preferred)
-    val version=s"other-${UUID.randomUUID()}"
     val mode: ManifestMode.Vectors=ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
     val owner=PiecesPreparationContract.Owner
     val authority=ManifestAuthority("test replacement",None)
@@ -327,13 +342,12 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
         }
         var seal=SealProgress(0,false)
         while(!seal.sealedVersion) seal=index.sealRestore(token,progress,seal.checked)(Some(authority),proof)
-        index.restore(token)(Some(authority),proof)
+        (token.stage,index.restore(token)(Some(authority),proof))
       } else {
         val token=index.beginStage(spec)(Some(authority))
         index.sealStage(token,StageProgress.Empty,0)(Some(authority))
-        index.installStage(token)(Some(authority))
+        (token,index.installStage(token)(Some(authority)))
       }
-      ()
     }
   }
 
@@ -359,6 +373,96 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       if(change!="parent replaced") assertEquals(line.head.map(_.pin),Some(old))
       assert(!trace.begins.exists(_.parent.isEmpty))
       assert(!trace.legacy.exists(_._3==Selection.Whole))
+    }}
+  }
+
+  for((where,slot) <- List("an inherited" -> 0,"a replaced" -> Rewritten.head.head)) test(s"a well-formed changed parent digest at $where slot cannot define the child's digest") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+      val trace=new Trace(Working)
+      trace.sample=(first,_,read) => {
+        val page=read()
+        if(slot<first || slot>=first+page.size) page else page.updated(slot-first,page(slot-first).copy(digest=Wire.hash("another finite vector")))
+      }
+      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assertEquals(StorageFailure.classOf(error),Some(StorageFailureClass.Fault))
+      assertEquals(line.head.map(_.pin),Some(old))
+      assertEquals(line.view.revision,1)
+      assert(trace.begins.isEmpty)
+    }}
+  }
+
+  test("a receipt contradicting its sealed count is not a short-parent miss") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+      val key=line.key
+      val trace=new Trace(Working)
+      trace.journal = a => if(a.key==key) a.copy(binding=a.binding.copy(count=0)) else a
+      intercept[DomainError](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assertEquals(line.head.map(_.pin),Some(old))
+      assertEquals(line.view.revision,1)
+      assert(trace.begins.isEmpty)
+    }}
+  }
+
+  test("a replaced parent after a refused first fresh leaf cannot restart whole") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,_,old) =>
+      val rows=line.child(child,ChildCount,ChildCut,Vector(0 until 110))
+      val trace=new Trace(Working)
+      var refused=false
+      trace.part=(part,write) => if(!refused && part.first==0 && part.parentFirst.isEmpty && part.count>1) {
+        refused=true
+        throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+      } else write()
+      trace.refused=() => if(refused && line.head.exists(_.pin==old)) {
+        assert(line.history(Key(line.session,f.staged(child))).isEmpty)
+        replacePin(f,line,false)
+      }
+      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assertEquals(StorageFailure.classOf(error),Some(StorageFailureClass.ConflictWithWriter))
+      assert(refused)
+      assertEquals(line.view.revision,1)
+      assertEquals(trace.begins.map(_.parent).toVector,Vector(Some(old)))
+    }}
+  }
+
+  test("a metadata refresh replaces the uninstalled carry attempt under the same claim") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+      val trace=new Trace(Working)
+      trace.committed=() => if(trace.parts.exists(_.parentFirst.isDefined))
+        throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new IllegalStateException("test lost answer"))
+      intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      val childKey=Key(line.session,f.staged(child))
+      val first=line.history(childKey).last
+      val head=line.head.get
+      f.joined { (_,index) =>
+        val source=line.session.toString
+        val description=index.manifestRecords(None,16).find(_.source==source).get.description
+        index.describeManifest(source,head,description.copy(audience=Set("new audience")))
+      }
+      val refreshed=line.head.get
+      assertEquals(refreshed.pin,old)
+      assertNotEquals(refreshed,head)
+      val next=new Trace(Working)
+      assert(f.traceCarry(next)(f.archive.publishProblems(child,rows)))
+      val installed=line.history(childKey).last
+      assertEquals(installed.version,first.version)
+      assertNotEquals(installed.stage,first.stage)
+      assertEquals(next.begins.map(spec => (spec.parent,spec.expected)).toVector,Vector((Some(old),Some(refreshed))))
+    }}
+  }
+
+  for(change <- List("replaced","missing status","disagreeing status")) test(s"a parent proof with a $change checkpoint ${if(change=="replaced") "is stale" else "is a fault"}") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+      val trace=new Trace(Working)
+      val token=line.history(line.key).last.stage.get
+      trace.status=(stage,read) => if(stage!=token) read() else if(change=="disagreeing status") {
+        val status=read()
+        status.copy(appended=status.appended.copy(next=status.appended.next-1))
+      } else throw RetrievalError("stale-claim","recover parent proof in a new unit")
+      trace.refused=() => if(change=="replaced" && line.head.exists(_.pin==old)) replacePin(f,line,false)
+      val error=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assertEquals(StorageFailure.classOf(error),Some(if(change=="replaced") StorageFailureClass.ConflictWithWriter else StorageFailureClass.Fault))
+      assertEquals(line.view.revision,1)
+      assert(trace.begins.isEmpty)
     }}
   }
 
