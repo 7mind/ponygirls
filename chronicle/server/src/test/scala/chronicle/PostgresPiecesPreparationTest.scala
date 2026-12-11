@@ -429,9 +429,9 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
                     case Some(ReaderFault.Oversized) if piecePage && method.getName=="getString" && position.contains("value") =>
                       Wire.parse(value.toString).mapObject(_.add("text",io.circe.Json.fromString(WidePiece))).noSpaces
                     case Some(ReaderFault.OverCount) if stageState && method.getName=="getLong" && position.contains(Integer.valueOf(6)) =>
-                      java.lang.Long.valueOf(RetrievalUnit.MaxSourceChunks.toLong+1)
+                      java.lang.Long.valueOf(RetrievalUnit.MaxManifestPieces.toLong+1)
                     case Some(ReaderFault.OverCount) if searched && method.getName=="getLong" && position.contains(Integer.valueOf(1)) =>
-                      java.lang.Long.valueOf(RetrievalUnit.MaxSourceChunks.toLong+1)
+                      java.lang.Long.valueOf(RetrievalUnit.MaxManifestPieces.toLong+1)
                     case Some(ReaderFault.OverCount) if piecePage => throw new AssertionError("pieces read despite the count refusal")
                     case _ => value
                   }

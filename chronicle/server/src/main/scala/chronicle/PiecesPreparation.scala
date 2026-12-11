@@ -118,7 +118,7 @@ private[chronicle] object PiecesPreparation {
     val binding=Binding(claim.jobId,claim.runId,claim.fence,claim.owner,claim.targetEpoch,claim.indexingEpoch,
       claim.profile,claim.revision,claim.revisionBinding.id,read.basis,read.count,None)
     def skip(reason: Reason)=(Plan(read,binding,Some(reason)),Start)
-    if(read.count>RetrievalUnit.MaxSourceChunks) skip(Reason.Count)
+    if(read.count>RetrievalUnit.MaxManifestPieces) skip(Reason.Count)
     else if(scope.profile.policy!=claim.profile) skip(Reason.Profile)
     else {
       val form=scope.reader.vectorForm(read)

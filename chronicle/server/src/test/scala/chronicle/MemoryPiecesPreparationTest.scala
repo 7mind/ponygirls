@@ -50,7 +50,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
         import PublicationPieces.*
         def plan(target: Target): Plan = {
           val plan=real.plan(target)
-          if(fault.contains(ReaderFault.OverCount)) plan.copy(count=RetrievalUnit.MaxSourceChunks+1) else plan
+          if(fault.contains(ReaderFault.OverCount)) plan.copy(count=RetrievalUnit.MaxManifestPieces+1) else plan
         }
         def vectorForm(plan: Plan): ManifestVectorForm = real.vectorForm(plan)
         def recheck(plan: Plan): Unit = real.recheck(plan)
