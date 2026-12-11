@@ -44,8 +44,9 @@ object PostgresAdapter extends StoreAdapter {
         template AS (SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND remaining_epoch IS NOT NULL),
         sources AS (INSERT INTO ch_sources(id,owner,source_key,published,revision)
           SELECT k.session,t.owner,k.session::text,k.generation,t.revision FROM keys k CROSS JOIN template t),
-        generations AS (INSERT INTO ch_generations(id,session_id,revision,profile)
-          SELECT k.generation,k.session,t.revision,t.profile FROM keys k CROSS JOIN template t)
+        generations AS (INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,lineage,lineage_version)
+          SELECT k.generation,k.session,t.revision,t.profile,g.passage_format,k.generation,g.lineage_version
+          FROM keys k CROSS JOIN template t JOIN ch_generations g ON g.id=t.candidate)
       INSERT INTO ch_pieces_preparation
       SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(t)||jsonb_build_object('session_id',k.session,'candidate',k.generation))).*
       FROM keys k CROSS JOIN template t""",count,key.session,key.candidate)==count,"internal","retained prune measurement receipts not seeded")
