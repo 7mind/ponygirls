@@ -2900,8 +2900,8 @@ A live incarnation without a head is detached too; an absent or detached one is 
 enablement and the presence of a publication do not gate erasure. A receipt replay does not run the purge again.
 The detach invalidates the old stages and install receipts without walking them; the Chronicle preparation journal
 is left intact but no longer authorizes work. Legacy maintenance deletes purged data and retires replaced
-generations as before, without writing the index. Physical reclamation by the retrieval collector is separate from
-logical detachment.
+generations as before. The separate [shared-index collection step](#shared-index-collection) reclaims detached
+index storage after logical detachment.
 
 PostgreSQL retains the owner mutation mutex → open upload row → source row → legacy deletions (with security-epoch
 updates) → receipt → pieces then heads order, on the same read-committed connection. The preparation journal’s
@@ -2953,7 +2953,56 @@ word rule and scores apply; vectors are the components stored at the switch. Pub
 indexable count for neither hits, facets nor tags. Rank and admitted value reads use a caller-supplied whole-index
 call deadline. The search contract exercises ranked expiry only on PostgreSQL: memory's deadline lives inside
 its in-process `rank`, which the test cannot hold. A session purge detaches the session from both
-namespaces in the tombstone's own commit. Scheduling bounded collection of abandoned drafts and stages is separate work.
+namespaces in the tombstone's own commit. Finding and abandoning the drafts and stages of ended attempts is separate work.
+
+### Shared-index collection
+
+At the end of each epoch maintenance pass (the loop waits 60 seconds between passes), Chronicle gives
+`chronicle-pieces` and `chronicle-heads` up to 256 collector calls **each**. A call reads the namespace's checkpoint
+and takes one bounded collector step in its own write unit; discovery can advance without reclaiming a part. The
+first idle call, a refusal, or the budget ends that namespace's work. A writer already holding the target source
+ends that namespace's turn as `busy`, with the checkpoint unchanged. Any other step failure ends the namespace
+as `failed`. Both namespaces get their turn before the first failure is raised.
+
+PostgreSQL takes a collector-only namespace lock before reading the checkpoint so replicas do not count a replay
+as new work. No Chronicle lock or writer call follows the collector step in that transaction. The adapter lets a
+writer of the same source wait for one in-flight collector step. Memory serializes both with the archive lock.
+MongoDB and ClickHouse do not yet write these indexes, so this step does nothing on them.
+
+PostgreSQL and memory read `collectionBacklog` once per namespace after both turns, in separate reading units.
+They emit one summary if either namespace advanced, stopped behind or busy, or has queued work. For example:
+
+```
+index collection: chronicle-pieces steps=256 reclaimedParts=45 end=behind behind=true backlogItems=90 oldestSeconds=82 oldestPurgeSeconds=26; chronicle-heads steps=3 reclaimedParts=1 end=idle behind=false backlogItems=0
+```
+
+`steps` counts committed calls, including a final idle probe, but not a refused unit. `behind` means the last
+call advanced at the budget, or the namespace ended busy. Ages use the server clock, in whole seconds and never
+negative; absent origins have no age field. A failed backlog read is reported as `backlogItems=unknown` if a
+summary is due; it does not skip the other read or replace an earlier failure. The summary precedes any pass
+failure report. A pass that makes no progress and finds both namespaces idle and empty emits no summary.
+
+Collection follows the port's queue order and preserves parts still reachable from live publications or readers.
+Physical reclamation follows logical removal by the queue's length; purges have no priority or reclamation
+deadline. PostgreSQL removes the stored rows; reuse of dead tuples and pages follows normal vacuuming.
+
+**PostgreSQL collection measurement (768 dimensions, Float32).** `PostgresPiecesCollectionMeasurement` uses
+an owned cluster with the PostgreSQL test runner's non-durable settings. Wall time includes the committed
+collector calls, idle probes and backlog reads, not the setup, ingest, publication or purge. The first run includes JVM/IO warmup;
+WAL is the cluster's insertion-LSN delta. Steps in this table count only advancing calls, by namespace. These
+are single observations, not production ceilings.
+
+| Retired shape | Pieces steps | Heads steps | Wall (ms) | WAL (bytes) | Role `work_mem` | Load (before/after) |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| One superseded head | 0 | 4 | 270.7 | 4,072 | 4 MB | 53.47 / 53.47 |
+| Superseded, 104 pieces | 4 | 0 | 27.4 | 26,192 | 4 MB | 53.47 / 53.47 |
+| Superseded, 2,643 pieces | 28 | 0 | 153.2 | 621,696 | 4 MB | 51.25 / 51.25 |
+| Purged, 2,643 pieces and head | 34 | 10 | 180.1 | 633,376 | 4 MB | 51.07 / 51.07 |
+
+24,000 superseded heads and 24,000 superseded 104-piece publications require 96,000 steps/day in **each**
+namespace at these shapes. The 256-step budget gives about 369,000 steps/day per namespace at one pass a minute,
+or about 351,000 at 63 seconds between pass starts. That leaves margin for the measured workload. Actual
+throughput depends on the work mix, the duration of all maintenance steps and consecutive successful passes.
 
 In a hand-written server configuration, `search.index` selects `legacy` (the default) or `shared` at process start.
 `search.indexDeadlineMs` is an integer from 1 to 9,223,372,036,854 milliseconds (the largest whole millisecond

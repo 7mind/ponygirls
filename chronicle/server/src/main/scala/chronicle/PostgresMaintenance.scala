@@ -2,6 +2,7 @@ package chronicle
 
 import cats.effect.IO
 import cats.syntax.all.*
+import java.time.Clock
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 
@@ -52,9 +53,17 @@ import scala.concurrent.duration.FiniteDuration
   * start locks none of those tables exclusively but in the transaction that creates them (migration 044 the queue
   * and, at its first application alone, `ch_embedding_spaces`; the start that registers a space its two tables), so a
   * unit's order of tables crosses no order of a start's. */
-final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) extends StorageMaintenance {
+final class PostgresMaintenance private[chronicle] (db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection) extends StorageMaintenance {
+  private[chronicle] def this(db: Database,logger: logstage.IzLogger,stepsPerNamespace: Int,clock: Clock) =
+    this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,
+      TextVectorErasure.vectorLockWait,PostgresMaintenance.collection(db.searchUnits,stepsPerNamespace,clock))
+  def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,
+      PostgresMaintenance.collection(db.searchUnits,PiecesCollection.stepsPerNamespace,Clock.systemUTC()))
   /** The production bounds of the removal of embedding parts and of the erasure of unreferenced vectors. */
-  def this(db: Database,logger: logstage.IzLogger) = this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait)
+  def this(db: Database,logger: logstage.IzLogger,clock: Clock) = this(db,logger,PiecesCollection.stepsPerNamespace,clock)
+  def this(db: Database,logger: logstage.IzLogger) = this(db,logger,Clock.systemUTC())
   import PostgresMaintenance.rowsPerStatement
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))
   private def repeatWhile(step: IO[Boolean]): IO[Unit] = step.flatMap(more => if(more) repeatWhile(step) else IO.unit)
@@ -103,6 +112,8 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
       transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn))) *>
       eraseVectors *>
       removeEndedParts
+  def collectIndex: IO[Unit] = indexCollection.run(logger)
+
   private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_(value => IO(PassageStorage.warn(logger,value,None)))
   /** The vectors of the spaces of the form `text` to which no reference is left
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R19, SV.R20): the first work of `deletePurged`,
@@ -191,6 +202,8 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
   }
 }
 object PostgresMaintenance {
+  private[chronicle] def collection(seam: PostgresSearchUnits,steps: Int,clock: Clock): PiecesCollection =
+    new PiecesCollection(steps,clock,ns => IO.blocking(seam.collectIndexStep(ns)),ns => IO.blocking(seam.collectionBacklog(ns)))
   /** Rows per statement: 10,000 fragment candidates take ≈ 114 ms and 45 MB of WAL on the archive copy. */
   val rowsPerStatement = 10000
   /** Embedding parts per removal statement. A part of 16 vectors of 768 components is about 170 KB as stored, out of

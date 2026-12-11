@@ -119,4 +119,8 @@ trait StorageMaintenance {
     * And the vectors of a `text` space to which no reference is left, as [[deletePurged]] says of them: the
     * retirements that this step completes remove such references. */
   def retire: IO[Unit]
+  /** Reclaims retired or detached shared-index storage, without changing any live answer. Each namespace gets a
+    * bounded sequence of collector units; idle or failure ends that namespace's work, not the other's. Later
+    * passes continue from the store's checkpoints. */
+  def collectIndex: IO[Unit]
 }

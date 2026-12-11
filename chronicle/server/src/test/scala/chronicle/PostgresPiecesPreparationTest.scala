@@ -786,4 +786,8 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     private def call(target: AnyRef,method: Method,args: Array[AnyRef]): AnyRef =
       try method.invoke(target,args*) catch { case wrapped: InvocationTargetException => throw wrapped.getCause }
   }
+
+  // Index collection fixture composition.
+  def collection(config: Config)(work: (PiecesPreparationContract.Fixture,PostgresStore) => Unit): Unit =
+    instrumented(config,SpaceForm.Piece)((fixture,store,_) => work(fixture,store))
 }

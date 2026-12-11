@@ -228,5 +228,73 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       this.start(ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared)),_ => ())
       (this,transitionAuthFor(declared))
     }
+
+    // Index collection fixture hooks.
+    var collectionBudget=PiecesCollection.stepsPerNamespace
+    val collectionLog=new WorkerLog
+    override protected def indexCollectionBudget: Int = collectionBudget
+    override protected lazy val indexCollectionLogger: logstage.IzLogger = collectionLog.logger
+    def collectionClock: StoreClock = clock
+    def refuseCollection[A](error: RuntimeException)(work: => A): A = {
+      mutation=op => if(op=="collectManifest") throw error
+      try work finally mutation=_ => ()
+    }
   }
+
+  // Index collection fixture composition.
+  def collection(config: Config,budget: Int)(work: PiecesCollectionContract.Store => Unit): Unit =
+    use(config,SpaceForm.Piece) { fixture =>
+      val root=fixture.asInstanceOf[Archive]
+      root.collectionBudget=budget
+      work(new PiecesCollectionContract.Store {
+        val preparation=fixture
+        val maintenance=root
+        val logger=logstage.IzLogger()
+        def lines: List[String] = root.collectionLog.lines.filter(_.startsWith("index collection:"))
+        def purge(id: UUID): Unit = root.purge(id)
+        def storedRows: Option[(Int,Int)] = None
+        def collectionClock: StoreClock = root.collectionClock
+        def backlog(namespace: PiecesCollection.Namespace): CollectionBacklog = root.publicationSearchUnits.collectionBacklog(namespace)
+        def collectorFirst[A](namespace: PiecesCollection.Namespace)(write: SessionArchive => A): A = {
+          import java.util.concurrent.{CountDownLatch,TimeUnit}
+          import munit.Assertions.assert
+          val inUnit=new CountDownLatch(1)
+          val release=new CountDownLatch(1)
+          root.observeTransitionWrites { (label,operation) =>
+            if(label==namespace.label && operation=="collectManifest") {
+              inUnit.countDown()
+              if(!release.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS)) throw new IllegalStateException("collector was not released")
+            }
+          } {
+            val (_,collecting)=UploadHooks.started("memory collector before writer") {
+              root.publicationSearchUnits.collectIndexStep(namespace)
+            }
+            val writing=try {
+              val paused=inUnit.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS)
+              assert(paused,"collector did not reach its step")
+              val (thread,task)=UploadHooks.started("memory writer beside collector")(write(root))
+              val seen=PiecesCollectionContract.observed(root.waitingForLock(thread) || task.isDone)
+              assert(seen && root.waitingForLock(thread),"writer did not queue at the archive lock")
+              task
+            } finally release.countDown()
+            val result=UploadHooks.outcome(collecting)
+            assert(result.progressed)
+            UploadHooks.outcome(writing)
+          }
+        }
+        def refuseCollection[A](error: RuntimeException)(work: => A): A = root.refuseCollection(error)(work)
+        def restart(): Unit = root.start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+        def overlapRead(reader: RetrievalReads => Unit)(collect: => Unit): Unit = {
+          val started=new java.util.concurrent.CountDownLatch(1)
+          // Memory's joined read holds the archive lock until it has formed the complete snapshot answer.
+          val task=root.readIndex { (pieces,_) =>
+            val (_,task)=UploadHooks.started("memory collection beside a joined reader") { started.countDown(); collect }
+            munit.Assertions.assert(started.await(UploadHooks.patience.toSeconds,java.util.concurrent.TimeUnit.SECONDS))
+            reader(pieces)
+            task
+          }
+          UploadHooks.outcome(task)
+        }
+      })
+    }
 }

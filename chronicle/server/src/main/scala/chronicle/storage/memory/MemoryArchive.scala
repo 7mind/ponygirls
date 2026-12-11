@@ -1371,7 +1371,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     rebuilds.keysIterator.filter(_._1==owner).toList.lastOption.exists { (_,id) => val result=status(owner,id); result.complete==result.total }
   }
 
-  // StorageMaintenance. Each step is one unit under the archive's lock. The in-memory archive keeps no literal-search
+  // StorageMaintenance. Each legacy step is one unit under the archive's lock. The in-memory archive keeps no literal-search
   // aids and nothing to tune: those steps find nothing to do.
   private def step(work: => Unit): cats.effect.IO[Unit] = cats.effect.IO(atomic(work))
   def pruneCandidates: cats.effect.IO[Unit] = step(())
@@ -1384,6 +1384,12 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   def sweepStaged: cats.effect.IO[Unit] = step(publications.sweep())
   /** Every source's retirements, completed, and the embedding parts of every ended run (StorageMaintenance.retire). */
   def retire: cats.effect.IO[Unit] = step { sources.values.foreach(h => retireSource(h.id)); publications.erase(); removeEndedParts(None) }
+
+  protected def indexCollectionBudget: Int = PiecesCollection.stepsPerNamespace
+  protected lazy val indexCollectionLogger: logstage.IzLogger = logstage.IzLogger()
+  private lazy val indexCollection = new PiecesCollection(indexCollectionBudget,clock,
+    ns => cats.effect.IO.blocking(ingestSearchUnits.collectIndexStep(ns)),ns => cats.effect.IO.blocking(ingestSearchUnits.collectionBacklog(ns)))
+  def collectIndex: cats.effect.IO[Unit] = indexCollection.run(indexCollectionLogger)
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
   // later phases are PostgreSQL's own. The users, the sessions, the configured tokens and the imperative accounts are
