@@ -128,12 +128,13 @@ export function why(row: JobRow, order: ActivityClaimOrder | undefined, time: (i
     return { main: at('Queued'), ahead: position, after: position === null ? '' : position.suffix, sub, running: false };
   }
   if (w instanceof ActivityJobWaiting_AwaitingLargeLane) return { main: at('Waiting for a large-job lane'), ahead: position, after: '', sub: `Sized ${PLURAL_WINDOWS(row.job.totalWindows)} · runs only on a large-job lane`, running: false };
-  if (w instanceof ActivityJobWaiting_AwaitingLargePermit) return { main: at('Waiting for a large-job permit'), ahead: position, after: '', sub: `Sized ${PLURAL_WINDOWS(row.job.totalWindows)} · only a lane holding a permit takes it`, running: false };
+  if (w instanceof ActivityJobWaiting_AwaitingLargePermit) return { main: at('Waiting for a large-job permit'), ahead: position, after: '', sub: `Sized ${PLURAL_WINDOWS(row.job.totalWindows)} · only a permit lane takes it`, running: false };
   if (w instanceof ActivityJobWaiting_LeaseExpiredAwaitingReclaim) {
     const ended = row.leaseExpiresAt === undefined ? 'Lease ended' : `Lease ended ${time(row.leaseExpiresAt)}`;
-    // Today's order with a job over the large-job size: only a lane holding a permit takes it.
+    // Today's order with a job over the large-job size: only a lane holding a permit takes it. The page calls it "a
+    // permit lane", here and in the line above: a longer wording is cut in this column at 1440 px.
     const permit = order !== ActivityClaimOrder.Waiting && row.job.totalWindows !== undefined && row.job.totalWindows > LARGE_JOB_WINDOWS;
-    return { main: at(ended), ahead: position, after: position === null ? '' : position.suffix, sub: permit ? 'Worker stopped renewing · a lane holding a permit may reclaim it' : 'Worker stopped renewing · any lane may reclaim it', running: false };
+    return { main: at(ended), ahead: position, after: position === null ? '' : position.suffix, sub: permit ? 'Worker stopped renewing · a permit lane may reclaim it' : 'Worker stopped renewing · any lane may reclaim it', running: false };
   }
   if (w instanceof ActivityJobWaiting_LeaseExhaustedPending) {
     const ended = row.leaseExpiresAt === undefined ? 'Lease ended' : `Lease ended ${time(row.leaseExpiresAt)}`;

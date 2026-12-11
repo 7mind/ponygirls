@@ -51,7 +51,7 @@ test('a held row: "Hold ends HH:MM (back-off)" and, when recorded, "Prior: <erro
 test('the source-id order names the claim order and the permit, never a class queue; an unknown order names neither', () => {
   const S = ActivityClaimOrder.SourceId;
   assert.equal(line(job(JobState.Queued, new ActivityJobWaiting_Queued(), { ahead: 5n, bulk: true }), S), 'Queued · 5 ahead in the claim order | Claimable · owner, then source order');
-  assert.equal(line(job(JobState.Queued, new ActivityJobWaiting_AwaitingLargePermit(), { ahead: 9n, total: 150 }), S), 'Waiting for a large-job permit · 9 ahead | Sized 150 windows · only a lane holding a permit takes it');
+  assert.equal(line(job(JobState.Queued, new ActivityJobWaiting_AwaitingLargePermit(), { ahead: 9n, total: 150 }), S), 'Waiting for a large-job permit · 9 ahead | Sized 150 windows · only a permit lane takes it');
   assert.equal(line(job(JobState.Queued, new ActivityJobWaiting_Queued(), { ahead: 5n }), undefined), 'Queued · 5 ahead in the claim order | Claimable');
   assert.equal(orderDescription(job(JobState.Queued, new ActivityJobWaiting_AwaitingLargePermit(), { ahead: 1n }), S), 'A lane holding a large-job permit · owner, then source ID');
   assert.equal(orderDescription(job(JobState.Queued, new ActivityJobWaiting_Queued(), { ahead: 1n, bulk: true }), ActivityClaimOrder.Waiting), 'Bulk lanes · oldest waiting since first, then source ID');
@@ -121,7 +121,7 @@ test('the claim-order read merges with the job list by job id, one entry per job
 });
 test('under today\'s order an ended lease over the large-job size is reclaimed by a lane holding a permit only; under waiting by any lane', () => {
   const large = job(JobState.Running, new ActivityJobWaiting_LeaseExpiredAwaitingReclaim(), { lease: '2026-11-25T16:54:00Z', total: 150, ahead: 2n });
-  assert.match(line(large, ActivityClaimOrder.SourceId), /\| Worker stopped renewing · a lane holding a permit may reclaim it$/);
+  assert.match(line(large, ActivityClaimOrder.SourceId), /\| Worker stopped renewing · a permit lane may reclaim it$/);
   assert.match(line(large, ActivityClaimOrder.Waiting), /\| Worker stopped renewing · any lane may reclaim it$/);
   assert.match(line(job(JobState.Running, new ActivityJobWaiting_LeaseExpiredAwaitingReclaim(), { lease: '2026-11-25T16:54:00Z', total: 100 }), ActivityClaimOrder.SourceId), /any lane may reclaim it$/);
 });
