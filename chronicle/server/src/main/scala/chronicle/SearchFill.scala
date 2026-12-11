@@ -82,6 +82,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
   }
 
   private def write(walked: Source): Outcome = db.searchUnits.writeJoined { (c,_,pieces,heads) =>
+    Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Lock),RepairLockTimeout.toMillis)
     // Take the startup-sensitive relation locks before any row or advisory locks; do not queue behind DDL.
     Sql.exec(c,"LOCK TABLE ch_jobs IN ROW EXCLUSIVE MODE NOWAIT")
     Sql.exec(c,"LOCK TABLE ch_revision_info, ponygirls_indexing_preferences IN ACCESS SHARE MODE NOWAIT")
@@ -96,7 +97,6 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
     val row=Sql.one(c,s"SELECT $SourceColumns FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",walked.id)(source)
       .getOrElse(throw DomainError("internal","missing walked source"))
     Check(row.owner==walked.owner && row.key==walked.key,"internal","source identity changed")
-    Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Lock),IndexLockTimeout.toMillis)
     val id=row.id.toString
     if(row.tombstone) {
       val detachedPieces=PiecesPurge.detach(pieces,id)
@@ -139,7 +139,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
 private[chronicle] object SearchFill {
   val Retries = 4
   val RetryPause = 100.millis
-  private val IndexLockTimeout = 100.millis
+  private val RepairLockTimeout = 100.millis
   private val PageSize = 128
   private val ProgressEvery = 1000
   private val ChronicleVersion = 47
@@ -164,7 +164,7 @@ private[chronicle] object SearchFill {
   private final class Busy extends RuntimeException
   private def busy(error: Throwable): Boolean = error.getSuppressed.isEmpty && (error match {
     case _: Busy => true
-    // NOWAIT and the index writer's namespace rule lock both reach the JDBC boundary as 55P03.
+    // NOWAIT and a lock timeout anywhere in the unit can both reach the JDBC boundary as 55P03.
     case failure: StorageFailure => failure.failureClass==StorageFailureClass.LockTimeout
     // Inside its savepoint the writer groups 55P03 with deadlocks and serialization failures. Retry only the former.
     case IndexFailure(IndexFailureClass.ConflictWithWriter,None) => true

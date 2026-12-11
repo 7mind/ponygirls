@@ -6,6 +6,7 @@ import cats.syntax.all.*
 import chronicle.api.{IngestReceipt,IngestRequest,UploadPhase}
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
+import java.sql.DriverManager
 import java.time.Instant
 import java.util.{Base64,UUID}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
@@ -13,6 +14,7 @@ import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
+import scala.util.Using
 
 final class SearchFillPostgresTest extends munit.FunSuite {
   import SearchFillFixture.*
@@ -315,18 +317,61 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assert(f.pins(row.sessionId)._1.nonEmpty)
   }}
 
+  test("an uncommitted upload index reindex defers fill without holding up the owner row") { fixture { f =>
+    val row=f.ingest("a","nectarine")
+    f.drop(row.sessionId)
+    val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+    val (_,reindex)=UploadHooks.started("fill-upload-reindex") {
+      f.db.transaction { c =>
+        Sql.exec(c,"REINDEX INDEX ch_uploads_live")
+        held.countDown()
+        release.await()
+      }
+    }
+    val (result,ownerRequested)=try {
+      assert(held.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS))
+      val (_,fillAndAccount)=UploadHooks.started("fill-beside-reindex") {
+        val result=f.run(retries=1)
+        (result,f.store.accounts.write(_.taken("a").nonEmpty))
+      }
+      try UploadHooks.outcome(fillAndAccount) finally { release.countDown(); UploadHooks.outcome(fillAndAccount) }
+    } finally { release.countDown(); UploadHooks.outcome(reindex) }
+    check(result,"deferred" -> 1L)
+    assert(ownerRequested)
+    assertEquals(f.pins(row.sessionId)._1,None)
+    check(f.run(),"installed" -> 1L)
+    assert(f.pins(row.sessionId)._1.nonEmpty)
+  }}
+
   test("two overlapping walks install each head just once") { fixture { f =>
     val sessions=List("nectarine","mulberry","raspberry").map(f.ingest("a",_).sessionId)
     sessions.foreach(f.drop)
     val first=f.ids().head
-    val (a,b)=(for {
-      arrivals <- Ref.of[IO,Int](0)
-      ready <- Deferred[IO,Unit]
-      committed <- Deferred[IO,Unit]
-      gate=(id: UUID) => if(id==first) arrivals.updateAndGet(_+1).flatMap(n => if(n==2) ready.complete(()).void else ready.get) else IO.unit
-      // Both walks observe the gaps. Order the repairs so the second walk can recheck without a busy refusal.
-      results <- (f.fill(gate,0) <* committed.complete(()),f.fill(id => gate(id) *> committed.get,0)).parTupled.timeout(UploadHooks.patience.toNanos.nanos)
-    } yield results).unsafeRunSync()
+    val probe=new SourceProbe
+    val inRepair=new CountDownLatch(1); val release=new CountDownLatch(1)
+    probe.afterPayload { event =>
+      // The winner already holds the ingest mutex when it reads the first revision's metadata.
+      if(event.column=="metadata" && inRepair.getCount!=0) {
+        inRepair.countDown()
+        Check(release.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","the competing repair did not roll back")
+      }
+    }
+    DriverManager.registerDriver(probe)
+    val (a,b)=try Using.resource(Fixtures.database(f.config.copy(jdbcUrl=probe.url(f.config.jdbcUrl)),f.store.catalog)) { db =>
+      val winner=new SearchFillFixture.Fixture(new PostgresStore(f.config,f.store.catalog,db))
+      (for {
+        arrivals <- Ref.of[IO,Int](0)
+        ready <- Deferred[IO,Unit]
+        committed <- Deferred[IO,Unit]
+        tried <- Ref.of[IO,Boolean](false)
+        gate=(id: UUID) => if(id==first) arrivals.updateAndGet(_+1).flatMap(n => if(n==2) ready.complete(()).void else ready.get) else IO.unit
+        contender=(id: UUID) => if(id!=first) IO.unit else tried.getAndSet(true).flatMap {
+          case false => gate(id) *> IO.blocking(Check(inRepair.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS),"test","the winner did not reach its repair"))
+          case true => IO(release.countDown()) *> committed.get
+        }
+        results <- (winner.fill(gate,0) <* committed.complete(()),f.fill(contender,1)).parTupled.timeout(UploadHooks.patience.toNanos.nanos)
+      } yield results).unsafeRunSync()
+    } finally { release.countDown(); DriverManager.deregisterDriver(probe) }
     assert(a.complete && b.complete)
     assertEquals(a.values("installed")+b.values("installed"),sessions.size.toLong)
     assertEquals(a.values("current")+b.values("current"),sessions.size.toLong)

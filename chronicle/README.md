@@ -280,13 +280,14 @@ The walk pages by `ch_sources.id`. A read-only snapshot compares the current rev
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
 ingest advisory lock, open upload row if any, owner target (`FOR SHARE`), shared indexing preference, and source
-row (`FOR NO KEY UPDATE`) in ingest order. The fill never waits for a Chronicle lock while holding a lock, and
-waits at most `IndexLockTimeout` (100 ms) per lock inside the shared index writer; a busy attempt rolls back
-before pausing. It reads the state again at Read Committed before using the index's incarnation and CAS, taking
-retrieval guards last, pieces before heads if detaching. Upload completion takes the same locks; purge takes
-upload and source before either guard and never takes the ingest lock. Publication,
+row (`FOR NO KEY UPDATE`) in ingest order. Chronicle requests row and advisory locks without waiting; the first
+statement sets a transaction-local `RepairLockTimeout` of at most 100 ms per other lock wait, including planning
+or opening a relation or index and locks inside the shared writer. Expiry anywhere in the unit is treated as busy
+and rolls back before the retry pause. It reads the state again at Read Committed before using the index's
+incarnation and CAS, taking retrieval guards last, pieces before heads if detaching. Upload completion takes the
+same locks; purge takes upload and source before either guard and never takes the ingest lock. Publication,
 rebuild and mass retry take target/preference before source and job locks; the fill needs no job row. The relation
-prelude fences startup's DDL before the fill holds a row lock; the fill never waits for the start lock, and start's
+prelude takes its locks before the fill holds a row lock; the fill never takes the start lock, and start's
 admission reconciliation does not take source guards. There is no reverse lock edge. A concurrent ingest behind
 the UUID cursor installs its own head.
 
@@ -294,7 +295,8 @@ The command writes progress to stdout every 1,000 sessions and reports `search-f
 current=N detached=N unrepresentable=N deferred=N` at the end. `current` includes tombstones already detached.
 An unrepresentable projection is left unchanged and logged by session ID alone. After four retries with a 100 ms
 pause, a still-busy source is deferred and the walk continues. Unrepresentable or deferred sessions (or a command
-failure) give an error exit status.
+failure) give an error exit status. A rollback failure carried only inside the origin of a refusal is not
+reported separately: the fill retries or counts the refusal as usual, and nothing of that unit is committed.
 
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
