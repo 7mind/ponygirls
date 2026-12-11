@@ -1465,7 +1465,7 @@ hold `ClickHouse` (sbt configuration `ClickHouseSuites`) against ClickHouse serv
 
 The lane runs in groups, as the PostgreSQL lane does: one run of the fixture, so one server, and one forked test JVM a
 group; the suites of a group run one after the other on its server, the groups side by side
-(`CHRONICLE_CLICKHOUSE_TEST_GROUPS`: by default as many groups as processors and at most 6; `1` is the serial lane).
+(`CHRONICLE_CLICKHOUSE_TEST_GROUPS`: by default as many groups as processors and at most 16; `1` is the serial lane).
 One group runs while no other does, before the others or after them as sbt orders its tasks (after them in ten earlier
 runs, before them in one of slice H14-4): that of `ClaimOrderLargeClickHouseTest` (`chronicleClickHouseSerialSuites`
 in `build.sbt`). Measured with that suite beside the five other groups instead (slice H14-4: three lanes at
@@ -1493,7 +1493,7 @@ so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that
 took 27 minutes in the same hours (1,603 s at 21 to 102). With the three suites of the search index (slice A4b-1:
 49 suites and 496 cases then, 498 since the first review) the lane took 31 minutes on a busy host (1,863 s at a load of 32 to 137: the five groups side
 by side 813 s, then that suite alone 1,048 s). Every run of the fixture lasts as long
-as the lane, so the fixture's bound of an hour on a command bounds the lane, as it did the serial one. Every server
+as the lane, so the bound on a command that the lane gives the fixture (two hours; the fixture's own default is one) bounds the lane. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
 script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. A signal that the script inherited as ignored ends
 nothing: a shell without job control starts a background command with SIGINT and SIGQUIT ignored, and a caller that
@@ -1505,6 +1505,10 @@ docker command is a deadline for that. With `--docker`, a docker command of the 
 its time can leave a container, also one whose creation the fixture recorded. A second
 run of the lane in the same worktree is refused while an earlier one can still write the reports (the script's head
 says how, and what it cannot guarantee).
+
+#### Historical registration census (before H1)
+
+The following tables and totals describe an earlier tree, not the H1 base or candidate.
 
 The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
@@ -1589,6 +1593,68 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 The ClickHouse lane: 53 suites, 526 cases: 34 legs of 32 contracts with 350 cases, and 19 suites of the storage alone with 176.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, UnchangedEpochCohort 1, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+
+#### Built account contracts (H1)
+
+The ClickHouse test adapter now declares `Accounts`, not `BulkRetry`, `OwnerRebuild`, `OwnerProfileSwitch` or
+`UnchangedEpochCohort`. The existing account-dependent legs use real permissions, preferences, epochs and mutations.
+The six new legs cover Credentials (13 cases), OwnerMutations (12), RunAuthorization (9), IndexingReadPolicy (the
+historical-pin and raw-read case), OwnerProfile (forged claims), and OwnerOperationBound (3). The standalone refusal
+to capture authority for an expiring session is unchanged. This tests the built storage; it does not enable serving.
+
+**Expected registrations (not lane results).** The H1 base (`8ab9a3f50`) registers 54 suites and 546 cases:
+34 contract legs with 356 cases and 20 standalone suites with 190. H1 adds **39 cases in the six new legs**
+listed above and **105 cases in 25 existing legs**, with no change to the standalone suites. The candidate should
+register **60 suites and 690 cases**: 40 contract legs with 500 cases and 20 standalone suites with 190.
+
+| Existing ClickHouse leg | Added cases | Expected cases |
+|---|---:|---:|
+| `AccessEpochsClickHouseTest` | 14 | 17 |
+| `ActivityClaimOrderClickHouseTest` | 4 | 18 |
+| `AnnotationContinuationClickHouseTest` | 2 | 15 |
+| `ArchiveLifecycleClickHouseTest` | 9 | 17 |
+| `ClaimOrderAnnotationContinuationClickHouseTest` | 2 | 15 |
+| `ClaimOrderClickHouseTest` | 2 | 7 |
+| `ClaimOrderColumnsClickHouseTest` | 4 | 6 |
+| `ClaimOrderColumnsWaitingClickHouseTest` | 4 | 6 |
+| `ClaimOrderLaneClickHouseTest` | 1 | 4 |
+| `ClaimOrderRerunClickHouseTest` | 2 | 5 |
+| `ClaimRuleClickHouseTest` | 2 | 6 |
+| `ClickHouseAnnotationAttemptsTest` | 1 | 6 |
+| `ClickHouseIndexCheckpointsTest` | 1 | 8 |
+| `ExpressionHintsClickHouseTest` | 3 | 12 |
+| `JobHoldsClickHouseTest` | 3 | 34 |
+| `MessageContextClickHouseTest` | 2 | 15 |
+| `ProviderHoldClickHouseTest` (both back-off settings at line 366) | 5 | 51 |
+| `PublicationClickHouseTest` (both metadata horizons at line 316) | 3 | 8 |
+| `SearchIndexClickHouseTest` (seven unplaced start variants at line 278) | 17 | 43 |
+| `SessionMessageSearchClickHouseTest` | 3 | 15 |
+| `SessionReadsClickHouseTest` | 9 | 32 |
+| `StorageMaintenanceClickHouseTest` | 5 | 8 |
+| `StoreFailureClickHouseTest` | 5 | 26 |
+| `TransientRecordClickHouseTest` | 1 | 25 |
+| `WindowReuseClickHouseTest` | 1 | 3 |
+
+The bound contract uses an 18-row ClickHouse unit (including its commit header) over the normally seeded database.
+The tested neighbors were 5 vs. 6 sessions revoked together, 2 vs. 3 remaining group members for the contract's
+invitation history, and 11 vs. 12 kept windows on a single retry. The larger inputs refused as `UnitTooLarge`
+without any partial effect; the smaller inputs committed. These are fixture measurements, not arbitrary-input or
+production ceilings. The runtime production block limits are 1,048,448 rows and 268,402,943 bytes.
+
+Remaining account-related registrations, by owner (line numbers in `chronicle/server/src/test/scala/chronicle/`,
+including every variant of a listed registration):
+
+| Unit | Registrations still waiting |
+|---|---|
+| H2 — bulk retry | `ClaimOrderColumnsTest:162`, `ClaimOrderReplayTest:48,136,141`, `ProviderHoldTest:451`, `OwnerMutationsTest:301,360,408`, `OwnerOperationBoundTest:84`. |
+| H3 — rebuild/retirement | `ArchiveLifecycleTest:151,173`, `ClaimOrderColumnsTest:171`, `JobHoldsTest:228`, `OwnerMutationsTest:437,458,471,482,508`, `OwnerProfilesTest:18,34,61,75`, `OwnerOperationBoundTest:43,215`, `PublicationTest:346,394,431`, `SessionReadsTest:498,663`, `WindowReuseTest:108,149`, `RebuildRetirementTest:17` and `SearchMaintenanceTest:161`. Publication at 394 also needs a last phase; search maintenance also needs Archive. |
+| H4 — profile switch and mass retry | `ClaimRuleContract:179`, `OwnerMutationsTest:255,696,740,758,797,825,838,872,889,916,929,949`, `OwnerOperationBoundTest:62,109,266`, `RebuildRetirementTest:34,93,124`. The change at 872 is seven cases; 758, 889 and 929 still need `SecondSpace` (H7a/H7b). Cohort/status cases retain the H2/H3 guards they name. |
+| H5 — raw windows | `RawStoreTest:78,111,134,173,193,224,244,262,282,298,320,372,416,437`. The historical-pin case uses the prior fixture read, not the RawStore port. |
+| H6 — uploads | `OwnerMutationsTest:541`, the atomic compound write with an open upload. |
+| H10b — Archive | `IndexingReadPolicyTest:50`, `SearchIndexTest:901`, `SearchMaintenanceTest:114,161,189,216`. The first and third search maintenance registrations also need a last phase. |
+| Q596 — no `StoredForm` on ClickHouse | `SearchIndexTest:1015`, `StorageMaintenanceTest:438,465,482`; 482 also needs Archive. |
+
+The partial handoff below records the state before H1.
 
 #### Partial Accounts handoff
 
