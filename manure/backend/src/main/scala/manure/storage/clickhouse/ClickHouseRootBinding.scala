@@ -98,7 +98,7 @@ final class ClickHouseRootBinding(engine: ClickHouseEngine,root: RootLease) exte
       check(view)
       StoreLayout.settle(view)
     }
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] = unit(work,holding = false)((_,_) => ())
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = unit(work,holding = false,payloadLayout = false)((_,_) => ())
   /** The unit of [[initialize]], with what a storage does in it beside the binding: the one implementation of that
     * unit, which the start-up port of a serving storage runs as well ([[ClickHouseStartup]]). `after` is called once,
     * when `work` has returned, inside the same entry of the root lease: with the unit's view, through which it reads
@@ -110,9 +110,9 @@ final class ClickHouseRootBinding(engine: ClickHouseEngine,root: RootLease) exte
     * `holding`: whether the unit holds a caller that is cancelled once it runs, until it has been answered
     * (`engine.writeHolding`), as the start of a serving storage does; or lets such a caller go and runs to its end
     * behind it (`engine.write`), as this port's own `initialize` does, whose cases hold that. */
-  private[clickhouse] def unit[A](work: RootBindingUnit => Unit,holding: Boolean)(after: (WriteView,ClickHouseRootBindingUnit) => A): IO[A] =
+  private[clickhouse] def unit[A](work: RootBindingUnit => Unit,holding: Boolean,payloadLayout: Boolean)(after: (WriteView,ClickHouseRootBindingUnit) => A): IO[A] =
     def body(view: WriteView): A =
-      val unit = ClickHouseRootBindingUnit.open(view)
+      val unit = ClickHouseRootBindingUnit.open(view,payloadLayout)
       val result = root.run { work(unit); after(view,unit) }
       // The root as it is now that the work has returned: before the unit's block is sent.
       root.validate()
@@ -164,7 +164,8 @@ private object ClickHouseRootBindingUnit:
   /** The unit over a store that `migrate` laid out, with the binding as the unit's state holds it.
     * @throws StoreRefusal `store-not-laid-out` where the layout's row is absent, `store-layout-unknown` where it is
     *   another build's */
-  def open(view: WriteView): ClickHouseRootBindingUnit =
+  def open(view: WriteView,payloadLayout: Boolean): ClickHouseRootBindingUnit =
     val found = view.getAll(List(Layout -> LayoutKey,Root -> BindingKey),Nil).rows
-    StoreLayout.laidOut(found(0),throw StoreRefusal(StoreRefusal.Reason.NotLaidOut))
+    def unlaid: Nothing = throw StoreRefusal(StoreRefusal.Reason.NotLaidOut)
+    if payloadLayout then StoreLayout.payloadLaidOut(found(0),unlaid) else StoreLayout.laidOut(found(0),unlaid)
     new ClickHouseRootBindingUnit(view,found(1).map(ManureRows.binding))
