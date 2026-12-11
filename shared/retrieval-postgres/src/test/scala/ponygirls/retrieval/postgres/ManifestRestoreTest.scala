@@ -208,7 +208,7 @@ class ManifestRestoreTest extends munit.FunSuite {
       val facets=FacetsQuery(semantic.scope,ValueCorpus.Publications,Vector(FacetField(0,field,10)),ValuesBudget.Unrestricted)
       db.consent(IndexingChoice.Disable)
       val pin=db.tx { c =>
-        exec(c,ManifestVectorIndex.createSql(profile.space.dimensions))
+        exec(c,ManifestAnnIndex.createSql(profile.space.dimensions))
         unit(c,db.handle(foreign,ManifestRankScan.Exact)) { u =>
           u.setAdmissionEnabled(owner,true)
           val s=spec(u,"held",data,mode,mode,None)
@@ -273,7 +273,7 @@ class ManifestRestoreTest extends munit.FunSuite {
         u.setAdmissionMembership(heldOwner,group,true)
         u.setAdmissionMembership(paddingOwner,group,true)
       }
-      db.tx(c => ManifestVectorIndexFixture.pad(c,db.exact,paddingOwner))
+      db.tx(c => ManifestVectorIndexFixture.padIdentical(c,db.exact,paddingOwner))
       if(kind=="opted-out") consent(IndexingChoice.Disable)
       val binding: ManifestMode.Vectors=if(kind=="incompatible")
         ManifestMode.Vectors(profile.copy(space=profile.space.copy(revision="incompatible")),mode.form) else mode
@@ -285,16 +285,16 @@ class ManifestRestoreTest extends munit.FunSuite {
         u.restore(prepare(u,s,data))(Some(authority),approved)
       }
       val dims=profile.space.dimensions
-      db.tx(c => exec(c,ManifestVectorIndex.createSql(dims)))
+      db.tx(c => exec(c,ManifestAnnIndex.createSql(dims)))
       val ann=db.handle(profile,ManifestRankScan.Approximate)
       def read(expected: String,publication: Option[String]): Unit = db.transaction(Connection.TRANSACTION_REPEATABLE_READ) { c =>
         // Exercise the real approximate statement and its halfvec ordering without a graph-recall assertion.
         exec(c,"SET LOCAL enable_indexscan=off")
         val ns=key(db.exact.namespace)
         val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(vector,dims))
-        val expression=ManifestVectorIndex.expression(dims,"p.embedding")
-        val queryVector=ManifestVectorIndex.expression(dims,"?::vector")
-        val predicate=ManifestVectorIndex.predicate(dims,"p.embedding")
+        val expression=ManifestAnnIndex.expression(dims,"p.embedding")
+        val queryVector=ManifestAnnIndex.expression(dims,"?::vector")
+        val predicate=ManifestAnnIndex.predicate(dims,"p.embedding")
         // A physical nearest-one cut before testing the install would keep only the held origin.
         assertEquals(one(c,s"""SELECT r.token FROM pony_retrieval_mf_pieces p JOIN pony_retrieval_mf_ranges r
           ON r.namespace=p.namespace AND r.part=p.part WHERE p.namespace=? AND $predicate

@@ -718,7 +718,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
           }
           picks.result()
         }
-        RankCompletion.rank(c,candidatesPerLeg,time)(count,exact,() => ManifestVectorIndex.requireReady(c,p.space.dimensions),approximate,
+        RankCompletion.rank(c,candidatesPerLeg,time)(count,exact,() => ManifestAnnIndex.requireReady(c,p.space.dimensions),approximate,
           picks => readRank(c,sql.completed(request,p,wanted,picks),false,limit,time))
       }
     }

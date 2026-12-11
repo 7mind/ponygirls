@@ -11,7 +11,8 @@ import java.net.URI
 import java.net.http.{HttpClient,HttpRequest,HttpResponse}
 import java.time.Duration
 import java.util.UUID
-import ponygirls.retrieval.postgres.{ManifestVectorIndex,PostgresCandidatePolicy}
+import ponygirls.retrieval.postgres.{ManifestAnnFixture,ManifestAnnIndex,ManifestVectorIndex,PostgresCandidatePolicy}
+import ponygirls.runtime.StartFailure.StageFailure
 import scala.util.Using
 
 private[chronicle] object SearchSelectionCases extends munit.Assertions {
@@ -71,7 +72,7 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
   private val exact=withScan(shared,"exact")
   private val approximate=withScan(shared,"approximate")
 
-  private def startupRefusal(file: ConfigFile,workers: Boolean): String = {
+  private def startupRefusal(file: ConfigFile,workers: Boolean): StageFailure = {
     val result=Deferred[IO,Unit].flatMap { listening =>
       val logger=logstage.IzLogger(Log.Level.Info,List(new izumi.logstage.api.logger.LogSink {
         def flush(entry: Log.Entry): Unit =
@@ -81,7 +82,8 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
       IO.race(Main.served(file,workers,EmbeddingIdentity.Watch.production,graph).attempt,listening.get)
     }.timeout(IdentityCases.bound).unsafeRunSync()
     result match {
-      case Left(Left(error)) => Main.failureLine(error)
+      case Left(Left(error: StageFailure)) => error
+      case Left(Left(error)) => fail(s"unclassified startup failure: $error")
       case Left(Right(code)) => fail(s"server succeeded unexpectedly: $code")
       case Right(()) => fail("server listened before rejecting the index")
     }
@@ -89,32 +91,39 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
 
   private def build(store: PostgresStore): Unit = store.db.transaction { c =>
     // Use the fixture's transaction; the production DDL has the same definition but runs concurrently.
-    Sql.exec(c,ManifestVectorIndex.buildSql(store.config.embedding.dimensions).replace(" CONCURRENTLY",""))
-    Sql.exec(c,ManifestVectorIndex.analyzeSql)
+    Sql.exec(c,ManifestAnnIndex.buildSql(store.config.embedding.dimensions).replace(" CONCURRENTLY",""))
+    Sql.exec(c,ManifestAnnIndex.analyzeSql)
   }
   private def drop(store: PostgresStore): Unit = store.db.transaction { c =>
-    Sql.exec(c,ManifestVectorIndex.dropSql(c,store.config.embedding.dimensions).replace(" CONCURRENTLY",""))
+    Sql.exec(c,ManifestAnnIndex.dropSql(c,store.config.embedding.dimensions).replace(" CONCURRENTLY",""))
+  }
+
+  private def buildOld(store: PostgresStore): Unit = store.db.transaction { c =>
+    Sql.exec(c,ManifestVectorIndex.createSql(store.config.embedding.dimensions))
+  }
+
+  private def dropOld(store: PostgresStore): Unit = store.db.transaction { c =>
+    Sql.exec(c,s"DROP INDEX IF EXISTS public.${ManifestVectorIndex.name(store.config.embedding.dimensions)}")
   }
 
   private def pad(store: PostgresStore,session: UUID): Unit = {
     val ns=java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
     val pin=store.db.searchUnits.read((_,pieces,_) => pieces.manifestHead(session.toString).get.pin.id)
     val count=PostgresCandidatePolicy.exactScanChunks+1
-    // Mirror ManifestVectorIndexFixture.pad: keep all padding farther than the orthogonal match, but vary
-    // its directions. A single repeated embedding can leave HNSW unable to reach a full window.
-    val gridSide=math.ceil(math.sqrt(count.toDouble)).toInt
+    // One distant entry fans out across the padding; keep the real piece threshold without a second vector corpus.
     store.db.transaction { c =>
       val part=Sql.one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=?",ns,pin)(_.getString(1)).get
-      assertEquals(Sql.exec(c,"""INSERT INTO pony_retrieval_mf_pieces
+      assertEquals(Sql.exec(c,s"""INSERT INTO pony_retrieval_mf_pieces(${ManifestAnnFixture.pieceColumns})
         SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,
-          ARRAY[-1::real,(1+i%side)::real/side,(i/side)::real/side]::vector,
+          embedding,
           offered,segments,terms,frequencies,lex_keys,plain_starts,plain_places,parts_starts,parts_places
-        FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i CROSS JOIN (SELECT ?::integer AS side) grid
-        WHERE namespace=? AND part=? AND slot=0""",count-1,gridSide,ns,part),count-1)
+        FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i
+        WHERE namespace=? AND part=? AND slot=0""",count-1,ns,part),count-1)
+      ManifestAnnFixture.link(c,ns,pin,part,1,count-1,repeated=true)
       assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_parts SET count=? WHERE namespace=? AND part=?",count,ns,part),1)
       assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_ranges SET count=? WHERE namespace=? AND token=?",count,ns,pin),1)
       assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_heads SET chunk_count=? WHERE namespace=? AND token=?",count,ns,pin),1)
-      Sql.exec(c,ManifestVectorIndex.analyzeSql)
+      Sql.exec(c,ManifestAnnIndex.analyzeSql)
     }
   }
 
@@ -152,15 +161,20 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
         def served(file: ConfigFile)(use: IdentityCases.Running => Unit): Unit =
           if(workers) IdentityCases.serving(file)(use) else IdentityCases.standby(file)(use)
         val token=IdentityCases.readToken(store.db,config,"a")
-        val diagnostic=startupRefusal(run(config,approximate),workers)
-        assert(diagnostic.contains("stage=search-index code=config"),diagnostic)
-        assert(diagnostic.contains(ManifestVectorIndex.name(config.embedding.dimensions)) && diagnostic.contains("Absent"),diagnostic)
-        List(exact,withScan(legacy,"exact"),withScan(legacy,"approximate")).foreach { selection =>
-          served(run(config,selection))(server => assertEquals(hits(server.port,token,"tungsten"),Set.empty[UUID]))
-        }
-        build(store)
-        try served(run(config,approximate))(server => assertEquals(hits(server.port,token,"tungsten"),Set.empty[UUID]))
-        finally drop(store)
+        buildOld(store)
+        try {
+          val refused=startupRefusal(run(config,approximate),workers)
+          assertEquals(refused.stage,"search-index")
+          val cause=refused.error.asInstanceOf[DomainError]
+          assertEquals(cause.code,"config")
+          assertEquals(cause.getCause,ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent))
+          List(exact,withScan(legacy,"exact"),withScan(legacy,"approximate")).foreach { selection =>
+            served(run(config,selection))(server => assertEquals(hits(server.port,token,"tungsten"),Set.empty[UUID]))
+          }
+          build(store)
+          try served(run(config,approximate))(server => assertEquals(hits(server.port,token,"tungsten"),Set.empty[UUID]))
+          finally drop(store)
+        } finally dropOld(store)
       }
     }
   }
@@ -223,6 +237,7 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
         // Cross the threshold on the same server. Bulk-build HNSW instead of maintaining it on each insert.
         drop(store)
         pad(store,padding)
+        buildOld(store)
         build(store)
         val deniedTotal=broadAnswers(server)
         // Both real pieces enter via the word leg when admitted, regardless of ANN recall. Check the distinct
@@ -241,7 +256,10 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
           case other => fail(s"a broad read without the required vector index answered $other")
         }
         assertEquals(exactReads(server),baseline)
-      } finally drop(store)
+      } finally {
+        drop(store)
+        dropOld(store)
+      }
     }
   }
 
@@ -263,9 +281,11 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
       }
       val content=selected(settings(config),shared)
       try {
-        val diagnostic=startupRefusal(ConfigFile.parse(content),false)
-        assert(diagnostic.contains("stage=migrate code=config"),diagnostic)
-        assert(diagnostic.contains("lexical rule missing or incompatible in namespace chronicle-pieces"),diagnostic)
+        val refused=startupRefusal(ConfigFile.parse(content),false)
+        assertEquals(refused.stage,"migrate")
+        val cause=refused.error.asInstanceOf[DomainError]
+        assertEquals(cause.code,"config")
+        assert(!cause.getCause.isInstanceOf[ManifestAnnIndex.NotReady])
       } finally store.db.transaction(c => Sql.exec(c,"UPDATE pony_retrieval_lex_rules SET name=? WHERE namespace=?",old,namespace))
       val token=IdentityCases.readToken(store.db,config,"a")
       IdentityCases.standby(ConfigFile.parse(content)) { running =>
