@@ -60,9 +60,9 @@ final class SearchFillPostgresTest extends munit.FunSuite {
       publish(f,"a",omitted,new PostgresArchive(f.db,config) { override protected def piecesCountLimit: Int = 1 })
       val current=f.store.postgres.ingest("a",PiecesPreparationContract.request(1,None,0)).sessionId
       publish(f,"a",current,f.store.postgres)
-      val unborn=f.ingest("a","never published").sessionId
       val (_,tombstone)=legacy(f)
       f.purge("a",tombstone)
+      val unborn=f.ingest("a","never published").sessionId
       ManifestSearchAdapter.enable(f.store,"b",false)
       f.choice("c",IndexingChoice.Disable)
       val earlier=IndexProfileCatalog.current(config.copy(embedding=config.embedding.copy(revision="older-fixture-space")))
