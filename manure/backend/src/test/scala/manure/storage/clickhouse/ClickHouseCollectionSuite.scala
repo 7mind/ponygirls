@@ -112,10 +112,10 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
         tick <- Queue.unbounded[IO,Unit]
         reports <- Queue.unbounded[IO,String]
         _ <- serving(settings,tick.take,reports.offer,identity) { origin => for
-          before <- owned.own.read(_.head)
+          before <- nonLeaseControl(db)
           refused <- command(settings)
           wrong <- command(filesystem)
-          after <- owned.own.read(_.head)
+          after <- nonLeaseControl(db)
           _ <- IO {
             assert(refused._1 == ExitCode.Error && refused._2.exists(_.contains("code=payload-writer-in-use")),refused)
             assertEquals(wrong._1,ExitCode.Error)
@@ -382,7 +382,9 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
               empty <- holder.engine.settleDeletes(Nil)
               later <- pass.attempt
               _ <- IO {
-                assert(failed.swap.toOption.flatMap(Engines.storeCode).contains("store-unavailable"),failed)
+                val interrupted = Main.failureLine(failed.swap.toOption.get)._2
+                assert(interrupted.contains("code=collection-interrupted") && interrupted.contains("reason=store-unavailable") &&
+                  interrupted.contains("mark=written"),interrupted)
                 assert(empty)
                 val line = Main.failureLine(later.swap.toOption.get)._2
                 assert(line.contains("code=collection-restart-required"),line)
@@ -509,6 +511,97 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
+  private def oldPayload(db: TestDatabase): IO[Unit] = stamp(db).flatMap { now =>
+    val opened = now - 8.days.toMillis
+    sql(db,s"INSERT INTO $ByteTable VALUES ('manure.payload', 'old', '$opened-old', 0, 'Yg==')")
+  }
+
+  test("lease loss after the floor commits but before the first delete reports an interrupted command and only writes the floor") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val (entered,proceed) = (new CountDownLatch(1),new CountDownLatch(1))
+      val looks = new AtomicLong
+      for
+        cfg <- configuration(deployment,db.endpoint,true).flatMap(config)
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        _ <- oldPayload(db)
+        _ <- proxy(db).use { remote => for
+          settings <- configuration(deployment,db.endpoint.copy(uri=remote.uri),true)
+          before <- nonLeaseControl(db)
+          _ <- IO(remote.arm(call => call.parameter("param_guard_holder").nonEmpty && looks.incrementAndGet() == 2,
+            Fault.Pause(entered,proceed)))
+          result <- command(settings).background.use { response =>
+            (await(entered) *> expire(owned) *> IO(proceed.countDown()) *>
+              response.flatMap(_.embedNever)).guarantee(IO(proceed.countDown()))
+          }
+          after <- nonLeaseControl(db)
+          floor <- IO.blocking(db.rows("SELECT toJSONString(tuple(*)) AS row FROM control WHERE kind = 'engine.floor'").map(_.text("row")))
+          _ <- IO {
+            assert(result._1 == ExitCode.Error && result._2.exists(line => line.contains("code=collection-interrupted") &&
+              line.contains("floor=written mark=unchanged") && line.contains("reason=collection-guard-lost")),result)
+            assertEquals(floor.size,1)
+            assertEquals(after,before ++ floor)
+            assert(!remote.calls.exists(deleting))
+          }
+        yield () }
+      yield ()
+    }.unsafeRunSync()
+  }
+
+  test("a post-submit mutation poll cannot clear the mark when target access disappears only for that poll") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val dimensions = 137
+      val retired = StagedTable(s"retrieval_vectors_$dimensions",List(StagedColumn.Vector("embedding",dimensions)))
+      val failpoint = "mt_mutate_task_pause_in_prepare"
+      val polls = new AtomicLong
+      val filtered = new java.util.concurrent.atomic.AtomicBoolean
+      for
+        cfg <- configuration(deployment,db.endpoint,true).flatMap(config)
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        _ <- oldPayload(db)
+        _ <- retiredCollector(db,retired).use { user => for
+          _ <- sql(db,s"GRANT SELECT(stage) ON ${db.name}.${retired.name} TO $user")
+          endpoint = db.endpoint.copy(user=user,passwordFile=None)
+          restricted <- configuration(deployment,endpoint,true).flatMap(config)
+          settings = StoreCollection.engineConfig(restricted,endpoint)
+          grants = s"SHOW TABLES, ALTER DELETE, SELECT(stage) ON ${db.name}.$ByteTable"
+          _ <- holdDelete(db,failpoint).use { hold =>
+            Resource.fromAutoCloseable(IO(HttpWire(endpoint,settings.connectTimeout,settings.maxAnswerBytes))).flatMap { real =>
+              val switched = new Wire:
+                def send(request: WireRequest): WireAnswer =
+                  val text = request.query.toMap.getOrElse("query",Exact.string(request.body))
+                  if request.query.contains("param_table" -> ByteTable) && text.contains("count() AS unfinished") && polls.incrementAndGet() == 2 then
+                    db.command(s"SYSTEM WAIT FAILPOINT $failpoint PAUSE")
+                    db.command(s"REVOKE $grants FROM $user")
+                    try
+                      val answer = real.send(request)
+                      val json = CurrentWire.parse(Exact.string(answer.body)).hcursor
+                      filtered.set(json.get[Long]("unfinished").contains(0L))
+                      answer
+                    finally db.command(s"GRANT $grants TO $user")
+                  else real.send(request)
+              ClickHouseCollectionClock.over(settings,switched).flatMap(ClickHousePayloadSession.resource)
+            }.use { holder => for
+              result <- StoreCollection.stored(holder,restricted).once.attempt
+              mark <- holder.engine.read(holder.lease.passMark)
+              pending <- count(db,s"SELECT count() AS n FROM system.mutations WHERE database = currentDatabase() AND table = '$ByteTable' AND NOT is_done")
+              _ <- IO {
+                val line = Main.failureLine(result.swap.toOption.get)._2
+                assert(line.contains("code=collection-interrupted") && line.contains(s"SHOW TABLES ON ${db.name}.$ByteTable"),line)
+                assertEquals(polls.get(),2L)
+                assert(filtered.get(),"the temporarily filtered list really looked empty")
+                assertEquals(pending,1L)
+                assert(mark.nonEmpty)
+              }
+              _ <- hold.release
+            yield () }
+          }
+        yield () }
+      yield ()
+    }.unsafeRunSync()
+  }
+
   test("a visible successor settles a pass that marked a retired vector table which was dropped") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
@@ -562,8 +655,11 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
           _ <- sql(db,s"GRANT TABLE ENGINE ON Join, TABLE ENGINE ON MergeTree TO $user")
           denied <- configuration(deployment,db.endpoint.copy(user=user,passwordFile=None),true).flatMap(config)
           _ <- Main.resources(denied).use(_ => IO.unit)
+          beforeRefusal <- nonLeaseControl(db)
           withoutPrivileges <- StoreCollection.command(denied).attempt
+          afterRefusal <- nonLeaseControl(db)
           _ <- IO {
+            assertEquals(afterRefusal,beforeRefusal)
             val line = Main.failureLine(withoutPrivileges.swap.toOption.get)._2
             assert(line.contains("code=collection-not-permitted") && line.contains("SELECT ON system.mutations"),line)
           }

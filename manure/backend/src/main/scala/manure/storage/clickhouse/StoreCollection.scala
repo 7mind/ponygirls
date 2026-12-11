@@ -38,6 +38,7 @@ private[manure] object StoreCollection:
   private final class SettlementUnfinished extends RuntimeException
   private final class RestartRequired extends RuntimeException
   private final class GuardLost extends RuntimeException
+  private final case class PartialPass(report: Collected) extends RuntimeException
 
   private val UnnamedFileAge = 7.days
   private[manure] def engineConfig(config: Config,endpoint: Endpoint): EngineConfig =
@@ -58,6 +59,11 @@ private[manure] object StoreCollection:
     case _: GuardLost => ("collection-guard-lost","the collection pass lost the payload writer lease")
     case DomainError(ClickHousePayloadLease.Busy,_) => (ClickHousePayloadLease.Busy,"the ClickHouse payload writer lease is held")
     case refusal: CollectionConfiguration => ("config",refusal.text)
+    case partial: PartialPass => ("collection-partial",partial.report.line)
+    case interruption: CollectionInterrupted =>
+      val cause = StartFailure.classify(interruption.reason,known.orElse(ClickHouseStart.known))
+      val writes = interruption.writes
+      ("collection-interrupted",s"pass stopped after admission; floor=${writes.floor.label} mark=${writes.effect.label}; reason=${cause.code}: ${cause.message}")
 
   private def failureLine(failure: Throwable): String =
     StartFailure.line("manure",Stage,StartFailure.classify(failure,known.orElse(ClickHouseStart.known)),None)
@@ -85,8 +91,8 @@ private[manure] object StoreCollection:
       _ <- IO.raiseWhen(marked)(new RestartRequired)
       _ <- checkPassGrants(engineConfig(config,endpoint),tables)
       _ <- engine.verifyCollectionTables(tables)
-      report <- storedPass(engine,lease,tables)
-    yield report))
+      result <- storedPass(engine,lease,tables)
+    yield result.report))
 
   private def storedTables(view: ReadView): List[StagedTable] =
     ClickHouseTransfer.requireServable(view)
@@ -120,12 +126,21 @@ private[manure] object StoreCollection:
     }
 
   private def noticeLoss[A](lease: ClickHousePayloadLease)(work: IO[A]): IO[A] =
-    work.recoverWith { case DomainError(ClickHousePayloadLease.Lost,_) => lease.reportLost *> IO.raiseError(new GuardLost) }
+    work.recoverWith {
+      case DomainError(ClickHousePayloadLease.Lost,_) => lease.reportLost *> IO.raiseError(new GuardLost)
+      case CollectionInterrupted(writes,DomainError(ClickHousePayloadLease.Lost,_)) =>
+        lease.reportLost *> IO.raiseError(CollectionInterrupted(writes,new GuardLost))
+    }
 
-  private def storedPass(engine: ClickHouseEngine,lease: ClickHousePayloadLease,tables: List[StagedTable]): IO[Collected] =
-    engine.collect(tables,lease.guard,lease.beginPass(tables.map(_.name))).flatTap { report =>
-      if report.guardLost then lease.reportLost
-      else IO.whenA(report.unfinished.isEmpty && report.ended.isEmpty)(lease.clearPass)
+  private def interrupted(writes: CollectionWrites,reason: Throwable): Throwable =
+    if writes.began then CollectionInterrupted(writes,reason) else reason
+
+  private def complete(report: Collected): Boolean = report.unfinished.isEmpty && report.ended.isEmpty
+
+  private def storedPass(engine: ClickHouseEngine,lease: ClickHousePayloadLease,tables: List[StagedTable]): IO[CheckedCollection] =
+    engine.collectChecked(tables,lease.guard,lease.beginPass(tables.map(_.name))).flatTap { result =>
+      if result.report.guardLost then lease.reportLost
+      else IO.whenA(complete(result.report))(lease.clearPass.adaptError { case reason => interrupted(result.writes,reason) })
     }
 
   private def requireVerification(config: Config): Unit =
@@ -191,8 +206,10 @@ private[manure] object StoreCollection:
             _ <- engine.verifyCollectionTables(tables)
             _ <- settle(engine,lease,tables,clear = false)
             _ <- checkPassGrants(settings,tables)
-            report <- storedPass(engine,lease,tables)
-            _ <- IO.raiseWhen(report.guardLost)(new GuardLost)
+            result <- storedPass(engine,lease,tables)
+            report = result.report
+            _ <- IO.raiseWhen(report.guardLost)(interrupted(result.writes,new GuardLost))
+            _ <- IO.raiseUnless(complete(report))(interrupted(result.writes,PartialPass(report)))
           yield report) }
         }
     }.adaptError(inventoryRefusal)

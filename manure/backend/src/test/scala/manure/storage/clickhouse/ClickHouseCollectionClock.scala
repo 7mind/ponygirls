@@ -5,6 +5,9 @@ import cats.effect.IO
 
 /** Fix only the engine's wall-clock samples. Actual units and deletes still run on the owned database. */
 object ClickHouseCollectionClock:
+  def over(config: EngineConfig,wire: Wire): Resource[IO,ClickHouseEngine] =
+    ClickHouseEngine.over(wire,config,Pace.system)
+
   def engine(db: TestDatabase,config: EngineConfig,stamp: () => Long,pace: Option[ManualPace]): Resource[IO,ClickHouseEngine] =
     val real = db.wire(config.endpoint.uri)
     val clock = new Wire:

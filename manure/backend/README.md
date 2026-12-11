@@ -437,7 +437,12 @@ binary or using filesystem placement is not supported on that store. Filesystem 
 With `files: store`, run `collect-store` only after the serving process has released its lease (or the lease has
 expired after a crash). It refuses a held lease, an empty or unlaid store, a wrong placement, a non-current
 layout and an unfinished import. It claims only the lease of an existing store, settles before collecting, and
-checks the staged tables read-only before recording a new pass mark. It makes no table and chooses no placement. Use the serving schedule for online collection.
+checks the staged tables read-only before collection admission. It makes no table and chooses no placement.
+Refused admission writes no collection row. If an admitted pass stops early, `collect-store` exits nonzero
+with `collection-interrupted`, the reason, and what it knows about writes to the floor and mark. For example,
+lease loss before the first delete can leave `floor=written mark=unchanged` with no delete submitted. The
+floor is not rolled back; a mark left by a delete that may still be running stays for the next holder.
+Use the serving schedule for online collection.
 
 The guard and settlement fence deletes, not late receipt publication. Safety assumes one compatible layout
 and collection configuration on the store, a server clock that does not jump forward enough to bypass the age
