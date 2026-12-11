@@ -1,18 +1,18 @@
 package ponygirls.retrieval.clickhouse
 
-import cats.effect.IO
+import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
 import java.time.Instant
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
-import ponygirls.clickhouse.{Columns, Engines, Row, ServerSuite, TestDatabase, WriteView}
+import ponygirls.clickhouse.{Columns, Engines, OwnedServer, Row, ServerSuite, TestDatabase, WriteView}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{Claiming, ControlledFixtures, IndexUnderTest}
 import scala.util.Random
 
 /** The search rules of this store, against the owned server: the shared word rule, its ranking held against the
   * in-memory index, which fuses by `Fusion.rank`, and the accounts' preference rows in both shapes an account adapter
-  * may keep them in. Each case has a database of its own. */
+  * may keep them in. The read-only ranking cases share a corpus; the other cases have a database each. */
 final class ClickHouseSearchSuite extends ServerSuite {
   // The claims of this suite's cases are made in a unit of work of the caller, as before the store had a call of its own.
   private given Claiming = Claiming.InUnit
@@ -29,14 +29,16 @@ final class ClickHouseSearchSuite extends ServerSuite {
       }
     })
   }
-  private def paired[A](db: TestDatabase, profile: Option[RetrievalProfile], window: Int)(work: Pair => A): A = {
+  private def indexes(db: TestDatabase, profile: Option[RetrievalProfile], window: Int): Resource[IO, Pair] = {
     val namespace = "search"
     val adapter = new ClickHouseRetrieval(namespace, profile, window, None)
-    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(adapter.tables)).use { engine =>
-      IO.blocking(work(new Pair(new IndexUnderTest(RetrievalStore.memory(new MemoryRetrieval(namespace, profile, window, None, new MemoryRetrieval.Rows, () => Instant.now()))),
-        new IndexUnderTest(adapter.units(engine)))))
-    })
+    Engines.engine(db, Engines.Units).evalTap(_.createTables(adapter.tables)).map { engine =>
+      new Pair(new IndexUnderTest(RetrievalStore.memory(new MemoryRetrieval(namespace, profile, window, None, new MemoryRetrieval.Rows, () => Instant.now()))),
+        new IndexUnderTest(adapter.units(engine)))
+    }
   }
+  private def paired[A](db: TestDatabase, profile: Option[RetrievalProfile], window: Int)(work: Pair => A): A =
+    run(indexes(db, profile, window).use(pair => IO.blocking(work(pair))))
   /** What a page says beside the ids of its generations, which each store draws by itself. */
   private def told(page: RetrievalPage): (List[(String, String, InputChunk, Option[String], Option[String])], Long, CountScope, Option[Int], Long) =
     (page.hits.map(hit => (hit.id, hit.version, hit.chunk, hit.profile, hit.embeddingSpace)), page.total, page.countScope, page.rankingLimit, page.pending)
@@ -153,7 +155,10 @@ final class ClickHouseSearchSuite extends ServerSuite {
     }
   }
 
-  private def compareRanking(db: TestDatabase, mode: RetrievalMode): Int = {
+  private final case class RankingCorpus(pair: Pair, scopes: List[Set[String]], wanted: List[Double])
+  private var corpus = Option.empty[(RankingCorpus, IO[Unit])]
+
+  private def rankingCorpus(db: TestDatabase): Resource[IO, RankingCorpus] = {
     val dimensions = 8
     val window = 12
     val profile = RetrievalProfile(EmbeddingSpace("controlled-differential", "immutable-v1", dimensions, false, "", "", "cosine"), "controlled-metadata-v1")
@@ -162,6 +167,11 @@ final class ClickHouseSearchSuite extends ServerSuite {
     val labels = Vector("r:1", "r:2", "r:3")
     def words(): String = List.fill(3 + random.nextInt(6))(vocabulary(random.nextInt(vocabulary.size))).mkString(" ")
     def embedding(): List[Double] = List.fill(dimensions)(random.nextGaussian())
+    val firstScope = Set(labels.head)
+    val secondScope = labels.tail.toSet
+    val controlled = ProjectionAttribute(field, AttributeValue("controlled"))
+    val pendingHeads = 10
+    val revisedHeads = 5
     // Ids of one length: their order, and the order of a source's chunks, is the same in both stores' ranking of equals.
     val sources = (0 until 70).map { i =>
       val audience = labels.filter(_ => random.nextInt(3) > 0).toSet
@@ -171,38 +181,59 @@ final class ClickHouseSearchSuite extends ServerSuite {
         archived = i % 11 == 0, expiresAt = Option.when(i % 13 == 0)(EpochSeconds(BigDecimal(1000 + i))))
     }
     val vectors = sources.flatMap(s => s.chunks.indices.map(ordinal => (s.id, ordinal) -> embedding())).toMap
-    paired(db, Some(profile), window) { pair =>
-      pair.each(_.unit(unit => sources.take(60).foreach(unit.put)))
+    val candidates = sources.dropRight(pendingHeads)
+    val revised = candidates.take(revisedHeads)
+    val archived = candidates.find(s => s.archived && s.expiresAt.isEmpty).getOrElse(fail("no archived head to publish"))
+    val exclusive = candidates.find(s => s.audience == firstScope && !s.archived && s.expiresAt.isEmpty)
+      .getOrElse(fail("no head exclusive to the first scope"))
+    val diverse = (revised :+ archived :+ exclusive).distinct
+    // Overfill the window in each scope, even after filtering, without publishing all the generated sources.
+    val overflow = candidates.filter(s => !diverse.contains(s) && !s.archived && s.expiresAt.isEmpty &&
+      s.attributes.contains(controlled) && s.audience.exists(firstScope) && s.audience.exists(secondScope)).take(window + 1)
+    assertEquals(overflow.size, window + 1)
+    indexes(db, Some(profile), window).evalMap { pair => IO.blocking {
+      pair.each(_.unit(_.putAll(diverse ++ overflow)))
       pair.publish((id, ordinal) => vectors((id, ordinal)))
       // Ten heads that are not published, and five published sources with a newer head.
       pair.each(_.unit { unit =>
-        sources.drop(60).foreach(unit.put)
-        sources.take(5).foreach(s => unit.put(s.copy(version = "version-2", chunks = List(InputChunk("c0", "alpha beta newer", provenance)))))
+        unit.putAll(sources.takeRight(pendingHeads) ++ revised.map(s => s.copy(version = "version-2", chunks = List(InputChunk("c0", "alpha beta newer", provenance)))))
       })
-      val scopes = List(labels.toSet, Set("r:1"), Set("r:2", "r:3"))
-      val asked = for {
-        principals <- scopes
-        text <- List("alpha", "beta gamma", "!!!")
-        (filters, archived) <- List((Vector.empty[AttributeFilter], false), (Vector(AttributeFilter.Equal(field, AttributeValue("controlled"))), true))
-        (offset, limit) <- List((0, 100), (3, 4))
-      } yield query(mode).copy(principals = Principals.of(principals), text = text, filters = filters, includeArchived = archived, offset = offset, limit = limit)
-      val wanted = embedding()
-      var compared = 0
-      asked.foreach { q =>
-        val embedded = Option.when(q.mode != RetrievalMode.Lexical)(wanted)
-        val (here, there) = (pair.clickhouse.read(_.search(q, embedded)), pair.memory.read(_.search(q, embedded)))
-        assertEquals(told(here), told(there), q.toString)
-        here.hits.zip(there.hits).foreach((mine, theirs) => assertEqualsDouble(mine.score, theirs.score, 1e-6, q.toString))
-        compared += here.hits.size
-      }
-      compared
-    }
+      RankingCorpus(pair, List(labels.toSet, firstScope, secondScope), embedding())
+    } }
   }
 
-  // Split the 400-hit floor across the measured mode counts (288, 370, 338), so no mode can compare only empty pages.
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    corpus = Some(run(Resource.fromAutoCloseable(IO.blocking(new TestDatabase(OwnedServer.required))).flatMap(rankingCorpus).allocated))
+  }
+
+  override def afterAll(): Unit = {
+    try corpus.foreach((_, release) => run(release))
+    finally super.afterAll()
+  }
+
+  private def compareRanking(corpus: RankingCorpus, mode: RetrievalMode): Int = {
+    val asked = for {
+      principals <- corpus.scopes
+      text <- List("alpha", "beta gamma", "!!!")
+      (filters, archived) <- List((Vector.empty[AttributeFilter], false), (Vector(AttributeFilter.Equal(field, AttributeValue("controlled"))), true))
+      (offset, limit) <- List((0, 100), (3, 4))
+    } yield query(mode).copy(principals = Principals.of(principals), text = text, filters = filters, includeArchived = archived, offset = offset, limit = limit)
+    val embedded = Option.when(mode != RetrievalMode.Lexical)(corpus.wanted)
+    // Nothing writes this corpus after setup; all pages of a mode can use one snapshot per store.
+    def pages(index: IndexUnderTest): List[RetrievalPage] = index.read(view => asked.map(view.search(_, embedded)))
+    val pair = corpus.pair
+    asked.lazyZip(pages(pair.clickhouse)).lazyZip(pages(pair.memory)).map { (q, here, there) =>
+      assertEquals(told(here), told(there), q.toString)
+      here.hits.zip(there.hits).foreach((mine, theirs) => assertEqualsDouble(mine.score, theirs.score, 1e-6, q.toString))
+      here.hits.size
+    }.sum
+  }
+
+  // Each mode keeps its share of the 400-hit floor, so no mode can compare only empty pages.
   List(RetrievalMode.Semantic -> 115, RetrievalMode.Hybrid -> 150, RetrievalMode.Lexical -> 135).foreach { (mode, minimum) =>
-    store.test(s"$mode ranks a corpus as the in-memory index ranks it: hits, totals, pending and scores, under scopes, windows and pages") { db =>
-      val compared = compareRanking(db, mode)
+    test(s"$mode ranks a corpus as the in-memory index ranks it: hits, totals, pending and scores, under scopes, windows and pages") {
+      val compared = run(IO.blocking(compareRanking(corpus.getOrElse(fail("ranking corpus did not open"))._1, mode)))
       assert(compared > minimum, s"$mode compared $compared hits, expected more than $minimum")
     }
   }

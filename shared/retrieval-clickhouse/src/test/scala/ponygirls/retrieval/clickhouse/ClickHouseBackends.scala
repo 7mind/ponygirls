@@ -192,9 +192,8 @@ private[clickhouse] trait OnClickHouse extends BackendSuite {
   * `RetrievalContractTest`, "caller-owned page limits above 100", makes 805 units that write (201 projections, and for
   * each a claim, an acceptance and a publication, each a unit as a worker's are): 32 to 80 s before any load of the
   * host; measured 41 to 47 s, and 31.5 s with the server's data on a tmpfs. `AuthorizedCandidateTest`, "ACL and typed
-  * filters precede each candidate-window leg", makes 6 units, of which one projects 240 sources (240 synced staged
-  * INSERTs) and one claims, accepts and publishes them (240 more, and about 1 700 statements): measured 28 to 30 s.
-  * The longest case of every other contract suite takes under 5 s here. */
+  * filters precede each candidate-window leg", originally projected and published 240 sources in two units. The
+  * case now fills the exact source window with 90 sources; its suite retains the same hang guard. */
 private[clickhouse] trait ManyUnits extends OnClickHouse {
   override val munitTimeout: Duration = ManyUnits.CaseBound
 }
