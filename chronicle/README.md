@@ -266,7 +266,32 @@ PostgreSQL prepares the retrieval schema at startup. Its one head part and one p
 adapter's 8 MiB encoded limit, including framing and (for the part) lexical analysis; the largest field varies
 with the rest of the head. Capacity refusal leaves both stores of the revision unchanged and returns store
 unavailability, without truncating fields. Memory has no encoded-byte ceiling. Neither search door reads the
-new index yet; publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery). Filling existing sources is separate work.
+new index yet; publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery).
+
+On PostgreSQL, run `chronicle-server search-fill CONFIG.json` once to backfill existing session heads. It needs a
+schema left by this release's start (or `migrate`) and a configuration that keeps the saved embedding adoption.
+A reported identity is asked for once and can fall back to the saved adoption; there are no embedding requests.
+The command takes no start lock, runs no migrations, and keeps no cursor or lease. It can run beside the server
+or another fill. After an interruption, simply run it again. It does not backfill pieces; it only detaches a
+purged session from both namespaces.
+
+The walk pages by `ch_sources.id`. A read-only snapshot compares the current revision with the installed head's
+version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
+first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
+ingest advisory lock, open upload row if any, owner target (`FOR SHARE`), shared indexing preference, and source
+row (`FOR NO KEY UPDATE`) in ingest order. It reads the state again at Read Committed before using the index's
+incarnation and CAS, taking retrieval guards last, pieces before heads if detaching. Upload completion takes the
+same locks; purge takes upload and source before either guard and never takes the ingest lock. Publication,
+rebuild and mass retry take target/preference before source and job locks; the fill needs no job row. The relation
+prelude fences startup's DDL before the fill holds a row lock; the fill never waits for the start lock, and start's
+admission reconciliation does not take source guards. There is no reverse lock edge. A concurrent ingest behind
+the UUID cursor installs its own head.
+
+The command writes progress to stdout every 1,000 sessions and reports `search-fill examined=N installed=N replaced=N
+current=N detached=N unrepresentable=N deferred=N` at the end. `current` includes tombstones already detached.
+An unrepresentable projection is left unchanged and logged by session ID alone. After four retries with a 100 ms
+pause, a still-busy source is deferred and the walk continues. Unrepresentable or deferred sessions (or a command
+failure) give an error exit status.
 
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
