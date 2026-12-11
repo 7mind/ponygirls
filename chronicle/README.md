@@ -1506,6 +1506,10 @@ its time can leave a container, also one whose creation the fixture recorded. A 
 run of the lane in the same worktree is refused while an earlier one can still write the reports (the script's head
 says how, and what it cannot guarantee).
 
+#### Historical registration census (before H1)
+
+The following tables and totals describe an earlier tree, not the H1 base or candidate.
+
 The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
 accounts, uploads, search, Find, the context of a message, the raw files) and is a case of the backends that have them. This store
@@ -1597,6 +1601,39 @@ The ClickHouse test adapter now declares `Accounts`, not `BulkRetry`, `OwnerRebu
 The six new legs cover Credentials (13 cases), OwnerMutations (12), RunAuthorization (9), IndexingReadPolicy (the
 historical-pin and raw-read case), OwnerProfile (forged claims), and OwnerOperationBound (3). The standalone refusal
 to capture authority for an expiring session is unchanged. This tests the built storage; it does not enable serving.
+
+**Expected registrations (not lane results).** The H1 base (`8ab9a3f50`) registers 54 suites and 546 cases:
+34 contract legs with 356 cases and 20 standalone suites with 190. H1 adds **39 cases in the six new legs**
+listed above and **105 cases in 25 existing legs**, with no change to the standalone suites. The candidate should
+register **60 suites and 690 cases**: 40 contract legs with 500 cases and 20 standalone suites with 190.
+
+| Existing ClickHouse leg | Added cases | Expected cases |
+|---|---:|---:|
+| `AccessEpochsClickHouseTest` | 14 | 17 |
+| `ActivityClaimOrderClickHouseTest` | 4 | 18 |
+| `AnnotationContinuationClickHouseTest` | 2 | 15 |
+| `ArchiveLifecycleClickHouseTest` | 9 | 17 |
+| `ClaimOrderAnnotationContinuationClickHouseTest` | 2 | 15 |
+| `ClaimOrderClickHouseTest` | 2 | 7 |
+| `ClaimOrderColumnsClickHouseTest` | 4 | 6 |
+| `ClaimOrderColumnsWaitingClickHouseTest` | 4 | 6 |
+| `ClaimOrderLaneClickHouseTest` | 1 | 4 |
+| `ClaimOrderRerunClickHouseTest` | 2 | 5 |
+| `ClaimRuleClickHouseTest` | 2 | 6 |
+| `ClickHouseAnnotationAttemptsTest` | 1 | 6 |
+| `ClickHouseIndexCheckpointsTest` | 1 | 8 |
+| `ExpressionHintsClickHouseTest` | 3 | 12 |
+| `JobHoldsClickHouseTest` | 3 | 34 |
+| `MessageContextClickHouseTest` | 2 | 15 |
+| `ProviderHoldClickHouseTest` (both back-off settings at line 366) | 5 | 51 |
+| `PublicationClickHouseTest` (both metadata horizons at line 316) | 3 | 8 |
+| `SearchIndexClickHouseTest` (seven unplaced start variants at line 278) | 17 | 43 |
+| `SessionMessageSearchClickHouseTest` | 3 | 15 |
+| `SessionReadsClickHouseTest` | 9 | 32 |
+| `StorageMaintenanceClickHouseTest` | 5 | 8 |
+| `StoreFailureClickHouseTest` | 5 | 26 |
+| `TransientRecordClickHouseTest` | 1 | 25 |
+| `WindowReuseClickHouseTest` | 1 | 3 |
 
 The bound contract uses an 18-row ClickHouse unit (including its commit header) over the normally seeded database.
 The tested neighbors were 5 vs. 6 sessions revoked together, 2 vs. 3 remaining group members for the contract's
