@@ -414,7 +414,7 @@ test('availability is the tool\'s own: hidden while the session index is switche
   }
 });
 
-test('the bound: a local source has 5 s and the tool ends a question at 4 s; the recorded calls say what is left of it', async () => {
+test('the bound: recall gives a local source longer than the tool gives a question; the recorded calls say what is left of it', async () => {
   // Recall gives a local source longer than the tool gives a question: a question that the tool ends is answered by the tool, not given up by recall first.
   const margin = LOCAL_SOURCE_BOUND_MS - QUESTION_BOUND_MILLISECONDS;
   assert.ok(margin > 0, `${margin} ms`);

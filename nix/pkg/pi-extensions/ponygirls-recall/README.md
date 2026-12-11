@@ -415,7 +415,8 @@ a real Pi session with
 pi's own MCP support, runs each case's call from inside a tool through `ctx.executeTool`, as `recall`'s nested
 calls run, and every hit's read call after it. The cases and what each must come to are `tests/remote-cases.mjs`,
 which the recording and the check share: the script fails when an answer no longer reads as expected, and the
-check reads the recorded answers. A fixture names the commit it was made at and the server's executable.
+check reads the recorded answers. A fixture names the commit it was made at and the server's executable; the
+check holds the fixtures of the three remote sources to that, and reads it of no other.
 Blabber's also holds its tool as the session had it registered when the cases were planned (the modes it listed).
 No deployed service is called and no credential is read: every token is made by the run.
 
@@ -602,8 +603,8 @@ program.
 - `sessions.test.mjs`: the recorded answers of the real `session_recall` and their read calls; every row of the
   mapping; the queries that are not sent, each at its bound; every state the tool says of its answer; an ended
   question, refusals and errors; answers of other forms; a hit's line, and the answer's lines and bound against
-  session texts of any length and shape; availability; the constants of the two bounds and the recorded
-  durations; and real Pi with the session index and `recall`, switched on (the worker indexes the fixture, one
+  session texts of any length and shape; availability; that `recall` gives a local source longer than the tool
+  gives a question, and the recorded durations; and real Pi with the session index and `recall`, switched on (the worker indexes the fixture, one
   `recall` has the group, each read line is called against the real tool, the pane has its row) and switched off.
 - `ranked.test.mjs`: the modes by meaning. The real `historian_recall` with the scripted embedding service of
   the Historian's own tests: `hybrid` through `recall` (a partial ranking with its note, then the whole one, each
@@ -611,6 +612,6 @@ program.
   ranking: the recorded answers and refusals of the real tool in mode `hybrid` and their read calls; the mapping;
   the heading without a count and the note in each state, in its order and within its cut; each member of a wrong
   form; the refusals as failures without a hit; the layout against session texts; the core's bound of a
-  ranking's text; and the one difference in what a model reads of `recall`. (The refusal without an embedding
+  ranking's text; and that the description of `mode` names `sessions` under `hybrid` and not under `semantic`. (The refusal without an embedding
   service through real Pi is in `sessions.test.mjs`.)
 - `tests/real/`: the on-demand leg that records the fixtures (above); not part of the check.
