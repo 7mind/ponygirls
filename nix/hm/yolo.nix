@@ -311,6 +311,10 @@ let
   managedConfigHome = if cfg.yolo.configureDefaultProfile then null
     else "${config.home.homeDirectory}/.config/yolo-managed-config";
 
+  profileSessionVarsJson = lib.optionalString (cfg.yolo.profiles != { }) (
+    builtins.toJSON (lib.mapAttrs (_: profile: profile.sessionVariables) cfg.yolo.profiles)
+  );
+
   yoloPkg = pkgs.callPackage ../pkg/yolo/default.nix {
     inherit managedConfigHome;
     podmanSocketPath = cfg.podman.socketPath;
@@ -332,6 +336,7 @@ let
       ];
     # Declarative env vars set inside the sandbox session.
     sessionVariables = cfg.yolo.sessionVariables;
+    inherit profileSessionVarsJson;
     # Secret-file-backed env vars composed + sourced inside the sandbox.
     secretSessionVariables = cfg.yolo.secretSessionVariables;
     # Exact-byte-validated token files (fail-closed launches).
@@ -570,10 +575,41 @@ in
         }
       '';
       description = ''
-        Environment variables to set inside the sandbox session, as a NAME ->
-        value map. Applied to every `yolo` subcommand and overridable by
-        `--env NAME=VALUE`. Unlisted host variables are not inherited. Values
-        may contain `=` but not newlines.
+        Shared environment variables for every sandbox profile and subcommand,
+        as a NAME -> value map. Profile `sessionVariables` override these by
+        name; `--env NAME=VALUE` overrides both. Values may contain `=` but
+        not newlines. Do not put secrets here: values enter the Nix store.
+      '';
+    };
+
+    smind.hm.dev.llm.yolo.profiles = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options.sessionVariables = lib.mkOption {
+          type = lib.types.addCheck (lib.types.attrsOf (lib.types.strMatching "[^\n\r]*")) (vars:
+            lib.all (name: builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null
+              && !(builtins.elem name [ "YOLO_SECRETS_FILE" "YOLO_SANDBOX_HOOKS_FILE" "YOLO_SANDBOX_TRACE" ])
+            ) (builtins.attrNames vars));
+          default = { };
+          description = ''
+            Non-secret, single-line environment values for this sandbox profile.
+            Names must be shell identifiers, excluding launcher handoff variables.
+            They override shared `sessionVariables` but not `--env NAME=VALUE`.
+          '';
+        };
+      });
+      default = { };
+      apply = lib.mapAttrs (name: profile:
+        lib.throwIfNot
+          (name == "" || (name != "." && name != ".." && builtins.match "[A-Za-z0-9._-]+" name != null))
+          "smind.hm.dev.llm.yolo.profiles: invalid profile name ${builtins.toJSON name}"
+          profile);
+      example = lib.literalExpression ''
+        { work.sessionVariables.EDITOR = "nvim"; }
+      '';
+      description = ''
+        Per-profile sandbox settings. Keys match `yolo --profile NAME`; use
+        the empty key `""` for launches without `--profile`. Other profiles
+        use only the shared configuration.
       '';
     };
 
@@ -628,7 +664,7 @@ in
         Shell tracing and allexport, set or inherited, are suspended around the
         statements that expand a credential. A base name registered twice (as
         NAME and NAME_FILE) is refused, and so is setting a registered NAME or
-        NAME_FILE through `yolo --env`, `sessionVariables` or
+        NAME_FILE through `yolo --env`, shared or profile `sessionVariables`, or
         `secretSessionVariables`: set them in yolo's environment instead. A
         fallback path with a newline fails evaluation. A failure to stage a
         credential stops the launch before any tool starts; the staged files
@@ -940,6 +976,7 @@ in
           allowTmuxWindowQuery = cfg.yolo.allowTmuxWindowQuery;
           sandboxPackages = cfg.yolo.packages ++ [ tuiTmux ] ++ lib.optional codegraphSet cfg.yolo.codegraph;
           sessionVariables = cfg.yolo.sessionVariables;
+          inherit profileSessionVarsJson;
           secretSessionVariables = cfg.yolo.secretSessionVariables;
           validatedSessionVariables = cfg.yolo.validatedSessionVariables;
           inherit promptJson prehooksJson sandboxHooksJson shellHooksJson cmdHooksJson;

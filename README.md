@@ -465,6 +465,28 @@ grants but not the instructions. Do not put secrets in instruction text.
 CLI overlays. On Linux, device entries stay in the device passthrough phase.
 Built-in mounts and CLI flags are unchanged.
 
+### Sandbox environment variables
+
+```nix
+smind.hm.dev.llm.yolo = {
+  sessionVariables = {
+    EDITOR = "vim";
+    RUST_BACKTRACE = "1";
+  };
+  profiles.work.sessionVariables.EDITOR = "nvim";
+  profiles."".sessionVariables.EDITOR = "nano";
+};
+```
+
+`sessionVariables` applies to every sandbox. `profiles.work.sessionVariables`
+adds or overrides values only for `yolo --profile work`; the empty key `""`
+selects launches without `--profile`. An unconfigured profile gets only the
+shared values. `--env NAME=VALUE` overrides both declarative layers.
+
+These are plain, single-line values that enter the Nix store. Keep secrets in
+the file-backed credential options. Neither layer is applied with Linux
+`--cowboy-ride`.
+
 ### Forge tokens: `smind.hm.dev.llm.yolo.forgeTokens`
 
 Multiple GitHub/GitLab credentials with per-token usage policy. Each entry is

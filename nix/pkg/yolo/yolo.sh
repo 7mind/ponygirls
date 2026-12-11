@@ -21,8 +21,8 @@
 #                              one 0600 file, bound once, and sourced inside the sandbox (never via argv)
 #   YOLO_SANDBOX_BIN         - bin dir of a buildEnv of extra packages (smind.hm.dev.llm.yolo.packages)
 #                              to prepend onto PATH inside the sandbox; empty means none
-#   YOLO_SESSION_VARS        - newline-separated NAME=VALUE list (smind.hm.dev.llm.yolo.sessionVariables)
-#                              of env vars to set inside the sandbox; empty means none
+#   YOLO_SESSION_VARS        - newline-separated NAME=VALUE list shared by every sandbox profile
+#   YOLO_PROFILE_SESSION_VARS_JSON - profile name -> NAME/value map (empty key for the unnamed profile)
 #   YOLO_PROMPT_JSON         - JSON array of { target, tags, prompt } objects (smind.hm.dev.llm.yolo.
 #                              promptExtensions); yolo.sh composes each agent's --append-system-prompt
 #                              with jq, dropping objects whose tags hit the --disable set
@@ -636,6 +636,18 @@ case "$1" in
   *) usage_error "unknown command '$1' (expected claude, codex, pi, shell or cmd)" ;;
 esac
 
+# Append only the selected profile, before checking the declarative inputs
+# against registered token names. Cowboy mode omits declarative variables.
+credential_section
+if [[ $COWBOY_RIDE -eq 0 && -n "${YOLO_PROFILE_SESSION_VARS_JSON:-}" ]]; then
+  _profile_session_vars="$("$YOLO_JQ" -r --arg profile "$PROFILE" \
+    '(.[$profile] // {}) | to_entries[] | "\(.key)=\(.value)"' <<< "$YOLO_PROFILE_SESSION_VARS_JSON")" || exit 1
+  YOLO_SESSION_VARS+=$'\n'"$_profile_session_vars"
+  unset _profile_session_vars
+fi
+unset YOLO_PROFILE_SESSION_VARS_JSON
+end_credential_section
+
 # Registered runtime tokens captured at the start: their sources are checked
 # here, early and in every mode (--cowboy-ride included); the token files are
 # read after the host pre-start hooks (one may create them), just before the
@@ -1243,10 +1255,8 @@ if [[ "$_sandbox_path" != "$PATH" ]]; then
   SANDBOX_PKG_ARGS+=(--env "PATH=$_sandbox_path")
 fi
 
-# Declarative session env vars set inside the sandbox (smind.hm.dev.llm.yolo.
-# sessionVariables -> YOLO_SESSION_VARS, one NAME=VALUE per line). Applied
-# before the CLI `--env` flags (ENV_ARGS) so an explicit `--env` overrides a
-# declarative default for the same name.
+# Declarative sandbox env in precedence order: shared, selected profile,
+# then the CLI `--env` flags (ENV_ARGS) in BASE_ARGS.
 SESSION_VAR_ARGS=()
 if [[ -n "${YOLO_SESSION_VARS:-}" ]]; then
   while IFS= read -r _v; do
