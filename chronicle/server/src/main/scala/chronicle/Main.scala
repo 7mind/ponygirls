@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.{Host,Port}
 import distage.*
-import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent}
+import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent,RetrievalError}
 import ponygirls.runtime.StartFailure
 import ponygirls.runtime.StartFailure.{stage,unstage}
 import ponygirls.storage.Store
@@ -119,6 +119,9 @@ object Main extends IOApp {
         }
     }
   }
+  private[chronicle] def servingActivation(file: ConfigFile): Activation =
+    Store.activation(file.storage) ++ SearchDoor.activation(file.search)
+
   /** `serve` and `serve-standby` from the configuration's read on: the stages `database-wait` and `identity`
     * ([[identified]]), the HTTP client and the object graph over the resolved configuration and the bound identity
     * (`graph`: ChroniclePlugin and the registered store modules), the archive's start, and serving. `watch`: how a
@@ -130,19 +133,31 @@ object Main extends IOApp {
     * happen; those before it are logged then ([[transitionQueue]]). */
   private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
     transitionQueue.flatMap { events =>
-      val activation=Store.activation(file.storage)
+      val activation=servingActivation(file)
       val started=new java.util.concurrent.ConcurrentLinkedQueue[String]()
       val line: String => Unit = text => { started.add(text); () }
       StoreModules.process(file,graph,activation).flatMap(store => identified(file,store,watch,events.offer)).use { found => found.bound(line).use { identity =>
         val config=found.config
         stage("wiring",ModelHttp.client(config).use { client =>
           ChronicleInjector().produceGet[RuntimeServices](servingGraph(graph,config,client,identity),activation).use { services =>
-            start(services.lifecycle,services.declaration,line) *>
+            val initialize=start(services.lifecycle,services.declaration,line)
+            val checked=config.search match {
+              case SearchDoor.LegacyIndex => initialize
+              case settings: SearchDoor.SharedIndex =>
+                initialize.adaptError(sharedIndexStartFailure) *> IO(line(settings.startLine))
+            }
+            checked *>
               transitions(events,services.logger).background.surround(IO.defer(serve(config,services,workersEnabled,started.toArray(Array.empty[String]).toList)))
           }
         })
       } }
     }.as(ExitCode.Success)
+  // The initializer already checks the index. Render only its fixed, operator-facing reasons, never a stored value.
+  private val sharedIndexStartFailure: PartialFunction[Throwable,Throwable] = {
+    case failure @ StartFailure.StageFailure("migrate",_,error: RetrievalError) if error.code=="config" && Set(
+      s"lexical rule missing or incompatible in namespace ${SessionProjection.piecesNamespace}; rebuild the retrieval index",
+      "immutable retrieval profile mismatch")(error.detail) => failure.copy(error=DomainError(error.code,error.detail))
+  }
   private[chronicle] def servingGraph(graph: Module,config: Config,client: org.http4s.client.Client[IO],identity: EmbeddingIdentity): Module =
     graph.overriddenBy(new ModuleDef {
       make[Config].fromValue(config)
