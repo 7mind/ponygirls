@@ -141,6 +141,9 @@ trait ArchiveLifecycle {
     * has succeeded, and none of a start that failed: one line, [[ArchiveLifecycle.startFillLine]], with the number of
     * jobs whose claim-order values the start filled. */
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit
+  /** A serving preflight after initialization, not part of the archive's start or the migration command. */
+  private[chronicle] def requireApproximateSearch(): Unit =
+    throw DomainError("config","search.indexScan approximate requires storage: postgresql")
   /** The operator's renewal of the claim order (`reseed-claim-order`, with the server stopped): every unfinished job,
     * whatever values it has, waits from one time, this call's, and is filed bulk or fresh as a start's first phase
     * files a job without a class. One atomic unit, exclusive with the first and the last phase of a start as those

@@ -430,7 +430,7 @@ object Config {
   private[chronicle] final class Stated(val storage: Store.AxisChoiceDef,val block: EmbeddingBlock,val settings: EmbeddingConfig => Config)
   private[chronicle] val stated: Decoder[Stated] = Decoder.instance { cursor => for {
     storage <- StorageSelection.read(cursor)
-    search <- SearchDoor.read(cursor)
+    search <- SearchDoor.read(cursor,storage)
     listenHost <- cursor.get[String]("listenHost")
     listenPort <- cursor.get[Int]("listenPort")
     allowedOrigin <- cursor.get[String]("allowedOrigin")
