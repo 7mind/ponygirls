@@ -37,7 +37,7 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
         claim.jobId,claim.sessionId,claim.revision,claim.profile,claim.fence,claim.runId,claim.indexingEpoch,claim.owner) { r =>
         val parent=uuid(r,8).map(id => Identity(id,r.getInt(9),Some(SessionProjection.LineagePin(r.getObject(10,classOf[UUID]),r.getInt(11)))))
         val lineage=uuid(r,4).filter(_ => parent.nonEmpty || r.getBoolean(5)).map(id => SessionProjection.LineagePin(id,parent.fold(0)(_.lineage.get.version+1)))
-        Snapshot(Identity(r.getObject(1,classOf[UUID]),r.getInt(2),lineage),r.getString(3),parent,number(r,6),number(r,12),uuid(r,7),Some((r.getString(13),r.getString(14))))
+        Snapshot(Identity(r.getObject(1,classOf[UUID]),r.getInt(2),lineage),r.getString(3),parent,number(r,6),number(r,12),uuid(r,7),Some(StagedWrite(r.getString(13),r.getString(14))))
       })
       case Target.Published(session,generation) => current(Sql.one(c,s"""SELECT g.revision,g.profile,g.lineage,g.lineage_version,l.pieces,
         p.id,p.revision,p.lineage,p.lineage_version,pl.pieces
@@ -83,7 +83,7 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
         WHERE ch.generation=? AND s.generation=ch.generation""",publication.generation)(_.getLong(1)).get
       if(searched!=fresh) stale()
     }
-    val plan=Plan(target,publication,snapshot.parent,count,ranges,Basis(snapshot.pointer,snapshot.staged.map((xmin,ctid) => s"$xmin/$ctid")),snapshot)
+    val plan=Plan(target,publication,snapshot.parent,count,ranges,Basis(snapshot.pointer,snapshot.staged.map(_.journalIdentity)),snapshot)
     recheck(plan)
     plan
   }
@@ -162,12 +162,15 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
   def facts(plan: Plan): Facts = measure(this,plan)
 }
 
-private object PostgresPublicationPieces {
+private[chronicle] object PostgresPublicationPieces {
   import PublicationPieces.*
   // The staged tuple's MVCC write identity changes even if W invalidates and P2 restores the same resume JSON.
+  final case class StagedWrite(xmin: String,ctid: String) {
+    def journalIdentity: String = s"$xmin/$ctid"
+  }
   // A published generation's pointer is its guard: the product never puts an old generation back in that pointer.
   final case class Snapshot(publication: Identity,profile: String,parent: Option[Identity],count: Option[Int],parentCount: Option[Int],
-    pointer: Option[UUID],staged: Option[(String,String)]) extends State
+    pointer: Option[UUID],staged: Option[StagedWrite]) extends State
   def uuid(r: ResultSet,index: Int): Option[UUID] = Option(r.getObject(index,classOf[UUID]))
   def number(r: ResultSet,index: Int): Option[Int] = Option(r.getObject(index)).map(_ => Math.toIntExact(r.getLong(index)))
   def vector(form: StoredVector,bytes: Array[Byte]): VectorBits = Option(bytes).fold(VectorBits.Absent: VectorBits) { raw =>

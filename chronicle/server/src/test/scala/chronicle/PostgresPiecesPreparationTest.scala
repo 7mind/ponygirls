@@ -18,6 +18,12 @@ final class PostgresPiecesPreparationTest extends PiecesPreparationContract(Post
   test("preparation does not wait on a rebuild while start waits for the chunks table") {
     PostgresPiecesPreparationFixture.lockOrder()
   }
+  test("an older P3 cannot switch a rewritten stage paused after P2") {
+    PostgresPiecesPreparationFixture.rewrittenP2()
+  }
+  test("the first journal insert refuses a locked source and preparation can resume") {
+    PostgresPiecesPreparationFixture.journalSourceLock()
+  }
   for((count,tags) <- List((104,8),(2643,104),(20000,104))) test(s"768 dimensions: sealed whole preparation of $count pieces and $tags generated tags") {
     PostgresPiecesPreparationFixture.large(count,tags)
   }
@@ -74,13 +80,15 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
           assertEquals(intercept[StorageFailure](replay.publishProblems(claim,offered)).failureClass,StorageFailureClass.DeadlineExceeded)
         }
       }
-      try assert(f.readWithFault(ReaderFault.Oversized)(f.archive.publishProblems(claim,offered)))
+      // The old call must not switch another write identity, even if its preparation would now succeed.
+      try assert(!f.readWithFault(ReaderFault.Oversized)(f.archive.publishProblems(claim,offered)))
       finally probe.rolledBack=() => ()
       assert(rewritten)
       val after=history
       assertEquals(after.head,earlier)
       assertNotEquals(after.last.version,earlier.version)
       assertEquals(after.last.state,State.Sealed)
+      assert(f.archive.publishProblems(claim,offered))
     }
   }
 
@@ -128,6 +136,103 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
         assert(f.archive.renew(claim,300))
         assert(f.archive.publishProblems(claim,offered))
       } finally pool.shutdownNow()
+    }
+  }
+
+  def rewrittenP2(): Unit = {
+    import PiecesPreparationContract.{claim as take,request,rows}
+    import munit.Assertions.*
+    val config=Fixtures.config()
+    instrumented(config,SpaceForm.Piece) { (f,store,_) =>
+      val count=PiecesPreparation.WorkingRows+23
+      val session=f.archive.ingest(Owner,request(count,None,0)).sessionId
+      val claim=take(f,config)
+      val original=rows(claim,1,List(1.0,0.0,0.0))
+      val rewritten=rows(claim,1,List(0.0,1.0,0.0))
+      val ready=new CountDownLatch(1)
+      val proceed=new CountDownLatch(1)
+      val pool=Executors.newSingleThreadExecutor()
+      val replayProbe=new Probe
+      try Using.resource(Database.withFactory(config,store.catalog,replayProbe)) { db =>
+        val replayArchive=new PostgresArchive(db,config)
+        var replay=Option.empty[java.util.concurrent.Future[Boolean]]
+        def searchRows(generation: UUID): Int = store.db.transaction(c => Sql.one(c,
+          "SELECT count(*) FROM ch_search_chunks WHERE generation=?",generation)(_.getInt(1)).get)
+        var generation=Option.empty[UUID]
+        try {
+          val switched=f.afterCommit(() => if(replay.isEmpty) {
+            val candidate=f.staged(claim)
+            generation=Some(candidate)
+            assertEquals(searchRows(candidate),count)
+            replayProbe.stagedCommit=() => {
+              val complete=store.db.transaction(c => Sql.one(c,"""SELECT 1 FROM ch_staged_generations WHERE generation=?
+                AND phase='Pieces' AND NOT coalesce((resume->>'invalid')::boolean,false)
+                AND (resume->>'step')::int=(resume->>'steps')::int""",candidate)(_ => true).nonEmpty)
+              if(complete && ready.getCount!=0L) {
+                Check(searchRows(candidate)==0,"test","rewritten P2 must be paused before P3")
+                ready.countDown()
+                Check(proceed.await(10,TimeUnit.SECONDS),"test","original publisher did not finish its switch")
+              }
+            }
+            f.competing.discardCheckpoints(claim,IndexingStage.Embedding,0)
+            replay=Some(pool.submit(new Callable[Boolean] { def call(): Boolean = replayArchive.publishProblems(claim,rewritten) }))
+            assert(ready.await(10,TimeUnit.SECONDS))
+          })(f.archive.publishProblems(claim,original))
+          assert(!switched,"the original P3 must not authorize the rewritten stage's switch")
+          assertEquals(f.job(claim.jobId),JobState.Running)
+          assertEquals(f.archive.session(Owner,session).view.generationId,None)
+          assertEquals(searchRows(generation.get),0)
+          proceed.countDown()
+          assert(replay.get.get(10,TimeUnit.SECONDS))
+          assertEquals(f.archive.session(Owner,session).view.generationId,generation)
+          assertEquals(searchRows(generation.get),count)
+        } finally proceed.countDown()
+      } finally pool.shutdownNow()
+    }
+  }
+
+  def journalSourceLock(): Unit = {
+    import PiecesPreparationContract.{claim as take,request,rows}
+    import PiecesPreparationJournal.Key
+    import munit.Assertions.*
+    val base=Fixtures.config()
+    val config=base.copy(databaseLimits=base.databaseLimits.copy(lockTimeout=250.millis))
+    instrumented(config,SpaceForm.Piece) { (f,store,probe) =>
+      val session=f.archive.ingest(Owner,request(1,None,0)).sessionId
+      val claim=take(f,config)
+      val offered=rows(claim,1,List(1.0,0.0,0.0))
+      val ready=new CountDownLatch(1)
+      val proceed=new CountDownLatch(1)
+      val pool=Executors.newSingleThreadExecutor()
+      var holder=Option.empty[java.util.concurrent.Future[Unit]]
+      probe.statement=sql => if(sql.contains("UPDATE pony_retrieval_mf_stages SET checked=")) {
+        // Preparation has written to the index in its unit but has not written the journal. Nothing in
+        // that unit should block a renewal, nor should its journal wait for a later source row writer.
+        assert(f.competing.renew(claim,300))
+        holder=Some(pool.submit(new Callable[Unit] { def call(): Unit = store.db.transaction { c =>
+          Sql.exec(c,"SELECT 1 FROM ch_sources WHERE id=? FOR UPDATE",session)
+          ready.countDown()
+          Check(proceed.await(10,TimeUnit.SECONDS),"test","preparation did not refuse the source lock")
+        }}))
+        assert(ready.await(10,TimeUnit.SECONDS))
+      }
+      try {
+        val refused=intercept[StorageFailure](f.archive.publishProblems(claim,offered))
+        assertEquals(refused.failureClass,StorageFailureClass.ConflictWithWriter)
+        val key=Key(session,f.staged(claim))
+        f.joined { (journal,index) =>
+          assertEquals(journal.history(key),Vector.empty)
+          assertEquals(index.incarnation(session.toString),Incarnation.Initial)
+        }
+        proceed.countDown()
+        holder.get.get(10,TimeUnit.SECONDS)
+        probe.statement=_ => ()
+        assert(f.archive.renew(claim,300))
+        assert(f.archive.publishProblems(claim,offered))
+      } finally {
+        proceed.countDown()
+        pool.shutdown()
+      }
     }
   }
 
@@ -251,6 +356,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     var statement: String => Unit = _ => ()
     var committed: () => Unit = () => ()
     var rolledBack: () => Unit = () => ()
+    var stagedCommit: () => Unit = () => ()
     var fault=Option.empty[ReaderFault]
     var offerRemoved=false
     var sawRemoved=false
@@ -260,6 +366,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     def open(url: String,properties: Properties): Connection = {
       val physical=JdbcConnectionFactory.driverManager.open(url,properties)
       var preparation=false
+      var stagedWrite=false
       var started=0L
       var sent=0
       wrap(classOf[Connection],physical) { (method,args) =>
@@ -279,7 +386,10 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
           case "setAutoCommit" if args(0)==java.lang.Boolean.FALSE => started=System.nanoTime(); sent=0; result
           case "commit" =>
             val notify=preparation
+            val notifyStaged=stagedWrite
             preparation=false
+            stagedWrite=false
+            if(notifyStaged) stagedCommit()
             if(notify) {
               units+=1; statements+=sent; nanos+=System.nanoTime()-started
               committed()
@@ -288,6 +398,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
           case "rollback" if args.isEmpty =>
             val notify=preparation
             preparation=false
+            stagedWrite=false
             if(notify) rolledBack()
             result
           case "prepareStatement" =>
@@ -296,7 +407,12 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
             val prepared=result.asInstanceOf[PreparedStatement]
             wrap(classOf[PreparedStatement],prepared) { (method,args) =>
               val value=call(prepared,method,args)
-              if(method.getName.startsWith("execute")) { sent+=1; statement(sql); if(tagPage) sawRemoved=true }
+              if(method.getName.startsWith("execute")) {
+                sent+=1
+                if(sql.startsWith("UPDATE ch_staged_generations SET phase=?,resume=?")) stagedWrite=true
+                statement(sql)
+                if(tagPage) sawRemoved=true
+              }
               val piecePage=sql.startsWith("WITH slots AS MATERIALIZED")
               val stageState=sql.startsWith("SELECT g.id,g.revision,g.profile,g.lineage,st.resume")
               val searched=sql.startsWith("SELECT count(*) FROM ch_chunks ch JOIN ch_search_chunks s ON s.id=ch.id")

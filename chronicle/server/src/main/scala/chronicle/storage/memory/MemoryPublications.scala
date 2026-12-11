@@ -339,11 +339,12 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
         if(staging.point.invalid) archive.unit { owned(claim,staging); staging.pieces.clear(); entries.filterInPlace((_,origin) => origin!=staging.point.generation); staging.point=staging.point.copy(step=0,invalid=false) }
         if(staging.point.step<counts.steps) writePieces(claim,staging,counts,rows,attempt)
         writeSearchEntries(claim,staging,counts.pieces,resumed,attempt)
+        val searched=staging.point
         archive.preparePieces(claim,staging.point.generation,() => {
           if(!stagings.get(staging.point.generation).contains(staging)) throw new Stale
           owned(claim,staging)
         })
-        archive.unit(switch(claim,staging,rows.parent))
+        archive.unit(switch(claim,staging,rows.parent,searched))
     }
   } catch { case _: Stale => false }
   /** The start (PostgresArchive.stage) under the claim's whole authority: the job's staged generations of other runs are
@@ -547,14 +548,14 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     * published generation and the publication's parent. A completed one makes the staged generation, which the run must
     * still own, the source's published one with its job's completion (the archive's part), as version 0 of its own
     * lineage or as the next version of its parent's. */
-  private def switch(claim: Claim,staging: Staging,parent: Option[PublicationParent]): Boolean = {
+  private def switch(claim: Claim,staging: Staging,parent: Option[PublicationParent],searched: StagedGeneration): Boolean = {
     val authorized=archive.current(claim); val published=archive.published(claim.sessionId)
     val newer=authorized && published.exists(_.revision>claim.revision)
     PublicationRules.switch(authorized,newer,published.map(_.generation),parent) match {
       case PublicationRules.Switch.Refused => false
       case PublicationRules.Switch.Superseded => archive.supersede(claim); false
       case PublicationRules.Switch.Abandoned => staging.run=None; false
-      case PublicationRules.Switch.Complete => staging.run.contains(claim.runId) &&
+      case PublicationRules.Switch.Complete => staging.run.contains(claim.runId) && (staging.point eq searched) &&
         staging.point.phase==StagedPhase.Pieces && !staging.point.invalid && staging.point.counts.exists(_.steps==staging.point.step) && {
         val generation=staging.point.generation
         val rows=parent.fold(root(staging))(version(staging,_))

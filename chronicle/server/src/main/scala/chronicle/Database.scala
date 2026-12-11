@@ -802,9 +802,9 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
         val counts=written.counts.getOrElse(throw DomainError("internal","staged generation without its counts"))
         val pieces=if(written.invalid) rewritePieces(claim,written) else written
         if(pieces.step<counts.steps) writePieces(claim,pieces,counts,rows)
-        writeSearchRows(claim,staged.generation,counts.pieces,resumed)
+        val searched=writeSearchRows(claim,staged.generation,counts.pieces,resumed)
         preparePieces(claim,staged.generation)
-        switch(claim,staged.generation,counts.passages,rows.parent)
+        switch(claim,staged.generation,counts.passages,rows.parent,searched)
     }
   } catch { case _: StaleStaging => false }
   /** Whether the claim's publication may continue the source's published generation incrementally (ingest-limits spec
@@ -923,9 +923,15 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * process's search-row writers. The range the job's last transient failure stopped in (its staged generation resumed,
     * on the same range grid) is written alone first: once it commits, the attempt got past that failure (restart-
     * robustness spec §4). The range of the first statement that fails is the attempt's stopping range. */
-  private def writeSearchRows(claim: Claim,generation: UUID,pieces: Int,resumed: Boolean): Unit = {
-    // An incremental publication's own chunks start at its first rewritten piece.
-    val first=staging(claim,generation,StagedLock.Share)(c => Sql.one(c,"SELECT min(ordinal) FROM ch_chunks WHERE generation=?",generation)(r => Option(r.getObject(1)).map(_ => r.getInt(1))).flatten).getOrElse(pieces)
+  private def writeSearchRows(claim: Claim,generation: UUID,pieces: Int,resumed: Boolean): PostgresPublicationPieces.StagedWrite = {
+    // Read the write identity with the first ordinal under the staging guard, before any P3 batch. W cannot
+    // restore this identity by writing the same resume JSON. An increment starts at its first rewritten piece.
+    val (searched,first)=staging(claim,generation,StagedLock.Share) { c =>
+      Sql.one(c,"""SELECT xmin::text,ctid::text,(SELECT min(ordinal) FROM ch_chunks WHERE generation=?)
+        FROM ch_staged_generations WHERE generation=?""",generation,generation) { r =>
+        (PostgresPublicationPieces.StagedWrite(r.getString(1),r.getString(2)),Option(r.getObject(3)).fold(pieces)(_ => r.getInt(3)))
+      }.getOrElse(throw new StaleStaging)
+    }
     val size=PostgresArchive.searchRowsPerStatement
     def write(from: Int): Unit = {
       PostgresArchive.searchRowWriters.acquire()
@@ -953,12 +959,13 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
         running.foreach { value => try value.get() catch { case failed: java.util.concurrent.ExecutionException => throw failed.getCause } }
       } finally pool.shutdownNow()
     }
+    searched
   }
   /** The switch, one short transaction (today's tail of the publication): authority, monotonic check (a newer published
     * revision ends the job superseded and leaves its staged generation to the sweep), the passage count, the staged row,
     * the published pointer, the rebuild cohort and the job. The replaced generation's search rows are retired afterwards
     * (`retire`). */
-  private def switch(claim: Claim,generation: UUID,passages: Int,parent: Option[PublicationParent]): Boolean = db.transaction { c =>
+  private def switch(claim: Claim,generation: UUID,passages: Int,parent: Option[PublicationParent],searched: PostgresPublicationPieces.StagedWrite): Boolean = db.transaction { c =>
     val authorized=current(c,claim) && lockJob(c,claim) && Sql.one(c,s"SELECT id FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_ => true).contains(true) && revisionMatches(c,claim)
     // Publication is monotonic: a job never replaces the published generation of a newer revision; it ends superseded.
     val superseded=authorized && Sql.one(c,"SELECT g.revision>? FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",claim.revision,claim.sessionId)(_.getBoolean(1)).contains(true)
@@ -971,11 +978,12 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       case PublicationRules.Switch.Complete =>
         // All of the switch or none: its last statement can still find the lease ended.
         val switching=c.setSavepoint()
-        // W can dirty a stage after P3. Only the positive branch needs rows ready to switch;
-        // supersession and abandonment above are determined under the live switch authority.
+        // Ready P2 rows alone are not proof that this write of the stage completed P3. Compare the write
+        // identity under the switch authority; neither negative branch depends on preparation or readiness.
         val lineageTags=Sql.one(c,"""DELETE FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? AND phase='Pieces'
           AND NOT coalesce((resume->>'invalid')::boolean,false) AND (resume->>'step')::int=(resume->>'steps')::int
-          RETURNING coalesce((resume->>'lineageTags')::boolean,false)""",generation,claim.jobId,claim.runId)(_.getBoolean(1))
+          AND xmin::text=? AND ctid::text=?
+          RETURNING coalesce((resume->>'lineageTags')::boolean,false)""",generation,claim.jobId,claim.runId,searched.xmin,searched.ctid)(_.getBoolean(1))
         val completed=lineageTags.nonEmpty && {
           Sql.exec(c,"UPDATE ch_generations SET passage_count=? WHERE id=?",passages.toLong,generation)
           parent match {

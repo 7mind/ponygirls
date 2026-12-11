@@ -49,6 +49,7 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
   }
 
   def record(a: Attempt,replaced: Option[Attempt]): Unit = {
+    PostgresPiecesPreparation.lockSession(c,a.key.session)
     val b=a.binding
     val i=b.indexed
     val head=i.flatMap(_.expected)
@@ -77,7 +78,7 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
 private[chronicle] object PostgresPiecesPreparation {
   /** Keep lookup of the registered profile behind the reader's table prelude. Never wait here for a rebuild:
     * while blocked on its target, our chunk lock could block a start holding SHARE on the rebuild's job table. */
-  def target(c: Connection,owner: String): Option[OwnerTarget] = try {
+  def target(c: Connection,owner: String): Option[OwnerTarget] = noWait {
     val enabled=Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? AND enabled FOR SHARE NOWAIT",owner)(_ => true).nonEmpty
     Option.when(enabled) {
       val target=Sql.one(c,"SELECT profile,epoch FROM ch_owner_targets WHERE owner=? FOR SHARE NOWAIT",owner)(r => OwnerTarget(r.getString(1),r.getLong(2)))
@@ -85,7 +86,14 @@ private[chronicle] object PostgresPiecesPreparation {
       IndexProfiles.registered(c,target.profile)
       target
     }
-  } catch {
+  }
+
+  /** Take the journal FK's lock without waiting behind a source writer while holding the table prelude. */
+  private def lockSession(c: Connection,session: UUID): Unit = noWait {
+    if(Sql.one(c,"SELECT 1 FROM ch_sources WHERE id=? FOR KEY SHARE NOWAIT",session)(_ => true).isEmpty) PublicationPieces.stale()
+  }
+
+  private def noWait[A](work: => A): A = try work catch {
     case busy: java.sql.SQLException if PostgresFailures.lockTimeout(busy) =>
       throw StorageFailure(StorageFailureClass.ConflictWithWriter,Option(busy.getSQLState),busy)
   }
