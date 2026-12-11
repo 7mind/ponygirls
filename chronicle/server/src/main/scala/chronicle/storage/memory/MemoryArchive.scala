@@ -35,7 +35,15 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
   * database's. It starts with no users; [[start]] installs the declaration before any request is served. It is one
   * process at a time: the profiles and indexing default are those of the current deployment.
   * Part uploads use the same state and lock: their commit is this archive's head switch. */
-private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
+private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm,placement: MemoryFilePlacement.Selection) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
+  def this(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm) =
+    this(config,built,clock,vectorForm,MemoryFilePlacement.Native)
+  import chronicle.storage.files.{EraseClaim,OwnerIdentity,OwnerScope}
+  private val externalFiles=placement match {
+    case MemoryFilePlacement.Native => None
+    case selected: MemoryFilePlacement.OnBytes => Some(new MemoryFilePlacement.External(selected))
+  }
+  protected def afterRawEraseAck(): Unit = ()
   private val lock=new ReentrantLock()
   private val units=new MemoryUnit.Scope
   private lazy val searchState=new MemorySearchUnits.State
@@ -539,7 +547,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected val published = mutable.Map.empty[UUID,(ContentView,IngestRequest,String)]
   protected final case class Publication(sessionId: UUID,view: ContentView,format: Option[PassageFormat],chunks: List[IndexedChunk],problems: Option[MemoryPublication])
   protected val revisions=mutable.Map.empty[(UUID,Int),IngestRequest]
-  private val rawRevisions=mutable.Map.empty[(UUID,Int),List[MemoryRawFile]]
+  private val rawRevisions=mutable.Map.empty[(UUID,Int),List[MemoryFilePlacement.File]]
   private val revisionIdentities=mutable.Map.empty[(UUID,Int),UUID]
   protected val generations=mutable.Map.empty[UUID,Publication]
   protected val retired=mutable.Set.empty[UUID]
@@ -611,7 +619,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       keepJobs(),map(users),map(targets),map(indexingChoices),owned.kept(),keepAdditionalSharing(),
       map(receipts),map(collectorReports),map(revisions),map(revisionIdentities),map(rawRevisions),map(waiting),map(failedStages),keepAnnotation(),
       map(published),map(generations),contents(retired),contents(retirementQueue),contents(removed),map(purgedContent),
-      map(continuations),contents(spaceChanges),publications.kept(),memoryUploads.kept())
+      map(continuations),contents(spaceChanges),publications.kept(),memoryUploads.kept(),externalFiles.fold(() => ())(_.kept()))
   }
   private def atomic[A](work: => A): A = locked(undoArchive(work))
   private[memory] def undoArchive[A](work: => A): A = units.run(keepArchive())(work)
@@ -638,6 +646,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val ((owner,key),source)=sources.find(_._2.id==id).getOrElse(throw new NoSuchElementException("no such source"))
     // First the source's live upload, as the owner's purge does (Auth, Operation.Purge): it ends Aborted, `purged`.
     memoryUploads.purged(owner,key)
+    externalFiles.foreach(_.purge(id))
     if(removed.add(id)) secured()
     published.remove(id); source.indexed=None
     source.request=source.request.copy(messages=Nil,files=Nil)
@@ -653,6 +662,23 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val deleted=revisions.keys.filter(_._1==id).toList
     deleted.foreach { key => revisions.remove(key); revisionIdentities.remove(key); rawRevisions.remove(key) }
     secured(deleted.size)
+  }
+  private def eraseRaw(files: MemoryFilePlacement.External,purge: Boolean): Unit = {
+    def rawUnit[A](work: => A): A = committed(units.run(files.kept())(work))
+    val batch=committed(files.batch(purge))
+    batch.foreach { (group,work) =>
+      work.foreach { (id,generation) =>
+        files.reclaim(id.shard) {
+          rawUnit(files.claimForErase((),id,Some(generation))) match {
+            case EraseClaim.Skip => ()
+            case ticket: EraseClaim.Ticket =>
+              files.erase(id)
+              rawUnit { files.ackErased((),ticket); afterRawEraseAck() }
+          }
+        }
+      }
+      rawUnit(files.rotate(purge,group))
+    }
   }
   /** The purge of a unit of the owner's mutations (OwnerUnit.purge): whether the source is the owner's, purged or
     * not; if it is, `purge`. */
@@ -714,12 +740,54 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private def key(r: IngestRequest) = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson,r.source)))
   def ingest(owner: String,r: IngestRequest): IngestReceipt = ingest(owner,r,r)
   /** `r` stored as the source's next revision, once `judged` passes the rules of an ingest. */
-  protected def ingest(owner: String,r: IngestRequest,judged: IngestRequest): IngestReceipt = writeHead { heads =>
-    SnapshotValidation.validate(judged,config)
+  protected def ingest(owner: String,r: IngestRequest,judged: IngestRequest): IngestReceipt = externalFiles match {
+    case None => writeHead { heads =>
+      SnapshotValidation.validate(judged,config)
+      Check(enabled(owner),"unauthorized","owner disabled")
+      val k=key(r); val digest=Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson,r)))
+      admitIngest(owner,r,k,digest) match {
+        case Left(receipt) => receipt
+        case Right(existing) =>
+          val h=existing.getOrElse { val head=Head(UUID.randomUUID(),owner,r,0,None); sources((owner,k))=head; head }
+          memoryUploads.ingesting(owner,k)
+          val receipt=switchHead(heads,owner,k,h,SnapshotProjection(r),r.requestId,digest,None)(publications.ingested(h.id,h.revision,revisions.get((h.id,h.revision-1)),h.request))
+          afterHeadWrite()
+          receipt
+      }
+    }
+    case Some(files) =>
+      SnapshotValidation.validate(judged,config)
+      val k=key(r); val digest=Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson,r)))
+      val admitted=committed(admitIngest(owner,r,k,digest).map { existing =>
+        val id=existing.fold(UUID.randomUUID())(_.id)
+        files.fresh(OwnerIdentity(id,OwnerScope.Writer,UUID.randomUUID()))
+      })
+      admitted.fold(identity,token => files.staging(token) { writeHead { heads =>
+        admitIngest(owner,r,k,digest) match {
+          case Left(receipt) => receipt
+          case Right(existing) =>
+            val id=token.owner.source
+            Check(existing.forall(_.id==id),"conflict","source changed")
+            val projected=SnapshotProjection(r)
+            val previous=existing.flatMap(h => rawRevisions.get((id,h.revision)).flatMap(_.headOption)).collect { case file: MemoryFilePlacement.Remote => file }
+            val eligible=r.files.size==1 && (r.files.head.content.isEmpty || r.files.head.content.endsWith("\n"))
+            val epoch=Option.when(eligible)(publications.continuing(id,r.expectedRevision,existing.map(_.request),projected)).flatten
+            val (stored,continues)=files.ingest(token,projected,previous,epoch.nonEmpty)
+            val envelope=projected.copy(files=Nil)
+            val h=existing.getOrElse { val head=Head(id,owner,envelope,0,None); sources((owner,k))=head; head }
+            memoryUploads.ingesting(owner,k)
+            val receipt=switchHead(heads,owner,k,h,envelope,r.requestId,digest,Some(stored)) {
+              publications.storedLayout(id,h.revision,Option.when(eligible)(if(continues) epoch.get else UUID.randomUUID()),envelope.messages.size)
+            }
+            afterHeadWrite()
+            receipt
+        }
+      } })
+  }
+  private def admitIngest(owner: String,r: IngestRequest,k: String,digest: String): Either[IngestReceipt,Option[Head]] = {
     Check(enabled(owner),"unauthorized","owner disabled")
-    val k=key(r); val digest=Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson,r)))
     receipts.get((owner,k,r.requestId)) match {
-      case Some((d,out)) => Check(d==digest,"conflict","request changed"); out
+      case Some((d,out)) => Check(d==digest,"conflict","request changed"); Left(out)
       case None =>
         // Refused while an upload attempt of the source is live (PostgresUploads.admitIngest).
         memoryUploads.refuseIngest(owner,k)
@@ -727,12 +795,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         val existing=sources.get((owner,k))
         Check(!existing.exists(h => removed(h.id)),"gone","source purged")
         Check(existing.fold(0)(_.revision)==r.expectedRevision,"conflict","revision mismatch")
-        val h=existing.getOrElse { val head=Head(UUID.randomUUID(),owner,r,0,None); sources((owner,k))=head; head }
-        // An upload attempt of the source whose lease has ended is recorded Expired by the ingest that stores a revision.
-        memoryUploads.ingesting(owner,k)
-        val receipt=switchHead(heads,owner,k,h,SnapshotProjection(r),r.requestId,digest)(publications.ingested(h.id,h.revision,revisions.get((h.id,h.revision-1)),h.request))
-        afterHeadWrite()
-        receipt
+        Right(existing)
     }
   }
   /** The admission of an owner's target that an ingest and an upload make alike (Database.ingestTarget): its profile
@@ -741,12 +804,12 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** The head switch, an ingest's and an upload's commit alike (PostgresArchive.ingest from its switch on): `request`
     * becomes the source's next revision, `layout` records where that revision is stored (its epoch), the jobs switch,
     * and the receipt is stored under the request id with `digest`. */
-  private def switchHead(heads: RetrievalUnit,owner: String,k: String,h: Head,request: IngestRequest,requestId: UUID,digest: String)(layout: => Unit): IngestReceipt = {
+  private def switchHead(heads: RetrievalUnit,owner: String,k: String,h: Head,request: IngestRequest,requestId: UUID,digest: String,files: Option[List[MemoryFilePlacement.Remote]])(layout: => Unit): IngestReceipt = {
     val selected=target(owner)
     if(h.revision==0) searchVerifyIds=searchVerifyIds.updated(h.id.toString,(owner,k))
     h.request=request; h.revision+=1
     revisions((h.id,h.revision))=h.request; revisionIdentities((h.id,h.revision))=UUID.randomUUID()
-    rawRevisions((h.id,h.revision))=h.request.files.map(MemoryRawFile(_))
+    rawRevisions((h.id,h.revision))=files.getOrElse(h.request.files.zipWithIndex.map((file,index) => MemoryFilePlacement.InStore.file(h.id,index,file)))
     layout
     // Jobs.switched: the unfinished jobs of older revisions end superseded, but a Running one with a valid lease; the
     // new job waits since, and in the class of, the predecessor that Jobs.successorOrder names, else from now as fresh work.
@@ -768,16 +831,19 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected lazy val memoryUploads=makeUploads(new MemoryUploads.Archive {
     def writeHead[A](work: RetrievalUnit => A): A = MemoryArchive.this.writeHead(work)
     def afterHeadWrite(): Unit = MemoryArchive.this.afterHeadWrite()
+    def external: Option[MemoryFilePlacement.External] = externalFiles
+    def locked[A](work: => A): A = MemoryArchive.this.locked(work)
+    def committed[A](work: => A): A = MemoryArchive.this.committed(work)
     def now: Instant = MemoryArchive.this.now
     def reading: Instant = MemoryArchive.this.reading
     def enabled(owner: String): Unit = Check(MemoryArchive.this.enabled(owner),"unauthorized","owner disabled")
     def admit(owner: String): Unit = admitTarget(owner)
     def source(owner: String,key: String): Option[MemoryUploads.Source] = sources.get((owner,key)).map(h => MemoryUploads.Source(h.id,h.revision,removed(h.id)))
-    def head(source: UUID,revision: Int): Option[(UUID,IngestRequest)] = for { epoch <- publications.epochOf(source,revision); request <- revisions.get((source,revision)) } yield (epoch,request)
+    def head(source: UUID,revision: Int): Option[(UUID,IngestRequest,MemoryFilePlacement.File)] = for { epoch <- publications.epochOf(source,revision); request <- revisions.get((source,revision)); file <- rawRevisions.get((source,revision)).flatMap(_.headOption) } yield (epoch,request,file)
     def receipt(owner: String,key: String,requestId: UUID): Option[String] = receipts.get((owner,key,requestId)).map(_._1)
-    def switch(heads: RetrievalUnit,owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt = {
+    def switch(heads: RetrievalUnit,owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String,files: Option[List[MemoryFilePlacement.Remote]]): IngestReceipt = {
       val h=sources.getOrElseUpdate((owner,key),Head(session,owner,request,0,None))
-      switchHead(heads,owner,key,h,request,requestId,digest)(publications.stored(h.id,h.revision,epoch,request.messages.size))
+      switchHead(heads,owner,key,h,request,requestId,digest,files)(publications.stored(h.id,h.revision,epoch,request.messages.size))
     }
   })
   /** The uploads' port on this archive, as a server configured with `settings` and `policy` has it: the attempts are
@@ -786,7 +852,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def limits: UploadLimits = UploadPolicy.limits(settings)
     def open(owner: String,open: UploadOpen): UploadState = atomic(memoryUploads.open(settings,policy,owner,open))
     def status(owner: String,id: UUID): UploadState = MemoryArchive.this.locked(memoryUploads.status(settings,owner,id))
-    def appendPart(owner: String,id: UUID,part: UploadPart,bodyBytes: Long): UploadState = MemoryArchive.this.locked(memoryUploads.appendPart(settings,policy,owner,id,part,bodyBytes))
+    def appendPart(owner: String,id: UUID,part: UploadPart,bodyBytes: Long): UploadState = memoryUploads.appendPart(settings,policy,owner,id,part,bodyBytes)
     def commit(owner: String,id: UUID): IngestReceipt = memoryUploads.commit(owner,id)
     def abort(owner: String,id: UUID): UploadState = MemoryArchive.this.locked(memoryUploads.abort(settings,owner,id))
   }
@@ -1174,8 +1240,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     Check(view.generationId.isEmpty || eligibility(h.owner)._1,"indexed-view-disabled","indexing is off for this session")
     view
   }
-  private def rawFiles(id: UUID,revision: Int): List[MemoryRawFile] = rawRevisions.getOrElse((id,revision),throw DomainError("not-found","content view not found"))
-  private def described(files: List[MemoryRawFile]): List[RawFileInfo] = files.zipWithIndex.map((file,index) => file.describe(index))
+  private def rawFiles(id: UUID,revision: Int): List[MemoryFilePlacement.File] = rawRevisions.getOrElse((id,revision),throw DomainError("not-found","content view not found"))
+  private def described(files: List[MemoryFilePlacement.File]): List[RawFileInfo] = files.zipWithIndex.map((file,index) => file.describe(index))
   /** `raw` is a reading unit of the archive's account units, with no judgement of a session: one hold of the monitor,
     * and refused, as every unit is, when the work of an open unit begins it (it would answer from that unit's
     * unfinished rows). */
@@ -1185,7 +1251,10 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val files=rawFiles(id,selected)
     val size=files.iterator.map(_.size).sum
     Check(size<=config.maxRawReadBytes,"too-large",s"raw revision of $size bytes exceeds the raw read bound of ${config.maxRawReadBytes} bytes")
-    RawResult(files.map(_.file),selected)
+    RawResult(files.map {
+      case MemoryFilePlacement.Local(file) => file.file
+      case MemoryFilePlacement.Remote(path,digest,content) => RawFile(path,digest,new String(externalFiles.get.read(content,0L,content.length),UTF_8))
+    },selected)
   }
   /** One call of a browser session: the judgement first, in a unit of the archive's account units that only reads,
     * and the read inside that unit. The unit holds the monitor for the whole call, and refuses a judgement that
@@ -1195,6 +1264,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     * other code, of this package either, can make one, so a pin of this class that names a store as its issuer was
     * answered by that store. */
   private final class RawPin(val issuer: RawStore,val id: UUID,val revision: Int,val file: RawFileInfo,val windowBytes: Int,val identity: UUID) extends RawStore.Pin
+  protected final def externalFileSnapshot(request: IngestRequest,id: UUID,revision: Int,reader: String): IngestRequest =
+    if(externalFiles.isDefined) request.copy(files=raw(reader,id,Some(revision)).files) else request
   /** The raw files in windows of `windowBytes` ([[RawStore]]), over this archive's state: the same sources, revisions,
     * users and sharing that every other port of the archive answers from. `raw` is the archive's own. Strict: it
     * refuses a window that is not within its file, a window larger than its pin's size, and a pin that this store
@@ -1222,7 +1293,10 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
           head(reader,pinned.id)
           Check(revisionIdentities.get((pinned.id,pinned.revision)).contains(pinned.identity),"not-found","content view not found")
           Check(0<=from && from<until && until<=pinned.file.bytes && until-from<=pinned.windowBytes,"internal","raw window out of range")
-          rawFiles(pinned.id,pinned.revision)(pinned.file.index).window(from,until)
+          rawFiles(pinned.id,pinned.revision)(pinned.file.index) match {
+            case MemoryFilePlacement.Local(file) => MemoryFilePlacement.InStore.window((),file,from,until)
+            case MemoryFilePlacement.Remote(_,_,content) => externalFiles.get.read(content,from,until)
+          }
         }
       }
     }
@@ -1381,10 +1455,23 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private def step(work: => Unit): cats.effect.IO[Unit] = cats.effect.IO(atomic(work))
   def pruneCandidates: cats.effect.IO[Unit] = step(())
   /** The stored content of purged sources goes; the tombstone stays (`removed`). */
-  def deletePurged: cats.effect.IO[Unit] = step { publications.erase(); purgedContent.clear() }
+  def deletePurged: cats.effect.IO[Unit] = externalFiles match {
+    case None => step { publications.erase(); purgedContent.clear() }
+    case Some(files) => cats.effect.IO {
+      eraseRaw(files,true)
+      atomic { if(!files.pendingPurge) { publications.erase(); purgedContent.clear() } }
+    }
+  }
   /** Part uploads (MemoryUploads.sweep): ended leases recorded, what ended attempts received removed, old ended
     * attempts forgotten. */
-  def sweepUploads: cats.effect.IO[Unit] = step(memoryUploads.sweep())
+  def sweepUploads: cats.effect.IO[Unit] = externalFiles match {
+    case None => step(memoryUploads.sweep())
+    case Some(files) => cats.effect.IO {
+      atomic(memoryUploads.retireEnded())
+      eraseRaw(files,false)
+      atomic(memoryUploads.sweep())
+    }
+  }
   def tune: cats.effect.IO[Unit] = step(())
   def sweepStaged: cats.effect.IO[Unit] = step(publications.sweep())
   /** Every source's retirements, completed, and the embedding parts of every ended run (StorageMaintenance.retire). */

@@ -3,6 +3,8 @@ package chronicle.storage.memory
 import chronicle.*
 
 import chronicle.api.*
+import chronicle.storage.files.{ExtentOwner,OwnerIdentity,OwnerScope}
+import chronicle.storage.memory.MemoryFilePlacement.{Content,External,Local,Remote}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
@@ -34,9 +36,9 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
   protected def committing(): Unit = ()
   protected def leaseChanged(id: UUID,until: Option[Instant]): Unit = ()
   /** One accepted part: its stored messages and its raw lines. */
-  private[chronicle] final case class Part(messages: List[Message],raw: String)
+  private[chronicle] final case class Part(messages: List[Message],raw: Option[String])
   /** The head an attempt appends to: its messages, its raw and the number of its records. */
-  private[chronicle] final case class Base(messages: List[Message],raw: String,rawBytes: Long,records: Int)
+  private[chronicle] final case class Base(messages: List[Message],local: Option[String],remote: Option[Remote],rawBytes: Long,records: Int,keys: Set[String])
   private[chronicle] final class Record(val id: UUID,val owner: String,val key: String,val requestId: UUID,val number: Int,val session: UUID,val declaration: UploadOpen,val digest: String,
       val epoch: UUID,private var base: Option[Base],var expires: Instant) extends UploadAttempt {
     var phase: UploadPhase = UploadPhase.Open
@@ -51,16 +53,19 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
     var messages=0
     var rawBytes=0L
     var records=0
-    var rawState: Array[Byte] = base.fold(ResumableSha256().state)(head => ResumableSha256().update(head.raw.getBytes(UTF_8)).state)
+    private var nativeState = if(archive.external.isDefined) Array.emptyByteArray else base.flatMap(_.local).fold(ResumableSha256().state)(raw => ResumableSha256().update(raw.getBytes(UTF_8)).state)
+    var extents: Option[Content] = archive.external.map(_.initial(base.flatMap(_.remote)))
+    def rawState: Array[Byte] = extents.fold(nativeState)(content => archive.external.get.fullState(content))
+    def advanceDigest(raw: String): Unit = nativeState=ResumableSha256.resume(nativeState).update(raw.getBytes(UTF_8)).state
+    def storesNativeRaw: Boolean = base.exists(_.local.exists(_.nonEmpty)) || received.exists(_.raw.exists(_.nonEmpty))
+    def hasDigestState: Boolean = nativeState.nonEmpty || extents.nonEmpty
     var chain: Array[Byte] = MessageChain.extend(MessageChain.initial,base.fold(List.empty[Message])(_.messages))
     var maxRecordIndex= -1
     /** The message ids of the revision so far, and the keys of everything a parentId can name in it: its message ids
       * and the ids of its raw records (PostgreSQL: the epoch's message rows and record keys). */
     val messageIds: mutable.Set[String] = mutable.Set.from(base.toList.flatMap(_.messages.map(_.id)))
     val known: mutable.Set[String] = mutable.Set.from(base.toList.flatMap { head =>
-      val recordIds=List.newBuilder[String]
-      UploadValidation.records(head.raw)(recordIds ++= _)
-      (head.messages.map(_.id)++UploadValidation.parentKeys(recordIds.result())).map(Uploads.key)
+      head.messages.map(msg => Uploads.key(msg.id))++head.keys
     })
     /** The keys of the parentIds that nothing of the revision has brought yet (`ch_upload_parents`). */
     val pending=mutable.Set.empty[String]
@@ -73,25 +78,27 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
     def recordEnd: Long = baseRecords.toLong+records
     def lastPart: Option[String] = digests.lastOption
     def expiresIn: Int = math.max(0L,math.ceil(java.time.Duration.between(archive.now,expires).toNanos/1e9).toLong).toInt
-    def release(): Unit = {
-      base=None; received=Vector.empty; rawState=Array.emptyByteArray; chain=Array.emptyByteArray
+    def detach(): Unit = {
+      base=None; received=Vector.empty; nativeState=Array.emptyByteArray; extents=None; chain=Array.emptyByteArray
       messageIds.clear(); known.clear(); pending.clear()
-      owns=false; cleaned=true
+      owns=false
     }
+    def release(): Unit = { detach(); cleaned=true }
     def kept(): () => Unit = {
       val disposition=(phase,failure,receipt,terminal,expires,owns,cleaned)
-      val payload=(base,received,digests,messages,rawBytes,records,rawState,chain,maxRecordIndex)
+      val payload=(base,received,digests,messages,rawBytes,records,nativeState,chain,maxRecordIndex,extents)
       import MemoryUnit.*
       together(contents(messageIds),contents(known),contents(pending),() => {
         phase=disposition._1; failure=disposition._2; receipt=disposition._3; terminal=disposition._4
         expires=disposition._5; owns=disposition._6; cleaned=disposition._7
         base=payload._1; received=payload._2; digests=payload._3; messages=payload._4; rawBytes=payload._5
-        records=payload._6; rawState=payload._7; chain=payload._8; maxRecordIndex=payload._9
+        records=payload._6; nativeState=payload._7; chain=payload._8; maxRecordIndex=payload._9; extents=payload._10
       })
     }
     /** The revision this attempt commits: the base's raw and messages, then the parts', under the declaration. */
     def revision: IngestRequest = Uploads.envelope(declaration).copy(messages=base.toList.flatMap(_.messages)++received.flatMap(_.messages),
-      files=List(RawFile(declaration.rawPath,declaration.digest,base.fold("")(_.raw)+received.map(_.raw).mkString)))
+      files=if(archive.external.isDefined) Nil else List(RawFile(declaration.rawPath,declaration.digest,base.flatMap(_.local).getOrElse("")+received.flatMap(_.raw).mkString)))
+    def remoteFiles: Option[List[Remote]] = extents.map(content => List(Remote(declaration.rawPath,declaration.digest,content)))
   }
   private[chronicle] val attempts=mutable.LinkedHashMap.empty[UUID,Record]
   private def leased(a: Record,until: Instant): Unit = { a.expires=until; leaseChanged(a.id,Some(until)) }
@@ -141,9 +148,8 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
             Uploads.startable(revision,open)
             val session=source.fold(UUID.randomUUID())(_.id)
             val base=open.base.map { declared =>
-              (if(revision==0) None else archive.head(session,revision)).filter { (_,head) =>
-                val raw=head.files.head
-                Uploads.continues(open,declared,raw.path,head.digest,raw.content.getBytes(UTF_8).length.toLong,head.messages.size,MessageChain.extend(MessageChain.initial,head.messages))
+              (if(revision==0) None else archive.head(session,revision)).filter { (_,head,raw) =>
+                Uploads.continues(open,declared,raw.path,head.digest,raw.size,head.messages.size,MessageChain.extend(MessageChain.initial,head.messages))
               }.getOrElse(throw Uploads.baseMismatch)
             }
             Uploads.withinOwnerBound(attempts.valuesIterator.count(a => a.owner==owner && live(a)),policy)
@@ -152,7 +158,14 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
             standing.foreach(expire)
             val number=of(owner,key).filter(_.requestId==open.requestId).map(_.number).maxOption.getOrElse(0)+1
             val record=new Record(UUID.randomUUID(),owner,key,open.requestId,number,session,open,digest,base.fold(UUID.randomUUID())(_._1),
-              base.map((_,head) => Base(head.messages,head.files.head.content,head.files.head.content.getBytes(UTF_8).length.toLong,UploadValidation.recordLines(head.files.head.content).size)),archive.now)
+              base.map { (_,head,file) => file match {
+                case Local(raw) =>
+                  val ids=List.newBuilder[String]
+                  val records=UploadValidation.records(raw.file.content)(ids ++= _)
+                  Base(head.messages,Some(raw.file.content),None,raw.size,records,UploadValidation.parentKeys(ids.result()).iterator.map(Uploads.key).toSet)
+                case remote: Remote =>
+                  Base(head.messages,None,Some(remote),remote.size,remote.content.records,remote.content.keys)
+              } },archive.now)
             leased(record,archive.now.plusNanos(policy.ttl.toNanos))
             attempts(record.id)=record
             state(config,record)
@@ -160,38 +173,68 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
     }
   }
   def status(config: Config,owner: String,id: UUID): UploadState = updating(id)(state(config,current(owner,id)))
-  def appendPart(config: Config,policy: UploadPolicy,owner: String,id: UUID,part: UploadPart,bodyBytes: Long): UploadState = {
-    val content=Uploads.received(part,bodyBytes,config)
-    settled(updating(id) {
-      val a=current(owner,id)
-      Uploads.writable(a).toLeft {
-        Uploads.unpurged(archive.source(owner,a.key).exists(_.purged))
-        if(part.ordinal<a.parts) {
-          Uploads.replayed(a.digests(part.ordinal),part)
-          state(config,a)
-        } else {
-          Uploads.admitted(config,a,part,content)
-          // A message id is unique in the revision (PostgreSQL: the epoch's unique key).
-          if(content.messages.exists(message => a.messageIds(message.id))) throw Uploads.duplicateIds
-          appending()
-          // The renewal: only while the lease still runs when the part takes effect. Nothing of the part is written
-          // before it, so a part that cannot renew leaves nothing.
-          if(ended(a)) throw Uploads.expired
-          a.messageIds++=content.messages.map(_.id)
-          a.known++=content.keys
-          a.pending--=content.keys
-          a.pending++=content.parents.collect { case (_,key) if !a.known(key) => key }
-          a.received:+=Part(content.messages,part.raw)
-          a.digests:+=part.sha256
-          a.messages+=content.messages.size; a.rawBytes+=content.rawBytes; a.records=Math.addExact(a.records,content.records)
-          a.rawState=ResumableSha256.resume(a.rawState).update(part.raw.getBytes(UTF_8)).state
-          a.chain=MessageChain.extend(a.chain,content.messages)
-          a.maxRecordIndex=math.max(a.maxRecordIndex,content.maxRecordIndex.getOrElse(-1))
-          leased(a,archive.now.plusNanos(policy.ttl.toNanos))
-          state(config,a)
-        }
+  def appendPart(config: Config,policy: UploadPolicy,owner: String,id: UUID,part: UploadPart,bodyBytes: Long): UploadState = archive.external match {
+    case None => archive.locked {
+      val content=Uploads.received(part,bodyBytes,config)
+      settled(updating(id)(admitPart(config,owner,id,part,content) { a =>
+        appending()
+        requireLease(a)
+        import MemoryFilePlacement.{AlreadyDecoded,InStore,LocalWrite}
+        InStore.name(LocalWrite(raw => a.received:+=Part(content.messages,Some(raw)),() => ()),ExtentOwner(attemptOwner(a),0),a.rawEnd,AlreadyDecoded(part.raw))
+        a.advanceDigest(part.raw)
+        accepted(config,policy,a,part,content)(archive.now)
+      })).merge
+    }
+    case Some(files) =>
+      val content=Uploads.received(part,bodyBytes,config)
+      val admitted=archive.committed {
+        settled(updating(id)(admitPart(config,owner,id,part,content)(a => files.fresh(attemptOwner(a)))))
       }
-    })
+      admitted.fold(identity,token => files.staging(token) { archive.committed {
+        settled(MemoryUnit.run(files.kept())(updating(id)(admitPart(config,owner,id,part,content) { a =>
+          val source=archive.source(owner,a.key)
+          Uploads.unmoved(source.fold(0)(_.revision),source.forall(_.id==a.session),a.declaration)
+          Check(attemptOwner(a)==token.owner,"internal","wrong upload writer")
+          a.extents=Some(files.part(token,a.extents.get,part.raw,content) {
+            appending()
+            requireLease(a)
+          })
+          a.received:+=Part(content.messages,None)
+          accepted(config,policy,a,part,content) {
+            val renewal=archive.now
+            if(!a.expires.isAfter(renewal)) throw Uploads.expired
+            renewal
+          }
+        }))).merge
+      } })
+  }
+  private def attemptOwner(a: Record): OwnerIdentity = OwnerIdentity(a.session,OwnerScope.Attempt,a.id)
+  private def requireLease(a: Record): Unit = if(ended(a)) throw Uploads.expired
+  private def admitPart[A](config: Config,owner: String,id: UUID,part: UploadPart,content: Uploads.Received)(write: Record => A): Either[DomainError,Either[UploadState,A]] = {
+    val a=current(owner,id)
+    Uploads.writable(a).toLeft {
+      Uploads.unpurged(archive.source(owner,a.key).exists(_.purged))
+      if(part.ordinal<a.parts) {
+        Uploads.replayed(a.digests(part.ordinal),part)
+        Left(state(config,a))
+      } else {
+        Uploads.admitted(config,a,part,content)
+        if(content.messages.exists(message => a.messageIds(message.id))) throw Uploads.duplicateIds
+        Right(write(a))
+      }
+    }
+  }
+  private def accepted(config: Config,policy: UploadPolicy,a: Record,part: UploadPart,content: Uploads.Received)(renewal: => Instant): UploadState = {
+    a.messageIds++=content.messages.map(_.id)
+    a.known++=content.keys
+    a.pending--=content.keys
+    a.pending++=content.parents.collect { case (_,key) if !a.known(key) => key }
+    a.digests:+=part.sha256
+    a.messages+=content.messages.size; a.rawBytes+=content.rawBytes; a.records=Math.addExact(a.records,content.records)
+    a.chain=MessageChain.extend(a.chain,content.messages)
+    a.maxRecordIndex=math.max(a.maxRecordIndex,content.maxRecordIndex.getOrElse(-1))
+    leased(a,renewal.plusNanos(policy.ttl.toNanos))
+    state(config,a)
   }
   def commit(owner: String,id: UUID): IngestReceipt = settled(archive.writeHead { heads =>
     val a=current(owner,id)
@@ -208,7 +251,8 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
       Uploads.unpurged(source.exists(_.purged))
       Uploads.unmoved(source.fold(0)(_.revision),source.forall(_.id==a.session),a.declaration)
       committing()
-      val receipt=archive.switch(heads,owner,a.key,a.session,a.revision,a.epoch,a.declaration.requestId,a.digest)
+      val receipt=archive.switch(heads,owner,a.key,a.session,a.revision,a.epoch,a.declaration.requestId,a.digest,a.remoteFiles)
+      archive.external.foreach(_.promote(a.id))
       // What the attempt received is the revision's now: it owns nothing, and nothing of it is left to remove.
       a.release()
       a.phase=UploadPhase.Committed; a.receipt=Some(receipt); a.terminal=Some(archive.now)
@@ -233,17 +277,30 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
     if(a.phase==UploadPhase.Open) {
       a.phase=UploadPhase.Aborted; a.failure=Some(Uploads.purged); a.terminal=Some(archive.now)
     }
-    a.release()
+    archive.external match {
+      case None => a.release()
+      case Some(files) => files.purge(a.session); a.detach()
+    }
   }
   def kept(): () => Unit = MemoryUnit.together((MemoryUnit.map(attempts)::attempts.valuesIterator.map(_.kept()).toList)*)
   /** The maintenance's step (PostgresMaintenance.sweepUploads): an Open attempt whose lease has ended is recorded
     * Expired; what an ended attempt received goes while the attempt still owns it, and the attempt is cleaned; then an
     * ended attempt that did not commit, is cleaned and ended longer ago than the retention is forgotten, with the
     * digests of its parts. One unit: nothing is in flight beside it. */
+  private def endedPayload = attempts.valuesIterator.filter(a => a.phase!=UploadPhase.Open && !a.cleaned)
+  def retireEnded(): Unit = {
+    endLeases()
+    archive.external.foreach(files => endedPayload.foreach { a =>
+      files.retireAttempt(a.session,a.id)
+      a.detach()
+    })
+  }
+  private def endLeases(): Unit = attempts.valuesIterator.filter(a => a.phase==UploadPhase.Open && ended(a)).toList.foreach(expire)
   def sweep(): Unit = {
-    attempts.valuesIterator.filter(a => a.phase==UploadPhase.Open && ended(a)).toList.foreach(expire)
-    attempts.valuesIterator.filter(a => a.phase!=UploadPhase.Open && !a.cleaned).toList.foreach { a =>
-      a.release()
+    if(archive.external.isEmpty) endLeases()
+    endedPayload.filterNot(a => archive.external.exists(_.pending(a.id))).toList.foreach { a =>
+      if(archive.external.isDefined) a.release()
+      else MemoryFilePlacement.InStore.retire(MemoryFilePlacement.LocalWrite(_ => (),() => a.release()),ExtentOwner(attemptOwner(a),0))
     }
     val horizon=archive.now.minusNanos(Uploads.retention.toNanos)
     val retired=attempts.valuesIterator.filter(a => a.cleaned && Set(UploadPhase.Aborted,UploadPhase.Expired,UploadPhase.Failed)(a.phase) && a.terminal.exists(_.isBefore(horizon))).map(_.id).toList
@@ -258,6 +315,9 @@ private[chronicle] object MemoryUploads {
   trait Archive {
     def writeHead[A](work: RetrievalUnit => A): A
     def afterHeadWrite(): Unit
+    def external: Option[External]
+    def locked[A](work: => A): A
+    def committed[A](work: => A): A
     /** The store's clock, and the instant at which an operation judges the ends of leases by it. */
     def now: Instant
     def reading: Instant
@@ -267,12 +327,12 @@ private[chronicle] object MemoryUploads {
     def admit(owner: String): Unit
     def source(owner: String,key: String): Option[Source]
     /** The stored revision when the store keeps it as the lines of one raw file, with the epoch that holds it. */
-    def head(source: UUID,revision: Int): Option[(UUID,IngestRequest)]
+    def head(source: UUID,revision: Int): Option[(UUID,IngestRequest,MemoryFilePlacement.File)]
     /** The digest bound to a request id that committed, by an ingest or by an upload. */
     def receipt(owner: String,key: String,requestId: UUID): Option[String]
     /** The archive's head switch, as its ingest makes it: `request` becomes the next revision of the source (created
       * as `session` when it has none), stored in `epoch`; the jobs switch; the receipt is stored under the request id
       * with `digest`. */
-    def switch(heads: RetrievalUnit,owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt
+    def switch(heads: RetrievalUnit,owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String,files: Option[List[Remote]]): IngestReceipt
   }
 }
