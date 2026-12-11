@@ -268,9 +268,10 @@ The guard and candidate pages are not delete authority. A failed prepare or ambi
 unlink bytes. A committed erase claim can be retried, including forcing the parent after an already-completed unlink.
 
 The disk adapter opens an explicitly adopted, private root. Its marker binds the archive UUID and reserved nonce
-to the root's device and inode. Only the matching reservation can resume interrupted adoption. Serving and writable
-standby can share a root across processes; handoff requires exclusive admission, and only one process can hold
-maintenance leadership. Reads open only the requested window's object and do not hold shard locks. Installation
+to the root's device and inode. Only an empty or matching prefix of the reserved binding can resume interrupted
+adoption. Serving and writable standby can share a root across processes; handoff requires exclusive admission,
+and only one process can hold maintenance leadership. Reads recheck the binding and open only the requested
+window's object, without holding shard locks. A handle that detects a binding failure must reopen. Installation
 forces an exclusive temporary inode, hard-links its final name without replacement, unlinks the temporary name,
 and forces the shard and its ancestors. The two byte-contract legs and disk fault tests run in `scripts/test-fast.sh`.
 Reopening after an injected failure checks operation ordering, not survival of power loss.
@@ -279,8 +280,10 @@ Use a local Linux filesystem that honors file and directory forcing, atomic hard
 The mount-type check refuses common network and user-space filesystems; accepting a type is not proof of those
 guarantees. The adapter uses descriptor-relative no-follow opens and unlinks, private 0700 directories and 0600
 regular files. Directory creation, hard links and directory forcing use checked paths with fixed or generated names.
-This does not defend against another process of the same UID rewriting directories or entries, including a swap
-between the file-type check and opening, or hostile hard links. NFS and multi-host use are unsupported.
+The root must be service-owned (checked against Linux procfs); ancestors must be owned by the service or root.
+Group- or other-writable ancestors must be sticky, as `/tmp` normally is, so another UID cannot replace a checked
+path component. This does not defend against another process of the same UID rewriting directories or entries,
+including a swap between the file-type check and opening, or hostile hard links. NFS and multi-host use are unsupported.
 
 ## Chronicle in-memory storage
 

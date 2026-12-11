@@ -244,44 +244,91 @@ abstract class DiskByteFaults extends munit.FunSuite {
     assertEquals(Files.readAllBytes(sentinel).toVector, right.toVector)
   }}
 
-  test("missing, copied and altered marker cannot serve or authorize destructive work") { bound { (path, binding) =>
-    fresh { copy =>
-      val copyBinding = DiskImmutableBytes.reserve(copy, binding.archive)
-      Files.copy(path.resolve(FileLayout.Marker), copy.resolve(FileLayout.Marker), StandardCopyOption.COPY_ATTRIBUTES)
-      intercept[ByteFailure.Binding](DiskImmutableBytes.open(copy, binding))
-      intercept[ByteFailure.Binding](DiskImmutableBytes.open(copy, copyBinding))
-    }
-    val marker = path.resolve(FileLayout.Marker)
+  test("an untrusted writable ancestor refuses admission without a sticky bit") { fresh { parent =>
+    val privateDirectory = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+    val middle = Files.createDirectory(parent.resolve("middle"), privateDirectory)
+    val path = Files.createDirectory(middle.resolve("root"), privateDirectory)
+    val binding = DiskImmutableBytes.reserve(path, UUID.randomUUID())
+    DiskImmutableBytes.adopt(path, binding)
+    Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("rwxrwxrwx"))
+    intercept[ByteFailure.Binding](Using.resource(DiskImmutableBytes.open(path, binding))(_ => ()))
+    Files.setAttribute(parent, "unix:mode", Integer.parseInt("1777", 8))
     Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
       val id = put(s, token(shard), left).id
-      s.tryReclaim(shard) {
+      assertOriginal(s, id)
+      Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("rwxrwxrwx"))
+      intercept[ByteFailure.Binding](s.read(id, 0, 1))
+      intercept[ByteFailure.Binding](scopeErase(s, id))
+      assertEquals(Files.readAllBytes(finalPath(path, id)).toVector, left.toVector)
+    }
+  }}
+
+  test("a copied marker refuses an otherwise valid second root") { bound { (source, original) =>
+    bound { (destination, itsOwn) =>
+      val id = Using.resource(DiskImmutableBytes.open(destination, itsOwn))(s => put(s, token(shard), left).id)
+      Using.resource(DiskImmutableBytes.open(destination, itsOwn))(assertOriginal(_, id))
+      Files.copy(source.resolve(FileLayout.Marker), destination.resolve(FileLayout.Marker),
+        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES)
+      intercept[ByteFailure.Binding](DiskImmutableBytes.open(destination, original))
+      intercept[ByteFailure.Binding](DiskImmutableBytes.open(destination, itsOwn))
+    }
+  }}
+
+  test("missing or altered marker cannot serve or authorize destructive work") { bound { (path, binding) =>
+    val marker = path.resolve(FileLayout.Marker)
+    val initialMarker = Files.readAllBytes(marker)
+    val id = Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      val id = put(s, token(shard), left).id
+      assert(s.tryReclaim(shard) {
         Files.write(marker, Array[Byte](1, 2))
         intercept[ByteFailure.Binding](s.erase(id))
-      }
-      assertOriginal(s, id)
+      }.isDefined)
+      intercept[ByteFailure.Binding](s.read(id, 0, 1))
+      assertEquals(Files.readAllBytes(finalPath(path, id)).toVector, left.toVector)
+      intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
+      Files.write(marker, initialMarker)
+      intercept[ByteFailure.Binding](s.read(id, 0, 1))
+      id
     }
-    intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
+    Using.resource(DiskImmutableBytes.open(path, binding))(assertOriginal(_, id))
     Files.delete(marker)
     intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
     intercept[ByteFailure.Binding](DiskImmutableBytes.adopt(path, binding))
   }}
 
-  test("interrupted adoption resumes only the same reservation") { fresh { path =>
-    val binding = DiskImmutableBytes.reserve(path, UUID.randomUUID())
-    val foreign = binding.copy(archive = UUID.randomUUID())
-    val stop = new ByteDiskIo {
-      private var written = false
-      override def write(file: FileChannel, buffer: ByteBuffer): Int =
-        if (written) throw failure else { written = true; writing(file, buffer, 7) }
-    }
-    injected(DiskImmutableBytes.adopt(path, binding, stop))
-    intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
-    intercept[ByteFailure.Binding](DiskImmutableBytes.adopt(path, foreign))
-    DiskImmutableBytes.adopt(path, binding)
-    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
-      assertOriginal(s, put(s, token(shard), left).id)
-    }
-  }}
+  for (prefix <- Vector(0, 7)) {
+    test(if (prefix == 0) "an empty interrupted reservation can resume" else "a partial reservation resumes only its own binding") { fresh { path =>
+      val binding = DiskImmutableBytes.reserve(path, UUID.randomUUID())
+      val foreign = binding.copy(archive = UUID.randomUUID())
+      val stop = new ByteDiskIo {
+        private var written = false
+        override def write(file: FileChannel, buffer: ByteBuffer): Int =
+          if (prefix == 0 || written) throw failure else { written = true; writing(file, buffer, prefix) }
+      }
+      injected(DiskImmutableBytes.adopt(path, binding, stop))
+      intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
+      intercept[ByteFailure.Binding](DiskImmutableBytes.adopt(path, foreign))
+      DiskImmutableBytes.adopt(path, binding)
+      Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+        assertOriginal(s, put(s, token(shard), left).id)
+      }
+    }}
+  }
+
+  for (oversize <- Vector(false, true)) {
+    test(if (oversize) "adoption preserves and refuses an oversized reservation" else "adoption preserves and refuses a foreign reservation prefix") { fresh { path =>
+      val binding = DiskImmutableBytes.reserve(path, UUID.randomUUID())
+      val stop = new ByteDiskIo { override def point(at: DiskPoint): Unit = if (at == DiskPoint.ReservationReady) throw failure }
+      injected(DiskImmutableBytes.adopt(path, binding, stop))
+      val reservation = Using.resource(Files.list(path))(_.filter(_ != path.resolve(FileLayout.ServiceLock)).findFirst().orElseThrow())
+      val encoded = binding.encode
+      val malformed = if (oversize) encoded :+ 5.toByte else Array((encoded.head ^ 0xff).toByte)
+      Files.write(reservation, malformed)
+      intercept[ByteFailure.Binding](DiskImmutableBytes.adopt(path, binding))
+      assertEquals(Files.readAllBytes(reservation).toVector, malformed.toVector)
+      assert(!Files.exists(path.resolve(FileLayout.Marker)))
+    }}
+  }
 
   test("a linked marker is not admission while its adoption reservation remains") { fresh { path =>
     val binding = DiskImmutableBytes.reserve(path, UUID.randomUUID())
@@ -323,6 +370,7 @@ abstract class DiskByteFaults extends munit.FunSuite {
       intercept[ByteFailure.Busy](DiskImmutableBytes.open(path, binding))
       intercept[ByteFailure.Busy](DiskImmutableBytes.openExclusive(path, binding))
       intercept[ByteFailure.Busy](DiskImmutableBytes.adopt(path, binding))
+      assertEquals(result(path, binding, "handoff", shard), "busy")
       assertOriginal(s, put(s, token(shard), left).id)
     }
     Using.resource(DiskImmutableBytes.openExclusive(path, binding))(s => assert(candidates(s).nonEmpty))

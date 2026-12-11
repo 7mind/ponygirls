@@ -51,6 +51,7 @@ private[chronicle] final class DiskImmutableBytes private (
   private val scans = scala.collection.mutable.Map.empty[Shard, Scan]
   private var active = 0
   private var closed = false
+  @volatile private var bindingFailed = false
   private val objectPath = Path.of(FileLayout.Objects)
   private val rootPath = Path.of(".")
 
@@ -63,9 +64,15 @@ private[chronicle] final class DiskImmutableBytes private (
     finally synchronized { active -= 1 }
   }
   private def usingRoot[A](operation: String)(body: => A): A = withActive { io(operation)(body) }
+  private def checkBoundRoot(): Unit = {
+    if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
+    try root.expectMarker(binding)
+    catch { case failure: ByteFailure.Binding => bindingFailed = true; throw failure }
+    if (bindingFailed) throw ByteFailure.Binding("file root binding failed; reopen required")
+  }
   private def useLock[A](name: String, shared: Boolean)(body: => A): Option[A] = {
     val acquired = io("acquire file lock") {
-      root.expectMarker(binding)
+      checkBoundRoot()
       val local = synchronized { locks.getOrElseUpdate(name, new ShardLock(lockFile(root.dir, name, mayCreate = true))) }
       Option.when(local.acquire(shared))(local)
     }
@@ -110,7 +117,7 @@ private[chronicle] final class DiskImmutableBytes private (
     if (id.shard != token.shard) throw ByteFailure.Invalid("ID is not in the writer's shard")
     ImmutableBytes.checkLength(input.length)
     usingRoot("prepare immutable bytes") {
-      root.expectMarker(binding)
+      checkBoundRoot()
       val temporary = FileLayout.temporaryName(id)
       val destination = FileLayout.finalName(id)
       root.createDirectory(objectPath, objects, id.shard.hex)
@@ -138,7 +145,7 @@ private[chronicle] final class DiskImmutableBytes private (
   def read(id: ObjectId, offset: Long, count: Int): Array[Byte] = {
     val until = ImmutableBytes.end(offset, count)
     usingRoot("read immutable bytes") {
-      root.confirmPath()
+      checkBoundRoot()
       confirmObjects()
       val content = absent(Using.resource(openShard(id.shard)) { directory =>
         Using.resource(readFile(directory, FileLayout.finalName(id))) { file =>
@@ -161,7 +168,7 @@ private[chronicle] final class DiskImmutableBytes private (
   def erase(id: ObjectId): Unit = {
     if (scopes.get() != Left(id.shard)) throw ByteFailure.Busy("no matching reclaim scope")
     usingRoot("erase immutable bytes") {
-      root.expectMarker(binding)
+      checkBoundRoot()
       confirmObjects()
       absent(openShard(id.shard)) match {
         case Some(shard) => Using.resource(shard) { directory =>
@@ -192,7 +199,7 @@ private[chronicle] final class DiskImmutableBytes private (
   def candidates(shard: Shard, after: Option[Cursor], limit: Int): CandidatePage = {
     ImmutableBytes.checkPage(limit)
     usingRoot("list immutable byte candidates") {
-      root.confirmPath()
+      checkBoundRoot()
       confirmObjects()
       scans.synchronized {
         val selected = after match {

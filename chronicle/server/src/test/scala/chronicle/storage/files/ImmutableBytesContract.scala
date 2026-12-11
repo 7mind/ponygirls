@@ -89,7 +89,7 @@ abstract class ImmutableBytesContract extends munit.FunSuite {
     s.withStaging(t) { intercept[ByteFailure.Busy](s.put(wrong, unread)) }
     val receipt = put(s, t, bytes("n"))
     s.withStaging(t) { intercept[ByteFailure.Busy](s.erase(receipt.id)) }
-    s.tryReclaim(other) { intercept[ByteFailure.Busy](s.erase(receipt.id)) }
+    assert(s.tryReclaim(other) { intercept[ByteFailure.Busy](s.erase(receipt.id)) }.isDefined)
     intercept[ByteFailure.Busy](s.erase(receipt.id))
     assertEquals(s.read(receipt.id, 0L, 1).toVector, bytes("n").toVector)
   }}

@@ -12,7 +12,10 @@ object ImmutableBytesChild {
     val shard = Shard(partition.toInt)
     def answer(value: String): Unit = { println(value); System.out.flush() }
     def waitForParent(): Unit = { System.in.read(); () }
-    try Using.resource(DiskImmutableBytes.open(Path.of(path), binding)) { s =>
+    def open(): DiskImmutableBytes =
+      if (command == "handoff") DiskImmutableBytes.openExclusive(Path.of(path), binding)
+      else DiskImmutableBytes.open(Path.of(path), binding)
+    try Using.resource(open()) { s =>
       command match {
         case "serve" =>
           val bytes = Array[Byte](42)
@@ -24,6 +27,7 @@ object ImmutableBytesChild {
             answer(s.put(token, ImmutableBytesContract.blocks(Array[Byte](42))).id.hex)
             waitForParent()
           }
+        case "handoff" => answer("acquired")
         case "reclaim" => answer(if (s.tryReclaim(shard)(()).isDefined) "acquired" else "busy")
         case "maintain" =>
           if (s.tryMaintenance { answer("acquired"); waitForParent() }.isEmpty) answer("busy")
