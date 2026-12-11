@@ -197,21 +197,36 @@ final class ManifestCollectorGateTest extends munit.FunSuite {
       val collector=open(); val left=open(); val right=open()
       val collectorPid=pid(collector); val leftPid=pid(left); val rightPid=pid(right)
       type Decision = Either[StorageFailure,DescriptionToken]
-      def contender(c: Connection,version: String) = new FutureTask[Decision](() =>
-        try Right(in(c,index)(u => u.beginDescription(description(u,source,version))))
-        catch { case e: StorageFailure => Left(e) })
+      def contender(c: Connection,version: String): FutureTask[Decision] = {
+        val spec=description(index.on(c),source,version)
+        new FutureTask[Decision](() =>
+          try Right(in(c,index)(_.beginDescription(spec)))
+          catch { case e: StorageFailure => Left(e) })
+      }
       val l=contender(left,"queued-left"); val r=contender(right,"queued-right")
+      val lt=thread("manifest-queued-left",l); val rt=thread("manifest-queued-right",r)
+      val trace=new ManifestStatementFixture.Counter
       try {
         collectRetirement(collector,index,old)
-        thread("manifest-queued-left",l).start(); thread("manifest-queued-right",r).start()
-        observeWait(collector,CompletableFuture.completedFuture(leftPid),l)
-        observeWait(collector,CompletableFuture.completedFuture(rightPid),r)
-        collector.commit()
         val winner=try {
-          val outcomes=Vector(left -> result(l),right -> result(r))
-          val successes=outcomes.collect { case (c,Right(draft)) => c -> draft }
+          val (outcomes,completed)=trace.observe(Set(lt,rt)) {
+            lt.start(); rt.start()
+            observeWait(collector,CompletableFuture.completedFuture(leftPid),l)
+            observeWait(collector,CompletableFuture.completedFuture(rightPid),r)
+            collector.commit()
+            Vector((left,lt,result(l)),(right,rt,result(r)))
+          }
+          val successes=outcomes.collect { case (c,_,Right(draft)) => c -> draft }
           assertEquals(successes.size,1)
-          outcomes.collect { case (_,Left(failure)) => conflict(failure) }
+          val refused=outcomes.collect { case (_,t,Left(failure)) => conflict(failure); completed(t) }
+          val ordinary=tx { c =>
+            val spec=description(index.on(c),source,"ordinary-refusal")
+            trace.call("beginDescription") {
+              conflict(intercept[StorageFailure](in(c,index)(_.beginDescription(spec))))
+            }
+            trace.take().head._2
+          }
+          assertEquals(refused,Vector(ordinary))
           assertEquals(tx(descriptions),Nil)
           successes.head
         } catch { case NonFatal(e) =>
