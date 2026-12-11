@@ -128,4 +128,29 @@ UPDATE pony_retrieval_mf_queue SET from_purge=true WHERE kind IN ('detach','deta
 ALTER TABLE pony_retrieval_mf_queue ALTER COLUMN origin_at DROP DEFAULT, ALTER COLUMN from_purge DROP DEFAULT;
 """
 
+  // Constraint validation scans with a fresh snapshot even if the caller's repeatable-read snapshot predates
+  // the last writer. Keep writes locked out through validation and the rest of the migration.
+  private val NoExistingVectors = "pony_retrieval_mf_ann_no_existing_vectors"
+  val annDdl = s"""
+LOCK TABLE pony_retrieval_mf_pieces IN ACCESS EXCLUSIVE MODE;
+ALTER TABLE pony_retrieval_mf_pieces ADD CONSTRAINT $NoExistingVectors CHECK (embedding IS NULL) NOT VALID;
+DO $$$$
+BEGIN
+  ALTER TABLE pony_retrieval_mf_pieces VALIDATE CONSTRAINT $NoExistingVectors;
+EXCEPTION WHEN check_violation THEN
+  RAISE EXCEPTION 'Manifest ANN migration requires no existing Manifest piece with a vector; no conversion performed.';
+END $$$$;
+ALTER TABLE pony_retrieval_mf_pieces DROP CONSTRAINT $NoExistingVectors;
+CREATE TABLE ${ManifestAnn.Entries} (
+  namespace text NOT NULL, id bigint GENERATED ALWAYS AS IDENTITY, profile text NOT NULL, space text NOT NULL,
+  digest bytea NOT NULL, embedding vector NOT NULL,
+  CONSTRAINT ${ManifestAnn.EntryPrimaryKey} PRIMARY KEY(namespace,id),
+  CONSTRAINT ${ManifestAnn.EntryKey} UNIQUE(namespace,profile,space,digest)
+);
+ALTER TABLE pony_retrieval_mf_pieces ADD COLUMN ${ManifestAnn.EntryId} bigint,
+  ADD FOREIGN KEY(namespace,${ManifestAnn.EntryId}) REFERENCES ${ManifestAnn.Entries}(namespace,id) ON DELETE RESTRICT;
+CREATE INDEX ${ManifestAnn.Refs} ON pony_retrieval_mf_pieces(namespace,${ManifestAnn.EntryId},part,slot)
+  WHERE ${ManifestAnn.EntryId} IS NOT NULL;
+"""
+
 }
