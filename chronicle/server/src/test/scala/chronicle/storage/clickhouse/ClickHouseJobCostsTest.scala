@@ -61,7 +61,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     }
     val poll = reads ++ candidates
     cost("claim, a poll of all owners that finds no job", poll)(assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None))
-    cost("claimInLane, a lane's poll that finds no job", poll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle))
+    cost("claimInLane, a lane's poll that finds no job", poll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle))
     cost("claim, a poll of one owner that finds no job", poll)(assertEquals(owned(storage), None))
     val request = Fixtures.snapshot(); val receipt = storage.ingest("a", request)
     var claim: Claim = null
