@@ -1034,7 +1034,8 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   - *Memory.* A lexical search gives its own transaction at least 64 MB of `work_mem` before its first statement that
     reads the lists, whatever the role has; a session that has more keeps it, and nothing outside that transaction
     changes. A hybrid search of the operation `Search` (the MCP tool `search_sessions`, the command-line client's
-    `search`) does not take these statements: its lexical leg reads at most 10001 matching passages
+    `search`; here and below the session search of `search.index: legacy`, the default) does not take these
+    statements: its lexical leg reads at most 10001 matching passages
     (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
     indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
     the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
@@ -1421,6 +1422,9 @@ index could leave the others out, and a search under a project filter read the r
 project. From this release on a row has a flag, `superseded`, and the table has a third index,
 `ch_revision_info_project`: the first 257 characters of the project of a row's metadata
 (`left(metadata->>'project',257)`), its session and its revision, over the rows that are not marked.
+
+The searches that this section speaks of, the operations `Search` and `Facets` and the tag catalog, are those of the
+session search of `search.index: legacy` (the default).
 
 **Which statements read the flag.** Under a filter (a project, a branch, a start after or before a time, a tag) two
 relations of the search of the operations `Search` and `Facets` and of the tag catalog (the MCP tools `search_sessions`,
@@ -4076,7 +4080,8 @@ run" or "a run" without one of the two names is of an earlier run.
     leg that is still short after it, or whose pass its 5 s ended, is counted once more and ranked exactly as above
     (the specification of the one retrieval, section 4.8, "The sequence, and what completes a leg"). So an answer
     can differ from the one that the release before gave, whose bound of the exact ranking was 20,000 pieces:
-    where a filter of `search_sessions` without a scope leaves 20,001 to 125,000 pieces (the 33,402 of "A filter
+    where a filter of `search_sessions` (here and below the session search of `search.index: legacy`, the default)
+    without a scope leaves 20,001 to 125,000 pieces (the 33,402 of "A filter
     that leaves a fiftieth" above
     are such a set), that release answered from a pass through the index or refused the search as incomplete, and
     this one ranks the set exactly where the recorded numbers are within 125,000, so that the hits, the pieces
