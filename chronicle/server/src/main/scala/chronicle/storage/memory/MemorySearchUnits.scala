@@ -9,6 +9,7 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
   import MemoryRetrieval.Joint
   import state.{policy,rows}
   private val pieces=MemoryRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(profile)),SearchPolicy.candidatesPerLeg,rows,() => clock.instant(),Some(policy))
+  private[memory] val publicationProfile=SearchUnits.profile(profile)
   private val heads=MemoryRetrieval.manifest(SessionProjection.headsNamespace,None,SearchPolicy.candidatesPerLeg,rows,() => clock.instant(),Some(policy))
   private def refresh(joint: Joint): Unit = joint.set(policy,archive.searchManifestPolicy)
 
@@ -49,6 +50,17 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
     }
   }
 
+  private[chronicle] def writePublicationJoined[A](work: (PublicationPieces,AccountReading,RetrievalUnit,RetrievalUnit,PiecesPreparationJournal.Journal) => A): A =
+    archive.committed {
+      archive.accounts.read { account =>
+        scopedRows { (joint,scope) =>
+          refresh(joint)
+          val (pieces,heads)=views(joint,scope)
+          work(archive.publicationPieces,scope.readAccount(account),pieces,heads,new MemoryPiecesPreparation(joint,state.preparation))
+        }
+      }
+    }
+
   /** Called under the account unit's existing archive lock and both undo scopes. No policy refresh is
     * needed: the only index operations are admission facts, and the next seam read refreshes consent. */
   private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A = scopedRows { (joint,scope) =>
@@ -73,6 +85,7 @@ private[chronicle] object MemorySearchUnits {
   private[memory] final class State {
     import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
     private[MemorySearchUnits] val rows=new MemoryRetrieval.Rows
+    private[MemorySearchUnits] val preparation=rows.cell(Map.empty[PiecesPreparationJournal.Key,Vector[PiecesPreparationJournal.Attempt]])
     // Derived from the archive's preferences under its lock, at entry and on preference writes. Enablement
     // and groups are admission facts, not inputs to Manifest's consent check.
     private[MemorySearchUnits] val policy=rows.cell(ManifestPolicy(OwnerPolicy(false,0L),Map.empty))

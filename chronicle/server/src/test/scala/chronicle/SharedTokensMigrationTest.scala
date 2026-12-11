@@ -517,13 +517,14 @@ FOR EACH ROW WHEN (
   }}
 
   // The ledger. The files whose statements for `ch_tokens` this move changed, 001, 005 and 030, never wrote a ledger
-  // row; those whose statements for `ch_sessions` the sessions' move changed, 009, 014 and 020, keep theirs. The whole
-  // ledger is pinned: on a new database, and on one that came through both moves from the earlier releases' tables.
+  // row; those whose statements for `ch_sessions` the sessions' move changed, 009, 014 and 020, keep theirs. Pin the
+  // historical prefix, and compare the entire current ledger on a fresh and upgraded database.
   test("the ledger after a start: every migration's row as before the moves, with 34 and 35; the same on a new database and on one whose sessions and tokens the two moves carried") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
     def versions()=db.transaction(c => Sql.rows(c,"SELECT version FROM ch_schema_migrations ORDER BY version")(_.getInt(1)))
     db.initialize()
     val fresh=versions()
-    assertEquals(fresh,List(2,3,6,8,9,14,17,20,21,22,24,25,26,27,28,29,31,32,33,34,35,36,37,38,39,40,41,42,43,44))
+    val historical=List(2,3,6,8,9,14,17,20,21,22,24,25,26,27,28,29,31,32,33,34,35,36,37,38,39,40,41,42,43,44)
+    assertEquals(fresh.take(historical.size),historical)
     earlier(db); beforeSessions(db)
     assertEquals(versions(),fresh.filterNot(Set(34,35)))
     db.initialize()

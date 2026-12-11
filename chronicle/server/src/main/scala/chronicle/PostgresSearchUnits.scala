@@ -10,6 +10,7 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
   private val accounts=new PostgresAccountUnits(db)
   private val control=Some(IndexingService.Chronicle -> indexing)
   private val pieces=PostgresRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(db.profiles.preferred)),SearchPolicy.candidatesPerLeg,control)
+  private[chronicle] val publicationProfile=SearchUnits.profile(db.profiles.preferred)
   private val heads=PostgresRetrieval.manifest(SessionProjection.headsNamespace,None,SearchPolicy.candidatesPerLeg,control)
 
   /** Explicit setup on a caller's transaction; constructing the seam opens no connection. */
@@ -45,6 +46,14 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
       work(c,scope.writeAccount(account),pieces,heads)
     }
 
+  private[chronicle] def writePublicationJoined[A](work: (Connection,AccountReading,RetrievalUnit,RetrievalUnit) => A): A =
+    // The pool starts in READ COMMITTED; the extended lane has already set its local timeout. The JDBC driver
+    // cannot set the isolation again once that statement has started the transaction.
+    db.publication(c => jointOn(c) { (connection,views,scope) =>
+      val (pieces,heads)=views()
+      work(connection,scope.readAccount(accounts.reading(connection)),pieces,heads)
+    })
+
   private[chronicle] def writeAdmission[A](work: (Connection,AccountAdmission.Pending) => A): A = AccountAdmission.boundary {
     jointWrite { (c,views,_) =>
       val pending=new AccountAdmission.Pending
@@ -56,6 +65,10 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
 
   private def jointWrite[A](work: (Connection,() => (RetrievalUnit,RetrievalUnit),SearchUnitsViews.Scope) => A): A = db.transaction { c =>
     c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
+    jointOn(c)(work)
+  }
+
+  private def jointOn[A](c: Connection)(work: (Connection,() => (RetrievalUnit,RetrievalUnit),SearchUnitsViews.Scope) => A): A =
     PostgresRetrieval.joint(c,List(pieces,heads)) { joint =>
       SearchUnitsViews.scoped { scope =>
         def views() = (scope.writes(joint.view(pieces),op => afterMutation(SessionProjection.piecesNamespace,op)),
@@ -63,5 +76,4 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
         work(c,() => views(),scope)
       }
     }
-  }
 }

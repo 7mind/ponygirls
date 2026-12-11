@@ -440,6 +440,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // The old search columns (word-search specification R24): the index ch_search_fts goes, both document columns are nullable.
     migrate(c,"043_old_search_columns.sql")
     migrate(c,"044_text_vectors.sql")
+    migrate(c,"045_pieces_preparation.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).

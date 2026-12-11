@@ -68,7 +68,7 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
       val fresh=ranges.iterator.filter(_.kind==RangeKind.Fresh).map(_.count).sum
       if(!stage.searched(fresh)) stale()
     }
-    Plan(target,snapshot.publication,parent,snapshot.count,ranges,snapshot)
+    Plan(target,snapshot.publication,parent,snapshot.count,ranges,Basis(snapshot.pointer,staged.map(_.stamp.toString)),snapshot)
   }
   private def content(generation: UUID): MemoryPublication = current(archive.content(generation))
   private def rows(plan: Plan,stage: Option[publications.PieceStage],first: Int,end: Int,selection: Selection): Iterator[Row] = {
@@ -102,6 +102,7 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
     }
     piece(row.slot,row.origin,row.slot,row.ranking,row.chunk,vector)
   }
+  def vectorForm(plan: Plan): ponygirls.retrieval.ManifestVectorForm = PublicationPieces.vectorForm(archive.stored(checked(plan)._1.profile))
   def pieces(plan: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece] = {
     val end=until(first,limit,plan.count); val (snapshot,stage)=checked(plan)
     val stored=archive.stored(snapshot.profile)

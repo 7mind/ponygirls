@@ -43,6 +43,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private lazy val ingestSearchUnits=searchUnits(built.preferred)
   protected def afterHeadWrite(): Unit = ()
   protected def afterSearchMutation(namespace: String,operation: String): Unit = ()
+  protected def afterPiecesPreparationUnit(): Unit = ()
+  private[chronicle] def publicationSearchUnits: MemorySearchUnits = searchUnits(catalog.preferred)
   private def writeHead[A](work: RetrievalUnit => A): A = HeadDualWrite.boundary {
     ingestSearchUnits.writeJoined((_,_,_,heads) => work(heads))
   }
@@ -950,6 +952,21 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected lazy val publications=makePublications(new MemoryPublications.Archive {
     def unit[A](work: => A): A = atomic(work)
     def current(claim: Claim): Boolean = valid(claim)
+    def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Unit = {
+      val units=publicationSearchUnits
+      PiecesPreparation.prepare(claim,generation,new PiecesPreparation.Lane {
+        def unit[A](work: PiecesPreparation.Scope => A): A = {
+          val answer=units.writePublicationJoined { (reader,_,pieces,_,journal) =>
+            guard()
+            work(PiecesPreparation.Scope(reader,pieces,units.publicationProfile,journal,() =>
+              units.publicationProfile==SearchUnits.profile(catalog.preferred) && valid(claim)))
+          }
+          afterPiecesPreparationUnit()
+          answer
+        }
+        def requireStaging(): Unit = guard()
+      })
+    }
     def leased(claim: Claim): Boolean = jobs.get(claim.jobId).exists(j => j.claim==claim && MemoryArchive.this.leased(j))
     def requirePolicy(claim: Claim): Unit = Check(catalog.resolve(claim.profile).policy==IndexPolicy.ContextAwareProblemsV1,"invalid","publication payload does not match profile policy")
     def dimensions: Int = space.dimensions
