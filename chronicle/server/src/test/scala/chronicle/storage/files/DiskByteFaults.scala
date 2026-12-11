@@ -1,0 +1,434 @@
+package chronicle.storage.files
+
+import java.io.{BufferedReader, IOException, InputStreamReader}
+import java.net.{StandardProtocolFamily, UnixDomainSocketAddress}
+import java.nio.ByteBuffer
+import java.nio.channels.{FileChannel, ServerSocketChannel}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Path, StandardCopyOption}
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.{HexFormat, UUID}
+import java.util.concurrent.{CompletableFuture, TimeUnit}
+import scala.util.Using
+
+abstract class DiskByteFaults extends munit.FunSuite {
+  import DiskByteFixture.*
+  import ImmutableBytesContract.{put, token}
+
+  private val shard = Shard(83)
+  private val other = Shard(183)
+  private val left = "left\n".getBytes(UTF_8)
+  private val right = "right\r\n".getBytes(UTF_8)
+  private val failure = new IOException("injected file failure")
+  private val DeadlineSeconds = 15L
+  private def fixed(value: Long): ObjectId = ObjectId(shard.value.toLong << 56, value)
+  private def open(path: Path, binding: RootBinding, io: ByteDiskIo): DiskImmutableBytes =
+    DiskImmutableBytes.open(path, binding, shared = true, io)
+  private def scopeErase(store: DiskImmutableBytes, id: ObjectId): Unit =
+    assert(store.tryReclaim(id.shard) { store.erase(id) }.isDefined)
+  private def injected(body: => Any): Unit = assert(intercept[ByteFailure.Io](body).getCause eq failure)
+  private def candidates(store: DiskImmutableBytes): Vector[Candidate] = store.candidates(shard, None, 10).entries
+  private def prepareFixed(store: DiskImmutableBytes, id: ObjectId): Prepared = {
+    val s = observed(store)
+    s.chooseId = _ => Some(id)
+    put(s, token(shard), right)
+  }
+  private def assertOriginal(store: DiskImmutableBytes, id: ObjectId): Unit =
+    assertEquals(store.read(id, 0, left.length).toVector, left.toVector)
+
+  private def writing(file: FileChannel, buffer: ByteBuffer, atMost: Int): Int = {
+    val limit = buffer.limit()
+    buffer.limit(math.min(limit, buffer.position() + atMost))
+    try file.write(buffer) finally buffer.limit(limit)
+  }
+  private def reading(file: FileChannel, buffer: ByteBuffer, offset: Long, atMost: Int): Int = {
+    val limit = buffer.limit()
+    buffer.limit(math.min(limit, buffer.position() + atMost))
+    try file.read(buffer, offset) finally buffer.limit(limit)
+  }
+
+  test("partial regular-file writes and reads complete the exact content") { bound { (path, binding) =>
+    val io = new ByteDiskIo {
+      override def write(file: FileChannel, buffer: ByteBuffer): Int = writing(file, buffer, 2)
+      override def read(file: FileChannel, buffer: ByteBuffer, offset: Long): Int = reading(file, buffer, offset, 1)
+    }
+    Using.resource(open(path, binding, io)) { store =>
+      val id = put(store, token(shard), left, right).id
+      assertEquals(store.read(id, 1, left.length + right.length - 2).toVector, (left ++ right).slice(1, left.length + right.length - 1).toVector)
+    }
+  }}
+
+  test("ENOSPC after a partial write leaves only a reclaimable temporary candidate") { bound { (path, binding) =>
+    val keep = Using.resource(DiskImmutableBytes.open(path, binding))(s => put(s, token(shard), left).id)
+    val id = fixed(82)
+    val noSpace = new IOException("No space left on device")
+    val io = new ByteDiskIo {
+      private var written = false
+      override def write(file: FileChannel, buffer: ByteBuffer): Int =
+        if (written) throw noSpace else { written = true; writing(file, buffer, 2) }
+    }
+    Using.resource(open(path, binding, io)) { s =>
+      assert(intercept[ByteFailure.Io](prepareFixed(s, id)).getCause eq noSpace)
+    }
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      assertEquals(candidates(s).filter(_.id == id), Vector[Candidate](Candidate.Temporary(id)))
+      intercept[ByteFailure.Missing](s.read(id, 0, 1))
+      scopeErase(s, id)
+      assert(!candidates(s).exists(_.id == id))
+      assertOriginal(s, keep)
+    }
+  }}
+
+  test("EOF after a partial read refuses the window instead of answering a prefix") { bound { (path, binding) =>
+    val id = Using.resource(DiskImmutableBytes.open(path, binding))(s => put(s, token(shard), left).id)
+    val io = new ByteDiskIo {
+      override def read(file: FileChannel, buffer: ByteBuffer, offset: Long): Int =
+        if (offset > 0) -1 else reading(file, buffer, offset, 1)
+    }
+    Using.resource(open(path, binding, io)) { s => intercept[ByteFailure.Short](s.read(id, 0, left.length)) }
+    Using.resource(DiskImmutableBytes.open(path, binding))(assertOriginal(_, id))
+  }}
+
+  private def installationFault(label: String, io: ByteDiskIo, hasFinal: Boolean, hasTemp: Boolean): Unit = test(label) {
+    bound { (path, binding) =>
+      val id = fixed(24)
+      val keep = Using.resource(DiskImmutableBytes.open(path, binding))(s => put(s, token(other), left).id)
+      Using.resource(open(path, binding, io))(s => injected(prepareFixed(s, id)))
+      Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+        val found = candidates(s)
+        assertEquals(found.contains(Candidate.Final(id)), hasFinal)
+        assertEquals(found.contains(Candidate.Temporary(id)), hasTemp)
+        if (hasFinal) assertEquals(s.read(id, 0, right.length).toVector, right.toVector)
+        else intercept[ByteFailure.Missing](s.read(id, 0, 1))
+        scopeErase(s, id)
+        assert(!candidates(s).exists(_.id == id))
+        assertOriginal(s, keep)
+      }
+    }
+  }
+  installationFault("failed inode force cannot name a final object", new ByteDiskIo {
+    override def force(file: FileChannel, target: ForceTarget): Unit =
+      if (target == ForceTarget.Inode) throw failure else super.force(file, target)
+  }, hasFinal = false, hasTemp = true)
+  installationFault("interruption just before link leaves only the temporary name", new ByteDiskIo {
+    override def point(at: DiskPoint): Unit = if (at == DiskPoint.BeforeInstall) throw failure
+  }, hasFinal = false, hasTemp = true)
+  installationFault("interruption just after link preserves both names without a receipt", new ByteDiskIo {
+    override def point(at: DiskPoint): Unit = if (at == DiskPoint.AfterInstall) throw failure
+  }, hasFinal = true, hasTemp = true)
+  for ((target, label) <- Vector(ForceTarget.Shard -> "shard", ForceTarget.Objects -> "objects ancestor", ForceTarget.Root -> "root ancestor")) {
+    installationFault(s"failed $label force leaves installed bytes but no receipt", new ByteDiskIo {
+      override def force(file: FileChannel, at: ForceTarget): Unit =
+        if (at == target) throw failure else super.force(file, at)
+    }, hasFinal = true, hasTemp = false)
+  }
+
+  test("prepare forces a shard's parent even if an interrupted creator left the shard present") { bound { (path, binding) =>
+    val failed = new ByteDiskIo { override def point(at: DiskPoint): Unit = if (at == DiskPoint.BeforeInstall) throw failure }
+    Using.resource(open(path, binding, failed))(s => injected(prepareFixed(s, fixed(1))))
+    val parentForce = new ByteDiskIo {
+      override def force(file: FileChannel, at: ForceTarget): Unit =
+        if (at == ForceTarget.Objects) throw failure else super.force(file, at)
+    }
+    Using.resource(open(path, binding, parentForce))(s => injected(prepareFixed(s, fixed(2))))
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      assertEquals(prepareFixed(s, fixed(3)).id, fixed(3))
+      assert(candidates(s).contains(Candidate.Temporary(fixed(1))))
+    }
+  }}
+
+  test("erase retries must force the shard even when both names are already absent") { bound { (path, binding) =>
+    val (id, keep) = Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      (put(s, token(shard), right).id, put(s, token(shard), left).id)
+    }
+    val stop = new ByteDiskIo { override def point(at: DiskPoint): Unit = if (at == DiskPoint.AfterUnlink) throw failure }
+    Using.resource(open(path, binding, stop))(s => injected(scopeErase(s, id)))
+    val refuseForce = new ByteDiskIo {
+      override def force(file: FileChannel, at: ForceTarget): Unit =
+        if (at == ForceTarget.Shard) throw failure else super.force(file, at)
+    }
+    Using.resource(open(path, binding, refuseForce)) { s =>
+      intercept[ByteFailure.Missing](s.read(id, 0, 1))
+      injected(scopeErase(s, id))
+    }
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      scopeErase(s, id)
+      assertOriginal(s, keep)
+    }
+  }}
+
+  test("ID parsing and candidate discovery refuse path or noncanonical components") { bound { (path, binding) =>
+    val id = Using.resource(DiskImmutableBytes.open(path, binding))(s => put(s, token(shard), left).id)
+    intercept[ByteFailure.Invalid](ObjectId.fromHex("../outside"))
+    intercept[ByteFailure.Invalid](ObjectId.fromHex(id.hex.dropRight(1) + "A"))
+    assertEquals(ObjectId.fromBytes(id.bytes), ObjectId.fromHex(id.hex))
+    Files.write(finalPath(path, id).resolveSibling("unexpected"), right)
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      intercept[ByteFailure.Binding](candidates(s))
+      assertOriginal(s, id)
+    }
+  }}
+
+  test("a symlink swapped in for a file cannot redirect reads, listing or erase") { fresh { outside =>
+    val sentinel = Files.write(outside.resolve("sentinel"), right)
+    bound { (path, binding) =>
+      Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+        val id = put(s, token(shard), left).id
+        val file = finalPath(path, id)
+        Files.delete(file)
+        Files.createSymbolicLink(file, sentinel)
+        intercept[ByteFailure.Binding](s.read(id, 0, 1))
+        intercept[ByteFailure.Binding](candidates(s))
+        intercept[ByteFailure.Binding](scopeErase(s, id))
+        assertEquals(Files.readAllBytes(sentinel).toVector, right.toVector)
+        assert(Files.isSymbolicLink(file))
+      }
+    }
+  }}
+
+  test("an otherwise regular object is refused if its permissions expose it") { bound { (path, binding) =>
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      val id = put(s, token(shard), left).id
+      val pathToObject = finalPath(path, id)
+      Files.setPosixFilePermissions(pathToObject, PosixFilePermissions.fromString("rw-r--r--"))
+      intercept[ByteFailure.Binding](s.read(id, 0, 1))
+      intercept[ByteFailure.Binding](candidates(s))
+    }
+  }}
+
+  test("an existing special file refuses before open") { bound { (path, binding) =>
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      val id = put(s, token(shard), left).id
+      val file = finalPath(path, id)
+      Files.delete(file)
+      // Unix socket paths have a modest host limit, independent of the store's file lengths.
+      fresh { outside =>
+        val socket = outside.resolve("s")
+        Using.resource(ServerSocketChannel.open(StandardProtocolFamily.UNIX))(_.bind(UnixDomainSocketAddress.of(socket)))
+        Files.setPosixFilePermissions(socket, PosixFilePermissions.fromString("rw-------"))
+        Files.move(socket, file)
+      }
+      intercept[ByteFailure.Binding](s.read(id, 0, 1))
+      intercept[ByteFailure.Binding](candidates(s))
+      intercept[ByteFailure.Binding](scopeErase(s, id))
+      assert(Files.exists(file))
+    }
+  }}
+
+  test("a substituted shard or root cannot redirect effects to another directory") { fresh { outer =>
+    val path = Files.createDirectory(outer.resolve("bound"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+    val binding = DiskImmutableBytes.reserve(path, UUID.randomUUID())
+    DiskImmutableBytes.adopt(path, binding)
+    val moved = outer.resolve("old-root")
+    val outside = Files.createDirectory(outer.resolve("outside"))
+    val sentinel = Files.write(outside.resolve("sentinel"), right)
+    val id = Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      val id = put(s, token(shard), left).id
+      val shardDirectory = finalPath(path, id).getParent
+      val oldShard = outer.resolve("old-shard")
+      Files.move(shardDirectory, oldShard)
+      Files.createSymbolicLink(shardDirectory, outside)
+      intercept[ByteFailure.Binding](s.read(id, 0, 1))
+      intercept[ByteFailure.Binding](scopeErase(s, id))
+      Files.delete(shardDirectory)
+      Files.move(oldShard, shardDirectory)
+      Files.move(path, moved)
+      Files.createSymbolicLink(path, outside)
+      intercept[ByteFailure.Binding](scopeErase(s, id))
+      intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
+      Files.delete(path)
+      Files.move(moved, path)
+      id
+    }
+    Using.resource(DiskImmutableBytes.open(path, binding))(assertOriginal(_, id))
+    assertEquals(Files.readAllBytes(sentinel).toVector, right.toVector)
+  }}
+
+  test("missing, copied and altered marker cannot serve or authorize destructive work") { bound { (path, binding) =>
+    fresh { copy =>
+      val copyBinding = DiskImmutableBytes.reserve(copy, binding.archive)
+      Files.copy(path.resolve(FileLayout.Marker), copy.resolve(FileLayout.Marker), StandardCopyOption.COPY_ATTRIBUTES)
+      intercept[ByteFailure.Binding](DiskImmutableBytes.open(copy, binding))
+      intercept[ByteFailure.Binding](DiskImmutableBytes.open(copy, copyBinding))
+    }
+    val marker = path.resolve(FileLayout.Marker)
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      val id = put(s, token(shard), left).id
+      s.tryReclaim(shard) {
+        Files.write(marker, Array[Byte](1, 2))
+        intercept[ByteFailure.Binding](s.erase(id))
+      }
+      assertOriginal(s, id)
+    }
+    intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
+    Files.delete(marker)
+    intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
+    intercept[ByteFailure.Binding](DiskImmutableBytes.adopt(path, binding))
+  }}
+
+  test("interrupted adoption resumes only the same reservation") { fresh { path =>
+    val binding = DiskImmutableBytes.reserve(path, UUID.randomUUID())
+    val foreign = binding.copy(archive = UUID.randomUUID())
+    val stop = new ByteDiskIo {
+      private var written = false
+      override def write(file: FileChannel, buffer: ByteBuffer): Int =
+        if (written) throw failure else { written = true; writing(file, buffer, 7) }
+    }
+    injected(DiskImmutableBytes.adopt(path, binding, stop))
+    intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
+    intercept[ByteFailure.Binding](DiskImmutableBytes.adopt(path, foreign))
+    DiskImmutableBytes.adopt(path, binding)
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      assertOriginal(s, put(s, token(shard), left).id)
+    }
+  }}
+
+  test("a linked marker is not admission while its adoption reservation remains") { fresh { path =>
+    val binding = DiskImmutableBytes.reserve(path, UUID.randomUUID())
+    val stop = new ByteDiskIo { override def point(at: DiskPoint): Unit = if (at == DiskPoint.MarkerLinked) throw failure }
+    injected(DiskImmutableBytes.adopt(path, binding, stop))
+    intercept[ByteFailure.Binding](DiskImmutableBytes.open(path, binding))
+    DiskImmutableBytes.adopt(path, binding)
+    Using.resource(DiskImmutableBytes.open(path, binding))(s => assertEquals(candidates(s), Vector.empty[Candidate]))
+  }}
+
+  test("a network or user-space mount classification refuses the root") { bound { (path, binding) =>
+    val denied = new ByteDiskIo { override def mountType(path: Path): String = "fuse.sshfs" }
+    intercept[ByteFailure.Binding](open(path, binding, denied))
+  }}
+
+  test("a local mount need not be explicitly listed") { bound { (path, binding) =>
+    val accepted = new ByteDiskIo { override def mountType(path: Path): String = "unlisted-local" }
+    Using.resource(open(path, binding, accepted))(s => assertOriginal(s, put(s, token(shard), left).id))
+  }}
+
+  test("an archive error survives a staging scope and releases the physical guard") { bound { (path, binding) =>
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      val commitFailed = new IOException("commit outcome unknown")
+      val t = token(shard)
+      val id = fixed(61)
+      assert(intercept[IOException] {
+        s.withStaging(t) {
+          s.putWithId(t, ImmutableBytesContract.blocks(left), id)
+          throw commitFailed
+        }
+      } eq commitFailed)
+      assert(s.tryReclaim(shard)(()).isDefined)
+      assertOriginal(s, id)
+    }
+  }}
+
+  test("a second same-process root owner is refused without disturbing the live object") { bound { (path, binding) =>
+    Using.resource(DiskImmutableBytes.open(path, binding)) { s =>
+      intercept[ByteFailure.Busy](DiskImmutableBytes.open(path, binding))
+      intercept[ByteFailure.Busy](DiskImmutableBytes.openExclusive(path, binding))
+      intercept[ByteFailure.Busy](DiskImmutableBytes.adopt(path, binding))
+      assertOriginal(s, put(s, token(shard), left).id)
+    }
+    Using.resource(DiskImmutableBytes.openExclusive(path, binding))(s => assert(candidates(s).nonEmpty))
+  }}
+
+  private def await[A](future: CompletableFuture[A]): A = future.get(DeadlineSeconds, TimeUnit.SECONDS)
+  test("exclusive temporary creation bars competing IDs before the winner installs") { bound { (path, binding) =>
+    val atLink = new CompletableFuture[Unit]()
+    val go = new CompletableFuture[Unit]()
+    val io = new ByteDiskIo {
+      override def point(at: DiskPoint): Unit = if (at == DiskPoint.BeforeInstall) { atLink.complete(()); await(go) }
+    }
+    val id = fixed(901)
+    Using.resource(open(path, binding, io)) { s =>
+      val winner = CompletableFuture.supplyAsync(() => prepareFixed(s, id))
+      try {
+        await(atLink)
+        intercept[ByteFailure.Collision](prepareFixed(s, id))
+        assert(s.tryReclaim(shard) { fail("reclaimed a live writer's shard") }.isEmpty)
+      } finally { go.complete(()); await(winner) }
+      assertEquals(s.read(id, 0, right.length).toVector, right.toVector)
+    }
+  }}
+
+  private final class Child(val process: Process) extends AutoCloseable {
+    private val reader = new BufferedReader(new InputStreamReader(process.getInputStream, UTF_8))
+    def line(): String = await(CompletableFuture.supplyAsync(() => reader.readLine()))
+    def finish(): Unit = {
+      process.getOutputStream.close()
+      assert(process.waitFor(DeadlineSeconds, TimeUnit.SECONDS))
+      assertEquals(process.exitValue(), 0)
+    }
+    def close(): Unit = {
+      if (process.isAlive) process.destroyForcibly()
+      assert(process.waitFor(DeadlineSeconds, TimeUnit.SECONDS))
+      reader.close()
+      process.getOutputStream.close()
+    }
+  }
+  private def child(path: Path, binding: RootBinding, command: String, shard: Shard): Child = {
+    val classpath = getClass.getClassLoader match {
+      case loader: java.net.URLClassLoader => loader.getURLs.map(url => Path.of(url.toURI).toString).mkString(java.io.File.pathSeparator)
+      case _ => System.getProperty("java.class.path")
+    }
+    val javaBinary = Path.of(System.getProperty("java.home"), "bin", "java").toString
+    new Child(new ProcessBuilder(javaBinary, "-cp", classpath, "chronicle.ImmutableBytesChild", path.toString,
+      HexFormat.of().formatHex(binding.encode), command, shard.value.toString).redirectError(ProcessBuilder.Redirect.INHERIT).start())
+  }
+  private def result(path: Path, binding: RootBinding, command: String, shard: Shard): String =
+    Using.resource(child(path, binding, command, shard)) { process =>
+      val line = process.line()
+      process.finish()
+      line
+    }
+
+  test("shared writable service and exclusive handoff contend between processes") { bound { (path, binding) =>
+    Using.resource(child(path, binding, "serve", shard)) { standby =>
+      val id = ObjectId.fromHex(standby.line())
+      Using.resource(DiskImmutableBytes.open(path, binding)) { main =>
+        assertEquals(main.read(id, 0, 1).toVector, Vector[Byte](42))
+        assertOriginal(main, put(main, token(shard), left).id)
+      }
+      intercept[ByteFailure.Busy](DiskImmutableBytes.openExclusive(path, binding))
+      standby.finish()
+    }
+    Using.resource(DiskImmutableBytes.openExclusive(path, binding)) { _ =>
+      assertEquals(result(path, binding, "serve", shard), "busy")
+    }
+  }}
+
+  test("a writer paused after prepare fences cross-process claim and erase until naming finishes") { bound { (path, binding) =>
+    Using.resource(DiskImmutableBytes.open(path, binding)) { main =>
+      val t = token(shard)
+      val id = main.withStaging(t) {
+        val prepared = main.put(t, ImmutableBytesContract.blocks(left))
+        assertEquals(result(path, binding, "reclaim", shard), "busy")
+        assertEquals(result(path, binding, "reclaim", other), "acquired")
+        assertOriginal(main, prepared.id)
+        prepared.id
+      }
+      assertEquals(result(path, binding, "reclaim", shard), "acquired")
+      assertOriginal(main, id)
+    }
+  }}
+
+  test("shared staging admits a second process without opening reclamation") { bound { (path, binding) =>
+    Using.resource(DiskImmutableBytes.open(path, binding)) { main =>
+      Using.resource(child(path, binding, "stage", shard)) { writer =>
+        val id = ObjectId.fromHex(writer.line())
+        val local = put(main, token(shard), left).id
+        assertOriginal(main, local)
+        assertEquals(main.read(id, 0, 1).toVector, Vector[Byte](42))
+        assert(main.tryReclaim(shard)(()).isEmpty)
+        writer.finish()
+        assert(main.tryReclaim(shard)(()).isDefined)
+      }
+    }
+  }}
+
+  test("maintenance leadership transfers after the other process exits without release") { bound { (path, binding) =>
+    Using.resource(DiskImmutableBytes.open(path, binding)) { main =>
+      Using.resource(child(path, binding, "maintain", shard)) { leader =>
+        assertEquals(leader.line(), "acquired")
+        assertEquals(main.tryMaintenance { fail("two leaders acquired exclusive maintenance") }, None)
+      }
+      assertEquals(main.tryMaintenance { assertEquals(result(path, binding, "maintain", shard), "busy"); 9 }, Some(9))
+    }
+  }}
+}

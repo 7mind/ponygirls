@@ -1,0 +1,287 @@
+package chronicle.storage.files
+
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.{FileChannel, FileLock}
+import java.nio.file.{FileAlreadyExistsException, NoSuchFileException, Path}
+import java.security.SecureRandom
+import java.util.UUID
+import scala.util.Using
+
+private[chronicle] final class DiskImmutableBytes private (
+    val binding: RootBinding,
+    root: ByteFileRoot,
+    service: FileChannel,
+    objects: ByteFileRoot.Dir
+) extends ImmutableBytes with AutoCloseable {
+  import ByteFileRoot.*
+
+  private final class ShardLock(val channel: FileChannel) {
+    private var held: FileLock = null
+    private var users = 0
+
+    def acquire(shared: Boolean): Boolean = synchronized {
+      if (held != null) {
+        if (!held.isValid) throw ByteFailure.Binding("live file lock was lost")
+        if (!shared || !held.isShared) false
+        else { users += 1; true }
+      } else lock(channel, shared) match {
+        case None => false
+        case Some(acquired) => held = acquired; users = 1; true
+      }
+    }
+    def release(): Unit = synchronized {
+      users -= 1
+      if (users == 0) {
+        val releasing = held
+        held = null
+        releasing.release()
+      }
+    }
+  }
+  private final class Scan(val dir: Dir) {
+    val entries = dir.iterator()
+    var position = 0L
+  }
+  private final case class Continuation(scan: Scan, position: Long) extends Cursor
+
+  private val scopes = new ThreadLocal[Either[Shard, WriterToken]]()
+  private val random = new SecureRandom()
+  private val locks = scala.collection.mutable.Map.empty[String, ShardLock]
+  private val scans = scala.collection.mutable.Map.empty[Shard, Scan]
+  private var active = 0
+  private var closed = false
+  private val objectPath = Path.of(FileLayout.Objects)
+  private val rootPath = Path.of(".")
+
+  private def withActive[A](body: => A): A = {
+    synchronized {
+      if (closed) throw ByteFailure.Binding("file root is closed")
+      active += 1
+    }
+    try body
+    finally synchronized { active -= 1 }
+  }
+  private def usingRoot[A](operation: String)(body: => A): A = withActive { io(operation)(body) }
+  private def useLock[A](name: String, shared: Boolean)(body: => A): Option[A] = {
+    val acquired = io("acquire file lock") {
+      root.expectMarker(binding)
+      val local = synchronized { locks.getOrElseUpdate(name, new ShardLock(lockFile(root.dir, name, mayCreate = true))) }
+      Option.when(local.acquire(shared))(local)
+    }
+    acquired.map { local =>
+      Using.resource(new AutoCloseable {
+        def close(): Unit = io("release file lock")(local.release())
+      })(_ => body)
+    }
+  }
+  private def scope[A](shard: Shard, state: Either[Shard, WriterToken], shared: Boolean)(body: => A): Option[A] =
+    withActive {
+      if (scopes.get() != null) throw ByteFailure.Busy("nested physical byte scope")
+      useLock(FileLayout.shardLock(shard), shared) {
+        scopes.set(state)
+        try body finally scopes.remove()
+      }
+    }
+
+  def withStaging[A](token: WriterToken)(body: => A): A =
+    scope(token.shard, Right(token), shared = true)(body).getOrElse(throw ByteFailure.Busy("shard is in reclamation"))
+  def tryReclaim[A](shard: Shard)(body: => A): Option[A] = scope(shard, Left(shard), shared = false)(body)
+  def tryMaintenance[A](body: => A): Option[A] = withActive {
+    if (scopes.get() != null) throw ByteFailure.Busy("maintenance leadership precedes shard scopes")
+    useLock(FileLayout.MaintenanceLock, shared = false)(body)
+  }
+
+  private def shardPath(shard: Shard): Path = objectPath.resolve(shard.hex)
+  private def openShard(shard: Shard): Dir = {
+    val directory = child(objects, shard.hex)
+    try {
+      root.checkChild(shardPath(shard), directory)
+      directory
+    } catch { case e: Throwable => closeAfterFailure(directory, e) }
+  }
+  private def confirmObjects(): Unit = root.checkChild(objectPath, objects)
+
+  def put(writerToken: WriterToken, boundedBlocks: BoundedBlocks): Prepared =
+    putWithId(writerToken, boundedBlocks, ObjectId.generate(writerToken.shard, random))
+
+  private[files] def putWithId(token: WriterToken, input: BoundedBlocks, id: ObjectId): Prepared = {
+    if (scopes.get() != Right(token)) throw ByteFailure.Busy("no matching staging scope")
+    if (id.shard != token.shard) throw ByteFailure.Invalid("ID is not in the writer's shard")
+    ImmutableBytes.checkLength(input.length)
+    usingRoot("prepare immutable bytes") {
+      root.expectMarker(binding)
+      val temporary = FileLayout.temporaryName(id)
+      val destination = FileLayout.finalName(id)
+      root.createDirectory(objectPath, objects, id.shard.hex)
+      Using.resource(openShard(id.shard)) { directory =>
+        try {
+          val prepared = Using.resource(createFile(directory, temporary)) { file =>
+            val result = ImmutableBytes.consume(id, input) { block => writeAll(file, ByteBuffer.wrap(block), root.disk) }
+            root.disk.force(file, ForceTarget.Inode)
+            result
+          }
+          root.disk.point(DiskPoint.BeforeInstall)
+          root.install(shardPath(id.shard), directory, temporary, destination)
+          root.disk.point(DiskPoint.AfterInstall)
+          unlink(directory, temporary)
+          root.force(shardPath(id.shard), directory, ForceTarget.Shard)
+          // A previous creator may have stopped before forcing the shard's name.
+          root.force(objectPath, objects, ForceTarget.Objects)
+          root.force(rootPath, root.dir, ForceTarget.Root)
+          prepared
+        } catch { case _: FileAlreadyExistsException => throw ByteFailure.Collision(id) }
+      }
+    }
+  }
+
+  def read(id: ObjectId, offset: Long, count: Int): Array[Byte] = {
+    val until = ImmutableBytes.end(offset, count)
+    usingRoot("read immutable bytes") {
+      root.confirmPath()
+      confirmObjects()
+      val content = absent(Using.resource(openShard(id.shard)) { directory =>
+        Using.resource(readFile(directory, FileLayout.finalName(id))) { file =>
+          if (until > file.size()) throw ByteFailure.Short(id)
+          val buffer = ByteBuffer.allocate(count)
+          var at = offset
+          while (buffer.hasRemaining) {
+            val n = root.disk.read(file, buffer, at)
+            if (n < 0) throw ByteFailure.Short(id)
+            if (n == 0) throw new IOException("no progress reading a regular file")
+            at += n
+          }
+          buffer.array()
+        }
+      })
+      content.getOrElse(throw ByteFailure.Missing(id))
+    }
+  }
+
+  def erase(id: ObjectId): Unit = {
+    if (scopes.get() != Left(id.shard)) throw ByteFailure.Busy("no matching reclaim scope")
+    usingRoot("erase immutable bytes") {
+      root.expectMarker(binding)
+      confirmObjects()
+      absent(openShard(id.shard)) match {
+        case Some(shard) => Using.resource(shard) { directory =>
+          val names = Vector(FileLayout.finalName(id), FileLayout.temporaryName(id))
+          // Check both before removing either; do not treat a special entry as owned bytes.
+          names.foreach(name => absent(regular(directory, name)))
+          names.foreach(name => absent(unlink(directory, name)))
+          root.disk.point(DiskPoint.AfterUnlink)
+          root.force(shardPath(id.shard), directory, ForceTarget.Shard)
+        }
+        case None => root.force(objectPath, objects, ForceTarget.Objects)
+      }
+    }
+  }
+
+  private def discard(shard: Shard): Unit = scans.remove(shard).foreach(_.dir.close())
+  private def candidate(dir: Dir, shard: Shard, entry: Path): Candidate = {
+    val name = entry.getFileName.toString
+    val temporary = name.startsWith(FileLayout.TempPrefix)
+    val encoded = if (temporary) name.substring(FileLayout.TempPrefix.length) else name
+    val id = try ObjectId.fromHex(encoded) catch {
+      case _: ByteFailure.Invalid => throw ByteFailure.Binding("malformed file candidate name")
+    }
+    if (id.shard != shard) throw ByteFailure.Binding("file candidate is in the wrong shard")
+    regular(dir, name)
+    if (temporary) Candidate.Temporary(id) else Candidate.Final(id)
+  }
+  def candidates(shard: Shard, after: Option[Cursor], limit: Int): CandidatePage = {
+    ImmutableBytes.checkPage(limit)
+    usingRoot("list immutable byte candidates") {
+      root.confirmPath()
+      confirmObjects()
+      scans.synchronized {
+        val selected = after match {
+          case None =>
+            discard(shard)
+            val next = absent(openShard(shard)).map(new Scan(_))
+            next.foreach(scans.update(shard, _))
+            next
+          case Some(Continuation(scan, position)) if scans.get(shard).contains(scan) && scan.position == position => Some(scan)
+          case _ => throw ByteFailure.Invalid("foreign or expired candidate continuation")
+        }
+        selected.fold(CandidatePage(Vector.empty, None)) { scan =>
+          try {
+            root.checkChild(shardPath(shard), scan.dir)
+            val found = Vector.newBuilder[Candidate]
+            var visited = 0
+            while (visited < limit && scan.entries.hasNext) {
+              val entry = scan.entries.next()
+              absent(candidate(scan.dir, shard, entry)).foreach(found += _)
+              visited += 1
+            }
+            scan.position += visited
+            val next = if (scan.entries.hasNext) Some(Continuation(scan, scan.position))
+            else { discard(shard); None }
+            CandidatePage(found.result(), next)
+          } catch {
+            case e: Throwable =>
+              try discard(shard) catch { case scala.util.control.NonFatal(close) if close ne e => e.addSuppressed(close) }
+              throw e
+          }
+        }
+      }
+    }
+  }
+
+  def close(): Unit = synchronized {
+    if (!closed) {
+      if (active != 0) throw ByteFailure.Busy("file root still has active operations")
+      closed = true
+      try io("close file root") {
+        closeAll(scans.valuesIterator.map(_.dir) ++ locks.valuesIterator.map(_.channel) ++ Iterator(objects, service, root))
+      } finally release(root.physical)
+    }
+  }
+}
+
+private[chronicle] object DiskImmutableBytes {
+  import ByteFileRoot.*
+
+  /** Observe an existing root's device and inode. The caller must persist the reservation before adoption. */
+  def reserve(path: Path, archive: UUID): RootBinding = io("reserve file root") {
+    Using.resource(ByteFileRoot.open(path, ByteDiskIo)) { root =>
+      RootBinding(FileLayout.Version, archive, UUID.randomUUID(), root.physical.device, root.physical.inode)
+    }
+  }
+
+  def adopt(path: Path, binding: RootBinding): Unit = adopt(path, binding, ByteDiskIo)
+  private[files] def adopt(path: Path, binding: RootBinding, disk: ByteDiskIo): Unit = io("adopt file root") {
+    Using.resource(ByteFileRoot.open(path, disk)) { root =>
+      root.checkAdoptable(binding)
+      claim(root.physical)
+      try Using.resource(lockFile(root.dir, FileLayout.ServiceLock, mayCreate = true)) { service =>
+        lock(service, shared = false).getOrElse(throw ByteFailure.Busy("file root is serving or adopting"))
+        root.adopt(binding)
+      } finally release(root.physical)
+    }
+  }
+
+  def open(path: Path, binding: RootBinding): DiskImmutableBytes = open(path, binding, shared = true, ByteDiskIo)
+  def openExclusive(path: Path, binding: RootBinding): DiskImmutableBytes = open(path, binding, shared = false, ByteDiskIo)
+  private[files] def open(path: Path, binding: RootBinding, shared: Boolean, disk: ByteDiskIo): DiskImmutableBytes = io("open file root") {
+    val root = ByteFileRoot.open(path, disk)
+    try {
+      root.checkServing(binding)
+      claim(root.physical)
+      try {
+        val service = absent(lockFile(root.dir, FileLayout.ServiceLock, mayCreate = false))
+          .getOrElse(throw ByteFailure.Binding("service lock missing from adopted root"))
+        try {
+          lock(service, shared).getOrElse(throw ByteFailure.Busy("file root is in use"))
+          root.checkServing(binding)
+          val objects = absent(child(root.dir, FileLayout.Objects))
+            .getOrElse(throw ByteFailure.Binding("objects directory missing from adopted root"))
+          try {
+            root.checkChild(Path.of(FileLayout.Objects), objects)
+            new DiskImmutableBytes(binding, root, service, objects)
+          } catch { case e: Throwable => closeAfterFailure(objects, e) }
+        } catch { case e: Throwable => closeAfterFailure(service, e) }
+      } catch { case e: Throwable => release(root.physical); throw e }
+    } catch { case e: Throwable => closeAfterFailure(root, e) }
+  }
+}

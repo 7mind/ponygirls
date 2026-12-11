@@ -259,6 +259,29 @@ answers is the same under either; the form decides how much is stored (in produc
 5,370,611 distinct texts of their owners, about 23% fewer vectors under `text`). The contract cases of the form `text`
 (`StorePart.StoredForm`) are cases of PostgreSQL and the in-memory store.
 
+## Chronicle immutable byte placement
+
+The internal `chronicle.storage.files` seam places immutable raw and upload bytes; it does not yet change the
+server's storage selection. The archive owns admission, receipts and the logical extent map. It keeps a shared
+staging guard through the naming decision and takes an exclusive shard guard before committing an erase claim.
+The guard and candidate pages are not delete authority. A failed prepare or ambiguous archive commit does not
+unlink bytes. A committed erase claim can be retried, including forcing the parent after an already-completed unlink.
+
+The disk adapter opens an explicitly adopted, private root. Its marker binds the archive UUID and reserved nonce
+to the root's device and inode. Only the matching reservation can resume interrupted adoption. Serving and writable
+standby can share a root across processes; handoff requires exclusive admission, and only one process can hold
+maintenance leadership. Reads open only the requested window's object and do not hold shard locks. Installation
+forces an exclusive temporary inode, hard-links its final name without replacement, unlinks the temporary name,
+and forces the shard and its ancestors. The two byte-contract legs and disk fault tests run in `scripts/test-fast.sh`.
+Reopening after an injected failure checks operation ordering, not survival of power loss.
+
+Use a local Linux filesystem that honors file and directory forcing, atomic hard links and interprocess file locks.
+The mount-type check refuses common network and user-space filesystems; accepting a type is not proof of those
+guarantees. The adapter uses descriptor-relative no-follow opens and unlinks, private 0700 directories and 0600
+regular files. Directory creation, hard links and directory forcing use checked paths with fixed or generated names.
+This does not defend against another process of the same UID rewriting directories or entries, including a swap
+between the file-type check and opening, or hostile hard links. NFS and multi-host use are unsupported.
+
 ## Chronicle in-memory storage
 
 `chronicle.storage.memory.MemoryStorage` assembles the existing in-memory implementations without a database. It
