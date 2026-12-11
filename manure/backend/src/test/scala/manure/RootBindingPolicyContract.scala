@@ -72,11 +72,11 @@ abstract class RootBindingPolicyContract(leg: StoreLeg) extends munit.FunSuite:
       _ <- deployment.start(base).use(_ => IO.unit)
       original <- binding(deployment)
       replacement <- IO.blocking(Files.createDirectory(base.dataDir.resolveSibling("replacement")))
-      config <- IO.blocking(configured(base,"unsafe-off").copy(dataDir=replacement))
+      config <- IO.blocking(configured(base,"unsafe-off").copy(payloadDirectory=Some(replacement)))
       _ <- deployment.start(config).use(_ => IO.unit)
       after <- binding(deployment)
       _ <- IO(assertEquals(after,original))
-      _ <- refuses(deployment,base.copy(dataDir=replacement),"migration-required")
+      _ <- refuses(deployment,base.copy(payloadDirectory=Some(replacement)),"migration-required")
     yield () }
   }
 

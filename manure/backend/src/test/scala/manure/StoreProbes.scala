@@ -52,6 +52,7 @@ final class StoreFaults:
     case Some(fault) => unit *> IO.raiseError(fault.failure)
   }
   def metadata(underlying: Metadata): Metadata = new Metadata:
+    override def uploadReceiptCapacity: Option[Long] = underlying.uploadReceiptCapacity
     def transaction[A](body: MetadataTxn => A): IO[A] = around("metadata","transaction")(underlying.transaction(body))
     override def read[A](body: MetadataReads => A): IO[A] = around("metadata","read")(underlying.read(body))
     override lazy val background: Metadata = StoreFaults.this.metadata(underlying.background)
@@ -86,7 +87,7 @@ object StoreFaults:
 
 /** A [[Metadata]] over the fixture's that tells, unit by unit, the unit's kind (`read` or `transaction`) and the calls
   * of its view that the cases watch, in their order: `ids`, `due`, `artifacts`, `artifact ID`, `delete ID`,
-  * `sweepGrants`, `revokeArtifact ID`, `revokeCredential`. A store that counts its units and its calls by kind: how a
+  * `receiptCount`, `sweepGrants`, `revokeArtifact ID`, `revokeCredential`. A store that counts its units and its calls by kind: how a
   * case sees which entry of the port a caller uses and what it asks there. Nothing else of a unit changes.
   */
 final class StoreCalls(underlying: Metadata):
@@ -109,22 +110,25 @@ final class StoreCalls(underlying: Metadata):
     def add(call: String): Unit = synchronized { made += call; () }
     def all: Vector[String] = synchronized(made.result())
   private final class WatchedReads(tx: MetadataReads,calls: Calls) extends MetadataReads:
-    export tx.{artifact as _,artifacts as _,ids as _,due as _,*}
+    export tx.{artifact as _,artifacts as _,ids as _,due as _,receiptCount as _,*}
     def artifact(id: String): Option[Artifact] = { calls.add("artifact " + id); tx.artifact(id) }
     def artifacts(after: Option[String],limit: Int): Vector[Artifact] = { calls.add("artifacts"); tx.artifacts(after,limit) }
     def ids(after: Option[String],limit: Int): Vector[String] = { calls.add("ids"); tx.ids(after,limit) }
     def due(after: Option[String],limit: Int,now: Double): Vector[String] = { calls.add("due"); tx.due(after,limit,now) }
+    override def receiptCount(a: Artifact): Long = { calls.add("receiptCount"); tx.receiptCount(a) }
   private final class WatchedTxn(tx: MetadataTxn,calls: Calls) extends MetadataTxn:
-    export tx.{artifact as _,artifacts as _,ids as _,due as _,delete as _,sweepGrants as _,revokeArtifact as _,revokeCredential as _,*}
+    export tx.{artifact as _,artifacts as _,ids as _,due as _,receiptCount as _,delete as _,sweepGrants as _,revokeArtifact as _,revokeCredential as _,*}
     def artifact(id: String): Option[Artifact] = { calls.add("artifact " + id); tx.artifact(id) }
     def artifacts(after: Option[String],limit: Int): Vector[Artifact] = { calls.add("artifacts"); tx.artifacts(after,limit) }
     def ids(after: Option[String],limit: Int): Vector[String] = { calls.add("ids"); tx.ids(after,limit) }
     def due(after: Option[String],limit: Int,now: Double): Vector[String] = { calls.add("due"); tx.due(after,limit,now) }
+    override def receiptCount(a: Artifact): Long = { calls.add("receiptCount"); tx.receiptCount(a) }
     def delete(id: String) = { calls.add("delete " + id); tx.delete(id) }
     def sweepGrants(now: Double) = { calls.add("sweepGrants"); tx.sweepGrants(now) }
     def revokeArtifact(id: String) = { calls.add("revokeArtifact " + id); tx.revokeArtifact(id) }
     def revokeCredential(user: String,token: String) = { calls.add("revokeCredential"); tx.revokeCredential(user,token) }
   private def over(target: Metadata): Metadata = new Metadata:
+    override def uploadReceiptCapacity: Option[Long] = target.uploadReceiptCapacity
     def transaction[A](body: MetadataTxn => A): IO[A] = IO(new Calls).flatMap { calls =>
       target.transaction(tx => body(new WatchedTxn(tx,calls))).guarantee(IO { seen.add(StoreCalls.Seen("transaction",calls.all)); () })
         .flatTap(_ => IO(afterCall.getAndUpdate(armed => armed.filterNot((call,_) => calls.all.contains(call)))).flatMap {
@@ -176,6 +180,6 @@ final class GatedPayloads(underlying: Payloads,gate: WatchedGate) extends Payloa
   def cleanupStage(a: Artifact): Unit = mutating("cleanupStage")(underlying.cleanupStage(a))
   def cleanup(a: Artifact): Unit = mutating("cleanup")(underlying.cleanup(a))
   def cleanupOrphans(known: Set[String]): Unit = mutating("cleanupOrphans")(underlying.cleanupOrphans(known))
-  def open(a: Artifact,path: String): manure.storage.ConfinedFile =
+  def open(a: Artifact,path: String): OpenedPayload =
     if !gate.readingHeld then throw new IllegalStateException("file work outside the gate's reading side: open")
     underlying.open(a,path)

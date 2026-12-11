@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.memory.*
 import java.util.UUID
 
 /** What the in-memory indexes define for themselves, as the ports leave it to a backend (owner decision Q254): the

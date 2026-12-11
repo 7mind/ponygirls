@@ -2,7 +2,7 @@ package ponygirls.retrieval.mongodb
 
 import cats.effect.IO
 import java.time.Instant
-import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, ReadUnit, Stored, WriteUnit}
+import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, Query, ReadUnit, Stored, WriteUnit}
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
@@ -276,15 +276,27 @@ object MongoRetrieval {
     * document: of two processes that lay one database out for the first time at once, one can fail
     * `conflict-with-writer`, and finds the number when it calls again. */
   def prepare(store: MongoStore): Unit = {
+    prepareCollections(store)
+    store.write(initialize)
+  }
+
+  /** Ensures the index and ledger collections and indexes without writing the layout marker. */
+  def prepareCollections(store: MongoStore): Unit =
     Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
-    store.write { unit =>
-      val layouts = unit.in(Layouts)
-      layouts.get(LayoutId) match {
-        case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
-        case None =>
-          UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
-          layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
-      }
+
+  /** Whether this snapshot contains any sources, chunks, vectors or manifest adoptions. The layout marker alone
+    * is not data. */
+  def hasData(unit: ReadUnit): Boolean =
+    Collections.iterator.map(_._1).filterNot(_ == Layouts).exists(name => unit.in(name).first(Query.all).nonEmpty)
+
+  /** Checks or records the layout in the caller's transaction, after collection preparation. */
+  def initialize(unit: WriteUnit): Unit = {
+    val layouts = unit.in(Layouts)
+    layouts.get(LayoutId) match {
+      case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
+      case None =>
+        UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
+        layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
     }
   }
 }

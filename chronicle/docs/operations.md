@@ -4,6 +4,10 @@
 
 Chronicle is separate from Haystack and Manure. The server is Linux-native; the collector CLI supports Linux/macOS discovery, but the managed collector daemon is currently Linux/systemd-user only. Nothing collects sessions until explicitly enabled.
 
+PostgreSQL remains the default. For a disposable simulation with a hand-written server configuration, see
+[Selecting a store](../README.md#selecting-a-store). Memory loses all process state on restart and has no Models
+view or one-shot maintenance commands. The NixOS and Home Manager modules do not render `storage`.
+
 ```bash
 nix develop .#chronicle
 nix build .#chronicle .#chronicle-collector
@@ -3185,13 +3189,17 @@ retargeting's own statement and with a job's own read of a published decision, o
   - *The two treatments.* A job that failed with any other code than `annotation-decision-unmatched` is *re-queued*
     exactly as **Retry failed** queues it: it keeps its run, its error and its failure stage, and takes what the
     run had accepted. A job that failed `annotation-decision-unmatched` is *renewed*: it gets another run and no
-    error, and is a member of a cohort under the request's id (`ch_reindex_requests`, `ch_reindex_members`, the
-    rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A member's run takes no work
-    of another run and nothing of the publication: the annotation model is asked for every window of the session,
-    every piece is embedded again, and a whole generation is published. Where this text says of an owner's rebuild
-    what its members do (no other run's work, a root, the retirement of the earlier generations), the same is true
-    of a renewed job. The embedding parts of the run that had failed go as those of any ended run
-    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)).
+    error, and is a member of a cohort under the request's id (on the PostgreSQL storage `ch_reindex_requests` and
+    `ch_reindex_members`, the rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A
+    member's run takes no work of another run and nothing of the publication: the annotation model is asked for
+    every window of the session, every piece is embedded again, and a whole generation is published. Where this
+    text says of an owner's rebuild what its members do (no other run's work, a root, the retirement of the earlier
+    generations), the same is true of a renewed job. On the PostgreSQL storage the embedding parts of the run that
+    had failed go as those of any ended run
+    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)). The MongoDB storage, which no
+    configuration selects, has no such removal: neither its worker's retirement nor its maintenance's retirement
+    removes the embedding parts of an ended run while its source stands. The purge of a source removes them with
+    it.
   - *What ends.* Nothing of a published generation changes at the apply, while a job waits or runs, or when it
     fails. The first publication of a renewed session under the unchanged target profile and epoch, at the member's
     revision or a later one, retires every other generation of that session, once, and their exact pins then
@@ -3229,9 +3237,12 @@ retargeting's own statement and with a job's own read of a published decision, o
     is `not-found`, and the page tracks and asks nothing for it; where the page still shows an earlier mass retry's
     status, that stays, under its own request id, and is read on while it has pending sessions. The re-queued jobs
     have no status of the request:
-    they are jobs in **Activity**. In the database a request with renewed jobs is the row of `ch_reindex_requests`
-    under its owner and its id (two owners can use one id), its members are the rows of `ch_reindex_members`, and
-    the receipt of the mass retry itself is the row of `ch_mutations` under the same owner and id. The members
+    they are jobs in **Activity**. In the database of the PostgreSQL storage, which is the one a deployment runs
+    on, a request with renewed jobs is the row of `ch_reindex_requests` under its owner and its id (two owners can
+    use one id), its members are the rows of `ch_reindex_members`, and the receipt of the mass retry itself is the
+    row of `ch_mutations` under the same owner and id. (The MongoDB storage, which no configuration selects, keeps
+    the same in documents: the request in `ch_rebuilds`, its members in `ch_rebuild_members`, where a member that
+    its own job has published has `completed` true, and the receipt in `ch_mutations`.) On PostgreSQL, the members
     that their own job has published, and all members:
 
     ```sql

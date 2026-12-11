@@ -216,7 +216,7 @@ private[mongodb] object Windows {
 }
 
 /** The jobs that one unit ended superseded and whose windows it left to remove: in the order of their keys, under
-  * the id of the job that was the first of them when the unit listed them. */
+  * the id of the job that was first when the unit listed them, or an opaque UUID if a purge erased that id. */
 private[mongodb] final case class StoredLeftover(first: UUID, jobs: Vector[UUID])
 
 /** What ended jobs kept for their windows and the unit that ended them did not remove (`ch_window_leftovers`): a

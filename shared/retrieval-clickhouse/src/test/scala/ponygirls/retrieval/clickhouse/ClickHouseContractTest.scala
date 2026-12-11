@@ -20,6 +20,7 @@ class ClickHousePurgeTest extends PurgeTest with OnClickHouse {
 }
 class ClickHouseProjectedAgainTest extends ProjectedAgainTest with OnClickHouse
 class ClickHouseIndexingPreferenceGateTest extends IndexingPreferenceGateTest with OnClickHouse {
+  protected def chunksPerCandidate: Int = 4
   /** What a query by words can reach in the table the text index is over: for each source the chunks an index without
     * account control reads, which for a parked head are those of the head before it. */
   protected def indexedBodies(namespace: String): Option[List[String]] = Some(clickhouse.sources(namespace).toList.flatMap { (id, source) =>
@@ -27,9 +28,11 @@ class ClickHouseIndexingPreferenceGateTest extends IndexingPreferenceGateTest wi
   })
 }
 class ClickHouseAuthorizedCandidateTest extends AuthorizedCandidateTest with ManyUnits {
+  protected def chunksPerCandidate: Int = 4
   protected def parkedHeads(namespace: String): Option[Set[String]] = Some(clickhouse.sources(namespace).collect { case (id, source) if source.parked => id }.toSet)
 }
 class ClickHouseSemanticWindowTest extends SemanticWindowTest with OnClickHouse {
+  protected def chunksPerCandidate: Int = 4
   // The index ranks through the port only: its semantic leg is the exact scan, which the case states by itself.
   protected def ranking(f: IndexFixture, vector: List[Double]): Option[List[String]] = None
 }

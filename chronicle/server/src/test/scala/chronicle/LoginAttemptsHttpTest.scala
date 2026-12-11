@@ -186,14 +186,14 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     recorded <- Resource.make(IO.blocking(Fixtures.database(config.copy(jdbcUrl=recorder.url(config.jdbcUrl)),IndexProfileCatalog.current(config))))(db => IO.blocking(db.close()))
     clock=new TestClock(start)
     services <- {
-      val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+      val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
         make[logstage.IzLogger].fromValue(logger(recorder))
         make[java.time.Clock].fromValue(clock)
         make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs,clock) }
       })
-      ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
+      PostgresTestGraph.produce[PostgresTestServices](module).toCats[IO]
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()

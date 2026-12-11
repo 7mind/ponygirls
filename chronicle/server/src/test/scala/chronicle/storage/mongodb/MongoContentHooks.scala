@@ -8,7 +8,7 @@ import ponygirls.mongodb.ReadUnit
 
 /** What the cases of content arrange and read of this store beside its ports (`ContractStore`): the head revision as
   * it is stored, an ingest of a start that only an earlier release admitted, a revision's raw files by a read of the
-  * store's own (the raw files' port is not built on MongoDB), and a page of messages under another bound. Each goes
+  * store's own, and a page of messages under another bound. Each goes
   * through the storage's own units and building blocks ([[MongoContentHooks]], the object). */
 trait MongoContentHooks {
   protected def storage: MongoStorage

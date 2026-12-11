@@ -6,8 +6,7 @@ import chronicle.*
 // CollectorProgressContract and of ActivityContract name no part of the adapter: they need the collectors' port and
 // the adapter's seeded Activity (`MongoActivitySeed`), which this concern builds. ActivityClaimOrderContract has one
 // case that names no part; its other cases read the Activity index of a store that has Content and Jobs, and are
-// cases of this leg once `MongoAdapter.parts` holds both (four of them name Accounts as well, which is not built on
-// MongoDB).
+// cases of this leg once `MongoAdapter.parts` holds both; four of them name Accounts as well.
 
 final class CollectorProgressMongoTest extends CollectorProgressContract(MongoAdapter)
 final class ActivityMongoTest extends ActivityContract(MongoAdapter)

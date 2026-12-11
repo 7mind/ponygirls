@@ -825,5 +825,52 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((epochs(true),epochs(false)),(1,2))
   }}
 }
-final class UploadStoreDummyTest extends UploadStoreContract(MemoryAdapter)
+final class UploadStoreDummyTest extends UploadStoreContract(MemoryAdapter) {
+  test("an upload part refused after staging leaves the accepted counts and ordinal unchanged") {
+    import UploadFixtures.*
+    import chronicle.storage.memory.{MemoryArchive,MemoryUploads,MemoryVectorForm}
+    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+    var refused=false
+    val archive=new MemoryArchive(config,catalog,new StoreClock(MemoryStore.start),MemoryVectorForm.Piece) {
+      override protected def makeUploads(api: MemoryUploads.Archive): MemoryUploads = new MemoryUploads(api) {
+        override protected def leaseChanged(id: UUID,until: Option[java.time.Instant]): Unit =
+          if(refused) throw DomainError("test","refused part at the end of its write")
+      }
+    }
+    archive.start(ArchiveDeclaration.of(config,catalog),_ => ())
+    val uploads=archive.uploads(config,UploadPolicy.production)
+    val content=header(3)++pi("u1","s","user","question",1)
+    val opened=uploads.open("a",declaration(source(),0,content,None))
+    val body=part(0,content)
+    refused=true
+    assertEquals(code(send(uploads,"a",opened.uploadId,body)),"test")
+    refused=false
+    assertEquals(uploads.status("a",opened.uploadId),opened)
+    assertEquals(send(uploads,"a",opened.uploadId,body).receivedParts,1)
+  }
+
+  test("purge maintenance releases a committed append's payload but not its replay") {
+    import UploadFixtures.*
+    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+    val archive=new DummyArchive(config,catalog,new StoreClock(MemoryStore.start),SpaceForm.registered(config))
+    val uploads=archive.uploads(config,UploadPolicy.production)
+    val identity=source()
+    val head=header(3)++pi("u1","s","user","question",1)
+    val delta=pi("a1","u1","assistant","answer",2)
+    archive.ingest("a",request(identity,0,head))
+    val open=declaration(identity,1,head++delta,Some(head))
+    val id=uploads.open("a",open).uploadId
+    send(uploads,"a",id,part(0,delta))
+    val receipt=uploads.commit("a",id)
+    val committed=uploads.status("a",id)
+    archive.purge(receipt.sessionId)
+    import cats.effect.unsafe.implicits.global
+    archive.deletePurged.unsafeRunSync()
+    assert(!archive.uploadPayloadHeld(id))
+    assert(!archive.headPayloadHeld(receipt.sessionId))
+    assertEquals(uploads.open("a",open),committed)
+    assertEquals(uploads.commit("a",id),receipt)
+    assertEquals(code(archive.ingest("a",request(identity,2,head++delta))),"gone")
+  }
+}
 final class UploadStorePostgresTest extends UploadStoreContract(PostgresAdapter)

@@ -17,7 +17,7 @@ token_chars=43
 usage() {
   cat <<EOF
 Usage: $tool init STATE_DIR [--listen HOST:PORT]
-                [--database-url JDBC_URL --database-user USER --database-password-file PATH]
+                [--database-url JDBC_URL --database-user USER --database-password-file PATH | --owned-mongodb]
        $tool add-user STATE_DIR USER_ID [--admin] [--agent] [--name TEXT]
        $tool run STATE_DIR [--server EXECUTABLE]
        $tool --help
@@ -91,15 +91,32 @@ if action == "pbkdf2":
     sys.exit(0)
 with open(path, encoding="utf-8") as source:
     config = json.load(source)
-if action == "init":
-    host, port, jdbc_url, user, password_file = arguments
+if action in ("init", "init-owned-mongodb"):
+    host, port, *connection = arguments
     # A host name in any case is one name; the shared origin policy accepts an origin in lower case only.
     host = host.lower()
     config["listenHost"] = host
     config["listenPort"] = int(port)
-    config["database"]["jdbcUrl"] = jdbc_url
-    config["database"]["user"] = user
-    config["database"]["passwordFile"] = password_file
+    if action == "init-owned-mongodb":
+        import re, uuid
+        from pathlib import Path
+        uri = os.environ.get("MONGODB_TEST_URL", "")
+        directory = Path(os.environ.get("PONYGIRLS_OWNED_MONGODB_ROOT", ""))
+        try:
+            owned = (directory / ".owned-test-only").read_text().strip() == "ponygirls-owned-mongodb-test-v1 " + uri
+        except OSError:
+            owned = False
+        if not (owned and directory.is_absolute() and directory.resolve() == directory and directory.name.startswith("ponygirls-owned-mongodb-")
+                and re.fullmatch(r"mongodb://127[.]0[.]0[.]1:[0-9]{1,5}/[?]replicaSet=owned[0-9a-f]{8}", uri)):
+            sys.exit("not inside the owned MongoDB fixture (nix/tests/with-owned-mongodb.py)")
+        del config["database"]
+        config["storage"] = "mongodb"
+        config["mongodb"] = {"uri": uri, "database": "blabber_contract_" + uuid.uuid4().hex}
+    else:
+        jdbc_url, user, password_file = connection
+        config["database"]["jdbcUrl"] = jdbc_url
+        config["database"]["user"] = user
+        config["database"]["passwordFile"] = password_file
     config["auth"]["users"] = []
     # The one browser origin is the listener's own, over plain HTTP; its host is the only allowed host.
     origin = "http://%s" % host if int(port) == 80 else "http://%s:%s" % (host, port)
@@ -233,10 +250,11 @@ random_token() {
 }
 
 init() {
-  local directory="" listen=$default_listen database_url="" given_database_user="" database_password_file=""
+  local directory="" listen=$default_listen database_url="" given_database_user="" database_password_file="" owned_mongodb=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --listen) [[ $# -ge 2 ]] || usage_error "--listen needs HOST:PORT"; listen=$2; shift 2 ;;
+      --owned-mongodb) owned_mongodb=true; shift ;;
       --database-url) [[ $# -ge 2 ]] || usage_error "--database-url needs JDBC_URL"; database_url=$2; shift 2 ;;
       --database-user) [[ $# -ge 2 ]] || usage_error "--database-user needs USER"; given_database_user=$2; shift 2 ;;
       --database-password-file) [[ $# -ge 2 ]] || usage_error "--database-password-file needs PATH"; database_password_file=$2; shift 2 ;;
@@ -251,7 +269,9 @@ init() {
   port=$((10#$port))
   ((port >= 1 && port <= 65535)) || usage_error "--listen port must be 1 to 65535"
   local external=false
-  if [[ -n "$database_url$given_database_user$database_password_file" ]]; then
+  if [[ $owned_mongodb == true ]]; then
+    [[ -z "$database_url$given_database_user$database_password_file" ]] || usage_error "--owned-mongodb and PostgreSQL options are exclusive"
+  elif [[ -n "$database_url$given_database_user$database_password_file" ]]; then
     [[ -n "$database_url" && -n "$given_database_user" && -n "$database_password_file" ]] ||
       usage_error "--database-url, --database-user and --database-password-file go together"
     [[ "$database_url" =~ ^jdbc:postgresql://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_]+$ ]] ||
@@ -270,6 +290,14 @@ init() {
   chmod 700 "$directory"
   state=$(cd "$directory" && pwd -P)
   mkdir "$state/tokens" "$state/passwords"
+  if [[ $owned_mongodb == true ]]; then
+    set -o noclobber
+    config_json init-owned-mongodb "$repository/blabber/docs/config.example.json" "$host" "$port" >"$state/config.json" || fail "could not write $state/config.json"
+    printf 'MongoDB fixture: run neither starts nor stops it.\n' >"$state/external-database"
+    set +o noclobber
+    printf 'state directory: %s\n' "$state"
+    return 0
+  fi
   if [[ $external == true ]]; then
     printf 'The database is %s, given at init: run neither starts nor stops it.\n' "$database_url" >"$state/external-database"
     set -o noclobber
@@ -378,7 +406,7 @@ jar="$repository/blabber/server/target/blabber-server.jar"
 # Everything the jar is built from.
 jar_sources=(blabber/server/src/main blabber/migrations blabber/generated/scala shared/service-runtime/src/main shared/lossless-json/src/main
   shared/baboon-runtime/src/main shared/service-auth/src/main shared/model-http/src/main shared/retrieval-core/src/main
-  shared/retrieval-postgres/src/main build.sbt project/plugins.sbt project/TestGroups.scala)
+  shared/retrieval-postgres/src/main shared/mongodb-runtime/src/main shared/service-auth-mongodb/src/main shared/retrieval-mongodb/src/main build.sbt project/plugins.sbt project/TestGroups.scala)
 jar_is_current() {
   [[ -f "$jar" ]] || return 1
   local source

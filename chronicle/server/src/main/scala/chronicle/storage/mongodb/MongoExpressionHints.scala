@@ -13,8 +13,7 @@ import scala.concurrent.duration.FiniteDuration
   * reads ([[MongoActivity]]) and of the scope documents of what is published, evaluated in the process as Activity's
   * reads are.
   *
-  *  - In the archive: of the heads of the sources that the reader may read ([[Users.readable]]: an enabled user its
-  *    own), each head revision's description: its owner, project, branch, producer, model, recorded yolo profile, tags
+  *  - In the archive: of the heads of the sources that the reader may read ([[Users.readable]]), each head revision's description: its owner, project, branch, producer, model, recorded yolo profile, tags
   *    and latest time; and for the tag fields the tags of the published generation of each of those sources, while
   *    the owners' indexing is on ([[published]]).
   *  - Of Activity's collectors: the ids of the reader's reported collectors and of the collectors its heads are
@@ -76,8 +75,10 @@ final class MongoExpressionHints private[mongodb] (storage: StorageUnits, activi
     * hint can carry, and whether another was left out for its size, by one statement ([[SearchStatements.generated]]).
     * As PostgreSQL's hint store, the read is refused `unavailable` while a publication of the reader's corpus is not
     * in a current format (and not retired). */
-  private def published(unit: ReadUnit, owners: Vector[String], folded: String, limit: Int): (Vector[String], Boolean) = if (!storage.ownersIndexing.allowed) (Vector.empty, false) else {
-    val (tags, omitted, facts) = SearchStatements.generated(owners, folded, ExpressionHintBounds.literalBytes, limit).in(unit, Some(statement))
+  private def published(unit: ReadUnit, owners: Vector[String], folded: String, limit: Int): (Vector[String], Boolean) = {
+    val eligible = owners.filter(storage.ownerIndexing(unit, _, Some(statement)).allowed)
+    if (eligible.isEmpty) return (Vector.empty, false)
+    val (tags, omitted, facts) = SearchStatements.generated(eligible, folded, ExpressionHintBounds.literalBytes, limit).in(unit, Some(statement))
     Check(facts.stale == 0L, "unavailable", "a visible publication is not in the current passage format")
     (tags, omitted)
   }
@@ -87,18 +88,14 @@ final class MongoExpressionHints private[mongodb] (storage: StorageUnits, activi
   def read(reader: String, target: ExpressionHintTarget, field: Option[HintField], prefix: String, limit: Int): HintValues = {
     val now = clock.instant()
     val folded = TextFold.fold(prefix)
-    // The published generations' own tags that the archive's tag fields offer beside the heads' ([[published]]).
-    var generated = (Vector.empty[String], false)
     val universe: List[String] = field match {
       case None => storage.reading(readable(_, reader)); Nil
       case Some(selected) => target match {
         case _: ExpressionHintTarget.Archive if generatedTagFields(selected) =>
-          val (own, offered) = Reads.answered(storage, indexed = true, Some(statement)) { unit =>
+          return Reads.answered(storage, indexed = true, Some(statement)) { unit =>
             val owners = readable(unit, reader)
-            (heads(unit, owners, selected), published(unit, owners, folded, limit))
+            answer(now, folded, limit, heads(unit, owners, selected), published(unit, owners, folded, limit))
           }
-          generated = offered
-          own
         case _: ExpressionHintTarget.Archive => storage.reading(unit => heads(unit, readable(unit, reader), selected))
         case _: ExpressionHintTarget.ActivityCollectors =>
           val rows = activity.read(reader, now, statement)
@@ -119,6 +116,10 @@ final class MongoExpressionHints private[mongodb] (storage: StorageUnits, activi
           }}
       }
     }
+    answer(now, folded, limit, universe, (Vector.empty, false))
+  }
+
+  private def answer(now: java.time.Instant, folded: String, limit: Int, universe: List[String], generated: (Vector[String], Boolean)): HintValues = {
     val distinct = universe.distinct.filter(value => TextFold.fold(value).startsWith(folded))
     def bytes(value: String): Int = value.getBytes(UTF_8).length
     // The published tags come as candidates already: the first `limit` of them in this order, so the first `limit`

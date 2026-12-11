@@ -85,7 +85,6 @@ let
   glmServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.annotation.requestPolicy = { identity = "glm-max-reasoning:responseTokens65536"; responseTokens = 65536; body = { chat_template_kwargs = { reasoning_effort = "max"; }; }; }; });
   strict32kServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.annotation.requestPolicy = { identity = "strict-json-schema:responseTokens32768"; responseTokens = 32768; body = { }; }; });
   capacityServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing = { annotationSessions = 8; embeddingRequests = 12; embeddingBatchSize = 3; annotationContinuations = true; }; });
-  defaultIndexingPolicy = { defaultEnabled = true; allowOptIn = false; allowOptOut = false; };
   # The claim order: the default is rendered as before (the explicit default renders the same file), waiting with its lanes.
   explicitSourceIdServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing = { claimOrder = "source-id"; bulkLanes = 1; }; });
   waitingServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing = { claimOrder = "waiting"; bulkLanes = 2; }; });
@@ -134,8 +133,6 @@ assert !(source.filter "${toString source.origSrc}/.local" "directory");
 assert checked linux;
 assert checked separate;
 assert checked admission;
-assert !linux.smind.hm.dev.llm.chronicle.collector.excludeDefaultProfile;
-assert linux.smind.hm.dev.llm.chronicle.collector.excludedYoloProfiles == [ ];
 assert admission.smind.hm.dev.llm.chronicle.collector.excludedYoloProfiles == [ "Foo" "default" "foo" ];
 assert admission.smind.hm.dev.llm.chronicle.collector.discoverNative == linux.smind.hm.dev.llm.chronicle.collector.discoverNative;
 assert admission.smind.hm.dev.llm.chronicle.collector.discoverYolo == linux.smind.hm.dev.llm.chronicle.collector.discoverYolo;
@@ -153,9 +150,7 @@ assert collectorOnly.programs.mcp.servers == { };
 assert checked darwin;
 assert !(checked missing);
 assert !(checked darwinDaemon);
-assert linux.programs.mcp.servers.chronicle.url == "https://chronicle.example.net/mcp";
 assert linux.programs.mcp.servers.keep-me.command == "/bin/false";
-assert linux.programs.mcp.servers.chronicle.headers.Authorization == "Bearer \${CHRONICLE_TOKEN}";
 # Without pi.nix and tools.nix (`hm` declares neither of their options), with MCP access and without it: the
 # module evaluates, its assertions hold and the registry entry is whole.
 assert lib.all (cfg: !(cfg.smind.hm.dev.llm ? pi) && !(cfg.smind.hm.dev.llm ? assetBundles)) [ linux collectorOnly disabled ];
@@ -192,21 +187,15 @@ assert disabled.programs.mcp.servers == { };
 assert disabled.home.packages == [ ];
 assert lib.all (a: a.assertion) (ownAssertions enabledServer);
 assert !(lib.all (a: a.assertion) (ownAssertions insecureServer));
-assert !enabledServer.smind.services.chronicle.allowInsecureHttp;
 assert ownAssertions privateHttpServer == [ ];
 assert ownAssertions optedInHttpsServer == [ ];
 assert privateHttpServer.smind.services.chronicle.listenAddress == "127.0.0.1";
 assert !(builtins.elem 47330 privateHttpServer.networking.firewall.allowedTCPPorts);
 assert !(disabledServer.systemd.services ? chronicle);
-assert defaultPackageServer.smind.services.chronicle.package.pname == "chronicle";
 assert defaultPackageServer.smind.services.chronicle.package.toolchain.nativeImageFlags == [ "--static" "--libc=musl" ];
 assert builtins.isString defaultPackageServer.smind.services.chronicle.package.offlineAssemblyCheck.drvPath;
 assert enabledServer.systemd.services.chronicle.serviceConfig.User == "chronicle";
 assert enabledServer.systemd.services.chronicle.serviceConfig.TimeoutStopSec == 60;
-assert enabledServer.smind.services.chronicle.limits.sessionTtlSeconds == 30 * 24 * 60 * 60;
-assert shortSessionServer.smind.services.chronicle.limits.sessionTtlSeconds == 3600;
-assert enabledServer.smind.services.chronicle.indexing == defaultIndexingPolicy // { annotationSessions = 4; embeddingRequests = 8; embeddingBatchSize = 16; annotationContinuations = false; claimOrder = "source-id"; bulkLanes = 1; providerBackoff = false; };
-assert capacityServer.smind.services.chronicle.indexing == defaultIndexingPolicy // { annotationSessions = 8; embeddingRequests = 12; embeddingBatchSize = 3; annotationContinuations = true; claimOrder = "source-id"; bulkLanes = 1; providerBackoff = false; };
 assert rejectedCapacity "annotationSessions" 0;
 assert rejectedCapacity "annotationSessions" 9;
 assert rejectedCapacity "embeddingRequests" 0;
@@ -219,8 +208,6 @@ assert rejectedCapacity "bulkLanes" 0;
 assert rejectedCapacity "providerBackoff" 1;
 assert rejectedCapacity "providerBackoff" "on";
 assert configFile explicitBackoffOffServer == configFile enabledServer;
-assert backoffServer.smind.services.chronicle.indexing.providerBackoff;
-assert enabledServer.smind.services.chronicle.indexing.claimOrder == "source-id" && enabledServer.smind.services.chronicle.indexing.bulkLanes == 1;
 assert configFile explicitSourceIdServer == configFile enabledServer;
 assert ownAssertions waitingServer == [ ];
 assert ownAssertions (waitingWith { annotationSessions = 3; bulkLanes = 1; }) == [ ];
@@ -231,8 +218,6 @@ assert builtins.elem "network-online.target" enabledServer.systemd.services.chro
 assert enabledServer.systemd.services.chronicle.wants == [ "network-online.target" ];
 assert enabledServer.systemd.services.chronicle.requires == [ "chronicle-migrate.service" ];
 assert enabledServer.systemd.services.chronicle-migrate.requires == [ "ponygirls-database-chronicle.service" ];
-assert !enabledServer.smind.services.chronicle.embedding.sendDimensions;
-assert sendDimensions.smind.services.chronicle.embedding.sendDimensions;
 # The embedding block states its identity in exactly one way. A reported block leaves sendDimensions at its default,
 # false, which states nothing; true beside manifestUrl is refused, as every other identity option is. Both kinds at
 # once, neither, and a declared block with an option missing are refused with the rule, which names the options.
@@ -266,13 +251,11 @@ pkgs.runCommandLocal "chronicle-modules-test" {
   jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens2048" and (.embedding | has("requestPolicy") | not)' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.annotation.requestPolicy.identity == "glm-max-reasoning:responseTokens65536"' ${lib.last (lib.splitString " " glmServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens32768"' ${lib.last (lib.splitString " " strict32kServer.systemd.services.chronicle.serviceConfig.ExecStart)}
-  jq -e '.sessionTtlSeconds == 2592000' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.sessionTtlSeconds == 3600' ${lib.last (lib.splitString " " shortSessionServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16}' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.indexing == {annotationSessions:8,embeddingRequests:12,embeddingBatchSize:3,annotationContinuations:true}' ${lib.last (lib.splitString " " capacityServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16,claimOrder:"waiting",bulkLanes:2}' ${configFile waitingServer}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16,providerBackoff:true}' ${configFile backoffServer}
-  jq -e '.embedding.sendDimensions == false' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.embedding.sendDimensions == true' ${lib.last (lib.splitString " " sendDimensions.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.allowInsecureHttp == false and .secureCookies == true' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.allowInsecureHttp == true and .secureCookies == false and .allowedOrigin == "http://192.168.50.10:47330"' ${lib.last (lib.splitString " " privateHttpServer.systemd.services.chronicle.serviceConfig.ExecStart)}

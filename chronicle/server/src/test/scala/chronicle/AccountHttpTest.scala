@@ -24,7 +24,7 @@ class AccountHttpTest extends munit.FunSuite {
     def cookie: String=headers.get(CIString("Set-Cookie")).get.head.value.takeWhile(_!=';')
     def code: String=json.hcursor.downField("error").get[String]("code").toOption.get
   }
-  private final case class Fixture(config: Config,services: RuntimeServices,client: Client[IO],base: String,configured: StaticTokenConfig,configuredSecret: String) {
+  private final case class Fixture(config: Config,services: PostgresTestServices,client: Client[IO],base: String,configured: StaticTokenConfig,configuredSecret: String) {
     def request(method: Method,path: String,cookie: Option[String],body: String,extra: List[(String,String)]): IO[Reply] = {
       val headers=List("Host"->java.net.URI.create(config.allowedOrigin).getRawAuthority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json")++cookie.map("Cookie"->_).toList++extra
       val request=Request[IO](method,Uri.unsafeFromString(base+path)).withEntity(body).putHeaders(headers.map { case (k,v) => Header.Raw(CIString(k),v) }*)
@@ -71,8 +71,8 @@ class AccountHttpTest extends munit.FunSuite {
       users=config.users.map(user => user.copy(admin=(accounts.nonEmpty || indexingPolicy.nonEmpty) && user.id=="a")))
     runtimeClient <- EmberClientBuilder.default[IO].build
     services <- {
-      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(actual); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(actual)); make[Client[IO]].fromValue(runtimeClient) }
-      ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
+      val module=new ModuleDef { include(PostgresTestGraph.module); make[Config].fromValue(actual); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(actual)); make[Client[IO]].fromValue(runtimeClient) }
+      PostgresTestGraph.produce[PostgresTestServices](module).toCats[IO]
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()

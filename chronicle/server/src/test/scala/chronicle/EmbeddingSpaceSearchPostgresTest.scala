@@ -12,7 +12,7 @@ import java.util.UUID
 import java.util.concurrent.{CompletableFuture,CompletionStage,ConcurrentLinkedQueue,LinkedBlockingQueue,TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import org.http4s.ember.server.EmberServerBuilder
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 
 /** Search while an archive is embedded again, on PostgreSQL
   * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, section 6): the contract, each of whose cases
@@ -83,15 +83,15 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
 
   test("N17, where the first pass of the index comes back short: the exact ranking that completes a leg of the search and of the archive holds no piece of a waiting session") { store { s =>
     import WindowReuseFixtures.{message,request}
-    // Two sessions of an owner that the reader cannot see, of one batch of the index scan each (CandidatePolicy.efSearch
+    // Two sessions of an owner that the reader cannot see, of one batch of the index scan each (PostgresCandidatePolicy.efSearch
     // pieces), nearer to the query than every piece of the reader: a first pass that stops after its first batch
     // meets only those, as SemanticLegBudgetTest's does.
     def hiddenVectors(session: Int): List[List[Double]] =
-      (0 until CandidatePolicy.efSearch).toList.map { index => val (theta,turn)=(0.002+0.125*(session*CandidatePolicy.efSearch+index)/CandidatePolicy.efSearch,index*2.399); List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn)) }
+      (0 until PostgresCandidatePolicy.efSearch).toList.map { index => val (theta,turn)=(0.002+0.125*(session*PostgresCandidatePolicy.efSearch+index)/PostgresCandidatePolicy.efSearch,index*2.399); List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn)) }
     def hide(process: ContractStore,taken: Claim,session: Int): Unit =
       assert(process.archive.publish(taken,Fragments.split(taken.messages.decoded).zip(hiddenVectors(session)).map((chunk,vector) => IndexedChunk(chunk.copy(sessionId=taken.sessionId),vector))))
     val hidden=(0 until 2).toList.map { session =>
-      s.archive.ingest("c",request((0 until CandidatePolicy.efSearch).toList.map(index => message(s"m$index",index,s"hidden $session $index"))))
+      s.archive.ingest("c",request((0 until PostgresCandidatePolicy.efSearch).toList.map(index => message(s"m$index",index,s"hidden $session $index"))))
       val taken=claim(s,"c")
       hide(s,taken,session); taken.sessionId
     }

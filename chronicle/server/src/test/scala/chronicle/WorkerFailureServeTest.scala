@@ -30,7 +30,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
           def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
             annotating.complete(()) *> annotated.get.as(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),window.terminal,false,"synthetic goal",Nil))))
         }
-        production: Module=_root_.chronicle.plugins.ChroniclePlugin
+        production: Module=PostgresTestGraph.module
         module=production.overriddenBy(new ModuleDef {
           make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config,db))
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
@@ -49,7 +49,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
             override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = observed(super.holdTransient(c,stage,deadline))
           })}
         })
-        _ <- ChronicleInjector().produceGet[RuntimeServices](module).use { services =>
+        _ <- PostgresTestGraph.produce[RuntimeServices](module).use { services =>
           val versions: IO[List[FiniteDuration]] = EmberClientBuilder.default[IO].build.use { client =>
             client.expect[String](Uri.unsafeFromString(s"http://127.0.0.1:$port/api/versions")).timed.timeout(answerBound).map(_._1).replicateA(5)
           }

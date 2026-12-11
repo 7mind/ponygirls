@@ -67,7 +67,7 @@ private[clickhouse] object SGenRow extends RowCodec[StoredStaging] {
     "invalid" -> Json.fromBoolean(value.invalid), "last" -> Json.obj(Points.kinds.map(of => of.sql -> Points.json(value.added(of)))*),
     "open" -> Json.arr(value.open.map((id, ordinal) => Json.arr(Json.fromString(id.toString), Json.fromInt(ordinal)))*), "rewritten" -> Json.arr(value.rewritten.map(Json.fromLong)*),
     "parts" -> Json.fromInt(value.parts), "described" -> Json.fromBoolean(value.described), "abandoned" -> Json.fromBoolean(value.abandoned),
-    "invalidations" -> Json.fromInt(value.invalidations)).noSpaces, Columns.empty)
+    "invalidations" -> Json.fromInt(value.invalidations)).noSpaces, Columns.empty.copy(s1 = value.source.toString))
   def value(row: Row): StoredStaging = {
     val key = parts(kind, row.key)
     val body = fields(kind, row.body)

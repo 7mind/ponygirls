@@ -156,7 +156,7 @@ object IdentityCases extends munit.Assertions {
           if(line.startsWith("claim order mode=")) listening.complete(port.get).void.unsafeRunSync()
         }
       }))
-      module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+      module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
         make[logstage.IzLogger].fromValue(logger)
         make[ModelsTiming].fromValue(timing)
         make[Worker.FailureBackoff].fromValue(ModelFixtures.failureBackoff)

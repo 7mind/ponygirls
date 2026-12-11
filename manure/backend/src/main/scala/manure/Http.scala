@@ -591,10 +591,13 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
         case Right((start,end)) =>
           held.open(artifacts.openContent(id,path,grant,password,identity)) { opened =>
             val (_,file) = opened.value
+            val blockBytes = file match
+              case sized: PayloadExecution.ReadBlock => sized.readBlockBytes.toLong
+              case _ => 65536L
             val read = Stream.unfoldChunkEval(start) { offset =>
               if offset >= end then IO.pure(None)
               else IO.blocking {
-                val bytes = file.read(offset,math.min(65536L,end-offset).toInt)
+                val bytes = file.read(offset,math.min(blockBytes,end-offset).toInt)
                 Require(bytes.nonEmpty, "unavailable")
                 Some((fs2.Chunk.array(bytes),offset+bytes.length))
               }
@@ -1068,7 +1071,11 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
         val plane = accountPath(req) && !ctx.content
         val action = IO.defer(ctx.contentId match
           case Some(id) => contentNavigation(req,ctx,id)
-          case None => if accountPath(req) then account(req,ctx) else if modelsPath(req) then modelsRequest(req,ctx) else api(req,ctx))
+          case None =>
+            if accountPath(req) then account(req,ctx)
+            else if modelsPath(req) then
+              if models.available then modelsRequest(req,ctx) else IO.raiseError(DomainError("not-found"))
+            else api(req,ctx))
         action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable")))
           .handleError(e => if plane then accountFailure(e) else failure(new UUID(0L,0L),e))
           .map(response => secure(if plane then planeAnswer(response) else response,ctx.content))

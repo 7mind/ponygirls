@@ -12,7 +12,7 @@ private[clickhouse] enum Ingested {
   /** The request may become the next revision of its source: the owner's target, the source as the head holds it (none
     * for a source's first revision), its head revision where that was asked for, the head's description for the
     * archive index, and the source's unfinished jobs, where they were asked for. */
-  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], jobs: Vector[StoredJob])
+  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], jobs: Vector[StoredJob], indexing: Ingest.Indexing)
 }
 
 /** An ingest's reads and its one block (the design's 2.4, "Ingest and revisions"; `SessionArchive.ingest`).
@@ -46,8 +46,8 @@ private[clickhouse] enum Ingested {
   * that is there. Its answers decide nothing: the unit decides again at its own head. A head that moved in between is
   * no longer the request's expected revision, so the unit then refuses `conflict` (or answers the receipt that a
   * racing repeat of the request left), and what was staged stays unnamed; the design's "stages again" has no case
-  * here. An upload attempt of the source (`upload-busy`) and an owner's indexing choice are not read: this storage has
-  * neither yet (slices A6 and A5), and every owner's indexing is the configuration's default. */
+  * here. Both admission and commit read the owner's indexing preference. Upload attempts (`upload-busy`) are
+  * not built here (slice A6). */
 private[clickhouse] object Ingest {
   import ChronicleKinds.*
   import Ingested.*
@@ -60,7 +60,7 @@ private[clickhouse] object Ingest {
   /** The most unfinished jobs of one source that a head switch ends in its unit: one for each revision and profile that
     * a claim still holds or that waits, which is a few. */
   val UnfinishedJobs = 1000
-  /** Every owner's indexing until an owner can choose (slice A5): on or off as the configuration says, in epoch 0. */
+  /** The owner's effective choice and its epoch in the unit. */
   final case class Indexing(allowed: Boolean, epoch: Long)
 
   /** What `request` (with the digest `digest` of its payload; `snapshot` as it is stored) meets at the unit's head, as
@@ -68,13 +68,13 @@ private[clickhouse] object Ingest {
     * then read in the same statement as the owner's; without one, or when the key names another source, they are a
     * second statement. `revision`: whether the head revision's row is read, which the staging needs and the unit does
     * not. `jobs`: whether the source's unfinished jobs are read. */
-  def read(view: ReadView, catalog: IndexProfileCatalog, indexing: Indexing, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
+  def read(view: ReadView, catalog: IndexProfileCatalog, policy: ponygirls.auth.IndexingPolicy, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
     hint: Option[UUID], revision: Boolean, jobs: Boolean): Ingested = {
     def about(source: UUID): (Vector[(String, String)], Vector[KeyRange]) = (Vector(Src.name -> Src.key(source), Receipt.name -> ReceiptRow.key(source, request.requestId),
       SrcBy.name -> SrcBy.key(owner, source)) ++ Option.when(revision && request.expectedRevision >= 1)(Rev.name -> RevRow.key(source, request.expectedRevision)),
       if (jobs) Vector(JobSrc.page(source)(None, JobPage)) else Vector.empty)
     val asked = hint.map(about)
-    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key)) ++ asked.fold(Vector.empty)(_._1),
+    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner)) ++ asked.fold(Vector.empty)(_._1),
       asked.fold(Vector.empty)(_._2))
     /** The store's own bound of a request the port admits: the row of its revision, at its longest. */
     def kept(): Unit = {
@@ -85,6 +85,7 @@ private[clickhouse] object Ingest {
     Check(found.rows(0).map(UserRow.value).exists(_.enabled), "unauthorized", "owner disabled")
     /** The owner's target, admitted as `Database.ingestTarget` admits it: a profile this deployment does not execute
       * refuses the ingest while the owner's indexing is on. */
+    val indexing = OwnerAccess.indexing(found.rows(3), policy)
     def target: OwnerTarget = {
       val target = found.rows(1).map(TargetRow.value(_)._2).getOrElse(throw DomainError("internal", "missing owner target profile"))
       if (!catalog.knownProfiles(target.profile) && indexing.allowed) catalog.resolve(target.profile)
@@ -95,22 +96,25 @@ private[clickhouse] object Ingest {
         val admitted = target
         Check(request.expectedRevision == 0, "conflict", "expected revision mismatch; current=0")
         kept()
-        Admitted(admitted, None, None, None, Vector.empty)
+        Admitted(admitted, None, None, None, Vector.empty, indexing)
       case Some(source) =>
-        val (rows, ranges) = if (hint.contains(source)) (found.rows.drop(3), found.ranges) else { val (keys, pages) = about(source); val again = Reads.all(view, keys, pages); (again.rows, again.ranges) }
+        val (rows, ranges) = if (hint.contains(source)) (found.rows.drop(4), found.ranges) else { val (keys, pages) = about(source); val again = Reads.all(view, keys, pages); (again.rows, again.ranges) }
         rows(1).map(ReceiptRow.value) match {
           case Some((bound, receipt)) =>
             Check(bound == digest, "conflict", "request ID bound to different payload")
             Replayed(receipt)
           case None =>
             val admitted = target
-            val stored = rows(0).map(SrcRow.value).getOrElse(throw DomainError("internal", "the row of a named source is missing"))
+            val stored = rows(0).map(SrcRow.value).getOrElse {
+              Check(view.get(Tombstone.name, Tombstone.key(source)).isEmpty, "gone", "source purged; use a new collector namespace to restore")
+              throw DomainError("internal", "the row of a named source is missing")
+            }
             Check(!stored.tombstone, "gone", "source purged; use a new collector namespace to restore")
             Check(stored.head == request.expectedRevision, "conflict", s"expected revision mismatch; current=${stored.head}")
             Check(stored.head < MaxRevision, "too-large", RevisionLimit)
             val head = Option.when(revision)(rows.lift(3).flatten.map(RevRow.value).getOrElse(throw DomainError("internal", "head revision of a live source is missing")))
             kept()
-            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), ranges.headOption.fold(Vector.empty)(first => unfinished(view, source, first)))
+            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), ranges.headOption.fold(Vector.empty)(first => unfinished(view, source, first)), indexing)
         }
     }
   }
@@ -128,10 +132,10 @@ private[clickhouse] object Ingest {
     * whole. `staged` is what was staged for it, for the source and the head revision that the decision must find: any
     * other source or head has refused the request before this is asked (`internal` otherwise). Returns the receipt:
     * the new one, or the one the request id was bound to meanwhile. */
-  def commit(view: WriteView, catalog: IndexProfileCatalog, indexing: Indexing, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
-    staged: StagedRevision): IngestReceipt = read(view, catalog, indexing, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false, jobs = true) match {
+  def commit(view: WriteView, catalog: IndexProfileCatalog, policy: ponygirls.auth.IndexingPolicy, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
+    staged: StagedRevision): IngestReceipt = read(view, catalog, policy, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false, jobs = true) match {
     case Replayed(receipt) => receipt
-    case Admitted(target, source, _, described, jobs) =>
+    case Admitted(target, source, _, described, jobs, indexing) =>
       Check(source.forall(_.id == staged.source) && source.map(_.head) == staged.base.map(_.revision), "internal", "an ingest's rows were staged for another head")
       staged.metadata.foreach {
         case MetadataFragments.Kept(stage) => Check(described.exists(_.metadataStage == stage), "internal", "the head's description names other fragments than the ingest kept")

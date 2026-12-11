@@ -383,6 +383,18 @@ object PostgresAdapter extends StoreAdapter {
     * configuration alone. For a case that asked for neither the account units nor an `Auth`; one that did is taken
     * back by [[restore]]. */
   private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) empty(db,config)
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = {
+    required()
+    Check(named().contains(config.jdbcUrl),"test",foreignDatabase)
+    val catalog=IndexProfileCatalog.current(config)
+    Fixtures.ownSchema(config,catalog) { (schema,_) =>
+      // Do not fall back to public: the runner's database may already have another case's Chronicle tables there.
+      val isolated=config.copy(jdbcUrl=s"${config.jdbcUrl}?currentSchema=$schema")
+      scala.util.Using.resource(Fixtures.database(isolated,catalog)) { db =>
+        run(new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,None),_ => ()),new PostgresEpochs(db))
+      }
+    }
+  }
   def store(config: Config)(run: ContractStore => Unit): Unit = database(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = ActivitySchema.seeded(seed)(run)
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = HintSchema.seeded(seed)((provided,_) => run(provided))
@@ -400,6 +412,7 @@ object PostgresAdapter extends StoreAdapter {
   * a stated form, whichever form a start registers a space in. The Activity and the hint fixtures are the adapter's:
   * they hold no vector. */
 final class PostgresFormAdapter(stated: SpaceForm) extends StoreAdapter {
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = PostgresAdapter.unstarted(config)(run)
   override def form(config: Config): SpaceForm = stated
   def store(config: Config)(run: ContractStore => Unit): Unit = PostgresAdapter.database(config,stated)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = PostgresAdapter.activity(seed)(run)
@@ -936,7 +949,9 @@ private object HintSchema {
       seed.shared.foreach { case (reader,owner) => setSharing(reader,owner,true) }
       seed.reports.foreach(r => putReport(r.owner,r.collector))
       val provided=new HintFixture {
-        val index: ExpressionHintIndex = new PostgresExpressionHintIndex(db,new PostgresArchive(db,scoped),Clock.fixed(now,ZoneOffset.UTC))
+        private val archive=new PostgresArchive(db,scoped)
+        val index: ExpressionHintIndex = new PostgresExpressionHintIndex(db,archive,Clock.fixed(now,ZoneOffset.UTC))
+        def ingest(owner: String,request: IngestRequest): IngestReceipt = archive.ingest(owner,request)
         def sharing(reader: String,owner: String,enabled: Boolean): Unit = setSharing(reader,owner,enabled)
         def enabled(user: String,value: Boolean): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_users SET enabled=? WHERE id=?",value,user); () })
         def purge(id: UUID): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",id); () })

@@ -88,7 +88,9 @@ private[haystack] object MainFixtures {
   }
   def start(dir: Path, options: Vector[String], arguments: String*): Child = start(dir, options, Map.empty, arguments*)
   /** With `environment` added to the child's own. */
-  def start(dir: Path, options: Vector[String], environment: Map[String, String], arguments: String*): Child = {
+  def start(dir: Path, options: Vector[String], environment: Map[String, String], arguments: String*): Child =
+    startWithMain(dir, options, environment, "haystack.Main", arguments*)
+  private[haystack] def startWithMain(dir: Path, options: Vector[String], environment: Map[String, String], main: String, arguments: String*): Child = {
     val number = children.incrementAndGet()
     val (err, out) = (dir.resolve(s"child$number.err"), dir.resolve(s"child$number.out"))
     val launcher = Path.of(System.getProperty("java.home"), "bin", "java").toString
@@ -96,7 +98,7 @@ private[haystack] object MainFixtures {
       case loader: java.net.URLClassLoader => loader.getURLs.map(url => Path.of(url.toURI).toString).mkString(java.io.File.pathSeparator)
       case other => throw new AssertionError("the child needs the URL class loader of sbt's forked test JVM, got " + other)
     }
-    val builder = childEnvironment(new ProcessBuilder((Vector(launcher) ++ options ++ Vector("-cp", classpath, "haystack.Main") ++ arguments)*))
+    val builder = childEnvironment(new ProcessBuilder((Vector(launcher) ++ options ++ Vector("-cp", classpath, main) ++ arguments)*))
     environment.foreach((name, value) => builder.environment().put(name, value))
     val process = builder.redirectInput(ProcessBuilder.Redirect.from(new java.io.File("/dev/null"))).redirectError(err.toFile).redirectOutput(out.toFile).start()
     new Child(process, err, out)

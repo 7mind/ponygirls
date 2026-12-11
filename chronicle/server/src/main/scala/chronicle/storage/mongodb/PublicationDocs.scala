@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import baboon.runtime.shared.BaboonJsonCodec
 import chronicle.{DomainError, GenerationRows, ProblemRows, StagedGeneration, StagedPhase, StorageFailure, Wire}
-import com.mongodb.client.model.Filters
+import com.mongodb.client.model.{Aggregates, Filters}
 import java.util.UUID
 import org.bson.{BsonArray, BsonDocument, BsonInt32, BsonInt64, BsonValue}
 import org.bson.conversions.Bson
@@ -100,12 +100,13 @@ private[mongodb] final case class StoredStaging(job: UUID, run: UUID, generation
   * passage open at the parent's cut spans. */
 private[mongodb] object StagedDocs {
   val collection: Collection = Collection("ch_staged", Vector.empty)
+  private val Source = "source"
   /** The most staged generations of one job that a start reads: a job has one for each of its runs that staged and
     * neither switched nor was deleted, which is one or two. */
   val OfJob = 64
   def key(job: UUID, run: UUID): String = Keys.of(Keys.id(job), Keys.id(run))
   def document(staging: StoredStaging): BsonDocument = Doc("_id" -> Doc.text(key(staging.job, staging.run)), "generation" -> Doc.text(staging.generation.toString),
-    "source" -> Doc.text(staging.source.toString), "lineage" -> Doc.text(staging.lineage.toString), "parent" -> Doc.optional(staging.parent)(parent => Doc.text(parent.toString)),
+    Source -> Doc.text(staging.source.toString), "lineage" -> Doc.text(staging.lineage.toString), "parent" -> Doc.optional(staging.parent)(parent => Doc.text(parent.toString)),
     "horizon" -> Doc.int(staging.horizon), "phase" -> Doc.text(staging.phase.toString), "step" -> Doc.int(staging.step),
     "counts" -> Doc.optional(staging.counts)(counts => Doc.array(List(counts.steps, counts.passages, counts.pieces).map(Doc.int))), "invalid" -> Doc.flag(staging.invalid),
     "last" -> Doc("passage" -> Doc.long(staging.last.passage), "spanMajor" -> Doc.int(staging.last.spanMajor), "span" -> Doc.long(staging.last.span), "piece" -> Doc.long(staging.last.piece)),
@@ -124,7 +125,7 @@ private[mongodb] object StagedDocs {
       case _ => broken(collection, "counts")
     }
     val last = stored.nested("last")
-    StoredStaging(key(0), key(1), id(collection, stored, "generation"), id(collection, stored, "source"), id(collection, stored, "lineage"), idOption(collection, stored, "parent"),
+    StoredStaging(key(0), key(1), id(collection, stored, "generation"), id(collection, stored, Source), id(collection, stored, "lineage"), idOption(collection, stored, "parent"),
       stored.int("horizon"), StagedPhase.values.find(_.toString == stored.text("phase")).getOrElse(broken(collection, "phase")), stored.int("step"), counts, stored.flag("invalid"),
       Last(last.long("passage"), last.int("spanMajor"), last.long("span"), last.long("piece")), documents(collection, stored, "open").map(open => id(collection, open, "id") -> open.int("ordinal")),
       longs(collection, stored, "rewritten"), stored.flag("rows"), stored.flag("described"), stored.flag("abandoned"), stored.long("rev"))
@@ -133,10 +134,14 @@ private[mongodb] object StagedDocs {
   def get(unit: ReadUnit, job: UUID, run: UUID): Option[StoredStaging] = collection.in(unit).get(key(job, run)).map(staging)
   /** The staged generations of a job, in the unit's state: at most one more than [[OfJob]]. */
   def ofJob(unit: ReadUnit, job: UUID): Vector[StoredStaging] = collection.in(unit).all(Query(Keys.under(Keys.id(job))).sorted(ContentRows.ascending).limited(OfJob + 1)).map(staging)
-  /** The staged generations of the store whose keys follow `beyond` (None: from the first), at most `limit`, in the
-    * order of their keys. */
-  def page(unit: ReadUnit, beyond: Option[String], limit: Int): Vector[StoredStaging] =
-    collection.in(unit).all(Query(beyond.fold[Bson](new BsonDocument())(Filters.gt("_id", _))).sorted(ContentRows.ascending).limited(limit)).map(staging)
+  /** Staged generations eligible for sweep, in key order. Leave purged cursors to `deletePurged`; filter them
+    * before limiting the page so a run of purged keys does not end the sweep early. */
+  def sweepPage(unit: ReadUnit, beyond: Option[String], limit: Int): Vector[StoredStaging] = {
+    val after = beyond.fold[Bson](new BsonDocument())(Filters.gt("_id", _))
+    val pipeline = Vector(Aggregates.`match`(after), Aggregates.sort(ContentRows.ascending)) ++
+      PurgedSources.excludingMarked(Source) :+ Aggregates.limit(limit)
+    collection.in(unit).aggregate(pipeline, None).map(staging)
+  }
   /** A staged generation that the unit creates. The unit has read that its key names none, or has deleted the one
     * it named. */
   def insert(unit: WriteUnit, staging: StoredStaging): Unit = collection.in(unit).insert(document(staging))
@@ -201,7 +206,7 @@ private[mongodb] object GenerationDocs {
   private val Version = "version"
   private val LineageOf = "lineage"
   val Lineage: Index = Index("lineage", Doc(LineageOf -> Doc.int(1), Version -> Doc.int(1)), unique = false)
-  val collection: Collection = Collection("ch_generations", Vector(Lineage))
+  val collection: Collection = Collection("ch_generations", Vector(Lineage, Index("source", Doc("source" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)))
   private def runs(of: Vector[Run]): BsonValue = Doc.array(of.map(run => Doc("g" -> Doc.text(run.origin.toString), "loMajor" -> Doc.int(run.lo._1), "lo" -> Doc.long(run.lo._2),
     "hiMajor" -> Doc.int(run.hi._1), "hi" -> Doc.long(run.hi._2))))
   private def held(of: Held): BsonValue = Doc(Points.kinds.map(kind => kind.sql -> runs(of.of(kind)))*)
@@ -293,6 +298,10 @@ private[mongodb] object Leftover {
   final case class Lineage(source: UUID, lineage: UUID, next: Int) extends Leftover {
     def key: String = Leftovers.key(source, Leftovers.LineageKind, lineage)
   }
+  /** A generation retired by an explicit rebuild; its view stays retired after its payload is gone. */
+  final case class Rebuilt(source: UUID, generation: UUID) extends Leftover {
+    def key: String = Leftovers.key(source, Leftovers.RebuiltKind, generation)
+  }
   /** The search entries of the pieces of `origin` at the ordinals from `lo` to below `hi`, which a version put
     * pieces of its own in the place of. `first`: the ordinal that the range began at, which names the entry. */
   final case class Range(source: UUID, origin: UUID, first: Long, lo: Long, hi: Long) extends Leftover {
@@ -302,6 +311,7 @@ private[mongodb] object Leftover {
 private[mongodb] object Leftovers {
   val collection: Collection = Collection("ch_leftovers", Vector.empty)
   val StagedKind = "staged"
+  val RebuiltKind = "rebuilt"
   val LineageKind = "lineage"
   val RangeKind = "range"
   def key(source: UUID, kind: String, id: UUID): String = Keys.of(Keys.id(source), Keys.text(kind), Keys.id(id))
@@ -309,6 +319,7 @@ private[mongodb] object Leftovers {
   def document(entry: Leftover): BsonDocument = {
     val (kind, id, lo, hi, next) = entry match {
       case Leftover.Staged(_, generation) => (StagedKind, generation, None, None, 0)
+      case Leftover.Rebuilt(_, generation) => (RebuiltKind, generation, None, None, 0)
       case Leftover.Lineage(_, lineage, next) => (LineageKind, lineage, None, None, next)
       case Leftover.Range(_, origin, _, lo, hi) => (RangeKind, origin, Some(lo), Some(hi), 0)
     }
@@ -323,6 +334,7 @@ private[mongodb] object Leftovers {
     val (source, named, next) = (ContentRows.uuid(collection, "_id", parts(0)), id(collection, stored, "id"), stored.int("next"))
     val found = (stored.text("kind"), stored.longOption("lo"), stored.longOption("hi"), parts.length) match {
       case (StagedKind, None, None, 3) => Leftover.Staged(source, named)
+      case (RebuiltKind, None, None, 3) => Leftover.Rebuilt(source, named)
       case (LineageKind, None, None, 3) => Leftover.Lineage(source, named, next)
       case (RangeKind, Some(lo), Some(hi), 4) => Leftover.Range(source, named, ContentRows.long(collection, parts(3)), lo, hi)
       case _ => broken(collection, "kind")

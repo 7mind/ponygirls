@@ -30,11 +30,11 @@ class CursorWebSocketTest extends munit.FunSuite {
     val config=Fixtures.config()
     EmberClientBuilder.default[IO].build.use { client =>
       val module=new ModuleDef {
-        include(_root_.chronicle.plugins.ChroniclePlugin)
+        include(PostgresTestGraph.module)
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[org.http4s.client.Client[IO]].fromValue(client)
       }
-      ChronicleInjector().produceGet[RuntimeServices](module).use { services =>
+      PostgresTestGraph.produce[PostgresTestServices](module).use { services =>
         IO.blocking {
           services.database.initialize()
           services.database.transaction { c =>

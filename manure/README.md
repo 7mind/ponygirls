@@ -25,7 +25,9 @@ summary, not a second contract. Where they disagree, `CONTRACT.md` wins.
 - Upload a **file** or a **directory** (regular files plus **empty
   directories**, preserved in the manifest and recreated on fetch;
   symlinks rejected). **Chunked** (server-dictated, default 1 MiB),
-  resumable, atomically published: readers never see partial artifacts.
+  resumable, atomically published: readers never see partial artifacts. On MongoDB and ClickHouse, an upload resumed
+  with a different chunk size may be refused part-way when the next receipt would exceed the store's limit. If the
+  server reports `restart-upload-required`, delete that artifact and start the upload again with the current settings.
 - Dirs with `index.html` (preferred) or `index.htm` serve as static
   sites unchanged; without an index, browse immediate files/subdirectories
   (including empty directories), with a local Markdown preview of `README.md`.
@@ -709,6 +711,68 @@ AGENTS.md section of `nix/hm/manure/context.md`, the skill
 (`nix/hm/manure/listing.txt`, through `smind.hm.dev.llm.pi.mcpServerOverrides`,
 where the composition has that option, which `nix/hm/pi.nix` declares). Other tunables mirror the
 §3.1 closed set — nothing outside it without amendment.
+
+**Storage:** `storage` defaults to `postgresql`. For `clickhouse`, `mongodb` or `memory`, supply a server JSON
+with that choice and its [storage section](backend/README.md#storage-selection). The NixOS and Home Manager
+modules still generate PostgreSQL configurations; use an operator-supplied JSON to run a different adapter.
+`files` defaults to `filesystem`: use a disposable payload root with memory and back up a durable metadata store
+and its payload root together. `"storage": "memory", "files": "store"` needs neither a database nor a payload
+root; all state is volatile. PostgreSQL, ClickHouse and MongoDB also support `files: store` (the database backup
+then includes the bytes; on MongoDB back up the metadata and payload databases together). Changing either
+setting alone does not move data. See the
+[startup and configuration rules](backend/README.md#storage-selection).
+
+#### ClickHouse collection
+
+With `files: filesystem`, a pass runs ten minutes after startup or the previous pass. Look for `manure collection`
+on standard error; shutdown drains any running pass. `manure-server collect-store CONFIG.json` runs one pass
+on a current store with a verified filesystem root and refuses if `serve` or `migrate-store` holds that root.
+Use the serving schedule instead of running the command beside that server. The managed provider's tenant user
+lacks the required grants; the schedule and the command name the missing grants and deleted data remains.
+
+With `files: store`, the same schedule collects the control and index rows and also unnamed payload bytes
+older than seven days. The pass is guarded by the payload writer lease; the next holder settles unfinished
+deletes before serving. `collect-store` is offline for this placement: it refuses an active lease and requires
+a current laid-out store. Stop old binaries before upgrading: the first new store-backed start raises the
+layout and older builds then refuse it. See the [backend collection rules](backend/README.md#clickhouse-collection)
+for required grants, restart steps and the limits of protection against a clock jump or late receipt.
+
+#### Store cut-over
+
+1. Upgrade and start PostgreSQL with the transfer build once. Stop every Manure process and maintenance job that
+   could use either store or the payload root. Take a consistent PostgreSQL backup **before retirement** and back
+   up the same payload root, including staged uploads, plus any offline import control directory and relevant
+   credential configuration. Protect the backups as secrets. The PostgreSQL role running transfer must be able to
+   install triggers on every table; use an authorized migration role if an offline receipt table has another owner.
+2. In a separate config file keep the PostgreSQL `database` section and name a dedicated, empty ClickHouse or
+   MongoDB database in the matching target section. Set `storage` to that target. Keep the same payload directory,
+   credentials, and enforced root binding and authority settings, with `files: filesystem`.
+3. Run `manure-server migrate-store CONFIG.json`, then use that config to serve after
+   `MANURE_STORE_MIGRATION_COMPLETE`. Until success, do not start either server. The first target start rebuilds
+   search; it does not recopy payloads. Normal expiry and upload-idle rules still apply.
+
+Before retirement the source is unchanged. If a target was reserved but the source is subsequently used, discard
+that incomplete target before restarting the transfer. If a MongoDB reservation rolls back before retirement,
+rerun with the original configuration while the source is still active. After retirement, keep the reserved database
+and rerun with the same configuration to resume from the committed cursor; an empty replacement target is refused.
+After the root hand-over the same command can reverify and complete an unfinished target; do not delete the root
+marker or start PostgreSQL to make a failed verification pass. If completion cannot
+be recovered, stop both stores and restore the **matching pre-transfer** PostgreSQL and filesystem/control backups,
+including the root-owning directory's identity and pre-transfer marker state. Do not serve the old target after
+rollback. Any writes made on the target after cut-over are not in those backups; separately retain the target and
+matching payload state if they must be recovered. See the [transfer inventory and limits](backend/README.md#transfer-a-filesystem-deployment-from-postgresql).
+
+For a **store-backed** PostgreSQL deployment, use `files: store` and `storage: clickhouse` or `storage: mongodb`
+instead, with no filesystem settings. The PostgreSQL backup includes the payload tables; there is no root to move or back up for
+this placement. Still stop both deployments and let PostgreSQL recover any Publishing artifacts before taking
+that backup. Use the same target and admission settings on resume. Before reservation the target is still an
+ordinary empty database: do not start a service on it before rerunning, or the rerun will refuse it as occupied.
+From reservation, the target refuses `serve` and `migrate` until completion. It refuses `collect-store` even
+thereafter. If read-back reports `verification-failed`, keep both stores stopped and retain the retired source
+and quarantined target, including ClickHouse staging tables or both MongoDB databases, for diagnosis. Rerunning will not replace bad bytes. If the target cannot be repaired and reverified, restore the
+pre-retirement PostgreSQL backup; never remove its guards in place or serve the failed target. See
+store-backed transfer limits for [ClickHouse](backend/README.md#transfer-store-backed-payloads-from-postgresql-to-clickhouse)
+and [MongoDB](backend/README.md#transfer-store-backed-payloads-from-postgresql-to-mongodb).
 
 **Asset layout (release-critical):** UI sources live at `manure/web/{dashboard,unlock}/`
 and the viewer at `manure/web/viewer/`; the package copies them into

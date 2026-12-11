@@ -308,23 +308,23 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     val reader = claimed.reader(MessageFetch(Long.MaxValue, large))
     def every(source: ProblemPassages.SourceMessages): List[Vector[Message]] = Iterator.unfold(0)(from => Option.when(from < source.count) { val read = source.read(from); (read, from + read.size) }).toList
     val first = sent(wire) { assertEquals(reader.read(0).map(_.id), (0 until StoredMessages.sizeBatch).map(index => s"m$index").toVector); () }
-    assertEquals(first, List("opening read", "statement: costs", ClickHouseFixture.Floor, "statement: values", ClickHouseFixture.Floor), "the sizes of a batch, then its values, in one unit")
+    assertEquals(first, List("opening read", "key of ch.src", "statement: costs", ClickHouseFixture.Floor, "statement: values", ClickHouseFixture.Floor), "the sizes of a batch, then its values, in one unit")
     val reads = every(claimed.reader(MessageFetch(Long.MaxValue, large)))
     assertEquals((reads.map(_.size), reads.flatten, admitted), (List(64, 64, 64, 1), store(storage).headSnapshot("a", id).messages, 0))
-    assertEquals(sent(wire) { reader.read(10); () }, List("opening read", "statement: values", ClickHouseFixture.Floor), "a position whose size is known is read without its sizes")
+    assertEquals(sent(wire) { reader.read(10); () }, List("opening read", "key of ch.src", "statement: values", ClickHouseFixture.Floor), "a position whose size is known is read without its sizes")
     // A message's size is its stored cost less the row around it; one whose decode exceeds the budget is refused first.
     val sizes = store(storage).headSnapshot("a", id).messages.map(message => ReadBudget.bytes(Wire.encode(Message.codecJson, message)))
     val budget = sizes.take(StoredMessages.sizeBatch).max * IndexingBudget.messageDecodeFactor
     assertEquals(claimed.reader(MessageFetch(budget, large)).read(0).size, StoredMessages.sizeBatch)
     val refusal = sent(wire)(assertEquals(intercept[DomainError](claimed.reader(MessageFetch(budget - 1, large)).read(0)).code, IndexingBudget.exceededCode))
-    assertEquals(refusal, List("opening read", "statement: costs", ClickHouseFixture.Floor), "no value of the refused batch is fetched")
+    assertEquals(refusal, List("opening read", "key of ch.src", "statement: costs", ClickHouseFixture.Floor), "no value of the refused batch is fetched")
     assertEquals(intercept[DomainError](reader.read(count)).code, "internal")
     // A large message between small ones: the run before it ends at it, and it is read alone, admitted.
     val body = "z" * (SnapshotAdmission.largeBodyBytes + 1)
     val wideId = storage.ingest("a", request(List("before", body, "after"))).sessionId
     val wideReads = every(storage.claimedMessages("a", revisionOf(storage, wideId, 1)).reader(MessageFetch(Long.MaxValue, large)))
     assertEquals((wideReads.map(_.map(_.id)), wideReads(1).head.text.length, admitted), (List(Vector("m0"), Vector("m1"), Vector("m2")), body.length, 1))
-    // The source's purge deletes the revision's segments (slice A5): a claim then reads fewer messages than it asks for.
+    // Missing segments in a snapshot also make the fetch stale, even if it already knows their sizes.
     storage.writing(view => view.range(SegRow.kind.page(id, stored.epoch)(None, 100)).foreach(row => view.delete(row.kind, row.key)))
     List(0, 70).foreach(from => assertEquals(code(claimed.reader(MessageFetch(Long.MaxValue, large)).read(from)), ("stale-claim", "indexing claim is no longer current")))
     assertEquals(code(reader.read(11)), ("stale-claim", "indexing claim is no longer current"), "also where the sizes were read before the purge")

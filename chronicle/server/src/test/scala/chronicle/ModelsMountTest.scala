@@ -419,12 +419,12 @@ final class ModelsMountTest extends munit.FunSuite {
     val logger=logstage.IzLogger(Log.Level.Info,List(new izumi.logstage.api.logger.LogSink {
       def flush(entry: Log.Entry): Unit = { lines.add(entry.message.template.parts.zipAll(entry.message.args.map(arg => String.valueOf(arg.value)),"","").map(_+_).mkString); () }
     }))
-    val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+    val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
       make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config,db))
       make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
       make[logstage.IzLogger].fromValue(logger)
     }).overriddenBy(overrides)
-    ChronicleInjector().produceGet[A](module).use(use).unsafeRunSync()
+    PostgresTestGraph.produce[A](module).use(use).unsafeRunSync()
   }
   test("a process whose archive's start has not succeeded has no Models view to hold: `serve` is refused in its stage `models` before it listens, and nothing is written") { PostgresAdapter.database(Fixtures.config().copy(listenPort=0)) { store =>
     val lines=new ConcurrentLinkedQueue[String]()

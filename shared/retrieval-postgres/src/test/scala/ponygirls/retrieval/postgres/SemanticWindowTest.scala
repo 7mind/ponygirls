@@ -4,6 +4,7 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.*
 
 class MemorySemanticWindowTest extends SemanticWindowTest with OnMemory {
+  protected def chunksPerCandidate: Int = 4
   // The in-memory index ranks through the port only.
   protected def ranking(f: IndexFixture,vector: List[Double]): Option[List[String]] = None
 }
@@ -12,6 +13,7 @@ class MemorySemanticWindowTest extends SemanticWindowTest with OnMemory {
   * has its own dimension count: an HNSW index is partial per dimension count and shared by every namespace of the
   * database. */
 class PostgresSemanticWindowTest extends SemanticWindowTest with OnPostgres {
+  protected def chunksPerCandidate: Int = PostgresCandidatePolicy.annChunksPerCandidate
   import ControlledFixtures.*
   /** Oracle: every published source by its best chunk's cosine distance. */
   private def exactRanking(namespace: String,vector: List[Double]): List[String] = PostgresBackend.tx { c =>

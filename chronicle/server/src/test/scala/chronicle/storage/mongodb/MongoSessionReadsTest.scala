@@ -172,7 +172,7 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
       val whole = sent(fixture) { read(taken.budget); () }
       (whole, sent(fixture)(assertEquals(refused(read(limited(taken.taken.sum - 1)))._1, "read-budget")))
     }
-    val frame = Vector("ch_sources query", "ch_users query")
+    val frame = Vector("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query")
     val last = Vector("ch_epochs query", "ch_epochs query")
     def numbers(statements: Vector[Sent], what: String): Unit = assert(statements.map(_.bytes).sum < 4096, s"$what: ${statements.mkString(", ")}")
     // A page of messages: the extent of the revision and the numbers of its positions; then the heads' rests and the pieces.
@@ -186,12 +186,12 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     assertEquals(refusedDescription.map(_.named), frame ++ Vector("ch_revisions query"), "no envelope of a refused description is fetched")
     numbers(refusedDescription, "the statements before a description's charge")
     assertEquals(description.map(_.named), refusedDescription.map(_.named) ++ Vector("ch_revisions query") ++ last)
-    assert(description(3).bytes > megabytes && description.patch(3, Nil, 1).map(_.bytes).sum < 4096, description.toString)
-    // A status page: the count and the costs of the page's jobs; then the jobs.
+    assert(description(4).bytes > megabytes && description.patch(4, Nil, 1).map(_.bytes).sum < 4096, description.toString)
+    // A status page: the pending purges, count and the costs of the page's jobs; then the jobs.
     val (status, refusedStatus) = charged(storage.statuses("a", 0, 100, _))
-    assertEquals(refusedStatus.map(_.named), Vector("ch_users query", "ch_jobs aggregate", "ch_jobs query"), "no job of a refused page is fetched")
+    assertEquals(refusedStatus.map(_.named), Vector("ch_users query", "ch_members query", "ponygirls_indexing_preferences query", "ch_purged_sources query", "ch_jobs aggregate", "ch_jobs query"), "no job of a refused page is fetched")
     assertEquals(status.map(_.named), refusedStatus.map(_.named) ++ Vector("ch_jobs query") ++ last)
-    assert(refusedStatus.last.bytes < status(3).bytes, s"the costs of a page's jobs are a projection of them: $status")
+    assert(refusedStatus.last.bytes < status(refusedStatus.size).bytes, s"the costs of a page's jobs are a projection of them: $status")
     // A page, a location and a page of chunks answer nothing of the envelope, whoever asks and under any budget.
     val pinned = Some(view(1))
     List[(String, () => Any)](
@@ -208,7 +208,7 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     List[(String, () => Any)](("session", () => storage.session("a", id)), ("readSession", () => storage.readSession("a", id, None)), ("readSession, a pinned view", () => storage.readSession("a", id, pinned))).foreach { (what, read) =>
       val statements = sent(fixture) { read(); () }
       assertEquals(statements.map(_.named), frame ++ Vector("ch_revisions query") ++ last, what)
-      assert(statements(2).bytes > megabytes && statements.patch(2, Nil, 1).map(_.bytes).sum < 4096, s"$what: $statements")
+      assert(statements(3).bytes > megabytes && statements.patch(3, Nil, 1).map(_.bytes).sum < 4096, s"$what: $statements")
     }
   }}
 
@@ -387,17 +387,17 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     val reader = claimed.reader(MessageFetch(Long.MaxValue, large))
     def every(source: ProblemPassages.SourceMessages): List[Vector[Message]] = Iterator.unfold(0)(from => Option.when(from < source.count) { val read = source.read(from); (read, from + read.size) }).toList
     val first = sent(fixture) { assertEquals(reader.read(0).map(_.id), (0 until StoredMessages.sizeBatch).map(index => s"m$index").toVector); () }
-    assertEquals(first.map(_.named), Vector("ch_messages query", "ch_messages query", "ch_message_pieces query"), "the numbers of a batch, then its values, in one unit")
-    assert(first.head.bytes < first(1).bytes, "the numbers are a projection of the heads")
+    assertEquals(first.map(_.named), Vector("ch_sources query", "ch_messages query", "ch_messages query", "ch_message_pieces query"), "the numbers of a batch, then its values, in one unit")
+    assert(first(1).bytes < first(2).bytes, "the numbers are a projection of the heads")
     val reads = every(claimed.reader(MessageFetch(Long.MaxValue, large)))
     assertEquals((reads.map(_.size), reads.flatten, admitted), (List(64, 64, 64, 1), original.messages, 0))
-    assertEquals(sent(fixture) { reader.read(10); () }.map(_.named), Vector("ch_messages query", "ch_message_pieces query"), "a position whose numbers are known is read without them")
+    assertEquals(sent(fixture) { reader.read(10); () }.map(_.named), Vector("ch_sources query", "ch_messages query", "ch_message_pieces query"), "a position whose numbers are known is read without them")
     // A message's size is its stored cost less the row around it; one whose decode exceeds the budget is refused first.
     val sizes = original.messages.map(message => ReadBudget.bytes(Wire.encode(Message.codecJson, message)))
     val budget = sizes.take(StoredMessages.sizeBatch).max * IndexingBudget.messageDecodeFactor
     assertEquals(claimed.reader(MessageFetch(budget, large)).read(0).size, StoredMessages.sizeBatch)
     val refusal = sent(fixture)(assertEquals(intercept[DomainError](claimed.reader(MessageFetch(budget - 1, large)).read(0)).code, IndexingBudget.exceededCode))
-    assertEquals(refusal.map(_.named), Vector("ch_messages query"), "no value of the refused batch is fetched")
+    assertEquals(refusal.map(_.named), Vector("ch_sources query", "ch_messages query"), "no value of the refused batch is fetched")
     assertEquals(intercept[DomainError](reader.read(count)).code, "internal")
     // A large message between small ones: the run before it ends at it, and it is read alone, admitted.
     val body = "z" * (SnapshotAdmission.largeBodyBytes + 1)
@@ -412,13 +412,27 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     assertEquals(code(reader.read(11)), ("stale-claim", "indexing claim is no longer current"), "also where the numbers were read before the removal")
   }}
 
+  test("purge between sizing and large-decode admission refuses the large payload") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val body = "z" * (SnapshotAdmission.largeBodyBytes + 1)
+    val id = storage.ingest("a", request(List(body))).sessionId
+    val claim = storage.claim(storage.knownProfiles, ClaimScope.Owner("a"), 300).get
+    val admission = new LargeDecodes {
+      def apply[A](decode: => A): A = {
+        assert(storage.mutations.mutate("a")(_.purge(id)))
+        decode
+      }
+    }
+    assertEquals(code(claim.messages.reader(MessageFetch(Long.MaxValue, admission)).read(0)), ("stale-claim", "indexing claim is no longer current"))
+  }}
+
   test("a claim's reader keeps no numbers of a batch that it refused: a message whose decode is beyond the fetch's budget is refused by every read of that reader, each before a value is fetched") { MongoFixture { fixture =>
     val storage = started(fixture)
     val id = storage.ingest("a", request(List("a"))).sessionId
     val reader = Content.claimed(storage, revisionOf(storage, id, 1).extent).reader(MessageFetch(0, new LargeDecodes { def apply[A](decode: => A): A = decode }))
     (1 to 2).foreach { read =>
       val statements = sent(fixture)(assertEquals(intercept[DomainError](reader.read(0)).code, IndexingBudget.exceededCode, s"read $read"))
-      assertEquals(statements.map(_.named), Vector("ch_messages query"), s"read $read: the numbers, and no value")
+      assertEquals(statements.map(_.named), Vector("ch_sources query", "ch_messages query"), s"read $read: the numbers, and no value")
     }
   }}
 
@@ -474,17 +488,17 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     def admitted: ReadBudget = limited(1L << 40)
     val (own, stores) = (Some(5000L), Some(20000L))
     def all(names: String*): Vector[(String, Option[Long])] = names.toVector.map(_ -> own)
-    assertEquals(bounds(storage.messages("a", id, 0, 2, None, admitted)), all("ch_sources query", "ch_users query", "ch_revisions query", "ch_messages query", "ch_messages query", "ch_message_pieces query",
+    assertEquals(bounds(storage.messages("a", id, 0, 2, None, admitted)), all("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_revisions query", "ch_messages query", "ch_messages query", "ch_message_pieces query",
       "ch_epochs query", "ch_epochs query"))
-    assertEquals(bounds(storage.messages("a", id, 60, 2, Some(view(1)), admitted)), all("ch_sources query", "ch_users query", "ch_revisions query"), "a page past the last, of a view without a generation")
-    assertEquals(bounds(storage.readSession("a", id, None, admitted)), all("ch_sources query", "ch_users query", "ch_revisions query", "ch_revisions query", "ch_epochs query", "ch_epochs query"))
-    assertEquals(bounds(storage.pageChunks("a", id, 0, 100, None, admitted)), all("ch_sources query", "ch_users query", "ch_revisions query", "ch_epochs query", "ch_epochs query"))
-    assertEquals(bounds(storage.statuses("a", 0, 100, admitted)), all("ch_users query", "ch_jobs aggregate", "ch_jobs query", "ch_jobs query", "ch_epochs query", "ch_epochs query"))
+    assertEquals(bounds(storage.messages("a", id, 60, 2, Some(view(1)), admitted)), all("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_revisions query"), "a page past the last, of a view without a generation")
+    assertEquals(bounds(storage.readSession("a", id, None, admitted)), all("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_revisions query", "ch_revisions query", "ch_epochs query", "ch_epochs query"))
+    assertEquals(bounds(storage.pageChunks("a", id, 0, 100, None, admitted)), all("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_revisions query", "ch_epochs query", "ch_epochs query"))
+    assertEquals(bounds(storage.statuses("a", 0, 100, admitted)), all("ch_users query", "ch_members query", "ponygirls_indexing_preferences query", "ch_purged_sources query", "ch_jobs aggregate", "ch_jobs query", "ch_jobs query", "ch_epochs query", "ch_epochs query"))
     assertEquals(bounds(storage.statuses("unknown-user", 0, 100, admitted)), all("ch_users query", "ch_epochs query", "ch_epochs query"))
     // Find and the context of a message bound every statement so whatever their budget.
     List[ReadBudget](ReadBudget.unrestricted, admitted).foreach { budget =>
-      assertEquals(bounds(storage.searchSessionMessages("a", id, view(1), "message 7", None, 100, budget)), all("ch_sources query", "ch_users query", "ch_revisions query", "ch_message_pieces query", "ch_messages query"))
-      assertEquals(bounds(storage.readMessageContext("a", id, view(1), Span("m7", 100, 107), 4, 4, budget)), all("ch_sources query", "ch_users query", "ch_revisions query", "ch_messages query",
+      assertEquals(bounds(storage.searchSessionMessages("a", id, view(1), "message 7", None, 100, budget)), all("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_revisions query", "ch_message_pieces query", "ch_messages query"))
+      assertEquals(bounds(storage.readMessageContext("a", id, view(1), Span("m7", 100, 107), 4, 4, budget)), all("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_revisions query", "ch_messages query",
         "ch_message_pieces query", "ch_message_pieces query", "ch_message_pieces query", "ch_messages query"))
     }
     // Without a budget every statement has the store's bound; so has a read that takes none.

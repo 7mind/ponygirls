@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { JournalSource } from "@ponygirls/pi-settings";
 import { DeliveryLedger, deliveryHistory, fullToolVersion, indexMessage, itemVersion, noticeVersion, outcomeRecord, receipt, versionKey, INDEX_TYPE, OUTCOME_TYPE, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, LEGACY_TOOL_NAME, NOTICE_TYPE, TOOL_NAME, type DeliveryHistory, type IndexMessage, type JournalEntry } from "../src/delivery.ts";
-import type { InboxItem, OperatorAction, Question } from "../src/store.ts";
+import type { DecisionItem, OperatorAction, Question } from "../src/store.ts";
 
 function decision(number: number, patch: Partial<Question>): Question {
   return { kind: "question", project: "p", number, id: `Q${number}`, revision: 1, status: "pending", question: `SECRET TITLE ${number}`,
@@ -184,7 +184,7 @@ test("the ledger reads the journal once, then only what was appended, and agrees
 });
 
 test("the index lists operator actions beside questions, by kind and outcome, without their texts", () => {
-  const rows: InboxItem[] = [decision(1, { sessionId: "s" }), action(1, { sessionId: "s" }), decision(2, {}), action(2, {}),
+  const rows: DecisionItem[] = [decision(1, { sessionId: "s" }), action(1, { sessionId: "s" }), decision(2, {}), action(2, {}),
     decision(3, { status: "answered", revision: 2, answer: "SECRET ANSWER" }), action(3, { status: "done", revision: 2, note: "SECRET NOTE" }),
     action(4, { status: "dismissed", revision: 2, note: "SECRET REASON" }), decision(4, { status: "dismissed", revision: 2 }),
     action(5, { sessionId: "s", status: "done", revision: 2 })];

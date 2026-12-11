@@ -35,8 +35,8 @@ Business logic (application services, HTTP layers, workers) names the ports of t
 carry (`AccountUser`, `AccountCredential`, `AccountSession`, `AccountLogin`, `AccountToken`, `AccountIssued`,
 `IndexingPreference`, `LifecycleRecord`, `ImperativeAccounts` and its outcomes), nothing of the third. No port has a
 `java.sql` type, SQL text or a PostgreSQL name in its signature. Every port has a PostgreSQL side, a hand-written
-in-memory implementation in the main sources, a ClickHouse implementation in `shared/service-auth-clickhouse` and a
-contract suite that runs on all three ("Verification").
+in-memory implementation in the main sources, a ClickHouse implementation in `shared/service-auth-clickhouse`, a
+MongoDB implementation in `shared/service-auth-mongodb`, and a contract suite that runs on all four ("Verification").
 
 | Port | What it guarantees |
 |---|---|
@@ -183,7 +183,7 @@ instants kept as given; password-hash cost unchanged, since the derivations are 
 | `MemoryAccounts` (`private[auth]`) | `AccountRepository` | The rows under `MemoryAccountStorage` and under the module's suites |
 
 What a store of rows shares, whatever keeps the rows (`private[auth]`): the in-memory implementations above and the
-ClickHouse ones below are these over their own rows, so that the module's logic and its composition exist once.
+ClickHouse and MongoDB ones below are these over their own rows, so that the module's logic and its composition exist once.
 
 | Type | What it is |
 |---|---|
@@ -201,6 +201,11 @@ from PostgreSQL).
 | `ClickHouseAccounts` | `AccountStore`, `AccountReads` over a view of the engine that the caller supplies | For a service that commits its own rows and the accounts' in one unit: what "on a connection" is on PostgreSQL. `preference` reads one account's indexing preference in such a unit |
 | `AccountRows`, `ImperativeRows`, `PreferenceRows` (`private[clickhouse]`) | `AccountRepository`, `ImperativeUserRepository`, `IndexingPreferences` | The rows of one unit of work under `RepositoryAccountStore` |
 | `AccountKinds`, `IndexingPreferenceLayout` | | The name space of the rows in a service's `control` table; where the preference rows are and how a statement of another adapter reads them (the counterpart of `IndexingPreferenceSql.ownerKey`, `allowsAllSql`, `epochSql`) |
+
+MongoDB implementations, module [`shared/service-auth-mongodb`](../service-auth-mongodb/README.md), package `ponygirls.auth.mongodb`.
+`MongoAccountStorage` opens one unit per call; `MongoAccounts.writing` and `reading` use the caller's existing unit.
+The runtime's commit fence orders concurrent writers. `MongoAccounts.preferenceDocuments(service, policy)` supplies
+its preference document layout to `shared/retrieval-mongodb`.
 
 PostgreSQL building blocks. Only a service's PostgreSQL adapter and its wiring (`Main`, a migration, a plugin) name them;
 each takes a `java.sql.Connection` or builds SQL text.
@@ -396,13 +401,14 @@ operations.
 Manure keeps its accounts through a port of its own, inside its metadata transactions, and reconciles the declared
 directory in each of them. Until slice G3+ that port was implemented twice by hand: over the SQL objects on
 PostgreSQL, and as a test double that repeated the library's rules in memory. It is now one class over
-`AccountStore`, whatever keeps the rows, and the library gives it that one shape on the three stores:
+`AccountStore`, whatever keeps the rows, and the library gives it that one shape on the four stores:
 
 | Rows | The store of a unit the caller runs |
 |---|---|
 | the shared tables, on a connection | `SharedAccountStorage.store(connection, history, rules, effects)`: nothing is committed, rolled back or closed by it, and the schema is the caller's to bring up |
 | in memory | `MemoryAccountRows.store(history, rules, effects)` inside `MemoryAccountRows.unit` (slice L2) |
 | a unit of the ClickHouse engine | `ClickHouseAccounts.writing(view, clock, history, rules, effects)(work)` (slice S2-A) |
+| a MongoDB writing unit | `MongoAccounts.writing(view, clock, history, rules, effects)(work)` |
 
 What such a port needs of `AccountStore`. Reused as they were: `directory`, `browser`, `bearer`, `tokens`,
 `loginReplacing`, `logout`, `issue`, `revoke`, `indexing`, `imperativeOver` (L2) and `MemoryAccountRows` (L2). Added by G3+, each with a body that refuses in a view that states nothing of it, and
@@ -447,7 +453,7 @@ Chronicle build theirs on the same three pieces.
 |---|---|
 | `AccountRecord` | One stored row, opaque outside the library: a fingerprint of the declared directory (a tombstone among them), a browser session with its end, a token with its scopes and whether configuration manages it (a revoked one among them), an imperative user with its password hash, sealed TOTP secret, last step and failure counters, a pending enrollment, or an indexing preference of one service's account under its stored key. A caller sees its `kind` (`AccountRecord.Kinds`) and its `fingerprint`, the SHA-256 of an unambiguous encoding of the row's values, by which two stores are counted and compared; neither belongs in a log |
 | `AccountExport` | `records(after, limit)`: the rows in the caller's unit of work, kind after kind, in pieces. On PostgreSQL `AccountExportSql.on(connection, service)` (a building block: one statement for a piece, a range of the kind's primary key with a limit; `current(connection)` tells whether the three schemas are at this code's versions, and changes nothing); in memory `MemoryAccountStorage.exported(service)` (all rows as the last transaction left them, read at once); on ClickHouse `ClickHouseAccounts.exported(view, service)` (one range of keys for a piece) |
-| The import | `MemoryAccountStorage.imported(records)` and `ClickHouseAccounts.imported(view, records)` (`shared/service-auth-clickhouse`), both `RepositoryAccountImport` over the row stores: every row through the call the store has for a new row, so what the rows keep unique stays unique (a session by digest and by id, a token by id and by digest) and what the tables check is checked; where a store's call would replace a row (a fingerprint, an enrollment of the same name, a preference) the row is looked up first. A row is stored as given: a revoked token revoked, a counter with its failures and their time. A refusal is `AccountImportRefused` (`Duplicate`, `Invalid`), and the caller's unit of work then keeps nothing of the piece |
+| The import | `MemoryAccountStorage.imported(records)`, `ClickHouseAccounts.imported(view, records)` and `MongoAccounts.imported(view, records)`, all `RepositoryAccountImport` over the row stores: every row through the call the store has for a new row, so what the rows keep unique stays unique (a session by digest and by id, a token by id and by digest) and what the tables check is checked; where a store's call would replace a row (a fingerprint, an enrollment of the same name, a preference) the row is looked up first. A row is stored as given: a revoked token revoked, a counter with its failures and their time. A refusal is `AccountImportRefused` (`Duplicate`, `Invalid`), and the caller's unit of work then keeps nothing of the piece |
 
 What it does not do: decide whether the target is empty, order the pieces or record progress (the service's storage
 does, in the unit that takes a piece); export at one state on PostgreSQL (the caller's transaction decides: a
@@ -485,7 +491,8 @@ under a stored key of every kind and a row the tables refuse, and a refused piec
 to memory and PostgreSQL to memory here (`MemoryToMemoryAccountTransferSuite`,
 `PostgresToMemoryAccountTransferSuite`, the second with the layout check); memory to ClickHouse, ClickHouse to
 memory and ClickHouse to ClickHouse in `shared/service-auth-clickhouse`; PostgreSQL to ClickHouse needs both servers
-in one run and is held by Haystack's suites of both stores, with the same corpus and answers. Every call of the
+in one run and is held by Haystack's suites of both stores, with the same corpus and answers. Memory-to-MongoDB and
+PostgreSQL-to-MongoDB run in `shared/service-auth-mongodb`; MongoDB is an import target, not an export source. Every call of the
 sign-in path that the corpus and the answers make is in `AccountTransferSupport.Ports`, the one place to change
 when those signatures change. Its two calls that may need a password derivation (a declared sign-in, an operation
 of the imperative core) are whole operations of a storage: `Ports` opens their units of work itself and runs them
@@ -620,7 +627,7 @@ instant, no more.
 What stays, recorded: a switch published off after the second judgement is not seen by the unit, so also one
 published between the unit's commit and the route's renewal of the session (`AccountPlane.authed(renew = true)`,
 which reads the configuration again and answers `401`). The row is then committed, or the revocation applied,
-behind the refusal without the secret. The contract pins exactly that on the three stores.
+behind the refusal without the secret. The contract pins exactly that on the four stores.
 
 Which other units could judge a second time (they write after a read of the switch), and whether they do:
 
@@ -1176,25 +1183,25 @@ The same behavioral account contracts run against the in-memory implementations 
 main sources and real owned PostgreSQL; the script fails on any failure, error or skip
 and on an empty run (`scripts/junit-gate.py`). Service-specific transport, scopes,
 live-delivery and content-grant checks remain in their respective full suites.
-The same contracts run a third time on an owned ClickHouse server, in the suites of
-`shared/service-auth-clickhouse`, which take them from this module's test sources (sbt
-`test->test`): `shared/service-auth-clickhouse/scripts/test-clickhouse.sh`.
+The same contracts run on owned ClickHouse and MongoDB servers. Their adapters take the suites from this module's
+test sources (sbt `test->test`): `shared/service-auth-clickhouse/scripts/test-clickhouse.sh` and
+`shared/service-auth-mongodb/scripts/test-mongodb.sh`.
 
-| Contract | Port | In memory | On PostgreSQL | On ClickHouse |
-|---|---|---|---|---|
-| `AccountContract` | `AccountRepository` under `Accounts` | `MemoryAccounts` | `PostgresAccounts` | `AccountRows` |
-| `ImperativeAccountContract` | `ImperativeUserRepository` under the imperative core | `MemoryImperativeUsers`, `MemoryAccounts` | `PostgresImperativeUsers`, `PostgresAccounts` | `ImperativeRows`, `AccountRows` |
-| `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` |
-| `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
-| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage`; and of its own: each unit is one unit of a composition's lock and lets what the work throws pass through it, `held` answers as a reading unit and refuses a caller without the lock, `checked` runs the rule once, in the lock, before the reconciliation, and a refused one leaves the directory as it was | `SharedAccountStorage`, a connection for each unit of work; and of its own: `reads(connection)` reads what its owner's transaction wrote before it commits, ends nothing, and equals a reading unit afterwards | `ClickHouseAccountStorage`, units side by side |
+| Contract | Port | In memory | On PostgreSQL | On ClickHouse | On MongoDB |
+|---|---|---|---|---|---|
+| `AccountContract` | `AccountRepository` under `Accounts` | `MemoryAccounts` | `PostgresAccounts` | `AccountRows` | `AccountRows` |
+| `ImperativeAccountContract` | `ImperativeUserRepository` under the imperative core | `MemoryImperativeUsers`, `MemoryAccounts` | `PostgresImperativeUsers`, `PostgresAccounts` | `ImperativeRows`, `AccountRows` | `ImperativeRows`, `AccountRows` |
+| `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` | `PreferenceRows` |
+| `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` | `MongoAccountStorage` |
+| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage`; and of its own: each unit is one unit of a composition's lock and lets what the work throws pass through it, `held` answers as a reading unit and refuses a caller without the lock, `checked` runs the rule once, in the lock, before the reconciliation, and a refused one leaves the directory as it was | `SharedAccountStorage`, a connection for each unit of work; and of its own: `reads(connection)` reads what its owner's transaction wrote before it commits, ends nothing, and equals a reading unit afterwards | `ClickHouseAccountStorage`, units side by side | `MongoAccountStorage`, units side by side |
 
-The rows and the rules of a service's tokens are held on the three stores by `AccountRulesContract`, 10 cases that
+The rows and the rules of a service's tokens are held on the four stores by `AccountRulesContract`, 10 cases that
 `AccountContract` mixes in: the rows by every read; each rule under the standard value and under another (scopes, the
 form of ids, `Gated` beside `Revoked` with the directory that differs from the installed one and the older
 declaration `Gated` does not fence, the form of a bearer's secret), and the library's own rule of the revoked tokens kept (the 100 newest, a managed one
 neither counted nor removed); a session's end by the store's clock with the account logic's clock far off in both
 directions and the clock's calls counted; a managed row; the limit over both kinds. `AccountStorageContract` holds on
-the three stores that a storage built without rules runs under the standard ones and one built under a service's
+the four stores that a storage built without rules runs under the standard ones and one built under a service's
 applies them in every unit and in its `checked` installation, and that an administrator's
 disabling of an imperative account revokes its token under the standard rule and keeps and gates it under `Gated`,
 through the storage's own sessions for the core. PostgreSQL alone (`PostgresAccountSuite`): the initialiser on tables
@@ -1202,16 +1209,16 @@ as an older binary made them (the two `ALTER TABLE` once, before the index state
 the older binary's inserts and reads afterwards), the first start beside a serving unit that is held between its
 read and its write (two cases), the two insert texts, the statements of a session's resolution with and without an end, and a
 `scopes` that is no list of texts as a fault of the read. In memory alone (`MemoryAccountClockSuite`): the exact end,
-with the rows' clock moved. ClickHouse's own are in its module's README.
+with the rows' clock moved. The ClickHouse and MongoDB adapters describe their own cases in their module READMEs.
 
-The second judgement (Q299) is held on the three stores by steps of the observed store inside the unit that issues or
+The second judgement (Q299) is held on the four stores by steps of the observed store inside the unit that issues or
 revokes: the switch is published off when the unit calls the store for its write (it has read the configuration and
 has yet to take the owner's exclusion: what is published while a unit waits for its owner's lock) and when that call
 has returned; in each case the issue and the revocation are `401`, no row of the issue exists and the token of the
 revocation is listed as it was and authenticates. A further case pins what stays: published when the transaction has
 committed, the switch leaves the row, and the revocation, behind the `401`.
 
-The master switch published off when a unit begins (Q280, A) is held by `AccountPlaneContract` on the three stores, by
+The master switch published off when a unit begins (Q280, A) is held by `AccountPlaneContract` on the four stores, by
 a step of the observed store that publishes the configuration when the unit of the given number begins: a token issue
 and a revocation whose transaction begins so are `401`, and once the switch is on again the store has no row of the
 issue (the account read lists none, none counts against the limit) and the token of the revocation is listed as it was
@@ -1219,12 +1226,12 @@ and authenticates; a third case holds the table's other rows, each at the unit t
 and a recovery the one after the derivation) with the writes of imperative user rows counted, and of the sign-out only
 that its reply and the session agree.
 
-The gate of signed-in callers (Q280, B) is held by four cases of `AccountPlaneContract` on the three stores, with
+The gate of signed-in callers (Q280, B) is held by four cases of `AccountPlaneContract` on the four stores, with
 derivations held back inside the hasher (`Paced`, which also counts the derivations being made at once) and the gate's
 own counts read where a case has to know that a request waits (a state, not a time). While the proofs of two password
 changes of one session are held, a third is `503` with `Retry-After` at no derivation, two units of work (the read of
 its session, the unit that asked) and no write, and so are the four other operations that derive; before the gate the
-case failed on the three stores, a third proof having been derived beside the two (four at once). With one place and a
+case failed on the original three stores, a third proof having been derived beside the two (four at once). With one place and a
 queue of two, two changes wait while no unit of work is open, a fourth is `503`, and the freed place goes to the one
 that waited longest. With one place in each bound, a held sign-in turns a second sign-in away while a change is
 derived and answered, and a held change turns a second change away while a sign-in is served. The place is free after
@@ -1234,8 +1241,8 @@ holds the gate by itself: two bounds without a shared place, each one's queue an
 work, production's numbers. The cases of "derive … with no unit of work open" below hold, through the gate, that each
 of these operations still derives as often as its row says and never inside a unit.
 
-The share of an account (Q299, B) is held by four more cases on the three stores: one account's eighteen changes
-leave another account's change derived and answered (before the share that change was `503`, on the three stores),
+The share of an account (Q299, B) is held by four more cases on the four stores: one account's eighteen changes
+leave another account's change derived and answered (before the share that change was `503` on the original three stores),
 two of the eighteen answered `proof-rejected` and sixteen `503`; an account's second request waits for its turn with a
 place of the bound free and its third is `503` at no derivation and without being counted, and a change with the right
 password takes the share for each of its two derivations; with an account holding its place and its waiter, three
@@ -1244,7 +1251,7 @@ the order the requests came to ask for a place; an administrator's reset, flag a
 account they are about derives for its own change. `AttemptLimiterSuite` holds the share by itself, with what a failed,
 a cancelled and a refused work leave.
 
-The derivations (Q266) are held by `AccountPlaneContract`, on the three stores. PBKDF2 itself is observed
+The derivations (Q266) are held by `AccountPlaneContract`, on the four stores. PBKDF2 itself is observed
 (`Pbkdf2Probe`: a security provider registered in front of the JDK's reports each computation) against a count of the
 units of work open on the case's store: every operation that derives makes each derivation with none open, and as many
 as its row above says. The orders are forced by holding a derivation back between its computation and its deciding
@@ -1267,7 +1274,7 @@ against a name nobody has; a declared login that selects a user against one that
 derivation and two units of work, writes what its control writes and is answered `401 unauthorized`; nothing is
 counted (no lock starts) and no step is spent.
 The writes are counted by each leg: by the in-memory rows themselves, by a trigger and a sequence on
-PostgreSQL, by the row versions of `control` on ClickHouse; where a lock has to end, the runtime's clock is one the
+PostgreSQL, by the row versions of `control` on ClickHouse and by the server profiler on MongoDB; where a lock has to end, the runtime's clock is one the
 case moves; the imperative accounts of these cases are hashed by the test hasher, since their subject is the number
 of derivations. `PasswordDerivationsSuite` holds the loop by itself, and the three rules of a sign-in's questions on
 `Derived`: among them rule 2 for a refusal that changed either way. On the stores a fourth case holds the other
@@ -1276,7 +1283,7 @@ configuration in which that password is the secret of a configured token; the at
 cookie at one derivation and two units of work, as the same sign-in verified and decided under the refusal, where a
 check used although the password is now refused would sign in.
 The suites that call the logic inside a unit they hold open
-(`AccountContract`, `AccountRaceSuite`, the ClickHouse suites) derive before it (`DerivedBefore`).
+(`AccountContract`, `AccountRaceSuite`, the ClickHouse and MongoDB suites) derive before it (`DerivedBefore`).
 
 What a service adds to the contract's legs. The contract's assertion of an operation that runs alone (so many
 derivations, each with no unit of work open) and a guard for every case of a suite are test sources of this module for
@@ -1347,7 +1354,8 @@ PostgreSQL units on one connection, do not), `PostgresDeclaredRefusalSuite` (no 
 owner lock for a refused sign-in, observed by a trigger and a second connection) and two cases of
 `PostgresIndexingPreferencesSuite` (the SQL forms of eligibility and epoch; a change waiting for a reader's lock). What
 ClickHouse does in their place, where nothing waits, is in suites of its own module (`ClickHouseAccountRaceSuite`,
-`ClickHouseDeclaredRefusalSuite`, `ClickHouseAccountRowsSuite`, `ClickHouseAccountFaultSuite`). Without
+`ClickHouseDeclaredRefusalSuite`, `ClickHouseAccountRowsSuite`, `ClickHouseAccountFaultSuite`). MongoDB likewise
+asserts conflict, rollback and lost-commit behavior in its own suites rather than PostgreSQL lock waits. Without
 `ACCOUNT_TEST_JDBC` the PostgreSQL legs of the first three contracts and `AccountRaceSuite` skip, and fail under
 `ACCOUNT_REQUIRE_POSTGRES` (the runners set it); the other PostgreSQL suites fail outright.
 

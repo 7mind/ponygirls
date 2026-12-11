@@ -40,6 +40,8 @@ trait StoreLeg:
   def deployment: Resource[IO,Deployment]
   /** What this leg offers of [[LegOffer]]: a case that needs one of them runs on the legs whose answer holds it. */
   def offers: Set[LegOffer]
+  /** The configured address and account a root-migration plan must record. */
+  def expectedMigrationAddress(config: Config): (String,String) = (config.database.jdbcUrl,config.database.user)
   override def toString: String = name
 
 /** The in-memory store (`MemoryStore`), as [[BackendFixture]] builds its fixtures over it; the kinds of the root

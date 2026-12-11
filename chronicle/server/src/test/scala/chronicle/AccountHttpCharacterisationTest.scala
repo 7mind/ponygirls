@@ -120,7 +120,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     override def withZone(zone: java.time.ZoneId): java.time.Clock = this
     override def instant(): Instant = now
   }
-  private final case class Fixture(config: Config,services: RuntimeServices,recorder: Recorder,client: Client[IO],base: String,clock: TestClock) {
+  private final case class Fixture(config: Config,services: PostgresTestServices,recorder: Recorder,client: Client[IO],base: String,clock: TestClock) {
     val authority: String=java.net.URI.create(config.allowedOrigin).getRawAuthority
     /** Exactly `headers` beside the entity's length: no other `Content-Type`. */
     def send(method: Method,path: String,body: String,headers: List[(String,String)]): IO[Reply] = {
@@ -188,13 +188,13 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     clock=new TestClock(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS))
     runtimeClient <- EmberClientBuilder.default[IO].build
     services <- {
-      val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+      val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(runtimeClient)
         make[logstage.IzLogger].fromValue(logger(recorder))
         make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs,clock) }
       })
-      ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
+      PostgresTestGraph.produce[PostgresTestServices](module).toCats[IO]
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()

@@ -389,34 +389,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
   private def answers(world: World, caller: Caller, query: String): IO[Vector[(Set[Int], Long, Long)]] =
     semantic.traverse(mode => world.find(caller, query, mode).map(page => (page.hits.map(_.message.seq).toSet, page.total, page.pending)))
 
-  for (mode <- semantic; othersDirectAllowed <- Vector(true, false)) {
-    test(s"$mode, othersDirect ${if (othersDirectAllowed) "allowed" else "refused"} by the service: before the worker every caller finds nothing and pending counts only what it may see; after it, what history shows it") {
-      run(embedded(IndexingPolicy.defaults, othersDirectAllowed)(e => for {
-        _ <- SearchScenario.build(e.world, hidden = true)
-        rows = SearchScenario.table(othersDirectAllowed).collect { case row @ Row(_, _, _, _, _, _, _, Right(words)) => row -> words }
-        before <- rows.traverse((row, _) => SearchScenario.ask(e.world, row, Common, mode))
-        _ = rows.zip(before).foreach { case ((row, words), answer) =>
-          val page = answer.fold(fault => fail(s"${row.label}: refused ${fault.code.wire}"), identity)
-          assertEquals((page.hits, page.total, page.pending), (Vector.empty, 0L, words.size.toLong), row.label)
-        }
-        // Eight Chat messages, each one source; the System message is not indexed.
-        completed <- e.drain
-        _ = assertEquals(completed, 8)
-        _ <- SearchScenario.table(othersDirectAllowed).traverse_ { row =>
-          SearchScenario.ask(e.world, row, Common, mode).map { answer =>
-            row.expected match {
-              case Right(words) =>
-                val page = answer.fold(fault => fail(s"${row.label}: refused ${fault.code.wire}"), identity)
-                assertEquals(SearchScenario.words(page).toSet, words, row.label)
-                assertEquals((page.total, page.pending, page.countScope, page.rankingLimit), (words.size.toLong, 0L, CountScope.CandidateWindow,
-                  Some(CandidatePolicy.rankingLimit(mode))), row.label)
-              case Left(code) => assertEquals(answer.left.toOption.map(fault => (fault.code, fault.reason)), Some((code, None)), row.label)
-            }
-          }
-        }
-      } yield ()))
-    }
-  }
+  // The cases of semantic and hybrid search that the port states are the contract's (`SearchPortContract`), with a leg on each store.
 
   test("the worker embeds a message through the storage's index in three units of the engine that write, a claim, an acceptance and a publication, each one block, with units that only read before and between them; a poll that finds nothing due is one unit that reads and puts nothing; the message counts as pending until it is published and is found by meaning afterwards, and the endpoint received its text once") {
     run(embedded(IndexingPolicy.defaults)(e => for {

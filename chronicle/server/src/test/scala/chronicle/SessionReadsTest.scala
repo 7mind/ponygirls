@@ -86,6 +86,23 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
       ("readMessageContext",(reader,id,budget) => s.reader.readMessageContext(reader,id,view,Span("m1",0,6),8,8,budget)))
   }
 
+  on(StorePart.Content)("readSession keeps its snapshot across a reentrant ingest by read admission") { withStore { s =>
+    val first=request(List("first revision")); val id=s.archive.ingest("a",first).sessionId
+    val before=s.reader.readSession("a",id,None)
+    val second=revised(first,1)(r => r.copy(metadata=r.metadata.copy(title="new head")))
+    val writer=s.opened()
+    var ingested=false
+    val admission=ReadBudget.admitted(new ReadAdmission {
+      def consume(bytes: Long): Unit = if(!ingested) {
+        ingested=true
+        assertEquals(writer.ingest("a",second).revision,2)
+      }
+    })
+    assertEquals(s.reader.readSession("a",id,None,admission),before)
+    assert(ingested)
+    assertEquals(s.reader.readSession("a",id,None).session.revision,2)
+  }}
+
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find,StorePart.Context)("Blackbox Atomic/GoodCommunication: an id the reader may not read is answered as an id that names no session, by every read, and nothing is charged for it") { withStore { s =>
     val (id,view,_)=published(s); val missing=UUID.randomUUID()
     reads(s,"a",id,view).foreach { (name,read) =>

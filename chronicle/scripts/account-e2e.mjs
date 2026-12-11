@@ -2,7 +2,7 @@
 // executable in `serve-standby` mode (API, account plane and dashboard; no indexing workers), an owned PostgreSQL
 // database, the built dashboard, and a generated configuration with `accounts` enabled (sign-up whose approval
 // setting is omitted: the default, approval required, is what the scenario expects; invitations), one configured
-// admin and a generated TOTP key file.
+// admin and a generated TOTP key file. A second native process signs in a declared user on memory with no database settings.
 // Inputs (all required): CHRONICLE_SERVER (absolute executable), CHRONICLE_WEB_ROOT (built dashboard),
 // PONYGIRLS_TEST_DATABASE_CHRONICLE (owned database descriptor of nix/tests/with-owned-postgres.py),
 // PLAYWRIGHT_BROWSERS_PATH (pinned Chromium). Optional: ACCOUNT_E2E_EVIDENCE_DIR (absolute; step screenshots).
@@ -25,6 +25,7 @@ const ACCOUNT_KEY_BYTES = 32;
 const STARTUP_TIMEOUT_MS = 120_000;
 const STOP_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
+const REQUEST_TIMEOUT_MS = 10_000;
 // Unused model endpoints: serve-standby runs no indexing worker, so nothing is ever sent there.
 const UNUSED_MODEL_ENDPOINT = 'http://127.0.0.1:9/unused';
 
@@ -92,7 +93,7 @@ try {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const configFile = path.join(dir, 'config.json');
-  await writeFile(configFile, JSON.stringify({
+  const config = {
     listenHost: '127.0.0.1', listenPort: port, allowedOrigin: base, secureCookies: false,
     jdbcUrl: database.jdbcUrl, databaseUser: database.user, databasePasswordFile: database.passwordFile, databaseLimits: database.limits,
     users: [{ id: ADMIN, login: ADMIN, passwordHashFile: path.join(dir, 'admin.password'), enabled: true, admin: true }],
@@ -101,7 +102,8 @@ try {
     maxBodyBytes: 8388608, maxFiles: 16, maxFileBytes: 4194304, maxMessages: 10000, sessionTtlSeconds: 2592000,
     annotation: { requestPolicy: { identity: 'strict-json-schema:responseTokens2048', responseTokens: 2048, body: {} }, endpoint: UNUSED_MODEL_ENDPOINT, model: 'unused', revision: 'unused', credentialFile: path.join(dir, 'model-credential'), timeoutSeconds: 60, maxResponseBytes: 65536 },
     embedding: { endpoint: UNUSED_MODEL_ENDPOINT, model: 'unused', revision: 'unused', credentialFile: path.join(dir, 'model-credential'), timeoutSeconds: 60, maxResponseBytes: 1048576, dimensions: 1024, queryPrefix: 'query: ', documentPrefix: 'passage: ' }
-  }), { mode: 0o600 });
+  };
+  await writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
   server = await startServer(executable, webRoot, configFile, base, path.join(dir, 'server.log'));
   const result = await runAccountFlow({
     baseUrl: base, service: 'chronicle', admin: { login: ADMIN, password },
@@ -109,6 +111,25 @@ try {
   });
   for (const wait of result.waits) console.log(`# waited ${wait.ms} ms for the next TOTP time step (${wait.purpose}) in step ${wait.step}`);
   console.log(`ok - accounts end to end against the real Chronicle server (${result.durationMs} ms)`);
+
+  await stopServer(server);
+  server = null;
+  const memory = { ...config, storage: 'memory' };
+  for (const key of ['jdbcUrl', 'databaseUser', 'databasePasswordFile', 'databaseLimits', 'accounts']) delete memory[key];
+  const memoryFile = path.join(dir, 'memory.json');
+  await writeFile(memoryFile, JSON.stringify(memory), { mode: 0o600 });
+  server = await startServer(executable, webRoot, memoryFile, base, path.join(dir, 'memory.log'));
+  const login = await fetch(`${base}/api/login`, {
+    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json', Connection: 'close' },
+    body: JSON.stringify({ login: ADMIN, password }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+  const cookie = login.headers.get('set-cookie')?.split(';', 1)[0];
+  if (!login.ok || !cookie?.startsWith('chronicle_session=')) throw new Error(`Memory sign-in failed: HTTP ${login.status}`);
+  const account = await fetch(`${base}/api/account/v1`, {
+    headers: { Origin: base, Cookie: cookie, Connection: 'close' }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+  if (!account.ok) throw new Error(`Memory account read failed: HTTP ${account.status}`);
+  console.log('ok - declared account signs in and reads its account on the native memory server');
 } catch (error) {
   console.log('not ok - accounts end to end against the real Chronicle server');
   console.error(error instanceof Error ? error.message : error);

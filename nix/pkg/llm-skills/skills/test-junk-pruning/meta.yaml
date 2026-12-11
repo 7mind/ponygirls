@@ -1,0 +1,16 @@
+name: test-junk-pruning
+description: >-
+  Review the tests of a project for assertions whose verdict depends on no
+  rule of the product, and remove or repair them without losing a real test.
+  Classes: restatements (wording of text for models or people matched by
+  regex, substring, length or hash; defaults, versions, hashes and lists read
+  back; golden files of whole outputs), text of sources or generated artifacts
+  matched instead of run, receipts and result flags that nothing reads, tests
+  of test tooling, guards of finished migrations, assertions that cannot fail,
+  test files no check runs. Gives the decision per assertion (remove, repair,
+  keep, ask the owner), the borderline cases of each class, what a removal
+  costs outside the test, verification, and an appendix for Nix flakes. Use
+  when asked to review, prune or clean up tests or checks, or before deleting
+  assertions in bulk. Not for making a failing check pass, adding tests, flaky
+  or slow suites, or suites whose product is the text. Grants no merge, push,
+  deploy or owner-decision authority.

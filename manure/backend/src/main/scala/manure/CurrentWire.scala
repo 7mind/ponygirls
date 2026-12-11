@@ -28,13 +28,15 @@ object CurrentWire:
   def requestId(value: Json): UUID = value.hcursor.get[UUID]("requestId").getOrElse(new UUID(0L,0L))
   def error(code: String,reason: Option[UnavailableReason] = None): wire.Result =
     val name = code.split("-").map(p => p.headOption.map(_.toUpper).getOrElse(' ').toString + p.drop(1)).mkString
-    val enumValue = wire.ErrorCode.parse(name).getOrElse(wire.ErrorCode.Unavailable)
-    wire.Result.Error(wire.Failure(enumValue,reason.fold(code)(_.text),if Set("rate-limited","session-limit","unavailable")(code) then Some(5) else None))
+    val (enumValue,message) = code match
+      case Artifacts.RestartUploadRequired => (wire.ErrorCode.StateConflict,s"$code: delete the artifact and start the upload again")
+      case _ => (wire.ErrorCode.parse(name).getOrElse(wire.ErrorCode.Unavailable),reason.fold(code)(_.text))
+    wire.Result.Error(wire.Failure(enumValue,message,if Set("rate-limited","session-limit","unavailable")(code) then Some(5) else None))
   def status(code: String): Int = code match
     case "unauthorized" | "password-required" | "password-invalid" | "grant-required" => 401
     case "forbidden" | "grant-invalid" | "grant-expired" | "session-not-owned" | "tls-required" => 403
     case "not-found" | "dashboard-disabled" => 404
-    case "chunk-conflict" | "state-conflict" | "hash-mismatch" | "incomplete-upload" | "not-editable" => 409
+    case Artifacts.RestartUploadRequired | "chunk-conflict" | "state-conflict" | "hash-mismatch" | "incomplete-upload" | "not-editable" => 409
     case "expired" => 410
     case "too-large" | "quota-exceeded" => 413
     case "rate-limited" | "session-limit" => 429

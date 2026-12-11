@@ -502,7 +502,7 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
     ControlledEmbedding.serving(refused).use { held => for
       elsewhere <- IO.blocking(Files.createDirectory(sc.config.dataDir.getParent.resolve("another-root")))
       question <- sc.held(held)
-      first <- sc.start(sc.reported(held).copy(dataDir=elsewhere),patient).use(_ => IO.unit).attempt.start
+      first <- sc.start(sc.reported(held).copy(payloadDirectory=Some(elsewhere)),patient).use(_ => IO.unit).attempt.start
       _ <- question._1
       // The other start's services are wired by hand: a process has one pool of the production graph, which the
       // first start holds.

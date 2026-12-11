@@ -105,6 +105,12 @@ private[clickhouse] object SpaceRow {
   val kind: Kind = ChronicleKinds.Space
   def row(profile: IndexProfile): Row = Row(kind.name, kind.key(profile.embedding.id), profile.embedding.json.noSpaces, Columns.empty)
   def same(row: Row, profile: IndexProfile): Boolean = parse(row.body).getOrElse(Stored.broken(kind)) == profile.embedding.json
+  /** The vector table is shared by spaces of the same dimension, even across deployments. */
+  def dimensions(row: Row): Int = parse(row.body).toOption.flatMap(_.asArray) match {
+    case Some(Vector(format, _, _, size, _, _, _, _)) if format.asString.contains("embedding-space-v2") =>
+      size.asNumber.flatMap(_.toInt).filter(n => n >= 1 && n <= ponygirls.retrieval.Vectors.maxDimensions).getOrElse(Stored.broken(kind))
+    case _ => Stored.broken(kind)
+  }
 }
 
 /** A registered profile as the store keeps it: its name, the id of its embedding space, its policy and its
@@ -158,8 +164,10 @@ private[clickhouse] object Registry {
   * answers a row that measures at most a sixth of its answer bound whatever the row's characters; its own function is
   * private to it, so the rule is stated again here, and `ClickHouseIngestTest` holds the two equal on a refused read. */
 private[clickhouse] object Measure {
+  val HeaderBytes = 512L
   private def utf8(text: String): Long = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
-  def of(row: Row): Long = 512L + utf8(row.kind) + utf8(row.key) + utf8(row.body) + utf8(row.columns.s1) + utf8(row.columns.s2) + (row.columns.a1 ++ row.columns.a2).map(item => utf8(item) + 16L).sum
+  def deletion(kind: String, key: String): Long = HeaderBytes + utf8(kind) + utf8(key)
+  def of(row: Row): Long = deletion(row.kind, row.key) + utf8(row.body) + utf8(row.columns.s1) + utf8(row.columns.s2) + (row.columns.a1 ++ row.columns.a2).map(item => utf8(item) + 16L).sum
   /** The bytes of `text` as a string of a JSON line that the engine writes (circe's compact form): a quote and a
     * backslash two, a control character with a short escape two and any other, U+007F to U+009F among them, six;
     * every other character its UTF-8 bytes; and the two quotes around it. */
@@ -428,7 +436,7 @@ private[clickhouse] object JobRows {
   def rows(job: StoredJob): List[Row] = {
     val text = body(job)
     List(Row(kind.name, kind.key(job.id), text, Columns.empty.copy(s1 = job.owner, s2 = job.source.toString, t1 = job.until.fold(0L)(_ * micros))),
-      Row(ChronicleKinds.JobBy.name, ChronicleKinds.JobBy.key(job.owner, job.id), text, Columns.empty.copy(n1 = state(job.state), n2 = cost(job),
+      Row(ChronicleKinds.JobBy.name, ChronicleKinds.JobBy.key(job.owner, job.id), text, Columns.empty.copy(s2 = job.source.toString, n1 = state(job.state), n2 = cost(job),
         a1 = Vector(cost(job.parked).toString, job.indexingEpoch.toString))),
       Row(ChronicleKinds.JobSrc.name, ChronicleKinds.JobSrc.key(job.source, job.id), text, Columns.empty.copy(n1 = state(job.state))))
   }

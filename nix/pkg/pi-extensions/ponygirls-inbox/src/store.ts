@@ -5,10 +5,15 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 type OpenStatus = "pending" | "blocked";
 export type QuestionStatus = OpenStatus | "answered" | "dismissed";
 export type ActionStatus = OpenStatus | "done" | "dismissed";
-export type ItemStatus = QuestionStatus | ActionStatus;
-export type ItemKind = "question" | "action";
+/** An answer is asked (the model has not answered yet), unread, or viewed by the user. */
+export type AnswerStatus = "asked" | "unread" | "viewed";
+export type ItemStatus = QuestionStatus | ActionStatus | AnswerStatus;
+export type ItemKind = "question" | "action" | "answer";
 
 export const isOpen = (status: ItemStatus): status is OpenStatus => status === "pending" || status === "blocked";
+
+/** What waits for the user: an open question or action, an answer still to come or not yet viewed. */
+export const isWaiting = (item: Pick<InboxItem, "status">): boolean => isOpen(item.status) || item.status === "asked" || item.status === "unread";
 
 export type DiscussionUpdate =
 	| { kind: "comment" | "block"; comment: string }
@@ -16,7 +21,7 @@ export type DiscussionUpdate =
 export type ItemActivity = DiscussionUpdate & { revision: number; at: string };
 
 interface ItemBase {
-	/** `Q<number>` for a question, `OA<number>` for an operator action; each kind has its own sequence per project. */
+	/** `Q<number>` for a question, `OA<number>` for an operator action, `A<number>` for an answer; each kind has its own sequence per project. */
 	id: string;
 	project: string;
 	number: number;
@@ -55,7 +60,26 @@ export interface OperatorAction extends ItemBase {
 	closedOnMarker: boolean;
 }
 
-export type InboxItem = Question | OperatorAction;
+/**
+ * The model's answer to a question the user asked. `context` holds what the assistant said just before the
+ * question, so that the user can recall where it was asked.
+ */
+export interface Answer extends ItemBase {
+	kind: "answer";
+	/** The user's question, as asked. */
+	question: string;
+	/** The model's answer; null while it is asked. */
+	answer: string | null;
+	/** The session entry of the user's message that asked the question; null where it was not found. */
+	entryId: string | null;
+	status: AnswerStatus;
+}
+
+/** The items the model is told about in indexes and notices: answers are the model's own words. */
+export type DecisionItem = Question | OperatorAction;
+export type InboxItem = DecisionItem | Answer;
+
+export const isDecision = (item: InboxItem): item is DecisionItem => item.kind !== "answer";
 
 export interface AskInput {
 	question: string;
@@ -66,6 +90,22 @@ export interface AskInput {
 	sessionId: string;
 	toolCallId: string;
 }
+
+/** A question the user asks through the inbox, before the model has answered it. */
+export interface PoseInput {
+	question: string;
+	context: string;
+	sessionId: string;
+	toolCallId: string;
+}
+
+/**
+ * The model's answer: to an asked entry (`id`), whose question it keeps, or as a new entry with its question.
+ * `entryId` and `context` say where the question was asked; for an asked entry a null `entryId` keeps the stored one.
+ */
+export type RespondInput =
+	| { id: string; answer: string; entryId: string | null; sessionId: string; toolCallId: string }
+	| { id: null; question: string; answer: string; context: string; entryId: string | null; sessionId: string; toolCallId: string };
 
 export interface RequestInput {
 	request: string;
@@ -84,7 +124,9 @@ export type Resolution =
 	| { status: "pending" }
 	| { status: "answered"; answer: string }
 	| { status: "done"; note: string | null }
-	| { status: "dismissed"; note: string | null };
+	| { status: "dismissed"; note: string | null }
+	| { status: "viewed" }
+	| { status: "unread" };
 
 export interface InboxStore {
 	/** All items of both kinds, oldest first, including resolved ones. */
@@ -94,6 +136,13 @@ export interface InboxStore {
 	ask(project: string, input: AskInput): Question;
 	/** The first request for (project, sessionId, toolCallId) wins, even after resolution. */
 	request(project: string, input: RequestInput): OperatorAction;
+	/** The first pose for (project, sessionId, toolCallId) wins. */
+	pose(project: string, input: PoseInput): Answer;
+	/**
+	 * Answers an asked entry or creates an answered one; either is unread. A new entry is created once per
+	 * (project, sessionId, toolCallId); an asked entry is answered once, and the same answer again returns it.
+	 */
+	respond(project: string, input: RespondInput): Answer;
 	/** Every successful compare-and-swap increments revision, including a same-value edit. */
 	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem;
 	/** Records a nonterminal change with the same compare-and-swap used for resolutions. */
@@ -123,6 +172,10 @@ export const INBOX_LIMITS = Object.freeze({
 	note: 16_000,
 	comment: 2_000,
 	marker: 4_096,
+	/** The question of an answer entry: what the user typed, which can be longer than a question the model asks. */
+	userQuestion: 16_000,
+	response: 64_000,
+	entryId: 4_096,
 	project: 16_384,
 	sessionId: 4_096,
 	toolCallId: 4_096,
@@ -140,8 +193,9 @@ export class InboxStoreError extends Error {
 	}
 }
 
-const ID_PREFIX: Readonly<Record<ItemKind, string>> = { question: "Q", action: "OA" };
-const ID = /^(Q|OA)([1-9]\d*)$/;
+const ID_PREFIX: Readonly<Record<ItemKind, string>> = { question: "Q", action: "OA", answer: "A" };
+const ID = /^(Q|OA|A)([1-9]\d*)$/;
+const KIND_OF_PREFIX: Readonly<Record<string, ItemKind>> = { Q: "question", OA: "action", A: "answer" };
 
 export function itemId(kind: ItemKind, number: number): string {
 	return `${ID_PREFIX[kind]}${number}`;
@@ -151,9 +205,9 @@ export function itemId(kind: ItemKind, number: number): string {
 export function parseItemId(id: string): { kind: ItemKind; number: number } {
 	const match = typeof id === "string" ? ID.exec(id) : null;
 	if (match === null || !Number.isSafeInteger(Number(match[2]))) {
-		throw new InboxStoreError("validation", "An item ID is Q (a question) or OA (an operator action) followed by a positive safe integer");
+		throw new InboxStoreError("validation", "An item ID is Q (a question), OA (an operator action) or A (an answer) followed by a positive safe integer");
 	}
-	return { kind: match[1] === "Q" ? "question" : "action", number: Number(match[2]) };
+	return { kind: KIND_OF_PREFIX[match[1]!]!, number: Number(match[2]) };
 }
 
 function text(value: unknown, name: string, limit: number, nonempty: boolean): asserts value is string {
@@ -213,6 +267,53 @@ function validateRequest(project: string, input: RequestInput): void {
 	validateOrigin(input);
 }
 
+function validateEntryId(entryId: unknown): void {
+	if (entryId !== null) text(entryId, "entryId", INBOX_LIMITS.entryId, true);
+}
+
+function validatePose(project: string, input: PoseInput): void {
+	validateProject(project);
+	if (!input || typeof input !== "object") throw new InboxStoreError("validation", "Pose input is required");
+	text(input.question, "question", INBOX_LIMITS.userQuestion, true);
+	text(input.context, "context", INBOX_LIMITS.context, false);
+	validateOrigin(input);
+}
+
+function validateRespond(project: string, input: RespondInput): void {
+	validateProject(project);
+	if (!input || typeof input !== "object") throw new InboxStoreError("validation", "Respond input is required");
+	text(input.answer, "answer", INBOX_LIMITS.response, true);
+	validateEntryId(input.entryId);
+	validateOrigin(input);
+	if (input.id === null) {
+		text(input.question, "question", INBOX_LIMITS.userQuestion, true);
+		text(input.context, "context", INBOX_LIMITS.context, false);
+	} else if (parseItemId(input.id).kind !== "answer") {
+		throw new InboxStoreError("validation", `${input.id} is not an answer entry`);
+	}
+}
+
+/** An asked entry has no answer and an unread one has one; a viewed one may have none, when the user set it aside unanswered. */
+function validateAnswerState(status: unknown, answer: unknown): void {
+	if (status === "asked") {
+		if (answer !== null) throw new InboxStoreError("validation", "An asked entry has no answer yet");
+	} else if (status === "unread" || (status === "viewed" && answer !== null)) text(answer, "answer", INBOX_LIMITS.response, true);
+	else if (status !== "viewed") throw new InboxStoreError("validation", "An answer is asked, unread or viewed");
+}
+
+/**
+ * The entry with the model's answer, or the entry itself when this answer was saved already. An entry without an
+ * answer takes one even after the user set it aside: a late answer is unread again.
+ */
+function answered(item: InboxItem, input: Extract<RespondInput, { id: string }>, updatedAt: string): Answer | null {
+	if (item.kind !== "answer") throw new InboxStoreError("validation", `${item.id} is not an answer entry`);
+	if (item.answer !== null) {
+		if (item.answer === input.answer) return null;
+		throw new InboxStoreError("conflict", `${item.id} was answered already; a further answer goes into a new entry`);
+	}
+	return { ...item, answer: input.answer, entryId: input.entryId ?? item.entryId, status: "unread", revision: item.revision + 1, updatedAt };
+}
+
 function validateRevision(revision: number): void {
 	if (!Number.isSafeInteger(revision) || revision < 1 || revision >= Number.MAX_SAFE_INTEGER) {
 		throw new InboxStoreError("validation", "revision must be a positive safe integer below the maximum");
@@ -238,6 +339,11 @@ function validateActionState(status: unknown, note: unknown): void {
 function resolved(kind: ItemKind, resolution: Resolution): { status: ItemStatus; text: string | null } {
 	if (!resolution || typeof resolution !== "object") throw new InboxStoreError("validation", "A resolution is required");
 	const status: unknown = resolution.status;
+	if (kind === "answer") {
+		if (status !== "viewed" && status !== "unread") throw new InboxStoreError("validation", "An answer is marked viewed or unread");
+		return { status, text: null };
+	}
+	if (status === "viewed" || status === "unread") throw new InboxStoreError("validation", "Only an answer is marked viewed or unread");
 	if (kind === "question") {
 		if (status === "done") throw new InboxStoreError("validation", "A question is answered, not done");
 		const answer: unknown = resolution.status === "answered" ? resolution.answer : resolution.status === "dismissed" ? resolution.note : null;
@@ -297,6 +403,7 @@ function withDiscussion(item: InboxItem, update: DiscussionUpdate): InboxItem {
 	if (!update || (update.kind !== "comment" && update.kind !== "block" && update.kind !== "unblock")) {
 		throw new InboxStoreError("validation", "A discussion update must be a comment, block or unblock");
 	}
+	if (item.kind === "answer") throw new InboxStoreError("validation", `${item.id} is an answer: it takes no comment or blocker`);
 	if (!isOpen(item.status)) throw new InboxStoreError("validation", `${item.id} is not open`);
 	if (update.kind === "unblock") {
 		if (item.status !== "blocked") throw new InboxStoreError("validation", `${item.id} is not blocked`);
@@ -322,29 +429,48 @@ function markerClosure(item: InboxItem, updatedAt: string): OperatorAction {
 }
 
 /**
- * Both kinds in one list, oldest first. Each kind keeps its ascending numbers, which are the order of its
- * creation, whatever its timestamps say (a clock set back does not reorder a kind); a question and an action are
- * placed by their creation times, and of two created at the same instant the question comes first.
+ * All kinds in one list, oldest first. Each kind keeps its ascending numbers, which are the order of its
+ * creation, whatever its timestamps say (a clock set back does not reorder a kind); items of different kinds are
+ * placed by their creation times, and of several created at the same instant a question comes first, then an
+ * action, then an answer.
  */
-function interleave(questions: readonly Question[], actions: readonly OperatorAction[]): InboxItem[] {
+function interleave(...kinds: readonly (readonly InboxItem[])[]): InboxItem[] {
 	const items: InboxItem[] = [];
-	let q = 0, a = 0;
-	while (q < questions.length && a < actions.length) {
-		items.push(questions[q]!.createdAt <= actions[a]!.createdAt ? questions[q++]! : actions[a++]!);
+	const next = kinds.map(() => 0);
+	for (;;) {
+		let pick = -1;
+		for (let k = 0; k < kinds.length; k++) {
+			const candidate = kinds[k]![next[k]!];
+			if (candidate !== undefined && (pick < 0 || candidate.createdAt < kinds[pick]![next[pick]!]!.createdAt)) pick = k;
+		}
+		if (pick < 0) return items;
+		items.push(kinds[pick]![next[pick]!++]!);
 	}
-	return [...items, ...questions.slice(q), ...actions.slice(a)];
 }
 
 function withState<T extends InboxItem>(item: T, state: { status: ItemStatus; text: string | null }, revision: number, updatedAt: string): T {
 	if (item.status === "blocked" && state.status === "pending") throw new InboxStoreError("validation", `${item.id} is open but blocked; use unblock ${item.id}`);
+	if (item.kind === "answer") {
+		// An entry still waiting for its answer can be set aside (viewed), not made unread.
+		if (item.answer === null && state.status === "unread") throw new InboxStoreError("validation", `${item.id} has no answer yet`);
+		return { ...item, status: state.status as AnswerStatus, revision, updatedAt };
+	}
 	return item.kind === "question"
 		? { ...item, status: state.status as QuestionStatus, answer: state.text, revision, updatedAt }
 		: { ...item, status: state.status as ActionStatus, note: state.text, closedOnMarker: false, revision, updatedAt };
 }
 
+function newAnswer(project: string, number: number, question: string, answer: string | null, context: string, entryId: string | null,
+	origin: { sessionId: string; toolCallId: string }, now: string): Answer {
+	return {
+		kind: "answer", id: itemId("answer", number), project, number, question, answer, context, entryId, status: answer === null ? "asked" : "unread",
+		revision: FIRST_REVISION, createdAt: now, updatedAt: now, activity: [], sessionId: origin.sessionId, toolCallId: origin.toolCallId,
+	};
+}
+
 /** A strict in-memory implementation for consumers and the shared contract tests. */
 export class MemoryInboxStore implements InboxStore {
-	private readonly projects = new Map<string, { question: Question[]; action: OperatorAction[] }>();
+	private readonly projects = new Map<string, { question: Question[]; action: OperatorAction[]; answer: Answer[] }>();
 	private changes = 0;
 	private closed = false;
 
@@ -352,10 +478,10 @@ export class MemoryInboxStore implements InboxStore {
 		if (this.closed) throw new InboxStoreError("closed", "Inbox store is closed");
 	}
 
-	private items(project: string): { question: Question[]; action: OperatorAction[] } {
+	private items(project: string): { question: Question[]; action: OperatorAction[]; answer: Answer[] } {
 		let items = this.projects.get(project);
 		if (items === undefined) {
-			items = { question: [], action: [] };
+			items = { question: [], action: [], answer: [] };
 			this.projects.set(project, items);
 		}
 		return items;
@@ -365,7 +491,7 @@ export class MemoryInboxStore implements InboxStore {
 		this.ensureOpen();
 		validateProject(project);
 		const items = this.projects.get(project);
-		return items === undefined ? [] : interleave(items.question, items.action).map(copy);
+		return items === undefined ? [] : interleave(items.question, items.action, items.answer).map(copy);
 	}
 
 	get(project: string, id: string): InboxItem {
@@ -408,6 +534,38 @@ export class MemoryInboxStore implements InboxStore {
 		return copy(action);
 	}
 
+	pose(project: string, input: PoseInput): Answer {
+		this.ensureOpen();
+		validatePose(project, input);
+		const answers = this.items(project).answer;
+		const existing = answers.find((a) => a.sessionId === input.sessionId && a.toolCallId === input.toolCallId);
+		if (existing) return copy(existing);
+		const answer = newAnswer(project, answers.length + 1, input.question, null, input.context, null, input, new Date().toISOString());
+		answers.push(answer);
+		this.changes++;
+		return copy(answer);
+	}
+
+	respond(project: string, input: RespondInput): Answer {
+		this.ensureOpen();
+		validateRespond(project, input);
+		const answers = this.items(project).answer;
+		if (input.id !== null) {
+			const item = this.get(project, input.id);
+			const updated = answered(item, input, new Date().toISOString());
+			if (updated === null) return item as Answer;
+			answers[updated.number - 1] = updated;
+			this.changes++;
+			return copy(updated);
+		}
+		const existing = answers.find((a) => a.sessionId === input.sessionId && a.toolCallId === input.toolCallId);
+		if (existing) return copy(existing);
+		const answer = newAnswer(project, answers.length + 1, input.question, input.answer, input.context, input.entryId, input, new Date().toISOString());
+		answers.push(answer);
+		this.changes++;
+		return copy(answer);
+	}
+
 	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem {
 		return this.change(project, id, revision, (item) => withState(item, resolved(item.kind, resolution), revision + 1, new Date().toISOString()));
 	}
@@ -447,6 +605,7 @@ export class MemoryInboxStore implements InboxStore {
 
 const SCHEMA_VERSION = 1;
 const QUESTION_COLUMNS = "project, number, question, context, options, recommended, recommendation, status, answer, revision, created_at, updated_at, session_id, tool_call_id";
+const ANSWER_COLUMNS = "project, number, question, answer, context, entry_id, status, revision, created_at, updated_at, session_id, tool_call_id";
 const ACTION_COLUMNS = "project, number, request, instructions, context, status, note, revision, created_at, updated_at, session_id, tool_call_id, marker, marker_revision";
 
 type Row = Record<string, unknown>;
@@ -537,6 +696,19 @@ function actionFromRow(row: Row): OperatorAction {
 	}
 }
 
+function answerFromRow(row: Row): Answer {
+	try {
+		validatePose(row.project as string, { question: row.question as string, context: row.context as string, sessionId: row.session_id as string, toolCallId: row.tool_call_id as string });
+		validateEntryId(row.entry_id);
+		validateAnswerState(row.status, row.answer);
+		// Answers take no discussion: their activity is always empty.
+		const item = rowBase({ ...row, activity: "[]" }, "answer");
+		return { ...item, kind: "answer", question: row.question as string, answer: row.answer as string | null, entryId: row.entry_id as string | null, status: row.status as AnswerStatus };
+	} catch (cause) {
+		throw new InboxStoreError("schema", "Invalid answer record; database was not reset", { cause });
+	}
+}
+
 /** Only the immediate storage directory is tightened, never Pi's home or any other ancestor. */
 function privateDatabasePath(path: string): string {
 	if (path === ":memory:") return path;
@@ -557,8 +729,8 @@ function privateDatabasePath(path: string): string {
 
 /**
  * Questions live in the tables of the first schema (`projects`, `decisions`); what came later is added to it
- * without a new schema version: a column of recommended options, a second sequence per project, the table of
- * operator actions and its two marker columns. Earlier code names its columns and tables, so sessions that still
+ * without a new schema version: a column of recommended options, a second and a third sequence per project, the
+ * table of operator actions and its two marker columns, the table of answers. Earlier code names its columns and tables, so sessions that still
  * run it keep reading and writing what they know in the same file and do not see the rest.
  */
 export class SqliteInboxStore implements InboxStore {
@@ -624,7 +796,8 @@ export class SqliteInboxStore implements InboxStore {
 		this.extend();
 		this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions LIMIT 0`).all();
 		this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions LIMIT 0`).all();
-		this.database.prepare("SELECT project, next_number, next_action_number FROM projects LIMIT 0").all();
+		this.database.prepare(`SELECT ${ANSWER_COLUMNS} FROM answers LIMIT 0`).all();
+		this.database.prepare("SELECT project, next_number, next_action_number, next_answer_number FROM projects LIMIT 0").all();
 	}
 
 	/** Additions to the first schema, each applied once; see the class comment for why the version stays. */
@@ -662,6 +835,28 @@ export class SqliteInboxStore implements InboxStore {
 		if (!has("operator_actions", "marker_revision")) {
 			this.database.exec("ALTER TABLE operator_actions ADD COLUMN marker_revision INTEGER CHECK(marker_revision IS NULL OR marker_revision > 1)");
 		}
+		if (!has("projects", "next_answer_number")) {
+			this.database.exec("ALTER TABLE projects ADD COLUMN next_answer_number INTEGER NOT NULL DEFAULT 1 CHECK(next_answer_number > 0)");
+		}
+		this.database.exec(`
+			CREATE TABLE IF NOT EXISTS answers (
+				project TEXT NOT NULL REFERENCES projects(project),
+				number INTEGER NOT NULL CHECK(number > 0),
+				question TEXT NOT NULL,
+				answer TEXT,
+				context TEXT NOT NULL,
+				entry_id TEXT CHECK(entry_id IS NULL OR length(entry_id) > 0),
+				status TEXT NOT NULL CHECK(status IN ('asked', 'unread', 'viewed')),
+				revision INTEGER NOT NULL CHECK(revision > 0),
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				session_id TEXT NOT NULL,
+				tool_call_id TEXT NOT NULL,
+				PRIMARY KEY(project, number),
+				UNIQUE(project, session_id, tool_call_id),
+				CHECK((status = 'asked' AND answer IS NULL) OR (status = 'unread' AND answer IS NOT NULL) OR status = 'viewed')
+			) STRICT;
+		`);
 		for (const table of ["decisions", "operator_actions"]) {
 			if (!has(table, "activity")) this.database.exec(`ALTER TABLE ${table} ADD COLUMN activity TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(activity) AND json_type(activity) = 'array')`);
 		}
@@ -693,7 +888,8 @@ export class SqliteInboxStore implements InboxStore {
 		try {
 			const questions = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? ORDER BY number`).all(project).map(questionFromRow);
 			const actions = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? ORDER BY number`).all(project).map(actionFromRow);
-			return interleave(questions, actions);
+			const answers = this.database.prepare(`SELECT ${ANSWER_COLUMNS} FROM answers WHERE project = ? ORDER BY number`).all(project).map(answerFromRow);
+			return interleave(questions, actions, answers);
 		} finally {
 			this.database.exec("COMMIT");
 		}
@@ -707,12 +903,16 @@ export class SqliteInboxStore implements InboxStore {
 			const row = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? AND number = ?`).get(project, number);
 			return row ? questionFromRow(row) : notFound(id);
 		}
+		if (kind === "answer") {
+			const row = this.database.prepare(`SELECT ${ANSWER_COLUMNS} FROM answers WHERE project = ? AND number = ?`).get(project, number);
+			return row ? answerFromRow(row) : notFound(id);
+		}
 		const row = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? AND number = ?`).get(project, number);
 		return row ? actionFromRow(row) : notFound(id);
 	}
 
 	/** Takes the project's next number of one sequence inside the caller's transaction. */
-	private allocate(project: string, sequence: "next_number" | "next_action_number"): number {
+	private allocate(project: string, sequence: "next_number" | "next_action_number" | "next_answer_number"): number {
 		this.database.prepare("INSERT INTO projects(project, next_number) VALUES (?, 1) ON CONFLICT(project) DO NOTHING").run(project);
 		const number = this.database.prepare(`SELECT ${sequence} AS next FROM projects WHERE project = ?`).get(project)!.next as number;
 		if (!Number.isSafeInteger(number) || number < 1 || number >= Number.MAX_SAFE_INTEGER) {
@@ -758,6 +958,52 @@ export class SqliteInboxStore implements InboxStore {
 		});
 	}
 
+	pose(project: string, input: PoseInput): Answer {
+		this.ensureOpen();
+		validatePose(project, input);
+		return this.transaction(() => {
+			const existing = this.answerByOrigin(project, input);
+			if (existing) return existing;
+			const number = this.allocate(project, "next_answer_number");
+			const answer = newAnswer(project, number, input.question, null, input.context, null, input, new Date().toISOString());
+			this.insertAnswer(answer);
+			return answer;
+		});
+	}
+
+	respond(project: string, input: RespondInput): Answer {
+		this.ensureOpen();
+		validateRespond(project, input);
+		return this.transaction(() => {
+			if (input.id !== null) {
+				const item = this.get(project, input.id);
+				const updated = answered(item, input, new Date().toISOString());
+				if (updated === null) return item as Answer;
+				this.database.prepare("UPDATE answers SET status = ?, answer = ?, entry_id = ?, revision = ?, updated_at = ? WHERE project = ? AND number = ? AND revision = ?")
+					.run(updated.status, updated.answer, updated.entryId, updated.revision, updated.updatedAt, project, updated.number, item.revision);
+				return updated;
+			}
+			const existing = this.answerByOrigin(project, input);
+			if (existing) return existing;
+			const number = this.allocate(project, "next_answer_number");
+			const answer = newAnswer(project, number, input.question, input.answer, input.context, input.entryId, input, new Date().toISOString());
+			this.insertAnswer(answer);
+			return answer;
+		});
+	}
+
+	private answerByOrigin(project: string, origin: { sessionId: string; toolCallId: string }): Answer | null {
+		const row = this.database.prepare(`SELECT ${ANSWER_COLUMNS} FROM answers WHERE project = ? AND session_id = ? AND tool_call_id = ?`).get(project, origin.sessionId, origin.toolCallId);
+		return row ? answerFromRow(row) : null;
+	}
+
+	private insertAnswer(answer: Answer): void {
+		this.database.prepare(`INSERT INTO answers (${ANSWER_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+			answer.project, answer.number, answer.question, answer.answer, answer.context, answer.entryId, answer.status, answer.revision,
+			answer.createdAt, answer.updatedAt, answer.sessionId, answer.toolCallId,
+		);
+	}
+
 	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem {
 		return this.change(project, id, revision, (item) => withState(item, resolved(item.kind, resolution), revision + 1, new Date().toISOString()));
 	}
@@ -773,6 +1019,11 @@ export class SqliteInboxStore implements InboxStore {
 			const item = this.get(project, id);
 			checkRevision(item, revision);
 			const updated = apply(item);
+			if (updated.kind === "answer") {
+				this.database.prepare("UPDATE answers SET status = ?, revision = ?, updated_at = ? WHERE project = ? AND number = ? AND revision = ?")
+					.run(updated.status, updated.revision, updated.updatedAt, project, item.number, item.revision);
+				return this.get(project, id);
+			}
 			const statement = updated.kind === "question"
 				? "UPDATE decisions SET status = ?, answer = ?, revision = ?, updated_at = ?, activity = ? WHERE project = ? AND number = ? AND revision = ?"
 				: "UPDATE operator_actions SET status = ?, note = ?, revision = ?, updated_at = ?, activity = ? WHERE project = ? AND number = ? AND revision = ?";

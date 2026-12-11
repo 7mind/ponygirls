@@ -2,21 +2,22 @@
 # Inner loop: runs Manure test parts with their existing runners, concurrently where they share no state (the sbt
 # parts share one build and run in sequence). Run inside `nix develop .#chronicle` after `npm ci` in manure/web/viewer.
 # It is for iteration, not evidence: full verification is `scripts/verify manure`. `jvm` runs the backend's suites in
-# memory and on PostgreSQL, `clickhouse` their ClickHouse legs and the suites of the ClickHouse storage
+# memory and on PostgreSQL, `mongodb` their MongoDB legs on an owned replica set, and `clickhouse` their ClickHouse legs and the suites of the ClickHouse storage
 # (manure.storage.clickhouse), against a ClickHouse server the runner owns. `target` runs the full target suite against
 # the native ELF built from this tree (new files must be tracked, `git add -N`), in the environment of the
 # manure-native check (pinned Chromium, Playwright, MCP SDK, packaged viewer) and on an owned provider cluster. Without
 # arguments every part runs.
 set -euo pipefail
-usage='Usage: manure/scripts/test.sh [jvm|clickhouse|target|viewer]...'
-all_parts=(jvm clickhouse target viewer)
+usage='Usage: manure/scripts/test.sh [jvm|clickhouse|mongodb|target|viewer]...'
+all_parts=(jvm clickhouse mongodb target viewer)
 # The sbt parts share one build (and manure/backend/target/test-reports): they run in sequence.
-sbt_parts=(jvm clickhouse)
+sbt_parts=(jvm clickhouse mongodb)
 cd "$(dirname "$0")/../.."
 
 part_jvm() { bash manure/scripts/test-backend.sh; }
 # The ClickHouse legs of the contract suites and what only that store has (the runner of manure-clickhouse-jvm).
 part_clickhouse() { bash manure/scripts/test-clickhouse.sh; }
+part_mongodb() { bash manure/scripts/test-mongodb.sh; }
 part_target() {
   nix develop .#checks.x86_64-linux.manure-native --command \
     "$tools/bin/with-service-postgres" bash manure/scripts/test-target.sh native "$server"

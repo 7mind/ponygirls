@@ -129,7 +129,7 @@ object ClickHouseFixture {
       else if (selected.contains(" AS named, ") && selected.contains("SELECT named AS ids")) Some(if (selected.contains("FROM heads") || selected.contains("FROM producers")) "sessions of a scope" else "facts of the corpus")
       else if (selected.contains("{wanted:Array(Float32)}")) Some(if (selected.contains(" AS lexical")) "hybrid search" else if (selected.contains(" AS ordered")) "hybrid search without words" else "semantic search")
       else if (selected.contains(" AS matched,") && selected.contains(" AS page,")) Some("lexical search")
-      else if (selected.startsWith("SELECT source, toUInt64(ordinal) AS ordinal, value FROM ch_pieces")) Some("chunks of hits")
+      else if (selected.contains("SELECT source, toUInt64(ordinal) AS ordinal, value FROM ch_pieces")) Some("chunks of hits")
       else if (selected.contains(" AS tagged")) Some("facets")
       else if (selected.contains(" AS listed")) Some("tag page")
       else if (selected.contains(" AS fitting")) Some("published tags")
@@ -241,6 +241,11 @@ object ClickHouseAdapter extends StoreAdapter {
   override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = ClickHouseFixture { fixture =>
+    val storage=fixture.storage(fixture.recorded()._1,config)
+    run(storage,storage)
+  }
+
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
     // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
     val faults = new StoreFaults
@@ -333,6 +338,7 @@ object ClickHouseAdapter extends StoreAdapter {
     var heads = seed.heads.map(head => head.id -> head).toMap
     run(new HintFixture {
       val index: ExpressionHintIndex = new CorpusExpressionHintIndex(new ClickHouseExpressionHints(storage, new ClickHouseActivity(storage, catalog, ActivityClaimOrderView.of(config), clock), clock))
+      def ingest(owner: String, request: IngestRequest): chronicle.api.IngestReceipt = storage.ingest(owner, request)
       def sharing(reader: String, owner: String, enabled: Boolean): Unit = throw new NotBuilt("groups and their members", "A5")
       def enabled(user: String, value: Boolean): Unit = storage.writing(Users.enable(_, user, value))
       def purge(id: UUID): Unit = throw new NotBuilt("OwnerMutations.purge", "A5")
@@ -417,7 +423,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   /** The head revision as it is stored, for a reader that may read the source: its envelope, its messages by the
     * storage's own pages and its raw files from the staged rows that its segments name, all in one unit. */
   def headSnapshot(reader: String, id: UUID): IngestRequest = storage.reading { view =>
-    val (source, _) = Reads.source(view, reader, id)
+    val (source, _, _) = Reads.source(view, reader, id, storage.indexingPolicy)
     stored(view, source, Reads.revision(view, id, source.head))
   }
   private def stored(view: ReadView, source: StoredSource, revision: StoredRevision): IngestRequest = {
@@ -441,7 +447,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   }
   def ingestLegacy(owner: String, request: IngestRequest): IngestReceipt = storage.ingest(owner, request, LegacyStart.judged(request))
   def raw(reader: String, id: UUID, revision: Int): RawResult = storage.reading { view =>
-    val (source, _) = Reads.source(view, reader, id)
+    val (source, _, _) = Reads.source(view, reader, id, storage.indexingPolicy)
     Check(revision > 0, "invalid", "content revision must be positive")
     val stored = Reads.revision(view, id, revision)
     RawResult(files(view, Content.Held(source.owner, stored), stored.files), revision)

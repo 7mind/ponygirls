@@ -49,7 +49,7 @@ final class MongoAuthorityTest extends munit.FunSuite {
       (Some(of.job), Some(of.source), Some(("a", true)), Some(OwnerTarget(profile, 0L)), Indexing(config.indexingPolicy.defaultEnabled, 0L), true))
     assertEquals(said(found), current)
     assertEquals(found.current, Some((of.job, 2)))
-    assertEquals(found, storage.reading(Authority.read(_, of.claim, storage.ownersIndexing, Set(profile))).copy(judged = found.judged))
+    assertEquals(found, storage.reading(unit => Authority.read(unit, of.claim, storage.ownerIndexing(unit, of.claim.owner, None), Set(profile))).copy(judged = found.judged))
   }}
 
   test("what a claim must be to be current: of its job's fence, run, revision, profile and indexing epoch, of its source and that source's owner, of its owner's target, and of the revision it was bound to; any other claim of the job is not current, and each says why") { MongoFixture { fixture =>
@@ -107,7 +107,7 @@ final class MongoAuthorityTest extends munit.FunSuite {
     val other = fixture.storage(fixture.store(), config.copy(embedding = config.embedding.copy(revision = "another-space")), Limits.production, UnitSeam.none)
     assertEquals((other.knownProfiles.contains(profile), said(standing(other, of.claim))), (false, (false, true, Some(2), true, true, true, false)))
     val off = fixture.storage(fixture.store(), config.copy(indexingPolicy = config.indexingPolicy.copy(defaultEnabled = false)), Limits.production, UnitSeam.none)
-    assertEquals((off.ownersIndexing, said(standing(off, of.claim))), (Indexing(false, 0L), (true, false, Some(2), true, true, true, false)))
+    assertEquals((off.reading(off.ownerIndexing(_, of.claim.owner, None)), said(standing(off, of.claim))), (Indexing(false, 0L), (true, false, Some(2), true, true, true, false)))
   }}
 
   test("a lease is judged once, at its unit's judging instant: valid while its end is after that instant, so a lease whose end is the unit's reading of the clock has ended, and one that ends a millisecond later has not") { MongoFixture { fixture =>

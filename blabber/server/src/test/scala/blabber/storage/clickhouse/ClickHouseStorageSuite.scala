@@ -3,6 +3,7 @@ package blabber.storage.clickhouse
 import blabber.application.SearchService
 import blabber.domain.*
 import blabber.http.{Accounts, Routes}
+import blabber.retrieval.{MessageIndexer, PartBounds}
 import blabber.storage.{ChatStore, ChatTransaction, HistoryPage, NewParticipant, Pending, Reading, SessionPull}
 import blabber.support.{ChatSuite, ClickHouseAdapter, Fixtures, NoAccounts, World}
 import blabber.support.Fixtures.{Alice, AlicePerson, Bob, MainRoom, RetentionDays, Start, agentOf}
@@ -279,6 +280,46 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
+  test("collection inventory shares the background reader's place and gives it back before the pass") {
+    val admissions = ClickHouseAdapter.Admissions.copy(background = AdmissionConfig(1, 0, StoreAdmissions.Wait))
+    val opened = for {
+      db <- ClickHouseAdapter.database
+      proxy <- Resource.make(IO(new FaultProxy(db.server.uri)))(proxy => IO.blocking(proxy.close()))
+      config = Engines.config(db, Engines.Units)
+      engine <- ClickHouseAdapter.engine(db, config.copy(endpoint = config.endpoint.copy(uri = proxy.uri)))
+    } yield (engine, proxy)
+    run(opened.use { (engine, proxy) =>
+      val readers = new Places(admissions.background)
+      val built = new ClickHouseBlabberStorage(engine, ClickHouseAdapter.index(ponygirls.auth.IndexingPolicy.defaults), NoAccounts,
+        java.time.Clock.systemUTC(), ClickHouseAdapter.Shape, admissions, StepHook.None, readers)
+      val collection = new StoreCollection(engine, readers)
+      val reading = new Gate
+      val granting = new Gate
+      val check = (call: ponygirls.clickhouse.WireCall) => call.text.startsWith("CHECK GRANT ALTER DELETE ON")
+      for {
+        _ <- built.migrate
+        _ <- built.background.read(_ => reading.pass()).background.use { _ =>
+          (for {
+            _ <- awaited(reading.opened)
+            refused <- collection.once.attempt
+            foreground <- built.chat.read(_.roomIds)
+            _ = assertEquals(refused.left.toOption, Option[Throwable](RuntimeFailure("admission-full")))
+            _ = assertEquals(foreground, Vector.empty)
+            _ = assert(!proxy.calls.exists(check))
+          } yield ()).guarantee(IO(reading.go.countDown()))
+        }
+        _ <- IO(proxy.arm(check, Fault.Pause(granting.opened, granting.go)))
+        _ <- collection.once.background.use { answer =>
+          (for {
+            _ <- awaited(granting.opened)
+            next <- built.background.read(_.roomIds)
+            _ = assertEquals(next, Vector.empty)
+          } yield ()).guarantee(IO(granting.go.countDown())) *> answer.flatMap(_.embedNever).map(pass => assert(pass.stageFloor > 0))
+        }
+      } yield ()
+    })
+  }
+
   test("a read through the background that waits for a place and is cancelled leaves the line at once, while each of the places is still held by an open unit: whoever cancelled it has returned and the background counts it no longer; a read that comes where it stood is admitted to the line, where a read beyond the line was refused admission-full before, and it is answered when one of the two units has ended, the other still open") {
     // The wait's time is the longest an admission takes: nothing in this case is the end of a wait's time.
     val admissions = ClickHouseAdapter.Admissions.copy(background = AdmissionConfig(2, 1, 10.minutes))
@@ -451,6 +492,51 @@ final class ClickHouseStorageSuite extends ChatSuite {
         found <- built.chat.read(_.participantBySession(MainRoom, "owner7", "pi:s7").map(_.id))
         _ = assertEquals((found, wire.requests.drop(from).map(ClickHouseStorageSuite.named)), (Some(made(6).id), List("opening read", "several reads")))
       } yield ()
+    })
+  }
+
+  test("a pass removes expired message and projection bytes after their horizons, preserving the retained history") {
+    val horizon = 5.seconds
+    val opened = ClickHouseAdapter.database.flatMap(db => ClickHouseEngine.resource(Engines.collecting(db, 2.seconds, horizon, horizon)).map(db -> _))
+    run(opened.use { (db, engine) =>
+      val collect = new StoreCollection(engine, new Places(ClickHouseAdapter.Admissions.background))
+      val expired = "collectionexpired"
+      val retained = "collectionretained"
+      val cutoff = Start.plusSeconds(1)
+      def count(table: String, condition: String): IO[Long] =
+        IO.blocking(db.rows(s"SELECT count() AS n FROM $table WHERE $condition").head.whole("n"))
+      def counts = (count("control", s"kind = '${BlabberKinds.Message}'"),
+        count("control", s"kind = '${BlabberKinds.Message}' AND position(body, '$expired') > 0"),
+        count("retrieval_chunks", s"position(body, '$expired') > 0")).tupled
+      val indexer = new MessageIndexer(Fixtures.Projection, PartBounds.Production)
+      def posted(unit: ChatTransaction, sender: Participant, body: String, at: java.time.Instant): Unit = {
+        val seq = append(unit, sender, body, body, at)
+        indexer.stored(unit, unit.lockRoom(MainRoom).get, unit.message(MainRoom, seq).get)
+      }
+      for {
+        built <- migrated(engine)
+        sender <- built.chat.transaction(session(_, "alice", "pi:a1"))
+        _ <- built.chat.transaction(posted(_, sender, expired, Start))
+        _ <- built.chat.transaction(posted(_, sender, retained, cutoff.plusSeconds(1)))
+        expiry <- built.background.transaction { unit => unit.lockRoom(MainRoom); unit.expire(MainRoom, cutoff) }
+        deleted <- engine.read(_.head)
+        early <- collect.once
+        _ = assert(early.floorAfter < deleted, early.line)
+        before <- counts
+        kept <- bodies(built.chat)
+        _ <- IO.sleep(horizon * 2 + 500.millis)
+        pass <- collect.once
+        after <- counts
+        still <- bodies(built.chat)
+      } yield {
+        assertEquals(expiry.messages, 1)
+        assertEquals((kept, still), (Vector(retained), kept))
+        assertEquals((before._1, before._2), (3L, 1L))
+        assert(before._3 > 0, "the expired projection is still staged before its horizon")
+        assertEquals(after, (1L, 0L, 0L))
+        assertEquals((pass.ended, pass.unfinished, pass.floorAfter >= deleted), (Nil, Nil, true))
+        assertEquals(pass.staged.getOrElse("retrieval_chunks", 0L), before._3)
+      }
     })
   }
 
@@ -741,7 +827,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         lower <- migratedFor(8192)
         higher <- migratedFor(Limits.MaxBodyBytes)
         back <- migratedFor(65536)
-        (before, after) = ("""{"layout":3,"bucket":1024,"bodyBytes":65536}""", """{"layout":3,"bucket":1024,"bodyBytes":1048576}""")
+        (before, after) = ("""{"layout":4,"bucket":1024,"bodyBytes":65536}""", """{"layout":4,"bucket":1024,"bodyBytes":1048576}""")
         _ = assertEquals(Vector(first, same, lower, higher, back), Vector(before -> first._2, before -> first._2, before -> first._2, after -> (first._2 + 1), after -> (first._2 + 1)))
         // The bucket is the store's own whatever a later storage was built with, and so is the record.
         _ <- storage(engine).migrate
@@ -767,7 +853,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         _ = assertEquals(lower, Some("stored under the lower limit"))
         _ <- large.migrate
         stored <- large.chat.transaction(append(_, alice, "a" * 65536, "r2")) *> bodies(large.chat).map(_.map(_.length))
-        _ = assertEquals((stored, laid(database)._1), (Vector(28, 65536), """{"layout":3,"bucket":1024,"bodyBytes":65536}"""))
+        _ = assertEquals((stored, laid(database)._1), (Vector(28, 65536), """{"layout":4,"bucket":1024,"bodyBytes":65536}"""))
       } yield ()
     })
   }
@@ -794,7 +880,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
       val unknown = Option[Throwable](ConfigFault("unknown database migration"))
       for {
         _ <- engine.createTables(Nil)
-        refused <- Vector("""{"layout":1,"bucket":16}""", """{"layout":4,"bucket":16,"bodyBytes":8192}""", """{"layout":3,"bucket":16}""", """{"layout":3,"bucket":16,"bodyBytes":0}""").traverse { body =>
+        refused <- Vector("""{"layout":1,"bucket":16}""", """{"layout":5,"bucket":16,"bodyBytes":8192}""", """{"layout":4,"bucket":16}""", """{"layout":4,"bucket":16,"bodyBytes":0}""").traverse { body =>
           for {
             _ <- engine.write(_.put(ponygirls.clickhouse.Row(BlabberKinds.Layout, BlabberKinds.LayoutKey, body, ponygirls.clickhouse.Columns.empty)))
             before <- IO(laid(database))

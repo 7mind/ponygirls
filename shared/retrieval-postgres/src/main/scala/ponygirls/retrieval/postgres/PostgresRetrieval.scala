@@ -1,7 +1,7 @@
 package ponygirls.retrieval.postgres
 
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
-import ponygirls.retrieval.*
+import ponygirls.retrieval.{Vectors => CoreVectors,*}
 import ponygirls.runtime.{JdbcFailure,RuntimeFailure,ServerTimeout}
 import ponygirls.storage.StorageFailure
 import cats.effect.IO
@@ -76,9 +76,9 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   /** Account-controlled, with the semantic scan named. */
   def this(namespace: String,profile: Option[RetrievalProfile],service: IndexingService,policy: IndexingPolicy,scan: SemanticScan) =
     this(namespace,profile,CandidatePolicy.candidatesPerLeg,scan,Some(service->policy))
-  def this(namespace: String,profile: Option[RetrievalProfile]) = this(namespace,profile,CandidatePolicy.candidatesPerLeg,CandidatePolicy.exactScanChunks,None)
+  def this(namespace: String,profile: Option[RetrievalProfile]) = this(namespace,profile,CandidatePolicy.candidatesPerLeg,PostgresCandidatePolicy.exactScanChunks,None)
   def this(namespace: String,profile: Option[RetrievalProfile],service: IndexingService,policy: IndexingPolicy) =
-    this(namespace,profile,CandidatePolicy.candidatesPerLeg,CandidatePolicy.exactScanChunks,Some(service->policy))
+    this(namespace,profile,CandidatePolicy.candidatesPerLeg,PostgresCandidatePolicy.exactScanChunks,Some(service->policy))
   val controlsIndexing: Boolean = indexing.nonEmpty
   RetrievalChecks(candidatesPerLeg>0,"config","candidate window must be positive")
   scan match {
@@ -419,7 +419,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val (scan,scanArgs)=if(exact)
         (s"SELECT ch.id,ch.source_id,ch.embedding <=> ?::vector AS distance FROM pony_retrieval_chunks ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation WHERE ch.namespace=? AND ch.profile=? AND $scope$publication",List[Value](v,ns,p.id)++scopeArgs)
       else
-        (s"SELECT ch.id,ch.source_id,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS distance FROM pony_retrieval_chunks ch WHERE $base ORDER BY distance LIMIT ${candidatesPerLeg.toLong*CandidatePolicy.annChunksPerCandidate}",v::baseArgs)
+        (s"SELECT ch.id,ch.source_id,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS distance FROM pony_retrieval_chunks ch WHERE $base ORDER BY distance LIMIT ${candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate}",v::baseArgs)
       val ann=s"ann_scan AS MATERIALIZED($scan),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,distance FROM ann_scan ORDER BY source_id,distance,id),ann AS MATERIALIZED(SELECT $fields FROM (SELECT id FROM ann_best ORDER BY distance,source_id LIMIT $candidatesPerLeg) w JOIN pony_retrieval_chunks ch ON ch.namespace=? AND ch.id=w.id JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation)"
       val (legs,legArgs)=if(query.mode==RetrievalMode.Hybrid && query.text.nonEmpty) {
         (s",lexical AS MATERIALIZED(SELECT $fields FROM pony_retrieval_chunks ch JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation WHERE $base AND ch.document @@ websearch_to_tsquery('english',?) ORDER BY ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) DESC,ch.id LIMIT $candidatesPerLeg),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",baseArgs++List[Value](query.text,query.text))

@@ -5,7 +5,7 @@ import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import distage.*
-import manure.plugins.{ManurePlugin,StorageWiring}
+import manure.plugins.ManurePlugin
 import manure.storage.RootLeaseKind
 import ponygirls.runtime.CatsIOInjector
 import java.util.concurrent.CountDownLatch
@@ -107,7 +107,6 @@ final class GateSuite extends munit.FunSuite:
   yield () }}
   test("the gates the wiring makes: a gate of the shared kind admits as many readers as a process has requests; PostgreSQL's wiring keeps the exclusive lease and the single gate over the one permit the process makes") { run {
     assertEquals(SharedGate.Readers,Int.MaxValue.toLong)
-    assertEquals(StorageWiring.lease,RootLeaseKind.Exclusive)
     for
       made <- Gate.shared
       hold <- Deferred[IO,Unit]
@@ -117,7 +116,7 @@ final class GateSuite extends munit.FunSuite:
       _ <- made.reading(IO.unit)
       _ <- hold.complete(()) *> first.joinWithNever
       permit <- Semaphore[IO](1L)
-      held <- CatsIOInjector().produceGet[Gate](new ModuleDef { include(ManurePlugin); make[Semaphore[IO]].fromValue(permit) })
+      held <- CatsIOInjector().produceGet[Gate](new ModuleDef { include(ManurePlugin); make[Semaphore[IO]].fromValue(permit) },ponygirls.storage.Store.activation(ponygirls.storage.Store.Postgres))
         .use(gate => (gate.reading(permit.available),gate.mutating(permit.available),permit.available).tupled)
       _ <- IO(assertEquals(held,(0L,0L,1L)))
     yield ()
@@ -149,7 +148,8 @@ final class GateSuite extends munit.FunSuite:
   test("RootDirectories makes the payload lease of the kind the wiring names and closes it as that kind asks: a shared lease from a thread of class java.lang.Thread started for the close, an exclusive one on the calling thread") { run {
     BackendFixture.deployment(false).use { deployment => for
       shared <- closedBesideABody(deployment.config,Some(RootLeaseKind.Shared),"manure.storage.SharedRootLease")
-      wired <- closedBesideABody(deployment.config,Some(StorageWiring.lease),"manure.storage.ExclusiveRootLease")
+      process <- manure.plugins.StoreModules.process(deployment.config,true,ponygirls.storage.Store.activation(ponygirls.storage.Store.Postgres))
+      wired <- closedBesideABody(deployment.config,Some(process.lease),"manure.storage.ExclusiveRootLease")
       unnamed <- closedBesideABody(deployment.config,None,"manure.storage.ExclusiveRootLease")
       _ <- IO {
         assertEquals(shared,(RootLeaseKind.Shared,("manure-root-lease-close",classOf[Thread])))

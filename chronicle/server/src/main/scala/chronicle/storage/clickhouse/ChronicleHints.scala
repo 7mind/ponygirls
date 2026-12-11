@@ -12,8 +12,7 @@ import scala.concurrent.duration.FiniteDuration
   * be offered. The store keeps no rows for them: a read is one unit that only reads, and its values are those of the
   * rows that Activity reads ([[ClickHouseActivity]]), evaluated in the process as Activity's reads are.
   *
-  *  - In the archive: of the heads of the reader's own sources (the sources of an owner that shares with the reader
-  *    come with groups, slice A5), each head revision's description: its owner, project, branch, producer, model,
+  *  - In the archive: of the heads of the reader's own and directly shared sources, each head revision's description: its owner, project, branch, producer, model,
   *    recorded yolo profile, tags and latest time; and for the tag fields the tags of the published generation of
   *    each of those sources, while the owner's indexing is on ([[published]]: slice A4b-1).
   *  - Of Activity's collectors: the ids of the reader's reported collectors and of the collectors its heads are under,
@@ -59,8 +58,8 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
     case _ => throw DomainError("internal", "unsupported hint field")
   }
   /** The heads of the reader's sources, each with its head revision's description and latest time, in the unit `view`. */
-  private def heads(view: ReadView, reader: String): List[(Metadata, SourceIdentity, Option[String])] = {
-    val found = Paged.all(view, SnapshotTable("heads", SrcBy.name, SrcBy.prefix(reader)), "n1", storage.limits.rowBytes, Some(statement))(record => RevRow.key(Stored.id(SrcBy, Stored.parts(SrcBy, record.text("key"))(1)), record.whole("n1").toInt))
+  private def heads(view: ReadView, owner: String): List[(Metadata, SourceIdentity, Option[String])] = {
+    val found = Paged.all(view, SnapshotTable("heads", SrcBy.name, SrcBy.prefix(owner)), "n1", storage.limits.rowBytes, Some(statement))(record => RevRow.key(Stored.id(SrcBy, Stored.parts(SrcBy, record.text("key"))(1)), record.whole("n1").toInt))
     found.grouped(ReadLimits.MaxKeys).toList.flatMap(group => Reads.all(view, group.map(Rev.name -> _)).rows.flatten).map(RevRow.value).map { revision =>
       val request = revision.request
       (request.metadata, request.source, revision.messageTime.orElse(ArchiveProjection.parsedTime(request.metadata.endedAt).map(_.toString)).orElse(ArchiveProjection.parsedTime(request.metadata.startedAt).map(_.toString)))
@@ -74,8 +73,8 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
     * ([[SearchStatements.generated]]). As PostgreSQL's hint store, the read is refused `unavailable` while a
     * publication of the reader's corpus is not in a current format (and not retired), and it is a read of indexed
     * content: it ends with the indexing epoch read again (`storage.indexed`). */
-  private def published(view: ReadView, reader: String, folded: String, limit: Int): (Vector[String], Boolean) = if (!storage.ownersIndexing.allowed) (Vector.empty, false) else {
-    val (query, decode) = SearchStatements.generated(reader, folded, ExpressionHintBounds.literalBytes, limit, Some(statement))
+  private def published(view: ReadView, access: OwnerAccess.Relation, folded: String, limit: Int): (Vector[String], Boolean) = if (!access.shared && !access.own.allowed) (Vector.empty, false) else {
+    val (query, decode) = SearchStatements.generated(access, folded, ExpressionHintBounds.literalBytes, limit, Some(statement))
     val (tags, omitted, facts) = view.select(query)(decode) match { case Vector(row) => row; case _ => throw DomainError("projection", "hint projection missing") }
     Check(facts.stale == 0L, "unavailable", "a visible publication is not in the current passage format")
     (tags, omitted)
@@ -84,32 +83,44 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
     * the field's values come from, of one state. */
   def read(reader: String, target: ExpressionHintTarget, field: Option[HintField], prefix: String, limit: Int): HintValues = {
     val now = clock.instant()
-    def enabled(view: ReadView): Unit = Check(Keys.fits(reader) && view.get(User.name, User.key(reader)).map(UserRow.value).exists(_.enabled), "unauthorized", "reader disabled")
     val folded = TextFold.fold(prefix)
-    // The published generations' own tags that the archive's tag fields offer beside the heads' ([[published]]).
-    var generated = (Vector.empty[String], false)
-    val universe: List[String] = field match {
-      case None => storage.reading(enabled); Nil
+    def materialized(universe: List[String], generated: (Vector[String], Boolean)): HintValues = {
+      val distinct = universe.distinct.filter(value => TextFold.fold(value).startsWith(folded))
+      def bytes(value: String): Int = value.getBytes(UTF_8).length
+      val candidates = (distinct.filter(value => bytes(value) >= 1 && bytes(value) <= ExpressionHintBounds.literalBytes) ++ generated._1).distinct
+        .sortBy(value => TextFold.fold(value) -> value)(using Ordering.Tuple2(using TextOrder.codePoints, TextOrder.codePoints)).take(limit)
+      HintValues(now, candidates, generated._2 || distinct.exists(value => value.isEmpty || bytes(value) > ExpressionHintBounds.literalBytes))
+    }
+    val noTags = (Vector.empty[String], false)
+    def enabled(view: ReadView): Unit = Check(Users.get(view, reader).exists(_.enabled), "unauthorized", "reader disabled")
+    field match {
+      case None => storage.reading(enabled); materialized(Nil, noTags)
       case Some(selected) => target match {
-        case _: ExpressionHintTarget.Archive if generatedTagFields(selected) =>
-          val (own, offered) = storage.indexed { view =>
-            val found = if (Keys.fits(reader)) Reads.all(view, Vector(User.name -> User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey)).rows else Vector(None, None)
-            Check(found(0).map(UserRow.value).exists(_.enabled), "unauthorized", "reader disabled")
-            val offered = published(view, reader, folded, limit)
-            (heads(view, reader), offered) -> found(1).map(EpochRow.value).getOrElse(Epochs.indexing(view))
+        case _: ExpressionHintTarget.Archive =>
+          def archive(view: ReadView): (HintValues, Long) = {
+            Check(Keys.fits(reader), "unauthorized", "reader disabled")
+            val found = Reads.all(view, Vector(User.name -> User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey, OwnerAccess.preference(reader)),
+              Vector(OwnerAccess.firstGroups(reader)))
+            Check(found.rows(0).map(UserRow.value).exists(_.enabled), "unauthorized", "reader disabled")
+            val generated = if (!generatedTagFields(selected)) noTags else {
+              val access = OwnerAccess.Relation(reader, found.ranges(0).nonEmpty, OwnerAccess.indexing(found.rows(2), storage.indexingPolicy), storage.indexingPolicy)
+              published(view, access, folded, limit)
+            }
+            val own = OwnerAccess.readable(view, reader, found.ranges(0)).toList.flatMap(owner =>
+              heads(view, owner).flatMap((metadata, source, last) => described(owner, metadata, source, last, selected)))
+            materialized(own, generated) -> found.rows(1).map(EpochRow.value).getOrElse(Epochs.indexing(view))
           }
-          generated = offered
-          own.flatMap((metadata, source, last) => described(reader, metadata, source, last, selected))
-        case _: ExpressionHintTarget.Archive => storage.reading { view => enabled(view); heads(view, reader) }.flatMap((metadata, source, last) => described(reader, metadata, source, last, selected))
-        case _: ExpressionHintTarget.ActivityCollectors =>
-          val rows = activity.read(reader, now, statement)
-          selected match {
+          if (generatedTagFields(selected)) storage.indexed(archive) else storage.reading(view => archive(view)._1)
+        case _: ExpressionHintTarget.ActivityCollectors => activity.read(reader, now, statement) { rows =>
+          val values = selected match {
             case HintField.Collector => rows.reports.map(_._1.collectorId) ++ rows.heads.map(_._2)
             case HintField.After | HintField.Before => rows.reports.map(report => received.format(report._2))
             case _ => throw DomainError("internal", "unsupported collector hint field")
           }
-        case ExpressionHintTarget.ActivityJobs(scope, collector) =>
-          activity.read(reader, now, statement).jobs.filter { job =>
+          materialized(values, noTags)
+        }
+        case ExpressionHintTarget.ActivityJobs(scope, collector) => activity.read(reader, now, statement) { rows =>
+          val values = rows.jobs.filter { job =>
             val current = job.classification == ActivityJobClass.Current
             (scope == ActivityJobScope.All || ((scope == ActivityJobScope.Current) == current)) && collector.forall(_ == job.collectorId)
           }.flatMap { job => selected match {
@@ -118,14 +129,9 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
             case HintField.Reason => job.job.error.toList
             case _ => described(job.session.ownerId, job.session.metadata, job.session.source, job.lastTimestamp, selected)
           }}
+          materialized(values, noTags)
+        }
       }
     }
-    val distinct = universe.distinct.filter(value => TextFold.fold(value).startsWith(folded))
-    def bytes(value: String): Int = value.getBytes(UTF_8).length
-    // The published tags come as candidates already: the first `limit` of them in this order, so the first `limit`
-    // of the union are among the two lists' first `limit`.
-    val candidates = (distinct.filter(value => bytes(value) >= 1 && bytes(value) <= ExpressionHintBounds.literalBytes) ++ generated._1).distinct
-      .sortBy(value => TextFold.fold(value) -> value)(using Ordering.Tuple2(using TextOrder.codePoints, TextOrder.codePoints)).take(limit)
-    HintValues(now, candidates, generated._2 || distinct.exists(value => value.isEmpty || bytes(value) > ExpressionHintBounds.literalBytes))
   }
 }

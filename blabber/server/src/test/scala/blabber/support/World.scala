@@ -166,7 +166,7 @@ object MemoryAdapter extends StoreAdapter {
   val label = "memory"
   /** The in-memory composition of a test without an account system: its chat store judges nobody. */
   def storage(indexing: IndexingPolicy): MemoryBlabberStorage =
-    new MemoryBlabberStorage(java.time.Clock.systemUTC(), _ => indexing.defaultEnabled, NoAccounts)
+    MemoryBlabberStorage.indexing(java.time.Clock.systemUTC(), _ => indexing.defaultEnabled, NoAccounts)
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = Resource.eval(IO(storage(indexing).chat))
 }
 /** The production adapter on an owned synthetic database. Without the environment of `blabber/scripts/test-postgres.sh`

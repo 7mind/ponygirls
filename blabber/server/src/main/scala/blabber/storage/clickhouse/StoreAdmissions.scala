@@ -24,7 +24,7 @@ import scala.concurrent.duration.*
   *   those that read their answer and those whose answer waits for a step, in the line of its participant or in
   *   the queue ([[PullSteps]]). A pull beyond them fails `admission-full` before it reads, and nothing of it exists.
   * @param background the admission of the units that only read which the storage's `background` store makes (the
-  *   live hints' reads, retention's read of the room ids): `maxActive` of them are in the engine at once, running or
+  *   live hints' reads and retention's read of the room ids), and collection's inventory read: `maxActive` of them are in the engine at once, running or
   *   waiting there for a reader's place; `maxQueued` more wait for one of these places, in the order in which they
   *   came, each for `queueTimeout` at the most, and one that is cancelled while it waits leaves that line at once
   *   ([[Places]]). So they cannot take every reader's place from the pulls and the requests. One beyond those that hold a place and wait fails `admission-full`, one that waited too long
@@ -98,7 +98,7 @@ object StoreAdmissions {
   * that is cancelled when it has its place gives the place back as one that ended does.
   *
   * It is built where the storage is, without an effect. */
-private[clickhouse] final class Places(config: AdmissionConfig) {
+private[blabber] final class Places(config: AdmissionConfig) {
   import Places.Line
   config.validate()
   private val line = new AtomicReference(Line(config.maxActive, 0L, TreeMap.empty))

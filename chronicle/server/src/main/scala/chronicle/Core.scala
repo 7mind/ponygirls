@@ -9,6 +9,7 @@ import java.util.UUID
 import ponygirls.auth.{IndexingPolicy, Secrets}
 import ponygirls.retrieval.{EmbeddingManifest, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{BoundedSecretFile, DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
+import ponygirls.storage.Store
 import scala.concurrent.duration.*
 
 case class DomainError(code: String, detail: String) extends RuntimeException(code)
@@ -133,7 +134,7 @@ object EmbeddingBlock {
   * does not exist yet, and then what the embedding service would refuse of the block when it is acquired
   * (`HttpEmbeddingService.check`: a transport outside its bounds, a manifest URL that is no full HTTP URL or is not
   * of the embedding operation's origin), `config`, so that such a block is refused in the stage that reads the file. */
-final class ConfigFile private (val embedding: EmbeddingBlock,settings: EmbeddingConfig => Config,val listenHost: String,val listenPort: Int,val jdbcConfig: JdbcConfig,val databaseLimits: JdbcLimits,val databaseStartWait: FiniteDuration) {
+final class ConfigFile private (val storage: Store.AxisChoiceDef,val embedding: EmbeddingBlock,settings: EmbeddingConfig => Config,val listenHost: String,val listenPort: Int,val jdbcConfig: JdbcConfig,val databaseLimits: JdbcLimits,val databaseStartWait: FiniteDuration) {
   /** The configuration under `manifest`: this file's settings, and an `embedding` whose identity members are those of
     * the manifest's space. It is validated whole ([[Config.validate]]): every check that is made of a declared
     * identity where its file is read is made of a reported one here, by the same code and with the same failure,
@@ -161,7 +162,7 @@ object ConfigFile {
         try HttpEmbeddingService.check(EmbeddingIdentity.transport(reached),manifestUrl) catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
         config
     }
-    new ConfigFile(stated.block,stated.settings,checked.listenHost,checked.listenPort,checked.jdbcConfig,checked.databaseLimits,checked.databaseStartWait)
+    new ConfigFile(stated.storage,stated.block,stated.settings,checked.listenHost,checked.listenPort,checked.jdbcConfig,checked.databaseLimits,checked.databaseStartWait)
   }
   /** The server's configuration file ([[parse]]). */
   def read(path: String): ConfigFile = parse(Wire.parse(Files.readString(Path.of(path))))
@@ -407,20 +408,33 @@ object Config {
     request <- present[Int](cursor,"requestConnections")
     background <- present[Int](cursor,"backgroundConnections")
   } yield (request,background))
+  private final case class DatabaseSettings(url: String,user: String,passwordFile: String,limits: JdbcLimits,
+      waitMs: Long,request: Option[Int],background: Option[Int])
+  private val databaseMembers=Set("jdbcUrl","databaseUser","databasePasswordFile","databaseLimits")
+  // The legacy Config fields stay populated but no memory binding opens them. The inert statement limit is the
+  // runtime's minimum, so omitting database settings adds no PostgreSQL-specific floor to publication settings.
+  private val unusedDatabase=DatabaseSettings("jdbc:postgresql://localhost:1/unused","unused","/dev/null",
+    JdbcLimits(1,0,1.second,1.second,1.millis,1.second,1.second,1.second),DatabaseWait.defaultBound.toMillis,None,None)
+  private def database(cursor: io.circe.HCursor,storage: Store.AxisChoiceDef): Decoder.Result[DatabaseSettings] =
+    if(storage==Store.Memory && databaseMembers.forall(key => cursor.downField(key).focus.isEmpty)) Right(unusedDatabase)
+    else for {
+      jdbcUrl <- cursor.get[String]("jdbcUrl")
+      user <- cursor.get[String]("databaseUser")
+      passwordFile <- cursor.get[String]("databasePasswordFile")
+      limits <- cursor.get[JdbcLimits]("databaseLimits")
+      waitMs <- cursor.downField("databaseLimits").as(using startWaitMs)
+      pooled <- cursor.downField("databaseLimits").as(using poolKeys)
+    } yield DatabaseSettings(jdbcUrl,user,passwordFile,limits,waitMs,pooled._1,pooled._2)
   /** What a file states: its `embedding` block as read, and the configuration it gives for an [[EmbeddingConfig]]
     * (the block's own for a declared block, a resolved one for a reported block: [[ConfigFile]]). */
-  private[chronicle] final class Stated(val block: EmbeddingBlock,val settings: EmbeddingConfig => Config)
+  private[chronicle] final class Stated(val storage: Store.AxisChoiceDef,val block: EmbeddingBlock,val settings: EmbeddingConfig => Config)
   private[chronicle] val stated: Decoder[Stated] = Decoder.instance { cursor => for {
+    storage <- StorageSelection.read(cursor)
     listenHost <- cursor.get[String]("listenHost")
     listenPort <- cursor.get[Int]("listenPort")
     allowedOrigin <- cursor.get[String]("allowedOrigin")
     secureCookies <- cursor.get[Boolean]("secureCookies")
-    jdbcUrl <- cursor.get[String]("jdbcUrl")
-    databaseUser <- cursor.get[String]("databaseUser")
-    databasePasswordFile <- cursor.get[String]("databasePasswordFile")
-    databaseLimits <- cursor.get[JdbcLimits]("databaseLimits")
-    databaseStartWaitMs <- cursor.downField("databaseLimits").as(using startWaitMs)
-    pooled <- cursor.downField("databaseLimits").as(using poolKeys)
+    db <- database(cursor,storage)
     users <- cursor.get[List[UserConfig]]("users")
     staticTokens <- if(cursor.downField("staticTokens").focus.isEmpty) Right(Nil) else cursor.get[List[StaticTokenConfig]]("staticTokens")
     maxBodyBytes <- cursor.get[Int]("maxBodyBytes")
@@ -440,21 +454,24 @@ object Config {
     // Retired (ingest-limits spec §5.2.7): accepted and validated so existing configurations start, without effect.
     maxSmallJobBudgetBytes <- present[Long](cursor,"maxSmallJobBudgetBytes")
     maxRecordBytes <- optional(cursor,"maxRecordBytes",defaultMaxRecordBytes)
-  } yield new Stated(block,embedding => Config(listenHost,listenPort,allowedOrigin,secureCookies,jdbcUrl,databaseUser,databasePasswordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,databaseLimits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,databaseStartWaitMs,pooled._1,pooled._2,indexingPolicy)) }
-  /** A configuration whose `embedding` block declares its identity; a reported block is a failure
-    * ([[EmbeddingBlock.unresolved]]): only a start resolves one ([[ConfigFile]]). */
-  given Decoder[Config] = stated.emap(file => file.block match {
-    case EmbeddingBlock.Declared(embedding) => Right(file.settings(embedding))
-    case _: EmbeddingBlock.Reported => Left(EmbeddingBlock.unresolved)
-  })
+  } yield new Stated(storage,block,embedding => Config(listenHost,listenPort,allowedOrigin,secureCookies,db.url,db.user,db.passwordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,db.limits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,db.waitMs,db.request,db.background,indexingPolicy)) }
+  private val postgresRequired = "this configuration reader requires storage: postgresql"
+  /** Legacy tools use the JDBC settings from `Config` directly. Only the server's `ConfigFile` keeps the store
+    * choice, and only a start resolves a reported embedding block ([[EmbeddingBlock.unresolved]]). */
+  given Decoder[Config] = stated.emap { file =>
+    if(file.storage!=Store.Postgres) Left(postgresRequired)
+    else file.block match {
+      case EmbeddingBlock.Declared(embedding) => Right(file.settings(embedding))
+      case _: EmbeddingBlock.Reported => Left(EmbeddingBlock.unresolved)
+    }
+  }
   /** Decoding failures whose message names its keys (never a value), reported as they are. */
-  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures
+  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures++StorageSelection.namedFailures+postgresRequired
   /** The failure of a configuration that cannot be decoded: `invalid configuration`, except a failure that names its
     * keys. */
   private[chronicle] def unreadable(failure: io.circe.DecodingFailure): DomainError =
     DomainError("config",if(namedFailures(failure.message)) failure.message else "invalid configuration")
-  /** A configuration file whose `embedding` block declares its identity, for a reader that resolves nothing (tools and
-    * fixtures); the server reads its file with [[ConfigFile.read]]. */
+  /** A PostgreSQL configuration file with a declared embedding identity; the server uses [[ConfigFile.read]]. */
   def load(path: String): Config = { val c = Wire.parse(Files.readString(Path.of(path))).as[Config].fold(failure => throw unreadable(failure), identity); c.validate(); c }
   def credential(path: String): String = BoundedSecretFile.read(Path.of(path),16384).stripTrailing()
 }
