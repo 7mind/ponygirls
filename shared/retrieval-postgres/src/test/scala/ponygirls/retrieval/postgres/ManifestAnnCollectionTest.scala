@@ -109,9 +109,10 @@ final class ManifestAnnCollectionTest extends munit.FunSuite {
       assert(!last.progressed,"collection did not drain")
       (last.next-start,reclaimed)
     }
+    def queueHead: Option[(Long,String)] = tx(c => one(c,
+      "SELECT number,kind FROM pony_retrieval_mf_queue WHERE namespace=? ORDER BY number LIMIT 1",ns)(r => (r.getLong(1),r.getString(2))))
     def atCheck(): Long = {
-      def headIsCheck: Boolean = tx(c => one(c,
-        "SELECT kind FROM pony_retrieval_mf_queue WHERE namespace=? ORDER BY number LIMIT 1",ns)(_.getString(1)).contains(ManifestAnn.CheckKind))
+      def headIsCheck: Boolean = queueHead.exists(_._2==ManifestAnn.CheckKind)
       for(_ <- 0 until stepBudget if !headIsCheck) assert(advance().progressed,"idle before any ANN check")
       assert(headIsCheck,"no ANN check reached the head of the queue")
       checkpoint
@@ -181,9 +182,13 @@ final class ManifestAnnCollectionTest extends munit.FunSuite {
     assertEquals(taken,ManifestCollection(cursor+1,true,0))
     val restarted=f.handle
     def afterRestart[A](run: RetrievalUnit => A): A = tx(c => f.in(c,restarted)(run))
-    assertEquals(afterRestart(_.collectionCheckpoint),taken.next)
+    val savedCheckpoint=afterRestart(_.collectionCheckpoint)
+    assertEquals(savedCheckpoint,taken.next)
+    val nextWork=f.queueHead.getOrElse(fail("expected pending work after the ANN check"))._1
     val beforeReplay=f.backlog
     assertEquals(afterRestart(_.collectManifest(cursor)),taken)
+    assertEquals(f.queueHead.map(_._1),Some(nextWork))
+    assertEquals(afterRestart(_.collectionCheckpoint),savedCheckpoint)
     assertEquals(f.backlog,beforeReplay)
     assertEquals(f.entries,shared)
     f.drain()
