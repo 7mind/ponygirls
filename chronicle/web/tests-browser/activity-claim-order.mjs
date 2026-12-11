@@ -167,7 +167,7 @@ try {
     const { context, page } = await claimScene({ order: api.ActivityClaimOrder.SourceId });
     const strip = main(page).getByRole('region', { name: 'Your jobs in the claim order', exact: true });
     await strip.waitFor(); await idle(page, 'jobs'); await rows(page, 'jobs').first().waitFor();
-    assert.match(await text(strip), /Order Owner, then source ID \(today's order\)/); assert.match(await text(strip), /1 of your jobs waits for it · 2 ahead¹/);
+    assert.match(await text(strip), /Order Owner, then source ID \(today's order\)/); assert.match(await text(strip), /1 of your jobs waits for one · 2 ahead¹/);
     assert.match(await text(why(page, 'large')), /^Waiting for a large-job permit · 2 ahead¹ Sized 1,013 windows · only a lane holding a permit takes it$/);
     assert.match(await text(why(page, 'fresh')), /^Queued · 3 ahead¹ in the claim order Claimable · owner, then source order$/);
     assert.match(await text(why(page, 'unclassified')), /^Queued · 7 ahead¹ in the claim order/);
