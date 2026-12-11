@@ -2032,7 +2032,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       }
       found.assertNone()
     },
-    "specified: unit WW (the web's wide field), WW.R11, the word leg of a walk under a field of the web's Search, under the web's reach: for a word that at most the bound's lists of the archive hold, the relation of the admitted sessions, the choice of the form and the read through both indexes are not executed; the bounded read is executed once, through the word index alone; the lists of the pieces that pass the select are read by their keys, and matched is the pieces that the exact search admits under the field and whose words satisfy the text; with the bound 3, a text that three lists of the archive hold is read by the bounded read and one that four hold by one of the two forms over the relation, and in both the word leg's rows are those of the statement that ranks the field's pieces exactly; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+    "specified: unit WW (the web's wide field), WW.R11, the word leg of a walk under a field of the web's Search, under the web's reach: for a word that at most the bound's lists of the archive hold, the relation of the admitted sessions, the choice of the form and the read through both indexes are not executed; the bounded read is executed once, through the word index alone; the lists of the pieces that pass the select are read by their keys, and matched is the pieces that the exact search admits under the field and whose words satisfy the text; with the bound 3, a text that three lists of the archive hold is read by the bounded read and one that four hold by one of the two forms over the relation: where the four are of pieces under the field the leg has no candidate of its own, and where three are of pieces under the field and one is of a piece that the reader may read outside it the three are the leg's candidates; in each the word leg's rows, the vector leg's number of rows and the candidates beside them, each with its ranks and its score, are those of the statement that ranks the field's pieces exactly; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       val web=clauseAdmission(s,"a","project:rare needle")
       assert(web.session.isDefined,"the admission has the select for one session")
@@ -2059,18 +2059,32 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((rows("matched").toSet,rows("lexical").toSet),(truth.toSet,truth.toSet),s"`trio`, $memory: the pieces that the exact search admits under the field and whose words satisfy the text")
       }
       // The bound is the word leg's own (the case P3 of unit WF, for the web's admission): four pieces of the last
-      // session of the field's project, each with a word that no other piece of the archive holds.
+      // session of the field's project, which lies outside every window, and one of a session of the reader's own
+      // in another project, each with a word that no other piece of the archive holds.
       val narrow=retrieval(s,bounded(3))
-      def unique(ordinal: Int): (UUID,String) =
-        s.db.transaction(c => Sql.one(c,"SELECT ch.id,substring(ch.value->>'text' from 'u[0-9]+$') FROM ch_chunks ch JOIN ch_sources src ON src.published=ch.generation WHERE src.source_key=? AND ch.ordinal=?","piece-plan-4-29",ordinal)(r => (uuid(r,1),r.getString(2)))).getOrElse(fail(s"no piece $ordinal"))
-      val own=List(100,101,102,104).map(unique)
-      for(lists <- List(3,4); memory <- List(roomy,tight)) {
-        val text=reaching(own.take(lists).map(_._2).mkString(" or "),WordReach.Every); val label=s"a text that $lists lists hold, $memory"
-        val walk=narrow.candidates(web,text,form,VectorWay.Index)
-        assertEquals(read(s,walk,"SELECT (SELECT count(*) FROM lists),(SELECT f.yes FROM few f)",memory)(r => (r.getInt(1),r.getBoolean(2))),List((lists,lists<=3)),s"$label: the rows of the bounded read, and whether they are at most the bound")
-        val (walked,ranked)=(relations(s,walk,memory,"matched","lexical"),relations(s,narrow.candidates(web,text,form,VectorWay.Sessions),memory,"matched","lexical"))
+      def unique(key: String,ordinal: Int): (UUID,String) =
+        s.db.transaction(c => Sql.one(c,"SELECT ch.id,substring(ch.value->>'text' from 'u[0-9]+$') FROM ch_chunks ch JOIN ch_sources src ON src.published=ch.generation WHERE src.source_key=? AND ch.ordinal=?",key,ordinal)(r => (uuid(r,1),r.getString(2)))).getOrElse(fail(s"no piece $ordinal of $key"))
+      val own=List(100,101,102,104).map(unique("piece-plan-4-29",_))
+      val (outside,elsewhere)=unique("piece-plan-1-0",5)
+      assertEquals((matching(s,"a",none,elsewhere),matching(s,"a",project("rare"),elsewhere)),(List(outside),Nil),"the piece outside the field: the reader may read it, by its word, and the field does not admit it")
+      // (the text's words; the reader's pieces under the field that hold it)
+      val texts=List("three lists, of pieces under the field" -> (own.take(3).map(_._2),own.take(3).map(_._1)),"four lists, of pieces under the field" -> (own.map(_._2),own.map(_._1)),
+        "four lists, three of pieces under the field and one of a piece that the reader may read outside it" -> (own.take(3).map(_._2):+elsewhere,own.take(3).map(_._1)))
+      for((stated,(words,under)) <- texts; memory <- List(roomy,tight)) {
+        val text=reaching(words.mkString(" or "),WordReach.Every); val label=s"$stated, $memory"
+        val (walk,exact)=(narrow.candidates(web,text,form,VectorWay.Index),narrow.candidates(web,text,form,VectorWay.Sessions))
+        assertEquals(read(s,walk,"SELECT (SELECT count(*) FROM lists),(SELECT f.yes FROM few f)",memory)(r => (r.getInt(1),r.getBoolean(2))),List((words.size,words.size<=3)),s"$label: the rows of the bounded read, and whether they are at most the bound")
+        val (walked,ranked)=(relations(s,walk,memory,"ann","matched","lexical"),relations(s,exact,memory,"ann","matched","lexical"))
         assertEquals((walked("matched").toSet,walked("lexical").toSet),(ranked("matched").toSet,ranked("lexical").toSet),s"$label: the word leg's rows are those of the statement that ranks exactly")
-        assertEquals(walked("matched").toSet,own.take(lists).map(_._1).toSet,s"$label: the reader's pieces that hold the text")
+        // The leg's rows are the reader's pieces under the field that hold the text, and no piece outside it; at
+        // most the bound of them are its candidates, and more give it none.
+        val candidates=if(under.size<=3) under.toSet else Set.empty[UUID]
+        assertEquals((walked("matched").toSet,walked("lexical").toSet),(under.toSet,candidates),s"$label: the reader's pieces under the field that hold the text, and the leg's candidates among them")
+        // What the statement returns beside the vector leg's window: the candidates that the words give, each with
+        // its two ranks and its score, as the statement that ranks exactly returns them.
+        def beside(statement: SearchStatement,ann: List[UUID]): List[(UUID,UUID,Long,Option[Long],Double)] = fused(s,statement,memory).filterNot(piece => ann.toSet(piece.id)).sortBy(_.id.toString).map(piece => (piece.id,piece.session,piece.lr,piece.vr,piece.score))
+        assertEquals((walked("ann").size,beside(walk,walked("ann"))),(ranked("ann").size,beside(exact,ranked("ann"))),s"$label: the vector leg's rows in number, and the candidates beside them with their ranks and scores, are those of the statement that ranks exactly")
+        assertEquals((walked("ann").size,beside(walk,walked("ann")).map(_._1).toSet),(window,candidates),s"$label: a window of the vector leg, and the leg's candidates beside it")
       }
     }
   )
