@@ -87,8 +87,8 @@ final class StoreProcessTest extends munit.FunSuite {
   test("unknown, malformed and unbuilt store selectors fail in config without requiring any other settings") {
     val invalid="storage must be one of: clickhouse, memory, mongodb, postgresql"
     val failures=List(Json.Null -> invalid,Json.fromInt(1) -> invalid,Json.fromString("unknown") -> invalid,
-      Json.fromString("clickhouse") -> "storage clickhouse is not built for serving: accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement, second-space rules and stored vector forms; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring",
-      Json.fromString("mongodb") -> "storage mongodb is not built for serving: the archive index and embedding progress; ended-run embedding-part retirement, second-space rules and stored vector forms; bounded Activity and hints; serving wiring")
+      Json.fromString("clickhouse") -> "storage clickhouse is not built for serving: accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring",
+      Json.fromString("mongodb") -> "storage mongodb is not built for serving: the archive index and embedding progress; ended-run embedding-part retirement and second-space rules; bounded Activity and hints; serving wiring")
     failures.foreach { (value,message) => written(Json.obj("storage"->value))(path => assertEquals(command("serve",path),refusal("config","config",message))) }
   }
 

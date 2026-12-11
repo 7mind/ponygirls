@@ -245,11 +245,19 @@ the published-piece index, and folded substring matching in the Archive's Lexica
 
 The `config` refusals for the unfinished stores list the remaining work:
 
-- **ClickHouse:** accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement, second-space rules and stored vector forms; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
-- **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement, second-space rules and stored vector forms; bounded Activity and hints; serving wiring.
+- **ClickHouse:** accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
+- **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement and second-space rules; bounded Activity and hints; serving wiring.
 
 Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts
 that are already built and the limits that remain.
+
+**One vector a piece on MongoDB and ClickHouse** (the owner's decision of 11 December 2026). On PostgreSQL and in the
+in-memory store an embedding space has a stored form: `piece`, a vector for each piece, or `text`, one vector for each
+distinct text of an owner with a reference from each piece. The storages on MongoDB and ClickHouse keep a vector for
+each piece and have no form `text`; it is not remaining work there. What a search, a reuse of an embedding or a purge
+answers is the same under either; the form decides how much is stored (in production 6,973,572 pieces refer to
+5,370,611 distinct texts of their owners, about 23% fewer vectors under `text`). The contract cases of the form `text`
+(`StorePart.StoredForm`) are cases of PostgreSQL and the in-memory store.
 
 ## Chronicle in-memory storage
 
