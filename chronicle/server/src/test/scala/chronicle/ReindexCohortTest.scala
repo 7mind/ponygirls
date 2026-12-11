@@ -221,6 +221,158 @@ abstract class ReindexCohortCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((changed.job(embedding).state,changed.references(embedding),lane.published(embedding)),(JobState.Complete,Map.empty[(IndexingStage,Int,Int),(UUID,Int,Int)],List(0->false,1->false)))
     assertEquals(summaries(changed,"a",receipt.sessionId),List("asked s0","asked s64"))
   }}
+
+  // ---- The cohort of an owner's mass retry (OwnerUnit.massRetry): its request's status and its members' rows ----
+  private val unmatched=UnmatchedDecision.code
+  /** The job as a failure of the code `error`, with one attempt left to it when it is queued again. */
+  private def fails(db: Database,job: UUID,error: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET state='Failed',attempts=1,lease_until=NULL,error=?,failure_stage='Annotation' WHERE id=?",error,job); () }
+  private def massRetry(db: Database): MassRetryResult = {
+    val mutations=new PostgresOwnerMutations(new PostgresAccountUnits(db))
+    val plan=mutations.massRetryPlan("a")(_ => ())
+    mutations.mutate("a")(_.massRetry(UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true))
+  }
+  /** The completion and the retirement that the request's one member records. */
+  private def recorded(db: Database,request: UUID): (Option[UUID],Option[UUID]) = db.transaction { c =>
+    Sql.rows(c,"SELECT completed_generation,retirement_generation FROM ch_reindex_members WHERE owner='a' AND request_id=?",request)(r => (Option(r.getObject(1,classOf[UUID])),Option(r.getObject(2,classOf[UUID])))) match {
+      case List(member) => member
+      case other => fail(s"the request has one member: $other")
+    }
+  }
+  private def claimed(archive: SessionArchive,profile: String): Claim = archive.claim(Set(profile),ClaimScope.Owner("a"),300).getOrElse(fail("no job of a to claim"))
+  private def pin(archive: PostgresArchive,session: UUID,view: ContentView): Either[String,Boolean] =
+    scala.util.Try(archive.pageChunks("a",session,0,100,Some(view))).fold({ case error: DomainError => Left(error.code); case other => throw other },read => Right(read.chunks.nonEmpty))
+
+  test("MR.R15: the status of a mass retry's request is of its renewed jobs alone, with the meanings of a rebuild's: each member pending at first; complete once its own run has published; failed while its job is Failed and pending again once the job is queued; superseded once its session has a newer head and no lease; the total stays whatever becomes of the members, of the re-queued job and of a job that fails afterwards") { withDatabase { (config,db,archive) =>
+    val requests=List.fill(3)(Fixtures.snapshot())
+    val members=requests.map(archive.ingest("a",_)); val plain=archive.ingest("a",Fixtures.snapshot())
+    members.foreach(receipt => fails(db,receipt.jobId,unmatched)); fails(db,plain.jobId,"model-http")
+    val applied=massRetry(db); val id=applied.requestId
+    assertEquals((applied.counts.renewed,applied.counts.requeued,status(db,id)),(3L,1L,ReindexStatusResult(id,config.profile,3,0,0,0,3)))
+    val claims=List.fill(4)(claimed(archive,config.profile)).map(claim => claim.sessionId -> claim).toMap
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,3,0,0,0,3),"running members are pending")
+    // The first member publishes; the re-queued job publishes too, and counts for nothing.
+    assert(archive.publishProblems(claims(members(0).sessionId),publication(claims(members(0).sessionId),false)))
+    assert(archive.publishProblems(claims(plain.sessionId),publication(claims(plain.sessionId),false)))
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,3,1,0,0,2))
+    // The second fails for good, and is queued again by the owner's retry.
+    db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET attempts=? WHERE id=?",Jobs.attemptLimit,members(1).jobId); () }
+    archive.fail(claims(members(1).sessionId),"model-http")
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,3,1,0,1,1))
+    archive.retry("a",members(1).jobId)
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,3,1,0,0,2))
+    // The third gets a newer head: pending while its job holds a lease, superseded once the lease is gone.
+    archive.ingest("a",requests(2).copy(requestId=UUID.randomUUID(),expectedRevision=1))
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,3,1,0,0,2),"a member whose job keeps running can still complete")
+    archive.fail(claims(members(2).sessionId),"model-http")
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,3,1,1,0,1))
+    // A job that fails afterwards is no member, and another mass retry's cohort is its own.
+    val later=archive.ingest("a",Fixtures.snapshot()); fails(db,later.jobId,unmatched)
+    assertEquals(status(db,id),ReindexStatusResult(id,config.profile,3,1,1,0,1))
+    val second=massRetry(db)
+    assertEquals((status(db,second.requestId),status(db,id)),(ReindexStatusResult(second.requestId,config.profile,1,0,0,0,1),ReindexStatusResult(id,config.profile,3,1,1,0,1)))
+  }}
+
+  for((name,failing) <- List("K11, the member still queued" -> false,"K12, the member failed" -> true))
+  test(s"$name, with K13's first part (A3.1, A4.7), by the member's row: a mass retry records the generation that the renewed session publishes and no completion or retirement; the publication of a later revision's ordinary job fulfils the member's retirement and not its completion: the row records that publication as its retirement, every earlier generation of the session is retired and its pin answers indexed-view-retired, and the pin of another session of the owner reads; a further publication of the session leaves the recorded retirement the first one's, whose pin reads") { withDatabase { (config,db,archive) =>
+    def publish(claim: Claim): ContentView = { assert(archive.publishProblems(claim,publication(claim,false))); archive.session("a",claim.sessionId).view }
+    val other=archive.ingest("a",Fixtures.snapshot()); val otherView=publish(claimed(archive,config.profile))
+    val original=Fixtures.snapshot(); val receipt=archive.ingest("a",original)
+    val oldest=publish(claimed(archive,config.profile))
+    archive.retry("a",receipt.jobId)
+    val previous=publish(claimed(archive,config.profile))
+    fails(db,receipt.jobId,unmatched)
+    val applied=massRetry(db); val id=applied.requestId
+    assertEquals((applied.counts.renewed,recorded(db,id),status(db,id)),(1L,(None,None),ReindexStatusResult(id,config.profile,1,0,0,0,1)))
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT previous_generation FROM ch_reindex_members WHERE owner='a' AND request_id=?",id)(_.getObject(1,classOf[UUID]))),Some(previous.generationId.get))
+    if(failing) {
+      db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET attempts=? WHERE id=?",Jobs.attemptLimit-1,receipt.jobId); () }
+      archive.fail(claimed(archive,config.profile),"model-http")
+      assertEquals(status(db,id),ReindexStatusResult(id,config.profile,1,0,0,1,0))
+    }
+    assertEquals((List(oldest,previous).map(pin(archive,receipt.sessionId,_)),recorded(db,id)),(List.fill(2)(Right(true)),(None,None)),"nothing is retired by the apply, while the member waits or when it fails")
+    // The session's next revision, published by its ordinary job.
+    archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1))
+    val latest=claimed(archive,config.profile)
+    assertEquals(latest.revision,2)
+    val replacement=publish(latest)
+    assertEquals((recorded(db,id),status(db,id)),((None,replacement.generationId),ReindexStatusResult(id,config.profile,1,0,1,0,0)),"the retirement is fulfilled by the later revision's publication, and the member is superseded")
+    assertEquals((List(oldest,previous).map(pin(archive,receipt.sessionId,_)),pin(archive,receipt.sessionId,replacement),pin(archive,other.sessionId,otherView)),(List.fill(2)(Left("indexed-view-retired")),Right(true),Right(true)))
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_generations WHERE retired")(_.getLong(1)).get),2L,"the two earlier generations of the renewed session, and no other")
+    // K13: a further publication of the session.
+    archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=2))
+    val further=publish(claimed(archive,config.profile))
+    assert(further!=replacement)
+    assertEquals((recorded(db,id),pin(archive,receipt.sessionId,replacement),pin(archive,receipt.sessionId,further),status(db,id)),((None,replacement.generationId),Right(true),Right(true),ReindexStatusResult(id,config.profile,1,0,1,0,0)))
+  }}
+
+  test("K13, the start's arm and the rebuild's (A3.1, A4.7), by the member's row: after a start under another embedding space moved the owner's target, a publication of the session under the new target leaves the mass retry's member with no completion and no retirement, and the session's earlier generation reads by its pin; after an owner's rebuild, the publication of the rebuild's member completes and fulfils that member and leaves the mass retry's with neither, and the earlier generation is retired by the rebuild's") { PostgresAdapter.database(Fixtures.config(),form) { store =>
+    val (config,db,archive)=(store.config,store.db,store.postgres); val next=EmbeddingSpaceCases.space(config,"space-2")
+    def publish(process: SessionArchive,claim: Claim): Unit = assert(process.publishProblems(claim,publication(claim,false)))
+    /** A published session of the owner whose job then failed as the renewed kind fails: the session, with the view of
+      * what it publishes. */
+    def renewable(): (UUID,ContentView) = {
+      val receipt=archive.ingest("a",Fixtures.snapshot()); publish(archive,claimed(archive,config.profile))
+      fails(db,receipt.jobId,unmatched)
+      (receipt.sessionId,archive.session("a",receipt.sessionId).view)
+    }
+    // The rebuild's arm first, under the first target.
+    val (rebuilt,rebuiltView)=renewable()
+    val first=massRetry(db)
+    val service=new PostgresOwnerReindex(db); val plan=service.preview("a"); val rebuild=UUID.randomUUID()
+    assertEquals(service("a",rebuild,plan.targetProfile,plan.selectionHash,true).queued,1L)
+    assertEquals((status(db,first.requestId),status(db,rebuild)),(ReindexStatusResult(first.requestId,config.profile,1,0,1,0,0),ReindexStatusResult(rebuild,config.profile,1,0,0,0,1)))
+    publish(archive,claimed(archive,config.profile))
+    val published=archive.session("a",rebuilt).view.generationId
+    assertEquals((recorded(db,first.requestId),recorded(db,rebuild),pin(archive,rebuilt,rebuiltView)),((None,None),(published,published),Left("indexed-view-retired")))
+    assertEquals(status(db,first.requestId),ReindexStatusResult(first.requestId,config.profile,1,0,1,0,0))
+    // The start's arm: another session, renewed under the first target.
+    val (moved,movedView)=renewable()
+    val second=massRetry(db)
+    assertEquals((second.counts.renewed,status(db,second.requestId)),(1L,ReindexStatusResult(second.requestId,config.profile,1,0,0,0,1)))
+    val changed=store.under(next)
+    assertEquals(status(db,second.requestId),ReindexStatusResult(second.requestId,config.profile,1,0,1,0,0))
+    val again=List.fill(2)(claimed(changed.archive,next.profile))
+    assertEquals(again.map(_.sessionId).toSet,Set(rebuilt,moved))
+    again.foreach(publish(changed.archive,_))
+    assertEquals((recorded(db,second.requestId),pin(archive,moved,movedView),status(db,second.requestId)),((None,None),Right(true),ReindexStatusResult(second.requestId,config.profile,1,0,1,0,0)))
+    assertEquals(recorded(db,first.requestId),(None,None))
+  }}
+
+  // Two members of one session at one target epoch: a second mass retry of a session that an earlier one renewed. Its
+  // contract cases are RebuildRetirementContract's, by what a reader and the two requests' statuses are answered; here
+  // the same two states by the members' rows.
+  for((name,fulfilled) <- List("the first fulfilled" -> true,"neither fulfilled" -> false))
+  test(s"MR.R7, MR.R15 (A3.1), two members of one session at one target epoch, $name, by the members' rows: the second apply records nothing in the first member's row, and both rows hold the one target epoch; the publication by the second member's own run is that member's completion and its retirement; the first member's row keeps the completion and the retirement that its own run's publication recorded, and where it had neither it records that publication as its retirement and no completion; a further publication of the session changes no row and retires no generation") { withDatabase { (config,db,archive) =>
+    def publish(claim: Claim): Option[UUID] = { assert(archive.publishProblems(claim,publication(claim,false))); archive.session("a",claim.sessionId).view.generationId }
+    def retiredOf(session: UUID): Long = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_generations WHERE session_id=? AND retired",session)(_.getLong(1)).get)
+    val original=Fixtures.snapshot(); val receipt=archive.ingest("a",original)
+    publish(claimed(archive,config.profile))
+    fails(db,receipt.jobId,unmatched)
+    val first=massRetry(db)
+    // Where the first member is fulfilled, its own run publishes before the session's next revision.
+    val own=if(fulfilled) publish(claimed(archive,config.profile)) else None
+    assertEquals((own.nonEmpty,recorded(db,first.requestId),retiredOf(receipt.sessionId)),(fulfilled,(own,own),if(fulfilled) 1L else 0L))
+    val later=archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1))
+    fails(db,later.jobId,unmatched)
+    val second=massRetry(db)
+    assertEquals((second.counts.renewed,recorded(db,second.requestId),recorded(db,first.requestId),retiredOf(receipt.sessionId)),(1L,(None,None),(own,own),if(fulfilled) 1L else 0L),"the second apply records nothing and retires nothing")
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*),count(DISTINCT target_epoch),count(DISTINCT revision) FROM ch_reindex_members WHERE owner='a' AND session_id=?",receipt.sessionId)(r => (r.getLong(1),r.getLong(2),r.getLong(3))).get),(2L,1L,2L),
+      "two members of the session, of its two revisions, at one target epoch")
+    val claim=claimed(archive,config.profile)
+    assertEquals((claim.jobId,claim.revision),(later.jobId,2))
+    val replacement=publish(claim)
+    assert(replacement.nonEmpty && replacement!=own)
+    // The first member's row: what its own run's publication recorded stays; a member that had no retirement gets this one.
+    val rows=((replacement,replacement),(own,own.orElse(replacement)))
+    assertEquals((recorded(db,second.requestId),recorded(db,first.requestId),retiredOf(receipt.sessionId)),(rows._1,rows._2,if(fulfilled) 2L else 1L))
+    assertEquals((status(db,second.requestId),status(db,first.requestId)),
+      (ReindexStatusResult(second.requestId,config.profile,1,1,0,0,0),if(fulfilled) ReindexStatusResult(first.requestId,config.profile,1,1,0,0,0) else ReindexStatusResult(first.requestId,config.profile,1,0,1,0,0)))
+    // A further publication of the session, by its next revision's ordinary job.
+    archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=2))
+    val further=publish(claimed(archive,config.profile))
+    assert(further.nonEmpty && further!=replacement)
+    assertEquals((recorded(db,second.requestId),recorded(db,first.requestId),retiredOf(receipt.sessionId)),(rows._1,rows._2,if(fulfilled) 2L else 1L),"both retirements are spent")
+  }}
 }
 class ReindexCohortTest extends ReindexCohortCases(SpaceForm.Text)
 class ReindexCohortPieceTest extends ReindexCohortCases(SpaceForm.Piece)

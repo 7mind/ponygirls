@@ -22,6 +22,8 @@ final class PostgresOwnerReindex(db: Database) extends OwnerReindex {
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     ReindexCohort.status(c,owner,requestId)
   }
+  /** Whether the owner's latest cohort, of whichever kind, is complete: a rebuild's is of every head of the owner's,
+    * a mass retry's (MassRetry) of the renewed jobs alone, a subset. */
   def completed(owner: String): Boolean = db.transaction { c =>
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     OwnerTargets.enabled(c,owner,false)

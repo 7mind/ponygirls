@@ -250,7 +250,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(refusal(auth.mutate(auth.bearer(token.secret.get),asked(Operation.Logout()))),Some(DomainError("forbidden","browser session required")))
     assertEquals((auth.browser(second),auth.browser(other),s.receipts("a"),s.receipts("b")),(kept,another,after._2+1,after._3))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("nine operations judge no browser's session in their unit: for a session that was signed out after its request was resolved each of them is executed, or refused by its own rule; a mint, a revocation, a rebuild, a sign-out and the profile switch judge the session in their unit, and are refused") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("nine operations judge no browser's session in their unit: for a session that was signed out after its request was resolved each of them is executed, or refused by its own rule; a mint, a revocation, a rebuild, a mass retry, a sign-out and the profile switch judge the session in their unit, and are refused") { store { s =>
     val auth=s.auth(s.config)
     val (cookie,gone)=session(auth,"a"); val (_,live)=session(auth,"a"); val (_,b)=session(auth,"b")
     val own=made(auth,live,Operation.CreateGroup("a's"))
@@ -259,8 +259,8 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     val (job,doomed)=(failedJob(s,"a"),ingested(s,"a").sessionId)
     auth.logout(gone)
     assertEquals(refusal(auth.browser(cookie)),sessionRefused)
-    // The five.
-    List(Operation.MintToken("refused",List(Scope.Read)),Operation.RevokeToken(UUID.randomUUID()),Operation.ApplyOwnerReindex(s.config.profile,"0"*64,true),Operation.Logout())
+    // The six.
+    List(Operation.MintToken("refused",List(Scope.Read)),Operation.RevokeToken(UUID.randomUUID()),Operation.ApplyOwnerReindex(s.config.profile,"0"*64,true),Operation.ApplyMassRetry(s.config.profile,"0"*64,true),Operation.Logout())
       .foreach(operation => assertEquals(refusal(auth.mutate(gone,asked(operation))),sessionRefused,operation.toString))
     assertEquals(refusal(auth.applyOwnerProfileSwitch(gone,OwnerProfileSwitch.Apply(UUID.randomUUID(),"0"*64,"0"*64),actor("a"))),sessionRefused)
     assertEquals(s.receipts("a"),1)
@@ -607,6 +607,304 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     disabling.get.outcome
     assertEquals((refusal(auth.browser(other)),s.queue.owners("b").enabled),(sessionRefused,false))
   }}
+
+  // ---- The owner's mass retry (OwnerMutations.massRetryPlan, OwnerUnit.massRetry; Auth's rules over them) ----
+  // A selected job is renewed where its recorded failure is annotation-decision-unmatched and re-queued otherwise.
+  // What a worker then does of either is EmbeddingSpaceJobContract's; what a reader is answered meanwhile is
+  // EmbeddingSpaceSearchContract's.
+  private val unmatched=MassRetryCases.unmatched
+  private val massRefused=MassRetryCases.stored
+  private val noCohort=MassRetryCases.noCohort
+  private val ownerDisabled=Some(DomainError("unauthorized","owner disabled"))
+  private val indexingOff=Some(DomainError("forbidden","indexing is disabled for this account"))
+  private val notConfirmed=Some(DomainError("invalid","valid retry hash and explicit confirmation required"))
+  /** A job of a new source of the owner's, Failed with the code by which a mass retry renews a job, at an attempt
+    * that recorded `total` windows (None: it recorded no count). */
+  protected def unmatchedJob(s: ContractStore,owner: String,total: Option[Int]): UUID = {
+    val job=ingested(s,owner).jobId
+    s.plant(job)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(unmatched),total=total,completed=0))
+    job
+  }
+  private def massRetry(plan: MassRetryPlan): ClientEnvelope = asked(Operation.ApplyMassRetry(plan.targetProfile,plan.selectionHash,true))
+  /** A job as a case compares it at two moments: its row of the queue, and its run. */
+  private def row(s: ContractStore,job: UUID): (QueueRow,UUID) = (s.queueRow(job),s.run(job))
+  /** The selected job as a mass retry leaves it, of the row `was` that it had before: queued under the next fence,
+    * with no attempt charged and its counts cleared, as bulk work; with its recorded failure where it is re-queued
+    * and without one where it is renewed. Since when it waits is the apply's time, which a case reads apart. */
+  private def queuedAgain(was: QueueRow,renewed: Boolean): QueueRow =
+    was.copy(state=JobState.Queued,attempts=0,fence=was.fence+1,until=None,waitingSince=None,bulk=Some(true),total=None,completed=0,error=if(renewed) None else was.error,consecutive=0)
+
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("K10, MR.R1, MR.R3, MR.R11 to MR.R13 (A3.5): the mass retry of an owner's failed jobs applies the plan it was previewed with, once: the plan counts the selected jobs by their treatment, the windows that the renewed ones recorded and the renewed ones that recorded none, with the populations of Retry failed, and writes nothing; the apply answers the plan's counts, queues every selected job again under a new fence as bulk work that waits from one time, gives each renewed job another run and no recorded failure and leaves each re-queued job its run and its failure, makes the renewed jobs the request's cohort, and writes no other job; its repeat is answered the stored result and queues nothing; an apply by a plan that is no longer the selection is refused, the refusal recorded and answered again, and begins no cohort; one without the confirmation is refused and records nothing; another payload under the request's id is refused") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a")
+    val renewed=List(unmatchedJob(s,"a",Some(3)),unmatchedJob(s,"a",Some(5)),unmatchedJob(s,"a",None))
+    val requeued=List(failedJob(s,"a"),failedJob(s,"a"))
+    // A re-queued job's recorded windows are no part of the plan's windows.
+    s.plant(requeued.head)(_.copy(total=Some(7),completed=2))
+    val (waiting,foreign)=(ingested(s,"a").jobId,unmatchedJob(s,"b",Some(11)))
+    // A failed job of a revision that is no longer its source's head: the plan counts it apart, and no retry is its.
+    val moved=source()
+    val superseded=s.archive.ingest("a",revision(moved,0,question)).jobId
+    s.plant(superseded)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(unmatched),total=Some(13)))
+    val head=s.archive.ingest("a",revision(moved,1,answered)).jobId
+    val selected=renewed++requeued; val others=List(waiting,foreign,superseded,head)
+    val before=(selected++others).map(job => job -> row(s,job)).toMap
+    def rows: Map[UUID,(QueueRow,UUID)] = before.map((job,_) => job -> row(s,job))
+    val counts=MassRetryCounts(2L,3L,8L,1L,RetryFailedCounts(5L,1L,0L,0L,2L,0L,0L))
+    val plan=auth.previewMassRetry(a)
+    assertEquals((plan.targetProfile,plan.counts,plan.counts.retry),(s.config.profile,counts,auth.previewRetryFailed(a).counts))
+    assertEquals((auth.previewMassRetry(a),rows,s.receipts("a")),(plan,before,0),"a plan is the same while nothing changed, and writes nothing")
+    assertEquals((refusal(auth.mutate(a,asked(Operation.ApplyMassRetry(plan.targetProfile,plan.selectionHash,false)))),refusal(auth.mutate(a,asked(Operation.ApplyMassRetry(plan.targetProfile,"no hash of a selection",true))))),(notConfirmed,notConfirmed))
+    assertEquals((rows,s.receipts("a")),(before,0))
+    val at=s.now
+    val apply=massRetry(plan)
+    val applied=Result.MassRetried(MassRetryResult(apply.requestId,plan.targetProfile,counts))
+    assertEquals(auth.mutate(a,apply),applied)
+    selected.foreach { job =>
+      val (was,ran)=before(job); val (now,runs)=row(s,job)
+      assertEquals((now.copy(waitingSince=None),runs==ran),(queuedAgain(was,renewed.contains(job)),!renewed.contains(job)),s"the selected job $job, renewed: ${renewed.contains(job)}")
+    }
+    val since=selected.map(s.queueRow(_).waitingSince).distinct
+    assert(since.size==1 && since.head.exists(!_.isBefore(at)),s"every selected job waits from the apply's one time: $since, applied after $at")
+    assertEquals(others.map(job => job -> row(s,job)),others.map(job => job -> before(job)),"no other job is written")
+    assertEquals(auth.reindexStatus(a,apply.requestId),ReindexStatusResult(apply.requestId,plan.targetProfile,3L,0L,0L,0L,3L),"the cohort is of the renewed jobs alone")
+    val written=rows
+    assertEquals((auth.mutate(a,apply),auth.receipt(a,apply.requestId),rows,s.receipts("a")),(applied,applied,written,1))
+    assertEquals(auth.previewMassRetry(a).counts,MassRetryCounts(0L,0L,0L,0L,RetryFailedCounts(0L,1L,0L,0L,7L,0L,0L)))
+    // The plan is no longer the selection: refused, recorded, and the request's result from then on.
+    val stale=massRetry(plan)
+    assertEquals((auth.mutate(a,stale),auth.mutate(a,stale),auth.receipt(a,stale.requestId),s.receipts("a")),(massRefused,massRefused,massRefused,2))
+    assertEquals((rows,refusal(auth.reindexStatus(a,stale.requestId)),auth.reindexStatus(a,apply.requestId).total),(written,noCohort,3L))
+    assertEquals(refusal(auth.mutate(a,apply.copy(operation=Operation.ApplyMassRetry(plan.targetProfile,"0"*64,true)))),boundElsewhere)
+    assertEquals((rows,s.receipts("a")),(written,2))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("MR.R3, MR.R11 (A3.5): a mass retry whose renewed jobs recorded no window count answers 0 windows and counts each of them; one that renews no job re-queues its selection and begins no cohort: the status under its request's id is not-found") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a"); val (_,b)=session(auth,"b")
+    val unknown=List(unmatchedJob(s,"a",None),unmatchedJob(s,"a",None))
+    val plain=List(failedJob(s,"b"),failedJob(s,"b"))
+    val runs=(unknown++plain).map(job => job -> s.run(job)).toMap
+    val ofA=auth.previewMassRetry(a)
+    assertEquals(ofA.counts,MassRetryCounts(0L,2L,0L,2L,RetryFailedCounts(2L,0L,0L,0L,0L,0L,0L)))
+    val renewing=massRetry(ofA)
+    assertEquals(auth.mutate(a,renewing),Result.MassRetried(MassRetryResult(renewing.requestId,ofA.targetProfile,ofA.counts)))
+    assertEquals((auth.reindexStatus(a,renewing.requestId).total,unknown.map(job => s.run(job)==runs(job))),(2L,List(false,false)))
+    val ofB=auth.previewMassRetry(b)
+    assertEquals(ofB.counts,MassRetryCounts(2L,0L,0L,0L,RetryFailedCounts(2L,0L,0L,0L,0L,0L,0L)))
+    val requeueing=massRetry(ofB)
+    assertEquals(auth.mutate(b,requeueing),Result.MassRetried(MassRetryResult(requeueing.requestId,ofB.targetProfile,ofB.counts)))
+    assertEquals((refusal(auth.reindexStatus(b,requeueing.requestId)),plain.map(job => (s.queueRow(job).state,s.queueRow(job).error,s.run(job)==runs(job))),auth.receipt(b,requeueing.requestId)),
+      (noCohort,List.fill(2)((JobState.Queued,Some("model-http"),true)),Result.MassRetried(MassRetryResult(requeueing.requestId,ofB.targetProfile,ofB.counts))))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.SecondSpace)("K9, MR.R1: a mass retry writes the owner's failed jobs of a current revision at its target and nothing else: a job that is queued, one that runs and one that is complete, a failed job of a revision below its source's head, a failed job of another profile than the owner's target, the failed job of an owner whose sessions the owner reads through a group and of an owner apart, are as they were, each with its run, and a purged source stays purged; the plan counts the populations so") { store { first =>
+    val other=EmbeddingSpaceCases.annotated(first.config,"another-annotation-model")
+    // A failed job of the head of a source of a's, under another profile than a's target: made while a targets the
+    // profile of another annotation identity, which a process of that configuration executes.
+    val foreign=first.under(other)
+    foreign.retarget("a",other.profile)
+    val obsolete=failedJob(foreign,"a")
+    val s=first.under(first.config)
+    s.retarget("a",first.config.profile)
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a"); val (_,b)=session(auth,"b")
+    s.share("a","b")
+    val selected=unmatchedJob(s,"a",Some(2))
+    val (theirs,apart)=(unmatchedJob(s,"b",Some(4)),unmatchedJob(s,"c",None))
+    val queued=ingested(s,"a").jobId
+    val running=ingested(s,"a").jobId
+    s.plant(running)(_.copy(state=JobState.Running,attempts=1,until=Some(s.now.plusSeconds(600))))
+    val complete=ingested(s,"a").jobId
+    s.plant(complete)(_.copy(state=JobState.Complete,attempts=1,until=None))
+    val moved=source()
+    val below=s.archive.ingest("a",revision(moved,0,question)).jobId
+    s.plant(below)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(unmatched)))
+    val head=s.archive.ingest("a",revision(moved,1,answered)).jobId
+    val gone=ingested(s,"a")
+    s.plant(gone.jobId)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(unmatched)))
+    s.purge(gone.sessionId)
+    val untouched=List(obsolete,theirs,apart,queued,running,complete,below,head)
+    def kept: List[(List[String],UUID)] = untouched.map(EmbeddingSpaceCases.kept(s,_))
+    val before=kept
+    val plan=auth.previewMassRetry(a)
+    assertEquals(plan.counts,MassRetryCounts(0L,1L,2L,0L,RetryFailedCounts(1L,1L,1L,0L,2L,1L,1L)))
+    assertEquals(auth.previewMassRetry(b).counts,MassRetryCounts(0L,1L,4L,0L,RetryFailedCounts(1L,0L,0L,0L,0L,0L,0L)),"a reader of the owner's sessions has a plan of its own jobs alone")
+    val was=row(s,selected)
+    val apply=massRetry(plan)
+    assertEquals(auth.mutate(a,apply),Result.MassRetried(MassRetryResult(apply.requestId,plan.targetProfile,plan.counts)))
+    assertEquals((s.queueRow(selected).copy(waitingSince=None),s.run(selected)==was._2),(queuedAgain(was._1,true),false))
+    assertEquals(kept,before,"every job outside the selection is as it was")
+    assertEquals((s.queue.rows.exists(_.job.source==gone.sessionId),reads(s,"a",gone.sessionId)),(false,false),"the purged source stays purged")
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("K9 (A3.8): a request id is its owner's: two owners that apply a mass retry under one id each read their own receipt and the status of their own cohort; a plan of another owner is the selection of nobody else: applied by a third owner with its profile and hash it is refused, the refusal recorded, and nobody's job is written; a session that was signed out is refused the plan, the apply and the status, and nothing is written or recorded") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a"); val (_,b)=session(auth,"b"); val (_,c)=session(auth,"c")
+    s.share("a","b")
+    val ofA=List(unmatchedJob(s,"a",Some(2))); val ofB=List(unmatchedJob(s,"b",Some(3)),unmatchedJob(s,"b",Some(4)),failedJob(s,"b")); val ofC=List(unmatchedJob(s,"c",Some(5)))
+    val all=ofA++ofB++ofC
+    def rows: List[(QueueRow,UUID)] = all.map(row(s,_))
+    val before=rows
+    val (planA,planB)=(auth.previewMassRetry(a),auth.previewMassRetry(b))
+    assertEquals((planA.counts,planB.counts),(MassRetryCounts(0L,1L,2L,0L,RetryFailedCounts(1L,0L,0L,0L,0L,0L,0L)),MassRetryCounts(1L,2L,7L,0L,RetryFailedCounts(3L,0L,0L,0L,0L,0L,0L))))
+    // Another owner's plan, presented by c: c's own selection alone is compared with it.
+    val presented=massRetry(planA)
+    assertEquals((auth.mutate(c,presented),auth.receipt(c,presented.requestId),rows,s.receipts("a"),s.receipts("c")),(massRefused,massRefused,before,0,1))
+    // One request id, two owners.
+    val applyA=massRetry(planA); val applyB=applyA.copy(operation=Operation.ApplyMassRetry(planB.targetProfile,planB.selectionHash,true))
+    val (appliedA,appliedB)=(Result.MassRetried(MassRetryResult(applyA.requestId,planA.targetProfile,planA.counts)),Result.MassRetried(MassRetryResult(applyA.requestId,planB.targetProfile,planB.counts)))
+    assertEquals((auth.mutate(a,applyA),auth.mutate(b,applyB)),(appliedA,appliedB))
+    assertEquals((auth.receipt(a,applyA.requestId),auth.receipt(b,applyA.requestId),refusal(auth.receipt(c,applyA.requestId))),(appliedA,appliedB,Some(DomainError("not-found","receipt not found"))))
+    assertEquals((auth.reindexStatus(a,applyA.requestId),auth.reindexStatus(b,applyA.requestId),refusal(auth.reindexStatus(c,applyA.requestId))),
+      (ReindexStatusResult(applyA.requestId,planA.targetProfile,1L,0L,0L,0L,1L),ReindexStatusResult(applyA.requestId,planB.targetProfile,2L,0L,0L,0L,2L),noCohort))
+    assertEquals(((ofA++ofB).map(s.queueRow(_).state),ofC.map(row(s,_))),(List.fill(4)(JobState.Queued),ofC.map(job => before(all.indexOf(job)))),"each owner's apply queued its own jobs alone")
+    // A session that is not live.
+    val written=rows
+    auth.logout(c)
+    val asC=massRetry(auth.previewMassRetry(session(auth,"c")._2))
+    List[() => Any](() => auth.previewMassRetry(c),() => auth.mutate(c,asC),() => auth.reindexStatus(c,applyA.requestId)).foreach(read => assertEquals(refusal(read()),sessionRefused))
+    assertEquals((rows,s.receipts("c"),refusal(auth.receipt(session(auth,"c")._2,asC.requestId))),(written,1,Some(DomainError("not-found","receipt not found"))))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("K9 (A3.8): an administrator's mass retry is of its own jobs: with the imperative accounts on and the owner the declared administrator, its plan counts no job of another account and its apply writes none") { store { s =>
+    val declared=switchedOn(s.config)
+    started(s,declared)
+    val auth=s.auth(declared)
+    val (_,administrator)=session(auth,"a")
+    val (own,theirs)=(unmatchedJob(s,"a",Some(2)),List(unmatchedJob(s,"b",Some(3)),failedJob(s,"c")))
+    val before=theirs.map(row(s,_))
+    val plan=auth.previewMassRetry(administrator)
+    assertEquals(plan.counts,MassRetryCounts(0L,1L,2L,0L,RetryFailedCounts(1L,0L,0L,0L,0L,0L,0L)))
+    val apply=massRetry(plan)
+    assertEquals(auth.mutate(administrator,apply),Result.MassRetried(MassRetryResult(apply.requestId,plan.targetProfile,plan.counts)))
+    assertEquals((s.queueRow(own).state,theirs.map(row(s,_)),s.receipts("b"),s.receipts("c")),(JobState.Queued,before,0,0))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.Publications)("MR.R4, MR.R9: a mass retry leaves the owner's target and every job outside its selection as they were, and changes nothing of who reads what: a claim that is held on another session of the owner renews, reports and publishes after the apply; the plan and the apply advance neither the security epoch nor the indexing epoch; every reader reads the sessions that it read before") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a")
+    val worked=ingested(s,"a")
+    val held=ArchiveStateFixtures.claim(s,"a")
+    assertEquals(held.jobId,worked.jobId)
+    val selected=List(unmatchedJob(s,"a",Some(2)),failedJob(s,"a"))
+    val (ofB,ofC)=(ingested(s,"b"),ingested(s,"c"))
+    s.share("a","b")
+    val sessions=s.queue.rows.map(_.job.source).distinct
+    def readable: Map[String,Set[UUID]] = List("a","b","c").map(reader => reader -> sessions.filter(reads(s,reader,_)).toSet).toMap
+    def epochs: (Long,Long) = (s.epochs.security(),s.epochs.indexing())
+    val before=(s.queue.owners("a"),readable,epochs,row(s,ofB.jobId),row(s,ofC.jobId))
+    assertEquals((before._2("b").size>before._2("c").size,before._2("c")),(true,Set(ofC.sessionId)))
+    val plan=auth.previewMassRetry(a)
+    val apply=massRetry(plan)
+    assertEquals((plan.counts.renewed,plan.counts.requeued,auth.mutate(a,apply)),(1L,1L,Result.MassRetried(MassRetryResult(apply.requestId,plan.targetProfile,plan.counts))))
+    assertEquals((s.queue.owners("a"),readable,epochs,row(s,ofB.jobId),row(s,ofC.jobId)),before)
+    assertEquals(selected.map(s.queueRow(_).state),List.fill(2)(JobState.Queued))
+    // The claim that was held before the apply is the job's claim still.
+    assert(s.archive.renew(held,300),"the held claim renews")
+    assert(s.archive.progress(held,0,1),"the held claim reports")
+    assert(ArchiveStateFixtures.switched(s,held),"the held claim publishes")
+    assertEquals((s.queueRow(worked.jobId).state,s.archive.session("a",worked.sessionId).indexedRevision),(JobState.Complete,Some(1)))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("MR.R11, MR.R12: the hash of a mass retry's plan binds the selection, each selected job's fence and treatment, the owner's target epoch and its indexing epoch: after one more failed job, the owner's retry of a selected job, a selected job under another fence, a selected job that was retried and claimed, a selected job whose recorded failure became the renewed kind, a move of the owner's target epoch, or the owner's indexing turned off and on, the apply of the plan made before is refused conflict, the refusal recorded and answered again, and no job is written; the plan made afterwards has another hash") {
+    val changes=List[(String,(ContractStore,UUID,UUID) => Unit)](
+      "one more failed job" -> ((s,_,_) => { failedJob(s,"a"); () }),
+      "the owner's retry of a selected job" -> ((s,first,_) => s.retry(first)),
+      "a selected job under another fence" -> ((s,first,_) => s.plant(first)(was => was.copy(fence=was.fence+1))),
+      "a selected job that the owner retried and a worker claimed" -> ((s,_,second) => { s.retry(second); assertEquals(ArchiveStateFixtures.claim(s,"a",300).jobId,second) }),
+      "a selected job whose recorded failure became the renewed kind" -> ((s,_,second) => s.plant(second)(_.copy(error=Some(unmatched)))),
+      "the owner's target at another epoch" -> ((s,_,_) => s.targetEpoch("a",s.queue.owners("a").targetEpoch+1)),
+      "the owner's indexing turned off and on" -> ((s,_,_) => { s.chooseIndexing("a",false); s.chooseIndexing("a",true) }))
+    changes.foreach { (name,change) => store { s =>
+      val auth=s.auth(s.config)
+      val (_,a)=session(auth,"a")
+      val (first,second)=(unmatchedJob(s,"a",Some(2)),failedJob(s,"a"))
+      val plan=auth.previewMassRetry(a)
+      assertEquals((plan.counts.renewed,plan.counts.requeued),(1L,1L),name)
+      change(s,first,second)
+      val before=List(first,second).map(row(s,_))
+      val stale=massRetry(plan)
+      assertEquals((auth.mutate(a,stale),auth.mutate(a,stale),auth.receipt(a,stale.requestId),s.receipts("a")),(massRefused,massRefused,massRefused,1),name)
+      assertEquals((List(first,second).map(row(s,_)),refusal(auth.reindexStatus(a,stale.requestId))),(before,noCohort),name)
+      val current=auth.previewMassRetry(a)
+      assertEquals((current.targetProfile,current.selectionHash==plan.selectionHash),(plan.targetProfile,false),name)
+      val apply=massRetry(current)
+      assertEquals(auth.mutate(a,apply),Result.MassRetried(MassRetryResult(apply.requestId,current.targetProfile,current.counts)),name)
+    }}
+  }
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.SecondSpace)("MR.R12 (A4.4): the refusals of a mass retry below the credential, in the order of the retry of failed jobs: an owner that is not enabled is refused unauthorized, whatever else holds; then an owner whose target profile the deployment does not execute, unavailable; then a request without the confirmation, with a text that is no hash or with a target that is no text, invalid; then an owner whose indexing is off, forbidden; and only then a plan that is no longer the selection, conflict; the plan is refused for the first, the second and the fourth; no refusal writes a job, moves an epoch or begins a cohort") { store { s =>
+    val first=s.config; val other=EmbeddingSpaceCases.annotated(first,"another-annotation-model")
+    s.register(other)
+    val job=unmatchedJob(s,"a",Some(2))
+    val plan=s.mutations.massRetryPlan("a")(_ => ())
+    val request=UUID.randomUUID()
+    def applied(profile: String,hash: String,confirm: Boolean): Option[DomainError] = refusal(s.mutations.mutate("a")(_.massRetry(request,profile,hash,confirm)))
+    def planned: Option[DomainError] = refusal(s.mutations.massRetryPlan("a")(_ => ()))
+    val unserved=Some(DomainError("unavailable","retained target profile is not executable by this deployment"))
+    // Every cause at once: the owner disabled, its target a profile that this process does not execute, its indexing
+    // off, and a request that is not valid.
+    s.chooseIndexing("a",false); s.retarget("a",other.profile); s.disable("a")
+    val before=(row(s,job),s.epochs.indexing())
+    assertEquals((applied("","no hash",false),planned),(ownerDisabled,ownerDisabled))
+    s.enable("a")
+    assertEquals((applied("","no hash",false),planned),(unserved,unserved))
+    s.retarget("a",first.profile)
+    assertEquals(List(applied("",plan.selectionHash,true),applied("nul\u0000",plan.selectionHash,true)),List.fill(2)(Some(DomainError("invalid","invalid retry identifier"))))
+    assertEquals((applied(plan.targetProfile,"no hash",true),applied(plan.targetProfile,plan.selectionHash,false),planned),(notConfirmed,notConfirmed,indexingOff))
+    assertEquals(applied(plan.targetProfile,plan.selectionHash,true),indexingOff)
+    assertEquals(((row(s,job),s.epochs.indexing()),refusal(s.mutations.reindexStatus("a",request)(_ => ()))),(before,noCohort))
+    s.chooseIndexing("a",true)
+    // The plan from before: the owner's target moved twice and its indexing epoch too.
+    assertEquals((applied(plan.targetProfile,plan.selectionHash,true),row(s,job)),(Some(MassRetryCases.changed),before._1))
+    val current=s.mutations.massRetryPlan("a")(_ => ())
+    assertEquals(s.mutations.mutate("a")(_.massRetry(request,current.targetProfile,current.selectionHash,true)),MassRetryResult(request,first.profile,current.counts))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("MR.R12 (A3.4): no refusal of a mass retry but the stale selection's is recorded: after the owner's indexing was turned off, the apply of a plan made before is refused forbidden and so is a plan, nothing is queued and no receipt is kept, so the request's id is free; asked again under that id once the indexing is on, the request is judged anew, and its plan, made in an earlier indexing epoch, is refused conflict and recorded") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a")
+    val job=unmatchedJob(s,"a",Some(2))
+    val plan=auth.previewMassRetry(a)
+    val request=massRetry(plan)
+    val before=row(s,job)
+    s.chooseIndexing("a",false)
+    assertEquals((refusal(auth.mutate(a,request)),refusal(auth.previewMassRetry(a)),row(s,job),s.receipts("a"),refusal(auth.receipt(a,request.requestId))),
+      (indexingOff,indexingOff,before,0,Some(DomainError("not-found","receipt not found"))))
+    s.chooseIndexing("a",true)
+    assertEquals((auth.mutate(a,request),auth.receipt(a,request.requestId),row(s,job),s.receipts("a")),(massRefused,massRefused,before,1))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.SecondSpace)("MR.R12, MR.R16 (A3.4, A3.5): after a start under another embedding space moved the owner's target, the apply of a plan that was made before, through the process that started, is refused conflict, the refusal recorded and answered again; the failure that the start carried under the new profile, annotation-decision-unmatched with no recorded window count, is the new plan's one renewed job, and that plan is applied") { store { s =>
+    val first=s.config; val next=EmbeddingSpaceCases.space(first,"space-2")
+    val earlier=s.auth(first)
+    val job=unmatchedJob(s,"a",Some(2))
+    val plan=earlier.previewMassRetry(session(earlier,"a")._2)
+    assertEquals(plan.counts,MassRetryCounts(0L,1L,2L,0L,RetryFailedCounts(1L,0L,0L,0L,0L,0L,0L)))
+    val changed=s.under(next)
+    val auth=changed.auth(next)
+    val (_,a)=session(auth,"a")
+    val carried=EmbeddingSpaceCases.headJob(changed,changed.queue.rows.find(_.job.id==job).map(_.job.source).getOrElse(fail("the failed job has its source")),next.profile).getOrElse(fail("the start carried no failure"))
+    assertEquals((changed.queueRow(carried).state,changed.queueRow(carried).error,changed.queueRow(carried).total),(JobState.Failed,Some(unmatched),None))
+    val before=List(job,carried).map(row(changed,_))
+    val stale=massRetry(plan)
+    assertEquals((auth.mutate(a,stale),auth.mutate(a,stale),auth.receipt(a,stale.requestId),List(job,carried).map(row(changed,_))),(massRefused,massRefused,massRefused,before))
+    val current=auth.previewMassRetry(a)
+    assertEquals((current.targetProfile,current.counts),(next.profile,MassRetryCounts(0L,1L,0L,1L,RetryFailedCounts(1L,0L,1L,0L,0L,0L,0L))),"the carried failure has no recorded window count; the failed job of the earlier profile is no job of the target")
+    val apply=massRetry(current)
+    assertEquals(auth.mutate(a,apply),Result.MassRetried(MassRetryResult(apply.requestId,next.profile,current.counts)))
+    assertEquals((changed.queueRow(carried).state,changed.queueRow(job).state,auth.reindexStatus(a,apply.requestId).total),(JobState.Queued,JobState.Failed,1L))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("MR.R16: an owner's rebuild after a mass retry ends the renewed jobs and makes every head a member of its own cohort: the mass retry's request counts its members superseded, and the rebuild's counts them pending; a mass retry under the request id of a cohort that stands is the store's failure, and nothing of it is kept") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a")
+    val renewed=List(unmatchedJob(s,"a",Some(2)),unmatchedJob(s,"a",None))
+    val plan=auth.previewMassRetry(a)
+    val apply=massRetry(plan)
+    assertEquals(auth.mutate(a,apply),Result.MassRetried(MassRetryResult(apply.requestId,plan.targetProfile,plan.counts)))
+    val runs=renewed.map(s.run)
+    val rebuilt=s.rebuild("a")
+    assertEquals((auth.reindexStatus(a,apply.requestId),auth.reindexStatus(a,rebuilt.requestId),renewed.map(s.run).zip(runs).map(_!=_)),
+      (ReindexStatusResult(apply.requestId,plan.targetProfile,2L,0L,2L,0L,0L),ReindexStatusResult(rebuilt.requestId,plan.targetProfile,2L,0L,0L,0L,2L),List(true,true)))
+    // A cohort stands under the rebuild's id. The logic never asks a mass retry under it: its receipt binds the id.
+    s.plant(renewed.head)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(unmatched)))
+    val again=s.mutations.massRetryPlan("a")(_ => ())
+    val before=renewed.map(row(s,_))
+    val failure=intercept[StorageFailure](s.mutations.mutate("a")(_.massRetry(rebuilt.requestId,again.targetProfile,again.selectionHash,true)))
+    assertEquals((failure.failureClass,renewed.map(row(s,_)),auth.reindexStatus(a,rebuilt.requestId).total),(StorageFailureClass.Fault,before,2L))
+  }}
 }
 object OwnerMutationsContract {
   /** What the work of a unit gives up with. */
@@ -651,7 +949,7 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
     val group=UUID.randomUUID()
     def inside(unit: => Any)(using munit.Location): Unit = refused(MemoryAccountUnits.nested)(unit)
     val units=List[() => Any](() => s.mutations.mutate("a")(_.owns(group)),() => s.mutations.groups("a"),() => s.mutations.receipt("a",UUID.randomUUID()),() => s.mutations.retryFailedPlan("a"),
-      () => s.mutations.reindexPlan("a")(_ => ()),() => s.mutations.reindexStatus("a",UUID.randomUUID())(_ => ()),() => auth.mutate(a,ClientEnvelope(UUID.randomUUID(),Operation.CreateGroup("inside"))))
+      () => s.mutations.massRetryPlan("a")(_ => ()),() => s.mutations.reindexPlan("a")(_ => ()),() => s.mutations.reindexStatus("a",UUID.randomUUID())(_ => ()),() => auth.mutate(a,ClientEnvelope(UUID.randomUUID(),Operation.CreateGroup("inside"))))
     s.accounts.write(_ => units.foreach(unit => inside(unit())))
     s.accounts.read(_ => units.foreach(unit => inside(unit())))
     val returned=s.mutations.mutate("a") { unit =>
@@ -668,7 +966,7 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
       List[() => Any](() => unit.receipted(UUID.randomUUID(),"a digest",None)(Result.Pong("late")),() => unit.attempt(())(PartialFunction.empty),() => unit.memberships("a"),() => unit.created(UUID.randomUUID(),"late"),
         () => unit.held(group),() => unit.owns(group),() => unit.members(group),() => unit.invitations(group),() => unit.invited(UUID.randomUUID(),group,"b"),() => unit.invitation(UUID.randomUUID()),
         () => unit.accepted(UUID.randomUUID(),group),() => unit.removed(group,"a"),() => unit.deleted(group),() => unit.retryJob(UUID.randomUUID()),() => unit.retryFailed(UUID.randomUUID(),s.config.profile,"0"*64,true),
-        () => unit.reindex(UUID.randomUUID(),s.config.profile,"0"*64,true),() => unit.profileSwitch(OwnerProfileSwitch.Apply(UUID.randomUUID(),"0"*64,"0"*64)),() => unit.purge(UUID.randomUUID()),
+        () => unit.massRetry(UUID.randomUUID(),s.config.profile,"0"*64,true),() => unit.reindex(UUID.randomUUID(),s.config.profile,"0"*64,true),() => unit.profileSwitch(OwnerProfileSwitch.Apply(UUID.randomUUID(),"0"*64,"0"*64)),() => unit.purge(UUID.randomUUID()),
         () => unit.enabled("a"),() => unit.mutex("a"),() => unit.accounts).foreach(use => refused(MemoryAccountUnits.ended)(use()))
     }
     assertEquals((s.epochs.security(),auth.groups(a),s.receipts("a")),before)

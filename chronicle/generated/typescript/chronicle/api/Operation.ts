@@ -12,7 +12,7 @@ import {SearchQuery, SearchQuery_JsonCodec} from './SearchQuery.js'
 import {SearchScope, SearchScope_JsonCodec} from './SearchScope.js'
 import {Span, Span_JsonCodec} from './Span.js'
 
-export type Operation = Operation_Hello | Operation_Ping | Operation_Pong | Operation_Whoami | Operation_Search | Operation_GetSession | Operation_GetChunks | Operation_GetMessages | Operation_SearchSessionMessages | Operation_ReadMessageContext | Operation_GetRaw | Operation_Related | Operation_Facets | Operation_CollectionStatus | Operation_IngestStatus | Operation_RetryJob | Operation_ListTokens | Operation_MintToken | Operation_RevokeToken | Operation_ListGroups | Operation_CreateGroup | Operation_Invite | Operation_AcceptInvite | Operation_RemoveMember | Operation_LeaveGroup | Operation_DeleteGroup | Operation_Receipt | Operation_Purge | Operation_Logout | Operation_Archive | Operation_ArchiveSearch | Operation_Activity | Operation_ActivityJobs | Operation_LocateMessage | Operation_PreviewRetryFailed | Operation_ApplyRetryFailed | Operation_ExpressionHints | Operation_ModelUsage | Operation_GetPassages | Operation_GetPassageSpans | Operation_PreviewOwnerReindex | Operation_ApplyOwnerReindex | Operation_GetReindexStatus | Operation_McpTestTools | Operation_StartMcpTest | Operation_ReadMcpTest | Operation_CancelMcpTest | Operation_ActivityClaimOrderSummary | Operation_ActivityClaimOrderJobs | Operation_ScopedSearch | Operation_ScopedFacets
+export type Operation = Operation_Hello | Operation_Ping | Operation_Pong | Operation_Whoami | Operation_Search | Operation_GetSession | Operation_GetChunks | Operation_GetMessages | Operation_SearchSessionMessages | Operation_ReadMessageContext | Operation_GetRaw | Operation_Related | Operation_Facets | Operation_CollectionStatus | Operation_IngestStatus | Operation_RetryJob | Operation_ListTokens | Operation_MintToken | Operation_RevokeToken | Operation_ListGroups | Operation_CreateGroup | Operation_Invite | Operation_AcceptInvite | Operation_RemoveMember | Operation_LeaveGroup | Operation_DeleteGroup | Operation_Receipt | Operation_Purge | Operation_Logout | Operation_Archive | Operation_ArchiveSearch | Operation_Activity | Operation_ActivityJobs | Operation_LocateMessage | Operation_PreviewRetryFailed | Operation_ApplyRetryFailed | Operation_ExpressionHints | Operation_ModelUsage | Operation_GetPassages | Operation_GetPassageSpans | Operation_PreviewOwnerReindex | Operation_ApplyOwnerReindex | Operation_GetReindexStatus | Operation_McpTestTools | Operation_StartMcpTest | Operation_ReadMcpTest | Operation_CancelMcpTest | Operation_ActivityClaimOrderSummary | Operation_ActivityClaimOrderJobs | Operation_ScopedSearch | Operation_ScopedFacets | Operation_PreviewMassRetry | Operation_ApplyMassRetry
 
 export const Operation = {
     BaboonDomainVersion: '1.9.0',
@@ -5935,6 +5935,239 @@ export class Operation_ScopedFacets_JsonCodec {
     }
 }
 
+export class Operation_PreviewMassRetry implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'chronicle.api/[chronicle.api/:#Operation]#PreviewMassRetry' as const;
+
+    constructor() {
+        
+    }
+
+    
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            
+        };
+    }
+
+    public with(overrides: {}): Operation_PreviewMassRetry {
+        return new Operation_PreviewMassRetry(
+            
+        );
+    }
+
+    public static fromPlain(obj: {}): Operation_PreviewMassRetry {
+        return new Operation_PreviewMassRetry(
+            
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Operation_PreviewMassRetry.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Operation_PreviewMassRetry.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Operation]#PreviewMassRetry'
+    public baboonTypeIdentifier() {
+        return Operation_PreviewMassRetry.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.9.0"]
+    public baboonSameInVersions() {
+        return Operation_PreviewMassRetry.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.9.0": "identical" }
+    public baboonForwardReadable() {
+        return Operation_PreviewMassRetry.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.9.0", "prefix-compact": "1.9.0", "prefix-any-mode": "1.9.0", "identical": "1.9.0" }
+    public baboonMinReaderVersions() {
+        return Operation_PreviewMassRetry.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Operation'
+    public baboonAdtTypeIdentifier() {
+        return Operation_PreviewMassRetry.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Operation_PreviewMassRetry_JsonCodec {
+        return Operation_PreviewMassRetry_JsonCodec.instance
+    }
+}
+
+export class Operation_PreviewMassRetry_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Operation_PreviewMassRetry): unknown {
+        if (this !== Operation_PreviewMassRetry_JsonCodec.lazyInstance.value) {
+          return Operation_PreviewMassRetry_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Operation_PreviewMassRetry {
+        if (this !== Operation_PreviewMassRetry_JsonCodec .lazyInstance.value) {
+            return Operation_PreviewMassRetry_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Operation_PreviewMassRetry (
+            
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Operation_PreviewMassRetry_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Operation_PreviewMassRetry_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Operation]#PreviewMassRetry'
+    public baboonTypeIdentifier() {
+        return Operation_PreviewMassRetry_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Operation'
+    public baboonAdtTypeIdentifier() {
+        return Operation_PreviewMassRetry_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Operation_PreviewMassRetry_JsonCodec())
+    public static get instance(): Operation_PreviewMassRetry_JsonCodec {
+        return Operation_PreviewMassRetry_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Operation_ApplyMassRetry implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'chronicle.api/[chronicle.api/:#Operation]#ApplyMassRetry' as const;
+    private readonly _targetProfile: string;
+    private readonly _selectionHash: string;
+    private readonly _confirm: boolean;
+
+    constructor(targetProfile: string, selectionHash: string, confirm: boolean) {
+        this._targetProfile = targetProfile
+        this._selectionHash = selectionHash
+        this._confirm = confirm
+    }
+
+    public get targetProfile(): string {
+        return this._targetProfile;
+    }
+    public get selectionHash(): string {
+        return this._selectionHash;
+    }
+    public get confirm(): boolean {
+        return this._confirm;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            targetProfile: this._targetProfile,
+            selectionHash: this._selectionHash,
+            confirm: this._confirm
+        };
+    }
+
+    public with(overrides: {targetProfile?: string; selectionHash?: string; confirm?: boolean}): Operation_ApplyMassRetry {
+        return new Operation_ApplyMassRetry(
+            'targetProfile' in overrides ? overrides.targetProfile! : this._targetProfile,
+            'selectionHash' in overrides ? overrides.selectionHash! : this._selectionHash,
+            'confirm' in overrides ? overrides.confirm! : this._confirm
+        );
+    }
+
+    public static fromPlain(obj: {targetProfile: string; selectionHash: string; confirm: boolean}): Operation_ApplyMassRetry {
+        return new Operation_ApplyMassRetry(
+            obj.targetProfile,
+            obj.selectionHash,
+            obj.confirm
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Operation_ApplyMassRetry.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Operation_ApplyMassRetry.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Operation]#ApplyMassRetry'
+    public baboonTypeIdentifier() {
+        return Operation_ApplyMassRetry.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.9.0"]
+    public baboonSameInVersions() {
+        return Operation_ApplyMassRetry.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.9.0": "identical" }
+    public baboonForwardReadable() {
+        return Operation_ApplyMassRetry.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.9.0", "prefix-compact": "1.9.0", "prefix-any-mode": "1.9.0", "identical": "1.9.0" }
+    public baboonMinReaderVersions() {
+        return Operation_ApplyMassRetry.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Operation'
+    public baboonAdtTypeIdentifier() {
+        return Operation_ApplyMassRetry.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Operation_ApplyMassRetry_JsonCodec {
+        return Operation_ApplyMassRetry_JsonCodec.instance
+    }
+}
+
+export class Operation_ApplyMassRetry_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Operation_ApplyMassRetry): unknown {
+        if (this !== Operation_ApplyMassRetry_JsonCodec.lazyInstance.value) {
+          return Operation_ApplyMassRetry_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "targetProfile": value.targetProfile,
+            "selectionHash": value.selectionHash,
+            "confirm": value.confirm,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Operation_ApplyMassRetry {
+        if (this !== Operation_ApplyMassRetry_JsonCodec .lazyInstance.value) {
+            return Operation_ApplyMassRetry_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Operation_ApplyMassRetry (
+            obj["targetProfile"] as string,
+            obj["selectionHash"] as string,
+            obj["confirm"] as boolean,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Operation_ApplyMassRetry_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Operation_ApplyMassRetry_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Operation]#ApplyMassRetry'
+    public baboonTypeIdentifier() {
+        return Operation_ApplyMassRetry_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Operation'
+    public baboonAdtTypeIdentifier() {
+        return Operation_ApplyMassRetry_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Operation_ApplyMassRetry_JsonCodec())
+    public static get instance(): Operation_ApplyMassRetry_JsonCodec {
+        return Operation_ApplyMassRetry_JsonCodec.lazyInstance.value
+    }
+}
+
 
 export class Operation_JsonCodec {
     public encode(ctx: BaboonCodecContext, value: Operation): unknown {
@@ -6095,6 +6328,12 @@ export class Operation_JsonCodec {
             if (value instanceof Operation_ScopedFacets) {
                 return { "ScopedFacets": Operation_ScopedFacets_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof Operation_PreviewMassRetry) {
+                return { "PreviewMassRetry": Operation_PreviewMassRetry_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof Operation_ApplyMassRetry) {
+                return { "ApplyMassRetry": Operation_ApplyMassRetry_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
         throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
     }
     public decode(ctx: BaboonCodecContext, json: unknown): Operation {
@@ -6156,6 +6395,8 @@ export class Operation_JsonCodec {
                 case "ActivityClaimOrderJobs": return Operation_ActivityClaimOrderJobs_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "ScopedSearch": return Operation_ScopedSearch_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "ScopedFacets": return Operation_ScopedFacets_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "PreviewMassRetry": return Operation_PreviewMassRetry_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "ApplyMassRetry": return Operation_ApplyMassRetry_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
             default: throw new Error("Unknown ADT branch: " + key);
         }
     }

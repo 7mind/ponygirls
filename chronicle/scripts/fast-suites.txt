@@ -30,6 +30,7 @@ chronicle.CollectorProgressDummyTest
 chronicle.ContextCoverageTest
 chronicle.CoreTest
 chronicle.CredentialsDummyTest
+chronicle.DecisionInputPinTest
 chronicle.DummyAnnotationAttemptsTest
 chronicle.DummyContextWorkerRecoveryTest
 chronicle.DummyIndexCheckpointsTest

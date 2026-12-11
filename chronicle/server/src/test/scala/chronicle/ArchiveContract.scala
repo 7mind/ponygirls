@@ -278,6 +278,52 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     requeue(selection.failed,now)
     RetryFailedResult(request,selection.profile,selection.failed.size.toLong,selection.counts)
   }
+  /** The selection of an owner's mass retry (MassRetry): the bulk retry's selection, each of its jobs with its
+    * treatment (renewed where its recorded failure is the code of a decision that does not verify, re-queued
+    * otherwise); the counts of the two, with the window counts that the renewed ones recorded and how many
+    * recorded none; and the hash that binds an apply: of the owner, its target with its epoch, its indexing epoch
+    * and each of the jobs with its fence and its treatment, in the order of the jobs' ids. The hash is this
+    * archive's own, as the bulk retry's is. */
+  private final case class MassSelection(profile: String,hash: String,counts: MassRetryCounts,failed: List[Job])
+  private def renewedKind(j: Job): Boolean = j.error.contains(UnmatchedDecision.code)
+  private def massSelection(owner: String): MassSelection = {
+    val base=retrySelection(owner); val aimed=target(owner)
+    val renewed=base.failed.filter(renewedKind)
+    val selected=io.circe.Json.arr(base.failed.map(j => io.circe.Json.arr(io.circe.Json.fromString(j.claim.jobId.toString),io.circe.Json.fromLong(j.claim.fence),io.circe.Json.fromBoolean(renewedKind(j))))*)
+    val hash=Wire.hash(io.circe.Json.arr(io.circe.Json.fromString("memory-mass-retry-current-failed"),io.circe.Json.fromString(owner),io.circe.Json.fromString(aimed.profile),io.circe.Json.fromLong(aimed.epoch),
+      io.circe.Json.fromLong(eligibility(owner)._2),selected).noSpaces)
+    MassSelection(aimed.profile,hash,MassRetryCounts((base.failed.size-renewed.size).toLong,renewed.size.toLong,renewed.flatMap(_.total).sum.toLong,renewed.count(_.total.isEmpty).toLong,base.counts),base.failed)
+  }
+  /** OwnerMutations.massRetryPlan: what PostgreSQL refuses of a plan, in its order, then the selection. */
+  private def massPlan(owner: String): MassRetryPlan = {
+    Check(enabled(owner),"unauthorized","owner disabled"); catalog.resolve(target(owner).profile)
+    Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    val selection=massSelection(owner)
+    MassRetryPlan(selection.profile,selection.hash,selection.counts)
+  }
+  /** OwnerUnit.massRetry (MassRetry.apply): what PostgreSQL refuses, in its order; the selection as it is now
+    * against the one asked for; then the bulk retry's writes for every selected job, and for each renewed one
+    * another run, no recorded failure and a place among the members of the request's cohort, at the owner's
+    * target as it stands, which nothing here moves. A request that renews no job begins no cohort. A request id
+    * under which a cohort of the owner stands already is the store's own failure, as the row's key is PostgreSQL's:
+    * raised before anything is written. Answers the counts that the selection had before the writes. */
+  private def massRetryOwned(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult = {
+    Check(enabled(owner),"unauthorized","owner disabled"); catalog.resolve(target(owner).profile)
+    Check(targetProfile!=null && targetProfile.nonEmpty && !targetProfile.contains('\u0000') && java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(targetProfile),"invalid","invalid retry identifier")
+    Check(request!=null && selectionHash!=null && selectionHash.matches("[0-9a-f]{64}") && confirm,"invalid","valid retry hash and explicit confirmation required")
+    Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    val selection=massSelection(owner)
+    Check(selection.profile==targetProfile && selection.hash==selectionHash,"conflict","mass retry selection changed; preview again")
+    val renewed=selection.failed.filter(renewedKind)
+    if(renewed.nonEmpty && rebuilds.contains((owner,request))) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException("the in-memory archive holds one cohort under an owner's request id"))
+    requeue(selection.failed,now)
+    renewed.foreach { j => j.claim=j.claim.copy(runId=UUID.randomUUID()); j.error=None; failedStages.remove(j.claim.jobId) }
+    if(renewed.nonEmpty) {
+      val cohort=OwnerReindexOutcome(request,selection.profile,renewed.size.toLong,renewed.size.toLong,0L,0L)
+      rebuilds((owner,request))=Rebuild(selection.hash,cohort,target(owner).epoch,renewed.map(j => Member(j.claim.sessionId,j.claim.revision,j.claim.jobId,j.claim.runId)).toVector,mutable.Set.empty,mutable.Set.empty)
+    }
+    MassRetryResult(request,selection.profile,selection.counts)
+  }
   private def authorized(claim: Claim,prefix: Boolean): Unit =
     Check(valid(claim) && (!prefix || headRevision(claim)==claim.revision),"stale-claim","indexing claim is no longer current")
   private def ledger(claim: Claim,key: CheckpointKey,continuations: Boolean): (Long,Vector[(Int,Attempt)]) = {
@@ -496,6 +542,8 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     def retryJob(owner: String,job: UUID): Unit = retryOwned(owner,job)
     def retryFailedPlan(owner: String): RetryFailedPlan = retryPlan(owner)
     def retryFailed(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = retryFailedOwned(owner,request,targetProfile,selectionHash,confirm)
+    def massRetryPlan(owner: String): MassRetryPlan = massPlan(owner)
+    def massRetry(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult = massRetryOwned(owner,request,targetProfile,selectionHash,confirm)
     def reindexPlan(owner: String): OwnerReindexPreview = preview(owner)
     def reindex(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = DummyArchive.this.apply(owner,request,targetProfile,selectionHash,confirm)
     def reindexStatus(owner: String,request: UUID): ReindexStatusResult = status(owner,request)

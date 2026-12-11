@@ -1211,7 +1211,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClaimOrderQueueContract` | 7 | 7 | 5 | 2: Accounts 2 |
 | `ClaimOrderReplayContract` | 4 | 4 | 1 | 3: Accounts 3 |
 | `ClaimOrderRerunContract` | 5 | 6 | 3 | 2: Accounts 2 |
-| `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
+| `ClaimRuleContract` | 7 | 7 | 4 | 3: Accounts 3 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
 | `ExpressionHintsContract` | 11 | 12 | 8 | 3: Accounts 3 |
 | `IndexCheckpointsContract` | 11 | 16 | 7 | 3: Accounts 1, SecondSpace 2 |
@@ -1250,7 +1250,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ReadBudgetClickHouseTest` | 3 |
 
 The ClickHouse lane: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
@@ -2266,7 +2266,7 @@ is several cases.
 | `ClaimOrderQueueContract` | 5 | 5 | 2: Accounts 2 |
 | `ClaimOrderReplayContract` | 1 | 1 | 3: Accounts 3 |
 | `ClaimOrderRerunContract` | 3 | 3 | 2: Accounts 2 |
-| `ClaimRuleContract` | 4 | 4 | 2: Accounts 2 |
+| `ClaimRuleContract` | 4 | 4 | 3: Accounts 3 |
 | `CollectorProgressContract` | 2 | 2 | none |
 | `ExpressionHintsContract` | 8 | 8 | 3: Accounts 3 |
 | `IndexCheckpointsContract` | 7 | 7 | 3: Accounts 1, SecondSpace 2 |
@@ -2315,7 +2315,7 @@ is several cases.
 | `MongoWorkTest` | 13 |
 
 The MongoDB lane: 60 suites, 608 cases: 34 legs of 32 contracts with 350 cases, and 26 suites of the storage alone with 258.
-The MongoDB storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
+The MongoDB storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
 
 Contract suites without a leg on MongoDB: the seventeen that have none on ClickHouse (the list under its tables). The
 numbers of the two tables and of the lines under them were counted from the JUnit XML of this lane

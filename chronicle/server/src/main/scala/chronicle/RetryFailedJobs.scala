@@ -10,28 +10,29 @@ import scala.util.Using
 object RetryFailedJobs {
   private val hashVersion="retry-current-failed-v1"
   private val fetchSize=256
-  private val ownedJobs="FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE s.owner=? AND NOT s.tombstone"
-  private val eligibleJobs=ownedJobs+" AND j.revision=s.revision AND j.profile=? AND j.state='Failed'"
-  private val population="SELECT j.state,j.revision=s.revision AS revision_current,j.profile=? AS profile_current "+ownedJobs
-  private val aggregate="""count(*) FILTER (WHERE revision_current AND profile_current AND state='Failed') AS eligible,
+  // The selection, its populations and the checks before them are the mass retry's too (MassRetry): one text for both.
+  private[chronicle] val ownedJobs="FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE s.owner=? AND NOT s.tombstone"
+  private[chronicle] val eligibleJobs=ownedJobs+" AND j.revision=s.revision AND j.profile=? AND j.state='Failed'"
+  private[chronicle] val population="SELECT j.state,j.revision=s.revision AS revision_current,j.profile=? AS profile_current "+ownedJobs
+  private[chronicle] val aggregate="""count(*) FILTER (WHERE revision_current AND profile_current AND state='Failed') AS eligible,
     count(*) FILTER (WHERE NOT revision_current AND profile_current AND state='Failed') AS superseded,
     count(*) FILTER (WHERE revision_current AND NOT profile_current AND state='Failed') AS obsolete,
     count(*) FILTER (WHERE NOT revision_current AND NOT profile_current AND state='Failed') AS both,
     count(*) FILTER (WHERE revision_current AND profile_current AND state='Queued') AS queued,
     count(*) FILTER (WHERE revision_current AND profile_current AND state='Running') AS running,
     count(*) FILTER (WHERE revision_current AND profile_current AND state='Complete') AS complete"""
-  private def counts(r: ResultSet): RetryFailedCounts = RetryFailedCounts(
+  private[chronicle] def counts(r: ResultSet): RetryFailedCounts = RetryFailedCounts(
     r.getLong("eligible"),r.getLong("superseded"),r.getLong("obsolete"),r.getLong("both"),
     r.getLong("queued"),r.getLong("running"),r.getLong("complete")
   )
-  private def text(value: String): Unit =
+  private[chronicle] def text(value: String): Unit =
     Check(value!=null && value.nonEmpty && !value.contains('\u0000') && UTF_8.newEncoder().canEncode(value),"invalid","invalid retry identifier")
-  private def ownerEnabled(c: Connection,owner: String,lock: Boolean): Unit = {
+  private[chronicle] def ownerEnabled(c: Connection,owner: String,lock: Boolean): Unit = {
     val locking=if(lock) " FOR SHARE" else ""
     Check(Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? AND enabled"+locking,owner)(_ => true).contains(true),"unauthorized","owner disabled")
   }
   private def target(c: Connection,owner: String,lock: Boolean): String = OwnerTargets.read(c,owner,lock).profile
-  private def each(c: Connection,sql: String,args: Sql.Param*)(f: ResultSet => Unit): Unit =
+  private[chronicle] def each(c: Connection,sql: String,args: Sql.Param*)(f: ResultSet => Unit): Unit =
     Using.resource(c.prepareStatement(sql)) { p =>
       p.setFetchSize(fetchSize)
       Sql.bind(p,args)
