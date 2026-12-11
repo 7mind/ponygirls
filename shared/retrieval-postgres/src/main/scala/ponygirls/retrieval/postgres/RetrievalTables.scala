@@ -78,7 +78,9 @@ object RetrievalTables {
     if (relations.isEmpty) Uninstalled
     else if (!relations.get(Ledger).contains(Table)) Unsupported
     else {
-      val applied = Jdbc.rows(c, s"SELECT version,digest FROM $Ledger ORDER BY version")(r => r.getInt(1) -> r.getString(2))
+      // Decode only the adapter's integer column: JDBC can truncate a fractional numeric version.
+      val applied = Jdbc.rows(c, s"""SELECT version,digest FROM $Ledger
+        WHERE pg_catalog.pg_typeof(version)='pg_catalog.int4'::pg_catalog.regtype ORDER BY version""")(r => r.getInt(1) -> r.getString(2))
       Supported.get(applied) match {
         case Some((layout, expected)) if relations == expected => Installed(layout)
         case _ => Unsupported
