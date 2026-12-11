@@ -396,16 +396,32 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     */
   def collect(staged: List[StagedTable], guard: PassGuard): IO[Collected] = collectPass(staged, Some(guard), None)
 
-  /** A guarded pass that can durably record its intent before its first delete. The effect runs at most once,
-    * after admission and a successful guard look, only when there is a delete to send. Its failure is the pass's
-    * failure and no delete was submitted. The effect may use the writer queue, but must not call collect on
-    * this engine or change the targets or their ownership. A fresh guard look follows it before any submission.
-    * This overload checks staged read privileges and unfiltered mutation visibility as part of admission.
+  /** A pass with stronger admission and visibility proof for a caller that durably records its intent. The
+    * effect runs at most once, after admission and a successful guard look, only when there is a delete to send.
+    * It may use the writer queue, but must not collect on this engine or change the targets or their ownership.
+    * Its failure stops the pass before any delete. A fresh guard look follows it before submission. The result
+    * includes the pass's writes, as does [[CollectionInterrupted]] if an admitted pass fails.
     */
-  def collect(staged: List[StagedTable], guard: PassGuard, beforeFirstDelete: IO[Unit]): IO[Collected] =
+  def collectChecked(staged: List[StagedTable], guard: PassGuard, beforeFirstDelete: IO[Unit]): IO[CheckedCollection] =
     Dispatcher.sequential[IO].use { dispatcher =>
-      collectPass(staged, Some(guard), Some(() => dispatcher.unsafeRunSync(beforeFirstDelete)))
+      IO(new CheckedProgress).flatMap { progress =>
+        val mark = () => dispatcher.unsafeRunSync(IO { progress.effect = CollectionWrite.Unknown } *>
+          beforeFirstDelete *> IO { progress.effect = CollectionWrite.Written })
+        collectPass(staged, Some(guard), Some(CheckedPass(mark, progress))).attempt.flatMap {
+          case Right(report) => IO.pure(CheckedCollection(report, progress.writes))
+          case Left(reason) =>
+            val writes = progress.writes
+            IO.raiseError(if (writes.began) CollectionInterrupted(writes, reason) else reason)
+        }
+      }
     }
+
+  private final class CheckedProgress {
+    @volatile var floor: CollectionWrite = CollectionWrite.Unchanged
+    @volatile var effect: CollectionWrite = CollectionWrite.Unchanged
+    def writes: CollectionWrites = CollectionWrites(floor, effect)
+  }
+  private final case class CheckedPass(mark: () => Unit, progress: CheckedProgress)
 
   /** A service calls this after taking its lease and before serving. True when one look at the server's
     * list shows no unfinished collection delete and confirms visibility of `control` and all supplied staged
@@ -428,10 +444,15 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
   def verifyCollectionTables(staged: List[StagedTable]): IO[Unit] =
     IO.blocking(tables.verify(staged.filter(_.named.nonEmpty), made = false))
 
-  private def collectPass(staged: List[StagedTable], guard: Option[PassGuard], beforeFirstDelete: Option[() => Unit]): IO[Collected] = passes.permit.use { _ =>
+  private def collectPass(staged: List[StagedTable], guard: Option[PassGuard], checked: Option[CheckedPass]): IO[Collected] = passes.permit.use { _ =>
     // A pass over staged tables records its stage floor in the floor's unit, before it looks at a staged row.
     val collects = staged.exists(_.named.nonEmpty)
-    def floor(attempt: Int): IO[(Moved, Int)] = own(collector.move(_, collects), IO.unit).map(_ -> (attempt - 1)).recoverWith {
+    def floor(attempt: Int): IO[(Moved, Int)] = own(collector.move(_, collects), IO.unit).flatTap { moved =>
+      IO { if (collects || moved.after > moved.before) checked.foreach(_.progress.floor = CollectionWrite.Written) }
+    }.onError {
+      case StorageFailure(StorageFailureClass.OutcomeUnknown, _) =>
+        IO { checked.foreach(_.progress.floor = CollectionWrite.Unknown) }
+    }.map(_ -> (attempt - 1)).recoverWith {
       case StorageFailure(StorageFailureClass.ConflictWithWriter, _) =>
         if (attempt < config.collection.floorAttempts) floor(attempt + 1) else IO.blocking(collector.recorded()).map(_ -> attempt)
     }
@@ -439,7 +460,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
       start <- IO(pace.nanos())
       // First, and before anything is written: a user that cannot delete records no floor either.
       _ <- IO.blocking {
-        if (beforeFirstDelete.nonEmpty) collector.permittedWithMark(config.endpoint.database, staged)
+        if (checked.nonEmpty) collector.permittedWithMark(config.endpoint.database, staged)
         else collector.permitted(config.endpoint.database, staged)
       }
       // The staged tables a pass deletes from are the engine's, as the tables of every start are.
@@ -447,7 +468,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
       held <- IO.blocking(guard.forall(collector.guardHeld))
       collected <- if (!held) IO.blocking(collector.skipped((pace.nanos() - start).nanos)) else
         floor(1).flatMap { (moved, conflicts) =>
-          IO.blocking(collector.remove(moved, conflicts, (pace.nanos() - start).nanos, staged, guard, beforeFirstDelete))
+          IO.blocking(collector.remove(moved, conflicts, (pace.nanos() - start).nanos, staged, guard, checked.map(_.mark)))
         }
     } yield collected
   }
@@ -500,7 +521,7 @@ object ClickHouseEngine {
     val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, clock, () => queue.closing, reads, config.collection)
     val tables = new TableCheck(client, config.endpoint.database, config.units.duration.toSeconds, window)
     new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault, clock, reads, config.collection), staging, readers, fault,
-      new Collector(client, config.units, config.collection, pace, () => tables.staleBound, clock), passes, pace, tables, window)
+      new Collector(client, config.endpoint.database, config.units, config.collection, pace, () => tables.staleBound, clock), passes, pace, tables, window)
   }
 }
 

@@ -355,7 +355,7 @@ final class CollectionGuardSuite extends ServerSuite {
       (for {
         _ <- holder.write(acquire(First))
         _ <- IO(wire.arm(deleting, Fault.Pause(parked, wireGate)))
-        pass <- holder.collect(Nil, Guard, holder.write { view =>
+        pass <- holder.collectChecked(Nil, Guard, holder.write { view =>
           calls.incrementAndGet()
           view.put(Engines.row("case.intent", "mark", "written"))
         }).start
@@ -367,7 +367,7 @@ final class CollectionGuardSuite extends ServerSuite {
       } yield {
         assertEquals(calls.get(), 1)
         assert(wire.calls.count(deleting) > 1)
-        assertEquals(report.removed > 0, true)
+        assert(report.report.removed > 0)
         assertEquals(versions(db), RetainedVersions)
       }).guarantee(IO(wireGate.countDown()))
     }})
@@ -379,9 +379,14 @@ final class CollectionGuardSuite extends ServerSuite {
     run(proxy(db).use { wire => engine(db, db.wire(wire.uri), Pace.system, Nil).use { holder =>
       for {
         _ <- holder.write(acquire(First))
-        answer <- holder.collect(Nil, Guard, IO.raiseError(refused)).attempt
+        answer <- holder.collectChecked(Nil, Guard, IO.raiseError(refused)).attempt
       } yield {
-        assertEquals(answer, Left(refused))
+        answer match {
+          case Left(CollectionInterrupted(writes, reason)) =>
+            assertEquals(reason, refused)
+            assertEquals(writes.floor, CollectionWrite.Written)
+          case other => fail(s"expected interrupted admission, got $other")
+        }
         assert(!wire.calls.exists(deleting))
         assertEquals(versions(db), OldVersions)
       }
@@ -393,14 +398,15 @@ final class CollectionGuardSuite extends ServerSuite {
     val effect = IO(calls.incrementAndGet()).void
     run(engine(db).use { holder =>
       for {
-        emptyLost <- holder.collect(Nil, Guard, effect)
+        emptyLost <- holder.collectChecked(Nil, Guard, effect)
         _ <- holder.write(acquire(First))
-        empty <- holder.collect(Nil, Guard, effect)
-        missing <- Engines.code(holder.collect(List(Staged), Guard, effect))
+        empty <- holder.collectChecked(Nil, Guard, effect)
+        missing <- Engines.code(holder.collectChecked(List(Staged), Guard, effect))
       } yield {
-        assert(emptyLost.guardLost)
-        assertEquals(empty.removed, 0L)
-        assert(!empty.guardLost)
+        assert(emptyLost.report.guardLost)
+        assert(!emptyLost.writes.began)
+        assertEquals(empty.report.removed, 0L)
+        assert(!empty.report.guardLost)
         assertEquals(missing, Left("store-unavailable"))
         assertEquals(calls.get(), 0)
       }
@@ -412,39 +418,49 @@ final class CollectionGuardSuite extends ServerSuite {
     run(proxy(db).use { wire => engine(db, db.wire(wire.uri), Pace.system, Nil).use { holder =>
       for {
         _ <- holder.write(acquire(First))
-        report <- holder.collect(Nil, Guard, holder.write(expire))
+        report <- holder.collectChecked(Nil, Guard, holder.write(expire))
       } yield {
-        assert(report.guardLost)
+        assert(report.report.guardLost)
         assert(!wire.calls.exists(deleting))
         assertEquals(versions(db), OldVersions)
       }
     }})
   }
 
-  store.test("a no-op before-delete effect preserves what a guarded pass collects") { db =>
-    def pass(on: TestDatabase, effect: Boolean): IO[(Long, Long, Boolean, Long)] = IO.blocking(plant(on)) *> engine(on).use { holder =>
-      holder.write(acquire(First)) *> (if (effect) holder.collect(Nil, Guard, IO.unit) else holder.collect(Nil, Guard)).flatMap { report =>
-        IO.blocking((report.floorAfter, report.removed, report.guardLost, versions(on)))
-      }
-    }
-    run(Resource.make(IO.blocking(new TestDatabase(db.server)))(other => IO.blocking(other.close())).use { other =>
-      for {
-        before <- pass(db, false)
-        after <- pass(other, true)
-      } yield {
-        assertEquals(after, before)
-        assertEquals(after._4, RetainedVersions)
+  store.test("legacy guarded collection still works without the checked collector's temporary-table grant") { db =>
+    plant(db)
+    val calls = new AtomicInteger
+    val core = s"SELECT ON ${db.name}.control, ALTER DELETE ON ${db.name}.control, INSERT ON ${db.name}.control, " +
+      s"SELECT ON ${db.name}.incarnation, INSERT ON ${db.name}.incarnation"
+    run(engine(db).use { holder =>
+      holder.write(acquire(First)) *> mutationObserver(db, Pace.system, core).use { (user, observer) =>
+        for {
+          _ <- IO.blocking(db.command(s"REVOKE ${Collecting.ExplainMutations} FROM $user"))
+          checked <- observer.collectChecked(Nil, Guard, IO(calls.incrementAndGet()).void).attempt
+          report <- observer.collect(Nil, Guard)
+        } yield {
+          checked match {
+            case Left(error: CollectionNotPermitted) => assertEquals(error.missing, List(Collecting.ExplainMutations))
+            case other => fail(s"expected the checked collector's privilege refusal, got $other")
+          }
+          assertEquals(calls.get(), 0)
+          assert(!report.guardLost)
+          assertEquals(versions(db), RetainedVersions)
+        }
       }
     })
   }
 
-  private def mutationObserver(db: TestDatabase, pace: Pace, grants: String): Resource[IO, (String, ClickHouseEngine)] = {
+  private def mutationObserver(db: TestDatabase, pace: Pace, grants: String): Resource[IO, (String, ClickHouseEngine)] =
+    mutationObserver(db, pace, grants, db.endpoint.uri)
+
+  private def mutationObserver(db: TestDatabase, pace: Pace, grants: String, uri: java.net.URI): Resource[IO, (String, ClickHouseEngine)] = {
     val user = "observer_" + java.util.UUID.randomUUID().toString.replace("-", "")
     val config = Engines.config(db, Engines.Units)
     for {
       _ <- Resource.make(IO.blocking(db.command(s"CREATE USER $user IDENTIFIED WITH no_password")))(_ => IO.blocking(db.command(s"DROP USER $user")))
       _ <- Resource.eval(IO.blocking(db.command(s"GRANT SELECT ON system.mutations, CREATE TEMPORARY TABLE ON *.*, $grants TO $user")))
-      wire <- Resource.fromAutoCloseable(IO(HttpWire(config.endpoint.copy(user = user, passwordFile = None), config.connectTimeout, config.maxAnswerBytes)))
+      wire <- Resource.fromAutoCloseable(IO(HttpWire(config.endpoint.copy(uri = uri, user = user, passwordFile = None), config.connectTimeout, config.maxAnswerBytes)))
       observer <- ClickHouseEngine.over(wire, config, pace)
     } yield (user, observer)
   }
@@ -459,7 +475,7 @@ final class CollectionGuardSuite extends ServerSuite {
     val calls = new AtomicInteger
     run(engine(db).use { holder =>
       holder.write(acquire(First)) *> mutationObserver(db, Pace.system, s"SELECT ON ${db.name}.control").use { (_, observer) =>
-        observer.collect(Nil, Guard, IO(calls.incrementAndGet()).void).attempt.map { answer =>
+        observer.collectChecked(Nil, Guard, IO(calls.incrementAndGet()).void).attempt.map { answer =>
           answer match {
             case Left(error: CollectionNotPermitted) => assertEquals(error.missing, List(s"ALTER DELETE ON ${db.name}.control"))
             case other => fail(s"expected admission to refuse, got $other")
@@ -497,6 +513,32 @@ final class CollectionGuardSuite extends ServerSuite {
         }
       }
     })
+  }
+
+  List(1, 2).foreach { at =>
+    store.test(s"named settlement names the mutation-list grant when it is withdrawn at look $at") { db =>
+      val (entered, proceed) = (new CountDownLatch(1), new CountDownLatch(1))
+      val looks = new AtomicInteger
+      val grant = Collecting.ReadMutations
+      run(proxy(db).use { wire =>
+        val fixtures = engine(db, db.wire(), Pace.system, List(Staged)) *>
+          mutationObserver(db, new ManualPace, s"SHOW TABLES ON ${db.name}.*", wire.uri)
+        fixtures.use { (user, successor) => failpoint(db, BeforeRewrite).use { hold =>
+          (for {
+            _ <- IO.blocking(oldStage(db))
+            _ <- delete(db, Staged.name, "1", guarded = false)
+            _ <- hold.paused
+            _ <- IO(wire.arm(call => statement(call).contains("FROM system.mutations WHERE") && looks.incrementAndGet() == at,
+              Fault.Pause(entered, proceed)))
+            checking <- successor.settleNamedDeletes(List(Staged.name)).attempt.start
+            _ <- IO.blocking(Engines.await(entered))
+            _ <- IO.blocking(db.command(s"REVOKE $grant FROM $user"))
+            _ <- IO(proceed.countDown())
+            answer <- checking.joinWithNever
+          } yield assertEquals(refusedGrants(answer), List(grant))).guarantee(IO(proceed.countDown()))
+        }}
+      })
+    }
   }
 
   store.test("a named observe-only successor needs ALTER DELETE only to end a failed delete") { db =>

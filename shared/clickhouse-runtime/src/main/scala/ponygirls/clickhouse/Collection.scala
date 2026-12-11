@@ -221,6 +221,20 @@ object Collected {
   final case class Ended(table: String, exception: Option[Int])
 }
 
+/** What the checked pass knows about its records on returning to the caller. A commit or caller's effect
+  * without a definite answer is not evidence that it left nothing behind.
+  */
+enum CollectionWrite(val label: String) {
+  case Unchanged extends CollectionWrite("unchanged")
+  case Written extends CollectionWrite("written")
+  case Unknown extends CollectionWrite("unknown")
+}
+final case class CollectionWrites(floor: CollectionWrite, effect: CollectionWrite) {
+  def began: Boolean = floor != CollectionWrite.Unchanged || effect != CollectionWrite.Unchanged
+}
+final case class CheckedCollection(report: Collected, writes: CollectionWrites)
+final case class CollectionInterrupted(writes: CollectionWrites, reason: Throwable) extends RuntimeException(reason)
+
 /** The engine cannot admit collection or establish the access required for a mutation observation. A refusal
   * during a pass's admission records no floor and sends no delete. Settlement, and the waits of an already
   * admitted pass with a before-delete effect, can also refuse a mutation list that is not proven unfiltered.
@@ -256,6 +270,7 @@ private[clickhouse] object Collecting {
   val Control = "control"
   val ReadMutations = "SELECT ON system.mutations"
   val ExplainMutations = "CREATE TEMPORARY TABLE ON *.*"
+  val ReadInventory = "SELECT ON system.tables"
   val UnfilteredMutations = "unfiltered SELECT ON system.mutations (no applicable row policy)"
   val AccessDenied = 497
   private val Point = List("max_threads" -> "1")
@@ -273,9 +288,12 @@ private[clickhouse] object Collecting {
     * deletes. */
   def needed(database: String, tables: List[StagedTable]): List[String] =
     (Control :: tables.filter(_.named.nonEmpty).map(_.name)).distinct.map(table => s"ALTER DELETE ON $database.$table") :+ ReadMutations
-  def guardedNeeds(database: String, tables: List[StagedTable]): List[String] =
-    needed(database, tables) ++ List(ExplainMutations, s"SELECT ON $database.$Control") ++
-      tables.filter(_.named.nonEmpty).map(table => s"SELECT(stage) ON $database.${table.name}").distinct
+  def guardedNeeds(database: String, tables: List[StagedTable]): List[String] = {
+    val staged = tables.filter(_.named.nonEmpty).map(_.name).distinct
+    needed(database, tables) ++ List(ExplainMutations, ReadInventory, s"SELECT ON $database.$Control") ++
+      (Control :: staged).map(table => s"SHOW TABLES ON $database.$table") ++
+      staged.map(table => s"SELECT(stage) ON $database.$table")
+  }
 
   // Inspect the unoptimized scan in the same query context as the mutation-list read, not a separately
   // privilege-filtered catalog of row policies. Accept only a reader with projection steps above it.
@@ -422,7 +440,8 @@ private[clickhouse] object Collecting {
     * the server's own text, of any length, and the pass needs its code alone. It needs `SELECT ON
     * system.mutations`, which shows a user the deletes of its own tables. */
   def unfinished(table: String, proveVisibility: Boolean): Statement = Statement(
-    (if (proveVisibility) s"SELECT $MutationProof, " else "SELECT ") + "count() AS unfinished, countIf(latest_fail_reason != '') AS failed, " +
+    (if (proveVisibility) s"SELECT $MutationProof, (SELECT count() FROM system.tables WHERE database = currentDatabase() " +
+      "AND name = {table:String}) AS visible, " else "SELECT ") + "count() AS unfinished, countIf(latest_fail_reason != '') AS failed, " +
       "toInt64OrZero(extract(argMinIf(latest_fail_reason, create_time, latest_fail_reason != ''), 'Code: (\\\\d+)')) AS code FROM system.mutations " +
       "WHERE database = currentDatabase() AND table = {table:String} AND NOT is_done FORMAT JSONEachRow", List("table" -> Parameter.Text(table)), Point, Payload.Alone)
   /** Ends the deletes of a table that the server could not finish. Its answer is a row for each delete it ended, with
@@ -462,7 +481,8 @@ private[clickhouse] final case class Moved(head: Long, stamp: Long, before: Long
 
 /** The collection pass of one engine (the Chronicle design's 3.3): everything but the unit that moves the floor, which
   * is a unit of the engine's writer. One pass at a time; the engine sees to that. */
-private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitLimits, limits: CollectionLimits, pace: Pace, stale: () => Option[Long], clock: ServerClock) {
+private[clickhouse] final class Collector(client: ClickHouseClient, database: String, units: UnitLimits, limits: CollectionLimits,
+  pace: Pace, stale: () => Option[Long], clock: ServerClock) {
   /** The floor up to which this engine saw every delete of `control` end: a later pass at the same floor finds
     * nothing there, and does not look. Known to this engine only; another one looks once. */
   private var settled = 0L
@@ -585,17 +605,27 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * delete, at every pass. The second review of the combined tree.) One row is the answer: none, or several, is
     * none. */
   private def one[A](statement: Statement)(decode: Record => A): A = one(statement, Statements.OneRowAnswer)(decode)
-  private def one[A](statement: Statement, most: Long)(decode: Record => A): A = client.bounded(statement, most)(decode) match {
+  private def one[A](statement: Statement, most: Long)(decode: Record => A): A = single(client.bounded(statement, most)(decode))
+  private def single[A](answer: Answer[A]): A = answer match {
     case Answer.Done(Vector(read)) => read
     case Answer.Done(_) | Answer.Beyond => throw Statements.unavailable(Answer.Unreadable)
     case other => throw Statements.unavailable(other)
   }
-  private def provingVisibility[A](statement: Statement, most: Long)(decode: Record => A): A =
-    one(statement, most + Collecting.MutationPlanAnswerBytes) { row =>
+  private def provingVisibility[A](statement: Statement, most: Long)(decode: Record => A): A = {
+    val answer = client.bounded(statement, most + Collecting.MutationPlanAnswerBytes) { row =>
       if (!Collecting.unfilteredMutationScan(row.text("mutation_plan")))
         throw new CollectionNotPermitted(List(Collecting.UnfilteredMutations))
       decode(row)
     }
+    answer match {
+      case Answer.Failed(_, Some(Collecting.AccessDenied)) =>
+        // A privilege admitted initially may have been withdrawn before this very observation.
+        val missing = List(Collecting.ReadMutations, Collecting.ExplainMutations, Collecting.ReadInventory)
+          .filterNot(grant => holds(List(grant)))
+        throw new CollectionNotPermitted(if (missing.nonEmpty) missing else List(Collecting.UnfilteredMutations))
+      case other => single(other)
+    }
+  }
   private def counted(statement: Statement): Long = one(statement)(_.whole("counted"))
   /** What a delete names, by kind (`found._1`): an answer that grows with the store's kinds, under a bound of its
     * own ([[Collecting.KindsAnswer]]). Where the kinds' names are more than that, the pass counts what the delete
@@ -618,7 +648,10 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
   private def waiting(table: String, proveVisibility: Boolean): (Long, Long, Option[Int]) = {
     def decode(record: Record) = (record.whole("unfinished"), record.whole("failed"), Some(record.whole("code").toInt).filter(_ > 0))
     val query = Collecting.unfinished(table, proveVisibility)
-    if (proveVisibility) provingVisibility(query, Statements.OneRowAnswer)(decode) else one(query)(decode)
+    if (proveVisibility) provingVisibility(query, Statements.OneRowAnswer) { row =>
+      if (row.whole("visible") != 1L) throw new CollectionNotPermitted(List(s"SHOW TABLES ON $database.$table"))
+      decode(row)
+    } else one(query)(decode)
   }
   /** One wait for the server's list to show no unfinished delete of `table`, this pass's or another's; what it
     * answers is the rule below. A delete that the server could not finish would keep every later delete of the
@@ -670,7 +703,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     val tables = (Collecting.Control :: names).distinct.toVector
     def visibility(table: String): String = s"SHOW TABLES ON $database.$table"
     requireGrants(Collecting.ReadMutations :: tables.toList.map(visibility))
-    if (allowAbsent) requireGrants(List(Collecting.ExplainMutations))
+    if (allowAbsent) requireGrants(List(Collecting.ExplainMutations, Collecting.ReadInventory))
     val deletes = new Collecting.Settlement(tables.toList)
     def tableAt(index: Long): String =
       if (index >= 1 && index <= tables.size) tables(index.toInt - 1) else throw Statements.unavailable(Answer.Unreadable)

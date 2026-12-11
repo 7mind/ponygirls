@@ -315,16 +315,22 @@ finds the guard gone. `Collected.guardLost` reports any such look, including one
 log line includes `guard-lost=true` only when true. The guard adds no grant, row kind, table or engine layout
 number. The unguarded overload sends the same statements as before.
 
-`collect(staged, guard, beforeFirstDelete)` admits a guarded pass and runs the caller's effect at most once,
-after the grant and table checks and a successful guard look, immediately before the first delete it would send.
-The effect can commit a mark in a writing unit on this engine; the floor's unit has finished. It must not call
-collection recursively, change the target tables or their ownership, or submit its own deletes. It must return
-only once its work is durable. A failure propagates and no delete is sent; a pass with nothing to delete never
-runs the effect (it can still record its floor). The engine rechecks the guard after the effect; if it is gone,
-no delete is submitted, `guardLost` is reported, and a successor must settle any mark the effect left. With a
-no-op effect and a retained guard, the pass collects the same rows as the two-argument overload. This overload
-also admits `SELECT(stage)` on each staged target, `SELECT` on `control`, and uses the unfiltered mutation-list
-check below both before running a pass and in its waits.
+`collectChecked(staged, guard, beforeFirstDelete)` is a separate, stricter entry point for a caller that marks
+its passes. It checks read access to `system.tables`, `SELECT(stage)` on staged targets, `SELECT` on `control`,
+and visibility of all targets as well as the usual delete grants. It proves unfiltered access to the mutation
+list (below) at admission, and every wait checks the unfiltered list and the target's visibility **in the same
+observation**. A hidden target can never be taken as an empty list. The ordinary `collect` overloads do not
+use these stricter checks.
+
+The effect runs at most once, after admission and a successful guard look, immediately before the first delete
+it would send. It may commit a mark in a writing unit; the floor's unit has finished. It must not collect
+recursively, change the target tables or their ownership, or submit deletes. It must return only once its work
+is durable. A failure sends no delete; a pass with nothing to delete never runs the effect, though it can
+record its floor. A fresh guard look after the effect can refuse submission with `guardLost`; a successor
+must settle any mark the effect left. The checked result records whether the floor was written and whether the
+caller effect completed durably. An admitted failure carries its reason and writes in `CollectionInterrupted`;
+`unknown` is not a no-write
+refusal. A committed floor is monotonic and is never undone.
 
 Each delete carries the guard in its condition. The server answers it where it rewrites a part: a delete sent
 while the guard held removes nothing in a rewrite whose condition is evaluated after the guard lapsed. A
@@ -356,7 +362,9 @@ scan of `system.mutations` in the same list query, accepts only the system reade
 it, and refuses a row policy or unrecognized plan. ClickHouse requires `CREATE TEMPORARY TABLE ON *.*` for
 that proof; it creates no persistent table. An observed failed delete requires `ALTER DELETE` on its target,
 which named settlement checks and names on denial; that grant is not required merely to observe a healthy
-delete. This does not change `settleDeletes(staged)` or the wait cutoff.
+delete. An access denial at a named list observation, including a later poll, reports the missing grant by
+checking mutation-list, plan, and catalog access again. If those grants have changed back by then, the denial
+still fails closed as unproven mutation visibility. This does not change `settleDeletes(staged)` or its cutoff.
 
 For a two-argument guarded pass that keeps its guard and submits `D` deletes, the extra requests within `collect` are
 `D + 2`: the first look, one before each submission and the final look. An early loss stops submissions.
