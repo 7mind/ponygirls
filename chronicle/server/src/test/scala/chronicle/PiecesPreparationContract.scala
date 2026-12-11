@@ -55,6 +55,13 @@ private[chronicle] object PiecesPreparationContract {
     def retarget(profile: String,epoch: Long): Unit
     def staged(claim: Claim): UUID
     def abandoned(key: Key): Boolean
+
+    // Job transition contract: observe the journal and both namespaces in a single owning unit.
+    def readTransition[A](work: (Journal,RetrievalReads,RetrievalReads) => A): A
+    def advanceTransitionClock(by: FiniteDuration): Unit
+    def loseTransitionRecord[A](provider: Boolean)(work: SessionArchive => A): A
+    def transitionAuth: Auth
+    def startTransitionProfile(config: Config): (SessionArchive,Auth)
   }
   trait Backend {
     def use(config: Config,form: SpaceForm)(work: Fixture => Unit): Unit

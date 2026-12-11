@@ -480,6 +480,21 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     def abandoned(key: PiecesPreparationJournal.Key): Boolean = store.db.transaction(c =>
       Sql.one(c,"SELECT generation=run_id FROM ch_staged_generations WHERE generation=?",key.candidate)(_.getBoolean(1)).contains(true))
     def staged(claim: Claim): UUID = store.staged(claim.jobId).get
+
+    // Job transition contract.
+    def readTransition[A](work: (Journal,RetrievalReads,RetrievalReads) => A): A =
+      store.db.searchUnits.readJoined((c,_,pieces,heads) => work(new PostgresPiecesPreparation(c),pieces,heads))
+    def advanceTransitionClock(by: FiniteDuration): Unit = store.advance(by)
+    def loseTransitionRecord[A](provider: Boolean)(work: SessionArchive => A): A = {
+      val operation=if(provider) StoreOperation.HoldProvider else StoreOperation.HoldTransient
+      store.failing(StoreFault(operation,StorageFailureClass.Unavailable,FaultEffect.Lost,1))
+      work(store.opened())
+    }
+    def transitionAuth: Auth = store.auth(store.config)
+    def startTransitionProfile(config: Config): (SessionArchive,Auth) = {
+      val next=store.under(config)
+      (next.archive,next.auth(config))
+    }
   }
 
   /** A proxy of the owned database, not an adapter substitute. Faults happen after the named real statement,

@@ -158,5 +158,26 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       publications.stagingPoints.exists((_,run,point) => point.generation==key.candidate && run.isEmpty)
     }
     def staged(claim: Claim): UUID = locked(publications.stagingPoints.find(_._1==claim.jobId).get._3.generation)
+
+    // Job transition contract.
+    def readTransition[A](work: (Journal,RetrievalReads,RetrievalReads) => A): A =
+      publicationSearchUnits.writePublicationJoined((_,_,pieces,heads,journal) => work(journal,pieces,heads))
+    def advanceTransitionClock(by: FiniteDuration): Unit = clock.advance(by)
+    private var loseRecord=Option.empty[MemoryWrite]
+    override protected def write[A](operation: MemoryWrite,changed: A => Option[Boolean])(unit: => A): A = {
+      val answer=super.write(operation,changed)(unit)
+      if(loseRecord.contains(operation)) throw StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("lost hold response"))
+      answer
+    }
+    def loseTransitionRecord[A](provider: Boolean)(work: SessionArchive => A): A = {
+      loseRecord=Some(if(provider) MemoryWrite.HoldProvider else MemoryWrite.HoldTransient)
+      try work(this) finally loseRecord=None
+    }
+    def transitionAuth: Auth = transitionAuthFor(config)
+    private def transitionAuthFor(declared: Config): Auth = Auth.over(accounts,accounts,declared,new JobBudget(JobLimits.production,clock),clock)
+    def startTransitionProfile(declared: Config): (SessionArchive,Auth) = {
+      this.start(ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared)),_ => ())
+      (this,transitionAuthFor(declared))
+    }
   }
 }

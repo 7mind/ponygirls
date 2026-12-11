@@ -76,6 +76,7 @@ chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
 chronicle.PublicationDummyTest
 chronicle.MemoryPublicationPiecesTest
+chronicle.MemoryPiecesJobTransitionsTest
 chronicle.MemoryPiecesPreparationTest
 chronicle.PublishedDecisionDummyTest
 chronicle.RawStoreDummyTest
