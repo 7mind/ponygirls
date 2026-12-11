@@ -278,7 +278,7 @@ all slots; held export also checks each raw component bit and tie key. The colle
 separately from physical collection. It tries the configured inventory before an explicit test inventory;
 the fixture uses 2 min horizons, not production floors. The temporary server is removed. Bytes below are acknowledged HTTP INSERT bodies;
 peak disk is allocated space sampled between units about every five seconds and at phase boundaries, not cumulative wire bytes.
-Requests count the instrumented adapter/engine wire, not the measurement's disk and catalog probes.
+Requests count the instrumented adapter/engine wire, not the measurement's separate disk and table-count probes.
 
 **Short-piece read edge (3 dimensions, 11 December 2026 UTC).** Each cell is wall
 seconds @ starting one-minute load. All successful searches/ranks selected one source; semantic and Hybrid
@@ -362,11 +362,29 @@ legacy tie key); ordinary semantic and exact vector rank still selected `a000000
 
 Logical collection advanced the checkpoint 14,671 times, unlinked 1,955 unique origins across the three
 attempts, and reached idle. Only the detached life fence and collector checkpoint remained live among
-Manifest control kinds. The physical pass **did not run**: the inventory refused the Manifest namespace
-with `IllegalStateException: collection requires a laid-out retrieval index`. The script ended there with
-exit 1, before the explicit test inventory; the owned fixture removed the database/server data. This run
-therefore measures logical drain, not physical payload reclamation. The total store high-water sample
-for the million-piece chain was 1,507,090,432 bytes, during unlink.
+Manifest control kinds. The first run ended after the configured inventory refused with
+`IllegalStateException: collection requires a laid-out retrieval index`, before any physical delete.
+Its store high-water sample was 1,507,090,432 bytes, during unlink.
+
+**Physical collection follow-up.** A second full million-piece chain repeated logical drain to the same
+checkpoint and origin count. The measurement recorded the same configured inventory refusal, then passed
+`index.tables` explicitly to the engine on this disposable database only. The table-count probes each queried
+all three tables directly, before and after the pass. There were no ended or unfinished mutations and no
+further refusal. The fixture removed its temporary data after the run.
+
+| Follow-up phase | Steps / engine requests | Control bytes | Time (longest step), seconds @ load | Peak disk bytes |
+|---|---:|---:|---:|---:|
+| Logical collection and idle check | 14,675 / 149,632 | 1,308,257,821 | 8,018.866 @ 66.30 (2.950 @ 92.38) | 1,475,952,640 |
+| Floor wait | 0 / 0 | 0 | 121.040 @ 92.38 (no unit) | 260,603,904 |
+| Configured inventory lookup | 1 / 2 | 0 | refused in 0.101 @ 102.78 (0.051 @ 102.78) | 239,259,648 |
+| Pre-pass count | 1 / 0 | 0 | 0.053 @ 102.78 (0.015 @ 102.78) | 239,259,648 |
+| Explicit physical pass and count | 2 / 1,288 | 686 | 52.169 @ 102.78 (52.066 @ 102.78) | 950,243,328 |
+
+| Staged table | Before | After |
+|---|---:|---:|
+| `retrieval_manifest_chunks_v3` | 2,000,576 | 0 |
+| `retrieval_manifest_vectors_3` | 1,000,576 | 0 |
+| `retrieval_manifest_held_vectors` | 1,000,000 | 0 |
 
 **Capacity verdict.** The current layout can stage, seal, install, carry, restore and read back 1,000,000
 small pieces without a stored-format change. Exact bit and tie-key export also completed at that count.
