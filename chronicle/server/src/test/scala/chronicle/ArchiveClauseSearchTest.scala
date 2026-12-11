@@ -37,7 +37,10 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
   private def bounded(pieces: Int): LexicalRanking = LexicalRanking.production.copy(hybridPieces=pieces)
 
   // The parts of a statement's text by which a case tells what it is.
-  /** The relation of the sessions that a clause admits: every statement of a clause's retrieval begins with it. */
+  /** The relation of the sessions that a clause admits. The count of a clause with a field and the statement that
+    * ranks its pieces exactly begin with it, and so does a walk whose word leg may read it; a walk by meaning
+    * under a field whose rows the clause's select for one session tests holds none (unit WW, the web's wide
+    * field). */
   private val admitted="admitted AS MATERIALIZED("
   /** The vector leg of a clause's statement. */
   private val leg="ann AS MATERIALIZED("
@@ -50,9 +53,12 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
   private def throughIndex(sql: String): Boolean = sql.contains("ORDER BY l2_normalize(ch.embedding)::halfvec(") || sql.contains(" v CROSS JOIN LATERAL(SELECT ch.* FROM ch_text_pieces_")
   /** The head's metadata lists (ch_revision_info.words), which the statement of the heads reads. */
   private val metadataLists="i.words"
-  /** The statements of the clauses' retrievals among `sent`, each by its kind. */
-  private def clauseStatements(sent: List[String]): List[String] = sent.filter(_.contains(admitted)).map { sql =>
-    if(!sql.contains(leg)) { assert(sql.contains(counted),sql); "count" }
+  /** The statements of the clauses' retrievals among `sent`, each by its kind. Unit WW (the web's wide field) edits
+    * how one is told: until that unit by the relation's text, with which every statement of a clause began; since
+    * it a walk by meaning under a field holds no relation, and this recognizer left it out. A clause's statement is
+    * told by what it is itself: the count of the admitted sessions' pieces, or a statement with a vector leg. */
+  private def clauseStatements(sent: List[String]): List[String] = sent.filter(sql => sql.contains(counted) || sql.contains(leg)).map { sql =>
+    if(!sql.contains(leg)) "count"
     else if(throughIndex(sql)) "index"
     else { assert(sql.contains(throughSessions),sql); "sessions" }
   }
