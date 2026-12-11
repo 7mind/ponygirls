@@ -460,13 +460,35 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("no document of this store holds more than the server's bound of one: a request whose revision's document, which holds the request without messages and files, or one of whose messages without its text would measure more is refused whole, as a unit too large, before a unit that may write begins; one at the bound is stored and read, extended and repeated") { MongoFixture { fixture =>
-    val storage = started(fixture)
+    val storage = started(fixture, of = config.copy(maxBodyBytes = 32 * 1024 * 1024))
+    // With short file paths, metadata can no longer put this document over the store's bound.
+    // Saturate all eight fields, the tags and every source identity string. Display NULs take seven JSON bytes
+    // after projection and escaping; workdir, tags and identity use other controls for six JSON bytes per unit.
+    val metadataBytes = 8192
+    val display = "\u0000" * metadataBytes
+    val workdir = "\u0001" * metadataBytes
+    val (identityUnits, tagCount, tagUnits) = (256, 32, 128)
+    val identityText = "\u0001" * identityUnits
+    val of = SourceIdentity(identityText, identityText, SourceFormat.Historian, identityText, Some(identityText))
+    val metadata = Metadata(title = display, project = Some(display), workdir = Some(workdir), gitRemote = Some(display),
+      gitBranch = Some(display), gitCommit = Some(display), producer = display, model = Some(display),
+      startedAt = Some("2026-01-01T00:00:00.123456789+00:00:01"), endedAt = Some("+1000000000-01-01T00:00:00.123456789+00:00:01"),
+      tags = List.fill(tagCount)("\u0001" * tagUnits))
+    val saturated = revision(of, 0, List("u1" -> "first question")).copy(metadata = metadata)
+    val projected = SnapshotProjection(saturated)
+    val saturatedId = storage.ingest("a", saturated).sessionId
+    val sizes = fixture.db.rows("ch_revisions").map(ContentRows.size)
+    assertEquals(sizes, Vector(482292L))
+    assertEquals(MongoStore.DocumentBytes.toLong, 16777216L)
+    assert(sizes.head < MongoStore.DocumentBytes)
+    assertEquals(head(storage, saturatedId), projected)
     val base = revision(identity(), 0, List("u1" -> "first question"))
-    def titled(request: IngestRequest, characters: Int): IngestRequest = request.copy(metadata = request.metadata.copy(title = "t" * characters))
+    def withPath(request: IngestRequest, bytes: Int): IngestRequest =
+      request.copy(files = request.files.map(_.copy(path = "x" * bytes)))
     def measured(request: IngestRequest): Long = ContentRows.size(Revisions.document(Cut.revision(UUID.randomUUID(), 1, None, SnapshotProjection(request), ContentLimits.production).revision))
-    // What the document of the request leaves for a title: a request at the bound, and one a byte beyond it.
-    val room = (MongoStore.DocumentBytes - measured(titled(base, 0))).toInt
-    val (largest, beyond) = (titled(base, room), titled(base, room + 1))
+    // A legal ASCII file path can still fill the document: each character adds exactly one BSON byte.
+    val room = (MongoStore.DocumentBytes - measured(withPath(base, 0))).toInt
+    val (largest, beyond) = (withPath(base, room), withPath(base, room + 1))
     val before = (everything(fixture), units(storage))
     val log = new StatementLog(fixture)
     val refusal = try log.during {
@@ -477,10 +499,10 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     assertEquals((everything(fixture), units(storage)), before)
     val receipt = storage.ingest("a", largest)
     val id = receipt.sessionId
-    assertEquals(fixture.db.rows("ch_revisions").map(document => ContentRows.size(document)), Vector(MongoStore.DocumentBytes.toLong))
-    assertEquals(head(storage, id).metadata.title.length, room)
+    assertEquals(fixture.db.rows("ch_revisions").map(ContentRows.size).sorted, sizes :+ MongoStore.DocumentBytes.toLong)
+    assert(head(storage, id).files.head.path == largest.files.head.path)
     // The next revision extends it; a stale expectation is a conflict; a repeat answers its first receipt.
-    val next = titled(revision(base.source, 1, List("u1" -> "first question", "a1" -> "an answer")), room)
+    val next = withPath(revision(base.source, 1, List("u1" -> "first question", "a1" -> "an answer")), room)
     val second = storage.ingest("a", next)
     assertEquals((second.sessionId, second.revision, revisionOf(storage, id, 2).base), (id, 2, 1))
     assertEquals(code(storage.ingest("a", again(largest, 1))), ("conflict", "expected revision mismatch; current=2"))

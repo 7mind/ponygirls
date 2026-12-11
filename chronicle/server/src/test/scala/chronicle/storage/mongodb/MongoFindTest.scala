@@ -263,21 +263,27 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
     assertEquals(storage.readMessageContext("a", id, view(5), Span("n1", 2, 8), 4, 4).excerpts.map(_.text), List("xt", "a needle els"))
   }}
 
-  test("what Find and the context of a message cost, and the bound of their statements: every statement of both travels with the limits' bound of an admitted statement whatever the budget; a read that the store ended for its time, one whose unit outlived its store's bound so that its next statement is not sent, is answered `deadline`; a large envelope adds nothing to either read") { MongoFixture { fixture =>
+  test("what Find and the context of a message cost, and the bound of their statements: every statement of both travels with the limits' bound of an admitted statement whatever the budget; a read that the store ended for its time, one whose unit outlived its store's bound so that its next statement is not sent, is answered `deadline`; a larger legal envelope adds nothing to either read") { MongoFixture { fixture =>
     val storage = started(fixture)
-    val all = (0 until 300).map(index => s"m$index" -> (s"message $index " + "lorem ipsum dolor " * 60 + (if (index % 50 == 0) "needle" else ""))).toList
+    // Put the 3 MiB in the last message of both sources, outside the tested excerpts. Only their legal titles differ in size.
+    val textBytes = 3 * 1024 * 1024
+    val titleBytes = 8192
+    val messageCount = 300
+    val all = (0 until messageCount).map { index =>
+      val text = if (index == messageCount - 1) "x" * textBytes else "lorem ipsum dolor " * 60
+      s"m$index" -> (s"message $index " + text + (if (index % 50 == 0) "needle" else ""))
+    }.toList
     val plain = revision(identity(), 0, all)
     val id = storage.ingest("a", plain).sessionId
-    val megabytes = 3 * 1024 * 1024
-    val large = storage.ingest("a", revision(identity(), 0, all).copy(metadata = plain.metadata.copy(title = "t" * megabytes))).sessionId
+    val large = storage.ingest("a", revision(identity(), 0, all).copy(metadata = plain.metadata.copy(title = "t" * titleBytes))).sessionId
     val own = Some(5000L)
     val frame = Vector("ch_sources query" -> own, "ch_users query" -> own, "ponygirls_indexing_preferences query" -> own, "ch_revisions query" -> own)
     def cost(what: String, expected: Vector[String])(read: UUID => Any): Unit = {
       val (of, ofLarge) = (sent(fixture) { read(id); () }, sent(fixture) { read(large); () })
       println(s"chronicle-mongodb cost: $what: ${of.size} statements, bytes answered: ${of.map(statement => s"${statement.named} ${statement.bytes}").mkString(", ")}")
       assertEquals(of.map(statement => statement.named -> statement.bound), frame ++ expected.map(_ -> own), what)
-      assertEquals(ofLarge.map(_.named), of.map(_.named), s"$what, under a large envelope")
-      assert(math.abs(ofLarge.map(_.bytes).sum - of.map(_.bytes).sum) < 256, s"$what: a large envelope's answers")
+      assertEquals(ofLarge.map(_.named), of.map(_.named), s"$what, under a larger legal envelope")
+      assert(math.abs(ofLarge.map(_.bytes).sum - of.map(_.bytes).sum) < 256, s"$what: a larger legal envelope's answers")
     }
     val (pieces, heads) = ("ch_message_pieces query", "ch_messages query")
     cost("searchSessionMessages, a page of 6 hits among 300 messages", Vector(pieces, heads))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "NEEDLE", None, 100).hits.size, 6))
