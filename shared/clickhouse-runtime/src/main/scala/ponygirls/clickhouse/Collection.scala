@@ -226,10 +226,11 @@ object Collected {
   * `SELECT ON system.mutations`, by which a pass waits for a delete and ends one the server cannot finish. The pass
   * asked the server first, and sent nothing else: no floor is recorded, no slot is taken, no delete is sent. Nothing
   * is wrong with the store or with the engine's units; the pass is for another identity to run.
-  * [[ClickHouseEngine.settleDeletes]] also uses this refusal when the user cannot read `system.mutations`.
+  * [[ClickHouseEngine.settleDeletes]] also uses this refusal when the user cannot read `system.mutations` or
+  * cannot see the mutations of a target table.
   *
   * @param missing the privileges the user lacks, each as the server names it in a grant (`ALTER DELETE ON
-  *   <database>.<table>`, `SELECT ON system.mutations`): names of the engine's making, no text of the server
+  *   <database>.<table>`, `SELECT ON system.mutations`, `SHOW TABLES ON <database>.<table>`): names of the engine's making, no text of the server
   */
 final class CollectionNotPermitted private[clickhouse] (val missing: List[String])
   extends IllegalStateException(s"a collection pass needs privileges this store's user does not hold: ${missing.mkString(", ")}")
@@ -407,6 +408,20 @@ private[clickhouse] object Collecting {
   def end(table: String): Statement = Statement(
     "KILL MUTATION WHERE database = currentDatabase() AND table = {table:String} AND NOT is_done AND latest_fail_reason != '' FORMAT JSONEachRow",
     List("table" -> Parameter.Text(table)), Nil, Payload.Alone)
+
+  /** A successor observes its entire target set in one list query. It only waits for collection's kind of
+    * mutation (ALTER TABLE … DELETE WHERE), not, for example, index maintenance. */
+  final class Settlement(tables: List[String]) {
+    private val targets = tables.indices.map(i => s"{table_$i:String}").mkString(", ")
+    private val parameters = tables.zipWithIndex.map((name, i) => s"table_$i" -> Parameter.Text(name))
+    // system.mutations shows the server-formatted command in parentheses.
+    private val pending = s"database = currentDatabase() AND table IN ($targets) AND NOT is_done AND startsWith(command, '(DELETE WHERE ')"
+    val unfinished: Statement = Statement(
+      s"SELECT count() AS unfinished, countIf(latest_fail_reason != '') AS failed FROM system.mutations WHERE $pending FORMAT JSONEachRow",
+      parameters, Point, Payload.Alone)
+    val end: Statement = Statement(
+      s"KILL MUTATION WHERE $pending AND latest_fail_reason != '' FORMAT JSONEachRow", parameters, Nil, Payload.Alone)
+  }
 }
 
 /** What the unit of a pass that moves the floor found and did. */
@@ -500,8 +515,9 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
   /** A pass's first statement: whether the server's user holds what the pass's deletes need. Asked before the
     * floor's unit, so that a pass which could not remove anything records no floor either; a user that lacks one is
     * then asked for each, so that the refusal names what is missing ([[CollectionNotPermitted]]). */
-  def permitted(database: String, tables: List[StagedTable]): Unit = {
-    val needed = Collecting.needed(database, tables)
+  def permitted(database: String, tables: List[StagedTable]): Unit = requireGrants(Collecting.needed(database, tables))
+
+  private def requireGrants(needed: List[String]): Unit = {
     if (!holds(needed)) {
       val missing = needed.filterNot(privilege => holds(List(privilege)))
       // Granted between the two questions: the pass goes on.
@@ -566,9 +582,8 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * none ended: `Yes` on an empty list, and `Running`, the delete left to the server, at a look that still shows
     * one that long after the wait began. Otherwise a pause of [[CollectionLimits.pollPause]] and the next look. So
     * the cutoff is read only after a look, and is no bound on the clock. Only `Yes` lets the pass go on with the
-    * table ([[Table]]): an empty list after a delete was ended is `Ended`. A successor settling deletes instead
-    * keeps waiting for an empty list, whether or not a failed delete was ended. */
-  private def quiet(table: String, stopAfterEnding: Boolean): Quiet = {
+    * table ([[Table]]): an empty list after a delete was ended is `Ended`. */
+  private def quiet(table: String): Quiet = {
     val start = pace.nanos()
     def waited: Boolean = pace.nanos() - start >= limits.deleteWait.toNanos
     var ended: Option[Option[Int]] = None
@@ -576,26 +591,44 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     while (result.isEmpty) {
       val (unfinished, failed, code) = waiting(table)
       if (failed > 0 && ended.isEmpty) {
-        // The server's answer is a row for each delete it ended, with the delete's text: it is not read. An answer
-        // of the server's own to this statement, of whatever length, says that the statement ran.
-        client.bounded(Collecting.end(table), Statements.OneRowAnswer)(_ => ()) match {
-          case Answer.Done(_) | Answer.Beyond => ()
-          case other => throw Statements.unavailable(other)
-        }
+        endFailed(Collecting.end(table))
         ended = Some(code)
       }
-      else if (stopAfterEnding && ended.nonEmpty && (failed == 0 || waited)) result = Some(Quiet.Ended(ended.flatten))
-      else if (unfinished == 0) result = Some(Quiet.Yes)
-      else if (waited) result = Some(Quiet.Running)
+      else if (ended.nonEmpty && (failed == 0 || waited)) result = Some(Quiet.Ended(ended.flatten))
+      else if (ended.isEmpty && unfinished == 0) result = Some(Quiet.Yes)
+      else if (ended.isEmpty && waited) result = Some(Quiet.Running)
       else pace.pause(limits.pollPause)
     }
     result.get
   }
 
-  def settle(tables: List[StagedTable]): Boolean = {
-    val privileges = List(Collecting.ReadMutations)
-    if (!holds(privileges)) throw new CollectionNotPermitted(privileges)
-    (Collecting.Control :: tables.map(_.name)).distinct.map(quiet(_, stopAfterEnding = false)).forall(_ == Quiet.Yes)
+  private def endFailed(statement: Statement): Unit = {
+    // The server's answer contains the killed mutations' text: an answer of any length says that it ran.
+    client.bounded(statement, Statements.OneRowAnswer)(_ => ()) match {
+      case Answer.Done(_) | Answer.Beyond => ()
+      case other => throw Statements.unavailable(other)
+    }
+  }
+
+  def settle(database: String, staged: List[StagedTable]): Boolean = {
+    val tables = (Collecting.Control :: staged.map(_.name)).distinct
+    // system.mutations only returns tables visible to the user. An empty answer without visibility proves nothing.
+    requireGrants(Collecting.ReadMutations :: tables.map(table => s"SHOW TABLES ON $database.$table"))
+    val deletes = new Collecting.Settlement(tables)
+    val start = pace.nanos()
+    var ended = false
+    var result: Option[Boolean] = None
+    while (result.isEmpty) {
+      val (unfinished, failed) = one(deletes.unfinished)(row => (row.whole("unfinished"), row.whole("failed")))
+      if (unfinished == 0) result = Some(true)
+      else if (failed > 0 && !ended) {
+        endFailed(deletes.end)
+        ended = true
+      }
+      else if (pace.nanos() - start >= limits.deleteWait.toNanos) result = Some(false)
+      else pace.pause(limits.pollPause)
+    }
+    result.get
   }
 
   private final class Pass(val guard: Option[PassGuard]) {
@@ -621,7 +654,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     var left = false
     def open: Boolean = ended.isEmpty && !running && !pass.guardLost
     private def settle(): Boolean = {
-      quiet(name, stopAfterEnding = true) match {
+      quiet(name) match {
         case Quiet.Yes => ()
         case Quiet.Ended(exception) => ended = Some(Collected.Ended(name, exception))
         case Quiet.Running => running = true

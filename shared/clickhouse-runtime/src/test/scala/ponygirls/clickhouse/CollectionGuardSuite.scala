@@ -3,6 +3,7 @@ package ponygirls.clickhouse
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.duration.*
 
 final class CollectionGuardSuite extends ServerSuite {
@@ -14,6 +15,7 @@ final class CollectionGuardSuite extends ServerSuite {
   private val Guard = PassGuard(LeaseKind, LeaseKey, First)
   private val Item = "item"
   private val Staged = StagedTable("guard_bytes", List(StagedColumn.Text("payload")), List(StageNames.s1(Item)))
+  private val Other = Staged.copy(name = "other_guard_bytes")
   private val Cutoff = CollectionLimits.production.deleteWait
   private val OldVersions = 48L
   private val RetainedVersions = 4L
@@ -46,10 +48,19 @@ final class CollectionGuardSuite extends ServerSuite {
   private def collect(engine: ClickHouseEngine, guarded: Boolean): IO[Collected] =
     if (guarded) engine.collect(Nil, Guard) else engine.collect(Nil)
 
-  private def oldStage(db: TestDatabase): Unit = {
+  private def oldStage(db: TestDatabase): Unit = oldStage(db, Staged)
+  private def oldStage(db: TestDatabase, table: StagedTable): Unit = {
     val stamp = Planted.now(db) - 3.hours.toMillis
-    db.command(s"INSERT INTO ${Staged.name} VALUES ('case', 'source', '$stamp-old', 0, 'bytes')")
+    db.command(s"INSERT INTO ${table.name} VALUES ('case', 'source', '$stamp-old', 0, 'bytes')")
   }
+  private def stoppedMerges(db: TestDatabase, tables: List[String]): Resource[IO, Unit] =
+    tables.traverse_(table => Resource.make(IO.blocking(db.command(s"SYSTEM STOP MERGES $table")))(_ => IO.blocking(db.command(s"SYSTEM START MERGES $table"))))
+  private def delete(db: TestDatabase, table: String, condition: String, guarded: Boolean): IO[Unit] = IO.blocking {
+    val plain = Statement(s"ALTER TABLE $table DELETE WHERE $condition", Nil, Collecting.Sent, Payload.Alone)
+    ServerSuite.done(db.direct.execute(if (guarded) Collecting.guardedDelete(plain, Guard) else plain))
+    ()
+  }
+  private def unfinished(db: TestDatabase, table: String): Long = count(db, s"${mutations(table)} AND NOT is_done")
   private def engine(db: TestDatabase, wire: Wire, pace: Pace, staged: List[StagedTable]): Resource[IO, ClickHouseEngine] =
     ClickHouseEngine.over(wire, Engines.config(db, Engines.Units), pace).evalTap(_.createTables(staged))
   private def engine(db: TestDatabase): Resource[IO, ClickHouseEngine] = engine(db, db.wire(), Pace.system, Nil)
@@ -230,37 +241,146 @@ final class CollectionGuardSuite extends ServerSuite {
     })
   }
 
-  store.test("settle ends a failed delete and confirms an empty list") { db =>
-    plant(db)
-    run(engine(db).use { engine =>
-      for {
-        _ <- IO.blocking(db.command("ALTER TABLE control DELETE WHERE throwIf(kind = 'item') = 0"))
-        settled <- engine.settleDeletes(Nil)
-      } yield {
-        assert(settled)
-        assertEquals(count(db, s"${mutations("control")} AND NOT is_done"), 0L)
-        assertEquals(versions(db), OldVersions)
+  store.test("settle cannot combine Y's early empty list with X's later empty list") { db =>
+    val tables = List(Other, Staged) // Y, then X in a per-table settle.
+    val pace = new ManualPace
+    val (observed, reply) = (new CountDownLatch(1), new CountDownLatch(1))
+    val inner = db.wire()
+    val first = new AtomicBoolean(true)
+    val wire: Wire = request => {
+      val answer = inner.send(request)
+      val sql = request.query.collectFirst { case ("query", text) => text }.getOrElse(new String(request.body, java.nio.charset.StandardCharsets.UTF_8))
+      if (sql.contains("FROM system.mutations") && !request.query.contains("param_table" -> "control") && first.getAndSet(false)) {
+        observed.countDown()
+        Engines.await(reply)
+      }
+      answer
+    }
+    val store = (engine(db, db.wire(), Pace.system, tables), engine(db, wire, pace, tables)).tupled
+    run(store.use { (old, next) =>
+      stoppedMerges(db, tables.map(_.name)).use { _ =>
+        (for {
+          _ <- old.write(acquire(First))
+          _ <- IO.blocking(tables.foreach(oldStage(db, _)))
+          _ <- delete(db, Staged.name, "1", guarded = true)
+          // X remains pending while Y's delete is held before registration.
+          settled <- failpoint(db, BeforeRegistration).use { heldY =>
+            for {
+              pendingY <- delete(db, Other.name, "1", guarded = true).start
+              _ <- heldY.paused
+              _ <- handoff(old, next)
+              _ <- IO(pace.duringNextPause(() => pace.advance(Cutoff)))
+              settling <- next.settleDeletes(tables).start
+              _ <- IO.blocking(Engines.await(observed))
+              _ <- heldY.release
+              _ <- pendingY.joinWithNever
+              _ <- IO.blocking {
+                assertEquals((unfinished(db, Staged.name), unfinished(db, Other.name)), (1L, 1L))
+                db.rows(s"KILL MUTATION WHERE database = currentDatabase() AND table = '${Staged.name}' AND NOT is_done")
+                assertEquals(unfinished(db, Staged.name), 0L)
+                reply.countDown()
+              }
+              result <- settling.joinWithNever
+            } yield result
+          }
+        } yield assert(!settled, "Y registered before X ended, so there was no empty list")).guarantee(IO(reply.countDown()))
       }
     })
   }
 
-  store.test("settle refuses a user without SELECT ON system.mutations, and needs no ALTER DELETE on an empty list") { db =>
-    val user = "settle_" + java.util.UUID.randomUUID().toString.replace("-", "")
-    val privileges = "SELECT ON system.mutations"
-    val account = Resource.make(IO.blocking(db.command(s"CREATE USER $user IDENTIFIED WITH no_password")))(_ => IO.blocking(db.command(s"DROP USER $user")))
-    run(account.use { _ =>
-      val config = Engines.config(db, Engines.Units)
-      ClickHouseEngine.resource(config.copy(endpoint = config.endpoint.copy(user = user, passwordFile = None))).use { engine =>
+  store.test("settle has one cutoff even with unfinished deletes on control and two staged tables") { db =>
+    val tables = List(Staged, Other)
+    val names = "control" :: tables.map(_.name)
+    val pace = new ManualPace
+    val pauses = new AtomicInteger(0)
+    def atPause(): Unit = {
+      pauses.incrementAndGet()
+      pace.advance(Cutoff)
+      pace.duringNextPause(() => atPause())
+    }
+    run(engine(db, db.wire(), pace, tables).use { collector =>
+      stoppedMerges(db, names).use { _ =>
         for {
-          refused <- engine.settleDeletes(Nil).attempt
-          _ = refused match {
-            case Left(error: CollectionNotPermitted) => assertEquals(error.missing, List(privileges))
-            case other => fail(s"expected CollectionNotPermitted, got $other")
-          }
-          _ <- IO.blocking(db.command(s"GRANT $privileges TO $user"))
-          settled <- engine.settleDeletes(Nil)
-        } yield assert(settled)
+          _ <- collector.write(acquire(First))
+          _ <- IO.blocking(tables.foreach(oldStage(db, _)))
+          _ <- names.traverse_(name => delete(db, name, "1", guarded = true))
+          _ <- IO.blocking(names.foreach(name => assertEquals(unfinished(db, name), 1L)))
+          _ <- IO(pace.duringNextPause(() => atPause()))
+          settled <- collector.settleDeletes(tables)
+          _ = assert(!settled)
+          _ = assertEquals(pauses.get(), 1)
+          _ <- IO(pace.duringNextPause(() => {
+            db.rows("KILL MUTATION WHERE database = currentDatabase() AND NOT is_done")
+            pace.advance(Cutoff)
+          }))
+          emptyAtCutoff <- collector.settleDeletes(tables)
+        } yield assert(emptyAtCutoff, "an empty look still succeeds at the cutoff")
       }
+    })
+  }
+
+  store.test("settle ends a failed delete but neither waits for nor kills an unrelated failed mutation") { db =>
+    plant(db)
+    val tables = List(Staged)
+    run(engine(db, db.wire(), Pace.system, tables).use { collector =>
+      for {
+        _ <- IO.blocking {
+          oldStage(db)
+          db.command(s"ALTER TABLE ${Staged.name} UPDATE payload = toString(throwIf(payload = 'bytes')) WHERE 1")
+        }
+        _ <- delete(db, "control", "throwIf(kind = 'item') = 0", guarded = false)
+        _ <- IO.blocking {
+          val started = System.nanoTime()
+          while (count(db, s"${mutations(Staged.name)} AND NOT is_done AND latest_fail_reason != ''") == 0L) {
+            assert(System.nanoTime() - started < ServerSuite.TestBound.toNanos, "the UPDATE never failed on the server")
+            Thread.`yield`()
+          }
+        }
+        settled <- collector.settleDeletes(tables)
+      } yield {
+        assert(settled)
+        assertEquals(unfinished(db, "control"), 0L)
+        assertEquals(unfinished(db, Staged.name), 1L)
+        assertEquals(versions(db), OldVersions)
+        assertEquals(count(db, Staged.name), 1L)
+      }
+    })
+  }
+
+  store.test("settle requires mutation-list and target visibility, and sees a pending staged delete without ALTER DELETE") { db =>
+    val user = "settle_" + java.util.UUID.randomUUID().toString.replace("-", "")
+    val list = "SELECT ON system.mutations"
+    val target = s"SHOW TABLES ON ${db.name}.${Staged.name}"
+    val tables = List(Staged)
+    val pace = new ManualPace
+    val account = Resource.make(IO.blocking(db.command(s"CREATE USER $user IDENTIFIED WITH no_password")))(_ => IO.blocking(db.command(s"DROP USER $user")))
+    def missing(answer: Either[Throwable, Boolean]): List[String] = answer match {
+      case Left(error: CollectionNotPermitted) => error.missing
+      case other => fail(s"expected CollectionNotPermitted, got $other")
+    }
+    val config = Engines.config(db, Engines.Units)
+    val observing = Resource.fromAutoCloseable(IO(HttpWire(config.endpoint.copy(user = user, passwordFile = None), config.connectTimeout, config.maxAnswerBytes)))
+      .flatMap(wire => ClickHouseEngine.over(wire, config, pace))
+    val fixtures = engine(db, db.wire(), Pace.system, tables) *> stoppedMerges(db, List(Staged.name)) *> account *> observing
+    run(fixtures.use { next =>
+      for {
+        _ <- IO.blocking {
+          oldStage(db)
+          db.command(s"GRANT SELECT ON ${db.name}.control TO $user")
+        }
+        _ <- delete(db, Staged.name, "1", guarded = false)
+        noList <- next.settleDeletes(Nil).attempt
+        _ = assertEquals(missing(noList), List(list))
+        _ <- IO.blocking(db.command(s"GRANT $list TO $user"))
+        hidden <- next.settleDeletes(tables).attempt
+        _ = assertEquals(missing(hidden), List(target))
+        _ <- IO.blocking(db.command(s"GRANT $target TO $user"))
+        _ <- IO(pace.duringNextPause(() => pace.advance(Cutoff)))
+        settled <- next.settleDeletes(tables)
+        _ = assert(!settled, "the restricted identity can see the unfinished delete")
+        _ <- IO.blocking(db.rows(s"KILL MUTATION WHERE database = currentDatabase() AND table = '${Staged.name}' AND NOT is_done"))
+        empty <- next.settleDeletes(tables)
+      } yield assert(empty)
     })
   }
 }

@@ -314,15 +314,16 @@ Each delete carries the guard in its condition. The server answers it where it r
 while the guard held removes nothing in a rewrite whose condition is evaluated after the guard lapsed. A
 rewrite that already evaluated its condition ends as it began. The guard alone is not a handoff barrier.
 A successor calls `settleDeletes(staged)` after taking the lease and before serving. It waits for the server's
-list to show no unfinished delete on `control` or the supplied staged tables, ending failed deletes as a pass
-does, with `deleteWait` as the cutoff per wait. It returns `true` when none is unfinished and `false` when a
-wait still found one at its cutoff. It refuses a user without `SELECT ON system.mutations` with
-`CollectionNotPermitted`, naming that grant. Ending failed deletes requires `ALTER DELETE` on the affected
-table. Together, a successful settle has waited for earlier registered deletes, and the guard makes a delete
-of the previous holder registered after the settle inert. A calling service must never reuse holder names, must not serve if the settle fails
-or returns `false`, and must refuse older binaries that do not settle by its service layout number. An older
-engine's pass carries no guard. Guard identifiers are not secrets: ClickHouse can record their values in the
-mutation condition.
+list to show no unfinished `ALTER TABLE … DELETE WHERE` on `control` or any supplied staged table in one
+look, with a single `deleteWait` cutoff for the whole wait. A look at or after the cutoff still answers `true`
+if there is no unfinished delete, and `false` if one remains after handling failed deletes. It ignores other
+mutations. It refuses a user without `SELECT ON system.mutations` or visibility (`SHOW TABLES`) of any target
+with `CollectionNotPermitted`, naming the missing privileges. Observing a delete does not require `ALTER DELETE`;
+ending a failed one does. Together, a successful settle has waited for earlier registered deletes, and the guard
+makes a delete of the previous holder registered after the settle inert. A calling service must never reuse holder
+names, must not serve if the settle fails or returns `false`, and must refuse older binaries that do not settle by
+its service layout number. An older engine's pass carries no guard. Guard identifiers are not secrets: ClickHouse
+can record their values in the mutation condition.
 
 For a guarded pass that keeps its guard and submits `D` deletes, the extra requests within `collect` are
 `D + 2`: the first look, one before each submission and the final look. An early loss stops submissions.
@@ -805,9 +806,10 @@ clause in its subquery did not help: the set is the outer statement's. So:
   the subquery (observed: the clause's `throw` made a default profile's `max_rows_to_group_by` with `any`,
   `max_rows_to_read` with `break` and, for the names of stages, `max_rows_in_set` with `break` fail the delete,
   which a pass then ends and reports; with five such profiles no delete removed a row that was still read);
-- no key, body or id of a service enters a delete's text, which the server keeps in a file, shows in
-  `system.mutations` and writes to its log when the delete fails: a delete is bounded by a hash of its keys, not by
-  a range of them, and its only values are the floor, the bucket, a clock and the declared kinds.
+- no key, body or id of a service enters an unguarded delete's text, which the server keeps in a file, shows in
+  `system.mutations` and writes to its log when the delete fails. A delete is bounded by a hash of its keys, not
+  by a range of them. Its garbage condition carries the floor, the bucket, a clock or the declared kinds; the
+  condition of a guarded delete also carries the guard's kind, key and holder.
 
 What no clause reaches is how the server reads the rows of the part it rewrites. The managed provider's server has
 an empty default profile, which its provisioning checks (`nix/clickhouse/README.md`).

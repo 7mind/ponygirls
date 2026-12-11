@@ -396,13 +396,14 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     */
   def collect(staged: List[StagedTable], guard: PassGuard): IO[Collected] = collectPass(staged, Some(guard))
 
-  /** A service calls this after taking its lease and before serving. True when the server's list shows no
-    * unfinished delete on `control` or the supplied staged tables; waits with [[CollectionLimits.deleteWait]]
-    * as the cutoff for each table's wait, ending failed deletes as a pass does. A missing `SELECT ON
-    * system.mutations` fails with [[CollectionNotPermitted]]. The service must not serve if this returns false
-    * or fails, and must refuse older binaries that do not settle by its own layout number.
+  /** A service calls this after taking its lease and before serving. True when one look at the server's
+    * list shows no unfinished collection delete across `control` and all supplied staged tables. The wait
+    * has one [[CollectionLimits.deleteWait]] cutoff and ends failed deletes, not other mutations. It requires
+    * `SELECT ON system.mutations` and visibility (`SHOW TABLES`) of every target; missing privileges fail
+    * with [[CollectionNotPermitted]]. The service must not serve if this returns false or fails, and must
+    * refuse older binaries that do not settle by its own layout number.
     */
-  def settleDeletes(staged: List[StagedTable]): IO[Boolean] = IO.blocking(collector.settle(staged))
+  def settleDeletes(staged: List[StagedTable]): IO[Boolean] = IO.blocking(collector.settle(config.endpoint.database, staged))
 
   private def collectPass(staged: List[StagedTable], guard: Option[PassGuard]): IO[Collected] = passes.permit.use { _ =>
     // A pass over staged tables records its stage floor in the floor's unit, before it looks at a staged row.
