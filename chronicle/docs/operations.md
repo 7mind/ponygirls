@@ -3813,7 +3813,7 @@ run" or "a run" without one of the two names is of an earlier run.
     the relation in every statement: the statement of its walk asks that relation's ids for the session of each
     row that the walk is given, and in the hybrid mode its word leg reads the word lists in one of the two ways
     over the relation, with no bounded read of the word index before; a test of the row itself would build the
-    session's whole tag list for every row that it tests.
+    session's whole tag list for each tested row for which the tag's condition is evaluated.
     The list's sessions are those of the relation without a filter and a scope in every state in which each
     published generation that is set names a row of the generations, which every writer of the server keeps; the
     pointer itself has no constraint. In the
