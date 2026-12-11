@@ -2,6 +2,7 @@ package ponygirls.retrieval.contract
 
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{LexicalRule,WordCandidates}
@@ -119,7 +120,65 @@ private[retrieval] trait ManifestContract extends BackendSuite {
     step.next
   }
 
+  private def declaredPieceLimit: Int =
+    if(manifestCapabilities.raisedPieceLimit) RetrievalUnit.MaxManifestPieces else RetrievalUnit.MaxSourceChunks
+  private def countedHeader(f: ManifestFixture,p: SourceProjection,mode: ManifestMode): StageSpec = f.unit { (l,_,c) =>
+    // The test supplies only a declaration; it must never try to seal this version.
+    val root=describeStage(l,p,c)
+    val content=StageProgress(declaredPieceLimit,RetrievalChecks.hash("header-only declaration"))
+    namedStage(l,p,c,mode,None,content,root).copy(chunkCount=content.next)
+  }
+  private def assertHeaderOnly(f: ManifestFixture,token: StageToken,partStart: Int): Unit = {
+    f.unit { (l,_,_) =>
+      assertEquals(l.stageStatus(token),StageStatus(StageProgress.Empty,None,None))
+      assertEquals(l.manifestHead(token.source),None)
+    }
+    assert(!f.hasPart(token,0))
+    assert(!f.hasPart(token,partStart))
+  }
+
+  test("T4 Direct still refuses a source with 100,001 chunks without writing it") {
+    assertEquals(RetrievalUnit.MaxSourceChunks,100000)
+    val f=fixture(None)
+    val source=projection("1","oversized").copy(chunks=List.tabulate(RetrievalUnit.MaxSourceChunks+1)(i => piece(i.toString,"direct")))
+    val before=f.held
+    refusalIs("invalid")(f.index.put(source))
+    assertEquals(f.held,before)
+  }
+
   if(manifestCapabilities.stagedVersions) {
+    test("T4 begin accepts the piece limit and refuses an oversized stage before probing authority") {
+      val f=pair()
+      val p=projection("1","begin-bound").copy(chunks=Nil,attributes=Vector.empty)
+      val spec=countedHeader(f,p,ManifestMode.WordsOnly)
+      val authorityCalls=new AtomicInteger
+      def open(s: StageSpec): StageToken = f.unit((l,_,c) => l.beginStage(s) { authorityCalls.incrementAndGet(); c.get.authority })
+      refusalIs("invalid")(open(spec.copy(chunkCount=spec.chunkCount+1)))
+      assertEquals(authorityCalls.get(),0)
+      // A refused begin neither binds the immutable version nor assigns its metadata root.
+      val token=open(spec)
+      assert(authorityCalls.get()>0)
+      assertEquals(open(spec),token)
+      assertHeaderOnly(f,token,spec.chunkCount-1)
+      assert(!f.hasDescriptionPage(spec.description,0))
+    }
+
+    if(manifestCapabilities.raisedPieceLimit) test("T4 final leaf fits the declared piece limit but an extra slot or a wrapped end does not") {
+      val f=pair()
+      val p=projection("1","leaf-bound").copy(chunks=Nil,attributes=Vector.empty)
+      val spec=countedHeader(f,p,ManifestMode.WordsOnly)
+      val token=f.unit((l,_,c) => l.beginStage(spec)(c.get.authority))
+      val leafSize=1024
+      val last=(spec.chunkCount-1)/leafSize*leafSize
+      def offer(first: Int,count: Int): StageProgress =
+        append(f,token,Chunks(first,Vector.tabulate(count)(i => piece(i.toString,"tail")),Vector.fill(count)(None)))
+      // A valid range reaches the dense-prefix check, but no preceding leaves have been written.
+      refusalIs("conflict")(offer(last,spec.chunkCount-last))
+      refusalIs("invalid")(offer(last+1,spec.chunkCount-last))
+      refusalIs("invalid")(offer(Int.MaxValue,2))
+      assertHeaderOnly(f,token,last)
+    }
+
     test("T4 Direct and staged versions agree on all read members at two successive installs") {
       val edge=2
       val f=pair(edge)
@@ -891,6 +950,32 @@ private[retrieval] trait ManifestContract extends BackendSuite {
   }
 
   if(manifestCapabilities.e13) {
+    test("E13 begin accepts the piece limit and refuses an oversized restore before probing authority or proof") {
+      val f=pair()
+      val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+      val p=vectorPublication("1",targetId,Vector.empty).copy(attributes=Vector.empty)
+      val target=countedHeader(f,p,mode)
+      val held=HeldPublication("legacy-pieces",id,Incarnation(0L,true),ManifestPin("legacy-version","bounded-header"),
+        target.owners,target.admissionOwner,target.rule,mode,target.chunkCount,target.contentDigest)
+      val spec=RestoreSpec(target,held,"sealed-export-checkpoint")
+      val authorityCalls=new AtomicInteger
+      val proofCalls=new AtomicInteger
+      def open(s: RestoreSpec): RestoreToken = f.unit { (l,_,c) =>
+        l.beginRestore(s)({ authorityCalls.incrementAndGet(); c.get.authority }, access => {
+          proofCalls.incrementAndGet(); access==HeldAccess.Import(s)
+        })
+      }
+      val over=target.chunkCount+1
+      refusalIs("invalid")(open(spec.copy(target=target.copy(chunkCount=over),held=held.copy(chunkCount=over))))
+      assertEquals((authorityCalls.get(),proofCalls.get()),(0,0))
+      // Reusing both target version and metadata root checks that refusal did not open an attempt.
+      val token=open(spec)
+      assert(authorityCalls.get()>0 && proofCalls.get()>0)
+      assertEquals(open(spec),token)
+      assertHeaderOnly(f,token.stage,target.chunkCount-1)
+      assert(!f.hasDescriptionPage(target.description,0))
+    }
+
     test("E13 exports an ordinary T4 publication and fences each step of a whole-page restore") {
       val f=pair()
       val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
