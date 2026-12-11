@@ -347,10 +347,10 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       val accounts=(0 to 3*max).map(i => s"account-$i").toSet++special
       // Many groups of a single account exercise the raw group tie-breaker within one account hash.
       val edges=accounts.map(AdmissionEdge(_,"g"))++special.map(AdmissionEdge("a",_))
-      index.unit { u =>
-        accounts.foreach(u.setAdmissionEnabled(_,true))
-        edges.foreach(e => u.setAdmissionMembership(e.account,e.group,true))
-      }
+      // The fixture's some six thousand single-fact writes go in several units: the subject is the seek, and one unit
+      // of them is longer than a unit may be on a store that bounds a unit's duration (ClickHouse: 60 s, a read a fact).
+      accounts.grouped(256).foreach(part => index.unit(u => part.foreach(u.setAdmissionEnabled(_,true))))
+      edges.grouped(256).foreach(part => index.unit(u => part.foreach(e => u.setAdmissionMembership(e.account,e.group,true))))
       val (accountCursor,edgeCursor,tailAccounts,tailEdges)=index.read { u =>
         val order=for(limit <- Vector(1,2,max)) yield (
           readFacts(accounts,limit)(u.admissionAccounts),readFacts(edges,limit)(u.admissionMemberships))

@@ -66,6 +66,9 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
     adapter(namespace, profile, candidatesPerLeg, policy, RetrievalLimits.production)
   def index(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, policy: Option[IndexingPolicy]): RetrievalStore =
     adapter(namespace, profile, candidatesPerLeg, policy).units(store)
+  override def admissionManifest(namespace: String): RetrievalStore =
+    new MongoRetrieval(namespace, None, CandidatePolicy.candidatesPerLeg, None, RetrievalLimits.production,
+      ponygirls.retrieval.RetrievalLayout.Manifest).units(store)
   def choose(policy: IndexingPolicy, owner: String, choice: IndexingChoice): Unit = store.write(TestPreferences.choose(_, policy, owner, choice))
   def probe(namespace: String, profile: Option[RetrievalProfile], policy: Option[IndexingPolicy], clock: IO[Instant], deadline: FiniteDuration): IndexProbe =
     adapter(namespace, profile, CandidatePolicy.candidatesPerLeg, policy).probe(store, clock, deadline)
@@ -170,6 +173,7 @@ private[mongodb] object MongoBackend {
 /** The cases of a contract suite on MongoDB: one database of the owned server and one store for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[mongodb] trait OnMongo extends BackendSuite {
+  override protected def admissionReadback: Boolean = true
   override protected def unbuiltRestoreDoomsJoint: Boolean = true
   override protected def manifestCapabilities: ManifestCapabilities = MongoBackend.capabilities
   private var opened = Option.empty[MongoBackend]

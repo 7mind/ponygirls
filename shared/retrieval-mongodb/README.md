@@ -311,6 +311,16 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   namespace; disabling does not remove edges. A setter reads one `_id` and changes at most one document (including
   within an attempt); it never updates a source. The edge has two counted entries (`_id` and `account`); an account
   has one. Inserts count their BSON bytes; a deletion writes no new payload.
+- **`admissionAccounts` and `admissionMemberships`.** Both layouts read enabled accounts and all stored edges,
+  respectively, without checking or binding the layout or lexical rule. Pages sort by the full stored `_id` in
+  simple BSON collation (URL-safe, unpadded Base64 components), not by decoded key order. Each page makes one
+  deadline-bound `find` on the existing `_id` index, between the namespace prefix and its upper bound. An `after`
+  key replaces the lower bound with a strict seek, even if the key no longer exists. Only `_id` is projected; the
+  cursor stops after at most `limit + 1` candidates, or on the first row that would take the answer over 1 MiB of
+  raw UTF-8 keys. This takes ten finds each for 10,000 short accounts and edges at limit 1,024, or 79 and 157
+  finds respectively at the 8,192-byte key bound (cursor batches may require `getMore`). One reading unit pins a
+  majority-committed snapshot across its pages and both collections. A writing unit also sees its own writes.
+  Across units, exclude admission writers for a consistent enumeration.
 - **`search` and both `visible` calls.** Principal admission tests the existing audience. Reader admission checks
   the reader's enabled fact once, then checks each candidate's owner and, unless it is the reader, walks the
   owner's indexed edges. Each edge probes the reader's exact group edge by `_id`; the join keeps at most one
