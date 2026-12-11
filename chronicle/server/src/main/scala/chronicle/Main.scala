@@ -38,10 +38,15 @@ object Main extends IOApp {
       stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
         command(file,"search-fill",_ => ()).use(archive => stage("search-fill",archive.fill(line => System.out.println(line))))
       }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
-    case "search-verify"::path::options if options.isEmpty || options==List("pieces") =>
+    case "search-verify"::arguments =>
       SearchVerify.reporting(System.out.println) { report =>
-        stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
-          command(file,"search-verify",_ => ()).use(archive => stage("search-verify",archive.verify(options.nonEmpty,report)))
+        arguments match {
+          case path::options if options.isEmpty || options==List("pieces") =>
+            stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
+              command(file,"search-verify",_ => ()).use(archive => stage("search-verify",archive.verify(options.nonEmpty,report)))
+            }
+          case _ => IO.println("usage: chronicle-server search-verify CONFIG.json [pieces]") *>
+            stage("search-verify",IO.raiseError(DomainError("invalid","invalid search-verify arguments")))
         }
       }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
     case "count-embedding-change"::path::candidates =>

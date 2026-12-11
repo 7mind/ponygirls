@@ -51,6 +51,10 @@ final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPieces
       val content=IdentityCases.json(f.config,IdentityCases.declared(f.config))
       def command(name: String,extra: List[String]) = IdentityCases.written(content)(path => IdentityCases.command((name::path::extra)*))
       def finalLine(output: String) = output.linesIterator.toList.last
+      val (invalid,invalidOut,invalidErr)=command("search-verify",List("unexpected"))
+      assertEquals(invalid,1)
+      assert(invalidErr.exists(_.contains("code=invalid")),invalidErr.mkString("\n"))
+      assert(finalLine(invalidOut).contains("completed=false"))
       val row=f.store.postgres.ingest(Owner,request(1,None,0))
       val (clean,cleanOut,cleanErr)=command("search-verify",List("pieces"))
       assertEquals(clean,0,cleanErr.mkString("\n"))

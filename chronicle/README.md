@@ -307,8 +307,8 @@ and membership edges with the directory, in both directions in each namespace.
 Heads are compared by revision and tombstones by live incarnation. For pieces, the verifier uses the published
 generation, the fill entrance's space, form and policy checks, the publication's count and the journal's recorded
 omissions. It compares the installed generation and the journal receipt's version, pin and count. It does not
-repeat the fill's full proof: a publication not yet examined by the fill that would turn out not indexable is
-`pieces-missing` until the fill records its reason. After a completed fill every published session is installed,
+repeat the fill's full proof: if only that proof would show that an unexamined publication is not indexable, the
+verifier reports `pieces-missing` until the fill records its reason. After a completed fill every published session is installed,
 held for a cheap reason, or recorded as not indexable; anything else is a discrepancy. Without `pieces` no piece
 payload is read. With `pieces`, matching installations are compared in pages of at most 256 slots, checking the
 slot, chunk ID, vector presence and projected digest of text, summary, tags and vector. A mismatch names the
