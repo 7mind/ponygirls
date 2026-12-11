@@ -597,7 +597,9 @@ object PostgresLifecycle {
     * `count`: the count before a change of the embedding space on that pool, for the candidates it is given
     * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
   final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
-      val count: List[String] => EmbeddingChangeCount,private[chronicle] val fill: (FiniteDuration,String => Unit) => IO[Boolean]) extends AutoCloseable {
+      val count: List[String] => EmbeddingChangeCount,private[chronicle] val fill: (FiniteDuration,String => Unit) => IO[Boolean],
+      searchFill: SearchFill) extends AutoCloseable {
+    private[chronicle] val verify=new SearchVerify(new PostgresSearchVerify(db,searchFill),cats.effect.IO.sleep(SearchVerify.SecondLookPause))
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
@@ -606,6 +608,6 @@ object PostgresLifecycle {
     val fill=new SearchFill(db,identity,SearchFill.Retries,SearchFill.RetryPause)
     lazy val published=new SearchFill.PublishedArchive(db,config)
     new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),
-      new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once),(pace,print) => fill.run(published,pace,print))
+      new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once),(pace,print) => fill.run(published,pace,print),fill)
   }
 }

@@ -41,6 +41,9 @@ private[chronicle] object PiecesPreparationContract {
     def fill(session: UUID,limit: Int): PiecesFill.Outcome
     def fillFrom(archive: SessionArchive,session: UUID,limit: Int): PiecesFill.Outcome
     def withFill[A](setup: PiecesFillFixture.Hooks)(work: => A): A
+    def verifyLane(candidate: SessionArchive,settings: Config): SearchVerify.Lane
+    def verifyWrite[A](work: (RetrievalUnit,RetrievalUnit) => A): A
+    def verifyOwners: OwnerMutations
     def shared: SearchIndex
     def purgeFilled(session: UUID): Unit
     def retireFilled(generation: UUID): Unit

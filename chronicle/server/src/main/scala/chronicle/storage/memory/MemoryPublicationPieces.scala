@@ -27,6 +27,7 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
         (Snapshot(publications,Identity(point.generation,claim.revision,Some(lineage)),claim.profile,parent,counts.pieces,published.map(_.generation),Some(point)),Some(stage))
       case Target.Published(_,generation) => (publishedState(published,generation),None)
       case Target.Fill(_,generation) => (publishedState(published,generation),None)
+      case Target.Verify(_,generation) => (publishedState(published,generation),None)
     }
   }
   private def publishedState(value: Option[MemoryPublications.Published],generation: UUID): Snapshot = {
@@ -45,6 +46,11 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
   def recheck(plan: Plan): Unit = { checked(plan); () }
   def plan(target: Target): Plan = {
     val (snapshot,staged)=state(target)
+    if(target.isInstanceOf[Target.Verify]) {
+      val count=content(snapshot.publication.generation).chunkSlots.size
+      return Plan(target,snapshot.publication,None,count,
+        cover(count,Iterator.single((0L,count.toLong))),Basis(snapshot.pointer,None),snapshot)
+    }
     if(target.isInstanceOf[Target.Fill]) {
       if(content(snapshot.publication.generation).chunkSlots.size!=snapshot.count) throw new NotDense
       return Plan(target,snapshot.publication,None,snapshot.count,

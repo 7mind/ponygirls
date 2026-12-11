@@ -38,6 +38,8 @@ private[chronicle] object PublicationPieces {
     case Published(source: UUID,generation: UUID) extends Target(source)
     /** Seek logical slots only. Do not materialize the published lineage's origin ranges. */
     case Fill(source: UUID,generation: UUID) extends Target(source)
+    /** Read logical slots for verification even if density is not yet established. */
+    case Verify(source: UUID,generation: UUID) extends Target(source)
   }
   def candidate(claim: Claim): Target.Candidate = Target.Candidate(claim)
   final case class Identity(generation: UUID,revision: Int,lineage: Option[SessionProjection.LineagePin])

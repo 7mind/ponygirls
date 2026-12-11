@@ -42,16 +42,21 @@ private[chronicle] object AccountAdmission {
     facts.result()
   }
 
+  final case class Difference[A](missing: Set[A],extra: Set[A])
+  def difference[A](wanted: Set[A],held: Set[A]): Difference[A] = Difference(wanted -- held,held -- wanted)
+
   /** The caller excludes serving admission writers until its first start unit commits. Unknown and disabled
     * accounts are both represented by absence; edges are independent of enablement. */
   def reconcile(enabled: Set[String],edges: Set[AdmissionEdge],pieces: RetrievalUnit,heads: RetrievalUnit): Unit = {
     def reconcileNamespace(unit: RetrievalUnit): Unit = {
       val heldEnabled=readFacts(unit.admissionAccounts)
       val heldEdges=readFacts(unit.admissionMemberships)
-      (heldEnabled -- enabled).foreach(unit.setAdmissionEnabled(_,false))
-      (enabled -- heldEnabled).foreach(unit.setAdmissionEnabled(_,true))
-      (heldEdges -- edges).foreach(edge => unit.setAdmissionMembership(edge.account,edge.group,false))
-      (edges -- heldEdges).foreach(edge => unit.setAdmissionMembership(edge.account,edge.group,true))
+      val accounts=difference(enabled,heldEnabled)
+      val memberships=difference(edges,heldEdges)
+      accounts.extra.foreach(unit.setAdmissionEnabled(_,false))
+      accounts.missing.foreach(unit.setAdmissionEnabled(_,true))
+      memberships.extra.foreach(edge => unit.setAdmissionMembership(edge.account,edge.group,false))
+      memberships.missing.foreach(edge => unit.setAdmissionMembership(edge.account,edge.group,true))
     }
     reconcileNamespace(pieces)
     reconcileNamespace(heads)

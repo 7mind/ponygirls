@@ -60,5 +60,5 @@ private[chronicle] object PostgresStore extends ModuleDef {
   private def command(config: Config,resolution: EmbeddingResolution,told: String => Unit): Resource[IO,CommandArchive] =
     Resource.make(stage("database",IO.blocking(PostgresLifecycle.command(config,resolution,told))))(archive => IO.blocking(archive.close()))
       .map(archive => new CommandArchive(archive.lifecycle,archive.declaration,
-        (candidates,print) => archive.count(candidates).run(_ => (),print),archive.fill))
+        (candidates,print) => archive.count(candidates).run(_ => (),print),archive.fill,archive.verify.run))
 }

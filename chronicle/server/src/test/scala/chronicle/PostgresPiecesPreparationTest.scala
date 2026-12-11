@@ -1064,6 +1064,14 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       fillHooks=Some(setup)
       try work finally fillHooks=None
     }
+    def verifyLane(candidate: SessionArchive,settings: Config): SearchVerify.Lane = {
+      val database=candidate.asInstanceOf[PostgresArchive].db
+      val resolution=EmbeddingResolution.declared(settings,database.transaction(EmbeddingLedger.saved))
+      new PostgresSearchVerify(database,new SearchFill(database,resolution,SearchFill.Retries,SearchFill.RetryPause))
+    }
+    def verifyWrite[A](work: (RetrievalUnit,RetrievalUnit) => A): A =
+      db.searchUnits.write((_,pieces,heads) => work(pieces,heads))
+    def verifyOwners: OwnerMutations = store.mutations
     def shared: SearchIndex = new PostgresManifestSearch(archive,SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,
       SearchDoor.Scan.Exact),ManifestSearchAdapter.clock)
     def purgeFilled(session: UUID): Unit = store.purge(session)

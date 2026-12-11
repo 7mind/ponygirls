@@ -99,6 +99,13 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       }
     }
 
+  private[memory] def readForVerify[A](work: (RetrievalReads,RetrievalReads,
+    PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A = scopedRows { (joint,scope) =>
+    val journal=new MemoryPiecesPreparation(joint,state.preparation)
+    // No refresh or write view: the joint reads the already committed root.
+    work(scope.reads(joint.view(pieces)),scope.reads(joint.view(heads)),journal.history)
+  }
+
   /** The caller holds the archive lock and undo scope (also the account undo for owner units).
     * Neither admission changes nor detachment consult consent, so no policy refresh is needed. */
   private[memory] def writeOwner[A](work: PiecesPurge.Pending => A): A = scopedRows { (joint,scope) =>

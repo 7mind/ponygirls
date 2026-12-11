@@ -17,10 +17,14 @@ private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUI
   def read[A](work: PiecesFill.Entrance => A): A = archive.committed {
     val units=archive.publicationSearchUnits
     units.observePublicationJoined { (pieces,journal) =>
-      work(PiecesFill.Entrance(publication,archive.publicationPieces,pieces,units.publicationProfile,
-        archive.piecesFillCatalog,journal.history,p => archive.piecesFillMetadata(session,p.revision)))
+      work(entrance(units,pieces,journal.history,publication))
     }
   }
+
+  private[memory] def entrance(units: MemorySearchUnits,pieces: ponygirls.retrieval.RetrievalReads,
+    history: Key => Vector[PiecesPreparationJournal.Attempt],found: Option[PiecesFill.Publication]): PiecesFill.Entrance =
+    PiecesFill.Entrance(found,archive.publicationPieces,pieces,units.publicationProfile,
+      archive.piecesFillCatalog,history,p => archive.piecesFillMetadata(session,p.revision))
 
   def unit[A](work: PiecesFill.Scope => A): A = archive.committed {
     val units=archive.publicationSearchUnits
