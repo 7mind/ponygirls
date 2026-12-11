@@ -860,8 +860,8 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assert(ArchiveStateFixtures.switched(s,held),"the held claim publishes")
     assertEquals((s.queueRow(worked.jobId).state,s.archive.session("a",worked.sessionId).indexedRevision),(JobState.Complete,Some(1)))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort)("MR.R11, MR.R12: the hash of a mass retry's plan binds the selection, each selected job's fence and treatment, the owner's target epoch and its indexing epoch: after one more failed job, the owner's retry of a selected job, a selected job under another fence, a selected job that was retried and claimed, a selected job whose recorded failure became the renewed kind, a move of the owner's target epoch, or the owner's indexing turned off and on, the apply of the plan made before is refused conflict, the refusal recorded and answered again, and no job is written; the plan made afterwards has another hash") {
-    val changes=List[(String,(ContractStore,UUID,UUID) => Unit)](
+  // One case a change: each needs a store of its own, and the seven in one case ran close to the time limit of a case.
+  private val massRetryPlanChanges=List[(String,(ContractStore,UUID,UUID) => Unit)](
       "one more failed job" -> ((s,_,_) => { failedJob(s,"a"); () }),
       "the owner's retry of a selected job" -> ((s,first,_) => s.retry(first)),
       "a selected job under another fence" -> ((s,first,_) => s.plant(first)(was => was.copy(fence=was.fence+1))),
@@ -869,7 +869,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
       "a selected job whose recorded failure became the renewed kind" -> ((s,_,second) => s.plant(second)(_.copy(error=Some(unmatched)))),
       "the owner's target at another epoch" -> ((s,_,_) => s.targetEpoch("a",s.queue.owners("a").targetEpoch+1)),
       "the owner's indexing turned off and on" -> ((s,_,_) => { s.chooseIndexing("a",false); s.chooseIndexing("a",true) }))
-    changes.foreach { (name,change) => store { s =>
+  massRetryPlanChanges.foreach { (name,change) => on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort)(s"MR.R11, MR.R12: the hash of a mass retry's plan binds the selection, each selected job's fence and treatment, the owner's target epoch and its indexing epoch: after $name, the apply of the plan made before is refused conflict, the refusal recorded and answered again, and no job is written; the plan made afterwards has another hash") { store { s =>
       val auth=s.auth(s.config)
       val (_,a)=session(auth,"a")
       val (first,second)=(unmatchedJob(s,"a",Some(2)),failedJob(s,"a"))
