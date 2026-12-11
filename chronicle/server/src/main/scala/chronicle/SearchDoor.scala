@@ -28,7 +28,13 @@ object SearchDoor extends Axis {
   final case class SharedIndex(within: FiniteDuration,scan: Scan) extends Settings {
     Check(within.length>0,"config","search index deadline must be positive")
     def choice: AxisChoiceDef = Shared
-    def startLine: String = s"search index=$sharedWord indexDeadlineMs=${within.toMillis} indexScan=${scan.word}"
+    def startLine: String = {
+      val base=s"search index=$sharedWord indexDeadlineMs=${within.toMillis}"
+      scan match {
+        case Scan.Exact => base
+        case Scan.Approximate => s"$base indexScan=${scan.word}"
+      }
+    }
   }
 
   private val invalidSection = "search must be an object"

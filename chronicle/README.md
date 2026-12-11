@@ -2933,9 +2933,9 @@ requires changing only `search.index`. There is no per-request fallback.
 The shared reader uses the same `chronicle-pieces` namespace and deployment profile that the existing archive start
 initializes and checks on PostgreSQL and prepares in the same archive on memory; an exact reader can serve a fresh
 empty index. On PostgreSQL an incompatible namespace marker or profile prevents startup before listening. A successful
-shared start logs `search index=shared indexDeadlineMs=<value> indexScan=<scan>`. Its lexical rule matches Unicode
-words rather than substrings, applies English stemming and stop words, and understands quoted phrases, `or`, and
-leading minus.
+shared start logs `search index=shared indexDeadlineMs=<value>`, appending `indexScan=approximate` only when
+selected. Its lexical rule matches Unicode words rather than substrings, applies English stemming and stop words,
+and understands quoted phrases, `or`, and leading minus.
 
 For PostgreSQL `shared` search, fill the shared index, build the Manifest vector index for the deployment's embedding
 dimension, analyze the pieces table, select `search.indexScan: approximate`, then restart. See the [PostgreSQL

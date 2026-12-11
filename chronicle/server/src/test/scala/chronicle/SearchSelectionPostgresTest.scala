@@ -176,9 +176,8 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
         }
         val small=publish("a",query,List(0d,1d,0d),project)
         val padding=publish("a","distant",List(-1d,0d,0d),"padding")
-        val privateNearest=publish("b",query,wanted,"private")
+        val privateNearest=publish("b",s"$query $query $query",wanted,"private")
         val token=IdentityCases.readToken(store.db,config,"a")
-        val privateToken=IdentityCases.readToken(store.db,config,"b")
         def search(server: IdentityCases.Running,mode: String,extra: (String,Json)*): Either[Failure,Result] =
           call(server.port,token,"search_sessions",Json.obj((List("query"->Json.fromString(query),"mode"->Json.fromString(mode))++extra)*))
         def answer(result: Either[Failure,Result]): SearchResult = result match {
@@ -189,9 +188,11 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
         // word leg gives the real matching publication both lexical and vector credit even if ANN misses it.
         def broadSemantic(server: IdentityCases.Running) = search(server,"semantic","offset"->Json.fromInt(2))
         def broadHybrid(server: IdentityCases.Running) = search(server,"hybrid","limit"->Json.fromInt(1))
-        def broadAnswers(server: IdentityCases.Running): Unit = {
+        def broadAnswers(server: IdentityCases.Running): Int = {
           assertEquals(answer(broadSemantic(server)).hits,Nil)
-          assertEquals(answer(broadHybrid(server)).hits.map(_.session.id),List(small))
+          val hybrid=answer(broadHybrid(server))
+          assertEquals(hybrid.hits.map(_.session.id),List(small))
+          hybrid.total
         }
         def exactReads(server: IdentityCases.Running): List[SearchResult] = List(
           answer(search(server,"lexical")),
@@ -205,16 +206,25 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
         try IdentityCases.standby(run(config,approximate)) { server =>
           broadAnswers(server)
           pad(store,padding)
-          broadAnswers(server)
-          assertEquals(server.search(privateToken,query,SearchMode.Semantic).toOption.get.hits.map(_.session.id),List(privateNearest))
+          val deniedTotal=broadAnswers(server)
+          // Both real pieces enter via the word leg when admitted, regardless of ANN recall. Check the distinct
+          // session total too: a leak from the vector leg alone could otherwise be hidden by the one-hit page.
+          ManifestSearchAdapter.share(store,"b","a")
+          val granted=try answer(broadHybrid(server)) finally ManifestSearchAdapter.revoke(store,"b","a")
+          assertEquals(granted.hits.map(_.session.id),List(privateNearest))
+          assertEquals(granted.total,deniedTotal+1)
+          assertEquals(broadAnswers(server),deniedTotal)
           drop(store)
+          val generic=Mcp.failure(new IllegalStateException("synthetic internal fault"))
           List(broadSemantic(server),broadHybrid(server)).foreach {
-            case Left(failure) => assertEquals(failure.code,"unavailable")
+            case Left(failure) =>
+              assertEquals(failure.code,"unavailable")
+              assertNotEquals(failure,generic)
             case other => fail(s"a broad read without the required vector index answered $other")
           }
           assertEquals(exactReads(server),baseline)
         } finally drop(store)
-        IdentityCases.standby(run(config,exact))(broadAnswers)
+        IdentityCases.standby(run(config,exact)) { server => broadAnswers(server); () }
       }
     }}.unsafeRunSync()
   }

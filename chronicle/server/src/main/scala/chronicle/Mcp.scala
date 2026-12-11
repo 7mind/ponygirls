@@ -241,7 +241,7 @@ final class Mcp(app: Application,record: OperationRecord,search: SearchDoor.Sett
 }
 object Mcp {
   /** What a tool call that failed is answered. */
-  private def failure(error: Throwable): Failure = error match {
+  private[chronicle] def failure(error: Throwable): Failure = error match {
     case d: DomainError => Failure(d.code,d.detail)
     case _ => Failure("unavailable","operation failed")
   }
