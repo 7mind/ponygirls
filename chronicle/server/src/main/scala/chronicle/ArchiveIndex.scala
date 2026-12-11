@@ -764,8 +764,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * owners whose sessions the index shows the reader ([[PostgresArchive.indexedOwners]]) and the source for no
     * tombstone, which is what the relation asks of a source ([[PostgresArchive.indexVisible]]). Its arguments are
     * the relation's. With it a clause's walk of the vector index tests each row itself and reads no relation; the
-    * walk's statement holds the relation only with a word leg, whose first branch then reads the word index up
-    * to its bound and tests those rows by the same select ([[PieceRetrieval.candidates]]). The count and the
+    * walk's statement holds the relation only with a word leg, whose first branch, behind the leg's gate and where
+    * the text has an indexable part, reads the word index up to one list more than its bound and, where the lists
+    * are at most the bound, tests those rows by the same select ([[PieceRetrieval.candidates]]). The count and the
     * statement that ranks a clause's pieces exactly read the relation, with the select or without it. A clause
     * with `tag:` has no select, and its walk asks the relation for each row's session: the select would build the
     * session's whole tag list ([[tagList]]) for each tested row for which a tag's condition is evaluated, where
