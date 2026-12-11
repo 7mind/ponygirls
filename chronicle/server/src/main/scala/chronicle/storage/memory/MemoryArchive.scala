@@ -1083,7 +1083,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         def unit[A](work: PiecesPreparation.Scope => A): A = {
           val answer=units.writePublicationJoined { (reader,_,pieces,_,journal) =>
             guard()
-            work(PiecesPreparation.Scope(reader,pieces,units.publicationProfile,journal,() =>
+            work(PiecesPreparation.Scope(reader,pieces,units.publicationProfile,catalog,journal,() =>
               units.publicationProfile==SearchUnits.profile(catalog.preferred) && valid(claim)))
           }
           afterPiecesPreparationUnit()

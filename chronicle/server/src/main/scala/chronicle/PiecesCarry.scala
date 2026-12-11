@@ -22,9 +22,8 @@ private[chronicle] object PiecesCarry {
       indexed=attempt.binding.indexed.getOrElse(throw DomainError("internal","installed parent has no pieces binding"))
       if indexed.incarnation==life
       proof=checkpoint(scope,key,plan,parent,attempt,indexed,life,pin)
-      // Ordinary Chronicle installs use the namespace's executable lexical rule and the sole owner as both
-      // attributions. The executable Chronicle profile identity includes the immutable embedding space ID.
-      if attempt.binding.owner==owner && attempt.binding.profile==scope.profile.policy && indexed.form==form
+      // Ordinary Chronicle installs use the namespace's executable lexical rule and the sole owner as both attributions.
+      if attempt.binding.owner==owner && scope.matchesSpace(attempt.binding.profile) && indexed.form==form
       if inherited.forall(_.end<=proof.progress.next)
     } yield proof
   }

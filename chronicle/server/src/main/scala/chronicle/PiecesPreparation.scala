@@ -26,8 +26,10 @@ private[chronicle] object PiecesPreparation {
     /** The narrower legacy staging guard, checked anew after rolling back a refused preparation. */
     def requireStaging(): Unit
   }
-  final case class Scope(reader: PublicationPieces,index: RetrievalUnit,profile: RetrievalProfile,journal: Journal,
-    authorized: () => Boolean)
+  final case class Scope(reader: PublicationPieces,index: RetrievalUnit,profile: RetrievalProfile,catalog: IndexProfileCatalog,
+    journal: Journal,authorized: () => Boolean) {
+    def matchesSpace(profileId: String): Boolean = catalog.find(profileId).exists(_.embedding==profile.space)
+  }
   private final case class Plan(read: PublicationPieces.Plan,binding: Binding,skip: Option[Reason])
   private final case class Cursor(first: Int,after: Option[ProjectionAttribute]) {
     def advance(page: Vector[ProjectionAttribute]): Cursor = Cursor(first+page.size,page.lastOption.orElse(after))
@@ -144,7 +146,7 @@ private[chronicle] object PiecesPreparation {
     if(retry.exists(_.at.binding!=binding) || writeRetry.exists(_.copy(indexed=None)!=binding)) PublicationPieces.stale()
     def skip(reason: Reason)=(Plan(read,binding,Some(reason)),Start)
     if(read.count>countLimit) skip(Reason.Count)
-    else if(scope.profile.policy!=claim.profile) skip(Reason.Profile)
+    else if(!scope.matchesSpace(claim.profile)) skip(Reason.Profile)
     else {
       val form=scope.reader.vectorForm(read)
       val source=key.session.toString

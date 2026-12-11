@@ -64,13 +64,17 @@ private[chronicle] object PiecesPreparationContract {
   }
   // The current public deployment builder builds one executable profile. Give both production archives
   // the same two-profile catalog in this fixture, without adding a product switch for the test.
-  def alternate(config: Config): (IndexProfileCatalog,IndexProfile) = {
+  private def withProfile(config: Config,alternate: Config): (IndexProfileCatalog,IndexProfile) = {
     val preferred=IndexProfileCatalog.current(config).preferred
-    val earlier=IndexProfileCatalog.current(config.copy(embedding=config.embedding.copy(revision="earlier-test-space"))).preferred
+    val earlier=IndexProfileCatalog.current(alternate).preferred
     val constructor=classOf[IndexProfileCatalog].getDeclaredConstructors.find(_.getParameterCount==2).get
     constructor.setAccessible(true)
     (constructor.newInstance(List(preferred,earlier),preferred).asInstanceOf[IndexProfileCatalog],earlier)
   }
+  def alternate(config: Config): (IndexProfileCatalog,IndexProfile) =
+    withProfile(config,config.copy(embedding=config.embedding.copy(revision="earlier-test-space")))
+  def alternateAnnotation(config: Config): (IndexProfileCatalog,IndexProfile) =
+    withProfile(config,config.copy(annotation=config.annotation.copy(model="earlier-test-annotation")))
 
   def claim(f: Fixture,config: Config): Claim = f.archive.claim(Set(config.profile),ClaimScope.Owner(Owner),300).get
   def request(count: Int,source: Option[SourceIdentity],previous: Int): IngestRequest = {
@@ -382,6 +386,28 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       assertEquals(attempt.description,None)
       assertEquals(attempt.stage,None)
       assertEquals(f.archive.pageChunks(Owner,source.sessionId,0,10,None).total,1)
+    }
+  }
+
+  test("an executable claim under another annotation profile in the same space publishes searchable index pieces") {
+    val config=Fixtures.config()
+    val (catalog,earlier)=alternateAnnotation(config)
+    backend.withAlternate(config,catalog) { f =>
+      f.retarget(earlier.profile,1L)
+      val source=f.archive.ingest(Owner,request(1,None,0))
+      val current=f.archive.claim(Set(earlier.profile),ClaimScope.Owner(Owner),300).get
+      val vector=List(1.0,0.0,0.0)
+      assert(f.archive.publishProblems(current,rows(current,1,vector)))
+      val view=f.archive.session(Owner,source.sessionId).view
+      val attempt=history(f,Key(source.sessionId,view.generationId.get)).last
+      assertEquals(attempt.binding.profile,earlier.profile)
+      val pin=installed(f,attempt)
+      f.readIndex { (index,_) =>
+        val query=piecesQuery(source.sessionId).copy(text="",mode=RetrievalMode.Semantic)
+        val page=index.search(query,Some(vector))
+        assertEquals(page.total,1L)
+        assertEquals(page.hits.map(hit => (hit.id,hit.version,hit.chunk.text)),List((source.sessionId.toString,pin.version,finding(0))))
+      }
     }
   }
 
