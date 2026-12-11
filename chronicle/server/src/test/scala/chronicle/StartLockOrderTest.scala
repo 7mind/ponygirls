@@ -329,6 +329,29 @@ final class StartLockOrderTest extends munit.FunSuite {
     assertEquals(obtained.toMap,pinned.toMap)
   }}
 
+  // Unit WW (the web's wide field). Under a field whose pieces are above the exact bound a source search walks, and
+  // its walk tests each row by the clause's select for one session, which under `status:` names the owners'
+  // targets and the jobs beside the sessions' tables: every table of it that a start locks is named before, by the
+  // reader's checks and by the lock statement, so the transaction's order is the one that the case above pins.
+  for(form <- List(SpaceForm.Piece,SpaceForm.Text))
+  test(s"unit WW (the web's wide field), WW.R12: a source search whose clause is walked under `status:`, on a space of the form ${form.toString.toLowerCase}, asks for the tables that a start locks in the order of an Archive read of the release before the forms: with an exact bound below the pieces under the field, by meaning and in the default mode; and its walk tests a row by the select for one session") { reading(form) { (store,db,transactions) =>
+    searchable(store,db)
+    val vector=turned(0.0,0.0)
+    val index=new PostgresArchiveIndex(db,store.postgres,store.config,SemanticLegBudget.production.copy(exactScanChunks=2))
+    for((expression,order) <- List("status:complete mode:semantic needle" -> browseSemanticOrder,"status:complete needle" -> browseHybridOrder)) {
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
+      transactions.taken()
+      assert(index.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted).page.rows.nonEmpty,expression)
+      val sent=transactions.taken()
+      assertEquals(sent.map(StartLocks.named),List(order.init++evidence,verified),expression)
+      // The clause is walked: a statement of the transaction tests a row by the select of the clause's admission,
+      // which a walk alone does.
+      val clause=ArchiveClauses.route(q,parsed) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"$expression: not one clause: $other") }
+      val select=index.admitted("a",clause.filter).session.getOrElse(fail(s"$expression: the admission has no select for one session"))
+      assert(sent.flatten.exists(_.contains(s"(${select("ch.session_id").sql} AND ")),s"$expression: no statement of the transaction tests a row by the select for one session")
+    }
+  }}
+
   // Unit MF (the medium filter). A leg that is short after its second pass is counted once more and ranked exactly:
   // two more statements, of texts that the transaction has sent, in a transaction of the release before the forms.
   /** A budget under which the reader's legs are above the exact bound and short after both passes through the
