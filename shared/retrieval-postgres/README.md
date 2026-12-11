@@ -113,8 +113,8 @@ depends on the current corpus and its flat range count, not the number of ancest
 An over-budget legal header/leaf/page/scope, or PostgreSQL's physical B-tree tuple/datum capacity, refuses
 `unavailable/capacity-exceeded`, not a truncated answer. The incarnation/source indexes still have PostgreSQL's
 2,704 B B-tree entry limit on the pinned build; valid 8,192 B source keys need not fit after compression. The port's
-logical count cap remains 100,000 (`invalid` above it). PostgreSQL imposes no combined byte or change-count quota
-of its own; its role timeouts still apply (`nix/tests/shared-postgres.nix`: statement 1,000 ms, lock 250 ms, idle in
+logical count cap is 1,000,000 for Manifest stage/restore and remains 100,000 for Direct (`invalid` above either).
+PostgreSQL imposes no combined byte or change-count quota of its own; its role timeouts still apply (`nix/tests/shared-postgres.nix`: statement 1,000 ms, lock 250 ms, idle in
 transaction 1,000 ms); the adapter adds no cumulative wall-clock limit to the bounded append. These budgets are logical input charges, not WAL/latency/TOAST measurements. Split a longer or more fragmented
 carry into consecutive units; an over-budget append does not pin new origins or advance the prefix.
 
@@ -147,6 +147,114 @@ attempt begin and every append, but not the common incarnation creation.
 
 The carried child wrote 336 payload rows; the whole child wrote 80,096. This is a measurement of the stated
 synthetic shape, not a production latency guarantee.
+
+### Audit of the million-piece bound
+
+Paths below are relative to `shared/retrieval-postgres/src/main/scala/ponygirls/retrieval/postgres/`.
+Here `N` is the declared piece count and `R` is the number of flat ranges, from `ceil(N/1024)` to `N`
+for fresh parts. Byte limits or carry fragmentation can push the actual count toward the upper end.
+
+| Path | What depends on the version's size |
+|---|---|
+| `ManifestSchema.scala:10–46,63–79,102–106`; `ManifestEncoding.scala:73–98` | Signed SQL `int` / Scala `Int` for count, range and progress fields, logical ordinals and legacy ties; JSON holds scalar counts/digests, not slot lists. Physical slot numbers are leaf-local. One payload row per fresh piece, one verified row per logical piece even when carried, one range per slice and one replay record per carried append. Lexical arrays are per piece. Queue numbers and collection progress are `bigint` / `Long`. |
+| `ManifestWrite.scala:180–191,212–289,309–444` | Ordinary and restore begin compare the same scalar declared bound before authority/proof. Restore checks the held count agrees and stores the bounded binding; status, header/parent reads and version matching do not expand pieces. Append checks both child ends and the carried parent end in `Long` before narrowing; translated offsets and replay ends fit because admitted logical ends are at most 1,000,000 and origin slots are leaf-local. One fresh leaf or a bounded carry per call; total linear work, no entire version retained in a JDBC bind or heap page. |
+| `ManifestWrite.scala:450–518,525–565,649` | Ordinary and restore seal seek one range by checked cursor and check widened logical and physical ends in SQL and Scala before hashing/ID insertion. The rolling count/digest and final metadata progress are scalars; `count(*)` in the verification CTE covers just the page's inserts. Install and restore switch only existing sealed header/head/receipt/retirement/description state; no piece, range or pair traversal. |
+| `ManifestWrite.scala:706–724,749–842` | Purge detaches with constant row changes, then collection discovers stages, descriptions and receipts individually. A range step deletes one interval of verified IDs, one range (and its replay FK, if present), and at most one origin and its leaf payload, using indexed keys and the origin-pin check. Total collection grows with the sum of retired ranges, their payload, and retired metadata, not one version-sized delete. Physical bytes require subsequent vacuum/reuse. |
+| `ManifestRead.scala:42–93,98–195,238–280` | `manifestPieces` checks a widened end before narrowing for `generate_series`; `publishedVectors` prechecks the widened end against the guarded live header before issuing its SQL. Both address just the requested slots via a range predecessor and a leaf-local seek; preflight sums use widened byte charges. Full readback is linear across bounded pages. `outstanding` receives a **caller-materialized** `List[InputChunk]` and walks it (including `.size`); the adapter buffers only bounded comparison batches and gets a Boolean per batch. Point visibility uses a verified ID seek, not an enumeration. Header/metadata reads may aggregate all description pairs, independently of `N`. |
+| `PostgresRetrieval.scala:519–654,689–764`; `RankingSql.scala:93–107,115–239,312–336`; `ValuePages.scala:19–52` | Ordinary word/semantic search and exact rank/membership can scan a whole admitted version and do version-sized materialization, scoring or sorting **inside SQL**; result windows/grouping are not scan limits. Completed uses bigint counts/sums across compatible installs. Values/facets aggregate metadata only. Opt-in ANN counts logical slots over the admitted universe, without expanding ranges or using a per-version cutoff; its scan depends on the physical graph, origin range fan-out and eligible logical slots. The widened count is not a per-version bottleneck, but resolving retained picks uses an interval join (`RankingSql.scala:140–152`), not a predecessor `LIMIT 1`: depending on the plan it can visit earlier ranges in a selected install, so its work can grow with that version's range count. Hybrid's word probe can also walk the installed pieces. See the 999,992-piece observations under [Measuring Manifest rank](#measuring-manifest-rank) (many installs, not one maximal version); they do not establish recall or latency on a single million-piece install. |
+
+No layout change is needed for this count. Write/read page byte limits and serving deadlines are separate from
+it; the new bound does not expand any page, statement deadline, search window or ANN budget.
+
+### Measuring one million pieces in one version
+
+Run `nix develop .#chronicle --command bash shared/retrieval-postgres/scripts/measure-piece-bound.sh`.
+The script creates and removes an owned SCRAM loopback cluster. The 11 December 2026 run used PostgreSQL 18.7,
+GraalVM CE 25.0.5.0.3, `fsync`, `synchronous_commit` and `full_page_writes` on, default `work_mem`, and no ANN
+index. The safety statement timeout was 60 s and `temp_file_limit` was 2 GiB. Search also ran under the
+1 s statement limit documented above; the 60 s observation does not suggest changing that limit.
+
+The 3-dimensional fixture packs 977 ranges (last `[999424, 1000000)`). A replacement carries the first
+999,424 slots in 61 appends and stages 576 fresh pieces. Restore writes every slot again via E13. `manifestPieces`
+recomputes the actual digest of every slot on all three versions; `publishedVectors` verifies every restored
+component bit, ID and slot. The purge detaches the current incarnation, then the collector drains the whole
+namespace including retired versions. It deliberately keeps the incarnation fence and collection cursor.
+
+Unit times include commit (or rollback for a refusal). Stage includes description begin, one metadata page and
+stage/restore begin, not the precomputed expected digest or the expected-head lookup. SQL requests are the frontend Execute and Simple Query
+messages (including transaction commands, empty buffer-reset queries and refused requests); monitoring SQL is
+outside timing. WAL bytes are cluster LSN deltas, including background activity and full-page images; not total
+physical write I/O. Disk is cluster allocated bytes sampled once per second and at phase boundaries, including
+indexes, TOAST, WAL and observed temporary files. Load is the 1-minute host average at start → end.
+
+**Count mechanics (1,000,000 pieces, 3 dimensions).**
+
+| Phase | Units / SQL requests | WAL bytes | Allocated disk peak (B) | Wall s (load) | Longest unit ms (load) |
+|---|---:|---:|---:|---:|---:|
+| Incarnation | 1 / 9 | 1,392 | 43,732,992 | 0.036 (143.19→143.19) | 32.6 (143.19→143.19) |
+| Whole stage | 980 / 11,754 | 633,912,408 | 1,251,209,216 | 71.830 (131.24→121.74) | 418.9 (131.24→131.24) |
+| Whole seal | 977 / 9,772 | 696,919,000 | 1,938,632,704 | 60.096 (121.74→90.36) | 320.2 (121.74→121.74) |
+| Whole install | 1 / 10 | 1,840 | 1,938,665,472 | 0.009 (90.36→90.36) | 8.4 (90.36→90.36) |
+| Whole readback | 977 / 2,931 | 37,500,936 | 1,938,698,240 | 42.916 (90.36→100.44) | 181.3 (83.97→83.97) |
+| Carry stage | 65 / 1,874 | 1,410,576 | 1,939,955,712 | 17.039 (78.22→75.85) | 382.4 (76.76→76.76) |
+| Carry seal | 977 / 9,773 | 489,136,208 | 2,288,136,192 | 69.108 (75.85→88.59) | 339.3 (87.11→87.11) |
+| Carry install | 1 / 11 | 4,952 | 2,288,152,576 | 0.011 (88.59→88.59) | 10.8 (88.59→88.59) |
+| Carry readback | 977 / 2,931 | 9,391,656 | 2,288,152,576 | 40.724 (88.59→96.24) | 102.7 (88.59→88.59) |
+| Restore stage | 980 / 11,754 | 843,257,600 | 2,836,529,152 | 78.894 (96.24→147.63) | 252.2 (132.98→132.98) |
+| Restore seal | 977 / 9,772 | 687,701,072 | 3,184,791,552 | 78.337 (147.63→177.04) | 324.7 (153.91→153.91) |
+| Restore install | 1 / 11 | 8,504 | 3,184,791,552 | 0.022 (177.04→177.04) | 21.1 (177.04→177.04) |
+| Restore readback | 977 / 2,931 | 85,068,424 | 3,184,799,744 | 42.070 (177.04→183.78) | 199.6 (169.35→169.35) |
+| Restore export | 977 / 6,839 | 0 | 3,184,799,744 | 16.780 (183.78→186.12) | 43.3 (183.78→183.78) |
+| Purge | 1 / 11 | 584 | 3,184,799,744 | 0.005 (186.12→186.12) | 4.0 (186.12→186.12) |
+| Collect (including idle check) | 2,951 / 50,106 | 1,682,815,320 | 3,202,011,136 | 33.175 (186.12→144.04) | 296.7 (162.35→162.35) |
+
+After the whole install, piece tuple sizes summed to 416,788,888 B; the Manifest relations accounted for
+854,532,096 B with indexes and TOAST. Collection reclaimed 1,955 origins and left no payload, stage,
+receipt, metadata or queue rows. Collection does not request physical compaction; the measurement dropped the schema
+before running the dimensional sample.
+
+**Byte volume (100,000 pieces, 768 dimensions).** After dropping the 3-dimensional schema, the sample staged
+500 leaves of 200 pieces. Each piece has a distinct ID, deterministic varying float32 components, and
+1,300/220/80 bytes of pseudorandom words in three segments (empty body). This is not the repeated-`alpha`
+shape above; high-entropy stored offers and lexical arrays contribute to the volume.
+
+| Phase | Units / SQL requests | WAL bytes | Allocated disk peak (B) | Wall s (load) | Longest unit ms (load) |
+|---|---:|---:|---:|---:|---:|
+| Incarnation | 1 / 9 | 1,480 | 1,102,503,936 | 0.004 (134.77→134.77) | 4.3 (134.77→134.77) |
+| Stage | 503 / 6,030 | 3,216,146,688 | 3,504,971,776 | 481.453 (125.44→80.90) | 1,949.2 (125.03→125.03) |
+| Seal | 500 / 5,002 | 49,948,784 | 3,540,496,384 | 144.340 (80.90→130.79) | 574.9 (105.51→105.51) |
+| Install | 1 / 10 | 1,760 | 3,535,785,984 | 0.008 (130.79→130.79) | 8.0 (130.79→130.79) |
+
+The sample reports 2,084,666,028 B of piece tuples (`sum(pg_column_size(p))`), 2,433,490,944 B of
+Manifest relations including indexes and TOAST, and 3,266,097,232 B of stage/seal/install WAL. With the
+same piece distribution, `estimate_B = sample_B × (1,000,000 / 100,000)` gives 19.41 GiB tuples,
+22.66 GiB of relations, and 30.42 GiB of cumulative WAL. This is a linear sizing estimate, not the peak
+of a real million-piece 768-dimensional load. It does not account for different compression, page fill,
+checkpoints, WAL retention, temp files or overlapping versions. The actual peak of the entire measurement
+was 3,540,496,384 allocated bytes and the script removed the cluster.
+
+**Serving reads.** One call to each port operation over the first installed version, after `ANALYZE`.
+The selective term occurs only at the last slot; the broad term occurs in every slot. Rank uses `Completed`,
+a chunk window, 1,000 candidates and at most two refs per source. Hybrid uses `BoundedPieces`. The 1 s
+runs use the same installed version and queries. `57014` is the bare JDBC SQLSTATE for cancellation at the
+server statement timeout (`StoreDefault`), not a total- or response-size refusal.
+
+| Read | 60 s setting: result; seconds (load); SQL requests | 1 s setting: result; seconds (load); SQL requests |
+|---|---|---|
+| Selective word search | 1 hit, last slot; 0.866 (100.44→100.44); 3 | Same; 0.801 (82.00→82.00); 3 |
+| Broad word search | 1 hit, first slot; 46.047 (100.44→90.19); 3 | `57014`; 1.034 (82.00→82.00); 3 |
+| Exact vector rank | 1 source, 2 refs, 1,000 leg rows; 14.503 (90.19→85.99); 10 | `57014`; 1.012 (82.00→80.15); 5 |
+| Hybrid rank | 1 source, 2 refs, 1,000 leg rows; 13.744 (85.99→84.00); 10 | `57014`; 1.019 (80.15→80.15); 5 |
+| Membership | 1 group, witness slot 0; 4.464 (84.00→82.00); 8 | `57014`; 1.012 (80.15→80.15); 5 |
+| Values | 1 value with count 1; 0.014 (82.00→82.00); 3 | Not run |
+| Facets | 1 value with count 1; 0.012 (82.00→82.00); 3 | Not run |
+
+**Verdict.** Keep the 1,000,000-piece Manifest storage bound without a redesign. Even at three dimensions,
+broad word search, exact and Hybrid rank, and membership hit the 1 s statement timeout, not a count or
+reply-size limit. That is a serving limitation, not a reason to admit fewer slots to the storage layout.
+For writes and full transfer, choose leaves by byte budget and plan disk and WAL for the actual vector/text
+shape and overlapping versions. The timings are single observations on a shared, loaded host, not production
+latency guarantees; in particular this run does not qualify serving or write latency at one million × 768.
 
 ### Statement counts for Manifest writes
 

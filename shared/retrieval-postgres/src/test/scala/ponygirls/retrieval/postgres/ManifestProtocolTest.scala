@@ -38,6 +38,26 @@ class ManifestProtocolTest extends munit.FunSuite {
     assertEquals(unit(index)(_.stageStatus(token)).appended,StageProgress.Empty)
     assertEquals(append(chunks.take(max)).next,max)
   }
+  test("a carried tail fits the million-piece child, but an extra slot or a wrapped end refuses") {
+    val index=fresh()
+    val limit=RetrievalUnit.MaxManifestPieces
+    val first=(limit-1)/ManifestEncoding.PageRows*ManifestEncoding.PageRows
+    val token=unit(index) { u =>
+      val life=u.createIncarnation(id,Incarnation.Initial)(true)
+      val version="carried-tail"
+      val root=u.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,None,Set.empty),version,header,0))
+      u.beginStage(StageSpec(id,life,version,None,authority,LexicalRule.id,ManifestMode.WordsOnly,limit,root,
+        Set.empty,None,None,RetrievalChecks.hash(version),None))(Some(authority))
+    }
+    def carry(start: Int,count: Int): Unit = {
+      unit(index)(_.stagePart(token,StagePart.Carried(start,count,0))(Some(authority)))
+      ()
+    }
+    assertEquals(intercept[RetrievalError](carry(first,limit-first)).code,"conflict") // In bounds, not at the dense prefix.
+    assertEquals(intercept[RetrievalError](carry(first,limit-first+1)).code,"invalid")
+    assertEquals(intercept[RetrievalError](carry(Int.MaxValue,2)).code,"invalid")
+    assertEquals(unit(index)(_.stageStatus(token)),StageStatus(StageProgress.Empty,None,None))
+  }
   test("Direct admission facts are shared before and after the namespace binds to Manifest") {
     val index=fresh()
     val direct=new PostgresRetrieval(index.namespace,None)

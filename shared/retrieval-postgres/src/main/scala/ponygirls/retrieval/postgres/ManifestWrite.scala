@@ -229,7 +229,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   private def beginAttempt(s: StageSpec,restore: Option[(RestoreSpec,HeldProof)])(authority: => Option[ManifestAuthority]): StageToken = mutation {
     opaque(s.version); opaque(s.authority.build); s.authority.claim.foreach(opaque); validFence(s.incarnation,true)
     validateOwners(s.owners); s.admissionOwner.foreach(SourceAdmission.checkKey); s.expected.foreach(validateHead); s.parent.foreach(validatePin); s.replaces.foreach(stageToken)
-    check(s.chunkCount>=0 && s.chunkCount<=RetrievalUnit.MaxSourceChunks,"invalid","invalid manifest chunk count")
+    check(s.chunkCount>=0 && s.chunkCount<=RetrievalUnit.MaxManifestPieces,"invalid","invalid manifest chunk count")
     check(s.contentDigest.matches("[0-9a-f]{64}"),"invalid","invalid manifest digest")
     val data=header(stage(s)); val importing=restore.map(_._1)
     val restoreBytes=importing.map(r => header(restoreBinding(r))).getOrElse(Array.emptyByteArray)
