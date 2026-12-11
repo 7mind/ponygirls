@@ -88,7 +88,8 @@ export function ahead(row: JobRow, order: ActivityClaimOrder | undefined): Ahead
   if (row.ahead === undefined) return null;
   const n = row.ahead, large = row.waiting instanceof ActivityJobWaiting_AwaitingLargeLane, jobs = n === 1n ? 'job' : 'jobs', name = orderName(order, row);
   const text = large ? `${n.toLocaleString()} large ${jobs} ahead` : `${n.toLocaleString()} ahead`;
-  const title = large ? `${n.toLocaleString()} large ${jobs} (of all owners) will be claimed by the large-job lanes before this one. ${ORDER_NOTE}`
+  // A rank at this reading, not which job is claimed first: two large lanes can claim two sized jobs in either order.
+  const title = large ? `${n.toLocaleString()} large ${jobs} (of all owners) ${n === 1n ? 'is' : 'are'} ahead of this one in the large-job lanes' order at this reading. ${ORDER_NOTE}`
     : `${n.toLocaleString()} ${jobs} (of all owners) will be claimed before this one in the ${name} order. ${ORDER_NOTE}`;
   return { count: n, text, title, suffix: large ? '' : name === 'claim' ? ' in the claim order' : ` in the ${name} queue` };
 }
