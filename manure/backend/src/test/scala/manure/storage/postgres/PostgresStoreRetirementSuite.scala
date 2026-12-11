@@ -5,7 +5,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import manure.*
 import manure.storage.*
-import ponygirls.retrieval.postgres.RetrievalTables
+import ponygirls.retrieval.postgres.{PostgresRetrieval,RetrievalTables}
 import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
 
 final class PostgresStoreRetirementSuite extends munit.FunSuite:
@@ -46,6 +46,54 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
         }
       }.unsafeToFuture()
     }
+  }
+
+  test("the preceding retrieval schema freezes with guards on its tables and exports without a serving start") {
+    BackendFixture.configuration.use { (config,_,_) =>
+      Main.resources(config).use(_ => IO.unit) *> JdbcDatabase.resource(config.database).use { db =>
+        val transfer = new PostgresTransfer(db,config)
+        val ledger = db.transaction(c => Jdbc.rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2)))
+        for
+          _ <- db.transaction(TransferPostgresFixture.removeAnn)
+          applied <- ledger
+          mark <- transfer.freeze { (origin,_,view,_) =>
+            TransferDigest.read(view,_ => ()).map(d => ImportSource(origin,TransferDigest.id(d),TransferRoot.token(),"0" * 64))
+          }
+          exported <- transfer.exporting(view => TransferDigest.read(view,_ => ()))
+          _ = assertEquals(TransferDigest.id(exported),mark.digest)
+          tables <- db.transaction(c => Jdbc.rows(c,"""SELECT format('%I.%I',schemaname,tablename) FROM pg_tables
+            WHERE schemaname NOT IN ('pg_catalog','information_schema')""")(_.getString(1)))
+          _ <- tables.traverse_ { table =>
+            db.transaction(c => Jdbc.exec(c,s"DELETE FROM $table WHERE false")).attempt.map { result =>
+              assertEquals(result.left.toOption.collect { case failure: JdbcFailure => failure.sqlState }.flatten,Some("PGM01"),table)
+            }
+          }
+          after <- ledger
+          _ = assertEquals(after,applied)
+        yield ()
+      }
+    }.unsafeToFuture()
+  }
+
+  test("the current ledger without the ANN table and a ledger two migrations behind both prevent retirement") {
+    BackendFixture.configuration.use { (config,_,_) =>
+      Main.resources(config).use(_ => IO.unit) *> JdbcDatabase.resource(config.database).use { db =>
+        val transfer = new PostgresTransfer(db,config)
+        val refused = transfer.freeze((_,_,_,_) => IO(fail("reached transfer preparation"))).attempt.map(sourceLayoutRefused) *>
+          db.transaction(PostgresTransfer.requireActive)
+        for
+          _ <- db.transaction(c => Jdbc.exec(c,"ALTER TABLE pony_retrieval_mf_ann_entries RENAME TO hidden_ann_entries"))
+          _ <- refused
+          _ <- db.transaction { c =>
+            Jdbc.exec(c,"ALTER TABLE hidden_ann_entries RENAME TO pony_retrieval_mf_ann_entries")
+            TransferPostgresFixture.removeAnn(c)
+            Jdbc.exec(c,"ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at, DROP COLUMN from_purge")
+            Jdbc.exec(c,"DELETE FROM pony_retrieval_migrations WHERE version=?",PostgresRetrieval.migrationVersions.init.last)
+          }
+          _ <- refused
+        yield ()
+      }
+    }.unsafeToFuture()
   }
 
   test("retirement refuses leftover tables and expected tables outside the service's search path") {

@@ -14,7 +14,7 @@ import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, OwnedServer, TestDatabase, UnitLimits}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables}
-import ponygirls.runtime.{JdbcConfig, JdbcDatabase}
+import ponygirls.runtime.{JdbcConfig, JdbcDatabase, StartFailure}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -490,6 +490,65 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
   private val Complete = failure("target", "target-complete", "StoreMigrationRefused", "the target holds a completed migration: nothing was done")
   private val TargetRetired = failure("target", "target-retired", "StoreMigrationRefused",
     "the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration")
+
+  private def removeAnn(c: java.sql.Connection): Unit = {
+    Sql.update(c, "ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN ann_entry_id")
+    Sql.update(c, "DROP TABLE pony_retrieval_mf_ann_entries")
+    Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", PostgresRetrieval.migrationVersions.last)
+    ()
+  }
+
+  stores.test("the preceding retrieval schema exports, retires and resumes without an intervening serving start") { at =>
+    val onPostgres = configuration(at, "postgresql", None, freePort())
+    val (source, _, _, _) = corpus(at, onPostgres)
+    def move(to: TestDatabase, stop: StoreMigration.Step => IO[Unit]): IO[StoreMigration.Summary] =
+      ClickHouseEngine.resource(Engines.config(to, UnitLimits.production)).use { engine =>
+        val target = ClickHouseStorage(engine, TransferSupport.policy, None, TransferSupport.indexing)
+        new StoreMigration(source, target, name(to), "agent-activity", PieceBounds.production, _ => IO.unit, stop, IO.pure(false)).run
+      }
+    val current = Using.resource(new TestDatabase(at.clickhouse.server)) { to =>
+      val copied = move(to, _ => IO.unit).unsafeRunSync()
+      val mark = source.standing.unsafeRunSync().retirement.get
+      source.restore(mark).unsafeRunSync()
+      copied.content
+    }
+    at.database.transaction(removeAnn).unsafeRunSync()
+    def ledger = at.database.transaction(c => Sql.rows(c, "SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2))).unsafeRunSync()
+    val applied = ledger
+    val before = physical(at)
+    val interrupted = move(at.clickhouse, step => IO.raiseWhen(step == StoreMigration.Step.Retired)(Dies)).attempt.unsafeRunSync()
+    assertEquals(interrupted.left.toOption.map(error => StartFailure.unstage(error)._3), Some(Dies))
+    assertEquals(layout(at.clickhouse), HaystackKinds.ImportingLayout)
+    val (exit, errors, _) = command(at, "serve", onPostgres)
+    assertEquals(exit, 1)
+    assert(errors.exists(_.contains("retired")))
+    val resumed = move(at.clickhouse, _ => IO.unit).unsafeRunSync()
+    assertEquals(resumed.content, current)
+    assertEquals(layout(at.clickhouse), HaystackKinds.LayoutVersion.toString)
+    onlyRetired(before, physical(at))
+    assertEquals(ledger, applied)
+  }
+
+  stores.test("the current ledger without the ANN table and a ledger two migrations behind both prevent export and retirement") { at =>
+    val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
+    val mark = Retirement.of(name(at.clickhouse), "fixture")
+    def refused(): Unit = {
+      val expected = Left(TransferRefused(TransferRefusal.SourceNotCurrent))
+      assertEquals(source.exporting(PieceBounds.production)(_ => IO.unit).attempt.unsafeRunSync(), expected)
+      assertEquals(source.retire(mark).attempt.unsafeRunSync(), expected)
+      assertEquals(source.standing.unsafeRunSync().retirement, None)
+    }
+    (source.migrate("agent-activity") *> source.initializeProjection).unsafeRunSync()
+    at.database.transaction(c => Sql.update(c, "ALTER TABLE pony_retrieval_mf_ann_entries RENAME TO hidden_ann_entries")).unsafeRunSync()
+    refused()
+    at.database.transaction { c =>
+      Sql.update(c, "ALTER TABLE hidden_ann_entries RENAME TO pony_retrieval_mf_ann_entries")
+      removeAnn(c)
+      Sql.update(c, "ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at, DROP COLUMN from_purge")
+      Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", PostgresRetrieval.migrationVersions.init.last)
+    }.unsafeRunSync()
+    refused()
+  }
 
   stores.test("a run that dies when it has retired the source and has not completed the target leaves both stores refused, each by serve and by migrate with a line that says why; the next run copies nothing, verifies again, retires nothing anew and completes; then the target starts, the source does not, and a run after it says that the target is complete") { at =>
     val port = freePort()

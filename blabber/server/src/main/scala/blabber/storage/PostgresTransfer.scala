@@ -14,7 +14,7 @@ final class PostgresTransfer(database: JdbcDatabase) extends StoreExport with St
   def exporting[A](bounds: TransferBounds)(work: ExportView => IO[A]): IO[A] = Dispatcher.sequential[IO].use { dispatcher =>
     database.transaction { c =>
       Sql.update(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-      val openedSource = standing(c)
+      val (openedSource, _) = standing(c)
       val view = new ExportView {
         val source = Some(openedSource)
         val head = None
@@ -33,13 +33,14 @@ final class PostgresTransfer(database: JdbcDatabase) extends StoreExport with St
     // Serialize with schema changes and other retirements. SHARE ROW EXCLUSIVE drains all writers (including
     // pulls), excludes new ones, and lets reads go on. READ COMMITTED then sees every write that drained.
     lockSchema(c)
-    val source = standing(c)
+    val (source, inventory) = standing(c)
     if (source.origin != mark.source.origin) throw TransferRefused.SourceChanged
     source.retirement match {
       case Some(existing) if existing != mark => throw TransferRefused.OtherTarget
       case Some(_) => ()
       case None =>
-        Sql.update(c, s"LOCK TABLE ${Guarded.mkString(",")} IN SHARE ROW EXCLUSIVE MODE")
+        val guarded = ServiceTables ++ inventory.tables.toVector.sorted
+        Sql.update(c, s"LOCK TABLE ${guarded.mkString(",")} IN SHARE ROW EXCLUSIVE MODE")
         val content = TransferKind.values.foldLeft(TransferDigest.empty(counter(c))) { (sum, kind) =>
           @scala.annotation.tailrec
           def loop(held: TransferDigest.Content, after: Option[String]): TransferDigest.Content = {
@@ -50,7 +51,7 @@ final class PostgresTransfer(database: JdbcDatabase) extends StoreExport with St
           loop(sum, None)
         }
         if (content.id != mark.source.digest) throw TransferRefused.SourceChanged
-        install(c, mark)
+        install(c, mark, guarded)
     }
   }
 }
@@ -77,7 +78,6 @@ object PostgresTransfer {
   private val ServiceTables = Vector("rooms", "participants", "messages", "message_recipients", "declared_ids",
     "ponygirls_account_users", "ponygirls_account_sessions", "ponygirls_account_tokens", "ponygirls_imperative_users",
     "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences")
-  private val Guarded = ServiceTables ++ RetrievalTables.tables.toVector.sorted
 
   private def exists(c: Connection, name: String): Boolean = Sql.rows(c, "SELECT to_regclass(?) IS NOT NULL", name)(_.getBoolean(1)).head
   private def retirement(c: Connection): Option[Retirement] = Option.when(exists(c, RetirementTable)) {
@@ -96,10 +96,14 @@ object PostgresTransfer {
     requireActive(c)
   }
 
-  private def standing(c: Connection): SourceStanding = {
+  private def standing(c: Connection): (SourceStanding, RetrievalTables.Inventory) = {
     def notCurrent: Nothing = throw TransferRefused.SourceLayout
     val tables = Sql.rows(c, "SELECT count(to_regclass(name)) FROM unnest(?::text[]) AS names(name)", Sql.TextArray(ServiceTables))(_.getInt(1)).head
-    if (!exists(c, Ledger) || tables != ServiceTables.size || !AccountExportSql.current(c) || RetrievalTables.visible(c) != RetrievalTables.names) notCurrent
+    if (!exists(c, Ledger) || tables != ServiceTables.size || !AccountExportSql.current(c)) notCurrent
+    val inventory = RetrievalTables.transferLayout(c) match {
+      case RetrievalTables.TransferLayout.Installed(found) => found
+      case _ => notCurrent
+    }
     val retired = retirement(c)
     val expected = PostgresBlabberStorage.migrations.map(m => (m.version, m.name, m.checksum)).toVector ++
       retired.map(mark => (RetirementVersion, "retired", mark.source.digest))
@@ -112,17 +116,17 @@ object PostgresTransfer {
       "postgresql/" + hex(hash(io.circe.Json.arr(io.circe.Json.fromString(row.getString(1)), io.circe.Json.fromString(row.getString(2)),
         io.circe.Json.fromString(row.getTimestamp(3).toInstant.toString)).noSpaces))
     }.headOption.getOrElse(notCurrent)
-    SourceStanding(origin, retired)
+    (SourceStanding(origin, retired), inventory)
   }
 
-  private def install(c: Connection, mark: Retirement): Unit = {
+  private def install(c: Connection, mark: Retirement, guarded: Vector[String]): Unit = {
     Sql.update(c, s"CREATE TABLE $RetirementTable (singleton boolean PRIMARY KEY CHECK (singleton), successor text NOT NULL, origin text NOT NULL, digest text NOT NULL)")
     Sql.update(c, s"INSERT INTO $RetirementTable VALUES (true,?,?,?)", mark.successor, mark.source.origin, mark.source.digest)
     // A previous binary also refuses to start: the version is outside its checksummed migration history.
     Sql.update(c, s"INSERT INTO $Ledger(namespace,version,name,checksum) VALUES (?,?,'retired',?)", PostgresBlabberStorage.Namespace, RetirementVersion, mark.source.digest)
     Sql.update(c, s"""CREATE FUNCTION blabber_refuse_retired_write() RETURNS trigger LANGUAGE plpgsql AS $$$$
       BEGIN RAISE EXCEPTION 'the Blabber store is retired' USING ERRCODE = '$RetiredSqlState'; END $$$$""")
-    Guarded.foreach(table => Sql.update(c, s"CREATE TRIGGER blabber_retired BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON $table FOR EACH STATEMENT EXECUTE FUNCTION blabber_refuse_retired_write()"))
+    guarded.foreach(table => Sql.update(c, s"CREATE TRIGGER blabber_retired BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON $table FOR EACH STATEMENT EXECUTE FUNCTION blabber_refuse_retired_write()"))
   }
 
   /** PostgreSQL's sequence is a monotone allocation watermark, not an MVCC row; capture it once per export and

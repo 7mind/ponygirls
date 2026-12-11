@@ -11,7 +11,7 @@ import java.nio.file.{Files, Path}
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
 import ponygirls.retrieval.ManifestSource
-import ponygirls.retrieval.postgres.{PostgresManifestLedger, RetrievalTables}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval, RetrievalTables}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcFailure}
 import scala.concurrent.duration.*
 
@@ -200,6 +200,61 @@ abstract class TransferContract extends munit.FunSuite {
     }.unsafeToFuture()
   }
 
+  private def removeAnn(c: java.sql.Connection): Unit = {
+    Sql.update(c, "ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN ann_entry_id")
+    Sql.update(c, "DROP TABLE pony_retrieval_mf_ann_entries")
+    Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", PostgresRetrieval.migrationVersions.last)
+    ()
+  }
+
+  test("the preceding retrieval schema exports, retires and resumes without an intervening serving start") {
+    def move(predecessor: Boolean): IO[(Long, Set[TransferRecord], Int)] =
+      (TransferPostgres.source, target).tupled.use { case ((db, storage), to) =>
+        val source = new PostgresTransfer(db)
+        val ledger = db.transaction(c => Sql.rows(c, "SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2)))
+        for {
+          world <- World.create(storage.chat, limits)
+          _ <- world.attach(Alice, "pi:alice", "main")
+          _ <- world.post(Alice, "pi:alice", "retained message", requestId = Replay)
+          _ <- IO.whenA(predecessor)(db.transaction(removeAnn))
+          before <- ledger
+          tables <- db.transaction(c => Sql.rows(c, """SELECT quote_ident(tablename) FROM pg_tables
+            WHERE schemaname=current_schema() AND starts_with(tablename,'pony_retrieval_')""")(_.getString(1)))
+          _ <- IO.whenA(predecessor) {
+            migration(source, to, step => IO.raiseWhen(step == Step.Retired)(Interrupted)).attempt.flatMap { stopped =>
+              IO(assertEquals(stopped, Left(Interrupted)))
+            } *> storage.migrate.attempt.map { restarted =>
+              assert(restarted.left.toOption.exists { case ConfigFault(text) => text.contains("retired"); case _ => false })
+            }
+          }
+          _ <- migration(source, to, _ => IO.unit)
+          _ <- tables.traverse_ { table =>
+            db.transaction(c => Sql.update(c, s"DELETE FROM $table WHERE false")).attempt.map { result =>
+              assertEquals(result.left.toOption.collect { case failure: JdbcFailure => failure.sqlState }.flatten, Some("PGB01"), table)
+            }
+          }
+          after <- ledger
+          _ = assertEquals(after, before)
+          imported <- records(to.transfer)
+        } yield (imported._1, imported._2.toSet, imported._2.size)
+      }
+    (for {
+      current <- move(false)
+      predecessor <- move(true)
+      _ = assertEquals(predecessor, current)
+    } yield ()).unsafeToFuture()
+  }
+
+  test("a retrieval ledger two migrations behind prevents export") {
+    TransferPostgres.source.use { (db, _) =>
+      db.transaction { c =>
+        removeAnn(c)
+        Sql.update(c, "ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at, DROP COLUMN from_purge")
+        Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=?", PostgresRetrieval.migrationVersions.init.last)
+      } *> records(new PostgresTransfer(db)).attempt.map(refused => assertEquals(refused, Left(TransferRefused.SourceLayout)))
+    }.unsafeToFuture()
+  }
+
   private def missingRelation(kind: String, name: String): IO[Unit] =
     (TransferPostgres.source, target).tupled.use { case ((db, _), to) =>
       val missing = name + "_missing"
@@ -214,6 +269,10 @@ abstract class TransferContract extends munit.FunSuite {
 
   test("a missing PostgreSQL lexical rule table prevents export before any import") {
     missingRelation("TABLE", "pony_retrieval_lex_rules").unsafeToFuture()
+  }
+
+  test("the current retrieval ledger requires the ANN table before any import") {
+    missingRelation("TABLE", "pony_retrieval_mf_ann_entries").unsafeToFuture()
   }
 
   test("a missing PostgreSQL retrieval view prevents export before any import") {

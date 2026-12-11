@@ -103,7 +103,6 @@ private[manure] object PostgresTransfer:
     "payload_pieces","payload_orphan_scan").map("manure." + _)
   private val Accounts = Set("account_schema","account_users","account_sessions","account_tokens","imperative_schema",
     "imperative_users","imperative_enrollments","indexing_preferences").map("ponygirls_" + _)
-  private val Shared = Accounts ++ RetrievalTables.tables + Ledger
 
   def schemaLock(c: Connection): Unit = Jdbc.exec(c,"SELECT pg_advisory_xact_lock(71393722)")
   private def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
@@ -134,7 +133,9 @@ private[manure] object PostgresTransfer:
   final case class Layout(relations: Map[String,Long],views: Set[String],missing: Set[String],unexpected: Set[String],guarded: Set[String]):
     def tables: Set[String] = relations.keySet -- views
   private final case class Relation(qualified: String,oid: Long,name: String,visible: Boolean,table: Boolean,view: Boolean,guarded: Boolean)
-  def layout(c: Connection): Layout =
+  def layout(c: Connection): Layout = layout(c,RetrievalTables.current)
+  private def layout(c: Connection,retrieval: RetrievalTables.Inventory): Layout =
+    val sharedTables = Accounts ++ retrieval.tables + Ledger
     // Visibility is the libraries' unqualified name lookup. Use canonical qualified identifiers for locks and DDL.
     val relations = Jdbc.rows(c,"""SELECT pg_catalog.format('%I.%I',n.nspname,r.relname),r.oid::bigint,r.relname,
       pg_catalog.pg_table_is_visible(r.oid),r.relkind IN ('r','p'),r.relkind='v',EXISTS (
@@ -147,16 +148,19 @@ private[manure] object PostgresTransfer:
     }.filter(r => !r.view || RetrievalTables.views(r.name))
     val identities = relations.map(r => r.qualified -> r.oid).toMap
     val local = relations.filter(_.table).map(_.qualified).toSet
-    val shared = relations.filter(r => r.table && r.visible && Shared(r.name)).map(r => r.name -> r.qualified).toMap
+    val shared = relations.filter(r => r.table && r.visible && sharedTables(r.name)).map(r => r.name -> r.qualified).toMap
     val views = relations.filter(_.view)
-    val visibleViews = views.filter(_.visible).map(r => r.name -> r.qualified).toMap
+    val visibleViews = views.filter(r => r.visible && retrieval.views(r.name)).map(r => r.name -> r.qualified).toMap
     val guarded = relations.filter(r => r.table && r.guarded).map(_.qualified).toSet
     // Views have no rows of their own; their underlying tables are guarded. Shadowed copies are unexpected.
     val allowed = ((Metadata ++ optional) intersect local) ++ shared.values ++ visibleViews.values
-    val missing = (Metadata -- local) ++ (Shared -- shared.keySet) ++ (RetrievalTables.views -- visibleViews.keySet)
+    val missing = (Metadata -- local) ++ (sharedTables -- shared.keySet) ++ (retrieval.views -- visibleViews.keySet)
     Layout(identities,views.map(_.qualified).toSet,missing,identities.keySet -- allowed,guarded)
   private def verifyCatalog(c: Connection): Layout =
-    val found = layout(c)
+    val retrieval = RetrievalTables.transferLayout(c) match
+      case RetrievalTables.TransferLayout.Installed(found) => found
+      case _ => throw TransferFailure.SourceLayout
+    val found = layout(c,retrieval)
     if found.missing.nonEmpty || found.unexpected.nonEmpty then throw TransferFailure.SourceLayout
     found
   private def requireGuards(found: Layout): Unit =
