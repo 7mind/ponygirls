@@ -47,12 +47,21 @@ private[clickhouse] object StoreLayout:
     * and is given no other: a plan made for the store names its number.
     * @throws StoreRefusal `store-layout-unknown` for a store of another layout, `store-identity-invalid` for a
     *   number that is none and for a store that is laid out and has no number; nothing was written then */
-  def settle(view: WriteView): Unit =
+  def settle(view: WriteView): Unit = settle(view,ManureRows.layout,upgrade = false)
+
+  private val payloadLayout = ManureRows.layout.copy(body = PayloadLayoutVersion.toString)
+
+  // Only a writer claiming store placement may raise a v1 layout. Keep the existing store identity.
+  def settlePayload(view: WriteView): Unit = settle(view,payloadLayout,upgrade = true)
+
+  private def settle(view: WriteView,layout: Row,upgrade: Boolean): Unit =
     val found = view.getAll(List(Layout -> LayoutKey,Store -> IdentityKey),Nil).rows
-    found(0).foreach(known)
+    found(0).foreach { row =>
+      if !(row == layout || (upgrade && ManureRows.current(row))) then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
+    }
     found(1).foreach(ManureRows.identity)
     if found(0).nonEmpty && found(1).isEmpty then throw StoreRefusal(StoreRefusal.Reason.IdentityInvalid)
-    if found(0).isEmpty then view.put(ManureRows.layout)
+    if !found(0).contains(layout) then view.put(layout)
     if found(1).isEmpty then view.put(ManureRows.identity(draw()))
 
   /** @throws StoreRefusal `store-layout-unknown` when the layout's row is not this build's */
@@ -62,3 +71,6 @@ private[clickhouse] object StoreLayout:
     * unit's port answers where the row is absent.
     * @throws StoreRefusal `store-layout-unknown` when the row is not this build's */
   def laidOut(row: Option[Row],unlaid: => Nothing): Unit = row.fold(unlaid)(known)
+
+  def payloadLaidOut(row: Option[Row],unlaid: => Nothing): Unit =
+    if row.getOrElse(unlaid) != payloadLayout then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
