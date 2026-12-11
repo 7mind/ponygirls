@@ -5,7 +5,7 @@ import java.util.UUID
 import scala.concurrent.duration.*
 
 /** Sizes for the inputs this contract constructs, not ceilings for arbitrary mixes of work. */
-final case class OwnerOperationSizes(rebuild: Int,switch: Int,bulkRetry: Int,sessionRevocation: Int,groupMembers: Int,retryWindows: Int,retirement: Int)
+final case class OwnerOperationSizes(rebuild: Int,switch: Int,bulkRetry: Int,massRetry: Int,sessionRevocation: Int,groupMembers: Int,retryWindows: Int,retirement: Int)
 final case class BoundedOwnerStore(seed: ContractStore,limited: ContractStore,checkpoints: IndexCheckpoints)
 trait OwnerOperationBound {
   def sizes: OwnerOperationSizes
@@ -101,6 +101,39 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
         assertEquals(apply(other,b).asInstanceOf[Result.RetryFailed].result.retried,bound.sizes.bulkRetry.toLong)
         assertEquals(s.receipts("b"),1)
         assert(within.forall(row => s.queueRow(row.jobId).state==JobState.Queued))
+      }
+    }
+
+    test("a mass retry at the store's bound succeeds, every job of it renewed; one beyond it leaves the failed jobs, their runs and the receipts as they were and begins no cohort") {
+      bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
+        // Every selected job is of the kind that a mass retry renews: the most that it writes for a job.
+        def failed(owner: String,count: Int): List[IngestReceipt] = {
+          val jobs=added(seed,owner,count)
+          jobs.foreach(row => seed.plant(row.jobId)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(UnmatchedDecision.code))))
+          jobs
+        }
+        val tooMany=failed("a",bound.sizes.massRetry+1)
+        val within=failed("b",bound.sizes.massRetry)
+        def confirmed(auth: Auth,owner: Identity): ClientEnvelope = {
+          val plan=auth.previewMassRetry(owner)
+          ClientEnvelope(UUID.randomUUID(),Operation.ApplyMassRetry(plan.targetProfile,plan.selectionHash,true))
+        }
+        val (auth,a)=signed(s,"a")
+        val request=confirmed(auth,a)
+        def observed=(snapshot(s,"a",tooMany),tooMany.map(row => s.run(row.jobId)))
+        val before=observed
+        refuses(auth.mutate(a,request))
+        assertEquals(observed,before)
+        assertEquals(intercept[DomainError](auth.reindexStatus(a,request.requestId)).code,"not-found")
+        assertEquals(intercept[DomainError](auth.receipt(a,request.requestId)).code,"not-found")
+        small(auth,a)
+        val (other,b)=signed(s,"b")
+        val applying=confirmed(other,b)
+        val runs=within.map(row => s.run(row.jobId))
+        assertEquals(other.mutate(b,applying).asInstanceOf[Result.MassRetried].result.counts.renewed,bound.sizes.massRetry.toLong)
+        assertEquals((s.receipts("b"),other.reindexStatus(b,applying.requestId).pending),(1,bound.sizes.massRetry.toLong))
+        assert(within.forall(row => s.queueRow(row.jobId).state==JobState.Queued))
+        assert(within.map(row => s.run(row.jobId)).zip(runs).forall(_!=_),"every renewed job has another run")
       }
     }
 
@@ -225,6 +258,62 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
         assert(s.archive.publishProblems(rebuilding,ProblemPublicationFixtures.oneProblem(rebuilding)))
         assertNotEquals(s.archive.session("b",within.sessionId).view,old.last)
         old.foreach(pin => assertEquals(intercept[DomainError](s.chunks("b",within.sessionId,pin,0,10)).code,"indexed-view-retired"))
+      }
+    }
+
+    test("an oversized retirement refuses the whole mixed mass retry; at the retirement bound the mass retry is applied, and its renewed job publishes and retires its pins") {
+      bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
+        /** A source of the owner that has published `count` times, each time by a run of its own, with the pins of
+          * its publications; its job then failed as the kind that a mass retry renews. */
+        def renewable(owner: String,count: Int): (IngestReceipt,List[ContentView]) = {
+          val row=added(seed,owner,1).head
+          val pins=(0 until count).toList.map { n =>
+            if(n!=0) seed.retry(row.jobId)
+            val claim=claimed(seed,owner)
+            assertEquals(claim.jobId,row.jobId)
+            assert(seed.archive.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
+            seed.archive.session(owner,row.sessionId).view
+          }
+          seed.plant(row.jobId)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(UnmatchedDecision.code)))
+          (row,pins)
+        }
+        def confirmed(auth: Auth,owner: Identity): ClientEnvelope = {
+          val plan=auth.previewMassRetry(owner)
+          ClientEnvelope(UUID.randomUUID(),Operation.ApplyMassRetry(plan.targetProfile,plan.selectionHash,true))
+        }
+        val (large,largePins)=renewable("a",bound.sizes.retirement+1)
+        val (smallSource,smallPins)=renewable("a",1)
+        val cohort=List(large -> largePins,smallSource -> smallPins)
+        def observed = (snapshot(s,"a",cohort.map(_._1)),cohort.map { (row,pins) =>
+          (s.run(row.jobId),s.staged(row.jobId),pins.map(pin => s.chunks("a",row.sessionId,pin,0,10)))
+        })
+        val (auth,a)=signed(s,"a")
+        val request=confirmed(auth,a)
+        val before=observed
+        refuses(auth.mutate(a,request))
+        assertEquals(observed,before)
+        assertEquals(intercept[DomainError](auth.reindexStatus(a,request.requestId)).code,"not-found")
+        assertEquals(intercept[DomainError](auth.receipt(a,request.requestId)).code,"not-found")
+        small(auth,a)
+
+        // A job that another writer renewed under a larger unit limit is still checked before it starts a stage.
+        assertEquals(seed.massRetry("a").counts.renewed,2L)
+        val first=claimed(seed,"a")
+        val claim=if(first.jobId==large.jobId) first else claimed(seed,"a")
+        assertEquals(claim.jobId,large.jobId)
+        val start=observed
+        refuses(s.archive.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
+        assertEquals(observed,start)
+
+        val (within,old)=renewable("b",bound.sizes.retirement)
+        val (other,b)=signed(s,"b")
+        val applying=confirmed(other,b)
+        assert(other.mutate(b,applying).isInstanceOf[Result.MassRetried])
+        val renewing=claimed(seed,"b")
+        assert(s.archive.publishProblems(renewing,ProblemPublicationFixtures.oneProblem(renewing)))
+        assertNotEquals(s.archive.session("b",within.sessionId).view,old.last)
+        old.foreach(pin => assertEquals(intercept[DomainError](s.chunks("b",within.sessionId,pin,0,10)).code,"indexed-view-retired"))
+        assertEquals(other.reindexStatus(b,applying.requestId).complete,1L)
       }
     }
   }

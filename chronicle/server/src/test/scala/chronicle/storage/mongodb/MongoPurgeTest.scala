@@ -194,6 +194,8 @@ final class MongoPurgeTest extends munit.FunSuite {
     def stale(work: => Any): Unit = refuses("stale-claim")(work)
     def retryPlan = storage.mutations.retryFailedPlan(owner)
     def rebuildPlan = storage.mutations.reindexPlan(owner)(_ => ())
+    def massPlan = storage.mutations.massRetryPlan(owner)(_ => ())
+    val noJob = MassRetryCounts(0L, 0L, 0L, 0L, RetryFailedCounts(0L, 0L, 0L, 0L, 0L, 0L, 0L))
     val cases: Map[Class[?], (Set[String], List[(String, () => Unit)])] = Map(
       classOf[JobClaims] -> (Set.empty, List(
         "claim" -> (() => assertEquals(storage.claim(storage.knownProfiles, scope, 300), None)),
@@ -230,6 +232,7 @@ final class MongoPurgeTest extends munit.FunSuite {
         "statuses" -> (() => assertEquals(storage.statuses(owner, 0, 1), StatusResult(Nil, 0))))),
       classOf[OwnerMutations] -> (Set("mutate", "groups", "receipt", "profileSwitchPlan"), List(
         "retryFailedPlan" -> (() => assertEquals(retryPlan.counts, RetryFailedCounts(0L, 0L, 0L, 0L, 0L, 0L, 0L))),
+        "massRetryPlan" -> (() => assertEquals(massPlan.counts, noJob)),
         "reindexPlan" -> (() => assertEquals(rebuildPlan.heads, 0L)),
         "reindexStatus" -> (() => assertEquals(storage.mutations.reindexStatus(owner, rebuild)(_ => ()).superseded, 1L)))),
       classOf[OwnerUnit] -> (Set("receipted", "attempt", "memberships", "created", "held", "owns", "members", "invitations", "invited", "invitation", "accepted", "removed", "deleted"), List(
@@ -238,6 +241,11 @@ final class MongoPurgeTest extends munit.FunSuite {
         "retryFailed" -> (() => {
           val plan = retryPlan
           assertEquals(storage.mutations.mutate(owner)(_.retryFailed(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)).retried, 0L)
+        }),
+        "massRetry" -> (() => {
+          val plan = massPlan
+          val request = UUID.randomUUID()
+          assertEquals(storage.mutations.mutate(owner)(_.massRetry(request, plan.targetProfile, plan.selectionHash, true)), MassRetryResult(request, plan.targetProfile, noJob))
         }),
         "reindex" -> (() => {
           val plan = rebuildPlan

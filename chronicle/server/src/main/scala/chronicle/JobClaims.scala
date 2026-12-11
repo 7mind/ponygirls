@@ -80,8 +80,8 @@ enum ClaimOutcome {
   * waiting order) is the store's time of the unit of work that queued it, or is inherited: a source's first job waits
   * from its ingest as fresh work; the job a revision switch queues inherits the time and the class of the unfinished
   * job it replaces (Jobs.successorOrder), else waits from the switch as fresh work; the owner's retry of one job queues
-  * it from the retry as fresh work; a bulk retry and an owner rebuild queue their jobs from one time, the apply's, as
-  * bulk work; a claim, a deferral, a hold, a failure record and a reclaim keep both.
+  * it from the retry as fresh work; a bulk retry, a mass retry and an owner rebuild queue their jobs from one time,
+  * the apply's, as bulk work; a claim, a deferral, a hold, a failure record and a reclaim keep both.
   *
   * '''Failures of the store.''' A claim that the store itself fails ([[StorageFailure]]) gave its caller no job. After a
   * failure of the class [[StorageFailureClass.ConflictWithWriter]] (another writer committed first), of

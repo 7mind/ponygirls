@@ -114,8 +114,10 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
   /** Beside the start, the users and the epochs, which every store has: what the concerns state, each in the file of
     * its hooks: Content, Find and Context ([[MongoContentHooks]]), Jobs ([[MongoJobHooks]]), Publications
     * ([[MongoPublicationHooks]]), Search ([[MongoSearchHooks]]), Uploads and Raw ([[MongoFileHooks]]); Activity, the
-    * hints and the collectors are no part. Accounts is on (the account plane and the owner's mutations, [[MongoAccountHooks]]). */
-  override val parts: Set[StorePart] = MongoContentHooks.parts ++ MongoJobHooks.parts ++ MongoPublicationHooks.parts ++ MongoSearchHooks.parts ++ MongoFileHooks.parts + StorePart.Accounts
+    * hints and the collectors are no part. Accounts is on (the account plane and the owner's mutations, [[MongoAccountHooks]]),
+    * and with them a cohort at its owner's unchanged target epoch, which the owner's mass retry makes. */
+  override val parts: Set[StorePart] = MongoContentHooks.parts ++ MongoJobHooks.parts ++ MongoPublicationHooks.parts ++ MongoSearchHooks.parts ++ MongoFileHooks.parts + StorePart.Accounts +
+    StorePart.UnchangedEpochCohort
   /** A piece is to be found by a search when a published generation holds it, as on ClickHouse: a publication has no
     * last phase here, and the cases of that phase are no cases of this leg. */
   override val lastPhase: Boolean = false
@@ -124,7 +126,7 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
     private val tags = 3
     private val runtime = ServerSuite.Limits.copy(unitDocuments = unit.documents, unitIndexEntries = unit.indexEntries)
     private val limited = Limits.production.copy(unit = unit, publications = PublicationLimits.production.copy(tags = tags))
-    val sizes = OwnerOperationSizes(rebuild = 4, switch = 5, bulkRetry = 6, sessionRevocation = 11, groupMembers = 13, retryWindows = 10, retirement = 4)
+    val sizes = OwnerOperationSizes(rebuild = 4, switch = 5, bulkRetry = 6, massRetry = 4, sessionRevocation = 11, groupMembers = 13, retryWindows = 10, retirement = 4)
     def store(initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = MongoFixture { fixture =>
       val seed = new MongoContractStore(initial, fixture)
       seed.lifecycle.start(seed.declaration(initial), _ => ())

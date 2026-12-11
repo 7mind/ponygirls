@@ -199,7 +199,10 @@ parts across its attempts, and loses them once it has ended
 an embedding part of equal texts by reference, and their references stay readable). A `RetryJob` of a Complete job
 republishes its revision from its decisions: its new run takes every window's decision (no annotation call) and embeds
 every piece again. A confirmed owner rebuild ("Rebuild archive index") reuses no earlier run's work, also into an
-unchanged profile: it annotates and embeds every window again — use it to replace accepted annotations. A replacement
+unchanged profile: it annotates and embeds every window again — use it to replace accepted annotations. The mass
+retry (Activity → Maintenance) does the same for the sessions whose job failed `annotation-decision-unmatched`, and
+for no other: the run that it gives such a job reuses no earlier run's work either ("The two job errors of a
+change" below). A replacement
 reuses a decision only where the source and its positions are unchanged. Purge removes jobs, checkpoints and references
 together.
 
@@ -442,13 +445,15 @@ ignores the key but refuses an `indexing` section without the three capacities.
 ## Claim order columns (migration 033)
 
 - **Migration 033** (applied by the start and by `migrate`) adds `ch_jobs.waiting_since` (when a job began waiting) and
-  `ch_jobs.bulk` (bulk work: a retry-failed apply, an owner rebuild, or the job that a change of the embedding model
+  `ch_jobs.bulk` (bulk work: a retry-failed apply, a mass retry's apply, an owner rebuild, or the job that a change of
+  the embedding model
   queues for a published session in the place of a Complete or a Failed job), nullable without a default (no
   rewrite), and four
   partial indexes (`ch_jobs_class`, `ch_jobs_age`, `ch_jobs_sized`, `ch_jobs_running`). The server writes both on every
   insert and re-queue that starts a wait, whatever the claim order configured: a revision switch keeps its queued
-  predecessor's, RetryJob starts the job now as fresh work, a retry-failed apply or a rebuild starts all its jobs at one
-  time as bulk work, a start that retargets owners writes both for every job it makes (a job in the place of an
+  predecessor's, RetryJob starts the job now as fresh work, a retry-failed apply, a mass retry's apply or a rebuild
+  starts all its jobs at one time as bulk work, a start that retargets owners writes both for every job it makes
+  (a job in the place of an
   unfinished one gets that job's values, whatever its session:
   [A change of the embedding model](#a-change-of-the-embedding-model-migration-040)); claims, deferrals, holds,
   failures and preference changes keep them. No authority check reads them.
@@ -462,10 +467,12 @@ ignores the key but refuses an `indexing` section without the three capacities.
   transaction's time, and reports `claim order start fill rows=N` (`serve`: an info line `chronicle start line=claim order
   start fill rows=N` once the server listens; `migrate`: a stderr line `chronicle claim order start fill rows=N`), only
   after the whole start succeeded. A failed start does not report a fill count. The fill rolls back if its own transaction
-  fails; a later startup failure does not undo a committed migration or fill. A job is filed bulk when it is a member of its
-  owner's current rebuild cohort (the member's run and target epoch still the job's), or was retried since a start
+  fails; a later startup failure does not undo a committed migration or fill. A job is filed bulk when it is a
+  member of a cohort at its owner's current target (an owner's rebuild's, or a job that a mass retry renewed; the
+  member's run and target epoch still the job's), or was retried since a start
   that retargets or a rebuild last wrote its row (`annotation_retry_epoch` > 0: single retries before 033 are filed
-  bulk once; such a start and a rebuild write the count 0 on a row that they write again), or embeds a published
+  bulk once, and every job that a mass retry queued has such a count; such a start and a rebuild write the count 0 on
+  a row that they write again), or embeds a published
   session again (its session's published generation is of a registered profile of the job's annotation identity on
   another embedding space:
   [A change of the embedding model](#a-change-of-the-embedding-model-migration-040)); every other job fresh.
@@ -1401,13 +1408,15 @@ parts held 103.4 GiB of the table's 108 GiB (read on 2026-12-05). From this rele
 run can still present a claim.
 
 - **What is kept.** A run has *ended* when its job has its source row and was given another run (a `RetryJob` of a
-  Complete job, a confirmed owner rebuild), or is Complete, or is Failed at a revision below its source's head
+  Complete job, a confirmed owner rebuild, a mass retry of a job that it renews), or is Complete, or is Failed at
+  a revision below its source's head
   (superseded, or failed before its source moved on: no claim and no retry takes such a job). The embedding parts of an
   ended run are removed, except a part that a reference of a run that has not ended names; a reference to an embedding
   part goes only together with the part it names, and so only once its own run has ended. Such references were written
   by the releases before this one; this release writes none. Kept: every part of the current run of a job that is
-  Queued or Running, or Failed at its source's head (`RetryJob` and the retry of failed jobs keep the run and read
-  them), and every part of a job without a source row. Annotation decisions and the references to them are never
+  Queued or Running, or Failed at its source's head (`RetryJob`, the retry of failed jobs and the mass retry of a
+  job that it re-queues keep the run and read them), and every part of a job without a source row. Annotation
+  decisions and the references to them are never
   removed: a later run still takes them, and calls the annotation model only for the windows no earlier run accepted.
 - **What changes for indexing.** No run takes an embedding part of another run: a run embeds what it publishes. Where
   an earlier release took the parts of equal texts, this one embeds again: a `RetryJob` of a Complete job, a revision
@@ -1933,7 +1942,8 @@ run can still present a claim.
   the attempt charged. Held = Queued with `lease_until` 1, 2, 4, 8, then 15 minutes ahead by `transient_failures`, the
   count of failures in a row without saved progress shared with database holds; `error` keeps the provider code and
   `failure_stage` its stage; `waiting_since` and `bulk` are kept, so the job returns at its place in the waiting order.
-  RetryJob clears a hold; Retry failed does not touch held (Queued) jobs. Other statuses are recorded as before.
+  RetryJob clears a hold; Retry failed and the mass retry do not touch held (Queued) jobs. Other statuses are
+  recorded as before.
 - **Record outcomes and their lines** (logstage renders each field as `name=argument=value`; the native server, e.g.
   `httpStatus=httpStatus=429`): a confirmed hold logs `job held … code=code=… httpStatus=httpStatus=… stage=stage=…
   class=failureClass=refunded|charged hold=hold=K holdEnds=holdEnds=… reservation=reservation=…`; a terminal outcome logs
@@ -2233,7 +2243,7 @@ retargeting's own statement and with a job's own read of a published decision, o
   |---|---|---|
   | `verified` | gets a queued job, and every window of its published content takes its stored decision | it is embedded again with no annotation request for that content (but for the indexing budget, above). A head ahead of its publication then goes on with its pending content as it would without the change |
   | `nothingExpected` | gets a queued job that has no window of published content to take a decision for: it is not published under its owner's annotation identity; or its head does not continue what is published; or it is published under the destination's embedding space already; or its first window holds a message beyond its publication | pending work, as without the change (and a job that fails for the indexing budget fails so without the change too) |
-  | `unmatched` | gets a queued job, and a window of its published content takes no decision | the job fails `annotation-decision-unmatched` at that window, with no annotation request, and the session waits until its owner rebuilds ("The two job errors of a change" below); where the indexing budget fails it first, above, it fails `index-budget-exceeded` instead, and the session waits all the same |
+  | `unmatched` | gets a queued job, and a window of its published content takes no decision | the job fails `annotation-decision-unmatched` at that window, with no annotation request, and the session waits until its owner's mass retry, or a rebuild, has published it ("The two job errors of a change" below); where the indexing budget fails it first, above, it fails `index-budget-exceeded` instead, and the session waits all the same |
   | `unmatchedChain`, `unmatchedAbsent`, `unmatchedOwn`, `unmatchedReference` | the reason at the first such window: the lineage of the published generation is not whole, so that no version of it governs the window; the governing run holds nothing for the window; it holds a decision of its own that is not verified for the window's input; it holds a reference to another run's decision | what the worker's line `window decision unmatched` then says of the same window |
   | `unmatchedOwnKeyed` | of `unmatchedOwn`: the compared decision has a content key. A decision accepted under a profile id of model identity v1 has none, so a keyed one is of another cause. Expected 0 | |
   | `unmatchedOwnCandidate`, `unmatchedOwnCandidateUnfinished` | of `unmatchedOwn`, with candidates: every window of published content to the end takes a decision once a candidate may stand in the place of the decision's job's profile; and those for which a statement that ran or waited too long, or a failure, ended that second walk, so that the candidates' numbers are lower bounds unless this is 0 | nothing: a job tries no candidate, and the session is `unmatched` |
@@ -2620,7 +2630,7 @@ retargeting's own statement and with a job's own read of a published decision, o
     retried since a start or a rebuild last queued it. The session waits to be embedded again as it stands;
   - *waiting*: published under a profile of another embedding space, and not pending. A session that got a newer
     revision since it was published, and a session whose job its owner retried (**Retry indexing**, **Retry
-    failed**), is embedded again by the job of its head while that job is queued or running under the deployment's
+    failed**, the mass retry), is embedded again by the job of its head while that job is queued or running under the deployment's
     profile and its owner targets that profile: once the job has published, the session is embedded. No queued or
     running job of their head under the deployment's profile embeds the other waiting sessions, for example where
     the job of the head failed (with `annotation-decision-unmatched`, with a carried failure or with any other
@@ -2634,9 +2644,10 @@ retargeting's own statement and with a job's own read of a published decision, o
   above 0 is a retried one. `RetryJob` advances the count whatever the job's state was (the dashboard offers
   **Retry indexing** on a failed job only; the command-line client's `jobs retry` sends it for the job that it is
   given): it queues a queued or a running job again too, so an owner who retries the change's own unfinished job
-  makes that session a waiting one. **Retry failed** advances it for every failed job that it queues. A start that
-  retargets and an owner's rebuild write the count 0 on a row that they write again, and nothing else writes it: an
-  attempt that fails and is queued again by the server, a deferral, a hold and a reclaimed lease are no retries.
+  makes that session a waiting one. **Retry failed** advances it for every failed job that it queues. A mass retry
+  advances it for every job that it queues, renewed and re-queued alike. A start that retargets and an owner's
+  rebuild write the count 0 on a row that they write again, and nothing else writes it: an attempt that fails and is
+  queued again by the server, a deferral, a hold and a reclaimed lease are no retries.
 
   While one of them is pending, that reader's semantic and hybrid search (the dashboard's search, the MCP tool
   `search_sessions`, the command-line client's `search`) and its archive search with a text operand in the Semantic
@@ -2720,7 +2731,8 @@ retargeting's own statement and with a job's own read of a published decision, o
   notice of the change goes when no session of the archive is pending, which can be before the read below shows
   the end: the jobs of sessions that got a newer revision, the jobs that an owner retried and the jobs of sessions
   that were never published are unfinished jobs of the profile and are of no pending session. A retry does not
-  bring the notice back. An owner's rebuild does, while its jobs are queued or running, for that owner's sessions
+  bring the notice back, and neither does a mass retry: every job that it queues counts as retried. An owner's
+  rebuild does, while its jobs are queued or running, for that owner's sessions
   that are published at their head under another embedding space. So the notice's going is not the end of a
   change, and nothing else says that a change has ended: an operator reads that in the database, with the
   `profile` of the start's line `embedding space last changed`:
@@ -2791,8 +2803,14 @@ retargeting's own statement and with a job's own read of a published decision, o
   switch's is refused `unavailable` ("incompatible embedding space for profile switch") while the owner's target is
   of another embedding space than the profile of the process that is asked, and `conflict` ("profile switch selection
   changed or already current") where the two are of one space again, as after a return to the earlier model. A
+  mass retry that was previewed before the start is refused too: `conflict` ("mass retry selection changed; preview
+  again") by a process of the new profile, where the refusal is then the stored answer of that request, and
+  `unavailable` ("retained target profile is not executable by this deployment") by a process that still runs the
+  earlier profile, where nothing is stored. A
   rebuild that the start interrupts reports the members that it had not completed as superseded, and is asked for
-  again.
+  again. A mass retry that the start interrupts reports the renewed jobs that had not published as superseded
+  likewise; where the job that the start gives such a session under the new profile fails
+  `annotation-decision-unmatched` again, the mass retry is asked for again.
 - **How long.** Not known: no change was measured (precondition 6), and a change's duration on a deployment is not
   known until one is. A reader who can read most of the archive is refused for about as long as the change takes.
   What bounds it: the embedding server's rate (one request for each `indexing.embeddingBatchSize` pieces of a
@@ -2850,24 +2868,36 @@ retargeting's own statement and with a job's own read of a published decision, o
     unless the lookup finds a verified decision.
   - *What its owner can do.* **Retry indexing** and **Retry failed** queue the job again with its run: it takes
     the windows it had taken, fails at the same window with the same code, and asks no annotation model; its
-    session stays a waiting one meanwhile, and no reader is refused for the retry. **Rebuild
-    archive index** lets the annotation model decide again, for the owner's whole archive: it annotates and embeds
-    every window of every session of the owner, and retires the earlier generations of the sessions it replaces,
-    whose exact pins then answer `indexed-view-retired`. No operation rebuilds one session.
+    session stays a waiting one meanwhile, and no reader is refused for the retry. **Mass retry of failed
+    indexing jobs** lets the annotation model decide again for exactly the sessions whose job failed with this code
+    ("The mass retry" below): each gets another run that annotates and embeds every window of its session, and the
+    session's first publication under the unchanged target retires its earlier generations, whose exact pins then
+    answer `indexed-view-retired`. **Rebuild
+    archive index** lets the annotation model decide again for the owner's whole archive: it annotates and embeds
+    every window of every session of the owner, and retires the earlier generations of the sessions it replaces
+    in the same way. No operation takes one session alone: the mass retry takes every failed job of its owner.
   - *Which sessions.* One class is known before any change is run, from the code and the documents of its time, and
     was counted on no database (the model-change specification, section 4.9): a session whose published decisions
     were accepted while its job had a profile id of model identity v1, before the legacy retirement of November
     2026. The hash stored with such a decision holds the v1 profile id, which no stored row names any more. How
     many sessions of an archive these are is what precondition 1 counts: `unmatchedOwn`, and of it
     `unmatchedOwnCandidate` when the v1 profile id is given to the count ("The count before a change" above).
+  - *What keeps a stored decision verifiable.* A row of the registry of profiles (`ch_index_profiles`, with the row
+    of its embedding space) and the profile id of a job (`ch_jobs.profile`) are never removed or rewritten while a
+    stored decision's hash holds that profile id: not by an operator's statement, not by a later change of how a
+    profile id is formed, and not once the profile has no owner and no published session left, as an earlier
+    profile has after its sessions were embedded again or retried.
 - **A carried failure** is no error of its own: a job that had failed at a head ahead of its session's publication,
   or of a session never published, is written under the new profile with the error, the failure stage and the
-  attempts it had. Nothing runs until its owner retries it (**Retry indexing**, **Retry failed**). What the
+  attempts it had. Nothing runs until its owner retries it (**Retry indexing**, **Retry failed**, or the mass
+  retry, which queues it as **Retry failed** does unless the carried error is `annotation-decision-unmatched`).
+  What the
   retried job asks of the annotation model depends on the publication of its session under the job's annotation
   identity. Published so under another embedding space, as after a change: only a window that is not wholly of
   published content, and of those only where it finds no decision that a run had accepted ("The job of a session"
   above); a window of published content whose decision does not verify fails `annotation-decision-unmatched`, as
-  above. Published so under the job's own embedding space, as after a return to the earlier model, or not published
+  above, and the next mass retry then renews the job: such a session can take two mass retries. Published so under
+  the job's own embedding space, as after a return to the earlier model, or not published
   so at all: the published decisions do not bind the job, and it asks the annotation model for every window that it
   indexes and for which it finds no accepted decision, a window of published content included. How many windows a
   retry asks, nothing of this release tells before it. A session of this kind that is published under another
@@ -2875,8 +2905,88 @@ retargeting's own statement and with a job's own read of a published decision, o
   retried job is queued or running.
 - **A failure that fails many jobs** (the embedding server refusing during the change until the attempts are spent)
   leaves their sessions waiting and their readers not refused. The jobs' states in **Activity** show it, and each
-  owner's **Retry failed** queues them again. The sessions stay waiting while the retried jobs are queued and
+  owner's **Retry failed**, or its mass retry, queues them again. The sessions stay waiting while the retried
+  jobs are queued and
   running, so the retry refuses no reader; each session is found by meaning again once its job has published.
+- **The mass retry** (**Mass retry of failed indexing jobs**, Activity → Maintenance; `PreviewMassRetry` and
+  `ApplyMassRetry`, `CONTRACT.md`) is an owner's action on its own failed jobs, in a browser session: no token and
+  no administrator starts it for another account. It selects what **Retry failed** selects, the owner's failed jobs
+  of its sessions' heads under its target profile, and queues every one of them in one transaction, as bulk work
+  that waits from the apply's time, with its count of retries advanced. So it makes no session pending and refuses
+  no reader: a session that is published under another embedding space stays a waiting one, found by its words
+  alone, until its job has published, as after any retry ("What a reader is answered" above). It moves no owner's
+  target and ends no job.
+  - *The two treatments.* A job that failed with any other code than `annotation-decision-unmatched` is *re-queued*
+    exactly as **Retry failed** queues it: it keeps its run, its error and its failure stage, and takes what the
+    run had accepted. A job that failed `annotation-decision-unmatched` is *renewed*: it gets another run and no
+    error, and is a member of a cohort under the request's id (on the PostgreSQL storage `ch_reindex_requests` and
+    `ch_reindex_members`, the rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A
+    member's run takes no work of another run and nothing of the publication: the annotation model is asked for
+    every window of the session, every piece is embedded again, and a whole generation is published. Where this
+    text says of an owner's rebuild what its members do (no other run's work, a root, the retirement of the earlier
+    generations), the same is true of a renewed job. On the PostgreSQL storage the embedding parts of the run that
+    had failed go as those of any ended run
+    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)). The MongoDB storage, which no
+    configuration selects, has no such removal: neither its worker's retirement nor its maintenance's retirement
+    removes the embedding parts of an ended run while its source stands. The purge of a source removes them with
+    it.
+  - *What ends.* Nothing of a published generation changes at the apply, while a job waits or runs, or when it
+    fails. The first publication of a renewed session under the unchanged target profile and epoch, at the member's
+    revision or a later one, retires every other generation of that session, once, and their exact pins then
+    answer `indexed-view-retired`. Usually the member's own job publishes it. Where the session gets a new revision
+    first, the member counts as superseded, unless its job is still running under a lease that has not ended: such a
+    member stays pending and may still complete. Where the new revision's job publishes, its publication retires the
+    earlier generations all the same. It can where the session's content was replaced. After an append it depends
+    on the window that did not verify ("The session meanwhile" above). For as long as that window holds published
+    content alone, the new revision's job fails at it as before, and the next mass retry renews that job. Where
+    the append adds a message to that very window (the last one of the published revision), the window is no
+    longer of published content: no decision of the published generation is expected for it, the annotation model
+    is asked for it unless the lookup finds a verified decision, and the new revision's job can publish. After a
+    start that retargets the owner, or an owner's rebuild, a mass retry's member retires nothing any more.
+  - *What it costs.* A renewed session costs at least one annotation request for each window that its job indexes
+    (a rejected answer is asked again, within the five rejections of a window), and the embedding of every piece.
+    The confirmation shows the windows that the failed jobs had recorded; a job without a recorded count (a carried
+    failure) is counted apart, and the number is then a known part. A session of more than 100 windows runs on the
+    large-job lane, one at a time ("The job of a session" above). On the team's production on 2026-12-09 the
+    selection was 1,348 sessions to renew, of 6,919 windows, one of them above 100 windows, and 49 jobs to
+    re-queue. At about 35 s a window while the annotation provider answers, as read there, that is about 67 hours
+    on one lane, and about ten hours at the least under the claim order `waiting` with that deployment's lanes (one
+    that takes bulk work first, and six that take it when no fresh work waits). Neither figure is measured on a
+    mass retry. The time depends on the lanes and the claim order, on the fresh work that arrives meanwhile, on the
+    large-job lane, on rejected answers and on the provider's back-off.
+  - *Failing again, and repeating.* A renewed job cannot fail `annotation-decision-unmatched`. One that fails with
+    another code stays the member that it is: a later mass retry, **Retry failed** and **Retry indexing** queue
+    it with its run, and it resumes from the windows that the run accepted. A re-queued job whose window of
+    published content does not verify fails `annotation-decision-unmatched` on that pass, and the next mass retry
+    renews it. A confirmed request is applied once: sent again under its id it is answered what was stored, and a
+    plan that is no longer the selection is refused `conflict` ("mass retry selection changed; preview again"),
+    which is then the stored answer of that request.
+  - *How far it is.* The dashboard shows a request's status on the page that applied it, until that page is
+    reloaded or left or its connection is made again (`GetReindexStatus` under the request's id: the renewed
+    sessions as complete, superseded, failed and pending). A mass retry that renewed none has no cohort: its status
+    is `not-found`, and the page tracks and asks nothing for it; where the page still shows an earlier mass retry's
+    status, that stays, under its own request id, and is read on while it has pending sessions. The re-queued jobs
+    have no status of the request:
+    they are jobs in **Activity**. In the database of the PostgreSQL storage, which is the one a deployment runs
+    on, a request with renewed jobs is the row of `ch_reindex_requests` under its owner and its id (two owners can
+    use one id), its members are the rows of `ch_reindex_members`, and the receipt of the mass retry itself is the
+    row of `ch_mutations` under the same owner and id. (The MongoDB storage, which no configuration selects, keeps
+    the same in documents: the request in `ch_rebuilds`, its members in `ch_rebuild_members`, where a member that
+    its own job has published has `completed` true, and the receipt in `ch_mutations`.) On PostgreSQL, the members
+    that their own job has published, and all members:
+
+    ```sql
+    SELECT count(*) FILTER (WHERE completed_generation IS NOT NULL),count(*)
+    FROM ch_reindex_members WHERE owner='<owner>' AND request_id='<request id>';
+    ```
+  - *Beside a start.* A start beside an apply is what a start beside **Retry failed** is, whose statements and
+    order these are ("A start beside a serving stand-by, after the first application" under
+    [Browser sessions on the shared account tables](#browser-sessions-on-the-shared-account-tables-migration-034)):
+    one of the two waits for the other, or each holds what the other waits for and PostgreSQL ends one of them.
+    The request is then answered `503` or `500` `unavailable` and can be sent again, or the start fails, leaves
+    nothing and is started again. Of an apply that was ended nothing exists: no job is written, there is no
+    request row, no member row and no receipt (`Receipt` under its id answers `not-found`), and the same request
+    under the same id is applied when it is sent again, while its plan is still the selection.
 
 #### A declared identity
 

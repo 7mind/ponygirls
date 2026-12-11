@@ -721,13 +721,14 @@ const RETRY_COUNTS = { eligibleCurrentFailed: '1', supersededRevisionFailed: '0'
 const APPLIED_RESULTS: readonly { operation: string; branch: string; result: import('../src/json.js').JsonObject }[] = [
   { operation: 'ApplyRetryFailed', branch: 'RetryFailed', result: { requestId: ACK_REQUEST, targetProfile: 'selected-profile', retried: '1', counts: RETRY_COUNTS } },
   { operation: 'ApplyOwnerReindex', branch: 'OwnerReindexed', result: { requestId: ACK_REQUEST, targetProfile: 'selected-profile', heads: '1', queued: '1', alreadyCurrent: '0', invalidatedClaims: '0' } },
+  { operation: 'ApplyMassRetry', branch: 'MassRetried', result: { requestId: ACK_REQUEST, targetProfile: 'selected-profile', counts: { requeued: '0', renewed: '1', renewedWindows: '3', renewedWithoutWindowCount: '0', retry: RETRY_COUNTS } } },
 ];
 for (const example of APPLIED_RESULTS) for (const field of ['valid', 'requestId', 'targetProfile']) test(`${example.operation} acknowledgement ${field} matches the admitted intent`, async () => {
   const value = field === 'valid' ? example.result : { ...example.result, [field]: field === 'requestId' ? ACK_OTHER : 'other-profile' };
   const result = await acknowledgement({ [example.operation]: { targetProfile: 'selected-profile', selectionHash: 'a'.repeat(64), confirm: true } }, { [example.branch]: { result: value } }, { requestId: ACK_REQUEST, secret: false });
   assert.equal(result.code, field === 'valid' ? 0 : 7, result.stderr); assert.equal(result.effects, 1); assert.equal(result.requests, 1); if (field !== 'valid') { assert.equal(result.stdout, ''); assert.match(result.stderr, new RegExp(`chronicle receipt ${ACK_REQUEST}`)); }
 });
-for (const name of ['CreateGroup', 'ApplyRetryFailed', 'ApplyOwnerReindex', 'MintToken']) test(`wrong result family after ${name} dispatch is uncertain`, async () => {
+for (const name of ['CreateGroup', 'ApplyRetryFailed', 'ApplyOwnerReindex', 'ApplyMassRetry', 'MintToken']) test(`wrong result family after ${name} dispatch is uncertain`, async () => {
   const input = name === 'CreateGroup' ? { name: 'owned-ack-fixture' } : name === 'MintToken' ? { name: 'owned-token', scopes: ['Read'] } : { targetProfile: 'selected-profile', selectionHash: 'a'.repeat(64), confirm: true };
   const result = await acknowledgement({ [name]: input }, { Whoami: { user: { id: 'alice', login: 'alice', scopes: ['Read'] } } }, { requestId: ACK_REQUEST, secret: name === 'MintToken' });
   assert.equal(result.code, 7, result.stderr); assert.equal(result.stdout, ''); assert.match(result.stderr, new RegExp(`chronicle receipt ${ACK_REQUEST}`)); assert.equal(result.effects, 1); assert.equal(result.requests, 1); assert.equal(result.secretSaved, false);
@@ -742,6 +743,7 @@ const STORED_RECEIPTS: readonly { branch: string; payload: import('../src/json.j
   { branch: 'RetryFailed', payload: { result: APPLIED_RESULTS[0]!.result } },
   { branch: 'OwnerReindexed', payload: { result: APPLIED_RESULTS[1]!.result } },
   { branch: 'Token', payload: { result: { token: { id: ID, name: 'previous-token', scopes: ['Read'], createdAt: '2026-11-16T00:00:00Z', revoked: false }, secret: null } } },
+  { branch: 'MassRetried', payload: { result: APPLIED_RESULTS[2]!.result } },
 ];
 for (const stored of STORED_RECEIPTS) test(`Receipt lookup accepts original ${stored.branch} identity distinct from its lookup envelope`, async () => {
   const result = await acknowledgement({ Receipt: { mutationId: ACK_REQUEST } }, { [stored.branch]: stored.payload }, { requestId: ACK_OTHER, secret: false });

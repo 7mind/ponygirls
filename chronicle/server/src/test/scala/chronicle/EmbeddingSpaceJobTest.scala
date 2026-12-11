@@ -31,9 +31,14 @@ object EmbeddingSpaceJobCases extends munit.Assertions {
     private val claims=new java.util.concurrent.ConcurrentHashMap[UUID,Claim]()
     val vectors=new Vectors
     val log=new WorkerLog
+    /** The first messages of the windows for which every answer of the lane's annotation model is one that the
+      * worker rejects (`model-output/truncated`), while a case names them: none unless it does. */
+    @volatile var rejected: Set[String] = Set.empty
     private val recording=new ScriptedAnnotator {
-      def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
-        IO(asked.add(window.fragments.head.messageId)) *> annotator.annotate(owner,window,previous)
+      def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = {
+        val first=window.fragments.head.messageId
+        IO(asked.add(first)) *> (if(rejected(first)) IO.raiseError(DomainError("model-output/truncated","a synthetic truncated answer")) else annotator.annotate(owner,window,previous))
+      }
     }
     private val archive=new ForwardingArchive(s.archive) {
       override def windowDecision(c: Claim,key: CheckpointKey,published: Boolean): WindowDecision = { claims.put(c.jobId,c); said.add((c.jobId,key.window,published)); super.windowDecision(c,key,published) }
@@ -629,6 +634,304 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(new Lane(back,"asked").once(),(Nil,4),"no annotation request, and the 4 embedding parts of the 64 pieces")
     assertEquals((back.job(republished.jobId).state,List(ofA,ofB).map(back.vectorWidths)),(JobState.Complete,List(Set(3),Set(3))))
     asked(back,"a",three,Set(ofA),Set.empty,Set.empty,"embedded again under the earlier space"); asked(back,"c",three,Set(ofA,ofB),Set.empty,Set.empty,"embedded again under the earlier space")
+  }}
+
+  // ---- The owner's mass retry (OwnerUnit.massRetry), by what a worker then does ----
+  // A selected job whose recorded failure is annotation-decision-unmatched is renewed: another run, a member of the
+  // request's cohort, for which the annotation model decides every window again. Every other selected job is queued
+  // as Retry failed queues it, and the rule of reuse or fail holds for it as it held. Each case reads the session
+  // that the mass retry was built for (MassRetryCases.relabelled), whose decisions verify up to one window.
+  import MassRetryCases.{answered,compared,noCohort,refused,relabelled,status}
+  import EmbeddingSpaceSearchCases.near
+  private val exhausted=AnnotationAttempts.exhaustedCode
+  /** The windows of a session of `count` full windows, by the first message of each. */
+  private def firsts(count: Int): List[String] = List.tabulate(count)(index => s"s${64*index}")
+
+  test("K1, MR.R5, MR.R13: a session of three windows whose job of the current target took two published decisions, embedded their pieces and failed at the third window, annotation-decision-unmatched, is renewed by a mass retry: its job has another run and is a member of the request's cohort; that run sends one annotation request for every window and one embedding request for every part of every piece, takes nothing of the failed run or of the publication, and publishes a root; the request's status counts it complete, a search by meaning finds the session, and the pin of the earlier generation answers indexed-view-retired; a later run of the same job, which is no member's, sends no annotation request") { store { s =>
+    val made=relabelled(s,"a",3,2,near,0)
+    val changed=s.under(space(s.config,"space-2"))
+    val embedding=job(changed,made.session)
+    val lane=new Lane(changed,"asked")
+    // The failed run under the current target: the first two windows from the publication, their 8 embedding parts,
+    // and the third window unmatched.
+    assertEquals(lane.once(),(Nil,8))
+    failedUnmatched(changed,lane,embedding,2,3,compared(made.generation),"the failed run")
+    val failedRun=changed.run(embedding)
+    assertEquals((changed.references(embedding),changed.acceptedParts(embedding,IndexingStage.Embedding)),(Map((decision,0,0)->(made.job,0,0),(decision,1,0)->(made.job,1,0)),8),"what the failed run accepted")
+    answered(changed,"a",Set.empty,Set(made.session),"before the mass retry")
+    val applied=changed.massRetry("a")
+    assertEquals((applied.targetProfile,applied.counts),(changed.config.profile,MassRetryCounts(0L,1L,3L,0L,RetryFailedCounts(1L,0L,0L,0L,0L,0L,0L))))
+    assertEquals(changed.job(embedding),JobRecord(JobState.Queued,0,None,None,0,None),"the renewed job has no recorded failure")
+    assert(changed.run(embedding)!=failedRun,"the renewed job has another run")
+    assertEquals(changed.reindex.status("a",applied.requestId),status(applied.requestId,changed.config.profile,1,0,0,0,1))
+    answered(changed,"a",Set.empty,Set(made.session),"renewed, its job queued")
+    // The renewed run.
+    assertEquals(lane.once(),(firsts(3),12),"a request for every window, and every piece embedded anew: the 12 parts of the 192 pieces")
+    assertEquals(changed.job(embedding),JobRecord(JobState.Complete,1,None,None,0,None))
+    assertEquals((changed.references(embedding),lane.published(embedding),root(lane,embedding,3),lane.lines(embedding).count(_.startsWith("window decision unmatched")),changed.evidence(embedding).reservations),
+      (none,List(0->false,1->false,2->false),true,1,3),"no window was expected, nothing of another run was taken, and three annotation attempts were reserved")
+    assertEquals(summaries(changed,"a",made.session),firsts(3).map(first => s"asked $first"))
+    assertEquals(changed.reindex.status("a",applied.requestId),status(applied.requestId,changed.config.profile,1,1,0,0,0))
+    answered(changed,"a",Set(made.session),Set.empty,"published by the renewed run")
+    assertEquals(refused(changed.chunks("a",made.session,made.view)),Some("indexed-view-retired"),"the pin of the earlier generation")
+    // A run that a retry of the Complete job begins is no member of the cohort: it takes the renewed run's decisions.
+    changed.retry(embedding)
+    assertEquals((lane.once()._1,changed.job(embedding).state,changed.reindex.status("a",applied.requestId)),(Nil,JobState.Complete,status(applied.requestId,changed.config.profile,1,1,0,0,0)))
+  }}
+
+  test("K2, MR.R6: Retry indexing job and Retry failed leave the rule as it was, also after a mass retry renewed another session of the same owner: the retried job keeps its run, fails again at the same window with annotation-decision-unmatched and sends no request, while the renewed session is annotated again and published") { store { s =>
+    val (kept,taken)=(relabelled(s,"a",3,2,near,0),relabelled(s,"a",3,2,near,0))
+    val changed=s.under(space(s.config,"space-2"))
+    val (plainly,renewed)=(job(changed,kept.session),job(changed,taken.session))
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.drained(),(Nil,16))
+    failedUnmatched(changed,lane,plainly,2,3,compared(kept.generation),"the one, at first"); failedUnmatched(changed,lane,renewed,2,3,compared(taken.generation),"the other, at first")
+    val run=changed.run(plainly)
+    def again(clue: String,lines: Int): Unit =
+      assertEquals((changed.job(plainly),changed.run(plainly),changed.evidence(plainly).reservations,lane.lines(plainly).filter(_.startsWith("window decision unmatched")).map(_.contains(" windowOrdinal=2 ")),published(changed,kept.session)),
+        (JobRecord(JobState.Failed,1,Some(unmatchedCode),Some(IndexingStage.Annotation),0,None),run,0,List.fill(lines)(true),kept.generation),clue)
+    // Retry indexing job of the one; then the mass retry, whose selection is the other alone.
+    changed.retry(plainly)
+    val applied=changed.massRetry("a")
+    assertEquals(applied.counts,MassRetryCounts(0L,1L,3L,0L,RetryFailedCounts(1L,0L,0L,0L,1L,0L,0L)))
+    assertEquals(lane.drained(),(firsts(3),12),"requests for the windows of the renewed session alone, and its embedding parts")
+    again("Retry indexing job",2)
+    assertEquals((changed.job(renewed).state,summaries(changed,"a",taken.session)),(JobState.Complete,firsts(3).map(first => s"asked $first")))
+    // Retry failed.
+    assertEquals(changed.retryFailed("a"),1L)
+    assertEquals(lane.once(),(Nil,0))
+    again("Retry failed",3)
+  }}
+
+  test("K3, MR.R6, MR.R16: after a mass retry renewed a session and before its job is claimed, a start under a third embedding space ends that job; the request's status counts its member superseded; the session's job under the third profile is no member: it takes the published decisions that verify, fails at the same window with annotation-decision-unmatched and sends no request") { store { s =>
+    val first=s.config; val second=space(first,"space-2"); val third=space(first,"space-3")
+    val made=relabelled(s,"a",3,2,near,0)
+    val middle=s.under(second)
+    val renewed=job(middle,made.session)
+    assertEquals(new Lane(middle,"asked").once(),(Nil,8))
+    val applied=middle.massRetry("a")
+    assertEquals((applied.counts.renewed,middle.reindex.status("a",applied.requestId)),(1L,status(applied.requestId,second.profile,1,0,0,0,1)))
+    val last=s.under(third)
+    assertEquals((last.job(renewed).state,last.reindex.status("a",applied.requestId)),(JobState.Failed,status(applied.requestId,second.profile,1,0,1,0,0)),"the member that the start ended is superseded")
+    val embedding=job(last,made.session)
+    val lane=new Lane(last,"asked")
+    assertEquals(lane.once(),(Nil,8),"no annotation request")
+    failedUnmatched(last,lane,embedding,2,3,compared(made.generation),"the job of the third profile")
+    assertEquals((last.evidence(embedding).reservations,last.references(embedding),last.reindex.status("a",applied.requestId)),
+      (0,Map((decision,0,0)->(made.job,0,0),(decision,1,0)->(made.job,1,0)),status(applied.requestId,second.profile,1,0,1,0,0)))
+  }}
+
+  test("K4, MR.R6, MR.R16: after a mass retry renewed a session, an append in the same content epoch gives the session a new head: the member of the earlier revision is superseded, and the head's job is no member: the published windows that verify are taken, the published window that does not fails the job with annotation-decision-unmatched as before, and no request is sent") { store { s =>
+    val made=relabelled(s,"a",3,2,near,0)
+    val changed=s.under(space(s.config,"space-2"))
+    val renewed=job(changed,made.session)
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(Nil,8))
+    val applied=changed.massRetry("a")
+    assertEquals(applied.counts.renewed,1L)
+    // Ten messages more: the three published windows are as they were, and a fourth follows them.
+    val head=appended(changed,"a",made.session,messages(0,202),1)
+    assertEquals((changed.job(renewed).state,changed.reindex.status("a",applied.requestId)),(JobState.Failed,status(applied.requestId,changed.config.profile,1,0,1,0,0)),"the member of the earlier revision is superseded")
+    assertEquals(lane.once(),(Nil,8),"no annotation request")
+    failedUnmatched(changed,lane,head.jobId,2,4,compared(made.generation),"the job of the new head")
+    assertEquals((changed.evidence(head.jobId).reservations,published(changed,made.session)),(0,made.generation))
+  }}
+
+  test("K5: a published session whose every decision verifies and whose job of the current target failed model-http is queued by a mass retry as Retry failed queues it: the job keeps its run and is no member of a cohort, takes every published decision, sends no annotation request, and publishes what was published") { store { s =>
+    val earlier=new Lane(s,"goal")
+    val first=s.archive.ingest("a",request(messages(0,128)))
+    assertEquals(earlier.once(),(List("s0","s64"),8))
+    val before=read(s,"a",first.sessionId)
+    val changed=s.under(space(s.config,"space-2"))
+    val embedding=job(changed,first.sessionId)
+    EmbeddingSpaceCases.failed(changed,"a",embedding,"model-http")
+    val run=changed.run(embedding)
+    val applied=changed.massRetry("a")
+    assertEquals(applied.counts,MassRetryCounts(1L,0L,0L,0L,RetryFailedCounts(1L,0L,0L,0L,0L,0L,0L)))
+    assertEquals((changed.job(embedding),changed.run(embedding),refused(changed.reindex.status("a",applied.requestId))),
+      (JobRecord(JobState.Queued,0,Some("model-http"),Some(IndexingStage.Annotation),0,None),run,noCohort.map(_.code)),"the job keeps its run and its recorded failure, and no cohort began")
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(Nil,8),"no annotation request, and the 8 embedding parts of the 128 pieces")
+    assertEquals((changed.job(embedding).state,changed.evidence(embedding).reservations,lane.published(embedding)),(JobState.Complete,0,List(0->true,1->true)))
+    assertEquals(changed.references(embedding),Map((decision,0,0)->(first.jobId,0,0),(decision,1,0)->(first.jobId,1,0)))
+    assertEquals(read(changed,"a",first.sessionId),before,"the passages, summaries and tags of what was published stay")
+  }}
+
+  test("K6: a failure that the start carried, of a session that was never published, is queued by a mass retry as Retry failed queues it: the job keeps its run, takes what the failed run had accepted and sends requests only for the windows that no run decided") { store { s =>
+    val receipt=s.archive.ingest("a",request(messages(0,138)))
+    s.plant(receipt.jobId)(_.copy(attempts=Jobs.attemptLimit-1))
+    val failing=claim(s,"a",lease)
+    val windows=inputs(messages(0,138),"goal")
+    s.archive.checkpoint(failing,annotation(failing,0,windows(0)._2),decisionOf(windows(0)._1,"goal"))
+    s.archive.checkpoint(failing,plain(failing,1,windows(1)._2),decisionOf(windows(1)._1,"goal"))
+    s.archive.fail(failing,"model-timeout",IndexingStage.Annotation)
+    val changed=s.under(space(s.config,"space-2"))
+    val carried=job(changed,receipt.sessionId)
+    val run=changed.run(carried)
+    assertEquals(changed.job(carried),JobRecord(JobState.Failed,Jobs.attemptLimit,Some("model-timeout"),Some(IndexingStage.Annotation),0,None))
+    val applied=changed.massRetry("a")
+    assertEquals(applied.counts,MassRetryCounts(1L,0L,0L,0L,RetryFailedCounts(1L,0L,1L,0L,0L,0L,0L)),"the carried failure is re-queued; the failed job of the earlier profile is no job of the target")
+    assertEquals((changed.run(carried),refused(changed.reindex.status("a",applied.requestId))),(run,noCohort.map(_.code)))
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(List("s128"),9))
+    assertEquals((changed.job(carried).state,lane.published(carried)),(JobState.Complete,List(0->false,1->false,2->false)))
+    assertEquals(changed.references(carried),Map((decision,0,0)->(receipt.jobId,0,0),(decision,1,0)->(receipt.jobId,1,0)))
+    assertEquals(summaries(changed,"a",receipt.sessionId),List("goal s0","goal s64","asked s128"))
+  }}
+
+  test("K7: a failure that the start carried, of a session that is published below its head and whose published window does not verify, takes two mass retries: the first queues it as Retry failed does, and its job fails at that window with annotation-decision-unmatched and no request; the second renews it, the annotation model decides every window, and the head is published") { store { s =>
+    val made=relabelled(s,"a",2,0,near,0)
+    // The head moves by ten messages, and its job fails for good before the change.
+    val head=appended(s,"a",made.session,messages(0,138),1)
+    EmbeddingSpaceCases.failed(s,"a",head.jobId,"model-http")
+    val changed=s.under(space(s.config,"space-2"))
+    val carried=job(changed,made.session)
+    assertEquals(changed.job(carried),JobRecord(JobState.Failed,Jobs.attemptLimit,Some("model-http"),Some(IndexingStage.Annotation),0,None))
+    val populations=RetryFailedCounts(1L,0L,1L,0L,0L,0L,0L)
+    val once=changed.massRetry("a")
+    assertEquals((once.counts,refused(changed.reindex.status("a",once.requestId))),(MassRetryCounts(1L,0L,0L,0L,populations),noCohort.map(_.code)))
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(Nil,0),"the first window is of published content, and its published decision does not verify")
+    failedUnmatched(changed,lane,carried,0,3,compared(made.generation),"after the first mass retry")
+    val run=changed.run(carried)
+    val twice=changed.massRetry("a")
+    assertEquals(twice.counts,MassRetryCounts(0L,1L,3L,0L,populations),"the failed attempt recorded the job's three windows")
+    assert(changed.run(carried)!=run)
+    assertEquals(lane.once(),(firsts(3),9),"a request for every window, and the 9 embedding parts of the 138 pieces")
+    assertEquals((changed.job(carried).state,root(lane,carried,3),summaries(changed,"a",made.session),changed.reindex.status("a",twice.requestId)),
+      (JobState.Complete,true,firsts(3).map(first => s"asked $first"),status(twice.requestId,changed.config.profile,1,1,0,0,0)))
+    assertEquals(refused(changed.chunks("a",made.session,made.view)),Some("indexed-view-retired"))
+  }}
+
+  test("K8, MR.R7, MR.R13, MR.R22: a member whose run fails at its second window, annotation-attempts-exhausted, leaves the published generation, its search rows and its pin as they were, and the request's status counts it failed; each of a later mass retry, Retry failed and Retry indexing job then queues the job with the same run and adds no member: the run takes its own accepted window with its embedding parts and sends requests from the failed window on; before, between and after them the session waits, its reader is refused nothing, and no search by meaning finds it; once the run publishes, the member is complete") { store { s =>
+    val made=relabelled(s,"a",3,2,near,0)
+    val changed=s.under(space(s.config,"space-2"))
+    val embedding=job(changed,made.session)
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(Nil,8))
+    val applied=changed.massRetry("a")
+    val run=changed.run(embedding)
+    val rows=changed.searchRows
+    def unchanged(clue: String): Unit = {
+      assertEquals((changed.archive.session("a",made.session).view,changed.chunks("a",made.session,made.view).total,changed.searchRows,changed.retirements,changed.run(embedding)),(made.view,192,rows,0,run),clue)
+      answered(changed,"a",Set.empty,Set(made.session),clue)
+    }
+    def member(failed: Long,pending: Long): ReindexStatusResult = status(applied.requestId,changed.config.profile,1,0,0,failed,pending)
+    unchanged("renewed, its job queued")
+    // The member's run accepts its first window and fails at its second: every answer for that window is rejected.
+    lane.rejected=Set("s64")
+    val refusedFive=List.fill(AnnotationAttempts.rejectionLimit)("s64")
+    assertEquals(lane.once(),("s0"::refusedFive,4),"the first window decided and embedded, then five rejected answers for the second")
+    def failedAgain(clue: String): Unit = {
+      val record=changed.job(embedding)
+      assertEquals((record.state,record.error,record.stage,changed.reindex.status("a",applied.requestId)),(JobState.Failed,Some(exhausted),Some(IndexingStage.Annotation),member(1,0)),clue)
+      unchanged(clue)
+    }
+    failedAgain("the member failed")
+    // A later mass retry: the job's failure is of another code now, so it is queued as Retry failed queues it.
+    val later=changed.massRetry("a")
+    assertEquals((later.counts.requeued,later.counts.renewed,refused(changed.reindex.status("a",later.requestId)),changed.reindex.status("a",applied.requestId)),(1L,0L,noCohort.map(_.code),member(0,1)),"no member is added, and the member counts pending again")
+    unchanged("queued by a later mass retry")
+    assertEquals(lane.once(),(refusedFive,0),"requests for the second window alone: the first is the run's own accepted work, its decision and its embedding parts")
+    failedAgain("failed again after the later mass retry")
+    // Retry failed.
+    assertEquals(changed.retryFailed("a"),1L)
+    assertEquals(changed.reindex.status("a",applied.requestId),member(0,1))
+    unchanged("queued by Retry failed")
+    assertEquals(lane.once(),(refusedFive,0))
+    failedAgain("failed again after Retry failed")
+    // Retry indexing job, and this time the annotation model's answers are accepted.
+    changed.retry(embedding)
+    unchanged("queued by Retry indexing job")
+    lane.rejected=Set.empty
+    assertEquals(lane.once(),(List("s64","s128"),8),"requests from the failed window on, and the embedding parts of those two windows")
+    assertEquals((changed.job(embedding).state,changed.run(embedding),root(lane,embedding,3),summaries(changed,"a",made.session),changed.reindex.status("a",applied.requestId)),
+      (JobState.Complete,run,true,firsts(3).map(first => s"asked $first"),status(applied.requestId,changed.config.profile,1,1,0,0,0)))
+    answered(changed,"a",Set(made.session),Set.empty,"published by the member's run")
+    assertEquals(refused(changed.chunks("a",made.session,made.view)),Some("indexed-view-retired"))
+  }}
+
+  /** A revision that replaces the content of a session of [[MassRetryCases.relabelled]] and is of another content
+    * epoch: its first window is the session's first window, message for message, and its second is of 64 other
+    * messages (`r64` and on). */
+  private def replacement: List[Message] = messages(0,64)++(64 until 128).map(position => message(s"r$position",position,s"another message $position about topic ${position%7}"))
+  /** Another session of owner `a`, which a worker published under the profile of the process of `s`, with the exact
+    * view of that generation: a session that no case renews. */
+  private def aside(s: ContractStore): (UUID,ContentView) = {
+    val receipt=s.archive.ingest("a",request(messages(0,64)))
+    assertEquals(new Lane(s,"goal").once(),(List("s0"),4))
+    (receipt.sessionId,s.archive.session("a",receipt.sessionId).view)
+  }
+  /** Whether the exact view reads: its chunks, or the refusal's code. */
+  private def pin(s: ContractStore,session: UUID,view: ContentView): Either[String,Boolean] = refused(s.chunks("a",session,view)).toLeft(true)
+
+  for((name,failing) <- List("K11, the member still queued" -> false,"K12, the member failed" -> true))
+  test(s"$name, MR.R7 (A3.1, A4.1, A4.7), and K13's first part: after a mass retry renewed a session that has two earlier generations, the session's content is replaced by a revision of another content epoch whose first window is unchanged; the new head's job is no member: it takes the published decision of the unchanged window, asks the annotation model for the other one, and publishes a root; that publication retires every earlier generation of the session, whose pins answer indexed-view-retired, and none of another session of the owner, whose pins read; the request's status counts the member superseded; a further publication of the session retires nothing more: the pin of the publication that fulfilled the retirement reads") { store { s =>
+    val (other,otherEarlier)=aside(s)
+    val made=relabelled(s,"a",3,2,near,1)
+    val changed=s.under(space(s.config,"space-2"))
+    val renewed=job(changed,made.session)
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.drained(),(Nil,4+8),"the other session is embedded again from its published decision; the renewed one fails at its third window")
+    val otherNow=changed.archive.session("a",other).view
+    assertEquals((changed.job(job(changed,other)).state,otherNow==otherEarlier),(JobState.Complete,false))
+    val applied=changed.massRetry("a")
+    assertEquals((applied.counts.renewed,applied.counts.requeued),(1L,0L))
+    if(failing) EmbeddingSpaceCases.failed(changed,"a",renewed,"model-http")
+    val earlier=made.replaced:+made.view
+    assertEquals((earlier.size,earlier.map(pin(changed,made.session,_))),(2,List.fill(2)(Right(true))),"nothing of a published generation changes at the apply, while the member waits, or when it fails")
+    assertEquals(changed.reindex.status("a",applied.requestId),if(failing) status(applied.requestId,changed.config.profile,1,0,0,1,0) else status(applied.requestId,changed.config.profile,1,0,0,0,1))
+    // The replacement, and the ordinary job of the new head.
+    val head=appended(changed,"a",made.session,replacement,1)
+    assertEquals(changed.reindex.status("a",applied.requestId),status(applied.requestId,changed.config.profile,1,0,1,0,0),"the member of the replaced revision is superseded")
+    assertEquals(lane.once(),(List("r64"),8),"a request for the window of other content alone, and the 8 embedding parts of the 128 pieces")
+    assertEquals((changed.job(head.jobId).state,changed.references(head.jobId),lane.published(head.jobId),root(lane,head.jobId,2),summaries(changed,"a",made.session)),
+      (JobState.Complete,Map((decision,0,0)->(made.job,0,0)),List(0->false,1->false),true,List("goal s0","asked r64")),"the unchanged first window took the published decision; no window was expected")
+    val fulfilling=changed.archive.session("a",made.session).view
+    assertEquals(earlier.map(pin(changed,made.session,_)),List.fill(2)(Left("indexed-view-retired")),"every earlier generation of the renewed session is retired")
+    assertEquals((List(otherEarlier,otherNow).map(pin(changed,other,_)),pin(changed,made.session,fulfilling)),(List.fill(2)(Right(true)),Right(true)),"the other session's pins read")
+    assertEquals(changed.reindex.status("a",applied.requestId),status(applied.requestId,changed.config.profile,1,0,1,0,0),"the member is superseded, not complete")
+    // K13: a further publication of the session. The retirement was fulfilled once and retires nothing more.
+    val further=appended(changed,"a",made.session,replacement++messages(128,138),2)
+    assertEquals(lane.once()._1,List("s128"))
+    assertEquals((changed.job(further.jobId).state,changed.archive.session("a",made.session).view==fulfilling,pin(changed,made.session,fulfilling)),(JobState.Complete,false,Right(true)),"the pin of the publication that fulfilled the retirement reads")
+    assertEquals(changed.reindex.status("a",applied.requestId),status(applied.requestId,changed.config.profile,1,0,1,0,0))
+  }}
+
+  test("K13, the start's arm: after a mass retry renewed a session, a start under a third embedding space moves the owner's target; a publication of the session under the new target fulfils no retirement of the mass retry's member: the pins of the session's earlier generations read, and the request's status counts the member superseded") { store { s =>
+    val first=s.config; val second=space(first,"space-2"); val third=space(first,"space-3")
+    val made=relabelled(s,"a",3,2,near,1)
+    val middle=s.under(second)
+    assertEquals(new Lane(middle,"asked").once(),(Nil,8))
+    val applied=middle.massRetry("a")
+    assertEquals(applied.counts.renewed,1L)
+    val last=s.under(third)
+    // Under the third profile the session's head as it stands fails as K3 has it. Its content is replaced, so that
+    // a job of the new target publishes.
+    val head=appended(last,"a",made.session,replacement,1)
+    val lane=new Lane(last,"asked")
+    assertEquals(lane.once(),(List("r64"),8))
+    assertEquals((last.job(head.jobId).state,root(lane,head.jobId,2)),(JobState.Complete,true))
+    val earlier=made.replaced:+made.view
+    assertEquals(earlier.map(pin(last,made.session,_)),List.fill(2)(Right(true)),"a publication under another target retires nothing by the mass retry's member")
+    assertEquals(last.reindex.status("a",applied.requestId),status(applied.requestId,second.profile,1,0,1,0,0))
+  }}
+
+  test("K13, the rebuild's arm: after a mass retry renewed a session, the owner's rebuild moves the target to its next epoch and makes every head a member of its own cohort; the mass retry's member is superseded and stays so when the rebuild's member publishes, which retires the session's earlier generations by the rebuild's own member") { store { s =>
+    val made=relabelled(s,"a",3,2,near,1)
+    val changed=s.under(space(s.config,"space-2"))
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(Nil,8))
+    val applied=changed.massRetry("a")
+    val renewedRun=changed.run(job(changed,made.session))
+    val rebuilt=changed.rebuild("a")
+    assertEquals((rebuilt.queued,changed.run(job(changed,made.session))==renewedRun),(1L,false))
+    assertEquals((changed.reindex.status("a",applied.requestId),changed.reindex.status("a",rebuilt.requestId)),
+      (status(applied.requestId,changed.config.profile,1,0,1,0,0),status(rebuilt.requestId,changed.config.profile,1,0,0,0,1)),"the mass retry's member is superseded by the rebuild's")
+    assertEquals(lane.once(),(firsts(3),12))
+    assertEquals((changed.reindex.status("a",applied.requestId),changed.reindex.status("a",rebuilt.requestId)),
+      (status(applied.requestId,changed.config.profile,1,0,1,0,0),status(rebuilt.requestId,changed.config.profile,1,1,0,0,0)))
+    assertEquals((made.replaced:+made.view).map(pin(changed,made.session,_)),List.fill(2)(Left("indexed-view-retired")),"retired by the rebuild's member")
   }}
 }
 final class EmbeddingSpaceJobDummyTest extends EmbeddingSpaceJobContract(MemoryAdapter) {

@@ -108,14 +108,20 @@ private[mongodb] object Publication {
   /** A rebuilding switch is a root. Account for all its known retirements and reserve room for its ordinary writes,
     * including the maximum tag changes, before accepting the rebuild. The worker checks the same budget before it
     * can create a stage or remove an old one (which would advance the security epoch). */
-  def admitRetirement(unit: ReadUnit, claim: Claim, limits: PublicationLimits, bounds: UnitBounds): Unit =
-    admitRetirement(Rebuilds.retiringPublications(unit, claim), limits, bounds)
+  def admitRetirement(unit: ReadUnit, claim: Claim, limits: PublicationLimits, bounds: UnitBounds): Unit = {
+    val retirement = Rebuilds.retirement(unit, claim)
+    admitRetirement(retirement.publications, retirement.members, limits, bounds)
+  }
 
-  def admitRetirement(older: Long, limits: PublicationLimits, bounds: UnitBounds): Unit = {
-    if (older > 0) {
-      val rootEntries = switchEntries + Rebuilds.members.entries + Leftovers.collection.entries
+  /** The reservation for a root's switch that retires `older` earlier publications of its source and writes
+    * `members` members of the source's cohorts: each member one document, where a rebuild's source has one and a
+    * source that an owner's mass retry renewed again can have several that wait for one publication. One member
+    * and no earlier publication is an ordinary root's switch with a document more, and reserves nothing. */
+  def admitRetirement(older: Long, members: Long, limits: PublicationLimits, bounds: UnitBounds): Unit = {
+    if (older > 0 || members > 1) {
+      val rootEntries = switchEntries + members * Rebuilds.members.entries + Leftovers.collection.entries
       val tagEntries = limits.tags.toLong * (TagCounts.counts.collection.entries + TagCounts.deltas.collection.entries)
-      bounds.admit(SwitchDocuments + 2L + 2L * limits.tags + 2L * older, rootEntries + tagEntries + older * Rebuilds.retirementEntries)
+      bounds.admit(SwitchDocuments + 1L + members + 2L * limits.tags + 2L * older, rootEntries + tagEntries + older * Rebuilds.retirementEntries)
     }
   }
 
