@@ -7,8 +7,8 @@ import java.util.UUID
 /** [[OwnerMutations]] on PostgreSQL, over the account units of the same database ([[PostgresAccountUnits]]): a unit
   * is one transaction of `db`, and its view is the account unit of that transaction with the owner's part. The
   * receipts are `ch_mutations`, the groups `ch_groups` with `ch_members` and `ch_invites`; the operations on the
-  * owner's jobs and sources are those of RetryFailedJobs, OwnerReindex (ReindexCohort), OwnerProfileSwitch and
-  * Jobs.retry on the unit's connection, and the purge's statements.
+  * owner's jobs and sources are those of RetryFailedJobs, MassRetry, OwnerReindex (ReindexCohort), OwnerProfileSwitch
+  * and Jobs.retry on the unit's connection, and the purge's statements.
   *
   * How the port's guarantees are kept here. [[mutate]] takes the owner's mutation mutex as the first statement of
   * its transaction: the advisory lock of the transaction under the key `mutation:<owner>`, the one
@@ -23,9 +23,9 @@ import java.util.UUID
   * lock timeout fails the transaction, which then leaves nothing; PostgreSQL refuses no unit for another writer.
   *
   * The units that only read are transactions too. [[groups]] and [[receipt]] run under read committed: each of
-  * their statements reads the state at its own start. The three plans and the status run under REPEATABLE READ, so
-  * that every statement of one reads the state at its first, the caller's re-check among them; the profile switch's
-  * plan in a transaction that is read only as well.
+  * their statements reads the state at its own start. The four plans and the status run under REPEATABLE READ, so
+  * that every statement of one reads the state at its first, the caller's re-check among them; the mass retry's
+  * plan and the profile switch's in a transaction that is read only as well.
   *
   * The statements are those `Auth` sent on its own transactions before the owner's mutations had a port, each text
   * as it was and in its order. */
@@ -47,6 +47,13 @@ final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMut
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     db.profiles.resolve(OwnerTargets.read(c,owner,false).profile)
     RetryFailedJobs.preview(c,owner,db.indexingDefaultEnabled)
+  }
+  def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = db.transaction { c =>
+    c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+    c.setReadOnly(true)
+    judged(units.reading(c))
+    db.profiles.resolve(OwnerTargets.read(c,owner,false).profile)
+    MassRetry.preview(c,owner,db.indexingDefaultEnabled)
   }
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = db.transaction { c =>
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
@@ -113,6 +120,10 @@ private object PostgresOwnerMutations {
     def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = {
       db.profiles.resolve(OwnerTargets.read(c,owner,true).profile)
       RetryFailedJobs(c,owner,request,targetProfile,selectionHash,confirm,db.indexingDefaultEnabled)
+    }
+    def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult = {
+      db.profiles.resolve(OwnerTargets.read(c,owner,true).profile)
+      MassRetry(c,owner,request,targetProfile,selectionHash,confirm,db.indexingDefaultEnabled)
     }
     def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome =
       OwnerReindex(c,owner,request,targetProfile,selectionHash,confirm,db.profiles,db.indexingDefaultEnabled)

@@ -2599,6 +2599,142 @@ package chronicle.api {
       override protected def LazyInstance: Lazy[BaboonJsonCodec[Result.ActivityClaimOrderJobs]] = cachedLazyInstance
       override def instance: BaboonJsonCodec[Result.ActivityClaimOrderJobs] = LazyInstance.value
     }
+    
+    
+    final case class MassRetryPreview(
+      result: MassRetryPlan
+    ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Result.MassRetryPreview.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Result.MassRetryPreview.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Result.MassRetryPreview.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Result.MassRetryPreview.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Result.MassRetryPreview.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Result.MassRetryPreview.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Result.MassRetryPreview.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Result.MassRetryPreview.baboonAdtType
+    }
+    
+    object MassRetryPreview {
+      def baboonDomainVersion: String = "1.9.0"
+      def baboonDomainIdentifier: String = "chronicle.api"
+      def baboonTypeIdentifier: String = "chronicle.api/[chronicle.api/:#Result]#MassRetryPreview"
+      private lazy val _baboonSameInVersions: List[String] = List("1.9.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.9.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "chronicle.api/:#Result"
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.getClass
+      def codecJson: BaboonJsonCodec[Result.MassRetryPreview] = Result.MassRetryPreview_JsonCodec.instance
+    }
+    
+    object MassRetryPreview_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Result.MassRetryPreview, BaboonJsonCodec[Result.MassRetryPreview]] {
+      def encode(ctx: BaboonCodecContext, value: Result.MassRetryPreview): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "result" -> MassRetryPlan_JsonCodec.instance.encode(ctx, value.result)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Result.MassRetryPreview] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              result <- getField(jsonObject, "result").flatMap(v => MassRetryPlan_JsonCodec.circeDecoder(v.hcursor))
+            } yield Result.MassRetryPreview(result)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to MassRetryPreview: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Result.MassRetryPreview.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Result.MassRetryPreview.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Result.MassRetryPreview.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Result.MassRetryPreview.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.MassRetryPreview.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Result.MassRetryPreview]] = Lazy(Result.MassRetryPreview_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Result.MassRetryPreview]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Result.MassRetryPreview] = LazyInstance.value
+    }
+    
+    
+    final case class MassRetried(
+      result: MassRetryResult
+    ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Result.MassRetried.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Result.MassRetried.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Result.MassRetried.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Result.MassRetried.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Result.MassRetried.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Result.MassRetried.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Result.MassRetried.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Result.MassRetried.baboonAdtType
+    }
+    
+    object MassRetried {
+      def baboonDomainVersion: String = "1.9.0"
+      def baboonDomainIdentifier: String = "chronicle.api"
+      def baboonTypeIdentifier: String = "chronicle.api/[chronicle.api/:#Result]#MassRetried"
+      private lazy val _baboonSameInVersions: List[String] = List("1.9.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.9.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "chronicle.api/:#Result"
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.getClass
+      def codecJson: BaboonJsonCodec[Result.MassRetried] = Result.MassRetried_JsonCodec.instance
+    }
+    
+    object MassRetried_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Result.MassRetried, BaboonJsonCodec[Result.MassRetried]] {
+      def encode(ctx: BaboonCodecContext, value: Result.MassRetried): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "result" -> MassRetryResult_JsonCodec.instance.encode(ctx, value.result)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Result.MassRetried] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              result <- getField(jsonObject, "result").flatMap(v => MassRetryResult_JsonCodec.circeDecoder(v.hcursor))
+            } yield Result.MassRetried(result)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to MassRetried: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Result.MassRetried.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Result.MassRetried.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Result.MassRetried.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Result.MassRetried.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.MassRetried.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Result.MassRetried]] = Lazy(Result.MassRetried_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Result.MassRetried]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Result.MassRetried] = LazyInstance.value
+    }
     def baboonDomainVersion: String = "1.9.0"
     def baboonDomainIdentifier: String = "chronicle.api"
     def baboonTypeIdentifier: String = "chronicle.api/:#Result"
@@ -2693,6 +2829,10 @@ package chronicle.api {
         case activityclaimordersummary: Result.ActivityClaimOrderSummary => Json.obj("ActivityClaimOrderSummary" -> Result.ActivityClaimOrderSummary_JsonCodec.instance.encode(ctx, activityclaimordersummary))
         
         case activityclaimorderjobs: Result.ActivityClaimOrderJobs => Json.obj("ActivityClaimOrderJobs" -> Result.ActivityClaimOrderJobs_JsonCodec.instance.encode(ctx, activityclaimorderjobs))
+        
+        case massretrypreview: Result.MassRetryPreview => Json.obj("MassRetryPreview" -> Result.MassRetryPreview_JsonCodec.instance.encode(ctx, massretrypreview))
+        
+        case massretried: Result.MassRetried => Json.obj("MassRetried" -> Result.MassRetried_JsonCodec.instance.encode(ctx, massretried))
       
         case _ => throw new IllegalArgumentException(s"Cannot encode $value: unexpected subclass")
       }
@@ -2821,6 +2961,12 @@ package chronicle.api {
                 
                 case "ActivityClaimOrderJobs" =>
                   Result.ActivityClaimOrderJobs_JsonCodec.instance.decode(ctx, json)
+                
+                case "MassRetryPreview" =>
+                  Result.MassRetryPreview_JsonCodec.instance.decode(ctx, json)
+                
+                case "MassRetried" =>
+                  Result.MassRetried_JsonCodec.instance.decode(ctx, json)
       
                 case _ => Left(new IllegalArgumentException(s"Cannot decode $wire to Result: no matching value"))
               }

@@ -200,7 +200,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       classOf[OwnerUnit] -> Set(sig("receipted", uuidType, stringType, optionType, classOf[Function0[?]]), sig("attempt", classOf[Function0[?]], classOf[PartialFunction[?, ?]]),
         sig("memberships", stringType), sig("created", uuidType, stringType), sig("held", uuidType), sig("owns", uuidType), sig("members", uuidType), sig("invitations", uuidType),
         sig("invited", uuidType, uuidType, stringType), sig("invitation", uuidType), sig("accepted", uuidType, uuidType), sig("removed", uuidType, stringType), sig("deleted", uuidType),
-        sig("retryFailed", uuidType, stringType, stringType, classOf[Boolean]), sig("reindex", uuidType, stringType, stringType, classOf[Boolean]), sig("profileSwitch", classOf[OwnerProfileSwitch.Apply])))
+        sig("retryFailed", uuidType, stringType, stringType, classOf[Boolean]), sig("massRetry", uuidType, stringType, stringType, classOf[Boolean]), sig("reindex", uuidType, stringType, stringType, classOf[Boolean]), sig("profileSwitch", classOf[OwnerProfileSwitch.Apply])))
     inventory.foreach { (port, members) =>
       val declared = port.getDeclaredMethods.iterator.filter(method => Modifier.isPublic(method.getModifiers) && !Modifier.isStatic(method.getModifiers) && !method.isSynthetic)
         .map(method => Signature(method.getName, method.getParameterTypes.toList)).toSet

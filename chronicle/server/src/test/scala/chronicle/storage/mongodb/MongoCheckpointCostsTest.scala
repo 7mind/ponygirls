@@ -5,14 +5,16 @@ import java.util.UUID
 
 /** What the operations of the annotation ledger and of accepted work cost on the MongoDB storage: the statements
   * that the server took for each on the storage's collections and on the store's head, in their order, as the
-  * server's profiler kept them (StatementLog), and that each of them reads by an index: the key's own, or the index
-  * of content hashes for the candidates of a reuse, which examines no more keys than it answers. The lists are
+  * server's profiler kept them (StatementLog), and that each of them reads by an index: the key's own, the index
+  * of content hashes for the candidates of a reuse, which examines no more keys than it answers, or the index of a
+  * cohort's members by job and run, by which a read that found nothing of its run asks whether the run is a
+  * member's before it looks for another run's work. The lists are
   * pinned: an operation that came to read a document by a statement more, or to write where it only read, fails
   * here. A unit's reading of the store's clock, its commit and its end without one are commands of other namespaces
   * and are not among the statements: a unit that only reads has one statement more than is listed, a unit that wrote
   * two. */
 final class MongoCheckpointCostsTest extends MongoCheckpointCases {
-  private val (ledger, windows, work, values, registry, staged, jobs) = ("ch_ledger", "ch_windows", "ch_work", "ch_values", "ch_profiles", "ch_staged", "ch_jobs")
+  private val (ledger, windows, work, values, registry, staged, jobs, members) = ("ch_ledger", "ch_windows", "ch_work", "ch_values", "ch_profiles", "ch_staged", "ch_jobs", "ch_rebuild_members")
   private def read(collection: String): String = s"$collection query"
   private def put(collection: String): String = s"$collection update"
   private def insert(collection: String): String = s"$collection insert"
@@ -21,6 +23,8 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
   private val authority = "ponygirls_indexing_preferences query" :: List("ch_jobs aggregate", read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
   private val candidates = "IXSCAN { content: 1, source: 1, _id: 1 }"
+  /** The read that asks whether a claim's run is a cohort member's (Rebuilds.exact). */
+  private val memberRun = "IXSCAN { job: 1, run: 1 }"
   private def partial(stops: Vector[Int], chain: UUID): AnnotationPartial =
     AnnotationPartial(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(stops.last, 0), false, "synthetic goal", Nil))), 8, stops.last, stops.size, stops, chain)
 
@@ -77,15 +81,16 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
       // The next revision's run takes the first run's decisions.
       val next = claimed(storage, first.job.source, 2).claim
       cost("windowWork, a key without a content hash", authority :+ read(work))(assertEquals(storage.windowWork(next, part(next, 0, 0)), None))
-      val miss = cost("windowWork, a content hash that nothing was accepted for", authority ++ List(read(work), read(work)))(assertEquals(storage.windowWork(next, decision(next, 7)), None))
+      val miss = cost("windowWork, a content hash that nothing was accepted for", authority ++ List(read(work), read(members), read(work)))(assertEquals(storage.windowWork(next, decision(next, 7)), None))
       assertEquals((miss.last.plan, miss.last.documents, miss.last.answered), (Some(candidates), 0L, 0L))
-      val reuse = cost("windowWork, another run's decision taken", authority ++ List(read(work), read(work), read(values)) ++ authority ++ List(read(work), read(work), insert(work), head))(
+      assertEquals((miss(authority.size + 1).plan, miss(authority.size + 1).keys, miss(authority.size + 1).answered), (Some(memberRun), 0L, 0L), "the run is no member's: asked by the members' index of job and run")
+      val reuse = cost("windowWork, another run's decision taken", authority ++ List(read(work), read(members), read(work), read(values)) ++ authority ++ List(read(work), read(members), read(work), insert(work), head))(
         assertEquals(storage.windowWork(next, decision(next, 0)), Some(WindowWork.Reused(value("decision 0")))))
-      List(reuse(authority.size + 1), reuse(2 * authority.size + 4)).foreach(found => assertEquals((found.plan, found.keys, found.documents, found.answered), (Some(candidates), 1L, 1L, 1L), found.toString))
+      List(reuse(authority.size + 2), reuse(2 * authority.size + 6)).foreach(found => assertEquals((found.plan, found.keys, found.documents, found.answered), (Some(candidates), 1L, 1L, 1L), found.toString))
       cost("windowWork, the run's reference read", authority ++ List(read(work), read(work), read(values)))(assertEquals(storage.windowWork(next, decision(next, 0)), Some(WindowWork.Accepted(value("decision 0")))))
       cost("checkpoint, the run's reference read", authority ++ List(read(work), read(work), read(values)))(assertEquals(storage.checkpoint(next, decision(next, 0)), Some(value("decision 0"))))
-      cost("windowDecision, nothing to take", authority ++ List(read(registry), read(work), read(work)))(assertEquals(storage.windowDecision(next, decision(next, 7), true), WindowDecision.Undecided))
-      cost("windowDecision, another run's decision taken", authority ++ List(read(registry), read(work), read(work), read(values)) ++ authority ++ List(read(registry), read(work), read(work), insert(work), head))(
+      cost("windowDecision, nothing to take", authority ++ List(read(registry), read(work), read(members), read(work)))(assertEquals(storage.windowDecision(next, decision(next, 7), true), WindowDecision.Undecided))
+      cost("windowDecision, another run's decision taken", authority ++ List(read(registry), read(work), read(members), read(work), read(values)) ++ authority ++ List(read(registry), read(work), read(members), read(work), insert(work), head))(
         assertEquals(storage.windowDecision(next, decision(next, 1), false), WindowDecision.Reused(value("decision 1"))))
       cost("discardCheckpoints, a decision's reference", authority ++ List(read(work)) ++ authority ++ List(read(work), remove(work), head))(
         assertEquals(storage.discardCheckpoints(next, IndexingStage.Annotation, 1), 1))
