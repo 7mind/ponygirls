@@ -19,10 +19,11 @@ private[manure] final class StorePayloadMigration(from: StoreRetirement,to: Payl
           val read = PayloadTransfer.source(view)
           for
             admission <- PayloadTransfer.artifacts(view,None,(Map.empty[PayloadLimit,Long],true)) { case ((counts,compatible),a) =>
-              read.admission(a,to.payloadLimits,to.payloadReceiptCapacity).map { found =>
-                val next = (found.limits ++ to.artifactPayloadLimits(a)).foldLeft(counts)((totals,limit) => totals.updated(limit,totals.getOrElse(limit,0L)+1L))
-                (next,compatible && found.compatibleGrid)
-              }
+              for
+                found <- read.admission(a,to.payloadLimits,to.payloadReceiptCapacity)
+                extra <- to.artifactPayloadLimits(a,read,found.valueCount)
+                next = (found.limits ++ extra).foldLeft(counts)((totals,limit) => totals.updated(limit,totals.getOrElse(limit,0L)+1L))
+              yield (next,compatible && found.compatibleGrid)
             }
             (violations,compatible) = admission
             global <- read.storeAdmission(to.payloadLimits)

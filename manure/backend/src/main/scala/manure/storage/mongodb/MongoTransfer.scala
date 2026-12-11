@@ -22,7 +22,8 @@ private[manure] final class MongoTransfer private (store: MongoStore,config: Con
   private def payload = placement.getOrElse(throw TransferFailure.Configuration)
   def payloadLimits: Limits = MongoPayloadAdmission.limits(config.limits)
   override def payloadReceiptCapacity: Long = config.limits.receiptsPerArtifact.min(MongoPayloads.receiptCapacity(config.limits))
-  override def artifactPayloadLimits(a: Artifact): Set[PayloadLimit] = MongoPayloadAdmission.artifact(a,config.limits,payloadReceiptCapacity)
+  override def artifactPayloadLimits(a: Artifact,source: PayloadSourceView,valueCount: Long): IO[Set[PayloadLimit]] =
+    source.metadataShape(a).map(MongoPayloadAdmission.artifact(a,config.limits,payloadReceiptCapacity,valueCount,_))
   override def admissionDigest(source: ExportView): IO[TransferDigest.Content] = MongoPayloadAdmission.digest(source)
 
   private def checkPlacement(view: ReadUnit): Unit =
@@ -164,7 +165,10 @@ private[manure] final class MongoTransfer private (store: MongoStore,config: Con
         case TransferRow.Extras(id,secret,state,values) =>
           secret.foreach(s => Passwords.insert(view,password(id,s)))
           state.foreach(e => EditingRows.insert(view,editing(e)))
-          values.foreach(v => Values.insert(view,value(id,v)))
+          if stored then
+            view.admit(values.size,values.size * Values.entries)
+            view.in(Values.collection).insertAll(values.map(value(id,_)))
+          else values.foreach(v => Values.insert(view,value(id,v)))
         case TransferRow.ReceiptRow(r) => Receipts.insert(view,receipt(r))
         case TransferRow.SingleUse(g) => OneTime.insert(view,oneTime(g))
         case TransferRow.Reusable(g) => Content.insert(view,content(g))

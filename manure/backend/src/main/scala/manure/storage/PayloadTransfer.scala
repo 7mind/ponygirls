@@ -19,10 +19,12 @@ private[manure] trait PayloadExportView extends ExportView:
 private[manure] trait PayloadSourceView extends PayloadExportView:
   def artifact(id: String): IO[Artifact]
   def admission(a: Artifact,limits: Limits,receiptCapacity: Long): IO[PayloadAdmission]
+  def metadataShape(a: Artifact): IO[PayloadMetadataShape]
   def storeAdmission(limits: Limits): IO[Vector[(PayloadLimit,Long)]]
   def validateReceipts: IO[Unit]
 
-private[manure] final case class PayloadAdmission(limits: Set[PayloadLimit],compatibleGrid: Boolean)
+private[manure] final case class PayloadAdmission(limits: Set[PayloadLimit],compatibleGrid: Boolean,valueCount: Long)
+private[manure] final case class PayloadMetadataShape(edits: Long,editing: Boolean,password: Boolean)
 
 private[manure] final case class PayloadLimit(name: String,maximum: Long,unit: String)
 private[manure] object PayloadLimit:
@@ -57,7 +59,7 @@ private[manure] enum PayloadChange:
 private[manure] trait PayloadStoreImport extends StoreImport:
   def payloadLimits: Limits
   def payloadReceiptCapacity: Long = payloadLimits.receiptsPerArtifact
-  def artifactPayloadLimits(a: Artifact): Set[PayloadLimit] = Set.empty
+  def artifactPayloadLimits(a: Artifact,source: PayloadSourceView,valueCount: Long): IO[Set[PayloadLimit]] = IO.pure(Set.empty)
   def admissionDigest(view: ExportView): IO[TransferDigest.Content] = TransferDigest.read(view,_ => ())
   /** Repeatable physical preparation of the reserved target, before either copy phase. */
   def preparePayloads(mark: ImportMarker): IO[Unit]

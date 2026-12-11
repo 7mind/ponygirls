@@ -204,9 +204,13 @@ configured limits above apply. The MongoDB `files: store` placement additionally
 
 Declared and actual lengths, artifact bytes, manifest entries/bytes, values (key count, bytes per value, total
 bytes), edit history (count and bytes), per-artifact content grants, quota and session counts are checked against
-the target settings before reservation. These are the bounds used by manifest validation, edit and grant writers,
-and `init`'s quota and session checks. The neutral search chunk ceiling is also checked; the MongoDB placement's
-stricter manifest and path bounds constrain valid Manure projections first. The same read-only limit and grid
+the target settings before reservation. Source admission reads version entries, values, edit keys and receipt keys
+in indexed pages of 1,024; the upload grid is checked against the manifest in memory. An oversized artifact's
+partition never needs an unbounded aggregate or join. In MongoDB the non-pageable deletion tail (artifact,
+values, edits, editing row and external password) must also fit 25,000 documents and 100,000 index entries;
+serving can already remove receipts, grants and snapshots in earlier units. These checks complement manifest
+validation, edit and grant writers, and `init`'s quota and session checks. The neutral search chunk ceiling is
+also checked; the MongoDB placement's stricter manifest and path bounds constrain valid Manure projections first. The same read-only limit and grid
 refusals above apply. No target write or projection is used for admission.
 
 Before the durable reservation the command can leave only the runtime's own head document
@@ -216,7 +220,9 @@ from the transfer at that point. A preparation-only target is empty to both a re
 After reservation the target refuses serving and schema migration, even with a different placement. MongoDB
 is not a `collect-store` target. A majority/journal-confirmed reservation authorizes PostgreSQL retirement.
 After retirement the command prepares the companion database, copies payloads, then metadata, then verifies
-and completes. Keep **both** MongoDB databases on resume or when backing up the completed target.
+and completes. The values for an artifact's metadata page use bulk insert in the same unit as its editing row,
+password and cursor; the unit does not spend a round trip per value. Keep **both** MongoDB databases on resume
+or when backing up the completed target.
 
 A payload page is a tree header, entry, or at most **1 MiB raw**. A block commits up to four 256 KiB piece
 documents with its one cursor document (five documents and five `_id` entries, plus the runtime head write).
