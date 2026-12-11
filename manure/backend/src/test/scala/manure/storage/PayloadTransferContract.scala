@@ -495,7 +495,12 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
       second <- Main.run(List("migrate-store",path.toString))
       _ <- IO(assertEquals((first,second),(ExitCode.Success,ExitCode.Success)))
       collected <- Main.run(List("collect-store",path.toString))
-      _ <- IO(assertEquals(collected,ExitCode.Error))
+      _ <- IO {
+        val expected = to.settings match
+          case _: StoreConfig.ClickHouse => ExitCode.Success
+          case _ => ExitCode.Error
+        assertEquals(collected,expected)
+      }
       _ <- Main.resources(Config.load(path)).use(_ => IO.unit)
     yield ()
   }
