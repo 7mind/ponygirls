@@ -13,6 +13,7 @@ import { Icon } from '../Icon.tsx';
 import { Glyph } from '../Glyph.tsx';
 import { windowProgress } from '../progress.ts';
 import { recordedYoloProfile } from '../recorded-yolo-profile.ts';
+import { UNMATCHED_DECISION } from '../mass-retry.ts';
 import { ACTIVITY_INSTANCE, JOB_CHAINS, JOBS_DRAFT, JOBS_OPENED, JOBS_STATE, claimOrderSort, collectorsRouteFor, type JobScope, type JobSort, type JobsState } from './state.ts';
 import { collectorFilter, withCollector } from './collector-filter.ts';
 import { ListTable, count, nextOrder, useListTable, type Column } from './list.tsx';
@@ -51,7 +52,7 @@ function Progress({ row }: { row: JobRow }) {
   const { completedWindows: done, totalWindows: total, state } = row.job, share = total === undefined || total === 0 ? 0 : Math.min(PERCENT, done * PERCENT / total);
   return <><span className="progress" data-state={state === JobState.Failed ? 'failed' : state === JobState.Complete ? 'complete' : undefined} aria-hidden="true"><span ref={element => { if (element !== null) element.style.setProperty('width', `${share}%`); }}/></span>{done} / {total === undefined ? 'unknown' : total}</>;
 }
-const CLASS_TITLES: Readonly<Record<'fresh' | 'bulk' | 'unclassified', string>> = { fresh: 'fresh: uploads and individual retries', bulk: 'bulk: retry-all and rebuild', unclassified: `unclassified: ${UNCLASSIFIED_NOTE}` };
+const CLASS_TITLES: Readonly<Record<'fresh' | 'bulk' | 'unclassified', string>> = { fresh: 'fresh: uploads and individual retries', bulk: 'bulk: retry-all, mass retry and rebuild', unclassified: `unclassified: ${UNCLASSIFIED_NOTE}` };
 /** When a job joined its order and, while it still waits (`waiting`: it has a reason), for how long (`16:02 · 2 h 34
   * min`); a running or finished job shows the join time only (its claim time is not recorded). ISO value as tooltip. */
 function Waited({ value, now, inline, waiting }: { value: string | undefined; now: number; inline: boolean; waiting: boolean }) {
@@ -125,7 +126,7 @@ function JobDetail({ row, scope, blocked, retry, order }: { row: JobRow; scope: 
   return <div className="activity-detail" role="region" aria-label={`Job ${job.id}`}>
     <div className="activity-detail-main">
       <dl className="dl activity-detail-list">
-        {recordedFailure && <><dt>{failed ? 'Failure' : 'Prior attempt'}</dt><dd><span className={failed ? 'activity-failure' : undefined}>{job.error === undefined ? 'No error recorded' : job.error}</span> · {failed ? 'failure stage' : 'prior-attempt failure stage'} {job.failureStage === undefined ? 'unknown (not recorded)' : job.failureStage}</dd></>}
+        {recordedFailure && <><dt>{failed ? 'Failure' : 'Prior attempt'}</dt><dd><span className={failed ? 'activity-failure' : undefined}>{job.error === undefined ? 'No error recorded' : job.error}</span> · {failed ? 'failure stage' : 'prior-attempt failure stage'} {job.failureStage === undefined ? 'unknown (not recorded)' : job.failureStage}{failed && current && job.error === UNMATCHED_DECISION && ' · a retry fails again at the same window; Mass retry (Maintenance) annotates this conversation again'}</dd></>}
         <ClaimDetail row={row} order={order}/>
         <dt>Revision</dt><dd>job r{job.revision} (metadata of this revision) · current HEAD r{session.revision} · profile <code>{row.profile}</code> · {classificationLabel(row.classification)}</dd>
         <dt>Windows</dt><dd>{windowProgress(job)}{job.state === JobState.Complete ? ' · job complete' : ' · job not Complete at this snapshot'}</dd>
@@ -248,10 +249,10 @@ function ClaimNotes() {
     <p id={AHEAD_NOTE} tabIndex={-1}><span className="fn-mark">¹</span><strong>“N ahead”</strong> counts the jobs, of all owners, that will be claimed before this one in its order — an order, not a time estimate; it can grow when older work returns (for example a retry after its back-off). Other owners' jobs are counted, never named.</p>
     <dl className="claim-legend">
       <dt><span className="chip chip-info">fresh</span></dt><dd>uploads and individual retries</dd>
-      <dt><span className="chip">bulk</span></dt><dd>retry-all and rebuild</dd>
+      <dt><span className="chip">bulk</span></dt><dd>retry-all, mass retry and rebuild</dd>
       <dt><span className="chip chip-outline">unclassified</span></dt><dd>{UNCLASSIFIED_NOTE}</dd>
       <dt>Large-job lane</dt><dd>the one lane that runs jobs indexing more than 100 windows</dd>
-      <dt>Waiting since</dt><dd>when the job joined its order (upload, retry, retry-all apply, rebuild); kept through claim, sizing, back-off and reclaim</dd>
+      <dt>Waiting since</dt><dd>when the job joined its order (upload, retry, retry-all apply, mass retry apply, rebuild); kept through claim, sizing, back-off and reclaim</dd>
     </dl>
   </section>;
 }
