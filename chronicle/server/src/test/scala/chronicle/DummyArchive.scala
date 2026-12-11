@@ -17,11 +17,13 @@ enum UploadPoint {
   case Commit
 }
 
-final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,val form: SpaceForm)
+final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,val form: SpaceForm,placement: MemoryFilePlacement.Selection)
     extends MemoryArchive(config,built,clock,form match {
       case SpaceForm.Piece => MemoryVectorForm.Piece
       case SpaceForm.Text => MemoryVectorForm.Text
-    }) {
+    },placement) {
+  def this(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,form: SpaceForm) =
+    this(config,built,clock,form,MemoryFilePlacement.Native)
   private var manifestPiecesLimit: Option[Int] = None
   override protected def piecesCountLimit: Int = manifestPiecesLimit.getOrElse(super.piecesCountLimit)
   def withManifestPiecesLimit[A](limit: Int)(work: => A): A = {
@@ -191,7 +193,15 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   }
   /** ContractStore.ingestLegacy: `r` stored, the rules of an ingest judged of `r` with a start of the domain. */
   def ingestLegacy(owner: String,r: IngestRequest): IngestReceipt = ingest(owner,r,LegacyStart.judged(r))
-  def headSnapshot(reader: String,id: UUID): IngestRequest = locked(head(reader,id).request)
+  def headSnapshot(reader: String,id: UUID): IngestRequest = locked {
+    val h=head(reader,id)
+    externalFileSnapshot(h.request,id,h.revision,reader)
+  }
+  def revisionKeepsRaw(reader: String,id: UUID): Boolean = locked {
+    head(reader,id).request.files.nonEmpty || revisions.iterator.exists { case ((source,_),request) => source==id && request.files.nonEmpty }
+  }
+  def attemptKeepsRaw(id: UUID): Boolean = locked(memoryUploads.attempts(id).storesNativeRaw)
+  def storedAttemptHash(id: UUID): Array[Byte] = locked(memoryUploads.attempts(id).extents.get.sha.clone())
   def publish(c: Claim,chunks: List[IndexedChunk]): Boolean = publishProblems(c,ProblemsPublication.rows(TestPublications.from(c,chunks)))
   /** What is left for retirement (ContractStore.retirements): the queued generations and the search entries a
     * retirement would remove. */
@@ -216,7 +226,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   def stagedMessages(id: UUID): Int = locked(memoryUploads.attempts.get(id).filter(_.owns).fold(0)(_.received.map(_.messages.size).sum))
   def uploadPayloadHeld(id: UUID): Boolean = locked(memoryUploads.attempts.get(id).exists { a =>
     val stored=a.revision
-    stored.messages.nonEmpty || stored.files.exists(_.content.nonEmpty) || a.rawState.nonEmpty || a.chain.nonEmpty
+    stored.messages.nonEmpty || stored.files.exists(_.content.nonEmpty) || a.hasDigestState || a.chain.nonEmpty
   })
   def headPayloadHeld(id: UUID): Boolean = locked(sources.values.exists(h => h.id==id && (h.request.messages.nonEmpty || h.request.files.nonEmpty)))
   def liveUploads(owner: String): Int = locked(memoryUploads.attempts.valuesIterator.count(a => a.owner==owner && memoryUploads.live(a)))
@@ -254,6 +264,13 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
       }
     }
 
+  var headWrite: () => Unit = () => ()
+  var rawEraseAck: () => Unit = () => ()
+  var searchMutation: (String,String) => Unit = (_,_) => ()
+  var partLease: () => Unit = () => ()
+  override protected def afterHeadWrite(): Unit = headWrite()
+  override protected def afterRawEraseAck(): Unit = rawEraseAck()
+  override protected def afterSearchMutation(namespace: String,operation: String): Unit = searchMutation(namespace,operation)
   @volatile private var holding=Option.empty[(UploadPoint,() => Unit)]
   def holdAt(point: UploadPoint,hold: () => Unit): Unit = holding=Some((point,hold))
   private def at(point: UploadPoint): Unit = holding.filter(_._1==point).foreach { (_,hold) => holding=None; hold() }
@@ -264,6 +281,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     override protected def appending(): Unit = at(UploadPoint.Part)
     override protected def committing(): Unit = at(UploadPoint.Commit)
     override protected def leaseChanged(id: UUID,until: Option[Instant]): Unit = {
+      partLease()
       until.fold(leases.remove(id))(end => leases.put(id,end)); ()
     }
   }

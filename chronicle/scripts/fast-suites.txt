@@ -113,3 +113,8 @@ chronicle.UploadRulesTest
 chronicle.UploadStoreDummyTest
 chronicle.WindowReuseDummyTest
 chronicle.WordRuleTest
+chronicle.MemoryFilePlacementTest
+chronicle.RawStoreMemoryBytesTest
+chronicle.UploadStoreMemoryBytesTest
+chronicle.StorageMaintenanceMemoryBytesTest
+chronicle.StorageMaintenanceMemoryBytesPieceTest
