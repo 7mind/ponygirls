@@ -762,18 +762,20 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       SELECT 1 FROM parent""",(List[Value](ns,token,StageWork,id,epoch)++origin.args)*)(_ => ()).getOrElse(throw new IllegalStateException("missing pinned manifest parent"))
   }
   private def retireStage(id: String,epoch: Long,token: String,origin: QueueOrigin): Option[String] = {
-    // The RETURNING chain orders the stage, description, then queue changes. Retirement does not clear parent_pin.
+    // The RETURNING chain orders the writes and gives both kinds of work the same retirement origin.
+    val at=origin.at.fold("clock_timestamp()")(_ => "?::timestamptz")
     one(c,s"""WITH retired AS (UPDATE pony_retrieval_mf_stages SET retired=true
-        WHERE namespace=? AND token=? AND NOT retired RETURNING namespace,token,description),
+        WHERE namespace=? AND token=? AND NOT retired
+        RETURNING namespace,token,description,$at AS origin_at,?::boolean AS from_purge),
       description AS (UPDATE pony_retrieval_mf_descriptions d SET retired=true FROM retired s
-        WHERE d.namespace=s.namespace AND d.root=s.description AND NOT d.retired RETURNING d.namespace,d.root),
+        WHERE d.namespace=s.namespace AND d.root=s.description AND NOT d.retired RETURNING d.namespace,d.root,s.origin_at,s.from_purge),
       metadata_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge)
-        SELECT namespace,?,?,?,root,${origin.sql} FROM description RETURNING 1),
+        SELECT namespace,?,?,?,root,origin_at,from_purge FROM description RETURNING 1),
       stage_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge)
-        SELECT s.namespace,?,?,?,s.token,${origin.sql} FROM retired s CROSS JOIN (SELECT count(*) FROM metadata_work) m(n)
+        SELECT s.namespace,?,?,?,s.token,s.origin_at,s.from_purge FROM retired s CROSS JOIN (SELECT count(*) FROM metadata_work) m(n)
         WHERE m.n>=0 AND NOT EXISTS(SELECT 1 FROM pony_retrieval_mf_stages child WHERE child.namespace=s.namespace AND child.parent_pin=s.token))
-      SELECT description FROM retired""",(List[Value](ns,token,DescriptionWork,id,epoch)++origin.args++
-      List[Value](StageWork,id,epoch)++origin.args)*)(_.getString(1))
+      SELECT description FROM retired""",(List[Value](ns,token)++origin.args++List[Value](DescriptionWork,id,epoch,StageWork,id,epoch))*
+    )(_.getString(1))
   }
   def abandonDescription(t: DescriptionToken): Unit = mutation {
     descriptionToken(t); val id=subject(t.source)

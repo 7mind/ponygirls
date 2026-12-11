@@ -6,6 +6,35 @@ import java.util.UUID
 import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreferenceSql}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.*
+import scala.util.Using
+
+private[postgres] object ManifestMigrationFixture {
+  import Jdbc.*
+
+  def applyMigration(c: Connection,version: Int,ddl: String): Unit = {
+    Using.resource(c.createStatement())(_.execute(ddl))
+    exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,RetrievalChecks.hash(ddl))
+    ()
+  }
+
+  def createLedger(c: Connection,versions: List[Int]): Unit = {
+    exec(c,"CREATE TABLE pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
+    Schema.migrations.filter((v,_) => versions.contains(v)).foreach((v,ddl) => applyMigration(c,v,ddl))
+  }
+
+  // Copy typed values, in dependency order, into the columns that actually exist in the predecessor.
+  // The target has its own ledger and has never run the later migrations applied to the donor.
+  def copyRows(c: Connection,donor: String,relations: List[String]): Unit = relations.foreach { relation =>
+    val table=s"pony_retrieval_$relation"
+    val columns=rows(c,"""SELECT quote_ident(column_name) FROM information_schema.columns
+      WHERE table_schema=current_schema() AND table_name=? ORDER BY ordinal_position""",table)(_.getString(1)).mkString(",")
+    require(columns.nonEmpty,s"missing predecessor table $table")
+    exec(c,s"INSERT INTO $table($columns) SELECT $columns FROM $donor.$table")
+  }
+
+  def copyManifestInstall(c: Connection,donor: String): Unit = copyRows(c,donor,List("lex_rules","profiles")++
+    List("lives","versions","descriptions","pair_pages","pairs","stages","parts","pieces","ranges","verified","heads").map("mf_"+_))
+}
 
 private[postgres] final class ManifestPgFixture(profile: RetrievalProfile,window: Int,initial: ManifestCallerRows) extends ManifestFixture {
   import Jdbc.*
