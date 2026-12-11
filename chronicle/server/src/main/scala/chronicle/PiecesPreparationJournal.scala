@@ -16,7 +16,7 @@ private[chronicle] object PiecesPreparationJournal {
     def authority: ManifestAuthority = ManifestAuthority(s"chronicle-pieces/$profile/$targetEpoch/$indexingEpoch",Some(s"$job/$run/$fence"))
   }
   final case class Indexed(incarnation: Incarnation,expected: Option[ManifestHead],form: ManifestVectorForm,
-    digest: String,pairCount: Int,pairDigest: String)
+    digest: String,pairCount: Int,pairDigest: String,carryParent: Option[ManifestPin])
   enum Receipt {
     case Installed(pin: ManifestPin)
     // A detach can have no old pin; without a detach, the remaining incarnation can still be live and headless.

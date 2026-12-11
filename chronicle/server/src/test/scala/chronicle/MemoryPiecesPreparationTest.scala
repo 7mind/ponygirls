@@ -6,6 +6,8 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.retrieval.*
 
+final class MemoryPiecesCarryTest extends PiecesCarryContract(MemoryPiecesPreparationFixture)
+
 final class MemoryPiecesPreparationTest extends PiecesPreparationContract(MemoryPiecesPreparationFixture)
 
 private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.Backend {
@@ -45,6 +47,13 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     private var completing: () => Unit = () => ()
     private var catchRefusal=false
     private var skipInstall=false
+    private var carryTrace=Option.empty[PiecesCarryFixture.Trace]
+    def traceCarry(trace: PiecesCarryFixture.Trace)(work: => Boolean): Boolean = {
+      carryTrace=Some(trace)
+      try work finally carryTrace=None
+    }
+    override protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane =
+      carryTrace.fold(lane)(_.lane(lane))
     private var countLimit=RetrievalUnit.MaxManifestPieces
     override protected def piecesCountLimit: Int = countLimit
     override protected def afterPiecesSwitchUnit(): Unit = switchCommitted()
@@ -78,6 +87,15 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     def refuseSingleton(work: => Boolean): Boolean = {
       mutation=op => if(op=="stagePart") throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
       try work finally mutation=_ => ()
+    }
+    def heldIndex[A](work: RetrievalUnit => A): A = locked {
+      // Held import/export is not on Chronicle's serving seam. Inspect its actual pieces handle, not a second index.
+      val units=publicationSearchUnits
+      val index=units.getClass.getDeclaredFields.iterator.filter(_.getType==classOf[MemoryRetrieval]).map { field =>
+        field.setAccessible(true)
+        field.get(units).asInstanceOf[MemoryRetrieval]
+      }.find(_.namespace==SessionProjection.piecesNamespace).get
+      index.unit(work)
     }
     def readIndex[A](work: (RetrievalReads,RetrievalReads) => A): A = publicationSearchUnits.read((_,pieces,heads) => work(pieces,heads))
     def reindex: OwnerReindex = this

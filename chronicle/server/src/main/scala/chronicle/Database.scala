@@ -775,8 +775,9 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   }
   protected def beforePiecesRewrite(): Unit = ()
   protected def installPreparedPieces(work: => Unit): Unit = work
+  protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane = lane
   protected def piecesCountLimit: Int = ponygirls.retrieval.RetrievalUnit.MaxManifestPieces
-  private def preparePieces(claim: Claim,generation: UUID): Option[PiecesPreparationJournal.Attempt] = PiecesPreparation.prepare(claim,generation,new PiecesPreparation.Lane {
+  private def preparePieces(claim: Claim,generation: UUID): Option[PiecesPreparationJournal.Attempt] = PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.Lane {
     def unit[A](work: PiecesPreparation.Scope => A): A = db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>
       lockStagingJob(c,claim)
       val reader=new PostgresPublicationPieces(c)
@@ -789,7 +790,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       work(PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,new PostgresPiecesPreparation(c),() => authorized))
     }
     def requireStaging(): Unit = staging(claim,generation,StagedLock.Share)(_ => ())
-  },piecesCountLimit)
+  }),piecesCountLimit)
   private enum StagedLock(val sql: String) { case Write extends StagedLock("NO KEY UPDATE"); case Share extends StagedLock("SHARE") }
   /** Streamed publication (ingest-limits spec §5.2.4): P0 finds the run's staged generation or stages a new one; P1 writes
     * the passages, their spans and Context spans, P2 the chunks and pieces, each in committed batches of at most
