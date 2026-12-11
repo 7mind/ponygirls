@@ -150,6 +150,18 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     onlySession(verify(f,true),ReceiptMismatch,key.session)
   }}
 
+  test("receipt-mismatch: a different pin of the published generation is not retained when indexing is off") { fixture { f =>
+    val key=publish(f,0,true)
+    val old=f.readIndex((unit,_) => unit.manifestHead(key.session.toString).get.pin)
+    f.indexing(false)
+    val (_,replacement,_,_)=f.joined { (_,unit) => drop(unit,key.session); plant(unit,key,Vector.empty,None) }
+    assertEquals(replacement.version,old.version)
+    assertNotEquals(replacement.id,old.id)
+    val report=verify(f,true)
+    onlySession(report,ReceiptMismatch,key.session)
+    assertEquals(report.counts("retained-installations"),0L)
+  }}
+
   test("orphan: an installed head has no Chronicle session") { fixture { f =>
     val id=UUID.randomUUID()
     withHeads(f)(h => HeadDualWrite.install(h,Owner,id,1,request(1,None,0),None))

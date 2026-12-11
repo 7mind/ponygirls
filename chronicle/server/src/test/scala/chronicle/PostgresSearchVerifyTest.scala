@@ -1,7 +1,9 @@
 package chronicle
 
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.Base64
+import java.util.{Base64,UUID}
 
 
 final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPiecesPreparationFixture) {
@@ -114,6 +116,62 @@ final class PostgresSearchVerifyTest extends SearchVerifyContract(PostgresPieces
       val (exit,out,err)=IdentityCases.written(contents)(path => IdentityCases.command("search-verify",path,"pieces"))
       assertEquals(exit,1,err.mkString("\n"))
       assert(out.contains(s"search-verify pieces-content session=$id slot=1"),out)
+    }
+  }
+
+  private def flatPublication(store: PostgresStore): (UUID,UUID) = {
+    val id=store.postgres.ingest(Owner,request(3,None,0)).sessionId
+    val claim=store.postgres.claim(Set(store.config.profile),ClaimScope.Owner(Owner),300).get
+    assert(store.postgres.publishProblems(claim,rows(claim,2,OrdinaryVector)))
+    val generation=store.postgres.session(Owner,id).view.generationId.get
+    store.db.transaction { c =>
+      assertEquals(Sql.exec(c,"DELETE FROM ch_generation_lineage WHERE generation=?",generation),1)
+      assertEquals(Sql.exec(c,"UPDATE ch_generations SET lineage=NULL,lineage_version=NULL WHERE id=?",generation),1)
+    }
+    (id,generation)
+  }
+
+  test("a missing first slot in a flat publication is confirmed as pieces-content") {
+    val config=PiecesCarryFixture.config
+    PostgresAdapter.database(config,SpaceForm.Piece) { store =>
+      val (id,generation)=flatPublication(store)
+      assertEquals(store.db.transaction(c => Sql.exec(c,"DELETE FROM ch_chunks WHERE generation=? AND ordinal=0",generation)),1)
+      val contents=IdentityCases.json(config,IdentityCases.declared(config))
+      val (exit,out,err)=IdentityCases.written(contents)(path => IdentityCases.command("search-verify",path,"pieces"))
+      assertEquals(exit,1,err.mkString("\n"))
+      assert(out.contains(s"search-verify pieces-content session=$id slot=0"),out)
+    }
+  }
+
+  test("restoring the final flat slot between content looks counts as moving") {
+    val config=PiecesCarryFixture.config
+    PostgresAdapter.database(config,SpaceForm.Piece) { store =>
+      val (_,generation)=flatPublication(store)
+      val slot=2
+      val (chunk,ranking)=store.db.transaction { c =>
+        val saved=Sql.one(c,"""SELECT to_jsonb(ch)::text,to_jsonb(r)::text FROM ch_chunks ch JOIN ch_search_chunks r USING(id)
+          WHERE ch.generation=? AND ch.ordinal=?""",generation,slot)(r => (r.getString(1),r.getString(2))).get
+        assertEquals(Sql.exec(c,"DELETE FROM ch_chunks WHERE generation=? AND ordinal=?",generation,slot),1)
+        saved
+      }
+      val db=store.db
+      val resolution=EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved))
+      val lane=new PostgresSearchVerify(db,new SearchFill(db,resolution,SearchFill.Retries,SearchFill.RetryPause))
+      var restored=false
+      val verifier=new SearchVerify(lane,IO.blocking {
+        assert(!restored)
+        db.transaction { c =>
+          assertEquals(Sql.exec(c,"INSERT INTO ch_chunks SELECT * FROM jsonb_populate_record(NULL::ch_chunks,?::jsonb)",chunk),1)
+          assertEquals(Sql.exec(c,"INSERT INTO ch_search_chunks SELECT * FROM jsonb_populate_record(NULL::ch_search_chunks,?::jsonb)",ranking),1)
+        }
+        restored=true
+      })
+      val lines=scala.collection.mutable.ListBuffer.empty[String]
+      val clean=SearchVerify.reporting(line => { lines+=line; () })(verifier.run(true,_)).unsafeRunSync()
+      assert(restored)
+      assert(clean,lines.mkString("\n"))
+      assert(lines.last.contains("moving=1"),lines.last)
+      assert(lines.last.contains("pieces-content=0"),lines.last)
     }
   }
 

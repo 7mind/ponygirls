@@ -125,7 +125,13 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
           None
         case Expected.Held(why) =>
           val reason=heldReason(why)
-          held.foreach(h => add(PiecesUnexpected,s"reason=$reason installed=${quoted(h.pin.version)}"))
+          held.foreach { h =>
+            // A disagreement with an installed receipt for this generation belongs to the receipt check,
+            // not to the policy hold. Without that receipt the installation is still unexpected.
+            val receiptDiffers=row.published.exists(g => names(h.pin,g) &&
+              expected.installed.exists(r => names(r.pin,g) && r.pin!=h.pin))
+            if(!receiptDiffers) add(PiecesUnexpected,s"reason=$reason installed=${quoted(h.pin.version)}")
+          }
           Some(reason)
         case Expected.NotIndexable(why) =>
           val reason=omittedReason(why)
@@ -147,36 +153,27 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
         val expected=at.expected(row)
         val actual=record.head.pin
         val generation=row.published.get
-        val planned=expected.expected match {
-          case Expected.Install(plan) => Some(plan)
-          case _ => None
+        lazy val life=at.index(namespace).incarnation(source)
+        expected.installed match {
+          case None if expected.expected.isInstanceOf[Expected.Install] => finding(ReceiptMissing,s"generation=$generation")
+          case Some(receipt) if receipt.pin!=actual || receipt.count!=record.chunkCount =>
+            finding(ReceiptMismatch,s"generation=$generation installed=${quoted(actual.version)} pin=${quoted(actual.id)} count=${record.chunkCount} " +
+              s"receipt=${quoted(receipt.pin.version)} receipt-pin=${quoted(receipt.pin.id)} receipt-count=${receipt.count}")
+          case Some(receipt) if readback && expected.readable && receipt.matches(Some(record.head),life) && life.live =>
+            clear.copy(content=Some(Content(PublicationPieces.Target.Verify(row.id,generation),actual,life,record.chunkCount)))
+          case _ => clear
         }
-        if(planned.nonEmpty || expected.alreadyInstalled(Some(record.head),at.index(namespace).incarnation(source))) {
-          expected.installed match {
-            case None => finding(ReceiptMissing,s"generation=$generation")
-            case Some(receipt) if receipt.pin!=actual || receipt.count!=record.chunkCount =>
-              finding(ReceiptMismatch,s"generation=$generation installed=${quoted(actual.version)} pin=${quoted(actual.id)} count=${record.chunkCount} " +
-                s"receipt=${quoted(receipt.pin.version)} receipt-pin=${quoted(receipt.pin.id)} receipt-count=${receipt.count}")
-            case Some(_) if readback =>
-              val plan=planned.orElse {
-                // A policy hold does not make stored pieces unreadable; an obsolete form can.
-                if(!expected.readable) None
-                else try Some(at.publication.plan(PublicationPieces.Target.Fill(row.id,generation)))
-                catch { case _: PublicationPieces.NotDense => None }
-              }
-              clear.copy(content=plan.map(Content(_,actual,record.chunkCount)))
-            case Some(_) => clear
-          }
-        } else clear
       case _ => clear
     }
   }
 
   private def verifyContent(content: Content,report: Reporting): IO[Unit] = {
-    def scan: IO[CheckedContent] = {
-      import CheckedContent.*
-      val sharedCount=content.plan.count.min(content.count)
-      val source=content.plan.target.session.toString
+    import CheckedContent.*
+    val source=content.target.session.toString
+    def current(index: RetrievalReads): Boolean = index.manifestHead(source).exists(_.pin==content.pin) &&
+      index.incarnation(source)==content.life
+    def scanPlan(plan: PublicationPieces.Plan): IO[CheckedContent] = {
+      val sharedCount=plan.count.min(content.count)
       def narrow(first: Int,count: Int): IO[CheckedContent] = {
         if(count==1) IO.pure(Different(first))
         else {
@@ -189,14 +186,14 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
       }
       def page(first: Int,count: Int): IO[CheckedContent] = read { at =>
         val index=at.index(Namespace.Pieces)
-        if(!index.manifestHead(source).exists(_.pin==content.pin)) Moved
+        if(!current(index)) Moved
         else {
-          at.publication.recheck(content.plan)
+          at.publication.recheck(plan)
           if(count==0) {
-            if(content.plan.count==content.count) Equal else Different(first)
+            if(plan.count==content.count) Equal else Different(first)
           } else {
             val observed=index.manifestPieces(source,content.pin,first,count)
-            val wanted=at.publication.pieces(content.plan,first,count,PublicationPieces.Selection.Whole)
+            val wanted=at.publication.pieces(plan,first,count,PublicationPieces.Selection.Whole)
             val slots=Iterator.range(first,first+count)
             slots.find { slot =>
               val n=slot-first
@@ -217,7 +214,7 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
       }
       def pages(first: Int): IO[CheckedContent] = {
         val count=(sharedCount-first).min(PiecePage)
-        if(count==0 && first>0 && sharedCount==content.count && sharedCount==content.plan.count) IO.pure(Equal)
+        if(count==0 && first>0 && sharedCount==content.count && sharedCount==plan.count) IO.pure(Equal)
         else page(first,count).flatMap {
           case Equal if count>0 => IO.defer(pages(first+count))
           case result => IO.pure(result)
@@ -225,11 +222,21 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
       }
       pages(0)
     }
+    // A flat archive plan infers its count from the last slot. The pointer and pin can stay the same
+    // when a missing slot is restored, so each look must seek that count again.
+    def scan: IO[CheckedContent] = read { at =>
+      Option.when(current(at.index(Namespace.Pieces)))(at.publication.plan(content.target))
+    }.flatMap {
+      case Some(plan) => scanPlan(plan)
+      case None => IO.pure(Moved)
+    }.handleErrorWith {
+      case e: DomainError if e.code=="stale-publication" => IO.pure(Moved)
+    }
     scan.flatMap {
       case CheckedContent.Equal => IO.unit
       case CheckedContent.Moved => IO(report.moved())
       case CheckedContent.Different(_) => beforeSecondLook *> scan.flatMap {
-        case CheckedContent.Different(slot) => IO(report.add(Finding(PiecesContent,s"session=${content.plan.target.session} slot=$slot")))
+        case CheckedContent.Different(slot) => IO(report.add(Finding(PiecesContent,s"session=$source slot=$slot")))
         case _ => IO(report.moved())
       }
     }
@@ -293,7 +300,7 @@ private[chronicle] object SearchVerify {
   }
   final case class Finding(kind: Kind,detail: String)
   private final case class SessionLook(findings: List[Finding],summary: Option[String])
-  private final case class Content(plan: PublicationPieces.Plan,pin: ManifestPin,count: Int)
+  private final case class Content(target: PublicationPieces.Target.Verify,pin: ManifestPin,life: Incarnation,count: Int)
   private final case class RecordLook(source: String,finding: Option[Finding],content: Option[Content])
   private enum CheckedContent {
     case Equal,Moved

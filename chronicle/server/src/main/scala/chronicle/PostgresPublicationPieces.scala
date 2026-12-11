@@ -41,6 +41,7 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
       })
       case Target.Published(session,generation) => publishedState(session,generation)
       case Target.Fill(session,generation) => publishedState(session,generation)
+      case Target.Verify(session,generation) => publishedState(session,generation)
     }
   }
   private def publishedState(session: UUID,generation: UUID): Snapshot = current(Sql.one(c,s"""SELECT g.revision,g.profile,g.lineage,g.lineage_version,l.pieces,
@@ -60,6 +61,12 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
   def recheck(plan: Plan): Unit = { checked(plan); () }
   def plan(target: Target): Plan = {
     val snapshot=state(target); val publication=snapshot.publication
+    if(target.isInstanceOf[Target.Verify]) {
+      // Do not reject an initial hole before the verifier has a plan to seek it.
+      val count=snapshot.count.getOrElse(Sql.one(c,"SELECT ordinal FROM ch_chunks WHERE generation=? AND ordinal>=0 ORDER BY ordinal DESC LIMIT 1",publication.generation)(r =>
+        Math.toIntExact(Math.incrementExact(r.getLong(1)))).getOrElse(0))
+      return Plan(target,publication,None,count,cover(count,Iterator.single((0L,count.toLong))),Basis(snapshot.pointer,None),snapshot)
+    }
     if(target.isInstanceOf[Target.Fill]) {
       // A pre-lineage root has no count header. Seek to each end of its ordinal index; page validation
       // below detects holes and legacy null ranking ordinals without an aggregate over the root.
@@ -158,6 +165,10 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
   def vectorForm(plan: Plan): ponygirls.retrieval.ManifestVectorForm = PublicationPieces.vectorForm(form(checked(plan)))
 
   def pieces(plan: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece] = {
+    plan.target match {
+      case Target.Verify(session,generation) => return pieces(plan.copy(target=Target.Fill(session,generation)),first,limit,selection)
+      case _ => ()
+    }
     val end=until(first,limit,plan.count); val snapshot=checked(plan)
     val ranges=windows(plan,first,end,selection).toVector
     if(ranges.isEmpty) Vector.empty else {
