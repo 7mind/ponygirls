@@ -18,9 +18,23 @@ Namespace `ponygirls.retrieval`; all public arguments are explicit.
 ## Layouts
 
 `Direct` uses the operations below. [T4](T4.md) specifies `Manifest`: staged
-versions, joint switches, incarnation fences, bounded collection and
-carried ranges. Memory implements both layouts; the durable adapters in this
-train still expose `Direct` only.
+versions, joint switches, incarnation fences, bounded collection and carried ranges.
+All four stores implement both layouts; their serving and collection limits differ.
+
+## Corpus limits by store
+
+**6.9 million pieces at 768 dimensions: use PostgreSQL to serve a Chronicle corpus of this size.**
+MongoDB and ClickHouse can install Manifest versions, but that does not make broad search or collection beside writers production-ready.
+
+| Store | Word search | Vector search | Physical collection of Manifest data |
+|---|---|---|---|
+| Memory | Exact; limited by process memory. | Exact scan, for local use. | Deletes unreferenced data in a bounded step; units run one at a time. |
+| [PostgreSQL](../retrieval-postgres/README.md#operating-the-manifest-vector-index) | Exact, no candidate cap on ordinary word search. | Only opted-in broad `Completed` rank switches from exact through **20,000 admitted pieces** to approximate above, with the required index. Ordinary Manifest vector search, `BestEffort` rank and named-session rank stay exact. | Bounded delete under the source's collector gate, beside which a writer waits ([T4](T4.md), Collector beside writers); MVCC protects snapshots, vacuum reclaims disk. |
+| [MongoDB](../retrieval-mongodb/README.md#what-this-store-cannot-serve) | Ordinary search refuses by **32,769 scanned pieces**. | Exact; refuses by **21,846 compatible pieces** at 768 dimensions, often sooner. | Transaction deletes the last unreferenced origin; collection beside writers not shown. |
+| [ClickHouse](../retrieval-clickhouse/README.md#what-this-store-cannot-serve) | Ordinary search refuses by **8,193 candidates**, earlier for wide rows. | Exact scan; no production-corpus threshold established. | Logical unlink built; normal inventory omits Manifest payload. Collection beside writers not shown. |
+
+The PostgreSQL threshold is [`PostgresCandidatePolicy.exactScanChunks`](../retrieval-postgres/src/main/scala/ponygirls/retrieval/postgres/PostgresCandidatePolicy.scala#L6)
+(see [T3](T3.md#e7--vector-window-and-completion)); the other counts and evidence are in the adapter tables.
 
 ## The index port
 

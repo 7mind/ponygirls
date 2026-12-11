@@ -25,6 +25,70 @@ PreferenceRows(kind, prefix, key: String => String, enabled: String, epoch: Stri
 of their own, so a service that commits its own rows with a projection puts both, and the account adapter's reads,
 into one unit of the engine. `ClickHouseRetrieval.CandidatesPerLeg` is the production window (1000).
 
+## What this store cannot serve
+
+**8,193 matching candidates stop an ordinary word or Hybrid search; vector rank has no fixed piece-count
+refusal and still scans the vectors.** The limits below are for Manifest, Chronicle's staged layout. The
+reference is Chronicle on 11 December 2026: 6.9 million pieces at 768 dimensions, 22,624 sessions, one owner;
+104 pieces at the median session, 2,643 at the 99th percentile and 80,096 at the largest. Counts below are
+for what remains after scope, admission and the mode's consent/profile checks. `among` names sessions; it
+does not relax a limit. The count of names is a separate input check (`SourceIds.Max`, 1,000 in
+[`Retrieval.scala:328–331`](../retrieval-core/src/main/scala/ponygirls/retrieval/Retrieval.scala#L328)).
+
+**How to read the evidence.** Code citations without a directory are in
+[`src/main/scala/ponygirls/retrieval/clickhouse/`](src/main/scala/ponygirls/retrieval/clickhouse). `capacity`
+means `unavailable/capacity-exceeded`, with no shortened result. Ordinary search has one adapter frame of
+`SearchRows` = 8,192 candidates or `SearchBytes` = 8 × 1,024² charged bytes, whichever fills first
+(`RetrievalStatements.scala:225–260,450–451`). T3 frames references after the cut, not bodies before it.
+Store time or memory can bind before these limits: the default server statement timeout is 20 s, the HTTP
+wait 25 s, and the snapshot allowance 60 s
+([`ClickHouseEngine.scala:58`](../clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala#L58),
+[`Units.scala:129–143,458,976–988`](../clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala#L129),
+[`Tables.scala:7`](../clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Tables.scala#L7)). A default
+statement timeout is `store-unavailable`; a snapshot expiry or explicit statement timeout is `unit-too-long`;
+an expired whole-call deadline on a timed read is `unavailable/deadline-exceeded`. None sets a piece count.
+
+**Measured, 11 December 2026.** [The owned-server runner](scripts/measure-read-limits.sh) installed valid
+Manifest versions through the public port, with 768 Float32 components, a six-byte body and one `cobalt`
+segment per piece, one owner and a reader admitted through a shared group. The piece sweeps used one session
+and one six-byte metadata value; metadata sweeps used one piece and one distinct 30,000-byte ASCII value
+per session. Vector rank used a completed chunk window; rank and search asked for one source. In the table,
+`broad / among` gives wall seconds `@` starting one-minute load, in that order. Logs, in size order
+8,192 / 8,193 / 120,000 / 160,000 pieces and 200 / 220 wide-metadata sessions, are `run.log` in
+`target/validation-runs/read-limits.{nrZJeN,EaIA8v,V5turp,RdaI8s,mdLg28,PnapCn}`; the smaller record-page run
+is `target/validation-runs/read-limits.i1h9ML/run.log`. At 160,000 the outer tool
+stopped the run during `outstanding`; the other rows had completed. The owned server and data were removed.
+
+| Kind of read | Refuses when | How the refusal reads | Derived or measured | The reference corpus |
+|---|---|---|---|---|
+| Ordinary word `search`, broad / `among` | At **8,193 candidates** at the latest, sooner for wide rows. These are candidates after key prefiltering but before exact word scoring; a listing can read all scoped pieces. | `capacity` | **Derived:** `SearchRows + 1`; `RetrievalStatements.scala:225–260,323–346,450–451`. **Measured:** 8,192 answered (0.619 @ 55.65 / 0.421 @ 55.08); 8,193 refused (0.380 @ 52.87 / 0.282 @ 55.86). | Broad: no for a listing or a word with that many candidates. Named: the largest session can exceed the limit alone; the median and 99th percentile are below the row cap alone. |
+| Ordinary Semantic `search`, broad / `among` | No fixed scanned-piece limit. It puts only one nearest piece per selected source in the frame, but scores the full compatible scan. A wide enough returned frame can also refuse. | `capacity` for the frame; a longer scan can hit store time/memory bounds. | **Derived:** `RetrievalStatements.scala:347–362` cuts at the configured window (`CandidatePolicy.candidatesPerLeg`, [`Retrieval.scala:99`](../retrieval-core/src/main/scala/ponygirls/retrieval/Retrieval.scala#L99): 1,000 by default), below `SearchRows`; this does not bound bytes. **Measured:** no refusal through 160,000 (2.873 @ 74.87 / 2.724 @ 85.61). | Broad: not established at 6.9 million. Named: the largest session is below the tested count, not a latency guarantee. |
+| Ordinary Hybrid `search`, broad / `among` | At **8,193 candidates** at the latest, sooner for wide rows. The frame includes prefiltered word candidates and nearest pieces before the word window is cut. | `capacity` | **Derived:** `SearchRows + 1`; `RetrievalStatements.scala:225–260,342–362,450–451`. **Measured:** 8,192 answered (1.161 @ 54.57 / 0.954 @ 53.80); 8,193 refused (1.805 @ 53.85 / 1.028 @ 56.19). | Broad: no for a common word with enough compatible candidates. Named: the largest session can exceed the limit alone. |
+| Word `rank`, broad / `among` | No fixed piece-count cap. The exact count and ranking run in SQL. An individual returned reference that cannot fit a frame refuses. | `capacity` for an unfit reference; otherwise store or caller time can bind. | **Derived:** `SearchBytes − 256` for rank frame content (`RankRead.scala:8–16,51–58`, `RankSql.scala:77–118`). **Measured:** no refusal through 160,000 (2.246 @ 74.87 / 2.136 @ 85.61). | Broad: not established at 6.9 million. Named: the largest session is below the tested count. |
+| Semantic `rank`, broad / `among` | No fixed piece-count cap. Distances and coverage checks run over compatible pieces before the SQL cut; only selected refs travel. | As for word rank. | **Derived:** `RankSql.scala:121–175`, same rank framing. **Measured:** no refusal through 160,000 (14.899 @ 83.37 / 12.030 @ 84.84). | Broad: not established at 6.9 million. Named: the largest session is below the tested count. |
+| Hybrid `rank`, broad / `among` | No fixed piece-count cap; exact vector scan plus word selection, then framed refs. The bounded word policy is a ranking choice, not a capacity refusal. | As for word rank. | **Derived:** `RankSql.scala:121–175`, same rank framing. **Measured:** no refusal through 160,000 (15.062 @ 83.48 / 14.794 @ 79.71). | Broad: not established at 6.9 million. Named: the largest session is below the tested count. |
+| `members`, broad / `among` | No fixed piece or witness count; each clause scans and groups in SQL, then frames witnesses. | `capacity` for an unfit witness; store or caller time can bind. | **Derived:** `RankSql.scala:187–214`, `RankRead.scala:51–58,119–142`, same framing. **Measured:** no refusal through 160,000 (0.418 @ 88.53 / 0.287 @ 78.30), or through 220 distinct matching sessions (0.322 s @ 39.62 broad). | Broad: not established at either reference count. Named: the largest session is below the tested piece count. |
+| `values` / `facets` | Metadata, not pieces. More than **300 requested buckets** is invalid; a legal page refuses above **8 MiB** of charged widths. | `invalid` for the limit; `unavailable` (no reason tag), `scoped retrieval values exceed the single-page read bound` for bytes. | **Derived:** `ValuesQuery.MaxLimit` ([`Retrieval.scala:390`](../retrieval-core/src/main/scala/ponygirls/retrieval/Retrieval.scala#L390)); each selected value of `b` bytes charges `floor((4b + 2)/3) + 96` (`ValuePages.scala:79–86,110–112`). For distinct 30,000-byte values the first width refusal is `floor(8 MiB / 40,096) + 1 = 210` buckets. **Measured:** 200 answered (0.396 / 0.341 @ 64.09); 220 refused (0.269 / 0.271 @ 39.62). | Not determined by the number of pieces or sessions; depends on metadata, page width and scan time. |
+| `manifestRecords` | No corpus count cap; request at most **1,024 records**, with **8 MiB** for the selected headers and metadata together. One record alone can exceed it. | `capacity` | **Derived:** `ManifestWire.ReadPage`, `RecordBytes`; `ManifestRows.scala:46–49,72–77`, `StagedManifest.scala:183–221`. Prepared descriptions cap each metadata page, not the whole head (`StagedManifest.scala:735–770`): one head with 300 separately appended distinct 30,000-byte values needs `300 × 30,000 = 9,000,000` raw bytes, above 8 MiB before framing. **Measured:** over the same 200 wide records, requesting 64 answered (1.437 @ 39.33); requesting 1,024 refused (2.040 @ 39.33). | Smaller pages help only if each record fits. Session count alone cannot show whether the reference inventory is traversable. |
+| `manifestPieces` | No corpus count cap; at most **1,024 pieces** requested per page. Each staged reply within the page must fit the engine's configured answer cap (**64 MiB per reply** in production). | `capacity` for count; `store-unavailable` for an oversized reply on a live snapshot. | **Derived:** `ManifestWire.ReadPage + 1` (`ManifestRows.scala:49`; `StagedManifest.scala:145–159,231–260`); [`EngineConfig.ProductionAnswerBytes`](../clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala#L58) is `64 × 1,024²`, enforced per staged reply by [`Units.scala:891–896,956–988,1094–1107`](../clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala#L956). **Measured:** at 160,000, 1,024 answered (0.505 @ 76.36); 1,025 refused (0.023 @ 76.36). | Page each installed session; search caps do not limit traversal. |
+| `publishedVectors` | No corpus count cap; at 768 dimensions **1,022 pieces per page already refuse**, even ignoring ID bytes. Actual IDs can make the maximum smaller. | `capacity` | **Derived:** `min(1,024, floor((8 MiB − 256) / 8,214)) = 1,021`; `8,214 = floor((4 × (14 + 768 × 8) + 2)/3) + 3` with an empty ID, conservative framing and UInt64 component slots (`ManifestRows.scala:26–32`; `RetrievalViews.scala:69–76`; `StagedManifest.scala:302–345`). **Measured:** at 160,000, 512 answered (0.485 @ 78.30); 1,024 refused (0.097 @ 76.36). | Export in smaller pages; the whole session count is not a refusal. |
+| `admissionAccounts` / `admissionMemberships` | No corpus count cap; at most **1,024 facts requested**, with a continuation at **1 MiB** of raw keys or earlier to fit the engine. | `invalid` for a limit outside the permitted range; shorter pages use `next`, not a refusal. | **Derived:** `AdmissionPage.MaxLimit`, `MaxKeyBytesPerPage` ([`AdmissionPage.scala:8–28`](../retrieval-core/src/main/scala/ponygirls/retrieval/AdmissionPage.scala#L8)); `AdmissionRead.scala:34–65` budgets rows plus lookahead from the engine answer limit. | Yes by page; no cap on how many sessions their owner can share. |
+| `outstanding` (unchanged projection check) | No continuation; one snapshot must cover the entire actual comparison. Separate maintenance pages do not extend it. | `unit-too-long` for snapshot expiry. | **Measured:** no refusal through 120,000 (40.852 @ 52.37); no result recorded at 160,000 because the outer tool timed out, not an observed adapter refusal. Path: `RetrievalViews.scala:508–517`; `StagedManifest.scala:231–248,370–388`. | Not a broad search; a complete comparison is not guaranteed, even when separate maintenance pages work. |
+
+Point reads (`visible`, `manifestHead`, `incarnation`, `stageStatus`, `collectionCheckpoint`) do not scan the
+pieces of the corpus; admission work or a wide row can still cost time or bytes. On a bound Manifest with
+valid arguments, `requireCurrent` and `accepted` both refuse `stale-claim` at any corpus size; there are no
+retrieval claims (`RetrievalViews.scala:350–373,529–531`). **Direct differs:** ordinary search has the same candidate frame, but reads Direct
+head and publication rows; T3 still frames refs, admission pages are layout-neutral, and the Manifest
+maintenance pages are not Direct operations (`RetrievalStatements.scala:225–321`; `RetrievalViews.scala:48–81`).
+
+A writer and a logical `collectManifest` step on one engine queue on its writer lane; on separate engines,
+a concurrent mutating block can lose with `conflict-with-writer` rather than waiting on a source
+lock, and physical collection by the normal inventory is not wired for Manifest (`ClickHouseRetrieval.scala:259`,
+`StagedManifest.scala:913–973`, `CollectionTables.scala:9–22`, `RetrievalViews.scala:1043–1056`,
+[`ClickHouseEngine.scala:66–79,125–140`](../clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala#L66)).
+Collection beside a writer has not been demonstrated by the owned-server capacity runs.
+
 ## What it guarantees
 
 The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence is kept here.
@@ -941,15 +1005,10 @@ case and boundaries). A publication names the immutable indexed stage, never the
   by credit and distance, breaks ties by encoded source id then ordinal, and keeps one best chunk per source. Scope,
   publication and pending refer to the same snapshot. `visible` tests delivery eligibility, not textual membership.
 - **Read refusal.** `read_sizes Array(UInt64)` keeps the exact RowBinary lengths of the chunk fields for semantic
-  search, search with postings, and full staged replay. A size probe in the candidate statement reads at most 8,193
-  candidate widths, without serializing their bodies. It adds the lengths of the dynamic source and head/publication
-  names, reserving five bytes for each length prefix, and the 13 bytes for ordinal, distance and nearest flag. Each
-  resulting width is charged at its unpadded base64url length plus three bytes for quotes and a separator.
-  At most 8,192 candidates and 8 MiB of these charges are admitted, before exact matching and paging. Above either
-  bound the entire search is `unavailable`; no candidate tuple enters serialization. Otherwise the payload pass in
-  the same snapshot reads the scoped candidates, encodes the binary tuples, and returns them for exact evaluation.
-  These limits bound transfer, not all server work: scope scans versions, wide key disjunctions can select most
-  chunks, and finding the nearest window can scan every served vector.
+  search, search with postings, and full staged replay. The candidate statement charges the lengths of the dynamic
+  source and head/publication names, fixed tuple fields and base64url framing before serializing any bodies. If the
+  whole set fits, the payload pass in the same snapshot returns it for exact evaluation. See
+  [What this store cannot serve](#what-this-store-cannot-serve) for the read limits.
 
 ## Account-controlled indexing
 
@@ -1011,14 +1070,10 @@ JSON body.
 - **Immutable contents.** A version pins the original id, body and provenance of each chunk plus the digest of its
   ordered raw lexical segments. A lexical rebuild is not a new source version.
 - **P8, P9** of the design (ranking, the semantic leg): stated above. **P14**: the lease is on the one server's clock.
-- **`purge` deletes every live row of the source, not its bytes.** The port says it "deletes everything the index
-  holds of the source". Here no query, claim or later projection can reach anything of a purged source, but the
-  chunks' text, the vectors and the earlier versions of its rows stay on disk until the engine collects [5.8, not
-  built]. A service that uses `purge` to erase content must not take the port's sentence as kept by this store.
-  `remove` and a replaced head leave their rows the same way.
-- **Nothing is collected** [5.8]: replaced chunks, the vectors of refused or superseded work and earlier versions of
-  rows stay. Every statement of the index reads every version of the namespace's rows of the kinds it uses, so its
-  cost grows with the history until the engine collects.
+- **Direct `purge` removes live rows, not their bytes.** Queries, claims and later projections cannot reach the
+  purged data, but the engine must collect obsolete rows and payload to remove their bytes. `remove` and a replaced
+  head also leave obsolete payload. Read cost can grow with the history until the engine collects. For Manifest,
+  see [the collector's inventory limitation](#what-this-store-cannot-serve) and the physical collection follow-up above.
 - **Claim and parked promotion** inspect the next 500 stored replay widths and read a prefix of at most 1 MiB
   of RowBinary data. A single larger row travels in 1 MiB slices and is reassembled before decoding. Each answer
   carries base64url plus at most 500 row headers (under 1.5 MiB); the UTF-8 bytes of a body or segment are not
