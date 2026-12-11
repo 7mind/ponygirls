@@ -1255,6 +1255,10 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   private def rawFiles(id: UUID,revision: Int): List[MemoryFilePlacement.File] = rawRevisions.getOrElse((id,revision),throw DomainError("not-found","content view not found"))
   private def described(files: List[MemoryFilePlacement.File]): List[RawFileInfo] = files.zipWithIndex.map((file,index) => file.describe(index))
+  private def readRawFiles(files: List[MemoryFilePlacement.File]): List[RawFile] = files.map {
+    case MemoryFilePlacement.Local(file) => file.file
+    case MemoryFilePlacement.Remote(path,digest,content) => RawFile(path,digest,new String(externalFiles.get.read(content,0L,content.length),UTF_8))
+  }
   /** `raw` is a reading unit of the archive's account units, with no judgement of a session: one hold of the monitor,
     * and refused, as every unit is, when the work of an open unit begins it (it would answer from that unit's
     * unfinished rows). */
@@ -1264,10 +1268,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val files=rawFiles(id,selected)
     val size=files.iterator.map(_.size).sum
     Check(size<=config.maxRawReadBytes,"too-large",s"raw revision of $size bytes exceeds the raw read bound of ${config.maxRawReadBytes} bytes")
-    RawResult(files.map {
-      case MemoryFilePlacement.Local(file) => file.file
-      case MemoryFilePlacement.Remote(path,digest,content) => RawFile(path,digest,new String(externalFiles.get.read(content,0L,content.length),UTF_8))
-    },selected)
+    RawResult(readRawFiles(files),selected)
   }
   /** One call of a browser session: the judgement first, in a unit of the archive's account units that only reads,
     * and the read inside that unit. The unit holds the monitor for the whole call, and refuses a judgement that
@@ -1277,8 +1278,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     * other code, of this package either, can make one, so a pin of this class that names a store as its issuer was
     * answered by that store. */
   private final class RawPin(val issuer: RawStore,val id: UUID,val revision: Int,val file: RawFileInfo,val windowBytes: Int,val identity: UUID) extends RawStore.Pin
-  protected final def externalFileSnapshot(request: IngestRequest,id: UUID,revision: Int,reader: String): IngestRequest =
-    if(externalFiles.isDefined) request.copy(files=raw(reader,id,Some(revision)).files) else request
+  /** Fixture inspection of the stored head, after the fixture checks access under the monitor. */
+  protected final def externalFileSnapshot(request: IngestRequest,id: UUID,revision: Int): IngestRequest =
+    if(externalFiles.isDefined) request.copy(files=readRawFiles(rawFiles(id,revision))) else request
   /** The raw files in windows of `windowBytes` ([[RawStore]]), over this archive's state: the same sources, revisions,
     * users and sharing that every other port of the archive answers from. `raw` is the archive's own. Strict: it
     * refuses a window that is not within its file, a window larger than its pin's size, and a pin that this store

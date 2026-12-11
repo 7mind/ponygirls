@@ -195,7 +195,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   def ingestLegacy(owner: String,r: IngestRequest): IngestReceipt = ingest(owner,r,LegacyStart.judged(r))
   def headSnapshot(reader: String,id: UUID): IngestRequest = locked {
     val h=head(reader,id)
-    externalFileSnapshot(h.request,id,h.revision,reader)
+    externalFileSnapshot(h.request,id,h.revision)
   }
   def revisionKeepsRaw(reader: String,id: UUID): Boolean = locked {
     head(reader,id).request.files.nonEmpty || revisions.iterator.exists { case ((source,_),request) => source==id && request.files.nonEmpty }

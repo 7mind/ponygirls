@@ -268,11 +268,9 @@ private[chronicle] object MemoryFilePlacement {
     // Iterate the immutable set as it stood when this step started, not work added during the pass.
     def cleanupGroups(purge: Boolean): Iterator[UUID] = (if(purge) rows.purgeWork else rows.uploadWork).iterator
     def batch(purge: Boolean,group: UUID): Vector[(ObjectId,WriterGeneration)] = {
+      // Upload work is retired private data even after a source purge. Promotion removes revision data from this index.
       val index=if(purge) rows.sources else rows.attempts
-      index.getOrElse(group,NoObjects).iterator.take(EraseBatch).filter { id =>
-        // All the objects of an attempt have one source. Purged attempts are left to deletePurged.
-        purge || !rows.purged(rows.objects(id).owner.identity.source)
-      }.map(id => (id,rows.objects(id).generation)).toVector
+      index.getOrElse(group,NoObjects).iterator.take(EraseBatch).map(id => (id,rows.objects(id).generation)).toVector
     }
     def finishCleanup(purge: Boolean,group: UUID): Unit = {
       if(purge) {

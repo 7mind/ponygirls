@@ -271,6 +271,68 @@ final class MemoryFilePlacementTest extends munit.FunSuite {
     assertEquals(s.raw("a",original.sessionId,receipt.revision).files.head.content,(base++tail).raw)
   }}
 
+  List("aborted","expired","purged during erase").foreach { ending =>
+    test(s"upload sweep erases the private part of a purged source: $ending") { fixture { (s,_,bytes) =>
+      val identity=source()
+      var installed=Vector.empty[ObjectId]
+      bytes.afterPrepare=p => installed :+= p.id
+      val sourceId=s.archive.ingest("a",request(identity,0,base)).sessionId
+      val uploads=s.uploads(s.config,UploadPolicy.production)
+      val attempt=uploads.open("a",declaration(identity,1,base++tail,Some(base))).uploadId
+      send(uploads,"a",attempt,part(0,tail))
+      val Vector(head,privatePart)=installed: @unchecked
+      if(ending=="expired") {
+        s.passLease(attempt)
+        assertEquals(uploads.status("a",attempt).phase,UploadPhase.Expired)
+      } else assertEquals(uploads.abort("a",attempt).phase,UploadPhase.Aborted)
+      if(ending=="purged during erase") bytes.before={
+        case Operation.Erase(id) if id==privatePart => s.purge(sourceId)
+        case _ => ()
+      } else s.purge(sourceId)
+      assertEquals(physical(bytes,privatePart).toList,raw(tail.raw).take(1))
+      s.maintenance.sweepUploads.unsafeRunSync()
+      noObject(bytes,privatePart)
+      assertEquals(s.uploadRecord(attempt).map(_.cleaned),Some(true))
+      assertEquals(code(s.raw("a",sourceId,1)),"not-found")
+      assertEquals(physical(bytes,head).toList,raw(base.raw).take(1))
+      s.maintenance.deletePurged.unsafeRunSync()
+      noObject(bytes,head)
+      assertEquals(bytes.operations.collect { case Operation.Erase(id) => id },Vector(privatePart,head))
+    }}
+  }
+
+  test("upload sweep leaves a committed part to purge cleanup even after its revision stops being the head") { fixture { (s,_,bytes) =>
+    val identity=source()
+    var installed=Vector.empty[ObjectId]
+    bytes.afterPrepare=p => installed :+= p.id
+    val uploads=s.uploads(s.config,UploadPolicy.production)
+    val attempt=uploads.open("a",declaration(identity,0,base,None)).uploadId
+    send(uploads,"a",attempt,part(0,base))
+    val receipt=uploads.commit("a",attempt)
+    val committedPart=installed.head
+    val replacement=header(3)++pi("u1","s","user","replacement",1)
+    assertEquals(s.archive.ingest("a",request(identity,1,replacement)).revision,2)
+    assertEquals(s.raw("a",receipt.sessionId,1).files.head.content,base.raw)
+    s.purge(receipt.sessionId)
+    s.maintenance.sweepUploads.unsafeRunSync()
+    assertEquals(physical(bytes,committedPart).toList,raw(base.raw).take(1))
+    s.maintenance.deletePurged.unsafeRunSync()
+    installed.foreach(noObject(bytes,_))
+    assertEquals(uploads.commit("a",attempt),receipt)
+  }}
+
+  test("stored head inspection is independent of the production GetRaw response limit") {
+    fixture(Fixtures.config().copy(maxRawReadBytes=1L)) { (s,_,_) =>
+      val text="{}"
+      val digest=Wire.hash(text)
+      val file=RawFile("session.jsonl",digest,text)
+      val input=request(source(),0,Content(Nil,Nil)).copy(digest=digest,files=List(file))
+      val id=s.archive.ingest("a",input).sessionId
+      assertEquals(code(s.raw("a",id,1)),"too-large")
+      assertEquals(s.headSnapshot("a",id).files,List(file))
+    }
+  }
+
   test("purge rollback erases nothing; purge beside a part removes its objects without losing committed receipts") { fixture { (s,a,bytes) =>
     val identity=source(); val uploads=s.uploads(s.config,UploadPolicy.production)
     var installed=Vector.empty[Prepared]
