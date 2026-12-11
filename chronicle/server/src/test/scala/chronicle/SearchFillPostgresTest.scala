@@ -7,7 +7,7 @@ import chronicle.api.{IngestReceipt,IngestRequest,UploadPhase}
 import io.circe.Json
 import java.lang.reflect.{InvocationTargetException,Method,Proxy}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.sql.{Connection,DriverManager,SQLException}
+import java.sql.{Connection,DriverManager,PreparedStatement,SQLException}
 import java.time.Instant
 import java.util.{Base64,UUID}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
@@ -30,10 +30,10 @@ final class SearchFillPostgresTest extends munit.FunSuite {
 
   private val vector=List(1.0,0.0,0.0)
 
-  private def publish(f: FillFixture,owner: String,id: UUID,archive: PostgresArchive): Unit = {
+  private def publish(f: FillFixture,owner: String,id: UUID,archive: PostgresArchive,embedding: List[Double] = vector): Unit = {
     val claim=f.store.postgres.claim(Set(f.config.profile),ClaimScope.Owner(owner),300).get
     assertEquals(claim.sessionId,id)
-    assert(archive.publishProblems(claim,PiecesPreparationContract.rows(claim,1,vector)))
+    assert(archive.publishProblems(claim,PiecesPreparationContract.rows(claim,1,embedding)))
   }
   private def legacy(f: FillFixture,owner: String="a",pieces: Int=2): (IngestRequest,UUID) = {
     val request=PiecesPreparationContract.request(pieces,None,0)
@@ -225,6 +225,63 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assert(f.pins(busy)._2.nonEmpty)
     assertEquals(f.pins(other)._2,installed)
   }}
+
+  test("an uncommitted entry creator defers only the contending pieces fill") {
+    // Use the piece form so these sessions' shared text does not force both to use the same vector.
+    PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
+      val f=new FillFixture(store)
+      for(_ <- 1 to 2) store.postgres.ingest("a",PiecesPreparationContract.request(2,None,0))
+      val List(busy,other)=f.ids(): @unchecked
+      publish(f,"a",busy,f.legacy)
+      publish(f,"a",other,f.legacy,List(0d,1d,0d))
+      val states=ListBuffer.empty[String]
+      val attempts=ListBuffer.empty[UUID]
+      val first=f.db.searchUnits.writePublicationJoined { (_,_,pieces,_) =>
+        // An ordinary append in the same binding, under a different source's guard. Keep its entry uncommitted
+        // throughout the fill, without touching either walked session or its checkpoint.
+        val source=UUID.randomUUID().toString
+        val live=pieces.createIncarnation(source,pieces.incarnation(source))(true)
+        val owners=Set("a")
+        val authority=ManifestAuthority("entry-creator",None)
+        val header=ManifestDescription(Vector.empty,owners,true,false,None)
+        val draft=pieces.beginDescription(DescriptionSpec(source,live,DescriptionTarget.Install("v1",None,owners),"v1",header,0))
+        val chunk=InputChunk("creator","content",ChunkProvenance("text",None,None,None))
+        val expected=StageProgress.append(StageProgress.Empty,chunk,Some(vector))
+        val token=pieces.beginStage(StageSpec(source,live,"v1",None,authority,ponygirls.retrieval.lexical.LexicalRule.id,
+          ManifestMode.Vectors(f.db.searchUnits.publicationProfile,ManifestVectorForm.Float32),1,draft,owners,Some("a"),None,
+          expected.digest,None))(Some(authority))
+        assertEquals(pieces.stagePart(token,StagePart.Chunks(0,Vector(chunk),Vector(Some(vector))))(Some(authority)),expected)
+        probed(f)(c => connectionProbe(c) { (method,args,invoke) =>
+          val result=invoke(args)
+          if(method.getName=="prepareStatement" && args(0).toString.startsWith("INSERT INTO pony_retrieval_mf_ann_entries"))
+            Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[PreparedStatement]),(_,called,parameters) => {
+              try called.invoke(result,Option(parameters).getOrElse(Array.empty[AnyRef])*) catch {
+                case e: InvocationTargetException =>
+                  e.getCause match {
+                    case sql: SQLException => states += sql.getSQLState
+                    case _ => ()
+                  }
+                  throw e.getCause
+              }
+            })
+          else result
+        }) { tested =>
+          tested.fillPieces(_ => IO.unit,SearchFill.Retries,id => IO { attempts += id; () },Duration.Zero,IO.sleep,
+            new PiecesFillFixture.Hooks,ListBuffer.empty).unsafeRunSync()
+        }
+      }
+      assert(!first.complete)
+      assertEquals(attempts.toList,List.fill(SearchFill.Retries+1)(busy) :+ other)
+      assertEquals(states.toList,List.fill(SearchFill.Retries+1)("55P03"))
+      checkPieces(first,"deferred" -> 1L,"installed" -> 1L)
+      assertEquals(f.pins(busy)._2,None)
+      val installed=f.pins(other)._2
+      assert(installed.nonEmpty)
+      checkPieces(f.run(),"installed" -> 1L,"current" -> 1L)
+      assert(f.pins(busy)._2.nonEmpty)
+      assertEquals(f.pins(other)._2,installed)
+    }
+  }
 
   test("a lock refusal with failed rollback stops instead of retrying") { fixture { f =>
     val (_,id)=legacy(f)
