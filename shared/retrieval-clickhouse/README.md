@@ -198,7 +198,7 @@ one selection over `retrieval.stage-head` and `retrieval.stage-range`, and the e
 | Operation | Adapter limit/accounting (production engine may impose smaller configured bounds) |
 |---|---|
 | Header, pair page, inline describe | 128 KiB per control row, charged as JSON-escaped key/body/typed strings and arrays plus 512 bytes framing. Up to 256 canonical pairs per append or inline description. A prepared description has no inline pairs in its header. Append reads the previous pair page to check ordering; neither install nor refresh reads a pair page. Header and page charges are independent. Header preparation admits fixed fields first and meters owner epochs in bounded batches. |
-| Whole append | Up to 1,024 pieces of at most 100,000 logical pieces/version. Up to 16 MiB combined staged JSON, with 512 bytes plus encoded namespace/source per staged row for framing; at most 1,024 chunk + 1,024 vector rows, two bounded control rows. The staged JSON is the INSERT **body**, not the 1 MiB request target; no oversized SQL literal or parameter is used. |
+| Whole append | Up to 1,024 pieces of at most 1,000,000 logical pieces/version. Up to 16 MiB combined staged JSON, with 512 bytes plus encoded namespace/source per staged row for framing; at most 1,024 chunk + 1,024 vector rows, two bounded control rows. The staged JSON is the INSERT **body**, not the 1 MiB request target; no oversized SQL literal or parameter is used. |
 | Carried append | Up to 4,096 logical pieces and 16 intersected parent ranges per append. It consumes one origin at a time (each bounded by the whole-part payload cap), writes at most 16 flat range registrations and one stage checkpoint, and stages no chunk/vector bytes. Before writing, it checks that set against the configured row, byte and row-JSON ceilings, including the engine header. Split larger or more fragmented slices into more appends; if calls share a unit, the engine also checks their combined writes at commit. |
 | Seal | One range/page each step (or the empty version), at most 1,024 payload points per column family; exact ID queries of at most 16 keys apiece, at most 1,025 control rows plus up to three to release a parent pin, at most 128.5 MiB by the independent row ceilings. Last checked summary and complete metadata coverage decide seal; no total payload read. |
 | Exact keys and readback | Keys for stored version/request/piece identity admit 16 KiB raw UTF-8 before base64url, a transport cap, not an `invalid` source-id rule. Source/account limits are the port's 8,192 raw UTF-8 bytes. Maintenance: 1,024 logical pieces/sample or 1,024 head records, 8 MiB combined charged head and metadata rows for a records page. |
@@ -239,13 +239,65 @@ one-minute load 76.60; no model, service-row, physical collection or production-
 
 Both seals verify each logical piece and write exact ID witnesses; carrying saves payload writes, not verification.
 
+### Million-piece versions: count and read audit
+
+The provisional `MaxManifestPieces` cap applies to ordinary begin and held restore through the same gate.
+Direct projection keeps `MaxSourceChunks` (100,000). There is no stored layout change. Declaration is not a
+promise that every legal piece fits a leaf, that broad searches fit the answer envelope, or that a full
+version can be kept in one writing unit. Audit paths below are under `src/main/scala/ponygirls/retrieval/clickhouse/`
+unless qualified otherwise.
+
+| Path | Capacity and cost as the piece count grows |
+|---|---|
+| `StagedManifest.scala:447–509`, `RetrievalViews.scala:724–735`, `ManifestRows.scala:155–167` | Ordinary begin and restore write scalar declarations (JSON `Int` count, cursor and digest); restore first requires equality with the offered held count and digest, not a second weaker limit. Live proof, policies, replacement retirement and optional parent pin add bounded rows, not per-piece work. Append/seal/install of a restore use the authenticated attempt, not a new caller count. |
+| `StagedManifest.scala:18–23,591–690`, `ManifestRows.scala:34–40,100–101`, `ManifestSql.scala:25–40`, `shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Tables.scala:86,203` | Range starts fit ten-digit keys; control `n1/n2` are Int64 and payload ordinals are part-relative UInt32. Logical ends and parent ends are checked in Long before offsets and digest cursors are used as Int; SQL translates in Int64 before emitting UInt32. Appends write one leaf at a time (977 fresh leaves at full packing) or read and register up to 16 slices of up to 4,096 carried slots. Restore writes one ordinary chunk and one held-vector row per fresh vector piece. Its explicit legacy tie keys are Int64 JSON arrays per range only; missing keys sort after `Int.MaxValue`, and equal keys use JVM UTF-16BE ID order. Carry copies the clipped keys, not a version-wide array. |
+| `StagedManifest.scala:105–179,692–729,774–811`, `ManifestJoint.scala:13–30` | Each seal reads one range, verifies its digest and adds one witness row per ID through point batches; checks are linear in pieces plus lookup/commit overhead. Packed restore seal admits one frame per column family; ordinary seal reads JSONEachRow. A million-piece fully packed vector build therefore persists one million chunk rows, vector rows and witnesses (three million total), not one row or commit of a million. Install/restore switch only roots, bindings and retirement state after a scalar completeness check. |
+| `StagedManifest.scala:220–261,277–362,365–389`, `ManifestSql.scala:79–98`, `RetrievalViews.scala:69–81,508–517` | `manifestPieces` checks the widened end then reconstructs a bounded page slice by slice. `publishedVectors` verifies the current named hold and proof, limits to 1,024 pieces / 8 MiB packed, premeasures when the maximal ID width cannot fit, and preserves exact Float32 bits and legacy ties. No cumulative version-sized answer; the caller must page. `outstanding` may take an entire caller-materialized projection, but loops through stored ranges one at a time, short-circuiting on a mismatch. Full equality is linear plus seeks. A hit's visibility is a point witness check. |
+| `StagedManifest.scala:863–979`, `CollectionTables.scala:9–22`, `RetrievalRows.scala:51–57` | Purge detaches one root and enqueues discovery. Collection discovers one header, unlinks one range (checks for another reference to its origin), removes one pair page or removes up to 256 ID witnesses per step. At least 4,884 range/ID steps for one fully packed million-piece attempt; the durable collection cursor is Long. History under the seek prefixes may make a bounded step expensive. `CollectionTables.in` inventories Direct chunks, parked chunks and discovered Direct vector dimensions only; **none** of the Manifest chunks, dimensioned vectors or held vectors is selected. An explicit pass supplied Manifest tables knows their range registrations and can remove unregistered origins once both floors allow. No inventory change here. |
+| `RetrievalStatements.scala:225–260,323–360,450–451`, `RankSql.scala:29–55,75–99,111–159,187–214`, `ValuePages.scala:24–83` | Ordinary word/Hybrid search can gather every matching piece into an 8,192-row / 8 MiB payload frame; ordinary semantic search selects one slot per source but still scans and scores the admitted vectors. T3 exact rank, Hybrid and membership scan/join pieces and ranges in SQL; rank returns framed refs after cuts, membership grouped witnesses (not whole payload). Statement time, joins, snapshot reconstruction and sorting still grow with corpus/range/history size. Values/facets consume attached metadata, not pieces. |
+
+#### Owned-server measurement
+
+`nix develop .#chronicle --command bash shared/retrieval-clickhouse/scripts/measure-piece-bound.sh`
+runs three disposable datasets (`threshold`, `sample`, `million` can be selected individually). Three-component
+versions have unique fixed-width IDs and one short matching word per piece; the 768-component sample uses
+seeded non-repetitive Float32 components and three seeded lexical segments. Both use a one-source scope and
+one metadata pair. Ordinary, carried and restored versions go through the public port; no stages or witnesses
+are injected. The million-piece child carries 999,424 slots and replaces the final 576. Restore supplies
+explicit, repeated and missing legacy tie keys and signed zero. Readback compares the rolling digest over
+all slots; held export also checks each raw component bit and tie key. The collector reports logical unlink
+separately from configured and explicitly inventoried physical passes; the fixture uses 2 min horizons, not
+production floors. The temporary server is removed. Bytes below are acknowledged HTTP INSERT bodies;
+peak disk is allocated space sampled every five seconds and at phase boundaries, not cumulative wire bytes.
+
+**Short-piece read edge (3 dimensions, 11 December 2026 UTC).** Each cell is wall
+seconds @ starting one-minute load. All successful searches/ranks selected one source; semantic and Hybrid
+rank had 1,000 vector-leg rows even though they returned one ref. Membership returned one witness, values
+and facets the one `archive` pair. Ordinary lexical and Hybrid are first refused at exactly 8,193 matching
+pieces in this shape (`unavailable/capacity-exceeded`); larger payloads can hit 8 MiB first.
+
+| Read | 8,192 pieces | 8,193 pieces |
+|---|---:|---:|
+| Ordinary lexical | 0.595 @ 86.31 | refused in 0.508 @ 110.57 |
+| Ordinary semantic | 0.922 @ 86.31 | 1.776 @ 110.57 |
+| Ordinary Hybrid | 0.828 @ 84.68 | refused in 1.224 @ 115.01 |
+| T3 lexical rank | 1.048 @ 84.68 | 1.484 @ 115.01 |
+| T3 exact vector rank | 2.390 @ 84.68 | 3.004 @ 115.01 |
+| T3 Hybrid rank | 3.574 @ 83.43 | 4.804 @ 114.05 |
+| Values / facets | 0.153 / 0.145 @ 83.43 | 0.265 / 0.331 @ 115.49 |
+| Membership | 0.325 @ 83.43 | 0.376 @ 115.49 |
+| Last `manifestPieces` page | 1,024 in 0.152 @ 83.43 | 1 in 0.255 @ 115.49 |
+
+A single 1,025-piece `manifestPieces` page refused `unavailable/capacity-exceeded` in both versions
+(0.045 s @ 83.43, 0.095 s @ 115.49). That is a page limit, not a version-count refusal.
+
 ### Held publication maintenance (E13)
 
 Restore can import an exact held publication even when the target has no executable profile, its current
 profile has different dimensions, or the owners have opted out. It writes the ordinary chunk origins and
 flat range rows. Restored vector origins use `retrieval_manifest_held_vectors`, a dimension-independent
 `Array(UInt64)` staged table registered by the same range column as ordinary vectors. Manifest startup
-creates this table, and its collector includes it. A range flag chooses the table; a missing flag means
+creates this table. It declares its registrations for physical collection, but the current inventory does not select it (see below). A range flag chooses the table; a missing flag means
 an ordinary dimension-specific origin. No new control kind, layout number, or rewrite of T4 or carried
 rows; Direct's inventory is unchanged. Upgrade Manifest readers and writers before enabling restore. An optional range array keeps explicit tie keys, including absent
 keys (last); a missing array means dense logical slots. Carry preserves these fields on each clipped slice.
