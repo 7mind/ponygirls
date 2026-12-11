@@ -5,10 +5,19 @@ import java.util.UUID
 import PiecesPreparationJournal.Key
 
 private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUID) extends PiecesFill.Lane {
+  private var knownOwner=Option.empty[String]
+  private def publication: Option[PiecesFill.Publication] = knownOwner match {
+    case Some(owner) => archive.piecesFillPublication(session,owner)
+    case None =>
+      val found=archive.piecesFillPublication(session)
+      knownOwner=found.map(_.owner)
+      found
+  }
+
   def read[A](work: PiecesFill.Entrance => A): A = archive.committed {
     val units=archive.publicationSearchUnits
     units.observePublicationJoined { (pieces,journal) =>
-      work(PiecesFill.Entrance(archive.piecesFillPublication(session),archive.publicationPieces,pieces,units.publicationProfile,
+      work(PiecesFill.Entrance(publication,archive.publicationPieces,pieces,units.publicationProfile,
         archive.piecesFillCatalog,journal.history,p => archive.piecesFillMetadata(session,p.revision)))
     }
   }
@@ -16,9 +25,9 @@ private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUI
   def unit[A](work: PiecesFill.Scope => A): A = archive.committed {
     val units=archive.publicationSearchUnits
     units.writePublicationJoined { (reader,_,pieces,_,journal) =>
-      val publication=archive.piecesFillPublication(session)
-      val preparation=PiecesPreparation.Scope(reader,pieces,units.publicationProfile,archive.piecesFillCatalog,journal,() => publication.nonEmpty)
-      work(PiecesFill.Scope(preparation,publication))
+      val found=publication
+      val preparation=PiecesPreparation.Scope(reader,pieces,units.publicationProfile,archive.piecesFillCatalog,journal,() => found.nonEmpty)
+      work(PiecesFill.Scope(preparation,found))
     }
   }
 
@@ -27,7 +36,7 @@ private[memory] final class MemoryPiecesFill(archive: MemoryArchive,session: UUI
   def observe(key: Key,attempt: Int): PiecesFill.Observed = archive.committed {
     val units=archive.publicationSearchUnits
     units.observePublicationJoined { (pieces,journal) =>
-      val published=archive.piecesFillPublication(session)
+      val published=publication
       val witness=PiecesSwitch.observation(key,attempt,journal,None,published.map(_.generation),pieces)
       PiecesFill.Observed(published,units.publicationProfile,witness)
     }

@@ -84,13 +84,19 @@ private[chronicle] object PiecesFill {
             scope.reader.recheck(ready.plan)
             work(scope.reader)
           }
-          def unit[A](work: PiecesPreparation.Scope => A): A = try lane.unit { scope =>
-            if(!validates(scope)) PublicationPieces.stale()
-            val index=point(scope.pieces.index,source)
-            if(index.head!=ready.index.head || index.life.epoch!=ready.index.life.epoch) PublicationPieces.stale()
-            work(scope.pieces)
-          } catch {
-            case failure if StorageFailure.classOf(failure).contains(StorageFailureClass.ConflictWithWriter) => PublicationPieces.stale()
+          def unit[A](work: PiecesPreparation.Scope => A): A = {
+            var before=ready.index
+            try lane.unit { scope =>
+              if(!validates(scope)) PublicationPieces.stale()
+              before=point(scope.pieces.index,source)
+              if(before.head!=ready.index.head || before.life.epoch!=ready.index.life.epoch) PublicationPieces.stale()
+              work(scope.pieces)
+            } catch {
+              case failure if refusedWrite(failure) =>
+                // The write unit has rolled back. Observe without taking the contested guards again.
+                if(changed(lane,ready,before,failure)) PublicationPieces.stale()
+                throw failure
+            }
           }
           def requireStaging(): Unit = PublicationPieces.stale()
         },countLimit,ready.profile,ready.index,ready.previous)
@@ -103,7 +109,19 @@ private[chronicle] object PiecesFill {
     case error: RetrievalError => throw PiecesPreparation.storageFailure(error)
   }
 
-  private def switch(lane: Lane,ready: Ready,prepared: Attempt,validates: Scope => Boolean): Outcome = {
+  private def refusedWrite(error: Throwable): Boolean = error match {
+    case e: RetrievalError => Set("conflict","stale-claim")(e.code)
+    case _ => StorageFailure.classOf(error).contains(StorageFailureClass.ConflictWithWriter)
+  }
+
+  private def changed(lane: Lane,ready: Ready,before: IndexPoint,error: Throwable): Boolean =
+    try lane.read { scope =>
+      !scope.publication.contains(ready.publication) || scope.profile!=ready.profile ||
+        point(scope.index,ready.plan.target.session.toString)!=before
+    } catch { case NonFatal(read) => if(read ne error) error.addSuppressed(read); throw error }
+
+  private def switch(lane: Lane,ready: Ready,finished: PiecesPreparation.Prepared,validates: Scope => Boolean): Outcome = {
+    val prepared=finished.attempt
     var pending=Option.empty[IndexPoint]
     var expectedReceipt=Option.empty[Receipt]
     try lane.finish { scope =>
@@ -122,8 +140,7 @@ private[chronicle] object PiecesFill {
                 // The locked product binding and exact journal checkpoint above authorize just this fill proof.
                 (PiecesSwitch.installSealed(a,index,p.index)(Some(a.authority)),Installed)
               case State.NotIndexable =>
-                val expected=a.description.fold(ready.index)(d => IndexPoint(d.incarnation,ready.index.head))
-                if(index!=expected || index.head.nonEmpty) PublicationPieces.stale()
+                if(!finished.indexPoint.contains(index) || index.head.nonEmpty) PublicationPieces.stale()
                 // Never detach this incarnation: a different (ordinary) generation can have a draft in it.
                 (Receipt.NotIndexed(None,index.life),NotIndexed(a.reason.get))
               case _ => throw DomainError("internal","published pieces preparation is not terminal")
@@ -135,9 +152,8 @@ private[chronicle] object PiecesFill {
         case _ => Stale
       }
     } catch {
-      case error: RetrievalError if pending.nonEmpty && Set("conflict","stale-claim")(error.code) =>
-        val seen=observe(lane,prepared,error).witness
-        if(!seen.pointer.contains(prepared.key.candidate) || seen.index!=pending.get) Stale else throw error
+      case error if refusedWrite(error) =>
+        if(changed(lane,ready,pending.orElse(finished.indexPoint).getOrElse(ready.index),error)) Stale else throw error
       case NonFatal(error) if pending.nonEmpty && StorageFailure.classOf(error).exists(c =>
         c==StorageFailureClass.OutcomeUnknown || c==StorageFailureClass.Unavailable) =>
         val before=pending.get

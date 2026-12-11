@@ -85,6 +85,13 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       Check(accounts.mutate(Owner)(_.purge(session)),"test","purge did not remove the session")
     }
     def retireFilled(generation: UUID): Unit = locked { retired+=generation; () }
+    def addFillTail(key: PiecesPreparationJournal.Key): Unit = locked {
+      val stored=generations(key.candidate)
+      val content=stored.problems.get
+      val chunks=content.chunks :+ content.chunks.last
+      generations(key.candidate)=stored.copy(chunks=chunks,
+        problems=Some(new MemoryPublication(chunks,content.passages,content.spans,content.links,content.context)))
+    }
     def attemptsUsed(job: UUID): Int = locked(jobs(job).attempts)
     def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
       catchRefusal=true; completing=continued

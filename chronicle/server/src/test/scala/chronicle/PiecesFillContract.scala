@@ -17,6 +17,9 @@ private[chronicle] object PiecesFillFixture {
   }
   final class Hooks {
     var committed: () => Unit = () => ()
+    var beforeIndex: Option[String => Unit] = None
+    var afterCheckpoint: Option[PiecesPreparationJournal.Attempt => Unit] = None
+    var latestUnitNanos=0L
     var refuseLeaf=false
     var loseInstall=false
     var measureReads=false
@@ -40,17 +43,26 @@ private[chronicle] object PiecesFillFixture {
       try work(trace) finally if(measureReads) readPages+=((pieces,tags))
     }
     private def write[A](run: (PiecesFill.Scope => A) => A)(work: PiecesFill.Scope => A): A = {
+      val started=System.nanoTime()
       val answer=measure(trace => run { scope =>
-        val index=if(!refuseLeaf && !loseInstall) scope.pieces.index else
+        val index=if(!refuseLeaf && !loseInstall && beforeIndex.isEmpty) scope.pieces.index else
           instrument(classOf[RetrievalUnit],scope.pieces.index) { (name,_,execute) =>
+            beforeIndex.foreach(_(name))
             if(name=="stagePart" && refuseLeaf) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
             val result=execute()
             if(name=="installStage" && loseInstall)
               throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("install answer lost before commit"))
             result
           }
-        work(scope.copy(pieces=scope.pieces.copy(reader=trace(scope.pieces.reader),index=index)))
+        val journal=afterCheckpoint.fold(scope.pieces.journal)(callback =>
+          instrument(classOf[PiecesPreparationJournal.Journal],scope.pieces.journal) { (name,args,execute) =>
+            val result=execute()
+            if(name=="record") callback(args(0).asInstanceOf[PiecesPreparationJournal.Attempt])
+            result
+          })
+        work(scope.copy(pieces=scope.pieces.copy(reader=trace(scope.pieces.reader),index=index,journal=journal)))
       })
+      latestUnitNanos=System.nanoTime()-started
       committed()
       answer
     }
@@ -321,6 +333,37 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     }
   }
 
+  test("a fill fault with an unchanged point remains a fault") {
+    fixture { f =>
+      val (filled,_)=legacy(f,config,1,OrdinaryVector)
+      val hooks=new PiecesFillFixture.Hooks
+      hooks.beforeIndex=Some(name => if(name=="createIncarnation") throw RetrievalError("conflict","unexplained fill write refusal"))
+      val failure=unchanged(f,filled)(intercept[StorageFailure](f.withFill(hooks)(f.fill(filled.session,Limit))))
+      assertEquals(failure.failureClass,StorageFailureClass.Fault)
+    }
+  }
+
+  test("a published tag seek accepts the largest positive limit") {
+    fixture { f =>
+      val (filled,_)=legacy(f,config,1,OrdinaryVector)
+      f.read { reader =>
+        val plan=reader.plan(PublicationPieces.Target.Published(filled.session,filled.candidate))
+        val page=reader.tags(plan,None,Int.MaxValue)
+        assert(page.tags.nonEmpty)
+        assertEquals(page.next,None)
+      }
+    }
+  }
+
+  test("a layout with pieces beyond the publication count is held before staging") {
+    fixture { f =>
+      val (filled,_)=legacy(f,config,1,OrdinaryVector)
+      f.addFillTail(filled)
+      assertEquals(unchanged(f,filled)(f.fill(filled.session,Limit)),Held(Hold.StoredForm))
+      assertEquals(history(f,filled),Vector.empty)
+    }
+  }
+
   test("a fill seeks and folds at most one bounded legacy page per unit") {
     fixture { f =>
       val count=PiecesPreparation.WorkingRows*2+17
@@ -360,7 +403,9 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       assert(f.readIndex((_,heads) => heads.manifestHead(filled.session.toString).nonEmpty))
       assertEquals(search(f,Owner,filled.session,SearchMode.Lexical,None),Nil)
       assertEquals(search(f,Owner,filled.session,SearchMode.Semantic,Some(OrdinaryVector)),Nil)
-      assert(history(f,filled).last.receipt.exists(_.isInstanceOf[Receipt.NotIndexed]))
+      val omission=history(f,filled).last
+      assert(omission.receipt.exists(_.isInstanceOf[Receipt.NotIndexed]))
+      assertEquals((omission.description,omission.stage),(None,None))
       assertEquals(unchanged(f,filled)(f.fill(filled.session,limit)),NotIndexed(reason))
     }
   }

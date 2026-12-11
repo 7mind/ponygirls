@@ -41,7 +41,8 @@ private[chronicle] object PiecesPreparation {
     def advance(page: Vector[ProjectionAttribute]): Cursor = Cursor(first+page.size,page.lastOption.orElse(after))
   }
   private val Start=Cursor(0,None)
-  private final case class Continued(plan: Plan,cursor: Cursor,terminal: Option[Attempt])
+  final case class Prepared(attempt: Attempt,indexPoint: Option[PiecesSwitch.IndexPoint])
+  private final case class Continued(plan: Plan,cursor: Cursor,terminal: Option[Prepared])
   private enum Page { case Pairs, Leaf, Carry }
   private final case class Entrance(binding: Binding,life: Incarnation,head: Option[ManifestHead],parent: Option[ManifestPin])
   private final case class ReadCapacity(at: Entrance,slots: Int,error: RetrievalError) extends RuntimeException(error)
@@ -55,14 +56,14 @@ private[chronicle] object PiecesPreparation {
     val key=Key(claim.sessionId,candidate)
     val subject=Subject(key,claim.owner,claim.snapshot.metadata,claim.revision,_.reader.plan(PublicationPieces.candidate(claim)),
       read => claimed(claim,read.basis,read.count,None),false)
-    try Some(prepare(subject,lane,countLimit,None)) catch {
+    try Some(prepare(subject,lane,countLimit,None).attempt) catch {
       case error: DomainError if error.code=="stale-publication" => lane.requireStaging(); None
       case error: RetrievalError => throw storageFailure(error)
     }
   }
 
   def preparePublished(read: PublicationPieces.Plan,metadata: api.Metadata,binding: Binding,lane: PublishedLane,
-    countLimit: Int,profile: RetrievalProfile,point: PiecesSwitch.IndexPoint,previous: Option[Attempt]): Option[Attempt] = {
+    countLimit: Int,profile: RetrievalProfile,point: PiecesSwitch.IndexPoint,previous: Option[Attempt]): Option[Prepared] = {
     val key=Key(read.target.session,read.publication.generation)
     Check(binding.origin==Origin.PublishedFill && binding.basis==read.basis && binding.count==read.count && binding.indexed.isEmpty,
       "internal","invalid published pieces preparation binding")
@@ -73,7 +74,7 @@ private[chronicle] object PiecesPreparation {
     preflight.map(initial => prepare(subject,lane,countLimit,Some(initial)))
   }
 
-  private def prepare(subject: Subject,lane: Lane,countLimit: Int,initial: Option[(Plan,Cursor)]): Attempt = {
+  private def prepare(subject: Subject,lane: Lane,countLimit: Int,initial: Option[(Plan,Cursor)]): Prepared = {
     var current=Option.empty[Continued]
     var pairLimit=WorkingRows
     var leafLimit=WorkingRows
@@ -399,11 +400,17 @@ private[chronicle] object PiecesPreparation {
     }
     live()
     val proved=plan.skip.orElse(Option.when(plan.binding.indexed.nonEmpty)(Reason.Piece))
+    val refusal=plan.skip.orElse(Option.when(refused.contains(plan.binding))(Reason.Piece))
     val resume=previous.filter(p => p.binding==plan.binding && p.state!=State.Abandoned &&
-      (!subject.fill || p.state!=State.NotIndexable || p.reason==proved))
+      (!subject.fill || p.state!=State.NotIndexable || p.reason==proved)).filterNot { p =>
+      // A late singleton refusal gets its own omission row. Leave the prior draft named for bounded
+      // collection or exact same-version replacement; neither its token nor its progress is an omission.
+      subject.fill && p.state==State.Preparing && refusal.nonEmpty && p.description.nonEmpty
+    }
     var attempt=resume.getOrElse {
       if(history.size>=AttemptsPerCandidate) throw StorageFailure(StorageFailureClass.UnitTooLarge,None,
         DomainError("internal","publication preparation history is full"))
+      if(subject.fill) scope.journal.beforeNewFill(key)
       pending(key,previous.fold(1)(a => Math.addExact(a.number,1)),plan.binding)
     }
     def probe: Option[ManifestAuthority] = try { live(); requireParent(); Some(attempt.authority) }
@@ -425,7 +432,7 @@ private[chronicle] object PiecesPreparation {
           (found!=indexed.incarnation && (found.live || found.epoch!=indexed.incarnation.epoch))) PublicationPieces.stale()
         found
       }
-      plan.skip.orElse(Option.when(refused.contains(plan.binding))(Reason.Piece)) match {
+      refusal match {
         case Some(reason) => attempt=attempt.notIndexable(reason)
         case None =>
           val indexed=plan.binding.indexed.get
@@ -539,6 +546,9 @@ private[chronicle] object PiecesPreparation {
     requireParent()
     if(!resume.contains(attempt)) scope.journal.record(attempt,retired)
     live()
-    Continued(plan,cursor,Option.when(attempt.state!=State.Preparing)(attempt))
+    Continued(plan,cursor,Option.when(attempt.state!=State.Preparing) {
+      val indexPoint=Option.when(subject.fill)(PiecesSwitch.point(scope.index,source))
+      Prepared(attempt,indexPoint)
+    })
   }
 }

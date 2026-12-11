@@ -69,6 +69,7 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
         Sql.one(c,"SELECT ordinal FROM ch_chunks WHERE generation=? ORDER BY ordinal DESC LIMIT 1",publication.generation)(r =>
           Math.toIntExact(Math.incrementExact(r.getLong(1)))).getOrElse(0)
       }
+      checkFillEnd(publication,count)
       return Plan(target,publication,None,count,cover(count,Iterator.single((0L,count.toLong))),Basis(snapshot.pointer,None),snapshot)
     }
     val count=snapshot.count.getOrElse(GenerationRows.pieceCount(c,publication.generation))
@@ -99,6 +100,25 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
     val plan=Plan(target,publication,snapshot.parent,count,ranges,Basis(snapshot.pointer,snapshot.staged.map(_.journalIdentity)),snapshot)
     recheck(plan)
     plan
+  }
+
+  /** The current lineage's last interval runs to the open end. All earlier intervals end no later
+    * than the count (the tail starts at or before it). At most two interval headers and one extra
+    * chunk seek suffice even if a damaged generation claims too few slots. */
+  private def checkFillEnd(publication: Identity,count: Int): Unit = {
+    val tail=publication.lineage.filter(_.version>0) match {
+      case None =>
+        if(Sql.one(c,"SELECT 1 FROM ch_chunks WHERE generation=? AND ordinal<0 LIMIT 1",publication.generation)(_ => ()).nonEmpty) throw new NotDense
+        publication.generation
+      case Some(lineage) =>
+        Sql.rows(c,"""SELECT lo_major,lo,hi_major,hi,origin FROM ch_lineage_segments WHERE lineage=? AND kind='piece'
+          AND since IS NOT NULL AND until IS NULL AND (hi_major,hi)>(0,?::bigint) ORDER BY hi_major,hi LIMIT 2""",lineage.id,count)(r =>
+          (r.getInt(1),r.getLong(2),r.getInt(3),r.getLong(4),r.getObject(5,classOf[UUID]))) match {
+          case List((0,lo,GenerationRows.openMajor,GenerationRows.openEnd,origin)) if lo<=count => origin
+          case _ => throw new NotDense
+        }
+    }
+    if(Sql.one(c,"SELECT 1 FROM ch_chunks WHERE generation=? AND ordinal>=? LIMIT 1",tail,count)(_ => ()).nonEmpty) throw new NotDense
   }
 
   private var forms=Map.empty[String,Option[StoredVector]]
@@ -137,10 +157,14 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
       }
       val args=List[Sql.Param](ranges.iterator.map(_.first).mkString("{",",","}"),ranges.iterator.map(_.end-1).mkString("{",",","}"),
         ranges.iterator.map(r => !seekAll && r.kind==RangeKind.Fresh).mkString("{",",","}"),publication.generation)++inherited
+      // Two matches are sufficient to reject a logical slot. The ordinary candidate reader is unchanged.
+      val chunks=if(filling) """JOIN LATERAL (SELECT id,generation,ordinal,value,embedding FROM ch_chunks
+        WHERE generation=members.origin AND ordinal=members.o LIMIT 2) ch ON true"""
+        else "JOIN ch_chunks ch ON ch.generation=members.origin AND ch.ordinal=members.o"
       val result=Sql.rows(c,s"""WITH slots AS MATERIALIZED(SELECT r.fresh, o FROM unnest(?::int[],?::int[],?::boolean[]) r(lo,hi,fresh)
         CROSS JOIN LATERAL generate_series(r.lo,r.hi) o), members AS MATERIALIZED($membership)
         SELECT members.o,ch.generation,ch.ordinal,s.ordinal,ch.value,$bytes FROM members
-        JOIN ch_chunks ch ON ch.generation=members.origin AND ch.ordinal=members.o
+        $chunks
         LEFT JOIN ch_search_chunks s ON s.id=ch.id$searchGeneration $refs ORDER BY members.o""",args*) { r =>
         piece(r.getInt(1),r.getObject(2,classOf[UUID]),r.getInt(3),number(r,4),Wire.decode(Chunk.codecJson,Sql.json(r,"value")),vector(stored,r.getBytes(6)))
       }.toVector

@@ -6,7 +6,8 @@ import java.util.UUID
 import PiecesPreparationJournal.Key
 import ponygirls.retrieval.RetrievalUnit
 
-private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID) extends PiecesFill.Lane {
+private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID,afterPointerRead: Connection => Unit) extends PiecesFill.Lane {
+  def this(db: Database,session: UUID) = this(db,session,_ => ())
   import PostgresPublicationPieces.uuid
 
   def read[A](work: PiecesFill.Entrance => A): A = db.searchUnits.readPiecesFill { (c,reader,pieces) =>
@@ -30,12 +31,17 @@ private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID) ex
       // the digest reads never take it; two fills may compute the same temporary preflight concurrently.
       val locked=Sql.one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))",
         s"chronicle-pieces-fill:$session/${p.generation}")(_.getBoolean(1)).get
-      if(!locked) PublicationPieces.stale()
+      if(!locked) throw busy(DomainError("conflict-with-writer","published pieces checkpoint is busy"))
     }
     val preparation=PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,db.profiles,
       new PostgresPiecesPreparation(c),() => publication.nonEmpty)
     work(PiecesFill.Scope(preparation,publication))
   }
+
+  private def busy(cause: Throwable): StorageFailure = StorageFailure(StorageFailureClass.ConflictWithWriter,None,cause)
+
+  private def pointer(c: Connection,owner: String,guard: String): Option[UUID] =
+    Sql.one(c,"SELECT published FROM ch_sources WHERE id=? AND owner=? AND NOT tombstone"+guard,session,owner)(uuid(_,1)).flatten
 
   private def live(c: Connection,lock: Boolean): Option[PiecesFill.Publication] = {
     val owner=Sql.one(c,"SELECT owner FROM ch_sources WHERE id=? AND NOT tombstone AND published IS NOT NULL",session)(_.getString(1))
@@ -47,14 +53,18 @@ private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID) ex
       }
       val policy=if(lock) ChronicleIndexing.locked(c,db.indexingDefaultEnabled,who) else ChronicleIndexing.read(c,db.indexingDefaultEnabled,who)
       val guard=if(lock) " FOR NO KEY UPDATE NOWAIT" else ""
-      val current=try Sql.one(c,"SELECT published FROM ch_sources WHERE id=? AND owner=? AND NOT tombstone"+guard,session,who)(uuid(_,1)).flatten
-        catch { case busy: java.sql.SQLException if lock && PostgresFailures.lockTimeout(busy) => PublicationPieces.stale() }
-      current.map { generation =>
-        Sql.one(c,s"""SELECT g.revision,g.profile,r.binding_id,NOT g.retired AND g.passage_format IN ${GenerationRows.formatsSql}
+      val current=try pointer(c,who,guard) catch {
+        case failure: java.sql.SQLException if lock && PostgresFailures.lockTimeout(failure) => throw busy(failure)
+      }
+      current.flatMap { generation =>
+        if(!lock) afterPointerRead(c)
+        val header=Sql.one(c,s"""SELECT g.revision,g.profile,r.binding_id,NOT g.retired AND g.passage_format IN ${GenerationRows.formatsSql}
           FROM ch_generations g LEFT JOIN ch_revisions r ON r.session_id=g.session_id AND r.revision=g.revision
           WHERE g.session_id=? AND g.id=?""",session,generation) { r =>
           PiecesFill.Publication(who,generation,r.getInt(1),uuid(r,3),r.getString(2),r.getBoolean(4),target,policy)
-        }.getOrElse(throw DomainError("internal","published generation is missing"))
+        }
+        if(header.isEmpty && pointer(c,who,"").contains(generation)) throw DomainError("internal","published generation is missing")
+        header
       }
     }
   }

@@ -2914,6 +2914,14 @@ transition takes ownership of that token. An ordinary successor can carry from t
 if the successor is not indexable. An ordinary candidate overtaken by a fill repeats its publication on the same claim when its index compare-and-swap
 is refused, or when a refused preparation write is explained by a freshly witnessed change of the index point.
 
+In PostgreSQL, the first checkpoint of each attempt takes the journal foreign key's source key-share, as ordinary
+preparation does. The fill requests it without waiting, before any retrieval write guard. Later checkpoints update
+the existing row, without taking a source row lock. While the key-share is held, a waiting-order or source-ID job
+claim can pass over that source (`FOR UPDATE SKIP LOCKED`); an owner's retry, bulk or mass retry, rebuild or startup
+retarget can wait for that one unit (`FOR UPDATE`). Ingest and publication switch use `NO KEY UPDATE`, and purge
+updates no key column, so the key-share does not make them wait. The measured first-checkpoint units, including
+commit, took 25.5, 21.3 and 21.2 ms for the three sizes below.
+
 A fill holds publications whose profile is not executable in the deployment's embedding space (including retained
 registry profiles that this deployment does not execute), ones not in the current dense format (in
 PostgreSQL, a missing or different legacy ranking ordinal is not a dense slot), disabled owners, and owners whose
@@ -2944,12 +2952,14 @@ from both. Fill runs second. These are individual observations, not latency or W
 
 | Pieces | Whole units / statements / ms / WAL bytes | Fill units / statements / ms / WAL bytes | Whole / Fill load (start → end) |
 | ---: | --- | --- | --- |
-| 104 | 1 / 86 / 464 / 557,888 | 7 / 155 / 269 / 574,760 | 78.51 → 78.51 / 78.51 → 78.51 |
-| 2,643 | 49 / 1,628 / 3,925 / 14,304,616 | 65 / 1,657 / 3,198 / 14,303,632 | 74.87 → 74.87 / 74.87 → 83.37 |
-| 20,000 | 373 / 12,038 / 24,363 / 110,854,240 | 457 / 11,801 / 21,906 / 109,793,512 | 76.21 → 69.41 / 69.41 → 60.00 |
+| 104 | 1 / 86 / 433 / 558,072 | 7 / 160 / 297 / 570,544 | 59.86 → 59.86 / 59.86 → 59.86 |
+| 2,643 | 49 / 1,628 / 3,874 / 14,300,096 | 65 / 1,662 / 3,386 / 14,507,936 | 58.19 → 56.97 / 56.97 → 56.09 |
+| 20,000 | 373 / 12,038 / 26,400 / 108,487,856 | 457 / 11,806 / 24,061 / 112,772,760 | 44.50 → 44.53 / 44.53 → 43.32 |
 
-The bounded-fill contract observed at most 256 legacy rows returned in one unit on either store, whether pieces or
-attribute pairs' generated tags (a tag seek can examine one additional key for continuation).
+For dense input the bounded-fill contract observed at most 256 legacy rows per unit on either store, whether pieces
+or generated tags (a tag seek can examine one additional key for continuation). PostgreSQL probes at most two
+matches per slot and verifies the held tail does not exceed the declared count. With 2,048 extra rows at one slot,
+it read two rows in the rejecting unit and wrote nothing.
 
 Oversized counts or indivisible rows, invalid stored vectors, and claims whose profile does not resolve to the handle's embedding space are not indexable; otherwise authorized publications still publish to the legacy store. The same switch detaches the published predecessor’s pieces incarnation after checking its pin, or detaches a headless incarnation in which this preparation holds its own draft (whichever attempt opened it). A headless incarnation that holds no draft of this preparation stays intact with its drafts: neither serves message content. The journal records the reason, any detachment, and the resulting fence. The next indexable publication stages a whole version, reusing the incarnation if it stayed live. Neither outcome changes `chronicle-heads`. The shared reader for memory and PostgreSQL implements the same
 `SearchIndex` port over `chronicle-pieces` only: one joined snapshot for rank or value selection, the

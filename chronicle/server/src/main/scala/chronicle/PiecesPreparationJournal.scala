@@ -52,6 +52,8 @@ private[chronicle] object PiecesPreparationJournal {
   /** A caller view of the same unit as the pieces index. Only the owner of the recorded authority may append/update this history. */
   trait Journal {
     def history(key: Key): Vector[Attempt]
+    /** Before acquiring index write guards for an attempt that will need a new checkpoint row. */
+    def beforeNewFill(key: Key): Unit = ()
     def record(attempt: Attempt,replaced: Option[Attempt]): Unit
     def switched(attempt: Attempt,receipt: Receipt): Unit
   }

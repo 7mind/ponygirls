@@ -45,8 +45,11 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
   def recheck(plan: Plan): Unit = { checked(plan); () }
   def plan(target: Target): Plan = {
     val (snapshot,staged)=state(target)
-    if(target.isInstanceOf[Target.Fill]) return Plan(target,snapshot.publication,None,snapshot.count,
-      cover(snapshot.count,Iterator.single((0L,snapshot.count.toLong))),Basis(snapshot.pointer,None),snapshot)
+    if(target.isInstanceOf[Target.Fill]) {
+      if(content(snapshot.publication.generation).chunkSlots.size!=snapshot.count) throw new NotDense
+      return Plan(target,snapshot.publication,None,snapshot.count,
+        cover(snapshot.count,Iterator.single((0L,snapshot.count.toLong))),Basis(snapshot.pointer,None),snapshot)
+    }
     val parent=snapshot.parent.orElse {
       snapshot.publication.lineage.filter(_ => staged.isEmpty).filter(_.version>0).map { pin =>
         // The lineage is linear. Memory keeps the publisher's job with every version.
@@ -132,7 +135,8 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
         val keys=publications.tagCounts.get(plan.publication.lineage.get.id).iterator.flatMap { tags =>
           after.fold(tags.keysIterator)(key => tags.keysIteratorFrom(key).dropWhile(_==key))
         }
-        return tagPage(keys.take(Math.addExact(limit,1)).map(_ -> true).toVector,limit)
+        val bounded=if(limit==Int.MaxValue) keys else keys.take(limit+1)
+        return tagPage(bounded.map(_ -> true).toVector,limit)
       case Some(_) =>
         plan.parent.iterator.flatMap(_.lineage).flatMap(counted).foreach(offer(_,false))
         rows(plan,stage,0,plan.count,Selection.Whole).flatMap(_.chunk.tags).foreach(offer(_,true))

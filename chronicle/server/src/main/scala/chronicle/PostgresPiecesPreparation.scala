@@ -60,6 +60,12 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
     held
   }
 
+  private var fillInsert=Option.empty[Key]
+  override def beforeNewFill(key: Key): Unit = {
+    PostgresPiecesPreparation.lockSession(c,key.session)
+    fillInsert=Some(key)
+  }
+
   def record(a: Attempt,replaced: Option[Attempt]): Unit = {
     if(a.binding.origin!=Origin.PublishedFill) PostgresPiecesPreparation.lockSession(c,a.key.session)
     val b=a.binding
@@ -69,23 +75,34 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
       case Origin.Claimed(job,run,fence,staged) => ("claimed",job.toString,run.toString,fence.toString,staged)
       case Origin.PublishedFill => ("published-fill","","","","")
     }
-    Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation(session_id,candidate,attempt,job_id,run_id,fence,owner,target_epoch,indexing_epoch,
-      profile,revision,revision_binding,legacy_head,staged_identity,piece_count,incarnation,expected_version,expected_pin,expected_metadata,
-      vector_form,version,content_digest,pair_count,pair_digest,description_request,stage_token,state,reason,pairs,appended,appended_digest,
-      checked,carry_parent_pin,binding_kind)
-      VALUES(?,?,?,NULLIF(?,'')::uuid,NULLIF(?,'')::uuid,NULLIF(?,'')::bigint,?,?,?,?,?,?,NULLIF(?,'')::uuid,NULLIF(?,''),?,NULLIF(?,-1),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),
-        NULLIF(?,''),NULLIF(?,-1),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,NULLIF(?,''),?,?,?,?,NULLIF(?,''),?)
-      ON CONFLICT(session_id,candidate,attempt) DO UPDATE SET description_request=excluded.description_request,stage_token=excluded.stage_token,
-        state=excluded.state,reason=excluded.reason,pairs=excluded.pairs,appended=excluded.appended,appended_digest=excluded.appended_digest,
-        checked=excluded.checked
-      WHERE ch_pieces_preparation.binding_kind=excluded.binding_kind
-        AND ch_pieces_preparation.installed_pin IS NULL AND ch_pieces_preparation.remaining_epoch IS NULL""",
-      a.key.session,a.key.candidate,a.number,job,run,fence,b.owner,b.targetEpoch,b.indexingEpoch,b.profile,b.revision,b.revisionBinding,
-      b.pointer.fold("")(_.toString),staged,b.count,i.fold(-1L)(_.incarnation.epoch),head.fold("")(_.pin.version),
-      head.fold("")(_.pin.id),head.fold("")(_.metadataRevision),i.fold("")(_.form.toString),a.version.getOrElse(""),i.fold("")(_.digest),
-      i.fold(-1)(_.pairCount),i.fold("")(_.pairDigest),a.description.fold("")(_.request),a.stage.fold("")(_.id),stateName(a.state),
-      a.reason.fold("")(reasonName),a.pairs,a.appended.next,a.appended.digest,a.checked,i.flatMap(_.carryParent).fold("")(_.id),kind)==1,
-      "internal","pieces preparation progress not recorded")
+    if(b.origin==Origin.PublishedFill && !fillInsert.contains(a.key)) {
+      // Do not fall back to INSERT if this earlier checkpoint disappeared. The source FK must not take
+      // a fresh lock after the index guard, even in a unit that lost its journal row to another writer.
+      val updated=Sql.exec(c,"""UPDATE ch_pieces_preparation SET description_request=NULLIF(?,''),stage_token=NULLIF(?,''),
+        state=?,reason=NULLIF(?,''),pairs=?,appended=?,appended_digest=?,checked=?
+        WHERE session_id=? AND candidate=? AND attempt=? AND binding_kind='published-fill'
+        AND installed_pin IS NULL AND remaining_epoch IS NULL""",a.description.fold("")(_.request),a.stage.fold("")(_.id),
+        stateName(a.state),a.reason.fold("")(reasonName),a.pairs,a.appended.next,a.appended.digest,a.checked,a.key.session,a.key.candidate,a.number)
+      if(updated!=1) PublicationPieces.stale()
+    } else {
+      Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation(session_id,candidate,attempt,job_id,run_id,fence,owner,target_epoch,indexing_epoch,
+        profile,revision,revision_binding,legacy_head,staged_identity,piece_count,incarnation,expected_version,expected_pin,expected_metadata,
+        vector_form,version,content_digest,pair_count,pair_digest,description_request,stage_token,state,reason,pairs,appended,appended_digest,
+        checked,carry_parent_pin,binding_kind)
+        VALUES(?,?,?,NULLIF(?,'')::uuid,NULLIF(?,'')::uuid,NULLIF(?,'')::bigint,?,?,?,?,?,?,NULLIF(?,'')::uuid,NULLIF(?,''),?,NULLIF(?,-1),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),
+          NULLIF(?,''),NULLIF(?,-1),NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,NULLIF(?,''),?,?,?,?,NULLIF(?,''),?)
+        ON CONFLICT(session_id,candidate,attempt) DO UPDATE SET description_request=excluded.description_request,stage_token=excluded.stage_token,
+          state=excluded.state,reason=excluded.reason,pairs=excluded.pairs,appended=excluded.appended,appended_digest=excluded.appended_digest,
+          checked=excluded.checked
+        WHERE ch_pieces_preparation.binding_kind=excluded.binding_kind
+          AND ch_pieces_preparation.installed_pin IS NULL AND ch_pieces_preparation.remaining_epoch IS NULL""",
+        a.key.session,a.key.candidate,a.number,job,run,fence,b.owner,b.targetEpoch,b.indexingEpoch,b.profile,b.revision,b.revisionBinding,
+        b.pointer.fold("")(_.toString),staged,b.count,i.fold(-1L)(_.incarnation.epoch),head.fold("")(_.pin.version),
+        head.fold("")(_.pin.id),head.fold("")(_.metadataRevision),i.fold("")(_.form.toString),a.version.getOrElse(""),i.fold("")(_.digest),
+        i.fold(-1)(_.pairCount),i.fold("")(_.pairDigest),a.description.fold("")(_.request),a.stage.fold("")(_.id),stateName(a.state),
+        a.reason.fold("")(reasonName),a.pairs,a.appended.next,a.appended.digest,a.checked,i.flatMap(_.carryParent).fold("")(_.id),kind)==1,
+        "internal","pieces preparation progress not recorded")
+    }
     replaced.foreach { old =>
       Check(Sql.exec(c,"DELETE FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=? AND stage_token=?",
         a.key.session,a.key.candidate,old.number,old.stage.get.id)==1,"internal","replaced pieces preparation not found")
