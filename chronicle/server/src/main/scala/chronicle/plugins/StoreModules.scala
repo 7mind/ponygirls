@@ -4,6 +4,7 @@ import cats.effect.{IO,Resource}
 import chronicle.*
 import distage.*
 import ponygirls.retrieval.AdoptedManifest
+import scala.concurrent.duration.FiniteDuration
 
 /** Acquiring `waited` answers the readiness probe; its result is a synchronous read of the last saved adoption.
   * The process runs the read in the identity stage's blocking step and releases the resource before asking the
@@ -12,7 +13,7 @@ private[chronicle] final class StoreProcess(val waited: Resource[IO,() => Option
     val command: Option[(Config,EmbeddingResolution,String => Unit) => Resource[IO,CommandArchive]])
 
 private[chronicle] final class CommandArchive(val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
-    val count: (List[String],String => Unit) => IO[Boolean],val fill: (String => Unit) => IO[Boolean])
+    val count: (List[String],String => Unit) => IO[Boolean],val fill: (FiniteDuration,String => Unit) => IO[Boolean])
 
 private[chronicle] object CommandArchive {
   /** The candidates of the command's arguments: each a profile id of 64 lower-case hexadecimal digits, and none

@@ -1,6 +1,8 @@
 package chronicle
 
+import cats.effect.IO
 import java.sql.{Connection,SQLException}
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql,ManagedToken}
 import ponygirls.retrieval.postgres.ManifestVectorIndex
@@ -458,7 +460,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"045_pieces_preparation.sql")
     migrate(c,"046_pieces_switch.sql")
     migrate(c,"047_pieces_carry.sql")
-    migrate(c,"048_pieces_fill.sql")
+    migrate(c,PostgresLifecycle.searchFillSchema._1)
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
@@ -563,6 +565,13 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = db.transaction(Database.imperativeAccountsSealedByAnotherKey(_,keyId))
 }
 object PostgresLifecycle {
+  // The final registered migration and all markers a completed start leaves, including those from
+  // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
+  private[chronicle] val searchFillSchema = {
+    val latest="048_pieces_fill.sql"
+    val version=latest.takeWhile(_!='_').toInt
+    (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to version))
+  }
   /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
     * library refused, or whose account tables are of a schema this release does not know. The library refuses with
     * one code and names no cause, so this one text stands for each of them (owner decision Q341: the operator learns
@@ -587,13 +596,15 @@ object PostgresLifecycle {
     * `count`: the count before a change of the embedding space on that pool, for the candidates it is given
     * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
   final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
-      val count: List[String] => EmbeddingChangeCount,private[chronicle] val fill: SearchFill) extends AutoCloseable {
+      val count: List[String] => EmbeddingChangeCount,private[chronicle] val fill: (FiniteDuration,String => Unit) => IO[Boolean]) extends AutoCloseable {
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
     val catalog=IndexProfileCatalog.current(config)
     val db=Database.command(config,catalog)
+    val fill=new SearchFill(db,identity,SearchFill.Retries,SearchFill.RetryPause)
+    lazy val published=new SearchFill.PublishedArchive(db,config)
     new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),
-      new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once),new SearchFill(db,identity,SearchFill.Retries,SearchFill.RetryPause))
+      new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once),(pace,print) => fill.run(published,pace,print))
   }
 }

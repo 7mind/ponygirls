@@ -20,21 +20,69 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
   import Outcome.*
 
   protected def beforeWrite(id: UUID): IO[Unit] = IO.unit
+  protected def beforePieces(id: UUID): IO[Unit] = IO.unit
+  protected def pauseAfterPieces(pace: FiniteDuration): IO[Unit] = IO.sleep(pace)
 
-  def run(print: String => Unit): IO[Boolean] = Ref.of[IO,Report](Report()).flatMap { totals =>
-    def recorded(row: Source,outcome: Outcome): IO[Unit] = totals.updateAndGet(_.add(outcome)).flatMap { report =>
-      IO {
-        if(outcome==Unrepresentable) print(s"search-fill unrepresentable session=${row.id}")
-        if(report.examined%ProgressEvery==0) print(s"search-fill progress ${report.counts}")
+  def run(archive: PublishedArchive,pace: FiniteDuration,print: String => Unit): IO[Boolean] = for {
+    heads <- Ref.of[IO,Report](Report())
+    pieces <- Ref.of[IO,PiecesReport](PiecesReport(Map.empty))
+    complete <- {
+      def report(prefix: String): IO[Unit] = (heads.get,pieces.get).mapN((h,p) => s"$prefix ${h.counts} ${p.counts}").flatMap(line => IO(print(line)))
+      def recordedHead(row: Source,outcome: Outcome): IO[Unit] = heads.updateAndGet(_.add(outcome)).flatMap { totals =>
+        IO.whenA(outcome==Unrepresentable)(IO(print(s"search-fill unrepresentable session=${row.id}"))) *>
+          IO.whenA(totals.examined%ProgressEvery==0)(report("search-fill progress"))
       }
+      def recordedPieces(id: UUID,outcome: PieceResult): IO[Unit] = pieces.updateAndGet(_.add(outcome)).flatMap { totals =>
+        val diagnostic=outcome match {
+          case PieceResult.Entrance(PiecesFill.Outcome.NotIndexed(reason)) => IO(print(s"search-fill pieces-not-indexed reason=$reason session=$id"))
+          case PieceResult.Entrance(PiecesFill.Outcome.Held(PiecesFill.Hold.StoredForm)) => IO(print(s"search-fill pieces-held reason=StoredForm session=$id"))
+          case _ => IO.unit
+        }
+        diagnostic *> IO.whenA(totals.examined%ProgressEvery==0)(report("search-fill progress"))
+      }
+      def page(after: Option[UUID]): IO[Unit] = IO.blocking(readPage(after)).flatMap { rows =>
+        rows.traverse_ { (row,needsWrite) =>
+          (if(needsWrite) reconcile(row,retries) else IO.pure(Current)).flatMap(recordedHead(row,_))
+        } *> rows.lastOption.fold(IO.unit)(last => IO.defer(page(Some(last._1.id))))
+      }
+      def checkLineages: IO[Unit] = IO.blocking(db.searchUnits.readForFill { (c,_,_) =>
+        Sql.one(c,UnsafeLineages)(_.getLong(1)).get
+      }).flatMap { count =>
+        IO.whenA(count!=0)(IO(print(s"search-fill pieces-unsafe-lineages=$count")) *>
+          IO.raiseError(DomainError("invalid-published-lineage","future piece intervals in published lineages")))
+      }
+      (IO.blocking(preflight()) *> page(None) *> checkLineages *> walkPieces(archive,pace,recordedPieces) *>
+        (heads.get,pieces.get).mapN((h,p) => h.complete && p.complete)).guarantee(report("search-fill"))
     }
-    def page(after: Option[UUID]): IO[Unit] = IO.blocking(readPage(after)).flatMap { rows =>
-      rows.traverse_ { (row,needsWrite) =>
-        (if(needsWrite) reconcile(row,retries) else IO.pure(Current)).flatMap(recorded(row,_))
-      } *> rows.lastOption.fold(IO.unit)(last => IO.defer(page(Some(last._1.id))))
+  } yield complete
+
+  private def walkPieces(archive: PublishedArchive,pace: FiniteDuration,record: (UUID,PieceResult) => IO[Unit]): IO[Unit] = {
+    def attempt(id: UUID,left: Int): IO[PieceResult] = beforePieces(id) *> IO.interruptible(archive.installPublishedPieces(id))
+      .map(PieceResult.Entrance.apply).handleErrorWith {
+        case error if piecesBusy(error) =>
+          if(left==0) IO.pure(PieceResult.Deferred) else IO.sleep(retryPause) *> IO.defer(attempt(id,left-1))
+        case error => IO.raiseError(error)
+      }
+    def result(id: UUID,decision: PieceDecision): IO[PieceResult] = decision match {
+      case PieceDecision.Current => IO.pure(PieceResult.Current)
+      case PieceDecision.Absent => IO.pure(PieceResult.Entrance(PiecesFill.Outcome.Absent))
+      case PieceDecision.Fill => attempt(id,retries)
     }
-    (IO.blocking(preflight()) *> page(None) *> totals.get.map(_.complete))
-      .guarantee(totals.get.flatMap(report => IO(print(s"search-fill ${report.counts}"))))
+    def settle(id: UUID,outcome: PieceResult): IO[Unit] = record(id,outcome) *>
+      IO.whenA(pace>Duration.Zero && outcome==PieceResult.Entrance(PiecesFill.Outcome.Installed))(pauseAfterPieces(pace))
+    def page(after: Option[UUID],stale: List[UUID]): IO[List[UUID]] = IO.blocking(db.searchUnits.readForFill { (c,pieces,_) =>
+      readSources(c,after).map(row => row.id -> pieceDecision(row,pieces))
+    }).flatMap { rows =>
+      rows.foldLeftM(stale) { case (pending,(id,decision)) => result(id,decision).flatMap {
+        case PieceResult.Entrance(PiecesFill.Outcome.Stale) => IO.pure(id::pending)
+        case outcome => settle(id,outcome).as(pending)
+      }}.flatMap(pending => rows.lastOption.fold(IO.pure(pending))(last => IO.defer(page(Some(last._1),pending))))
+    }
+    page(None,Nil).flatMap(_.reverse.traverse_ { id =>
+      IO.blocking(db.searchUnits.readForFill { (c,pieces,_) =>
+        Sql.one(c,s"SELECT $SourceColumns FROM ch_sources WHERE id=?",id)(source).fold(PieceDecision.Absent)(pieceDecision(_,pieces))
+      }).flatMap(result(id,_)).flatMap(settle(id,_))
+    })
   }
 
   private[chronicle] def preflight(): Unit = {
@@ -50,7 +98,8 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
       Check(present==3,"migration-required",startFirst)
       val chronicle=Sql.rows(c,"SELECT version FROM ch_schema_migrations")(_.getInt(1)).toSet
       val retrieval=Sql.rows(c,"SELECT version FROM pony_retrieval_migrations")(_.getInt(1)).toSet
-      Check(RequiredChronicle.subsetOf(chronicle) && chronicle.max==ChronicleVersion && retrieval==RetrievalVersions,
+      val (_,version,markers)=PostgresLifecycle.searchFillSchema
+      Check(markers.subsetOf(chronicle) && chronicle.max==version && retrieval==RetrievalVersions,
         "migration-required",startFirst)
       // A start may have adopted while the identity service was being asked. Verify, never resolve again.
       Check(EmbeddingLedger.saved(c).contains(saved),"config",startFirst)
@@ -140,9 +189,6 @@ private[chronicle] object SearchFill {
   private val RepairLockTimeout = 100.millis
   private val PageSize = 128
   private val ProgressEvery = 1000
-  private val ChronicleVersion = 48
-  // Includes marker 6 from ArchiveProjection.backfill and marker 36 from PostgresLifecycle.wordLists.
-  private val RequiredChronicle = Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to ChronicleVersion)
   private val RetrievalVersions = ponygirls.retrieval.postgres.PostgresRetrieval.migrationVersions.toSet
   private val MissingSchemaState = Set("42P01","42703")
   private val startFirst = "start the server or run migrate under this configuration first"
@@ -162,6 +208,56 @@ private[chronicle] object SearchFill {
     val id=row.id.toString
     if(row.tombstone) pieces.incarnation(id).live || heads.incarnation(id).live
     else !heads.manifestHead(id).exists(_.pin.version==row.version)
+  }
+
+  private[chronicle] val UnsafeLineages = """SELECT count(*) FROM ch_sources s JOIN ch_generations g ON g.id=s.published
+    WHERE NOT s.tombstone AND g.lineage_version IS NOT NULL AND EXISTS(
+      SELECT 1 FROM ch_lineage_segments i WHERE i.lineage=g.lineage AND i.kind='piece'
+      AND (i.until>g.lineage_version OR (i.until IS NULL AND i.since>g.lineage_version)))"""
+
+  def pace(arguments: List[String]): FiniteDuration = arguments match {
+    case Nil => Duration.Zero
+    case number::Nil if number.nonEmpty && number.forall(c => c>='0' && c<='9') =>
+      number.toLongOption.filter(_<=Long.MaxValue/1.millis.toNanos).map(_.millis).getOrElse(throw paceError)
+    case _ => throw paceError
+  }
+  private def paceError = DomainError("config","search-fill pace must be a non-negative whole number of milliseconds within the timer range")
+
+  // Use the ordinary writer's count limit without maintaining a different limit for backfill.
+  class PublishedArchive(db: Database,config: Config) extends PostgresArchive(db,config) {
+    def installPublishedPieces(id: UUID): PiecesFill.Outcome = fillPieces(id,piecesCountLimit)
+  }
+
+  private enum PieceDecision { case Current,Absent,Fill }
+  private def pieceDecision(row: Source,pieces: RetrievalReads): PieceDecision = row.published match {
+    case Some(generation) if !row.tombstone =>
+      if(pieces.manifestHead(row.id.toString).exists(_.pin.version.startsWith(s"$generation."))) PieceDecision.Current
+      else PieceDecision.Fill
+    case _ => PieceDecision.Absent
+  }
+
+  private def piecesBusy(error: Throwable): Boolean = error.getSuppressed.isEmpty && StorageFailure.classOf(error).exists {
+    case StorageFailureClass.ConflictWithWriter | StorageFailureClass.LockTimeout => true
+    case _ => false
+  }
+  private enum PieceResult {
+    case Current, Deferred
+    case Entrance(outcome: PiecesFill.Outcome)
+  }
+  private final case class PiecesReport(totals: Map[PieceResult,Long]) {
+    import PieceResult.*
+    import PiecesFill.Outcome as O
+    private def count(result: PieceResult): Long = totals.getOrElse(result,0L)
+    def examined: Long = totals.values.sum
+    def complete: Boolean = count(Deferred)==0 && count(Entrance(O.Stale))==0
+    def add(outcome: PieceResult): PiecesReport = copy(totals.updated(outcome,count(outcome)+1))
+    def counts: String = {
+      val held=PiecesFill.Hold.values.map(reason => s"pieces-held-$reason=${count(Entrance(O.Held(reason)))}")
+      val omitted=PiecesPreparationJournal.Reason.values.map(reason => s"pieces-not-indexed-$reason=${count(Entrance(O.NotIndexed(reason)))}")
+      (List(s"pieces-examined=$examined",s"pieces-current=${count(Current)}",s"pieces-installed=${count(Entrance(O.Installed))}",
+        s"pieces-already-installed=${count(Entrance(O.AlreadyInstalled))}",s"pieces-absent=${count(Entrance(O.Absent))}",
+        s"pieces-stale=${count(Entrance(O.Stale))}",s"pieces-deferred=${count(Deferred)}") ++ held ++ omitted).mkString(" ")
+    }
   }
 
   private final class Busy extends RuntimeException

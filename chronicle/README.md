@@ -268,15 +268,17 @@ with the rest of the head. Capacity refusal leaves both stores of the revision u
 unavailability, without truncating fields. Memory has no encoded-byte ceiling. Neither search door reads the
 new index yet; publication preparation, startup admission and purge are described in [Indexing and recovery](#indexing-and-recovery).
 
-On PostgreSQL, run `chronicle-server search-fill CONFIG.json` once to backfill existing session heads. It needs a
-schema left by this release's start (or `migrate`) and a configuration that keeps the saved embedding adoption.
+On PostgreSQL, run `chronicle-server search-fill CONFIG.json [PACE_MS]` to backfill existing session heads and
+published pieces, in that order. It needs a schema left by this release's start (or `migrate`) and a configuration
+that keeps the saved embedding adoption.
 A reported identity is asked for once and can fall back to the saved adoption; there are no embedding requests.
 Before walking any sessions the command checks that no start changed the saved adoption during that check.
 The command takes no start lock, runs no migrations, and keeps no cursor or lease. It can run beside the server
-or another fill. After an interruption, simply run it again. It does not backfill pieces; it only detaches a
-purged session from both namespaces.
+or another fill. After an interruption, simply run it again. To pace writes beside a server, pass a non-negative
+whole number of milliseconds after the configuration path (within the timer's range). The command sleeps that
+long after installing a session's pieces, not after recognising a current session. Omit the argument for no pause.
 
-The walk pages by `ch_sources.id`. A read-only snapshot compares the current revision with the installed head's
+Both passes page by `ch_sources.id`. For heads, a read-only snapshot compares the current revision with the installed head's
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
 ingest advisory lock, open upload row if any, owner target (`FOR SHARE`), shared indexing preference, and source
@@ -291,12 +293,26 @@ prelude takes its locks before the fill holds a row lock; the fill never takes t
 admission reconciliation does not take source guards. There is no reverse lock edge. A concurrent ingest behind
 the UUID cursor installs its own head.
 
-The command writes progress to stdout every 1,000 sessions and reports `search-fill examined=N installed=N replaced=N
-current=N detached=N unrepresentable=N deferred=N` at the end. `current` includes tombstones already detached.
-An unrepresentable projection is left unchanged and logged by session ID alone. After four retries with a 100 ms
-pause, a still-busy source is deferred and the walk continues. Unrepresentable or deferred sessions (or a command
-failure) give an error exit status. A rollback failure carried only inside the origin of a refusal is not
-reported separately: the fill retries or counts the refusal as usual, and nothing of that unit is committed.
+Before starting the pieces pass, one read-only statement counts live published sessions with a piece interval in
+that lineage that ends after the published version (retired) or starts after it (open). If any are found, the
+command reports the count and refuses the pieces pass. Heads have already been repaired at that point.
+
+For pieces, the page snapshot uses one index read per live published session to compare the installed pin's
+version prefix (`generation.`) with the published generation ID. This is not a content or receipt check: it
+cannot detect a wrong digest, missing or different pieces, wrong metadata, or a missing or inconsistent receipt
+under a matching version prefix. Every other live published session goes to the existing per-session fill
+outside the snapshot, with the ordinary writer's piece count limit. That fill judges the live publication on
+entry and can resume previously committed checkpoints. A publication reported stale is visited once more after
+the walk. A retryable lock or writer refusal in either pass is deferred after four retries with a 100 ms pause;
+the walk continues. A fully current corpus needs no writes.
+
+Stdout progress (every 1,000 sessions in each pass) and the final `search-fill` line carry the head counts
+(examined, installed, replaced, current, detached, unrepresentable, deferred) and `pieces-` counts (examined,
+current, installed, already installed, held and not indexed by reason, absent, stale, deferred). A tombstone
+already detached is current for heads; a tombstone or session without a publication is absent for pieces. The
+separate per-session diagnostics name unrepresentable heads, `StoredForm` holds and not-indexed publications only.
+An unrepresentable head, a deferred session, a session still stale on revisit, or a failed command gives an error
+exit status. Held and not-indexed pieces do not: the ordinary writer would not index those publications either.
 
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
