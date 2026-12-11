@@ -410,7 +410,8 @@ private[chronicle] object ProducerSessionRows {
   * is under [[SearchPolicy.minimumListWorkMemory]]; else through the word index and the index of a list's place
   * together, over the admitted sessions. No answer depends on the form. In a statement that walks the vector
   * index under a filter without a scope, where its door gives the relation's select for one session
-  * ([[Admission.session]]: the agents' door does, the web's does not), the leg first reads, through the word
+  * ([[Admission.session]]: the agents' door does, and the web's for a clause with a field and no field
+  * `tag:`), the leg first reads, through the word
   * index, at most `hybridPieces`+1 of
   * the lists of every session that hold the text's words together, and where they are at most `hybridPieces` it
   * tests the piece of each of them itself and takes neither form ([[PieceRetrieval]]); no answer depends on that

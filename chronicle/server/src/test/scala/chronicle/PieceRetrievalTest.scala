@@ -485,7 +485,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val tested=admissions.collect { case (label,built) if built.session.isDefined => label }
       assertEquals(tested,List("a project","a tag","a project and a branch"))
       // The statements of before the unit are not dead text: the retrieval builds them wherever a door gives no
-      // select for one session, as the web's door does until its own unit gives one. So what the unit changes in a
+      // select for one session, as the web's door gives none for a clause with a field `tag:` (unit WW, the web's
+      // wide field, gives it for every other clause under a field). So what the unit changes in a
       // statement is what the member brings and nothing else: with the member not given, each digest of an
       // admission under a filter without a scope is the one that stood before the unit
       // (PieceRetrievalPins.byRelation).

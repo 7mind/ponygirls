@@ -53,8 +53,11 @@ LEG_MARKS = ('<=>', 'ch_search_chunks', 'ch_text_vectors_', 'ch_text_pieces_', '
 OTHER_STATEMENTS = ('LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE',
                     'LOCK TABLE ch_revision_info,ch_search_chunks,ch_lineage_segments IN ACCESS SHARE MODE')
 # The retrieval of pieces (PieceRetrieval.scala), which answers MCP search_sessions and the web's Search by clauses.
-# Through the index: PieceRetrieval.admittedPiece of a row `ch`, the admission inside the walk, which the way Index of
-# PieceRetrieval.nearest alone has (the word leg has it of a row `w`).
+# Through the index: PieceRetrieval.admittedPiece of a row `ch` where the admission gives no select for one session,
+# the admission inside the walk, which the way Index of PieceRetrieval.nearest alone has (the word leg has it of a
+# row `w`). Where the admission gives the select (MCP search_sessions under a filter without a scope; the web's clause
+# with a field and no field tag:) the walk tests the row by that select and its statement has no such fragment; the
+# script's one Search by clauses has no field.
 RETRIEVAL_INDEX = 'ch.session_id IN (SELECT a.id FROM admitted a)'
 # Exactly, the way Sessions of PieceRetrieval.nearest: what it selects of PieceRetrieval.pieces, of the form piece the
 # row's vector, of the form text the distance (StoredVector.Text.exact).
