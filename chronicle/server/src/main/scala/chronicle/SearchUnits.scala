@@ -16,5 +16,5 @@ private[chronicle] trait SearchUnits {
 }
 
 private[chronicle] object SearchUnits {
-  def profile(deployed: IndexProfile): RetrievalProfile = RetrievalProfile(deployed.embedding,deployed.profile)
+  def profile(deployed: IndexProfile): RetrievalProfile = RetrievalProfile(deployed.embedding,SessionProjection.retrievalPolicy)
 }

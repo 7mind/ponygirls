@@ -426,7 +426,6 @@ trait StoreAdapter {
   /** The new pieces reader has no index detachment at purge until the purge unit lands. */
   def detachesSearchIndexOnPurge: Boolean = true
   /** The pieces reader's current mapping separates annotation profiles even in the same embedding space. */
-  def searchIndexMapsProfileIdAsPolicy: Boolean = false
   /** The memory pieces reader cannot open a new joined unit inside its callback. */
   def refusesNestedSearchWrite: Boolean = false
   /** The scaled write capacities used by the bounded owner-operation contract. Unbounded stores have no such leg. */

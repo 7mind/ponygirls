@@ -11,7 +11,6 @@ import ponygirls.retrieval.*
 private[chronicle] abstract class ManifestSearchAdapter(base: StoreAdapter) extends StoreAdapter {
   import ManifestSearchAdapter.*
   override def detachesSearchIndexOnPurge: Boolean = false
-  override def searchIndexMapsProfileIdAsPolicy: Boolean = true
   def store(config: Config)(run: ContractStore => Unit): Unit = base.store(config)(run)
   def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = base.unstarted(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = base.activity(seed)(run)

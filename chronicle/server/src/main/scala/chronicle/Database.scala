@@ -787,7 +787,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       // Owner, target and preference are held. Neither the immutable revision nor the source and job need a row lock.
       val authorized=target.contains(OwnerTarget(claim.profile,claim.targetEpoch)) && claim.revisionBinding.matches(claim) &&
         Sql.one(c,"SELECT 1 FROM ch_revisions WHERE session_id=? AND revision=? AND binding_id=?",claim.sessionId,claim.revision,claim.revisionBinding.id)(_ => true).contains(true)
-      work(PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,new PostgresPiecesPreparation(c),() => authorized))
+      work(PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,db.profiles,new PostgresPiecesPreparation(c),() => authorized))
     }
     def requireStaging(): Unit = staging(claim,generation,StagedLock.Share)(_ => ())
   }),piecesCountLimit)

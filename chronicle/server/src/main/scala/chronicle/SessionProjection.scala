@@ -22,6 +22,8 @@ import ponygirls.retrieval.{AttributeFilter, AttributeKey, AttributeValue, Chunk
 private[chronicle] object SessionProjection {
   val piecesNamespace = "chronicle-pieces"
   val headsNamespace = "chronicle-heads"
+  // Version the projection, not the model that annotated the publication.
+  val retrievalPolicy = "chronicle-session-projection-v1"
 
   final class TextKey(val key: AttributeKey,comparison: String => String) {
     def pair(text: String): ProjectionAttribute = ProjectionAttribute(key,AttributeValue(comparison(text)))

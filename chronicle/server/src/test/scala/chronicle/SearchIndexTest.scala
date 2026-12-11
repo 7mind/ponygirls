@@ -1117,7 +1117,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       modes.foreach(mode => assertEquals(semantic(mode).hits.map(h => (h.session.view.revision,h.chunks.head.text)),List((2,"new needle"))))
     }}
 
-    if(!adapter.searchIndexMapsProfileIdAsPolicy) test("a change of annotation profile alone retains both semantic windows") { withStore { s =>
+    test("a change of annotation profile alone retains both semantic windows") { withStore { s =>
       val (id,_)=published(s,"a",List("needle"),List(east))
       val next=s.config.copy(annotation=s.config.annotation.copy(model="same-space-new-annotation"))
       val process=new Store(s.under(next))
