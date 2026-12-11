@@ -411,17 +411,21 @@ the engine subtracts that horizon plus the larger of that horizon and the contro
 bound. The stage floor is shared, so the same seven-day minimum applies to unnamed search-index rows here;
 the ten-minute control horizon is unchanged. The collector does not lock out local uploads.
 
-Each pass runs under the ClickHouse payload writer lease. A durable mark records the pass's table inventory
-before it sends deletes, and each delete carries the holder's unique ID, checked by the server where it rewrites a part. Loss of the
+Each pass runs under the ClickHouse payload writer lease. After the engine checks the tables, privileges and
+lease, it commits a durable mark with the inventory immediately before the first delete. A pass that has
+nothing to delete writes no mark. Each delete carries the holder's unique ID, checked where the server rewrites a part. Loss of the
 lease stops further deletes, reports `code=collection-guard-lost` and stops serving as on a failed heartbeat.
 An in-flight rewrite may already have passed the check; the new holder settles unfinished deletes across the
 control, index and payload tables before serving. A successful settle clears the mark. On `collection-settle-unfinished`,
 wait for deletes to finish and start again (the settle has one ten-minute cutoff, besides statement time).
-If the identity lacks `SELECT ON system.mutations` or visibility of any target, it can serve only when there
-is no mark. With a mark, `collection-settle-not-permitted` names the missing privileges. Settlement checks both
-current and marked targets, including retired vector names; a dropped table does not need to be recreated if
-its absence is visible. Start with the needed privileges to settle and clear the mark before restarting with a
-restricted identity.
+Settlement requires an unfiltered `SELECT ON system.mutations` (no applicable row policy),
+`CREATE TEMPORARY TABLE ON *.*` for the engine's read-plan check, and visibility of all current and marked
+staged tables. A dropped retired table does not need to be recreated if its absence is visible. `ALTER DELETE`
+on the target is needed to end a failed delete, not to observe a healthy one. Without the required access the
+identity can serve only when there is no mark. With a mark, `collection-settle-not-permitted` names the missing
+access; use an identity that can settle and clear it before restarting with a restricted identity. To collect,
+Manure also needs `SELECT` on `control`, `SELECT(stage)` on each staged target (including retired vectors), and
+`ALTER DELETE` on each target. These admission checks happen before the mark is committed.
 
 If a pass leaves the mark, the same holder reports `collection-restart-required` and sends no more deletes.
 An unacknowledged delete can register after an empty mutation check and still act under the original holder's

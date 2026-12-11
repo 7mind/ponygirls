@@ -21,18 +21,13 @@ private[manure] final class ClickHousePayloadLease private (engine: ClickHouseEn
   private[clickhouse] def passMark(view: ReadView): Option[Row] =
     check(view)
     view.get(Collection,Key)
-  private[clickhouse] def beginPass(tables: List[String]): IO[Option[Row]] = engine.writeHolding { view =>
+  private[clickhouse] def beginPass(tables: List[String]): IO[Unit] = engine.writeHolding { view =>
     fence(view)
-    val prior = view.get(Collection,Key)
-    val mark = Row(Collection,Key,owner,Columns.empty.copy(a1 = tables.toVector))
-    if !prior.contains(mark) then view.put(mark)
-    prior
+    view.put(Row(Collection,Key,owner,Columns.empty.copy(a1 = tables.toVector)))
   }
-  private[clickhouse] def restorePass(prior: Option[Row]): IO[Unit] = engine.writeHolding { view =>
+  private[clickhouse] def clearPass: IO[Unit] = engine.writeHolding { view =>
     fence(view)
-    if view.get(Collection,Key) != prior then prior match
-      case Some(mark) => view.put(mark)
-      case None => view.delete(Collection,Key)
+    if view.get(Collection,Key).nonEmpty then view.delete(Collection,Key)
   }
   private[clickhouse] def reportLost: IO[Unit] = stopped.complete(DomainError(Lost)).void
 

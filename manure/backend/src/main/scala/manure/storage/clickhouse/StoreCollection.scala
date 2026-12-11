@@ -111,7 +111,7 @@ private[manure] object StoreCollection:
       val targets = (tables.map(_.name) ++ mark.toList.flatMap(_.columns.a1)).distinct
       IO.raiseWhen(sameHolder)(new RestartRequired) *>
         engine.settleNamedDeletes(targets).attempt.flatMap {
-          case Right(true) => if clear then lease.restorePass(None) else engine.read(lease.check)
+          case Right(true) => if clear then lease.clearPass else engine.read(lease.check)
           case Right(false) => IO.raiseError(new SettlementUnfinished)
           case Left(missing: CollectionNotPermitted) =>
             engine.read(lease.check) *> IO.raiseWhen(mark.nonEmpty)(SettlementPrivilege(missing.missing))
@@ -123,14 +123,9 @@ private[manure] object StoreCollection:
     work.recoverWith { case DomainError(ClickHousePayloadLease.Lost,_) => lease.reportLost *> IO.raiseError(new GuardLost) }
 
   private def storedPass(engine: ClickHouseEngine,lease: ClickHousePayloadLease,tables: List[StagedTable]): IO[Collected] =
-    lease.beginPass(tables.map(_.name)).flatMap { prior =>
-      engine.collect(tables,lease.guard).onError {
-        // This refusal is documented to come before any delete can have been sent.
-        case _: CollectionNotPermitted => lease.restorePass(prior)
-      }.flatTap { report =>
-        if report.guardLost then lease.reportLost
-        else IO.whenA(report.unfinished.isEmpty && report.ended.isEmpty)(lease.restorePass(None))
-      }
+    engine.collect(tables,lease.guard,lease.beginPass(tables.map(_.name))).flatTap { report =>
+      if report.guardLost then lease.reportLost
+      else IO.whenA(report.unfinished.isEmpty && report.ended.isEmpty)(lease.clearPass)
     }
 
   private def requireVerification(config: Config): Unit =
@@ -202,8 +197,8 @@ private[manure] object StoreCollection:
         }
     }.adaptError(inventoryRefusal)
 
-  // The engine repeats this preflight in collect. Check before arming the durable mark, so a user that
-  // cannot submit deletes leaves no pass to settle, even if the process dies during the privilege check.
+  // Early diagnostics; the engine's final admission also checks staged reads and unfiltered mutation visibility
+  // before it can call the effect that arms the mark.
   private def checkPassGrants(settings: EngineConfig,tables: List[StagedTable]): IO[Unit] = IO.blocking {
     val endpoint = settings.endpoint
     val grants = ("control" :: tables.map(_.name)).distinct.map(table => s"ALTER DELETE ON ${endpoint.database}.$table") :+

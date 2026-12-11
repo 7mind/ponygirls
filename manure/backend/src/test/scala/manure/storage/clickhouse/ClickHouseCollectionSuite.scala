@@ -438,6 +438,77 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
+  private def nonLeaseControl(db: TestDatabase): IO[Vector[String]] = IO.blocking {
+    db.rows(s"SELECT toJSONString(tuple(*)) AS row FROM control WHERE kind NOT IN ('commit','${ClickHousePayloadLease.Kind}') " +
+      "ORDER BY seq, kind, key").map(_.text("row"))
+  }
+
+  private def retiredCollector(db: TestDatabase,retired: StagedTable): Resource[IO,String] =
+    val user = db.name + "_collector"
+    val ordinary = List(Chunks,"retrieval_parked",ByteTable)
+    Resource.make(sql(db,s"CREATE USER $user HOST LOCAL").as(user))(_ => sql(db,s"DROP USER $user")).evalTap { who =>
+      sql(db,retired.create) *>
+        sql(db,s"GRANT SHOW TABLES, ALTER DELETE ON ${db.name}.* TO $who") *>
+        sql(db,s"GRANT SELECT, INSERT ON ${db.name}.control, SELECT, INSERT ON ${db.name}.incarnation TO $who") *>
+        sql(db,s"GRANT SELECT ON system.mutations, CREATE TEMPORARY TABLE ON *.* TO $who") *>
+        ordinary.traverse_(name => sql(db,s"GRANT SELECT(stage) ON ${db.name}.$name TO $who"))
+    }
+
+  test("standalone collection refuses a retired stage without SELECT before any collection write") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val dimensions = 127
+      val retired = StagedTable(s"retrieval_vectors_$dimensions",List(StagedColumn.Vector("embedding",dimensions)))
+      for
+        cfg <- configuration(deployment,db.endpoint,true).flatMap(config)
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        _ <- retiredCollector(db,retired).use { user => for
+          settings <- configuration(deployment,db.endpoint.copy(user=user,passwordFile=None),true)
+          before <- nonLeaseControl(db)
+          result <- command(settings)
+          after <- nonLeaseControl(db)
+          _ <- IO {
+            assert(result._1 == ExitCode.Error && result._2.exists(line =>
+              line.contains("code=collection-not-permitted") && line.contains(s"SELECT(stage) ON ${db.name}.${retired.name}")),result)
+            assertEquals(after,before)
+          }
+        yield () }
+      yield ()
+    }.unsafeRunSync()
+  }
+
+  test("standalone collection records no mark when a grant is withdrawn between its two admission checks") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      val dimensions = 131
+      val retired = StagedTable(s"retrieval_vectors_$dimensions",List(StagedColumn.Vector("embedding",dimensions)))
+      val grant = s"ALTER DELETE ON ${db.name}.${retired.name}"
+      val (entered,proceed) = (new CountDownLatch(1),new CountDownLatch(1))
+      val checks = new AtomicLong
+      for
+        cfg <- configuration(deployment,db.endpoint,true).flatMap(config)
+        _ <- Main.resources(cfg).use(_ => IO.unit)
+        _ <- retiredCollector(db,retired).use { user => proxy(db).use { remote => for
+          _ <- sql(db,s"GRANT SELECT(stage) ON ${db.name}.${retired.name} TO $user")
+          settings <- configuration(deployment,db.endpoint.copy(uri=remote.uri,user=user,passwordFile=None),true)
+          before <- nonLeaseControl(db)
+          _ <- IO(remote.arm(call => statement(call).startsWith("CHECK GRANT ALTER DELETE ON ") && checks.incrementAndGet() == 2,
+            Fault.Pause(entered,proceed)))
+          result <- command(settings).background.use { response =>
+            (await(entered) *> sql(db,s"REVOKE $grant FROM $user") *> IO(proceed.countDown()) *>
+              response.flatMap(_.embedNever)).guarantee(IO(proceed.countDown()))
+          }
+          after <- nonLeaseControl(db)
+          _ <- IO {
+            assert(result._1 == ExitCode.Error && result._2.exists(line => line.contains("code=collection-not-permitted") && line.contains(grant)),result)
+            assertEquals(after,before)
+            assert(!remote.calls.exists(deleting))
+          }
+        yield () }}
+      yield ()
+    }.unsafeRunSync()
+  }
+
   test("a visible successor settles a pass that marked a retired vector table which was dropped") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
@@ -452,13 +523,13 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
         _ <- sql(db,retired.create)
         _ <- ClickHouseLeg.engine(db).flatMap(ClickHousePayloadSession.resource).use { holder =>
           // Equivalent to a crash after arming a pass but before any deletion. No delete is needed on the empty table.
-          holder.lease.beginPass(List(retired.name)).void
+          holder.lease.beginPass(List(retired.name))
         }
         _ <- List("control","incarnation",Chunks,"retrieval_parked",ByteTable).traverse_ { name =>
           sql(db,s"GRANT SELECT, INSERT, CREATE TABLE ON ${db.name}.$name TO $user")
         }
         _ <- sql(db,s"GRANT TABLE ENGINE ON Join, TABLE ENGINE ON MergeTree TO $user")
-        _ <- sql(db,s"GRANT SELECT ON system.mutations TO $user")
+        _ <- sql(db,s"GRANT SELECT ON system.mutations, CREATE TEMPORARY TABLE ON *.* TO $user")
         hidden <- configuration(deployment,db.endpoint.copy(user=user,passwordFile=None),true).flatMap(config)
         denied <- Main.resources(hidden).use(_ => IO.unit).attempt
         _ <- IO {
