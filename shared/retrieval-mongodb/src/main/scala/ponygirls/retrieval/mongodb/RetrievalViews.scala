@@ -45,6 +45,10 @@ private[mongodb] final case class Due(key: String, source: SourceDoc, job: JobDo
 /** The calls of the index that write nothing, over a unit of the store that reads: one state for all of them, the
   * unit's own, at the unit's one instant. */
 private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) extends RetrievalReads {
+  override def admissionAccounts(after: Option[String], limit: Int): AdmissionPage[String] = AdmissionRead.accounts(unit, index.ns, after, limit)
+  override def admissionMemberships(after: Option[AdmissionEdge], limit: Int): AdmissionPage[AdmissionEdge] =
+    AdmissionRead.memberships(unit, index.ns, after, limit)
+
   private def requiresManifest(): Nothing = throw RetrievalError("config", "operation requires Manifest retrieval layout")
   override def incarnation(id: String): Incarnation = requiresManifest()
   override def manifestHead(id: String): Option[ManifestHead] = requiresManifest()
