@@ -47,18 +47,19 @@ private[postgres] object ManifestStatementFixture {
   trait PortCalls {
     def call[A](name: String)(run: => A): A
   }
+  private val counterScope=new Object // Do not hold the JUL logger's monitor while workers emit records.
   final class Counter extends PortCalls {
     private val wire=Logger.getLogger("org.postgresql.core.v3.QueryExecutorImpl")
     private val counts=ArrayBuffer.empty[(String,Int)]
-    def call[A](name: String)(run: => A): A = wire.synchronized {
-      val thread=Thread.currentThread().threadId()
+    // One observer owns the logger configuration; the measured threads can run concurrently.
+    def observe[A](threads: Set[Thread])(run: => A): (A,Map[Thread,Int]) = counterScope.synchronized {
       val priorLevel=wire.getLevel
       val priorParents=wire.getUseParentHandlers
-      var completed=0
+      val completed=threads.iterator.map(t => t.threadId() -> new java.util.concurrent.atomic.AtomicInteger()).toMap
       val counter=new Handler {
         override def publish(record: LogRecord): Unit = {
           // CommandComplete is sent by the server, including for SQL issued inside PgConnection.
-          if(record.getLongThreadID==thread && record.getMessage.trim=="<=BE CommandStatus({0})") completed+=1
+          if(record.getMessage.trim=="<=BE CommandStatus({0})") completed.get(record.getLongThreadID).foreach(_.incrementAndGet())
         }
         override def flush(): Unit = ()
         override def close(): Unit = ()
@@ -68,13 +69,18 @@ private[postgres] object ManifestStatementFixture {
       wire.addHandler(counter)
       try {
         val result=run
-        counts+=((name,completed))
-        result
+        (result,threads.iterator.map(t => t -> completed(t.threadId()).get()).toMap)
       } finally {
         wire.removeHandler(counter)
         wire.setLevel(priorLevel)
         wire.setUseParentHandlers(priorParents)
       }
+    }
+    def call[A](name: String)(run: => A): A = counterScope.synchronized {
+      val thread=Thread.currentThread()
+      val (result,completed)=observe(Set(thread))(run)
+      counts+=((name,completed(thread)))
+      result
     }
     def take(): Vector[(String,Int)] = { val saved=counts.toVector; counts.clear(); saved }
   }

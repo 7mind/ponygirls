@@ -869,6 +869,9 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
 }
 object PostgresRetrieval {
+  /** The adapter's ordered migration versions, for services that check a store's ledger. */
+  def migrationVersions: List[Int] = Schema.migrations.map(_._1)
+
   private val MinProbeDeadlineMillis = 1L
   private val MaxJointNamespaces = 8
   private val MaxSwitchesPerNamespace = 8
@@ -957,6 +960,7 @@ private class ReadView(index: PostgresRetrieval,c: Connection,joint: Option[Post
   override def manifestHead(id: String): Option[ManifestHead] = call(staged.manifestHead(id))
   override def stageStatus(token: StageToken): StageStatus = call(staged.status(token))
   override def collectionCheckpoint: Long = call(staged.collectionCheckpoint)
+  override def collectionBacklog: CollectionBacklog = call(manifestRead.collectionBacklog)
   def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = call(index.rank(c,request,vector))
   def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = call(index.members(c,request,initial)(append))
   def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = call(index.accepted(c,claim,firstOrdinal,count))
@@ -1052,7 +1056,8 @@ CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT 
   val v8 = ManifestSchema.ddl
   val v9 = ManifestSchema.carriedDdl
   val v10 = ManifestSchema.heldDdl
-  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9,10 -> v10)
+  val v11 = ManifestSchema.backlogDdl
+  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9,10 -> v10,11 -> v11)
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {

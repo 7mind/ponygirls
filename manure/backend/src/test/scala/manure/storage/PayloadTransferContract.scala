@@ -53,10 +53,11 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
     _ <- IO {
       assertEquals(failure(served)._1,"store-importing")
       assertEquals(failure(migrated)._1,"store-importing")
-      val collectionCode = target.store match
-        case _: StoreConfig.ClickHouse => "collection-store-payloads"
-        case _ => "config" // MongoDB has no collect-store command; serving owns its payload cleanup.
-      assert(collected.left.toOption.exists(error => Main.failureLine(error)._2.contains(s"code=$collectionCode")))
+      val collectionFailure = collected.swap.toOption.map(error => Main.failureLine(error)._2)
+      assert(collectionFailure.exists(_.contains("code=config")))
+      target.store match
+        case _: StoreConfig.ClickHouse => assert(collectionFailure.exists(_.contains("this store has an unfinished import")))
+        case _ => () // MongoDB has no collect-store command; serving owns its payload cleanup.
     }
   yield ()
   protected def start(service: RuntimeServices,identity: Identity,name: String,files: Vector[ManifestEntry]): IO[Artifact] =
@@ -134,6 +135,11 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
       _ <- transfer(source,to,source.limits)(_ => IO(fail("completed rerun reached a checkpoint")))
       after <- to.head
       _ <- IO(assertEquals(head,after))
+      _ <- target.store match
+        case _: StoreConfig.ClickHouse => StoreCollection.command(target).flatMap { report =>
+          IO(assert(report.stageFloor > 0 && !report.guardLost,report.line))
+        }
+        case _ => IO.unit
       _ <- Main.resources(target).use { service => for
         whole <- service.artifacts.openContent(ready.id,path,None,None,None).use((_,f) => IO.blocking(f.read(0,bytes.length)))
         range <- service.artifacts.openContent(ready.id,path,None,None,None).use((_,f) => IO.blocking(f.read(page-11,34)))
@@ -489,7 +495,12 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
       second <- Main.run(List("migrate-store",path.toString))
       _ <- IO(assertEquals((first,second),(ExitCode.Success,ExitCode.Success)))
       collected <- Main.run(List("collect-store",path.toString))
-      _ <- IO(assertEquals(collected,ExitCode.Error))
+      _ <- IO {
+        val expected = to.settings match
+          case _: StoreConfig.ClickHouse => ExitCode.Success
+          case _ => ExitCode.Error
+        assertEquals(collected,expected)
+      }
       _ <- Main.resources(Config.load(path)).use(_ => IO.unit)
     yield ()
   }

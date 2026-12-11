@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.{Host,Port}
 import distage.*
-import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent}
+import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent,RetrievalError}
 import ponygirls.runtime.StartFailure
 import ponygirls.runtime.StartFailure.{stage,unstage}
 import ponygirls.storage.Store
@@ -34,6 +34,10 @@ object Main extends IOApp {
         // The reseed is no start: it settles nothing with the ledger, and tells nothing of it.
         command(file,"reseed-claim-order",_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
       }.as(ExitCode.Success)
+    case List("search-fill",path) =>
+      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
+        command(file,"search-fill",_ => ()).use(archive => stage("search-fill",archive.fill(line => System.out.println(line))))
+      }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
     case "count-embedding-change"::path::candidates =>
       // The count is no start: it runs no migration, takes no start lock, settles nothing with the ledger and writes
       // nothing. Its candidates are judged before its configuration or the database is read.
@@ -45,7 +49,7 @@ object Main extends IOApp {
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
         served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production)
       }
-    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
+    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | search-fill CONFIG.json | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
     * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of
@@ -119,6 +123,9 @@ object Main extends IOApp {
         }
     }
   }
+  private[chronicle] def servingActivation(file: ConfigFile): Activation =
+    Store.activation(file.storage) ++ SearchDoor.activation(file.search)
+
   /** `serve` and `serve-standby` from the configuration's read on: the stages `database-wait` and `identity`
     * ([[identified]]), the HTTP client and the object graph over the resolved configuration and the bound identity
     * (`graph`: ChroniclePlugin and the registered store modules), the archive's start, and serving. `watch`: how a
@@ -130,19 +137,35 @@ object Main extends IOApp {
     * happen; those before it are logged then ([[transitionQueue]]). */
   private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
     transitionQueue.flatMap { events =>
-      val activation=Store.activation(file.storage)
+      val activation=servingActivation(file)
       val started=new java.util.concurrent.ConcurrentLinkedQueue[String]()
       val line: String => Unit = text => { started.add(text); () }
       StoreModules.process(file,graph,activation).flatMap(store => identified(file,store,watch,events.offer)).use { found => found.bound(line).use { identity =>
         val config=found.config
         stage("wiring",ModelHttp.client(config).use { client =>
           ChronicleInjector().produceGet[RuntimeServices](servingGraph(graph,config,client,identity),activation).use { services =>
-            start(services.lifecycle,services.declaration,line) *>
+            val initialize=start(services.lifecycle,services.declaration,line)
+            val checked=config.search match {
+              case SearchDoor.LegacyIndex => initialize
+              case settings: SearchDoor.SharedIndex =>
+                val preflight=settings.scan match {
+                  case SearchDoor.Scan.Exact => IO.unit
+                  case SearchDoor.Scan.Approximate => stage("search-index",IO.blocking(services.lifecycle.requireApproximateSearch()))
+                }
+                initialize.adaptError(sharedIndexStartFailure) *> preflight *> IO(line(settings.startLine))
+            }
+            checked *>
               transitions(events,services.logger).background.surround(IO.defer(serve(config,services,workersEnabled,started.toArray(Array.empty[String]).toList)))
           }
         })
       } }
     }.as(ExitCode.Success)
+  // The initializer already checks the index. Render only its fixed, operator-facing reasons, never a stored value.
+  private val sharedIndexStartFailure: PartialFunction[Throwable,Throwable] = {
+    case failure @ StartFailure.StageFailure("migrate",_,error: RetrievalError) if error.code=="config" && Set(
+      s"lexical rule missing or incompatible in namespace ${SessionProjection.piecesNamespace}; rebuild the retrieval index",
+      "immutable retrieval profile mismatch")(error.detail) => failure.copy(error=DomainError(error.code,error.detail))
+  }
   private[chronicle] def servingGraph(graph: Module,config: Config,client: org.http4s.client.Client[IO],identity: EmbeddingIdentity): Module =
     graph.overriddenBy(new ModuleDef {
       make[Config].fromValue(config)

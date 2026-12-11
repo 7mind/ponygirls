@@ -4,17 +4,17 @@ import chronicle.api.*
 import java.sql.Connection
 import java.time.Clock
 import java.util.UUID
-import ponygirls.retrieval.{ManifestPin,RetrievalReads}
-import scala.concurrent.duration.FiniteDuration
+import ponygirls.retrieval.{ManifestPin,RetrievalError,RetrievalReads}
+import ponygirls.retrieval.postgres.ManifestVectorIndex
 
-private[chronicle] final class PostgresManifestSearch(archive: PostgresArchive,within: FiniteDuration,clock: Clock)
-    extends ManifestSearch(within,clock) {
+private[chronicle] final class PostgresManifestSearch(archive: PostgresArchive,settings: SearchDoor.SharedIndex,clock: Clock)
+    extends ManifestSearch(settings.within,clock) {
   import ManifestSearch.*
   private val db=archive.db
   private val deployment=db.profiles.preferred
 
   protected def joined[A](budget: ReadBudget)(work: Snapshot => A): A =
-    db.searchUnits.readJoined((c,_,pieces,_) => work(new Reading(c,pieces,budget)))
+    db.searchUnits.readSearchJoined(settings.scan)((c,_,pieces,_) => work(new Reading(c,pieces,budget)))
 
   private final class Reading(c: Connection,val pieces: RetrievalReads,budget: ReadBudget) extends Snapshot {
     private val materialization=ReadMaterialization(budget)
@@ -25,7 +25,12 @@ private[chronicle] final class PostgresManifestSearch(archive: PostgresArchive,w
     materialization.begin(c)
     override def index[A](read: RetrievalReads => A): A = {
       original.foreach(value => Sql.exec(c,"SELECT set_config('statement_timeout',?,true)",value))
-      val result=read(pieces)
+      val result=try read(pieces) catch {
+        // The adapter uses config for index readiness as well as unrelated invariants. Translate only readiness.
+        case error: RetrievalError if settings.scan==SearchDoor.Scan.Approximate && error.code=="config" &&
+          error.detail.startsWith(s"Manifest vector index ${ManifestVectorIndex.name(deployment.embedding.dimensions)} is ") =>
+          throw DomainError("unavailable","semantic vector index unavailable")
+      }
       materialization.begin(c)
       result
     }

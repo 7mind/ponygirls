@@ -8,7 +8,7 @@ import ponygirls.clickhouse.{ClickHouseEngine,ReadView,StageTooOld,WriteView}
 /** An instance-local bridge to the synchronous, thread-confined metadata view. No view or pending stage is
   * carried across requests: the mutations naming a staged INSERT live in the enclosing engine unit itself. */
 private[manure] final class ClickHousePayloadSession private (
-  val engine: ClickHouseEngine,lease: ClickHousePayloadLease,dispatcher: Dispatcher[IO]
+  val engine: ClickHouseEngine,private[clickhouse] val lease: ClickHousePayloadLease,dispatcher: Dispatcher[IO]
 ):
   private[clickhouse] final class Scope(val view: ReadView,val writer: Option[WriteView]):
     private var later = Option.empty[IO[Unit]]

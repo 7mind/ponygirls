@@ -1,7 +1,7 @@
 # Transactional PostgreSQL retrieval
 
 `ponygirls.retrieval.postgres.PostgresRetrieval(namespace,profile: Option[RetrievalProfile])`. The constructors that take a `SemanticScan` name how the semantic leg chooses its candidates: `Adaptive(exactScanChunks)` is the behaviour described under "Worker and queries" (Haystack and Manure name `Adaptive(PostgresCandidatePolicy.exactScanChunks)`); `Exact` always ranks by the exact scan over the chunks in the query's scope, so that no row outside it chooses the path or takes part in an index walk (Blabber, whose hidden rows are other accounts' direct messages). The constructors without it are `Adaptive` with `PostgresCandidatePolicy.exactScanChunks` unless they take `exactScanChunks`.
-Each connection-level operation requires a caller-owned **non-autocommit** `Connection`; none commits or opens a transaction. Initialize with `initialize(c)`. Namespace is bound data, not an SQL identifier. Library migrations and tables are `pony_retrieval_*`; `pony_retrieval_migrations` holds one checksummed row per version (v1 tables, v2 job back-off, v3 indexing-policy attribution, raw parking and claim epoch, v4 the ledger of adopted manifests, v5 the models' readings, v6 the lexical rule and positional postings, v7 scope, v8 staged versions, v9 carried ranges, v10 held publication maintenance). `PostgresRetrieval.migrate(c)` applies the migrations without an index and without a profile ("The ledger of adopted manifests" below).
+Each connection-level operation requires a caller-owned **non-autocommit** `Connection`; none commits or opens a transaction. Initialize with `initialize(c)`. Namespace is bound data, not an SQL identifier. Library migrations and tables are `pony_retrieval_*`; `pony_retrieval_migrations` holds one checksummed row per version (v1 tables, v2 job back-off, v3 indexing-policy attribution, raw parking and claim epoch, v4 the ledger of adopted manifests, v5 the models' readings, v6 the lexical rule and positional postings, v7 scope, v8 staged versions, v9 carried ranges, v10 held publication maintenance, v11 collection backlog). `PostgresRetrieval.migrate(c)` applies the migrations without an index and without a profile ("The ledger of adopted manifests" below).
 
 It is the PostgreSQL implementation of the backend-neutral port `ponygirls.retrieval.RetrievalUnit` (`shared/retrieval-core`, where the guarantees, limits and refusals are stated): `on(c): RetrievalUnit` is the index inside the caller's transaction, each call the method of the same name on `c`; `reads(c): RetrievalReads` is the same for a transaction of the caller that only reads, a view without the calls that write. A service's PostgreSQL storage adapter calls either form inside its own transaction; nothing outside such adapters and wiring refers to this package. `units(transactions: RetrievalTransactions): RetrievalStore` is the index for code that runs units of work of its own (`shared/model-http`: the indexing worker): each unit is one transaction of `transactions`, whose `transaction[A](Connection => A): IO[A]` commits when the function returns and rolls back when it throws; its `failureCode` is the code of a `JdbcFailure` or a `RuntimeFailure`, and of a `StorageFailure`'s class. A unit that only reads (`read`) is a transaction of `transactions` like any other, under read committed: each statement reads the state at its own start, so the calls of one such unit can see different states; `search` and both `visible` are one statement each, and `accepted` and `requireCurrent` lock the source and the job they read until the transaction ends, so they wait for a transaction that writes those rows, and it for them. This adapter classifies no failure: a failure of `transactions` leaves the outcome of a unit that writes unknown, as the port states for a failure without a class. The in-memory implementation of the port is `ponygirls.retrieval.MemoryRetrieval`; the suites of this module that state the port's behaviour run on both (below).
 
@@ -74,16 +74,45 @@ several owners uses the same service/key order for its whole transaction. Keep l
 serving units, and don't race a Direct and a Manifest bootstrap for one namespace. If a scope includes writes of shared
 admission facts, serialize them with the caller's other row work in a common order.
 
-Within the adapter use the shared marker, then the incarnation guard, the current head/attempt and shared indexing owner
-guards (the same keys as Direct and the account writer). Manifest tries incarnation, first-binding, owner and collector
-advisory locks without waiting, even across scopes with different source, owner or namespace orders. A busy guard is
-`StorageFailure(conflict-with-writer)`: a competing unit holds the guard, so this scope does not decide against its
-uncommitted state, and nothing of it commits. Direct's marker → source row → owner guards → job order is unchanged and
-never takes a Manifest guard. Serving readers take no writer guards. The collector serializes on its own checkpoint and works
-only on retired/detached data. It shares the source guard for stage retirement and range unlinking with begin,
-append and seal. A retired parent is queued for range collection only after its last temporary pin is gone. Each
-unlink deletes an origin only if no range still names it. Purge detaches by incarnation, and PostgreSQL MVCC
-preserves already-open snapshots, including origins unlinked after the snapshot.
+Within the adapter use the shared marker, then the per-source gate and source guard, the current head/attempt and shared
+indexing owner guards (the same keys as Direct and the account writer). Manifest tries source, first-binding, owner and
+collector advisory guards without waiting, even across scopes with different source, owner or namespace orders. A busy try
+refuses `StorageFailure(conflict-with-writer)` and nothing of that unit commits. Direct's marker → source row → owner guards →
+job order is unchanged and never takes a Manifest guard. Serving readers take no writer guards. An export page tries both
+the gate and the source guard in shared mode without waiting; it can be refused by collection and read again.
+
+Run one collector step in a unit of its own. Stage retirement and range unlinking try just the exclusive per-source gate.
+PostgreSQL can release advisory locks one after another at transaction end, so collection never holds the source guard a
+writer would try after waking. In one statement a writer waits for the shared gate, then tries the source guard exclusively;
+writers and exports hold compatible gates but do not wait on one another's source guard. A shared waiter cannot be passed
+by a successor collector's exclusive try. A role lock timeout or caller deadline ends the wait with the usual failure and
+rolls back the writer's unit. A refused writer or export rolls back the locks it newly took; if the transaction already held
+a shared gate, that gate survives and can only refuse collection on that source. Collection that meets a writer or export
+is still refused without moving the queue or checkpoint.
+
+The collector never waits on an advisory lock, takes no owner or service locks, and shares the compatible lexical marker
+(keep layout administration and DDL outside serving units). Its checkpoint row and consumed queue row are collector-only,
+with new unique queue entries; detached versions and detached or retired descriptions, pair pages and pairs are unreachable
+by writers. Its exclusive gate excludes writes to the retired or detached stage, its description, verified IDs, ranges and
+carried receipts, and same-source parent/origin foreign-key references and cascaded pieces, so a writer can hold gates,
+guards and rows of other sources and namespaces without blocking collection. A mixed unit that collects and then writes
+tries its gate and guard without waiting; if it instead takes a blocking service lock that a waiting writer holds, it is outside
+the guarantee and PostgreSQL's deadlock detection and the usual failure mapping apply.
+
+`collectionBacklog` reads the namespace's count and two oldest origin times in one statement, without taking a
+collection or writer guard. The count is in the store's own units of work: PostgreSQL queues each detach discovery
+phase, which the in-memory reference need not do. V11 adds `origin_at` and `from_purge` to the queue. Fresh entries
+use PostgreSQL's `clock_timestamp()`, as the manifest install expiry check does, and only a purge starts with the
+purge mark. Requeued and derived entries inherit both values. Entries already queued receive the migration statement's
+time, understating their age. The migration marks the three detach phases as purge work because their kind proves
+provenance; other legacy kinds can also come from non-purge work, so they do not contribute to `oldestPurge`.
+On an owned PostgreSQL 18.7 cluster with 100,000 queued items in one namespace (10% purge-marked) and the
+`postgres` role's `work_mem=4MB`, 21 warm JDBC calls took a median of 15.138 ms (12.993–22.730 ms), excluding
+transaction setup and commit. The 1-minute host load was 83.48 at both ends of the sample.
+
+A retired parent is queued for range collection only after its last temporary pin is gone. Each unlink deletes an origin
+only if no range still names it. Purge detaches by incarnation, and PostgreSQL MVCC preserves already-open snapshots,
+including origins unlinked after the snapshot.
 Fence out old executables and revoke credentials that bypass the authority protocol before enabling Manifest.
 
 Reads scope the current head/root first (including empty heads); then use its flat ranges and range-local origin offsets
@@ -429,9 +458,9 @@ can replay after `describe` without authority or proof; a caught refusal still d
 | `publishedVectors` | 1,024 logical pieces, 8 MiB of encoded chunk IDs, binary vector bytes and 128 B/piece framing. The database preflights this charge before returning components. `(0,0)` is reserved for an empty vector install. |
 
 Over-budget pages or headers/pages that exceed the connection's pgjdbc result buffer refuse
-`unavailable/capacity-exceeded`. Export takes the same source guard in shared
-non-waiting mode to keep its verified live header valid through the caller's proof and the page read. Even an
-untimed refusal rewinds its savepoint so it does not leave a newly acquired guard behind. It checks
+`unavailable/capacity-exceeded`. Export tries the gate and then the source guard, both shared, to keep its
+verified live header valid through the caller's proof and the page read. Even an untimed refusal rewinds its
+savepoint so it does not leave a newly acquired lock behind. It checks
 the exact pin, incarnation, stage binding and seal against the head and resolves one complete page through flat
 ranges. Missing required data refuses `unavailable/incomplete`. Caller deadlines cover proof and decoding as
 well as SQL; timed reads tighten the server statement timeout without loosening a stricter one. The trusted proof

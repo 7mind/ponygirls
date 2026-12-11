@@ -593,6 +593,67 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     def abandoned(key: PiecesPreparationJournal.Key): Boolean = store.db.transaction(c =>
       Sql.one(c,"SELECT generation=run_id FROM ch_staged_generations WHERE generation=?",key.candidate)(_.getBoolean(1)).contains(true))
     def staged(claim: Claim): UUID = store.staged(claim.jobId).get
+
+    // Job transition contract. Physical rows key namespaces by their base64url-encoded UTF-8 bytes.
+    private def transitionNamespaceKey(namespace: String): String =
+      java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(namespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    def readTransition[A](work: (Journal,RetrievalReads,RetrievalReads,AnyRef) => A): A =
+      store.db.searchUnits.readJoined { (c,_,pieces,heads) =>
+        val drafts=Sql.rows(c,"""SELECT to_jsonb(d)::text,to_jsonb(p)::text FROM pony_retrieval_mf_descriptions d
+          LEFT JOIN pony_retrieval_mf_pairs p USING (namespace,root)
+          WHERE d.namespace IN (?,?) AND d.request_key IS NOT NULL AND NOT d.retired
+          AND (d.assigned IS NULL OR NOT EXISTS (SELECT 1 FROM pony_retrieval_mf_heads h
+            WHERE h.namespace=d.namespace AND h.token=d.assigned))
+          ORDER BY d.namespace,d.root,p.ordinal""",transitionNamespaceKey(SessionProjection.piecesNamespace),
+          transitionNamespaceKey(SessionProjection.headsNamespace))(r => (r.getString(1),Option(r.getString(2))))
+        work(new PostgresPiecesPreparation(c),pieces,heads,drafts)
+      }
+    // The test archive and the owner units do not all use the probe pool. Their joined readback is the oracle here.
+    def observeTransitionWrites[A](observe: (String,String) => Unit)(work: => A): A = work
+    def transitionJob(id: UUID): PiecesPreparationContract.TransitionJob = store.db.transaction { c =>
+      Sql.one(c,"SELECT state,run_id,fence,indexing_epoch,lease_until FROM ch_jobs WHERE id=?",id) { r =>
+        PiecesPreparationContract.TransitionJob(JobState.parse(r.getString(1)).get,r.getObject(2,classOf[UUID]),
+          r.getLong(3),r.getLong(4),Option(r.getTimestamp(5)).map(_.toInstant))
+      }.get
+    }
+    def positionTransitionHold(claim: Claim,pastEnd: Boolean): Unit = store.db.transaction { c =>
+      // The record and its replays already observed the real back-off. Pin the queued row on the chosen
+      // side of that boundary for the claim probe; elapsed test or scheduler time cannot flip the answer.
+      val deadline=if(pastEnd) "-infinity" else "infinity"
+      munit.Assertions.assertEquals(Sql.exec(c,"""UPDATE ch_jobs SET lease_until=?::timestamptz
+        WHERE id=? AND run_id=? AND fence=? AND state='Queued' AND lease_until IS NOT NULL""",deadline,claim.jobId,claim.runId,claim.fence),1)
+    }
+    def loseTransitionRecord[A](provider: Boolean)(work: SessionArchive => A): A = {
+      val operation=if(provider) StoreOperation.HoldProvider else StoreOperation.HoldTransient
+      store.failing(StoreFault(operation,StorageFailureClass.Unavailable,FaultEffect.Lost,1))
+      // Record the verdict in the UPDATE's own statement, before JDBC drops the acknowledgement.
+      // Reading the verdict later does not put any test scheduling time inside the hold interval.
+      store.db.transaction { c =>
+        Sql.exec(c,"CREATE TABLE ch_test_hold_observation (future boolean NOT NULL)")
+        Sql.exec(c,"""CREATE FUNCTION ch_test_observe_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+          INSERT INTO ch_test_hold_observation VALUES ((NEW.lease_until > clock_timestamp()) IS TRUE);
+          RETURN NULL;
+          END $$""")
+        Sql.exec(c,"""CREATE TRIGGER ch_test_observe_hold AFTER UPDATE ON ch_jobs FOR EACH ROW
+          WHEN (OLD.state='Running' AND NEW.state='Queued') EXECUTE FUNCTION ch_test_observe_hold()""")
+      }
+      try work(store.opened()) finally {
+        try {
+          val observed=store.db.transaction(c => Sql.rows(c,"SELECT future FROM ch_test_hold_observation")(_.getBoolean(1)))
+          munit.Assertions.assertEquals(observed,List(true),"the original record established a future hold")
+        } finally store.db.transaction { c =>
+          Sql.exec(c,"DROP TRIGGER ch_test_observe_hold ON ch_jobs")
+          Sql.exec(c,"DROP FUNCTION ch_test_observe_hold()")
+          Sql.exec(c,"DROP TABLE ch_test_hold_observation")
+          ()
+        }
+      }
+    }
+    def transitionAuth: Auth = store.auth(store.config)
+    def startTransitionProfile(config: Config): (SessionArchive,Auth) = {
+      val next=store.under(config)
+      (next.archive,next.auth(config))
+    }
   }
 
   /** A proxy of the owned database, not an adapter substitute. Faults happen after the named real statement,

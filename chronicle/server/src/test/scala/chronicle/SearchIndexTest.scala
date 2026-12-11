@@ -1321,7 +1321,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       val (id,_)=published(s,"a",List("needle"),List(east))
       ManifestSearchAdapter.Postgres.trace(s.underlying) { (archive,trace) =>
         val indexes=List("legacy" -> new PostgresSearch(archive.db,archive,s.config),
-          "manifest" -> new PostgresManifestSearch(archive,ManifestSearchAdapter.contractDeadline,ManifestSearchAdapter.clock))
+          "manifest" -> new PostgresManifestSearch(archive,SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline,SearchDoor.Scan.Exact),ManifestSearchAdapter.clock))
         for(mode <- SearchMode.all; (label,index) <- indexes) {
           val before=trace.observations.size
           val answer=index.search("a",SearchQuery("needle",mode,none,10,0),Option.when(mode!=SearchMode.Lexical)(east))

@@ -177,7 +177,7 @@ private[manure] final class ClickHouseTransfer(engine: ClickHouseEngine,config: 
     if stored && !payload(view).finished then throw TransferFailure.Changed
     if !view.get(Layout,LayoutKey).exists(_.body == ImportingLayout) then throw TransferFailure.Invalid
     view.delete(Layout,LayoutKey)
-    StoreLayout.settle(view)
+    if stored then StoreLayout.settlePayload(view) else StoreLayout.settle(view)
     save(view,mark.copy(complete = true))
   }.adaptError {
     case failure if ponygirls.storage.StorageFailure.classOf(failure).contains(ponygirls.storage.StorageFailureClass.ConflictWithWriter) =>

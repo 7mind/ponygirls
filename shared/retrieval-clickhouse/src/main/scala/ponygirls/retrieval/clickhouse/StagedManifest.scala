@@ -471,7 +471,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     SourceAdmission.checkKey(s.source); identity(s.version); identity(s.authority.build); s.authority.claim.foreach(identity)
     s.owners.foreach(SourceAdmission.checkKey); s.admissionOwner.foreach(SourceAdmission.checkKey)
     s.expected.foreach(head); s.replaces.foreach(token); s.parent.foreach(pin)
-    check(s.chunkCount >= 0 && s.chunkCount <= RetrievalUnit.MaxSourceChunks && s.contentDigest.matches("[0-9a-f]{64}"),
+    check(s.chunkCount >= 0 && s.chunkCount <= RetrievalUnit.MaxManifestPieces && s.contentDigest.matches("[0-9a-f]{64}"),
       "invalid", "invalid manifest count or digest")
     token(s.description)
     live(s.source, s.incarnation); executable(s, restore.nonEmpty); stale(observed.contains(s.authority))

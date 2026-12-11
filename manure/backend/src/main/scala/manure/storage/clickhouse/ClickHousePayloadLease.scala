@@ -2,7 +2,7 @@ package manure.storage.clickhouse
 
 import cats.effect.{Deferred,IO,Resource}
 import manure.{DomainError,SecretCodec}
-import ponygirls.clickhouse.{ClickHouseEngine,Columns,ReadView,Row,WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine,Columns,PassGuard,ReadView,Row,WriteView}
 import scala.concurrent.duration.*
 
 /** A lease on this database's Manure payload namespace, not on the host running Manure. Renewal, payloads and
@@ -17,14 +17,29 @@ private[manure] final class ClickHousePayloadLease private (engine: ClickHouseEn
   def fence(view: WriteView): Unit = view.relyOnLease(held(view).columns.n1)
   def failed: IO[Nothing] = stopped.get.flatMap(IO.raiseError)
 
+  private[clickhouse] val guard: PassGuard = PassGuard(Kind,Key,owner)
+  private[clickhouse] def passMark(view: ReadView): Option[Row] =
+    check(view)
+    view.get(Collection,Key)
+  private[clickhouse] def beginPass(tables: List[String]): IO[Unit] = engine.writeHolding { view =>
+    fence(view)
+    view.put(Row(Collection,Key,owner,Columns.empty.copy(a1 = tables.toVector)))
+  }
+  private[clickhouse] def clearPass: IO[Unit] = engine.writeHolding { view =>
+    fence(view)
+    if view.get(Collection,Key).nonEmpty then view.delete(Collection,Key)
+  }
+  private[clickhouse] def reportLost: IO[Unit] = stopped.complete(DomainError(Lost)).void
+
   private def deadline(view: WriteView): Unit =
     view.put(Row(Kind,Key,owner,Columns.empty.copy(n1 = view.stamp + Lifetime.toMillis)))
-  private def acquire: IO[Unit] = engine.writeHolding { view =>
+  private def acquire[A](prepare: WriteView => A): IO[A] = engine.writeHolding { view =>
     if view.get(Kind,Key).exists(_.columns.n1 > view.stamp) then throw DomainError(Busy)
-    chooseStore(view)
     // Do not publish an already-expired claim, even with an engine of longer units.
     view.relyOnLease(view.stamp + Lifetime.toMillis)
+    val ready = prepare(view)
     deadline(view)
+    ready
   }
   private def renew: IO[Unit] = engine.writeHolding { view => fence(view); deadline(view) }
   private def heartbeat: IO[Unit] = (IO.sleep(RenewEvery) *> renew).foreverM.handleErrorWith(stopped.complete(_).void)
@@ -35,8 +50,10 @@ private[manure] final class ClickHousePayloadLease private (engine: ClickHouseEn
 private[manure] object ClickHousePayloadLease:
   private[clickhouse] val Kind = "manure.payload.writer"
   private[clickhouse] val Key = "writer"
-  private val Busy = "payload-writer-in-use"
-  private val Lost = "payload-writer-lost"
+  private[clickhouse] val Busy = "payload-writer-in-use"
+  private[clickhouse] val Lost = "payload-writer-lost"
+  // An older binary can transiently acquire and release the lease before its layout refusal. It must not erase the mark.
+  private val Collection = "manure.payload.collection"
   private val Lifetime = 5.minutes
   private val RenewEvery = 30.seconds
   private val Placement = "manure.payload.placement"
@@ -46,6 +63,9 @@ private[manure] object ClickHousePayloadLease:
   private[clickhouse] def placement(view: ReadView): Option[Row] = view.getAll(Vector(Placement -> Key),Nil).rows.head
   private[clickhouse] def requireFilesystem(view: ReadView): Unit =
     if placement(view).nonEmpty then throw DomainError(Conflict)
+  private[clickhouse] def requireStore(view: ReadView): Unit =
+    if !placement(view).exists(_.body == StoreValue) then throw DomainError(Conflict)
+
   private def chooseStore(view: WriteView): Unit =
     ClickHouseTransfer.requireServable(view)
     import ManureKinds.*
@@ -64,8 +84,19 @@ private[manure] object ClickHousePayloadLease:
   def resource(engine: ClickHouseEngine): Resource[IO,ClickHousePayloadLease] = for
     // This repeatable physical preparation creates only the tables needed to claim the lease.
     _ <- Resource.eval(StoreLayout.readable(engine).flatMap(exists => IO.unlessA(exists)(engine.createTables(Nil))))
+    claimed <- claim(engine) { view =>
+      chooseStore(view)
+      StoreLayout.settlePayload(view)
+    }
+  yield claimed._1
+
+  // Maintenance only claims an already validated store. No table creation or placement selection here.
+  private[clickhouse] def maintenance[A](engine: ClickHouseEngine)(validate: ReadView => A): Resource[IO,(ClickHousePayloadLease,A)] =
+    claim(engine)(validate)
+
+  private def claim[A](engine: ClickHouseEngine)(prepare: WriteView => A): Resource[IO,(ClickHousePayloadLease,A)] = for
     stopped <- Resource.eval(IO.deferred[Throwable])
     lease <- Resource.eval(IO(new ClickHousePayloadLease(engine,SecretCodec.artifactId(),stopped)))
-    _ <- Resource.make(lease.acquire)(_ => lease.release)
+    ready <- Resource.make(lease.acquire(prepare))(_ => lease.release)
     _ <- lease.heartbeat.background
-  yield lease
+  yield (lease,ready)

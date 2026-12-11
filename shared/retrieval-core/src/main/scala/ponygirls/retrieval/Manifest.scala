@@ -1,5 +1,6 @@
 package ponygirls.retrieval
 
+import java.time.Instant
 import io.circe.Json
 import ponygirls.retrieval.lexical.RuleId
 
@@ -92,6 +93,11 @@ final case class StageStatus(appended: StageProgress,verification: Option[SealPr
 /** One namespace-wide maintenance step. Cursor zero starts; replay of the most recent request returns its result.
   * Non-idle progress may just retire a header or release a reference rather than erase payload. */
 final case class ManifestCollection(next: Long,progressed: Boolean,reclaimedParts: Int)
+
+/** Unfinished queued retirements in the store's own units of work, the oldest origin time overall and the oldest from a purge.
+  * An origin is the store's time at first enqueue; work queued again or derived from it inherits the time and purge
+  * mark. A retirement already queued before a purge of its source keeps its own origin and is not marked as purge. */
+final case class CollectionBacklog(items: Long,oldest: Option[Instant],oldestPurge: Option[Instant])
 
 /** The actual stored head, including heads outside read admission. No receipt is used to infer it. */
 final case class ManifestRecord(source: String,incarnation: Incarnation,head: ManifestHead,mode: ManifestMode,

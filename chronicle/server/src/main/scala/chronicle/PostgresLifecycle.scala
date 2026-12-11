@@ -3,6 +3,7 @@ package chronicle
 import java.sql.{Connection,SQLException}
 import scala.util.Using
 import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql,ManagedToken}
+import ponygirls.retrieval.postgres.ManifestVectorIndex
 
 /** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
@@ -388,6 +389,20 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       Sql.exec(c,"UPDATE ch_users u SET enabled=true,credential=i.password_hash FROM ponygirls_imperative_users i WHERE i.id=u.id AND i.status='active'")
     }
   }
+  override private[chronicle] def requireApproximateSearch(): Unit = {
+    import ManifestVectorIndex.State.*
+    val dimensions=db.profiles.preferred.embedding.dimensions
+    val found=db.transaction(c => ManifestVectorIndex.state(c,dimensions))
+    val remedy=found match {
+      case Ready => return
+      case Absent => "build and analyze the index before enabling approximate search"
+      case Foreign => "an object of that name is not the expected index; resolve the conflict"
+      case Invalid => "the build is unfinished or failed; check the build before repairing the index"
+      case Pending => "the index is built but not usable in this snapshot; try again after older transactions finish"
+    }
+    throw DomainError("config",s"Manifest vector index ${ManifestVectorIndex.name(dimensions)} is $found; $remedy")
+  }
+
   /** The progress lines (the claim-order start fill's count) are reported after the whole start succeeded: a start that
     * fails reports none (its first transaction, the fill's, may have rolled back). */
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
@@ -570,12 +585,14 @@ object PostgresLifecycle {
     * with what `config` declares, under the embedding identity `config` was resolved to; `told` as the lifecycle's.
     * `count`: the count before a change of the embedding space on that pool, for the candidates it is given
     * ([[EmbeddingChangeCount]]), which is no part of a start. Closing it closes the pool. */
-  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val count: List[String] => EmbeddingChangeCount) extends AutoCloseable {
+  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
+      val count: List[String] => EmbeddingChangeCount,private[chronicle] val fill: SearchFill) extends AutoCloseable {
     def close(): Unit = db.close()
   }
   def command(config: Config,identity: EmbeddingResolution,told: String => Unit): Command = {
     val catalog=IndexProfileCatalog.current(config)
     val db=Database.command(config,catalog)
-    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once))
+    new Command(db,new PostgresLifecycle(db,config,identity,told),ArchiveDeclaration.of(config,catalog),
+      new EmbeddingChangeCount(db,config,identity,_,EmbeddingChangeCount.once),new SearchFill(db,identity,SearchFill.Retries,SearchFill.RetryPause))
   }
 }

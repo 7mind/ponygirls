@@ -76,6 +76,7 @@ chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
 chronicle.PublicationDummyTest
 chronicle.MemoryPublicationPiecesTest
+chronicle.MemoryPiecesJobTransitionsTest
 chronicle.MemoryPiecesPreparationTest
 chronicle.MemoryPiecesCarryTest
 chronicle.MemoryPiecesCollectionTest
@@ -98,6 +99,7 @@ chronicle.StorageFailureTest
 chronicle.StorageMaintenanceDummyPieceTest
 chronicle.StorageMaintenanceDummyTest
 chronicle.StoreFailureDummyTest
+chronicle.StoreProcessTest
 chronicle.TextFoldTest
 chronicle.TimingDefaultsTest
 chronicle.TransientRecordDummyTest

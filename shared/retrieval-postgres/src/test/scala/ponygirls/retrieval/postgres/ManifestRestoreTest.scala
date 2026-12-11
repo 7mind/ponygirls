@@ -373,6 +373,38 @@ class ManifestRestoreTest extends munit.FunSuite {
     }
   }
 
+  test("vector export and collection refuse each other without waiting") {
+    fixture { db =>
+      db.work { u => u.installStage(ordinary(u,"retired"))(Some(authority)) }
+      val current=db.work { u => u.installStage(ordinary(u,"current"))(Some(authority)) }
+      assert(db.work(_.collectManifest(0L)).progressed) // Drain the retired parent's description.
+      def read(c: Connection) = db.exact.on(c).publishedVectors(id,current,0,1,deadline)(approved)
+      def refused(run: => Any): Unit = {
+        val failure=intercept[StorageFailure](run)
+        assertEquals(failure.failureClass,StorageFailureClass.ConflictWithWriter)
+        assertEquals(failure.origin,None)
+      }
+      db.tx { c =>
+        assertEquals(read(c).pieces.map(_.chunkId),Vector(body.id))
+        refused(db.tx { collector =>
+          exec(collector,"SET LOCAL lock_timeout='250ms'")
+          unit(collector,db.exact)(_.collectManifest(1L))
+        })
+        assertEquals(db.exact.on(c).collectionCheckpoint,1L)
+      }
+      db.tx { reader =>
+        exec(reader,"SET LOCAL lock_timeout='250ms'")
+        db.tx { c =>
+          assertEquals(unit(c,db.exact)(_.collectManifest(1L)),ManifestCollection(2L,true,1))
+          refused(read(reader))
+        }
+        assert(db.work(_.collectManifest(2L)).progressed)
+        db.work(ordinary(_,"after-refusal")) // The refused reader is still open, but holds neither source lock.
+      }
+      assertEquals(db.tx(read).pieces.map(_.chunkId),Vector(body.id))
+    }
+  }
+
   for(wrongPin <- List(true,false)) test(s"refused default export (wrong pin=$wrongPin) does not block purge while reader remains open") {
     fixture { db =>
       val data=Vector(RestorePiece(body,HeldOrdinal.Dense,Some(vector)))
@@ -391,7 +423,52 @@ class ManifestRestoreTest extends munit.FunSuite {
     }
   }
 
-  test("v10 leaves a populated v9 install and migration checksums intact") {
+  private val legacyQueueKinds=List("detach" -> true,"detach-descriptions" -> true,"detach-versions" -> true,"description" -> false)
+  for((kind,fromPurge) <- legacyQueueKinds) test(s"a pre-backlog $kind retirement uses the migration time and preserves known purge provenance") {
+    val schema="backlog_v10_"+UUID.randomUUID().toString.replace("-","")
+    val db=new Database(schema)
+    PostgresBackend.tx { c => PostgresRetrieval.migrate(c); exec(c,s"CREATE SCHEMA $schema") }
+    def time(c: Connection): Instant = one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[java.time.OffsetDateTime]).toInstant).get
+    try {
+      db.tx { c =>
+        exec(c,"CREATE TABLE pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
+        Schema.migrations.takeWhile(_._1<=10).foreach { (version,ddl) =>
+          exec(c,ddl); exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,RetrievalChecks.hash(ddl))
+        }
+        val ns=key(db.exact.namespace)
+        val root=if(kind=="description") {
+          val named=UUID.randomUUID().toString
+          exec(c,"""INSERT INTO pony_retrieval_mf_descriptions(namespace,root,source_id,epoch,policy_epoch,pair_count,audience,eligible,archived,retired)
+            VALUES(?,?,?,?,0,0,'{}',true,false,true)""",ns,named,key(id),1L)
+          named
+        } else ""
+        exec(c,"INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item) VALUES(?,?,?,?,?)",
+          ns,kind,key(id),1L,root)
+      }
+      val (before,after)=db.tx { c =>
+        val before=time(c)
+        db.exact.initialize(c)
+        (before,time(c))
+      }
+      val migrated=PostgresBackend.tx { c =>
+        c.setReadOnly(true)
+        exec(c,s"SET LOCAL search_path TO $schema,public")
+        db.exact.reads(c).collectionBacklog
+      }
+      assertEquals(migrated.items,1L)
+      assertEquals(migrated.oldestPurge,migrated.oldest.filter(_ => fromPurge))
+      assert(migrated.oldest.exists(at => !at.isBefore(before) && !at.isAfter(after)))
+      var cursor=0L
+      Iterator.range(0,8).takeWhile(_ => db.work(_.collectionBacklog.items)>0).foreach { _ =>
+        val step=db.work(_.collectManifest(cursor)); assert(step.progressed); cursor=step.next
+        val pending=db.work(_.collectionBacklog)
+        if(pending.items>0) assertEquals(pending,migrated)
+      }
+      assertEquals(db.work(_.collectionBacklog),CollectionBacklog(0L,None,None))
+    } finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
+  }
+
+  test("upgrading a populated v9 install keeps its head and migration checksums intact") {
     fixture { db =>
       val pin=db.work(u => u.installStage(ordinary(u,"from-v9"))(Some(authority)))
       val before=db.tx { c =>
@@ -399,7 +476,8 @@ class ManifestRestoreTest extends munit.FunSuite {
         exec(c,Schema.v8.substring(Schema.v8.indexOf("CREATE VIEW pony_retrieval_mf_read_chunks")))
         exec(c,"ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN legacy_tie,DROP COLUMN tie_ordinal")
         exec(c,"ALTER TABLE pony_retrieval_mf_stages DROP COLUMN restore_binding")
-        assertEquals(exec(c,"DELETE FROM pony_retrieval_migrations WHERE version=10"),1)
+        exec(c,"ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at,DROP COLUMN from_purge")
+        exec(c,"DELETE FROM pony_retrieval_migrations WHERE version>9")
         rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2))
       }
       assertEquals(before,Schema.migrations.take(9).map((v,ddl) => v -> RetrievalChecks.hash(ddl)))

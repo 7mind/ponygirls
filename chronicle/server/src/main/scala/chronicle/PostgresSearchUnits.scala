@@ -3,14 +3,16 @@ package chronicle
 import java.sql.Connection
 import ponygirls.auth.{IndexingPolicy,IndexingService}
 import ponygirls.retrieval.{AdmissionEdge,ManifestCollection,RetrievalReads,RetrievalUnit}
-import ponygirls.retrieval.postgres.{ManifestNamespace,PostgresRetrieval}
+import ponygirls.retrieval.postgres.{ManifestNamespace,ManifestRankScan,PostgresRetrieval}
 
 private[chronicle] final class PostgresSearchUnits(db: Database,indexing: IndexingPolicy,afterMutation: (String,String) => Unit) extends SearchUnits {
   def this(db: Database,indexing: IndexingPolicy) = this(db,indexing,(_,_) => ())
   private val accounts=new PostgresAccountUnits(db)
   private val control=Some(IndexingService.Chronicle -> indexing)
-  private val pieces=PostgresRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(db.profiles.preferred)),SearchPolicy.candidatesPerLeg,control)
   private[chronicle] val publicationProfile=SearchUnits.profile(db.profiles.preferred)
+  private val pieces=PostgresRetrieval.manifest(SessionProjection.piecesNamespace,Some(publicationProfile),SearchPolicy.candidatesPerLeg,control)
+  private lazy val approximatePieces=PostgresRetrieval.manifest(SessionProjection.piecesNamespace,Some(publicationProfile),
+    SearchPolicy.candidatesPerLeg,control,ManifestRankScan.Approximate)
   private val heads=PostgresRetrieval.manifest(SessionProjection.headsNamespace,None,SearchPolicy.candidatesPerLeg,control)
 
   /** Explicit setup on a caller's transaction; constructing the seam opens no connection. */
@@ -24,24 +26,32 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
   def read[A](work: (AccountReading,RetrievalReads,RetrievalReads) => A): A =
     readJoined((_,account,pieces,heads) => work(account,pieces,heads))
   private[chronicle] def readJoined[A](work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A =
-    readAfter(_ => ())(work)
+    readAfter(pieces,_ => ())(work)
+
+  private[chronicle] def readSearchJoined[A](scan: SearchDoor.Scan)(work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A = {
+    val selected=scan match {
+      case SearchDoor.Scan.Exact => pieces
+      case SearchDoor.Scan.Approximate => approximatePieces
+    }
+    readAfter(selected,_ => ())(work)
+  }
 
   private[chronicle] def observePublicationSwitch[A](work: (Connection,RetrievalReads) => A): A =
-    readAfter { c =>
+    readAfter(pieces,c => {
       // Startup upgrades the jobs relation before locking sources or the security epoch. Take both relations
       // before the epoch snapshot, and do not wait if startup is already holding either of them.
       Sql.exec(c,"LOCK TABLE ch_jobs IN ACCESS SHARE MODE NOWAIT")
       Sql.exec(c,"LOCK TABLE ch_sources IN ROW SHARE MODE NOWAIT")
       ()
-    }((c,_,pieces,_) => work(c,pieces))
+    })((c,_,pieces,_) => work(c,pieces))
 
-  private def readAfter[A](beforeSnapshot: Connection => Unit)(work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A = {
+  private def readAfter[A](readPieces: PostgresRetrieval,beforeSnapshot: Connection => Unit)(work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A = {
     val (answer,observed)=db.transaction { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
       beforeSnapshot(c)
       // Neither setting isolation nor acquiring relation locks establishes the snapshot; the epoch query does.
       val observed=IndexedRead.epoch(c)
-      val answer=SearchUnitsViews.scoped(scope => work(c,scope.readAccount(accounts.reading(c)),scope.reads(pieces.reads(c)),scope.reads(heads.reads(c))))
+      val answer=SearchUnitsViews.scoped(scope => work(c,scope.readAccount(accounts.reading(c)),scope.reads(readPieces.reads(c)),scope.reads(heads.reads(c))))
       (answer,observed)
     }
     IndexedRead.verify(db,observed)
@@ -58,6 +68,13 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
       val account=accounts.joined(c,fact => scope.mutate { fact.write(pieces); fact.write(heads) })
       work(c,scope.writeAccount(account),pieces,heads)
     }
+
+  /** The fill compares Chronicle and Manifest from the same snapshot. It is not a reader-authorized delivery. */
+  private[chronicle] def readForFill[A](work: (Connection,RetrievalReads,RetrievalReads) => A): A = db.transaction { c =>
+    c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+    c.setReadOnly(true)
+    SearchUnitsViews.scoped(scope => work(c,scope.reads(pieces.reads(c)),scope.reads(heads.reads(c))))
+  }
 
   private[chronicle] def writePublicationJoined[A](work: (Connection,AccountReading,RetrievalUnit,RetrievalUnit) => A): A =
     // The pool starts in READ COMMITTED; the extended lane has already set its local timeout. The JDBC driver
