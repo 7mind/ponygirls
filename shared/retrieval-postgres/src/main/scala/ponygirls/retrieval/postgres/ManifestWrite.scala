@@ -864,11 +864,14 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
               } { (first,count,part) =>
                 exec(c,"DELETE FROM pony_retrieval_mf_verified WHERE namespace=? AND token=? AND ordinal>=? AND ordinal<?",ns,item,first,first+count)
                 exec(c,"DELETE FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=?",ns,item,first)
-                val gone=exec(c,"""DELETE FROM pony_retrieval_mf_parts p WHERE p.namespace=? AND p.part=? AND NOT EXISTS (
-                  SELECT 1 FROM pony_retrieval_mf_ranges r WHERE r.namespace=p.namespace AND r.part=p.part)""",ns,part)
+                val gone=ManifestAnnCollection.deleteUnpinnedPart(c,ns,part)
                 enqueue(kind,id,epoch,item,origin)
-                gone
+                gone.flatMap(_.entryIds).foreach(enqueue(ManifestAnn.CheckKind,id,epoch,_,origin))
+                gone.size
               }
+            case ManifestAnn.CheckKind =>
+              if(!ManifestAnnCollection.sweepIfAvailable(c,ns,item)) enqueue(kind,id,epoch,item,origin)
+              0
             case DescriptionWork =>
               val page=one(c,"SELECT first,count FROM pony_retrieval_mf_pair_pages WHERE namespace=? AND root=? ORDER BY first LIMIT 1",
                 ns,item)(r => r.getInt(1) -> r.getInt(2))
