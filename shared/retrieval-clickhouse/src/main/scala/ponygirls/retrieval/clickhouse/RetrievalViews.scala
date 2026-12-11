@@ -51,6 +51,10 @@ private[clickhouse] final case class Projecting(source: SourceProjection, key: S
   * state at the head the view's unit opened at. */
 private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadView) extends RetrievalReads {
   override def layout: RetrievalLayout = index.layout
+  override def admissionAccounts(after: Option[String], limit: Int): AdmissionPage[String] =
+    AdmissionRead.accounts(view, statements.prefix, after, limit)
+  override def admissionMemberships(after: Option[AdmissionEdge], limit: Int): AdmissionPage[AdmissionEdge] =
+    AdmissionRead.memberships(view, statements.prefix, after, limit)
   protected lazy val manifestState = new ManifestState(index, view)
   protected def manifestLayout(): Unit = {
     RetrievalChecks(index.manifest, "config", "operation requires the Manifest layout")
