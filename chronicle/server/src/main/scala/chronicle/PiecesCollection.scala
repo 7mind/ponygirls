@@ -24,12 +24,15 @@ private[chronicle] final class PiecesCollection(stepsPerNamespace: Int,step: Pie
     loop(0,0)
   }
 
-  def run(report: Summary => Unit): IO[Unit] = for {
+  def run(logger: logstage.IzLogger): IO[Unit] = for {
     pieces <- collect(Namespace.Pieces)
     heads <- collect(Namespace.Heads)
     failure = pieces.failure.orElse(heads.failure)
     _ <- failure.fold(IO.unit)(IO.raiseError[Unit]).guarantee(
-      IO.whenA(pieces.advanced || heads.advanced)(IO(report(Summary(pieces.counts,heads.counts)))))
+      IO.whenA(pieces.advanced || heads.advanced)(IO {
+        val line=Summary(pieces.counts,heads.counts).line
+        logger.info(s"$line")
+      }))
   } yield ()
 }
 

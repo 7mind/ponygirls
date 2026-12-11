@@ -2935,13 +2935,12 @@ any failure is reported; the next pass resumes from the store's checkpoint. Post
 per namespace before reading the checkpoint, so replicas do not count a replay as new work. Memory uses the archive
 lock and the shared index root. MongoDB and ClickHouse do not yet write these indexes, so this step does nothing on them.
 
-PostgreSQL emits one summary if either namespace advanced, for example:
+PostgreSQL and memory emit one summary if either namespace advanced, for example:
 `index collection: chronicle-pieces steps=256 reclaimedParts=45 behind=true; chronicle-heads steps=3 reclaimedParts=1 behind=false`.
 `steps` includes the final idle probe, if any, but not a failed unit. `behind` means the last call advanced and
 used up the budget, not that the collector measured the remaining queue. If both namespaces are idle on their
-first call, no summary is emitted. Memory computes the same summary for its caller's reporting hook and does not
-write an operator log. Collection follows the port's queue order and preserves parts still reachable from live
-publications or readers. Physical reclamation follows logical removal by the queue's length; purges have no special
+first call, no summary is emitted. Collection follows the port's queue order and preserves parts still reachable
+from live publications or readers. Physical reclamation follows logical removal by the queue's length; purges have no special
 priority or reclamation deadline. PostgreSQL removes the stored rows; reuse of dead tuples and pages follows
 normal vacuuming.
 

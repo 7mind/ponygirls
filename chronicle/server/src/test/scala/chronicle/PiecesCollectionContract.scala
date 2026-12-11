@@ -195,12 +195,12 @@ abstract class PiecesCollectionContract(backend: PiecesCollectionContract.Backen
   test("a joined reader still answers from its snapshot during collection") { backend.use(settings,budget) { f =>
     val (retired,parts)=install(f,3)
     val (live,_)=install(f,2)
-    f.purge(retired)
-    val before=versions(f,live)._1
-    f.overlapRead(index => assertEquals(version(index,live),before)) {
+    val before=versions(f,retired)._1.get
+    f.overlapRead(index => assertEquals(version(index,retired),Some(before))) {
+      f.purge(retired)
       assertEquals(drain(f),(parts,1))
     }
-    assertEquals(versions(f,live)._1,before)
+    assertEquals(versions(f,retired),(None,None))
     found(f,live,true,true)
   }}
 

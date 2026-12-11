@@ -110,10 +110,7 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
       transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn))) *>
       eraseVectors *>
       removeEndedParts
-  def collectIndex: IO[Unit] = indexCollection.run { summary =>
-    val line=summary.line
-    logger.info(s"$line")
-  }
+  def collectIndex: IO[Unit] = indexCollection.run(logger)
 
   private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_(value => IO(PassageStorage.warn(logger,value,None)))
   /** The vectors of the spaces of the form `text` to which no reference is left

@@ -2,13 +2,70 @@ package chronicle
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import java.lang.reflect.{InvocationTargetException,Proxy}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.sql.Connection
-import java.util.{Base64,UUID}
+import java.sql.{Connection,DriverManager}
+import java.util.{Base64,Properties,UUID}
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import scala.util.Using
 import ponygirls.retrieval.RetrievalReads
+import ponygirls.runtime.JdbcConnectionFactory
 
-final class PostgresPiecesCollectionTest extends PiecesCollectionContract(PostgresPiecesCollectionTest.Backend)
+final class PostgresPiecesCollectionTest extends PiecesCollectionContract(PostgresPiecesCollectionTest.Backend) {
+  test("a heads collector already reclaiming a part does not refuse the next ingest") {
+    import PiecesPreparationContract.{Owner,request}
+    import PostgresPiecesCollectionTest.storedRows
+    val config=PiecesCarryFixture.config
+    PostgresAdapter.database(config,SpaceForm.Piece) { store =>
+      val archive=store.postgres
+      val first=request(1,None,0)
+      val id=archive.ingest(Owner,first).sessionId
+      archive.ingest(Owner,request(2,Some(first.source),1))
+      val before=store.db.transaction(storedRows)._2
+      val collectorPid=new AtomicInteger
+      val release=new CountDownLatch(1)
+      val factory=new JdbcConnectionFactory {
+        def open(url: String,properties: Properties): Connection = {
+          val physical=DriverManager.getConnection(url,properties)
+          Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[Connection]),(_,method,raw) => {
+            // Pause only the transaction actually reclaiming the retired head's part, before the lock can be released.
+            if(method.getName=="commit" && collectorPid.get()==0 && storedRows(physical)._2<before) {
+              collectorPid.set(physical.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID)
+              assert(release.await(UploadHooks.patience.toSeconds,java.util.concurrent.TimeUnit.SECONDS),"collector was not released")
+            }
+            try method.invoke(physical,Option(raw).getOrElse(Array.empty[AnyRef])*)
+            catch { case error: InvocationTargetException => throw error.getCause }
+          }).asInstanceOf[Connection]
+        }
+      }
+      Using.resource(Database.withFactory(config,store.catalog,factory)) { collectorDb =>
+        val (_,collecting)=UploadHooks.started("heads collector before ingest") {
+          val units=collectorDb.maintenance.searchUnits
+          while(collectorPid.get()==0 && units.collectIndexStep(PiecesCollection.Namespace.Heads).progressed) ()
+        }
+        val third=request(3,Some(first.source),2)
+        val receipt=try {
+          assert(UploadHooks.await(collectorPid.get()!=0 || collecting.isDone) && collectorPid.get()!=0,"collector did not reach reclamation")
+          val (_,ingesting)=UploadHooks.started("ingest beside a heads collector")(archive.ingest(Owner,third))
+          def waiting: Boolean = store.db.transaction(c => Sql.one(c,
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))",collectorPid.get())(_.getBoolean(1)).get)
+          assert(UploadHooks.await(ingesting.isDone || waiting),"ingest did not reach the collector's lock")
+          // Surface a collector-first refusal while the test still holds the collector's transaction open.
+          if(ingesting.isDone) UploadHooks.outcome(ingesting)
+          release.countDown()
+          UploadHooks.outcome(ingesting)
+        } finally {
+          release.countDown()
+          UploadHooks.outcome(collecting)
+        }
+        assertEquals((receipt.sessionId,receipt.revision),(id,3))
+        assertEquals(archive.ingest(Owner,third),receipt)
+        assertEquals(archive.session(Owner,id).revision,3)
+      }
+    }
+  }
+}
 
 private object PostgresPiecesCollectionTest {
   def storedRows(c: Connection): (Int,Int) = {

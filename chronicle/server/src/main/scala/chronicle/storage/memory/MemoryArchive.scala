@@ -1386,9 +1386,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   def retire: cats.effect.IO[Unit] = step { sources.values.foreach(h => retireSource(h.id)); publications.erase(); removeEndedParts(None) }
 
   protected def indexCollectionBudget: Int = PiecesCollection.stepsPerNamespace
-  protected def reportIndexCollection(summary: PiecesCollection.Summary): Unit = ()
+  protected lazy val indexCollectionLogger: logstage.IzLogger = logstage.IzLogger()
   private lazy val indexCollection = new PiecesCollection(indexCollectionBudget,ns => cats.effect.IO.blocking(ingestSearchUnits.collectIndexStep(ns)))
-  def collectIndex: cats.effect.IO[Unit] = indexCollection.run(reportIndexCollection)
+  def collectIndex: cats.effect.IO[Unit] = indexCollection.run(indexCollectionLogger)
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
   // later phases are PostgreSQL's own. The users, the sessions, the configured tokens and the imperative accounts are

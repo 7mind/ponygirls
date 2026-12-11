@@ -179,9 +179,9 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
 
     // Index collection fixture hooks.
     var collectionBudget=PiecesCollection.stepsPerNamespace
-    val collectionLines=scala.collection.mutable.ListBuffer.empty[String]
+    val collectionLog=new WorkerLog
     override protected def indexCollectionBudget: Int = collectionBudget
-    override protected def reportIndexCollection(summary: PiecesCollection.Summary): Unit = { collectionLines += summary.line; () }
+    override protected lazy val indexCollectionLogger: logstage.IzLogger = collectionLog.logger
     def refuseCollection[A](error: RuntimeException)(work: => A): A = {
       mutation=op => if(op=="collectManifest") throw error
       try work finally mutation=_ => ()
@@ -197,7 +197,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
         val preparation=fixture
         val maintenance=root
         val logger=logstage.IzLogger()
-        def lines: List[String] = root.collectionLines.toList
+        def lines: List[String] = root.collectionLog.lines.filter(_.startsWith("index collection:"))
         def purge(id: UUID): Unit = root.purge(id)
         def storedRows: Option[(Int,Int)] = None
         def refuseCollection[A](error: RuntimeException)(work: => A): A = root.refuseCollection(error)(work)
