@@ -18,7 +18,7 @@ private[postgres] object ManifestAnn {
   val EntryKey = "pony_retrieval_mf_ann_key"
   val EntryId = "ann_entry_id"
   val Refs = "pony_retrieval_mf_ann_refs"
-  // The queue already has a text discriminator and text item; an ANN check's item is the entry ID in decimal.
+  // An ANN check's queue payload is the text form of a bigint[] of entry IDs (for example, {42}).
   val CheckKind = "ann-check"
   def indexName(dimensions: Int): String = s"pony_retrieval_mf_ann_hnsw_${CoreVectors.dimensions(dimensions)}"
 
