@@ -8,7 +8,7 @@ private[clickhouse] object AdmissionRead {
   private val MaxEncodedKeyBytes = (RetrievalChecks.MaxSourceIdBytes * 4 + 2) / 3
   // JSONEachRow's field names, quotes, empty fields, zeroes, timestamp, and newline.
   private val RangeFramingBytes = 128L
-  private val CompactFramingBytes = 24L // {"a":"","g":"","n":"2"} plus newline
+  private val CompactFramingBytes = """{"a":"","g":"","n":2}""".length + 1L // JSONEachRow newline
 
   def accounts(view: ReadView, prefix: String, after: Option[String], limit: Int): AdmissionPage[String] = {
     AdmissionPage.checkLimit(limit)
@@ -54,7 +54,8 @@ private[clickhouse] object AdmissionRead {
     decode: (String, String) => (A, Int)): AdmissionPage[A] = {
     val seek = beyond.fold("")(_ => "WHERE key > {beyond:String}")
     val fits = "length(s1) + length(s2) <= {bytes:Int64}"
-    val sql = s"""SELECT if($fits, s1, '') AS a, if($fits, s2, '') AS g, count() OVER () AS n
+    // The count is at most two. UInt8 keeps the one-digit JSON number regardless of the profile's 64-bit quoting.
+    val sql = s"""SELECT if($fits, s1, '') AS a, if($fits, s2, '') AS g, toUInt8(count() OVER ()) AS n
       |FROM (SELECT key, s1, s2 FROM facts $seek ORDER BY key LIMIT 2) ORDER BY key LIMIT 1""".stripMargin
     val args = List("bytes" -> Parameter.Whole(view.maxAnswerBytes - CompactFramingBytes)) ++ beyond.map("beyond" -> Parameter.Text(_))
     val found = view.select(SnapshotQuery(sql, List(SnapshotTable("facts", kind, prefix)), args)) { row =>

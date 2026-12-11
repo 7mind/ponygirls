@@ -1,6 +1,6 @@
 package ponygirls.retrieval.clickhouse
 
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, ServerSuite}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, HeldReadEngine, ServerSuite, Wire, WireAnswer, WireRequest}
 import ponygirls.retrieval.*
 
 final class ClickHouseAdmissionReadSuite extends ServerSuite {
@@ -52,6 +52,24 @@ final class ClickHouseAdmissionReadSuite extends ServerSuite {
         }
         check(accounts)(u.admissionAccounts)
         check(edges)(u.admissionMemberships)
+      }
+    })
+  }
+
+  for (quoteIntegers <- List("0", "1")) store.test(s"a compact edge fits the exact answer boundary with integer quoting $quoteIntegers") { db =>
+    val index = new ClickHouseRetrieval("admission-boundary", None, 1, None)
+    val edge = AdmissionEdge("a" * RetrievalChecks.MaxSourceIdBytes, "g" * 4078)
+    // The base64url columns take 10,923 + 5,438 bytes and the JSON with a one-digit count takes 22 more.
+    val config = Engines.config(db, Engines.Units).copy(maxAnswerBytes = 16383L)
+    val inner = db.wire()
+    val wire = new Wire {
+      def send(request: WireRequest): WireAnswer =
+        inner.send(request.copy(query = request.query :+ ("output_format_json_quote_64bit_integers" -> quoteIntegers)))
+    }
+    run(HeldReadEngine.over(wire, config).evalTap(_.createTables(Nil)).use { engine =>
+      val store = index.units(engine)
+      store.unit(_.setAdmissionMembership(edge.account, edge.group, true)) *> store.read { u =>
+        assertEquals(u.admissionMemberships(None, 1), AdmissionPage(Vector(edge), None))
       }
     })
   }
