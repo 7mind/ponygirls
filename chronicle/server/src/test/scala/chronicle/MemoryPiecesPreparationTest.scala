@@ -9,7 +9,7 @@ import ponygirls.retrieval.*
 final class MemoryPiecesPreparationTest extends PiecesPreparationContract(MemoryPiecesPreparationFixture)
 
 private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.Backend {
-  import PiecesPreparationContract.{Owner,ReaderFault,Step,WidePiece}
+  import PiecesPreparationContract.{Owner,ReaderFault,Step,SwitchStop,WidePiece}
   import PiecesPreparationJournal.Journal
 
   def use(config: Config,form: SpaceForm)(work: PiecesPreparationContract.Fixture => Unit): Unit =
@@ -41,6 +41,47 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
     private var mutation: String => Unit = _ => ()
     private var committed: () => Unit = () => ()
     private var fault=Option.empty[ReaderFault]
+    private var switchCommitted: () => Unit = () => ()
+    private var completing: () => Unit = () => ()
+    private var catchRefusal=false
+    private var skipInstall=false
+    private var countLimit=RetrievalUnit.MaxManifestPieces
+    override protected def piecesCountLimit: Int = countLimit
+    override protected def afterPiecesSwitchUnit(): Unit = switchCommitted()
+    override protected def beforePiecesSwitchCompletion(): Unit = completing()
+    override protected def installPreparedPieces(work: => Unit): Unit =
+      if(!skipInstall) try work catch { case e: RetrievalError if catchRefusal && e.code=="stale-claim" => () }
+    def withoutIndexInstall(work: => Boolean): Boolean = {
+      skipInstall=true
+      try work finally skipInstall=false
+    }
+    def catchInsideSwitch(continued: () => Unit)(work: => Boolean): Boolean = {
+      catchRefusal=true; completing=continued
+      try work finally { catchRefusal=false; completing=() => () }
+    }
+    def atSwitch(stop: SwitchStop)(action: () => Unit)(work: => Boolean): Boolean = stop match {
+      case SwitchStop.Written =>
+        mutation=op => if(op=="installStage") action()
+        try work finally mutation=_ => ()
+      case SwitchStop.Committed =>
+        switchCommitted=action
+        try work finally switchCommitted=() => ()
+    }
+    def expireAtCompletion(claim: Claim)(work: => Boolean): Boolean = {
+      completing=() => expire(claim)
+      try work finally completing=() => ()
+    }
+    def limitCount(limit: Int)(work: => Boolean): Boolean = {
+      countLimit=limit
+      try work finally countLimit=RetrievalUnit.MaxManifestPieces
+    }
+    def refuseSingleton(work: => Boolean): Boolean = {
+      mutation=op => if(op=="stagePart") throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+      try work finally mutation=_ => ()
+    }
+    def readIndex[A](work: (RetrievalReads,RetrievalReads) => A): A = publicationSearchUnits.read((_,pieces,heads) => work(pieces,heads))
+    def reindex: OwnerReindex = this
+    def retirements: Int = locked(retirementQueue.size)
     override protected def afterSearchMutation(namespace: String,operation: String): Unit =
       if(namespace==SessionProjection.piecesNamespace) mutation(operation)
     override protected def afterPiecesPreparationUnit(): Unit = committed()

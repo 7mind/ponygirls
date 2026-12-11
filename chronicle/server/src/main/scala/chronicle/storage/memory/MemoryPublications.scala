@@ -340,11 +340,14 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
         if(staging.point.step<counts.steps) writePieces(claim,staging,counts,rows,attempt)
         writeSearchEntries(claim,staging,counts.pieces,resumed,attempt)
         val searched=staging.point
-        archive.preparePieces(claim,staging.point.generation,() => {
+        val stamp=staging.stamp
+        val prepared=archive.preparePieces(claim,staging.point.generation,() => {
           if(!stagings.get(staging.point.generation).contains(staging)) throw new Stale
           owned(claim,staging)
         })
-        archive.unit(switch(claim,staging,rows.parent,searched))
+        archive.switchPieces(claim) { (switching,pieces,journal) =>
+          switch(claim,staging,rows.parent,searched,stamp,prepared,switching,pieces,journal)
+        }
     }
   } catch { case _: Stale => false }
   /** The start (PostgresArchive.stage) under the claim's whole authority: the job's staged generations of other runs are
@@ -479,6 +482,7 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
       Check(batch.forall(PublicationRules.embedded(_,archive.dimensions,vectors)),"invalid","publication embedding")
       beforePart { case MemoryWrite.StagePieces(ordinal) => batch.exists(_.ordinal==ordinal); case _ => false }
       val point=staging.point
+      val stamp=staging.stamp
       val restoreVectors=vectors match {
         case StoredVector.Piece => () => ()
         case text: StoredVector.Text => MemoryUnit.together(
@@ -487,9 +491,10 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
           }),
           MemoryUnit.entries(vectorReferences,batch.iterator.map(_.chunk.id)))
       }
-      MemoryUnit.run(MemoryUnit.together(restoreVectors,MemoryUnit.entries(staging.pieces,batch.iterator.map(_.ordinal)),() => { staging.point=point })) {
+      MemoryUnit.run(MemoryUnit.together(restoreVectors,MemoryUnit.entries(staging.pieces,batch.iterator.map(_.ordinal)),() => { staging.point=point; staging.stamp=stamp })) {
         batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,held(claim,piece,vectors)))
         staging.point=point.copy(step=step)
+        staging.stamp=UUID.randomUUID()
         attempt.advance()
       }
     }
@@ -548,26 +553,36 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     * published generation and the publication's parent. A completed one makes the staged generation, which the run must
     * still own, the source's published one with its job's completion (the archive's part), as version 0 of its own
     * lineage or as the next version of its parent's. */
-  private def switch(claim: Claim,staging: Staging,parent: Option[PublicationParent],searched: StagedGeneration): Boolean = {
+  private def switch(claim: Claim,staging: Staging,parent: Option[PublicationParent],searched: StagedGeneration,stamp: UUID,
+    prepared: Option[PiecesPreparationJournal.Attempt],switching: PiecesSwitch.Switch,pieces: ponygirls.retrieval.RetrievalUnit,
+    journal: PiecesPreparationJournal.Journal): Boolean = {
     val authorized=archive.current(claim); val published=archive.published(claim.sessionId)
     val newer=authorized && published.exists(_.revision>claim.revision)
     PublicationRules.switch(authorized,newer,published.map(_.generation),parent) match {
       case PublicationRules.Switch.Refused => false
       case PublicationRules.Switch.Superseded => archive.supersede(claim); false
       case PublicationRules.Switch.Abandoned => staging.run=None; false
-      case PublicationRules.Switch.Complete => staging.run.contains(claim.runId) && (staging.point eq searched) &&
-        staging.point.phase==StagedPhase.Pieces && !staging.point.invalid && staging.point.counts.exists(_.steps==staging.point.step) && {
-        val generation=staging.point.generation
-        val rows=parent.fold(root(staging))(version(staging,_))
-        archive.switch(claim,generation,rows) && {
-          versions(generation)=Version(claim.sessionId,claim.jobId,claim.runId,parent.fold(generation)(_.lineage),parent.fold(0)(_.version+1),parent.fold(0)(_.cut.window),staging.cut,rows.chunks.size)
-          // A lineage's counts at its latest version: the tags of the pieces that version holds.
-          tagCounts(parent.fold(generation)(_.lineage))=counts(rows.chunks)
-          // A root replaces what was published: the replaced generation is queued for retirement (PostgresArchive.switch).
-          if(parent.isEmpty) published.foreach(previous => archive.replaced(previous.generation))
-          stagings.remove(generation); true
+      case PublicationRules.Switch.Complete =>
+        val generation=searched.generation
+        if(!stagings.get(generation).contains(staging) || !staging.run.contains(claim.runId) || !(staging.point eq searched) ||
+          staging.stamp!=stamp || !MemoryPublicationPieces.ready(searched) || searched.parent!=parent.map(_.generation) ||
+          parent.exists(p => !published.exists(value => !value.retired && value.current) ||
+            !versions.get(p.generation).exists(v => v.lineage==p.lineage && v.version==p.version)))
+          PiecesSwitch.race("publication stage no longer has the searched write identity or parent")
+        val key=PiecesPreparationJournal.Key(claim.sessionId,generation)
+        archive.installPieces {
+          switching.install(claim,key,PublicationPieces.Basis(published.map(_.generation),Some(stamp.toString)),searched.counts.get.pieces,
+            prepared,journal,pieces)(archive.current(claim))
         }
-      }
+        val rows=parent.fold(root(staging))(version(staging,_))
+        if(!archive.switch(claim,generation,rows)) throw new PiecesSwitch.Refused
+        versions(generation)=Version(claim.sessionId,claim.jobId,claim.runId,parent.fold(generation)(_.lineage),parent.fold(0)(_.version+1),parent.fold(0)(_.cut.window),staging.cut,rows.chunks.size)
+        // A lineage's counts at its latest version: the tags of the pieces that version holds.
+        tagCounts(parent.fold(generation)(_.lineage))=counts(rows.chunks)
+        if(parent.isEmpty) published.foreach(previous => archive.replaced(previous.generation))
+        stagings.remove(generation)
+        archive.completePublication(claim)
+        true
     }
   }
 }
@@ -585,7 +600,10 @@ private[chronicle] object MemoryPublications {
     def unit[A](work: => A): A
     /** The claim is current (SessionArchive): the authority of a publication's start and of its switch. */
     def current(claim: Claim): Boolean
-    def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Unit
+    def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Option[PiecesPreparationJournal.Attempt]
+    def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,ponygirls.retrieval.RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean
+    def installPieces(work: => Unit): Unit
+    def completePublication(claim: Claim): Unit
     /** The claim's job is Running under the claim's fence and run with the lease not ended. */
     def leased(claim: Claim): Boolean
     /** Fails `invalid` unless the claim's profile publishes passages. */

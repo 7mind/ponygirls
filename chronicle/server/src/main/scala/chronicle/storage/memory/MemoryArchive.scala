@@ -44,6 +44,10 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected def afterHeadWrite(): Unit = ()
   protected def afterSearchMutation(namespace: String,operation: String): Unit = ()
   protected def afterPiecesPreparationUnit(): Unit = ()
+  protected def piecesCountLimit: Int = RetrievalUnit.MaxManifestPieces
+  protected def afterPiecesSwitchUnit(): Unit = ()
+  protected def installPreparedPieces(work: => Unit): Unit = work
+  protected def beforePiecesSwitchCompletion(): Unit = ()
   private[chronicle] def publicationSearchUnits: MemorySearchUnits = searchUnits(catalog.preferred)
   private def writeHead[A](work: RetrievalUnit => A): A = HeadDualWrite.boundary {
     ingestSearchUnits.writeJoined((_,_,_,heads) => work(heads))
@@ -557,7 +561,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       map(continuations),contents(spaceChanges),publications.kept(),memoryUploads.kept())
   }
   private def atomic[A](work: => A): A = locked(undoArchive(work))
-  private def undoArchive[A](work: => A): A = units.run(keepArchive())(work)
+  private[memory] def undoArchive[A](work: => A): A = units.run(keepArchive())(work)
   protected def enabled(owner: String): Boolean = users.get(owner).exists(_.enabled)
   // A membership added or removed, and a user row that changes, advance the security epoch; one that is as it was does not.
   /** What a purge leaves for the maintenance: the stored content of the purged sources' revisions, by source, as the
@@ -952,7 +956,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected lazy val publications=makePublications(new MemoryPublications.Archive {
     def unit[A](work: => A): A = atomic(work)
     def current(claim: Claim): Boolean = valid(claim)
-    def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Unit = {
+    def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Option[PiecesPreparationJournal.Attempt] = {
       val units=publicationSearchUnits
       PiecesPreparation.prepare(claim,generation,new PiecesPreparation.Lane {
         def unit[A](work: PiecesPreparation.Scope => A): A = {
@@ -965,7 +969,26 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
           answer
         }
         def requireStaging(): Unit = guard()
-      })
+      },piecesCountLimit)
+    }
+    def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean = {
+      val seam=publicationSearchUnits
+      PiecesSwitch.run { switching =>
+        val answer=seam.switchPublicationJoined((pieces,journal) => work(switching,pieces,journal))
+        if(answer) afterPiecesSwitchUnit()
+        answer
+      } { (key,attempt) =>
+        seam.observePublicationJoined { (pieces,journal) =>
+          val job=jobs.get(claim.jobId).filter(_.claim==claim).map(_.state)
+          PiecesSwitch.observation(key,attempt,journal,job,published(key.session).map(_.generation),pieces)
+        }
+      }
+    }
+    def installPieces(work: => Unit): Unit = installPreparedPieces(work)
+    def completePublication(claim: Claim): Unit = {
+      beforePiecesSwitchCompletion()
+      if(!valid(claim)) throw new PiecesSwitch.Refused
+      val j=jobs(claim.jobId); j.state=JobState.Complete; j.error=None; j.until=None; failedStages.remove(claim.jobId); ()
     }
     def leased(claim: Claim): Boolean = jobs.get(claim.jobId).exists(j => j.claim==claim && MemoryArchive.this.leased(j))
     def requirePolicy(claim: Claim): Unit = Check(catalog.resolve(claim.profile).policy==IndexPolicy.ContextAwareProblemsV1,"invalid","publication payload does not match profile policy")
@@ -1011,7 +1034,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
             retired+=id; generations(id)=value.copy(chunks=Nil,problems=None); publications.dropped(id); retirementQueue+=id
           }
         }
-        val j=jobs(c.jobId); j.state=JobState.Complete; j.error=None; j.until=None; failedStages.remove(c.jobId); true
+        true
       }
     }
   }

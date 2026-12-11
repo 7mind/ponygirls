@@ -20,7 +20,7 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
         if(!archive.leased(claim) || !archive.admitted(claim) || published.exists(_.revision>claim.revision)) stale()
         val stage=current(publications.pieceStage(claim.jobId,claim.runId))
         val point=stage.point
-        val counts=current(point.counts.filter(counts => point.phase==StagedPhase.Pieces && !point.invalid && point.step==counts.steps))
+        val counts=current(point.counts.filter(_ => ready(point)))
         val parent=point.parent.map(generation => identity(current(published.filter(p => p.generation==generation && !p.retired && p.current))))
         val lineage=parent.fold(SessionProjection.LineagePin(point.generation,0)) { p =>
           val pin=current(p.lineage); pin.copy(version=pin.version+1)
@@ -140,6 +140,8 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
 }
 
 private object MemoryPublicationPieces {
+  def ready(point: StagedGeneration): Boolean =
+    point.phase==StagedPhase.Pieces && !point.invalid && point.counts.exists(_.steps==point.step)
   import PublicationPieces.*
   final case class Snapshot(store: MemoryPublications,publication: Identity,profile: String,parent: Option[Identity],count: Int,
     pointer: Option[UUID],point: Option[StagedGeneration]) extends State
