@@ -158,11 +158,9 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(found("a"),all(Set(own)),"a disabled owner's sessions are no one's corpus")
     s.enable("b")
     assertEquals(found("a"),all(Set(own,shared)))
-    if(adapter.detachesSearchIndexOnPurge) {
-      s.purge(shared)
-      assertEquals(found("a"),all(Set(own)))
-      assertEquals(s.search.facets("a",none).projects,List(Facet("project",1)))
-    }
+    s.purge(shared)
+    assertEquals(found("a"),all(Set(own)))
+    assertEquals(s.search.facets("a",none).projects,List(Facet("project",1)))
   }}
 
   on(searched*)("authorization precedes a semantic leg's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the vector, take no place in the reader's window") { withStore { s =>
@@ -357,7 +355,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     val own=published("a",placed)
     val newerHead=published("a",placed)
     val replaced=published("a",texts(0)); published("a",placed,Some((replaced,1)))
-    if(adapter.detachesSearchIndexOnPurge) { val purged=published("a",texts(1)); s.purge(purged) }
+    val purged=published("a",texts(1)); s.purge(purged)
     val shared=published("b",texts(2)); ingest("b",texts(3))
     // Both ways on both stores: PostgreSQL shares through a group of the two.
     s.share("b","a"); s.share("a","b")
@@ -759,10 +757,8 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     s.disable("b")
     assertEquals(search.tags("a",tagQuery("shared",None,100)),Nil)
     s.enable("b")
-    if(adapter.detachesSearchIndexOnPurge) {
-      s.purge(shared.sessionId)
-      assertEquals(search.tags("a",tagQuery("shared",None,100)),Nil)
-    }
+    s.purge(shared.sessionId)
+    assertEquals(search.tags("a",tagQuery("shared",None,100)),Nil)
     s.disable("a")
     assertEquals(search.tags("a",tagQuery("",None,100)),Nil)
   }}
@@ -855,9 +851,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   on(searched++List(StorePart.Accounts)*)("a scope names no session the reader may not read: the id of another owner's session, of a purged session and of no session, and a producer's id that only such sessions carry, each leave the same empty corpus in every read; shared, the session is in the scope") { withStore { s =>
     val (own,_)=published(s,"a",List("needle own"),List(east))
     val foreign=published(s,"b",List("needle foreign"),List(east),source=_.copy(producerSessionId="foreign-producer"))._1
-    val gone=if(adapter.detachesSearchIndexOnPurge) {
-      val (id,_)=published(s,"a",List("needle gone"),List(east),source=_.copy(producerSessionId="gone-producer")); s.purge(id); id
-    } else UUID.randomUUID()
+    val (gone,_)=published(s,"a",List("needle gone"),List(east),source=_.copy(producerSessionId="gone-producer")); s.purge(gone)
     val unknown=UUID.randomUUID()
     def answers(reader: String,within: SessionScope): (List[SearchResult],FacetsResult,List[Facet]) = (
       SearchMode.all.flatMap(mode => List("","needle").map(text => s.search.search(reader,SearchQuery(text,mode,none,100,0),within,Option.when(mode!=SearchMode.Lexical)(east),ReadBudget.unrestricted))),
@@ -1031,21 +1025,19 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertScored(s.search.search("a",SearchQuery("",SearchMode.Hybrid,none,100,0),Some(north)),List(first -> 1.0/61),"a, hybrid: the one candidate, at rank 1 whatever its distance")
     // After owner a's purge, before the pass that erases a's vector and after it (SV.R17, SV.R20): owner b's piece is
     // ranked by b's vector as before, under a scope and through the index, and owner a finds nothing.
-    if(adapter.detachesSearchIndexOnPurge) {
-      val both=Set("a","b").map(owner => (owner,StoredVector.key("a text of two owners")))
-      s.purge(first)
-      def after(clue: String): Unit = {
-        assertScored(s.search.search("b",meaning(),SessionScope(List(second),Nil),Some(east),ReadBudget.unrestricted),List(second -> 0.0),s"b under a scope of its session, $clue")
-        assertScored(s.search.search("b",meaning(),Some(east)),List(second -> 0.0),s"b through the index, $clue")
-        assertScored(s.search.search("b",meaning(),Some(north)),List(second -> 1.0),s"b, its own vector, $clue")
-        assertScored(s.search.search("a",meaning(),Some(east)),Nil,s"a, $clue")
-      }
-      after("after a's purge and before the pass")
-      assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both else Set.empty,"a purge erases nothing")
-      s.maintenance.deletePurged.unsafeRunSync()
-      after("after the pass")
-      assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both.filter(_._1=="b") else Set.empty,"the pass erases the purged owner's vector alone")
+    val both=Set("a","b").map(owner => (owner,StoredVector.key("a text of two owners")))
+    s.purge(first)
+    def after(clue: String): Unit = {
+      assertScored(s.search.search("b",meaning(),SessionScope(List(second),Nil),Some(east),ReadBudget.unrestricted),List(second -> 0.0),s"b under a scope of its session, $clue")
+      assertScored(s.search.search("b",meaning(),Some(east)),List(second -> 0.0),s"b through the index, $clue")
+      assertScored(s.search.search("b",meaning(),Some(north)),List(second -> 1.0),s"b, its own vector, $clue")
+      assertScored(s.search.search("a",meaning(),Some(east)),Nil,s"a, $clue")
     }
+    after("after a's purge and before the pass")
+    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both else Set.empty,"a purge erases nothing")
+    s.maintenance.deletePurged.unsafeRunSync()
+    after("after the pass")
+    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both.filter(_._1=="b") else Set.empty,"the pass erases the purged owner's vector alone")
   }}
 
   on(searched++List(StorePart.StoredForm)*)("N2, SV.R10: of one text in a session that a reader's search reaches and in one that it does not, only the first's piece is returned and counted: another owner's private session, a session that the reader's filter leaves out, and one outside the reader's scope") { withStore { s =>
