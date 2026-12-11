@@ -260,6 +260,7 @@ final class CollectionNotPermitted private[clickhouse] (val missing: List[String
 private[clickhouse] object Collecting {
   val Control = "control"
   val ReadMutations = "SELECT ON system.mutations"
+  val AccessDenied = 497
   private val Point = List("max_threads" -> "1")
   /** Written into every subquery of a delete: a limit is an error and never a shorter answer, no filter of a profile
     * hides a row, and an aggregate is what the statement says. */
@@ -417,6 +418,7 @@ private[clickhouse] object Collecting {
     // Both system tables use the request's visibility. A hidden target can make the mutation count look empty.
     private val visible = s"(SELECT groupArray(name) FROM system.tables WHERE database = currentDatabase() AND name IN ($targets))"
     private val hidden = s"arrayFirstIndex(name -> NOT has($visible, name), [$targets]) AS hidden"
+    private lazy val absent = s"arrayFilter(i -> NOT has($visible, [$targets][i]), arrayEnumerate([$targets])) AS absent"
     // system.mutations shows the server-formatted command in parentheses.
     private val pending = "database = currentDatabase() AND NOT is_done AND startsWith(command, '(DELETE WHERE ')"
     private val listed = s"FROM system.mutations WHERE $pending AND table IN ($targets) FORMAT JSONEachRow"
@@ -424,6 +426,10 @@ private[clickhouse] object Collecting {
       s"WITH minIf(tuple(indexOf([$targets], table), mutation_id), latest_fail_reason != '') AS failed " +
         s"SELECT $hidden, count() AS pending, failed.1 AS target, failed.2 AS id $listed", parameters, Point, Payload.Alone)
     val confirmation: Statement = Statement(s"SELECT $hidden, count() AS pending $listed", parameters, Point, Payload.Alone)
+    lazy val namedUnfinished: Statement = Statement(
+      s"WITH minIf(tuple(indexOf([$targets], table), mutation_id), latest_fail_reason != '') AS failed " +
+        s"SELECT $absent, count() AS pending, failed.1 AS target, failed.2 AS id $listed", parameters, Point, Payload.Alone)
+    lazy val namedConfirmation: Statement = Statement(s"SELECT $absent, count() AS pending $listed", parameters, Point, Payload.Alone)
     def end(table: String, id: String): Statement = Statement(
       s"KILL MUTATION WHERE $pending AND table = {table:String} AND mutation_id = {id:String} FORMAT JSONEachRow",
       List("table" -> Parameter.Text(table), "id" -> Parameter.Text(id)), Nil, Payload.Alone)
@@ -553,7 +559,8 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     * a pass with something to remove recorded its floor and failed at its first count by kind, before its first
     * delete, at every pass. The second review of the combined tree.) One row is the answer: none, or several, is
     * none. */
-  private def one[A](statement: Statement)(decode: Record => A): A = client.bounded(statement, Statements.OneRowAnswer)(decode) match {
+  private def one[A](statement: Statement)(decode: Record => A): A = one(statement, Statements.OneRowAnswer)(decode)
+  private def one[A](statement: Statement, most: Long)(decode: Record => A): A = client.bounded(statement, most)(decode) match {
     case Answer.Done(Vector(read)) => read
     case Answer.Done(_) | Answer.Beyond => throw Statements.unavailable(Answer.Unreadable)
     case other => throw Statements.unavailable(other)
@@ -616,8 +623,15 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     }
   }
 
-  def settle(database: String, staged: List[StagedTable]): Boolean = {
-    val tables = (Collecting.Control :: staged.map(_.name)).distinct.toVector
+  def settle(database: String, staged: List[StagedTable]): Boolean = settleTargets(database, staged.map(_.name), allowAbsent = false)
+
+  def settleNamed(database: String, targets: List[String]): Boolean = {
+    require(targets.forall(_.matches(Endpoint.Identifier)), "invalid settle target name")
+    settleTargets(database, targets, allowAbsent = true)
+  }
+
+  private def settleTargets(database: String, names: List[String], allowAbsent: Boolean): Boolean = {
+    val tables = (Collecting.Control :: names).distinct.toVector
     def visibility(table: String): String = s"SHOW TABLES ON $database.$table"
     requireGrants(Collecting.ReadMutations :: tables.toList.map(visibility))
     val deletes = new Collecting.Settlement(tables.toList)
@@ -628,11 +642,33 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
       if (hidden != 0) throw new CollectionNotPermitted(List(visibility(tableAt(hidden))))
       row.whole("pending")
     }
+    // Named looks add at most one JSON integer (including framing) per target.
+    val namedAnswerBytes = Statements.OneRowAnswer + 24L * tables.size
+    def namedLook[A](statement: Statement)(decode: Record => A): A = {
+      val (absent, result) = one(statement, namedAnswerBytes)(row => (row.wholes("absent").map(tableAt), decode(row)))
+      if (absent.nonEmpty) {
+        requireGrants(s"SHOW TABLES ON $database.*" :: absent.toList.map(visibility))
+        // Unlike system.tables, EXISTS fails if the caller can't see the target. Recheck each absent name with
+        // that access-checked operation: a grant lost during the list read must not look like table absence.
+        absent.foreach { table =>
+          val exists = Statement(s"EXISTS TABLE $database.$table FORMAT JSONEachRow", Nil, Nil, Payload.Alone)
+          client.bounded(exists, Statements.OneRowAnswer)(_.whole("result")) match {
+            case Answer.Done(Vector(0L)) => ()
+            case Answer.Done(Vector(1L)) | Answer.Failed(_, Some(Collecting.AccessDenied)) =>
+              throw new CollectionNotPermitted(List(visibility(table)))
+            case other => throw Statements.unavailable(other)
+          }
+        }
+      }
+      result
+    }
     val start = pace.nanos()
     val ended = scala.collection.mutable.Set.empty[(String, String)]
     var result: Option[Boolean] = None
     while (result.isEmpty) {
-      val (unfinished, target, id) = one(deletes.unfinished)(row => (checked(row), row.whole("target"), row.text("id")))
+      val (unfinished, target, id) = if (allowAbsent)
+        namedLook(deletes.namedUnfinished)(row => (row.whole("pending"), row.whole("target"), row.text("id")))
+      else one(deletes.unfinished)(row => (checked(row), row.whole("target"), row.text("id")))
       val waited = pace.nanos() - start >= limits.deleteWait.toNanos
       if (unfinished == 0) result = Some(true)
       else if (target != 0) {
@@ -640,7 +676,11 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
         // A successful KILL removes the mutation from the list. Do not send it twice if the server still lists it.
         if (!ended.add((table, id))) throw Statements.unavailable(Answer.Unreadable)
         endFailed(deletes.end(table, id))
-        if (waited) result = Some(one(deletes.confirmation)(checked) == 0)
+        if (waited) {
+          val remaining = if (allowAbsent) namedLook(deletes.namedConfirmation)(_.whole("pending"))
+          else one(deletes.confirmation)(checked)
+          result = Some(remaining == 0)
+        }
       }
       else if (waited) result = Some(false)
       else pace.pause(limits.pollPause)

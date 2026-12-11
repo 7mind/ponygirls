@@ -405,6 +405,18 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     */
   def settleDeletes(staged: List[StagedTable]): IO[Boolean] = IO.blocking(collector.settle(config.endpoint.database, staged))
 
+  /** The same wait, including `control`, with target names from a durable pass inventory. A name missing from
+    * the visible catalog is accepted only with database-wide `SHOW TABLES` and a successful `EXISTS TABLE`
+    * reporting absence. A table hidden by privileges is not settled.
+    */
+  def settleNamedDeletes(targets: List[String]): IO[Boolean] = IO.blocking(collector.settleNamed(config.endpoint.database, targets))
+
+  /** The pass's read-only physical table check: `control`, `incarnation` and staged tables that declare what
+    * names their stages. The same verifier and cache as [[collect]]; creates no table and writes no row.
+    */
+  def verifyCollectionTables(staged: List[StagedTable]): IO[Unit] =
+    IO.blocking(tables.verify(staged.filter(_.named.nonEmpty), made = false))
+
   private def collectPass(staged: List[StagedTable], guard: Option[PassGuard]): IO[Collected] = passes.permit.use { _ =>
     // A pass over staged tables records its stage floor in the floor's unit, before it looks at a staged row.
     val collects = staged.exists(_.named.nonEmpty)
@@ -417,7 +429,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
       // First, and before anything is written: a user that cannot delete records no floor either.
       _ <- IO.blocking(collector.permitted(config.endpoint.database, staged))
       // The staged tables a pass deletes from are the engine's, as the tables of every start are.
-      _ <- IO.blocking(tables.verify(staged.filter(_.named.nonEmpty), made = false))
+      _ <- verifyCollectionTables(staged)
       held <- IO.blocking(guard.forall(collector.guardHeld))
       collected <- if (!held) IO.blocking(collector.skipped((pace.nanos() - start).nanos)) else
         floor(1).flatMap { (moved, conflicts) => IO.blocking(collector.remove(moved, conflicts, (pace.nanos() - start).nanos, staged, guard)) }

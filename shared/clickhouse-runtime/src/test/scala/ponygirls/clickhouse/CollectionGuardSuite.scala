@@ -347,6 +347,77 @@ final class CollectionGuardSuite extends ServerSuite {
     })
   }
 
+  store.test("collection table verification agrees with collect on missing or incompatible definitions without writing") { db =>
+    def snapshot = IO.blocking {
+      val tables = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
+      (tables, count(db, "control"), count(db, "incarnation"))
+    }
+    def refused(engine: ClickHouseEngine, code: String): IO[Unit] = for {
+      before <- snapshot
+      verified <- Engines.code(engine.verifyCollectionTables(List(Staged)))
+      collected <- Engines.code(engine.collect(List(Staged)))
+      after <- snapshot
+    } yield {
+      assertEquals(verified, Left(code))
+      assertEquals(collected, verified)
+      assertEquals(after, before)
+    }
+    run(engine(db).use { engine =>
+      for {
+        _ <- refused(engine, "store-unavailable")
+        _ <- IO.blocking(db.command(s"CREATE TABLE ${Staged.name} (n UInt64) ENGINE = Memory"))
+        _ <- refused(engine, "store-layout")
+        _ <- IO.blocking { db.command(s"DROP TABLE ${Staged.name} SYNC"); db.command(Staged.create) }
+        before <- snapshot
+        _ <- engine.verifyCollectionTables(List(Staged))
+        after <- snapshot
+      } yield assertEquals(after, before)
+    })
+  }
+
+  store.test("named settlement requires inventory visibility for a dropped target and still waits on live targets") { db =>
+    val user = "settle_named_" + java.util.UUID.randomUUID().toString.replace("-", "")
+    val database = db.name
+    val inventory = s"SHOW TABLES ON $database.*"
+    val target = s"SHOW TABLES ON $database.${Staged.name}"
+    val account = Resource.make(IO.blocking(db.command(s"CREATE USER $user IDENTIFIED WITH no_password")))(_ => IO.blocking(db.command(s"DROP USER $user")))
+    val config = Engines.config(db, Engines.Units)
+    val pace = new ManualPace
+    val observing = Resource.fromAutoCloseable(IO(HttpWire(config.endpoint.copy(user = user, passwordFile = None), config.connectTimeout, config.maxAnswerBytes)))
+      .flatMap(wire => ClickHouseEngine.over(wire, config, pace))
+    def missing(answer: Either[Throwable, Boolean]): List[String] = answer match {
+      case Left(error: CollectionNotPermitted) => error.missing
+      case other => fail(s"expected CollectionNotPermitted, got $other")
+    }
+    run((engine(db, db.wire(), Pace.system, List(Staged, Other)) *> account *> observing).use { next =>
+      failpoint(db, BeforeRewrite).use { hold =>
+        for {
+          _ <- IO.blocking {
+            oldStage(db)
+            db.command(s"DROP TABLE ${Other.name} SYNC")
+            db.command(s"GRANT SELECT ON system.mutations, SHOW TABLES ON $database.control, SHOW TABLES ON $database.${Other.name} TO $user")
+          }
+          unproven <- next.settleNamedDeletes(List(Other.name)).attempt
+          hidden <- next.settleNamedDeletes(List(Staged.name)).attempt
+          _ = assertEquals(missing(unproven), List(inventory))
+          _ = assertEquals(missing(hidden), List(target))
+          _ <- IO.blocking(db.command(s"GRANT $inventory TO $user"))
+          _ <- delete(db, Staged.name, "1", guarded = false)
+          _ <- hold.paused
+          _ <- IO(pace.duringNextPause(() => pace.advance(Cutoff)))
+          unfinished <- next.settleNamedDeletes(List(Other.name, Staged.name))
+          _ = assert(!unfinished, "confirming the dropped table must not hide an unfinished live delete")
+          _ <- hold.release
+          settled <- next.settleNamedDeletes(List(Other.name, Staged.name))
+          strict <- next.settleDeletes(List(Other)).attempt
+        } yield {
+          assert(settled)
+          assertEquals(missing(strict), List(s"SHOW TABLES ON $database.${Other.name}"))
+        }
+      }
+    })
+  }
+
   store.test("settle requires mutation-list and target visibility, and sees a pending staged delete without ALTER DELETE") { db =>
     val user = "settle_" + java.util.UUID.randomUUID().toString.replace("-", "")
     val list = "SELECT ON system.mutations"

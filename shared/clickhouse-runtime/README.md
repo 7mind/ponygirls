@@ -301,6 +301,11 @@ where that is above nothing (for a staged table, the sum of its buckets' differe
 net observation, and no account of what a delete did. An engine that saw every delete of `control`
 remove what it named at a floor does not look there again while the floor stays.
 
+`verifyCollectionTables(staged)` runs the same physical table verifier as the pass, including its per-engine
+verification cache. It checks `control`, `incarnation` and staged tables that declare what names them, without
+creating tables, registering a writer, writing rows or moving a floor. A missing table is `store-unavailable`
+and a wrong definition is `store-layout`. A service can use this before recording a pass-in-progress mark.
+
 **A guarded pass and the handoff.** `collect(staged, PassGuard(kind, key, holder))` asks whether the newest
 version of that `control` row is live, names the nonempty holder in `body`, and has `n1` (expiry in server-clock
 milliseconds) strictly after the server's clock. An absent, malformed, deleted, expired or differently owned
@@ -328,6 +333,14 @@ makes a delete of the previous holder registered after the settle inert. A calli
 names, must not serve if the settle fails or returns `false`, and must refuse older binaries that do not settle by
 its service layout number. An older engine's pass carries no guard. Guard identifiers are not secrets: ClickHouse
 can record their values in the mutation condition.
+
+`settleNamedDeletes(targets)` uses the same wait and includes `control`, but takes table names from the caller's
+recorded inventory as well as current declarations. It counts unfinished deletes for all targets in one look.
+For a name absent from the visible catalog in that look, it additionally requires `CHECK GRANT SHOW TABLES ON
+<database>.*` and a successful `EXISTS TABLE <database>.<target>` returning false. The database-wide grant
+establishes inventory visibility; `EXISTS TABLE` checks access to the target itself, so a hidden table does not
+masquerade as a dropped one. A privilege or visibility denial is `CollectionNotPermitted`. This does not alter
+the wait cutoff or the strict requirement in `settleDeletes(staged)` that supplied tables be visible.
 
 For a guarded pass that keeps its guard and submits `D` deletes, the extra requests within `collect` are
 `D + 2`: the first look, one before each submission and the final look. An early loss stops submissions.
