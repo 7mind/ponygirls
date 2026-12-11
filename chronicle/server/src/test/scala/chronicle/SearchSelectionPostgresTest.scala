@@ -165,71 +165,100 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
     }
   }
 
-  test("approximate shared search gates broad vector reads without weakening exact reads or admission") {
+  private val query="tungsten"
+  private val smallProject="small-corpus"
+
+  private final class SearchCorpus(val store: PostgresStore,val small: UUID,val padding: UUID,val privateNearest: UUID,token: String) {
+    def standby[A](selection: Json)(use: IdentityCases.Running => A): A =
+      IdentityCases.standby(run(store.config,selection))(use)
+
+    private def search(server: IdentityCases.Running,mode: String,extra: (String,Json)*): Either[Failure,Result] =
+      call(server.port,token,"search_sessions",Json.obj((List("query"->Json.fromString(query),"mode"->Json.fromString(mode))++extra)*))
+    def answer(result: Either[Failure,Result]): SearchResult = result match {
+      case Right(Result.Search(found)) => found
+      case other => fail(s"expected Search, got $other")
+    }
+    // Never hydrate the padding: the Semantic page starts past the admitted sessions; Hybrid's independent
+    // word leg gives the real matching publication both lexical and vector credit even if ANN misses it.
+    def broadSemantic(server: IdentityCases.Running): Either[Failure,Result] = search(server,"semantic","offset"->Json.fromInt(2))
+    def broadHybrid(server: IdentityCases.Running): Either[Failure,Result] = search(server,"hybrid","limit"->Json.fromInt(1))
+    def broadAnswers(server: IdentityCases.Running): Int = {
+      assertEquals(answer(broadSemantic(server)).hits,Nil)
+      val hybrid=answer(broadHybrid(server))
+      assertEquals(hybrid.hits.map(_.session.id),List(small))
+      hybrid.total
+    }
+    def exactReads(server: IdentityCases.Running): List[SearchResult] = List(
+      answer(search(server,"lexical")),
+      answer(search(server,"semantic","sessionIds"->Json.arr(Json.fromString(small.toString),Json.fromString(padding.toString)),
+        "limit"->Json.fromInt(1))),
+      answer(search(server,"semantic","project"->Json.fromString(smallProject))))
+  }
+
+  private def withSearchCorpus(use: SearchCorpus => Unit): Unit =
     ProviderStub.resource.use { stub => IO.blocking {
       val config=atFreePort(stub.configure(Fixtures.config()))
       PostgresAdapter.database(config) { store =>
-        val query="tungsten"
-        val project="small-corpus"
-        val wanted=ProblemPublicationFixtures.vector
         def publish(owner: String,text: String,vector: List[Double],project: String): UUID = {
           val snapshot=Fixtures.snapshot()
           ManifestSearchAdapter.Postgres.publish(store,owner,snapshot.copy(metadata=snapshot.metadata.copy(project=Some(project))),
             List(Piece(text,Nil,vector))).sessionId
         }
-        val small=publish("a",query,List(0d,1d,0d),project)
+        val small=publish("a",query,List(0d,1d,0d),smallProject)
         val padding=publish("a","distant",List(-1d,0d,0d),"padding")
-        val privateNearest=publish("b",s"$query $query $query",wanted,"private")
+        val privateNearest=publish("b",s"$query $query $query",ProblemPublicationFixtures.vector,"private")
         val token=IdentityCases.readToken(store.db,config,"a")
-        def search(server: IdentityCases.Running,mode: String,extra: (String,Json)*): Either[Failure,Result] =
-          call(server.port,token,"search_sessions",Json.obj((List("query"->Json.fromString(query),"mode"->Json.fromString(mode))++extra)*))
-        def answer(result: Either[Failure,Result]): SearchResult = result match {
-          case Right(Result.Search(found)) => found
-          case other => fail(s"expected Search, got $other")
-        }
-        // Never hydrate the padding: the Semantic page starts past the admitted sessions; Hybrid's independent
-        // word leg gives the real matching publication both lexical and vector credit even if ANN misses it.
-        def broadSemantic(server: IdentityCases.Running) = search(server,"semantic","offset"->Json.fromInt(2))
-        def broadHybrid(server: IdentityCases.Running) = search(server,"hybrid","limit"->Json.fromInt(1))
-        def broadAnswers(server: IdentityCases.Running): Int = {
-          assertEquals(answer(broadSemantic(server)).hits,Nil)
-          val hybrid=answer(broadHybrid(server))
-          assertEquals(hybrid.hits.map(_.session.id),List(small))
-          hybrid.total
-        }
-        def exactReads(server: IdentityCases.Running): List[SearchResult] = List(
-          answer(search(server,"lexical")),
-          answer(search(server,"semantic","sessionIds"->Json.arr(Json.fromString(small.toString),Json.fromString(padding.toString)),
-            "limit"->Json.fromInt(1))),
-          answer(search(server,"semantic","project"->Json.fromString(project))))
-
-        val baseline=IdentityCases.standby(run(config,exact)) { server => broadAnswers(server); exactReads(server) }
-        baseline.foreach(result => assertEquals(result.hits.map(_.session.id),List(small)))
-        build(store)
-        try IdentityCases.standby(run(config,approximate)) { server =>
-          broadAnswers(server)
-          pad(store,padding)
-          val deniedTotal=broadAnswers(server)
-          // Both real pieces enter via the word leg when admitted, regardless of ANN recall. Check the distinct
-          // session total too: a leak from the vector leg alone could otherwise be hidden by the one-hit page.
-          ManifestSearchAdapter.share(store,"b","a")
-          val granted=try answer(broadHybrid(server)) finally ManifestSearchAdapter.revoke(store,"b","a")
-          assertEquals(granted.hits.map(_.session.id),List(privateNearest))
-          assertEquals(granted.total,deniedTotal+1)
-          assertEquals(broadAnswers(server),deniedTotal)
-          drop(store)
-          val generic=Mcp.failure(new IllegalStateException("synthetic internal fault"))
-          List(broadSemantic(server),broadHybrid(server)).foreach {
-            case Left(failure) =>
-              assertEquals(failure.code,"unavailable")
-              assertNotEquals(failure,generic)
-            case other => fail(s"a broad read without the required vector index answered $other")
-          }
-          assertEquals(exactReads(server),baseline)
-        } finally drop(store)
-        IdentityCases.standby(run(config,exact)) { server => broadAnswers(server); () }
+        use(new SearchCorpus(store,small,padding,privateNearest,token))
       }
     }}.unsafeRunSync()
+
+  test("approximate shared search preserves lexical and narrow semantic reads after index removal") {
+    withSearchCorpus { corpus =>
+      import corpus.*
+      val baseline=standby(exact) { server => broadAnswers(server); exactReads(server) }
+      baseline.foreach(result => assertEquals(result.hits.map(_.session.id),List(small)))
+      build(store)
+      try standby(approximate) { server =>
+        broadAnswers(server)
+        drop(store)
+        pad(store,padding)
+        assertEquals(exactReads(server),baseline)
+      } finally drop(store)
+    }
+  }
+
+  test("broad approximate shared search enforces admission and refuses reads after index removal") {
+    withSearchCorpus { corpus =>
+      import corpus.*
+      // Bulk-build HNSW after loading the padding instead of maintaining the graph on every insert.
+      pad(store,padding)
+      build(store)
+      try standby(approximate) { server =>
+        val deniedTotal=broadAnswers(server)
+        // Both real pieces enter via the word leg when admitted, regardless of ANN recall. Check the distinct
+        // session total too: a leak from the vector leg alone could otherwise be hidden by the one-hit page.
+        ManifestSearchAdapter.share(store,"b","a")
+        val granted=try answer(broadHybrid(server)) finally ManifestSearchAdapter.revoke(store,"b","a")
+        assertEquals(granted.hits.map(_.session.id),List(privateNearest))
+        assertEquals(granted.total,deniedTotal+1)
+        assertEquals(broadAnswers(server),deniedTotal)
+        drop(store)
+        val generic=Mcp.failure(new IllegalStateException("synthetic internal fault"))
+        List(broadSemantic(server),broadHybrid(server)).foreach {
+          case Left(failure) =>
+            assertEquals(failure.code,"unavailable")
+            assertNotEquals(failure,generic)
+          case other => fail(s"a broad read without the required vector index answered $other")
+        }
+      } finally drop(store)
+    }
+  }
+
+  test("exact shared search answers broad vector reads above the threshold without the index") {
+    withSearchCorpus { corpus =>
+      pad(corpus.store,corpus.padding)
+      corpus.standby(exact) { server => corpus.broadAnswers(server); () }
+    }
   }
 
   test("shared PostgreSQL does not listen with an incompatible pieces namespace and serves once restored") {
