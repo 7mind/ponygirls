@@ -32,14 +32,15 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
         IO.whenA(outcome==Unrepresentable)(IO(print(s"search-fill unrepresentable session=${row.id}"))) *>
           IO.whenA(totals.examined%ProgressEvery==0)(report("search-fill progress"))
       }
-      def recordedPieces(id: UUID,outcome: PieceResult): IO[Unit] = pieces.updateAndGet(_.add(outcome)).flatMap { totals =>
-        val diagnostic=outcome match {
-          case PieceResult.Entrance(PiecesFill.Outcome.NotIndexed(reason)) => IO(print(s"search-fill pieces-not-indexed reason=$reason session=$id"))
-          case PieceResult.Entrance(PiecesFill.Outcome.Held(PiecesFill.Hold.StoredForm)) => IO(print(s"search-fill pieces-held reason=StoredForm session=$id"))
-          case _ => IO.unit
+      def recordedPieces(id: UUID,outcome: PieceResult,revisiting: Boolean): IO[Unit] =
+        pieces.updateAndGet(report => if(revisiting) report.replaceStale(outcome) else report.add(outcome)).flatMap { totals =>
+          val diagnostic=outcome match {
+            case PieceResult.Entrance(PiecesFill.Outcome.NotIndexed(reason)) => IO(print(s"search-fill pieces-not-indexed reason=$reason session=$id"))
+            case PieceResult.Entrance(PiecesFill.Outcome.Held(PiecesFill.Hold.StoredForm)) => IO(print(s"search-fill pieces-held reason=StoredForm session=$id"))
+            case _ => IO.unit
+          }
+          diagnostic *> IO.whenA(!revisiting && totals.examined%ProgressEvery==0)(report("search-fill progress"))
         }
-        diagnostic *> IO.whenA(totals.examined%ProgressEvery==0)(report("search-fill progress"))
-      }
       def page(after: Option[UUID]): IO[Unit] = IO.blocking(readPage(after)).flatMap { rows =>
         rows.traverse_ { (row,needsWrite) =>
           (if(needsWrite) reconcile(row,retries) else IO.pure(Current)).flatMap(recordedHead(row,_))
@@ -56,7 +57,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
     }
   } yield complete
 
-  private def walkPieces(archive: PublishedArchive,pace: FiniteDuration,record: (UUID,PieceResult) => IO[Unit]): IO[Unit] = {
+  private def walkPieces(archive: PublishedArchive,pace: FiniteDuration,record: (UUID,PieceResult,Boolean) => IO[Unit]): IO[Unit] = {
     def attempt(id: UUID,left: Int): IO[PieceResult] = beforePieces(id) *> IO.interruptible(archive.installPublishedPieces(id))
       .map(PieceResult.Entrance.apply).handleErrorWith {
         case error if piecesBusy(error) =>
@@ -68,20 +69,19 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
       case PieceDecision.Absent => IO.pure(PieceResult.Entrance(PiecesFill.Outcome.Absent))
       case PieceDecision.Fill => attempt(id,retries)
     }
-    def settle(id: UUID,outcome: PieceResult): IO[Unit] = record(id,outcome) *>
+    def settle(id: UUID,outcome: PieceResult,revisiting: Boolean): IO[Unit] = record(id,outcome,revisiting) *>
       IO.whenA(pace>Duration.Zero && outcome==PieceResult.Entrance(PiecesFill.Outcome.Installed))(pauseAfterPieces(pace))
     def page(after: Option[UUID],stale: List[UUID]): IO[List[UUID]] = IO.blocking(db.searchUnits.readForFill { (c,pieces,_) =>
       readSources(c,after).map(row => row.id -> pieceDecision(row,pieces))
     }).flatMap { rows =>
-      rows.foldLeftM(stale) { case (pending,(id,decision)) => result(id,decision).flatMap {
-        case PieceResult.Entrance(PiecesFill.Outcome.Stale) => IO.pure(id::pending)
-        case outcome => settle(id,outcome).as(pending)
+      rows.foldLeftM(stale) { case (pending,(id,decision)) => result(id,decision).flatMap { outcome =>
+        settle(id,outcome,revisiting=false).as(if(outcome==StalePieces) id::pending else pending)
       }}.flatMap(pending => rows.lastOption.fold(IO.pure(pending))(last => IO.defer(page(Some(last._1),pending))))
     }
     page(None,Nil).flatMap(_.reverse.traverse_ { id =>
       IO.blocking(db.searchUnits.readForFill { (c,pieces,_) =>
         Sql.one(c,s"SELECT $SourceColumns FROM ch_sources WHERE id=?",id)(source).fold(PieceDecision.Absent)(pieceDecision(_,pieces))
-      }).flatMap(result(id,_)).flatMap(settle(id,_))
+      }).flatMap(result(id,_)).flatMap(outcome => settle(id,outcome,revisiting=true))
     })
   }
 
@@ -236,27 +236,39 @@ private[chronicle] object SearchFill {
     case _ => PieceDecision.Absent
   }
 
-  private def piecesBusy(error: Throwable): Boolean = error.getSuppressed.isEmpty && StorageFailure.classOf(error).exists {
-    case StorageFailureClass.ConflictWithWriter | StorageFailureClass.LockTimeout => true
+  // A rollback or observation failure can be attached before or after a storage boundary wraps the refusal.
+  @scala.annotation.tailrec
+  private def cleanRefusal(error: Throwable): Boolean = if(error.getSuppressed.nonEmpty) false else {
+    val origin=StorageFailure.reported(error)
+    (origin eq error) || cleanRefusal(origin)
+  }
+  private def piecesBusy(error: Throwable): Boolean = StorageFailure.classOf(error).exists {
+    case StorageFailureClass.ConflictWithWriter | StorageFailureClass.LockTimeout => cleanRefusal(error)
     case _ => false
   }
   private enum PieceResult {
     case Current, Deferred
     case Entrance(outcome: PiecesFill.Outcome)
   }
+  private val StalePieces = PieceResult.Entrance(PiecesFill.Outcome.Stale)
   private final case class PiecesReport(totals: Map[PieceResult,Long]) {
     import PieceResult.*
     import PiecesFill.Outcome as O
     private def count(result: PieceResult): Long = totals.getOrElse(result,0L)
     def examined: Long = totals.values.sum
-    def complete: Boolean = count(Deferred)==0 && count(Entrance(O.Stale))==0
+    def complete: Boolean = count(Deferred)==0 && count(StalePieces)==0
     def add(outcome: PieceResult): PiecesReport = copy(totals.updated(outcome,count(outcome)+1))
+    def replaceStale(outcome: PieceResult): PiecesReport = {
+      val pending=count(StalePieces)
+      Check(pending>0,"internal","no stale pieces outcome to revisit")
+      copy(totals.updated(StalePieces,pending-1)).add(outcome)
+    }
     def counts: String = {
       val held=PiecesFill.Hold.values.map(reason => s"pieces-held-$reason=${count(Entrance(O.Held(reason)))}")
       val omitted=PiecesPreparationJournal.Reason.values.map(reason => s"pieces-not-indexed-$reason=${count(Entrance(O.NotIndexed(reason)))}")
       (List(s"pieces-examined=$examined",s"pieces-current=${count(Current)}",s"pieces-installed=${count(Entrance(O.Installed))}",
         s"pieces-already-installed=${count(Entrance(O.AlreadyInstalled))}",s"pieces-absent=${count(Entrance(O.Absent))}",
-        s"pieces-stale=${count(Entrance(O.Stale))}",s"pieces-deferred=${count(Deferred)}") ++ held ++ omitted).mkString(" ")
+        s"pieces-stale=${count(StalePieces)}",s"pieces-deferred=${count(Deferred)}") ++ held ++ omitted).mkString(" ")
     }
   }
 

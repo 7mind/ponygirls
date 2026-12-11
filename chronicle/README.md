@@ -302,9 +302,10 @@ version prefix (`generation.`) with the published generation ID. This is not a c
 cannot detect a wrong digest, missing or different pieces, wrong metadata, or a missing or inconsistent receipt
 under a matching version prefix. Every other live published session goes to the existing per-session fill
 outside the snapshot, with the ordinary writer's piece count limit. That fill judges the live publication on
-entry and can resume previously committed checkpoints. A publication reported stale is visited once more after
-the walk. A retryable lock or writer refusal in either pass is deferred after four retries with a 100 ms pause;
-the walk continues. A fully current corpus needs no writes.
+entry and can resume previously committed checkpoints. A publication reported stale is counted as stale until
+its single revisit after the walk settles it. A retryable lock or writer refusal in either pass is deferred after
+four retries with a 100 ms pause; the walk continues. A pieces refusal that also carries a cleanup or observation
+failure stops the command instead of being retried. A fully current corpus needs no writes.
 
 Stdout progress (every 1,000 sessions in each pass) and the final `search-fill` line carry the head counts
 (examined, installed, replaced, current, detached, unrepresentable, deferred) and `pieces-` counts (examined,

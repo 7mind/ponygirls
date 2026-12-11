@@ -5,13 +5,16 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.{IngestReceipt,IngestRequest,UploadPhase}
 import io.circe.Json
+import java.lang.reflect.{InvocationTargetException,Method,Proxy}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.sql.DriverManager
+import java.sql.{Connection,DriverManager,SQLException}
 import java.time.Instant
 import java.util.{Base64,UUID}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
+import ponygirls.runtime.JdbcConnectionFactory
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -43,9 +46,32 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assertEquals((result.pieces-"examined").filter(_._2!=0),expected.toMap)
   }
   private def runPieces(f: FillFixture,afterPage: UUID => Unit,hooks: PiecesFillFixture.Hooks): Counts =
-    f.fillPieces(_ => IO.unit,0,id => IO.blocking(afterPage(id)),Duration.Zero,IO.sleep,hooks).unsafeRunSync()
+    f.fillPieces(_ => IO.unit,0,id => IO.blocking(afterPage(id)),Duration.Zero,IO.sleep,hooks,ListBuffer.empty).unsafeRunSync()
 
-  test("fills legacy pieces, separates holds and omissions, and reruns without WAL writes") {
+  private def probed[A](f: FillFixture)(wrap: Connection => Connection)(work: FillFixture => A): A = {
+    val factory: JdbcConnectionFactory = (url,properties) => wrap(JdbcConnectionFactory.driverManager.open(url,properties))
+    Using.resource(Database.withFactory(f.config,f.store.catalog,factory))(db => work(new FillFixture(new PostgresStore(f.config,f.store.catalog,db))))
+  }
+  private def connectionProbe(c: Connection)(handle: (Method,Array[AnyRef],Array[AnyRef] => AnyRef) => AnyRef): Connection =
+    classOf[Connection].cast(Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Connection]),(_,method,args) => {
+      val parameters=Option(args).getOrElse(Array.empty[AnyRef])
+      handle(method,parameters,actual => try method.invoke(c,actual*) catch { case e: InvocationTargetException => throw e.getCause })
+    }))
+
+  // Each run gets its own backends: these counters cannot include background work or an earlier run's pending stats.
+  private def countTupleWrites[A](f: FillFixture)(work: FillFixture => A): (A,Long) = {
+    val written=new AtomicLong()
+    val answer=probed(f)(c => connectionProbe(c) { (method,args,invoke) =>
+      val changes=if(method.getName=="commit") Sql.one(c,"""SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)
+        FROM pg_stat_xact_user_tables""")(_.getLong(1)).get else 0L
+      val result=invoke(args)
+      written.addAndGet(changes)
+      result
+    })(work)
+    (answer,written.get())
+  }
+
+  test("fills legacy pieces, separates holds and omissions, and reruns without writing tuples") {
     val config=SearchSelectionCases.atFreePort(Fixtures.config())
     PostgresAdapter.database(config,SpaceForm.Piece) { store =>
       val f=new FillFixture(store)
@@ -74,7 +100,10 @@ final class SearchFillPostgresTest extends munit.FunSuite {
         Sql.exec(c,"UPDATE ch_chunks SET embedding=NULL WHERE generation=?",vectorKey.candidate)
       }
       val hooks=new PiecesFillFixture.Hooks
-      val first=runPieces(f,id => hooks.refuseLeaf=id==tooWide,hooks)
+      val (first,written)=countTupleWrites(f)(counted => runPieces(counted,id => hooks.refuseLeaf=id==tooWide,hooks))
+      assert(written>0)
+      val (again,rewritten)=countTupleWrites(f)(_.run())
+      assertEquals(rewritten,0L)
       val remaining=List("held-EmbeddingSpace" -> 1L,"held-StoredForm" -> 1L,"held-OwnerDisabled" -> 1L,
         "held-IndexingDisabled" -> 1L,"not-indexed-Count" -> 1L,"not-indexed-Piece" -> 1L,"not-indexed-Vector" -> 1L,"absent" -> 2L)
       assert(first.complete)
@@ -82,9 +111,6 @@ final class SearchFillPostgresTest extends munit.FunSuite {
       assertEquals(first.lines.flatMap(line => line.split("session=").drop(1)).toSet,
         Set(storedForm,omitted,tooWide,noVector).map(_.toString))
       assertEquals(f.pins(unborn)._2,None)
-      val before=f.wal()
-      val again=f.run()
-      assertEquals(f.wal(),before)
       assert(again.complete)
       checkPieces(again,(("current" -> 2L)::remaining)*)
       val token=IdentityCases.readToken(f.db,config,"a")
@@ -149,6 +175,27 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assertEquals(f.pins(id)._2,held)
   }}
 
+  test("the final report includes a pending stale session when the next fill fails") { fixture { f =>
+    val requests=List(legacy(f),legacy(f)).map((request,id) => id -> request).toMap
+    val List(stale,other)=f.ids(): @unchecked
+    val former=f.key(stale)
+    f.store.postgres.ingest("a",PiecesPreparationContract.request(3,Some(requests(stale).source),1))
+    val lines=ListBuffer.empty[String]
+    val fault=StorageFailure(StorageFailureClass.Fault,None,DomainError("test","second session write failed"))
+    val seen=ListBuffer.empty[UUID]
+    val hooks=new PiecesFillFixture.Hooks
+    hooks.committed=() => if(seen.last==stale && f.history(former).lastOption.exists(_.state==PiecesPreparationJournal.State.Sealed))
+      publish(f,"a",stale,f.legacy)
+    hooks.beforeIndex=Some(_ => if(seen.last==other) throw fault)
+    val thrown=intercept[StorageFailure] {
+      f.fillPieces(_ => IO.unit,0,id => IO { seen += id; () },Duration.Zero,IO.sleep,hooks,lines).unsafeRunSync()
+    }
+    assert(thrown eq fault)
+    assertEquals(seen.toList,List(stale,other))
+    assertNotEquals(f.key(stale),former)
+    checkPieces(counted(false,lines.toList),"stale" -> 1L)
+  }}
+
   test("a purge after the pieces page was read is absent, not resurrected") { fixture { f =>
     val (_,id)=legacy(f)
     val result=runPieces(f,session => f.purge("a",session),new PiecesFillFixture.Hooks)
@@ -179,6 +226,41 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assertEquals(f.pins(other)._2,installed)
   }}
 
+  test("a lock refusal with failed rollback stops instead of retrying") { fixture { f =>
+    val (_,id)=legacy(f)
+    val lines=ListBuffer.empty[String]
+    val attempts=ListBuffer.empty[UUID]
+    f.db.transaction { holder =>
+      Sql.exec(holder,"LOCK TABLE ch_chunks IN ACCESS EXCLUSIVE MODE")
+      probed(f) { c =>
+        var failRollback=false
+        connectionProbe(c) { (method,args,invoke) =>
+          method.getName match {
+            case "prepareStatement" if args(0).toString.startsWith("LOCK TABLE ch_chunks,ch_search_chunks,ch_sources ") =>
+              // Exercise the real lock SQLSTATE without depending on an elapsed timeout.
+              failRollback=true
+              invoke(Array[AnyRef](args(0).toString+" NOWAIT")++args.drop(1))
+            case "rollback" if failRollback && args.isEmpty =>
+              failRollback=false
+              invoke(args)
+              throw new SQLException("fixture rollback failure","08006")
+            case _ => invoke(args)
+          }
+        }
+      } { tested =>
+        val failure=intercept[StorageFailure] {
+          tested.fillPieces(_ => IO.unit,SearchFill.Retries,session => IO { attempts += session; () },Duration.Zero,
+            IO.sleep,new PiecesFillFixture.Hooks,lines).unsafeRunSync()
+        }
+        assertEquals(failure.failureClass,StorageFailureClass.LockTimeout)
+        assert(failure.origin.getSuppressed.nonEmpty)
+      }
+    }
+    assertEquals(attempts.toList,List(id))
+    checkPieces(counted(false,lines.toList))
+    checkPieces(f.run(),"installed" -> 1L)
+  }}
+
   test("cancelling between fill units leaves a resumable seal and only one eventual installation") { fixture { f =>
     val (_,id)=legacy(f)
     val key=f.key(id)
@@ -193,7 +275,7 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     }
     try {
       val result=(for {
-        fiber <- f.fillPieces(_ => IO.unit,0,_ => IO.unit,Duration.Zero,IO.sleep,hooks).start
+        fiber <- f.fillPieces(_ => IO.unit,0,_ => IO.unit,Duration.Zero,IO.sleep,hooks,ListBuffer.empty).start
         _ <- IO.blocking(assert(stopped.await(UploadHooks.patience.toNanos,TimeUnit.NANOSECONDS))).guarantee(fiber.cancel)
         outcome <- fiber.join
       } yield outcome).unsafeRunSync()
@@ -220,13 +302,14 @@ final class SearchFillPostgresTest extends munit.FunSuite {
   }
 
   test("pace runs after writing pieces, not after recognising a current publication") { fixture { f =>
-    val (_,id)=legacy(f)
-    val already=f.store.postgres.ingest("a",PiecesPreparationContract.request(1,None,0)).sessionId
-    publish(f,"a",already,f.store.postgres)
+    val owners=List("a","b").map(owner => f.store.postgres.ingest(owner,PiecesPreparationContract.request(1,None,0)).sessionId -> owner).toMap
+    val List(already,id)=f.ids(): @unchecked
+    publish(f,owners(already),already,f.store.postgres)
+    publish(f,owners(id),id,f.legacy)
     val pauses=ListBuffer.empty[(FiniteDuration,Boolean)]
     val result=f.fillPieces(_ => IO.unit,0,_ => IO.unit,SearchFill.pace(List("27")),pause => IO.blocking {
       pauses += ((pause,f.pins(id)._2.nonEmpty)); ()
-    },new PiecesFillFixture.Hooks).unsafeRunSync()
+    },new PiecesFillFixture.Hooks,ListBuffer.empty).unsafeRunSync()
     checkPieces(result,"installed" -> 1L,"current" -> 1L)
     assertEquals(pauses.toList,List((27.millis,true)))
   }}
@@ -764,11 +847,10 @@ private[chronicle] object SearchFillFixture {
       Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",id)(_.getObject(1,classOf[UUID])).get))
     def history(key: PiecesPreparationJournal.Key): Vector[PiecesPreparationJournal.Attempt] =
       db.transaction(c => new PostgresPiecesPreparation(c).history(key))
-    def wal(): String = db.transaction(c => Sql.one(c,"SELECT pg_current_wal_insert_lsn()::text")(_.getString(1)).get)
     def fill(after: UUID => IO[Unit],retries: Int): IO[Counts] =
-      fillPieces(after,retries,_ => IO.unit,Duration.Zero,IO.sleep,new PiecesFillFixture.Hooks)
+      fillPieces(after,retries,_ => IO.unit,Duration.Zero,IO.sleep,new PiecesFillFixture.Hooks,ListBuffer.empty)
     def fillPieces(afterHead: UUID => IO[Unit],retries: Int,afterPage: UUID => IO[Unit],pace: FiniteDuration,
-        pause: FiniteDuration => IO[Unit],hooks: PiecesFillFixture.Hooks): IO[Counts] = IO.blocking(db.transaction(EmbeddingLedger.saved)).flatMap { saved =>
+        pause: FiniteDuration => IO[Unit],hooks: PiecesFillFixture.Hooks,lines: ListBuffer[String]): IO[Counts] = IO.blocking(db.transaction(EmbeddingLedger.saved)).flatMap { saved =>
       val fill=new SearchFill(db,EmbeddingResolution.declared(config,saved),retries,Duration.Zero) {
         override protected def beforeWrite(id: UUID): IO[Unit] = afterHead(id)
         override protected def beforePieces(id: UUID): IO[Unit] = afterPage(id)
@@ -777,7 +859,6 @@ private[chronicle] object SearchFillFixture {
       val published=new SearchFill.PublishedArchive(db,config) {
         override protected def piecesFillLane(lane: PiecesFill.Lane): PiecesFill.Lane = hooks.lane(lane)
       }
-      val lines=ListBuffer.empty[String]
       fill.run(published,pace,line => { lines += line; () }).map(done => counted(done,lines.toList))
     }
     def run(after: UUID => Unit = _ => (),retries: Int = 0): Counts = fill(id => IO.blocking(after(id)),retries).unsafeRunSync()
