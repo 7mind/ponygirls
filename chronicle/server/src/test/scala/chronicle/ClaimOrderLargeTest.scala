@@ -223,9 +223,14 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   }
   /** Polls `value` until `done`, at most for `own`, or for what the case's leg gives in its place (`StoreAdapter.caseWait`
     * with the bound the leg declares for the case); a wait that ends by its time fails the case saying `what` did not
-    * happen, with the value it last read. The bound only ends a hung run. */
-  private def awaited[A](what: String,own: FiniteDuration,declared: Option[FiniteDuration])(value: IO[A])(done: A => Boolean): IO[A] =
-    (IO.sleep(20.millis) *> value).iterateUntil(done).timeoutTo(adapter.caseWait(own,declared),value.flatMap(last => IO.raiseError(new AssertionError(s"$what: $last"))))
+    * happen, with the value it last read. The wait only ends a hung run. On a leg that declares a bound for the case no
+    * wait is shorter than that bound, whatever the leg's adapter gives (the ClickHouse leg's gives the bound itself; a
+    * leg whose adapter gives a wait as it is gets the bound here): a wait begins after the case has begun, so one that
+    * ends by its time has outlasted the case's bound, and it is the bound that fails a slow run. */
+  private def awaited[A](what: String,own: FiniteDuration,declared: Option[FiniteDuration])(value: IO[A])(done: A => Boolean): IO[A] = {
+    val wait=declared.fold(adapter.caseWait(own,None))(bound => adapter.caseWait(own,declared).max(bound))
+    (IO.sleep(20.millis) *> value).iterateUntil(done).timeoutTo(wait,value.flatMap(last => IO.raiseError(new AssertionError(s"$what: $last"))))
+  }
   private def claimedBy(log: WorkerLog,job: UUID): List[String] = claimLine(log,job).map(_.split(' ').filter(f => f.startsWith("lane=") || f.startsWith("step=")).mkString(" "))
 
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("large lanes, the server's loader on a configuration without indexing.largeLanes: the worker runs one sized job at a time, on lane 0: while the first stands in its window the second stays Queued without an attempt, every other lane claims and passes it, and the small jobs are published; released, lane 0 runs the second after the first") {

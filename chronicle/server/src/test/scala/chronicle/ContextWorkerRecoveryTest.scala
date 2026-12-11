@@ -533,19 +533,21 @@ final class DummyContextWorkerRecoveryTest extends ContextWorkerRecoveryContract
         def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1.0,0.0,0.0)))
       }
       fiber <- worker(archive,config,model,embedding).run.start
+      // Each wait is shorter than the suite's bound of a case (30 s), so that a wait that ends by its time says what
+      // did not happen; none is the case's subject.
       // Until two jobs stand and the remaining one was deferred, or all three stand (which the assertion below refuses).
       settled=for { stood <- standing.get; gave <- deferred.get } yield (stood,owners.filterNot(stood).map(receipts(_).jobId).forall(gave))
       state <- (IO.sleep(20.millis) *> settled).iterateUntil((stood,rest) => stood.size==owners.size || (stood.size==2 && rest))
-        .timeoutTo(30.seconds,settled.flatMap((stood,_) => IO.raiseError(new AssertionError(s"two large jobs did not come to stand in their first windows with the third deferred: standing $stood, attempts $attempts"))))
+        .timeoutTo(10.seconds,settled.flatMap((stood,_) => IO.raiseError(new AssertionError(s"two large jobs did not come to stand in their first windows with the third deferred: standing $stood, attempts $attempts"))))
       stood=state._1
       _ <- IO(assertEquals(stood.size,2,s"no more than indexing.largeLanes large jobs run at once: $stood"))
       // A lane without a permit claims again and passes the deferred job by.
       seen <- passed.get
-      _ <- (IO.sleep(20.millis) *> passed.get).iterateUntil(_>seen).timeoutTo(30.seconds,IO.raiseError(new AssertionError("no lane without a permit claimed again while two large jobs stood")))
+      _ <- (IO.sleep(20.millis) *> passed.get).iterateUntil(_>seen).timeoutTo(10.seconds,IO.raiseError(new AssertionError("no lane without a permit claimed again while two large jobs stood")))
       _ <- IO(assertEquals(owners.map(owner => (stood(owner),attempts(owner))).sorted,List((false,0),(true,1),(true,1)),"the two that stand are charged one attempt each; the third was deferred without one and is passed by"))
       _ <- standing.get.map(now => assertEquals(now,stood,"the third has not reached a window"))
       _ <- release.complete(())
-      _ <- all.get.timeoutTo(2.minutes,published.get.flatMap(count => IO.raiseError(new AssertionError(s"released, $count of ${owners.size} large jobs were published"))))
+      _ <- all.get.timeoutTo(20.seconds,published.get.flatMap(count => IO.raiseError(new AssertionError(s"released, $count of ${owners.size} large jobs were published"))))
       _ <- fiber.cancel
     } yield ()).unsafeRunSync()
     owners.foreach(owner => assertEquals(f.opened().session(owner,receipts(owner).sessionId).indexedRevision,Some(1),owner))
