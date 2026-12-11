@@ -167,7 +167,8 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       w.step(fresh).unsafeRunSync(); assertEquals(total,Some(windows),"a class lane sized the job")
       val lane0=w.lane(0).start.unsafeRunSync()
       try {
-        val paused="indexing lane paused lane=0 upstream=Annotation level=1 pauseSeconds=60"
+        // Lane 0's pause, by the part of its line that tells it apart (`lines` matches a prefix).
+        val paused="indexing lane paused lane=0"
         // The bound only ends a hung run: lane 0 counts the job and runs it to its refused window.
         val bound=adapter.caseWait(1.minute,None).fromNow
         while(s.lines(paused).isEmpty && bound.hasTimeLeft()) Thread.sleep(20)
