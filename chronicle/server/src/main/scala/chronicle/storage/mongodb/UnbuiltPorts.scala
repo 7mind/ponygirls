@@ -4,10 +4,10 @@ import chronicle.{AccountUnits, ArchiveIndex, ArchiveLifecycle, Config, Embeddin
 
 /** What Chronicle's storage on MongoDB does not have and is not to have as it is scoped: what the storage on
   * ClickHouse does not have either. Each member here answers [[NotBuilt]], and names no unit that would build it:
-  *  - the account plane and the owner's mutations (sharing, an owner's indexing choice, purge, retry, rebuild, the
-  *    profile switch): [[accounts]], [[mutations]], [[reindex]], and the two counts of imperative accounts of
-  *    [[ArchiveLifecycle]]. The authority of a run (`RunAuthorization`) is judged by the account plane's rows, and
-  *    this storage gives none;
+  *  - the account plane and the owner's mutations (sharing, an owner's indexing choice, purge, retry, the mass retry
+  *    with its plan, rebuild, the profile switch): [[accounts]], [[mutations]], [[reindex]], and the two counts of
+  *    imperative accounts of [[ArchiveLifecycle]]. The authority of a run (`RunAuthorization`) is judged by the
+  *    account plane's rows, and this storage gives none;
   *  - part uploads and the raw files' port: [[uploads]], [[raws]];
   *  - the archive index: [[archiveIndex]];
   *  - how far the reader's sessions are embedded again after a change of the embedding model

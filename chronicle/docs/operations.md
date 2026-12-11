@@ -3126,6 +3126,11 @@ retargeting's own statement and with a job's own read of a published decision, o
     2026. The hash stored with such a decision holds the v1 profile id, which no stored row names any more. How
     many sessions of an archive these are is what precondition 1 counts: `unmatchedOwn`, and of it
     `unmatchedOwnCandidate` when the v1 profile id is given to the count ("The count before a change" above).
+  - *What keeps a stored decision verifiable.* A row of the registry of profiles (`ch_index_profiles`, with the row
+    of its embedding space) and the profile id of a job (`ch_jobs.profile`) are never removed or rewritten while a
+    stored decision's hash holds that profile id: not by an operator's statement, not by a later change of how a
+    profile id is formed, and not once the profile has no owner and no published session left, as an earlier
+    profile has after its sessions were embedded again or retried.
 - **A carried failure** is no error of its own: a job that had failed at a head ahead of its session's publication,
   or of a session never published, is written under the new profile with the error, the failure stage and the
   attempts it had. Nothing runs until its owner retries it (**Retry indexing**, **Retry failed**). What the

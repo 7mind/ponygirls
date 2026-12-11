@@ -12,6 +12,8 @@ import {ExpressionHintsResult, ExpressionHintsResult_JsonCodec} from './Expressi
 import {FacetsResult, FacetsResult_JsonCodec} from './FacetsResult.js'
 import {Failure, Failure_JsonCodec} from './Failure.js'
 import {GroupsResult, GroupsResult_JsonCodec} from './GroupsResult.js'
+import {MassRetryPlan, MassRetryPlan_JsonCodec} from './MassRetryPlan.js'
+import {MassRetryResult, MassRetryResult_JsonCodec} from './MassRetryResult.js'
 import {McpTestCatalog, McpTestCatalog_JsonCodec} from './McpTestCatalog.js'
 import {McpTestSnapshot, McpTestSnapshot_JsonCodec} from './McpTestSnapshot.js'
 import {MessageContextResult, MessageContextResult_JsonCodec} from './MessageContextResult.js'
@@ -37,7 +39,7 @@ import {TokensResult, TokensResult_JsonCodec} from './TokensResult.js'
 import {UserInfo, UserInfo_JsonCodec} from './UserInfo.js'
 import {VersionInfo, VersionInfo_JsonCodec} from './VersionInfo.js'
 
-export type Result = Result_Hello | Result_Pong | Result_Whoami | Result_Search | Result_Session | Result_Chunks | Result_Messages | Result_SessionMessageSearch | Result_MessageContext | Result_Raw | Result_Related | Result_Facets | Result_CollectionStatus | Result_Status | Result_Tokens | Result_Token | Result_Groups | Result_Mutation | Result_Error | Result_Ping | Result_Archive | Result_ArchiveSearch | Result_Activity | Result_ActivityJobs | Result_LocatedMessage | Result_RetryFailedPreview | Result_RetryFailed | Result_ExpressionHints | Result_ModelUsage | Result_Passages | Result_PassageSpans | Result_OwnerReindexPreview | Result_OwnerReindexed | Result_ReindexStatus | Result_McpTestTools | Result_McpTestRun | Result_ActivityClaimOrderSummary | Result_ActivityClaimOrderJobs
+export type Result = Result_Hello | Result_Pong | Result_Whoami | Result_Search | Result_Session | Result_Chunks | Result_Messages | Result_SessionMessageSearch | Result_MessageContext | Result_Raw | Result_Related | Result_Facets | Result_CollectionStatus | Result_Status | Result_Tokens | Result_Token | Result_Groups | Result_Mutation | Result_Error | Result_Ping | Result_Archive | Result_ArchiveSearch | Result_Activity | Result_ActivityJobs | Result_LocatedMessage | Result_RetryFailedPreview | Result_RetryFailed | Result_ExpressionHints | Result_ModelUsage | Result_Passages | Result_PassageSpans | Result_OwnerReindexPreview | Result_OwnerReindexed | Result_ReindexStatus | Result_McpTestTools | Result_McpTestRun | Result_ActivityClaimOrderSummary | Result_ActivityClaimOrderJobs | Result_MassRetryPreview | Result_MassRetried
 
 export const Result = {
     BaboonDomainVersion: '1.9.0',
@@ -4166,6 +4168,222 @@ export class Result_ActivityClaimOrderJobs_JsonCodec {
     }
 }
 
+export class Result_MassRetryPreview implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'chronicle.api/[chronicle.api/:#Result]#MassRetryPreview' as const;
+    private readonly _result: MassRetryPlan;
+
+    constructor(result: MassRetryPlan) {
+        this._result = result
+    }
+
+    public get result(): MassRetryPlan {
+        return this._result;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            result: this._result
+        };
+    }
+
+    public with(overrides: {result?: MassRetryPlan}): Result_MassRetryPreview {
+        return new Result_MassRetryPreview(
+            'result' in overrides ? overrides.result! : this._result
+        );
+    }
+
+    public static fromPlain(obj: {result: MassRetryPlan}): Result_MassRetryPreview {
+        return new Result_MassRetryPreview(
+            obj.result
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Result_MassRetryPreview.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Result_MassRetryPreview.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Result]#MassRetryPreview'
+    public baboonTypeIdentifier() {
+        return Result_MassRetryPreview.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.9.0"]
+    public baboonSameInVersions() {
+        return Result_MassRetryPreview.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.9.0": "identical" }
+    public baboonForwardReadable() {
+        return Result_MassRetryPreview.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.9.0", "prefix-compact": "1.9.0", "prefix-any-mode": "1.9.0", "identical": "1.9.0" }
+    public baboonMinReaderVersions() {
+        return Result_MassRetryPreview.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_MassRetryPreview.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Result_MassRetryPreview_JsonCodec {
+        return Result_MassRetryPreview_JsonCodec.instance
+    }
+}
+
+export class Result_MassRetryPreview_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Result_MassRetryPreview): unknown {
+        if (this !== Result_MassRetryPreview_JsonCodec.lazyInstance.value) {
+          return Result_MassRetryPreview_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "result": MassRetryPlan_JsonCodec.instance.encode(BaboonCodecContext.Default, value.result),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Result_MassRetryPreview {
+        if (this !== Result_MassRetryPreview_JsonCodec .lazyInstance.value) {
+            return Result_MassRetryPreview_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Result_MassRetryPreview (
+            MassRetryPlan_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["result"]),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Result_MassRetryPreview_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Result_MassRetryPreview_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Result]#MassRetryPreview'
+    public baboonTypeIdentifier() {
+        return Result_MassRetryPreview_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_MassRetryPreview_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Result_MassRetryPreview_JsonCodec())
+    public static get instance(): Result_MassRetryPreview_JsonCodec {
+        return Result_MassRetryPreview_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Result_MassRetried implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'chronicle.api/[chronicle.api/:#Result]#MassRetried' as const;
+    private readonly _result: MassRetryResult;
+
+    constructor(result: MassRetryResult) {
+        this._result = result
+    }
+
+    public get result(): MassRetryResult {
+        return this._result;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            result: this._result
+        };
+    }
+
+    public with(overrides: {result?: MassRetryResult}): Result_MassRetried {
+        return new Result_MassRetried(
+            'result' in overrides ? overrides.result! : this._result
+        );
+    }
+
+    public static fromPlain(obj: {result: MassRetryResult}): Result_MassRetried {
+        return new Result_MassRetried(
+            obj.result
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Result_MassRetried.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Result_MassRetried.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Result]#MassRetried'
+    public baboonTypeIdentifier() {
+        return Result_MassRetried.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.9.0"]
+    public baboonSameInVersions() {
+        return Result_MassRetried.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.9.0": "identical" }
+    public baboonForwardReadable() {
+        return Result_MassRetried.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.9.0", "prefix-compact": "1.9.0", "prefix-any-mode": "1.9.0", "identical": "1.9.0" }
+    public baboonMinReaderVersions() {
+        return Result_MassRetried.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_MassRetried.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Result_MassRetried_JsonCodec {
+        return Result_MassRetried_JsonCodec.instance
+    }
+}
+
+export class Result_MassRetried_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Result_MassRetried): unknown {
+        if (this !== Result_MassRetried_JsonCodec.lazyInstance.value) {
+          return Result_MassRetried_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "result": MassRetryResult_JsonCodec.instance.encode(BaboonCodecContext.Default, value.result),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Result_MassRetried {
+        if (this !== Result_MassRetried_JsonCodec .lazyInstance.value) {
+            return Result_MassRetried_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Result_MassRetried (
+            MassRetryResult_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["result"]),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Result_MassRetried_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Result_MassRetried_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Result]#MassRetried'
+    public baboonTypeIdentifier() {
+        return Result_MassRetried_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_MassRetried_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Result_MassRetried_JsonCodec())
+    public static get instance(): Result_MassRetried_JsonCodec {
+        return Result_MassRetried_JsonCodec.lazyInstance.value
+    }
+}
+
 
 export class Result_JsonCodec {
     public encode(ctx: BaboonCodecContext, value: Result): unknown {
@@ -4287,6 +4505,12 @@ export class Result_JsonCodec {
             if (value instanceof Result_ActivityClaimOrderJobs) {
                 return { "ActivityClaimOrderJobs": Result_ActivityClaimOrderJobs_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof Result_MassRetryPreview) {
+                return { "MassRetryPreview": Result_MassRetryPreview_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof Result_MassRetried) {
+                return { "MassRetried": Result_MassRetried_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
         throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
     }
     public decode(ctx: BaboonCodecContext, json: unknown): Result {
@@ -4335,6 +4559,8 @@ export class Result_JsonCodec {
                 case "McpTestRun": return Result_McpTestRun_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "ActivityClaimOrderSummary": return Result_ActivityClaimOrderSummary_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "ActivityClaimOrderJobs": return Result_ActivityClaimOrderJobs_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "MassRetryPreview": return Result_MassRetryPreview_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "MassRetried": return Result_MassRetried_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
             default: throw new Error("Unknown ADT branch: " + key);
         }
     }

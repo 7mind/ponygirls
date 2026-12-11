@@ -89,6 +89,7 @@ package chronicle.api {
     register("chronicle.api/:#SearchResult", Lazy(SearchResult_JsonCodec))
     register("chronicle.api/:#ActivityClaimOrder", Lazy(ActivityClaimOrder_JsonCodec))
     register("chronicle.api/:#McpTestState", Lazy(McpTestState_JsonCodec))
+    register("chronicle.api/:#MassRetryResult", Lazy(MassRetryResult_JsonCodec))
     register("chronicle.api/:#UserInfo", Lazy(UserInfo_JsonCodec))
     register("chronicle.api/:#LoginResponse", Lazy(LoginResponse_JsonCodec))
     register("chronicle.api/:#Message", Lazy(Message_JsonCodec))
@@ -103,6 +104,7 @@ package chronicle.api {
     register("chronicle.api/:#ActivityCollector", Lazy(ActivityCollector_JsonCodec))
     register("chronicle.api/:#ArchiveSearchEvidence", Lazy(ArchiveSearchEvidence_JsonCodec))
     register("chronicle.api/:#ArchiveSearchResult", Lazy(ArchiveSearchResult_JsonCodec))
+    register("chronicle.api/:#MassRetryPlan", Lazy(MassRetryPlan_JsonCodec))
     register("chronicle.api/:#SessionResult", Lazy(SessionResult_JsonCodec))
     register("chronicle.api/:#TokensResult", Lazy(TokensResult_JsonCodec))
     register("chronicle.api/:#ModelUsageResult", Lazy(ModelUsageResult_JsonCodec))
@@ -143,6 +145,7 @@ package chronicle.api {
     register("chronicle.api/:#UploadState", Lazy(UploadState_JsonCodec))
     register("chronicle.api/:#ActivityCollectorSort", Lazy(ActivityCollectorSort_JsonCodec))
     register("chronicle.api/:#SessionInfo", Lazy(SessionInfo_JsonCodec))
+    register("chronicle.api/:#MassRetryCounts", Lazy(MassRetryCounts_JsonCodec))
     register("chronicle.api/:#IngestReceipt", Lazy(IngestReceipt_JsonCodec))
     register("chronicle.api/:#PassageSpansResult", Lazy(PassageSpansResult_JsonCodec))
   }

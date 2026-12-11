@@ -45,6 +45,7 @@ final class Application(archive: SessionReads,rawArchive: RawStore,searchIndex: 
       case Operation.ListGroups() => IO.blocking(Result.Groups(auth.groups(i)))
       case Operation.Receipt(id) => IO.blocking(auth.receipt(i,id))
       case Operation.PreviewRetryFailed() => IO.blocking(Result.RetryFailedPreview(auth.previewRetryFailed(i)))
+      case Operation.PreviewMassRetry() => IO.blocking(Result.MassRetryPreview(auth.previewMassRetry(i)))
       case Operation.PreviewOwnerReindex() => IO.blocking(Result.OwnerReindexPreview(auth.previewOwnerReindex(i)))
       case Operation.GetReindexStatus(id) => IO.blocking(Result.ReindexStatus(auth.reindexStatus(i,id)))
       // A browser's mutation is one unit of work under its request id that leaves nothing outside the store: a unit
