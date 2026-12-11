@@ -5,7 +5,7 @@ import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, 
 import java.nio.file.{Files, Path}
 import java.util.SplittableRandom
 import ponygirls.retrieval.*
-import ponygirls.retrieval.lexical.{LexicalRule, WordCandidates}
+import ponygirls.retrieval.lexical.{LexPlan, LexicalRule, WordCandidates}
 import ponygirls.storage.StorageFailure
 import scala.util.Using
 
@@ -67,9 +67,11 @@ object MeasureReadLimits {
         case error: StorageFailure if Set("unit-too-long", "unit-too-large").contains(error.failureClass.code) =>
           s"refused ${error.failureClass.code}"
         case error: ClickHouseFailure if error.exception.contains(ServerMemoryLimit) =>
-          s"refused ${error.code}/MEMORY_LIMIT_EXCEEDED"
+          s"refused ${error.code}/MEMORY_LIMIT_EXCEEDED exception=$ServerMemoryLimit"
         case error: ClickHouseFailure if error.exception.contains(ServerStatementTimeout) =>
-          s"refused ${error.code}/TIMEOUT_EXCEEDED"
+          s"refused ${error.code}/TIMEOUT_EXCEEDED exception=$ServerStatementTimeout"
+        case error: ClickHouseFailure =>
+          s"failed ${error.code} exception=${error.exception}"
       }
       println(f"$label $outcome seconds=${(System.nanoTime() - start) / 1e9}%.3f load=$before%.2f/${load()}%.2f")
     }
@@ -106,7 +108,20 @@ object MeasureReadLimits {
       val pin = unit(_.installStage(stage)(Authority))
       HeldPublication(Namespace, source, life, pin, Owners, Some(Owner), LexicalRule.id, Mode, n, full.digest)
     }
-    def run(): Unit = {
+    private def rank(label: String, mode: RetrievalMode, scope: RetrievalScope, sources: Int, pieces: Int,
+      plan: LexPlan, v: Option[List[Double]]): Unit = {
+      measure(s"$label rank-$mode n=$pieces") {
+        val request = RankRequest(scope, mode, Option.unless(mode == RetrievalMode.Semantic)(plan), Vector.empty,
+          HybridReach.Embedded, WordCandidates.AllMatches, SemanticWindow.Chunks, RankRequest.SemanticScan.Completed,
+          SourceOrder.Utf8, 1, RankPage.Page(0, 1), Deadline)
+        val result = read(_.rank(request, v))
+        if (mode == RetrievalMode.Lexical || sources == 1) require(result.total == sources, s"wrong rank total: $result expected $sources")
+        if (mode != RetrievalMode.Lexical) require(result.legRows.contains(pieces.min(Leg).toLong), s"wrong vector window: $result expected ${pieces.min(Leg)}")
+        require(result.refs.size == 1 && (sources != 1 || result.refs.head.chunkId == id(0)), s"wrong rank page: $result")
+        s"answered sources=${result.total} leg=${result.legRows} first=${result.refs.head.chunkId}"
+      }
+    }
+    def run(broadVectorRankOnly: Boolean): Unit = {
       val before = quiet()
       println(s"shape dimensions=$Dimensions pieces=$count sessions=$sessions owners=1 textBytes=$textBytes " +
         s"segments=[$Word] valueBytes=$valueBytes leaf=$Leaf startingLoad=$before")
@@ -123,6 +138,11 @@ object MeasureReadLimits {
         EpochSeconds(0)).withReader("reader")
       val plan = LexicalRule.compileWeb(Word)
       val wanted = Some(vector(0))
+      if (broadVectorRankOnly) {
+        rank("broad", RetrievalMode.Semantic, q.scope, sessions, count, plan, wanted)
+        rank("broad", RetrievalMode.Hybrid, q.scope, sessions, count, plan, wanted)
+        return
+      }
       val only = Some(SourceIds.of(Set(held.head.source, "missing")))
       for ((label, among, sources, pieces) <- Vector(("broad", None, sessions, count), ("among", only, 1, size(0)))) {
         val query = q.copy(among = among)
@@ -137,16 +157,7 @@ object MeasureReadLimits {
             require(result.hits.size == 1 && result.pending == 0L && (sources != 1 || result.hits.head.chunk.id == id(0)), s"wrong search page: $result")
             s"answered sources=${result.total} first=${result.hits.head.chunk.id}"
           }
-          measure(s"$label rank-$mode n=$pieces") {
-            val request = RankRequest(scope, mode, Option.unless(mode == RetrievalMode.Semantic)(plan), Vector.empty,
-              HybridReach.Embedded, WordCandidates.AllMatches, SemanticWindow.Chunks, RankRequest.SemanticScan.Completed,
-              SourceOrder.Utf8, 1, RankPage.Page(0, 1), Deadline)
-            val result = read(_.rank(request, v))
-            if (mode == RetrievalMode.Lexical) require(result.total == sources, s"wrong rank total: $result expected $sources")
-            else require(result.legRows.contains(pieces.min(Leg).toLong), s"wrong vector window: $result expected ${pieces.min(Leg)}")
-            require(result.refs.size == 1 && (sources != 1 || result.refs.head.chunkId == id(0)), s"wrong rank page: $result")
-            s"answered sources=${result.total} leg=${result.legRows} first=${result.refs.head.chunkId}"
-          }
+          rank(label, mode, scope, sources, pieces, plan, v)
         }
         measure(s"$label members n=$pieces") {
           val clause = MemberClause(LexicalRule.compileTerm(Vector(Word)), Vector.empty, Vector.empty)
@@ -208,15 +219,20 @@ object MeasureReadLimits {
   }
 
   def main(args: Array[String]): Unit = {
-    require(args.length == 4, "expected pieces, sessions, text bytes and value bytes")
-    val Array(count, sessions, textBytes, valueBytes) = args.map(_.toInt): @unchecked
+    val broadVectorRankOnly = args.drop(4).toList match {
+      case Nil => false
+      case List("--broad-vector-rank") => true
+      case _ => throw new IllegalArgumentException("expected only --broad-vector-rank after the corpus shape")
+    }
+    require(args.length >= 4, "expected pieces, sessions, text bytes and value bytes")
+    val Array(count, sessions, textBytes, valueBytes) = args.take(4).map(_.toInt): @unchecked
     require(sessions >= 1 && count >= sessions && count <= RetrievalUnit.MaxManifestPieces && sessions <= SourceIds.Max)
     require(textBytes >= Word.length && (valueBytes == Word.length || valueBytes >= session(0).length))
     Using.resource(new TestDatabase(OwnedServer.required)) { db =>
       val index = new ClickHouseRetrieval(Namespace, Some(Profile), Leg, None, RetrievalLayout.Manifest)
       ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use { engine =>
         engine.createTables(index.tables) *> cats.effect.IO.blocking(
-          new Experiment(index.units(engine), count, sessions, textBytes, valueBytes).run())
+          new Experiment(index.units(engine), count, sessions, textBytes, valueBytes).run(broadVectorRankOnly))
       }.unsafeRunSync()
     }
   }
