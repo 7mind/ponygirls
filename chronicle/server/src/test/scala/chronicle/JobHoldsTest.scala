@@ -225,7 +225,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(taken,None); f.advance(delay(1)-margin); assertEquals(taken,None)
     f.advance(margin); assertEquals(taken,Some(id))
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("before its end a hold ends with the owner's retry and with a rebuild, which queue the job anew at once with the count 0, and with a newer revision of the source, which ends the held job superseded") {
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.OwnerRebuild)("before its end a hold ends with the owner's retry and with a rebuild, which queue the job anew at once with the count 0, and with a newer revision of the source, which ends the held job superseded") {
     withStore { f =>
       val id=ingest(f); held(f.archive.holdTransient(claim(f).get,Some(stage),deadline))
       f.retry(id)

@@ -495,7 +495,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.statuses("a",0,100).jobs.head.state,JobState.Failed)
     s.retry(out.jobId); assert(a.claim(Set(c.profile),ClaimScope.AllOwners,300).isDefined)
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("BG-GoodCommunication regression: repeated same-revision explicit rebuilds rotate work, preserve raw bytes, and retire only accepted obsolete pins") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.OwnerRebuild)("BG-GoodCommunication regression: repeated same-revision explicit rebuilds rotate work, preserve raw bytes, and retire only accepted obsolete pins") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot(); val out=a.ingest("a",original)
     assert(a.publish(a.claim(Set(c.profile),ClaimScope.AllOwners,300).get,Nil)); val first=a.session("a",out.sessionId).view
@@ -660,7 +660,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300,LargeJobs.Admitted).map(_.jobId),Some(large.jobId))
   }}
   // From OwnerProfilePostgresTest: its case of the same title, without the stored rows' bytes.
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("Blackbox Atomic/GoodCommunication: owner scope includes exhausted-lease cleanup and leaves the other owner's job as it is") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.OwnerRebuild)("Blackbox Atomic/GoodCommunication: owner scope includes exhausted-lease cleanup and leaves the other owner's job as it is") { withStore { s =>
     val a=s.archive; val catalog=s.catalog
     a.ingest("a",Fixtures.snapshot()); val other=a.ingest("b",Fixtures.snapshot())
     (1 to 5).foreach(_ => assert(a.claim(catalog.knownProfiles,ClaimScope.Owner("b"),0).isDefined))

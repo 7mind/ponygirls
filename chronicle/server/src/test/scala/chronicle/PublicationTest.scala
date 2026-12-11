@@ -343,7 +343,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     views.foreach((pin,read) => assertEquals(content(store,"a",first.sessionId,pin),read,s"the view of revision ${pin.revision}"))
   }}
 
-  on(published:+StorePart.Accounts*)("the parent of a publication: none for a source's first publication, a replacement, a rebuild's run, a published generation that is retired, in an old format or without a cut; the published generation, as the next version of its lineage, for an append") { adapter.store(Fixtures.config()) { store =>
+  on(published++List(StorePart.Accounts,StorePart.OwnerRebuild)*)("the parent of a publication: none for a source's first publication, a replacement, a rebuild's run, a published generation that is retired, in an old format or without a cut; the published generation, as the next version of its lineage, for an append") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted
     def publish(values: List[Message],source: Option[SourceIdentity],revision: Int): (UUID,Option[PublicationParent]) = {
       val asked=archive.parents.size
@@ -391,7 +391,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(content(store,"a",first.sessionId,view(store,first.sessionId)).chunks.size,25)
   }}
 
-  if(adapter.lastPhase) on(published:+StorePart.Accounts*)("a claim that is no longer current publishes nothing: a publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued by the next claim of its run, and abandoned, never a view, once the job publishes as another run") { adapter.store(Fixtures.config()) { store =>
+  if(adapter.lastPhase) on(published++List(StorePart.Accounts,StorePart.OwnerRebuild)*)("a claim that is no longer current publishes nothing: a publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued by the next claim of its run, and abandoned, never a view, once the job publishes as another run") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted
     val receipt=archive.ingest("a",request(dense(120)))
     // The lease ends after the passages are staged and the last window's pieces are handed over, before the store
@@ -428,7 +428,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     absent(store,second.sessionId,ContentView(1,Some(left)))
   }}
 
-  on(published:+StorePart.Accounts*)("an explicit rebuild's publication retires every earlier generation of the source at once, each version of a lineage: their views answer indexed-view-retired, the revisions' raw stays, and the rebuild's run asks the models for every window") { adapter.store(Fixtures.config()) { store =>
+  on(published++List(StorePart.Accounts,StorePart.OwnerRebuild)*)("an explicit rebuild's publication retires every earlier generation of the source at once, each version of a lineage: their views answer indexed-view-retired, the revisions' raw stays, and the rebuild's run asks the models for every window") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=store.archive; val model=new Scripted
     val first=archive.ingest("a",request(long(150))); drain(archive,config,model)
     val root=view(store,first.sessionId)

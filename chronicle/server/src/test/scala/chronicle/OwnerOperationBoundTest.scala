@@ -37,8 +37,10 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
     assertEquals(auth.receipt(owner,request.requestId),result)
   }
 
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+
   adapter.ownerOperationBound.foreach { bound =>
-    test("a rebuild at the store's bound succeeds; one beyond it changes no target, source, job, publication or receipt") {
+    on(StorePart.Accounts,StorePart.OwnerRebuild)("a rebuild at the store's bound succeeds; one beyond it changes no target, source, job, publication or receipt") {
       bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
         val tooMany=added(seed,"a",bound.sizes.rebuild+1)
         added(seed,"b",bound.sizes.rebuild)
@@ -57,7 +59,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("a same-space profile switch at the store's bound succeeds; one beyond it preserves all owner state") {
+    on(StorePart.Accounts,StorePart.OwnerProfileSwitch)("a same-space profile switch at the store's bound succeeds; one beyond it preserves all owner state") {
       val next=config.copy(annotation=config.annotation.copy(model="owner-bound-next-model"))
       bound.store(config,next) { case BoundedOwnerStore(seed,s,_) =>
         val tooMany=added(seed,"a",bound.sizes.switch+1)
@@ -79,7 +81,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("a bulk retry at the store's bound succeeds; one beyond it leaves failed jobs and receipts as they were") {
+    on(StorePart.Accounts,StorePart.BulkRetry)("a bulk retry at the store's bound succeeds; one beyond it leaves failed jobs and receipts as they were") {
       bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
         def failed(owner: String,count: Int): List[IngestReceipt] = {
           val jobs=added(seed,owner,count)
@@ -104,7 +106,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("a mass retry at the store's bound succeeds, every job of it renewed; one beyond it leaves the failed jobs, their runs and the receipts as they were and begins no cohort") {
+    on(StorePart.Accounts,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("a mass retry at the store's bound succeeds, every job of it renewed; one beyond it leaves the failed jobs, their runs and the receipts as they were and begins no cohort") {
       bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
         // Every selected job is of the kind that a mass retry renews: the most that it writes for a job.
         def failed(owner: String,count: Int): List[IngestReceipt] = {
@@ -137,7 +139,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("revoking an oversized set of sessions ends none; ending one session leaves a set the store can revoke together") {
+    on(StorePart.Accounts)("revoking an oversized set of sessions ends none; ending one session leaves a set the store can revoke together") {
       bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
         val auth=s.auth(s.config)
         val all=seed.accounts.read(_.accounts.directory(None,auth.declared))
@@ -157,7 +159,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("deleting a group with too many members leaves its memberships, invitations and receipts; after one leaves it can be deleted") {
+    on(StorePart.Accounts)("deleting a group with too many members leaves its memberships, invitations and receipts; after one leaves it can be deleted") {
       val extra=List.tabulate(bound.sizes.groupMembers)(n => config.users.head.copy(id=s"extra$n",login=s"extra$n"))
       val declared=config.copy(users=config.users++extra)
       bound.store(declared,declared) { case BoundedOwnerStore(seed,s,_) =>
@@ -182,7 +184,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("retry of a job with too many kept partials leaves them and its receipt unchanged; a job just within the bound can be retried") {
+    on(StorePart.Accounts)("retry of a job with too many kept partials leaves them and its receipt unchanged; a job just within the bound can be retried") {
       bound.store(config,config) { case BoundedOwnerStore(seed,s,checkpoints) =>
         def withKept(owner: String,count: Int): IngestReceipt = {
           val row=added(seed,owner,1).head
@@ -210,7 +212,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("an oversized retirement refuses the whole mixed rebuild cohort; at the retirement bound the rebuild publishes and retires its pins") {
+    on(StorePart.Accounts,StorePart.OwnerRebuild)("an oversized retirement refuses the whole mixed rebuild cohort; at the retirement bound the rebuild publishes and retires its pins") {
       bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
         def published(owner: String,count: Int): (IngestReceipt,List[ContentView]) = {
           val row=added(seed,owner,1).head
@@ -261,7 +263,7 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("an oversized retirement refuses the whole mixed mass retry; at the retirement bound the mass retry is applied, and its renewed job publishes and retires its pins") {
+    on(StorePart.Accounts,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("an oversized retirement refuses the whole mixed mass retry; at the retirement bound the mass retry is applied, and its renewed job publishes and retires its pins") {
       bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
         /** A source of the owner that has published `count` times, each time by a run of its own, with the pins of
           * its publications; its job then failed as the kind that a mass retry renews. */
