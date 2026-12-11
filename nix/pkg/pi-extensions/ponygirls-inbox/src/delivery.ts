@@ -1,5 +1,5 @@
 import { JournalTail, type JournalSource } from "@ponygirls/pi-settings";
-import { currentActivity, isOpen, type InboxItem, type ItemStatus } from "./store.ts";
+import { currentActivity, isOpen, type DecisionItem, type ItemStatus } from "./store.ts";
 import { currentSessionFirst } from "./order.ts";
 
 export const INDEX_ROW_LIMIT = 5;
@@ -105,7 +105,7 @@ function activityFlag(included: boolean): Pick<ItemVersion, "hasActivity"> {
   return included ? { hasActivity: true } : {};
 }
 
-export function versionOf(item: InboxItem): ItemVersion {
+export function versionOf(item: DecisionItem): ItemVersion {
   return { id: item.id, revision: item.revision, status: item.status, ...activityFlag(item.activity.length > 0) };
 }
 
@@ -248,14 +248,14 @@ function fold(history: DeliveryHistory, entries: readonly JournalEntry[], projec
   }
 }
 
-function pendingFirst(a: InboxItem, b: InboxItem): number {
+function pendingFirst(a: DecisionItem, b: DecisionItem): number {
   const aOpen = isOpen(a.status), bOpen = isOpen(b.status);
   if (aOpen !== bOpen) return aOpen ? -1 : 1;
   const time = aOpen ? a.createdAt.localeCompare(b.createdAt) : b.updatedAt.localeCompare(a.updatedAt);
   return time || a.number - b.number;
 }
 
-function changeText(item: InboxItem, previous: ItemVersion | undefined): string {
+function changeText(item: DecisionItem, previous: ItemVersion | undefined): string {
   const activity = currentActivity(item);
   if (activity?.kind === "comment") return `comment added; still ${item.status}`;
   if (activity?.kind === "unblock") return "unblocked; pending";
@@ -281,7 +281,7 @@ function changeText(item: InboxItem, previous: ItemVersion | undefined): string 
   return "pending";
 }
 
-const SNAPSHOT_GROUPS: ReadonlyArray<{ label: string; own: boolean; includes: (item: InboxItem) => boolean }> = [
+const SNAPSHOT_GROUPS: ReadonlyArray<{ label: string; own: boolean; includes: (item: DecisionItem) => boolean }> = [
   { label: "Unanswered questions in current session", own: true, includes: item => item.kind === "question" && item.status === "pending" },
   { label: "Pending operator actions in current session", own: true, includes: item => item.kind === "action" && item.status === "pending" },
   { label: "Blocked in current session", own: true, includes: item => item.status === "blocked" },
@@ -293,7 +293,7 @@ const SNAPSHOT_GROUPS: ReadonlyArray<{ label: string; own: boolean; includes: (i
   { label: "Dismissed in other sessions", own: false, includes: item => item.status === "dismissed" },
 ];
 
-export function indexMessage(items: readonly InboxItem[], sessionId: string, history: DeliveryHistory): IndexMessage | null {
+export function indexMessage(items: readonly DecisionItem[], sessionId: string, history: DeliveryHistory): IndexMessage | null {
   const changed = items.filter(item => {
     const previous = history.versions.get(item.id);
     return (previous === undefined || previous.revision < item.revision ||

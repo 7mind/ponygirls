@@ -7,6 +7,7 @@ import { inboxOverview, registerInbox } from "../index.ts";
 import { SqliteInboxStore } from "../src/store.ts";
 import { SqliteDecisionStore as LegacyStore } from "./fixtures/decisions-store-v1.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { initTheme } from "@earendil-works/pi-coding-agent";
 import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 
 /** Pi's event bus between extensions, for a hand-made `pi`: every listener of a channel hears what is emitted on it. */
@@ -36,6 +37,7 @@ function fixture(t, { exchangeDirectory = null } = {}) {
   const widgets = [];
   const messages = [];
   const notifications = [];
+  const userMessages = [];
   let tool;
   let active = ["bash"];
   let tick;
@@ -54,6 +56,7 @@ function fixture(t, { exchangeDirectory = null } = {}) {
     registerShortcut: (key, value) => shortcuts.set(key, value),
     registerCommand: (name, value) => commands.set(name, value),
     enqueueMessage: (message, options) => { messages.push({ message, options }); },
+    sendUserMessage: (content, options) => { userMessages.push({ content, options }); },
     events: eventBus(),
   };
   const ctx = {
@@ -95,7 +98,7 @@ function fixture(t, { exchangeDirectory = null } = {}) {
     fileExists: (file) => files.has(file), exchangeDirectory });
   t.after(() => { handlers.get("session_shutdown")({}, ctx); rmSync(dir, { recursive: true, force: true }); });
   const start = () => handlers.get("session_start")({}, ctx);
-  return { path, pi, ctx, entries, messages, widgets, notifications, preferences, shortcuts, files, hooks, start, tick: () => tick(), watching: () => watching,
+  return { path, pi, ctx, entries, messages, userMessages, widgets, notifications, preferences, shortcuts, files, hooks, start, tick: () => tick(), watching: () => watching,
     reads: () => ({ ...reads }),
     setActive: (value) => { active = value; },
     active: () => active, tool: () => tool, completions: (prefix) => commands.get("inbox").getArgumentCompletions(prefix),
@@ -105,7 +108,7 @@ function fixture(t, { exchangeDirectory = null } = {}) {
       entries.push({ type: "message", message: { role: "toolResult", toolName: "inbox", content: result.content, details: result.details, isError: result.isError } });
       return result;
     },
-    command: (text) => commands.get("inbox").handler(text, ctx), handlers, commands };
+    command: (text) => commands.get("inbox").handler(text, ctx), question: (text) => commands.get("question").handler(text, ctx), handlers, commands };
 }
 
 test("index insertion is durable, bounded, title-free and unchanged revisions do not repeat", async (t) => {
@@ -501,7 +504,7 @@ test("agent resolutions validate required fields and never silently discard an a
     [{ action: "answer", id: "Q1", revision: 1 }, /answer is required/],
     [{ action: "answer", id: "Q1", revision: 1, answer: "  " }, /nonempty/],
     [{ action: "answer", id: "Q1", revision: 1, answer: "x".repeat(16001) }, /at most 16000/],
-    [{ action: "dismiss", id: "Q1", revision: 1, answer: "Do not discard" }, /answer belongs to answer, not to dismiss/],
+    [{ action: "dismiss", id: "Q1", revision: 1, answer: "Do not discard" }, /answer belongs to answer or respond, not to dismiss/],
     [{ action: "answer", id: "Q0", revision: 1, answer: "yes" }, /item ID/],
     [{ action: "dismiss", id: "Q2", revision: 1 }, /not found/],
     [{ action: "dismiss", id: "Q1", revision: 0 }, /revision must be/],
@@ -680,7 +683,7 @@ test("question lists prioritize the active session by creation time", async (t) 
     assert.deepEqual(f.completions("q").map(item => item.label), all);
     assert.deepEqual(f.completions("answer ").map(item => item.label), pending);
   });
-  await t.test("both inbox tabs use the same order and the selection is retained on toggle", async () => {
+  await t.test("the pending tab keeps the inbox order, the all tab lists newest first, and the selection is retained on toggle", async () => {
     f.ctx.mode = "tui";
     const { theme } = mountedBadges(f);
     let pane;
@@ -694,7 +697,8 @@ test("question lists prioritize the active session by creation time", async (t) 
       assert.deepEqual(rowIds(), pending);
       assert.match(screen(), /▌ Q6/);
       pane.handleInput("\t");
-      assert.deepEqual(rowIds(), all);
+      // By creation time, newest first; Q2 and Q5 were created in the same minute, the higher number first.
+      assert.deepEqual(rowIds(), ["Q5", "Q2", "Q6", "Q4", "Q1", "Q3"]);
       assert.match(screen(), /▌ Q6/);
     } finally {
       pane.handleInput("\x1b");
@@ -1522,7 +1526,7 @@ test("a call that mixes questions and actions is refused and changes nothing", a
     [{ action: "request", request: "x", recommended: [1], recommendation: "r" }, /recommended, recommendation belong to ask, not to request/],
     [{ action: "answer", id: "OA1", revision: 1, answer: "yes" }, /OA1 is an operator action: record the user's report with done, or dismiss/],
     [{ action: "done", id: "Q1", revision: 1 }, /Q1 is a question: record the user's answer with answer, or dismiss/],
-    [{ action: "done", id: "OA1", revision: 1, answer: "yes" }, /answer belongs to answer, not to done/],
+    [{ action: "done", id: "OA1", revision: 1, answer: "yes" }, /answer belongs to answer or respond, not to done/],
     [{ action: "dismiss", id: "Q1", revision: 1, note: "why" }, /a dismissed question records no text; note is for operator actions/],
     [{ action: "answer", id: "Q1", revision: 1, answer: "a", note: "n" }, /note belongs to done or dismiss, not to answer/],
     [{ action: "done", id: "OA1" }, /revision is required for done/],
@@ -1552,12 +1556,12 @@ test("every argument that an action does not take is refused, and nothing is sto
   const own = {
     ask: { question: "Which?" }, request: { request: "Do it" }, list: {}, get: { id: "Q1" },
     comment: { id: "Q1", revision: 1, comment: "Discuss" }, block: { id: "OA1", revision: 1, comment: "Waiting" },
-    answer: { id: "Q1", revision: 1, answer: "Yes" }, done: { id: "OA1", revision: 1 }, dismiss: { id: "OA1", revision: 1 },
+    answer: { id: "Q1", revision: 1, answer: "Yes" }, respond: { question: "Why?", answer: "Because." }, done: { id: "OA1", revision: 1 }, dismiss: { id: "OA1", revision: 1 },
   };
   const takes = {
     ask: ["question", "context", "options", "recommended", "recommendation"], request: ["request", "instructions", "context", "marker"],
     list: ["status", "offset", "limit"], get: ["id", "offset"], comment: ["id", "revision", "comment"], block: ["id", "revision", "comment"],
-    answer: ["id", "revision", "answer"], done: ["id", "revision", "note"], dismiss: ["id", "revision", "note"],
+    answer: ["id", "revision", "answer"], respond: ["id", "question", "answer"], done: ["id", "revision", "note"], dismiss: ["id", "revision", "note"],
   };
   const sample = { question: "Other?", request: "Other", instructions: "Steps", context: "Why", marker: "/x/other.done", options: ["A"], recommended: [1], recommendation: "A",
     id: "Q1", revision: 1, answer: "Yes", note: "Said so", comment: "Discuss", status: "all", offset: 0, limit: 5 };
@@ -1572,8 +1576,8 @@ test("every argument that an action does not take is refused, and nothing is sto
       refused++;
     }
   }
-  assert.equal(refused, 9 * 16 - (5 + 4 + 3 + 2 + 5 * 3));
-  await assert.rejects(f.call({ action: "request", request: "Post the update", answer: "Yes", note: "n" }, "two"), /: answer, note belong to answer, done or dismiss, not to request$/);
+  assert.equal(refused, 10 * 16 - (5 + 4 + 3 + 2 + 6 * 3));
+  await assert.rejects(f.call({ action: "request", request: "Post the update", answer: "Yes", note: "n" }, "two"), /: answer, note belong to answer, respond, done or dismiss, not to request$/);
   assert.equal(await state(), before, "no refused call stored or changed anything");
   // An argument given as null is one left out, as pi hands it over for an optional parameter.
   const accepted = await f.call({ action: "done", id: "OA1", revision: 1, note: "Posted.", answer: null, options: null }, "nulls");
@@ -1795,4 +1799,88 @@ test("with automation off from the start the overview opens no store: the items 
   await f.command("");
   assert.equal(existsSync(f.path), true, "the manual inbox opened the store");
   assert.deepEqual(entry.summary(f.ctx), { state: { text: "nothing pending · automation off", state: "settled" }, facts: [[globalOff]] });
+});
+
+test("/question creates an asked entry and sends the question; respond with its id answers it where it was asked", async (t) => {
+  const f = fixture(t); f.start();
+  f.entries.push({ type: "message", id: "e-assistant", message: { role: "assistant", content: [{ type: "text", text: "Pushed the branch." }] } });
+  await f.question("  Why does the badge flicker?  ");
+  assert.deepEqual(f.userMessages, [{ content: "Inbox question A1: Why does the badge flicker?", options: undefined }]);
+  assert.match(f.notifications.at(-1).message, /A1: the answer will arrive in the inbox/);
+  const store = new SqliteInboxStore(f.path);
+  t.after(() => store.close());
+  const asked = store.get("project-a", "A1");
+  assert.deepEqual([asked.status, asked.question, asked.context, asked.entryId], ["asked", "Why does the badge flicker?", "Pushed the branch.", null]);
+  assert.equal(f.widgets.at(-1)[0], "inbox", "an asked entry shows in the badge");
+
+  f.ctx.isIdle = () => false;
+  await f.question("And the footer?");
+  assert.deepEqual(f.userMessages.at(-1), { content: "Inbox question A2: And the footer?", options: { deliverAs: "steer" } }, "a busy agent takes it as steering");
+
+  f.entries.push({ type: "message", id: "e-question", message: { role: "user", content: "Inbox question A1: Why does the badge flicker?" } });
+  f.ctx.mode = "tui";
+  const result = await f.call({ action: "respond", id: "a1", answer: "The pane asks for a **frame** too early." }, "respond-1");
+  assert.match(result.content[0].text, /^A1 saved \(unread\)\. .*do not repeat the answer/);
+  f.ctx.mode = "rpc";
+  const answered = store.get("project-a", "A1");
+  assert.deepEqual([answered.status, answered.answer, answered.entryId], ["unread", "The pane asks for a **frame** too early.", "e-question"]);
+  assert.equal(f.messages.length, 0, "an answer sends the model no notice");
+  assert.equal(f.handlers.get("before_agent_start")({}, f.ctx), undefined, "nor an index line");
+
+  await assert.rejects(f.call({ action: "respond", id: "A1", question: "Why?", answer: "x" }, "respond-2"), /holds the user's question already/);
+  await assert.rejects(f.call({ action: "respond", id: "Q1", answer: "x" }, "respond-3"), /Q1 is not an answer entry/);
+  await assert.rejects(f.call({ action: "respond", answer: "x" }, "respond-4"), /question is required for respond without id/);
+  await assert.rejects(f.call({ action: "respond", question: "Why?" }, "respond-5"), /answer is required for respond/);
+  await assert.rejects(f.call({ action: "respond", id: "A1", answer: "Different." }, "respond-6"), /answered already/);
+  for (const action of ["answer", "done", "dismiss"]) {
+    await assert.rejects(f.call({ action, id: "A1", revision: 2, ...(action === "answer" ? { answer: "x" } : {}) }, `${action}-a`), /A1 is an answer/);
+  }
+  await assert.rejects(f.call({ action: "comment", id: "A1", revision: 2, comment: "x" }, "comment-a"), /A1 is an answer/);
+});
+
+test("respond without an id files the question it quotes, anchored to the user message that holds it", async (t) => {
+  const f = fixture(t); f.start();
+  f.entries.push(
+    { type: "message", id: "e1", message: { role: "assistant", content: [{ type: "text", text: "The index is rebuilt." }] } },
+    { type: "message", id: "e2", message: { role: "user", content: "Rebuild it. Also: what is   a leaf?" } },
+    { type: "message", id: "e3", message: { role: "user", content: "Continue." } },
+  );
+  const result = await f.call({ action: "respond", question: "What is a leaf?", answer: "A partition of the index." }, "respond-1");
+  assert.equal(result.details.id, "A1");
+  assert.match(result.content[0].text, /does not show the call to the user: give the answer in your reply as well/, "outside the terminal interface the reply carries it");
+  assert.deepEqual([result.details.status, result.details.entryId, result.details.context], ["unread", "e2", "The index is rebuilt."]);
+  assert.equal((await f.call({ action: "respond", question: "What is a leaf?", answer: "A partition of the index." }, "respond-1")).details.id, "A1", "a replayed call returns its entry");
+  const unanchored = await f.call({ action: "respond", question: "Never asked here?", answer: "No." }, "respond-2");
+  assert.deepEqual([unanchored.details.id, unanchored.details.entryId, unanchored.details.context], ["A2", null, ""], "nothing known came before a question not found");
+  const listed = (await f.call({ action: "list" }, "list")).details;
+  assert.deepEqual(listed.items.map((item) => [item.id, item.kind, item.question, item.status]), [["A1", "answer", "What is a leaf?", "unread"], ["A2", "answer", "Never asked here?", "unread"]]);
+  assert.equal((await f.call({ action: "list", status: "unread" }, "unread")).details.total, 2);
+  const full = await f.call({ action: "get", id: "A1" }, "get");
+  assert.equal(full.details.delivery, undefined, "reading an answer is no delivery receipt");
+  await f.command("viewed A1");
+  assert.equal((await f.call({ action: "list", status: "viewed" }, "viewed")).details.items[0].id, "A1");
+  await f.command("unread a1");
+  assert.equal((await f.call({ action: "list", status: "unread" }, "unread-again")).details.total, 2);
+  await f.command("dismiss A1");
+  assert.match(f.notifications.at(-1).message, /A1 is an answer; use viewed A1 or unread A1/);
+  await f.command("viewed A1 now");
+  assert.match(f.notifications.at(-1).message, /viewed takes only an answer ID/);
+});
+
+test("the respond call shows the answer in the chat; /question is refused while the inbox is off", async (t) => {
+  // Pi initializes its theme before an extension's renderers run.
+  initTheme("dark");
+  const f = fixture(t); f.start();
+  const { theme } = mountedBadges(f);
+  const shown = f.tool().renderCall({ action: "respond", id: "A3", answer: "**Because** it is so." }, theme).render(60).join("\n");
+  assert.match(shown, /inbox respond A3/);
+  assert.match(shown, /Because/);
+  const asked = f.tool().renderCall({ action: "respond", question: "Why?", answer: "So." }, theme).render(60).join("\n");
+  assert.match(asked, /Question: Why\?/);
+  const result = await f.call({ action: "respond", question: "Why?", answer: "So." }, "respond-render");
+  assert.equal(f.tool().renderResult(result, {}, theme).render(60).join("\n").trim(), "A1 is in the inbox (unread)");
+  await f.command("off");
+  await f.question("Anything?");
+  assert.match(f.notifications.at(-1).message, /the inbox is disabled/);
+  assert.equal(f.userMessages.length, 0);
 });

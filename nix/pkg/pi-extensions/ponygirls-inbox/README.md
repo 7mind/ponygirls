@@ -1,7 +1,7 @@
 # Inbox
 
-The user's persistent, asynchronous inbox for Pi, per project. It holds two kinds
-of items that an agent posts and the user resolves:
+The user's persistent, asynchronous inbox for Pi, per project. It holds three kinds
+of items; an agent posts the first two and the user resolves them:
 
 - a **question** (`Q1`, `Q2`, …): something the user decides. It has context,
   options (the most advisable first, the recommended ones marked) and a
@@ -11,9 +11,17 @@ of items that an agent posts and the user resolves:
   team. It has instructions and context; the user reports it done or dismisses it,
   each with an optional note. An action that leaves a file when it ends can name
   that file as its marker: the inbox then closes the item when the file appears.
+- an **answer** (`A1`, `A2`, …): the model's answer to a question the user asked,
+  with the question as asked, the assistant's text just before it and the chat
+  message that asked it. It is `asked` until the model answers, then `unread`; the
+  user marks it `viewed` (or unread again), and can set an asked entry aside as
+  viewed when no answer is coming; an answer that arrives later makes it unread
+  again. Marking it sends the model nothing. It
+  is meant for long, busy sessions, where an answer can arrive much later than the
+  question and the user may have forgotten what they asked and where.
 
-Either kind can be **blocked** with a reason or receive a **comment** without
-being resolved. Blocked items stay in Pending. A comment leaves the item's state
+A question or an action can be **blocked** with a reason or receive a **comment** without
+being resolved; an answer takes neither. Blocked items stay in Pending. A comment leaves the item's state
 unchanged, so it can also be added while blocked.
 
 Posting returns immediately; it does **not** suspend the agent. An open (pending
@@ -36,24 +44,43 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
 ```
 
 - `/inbox` or **⌃⌥D** opens the project's pending inbox (⌃ = Control, ⌥ = Alt).
-- `/inbox Q12` or `/inbox OA3` opens a particular item, including resolved history.
+- `/inbox Q12`, `/inbox OA3` or `/inbox A7` opens a particular item, including resolved history.
+- `/question <text>` asks the model a question whose answer goes into the inbox. It
+  creates the answer entry at once (`◌ asked`) and sends the model the user message
+  `Inbox question A<n>: <text>`, as a steering message while the agent is busy. The
+  model answers with the tool's `respond` action. Refused while automation is off,
+  since the model then has no tool to answer with.
+- The model also answers a genuine question in an ordinary prompt through `respond`
+  (a prompt guideline asks it to; instructions get no entry). The answer is written
+  once, in the tool call: the chat shows the call with the question and the answer,
+  the inbox keeps it. Outside the terminal interface (print, JSON, RPC) nothing shows
+  the call, and the tool's result tells the model to give the answer in its reply too.
 - The **📥 K+M · ⌃⌥D** badge separates the pending items of this session (`K`)
   from those of the project's other sessions (`M`) at 120 columns or more, when
   it fits. Narrower terminals show the project total (`📥 N`, or `📥N` in a
   tight slot). The count warns when this session has pending items and is
   muted otherwise. The badge is clickable in fullscreen or regular mode with
   `regularMouse` enabled, and disappears when nothing is pending.
-- The inbox frame shows `pending N` / `all` tabs and the repository name (the
+- The inbox frame shows `pending N` / `all N` tabs and the repository name (the
   directory owning the Git common directory, so worktrees show the main repository).
-  Both kinds share one list. A row shows the id, the status (`? pending` for a
+  All kinds share one list. A row shows the id, the status (`? pending` for a
   question, `! pending` for an operator action, `⏸ blocked` for either kind,
-  `✓ answered`, `✓ done`, `– dismissed`) and the question or requested action.
+  `✓ answered`, `✓ done`, `– dismissed`; for an answer `◌ asked`, `✉ unread`,
+  `✓ viewed`) and the question or requested action. The pending tab holds open
+  questions and actions and answers that are asked or unread.
   Items originating in the active session carry a `[this session]` marker in
-  both tabs and in detail. They appear first in both tabs, in non-TUI summaries,
+  both tabs and in detail. They appear first in the pending tab, in non-TUI summaries,
   and in ID completions, oldest by creation time first. Items of other sessions
   follow: each kind in the order of its numbers, which is the order in which its
   items were created, and a question and an action placed by their creation times
-  (a clock set back between two items of one kind does not reorder them). Rows
+  (a clock set back between two items of one kind does not reorder them). The all
+  tab lists newest first by creation time instead, whatever the session (of items
+  created at one instant, the higher id first). **s** cycles its order through
+  created ↓, modified ↓, created ↑ and modified ↑, and **/** (also from the pending
+  tab) searches it: the typed words, case aside, must all be in what the item says
+  (id, title, context, options, recommendation, instructions, answer, note and
+  comments). While typing, **⏎** or **↓** returns the keys to the list and keeps
+  the search; **esc** clears it, as does **esc** in the list while a search is set. Rows
   show creation and last-modification ages (for example, `2h 30m ago`). Long titles
   are ellipsized to reserve room for both ages; narrow rows place ages below the
   title instead, and below about 55 columns the id, status and session marker leave
@@ -64,7 +91,17 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
   instructions and context. Both show the current blocker, if any, both ages with
   UTC timestamps at minute precision, the saved answer or note, activity history,
   and the full originating session ID.
-  Recommended options carry a ★ and the accent colour.
+  Recommended options carry a ★ and the accent colour. An answer shows the user's
+  question, the answer and what the assistant said just before the question.
+- On an answer, **v** marks it viewed, or sets an asked one aside (it is saved at once
+  and returns to the list; viewing the last waiting item closes the pane), **u** marks a
+  viewed answer unread again, and **g** closes the
+  inbox and scrolls the chat to the message that asked the question. Scrolling works
+  in fullscreen mode only, through this repository's Pi patch `reveal-entry.patch`
+  (`ctx.ui.revealEntry`): in regular mode the scrollback belongs to the terminal, and a
+  message of another session, of another branch or compacted away is not in the
+  rendered chat. The pane then says so and keeps showing the question and what came
+  before it.
 - An option of a question is chosen where it stands, in the list and in the detail
   view: **1–9** chooses that option (**o** the first), **↑/↓** and the digits move
   the choice, and the question, its context and the recommendation stay on the
@@ -114,6 +151,8 @@ Commands also work without custom terminal UI (for example, through RPC):
 /inbox block OA3 Waiting for the reviewer to approve the rollout window.
 /inbox comment Q12 Does Thursday overlap with maintenance?
 /inbox unblock OA3
+/inbox viewed A7
+/inbox unread A7
 ```
 
 The note after `done OAn` or `dismiss OAn` is optional. A dismissed question
@@ -171,7 +210,26 @@ item.
 
 ## Agent tool
 
-The tool is `inbox`. A question:
+The tool is `inbox`. An answer to a question the user asked:
+
+```json
+{ "action": "respond", "question": "Why does the badge flicker on resize?", "answer": "The pane asks for a frame before Pi measured the footer…" }
+```
+
+`question` is the user's question as they asked it, `answer` the complete answer in
+Markdown. The entry is anchored to the latest user message on the branch that holds
+the question's text (whitespace and case aside), and keeps the assistant's text before
+that message (its last 1,500 characters); where no message holds it, the entry has no
+anchor and no such text. A `/question` entry is answered with its id and no question:
+`{ "action": "respond", "id": "A7", "answer": "…" }`; it is anchored to the message
+`Inbox question A7: …`. An entry is answered once: the same answer again returns it
+(a replayed call), another one is refused; an entry the user set aside unanswered still
+takes its answer and becomes unread. A new entry is created once per tool call.
+Answers produce no notices and no index lines, and reading one with `get` is no
+delivery receipt: they are the model's own words. `answer`, `done`, `dismiss`,
+`comment` and `block` refuse an answer's id.
+
+A question:
 
 ```json
 {
@@ -262,7 +320,7 @@ Every action takes its own arguments only: `ask` the question, context, options,
 recommended and recommendation; `request` the request, instructions, context and
 marker;
 `list` status, offset and limit; `get` the id and optional offset; `answer` the id,
-revision and answer; `done` and `dismiss` the id, revision and note; `comment`
+revision and answer; `respond` the id, question and answer; `done` and `dismiss` the id, revision and note; `comment`
 and `block` the id, revision and comment. A call with any other
 declared argument (`options` on a request, `answer` on a request, `options` on a
 report) is refused with the actions that argument belongs to, and stores nothing:
@@ -270,8 +328,9 @@ no argument is dropped silently. An `ask` without a question and a `request`
 without a request are told that first. An argument given as `null` counts as left
 out.
 
-Call `inbox` with `action: "list"` to read summaries of both kinds. `status` may be
-`pending` (includes blocked), `blocked`, `answered`, `done`, `dismissed`, or `all`;
+Call `inbox` with `action: "list"` to read summaries of all kinds. `status` may be
+`pending` (includes blocked, and answers asked or unread), `blocked`, `answered`, `done`, `dismissed`,
+`asked`, `unread`, `viewed`, or `all`;
 `offset` and `limit` paginate (10 by default, maximum 50) in current-session-first
 order. `action: "get", id: "Q12"` or `id: "OA3"` retrieves the item with its current
 answer or note, the current `blocker`, and up to five recent `activity` entries
@@ -370,7 +429,8 @@ not its stored event or wake intent. Exactly-once delivery is not claimed.
 
 ### Compact context
 
-The first automatic index is ID/status only, with no titles, answers or notes:
+The first automatic index is ID/status only, with no titles, answers or notes. Answer
+entries are left out of it and of its changes:
 
 ```text
 Inbox — same project, index only
@@ -450,7 +510,8 @@ home. Node 24's built-in SQLite is used, with no npm runtime dependency.
 The canonical Git common directory defines a project: checkout subdirectories,
 symlinks, and linked worktrees share its two sequences, Q1, Q2, … for questions
 and OA1, OA2, … for operator actions. Outside Git, the
-canonical working directory is the project. Different repositories are isolated.
+canonical working directory is the project. Answers have a third sequence, A1, A2, ….
+Different repositories are isolated.
 Moving a repository to a different canonical path creates a different identity.
 IDs are never reused after dismissal or reopening. Items are external to
 session branches: forks and `/new` do not roll back the project's inbox. The saved
@@ -465,7 +526,8 @@ Reads, duplicate posts, and rejected stale writes change neither.
 Questions live in the tables of the first schema (`projects`, `decisions`). What
 came later is added to that schema in place, without a new schema version: a
 column of recommended options, a second sequence per project, the table
-`operator_actions` and its two marker columns. The earlier code names its columns
+`operator_actions` and its two marker columns, the table `answers` and a third
+sequence column. The earlier code names its columns
 and tables, so sessions that still run it keep reading and writing what they know
 in the same file; they do not see operator actions or recommendation marks until
 they are restarted, and a question they ask recommends nothing. A session that
