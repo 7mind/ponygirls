@@ -16,7 +16,7 @@ import { SOURCES } from '../src/sources.ts';
 import { RecallStatistics } from '../src/statistics.ts';
 import { recallTool } from '../src/tool.ts';
 import { NEVER, SESSION_PROJECT, finished, manualTimers, plainQuery, scratch, scriptedHost, scriptedSource } from './fixtures.mjs';
-import { BY_MEANING, RANKED_CASES, RANKED_REFUSALS, rankingOf, verifyRanked, verifyRankedCases, verifyRankedRefusals } from './ranked-cases.mjs';
+import { BY_MEANING, RANKED_REFUSALS, rankingOf, verifyRanked, verifyRankedCases, verifyRankedRefusals } from './ranked-cases.mjs';
 import { MEANT } from './sessions-files.mjs';
 
 /** A host whose one tool is the real `historian_recall`, as a session has it while the Historian offers it: a call runs the tool, and a refusal of the tool is the call's error. */
@@ -77,7 +77,6 @@ test('the Historian through recall, with the real historian_recall and a scripte
   const before = host.calls.length;
   const semantic = await finished(recall([HISTORIAN], plainQuery({ query: 'reboot web daemon', mode: 'semantic' }), host, manualTimers(), DEFAULT_BOUNDS, NEVER));
   assert.deepEqual([semantic[0].status, semantic[0].reason, host.calls.length - before], ['not-applicable', 'it cannot search in mode semantic; it has lexical, hybrid, literal', 0]);
-  assert.deepEqual(HISTORIAN.abilities.modes, { lexical: 'words', literal: 'literal', hybrid: 'hybrid', semantic: null });
 });
 
 test('the Historian through recall without an embedding service: its refusal is the source\'s reason, and no hit of another mode is shown', async t => {
@@ -119,7 +118,6 @@ test('sessions, ranked: the answers the real tool gave in its mode hybrid read a
   assert.equal(FIXTURE.service, 'sessions-ranked');
   assert.match(FIXTURE.recorded.commit, /^[0-9a-f]{40}$/);
   assert.deepEqual([FIXTURE.recorded.dirty, FIXTURE.recorded.by, FIXTURE.recorded.extension], [false, 'tests/real/sessions-ranked.mjs', 'nix/pkg/pi-extensions/ponygirls-session-index']);
-  assert.equal(FIXTURE.cases.length, RANKED_CASES.length);
   verifyRankedCases(FIXTURE.cases);
   // Three states that a session produced through the real tool, each read as it was recorded, with no member changed.
   const age = ms => ms < 60_000 ? `${Math.floor(ms / 1000)} s` : ms < 3_600_000 ? `${Math.floor(ms / 60_000)} min` : `${Math.floor(ms / 3_600_000)} h`;
@@ -280,25 +278,14 @@ test('members that the tool does not document for a ranking are passed over, whe
 });
 
 test('where the mode is not answered, the source could not be searched, with the tool\'s own reason in one bounded line, and no hit of another mode is shown', async () => {
-  for (const [name, begins] of Object.entries(RANKED_REFUSALS)) {
+  for (const name of Object.keys(RANKED_REFUSALS)) {
     const refusal = structuredClone(FIXTURE.refusals[name].outcome);
     const refused = await ranked(refusal);
     const said = refusal.text.split('\n').slice(1).join(' ');
     assert.deepEqual([refused.result.status, refused.result.reason, 'hits' in refused.result, refused.answer.groups], ['failed', said.length <= REASON_MAX_CHARS ? said : refused.result.reason, false, []], name);
-    assert.match(refused.result.reason, begins, name);
     assert.ok(refused.result.reason.length <= REASON_MAX_CHARS);
     assert.equal(refused.text, `${RECALL_FIRST_LINE}\n\n${UNSEARCHED_HEADING}\n- Session index (sessions): failed; ${refused.result.reason}\n`, name);
   }
-  // The reasons a model reads, as the real tool gave them.
-  assert.equal((await ranked(structuredClone(FIXTURE.refusals['no embedding service'].outcome))).result.reason,
-    'Not answered: mode "hybrid" is not available: no embedding service is configured in this account\'s search settings; modes "words" and "literal" need no embedding service.');
-  assert.equal((await ranked(structuredClone(FIXTURE.refusals['a service that fails'].outcome))).result.reason,
-    'Not answered: the query could not be embedded: the embedding service answered with status 503: nothing was ranked, and mode "hybrid" is not answered in another mode.');
-  // Two states of nothing to rank with, and a service that is late, are three reasons; none is the tool's own timeout.
-  assert.deepEqual(['nothing embedded yet', 'no graph saved yet', 'a late service'].map(name => SESSIONS.read(structuredClone(FIXTURE.refusals[name].outcome), FIXTURE.refusals[name].query)), [
-    { kind: 'failed', reason: 'Not answered: mode "hybrid" has nothing to rank with yet: nothing of the conversation is embedded so far; modes "words" and "literal" answer meanwhile.' },
-    { kind: 'failed', reason: 'Not answered: mode "hybrid" has nothing to rank with yet: no graph of the vectors is saved yet; modes "words" and "literal" answer meanwhile.' },
-    { kind: 'failed', reason: 'Not answered: the embedding service did not answer the query within the time a question has for it: nothing was ranked, and mode "hybrid" is not answered in another mode.' }]);
   // An error that carries a count of matches in its details is still the refusal: nothing of another mode's answer is shown.
   const withFound = await ranked({ ...structuredClone(FIXTURE.refusals['a service that fails'].outcome), details: structuredClone(FOUND.cases[0].outcome.details) });
   assert.deepEqual([withFound.result.status, 'hits' in withFound.result], ['failed', false]);

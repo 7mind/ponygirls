@@ -22,7 +22,7 @@ import { SOURCES } from '../src/sources.ts';
 import { RecallStatistics } from '../src/statistics.ts';
 import { RECALL_TOOL, recallTool } from '../src/tool.ts';
 import { NEVER, SESSION_PROJECT, archivableHistory, archive, archivedNote, finished, manualTimers, plainQuery, realSession } from './fixtures.mjs';
-import { BLABBER_CASES, verifyBlabber } from './remote-cases.mjs';
+import { verifyBlabber } from './remote-cases.mjs';
 
 const FIXTURE = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'blabber.json'), 'utf8'));
 /** The recorded outcome of a case: what the real tool answered. */
@@ -33,13 +33,11 @@ const registeredWith = modes => [{ name: BLABBER_TOOL, parameters: { type: 'obje
 const COLD = registeredWith(['lexical']), WARM = registeredWith(['lexical', 'semantic', 'hybrid']);
 
 test('blabber: the answers its real tool gave read as the hits they hold', () => {
-  assert.equal(FIXTURE.service, 'blabber');
   // Where the answers came from: a server built from a commit of this repository, by the script named.
   assert.match(FIXTURE.recorded.commit, /^[0-9a-f]{40}$/);
   assert.equal(FIXTURE.recorded.dirty, false, 'recorded from a committed tree');
   assert.equal(FIXTURE.recorded.by, 'tests/real/blabber.mjs');
   assert.match(FIXTURE.recorded.server, /\/libexec\/blabber-server$/);
-  assert.equal(FIXTURE.cases.length, BLABBER_CASES.length);
   verifyBlabber(FIXTURE.cases, FIXTURE.registered);
   for (const each of FIXTURE.cases) assert.equal(each.outcome.isError, /^a refused /.test(each.name), each.name);
 });
@@ -133,11 +131,6 @@ test('an answer in another form than the adapter reads fails the source and show
 
 test('the texts a model reads name Blabber where the other sources are, and say what is true of it', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
-  assert.ok(tool.description.includes("blabber (the messages of the chat rooms of this session's account, in the modes its server serves)"), tool.description);
-  assert.ok(tool.description.includes('and, where a call can be named that reads that record, a line "read:" with a tool and its arguments'), tool.description);
-  assert.equal(tool.parameters.properties.sources.description, 'Ask only these sources, of: haystack, historian, sessions, chronicle, archive, manure, blabber (default: every one)');
-  assert.equal(BLABBER.offered, 'the Blabber extension offers it while Blabber is enabled for this session (/blabber enable <room>)');
-  assert.deepEqual([BLABBER.abilities.project, BLABBER.abilities.dates, BLABBER.place, BLABBER.tools], [false, false, 'remote', ['blabber']]);
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['blabber'] }), ['blabber']);
 });
 

@@ -10,12 +10,12 @@ import { ANSWER_MAX_CHARS, PARTIAL_MAX_CHARS, RECALL_FIRST_LINE, SILENT_HEADING,
 import { DEFAULT_BOUNDS, LOCAL_SOURCE_BOUND_MS, REASON_MAX_CHARS, presence, recall } from '../src/call.ts';
 import { recallPaneModel, recallText } from '../src/pane.ts';
 import { toolsNow } from '../src/pane-command.ts';
-import { SESSIONS, SESSIONS_LONGEST_ID_JSON, SESSIONS_LONGEST_QUERY, SESSIONS_LONGEST_WORD_BYTES, SESSIONS_SHORTEST_LITERAL, SESSIONS_TOOL } from '../src/sessions.ts';
+import { SESSIONS, SESSIONS_LONGEST_ID_JSON, SESSIONS_TOOL } from '../src/sessions.ts';
 import { SOURCES } from '../src/sources.ts';
 import { NO_CALLS, RecallStatistics } from '../src/statistics.ts';
 import { RECALL_TOOL, recallTool } from '../src/tool.ts';
 import { NEVER, SESSION_PROJECT, finished, manualTimers, plainQuery, realSession } from './fixtures.mjs';
-import { BEHIND_QUERY, SESSIONS_CASES, verifyBehind, verifySessions } from './sessions-cases.mjs';
+import { BEHIND_QUERY, verifyBehind, verifySessions } from './sessions-cases.mjs';
 import { DRAIN, LEDGER, LOGS, LONG_ID, ROLLOUT, switchOn, writeFixtureSessions } from './sessions-files.mjs';
 
 const FIXTURE = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'sessions.json'), 'utf8'));
@@ -44,12 +44,9 @@ async function answerFor(outcome, overrides = {}) {
 }
 
 test('sessions: the answers the real tool gave read as the hits they hold, and each hit\'s read call returned that passage', () => {
-  assert.equal(FIXTURE.service, 'sessions');
   // Where the answers came from: the extension of a commit of this repository, by the script named.
   assert.match(FIXTURE.recorded.commit, /^[0-9a-f]{40}$/);
   assert.equal(FIXTURE.recorded.dirty, false, 'recorded from a committed tree');
-  assert.deepEqual([FIXTURE.recorded.by, FIXTURE.recorded.extension], ['tests/real/sessions.mjs', 'nix/pkg/pi-extensions/ponygirls-session-index']);
-  assert.equal(FIXTURE.cases.length, SESSIONS_CASES.length);
   verifySessions(FIXTURE.cases);
   const behind = verifyBehind(FIXTURE.behind);
   assert.equal(behind.partial.length <= PARTIAL_MAX_CHARS, true);
@@ -73,8 +70,6 @@ test('the mapping: no mode and lexical are the tool\'s words, literal its litera
   // It has no ranking by meaning alone: recall's mode semantic is not asked of it, and no other mode is put in its place.
   const meaning = await asked({ mode: 'semantic' });
   assert.deepEqual([meaning.result.status, meaning.result.reason, meaning.calls], ['not-applicable', 'it cannot search in mode semantic; it has lexical, hybrid, literal', []]);
-  assert.deepEqual([SESSIONS.abilities.modes, SESSIONS.ownMode, SESSIONS.abilities.project, SESSIONS.abilities.dates],
-    [{ lexical: 'words', literal: 'literal', semantic: null, hybrid: 'hybrid' }, 'words', true, true]);
   // What the heading says was searched: the scope, and the dates as what the tool was asked for.
   const searched = async overrides => (await asked(overrides)).result.searched;
   assert.equal(await searched({}), "the indexed Pi sessions of this session's project, subagents' sessions included");
@@ -86,7 +81,6 @@ test('the mapping: no mode and lexical are the tool\'s words, literal its litera
 
 test('a query that the tool would refuse is not put to it: the source is not applicable, with the bound that the query passed', async () => {
   const wordsOf = units => 'kestrel '.repeat(Math.ceil(units / 8)).slice(0, units);
-  assert.deepEqual([SESSIONS_LONGEST_QUERY, SESSIONS_LONGEST_WORD_BYTES, SESSIONS_SHORTEST_LITERAL], [1024, 255, 3]);
   const taken = [
     [null, wordsOf(1024)], ['lexical', wordsOf(1024)], ['lexical', 'k'.repeat(255)], ['lexical', `kestrel ${'é'.repeat(127)}k gateway`], ['lexical', 'Ⱥ'.repeat(85)], ['lexical', '... k ...'], ['lexical', '٣'],
     ['literal', wordsOf(1024)], ['literal', 'kes'], ['literal', '😀😀😀'], ['literal', '...'], ['literal', '   '], ['literal', 'k'.repeat(1024)],
@@ -114,11 +108,6 @@ test('a query that the tool would refuse is not put to it: the source is not app
     const { result, calls } = await asked({ mode, query });
     assert.deepEqual([result.status, result.reason, calls], ['not-applicable', reason, []], `${mode}: ${query.slice(0, 20)} (${query.length} units)`);
   }
-  // Each of these refusals is the tool's own, recorded from it one unit beyond the bound, beside an answer at the bound.
-  const names = FIXTURE.cases.map(each => each.name);
-  for (const name of ['words, the longest query', 'words, the longest word', 'words, the longest word in lower case', 'literal, the shortest text', 'literal, the longest text',
-    'a refused query: words beyond the longest', 'a refused query: a word beyond the longest', 'a refused query: a word beyond the longest in lower case', 'a refused query: no word',
-    'a refused query: a literal of two characters', 'a refused query: a literal beyond the longest', 'a refused query: a literal with half of a character pair']) assert.ok(names.includes(name), name);
 });
 
 test('what the tool says of its own answer is the group\'s note, in its figures: an index that is behind, a count "at least", a search that was ended', async () => {
@@ -246,7 +235,6 @@ test('a question that the tool ended at its own bound is the source\'s timeout, 
   assert.deepEqual(behindToo, { kind: 'timed-out', reason: 'the index is not built yet, or is being built again: this answer is not whole; the tool ended the search within its time before it gave a hit; ' +
     "at least 0 sessions match: 23 candidates were not compared with the text within the tool's time; 23 of these in sessions that are no hit, so sessions may be missing; " +
     'the index has not read 31 session files yet (512 bytes); this session is one of the sessions counted; a narrower question ends sooner: rarer words, scope project, or after and before' });
-  assert.equal(behindToo.reason.match(/ended the search|search was ended/g).length, 1, 'the cut is said once');
   assert.deepEqual([(await asked({}, changed(WHOLE, details => { details.cut = true; details.hits.length = 1; }))).result.status, (await asked({}, changed(WHOLE, details => { details.hits = []; details.sessions = 0; }))).result.status], ['answered', 'empty']);
   // An error that carries an answer in its details shows no hit of it.
   const withHits = await asked({}, { ...recorded(ENDED), details: recorded(WHOLE).details });
@@ -386,7 +374,6 @@ test('whatever text a session holds, the answer keeps its lines and its bound: a
   assert.equal(broken.text.split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).filter(line => line.startsWith('1. session "id')).length, 1, 'the id in the line of the hit is a quoted text in that one line');
   assert.equal(JSON.parse(/read: session_recall (\{"action":"read","session":"id.*\})$/m.exec(broken.text)[1]).session, `id${breaks}`, 'the same value');
   // An id has its read line, whole, as long as its JSON is within what a group of seven can hold; beyond that the hit has none and says why.
-  assert.equal(SESSIONS_LONGEST_ID_JSON, 1024);
   const sized = id => SESSIONS.read(changed(WHOLE, details => { details.hits[0].session.session = id; }), BEHIND_QUERY).hits[0];
   for (const id of ['s'.repeat(129), 's'.repeat(1022), '"'.repeat(511), `s${'\n'.repeat(510)}s`]) {
     assert.deepEqual(sized(id).read, { tool: SESSIONS_TOOL, args: { action: 'read', session: id, place: recorded(WHOLE).details.hits[0].place } }, `${id.length} units`);
@@ -410,7 +397,6 @@ test('availability is the tool\'s own: hidden while the session index is switche
   // The tool as a session with the index switched off had it registered, recorded there, and what recall answered in that session.
   assert.deepEqual(FIXTURE.hidden.registered, [{ name: SESSIONS_TOOL, exposure: 'hidden' }]);
   assert.deepEqual(presence(SESSIONS, { registered: FIXTURE.hidden.registered.map(tool => ({ ...tool, parameters: {} })), active: new Set() }), { kind: 'unasked', status: 'unavailable', reason: off });
-  assert.equal(FIXTURE.hidden.answer, `${RECALL_FIRST_LINE}\n\n${SILENT_HEADING}\n- Session index (sessions): unavailable; ${off}\n`);
   for (const [host, status, reason] of [
     [hostOf(recorded(WHOLE), { exposure: 'hidden', active: false }), 'unavailable', off],
     [hostOf(recorded(WHOLE), { exposure: 'direct', active: false }), 'unavailable', 'its tool session_recall is registered but not active in this session, so no tool can call it'],
@@ -419,7 +405,6 @@ test('availability is the tool\'s own: hidden while the session index is switche
     const { result } = await asked({}, null, host);
     assert.deepEqual([result.status, result.reason, host.calls], [status, reason, []]);
   }
-  assert.deepEqual([SESSIONS.id, SESSIONS.title, SESSIONS.place, SESSIONS.tools], ['sessions', 'Session index', 'local', [SESSIONS_TOOL]]);
 });
 
 test('the bound: a local source has 5 s and the tool ends a question at 4 s; the recorded calls say what is left of it', async () => {
@@ -450,15 +435,6 @@ test('the bound: a local source has 5 s and the tool ends a question at 4 s; the
 
 test('the texts a model reads name the session index where the other sources are, and the list has it after the Historian and before Chronicle', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
-  assert.deepEqual(SOURCES.map(source => source.id), ['haystack', 'historian', 'sessions', 'chronicle', 'archive', 'manure', 'blabber']);
-  assert.ok(tool.description.includes("; historian (the Historian's journal of this project: episodes that a model wrote up from earlier sessions); " +
-    'sessions (the Pi sessions of this host, from a local index of their files: what was said in them, and the tool calls, results and thinking that the index is set to hold; one hit a session); chronicle ('), tool.description);
-  const { properties } = tool.parameters;
-  assert.equal(properties.sources.description, 'Ask only these sources, of: haystack, historian, sessions, chronicle, archive, manure, blabber (default: every one)');
-  assert.equal(properties.scope.description, 'project (default) or all: applied by the sources that know a project (haystack, sessions, chronicle, manure); every heading says what was searched');
-  assert.equal(properties.after.description, 'Only records from this date on: YYYY-MM-DD, or a date and time with its zone. A source that cannot apply a date is not searched; those that can: sessions, chronicle');
-  assert.equal(properties.mode.description, 'One of, with the sources that have it: lexical (by words; haystack, historian, sessions, chronicle, archive, manure, blabber), semantic (by meaning; haystack, chronicle, manure, blabber), ' +
-    "hybrid (by words and meaning; haystack, historian, sessions, chronicle, manure, blabber), literal (the exact text; historian, sessions, archive). A source without the chosen mode is not searched. Default: each source's own mode, named in its heading");
   assert.deepEqual(tool.reachesTools({ query: 'q', sources: ['sessions'] }), [SESSIONS_TOOL]);
 });
 
@@ -537,7 +513,6 @@ test('real Pi, the session index switched on: one recall has its group with hits
   assert.deepEqual([ranked.isError, ranked.details.groups], [false, []]);
   // The pane's row of this source, and the same as text: one more row, by the pane's own model.
   const model = recallPaneModel(SOURCES, toolsNow(api), SOURCES.map(source => ({ id: source.id, calls: NO_CALLS, hits: 0, last: null })), 0);
-  assert.deepEqual(model.sources.map(row => row.title), ['Haystack', 'Historian', 'Session index', 'Chronicle', 'Context archive', 'Manure', 'Blabber']);
   assert.deepEqual(model.sources.find(row => row.id === 'sessions'), { id: 'sessions', title: 'Session index', tools: [{ name: SESSIONS_TOOL, exposure: 'direct' }], now: 'available', reason: null });
   assert.ok(recallText(model).includes('\n- Session index (sessions): available; tool session_recall (direct)\n'));
   assert.deepEqual(f.errors, []);

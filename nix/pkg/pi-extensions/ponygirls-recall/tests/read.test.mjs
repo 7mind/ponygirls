@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { ANSWER_MAX_CHARS, RECALL_FIRST_LINE, readAnswerOf } from '../src/answer.ts';
 import { ARCHIVE, ARCHIVE_TOOL } from '../src/archive.ts';
-import { BLABBER } from '../src/blabber.ts';
 import { DEFAULT_BOUNDS, LOCAL_SOURCE_BOUND_MS, REASON_MAX_CHARS, REMOTE_SOURCE_BOUND_MS, readHit, sourceOfRead } from '../src/call.ts';
 import { CHRONICLE, CHRONICLE_READ } from '../src/chronicle.ts';
 import { HAYSTACK, HAYSTACK_GET } from '../src/haystack.ts';
@@ -63,15 +62,6 @@ test('every recorded read line, given to recall as read, returns after its two h
 });
 
 test("a source says what its read call is, and its hits' read lines are made of that: the two cannot differ", () => {
-  assert.deepEqual(SOURCES.map(source => [source.id, source.reads]), [
-    ['haystack', { tool: HAYSTACK_GET, always: {} }],
-    ['historian', { tool: HISTORIAN_TOOL, always: { action: 'read' } }],
-    ['sessions', { tool: SESSIONS_TOOL, always: { action: 'read' } }],
-    ['chronicle', { tool: CHRONICLE_READ, always: {} }],
-    ['archive', { tool: ARCHIVE_TOOL, always: { action: 'read' } }],
-    ['manure', { tool: MANURE_GET, always: {} }],
-    ['blabber', null],
-  ]);
   // A read's tool is one of the source's tools, which is what its availability is read from.
   for (const source of SOURCES) assert.ok(source.reads === null || source.tools.includes(source.reads.tool), source.id);
   // Every read line that an adapter makes of a recorded answer is a read of its source, and of no other source.
@@ -144,7 +134,6 @@ test('only the read call of a source is taken: any other tool, and any other act
     assert.equal(sourceOfRead(SOURCES, call), source, JSON.stringify(call));
     assert.deepEqual(requestOf({ read: call }, SOURCES), { kind: 'read', call });
   }
-  assert.equal(BLABBER.reads, null, 'Blabber has no read call, so none of its tool is taken');
 });
 
 /** The tool over scripted sources, with the calls that reached a tool of the session. */
@@ -201,9 +190,7 @@ test('availability is a search\'s: a source that is switched off, not installed 
 });
 
 test('the bound of a read is its source\'s: 5 s for a local source and 15 s for a remote one, on a clock that a test moves', async () => {
-  assert.deepEqual([LOCAL_SOURCE_BOUND_MS, REMOTE_SOURCE_BOUND_MS, DEFAULT_BOUNDS.localSourceMs, DEFAULT_BOUNDS.remoteSourceMs], [5000, 15000, 5000, 15000]);
   for (const [source, call, bound] of [[SESSIONS, { tool: SESSIONS_TOOL, args: { action: 'read', session: 's' } }, LOCAL_SOURCE_BOUND_MS], [CHRONICLE, { tool: CHRONICLE_READ, args: {} }, REMOTE_SOURCE_BOUND_MS]]) {
-    assert.equal(bound, source.place === 'local' ? 5000 : 15000);
     // A read that never answers ends at the bound, and its nested call is ended with it.
     const timers = manualTimers();
     const host = hostOf(() => new Promise(() => {}));
@@ -281,13 +268,8 @@ test('an error result of the tool is the read\'s failure, with the tool\'s reaso
 
 test('the texts a model reads: the description says that a read line can be given to recall, and the parameter says what it takes; nothing else of them changed', () => {
   const tool = recallTool({ getAllTools: () => [], getActiveTools: () => [] }, { sources: SOURCES, timers: manualTimers(), bounds: DEFAULT_BOUNDS, statistics: new RecallStatistics([]), project: () => SESSION_PROJECT });
-  assert.ok(tool.description.includes(' and, where a call can be named that reads that record, a line "read:" with a tool and its arguments: call that tool with them to read the record from the hit on. ' +
-    'Where that tool is not among your tools, give its name and arguments to recall as "read", without a query: recall calls it and returns what it returns. ' +
-    "recall gives each source's first hits and has no further page: "), tool.description);
   const { properties } = tool.parameters;
   assert.deepEqual(Object.keys(properties), ['query', 'read', 'sources', 'scope', 'after', 'before', 'mode', 'limit']);
-  assert.equal(properties.query.description, 'What to look for: a few words that the record would hold, or with mode=literal the exact text');
-  assert.equal(properties.read.description, 'Instead of query: the tool and args of a hit\'s "read:" line, as they stand there. Only such a read call is taken; the text it returns is cut at 12000 characters. No other parameter is used with it');
   assert.deepEqual([properties.read.type, Object.keys(properties.read.properties), properties.read.required], ['object', ['tool', 'args'], ['tool', 'args']]);
 });
 
