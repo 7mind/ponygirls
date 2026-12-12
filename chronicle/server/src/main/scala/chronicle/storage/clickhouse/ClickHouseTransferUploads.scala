@@ -179,9 +179,9 @@ private[clickhouse] object ClickHouseTransferUploads {
       val bound = related.map(_.measures)
       check.need(bound.forall(b => b.messageCount == baseMessages && b.rawBytes == baseRaw), at)
       UploadBase(baseMessages, baseRaw,
-        measure(bound.map(_.recordCount).orElse(Option.when(f.rawBytes == 0L)(f.recordEnd)), retainedBase.flatMap(_.records)),
-        measure(bound.map(_.messageBytes).orElse(Option.when(f.messages == 0)(f.messageBytes)), retainedBase.flatMap(_.messageBytes)),
-        measure(bound.map(_.fragmentCount).orElse(Option.when(f.messages == 0)(f.fragments)), retainedBase.flatMap(_.fragments)))
+        measure(bound.map(_.recordCount).orElse(Option.when(f.rawBytes == 0L)(f.recordEnd)).orElse(Option.when(baseRaw == 0L)(0)), retainedBase.flatMap(_.records)),
+        measure(bound.map(_.messageBytes).orElse(Option.when(f.messages == 0)(f.messageBytes)).orElse(Option.when(baseMessages == 0)(0L)), retainedBase.flatMap(_.messageBytes)),
+        measure(bound.map(_.fragmentCount).orElse(Option.when(f.messages == 0)(f.fragments)).orElse(Option.when(baseMessages == 0)(0L)), retainedBase.flatMap(_.fragments)))
     }
     check.need(base.messageCount == baseMessages && base.rawBytes == baseRaw, at)
     val retainedSha = a.history.flatMap(_.retained)

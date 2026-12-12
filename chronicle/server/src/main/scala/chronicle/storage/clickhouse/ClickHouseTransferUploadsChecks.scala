@@ -119,9 +119,16 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     ClickHouseTransferKindSeam.Cost(rows.size.toLong, bytes, largest, 0L, 0L, Vector.empty, 0, Set.empty)
   }
 
-  def coordinates(b: UploadBase, e: Prefix, at: Key): Unit =
+  /** An empty base has no records (zero raw bytes), no message bytes and no fragments (zero messages). */
+  def emptyBase(b: UploadBase, at: Key): Unit = {
+    need(b.rawBytes != 0L || b.recordCount == 0, at)
+    need(b.messageCount != 0 || (b.messageBytes == 0L && b.fragmentCount == 0L), at)
+  }
+  def coordinates(b: UploadBase, e: Prefix, at: Key): Unit = {
     need(Origin.precedes(ends(b)) && ends(b).precedes(ends(e)) && b.messageBytes >= 0L && b.messageBytes <= e.messageBytes &&
       b.fragmentCount >= 0L && b.fragmentCount <= e.fragmentCount, at)
+    emptyBase(b, at)
+  }
 
   /** Size canonical JSON without sorting objects, expanding numeric exponents or rendering the value. The
     * iterator stack grows only while there is budget for another container. */
@@ -134,6 +141,9 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
       take(Measure.json(s))
     }
     def number(n: io.circe.JsonNumber): Unit = {
+      // The spelling (digits, point, sign and exponent text) is bounded as the JSON value holds it, before any
+      // arbitrary-precision value is built from it; no canonical rendering of a longer literal is admitted.
+      need(n.toString.length <= MaxRenderBytes, at, Refusal.Limit)
       val parsed = n.toBigDecimal.getOrElse(refuse(at, Refusal.InvalidRecord)).bigDecimal
       if (parsed.signum == 0) take(1L)
       else {
@@ -237,8 +247,11 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
       need(cut.prefix == record.end, at, Refusal.InvalidBytes)
       true
     } else { need(committedCut.isEmpty, at); false }
-    val retained = Option.unless(knownBase || (sameRaw && sameMessages))(UploadBaseMeasures(
-      Option.unless(sameRaw)(b.recordCount), Option.unless(sameMessages)(b.messageBytes), Option.unless(sameMessages)(b.fragmentCount)))
+    // A measure is retained only when neither the bound revision, the frontiers nor an empty base gives it.
+    val recordsKnown = knownBase || sameRaw || b.rawBytes == 0L
+    val messagesKnown = knownBase || sameMessages || b.messageCount == 0
+    val retained = Option.unless(recordsKnown && messagesKnown)(UploadBaseMeasures(
+      Option.unless(recordsKnown)(b.recordCount), Option.unless(messagesKnown)(b.messageBytes), Option.unless(messagesKnown)(b.fragmentCount)))
     retained -> (derivesState || record.end.rawBytes == 0L)
   }
 
