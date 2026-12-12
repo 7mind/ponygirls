@@ -14,16 +14,21 @@ private[chronicle] object ManifestArchiveClausesDummy {
     def id: String = row.head.id.toString
     lazy val metadata = ArchiveProjection.metadataValues(row.head.metadata,row.head.source).toVector.map(text => LexicalRule.analyze(Vector(text)))
   }
+  // This fixture has one installed publication per source; its chunk IDs are only unique within it.
+  final case class PieceKey(source: String,id: String) {
+    def label: String = s"$source:$id"
+  }
   /** Distances are fixture inputs, not claims about vector comparison or ANN. No entry means incompatible. */
   final case class Piece(body: Chunk,slot: Int,tie: Option[Int],distances: Map[List[Double],Double]) {
     def id: String = body.id.toString
     def source: String = body.sessionId.toString
+    def key: PieceKey = PieceKey(source,id)
     lazy val doc = LexicalRule.analyze(Vector(body.text,body.summary,body.tags.mkString(" ")))
   }
   final case class Setup(heads: Vector[Head],pieces: Vector[Piece],legLimit: Int=SearchPolicy.candidatesPerLeg,
     form: StoredVector=StoredVector.Piece,enabled: Boolean=true,ownIndexing: Boolean=true,ownTarget: Boolean=true,
     formAvailable: Boolean=true,epochAfter: Long=1L,refuseRank: Map[Int,RetrievalError]=Map.empty,
-    authorityChange: Map[String,Authority => Authority]=Map.empty,retired: Set[String]=Set.empty,wrongBody: Map[String,Chunk]=Map.empty,
+    authorityChange: Map[PieceKey,Authority => Authority]=Map.empty,retired: Set[PieceKey]=Set.empty,wrongBody: Map[PieceKey,Chunk]=Map.empty,
     changeRow: ArchiveRow => ArchiveRow=identity)
 
   enum Event {
@@ -58,13 +63,18 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
   import Event.*
 
   private val trace=ListBuffer.empty[Event]
+  private val active=new ThreadLocal[java.lang.Boolean]
   def events: List[Event] = trace.toList
   def embed(text: String): Unit = { trace+=Embed(text); () }
 
   protected def read[A](reader: String,page: Page,budget: ReadBudget)(work: ReadUnit => A): A = {
-    trace+=Enter(reader,page)
-    val unit=new Reading(reader,page,budget)
-    val answer=try work(unit) finally { unit.close(); trace+=Exit }
+    Check(active.get()==null,"internal","nested dummy reading")
+    active.set(java.lang.Boolean.TRUE)
+    val answer=try {
+      trace+=Enter(reader,page)
+      val unit=new Reading(reader,page,budget)
+      try work(unit) finally { unit.close(); trace+=Exit }
+    } finally active.remove()
     val observed=1L
     val epochs=new AccessEpochs {
       def security(): Long = 0L
@@ -81,7 +91,7 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
     private val visible=setup.heads.filter(h => setup.enabled && h.readers(reader))
     private val heads=visible.map(h => h.id -> h).toMap
     private val indexed=visible.filter(_.consent)
-    private val pieces=setup.pieces.map(p => p.id -> p).toMap
+    private val pieces=setup.pieces.map(p => p.key -> p).toMap
     private val clauses=page.route match {
       case ClauseRoute.Clauses(clauses) => clauses
       case ClauseRoute.Statements => Nil
@@ -102,8 +112,10 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
       val installed=pin(view)
       val address=Address(ValueCorpus.Publications,piece.body.sessionId,installed.version,Some(installed.id),Incarnation(7,true),piece.slot,piece.id)
       val proof=Authority(address,view,Some(installed),Some(installed),piece.tie,heads(piece.source).consent)
-      setup.authorityChange.get(piece.id).fold(proof)(_(proof))
+      setup.authorityChange.get(piece.key).fold(proof)(_(proof))
     }
+    private def key(ref: RankedRef): PieceKey = PieceKey(ref.source,ref.chunkId)
+    private def key(address: Address): PieceKey = PieceKey(address.session.toString,address.id)
     private def holds(head: Head,formula: ArchiveExpression): Boolean =
       formula.evaluate(_ => mismatch(),ArchiveRows.holds(_,head.row))
     private def charge(item: String,bytes: Long): Unit = {
@@ -148,7 +160,7 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
       setup.refuseRank.get(ranks).foreach(throw _)
       val allowed=ids.map(_.toSet)
       val admitted=setup.pieces.filter(p => heads.get(p.source).exists(_.consent) && allowed.forall(_(p.source)))
-      def tie(p: Piece) = (request.sourceOrder.key(p.source),p.tie.getOrElse(Int.MaxValue),p.id)
+      def tie(p: Piece) = (request.sourceOrder.key(p.source),p.tie.isEmpty,p.tie,p.id)
       val embeddings=admitted.flatMap(p => p.distances.get(vector).map(p -> _)).sortBy((piece,distance) => (distance,tie(piece)))
       val nearest=embeddings.take(setup.legLimit)
       request.scan.requireComplete(embeddings.size,nearest.size,setup.legLimit)
@@ -162,17 +174,17 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
         }
         request.policy.hybrid(lex,matches,setup.legLimit,vectorCoversWordReach=nearest.size==byWord.size).map(p => byWord(p.ordinal))
       }
-      val candidates=LexicalRule.applyExcluded((nearest.map(_._1)++words).distinctBy(_.id),request.excluded)(_.doc)
-      val vectors=candidates.filter(_.distances.contains(vector)).sortBy(p => (p.distances(vector),tie(p))).zipWithIndex.map((p,n) => p.id -> (n+1)).toMap
-      val lexical=candidates.filter(p => credit(p)>0L).sortBy(p => (-credit(p),tie(p))).zipWithIndex.map((p,n) => p.id -> (n+1)).toMap
-      def reciprocal(ranks: Map[String,Int],p: Piece): Double = ranks.get(p.id).fold(0d)(CandidatePolicy.reciprocal)
+      val candidates=LexicalRule.applyExcluded((nearest.map(_._1)++words).distinctBy(_.key),request.excluded)(_.doc)
+      val vectors=candidates.filter(_.distances.contains(vector)).sortBy(p => (p.distances(vector),tie(p))).zipWithIndex.map((p,n) => p.key -> (n+1)).toMap
+      val lexical=candidates.filter(p => credit(p)>0L).sortBy(p => (-credit(p),tie(p))).zipWithIndex.map((p,n) => p.key -> (n+1)).toMap
+      def reciprocal(ranks: Map[PieceKey,Int],p: Piece): Double = ranks.get(p.key).fold(0d)(CandidatePolicy.reciprocal)
       def score(p: Piece): Double = if(hybrid) reciprocal(vectors,p)+reciprocal(lexical,p) else 1d-p.distances(vector)
       val groups=candidates.groupBy(_.source).valuesIterator.map { own =>
-        own.map(p => p -> score(p)).sortBy((p,score) => (-score,tie(p))).take(request.perSource)
+        own.map(p => p -> score(p)).sortBy((p,score) => (if(hybrid) -score else p.distances(vector),tie(p))).take(request.perSource)
       }.toList.sortBy(best => (-best.head._2,tie(best.head._1)))
       val refs=groups.flatMap(_.zipWithIndex.map { case ((piece,score),i) =>
         val current=pin(published(piece))
-        RankedRef(piece.source,current.version,Some(current.id),piece.slot,piece.id,lexical.contains(piece.id),credit(piece),
+        RankedRef(piece.source,current.version,Some(current.id),piece.slot,piece.id,lexical.contains(piece.key),credit(piece),
           piece.distances.get(vector),score,i+1)
       })
       trace+=Cut(refs,groups.size.toLong,nearest.size.toLong)
@@ -211,9 +223,9 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
       guard()
       trace+=Finish(facts)
       val flags=facts.words.filter(w => holds(heads.getOrElse(w.source,mismatch()),clauses(w.index).filter)).groupBy(_.source)
-      val indexed=facts.candidates.map(c => (c.index,c.ref.chunkId) -> c.ref).toMap
+      val indexed=facts.candidates.map(c => (c.index,key(c.ref)) -> c.ref).toMap
       val ranked=facts.candidates.map { c =>
-        val piece=pieces.getOrElse(c.ref.chunkId,mismatch())
+        val piece=pieces.getOrElse(key(c.ref),mismatch())
         ArchiveClausePiece(c.index,UUID.fromString(c.ref.source),piece.body.id,piece.tie,
           ManifestArchiveRules.pieceScore(c.ref.score,piece.body.sessionId,piece.body.id),c.ref.matched)
       }
@@ -235,7 +247,7 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
       val places=selected.map { result =>
         val pins=result.pieces.take(ArchiveSearchPolicy.maximumMatches).map { place =>
           val index=place.clause -> place.id
-          val ref=indexed.getOrElse((index._1,index._2.toString),mismatch())
+          val ref=indexed.getOrElse((place.clause,PieceKey(result.id.toString,place.id.toString)),mismatch())
           val address=Address(ValueCorpus.Publications,result.id,ref.version,ref.publication,Incarnation(7,true),ref.ordinal,ref.chunkId)
           index -> bind(address)
         }.toMap
@@ -252,7 +264,7 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
       guard()
       trace+=Bind(address)
       val proof=address.corpus match {
-        case ValueCorpus.Publications => authority(pieces.getOrElse(address.id,mismatch()))
+        case ValueCorpus.Publications => authority(pieces.getOrElse(key(address),mismatch()))
         case ValueCorpus.Heads =>
           val head=heads.getOrElse(address.session.toString,mismatch())
           if(!head.metadata.isDefinedAt(address.slot)) mismatch()
@@ -265,13 +277,13 @@ private[chronicle] final class ManifestArchiveClausesDummy(setup: ManifestArchiv
     def piece(ref: Bound): PieceRead = {
       guard()
       trace+=Probe(ref)
-      val piece=pieces.getOrElse(ref.address.id,mismatch())
+      val piece=pieces.getOrElse(key(ref.address),mismatch())
       if(ref!=ManifestArchiveRules.bind(ref.address,authority(piece))) mismatch()
-      if(setup.retired(piece.id)) PieceRead.Retired(ref)
+      if(setup.retired(piece.key)) PieceRead.Retired(ref)
       else {
-        charge(s"view:${piece.id}",viewBytes(ref.view)); trace+=View(ref)
-        val value=setup.wrongBody.getOrElse(piece.id,piece.body)
-        charge(s"piece:${piece.id}",bodyBytes(value)); trace+=Body(ref)
+        charge(s"view:${piece.key.label}",viewBytes(ref.view)); trace+=View(ref)
+        val value=setup.wrongBody.getOrElse(piece.key,piece.body)
+        charge(s"piece:${piece.key.label}",bodyBytes(value)); trace+=Body(ref)
         PieceRead.Available(value)
       }
     }

@@ -8,14 +8,23 @@ private[chronicle] object ManifestArchiveClauses {
   final class Prepared private[ManifestArchiveClauses](val reader: String,val page: Page)
 
   /** The caller dispatches Statements to the shared list plan and embeds page.embeddings once. */
-  def preflight(reader: String,query: ArchiveQuery): Prepared =
-    new Prepared(reader,ManifestArchiveRules.page(Surface.Cards,reader,query))
+  def preflight(reader: String,query: ArchiveQuery): Prepared = {
+    val page=ManifestArchiveRules.page(Surface.Cards,reader,query)
+    // Column seek and ranked timestamps accept the same numeric spelling. Validate the former
+    // with the existing numeric decoder, without replacing the original column position.
+    if(ArchiveRows.numeric(query.sort)) page.cursor.filter(p => p.relevanceScore.isEmpty && p.last.nonEmpty).foreach { position =>
+      val ranking=ManifestArchiveRules.listRanking
+      val numeric=ArchivePaging.relevanceCursor(query,reader,ranking,"0",position.last,position.id)
+      ArchivePaging.decode(query.copy(cursor=Some(numeric)),reader,true,ranking)
+    }
+    new Prepared(reader,page)
+  }
 
   def execute(joined: Joined,prepared: Prepared,vectors: List[ArchiveVector],caller: ReadBudget): ArchiveSearchResult = {
     val page=prepared.page
     Check(page.route!=ClauseRoute.Statements,"internal","archive clause execution requires a clause plan")
     val calls=ManifestArchiveRules.calls(page)
-    cards(joined,prepared.reader,page,caller) { state =>
+    cards(joined,prepared,caller) { state =>
       val windows=state.windows.getOrElse(throw DomainError("projection","missing archive ranking capability"))
       val (form,dimensions)=windows.standing
       // Convert all distinct inputs before any cut, even inputs whose restriction will be empty.
@@ -42,9 +51,8 @@ private[chronicle] object ManifestArchiveClauses {
 
   /** Shared by both cards routes: one admission for fields and hydration, one result check before
     * the joined adapter's fresh epoch fence. The adapter owns the remaining/statement deadlines. */
-  def cards(joined: Joined,reader: String,page: Page,caller: ReadBudget)(select: Snapshot => Selection): ArchiveSearchResult = {
-    Check(page.surface==Surface.Cards,"internal","archive cards delivery requires a cards plan")
-    try joined.joined(reader,page,ArchiveSearchPolicy.budget(caller)) { state =>
+  def cards(joined: Joined,prepared: Prepared,caller: ReadBudget)(select: Snapshot => Selection): ArchiveSearchResult = {
+    try joined.joined(prepared.reader,prepared.page,ArchiveSearchPolicy.budget(caller)) { state =>
       val selected=select(state)
       val rows=selected.page.rows.map { row =>
         val places=selected.places.getOrElse(row.head.id,Nil)

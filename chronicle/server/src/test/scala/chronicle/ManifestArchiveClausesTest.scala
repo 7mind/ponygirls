@@ -102,6 +102,49 @@ final class ManifestArchiveClausesTest extends munit.FunSuite {
     assertEquals(store.events,Nil)
   }
 
+  test("an oversized numeric column seek on fallback cards asks for no embedding") {
+    val store=new ManifestArchiveClausesDummy(Setup(Vector.empty,Vector.empty))
+    for (sort <- List(ArchiveSort.LastTimestamp,ArchiveSort.MessageCount)) {
+      val query=q("mode:semantic copper",limit=1).copy(sort=sort,preferRelevance=false)
+      def at(key: String): ArchiveQuery = query.copy(cursor=Some(ArchivePaging.cursor(query,reader,Some(key),uuid(1),3)))
+      val valid=ManifestArchiveClauses.preflight(reader,at("12")).page
+      assertEquals((valid.route,valid.embeddings,valid.cursor.flatMap(_.last)),(ClauseRoute.Statements,List("copper"),Some("12")))
+      refusal("invalid") {
+        ManifestArchiveClauses.preflight(reader,at("9"*20)).page.embeddings.foreach(store.embed)
+      }
+      assertEquals(store.events,Nil)
+    }
+  }
+
+  test("reusable cards delivery cannot seek using another reader's cursor") {
+    val query=q("mode:lexical copper")
+    val token=ArchivePaging.relevanceCursor(query,reader,ManifestArchiveRules.listRanking,floor,None,uuid(1))
+    val next=query.copy(cursor=Some(token))
+    val prepared=ManifestArchiveClauses.preflight(reader,next)
+    val store=new ManifestArchiveClausesDummy(Setup(Vector.empty,Vector.empty))
+    val selected=Selection(ArchiveResult(Nil,0,None,ArchiveTextScope.ExactLexical,None,true),Map.empty)
+    assert(compileErrors("ManifestArchiveClauses.cards(store, \"bob\", prepared.page, ReadBudget.unrestricted)(_ => selected)").nonEmpty)
+    refusal("invalid")(ManifestArchiveClauses.preflight("bob",next))
+    assertEquals(store.events,Nil)
+    assertEquals(ManifestArchiveClauses.cards(store,prepared,ReadBudget.unrestricted)(_ => selected).page,selected.page)
+    assertEquals(store.events.collect { case Enter(who,p) => (who,p.cursor.map(_.id)) },List((reader,Some(uuid(1)))))
+  }
+
+  test("a nested joined callback cannot run and the outer refusal releases the guard") {
+    val p=ManifestArchiveClauses.preflight(reader,q("copper")).page
+    val store=new ManifestArchiveClausesDummy(Setup(Vector.empty,Vector.empty))
+    var nestedRan=false
+    refusal("internal") {
+      store.joined(reader,p,ReadBudget.unrestricted) { _ =>
+        store.joined("bob",p,ReadBudget.unrestricted) { _ => nestedRan=true }
+      }
+    }
+    assert(!nestedRan)
+    assertEquals(phases(store),List("join","time","standing","exit"))
+    assertEquals(store.joined(reader,p,ReadBudget.unrestricted)(_ => 1),1)
+    assertEquals(store.joined(reader,p,ReadBudget.unrestricted)(_ => 2),2)
+  }
+
   test("fallback is a prepared Statements handoff, including expansion and joined-text overflow") {
     val wide="(amber OR brass OR copper OR tin OR iron) AND (zinc OR bronze OR nickel OR gold)"
     val a=s"${"a"*512} ${"b"*511}"; val b=s"${"c"*512} ${"d"*511}"
@@ -297,7 +340,7 @@ final class ManifestArchiveClausesTest extends munit.FunSuite {
     assertEquals(facts.candidates.groupMap(_.index)(_.ref.chunkId).view.mapValues(_.toSet).toMap,
       Map(0 -> Set(repeated.id,meaning.id,independent.id),1 -> Set(repeated.id,meaning.id,independent.id)))
     assertEquals(bodies(store).map(b => (b.address.slot,b.tieOrdinal)),List((5,None),(6,Some(6))))
-    assertEquals(admitted(store).map(_._1),List(s"row:${a.id}",s"view:${repeated.id}",s"piece:${repeated.id}",s"view:${meaning.id}",s"piece:${meaning.id}"))
+    assertEquals(admitted(store).map(_._1),List(s"row:${a.id}",s"view:${a.id}:${repeated.id}",s"piece:${a.id}:${repeated.id}",s"view:${a.id}:${meaning.id}",s"piece:${a.id}:${meaning.id}"))
     val seek=new ManifestArchiveClausesDummy(setup)
     val next=run(seek,query.copy(cursor=result.page.nextCursor),embed=select)
     assertEquals((ids(next),next.page.total,refIds(seek)),(List(uuid(2)),3L,List(independent.id)))
@@ -395,13 +438,39 @@ final class ManifestArchiveClausesTest extends munit.FunSuite {
     assertEquals(refIds(seek),List(a.id,b.id))
   }
 
+  test("two installations sharing a chunk ID keep both sessions and their serving evidence") {
+    val a=piece(1,11,"agate",0.1,summary="first publication")
+    val b=piece(2,11,"copper",0.2,summary="second publication")
+    val store=new ManifestArchiveClausesDummy(Setup(Vector(head(1),head(2)),Vector(a,b)))
+    val result=run(store,q("mode:semantic copper"))
+    assertEquals((ids(result),result.page.total),(List(uuid(1),uuid(2)),2L))
+    assertEquals(result.evidence,List(
+      ArchiveSearchEvidence(uuid(1),List(ArchiveSourceMatch(serving(1),Span("m11",10,15),ArchiveMatchKind.Semantic,"copper",Some("first publication")))),
+      ArchiveSearchEvidence(uuid(2),List(ArchiveSourceMatch(serving(2),Span("m11",10,16),ArchiveMatchKind.Semantic,"copper",Some("second publication"))))))
+    assertEquals(bodies(store).map(b => (b.address.session,b.address.id,b.view)),
+      List((uuid(1),a.id,serving(1)),(uuid(2),b.id,serving(2))))
+    val hybrid=new ManifestArchiveClausesDummy(Setup(Vector(head(1),head(2)),Vector(a,b)))
+    val word=run(hybrid,q("copper"))
+    assertEquals((ids(word),word.page.total),(List(uuid(2),uuid(1)),2L))
+    assertEquals(word.evidence.map(_.matches.head.kind),List(ArchiveMatchKind.Literal,ArchiveMatchKind.Semantic))
+  }
+
+  test("semantic witness cuts use actual distance even when the candidate scores round together") {
+    val store=new ManifestArchiveClausesDummy(Setup(Vector(head(1)),Vector(
+      piece(1,11,"farther",2e-18,slot=0),piece(1,12,"middle",1e-18,slot=1),piece(1,13,"nearest",0d,slot=2))))
+    run(store,q("mode:semantic copper"))
+    assertEquals(store.events.collect { case Cut(refs,_,_) => refs.map(r => (r.ordinal,r.distance,r.score)) },
+      List(List((2,Some(0d),1d),(1,Some(1e-18),1d))))
+  }
+
   test("tied piece scores use an independent historical ordinal rather than a logical slot") {
     val unknown=piece(1,11,"gate",slot=0).copy(tie=None)
-    val known=piece(1,12,"door",slot=1).copy(tie=Some(9))
+    val known=piece(1,12,"door",slot=1).copy(tie=Some(Int.MaxValue))
     val store=new ManifestArchiveClausesDummy(Setup(Vector(head(1)),Vector(unknown,known)))
     val result=run(store,q("mode:semantic copper"))
+    assertEquals(store.events.collect { case Cut(refs,_,_) => refs.map(_.ordinal) },List(List(1,0)))
     assertEquals(result.evidence.head.matches.map(_.span.messageId),List("m12","m11"))
-    assertEquals(bodies(store).map(b => (b.address.slot,b.tieOrdinal)),List((1,Some(9)),(0,None)))
+    assertEquals(bodies(store).map(b => (b.address.slot,b.tieOrdinal)),List((1,Some(Int.MaxValue)),(0,None)))
   }
 
   test("two semantic spans fill the places before the next body; a summary-only word shows the single whole span") {
@@ -423,18 +492,18 @@ final class ManifestArchiveClausesTest extends munit.FunSuite {
     val query=q("mode:semantic copper")
     val changes=List[Authority => Authority](p => p.copy(address=p.address.copy(slot=7)),p => p.copy(receipt=None),
       p => p.copy(address=p.address.copy(incarnation=Incarnation(8,true))))
-    for (fixture <- changes.map(change => setup.copy(authorityChange=Map(a.id -> change))) :+
+    for (fixture <- changes.map(change => setup.copy(authorityChange=Map(a.key -> change))) :+
       setup.copy(changeRow=r => r.copy(matchedView=Some(r.head.view)))) {
       val store=new ManifestArchiveClausesDummy(fixture)
       refusal("projection")(run(store,query))
       assert(!store.events.exists(_.isInstanceOf[Probe]))
       assertEquals(store.events.last,Exit)
     }
-    val retired=new ManifestArchiveClausesDummy(setup.copy(retired=Set(a.id)))
+    val retired=new ManifestArchiveClausesDummy(setup.copy(retired=Set(a.key)))
     refusal("indexed-view-retired")(run(retired,query))
     assertEquals(retired.events.collect { case Probe(ref) => ref.view },List(serving(1)))
     assertEquals(refIds(retired),Nil)
-    val body=new ManifestArchiveClausesDummy(setup.copy(wrongBody=Map(a.id -> a.body.copy(id=uuid(12)))))
+    val body=new ManifestArchiveClausesDummy(setup.copy(wrongBody=Map(a.key -> a.body.copy(id=uuid(12)))))
     refusal("projection")(run(body,query))
     assertEquals((refIds(body),body.events.last),(List(a.id),Exit))
   }
@@ -459,12 +528,12 @@ final class ManifestArchiveClausesTest extends munit.FunSuite {
     val store=fixture(exact)
     assertEquals(ids(run(store,query,caller(capped,seen))),List(uuid(1)))
     val charged=List(rowBytes(h.row),viewBytes(serving(1)),bodyBytes(exact))
-    assertEquals(admitted(store),List(s"row:${h.id}",s"view:${raw.id}",s"piece:${raw.id}").zip(charged))
+    assertEquals(admitted(store),List(s"row:${h.id}",s"view:${h.id}:${raw.id}",s"piece:${h.id}:${raw.id}").zip(charged))
     assertEquals((seen.toList,seen.sum),(charged,capped))
     for ((body,budget) <- List(exact -> caller(capped-1,scala.collection.mutable.ListBuffer.empty),oneMore -> ReadBudget.unrestricted)) {
       val denied=fixture(body)
       refusal("read-budget")(run(denied,query,budget))
-      assertEquals(denied.events.takeRight(2),List(Charge(s"piece:${raw.id}",bodyBytes(body),false),Exit))
+      assertEquals(denied.events.takeRight(2),List(Charge(s"piece:${h.id}:${raw.id}",bodyBytes(body),false),Exit))
       assertEquals((refIds(denied),admitted(denied).map(_._2)),(Nil,charged.take(2)))
     }
   }
