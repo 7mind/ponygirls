@@ -79,6 +79,7 @@ private[mongodb] object SearchNative {
   final class Writing private[SearchNative] (unit: WriteUnit, guard: Guard, scope: SearchUnitsViews.Scope) extends Reading(unit, guard) {
     override def in(name: String): CollectionWriting = new CollectionWriting(guard(unit.in(name)), guard)
     def wrote: Boolean = guard(unit.wrote)
+    private[mongodb] def journalMutation[A](work: => A): A = guard(scope.mutate(work))
     def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = guard(unit.attempt(step)(refusal))
     // Outside a named attempt the runtime rejects the charge without dooming the unit. Do not let the earlier
     // switches commit when a caller catches that refusal.
