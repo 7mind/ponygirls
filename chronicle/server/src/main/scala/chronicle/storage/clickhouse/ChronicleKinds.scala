@@ -183,7 +183,7 @@ object ChronicleKinds {
     "s1 declaration digest", "one retained attempt of an intent", "A6")
   val Part: Kind = kind("part", List(Id("upload"), Number("ordinal", 10)), "digest, segment frontiers and raw cuts",
     "a1 stages of private messages, raw, records and fragments", "ch_upload_parts", "A6")
-  val UploadPurge: Kind = kind("uploadpurge", List(Id("source"), Id("upload")), "none", "", "private upload cleanup by source", "A6")
+  val UploadPurge: Kind = kind("uploadpurge", List(Text("owner"), Text("source digest"), Id("upload")), "none", "", "private upload cleanup by canonical source identity", "A6")
 
   // Jobs, checkpoints and the annotation ledger.
   /** A job as the store keeps it, with its retry epoch (the budget epoch of its annotation ledger) and whether it has

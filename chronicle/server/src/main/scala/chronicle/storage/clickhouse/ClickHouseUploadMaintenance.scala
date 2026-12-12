@@ -21,18 +21,22 @@ private[clickhouse] object ClickHouseUploadMaintenance {
       parts.filter(_.segment.nonEmpty).foreach(p => view.put(partRow(p.released)))
       view.put(attemptRow(a.copy(frontier = a.frontier.copy(pending = Set.empty), cleaned = true)))
     }
-    if (!a.cleaned) view.delete(UploadPurge.name, UploadPurge.key(a.source, a.id))
+    if (!a.cleaned) dropPurgeCursor(view, a)
   }
 
-  /** A source-keyed cursor survives erasure of any revision. No live or committed upload should own private work
-    * on a tombstoned source: the former was ended by mark, and the latter transferred its stages at the switch. */
-  def eraseSource(view: WriteView, owner: String, source: UUID): Boolean =
-    view.range(UploadPurge.page(source)(None, 1)).headOption.exists { cursor =>
-      val attempt = required(view, Stored.id(UploadPurge, Stored.parts(UploadPurge, cursor.key)(1)))
-      if (attempt.owner != owner || attempt.source != source || attempt.cleaned) Stored.broken(UploadPurge)
+  /** The purge marker keeps the identity used before a committed source id existed. No open or committed upload
+    * owns private work here: mark ended the former, and the latter transferred its stages at the switch. */
+  def eraseSource(view: WriteView, owner: String, source: UUID): Boolean = {
+    val marker = view.get(PurgeQ.name, PurgeQ.key(source)).getOrElse(Stored.broken(PurgeQ))
+    val key = marker.columns.s1
+    if (marker.body != owner || key.isEmpty) Stored.broken(PurgeQ)
+    view.range(UploadPurge.page(owner, key)(None, 1)).headOption.exists { cursor =>
+      val attempt = required(view, Stored.id(UploadPurge, Stored.parts(UploadPurge, cursor.key)(2)))
+      if (attempt.owner != owner || attempt.key != key || attempt.cleaned) Stored.broken(UploadPurge)
       settled(view, attempt, forget = false)
       true
     }
+  }
 
   def abortForPurge(view: WriteView, owner: String, key: String, source: UUID): Unit = active(view, owner, key).foreach { pointer =>
     val attempt = required(view, pointer.id)

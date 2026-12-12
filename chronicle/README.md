@@ -1434,31 +1434,36 @@ and renewed lease. The block is fenced by its predecessor snapshot and by the se
 refused at that lease check leaves the attempt unchanged. Lost replies are resolved by replay of the ordinal and digest,
 or of the commit receipt, not by resending or replacing staged rows inside the adapter. Promotion transfers the existing
 stage names to contiguous segments and raw offsets in the block of the revision, head, jobs and receipt. No partial content
-is visible to readers. Purge aborts in the owner unit and leaves source-keyed cleanup work independent of revision erasure.
-Purge cleanup and upload sweep detach private names without touching names held by another attempt or a committed prefix;
-physical collection respects retained control versions and the stage floor. Cleaned noncommitted attempts and their part
-receipts are forgotten after retention, along with each such attempt's intent binding; a surviving attempt keeps its binding.
+is visible to readers. Purge aborts in the owner unit and records the canonical source key for cleanup, including private
+attempts that predate the first revision's source id. This lookup survives revision erasure. Purge cleanup and upload sweep
+detach private names without touching names held by another attempt or a committed prefix; physical collection respects
+retained control versions and the stage floor. A terminal attempt keeps no resumable SHA state, which includes literal
+raw bytes. Cleaned noncommitted attempts and their part receipts are forgotten after retention, along with each such
+attempt's intent binding; a surviving attempt keeps its binding.
 
 Part uploads do not use the whole-ingest raw ceiling. A part can stage at most 67,108,864 encoded bytes across 32,768 rows;
 JSON escaping, structured data and framing count. It can ask about 4,096 distinct parent or message keys and leave up to
 4,096 unresolved parents. An attempt can name at most 128 parts and 4,096 raw offset rows, including bucket duplication.
 These are additional store bounds on units, not declaration limits. Excess is `UnitTooLarge`: `upload-part-stages`,
 `upload-lookup`, `upload-parents`, `upload-parts` or `upload-offsets`, before staging. The part also checks individual
-staged rows, answerable receipt/frontier rows and its naming block (`staged-row`, `upload-part-row`, `upload-part-block`).
+staged rows, answerable ordinal rows and its naming block (`staged-row`, `upload-part-row`, `upload-part-block`).
+A wide declaration stays in one atomic attempt row. If a bounded point lookup cannot answer that row, the adapter
+reads its typed columns and bounded byte slices at the same snapshot. A 24 KiB answer engine could admit, replay,
+and clean a declaration with seven 4,096-byte display fields; the independently bounded revision still refused promotion.
 The promotion's revision, answer and versions can refuse `upload-revision-row`, `upload-promotion-answer` or
 `upload-promotion` respectively. The engine is the final authority on its 1,048,448-version and 268,402,943-byte measured
 block, 60 s unit, 20 s server / 25 s client statement and 64 MiB answer limits. An oversized promotion or sweep sends no
 block (`unit-too-large`), leaving the old head and private names; a read or unit that exceeds its deadline fails whole.
 
 On an owned server, the exact encoded byte boundary was a 67,096,572-byte raw record: 65 staged rows in six inserts,
-67,108,864 staged bytes, five control versions (4,472 encoded bytes), 2,709 ms end to end. The row boundary staged 32,768
-rows in 1,456 ms (7,623,782 encoded bytes); one byte or one row more was refused before staging. A 4,096-key query fixture
-resolved 2,048 parents in 12 lookups (8,464 rows and 1,397,944 bytes scanned, 161,792 answer bytes; 632 ms for the part).
-Promotion of eight parts totalling 268,435,456 raw bytes took 411 ms: 4,096 offset versions for 256 raw payload rows
+67,108,864 staged bytes, five control versions (4,472 encoded bytes), 2,568 ms end to end. The row boundary staged 32,768
+rows in 791 ms (7,623,782 encoded bytes); one byte or one row more was refused before staging. A 4,096-key query fixture
+resolved 2,048 parents in 12 lookups (8,464 rows and 1,397,974 bytes scanned, 161,792 answer bytes; 1,230 ms for the part).
+Promotion of eight parts totalling 268,435,456 raw bytes took 544 ms: 4,096 offset versions for 256 raw payload rows
 (16 references each), eight segment names, eight part receipts released, nine job/queue versions, and nine other
-versions including the header (4,130 total, 2,040,811 encoded bytes). Only the head's metadata fragments were newly staged.
+versions including the header (4,130 total, 2,040,761 encoded bytes). Only the head's metadata fragments were newly staged.
 Sweeping one expired attempt at the 128-part bound detached 256 private stages in one block of 133 versions
-(70,362 encoded bytes), in 126 ms; it did not perform physical deletion. With scaled blocks, a representative part,
+(70,312 encoded bytes), in 232 ms; it did not perform physical deletion. With scaled blocks, a representative part,
 first promotion and sweep fit at five, 19 and four versions respectively, and each refused on an engine with one fewer.
 
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,

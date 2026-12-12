@@ -19,7 +19,8 @@ private[clickhouse] object PurgedSources {
         view.delete(Src.name, key)
         view.delete(SrcBy.name, SrcBy.key(owner, id))
         view.put(Row(Tombstone.name, Tombstone.key(id), owner, Columns.empty))
-        view.put(Row(PurgeQ.name, PurgeQ.key(id), owner, Columns.empty))
+        // Private attempts can predate the committed source id. Keep their lookup key past erasure of the head.
+        view.put(Row(PurgeQ.name, PurgeQ.key(id), owner, Columns.empty.copy(s1 = source.key)))
         Epochs.secure(view, security, 1)
         true
       }

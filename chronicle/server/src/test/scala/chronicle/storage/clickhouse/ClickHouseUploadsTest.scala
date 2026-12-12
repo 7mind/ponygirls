@@ -419,4 +419,71 @@ final class ClickHouseUploadsTest extends munit.FunSuite with ClickHouseContentF
     assertEquals((control(fixture), uploads.status(owner, unresolved).receivedParts), (before, 2))
     assertEquals(attempt(storage, unresolved).frontier.pending.size, 2 * count)
   }}
+
+  test("terminal attempt history cannot retain a short raw record after commit and purge or abort and sweep") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val uploads = storage.uploadStore(policy)
+    val data = Data(List("{\"private\":\"note\"}"), Nil)
+    val literalTail = Content.hex(data.raw.getBytes(UTF_8))
+    def containsTail(id: UUID): Boolean = storage.reading(_.get(ChronicleKinds.Upload.name, ChronicleKinds.Upload.key(id)).get.body.contains(literalTail))
+    def open(): UUID = uploads.open(owner, declaration(identity(), 0, data, None)).uploadId
+    val committed = open()
+    append(uploads, committed, 0, data)
+    assert(containsTail(committed), "the open attempt needs that tail to resume its digest")
+    val receipt = uploads.commit(owner, committed)
+    val afterCommit = containsTail(committed)
+    assert(storage.mutations.mutate(owner)(_.purge(receipt.sessionId)))
+    storage.maintenance.deletePurged.unsafeRunSync()
+    val afterPurge = containsTail(committed)
+    assertEquals(uploads.commit(owner, committed), receipt)
+    val stopped = open()
+    append(uploads, stopped, 0, data)
+    val aborted = uploads.abort(owner, stopped)
+    val afterAbort = containsTail(stopped)
+    storage.maintenance.sweepUploads.unsafeRunSync()
+    assertEquals(uploads.status(owner, stopped), aborted)
+    assertEquals(List(afterCommit, afterPurge, afterAbort, containsTail(stopped)), List(false, false, false, false))
+  }}
+
+  test("a wide valid declaration can be replayed and cleaned on the same narrow-answer engine that accepted it") { ClickHouseFixture { fixture =>
+    val wide = started(fixture)
+    val (engine, limits) = fixture.configured(base => base.copy(maxAnswerBytes = 24 * 1024))
+    val storage = fixture.storage(engine, config, limits)
+    val uploads = storage.uploadStore(policy)
+    val request = declaration(identity(), 0, question, None)
+    val text = "x" * 4096
+    val open = request.copy(metadata = request.metadata.copy(title = text, producer = text, project = Some(text), gitRemote = Some(text),
+      gitBranch = Some(text), gitCommit = Some(text), model = Some(text)))
+    val first = uploads.open(owner, open).uploadId
+    assertEquals(uploads.status(owner, first).phase, UploadPhase.Open)
+    assertEquals(uploads.open(owner, open).uploadId, first)
+    assertEquals(append(uploads, first, 0, question).receivedParts, 1)
+    assertEquals(failure(uploads.commit(owner, first)), (Some(StorageFailureClass.UnitTooLarge), Some("upload-revision-row")))
+    assertEquals(uploads.status(owner, first).receivedParts, 1)
+    store(wide).advance(policy.ttl)
+    val successor = uploads.open(owner, open.copy(requestId = UUID.randomUUID())).uploadId
+    assertEquals(uploads.status(owner, first).phase, UploadPhase.Expired)
+    val aborted = uploads.abort(owner, successor)
+    storage.maintenance.sweepUploads.unsafeRunSync()
+    assertEquals(uploads.status(owner, successor), aborted)
+    store(wide).advance(Uploads.retention + 1.minute)
+    storage.maintenance.sweepUploads.unsafeRunSync()
+    assertEquals(List(first, successor).map(id => code(uploads.status(owner, id))._1), List("not-found", "not-found"))
+  }}
+
+  test("purge alone detaches private stages of ended attempts opened before the source had a revision") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val uploads = storage.uploadStore(policy)
+    val of = identity()
+    val id = uploads.open(owner, declaration(of, 0, question, None)).uploadId
+    append(uploads, id, 0, question)
+    val aborted = uploads.abort(owner, id)
+    assert(partNames(storage, id).nonEmpty)
+    val first = storage.ingest(owner, request(of, 0, question))
+    assertNotEquals(first.sessionId, attempt(storage, id).source)
+    assert(storage.mutations.mutate(owner)(_.purge(first.sessionId)))
+    storage.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(partNames(storage, id), Set.empty[String])
+    assertEquals(uploads.status(owner, id), aborted)
+  }}
 }

@@ -115,7 +115,7 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
               Uploads.withinOwnerBound(liveCount(view, owner), policy)
               val initial = UploadFrontier(0, 0, 0L, base.fold(0)(_.messages), base.fold(0L)(_.files.head.bytes), base.fold(0)(_.records),
                 base.fold(0L)(_.messageBytes), base.fold(0L)(_.fragments), base.fold(0)(_.segments), 0L,
-                base.flatMap(_.rawState).getOrElse(Content.hex(ResumableSha256().state)), base.fold(Content.hex(MessageChain.initial))(_.chain), -1, None,
+                Some(base.flatMap(_.rawState).getOrElse(Content.hex(ResumableSha256().state))), base.fold(Content.hex(MessageChain.initial))(_.chain), -1, None,
                 base.flatMap(_.messageTime), Set.empty)
               val a = StoredUpload(UUID.randomUUID(), owner, key, id, base.fold(UUID.randomUUID())(_.epoch), binding.fold(1)(b => Math.incrementExact(b.serial)),
                 open, UploadPhase.Open, initial, lease(view), None, cleaned = false, None, None, view.stamp)
@@ -155,7 +155,7 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
           val advanced = UploadFrontier(a.parts + 1, a.messages + received.messages.size, a.rawBytes + received.rawBytes,
             a.messageEnd + received.messages.size, a.rawEnd + received.rawBytes, f.recordEnd + received.records, f.messageBytes + layout.messageBytes,
             f.fragments + layout.fragmentBound, f.segments + layout.segment.size, f.indexRows + layout.indexRows,
-            Content.hex(rawState.state), Content.hex(MessageChain.extend(a.chain, received.messages)), math.max(a.maxRecordIndex, received.maxRecordIndex.getOrElse(-1)),
+            Some(Content.hex(rawState.state)), Content.hex(MessageChain.extend(a.chain, received.messages)), math.max(a.maxRecordIndex, received.maxRecordIndex.getOrElse(-1)),
             Some(sent.sha256), (f.messageTime.map(Instant.parse).toList ++ received.messageTime).maxOption.map(_.toString), pending)
           val updated = a.copy(frontier = advanced, lease = lease(view))
           val prepared = StoredUploadPart(id, sent.ordinal, sent.sha256, layout.segment, layout.raw.toVector.flatMap(_.plan.lengths))
@@ -248,8 +248,8 @@ private[clickhouse] object ClickHouseUploads {
   private def preflight(view: WriteView, limits: StorageLimits, a: StoredUpload, p: StoredUploadPart): Unit = {
     val attempt = ClickHouseUploadRows.attemptRow(a)
     val part = ClickHouseUploadRows.partRow(p)
-    if (Measure.of(attempt) > limits.rowBytes || Measure.of(part) > ClickHouseUploadRows.PartRowBytes || Measure.of(part) > limits.rowBytes)
-      oversized("upload-part-row", "the part's ordinal or frontier would no longer fit one bounded answer")
+    if (Measure.of(part) > ClickHouseUploadRows.PartRowBytes || Measure.of(part) > limits.rowBytes)
+      oversized("upload-part-row", "the part's ordinal row would no longer fit one bounded answer")
     val byOwner = Row(UploadBy.name, UploadBy.key(a.owner, a.id), "", ponygirls.clickhouse.Columns.empty)
     val bySource = Row(UploadSrc.name, UploadSrc.key(a.owner, a.key), a.id.toString, ponygirls.clickhouse.Columns.empty)
     val rows = List(attempt, part, byOwner, bySource)

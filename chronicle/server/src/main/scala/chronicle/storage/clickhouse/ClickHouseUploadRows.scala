@@ -1,14 +1,15 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{UploadAttempt, Uploads, Wire}
+import chronicle.{EpochWriter, UploadAttempt, Uploads, Wire}
 import chronicle.api.{IngestReceipt, UploadOpen, UploadPhase}
 import io.circe.Json
-import java.util.UUID
-import ponygirls.clickhouse.{Columns, ReadLimits, ReadView, Row, WriteView}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.{Base64, UUID}
+import ponygirls.clickhouse.{AnswerTooLarge, Columns, Parameter, ReadLimits, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
 
 /** An attempt's private frontier is independent of the public revision and of any other attempt at its source. */
 private[clickhouse] final case class UploadFrontier(parts: Int, messages: Int, rawBytes: Long, messageEnd: Int, rawEnd: Long, recordEnd: Int,
-  messageBytes: Long, fragments: Long, segments: Int, indexRows: Long, rawState: String, chain: String, maxRecordIndex: Int,
+  messageBytes: Long, fragments: Long, segments: Int, indexRows: Long, rawState: Option[String], chain: String, maxRecordIndex: Int,
   lastPart: Option[String], messageTime: Option[String], pending: Set[String])
 
 private[clickhouse] final case class StoredUpload(id: UUID, owner: String, key: String, source: UUID, epoch: UUID, serial: Int, declaration: UploadOpen,
@@ -21,7 +22,7 @@ private[clickhouse] final case class StoredUpload(id: UUID, owner: String, key: 
   def messageEnd: Int = frontier.messageEnd
   def rawEnd: Long = frontier.rawEnd
   def recordEnd: Long = frontier.recordEnd.toLong
-  def rawState: Array[Byte] = Content.unhex(frontier.rawState)
+  def rawState: Array[Byte] = Content.unhex(frontier.rawState.getOrElse(Stored.broken(ChronicleKinds.Upload)))
   def chain: Array[Byte] = Content.unhex(frontier.chain)
   def maxRecordIndex: Int = frontier.maxRecordIndex
   def lastPart: Option[String] = frontier.lastPart
@@ -58,7 +59,7 @@ private[clickhouse] object ClickHouseUploadRows {
 
   private def state(f: UploadFrontier): Json = Json.obj("parts" -> Json.fromInt(f.parts), "messages" -> Json.fromInt(f.messages), "rawBytes" -> Json.fromLong(f.rawBytes),
     "messageEnd" -> Json.fromInt(f.messageEnd), "rawEnd" -> Json.fromLong(f.rawEnd), "recordEnd" -> Json.fromInt(f.recordEnd), "messageBytes" -> Json.fromLong(f.messageBytes),
-    "fragments" -> Json.fromLong(f.fragments), "segments" -> Json.fromInt(f.segments), "indexRows" -> Json.fromLong(f.indexRows), "rawState" -> Json.fromString(f.rawState),
+    "fragments" -> Json.fromLong(f.fragments), "segments" -> Json.fromInt(f.segments), "indexRows" -> Json.fromLong(f.indexRows), "rawState" -> maybe(f.rawState),
     "chain" -> Json.fromString(f.chain), "maxRecordIndex" -> Json.fromInt(f.maxRecordIndex), "lastPart" -> maybe(f.lastPart), "messageTime" -> maybe(f.messageTime),
     "pending" -> Json.fromValues(f.pending.toVector.sorted.map(Json.fromString)))
 
@@ -77,7 +78,7 @@ private[clickhouse] object ClickHouseUploadRows {
     val pending = decoded(Upload, f.json(Upload, "pending").as[Vector[String]])
     val frontier = UploadFrontier(f.number(Upload, "parts"), f.number(Upload, "messages"), f.whole(Upload, "rawBytes"), f.number(Upload, "messageEnd"),
       f.whole(Upload, "rawEnd"), f.number(Upload, "recordEnd"), f.whole(Upload, "messageBytes"), f.whole(Upload, "fragments"), f.number(Upload, "segments"),
-      f.whole(Upload, "indexRows"), f.text(Upload, "rawState"), f.text(Upload, "chain"), f.number(Upload, "maxRecordIndex"), f.maybeText(Upload, "lastPart"),
+      f.whole(Upload, "indexRows"), f.maybeText(Upload, "rawState"), f.text(Upload, "chain"), f.number(Upload, "maxRecordIndex"), f.maybeText(Upload, "lastPart"),
       f.maybeText(Upload, "messageTime"), pending.toSet)
     val status = UploadPhase.parse(a.text(Upload, "phase")).getOrElse(broken(Upload))
     val declaration = decoded(Upload, UploadOpen.codecJson.decode(Wire.ctx, a.json(Upload, "declaration")))
@@ -85,13 +86,46 @@ private[clickhouse] object ClickHouseUploadRows {
     val value = StoredUpload(id(Upload, row.key), row.columns.s1, a.text(Upload, "key"), id(Upload, row.columns.s2), a.id(Upload, "epoch"), a.number(Upload, "serial"),
       declaration, status, frontier, a.whole(Upload, "lease"), a.maybeWhole(Upload, "terminal"), row.columns.n2 == 1L, receipt, a.maybeText(Upload, "failure"), stamp)
     if (row.columns.n1 != phase(status) || (row.columns.n2 != 0L && row.columns.n2 != 1L) || row.columns.t1 != micros(value.terminal.getOrElse(value.lease)) ||
-      value.terminal.isDefined == (status == UploadPhase.Open) || receipt.isDefined != (status == UploadPhase.Committed) || (status == UploadPhase.Open && value.cleaned) ||
+      value.terminal.isDefined == (status == UploadPhase.Open) || frontier.rawState.isDefined != (status == UploadPhase.Open) ||
+      receipt.isDefined != (status == UploadPhase.Committed) || (status == UploadPhase.Open && value.cleaned) ||
       (status == UploadPhase.Committed && !value.cleaned) || pending.size != frontier.pending.size || frontier.parts < 0 || frontier.lastPart.isDefined != (frontier.parts > 0) ||
       value.serial <= 0 || value.owner.isEmpty || value.key != Uploads.sourceKey(declaration.source)) broken(Upload)
     value
   }
 
-  def get(view: ReadView, upload: UUID): Option[StoredUpload] = view.get(Upload.name, Upload.key(upload)).map(attempt(_, view.stamp))
+  def get(view: ReadView, upload: UUID): Option[StoredUpload] = {
+    val key = Upload.key(upload)
+    val found = try view.getAll(Vector(Upload.name -> key), Nil).rows.head
+    catch { case _: AnswerTooLarge => Some(sliced(view, key)) }
+    found.map(attempt(_, view.stamp))
+  }
+
+  /** A bounded point read can decline a wide row without failing the unit. Read its columns and byte windows in
+    * the same snapshot instead, so the wire bound does not become a declaration limit. */
+  private def sliced(view: ReadView, key: String): Row = {
+    val tables = List(SnapshotTable("attempt_row", Upload.name, key))
+    val fields = List("wanted" -> Parameter.Text(key))
+    val where = "FROM attempt_row WHERE key = {wanted:String}"
+    val (size, columns) = view.select(SnapshotQuery(s"SELECT length(body) AS bytes, s1, s2, n1, n2, t1 $where", tables, fields)) { row =>
+      val length = row.whole("bytes")
+      if (length <= 0L || !length.isValidInt) broken(Upload)
+      length.toInt -> Columns.empty.copy(s1 = row.text("s1"), s2 = row.text("s2"), n1 = row.whole("n1"), n2 = row.whole("n2"), t1 = row.whole("t1"))
+    }.headOption.getOrElse(broken(Upload))
+    val bytes = new Array[Byte](size)
+    val framing = 512L
+    val batch = math.min(EpochWriter.segmentBytes.toLong, (view.maxAnswerBytes - framing) / 4L * 3L).toInt
+    var offset = 0
+    while (offset < size) {
+      val length = math.min(size - offset, batch)
+      val encoded = view.select(SnapshotQuery(s"SELECT base64Encode(substring(body, {start:UInt64}, {bytes:UInt64})) AS slice $where", tables,
+        fields ++ List("start" -> Parameter.Whole(offset.toLong + 1L), "bytes" -> Parameter.Whole(length.toLong))))(_.text("slice")).headOption.getOrElse(broken(Upload))
+      val slice = try Base64.getDecoder.decode(encoded) catch { case _: IllegalArgumentException => broken(Upload) }
+      if (slice.length != length) broken(Upload)
+      System.arraycopy(slice, 0, bytes, offset, length)
+      offset += length
+    }
+    Row(Upload.name, key, new String(bytes, UTF_8), columns)
+  }
   def required(view: ReadView, upload: UUID): StoredUpload = get(view, upload).getOrElse(broken(Upload))
 
   final case class Pointer(id: UUID, lease: Long) {
@@ -107,11 +141,13 @@ private[clickhouse] object ClickHouseUploadRows {
   }
   def end(view: WriteView, a: StoredUpload, as: UploadPhase, failure: Option[String], receipt: Option[IngestReceipt]): StoredUpload = {
     if (a.phase != UploadPhase.Open || as == UploadPhase.Open) broken(Upload)
-    val next = a.copy(phase = as, terminal = Some(view.stamp), failure = failure, receipt = receipt, cleaned = as == UploadPhase.Committed)
+    // The resumable state includes literal raw bytes. Only an Open attempt can need them.
+    val next = a.copy(phase = as, frontier = a.frontier.copy(rawState = None), terminal = Some(view.stamp), failure = failure, receipt = receipt,
+      cleaned = as == UploadPhase.Committed)
     view.put(attemptRow(next))
     view.delete(UploadBy.name, UploadBy.key(a.owner, a.id))
     view.delete(UploadSrc.name, UploadSrc.key(a.owner, a.key))
-    if (next.cleaned) view.delete(UploadPurge.name, UploadPurge.key(a.source, a.id))
+    if (next.cleaned) dropPurgeCursor(view, a)
     next
   }
   def expire(view: WriteView, owner: String, key: String, pointer: Pointer): Unit = {
@@ -129,8 +165,11 @@ private[clickhouse] object ClickHouseUploadRows {
   def begin(view: WriteView, a: StoredUpload, digest: String): Unit = {
     putOpen(view, a)
     view.put(Row(Intent.name, Intent.key(a.owner, a.key, a.requestId, a.serial), a.id.toString, Columns.empty.copy(s1 = digest)))
-    view.put(Row(UploadPurge.name, UploadPurge.key(a.source, a.id), "", Columns.empty))
+    view.put(Row(UploadPurge.name, purgeKey(a), "", Columns.empty))
   }
+
+  private def purgeKey(a: StoredUpload): String = UploadPurge.key(a.owner, a.key, a.id)
+  def dropPurgeCursor(view: WriteView, a: StoredUpload): Unit = view.delete(UploadPurge.name, purgeKey(a))
 
   def partRow(p: StoredUploadPart): Row = {
     val segment = p.segment.map(SegRow.row)

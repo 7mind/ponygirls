@@ -19,7 +19,7 @@ private[clickhouse] object ClickHouseUploadCommit {
     val envelope = Uploads.envelope(a.declaration)
     val revision = StoredRevision(a.source, a.declaration.expectedRevision + 1, UUID.randomUUID(), a.epoch, f.segments, a.messageEnd, f.recordEnd,
       f.messageBytes, f.fragments, List(StoredFile(a.declaration.rawPath, a.declaration.digest, a.rawEnd)),
-      f.chain, Some(f.rawState), f.messageTime, RevRow.described(envelope), Wire.parse(EpochWriter.envelope(envelope)))
+      f.chain, f.rawState, f.messageTime, RevRow.described(envelope), Wire.parse(EpochWriter.envelope(envelope)))
     if (Measure.of(RevRow.row(revision)) > limits.rowBytes)
       RawFiles.oversized("upload-revision-row", s"the upload's revision must fit a ${limits.rowBytes}-byte projected row")
     val segments = parts.flatMap(part => part.segment.map(part -> _))
