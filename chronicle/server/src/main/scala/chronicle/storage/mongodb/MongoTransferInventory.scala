@@ -10,8 +10,12 @@ import ponygirls.mongodb.{Doc, Index, MongoEndpoint, MongoFailure, MongoInventor
 import ponygirls.retrieval.mongodb.MongoRetrieval
 import scala.jdk.CollectionConverters.*
 
-private[mongodb] final class MongoTransferInventory(store: MongoStore, endpoint: MongoEndpoint) {
+private[mongodb] final class MongoTransferInventory(store: MongoStore, endpoint: MongoEndpoint, products: Vector[Collection] = Vector.empty) {
   import MongoTransferInventory.*
+
+  private val indexes = CatalogueIndexes ++ products.map(c => c.name -> c.indexes)
+  private val data = ImportData ++ products.map(_.name)
+  private val owned = OwnedNames ++ products.map(_.name)
 
   def inspect(): MongoInventory.Database = try MongoInventory.read(endpoint, store.limits) catch {
     case error: MongoFailure if error.server.contains(NamespaceNotFound) => throw TransferFailure(Refusal.TargetChanged)
@@ -28,7 +32,7 @@ private[mongodb] final class MongoTransferInventory(store: MongoStore, endpoint:
     val pristine = NativeHead(target, 0L, Vector.empty)
     val names = observed.objects.map { obj =>
       if (observed.runtime.contains(obj) && observed.pristine && layout(obj, Vector.empty)) RuntimeObject.RequiredHead(obj.name, 1L)
-      else if (CatalogueIndexes.get(obj.name).exists(layout(obj, _))) RuntimeObject.AllowedSchema(obj.name, if (obj.hasDocuments) 1L else 0L)
+      else if (indexes.get(obj.name).exists(layout(obj, _))) RuntimeObject.AllowedSchema(obj.name, if (obj.hasDocuments) 1L else 0L)
       else RuntimeObject.Foreign(obj.name, if (obj.hasDocuments) 1L else 0L)
     }
     RuntimeInventory(current, pristine, names)
@@ -40,10 +44,10 @@ private[mongodb] final class MongoTransferInventory(store: MongoStore, endpoint:
     afterRetirement: Boolean = false): Unit = {
     if (!observed.runtime.flatMap(_.uuid).contains(target.instance) || !observed.generation.contains(generation))
       throw TransferFailure(Refusal.TargetChanged)
-    val allowedData = if (initial) ReservationData else ImportData
+    val allowedData = if (initial) ReservationData else data
     if (!observed.exactHead(generation) || !observed.runtime.exists(layout(_, Vector.empty)) || !observed.objects.forall { obj =>
-      observed.runtime.contains(obj) || (CatalogueIndexes.get(obj.name).exists(layout(obj, _)) && (!obj.hasDocuments || allowedData(obj.name))) ||
-        (afterRetirement && !OwnedNames(obj.name) && !obj.hasDocuments)
+      observed.runtime.contains(obj) || (indexes.get(obj.name).exists(layout(obj, _)) && (!obj.hasDocuments || allowedData(obj.name))) ||
+        (afterRetirement && !owned(obj.name) && !obj.hasDocuments)
     }) throw TransferFailure(Refusal.TargetOccupied)
   }
 
@@ -51,12 +55,12 @@ private[mongodb] final class MongoTransferInventory(store: MongoStore, endpoint:
     * compound index key order; the outer list and the indexes are ordered by name. */
   def catalogue(observed: MongoInventory.Database): Digest = {
     val objects = observed.objects.map(obj => obj.name -> obj).toMap
-    val names = OwnedNames ++ observed.runtime.map(_.name)
+    val names = owned ++ observed.runtime.map(_.name)
     if (observed.runtime.isEmpty) throw TransferFailure(Refusal.TargetChanged)
     val shapes = names.toVector.sorted.map { name =>
       val obj = objects.getOrElse(name, throw TransferFailure(Refusal.TargetChanged))
-      val indexes = CatalogueIndexes.getOrElse(name, Vector.empty)
-      if (!layout(obj, indexes) || obj.indexes.size != indexes.size + 1) throw TransferFailure(Refusal.TargetChanged)
+      val declared = indexes.getOrElse(name, Vector.empty)
+      if (!layout(obj, declared) || obj.indexes.size != declared.size + 1) throw TransferFailure(Refusal.TargetChanged)
       val id = obj.uuid.getOrElse(throw TransferFailure(Refusal.TargetChanged))
       Doc("name" -> Doc.text(name), "uuid" -> Doc.text(id.toString), "options" -> obj.options,
         "indexes" -> Doc.array(obj.indexes.sortBy(_.getString("name").getValue)))
@@ -70,7 +74,7 @@ private[mongodb] final class MongoTransferInventory(store: MongoStore, endpoint:
   def prepareReserved(): Unit = {
     ImportCollections.foreach(c => store.direct.ensure(c.name, c.indexes))
     MongoAccounts.prepareCollections(store)
-    AuthorityCollections.foreach(c => store.direct.ensure(c.name, c.indexes))
+    (AuthorityCollections ++ products).distinct.foreach(c => store.direct.ensure(c.name, c.indexes))
   }
 }
 

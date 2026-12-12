@@ -1,5 +1,8 @@
 package chronicle.storage.mongodb
 
+import cats.effect.IO
+import cats.syntax.all.*
+import chronicle.storage.transfer.ImportClosure.*
 import chronicle.{DeclaredUser, DomainError, Wire}
 import chronicle.api.Result
 import chronicle.storage.transfer.*
@@ -13,7 +16,11 @@ import ponygirls.auth.{AccountImportRefusal, AccountImportRefused, AccountRecord
 import ponygirls.auth.mongodb.{MongoAccounts, MongoAccountReadBack, MongoAccountTransferData}
 import ponygirls.mongodb.{Doc, Index, MongoStore, Query, ReadUnit, Stored, WriteUnit}
 
-private[mongodb] final class MongoTransferAuthority(declared: Map[String, DeclaredUser], accountKey: Option[String]) {
+private[mongodb] final class MongoTransferAuthority(declared: Map[String, DeclaredUser], accountKey: Option[String]) extends MongoTransferKindSeam {
+  import MongoTransferKindSeam.*
+  val family = FamilyOrder.Authority
+  val kinds = Kind.values.filter(MongoTransferAuthority.supported).toSet
+  def collections = MongoTransferAuthority.collections
   import MongoTransferAuthority.*
 
   private def administrator(id: String): Boolean = declared.get(id).exists(_.admin)
@@ -42,8 +49,7 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
     case _: AccountImportRefused => throw TransferFailure(Refusal.InvalidRecord, Some(kind))
   }
 
-  def stageRow(row: Record): BsonDocument = {
-    val position = stagingKey(key(row))
+  def stage(row: Record): NativeRow = {
     val native = row match {
       case r: Record.User => Users.document(storageUser(r)) -> Vector("login" -> r.login)
       case r: Record.Group => Sharing.groupDocument(r.id, r.owner, r.name) -> Vector.empty
@@ -53,6 +59,11 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
         val document = try Sharing.inviteDocument(r.id, r.group, r.target, r.expires, r.accepted)
           catch { case _: ArithmeticException => throw TransferFailure(Refusal.InvalidRecord, Some(row.kind)) }
         document -> Vector.empty
+      case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] =>
+        val ref = r.result.asInstanceOf[Value.Blocked].ref
+        Doc("owner" -> Doc.text(r.owner), "request" -> Doc.text(r.request.toString), "digest" -> Doc.text(r.digest),
+          "token" -> Doc.optional(r.token)(v => Doc.text(v.toString)), "length" -> Doc.long(ref.length),
+          "sha" -> Doc.bytes(ref.sha256.bytes.toArray)) -> Vector.empty
       case r: Record.Mutation => MutationReceipts.document(r.owner, r.request, receipt(r)) -> Vector.empty
       case r: Record.Epochs =>
         requireThat(r.security >= 0L && r.indexing >= 0L, Refusal.InvalidRecord, row.kind)
@@ -67,43 +78,56 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
         n.document -> n.identities
       case _ => unsupported(row.kind)
     }
-    val unique = position +: native._2.map((field, value) => s"${row.kind.id}:$field:$value")
-    val document = Doc("_id" -> Doc.text(position), "kind" -> Doc.int(row.kind.id), "row" -> native._1, "unique" -> Doc.texts(unique),
-      "frame" -> Doc.bytes(Digest.hash(encode(row)).bytes.toArray))
-    requireThat(size(document) <= Bounds.Production.bytes, Refusal.Limit, row.kind)
-    // Do not admit a representation which changed a time, a credential or the semantic wire result.
-    requireThat(encode(staged(document)) == encode(row), Refusal.InvalidRecord, row.kind)
-    document
+    NativeRow(native._1, native._2)
   }
+  // Package-local entry points used by the direct native codec/charge suite. The importer always supplies its real binding.
+  private val standalone = Digest.hash(Vector.empty)
+  def stageRow(row: Record): BsonDocument = new MongoTransferStage(standalone, _ => this).document(row)
+  def staged(document: BsonDocument): Record = new MongoTransferStage(standalone, _ => this).restore(document)
+  def restore(kind: Kind, native: BsonDocument): Record = decoded(kind, native)
 
-  def preflight(row: Record, limits: ponygirls.mongodb.MongoLimits): (Long, Long) = {
-    val staged = stageRow(row)
-    val stageKeys = 1L + staged.getArray("unique").size()
-    val (documents, keys) = row match {
+  private def measured(row: Record): Cost = {
+    val doc = stage(row).document
+    val (docs, keys) = row match {
       case _: Record.Epochs => 2L -> 2L
       case a: Record.Account =>
-        val cost = account(row.kind)(MongoAccountTransferData.native(Service, a.account)).cost
-        cost.documents -> cost.indexEntries
+        val c = account(row.kind)(MongoAccountTransferData.native(Service, a.account)).cost
+        c.documents -> c.indexEntries
       case _ => 1L -> collectionsByKind(row.kind).entries.toLong
     }
-    // One staged row must fit on both copy and link: control, journal and runtime fence each have only `_id`.
-    val required = (documents + 4L, keys + stageKeys + 3L)
-    requireThat(required._1 <= limits.unitDocuments && required._2 <= limits.unitIndexEntries, Refusal.Limit, row.kind)
-    required
+    val bytes = size(doc)
+    Cost(docs, keys, if (row.kind == Kind.Epochs) 2 * bytes else bytes, bytes)
   }
-
-  def staged(document: BsonDocument): Record = {
-    val row = Stored(stage.name, document)
-    val kind = Kind.values.find(_.id == row.int("kind")).getOrElse(throw TransferFailure(Refusal.InvalidRecord))
-    val record = decoded(kind, row.nested("row").document)
-    requireThat(stagingKey(key(record)) == row.id && Digest.hash(encode(record)).bytes == row.bytes("frame").toVector, Refusal.ManifestMismatch, kind)
-    record
+  private def result(r: Record.Mutation, bytes: Bytes): Record.Mutation = {
+    val ref = r.result.asInstanceOf[Value.Blocked].ref
+    requireThat(bytes.size == ref.length && Digest.hash(bytes) == ref.sha256, Refusal.InvalidBytes, r.kind)
+    val json = io.circe.parser.parse(new String(bytes.toArray, UTF_8)).toOption.getOrElse(throw TransferFailure(Refusal.InvalidBytes, Some(r.kind)))
+    requireThat(canonicalJson(json) == bytes, Refusal.InvalidBytes, r.kind)
+    val full: Record.Mutation = r.copy(result = Value.SemanticJson(json))
+    val native = MutationReceipts.document(r.owner, r.request, receipt(full))
+    requireThat(canonicalJson(Wire.parse(Stored(MutationReceipts.collection.name, native).text("result"))) == bytes, Refusal.InvalidRecord, r.kind)
+    full
   }
-
+  // A mutation result is one codec datum; precharge the full BSON write and removal of its block bytes.
+  private def mutationLength(r: Record.Mutation): Long = {
+    val n = r.result.asInstanceOf[Value.Blocked].ref.length
+    MongoTransferStage.limited(n <= Bounds.Production.bytes / 3, key(r)); n
+  }
+  def cost(row: Record, source: FrozenRecord): IO[Cost] = row match {
+    case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] => IO.defer {
+      val length = mutationLength(r)
+      (0L until length by BlockBytes.toLong).toVector.traverse(source.block(ValueField.Result, _)).map { blocks =>
+        val o = obligations(source.source.witness.snapshot,r).head
+        semantic(o, blocks.iterator.map(_.bytes), length)
+        val full = result(r, blocks.flatMap(_.bytes)); measured(full)
+      }
+    }
+    case r => IO(measured(r))
+  }
   private def decoded(kind: Kind, document: BsonDocument): Record = {
     if (kind.accountKind.nonEmpty) Record.Account(account(kind)(MongoAccountTransferData.rebuild(Service, kind.accountKind.get, document)))
     else {
-      val held = Stored(stage.name, document)
+      val held = Stored(MongoTransferStage.collection.name, document)
       def id(field: String): UUID = {
         val raw = held.text(field)
         val parsed = UUID.fromString(raw)
@@ -121,6 +145,9 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
           requireThat(held.id == Sharing.memberKey(group, user), Refusal.InvalidRecord, kind)
           Record.Member(group, user)
         case Kind.Invite => Record.Invite(id("_id"), id("group"), held.text("target"), held.instant("expires"), held.flag("accepted"))
+        case Kind.Mutation if document.containsKey("length") =>
+          Record.Mutation(held.text("owner"), id("request"), held.text("digest"), Value.Blocked(ValueForm.SemanticJson,
+            ValueRef(held.long("length"), Digest(held.bytes("sha").toVector))), held.textOption("token").map(UUID.fromString))
         case Kind.Mutation =>
           val owner = held.text("owner")
           val request = UUID.fromString(held.id.takeRight(36))
@@ -132,19 +159,17 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
     }
   }
 
-  def validate(unit: ReadUnit, row: Record): Unit = {
-    links(row).foreach {
-      case Link.Exact(link) => requireThat(stage.in(unit).first(Query.id(stagingKey(link)).projected(ContentRows.only("_id"))).nonEmpty,
-        Refusal.MissingLink, row.kind)
-      case _ => unsupported(row.kind)
-    }
+  def validate(view: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = {
     row match {
       case r: Record.User if r.enabled => unsupported(Kind.AdmissionAccount)
       case _: Record.Member => unsupported(Kind.AdmissionMember)
       case r: Record.Epochs => requireThat(r.security >= 0L && r.indexing >= 0L, Refusal.InvalidRecord, r.kind)
       case _ => ()
     }
+    None
   }
+
+  def coverage(view: StageView, position: Option[Bytes]): Option[Bytes] = None
 
   def validateProduct(unit: ReadUnit, row: Record): Unit = {
     def user(id: String): Boolean = Users.get(unit, id).nonEmpty
@@ -171,6 +196,31 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
     case _ => unsupported(row.kind)
   }
 
+  def promote(unit: WriteUnit, view: StageView, row: Record, position: Option[Bytes]): Promotion = {
+    row match {
+      case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] =>
+        mutationLength(r)
+        val o = obligations(view.binding, row).head
+        link(unit, result(r, MongoTransferBlocks.windows(o, view).flatten.toVector))
+      case r => link(unit, r)
+    }
+    Promotion(None, Vector.empty)
+  }
+
+  def productBlock(unit: ReadUnit, at: ExportWitness.Target, o: BlockObligation, offset: Long): Bytes = o.parent.parts match {
+    case Vector(Part.Text(owner), Part.Id(request)) if o.parent.kind == Kind.Mutation && o.field == ValueField.Result =>
+      val native = MutationReceipts.get(unit, owner, request).getOrElse(throw TransferFailure(Refusal.MissingLink, Some(Kind.Mutation)))
+      val data = canonicalJson(Wire.encode(Result.codecJson, native.result))
+      requireThat(data.size == o.ref.length && Digest.hash(data) == o.ref.sha256, Refusal.InvalidBytes, Kind.Mutation)
+      data.slice(offset.toInt, (offset + BlockBytes).min(data.size).toInt)
+    case _ => unsupported(o.parent.kind)
+  }
+  def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] =
+    validateMutationIds(unit, after.map(b => new String(b.toArray, UTF_8))).map(utf8)
+  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page = {
+    val p = productPage(unit, at.head.target, at.snapshot, kind, after, bounds)
+    p.records.foreach(validateProduct(unit, _)); p
+  }
   def productPage(unit: ReadUnit, target: TargetId, snapshot: Digest, kind: Kind, after: Option[Cursor], bounds: Bounds): Page = {
     after.foreach(_.check(kind, snapshot))
     if (!supported(kind)) return Page(Vector.empty, None)
@@ -212,7 +262,12 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
           // No successful G7a manifest has a membership without the two deferred admission projections.
           if (Sharing.members.in(unit).first(Query.all).nonEmpty) unsupported(Kind.AdmissionMember)
           None
-        case Kind.Mutation => mutation(unit, keyAfter).map(decoded(kind, _))
+        case Kind.Mutation => mutation(unit, keyAfter).map(decoded(kind, _)).map {
+          case r: Record.Mutation =>
+            val bytes = canonicalJson(r.result.asInstanceOf[Value.SemanticJson].json)
+            if (bytes.size <= BlockBytes) r else r.copy(result = Value.Blocked(ValueForm.SemanticJson, ValueRef(bytes.size, Digest.hash(bytes))))
+          case _ => throw TransferFailure(Refusal.InvalidRecord, Some(kind))
+        }
         case Kind.Epochs => Option.when(after.isEmpty)(Record.Epochs(Epochs.security(unit), Epochs.indexing(unit)))
         case _ => unsupported(kind)
       }
@@ -254,17 +309,10 @@ private[mongodb] object MongoTransferAuthority {
   private val collectionsByKind = Map(Kind.User -> Users.collection, Kind.Group -> Sharing.groups, Kind.Member -> Sharing.members,
     Kind.Invite -> Sharing.invites, Kind.Mutation -> MutationReceipts.collection, Kind.Epochs -> Epochs.collection)
   val collections: Vector[Collection] = collectionsByKind.toVector.sortBy(_._1.id).map(_._2)
-  val stage: Collection = Collection("ch_transfer_stage", Vector(Index("unique", Doc("unique" -> Doc.int(1)), unique = true)))
+  val stage: Collection = MongoTransferStage.collection
   private val Service = IndexingService.Chronicle
   def supported(kind: Kind): Boolean = kind.family == Family.Authority
   def unsupported(kind: Kind): Nothing = throw TransferFailure(Refusal.UnrepresentableStaging, Some(kind))
   def requireThat(ok: Boolean, refusal: Refusal, kind: Kind): Unit = if (!ok) throw TransferFailure(refusal, Some(kind))
   def size(row: BsonDocument): Long = new RawBsonDocument(row, new BsonDocumentCodec()).getByteBuffer.remaining().toLong
-  private val hex = HexFormat.of()
-  def stagingKey(key: Key): String = (Keys.number(key.kind.id).toString +: key.parts.map {
-    case Part.Text(s) => hex.formatHex(utf8(s).toArray)
-    case Part.Id(id) => id.toString
-    case Part.Hash(digest) => digest.hex
-    case _ => unsupported(key.kind)
-  }).mkString("/")
 }
