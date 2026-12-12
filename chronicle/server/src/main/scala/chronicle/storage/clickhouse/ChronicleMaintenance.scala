@@ -42,6 +42,17 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, byte
   /** The entries of every source of the kind `what`, each completed. */
   def all(what: String): Unit = entries("").filter(_.what == what).foreach(complete)
 
+  /** Retirement preparations are rediscovered from the log, never from the worker or from the current guard. */
+  def cohorts(source: Option[UUID]): Unit = {
+    val kind = RetirementTicketRow.kind
+    val entries = storage.reading { view =>
+      Paged.all(view, SnapshotTable("tickets", kind.name, source.fold("")(id => kind.prefix(id))), "body", bytes, None) { row =>
+        RetirementTicketRow.value(Row(kind.name, row.text("key"), row.text("body"), Columns.empty))
+      }
+    }
+    entries.foreach { entry => while (storage.unit(Units.Retire)(RetirementCleanup.step(_, entry, bound))) {} }
+  }
+
   /** One unit of an entry: whether another is to follow. */
   def step(view: WriteView, entry: Retirement): Boolean = {
     val key = RetireRow.key(entry)
@@ -101,6 +112,7 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, byte
       }
     })
     all(RetireRow.Staged)
+    cohorts(None)
   }
 }
 
@@ -111,7 +123,10 @@ private[clickhouse] final class ClickHouseMaintenance(retiring: Retiring, purged
   def sweepUploads: IO[Unit] = IO.unit
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())
-  def retire: IO[Unit] = IO.blocking(retiring.all(RetireRow.Lineage))
+  def retire: IO[Unit] = IO.blocking {
+    retiring.all(RetireRow.Lineage)
+    retiring.cohorts(None)
+  }
   // This store's Chronicle writes do not reach the shared retrieval index yet.
   def collectIndex: IO[Unit] = IO.unit
 }
