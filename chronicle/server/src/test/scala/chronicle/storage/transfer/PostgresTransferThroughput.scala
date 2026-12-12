@@ -1,0 +1,152 @@
+package chronicle.storage.transfer
+
+import chronicle.{Fixtures as PgFixtures, *}
+import java.lang.management.ManagementFactory
+import java.lang.reflect.{InvocationTargetException, Method, Proxy}
+import java.nio.file.{Files,Path}
+import java.sql.{Connection,DriverManager,PreparedStatement,Statement}
+import java.time.Duration
+import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong,LongAdder}
+import jdk.jfr.Recording
+import jdk.jfr.consumer.RecordingFile
+import org.postgresql.PGConnection
+import ponygirls.runtime.JdbcConnectionFactory
+import scala.jdk.CollectionConverters.*
+import scala.sys.process.*
+import scala.util.Using
+import Manifest.*
+
+/** A reporting library, not a suite. Family mains in their own files call withFixture and
+  * Reporter.phase; pass actual returned pages to Counts.page or Counts.read. Never use a page
+  * count to infer commits/forces, or manufacture frames for a non-record-producing operation. */
+object PostgresTransferThroughput {
+  def main(args: Array[String]): Unit = PostgresTransferThroughputBaseline.run(args)
+  def load: Double = ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
+  def source(): Unit = println(s"SOURCE commit=${Seq("git","rev-parse","HEAD").!!.trim} dirty=${Seq("git","status","--porcelain").!!.nonEmpty} processors=${Runtime.getRuntime.availableProcessors()} heapMax=${Runtime.getRuntime.maxMemory()} load1=$load")
+
+  /** The owned fence fixture validates the runner database, allocates a private database and drops
+    * only that database at exit. Width changes the product catalogue before its first initialize. */
+  def withFixture[A](width: Int)(use: (PostgresTransferFenceFixture.Fixture,Traffic) => A): A = PostgresTransferFenceFixture.owned { owned =>
+    val config = owned.config.copy(embedding=owned.config.embedding.copy(dimensions=width))
+    val meter = new Traffic
+    Using.resource(Database.withFactory(config,IndexProfileCatalog.current(config),meter)) { db =>
+      use(new PostgresTransferFenceFixture.Fixture(config,owned.schema,owned.outside,db),meter)
+    }
+  }
+  def directory[A](use: Path => A): A = {
+    val path = Files.createTempDirectory("chronicle-throughput-")
+    try use(path) finally Using.resource(Files.walk(path))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
+  }
+
+  final class Traffic extends JdbcConnectionFactory {
+    val executes, commits, checks = new LongAdder
+    private val pids = ConcurrentHashMap.newKeySet[Int]()
+    def backendRss: Long = pids.asScala.iterator.map { pid =>
+      try Files.readAllLines(Path.of(s"/proc/$pid/status")).asScala.find(_.startsWith("VmRSS:")).fold(0L)(_.split("\\s+")(1).toLong*1024)
+      catch { case _: java.nio.file.NoSuchFileException => 0L }
+    }.sum
+    private def invoke(target: AnyRef,m: Method,a: Array[AnyRef]): AnyRef =
+      try m.invoke(target,Option(a).getOrElse(Array.empty[AnyRef])*) catch { case e: InvocationTargetException => throw e.getCause }
+    private def wrap[A](t: Class[A])(call: (Method,Array[AnyRef]) => AnyRef): A =
+      t.cast(Proxy.newProxyInstance(t.getClassLoader,Array(t),(_,m,a) => call(m,a)))
+    private def stmt[A <: Statement](t: Class[A],statement: AnyRef,sql: String): A = wrap(t) { (m,a) =>
+      if (m.getName.startsWith("execute")) {
+        executes.increment()
+        val text = Option(a).flatMap(_.headOption).collect { case s: String => s }.getOrElse(sql)
+        if (text == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY") checks.increment()
+      }
+      invoke(statement,m,a)
+    }
+    def open(url: String,properties: Properties): Connection = {
+      val c = DriverManager.getConnection(url,properties)
+      val pid = c.unwrap(classOf[PGConnection]).getBackendPID
+      pids.add(pid)
+      wrap(classOf[Connection]) { (m,a) =>
+        val result = invoke(c,m,a)
+        m.getName match {
+          case "prepareStatement" => stmt(classOf[PreparedStatement],result,a(0).toString)
+          case "createStatement" => stmt(classOf[Statement],result,"")
+          case "commit" => commits.increment(); result
+          case "close" => pids.remove(pid); result
+          case _ => result
+        }
+      }
+    }
+  }
+
+  final class Counts {
+    var rows = 0L; var pages = 0L; var bytes = 0L; var candidates = 0L; var charged = 0L
+    var empty = 0L; var singleton = 0L; var eof = false; var observations = 0L
+    private def add(p: Page, framed: Long): Unit = {
+      rows += p.records.size; pages += 1; bytes += framed; eof = p.next.isEmpty
+      if (p.records.isEmpty) empty += 1 else if (p.records.size == 1) singleton += 1
+    }
+    /** Assembly returns Page, not ReadPage: account for its frames by consuming them. The wall
+      * figure includes this consumer. Native candidate/charge counters here are unavailable. */
+    def page(p: Page): Unit = add(p,p.records.iterator.map(encode(_).size.toLong).sum)
+    def read(r: PostgresFrozenTransferRead.ReadPage): Unit = {
+      candidates += r.candidates; charged += r.nativeBytes; observations += 1; add(r.page,r.frameBytes)
+    }
+  }
+  /** Profile separately: JFR FileForce at zero threshold, only files inside the measured volume.
+    * Attribute by directory stack, since a channel opened relative to its directory descriptor
+    * need not carry the full path in JFR. Memory peaks are sampled (not exact allocation maxima); PostgreSQL temp bytes are its
+    * database-statistics delta, not WAL bytes or an estimate from EXPLAIN. */
+  final class Reporter(label: String, f: PostgresTransferFenceFixture.Fixture, traffic: Traffic, volume: Path, profile: Boolean) {
+    private val os = ManagementFactory.getPlatformMXBean(classOf[com.sun.management.OperatingSystemMXBean])
+    private def temp(): Long = Using.resource(f.connection())(c => Sql.one(c,"SELECT temp_bytes FROM pg_stat_database WHERE datname=current_database()")(r => r.getLong(1)).get)
+    private def forces(recording: Recording): Long = {
+      val p = Files.createTempFile("chronicle-throughput-force-",".jfr")
+      try {
+        recording.dump(p)
+        Using.resource(new RecordingFile(p)) { events =>
+          var n = 0L
+          while (events.hasMoreEvents) {
+            val event = events.readEvent()
+            if (event.getEventType.getName == "jdk.FileForce" && Option(event.getStackTrace).exists(_.getFrames.asScala.exists { frame =>
+              val owner = frame.getMethod.getType.getName
+              owner.startsWith("chronicle.PostgresTransferBlockDirectory") || owner.startsWith("chronicle.PostgresTransferOrderDirectory")
+            })) n += 1
+          }; n
+        }
+      } finally Files.delete(p)
+    }
+    def phase[A](phase: String,kind: Option[Kind])(use: Counts => A): A = {
+      val count = new Counts
+      val peakHeap,peakBackend = new AtomicLong
+      val running = new AtomicBoolean(true)
+      def sample(): Unit = {
+        peakHeap.accumulateAndGet(ManagementFactory.getMemoryMXBean.getHeapMemoryUsage.getUsed,math.max)
+        peakBackend.accumulateAndGet(traffic.backendRss,math.max)
+      }
+      val sampler = Thread.ofPlatform().daemon().unstarted(() => {
+        while (running.get()) { sample(); Thread.sleep(25L) }
+      })
+      val rec = Option.when(profile)(new Recording)
+      val tmp = temp(); val load0 = load; val e = traffic.executes.sum(); val c = traffic.commits.sum(); val u = traffic.checks.sum()
+      try {
+        rec.foreach { r => r.enable("jdk.FileForce").withThreshold(Duration.ZERO).withStackTrace(); r.start() }
+        sample(); sampler.start()
+        val cpu = os.getProcessCpuTime; val t = System.nanoTime()
+        val result = use(count)
+        val secs = (System.nanoTime()-t)/1e9; val cpuSec = (os.getProcessCpuTime-cpu)/1e9
+        running.set(false); sampler.join(); sample()
+        rec.foreach(_.stop())
+        val force = rec.map(forces); val sql = traffic.executes.sum()-e
+        def rate(a: Long,b: Double): String = if (b == 0) "NA" else f"${a/b}%.4f"
+        val hasPage = count.pages != 0
+        val reads = hasPage && count.observations == count.pages
+        println(s"M fixture=$label phase=$phase kind=${kind.fold("-")(_.toString)} profile=$profile seconds=$secs cpuSeconds=$cpuSec " +
+          s"load=$load0->$load checked=${traffic.checks.sum()-u} executes=$sql commits=${traffic.commits.sum()-c} forces=${force.fold("NA")(_.toString)} " +
+          s"sampledHeapPeak=${peakHeap.get} sampledBackendRSSPeak=${peakBackend.get} databaseTempBytesDelta=${temp()-tmp} " +
+          s"pages=${count.pages} emptyPages=${count.empty} singletonPages=${count.singleton} eof=${if (hasPage) count.eof else "NA"} " +
+          s"rows=${count.rows} candidates=${if (reads) count.candidates else "NA"} nativeCharge=${if (reads) count.charged else "NA"} " +
+          s"frameBytes=${if (hasPage) count.bytes else "NA"} rowsPerS=${rate(count.rows,secs)} frameMBPerS=${if (hasPage) rate(count.bytes,secs*1e6) else "NA"} " +
+          s"occupancy=${rate(count.rows,count.pages.toDouble)} executesPerRow=${rate(sql,count.rows.toDouble)} forcesPerPage=${force.fold("NA")(rate(_,count.pages.toDouble))}")
+        result
+      } finally { running.set(false); if (sampler.isAlive) sampler.join(); rec.foreach(_.close()) }
+    }
+  }
+}
