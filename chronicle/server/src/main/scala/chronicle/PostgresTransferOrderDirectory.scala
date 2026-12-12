@@ -43,12 +43,7 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
   private def length(in: In): Int = { val n = in.readInt(); check(n >= 0 && n <= in.available(),Refusal.JournalDivergence); n }
   private def blob(out: Out,b: Raw): Unit = { out.writeInt(b.length); out.write(b) }
   private def blob(in: In): Raw = in.readNBytes(length(in))
-  private def text(out: Out,s: String): Unit = {
-    val bytes=try UTF_8.newEncoder().encode(java.nio.CharBuffer.wrap(s)) catch {
-      case _: java.nio.charset.CharacterCodingException => throw TransferFailure(Refusal.InvalidRecord)
-    }
-    out.writeInt(bytes.remaining()); out.write(bytes.array(),bytes.arrayOffset()+bytes.position(),bytes.remaining())
-  }
+  private def text(out: Out,s: String): Unit = PostgresTransferBlockDirectory.writeUtf8(out,s,Int.MaxValue)
   private def text(in: In): String = UTF_8.newDecoder().decode(ByteBuffer.wrap(blob(in))).toString
   private def uuid(out: Out,id: UUID): Unit = { out.writeLong(id.getMostSignificantBits); out.writeLong(id.getLeastSignificantBits) }
   private def uuid(in: In): UUID = new UUID(in.readLong(),in.readLong())
@@ -215,7 +210,8 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
   }})
   private def route(id: Identity): Route = Route(encode(o => { o.writeByte(0); identity(o,id) }),Item(canonical(id)))
   private def ticket(compare: Boolean,f: Frontier): Route = {
-    val tag=if (compare) 3 else 2; val digest=sha(encode(frontier(_,f)))
+    val tag=if (compare) 3 else 2; val h=MessageDigest.getInstance("SHA-256")
+    frontier(new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(),h)),f); val digest=h.digest()
     Route(Array(tag.toByte) ++ digest,Receipt(tag,digest))
   }
   private trait Extent { def lo: Route; def hi: Route; def prefix: Boolean; def weight: Long }
@@ -417,13 +413,27 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
     }
     case _ => throw TransferFailure(Refusal.JournalGap)
   }
-  private def fieldCost(k: Key,locator: B.Locator,grid: B.Grid): Long = {
-    val parts=k.parts.iterator.map {
-      case Part.Text(t) => 256L+64L*t.length; case _ => 512L
-    }.sum
-    val coords=locator.parts.iterator.map { case B.Coordinate.Text(t) => 192L+32L*t.length; case _=>256L }.sum
-    2048L+parts+coords+(grid match { case B.Grid.Elements(ps) => 128L*ps.size; case _ => 0L })
+  private def fieldCost(k: Key,locator: B.Locator,grid: B.Grid): Long = try {
+    val key=k.parts.foldLeft(2048L)((sum,p)=>Math.addExact(sum,p match {
+      case Part.Text(t) => 256L+64L*t.length; case _ => 512L }))
+    val coordinates=locator.parts.foldLeft(key)((sum,p)=>Math.addExact(sum,p match {
+      case B.Coordinate.Text(t) => 192L+32L*t.length; case _=>256L }))
+    Math.addExact(coordinates,grid match { case B.Grid.Elements(ps)=>128L*ps.size; case _=>0L })
+  } catch { case _: ArithmeticException=>throw TransferFailure(Refusal.Limit) }
+  // Admit the original typed inputs before making any UTF-8, canonical-key, field or sorting
+  // copies. A run above budget is exactly one already-admitted field, processed on its own.
+  private def chargedRuns[A](xs: Vector[A],budget: Long)(cost: A=>Long)(use: (Int,Int,Boolean)=>Unit): Unit = {
+    var first=0; var i=0; var used=0L
+    while(i<xs.size) {
+      val next=cost(xs(i))
+      if(i>first && next>budget-used) { use(first,i,true); first=i; used=0 }
+      used=Math.addExact(used,next); i+=1
+      if(used>budget) { use(first,i,true); first=i; used=0 }
+    }
+    if(first<i) use(first,i,false)
   }
+  private def fieldCharge(f: B.PreparedField): Long = fieldCost(f.entry.parent,f.entry.locator,f.grid)
+  private def refCharge(r: N.Reference): Long = fieldCost(r.parent,B.Locator(Vector.empty),B.Grid.Datum)
   /** Only immutable, authenticated metadata pages occupy this arena. Its only commitment is in coverage. */
   final class RangeArena(blocks: PostgresTransferBlockDirectory.Owned,fs: PostgresTransferBlockDirectory.Storage,observer: ()=>String=>Unit) {
     private val absent=new RangeRoot(empty,Map.empty)
@@ -476,12 +486,20 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
       case Grid(parent,f,0) => val field=blocks.decodeField(parent,fieldData(c)); check(field.entry.field.ordinal==f,Refusal.JournalDivergence); field
       case _ => bad
     }
-    private def stored(root: Option[Ptr],k: Kind,r: N.Reference,t: Tree): Cell = {
-      val c=t.exact(root,Grid(r.parent,r.field.ordinal,0)).getOrElse(throw TransferFailure(Refusal.ManifestMismatch))
-      val e=descriptor(c).entry
-      check(e.parent==r.parent && e.field==r.field && e.form==r.form && e.ref==r.ref,Refusal.ManifestMismatch); c
+    /** A dense cut covers whole parents. Seek just beyond all fields of its predecessor, then
+      * consume one stored field per independent reference and inspect the first unconsumed key. */
+    def compareInterval(root: RangeRoot,k: Kind,after: Option[Key],through: Option[Key],
+      refs: Vector[(Key,ValueField,ValueForm,ValueRef)]): Unit = read(root) { tree=>
+      val index=at(root,k,tree).index
+      def next(p: Point) = tree.neighbor(index,p,true,false).filter(_.lo.point.isInstanceOf[Grid])
+      var field=next(after.fold[Point](First)(key=>Grid(key,Int.MaxValue,0L)))
+      refs.foreach { ref=>
+        val c=field.getOrElse(throw TransferFailure(Refusal.ManifestMismatch)); val e=descriptor(c).entry
+        check((e.parent,e.field,e.form,e.ref)==ref,Refusal.ManifestMismatch); field=next(c.lo.point)
+      }
+      field.foreach { c=>val Grid(parent,_,_)=c.lo.point: @unchecked
+        check(through.exists(keyOrder.lt(_,parent)),Refusal.ManifestMismatch) }
     }
-    def requireReference(root: RangeRoot,k: Kind,r: N.Reference): Unit = read(root)(t=>{ stored(at(root,k,t).index,k,r,t); () })
     def select(root: RangeRoot,k: Kind,cut: Option[(Key,Long,Long)]): Option[(B.PreparedField,Long,Boolean)] = read(root) { t =>
       val index=at(root,k,t).index
       def next(p: Point) = t.neighbor(index,p,true,false).filter(_.lo.point.isInstanceOf[Grid])
@@ -500,8 +518,13 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
       val h=MessageDigest.getInstance("SHA-256"); val o=new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(),h))
       o.write(ExportWitness.Source(step.binding.frozen).snapshot.bytes.toArray); uuid(o,step.binding.volume); o.writeInt(k.id); o.writeBoolean(matching)
       frontier(o,from); frontier(o,to); o.write(step.ordered.bytes.toArray); deps(o,step.dependencies)
-      if(matching) many(o,refs) { r=>blob(o,encodeKey(r.parent).toArray); o.writeInt(r.field.ordinal); o.writeInt(r.form.ordinal); o.writeLong(r.ref.length); o.write(r.ref.sha256.bytes.toArray) }
-      else many(o,fields)(f=>blocks.fingerprintField(f,o))
+      def fingerprint[A](xs: Vector[A],cost: A=>Long)(write: A=>Unit): Unit = {
+        o.writeInt(xs.size); chargedRuns(xs,budget)(cost) { (lo,hi,_)=>
+          var i=lo; while(i<hi) { write(xs(i)); i+=1 }
+        }
+      }
+      if(matching) fingerprint(refs,refCharge) { r=>blocks.fingerprintKey(r.parent,o); o.writeInt(r.field.ordinal); o.writeInt(r.form.ordinal); o.writeLong(r.ref.length); o.write(r.ref.sha256.bytes.toArray) }
+      else fingerprint(fields,fieldCharge)(f=>blocks.fingerprintField(f,o))
       val key=ticket(matching,from); val receipt=key.raw ++ h.digest()
       val prev=root.tips.get(k)
       val s=if(prev.nonEmpty) read(root)(at(root,k,_)) else emptyPart
@@ -518,30 +541,23 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
       def stage(c: FileChannel): Unit = {
         check(c.size()==fs.headerBytes+root.end.bytes,Refusal.JournalGap)
         val t=new Tree(c,fs.headerBytes,root.end,budget,event); var index=s.index
-        val batch=ArrayBuffer.empty[Cell]; var used=0L
-        def flush(): Unit = if(batch.nonEmpty) {
-          try index=t.merge(index,batch.toVector,matching && !dense,(old,obligation)=>{
+        def stageRuns[A](xs: Vector[A],cost: A=>Long)(make: A=>Cell): Unit = chargedRuns(xs,budget)(cost) { (lo,hi,spill)=>
+          val batch=Vector.tabulate(hi-lo)(i=>make(xs(lo+i)))
+          val before=t.end.bytes; if(spill) event("spill")
+          try index=t.merge(index,batch,matching && !dense,(old,obligation)=>{
             val e=descriptor(old).entry
             parse(fieldData(obligation))(i=>(i.readInt(),i.readLong(),Digest(hash(i).toVector))) == ((e.form.ordinal,e.ref.length,e.ref.sha256))
-          }) catch {
-            case TransferFailure(Refusal.Duplicate,_,_) => throw TransferFailure(Refusal.ManifestMismatch) }
-          batch.clear(); used=0
-        }
-        def spill(): Unit = { val before=t.end.bytes; event("spill"); flush(); event(s"spill-run-bytes:${t.end.bytes-before}") }
-        def accept(charge: Long)(make: => Cell): Unit = {
-          if(batch.nonEmpty && charge>budget-used) spill(); batch+=make; used=Math.addExact(used,charge)
-          if(used>budget) spill()
+          }) catch { case TransferFailure(Refusal.Duplicate,_,_) => throw TransferFailure(Refusal.ManifestMismatch) }
+          if(spill) event(s"spill-run-bytes:${t.end.bytes-before}")
         }
         def make(key: Key,f: ValueField,data: Raw): Cell = cell(encode(o=>{o.writeByte(4);blob(o,fieldRoute(key,f).raw);blob(o,data)}))
         try {
-          fields.foreach { f => check(f.entry.parent.kind==k,Refusal.InvalidRecord); accept(fieldCost(f.entry.parent,f.entry.locator,f.grid))(make(f.entry.parent,f.entry.field,blocks.checkedField(f))) }
-          refs.foreach { r=> check(r.parent.kind==k && r.ref.length>BlockBytes && valueForm(k,r.field)==r.form,Refusal.ManifestMismatch)
-            accept(fieldCost(r.parent,B.Locator(Vector.empty),B.Grid.Datum)) {
-              if(dense) { blocks.requireDenseReference(k,r); make(r.parent,r.field,Array.emptyByteArray) }
-              else make(r.parent,r.field,encode(o=>{o.writeInt(r.form.ordinal);o.writeLong(r.ref.length);o.write(r.ref.sha256.bytes.toArray)}))
-            }
+          stageRuns(fields,fieldCharge) { f=>check(f.entry.parent.kind==k,Refusal.InvalidRecord); make(f.entry.parent,f.entry.field,blocks.checkedField(f)) }
+          stageRuns(refs,refCharge) { r=>check(r.parent.kind==k && r.ref.length>BlockBytes && valueForm(k,r.field)==r.form,Refusal.ManifestMismatch)
+            if(dense) { blocks.requireDenseReference(k,r); make(r.parent,r.field,Array.emptyByteArray) }
+            else make(r.parent,r.field,encode(o=>{o.writeInt(r.form.ordinal);o.writeLong(r.ref.length);o.write(r.ref.sha256.bytes.toArray)}))
           }
-          flush(); index=t.merge(index,Vector(cell(receipt)),false)
+          index=t.merge(index,Vector(cell(receipt)),false)
           val p=if(matching) s.copy(index=index,compared=to,matches=Math.addExact(s.matches,refs.size.toLong),deps=dependencies)
             else s.copy(index=index,built=to,count=Math.addExact(s.count,fields.size.toLong),deps=dependencies)
           if(matching && to==Frontier.End) check(p.matches==(if(dense) blocks.recordedCount(k) else p.count),Refusal.ManifestMismatch)

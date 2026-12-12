@@ -145,6 +145,26 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   } catch {
     case _: TransferFailure | _: IOException | _: IllegalArgumentException => throw TransferFailure(Refusal.JournalDivergence)
   }
+  private val TextChunk=8192
+  private def utf8Length(s: String,limit: Int): Int = {
+    check(s.length<=limit,Refusal.Limit); var bytes=0L; var i=0
+    while(i<s.length) {
+      val cp=s.codePointAt(i); check(cp<0xd800 || cp>0xdfff,Refusal.InvalidRecord)
+      bytes+= (if(cp<=0x7f) 1 else if(cp<=0x7ff) 2 else if(cp<=0xffff) 3 else 4)
+      check(bytes<=limit,Refusal.Limit); i+=Character.charCount(cp)
+    }; bytes.toInt
+  }
+  /** Same length-prefixed UTF-8 bytes for replay, including when a surrogate pair straddles a chunk. */
+  def writeUtf8(out: DataOutputStream,s: String,limit: Int): Unit = {
+    val n=utf8Length(s,limit); out.writeInt(n)
+    if(n>0) {
+      val src=java.nio.CharBuffer.wrap(s); val encoder=UTF_8.newEncoder(); val buf=ByteBuffer.allocate(math.min(TextChunk,n))
+      while(src.hasRemaining) {
+        val status=encoder.encode(src,buf,true); check(!status.isError && buf.position()>0,Refusal.InvalidRecord)
+        out.write(buf.array(),0,buf.position()); buf.clear()
+      }
+    }
+  }
   private def text(out: DataOutputStream, s: String): Unit = {
     check(s.length <= MaxFrame,Refusal.Limit)
     val b = s.getBytes(UTF_8)
@@ -516,12 +536,22 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     }
     lazy val ranges = new RangeArena(this,files,()=>terminalCut)
     def checkedField(f: PreparedField): Array[Byte] = { validateGrid(f); write(MaxFrame)(fieldBody(f,_)) }
-    def fingerprintField(f: PreparedField,out: DataOutputStream): Unit = {
-      f.entry.locator.parts.foreach {
-        case Coordinate.Text(s) => check(UTF_8.newEncoder().canEncode(s),Refusal.InvalidRecord)
-        case _ => ()
+    // No UTF-8 or canonical-key copies before the existing size checks. Every valid v1 parent
+    // must fit in a production page; the field-body limit likewise already bounds each locator.
+    def fingerprintKey(k: Key,out: DataOutputStream): Unit = {
+      var remaining=MaxFrame
+      k.parts.foreach {
+        case Part.Text(t)=>remaining-=utf8Length(t,remaining)
+        case _: Part.Parent=>throw TransferFailure(Refusal.InvalidRecord)
+        case _=>()
       }
-      val parent=encodeKey(f.entry.parent); out.writeInt(parent.size); out.write(parent.toArray); fieldBody(f,out)
+      // chargedRuns admitted the canonical encoder's scratch. Don't materialize another full key copy.
+      val key=encodeKey(k); out.writeInt(key.size)
+      val bytes=key.iterator; val chunk=new Array[Byte](math.min(key.size,TextChunk))
+      while(bytes.hasNext) { val n=bytes.copyToArray(chunk); out.write(chunk,0,n) }
+    }
+    def fingerprintField(f: PreparedField,out: DataOutputStream): Unit = {
+      fingerprintKey(f.entry.parent,out); fieldBody(f,out,(o,s)=>writeUtf8(o,s,MaxFrame))
     }
     def decodeField(parent: Key, b: Array[Byte]): PreparedField = parse(b)(readField(parent,_))
 
@@ -663,14 +693,14 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       text(out,encodeCursor(Cursor(e.parent.kind,snapshot,CursorPosition.Keyset(e.parent))))
       fieldBody(f,out)
     }
-    private def fieldBody(f: PreparedField,out: DataOutputStream): Unit = {
+    private def fieldBody(f: PreparedField,out: DataOutputStream,writeText: (DataOutputStream,String)=>Unit = text): Unit = {
       val e=f.entry
       out.writeInt(e.field.ordinal); out.writeInt(e.form.ordinal); out.writeLong(e.ref.length); digest(out,e.ref.sha256)
       out.writeInt(e.locator.parts.size)
       e.locator.parts.foreach {
         case Coordinate.Id(v) => out.writeByte(0); uuid(out,v)
         case Coordinate.Number(v) => out.writeByte(1); out.writeLong(v)
-        case Coordinate.Text(v) => out.writeByte(2); text(out,v)
+        case Coordinate.Text(v) => out.writeByte(2); writeText(out,v)
         case Coordinate.Hash(v) => out.writeByte(3); digest(out,v)
       }
       f.grid match {
@@ -772,16 +802,15 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       val native=state.ranges.filter(_.recording(k)); val total=native.fold(s.fields.count)(_.fields(k))
       check(!state.published && (native.exists(_.recorded(k)) || s.recorded == Coverage.End) && expected(s.compared) == after,Refusal.JournalGap)
       p.check(k,after,snapshot,bounds)
-      var n = s.matched
-      references(p).foreach { r =>
-        check(n < total,Refusal.ManifestMismatch)
-        native.fold(check(refOf(loadField(k,s.fields,n).entry) == r,Refusal.ManifestMismatch)) { root =>
-          ranges.requireReference(root,k,Batch.Reference(r._1,r._2,r._3,r._4))
-        }
-        n += 1
+      val refs=references(p); val n=Math.addExact(s.matched,refs.size.toLong)
+      native match {
+        case Some(root) => ranges.compareInterval(root,k,after.map(keyAt),p.next.map(keyAt),refs)
+        case None =>
+          var at=s.matched
+          refs.foreach { ref=>check(at<total && refOf(loadField(k,s.fields,at).entry)==ref,Refusal.ManifestMismatch); at+=1 }
+          if(p.next.nonEmpty && n<total) check(keyOrder.gt(loadField(k,s.fields,n).entry.parent,key(p.records.last)),Refusal.ManifestMismatch)
       }
-      if (p.next.isEmpty) check(n == total,Refusal.ManifestMismatch)
-      else if (native.isEmpty && n < s.fields.count) check(keyOrder.gt(loadField(k,s.fields,n).entry.parent,key(p.records.last)),Refusal.ManifestMismatch)
+      if(p.next.isEmpty) check(n==total,Refusal.ManifestMismatch)
       val updated = s.copy(compared=frontier(p.next),matched=n)
       commit(change(state.spans.updated(k,updated),false,false))(())
     }}

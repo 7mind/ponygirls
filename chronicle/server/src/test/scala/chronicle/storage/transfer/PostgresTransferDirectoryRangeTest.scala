@@ -144,27 +144,71 @@ final class PostgresTransferDirectoryRangeTest extends munit.FunSuite {
       v.open { d=>refuse(Refusal.NotReady)(d.prepareStep()); v.recover(d); refuse(Refusal.NotReady)(d.seek(None)); v.unit(d)(_=>assertEquals(d.seek(None),None)) }
     }}
   }
+  private def withMessages[A](bodies: Vector[String],scratch: Option[java.util.UUID]=None)(use: (PostgresTransferFenceFixture.Fixture,Frozen,java.util.UUID,RevisionId,RevisionId)=>A): A = owned { fix=>
+    fix.db.initialize(); val seed=new chronicle.PostgresArchive(fix.db,fix.config).ingest("a",chronicle.Fixtures.snapshot()); val epoch=uuid()
+    fix.db.transaction { c=>Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path) VALUES (?,?,'new')",epoch,seed.sessionId)
+      scratch.foreach(id=>Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path) VALUES (?,?,'scratch')",id,seed.sessionId))
+      bodies.zipWithIndex.foreach((body,i)=>Sql.exec(c,"INSERT INTO ch_epoch_messages(epoch,position,message_id,value) VALUES (?,?,?,jsonb_build_object('id',?::text,'text',?::text))",epoch,i,s"m$i",s"m$i",body))
+      Sql.exec(c,"""INSERT INTO ch_revisions(session_id,revision,epoch,envelope,message_count,record_count,raw_bytes,message_bytes,fragment_count,raw_state,message_chain,message_time)
+        SELECT session_id,revision+1,?,envelope,?,record_count,raw_bytes,message_bytes,fragment_count,raw_state,message_chain,message_time FROM ch_revisions WHERE session_id=? AND revision=?""",epoch,bodies.size,seed.sessionId,seed.revision)
+    }
+    use(fix,current(fix.db).freeze(request()).unsafeRunSync(),epoch,RevisionId(seed.sessionId,seed.revision+1),RevisionId(seed.sessionId,seed.revision))
+  }
+  private type Selected=(java.util.UUID,Int,RevisionId)
+  private def positions(s: PostgresTransferFence.ReadSession): Vector[Selected] = Sql.rows(s.connection,s"""SELECT m.epoch,m.position,r.session_id,r.revision FROM ONLY ${s.table("ch_epoch_messages")} m
+    JOIN ONLY ${s.table("ch_revisions")} r ON r.epoch=m.epoch AND m.position<r.message_count ORDER BY m.epoch,m.position""")(r=>(r.getObject(1,classOf[java.util.UUID]),r.getInt(2),RevisionId(r.getObject(3,classOf[java.util.UUID]),r.getInt(4)))).toVector
+  private def readMessage(s: PostgresTransferFence.ReadSession,e: java.util.UUID,i: Int,cut: RevisionId) = {
+    val origin=ArchiveOrigin.Epoch(e); val p=Key(k,Vector(Part.Archive(origin),Part.Num(i))); val c=new chronicle.PostgresFrozenTransferArchive.UnitRead(s,k,Placement.Store)
+    val loc=chronicle.PostgresFrozenTransferArchive.epochLocator(c,p,cut)
+    val value=chronicle.PostgresTransferDatumRenderer.admit(s,k,chronicle.PostgresFrozenTransferArchive.datum(c,p,ValueField.Message,loc,false)).prove()
+    val field=Option.when(value.ref.length>BlockBytes)(B.PreparedField(B.Entry(p,ValueField.Message,ValueForm.SemanticJson,value.ref,loc),B.Grid.Datum))
+    val id=value.json.hcursor.get[String]("id").toOption.get
+    Record.Message(origin,i,id,field.fold[Value](Value.SemanticJson(value.json))(_=>Value.Blocked(ValueForm.SemanticJson,value.ref))) -> field
+  }
+  private def ids(keys: Vector[Selected]): String=keys.map((e,i,_)=>s"$e:$i").mkString(",")
+  private def fields(s: PostgresTransferFence.ReadSession,keys: Vector[Selected]): Vector[B.PreparedField]=keys.flatMap((e,i,cut)=>readMessage(s,e,i,cut)._2)
+  private def native(e: java.util.UUID,i: Int): N.Position=N.Position.Native(O.Frontier.At(0,O.Address(Vector(B.Coordinate.Id(e),B.Coordinate.Number(i)),None),None,None))
+  private def checked[A](v: Volume,d: N.Handle)(use: (PostgresTransferFence.ReadSession,N.Borrowed)=>A): A=v.fence.readFrozen(v.f)(s=>d.borrow(s,v.f,id=>locked(s,id))(b=>use(s,b))).unsafeRunSync()
+  private def compareAndPublish(v: Volume): Unit=v.open { d=>v.recover(d); checked(v,d) { (s,b)=>
+    val cuts=Sql.rows(s.connection,s"SELECT epoch,session_id,revision,message_count FROM ONLY ${s.table("ch_revisions")} ORDER BY session_id DESC,revision DESC")(r=>(r.getObject(1,classOf[java.util.UUID]),RevisionId(r.getObject(2,classOf[java.util.UUID]),r.getInt(3)),r.getInt(4)))
+    val keys=cuts.flatMap((e,r,n)=>(0 until n).reverse.map(i=>(e,i,r))).toVector
+    b.compare(step(b,start,end,ids(keys)),fields(s,keys).map(reference)); d.publish()
+  }}
+  // One new checked read per selection, including the final empty seek. Keep its actual continuation flag and bytes.
+  private def windows(v: Volume,expected: Int): Vector[Option[(B.Selection,Bytes)]]=v.open { d=>v.recover(d); var next=Option.empty[Cursor]; var done=false
+    val trace=Vector.newBuilder[Option[(B.Selection,Bytes)]]; var count=0
+    while(!done) { val observed=checked(v,d) { (s,b)=>d.seek(next).map { sel=>
+      val reader=new chronicle.PostgresFrozenTransferArchive(v.f,chronicle.PostgresTransferDatumRenderer,b.order,new chronicle.PostgresFrozenTransferArchiveFiles.Reads(None))
+      val got=reader.block(s,sel.entry,sel.window); val offset=sel.window match { case B.Window.Datum(n)=>n; case _=>fail("not an epoch message window") }
+      next=Some(cursor(v.f,sel.entry.parent,sel.entry.field,offset)); sel->got
+    }}; trace+=observed; done=observed.isEmpty; if(!done) { count+=1; assert(count<=expected) } }; trace.result()
+  }
+  private def heap(s: PostgresTransferFence.ReadSession,relation: String): O.Heap = {
+    val table=s.table(relation); val oid=Sql.one(s.connection,s"SELECT '$table'::regclass::oid::bigint")(_.getLong(1)).get
+    val file=locked(s,oid).get; val horizon=Sql.one(s.connection,s"SELECT pg_relation_size('$table')/current_setting('block_size')::bigint")(_.getLong(1)).get
+    O.Heap(file,horizon)
+  }
   for (after<-Vector("resume","cancel","rewrite")) test(s"backend lost after the force of the root: $after") {
-    withFrozen { (fix,f)=>base { path=>
+    val body="x"*(BlockBytes+9)+"😀"; val original=utf8(s"""{"id":"m0","text":"$body"}""")
+    withMessages(Vector(body)) { (fix,f,_,_,_)=>base { path=>
       var pid=Option.empty[Int]; val orderKind=Kind.Interval
       val v=new Volume(fix,f,path,Set(orderKind),label=>if(label=="replacement-forced") pid.foreach { id=>
         pid=None; Using.resource(fix.connection()) { c=>assert(Sql.one(c,"SELECT pg_catalog.pg_terminate_backend(?,?)",id,1000)(_.getBoolean(1)).contains(true)) } })
-      val a=item(3,"\""+("x" * BlockBytes)+"\"")
-      def advance(b: N.Borrowed): Unit = b.record(step(b,start,end,"0..3").copy(dependencies=b.dependencies(Set(orderKind),Set.empty)),Vector(a))
-      v.open { d=>v.recover(d); v.fence.readFrozen(f) { s=>
-          val table=s.table("ch_epoch_messages"); val oid=Sql.one(s.connection,s"SELECT '$table'::regclass::oid::bigint")(_.getLong(1)).get
-          val file=locked(s,oid).get; val horizon=Sql.one(s.connection,s"SELECT pg_relation_size('$table')/current_setting('block_size')::bigint")(_.getLong(1)).get
-          val zero=O.Step(O.Frontier.Start,O.Frontier.End,Vector.empty,Vector.empty,Set(O.Heap(file,horizon)))
-          val p=d.order.partition(f,orderKind,id=>locked(s,id)); p.prepare(zero); p.compare(zero) }.unsafeRunSync()
-        intercept[StorageFailure] { v.fence.readFrozen(f) { s=>d.borrow(s,f,id=>locked(s,id)) { b=>
-          pid=Sql.one(s.connection,"SELECT pg_backend_pid()")(_.getInt(1)); advance(b) } }.unsafeRunSync() }
-        assertEquals(pid,None)
-      }
+      def prepare(volume: Volume): Unit=volume.open { d=>volume.recover(d); volume.fence.readFrozen(f) { s=>
+        val zero=O.Step(O.Frontier.Start,O.Frontier.End,Vector.empty,Vector.empty,Set(heap(s,"ch_epoch_messages")))
+        val p=d.order.partition(f,orderKind,id=>locked(s,id)); p.prepare(zero); p.compare(zero) }.unsafeRunSync() }
+      def advance(volume: Volume,interrupt: Boolean): Unit=volume.open { d=>volume.recover(d); checked(volume,d) { (s,b)=>
+        val keys=positions(s); val a=step(b,start,end,ids(keys)).copy(dependencies=b.dependencies(Set(orderKind),Set.empty)); val fs=fields(s,keys)
+        if(interrupt) pid=Sql.one(s.connection,"SELECT pg_backend_pid()")(_.getInt(1)); b.record(a,fs) }}
+      prepare(v); intercept[StorageFailure](advance(v,true)); assertEquals(pid,None)
       after match {
         case "cancel" => v.fence.beginCancel(f.request.id).unsafeRunSync(); refuse(Refusal.SourceChanged)(v.reopened((d,_)=>d.seek(None)))
-        case "rewrite" => Using.resource(fix.connection())(c=>Sql.exec(c,"VACUUM FULL ch_epoch_messages")); refuse(Refusal.SourceChanged)(v.reopened((_,b)=>advance(b)))
-        case _ => v.reopened { (_,b)=>assert(Set(None,Some(end)).contains(b.position(k,N.Pass.Recording))); advance(b) }
-          v.reopened { (d,b)=>b.compare(step(b,start,end,"3..0"),Vector(reference(a))); d.publish(); assertEquals(d.seek(None).map(_.entry),Some(a.entry)) }
+        case "rewrite" => Using.resource(fix.connection())(c=>Sql.exec(c,"VACUUM FULL ch_epoch_messages")); refuse(Refusal.SourceChanged)(advance(v,false))
+        case _=>v.reopened { (_,b)=>assert(Set(None,Some(end)).contains(b.position(k,N.Pass.Recording))) }; advance(v,false); compareAndPublish(v)
+          base { other=>val clean=new Volume(fix,f,other,Set(orderKind),_=>()); prepare(clean); advance(clean,false); compareAndPublish(clean)
+            val n=1+(original.size-1)/BlockBytes; val resumed=windows(v,n); val uninterrupted=windows(clean,n); assertEquals(resumed,uninterrupted)
+            assertEquals(resumed.flatten.map((sel,_)=>sel.window->sel.more),Vector(B.Window.Datum(0L)->true,B.Window.Datum(BlockBytes.toLong)->false))
+            assertEquals(resumed.last,None); assertEquals(resumed.flatten.flatMap(_._2),original) }
       }
     }}
   }
@@ -209,53 +253,35 @@ final class PostgresTransferDirectoryRangeTest extends munit.FunSuite {
     }}
   }
   test("a byte cut withholds the blocked edge; reopening returns its original UTF-8 windows and never advances an inadmissible first row") {
-    owned { fix=>fix.db.initialize(); val seed=new chronicle.PostgresArchive(fix.db,fix.config).ingest("a",chronicle.Fixtures.snapshot()); val epoch=uuid()
-      val bodies=Vector("small","q"*180000,"x"*(BlockBytes-20)+"😀tail"+"y"*80)
-      val originals=bodies.zipWithIndex.map((v,i)=>utf8(s"""{"id":"m$i","text":"$v"}"""))
-      fix.db.transaction { c=>Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path) VALUES (?,?,'new')",epoch,seed.sessionId)
-        bodies.zipWithIndex.foreach((body,i)=>Sql.exec(c,"INSERT INTO ch_epoch_messages(epoch,position,message_id,value) VALUES (?,?,?,jsonb_build_object('id',?::text,'text',?::text))",epoch,i,s"m$i",s"m$i",body))
-        Sql.exec(c,"""INSERT INTO ch_revisions(session_id,revision,epoch,envelope,message_count,record_count,raw_bytes,message_bytes,fragment_count,raw_state,message_chain,message_time)
-          SELECT session_id,revision+1,?,envelope,?,record_count,raw_bytes,message_bytes,fragment_count,raw_state,message_chain,message_time FROM ch_revisions WHERE session_id=? AND revision=?""",epoch,bodies.size,seed.sessionId,seed.revision)
-      }
-      val fence=current(fix.db); val f=fence.freeze(request()).unsafeRunSync(); val origin=ArchiveOrigin.Epoch(epoch); val cut=RevisionId(seed.sessionId,seed.revision+1)
+    val bodies=Vector("small","q"*180000,"x"*(BlockBytes-20)+"😀tail"+"y"*80)
+    val originals=bodies.zipWithIndex.map((v,i)=>utf8(s"""{"id":"m$i","text":"$v"}"""))
+    withMessages(bodies) { (fix,f,epoch,cut,seed)=>base { path=>val v=new Volume(fix,f,path,Set.empty,_=>()); val origin=ArchiveOrigin.Epoch(epoch)
       val expected=originals.zipWithIndex.map { (bytes,i)=>val v=if(bytes.size>BlockBytes) Value.Blocked(ValueForm.SemanticJson,ValueRef(bytes.size,Digest.hash(bytes)))
         else Value.SemanticJson(io.circe.Json.obj("id"->io.circe.Json.fromString(s"m$i"),"text"->io.circe.Json.fromString(bodies(i))))
         Record.Message(origin,i,s"m$i",v) }
-      def read(s: PostgresTransferFence.ReadSession,i: Int,epochId: java.util.UUID=epoch,selected: RevisionId=cut) = {
-        val origin=ArchiveOrigin.Epoch(epochId); val p=Key(k,Vector(Part.Archive(origin),Part.Num(i))); val c=new chronicle.PostgresFrozenTransferArchive.UnitRead(s,k,Placement.Store)
-        val loc=chronicle.PostgresFrozenTransferArchive.epochLocator(c,p,selected)
-        val value=chronicle.PostgresTransferDatumRenderer.admit(s,k,chronicle.PostgresFrozenTransferArchive.datum(c,p,ValueField.Message,loc,false)).prove()
-        val field=Option.when(value.ref.length>BlockBytes)(B.PreparedField(B.Entry(p,ValueField.Message,ValueForm.SemanticJson,value.ref,loc),B.Grid.Datum))
-        val id=value.json.hcursor.get[String]("id").toOption.get
-        Record.Message(origin,i,id,field.fold[Value](Value.SemanticJson(value.json))(_=>Value.Blocked(ValueForm.SemanticJson,value.ref))) -> field
-      }
-      base { path=>val v=new Volume(fix,f,path,Set.empty,_=>()); def call[A](fn: (N.Handle,N.Borrowed,PostgresTransferFence.ReadSession)=>A): A = v.open { d=>v.recover(d); fence.readFrozen(f)(s=>d.borrow(s,f,_=>None)(b=>fn(d,b,s))).unsafeRunSync() }
-        val limit=Bounds(3,expected.take(2).map(encode(_).size.toLong).sum)
-        call { (_,b,s)=>val keys=Sql.rows(s.connection,s"SELECT position FROM ONLY ${s.table("ch_epoch_messages")} WHERE epoch=? ORDER BY position LIMIT 3",epoch)(_.getInt(1)).toVector
-          val values=keys.map(read(s,_)); val framed=new PostgresFrozenTransferRead(fence,f).result(k,None,limit,values.map(_._1),true,keys.size,0)
-          assertEquals(framed.page.records,expected.take(2)); val n=framed.page.records.size
-          b.record(step(b,start,pos(keys(n-1)),keys.take(n).mkString(",")),values.take(n).flatMap(_._2)) }
-        call { (_,b,s)=>assertEquals(b.position(k,N.Pass.Recording),Some(pos(1))); refuse(Refusal.Limit) {
-          val (row,field)=read(s,2); new PostgresFrozenTransferRead(fence,f).result(k,None,Bounds(1,1),Vector(row),false,1,0)
-          b.record(step(b,pos(1),pos(2),"2"),field.toVector) }; assertEquals(b.position(k,N.Pass.Recording),Some(pos(1))) }
-        call { (_,b,s)=>val (row,field)=read(s,2); assertEquals(row,expected(2)); b.record(step(b,pos(1),pos(2),"2"),field.toVector) }
-      }
-      base { path=>val v=new Volume(fix,f,path,Set.empty,_=>()); v.open { d=>v.recover(d)
-        fence.readFrozen(f)(s=>d.borrow(s,f,_=>None) { b=>val keys=Sql.rows(s.connection,s"""SELECT m.epoch,m.position,r.session_id,r.revision FROM ONLY ${s.table("ch_epoch_messages")} m
-          JOIN ONLY ${s.table("ch_revisions")} r ON r.epoch=m.epoch AND m.position<r.message_count ORDER BY m.epoch,m.position""")(r=>(r.getObject(1,classOf[java.util.UUID]),r.getInt(2),RevisionId(r.getObject(3,classOf[java.util.UUID]),r.getInt(4))))
-          val fields=keys.flatMap((e,i,r)=>read(s,i,e,r)._2); b.record(step(b,start,end,keys.map((e,i,_)=>s"$e:$i").mkString(",")),fields.toVector) }).unsafeRunSync()
-        fence.readFrozen(f)(s=>d.borrow(s,f,_=>None) { b=>val cuts=Sql.rows(s.connection,s"SELECT epoch,session_id,revision,message_count FROM ONLY ${s.table("ch_revisions")} ORDER BY session_id DESC,revision DESC")(r=>(r.getObject(1,classOf[java.util.UUID]),RevisionId(r.getObject(2,classOf[java.util.UUID]),r.getInt(3)),r.getInt(4)))
-          val keys=cuts.flatMap((e,r,n)=>(0 until n).reverse.map(i=>(e,i,r))); val refs=keys.flatMap((e,i,r)=>read(s,i,e,r)._2.map(reference))
-          b.compare(step(b,start,end,keys.map((e,i,_)=>s"$e:$i").mkString(",")),refs.toVector); d.publish() }).unsafeRunSync()
-      }; v.open { d=>v.recover(d); var next=Option.empty[Cursor]; val bytes=Vector.newBuilder[Byte]; var windows=0; var done=false
-        while(!done) fence.readFrozen(f)(s=>d.borrow(s,f,_=>None) { b=>d.seek(next) match {
-          case None=>done=true
-          case Some(sel)=>val reader=new chronicle.PostgresFrozenTransferArchive(f,chronicle.PostgresTransferDatumRenderer,b.order,new chronicle.PostgresFrozenTransferArchiveFiles.Reads(None))
-            val got=reader.block(s,sel.entry,sel.window); bytes++=got; next=Some(cursor(f,sel.entry.parent,sel.entry.field,windows.toLong*BlockBytes)); windows+=1
-        }}).unsafeRunSync()
-        assertEquals(windows,2); assertEquals(bytes.result(),originals(2)) }
-      }
-    }
+      def at(r: RevisionId,e: java.util.UUID,i: Int)=N.Position.Native(O.Frontier.At(0,O.Address(Vector(B.Coordinate.Id(r.session),B.Coordinate.Number(r.revision),B.Coordinate.Id(e),B.Coordinate.Number(i)),None),None,None))
+      def call[A](fn: (PostgresTransferFence.ReadSession,N.Borrowed)=>A): A = v.open { d=>v.recover(d); checked(v,d)(fn) }
+      val prior=call { (s,b)=>val keys=positions(s).filter(_._3==seed); val stop=at(seed,keys.last._1,keys.last._2)
+        b.record(step(b,start,stop,ids(keys)),fields(s,keys)); stop }
+      val limit=Bounds(3,expected.take(2).map(encode(_).size.toLong).sum)
+      call { (s,b)=>val keys=Sql.rows(s.connection,s"SELECT position FROM ONLY ${s.table("ch_epoch_messages")} WHERE epoch=? ORDER BY position LIMIT 3",epoch)(r=>(epoch,r.getInt(1),cut)).toVector
+        val values=keys.map((e,i,r)=>readMessage(s,e,i,r)); val framed=new PostgresFrozenTransferRead(v.fence,f).result(k,None,limit,values.map(_._1),true,keys.size,0)
+        assertEquals(framed.page.records,expected.take(2)); val n=framed.page.records.size
+        b.record(step(b,prior,at(cut,epoch,keys(n-1)._2),ids(keys.take(n))),values.take(n).flatMap(_._2)) }
+      val before=at(cut,epoch,1)
+      call { (s,b)=>assertEquals(b.position(k,N.Pass.Recording),Some(before)); refuse(Refusal.Limit) {
+        val (row,field)=readMessage(s,epoch,2,cut); new PostgresFrozenTransferRead(v.fence,f).result(k,None,Bounds(1,1),Vector(row),false,1,0)
+        b.record(step(b,before,end,"2"),field.toVector) }; assertEquals(b.position(k,N.Pass.Recording),Some(before)) }
+      call { (s,b)=>val resume=b.position(k,N.Pass.Recording).get
+        val (id,n)=resume match {
+          case N.Position.Native(O.Frontier.At(0,O.Address(Vector(B.Coordinate.Id(session),B.Coordinate.Number(rev),B.Coordinate.Id(e),B.Coordinate.Number(i)),None),None,None)) if session==cut.session && rev==cut.revision => e->Math.toIntExact(i)
+          case _=>fail("unexpected resumed revision key") }
+        val keys=Sql.rows(s.connection,s"SELECT position FROM ONLY ${s.table("ch_epoch_messages")} WHERE epoch=? AND position>? ORDER BY position LIMIT 2",id,n)(r=>(id,r.getInt(1),cut)).toVector
+        assertEquals(keys.map(_._2),Vector(2)); val rows=keys.map((e,i,r)=>readMessage(s,e,i,r)); assertEquals(rows.map(_._1),expected.drop(2))
+        b.record(step(b,resume,end,ids(keys)),rows.flatMap(_._2)) }
+      compareAndPublish(v); val trace=windows(v,1+(originals(2).size-1)/BlockBytes); assertEquals(trace.flatten.size,2); assertEquals(trace.last,None)
+      assertEquals(trace.flatten.flatMap(_._2),originals(2))
+    }}
   }
   test("an identical logical order rebuilt under a new incarnation cannot authorize the old native prefix") {
     withFrozen { (fix,f)=>base { path=>val v=new Volume(fix,f,path,Set(k),_=>()); val zero=O.Step(O.Frontier.Start,O.Frontier.End,Vector.empty,Vector.empty,Set.empty)
@@ -327,6 +353,73 @@ final class PostgresTransferDirectoryRangeTest extends munit.FunSuite {
         refuse(Refusal.JournalGap)(b.record(step(b,start,end,"1,3"),Vector.empty)); d.record(k,Some(next),Bounds.Production,parent(last)); d.compare(k,None,Bounds.Production,first) }
       v.reopened { (d,b)=>assertEquals(b.position(k,N.Pass.Comparison),Some(N.Position.Dense(B.Coverage.After(next))))
         refuse(Refusal.JournalGap)(b.compare(step(b,start,end,"1,3"),Vector.empty)); d.compare(k,Some(next),Bounds.Production,last); d.publish(); assertEquals(d.seek(None),None) }
+    }}
+  }
+  test("dense comparison rejects a skipped native field before it acknowledges a nonterminal cut") {
+    withFrozen { (fix,f)=>base { path=>val v=new Volume(fix,f,path,Set.empty,_=>())
+      val a=item(1,"x"*(BlockBytes+1)); val b=item(2,"y"*(BlockBytes+1))
+      def row(i: Int,value: Value)=Record.Message(origin,i,s"m$i",value)
+      def blocked(i: Int,x: B.PreparedField)=row(i,Value.Blocked(x.entry.form,x.entry.ref))
+      val inline=Value.SemanticJson(io.circe.Json.Null); val snap=ExportWitness.Source(f).snapshot
+      def at(i: Int)=Cursor(k,snap,CursorPosition.Keyset(key(row(i,inline))))
+      v.reopened((_,loan)=>loan.record(step(loan,start,end,"0,1,2,3"),Vector(b,a)))
+      v.reopened((d,_)=>d.compare(k,None,Bounds.Production,Page(Vector(row(0,inline)),Some(at(0)))))
+      v.reopened { (d,_)=>refuse(Refusal.ManifestMismatch)(d.compare(k,Some(at(0)),Bounds.Production,Page(Vector(row(1,inline),blocked(2,b)),Some(at(2))))) }
+      v.reopened { (d,loan)=>assertEquals(loan.position(k,N.Pass.Comparison),Some(N.Position.Dense(B.Coverage.After(at(0)))))
+        d.compare(k,Some(at(0)),Bounds.Production,Page(Vector(blocked(1,a),blocked(2,b)),Some(at(2))))
+        d.compare(k,Some(at(2)),Bounds.Production,Page(Vector(row(3,inline)),None)); d.publish() }
+    }}
+  }
+  test("the existing locator-size refusal precedes UTF-8 conversion in a range fingerprint") {
+    withFrozen { (fix,f)=>base { path=>val v=new Volume(fix,f,path,Set.empty,_=>()); val field=item(1,"x"*(BlockBytes+1))
+      val text="\ud800"+("x" * Bounds.Production.bytes.toInt); val oversized=field.copy(entry=field.entry.copy(locator=B.Locator(Vector(B.Coordinate.Text(text)))))
+      v.reopened { (_,b)=>refuse(Refusal.Limit)(b.record(step(b,start,end,"1"),Vector(oversized))); assertEquals(b.position(k,N.Pass.Recording),None) }
+    }}
+  }
+  test("normal recovery discards first-range creations and forced, name-synced orphan arenas before coverage replacement") {
+    withFrozen { (fix,f)=>val a=item(4,"x"*(BlockBytes+3)); for(label<-Vector("created:"+D.RangeFile,"stamped:"+D.RangeFile,"frame-header","frame-body","range-data-forced","range-names-synced")) base { path=>
+      var armed=false; val v=new Volume(fix,f,path,Set.empty,event=>if(armed && event==label) throw new Cut)
+      var stopped=Option.empty[N.Advance]; val root=path.resolve("coverage")
+      val old=v.open { d=>v.recover(d); val bytes=Files.readAllBytes(root); armed=true
+        intercept[Cut](v.unit(d) { b=>val first=step(b,start,end,"0..4"); stopped=Some(first); b.record(first,Vector(a)) }); armed=false; bytes }
+      assert(Files.readAllBytes(root).sameElements(old)); v.reopened { (d,b)=>
+        assertEquals(b.position(k,N.Pass.Recording),None); assert(!Files.exists(path.resolve(D.RangeFile))); refuse(Refusal.NotReady)(d.publish())
+        b.record(stopped.get,Vector(a)) }
+      v.reopened { (d,b)=>b.compare(step(b,start,end,"4..0"),Vector(reference(a))); d.publish()
+        assertEquals(d.seek(None),Some(B.Selection(a.entry,B.Window.Datum(0),true)))
+        assertEquals(d.seek(Some(cursor(f,a.entry.parent,a.entry.field,0))),Some(B.Selection(a.entry,B.Window.Datum(BlockBytes.toLong),false)))
+        assertEquals(d.seek(Some(cursor(f,a.entry.parent,a.entry.field,BlockBytes))),None) }
+    }}
+  }
+  test("a published reopened native directory rechecks an exclusively nonemitting heap at the final empty seek") {
+    val scratch=uuid(); withMessages(Vector("x"*(BlockBytes+9)),Some(scratch)) { (fix,f,epoch,_,_)=>base { path=>val v=new Volume(fix,f,path,Set.empty,_=>())
+      val before=native(scratch,0)
+      v.open { d=>v.recover(d); checked(v,d) { (s,b)=>val read=heap(s,"ch_epochs")
+        val reject=Sql.one(s.connection,s"""SELECT e.id, EXISTS(SELECT FROM ONLY ${s.table("ch_revisions")} r WHERE r.epoch=e.id)
+          FROM ONLY ${s.table("ch_epochs")} e WHERE e.id=?""",scratch)(r=>r.getObject(1,classOf[java.util.UUID])->r.getBoolean(2))
+        assertEquals(reject,Some(scratch->false)); b.record(step(b,start,before,scratch.toString).copy(dependencies=b.dependencies(Set.empty,Set(read))),Vector.empty) }
+        checked(v,d) { (s,b)=>val keys=positions(s); b.record(step(b,before,end,ids(keys)),fields(s,keys)) }
+      }; compareAndPublish(v)
+      v.open { d=>v.recover(d); val parent=Key(k,Vector(Part.Archive(ArchiveOrigin.Epoch(epoch)),Part.Num(0)))
+        val last=v.unit(d) { _=>val sel=d.seek(Some(cursor(f,parent,ValueField.Message,0))).get; assertEquals(sel.window,B.Window.Datum(BlockBytes.toLong)); assert(!sel.more)
+          cursor(f,sel.entry.parent,sel.entry.field,BlockBytes) }
+        v.unit(d)(_=>assertEquals(d.seek(Some(last)),None))
+        Using.resource(fix.connection())(c=>Sql.exec(c,"VACUUM FULL ch_epochs")); refuse(Refusal.SourceChanged)(v.unit(d)(_=>d.seek(Some(last))))
+      }
+    }}
+  }
+  test("an admitted multibyte key and locator larger than a sort run charge replay in both passes") {
+    withFrozen { (fix,f)=>base { path=>val kind=Kind.Profile; val fence=current(fix.db); val text="🌾"*70000
+      val parent=Key(kind,Vector(Part.Text(text))); val loc=B.Locator(Vector(B.Coordinate.Text(text+"é")))
+      val field=B.PreparedField(B.Entry(parent,ValueField.Descriptor,ValueForm.SemanticJson,ValueRef(BlockBytes+1L,digest("plant")),loc),B.Grid.Datum)
+      def call[A](fn: (N.Handle,N.Borrowed)=>A): A=Using.resource(D.open(path,f,Set(kind),Set.empty)) { d=>
+        def unit[T](use: N.Borrowed=>T)=fence.readFrozen(f)(s=>d.borrow(s,f,_=>None)(use)).unsafeRunSync()
+        while(unit(_=>d.prepareStep())==B.DirectoryState.Checking) (); unit(b=>fn(d,b)) }
+      val a=call { (_,b)=>val step=N.Advance(b.binding(kind),start,end,Digest.hash(encodeKey(parent)),b.dependencies(Set.empty,Set.empty)); b.record(step,Vector(field)); step }
+      call { (_,b)=>b.record(a,Vector(field)); refuse(Refusal.JournalDivergence)(b.record(a,Vector(field.copy(entry=field.entry.copy(locator=B.Locator(Vector(B.Coordinate.Text(text+"è"))))))))
+        b.compare(a,Vector(reference(field))) }
+      call { (d,b)=>b.compare(a,Vector(reference(field))); refuse(Refusal.JournalDivergence)(b.compare(a,Vector(reference(field).copy(parent=Key(kind,Vector(Part.Text(text+"a")))))))
+        d.publish(); assertEquals(d.seek(None).map(_.entry.parent),Some(parent)) }
     }}
   }
 }
