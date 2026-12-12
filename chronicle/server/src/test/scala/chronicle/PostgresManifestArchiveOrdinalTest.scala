@@ -50,6 +50,23 @@ final class PostgresManifestArchiveOrdinalTest extends munit.FunSuite {
     }
   }
 
+  test("a real posting does not authorize a chunk moved past the installed extent") {
+    PostgresAdapter.database(Fixtures.config()) { store =>
+      val (chunks,addresses)=published(store,1); val chunk=chunks.head; val address=addresses.head
+      val bound=read(store,Surface.Cards) { snap =>
+        val bound=snap.hydration.bind(address)
+        assertEquals(snap.hydration.piece(bound),PieceRead.Available(chunk))
+        bound
+      }
+      val outside=address.copy(slot=addresses.size)
+      assertEquals(store.db.transaction(c=>Sql.exec(c,"UPDATE ch_chunks SET ordinal=? WHERE id=?",outside.slot,chunk.id)),1)
+      val failures=read(store,Surface.Cards) { snap =>
+        List(scala.util.Try(snap.hydration.bind(outside)),scala.util.Try(snap.hydration.piece(bound.copy(address=outside))))
+      }
+      for(failure<-failures) refused(failure.get)
+    }
+  }
+
   test("posting ties order both evidence paths, including equal non-slot ordinals and unknowns") {
     PostgresAdapter.database(Fixtures.config()) { store =>
       val (chunks,addresses)=published(store,3)
