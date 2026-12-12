@@ -392,8 +392,9 @@ enum StorePart {
   /** The raw files: the raw store's port (ContractStore.raws), a revision's files whole and in byte windows to a
     * browser session (A6). */
   case Raw
-  /** The archive index: `browse`, `sourceSearch`, the lookup by a producer's session id and the ranking's name
-    * (A4b-2). The search index is built before it (A4b-1), so a case that reads both names both. */
+  /** The archive index: `browse`, `sourceSearch`, the lookup by a producer's session id and the names of its two
+    * rankings, `ranking` and `searchRanking` (A4b-2). The search index is built before it (A4b-1), so a case that
+    * reads both names both. */
   case Archive
   /** The removal of the embedding parts of ended runs by the archive's and the maintenance's retirement
     * (IndexCheckpoints, ''What is kept''; `SessionArchive.retire`, `StorageMaintenance.retire`). A case whose

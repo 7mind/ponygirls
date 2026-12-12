@@ -346,24 +346,41 @@ class FingerprintTable:
     table: str
     order: str
     columns: str
+    # A member that is left out of each row's hashed text (row_text); None: every member is hashed.
+    without: str | None = None
 
 
+# ch_revision_info.superseded (migration 045) is left out of that table's rows, as run_real.fingerprint drops it from
+# its state: it is no published retrieval state but upkeep that the server writes at its own time and derives wholly
+# from rows hashed here (ch_sources.published, ch_generations.revision). A row's hashed text is then what it was
+# before the migration, and a database prepared before the migration keeps its fingerprint under a server with it.
 FINGERPRINT_TABLES = (
     FingerprintTable('sources','ch_sources','id','*'), FingerprintTable('generations','ch_generations','id','*'),
     FingerprintTable('chunks','ch_chunks','id','*'), FingerprintTable('searchChunks','ch_search_chunks','id','*'),
     FingerprintTable('profiles','ch_index_profiles','profile','*'), FingerprintTable('spaces','ch_embedding_spaces','id','*'),
     FingerprintTable('jobs','ch_jobs','id','id,session_id,revision,profile,state,run_id'),
-    FingerprintTable('revisions','ch_revisions','session_id,revision','*'), FingerprintTable('revisionInfo','ch_revision_info','session_id,revision','*'),
+    FingerprintTable('revisions','ch_revisions','session_id,revision','*'), FingerprintTable('revisionInfo','ch_revision_info','session_id,revision','*','superseded'),
     FingerprintTable('messages','ch_messages','session_id,revision,position','*'), FingerprintTable('passages','ch_problem_passages','generation,ordinal','*'),
     FingerprintTable('problemSpans','ch_problem_spans','generation,passage_id,ordinal','*'),
     FingerprintTable('contextSpans','ch_context_spans','generation,ordinal','*'), FingerprintTable('pieces','ch_problem_pieces','generation,piece_ordinal','*'),
     FingerprintTable('ownerTargets','ch_owner_targets','owner','*'), FingerprintTable('generationTags','ch_generation_tags','generation,tag','*'))
 
 
+def row_text(table: FingerprintTable):
+    # A row's JSON text as it is hashed: row_to_json's. For a table with `without`, that text without the one member,
+    # rebuilt in the statement from the row's own members in their order (json_each gives each value's text as it
+    # stands) and joined as row_to_json writes a row. It names no column, so it reads whatever columns the bound
+    # native's schema has; where a row has no such member, it is row_to_json's text byte for byte.
+    if table.without is None:
+        return 'row_to_json(t)::text'
+    return ("(SELECT '{'||string_agg(to_json(m.key)::text||':'||m.value::text,',' ORDER BY m.ordinality)||'}' "
+            f"FROM json_each(row_to_json(t)) WITH ORDINALITY m WHERE m.key<>{literal(table.without)})")
+
+
 def fingerprint(sql: Callable[[str], str]):
     fields = []
     for table in FINGERPRINT_TABLES:
-        row_hash = "encode(sha256(convert_to(row_to_json(t)::text,'UTF8')),'hex')"
+        row_hash = f"encode(sha256(convert_to({row_text(table)},'UTF8')),'hex')"
         query = f"SELECT json_build_object('table','{table.table}','count',count(*),'sha256',encode(sha256(convert_to(COALESCE(string_agg({row_hash},'' ORDER BY {table.order}),''),'UTF8')),'hex')) FROM (SELECT {table.columns} FROM {table.table}) t"
         fields.append(f"'{table.label}',({query})")
     tables = decode(sql('SELECT /* workflow-v3:fingerprint */ json_build_object(' + ','.join(fields) + ');'))

@@ -122,6 +122,12 @@ def ties(run, capture, case):
         answers.append(f"{name}: {len(rows)} rows of lex 0 ranked by {order}, key ordinal {ordinal}")
     print('; '.join(answers))
 
+def filtered(run, case, project):
+    """A copy of a case's request with one value changed: its search under a filter, the project `project`."""
+    request = json.loads((Path(run) / f'request-{case}.json').read_text())
+    request['cases'][0]['searchQuery']['filter']['project'] = project
+    (Path(run) / f'request-{case}-filtered.json').write_text(json.dumps(request, separators=(',', ':')) + '\n')
+
 def change(run, capture, case, kind, output):
     """A copy of a capture with one value changed."""
     pieces, _ = loaded(run, capture, case)
@@ -157,7 +163,7 @@ PY
 helper() { python3 "$work/helper.py" "$@"; }
 
 # ---- the corpus and the inputs: one compile of the server with the tool and the corpus program ----
-copies=(old_document words_emptied words_missing search_vector)
+copies=(old_document words_emptied words_missing search_vector before_045)
 helper config "$run" "$port" "$template" "${copies[@]/#/${template}_}"
 echo "== compiling the server with SearchDiagnostics.scala and DiagnosticsDemoCorpus.scala, publishing the corpus (log: sbt-corpus.log)"
 "$repo/chronicle/scripts/sbt.sh" \
@@ -177,6 +183,9 @@ sql "${template}_old_document" "UPDATE ch_chunks SET document=to_tsvector('engli
   UPDATE ch_search_chunks live SET document=ch.document FROM ch_chunks ch WHERE ch.id=live.id"
 sql "${template}_words_emptied" "UPDATE ch_search_words SET words=''::tsvector WHERE id=$(piece "$unmatched")"
 sql "${template}_words_missing" "DELETE FROM ch_search_words WHERE id=$(piece "$unmatched")"
+# What migration 045 adds, taken away: the database of a release that has migration 044 and not 045 (the index of the
+# rows that are not marked, the column of the marks, the ledger's row).
+sql "${template}_before_045" "DROP INDEX ch_revision_info_project; ALTER TABLE ch_revision_info DROP COLUMN superseded; DELETE FROM ch_schema_migrations WHERE version=45"
 sql "${template}_search_vector" "UPDATE ch_search_chunks SET embedding=(SELECT array_agg(CASE WHEN axis=3 THEN 1 ELSE 0 END ORDER BY axis)::vector FROM generate_series(1,768) axis) WHERE id=$(piece "$unmatched")"
 
 # ---- the two steps and their outcomes ----
@@ -240,6 +249,15 @@ verdict "semantic 'harbor' where one piece's word list is missing (the semantic 
 tool search-vector "${template}_search_vector" q-plain
 verdict "hybrid 'copper' where one search row's vector is not its chunk's" 'refused diagnostic-corpus (exit 1)' "$outcome"
 byhand "$(sql "${template}_search_vector" "SELECT count(*) FROM ch_search_chunks live JOIN ch_chunks ch ON ch.id=live.id WHERE live.embedding<>ch.embedding") search rows whose vector differs from their chunk's"
+
+echo "== the database's release: the tool refuses at its start a database on which no server of this release has started"
+# Under a filter the Hybrid statement of this release names the column of the marks, whatever rows the filter admits
+# (here none: no session of the corpus has a project). The refusal is of the database and precedes every request.
+helper filtered "$run" q-plain no-session-has-this-project
+tool before-045 "${template}_before_045" q-plain-filtered
+if [[ -e "$run/capture-before-045.json" ]]; then created='an output file was created'; else created='no output file was created'; fi
+verdict "hybrid 'copper' under a filter where the database has migration 044 and not 045" 'refused diagnostic-database-before-045 (exit 1), no output file was created' "$outcome, $created"
+byhand "$(sql "${template}_before_045" "SELECT (SELECT count(*) FROM pg_attribute WHERE attrelid='ch_revision_info'::regclass AND attname='superseded' AND NOT attisdropped)||' columns superseded of ch_revision_info, '||(SELECT count(*) FROM pg_attribute WHERE attrelid='ch_embedding_spaces'::regclass AND attname='vector_form' AND NOT attisdropped)||' columns vector_form of ch_embedding_spaces; the last row of the ledger is '||(SELECT max(version) FROM ch_schema_migrations)")"
 
 echo "== W2, the typed text: the oracle's credit binds what the product binds"
 dotted='update flake.lock and commit the change'

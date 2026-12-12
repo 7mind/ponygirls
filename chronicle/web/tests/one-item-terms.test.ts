@@ -77,6 +77,14 @@ test('regression: a bare word with an escaped quotation mark is an item, the mar
   assert.deepEqual(oneItemTermTexts(String.raw`a\"b c`), []);
 });
 
+// Search by clauses reports a clause's text as the operand of a match: for `copper AND zinc` the operand `copper zinc`.
+// The link itself is held where a card's link is read: tests-browser/search-serp.mjs, "the link of a match".
+test('specified: the text of texts joined by AND is no term of one item, unless the expression also has it as a term of one item; each joined text stays one', () => {
+  assert.deepEqual(oneItemTermTexts('copper AND zinc'), ['copper', 'zinc']);
+  assert.equal(oneItemTermTexts('copper AND zinc').includes('copper zinc'), false);
+  assert.deepEqual(oneItemTermTexts('"copper zinc" OR (copper AND zinc)'), ['copper zinc', 'copper', 'zinc']);
+});
+
 interface TermsCase { kind: string; expression: string; oneItemTerms: string[] }
 test('specified: the terms of one item of each expression of the fixture shared with the server (tests/archive-one-item-terms.json, which ArchiveTermExpressionTest holds the parser to)', () => {
   const cases = JSON.parse(readFileSync(new URL('../../tests/archive-one-item-terms.json', import.meta.url), 'utf8')) as TermsCase[];
