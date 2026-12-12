@@ -177,7 +177,7 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     val included=put("ba","north","east"); val negative=put("bb","south","west"); val last=put("bc","north","east")
     val vetoed=put("ad","south","west"); val change=put("ae","south","east")
     val facts=Facts((rejected++List(included,last,vetoed)).map(head(_,0)).toVector,Vector.empty)
-    val q=query("mode:lexical (project:north AND copper) OR (branch:west AND NOT copper)",1)
+    val q=query("mode:lexical ((project:north AND copper) OR (branch:west AND NOT copper))",1)
     var token=Option.empty[String]
     for((id,more)<-List(included->true,negative->true,last->false)) {
       val page=use(f,q.copy(cursor=token))(_.fields.finishList(facts)).page
