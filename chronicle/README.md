@@ -3324,6 +3324,21 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   the user and its target; the corpus as a whole; the window, whose answer comes in two parts; the chunks' ids and
   the scope documents of the page's sessions by their keys; then the six that end a lexical search. A scope adds
   one statement or two.
+- The shared Manifest transaction seam is internal and not selected at startup. `MongoSearchUnits` borrows one
+  snapshot for Chronicle, accounts, pieces and heads, and checks the indexing epoch again before returning an
+  indexed result. In an already prepared layout, both namespaces' admission facts commit with account changes,
+  group changes and startup reconciliation. This does not move either serving search door or the publication
+  writers. The initializer used by the owned fixture writes the database layout marker; it does not bind an empty
+  namespace or establish serving readiness.
+- Joined write limit, on the owned MongoDB fixture with production unit limits: **24,979** revision documents fit
+  alongside a source-head update, a named insert and its undo, an account disable (with epoch and admission), and
+  two reserved Manifest switches. That is **25,000 charged documents and 25,003 index entries**. With **24,980**
+  revisions, the combined change refuses `unit-too-large` and an independent handle sees the original archive,
+  search and admission state. The native change and the Manifest switches each fit separately. At one-minute load
+  84.03 the joined commit took 0.434 s; refusal and readback took 0.462 s. These counts describe the fixture's
+  document and index-entry shape, not a general publication limit. On the separate 3,000-account/3,000-edge case,
+  reconciliation applied 12,000 facts across the two namespaces in one start (4.158 s); a warm start wrote none
+  (0.152 s; load 96.66 during both measurements, suite launched at 66.00).
 - Tests. The part Search is stated (`MongoSearchHooks.parts`). The legs, declared in `MongoSearchLegs.scala`:
   `SearchIndexMongoTest` and `ExpressionHintsMongoTest` (over the seed `MongoHintSeed` plants).
   `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of

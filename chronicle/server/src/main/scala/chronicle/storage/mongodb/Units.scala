@@ -19,6 +19,7 @@ private[mongodb] trait StorageUnits {
   private[mongodb] def limits: Limits
   private[mongodb] def files: MongoFilePlacement = MongoFilePlacement.Native
   private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing
+  private[mongodb] def searchAdmission: Option[MongoSearchAdmission] = None
   private[mongodb] def prepareAccounts(): Unit
   /** A unit that only reads: one state for all it reads, and no wait for a unit that writes. */
   private[mongodb] def reading[A](work: ReadUnit => A): A
