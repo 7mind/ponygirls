@@ -21,19 +21,20 @@ private[mongodb] object MongoTransferPublicationPieces {
   private val NativeLimit = Bounds.Production.bytes
   private val ScanRow = 64L                    // key and presence in a sparse seek
   private val LocatorRow = 36L                 // BSON document of one binary UUID and one Int32
-  private val LinkWork = 256L * Bounds.Production.records
-  val GapLimit: Int = ((NativeLimit - 2L * (OriginLimit + 1) * LocatorRow - LinkWork) / (2L * ScanRow) - 2L).toInt
+  private val UnlinkedLocatorRow = 15L
+  // This is a server examination cap, measured separately from the page's BSON charge.
+  val GapLimit = 8771
   private val Probe = "n"
   private val ChunkId = "i"
   private val Ordinal = "o"
-  private val KeyBytes = "k"
+  private val FirstLink = "first"
+  private val Census = "census"
   private val OriginEnd = (Keys.Separator.head + 1).toChar.toString
   private val ZeroId = new UUID(0L, 0L)
   private val OrdinalOffset = ZeroId.toString.length + Keys.Separator.length
   private val OrdinalDigits = PieceDocs.key(ZeroId, 0).length - OrdinalOffset
   private val GenerationFields = ContentRows.only(GenerationDocs.HeldField, "source", "profile", "format", "lineage", "run", "job", "revision",
     "passages", "pieces", "version", "parent", "retired")
-  private val ValuePrefix = "{\"id\":\""
 
   private def op(name: String, args: BsonValue*): BsonDocument = Doc(name -> Doc.array(args))
   private def field(name: String): BsonValue = Doc.text("$" + name)
@@ -76,23 +77,65 @@ private[mongodb] object MongoTransferPublicationPieces {
     ensure(0L <= pieces && pieces <= GapLimit, Refusal.Limit, Kind.PieceLink,
       Some(linkRange(following.getOrElse(new UUID(-1L, -1L)))))
 
-  final case class OriginCensus(id: UUID, pieces: Long, links: Long, beforeFirstLink: Long)
-  /** `beforeFirstLink` counts pieces below the lowest linked ordinal, not the ordinal itself. After an
-    * emitting partition is consumed, the native seek starts above its entire prefix. */
-  def admitOrder(origins: Iterator[OriginCensus]): Unit = {
+  final case class OriginCensus(id: UUID, pieces: Long, links: Long, beforeFirstLink: Long, bindingBson: Long)
+  private val LiveFields = ContentRows.only("tombstone")
+  private val GenFieldNames = GenerationFields.toBsonDocument.keySet()
+  private val SizeProbeBson = ContentRows.size(Doc(Probe -> Doc.int(0)))
+  private val NativeAddress = PieceDocs.key(ZeroId, 0)
+  private val LocatorUUID = new BsonBinary(ZeroId, UuidRepresentation.STANDARD)
+  private val LinkBson = ContentRows.size(Doc(ChunkId -> LocatorUUID, PieceDocs.Passage -> Doc.int(0))) +
+    ContentRows.size(Doc("_id" -> Doc.text(NativeAddress), "pid" -> Doc.text(ZeroId.toString)))
+  private val KeyTypeBson = ContentRows.size(Doc("keyType" -> Doc.text("string")))
+  /** Use the exact generation document the Core builder prepares, including its membership.
+    * The source dependency returns its canonical key and liveness, not the source envelope. */
+  def linkBindingBson(generation: BsonDocument): Long = {
+    import scala.jdk.CollectionConverters.*
+    val projected = Doc(generation.entrySet().asScala.iterator.filter(e => e.getKey == "_id" || GenFieldNames.contains(e.getKey))
+      .map(e => e.getKey -> e.getValue).toVector*)
+    ContentRows.size(projected) + ContentRows.size(Doc("_id" -> Doc.text(ZeroId.toString), "tombstone" -> Doc.flag(false))) + 2L * SizeProbeBson
+  }
+  private def discoveryBson(first: Boolean, examined: Boolean): Long = ContentRows.size(Doc(
+    FirstLink -> Doc.array(Option.when(first)(Doc("_id" -> Doc.text(NativeAddress), Probe -> Doc.long(0L))).toList),
+    Census -> Doc.array(Option.when(examined)(Doc(Probe -> Doc.int(1))).toList)))
+
+  /** Counts from the frozen merge, in origin order. BeforeFirstLink counts native pieces below the
+    * lowest linked ordinal, not the ordinal. Two adjacent emitting origins can contribute to one page.
+    * A full candidate page is charged even if its wire byte boundary ultimately leaves one out. */
+  def admitOrder(origins: Iterator[OriginCensus], bounds: Bounds): Unit = {
     var gaps = 0L
     var prior = Option.empty[UUID]
+    var previous = Option.empty[(OriginCensus, Long)]
+    var pending = Option.empty[(Key, Long)]
+    def within(key: Key, charged: Long): Unit = ensure(charged <= NativeLimit, Refusal.Limit, key.kind, Some(key))
     origins.foreach { o =>
       val key = linkRange(o.id)
       admitOrigin(o.id, o.pieces, o.links)
-      ensure(prior.forall(compareUuid(_, o.id) < 0) && o.beforeFirstLink >= 0L && o.beforeFirstLink <= o.pieces - o.links &&
-        (o.links > 0L || o.beforeFirstLink == o.pieces), Refusal.InvalidDensity, key.kind, Some(key))
-      val sum = o.beforeFirstLink.min(GapLimit.toLong + 1L)
-      gaps = (gaps + sum).min(GapLimit.toLong + 1L)
-      if (o.links > 0L) { admitGap(gaps, Some(o.id)); gaps = 0L }
+      ensure(prior.forall(compareUuid(_, o.id) < 0) && o.bindingBson >= 0L &&
+        o.beforeFirstLink >= 0L && o.beforeFirstLink <= o.pieces - o.links && (o.links > 0L || o.beforeFirstLink == o.pieces), Refusal.InvalidDensity, key.kind, Some(key))
+      gaps = (gaps + o.beforeFirstLink.min(GapLimit.toLong + 1L)).min(GapLimit.toLong + 1L)
+      if (o.links > 0L) {
+        within(key, o.bindingBson)
+        admitGap(gaps, Some(o.id))
+        pending.foreach((k, charge) => within(k, charge + discoveryBson(first = true, examined = true)))
+        val origin = o.bindingBson + o.links * LocatorRow + (o.pieces - o.links) * UnlinkedLocatorRow
+        val points = LinkBson * o.links.min(bounds.records.toLong)
+        // A nontransition page can exhaust this origin too, so charge its final successor probe.
+        val single = origin + points
+        val enter = single + discoveryBson(first = true, examined = true) + previous.fold(2L * KeyTypeBson)(_._2)
+        // When the whole new origin is returned, this same transition establishes the next cursor or EOF.
+        if (o.links <= bounds.records) pending = Some(key -> enter)
+        else {
+          within(key, enter)
+          pending = Some(key -> single)
+        }
+        previous = Some(o -> origin)
+        gaps = 0L
+      }
       prior = Some(o.id)
     }
     admitGap(gaps, None)
+    pending.foreach((k, charge) => within(k, charge + discoveryBson(first = false, examined = gaps > 0L)))
+    previous.foreach((o, charge) => within(linkRange(o.id), charge + discoveryBson(first = false, examined = gaps > 0L)))
   }
 
   final case class Measured(page: Page, locatorVisits: Long, locatorBson: Long, gapVisits: Long, nativeBytes: Long)
@@ -114,7 +157,7 @@ private[mongodb] object MongoTransferPublicationPieces {
       table.aggregate(pipeline, None).headOption.map { row =>
         val n = Stored(collection.name, row).int(Probe).toLong
         ensure(n <= MongoStore.DocumentBytes, Refusal.Limit, key.kind, Some(key))
-        debit(n, key)
+        debit(n + (if (key.kind == Kind.PieceLink) ContentRows.size(row) else 0L), key)
         val query = Query.id(id)
         table.first(projection.fold(query)(query.projected)).getOrElse(refuse(Refusal.TargetChanged, key.kind, Some(key)))
       }
@@ -124,6 +167,15 @@ private[mongodb] object MongoTransferPublicationPieces {
       found(collection, id, key).getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key)))
     def generation(id: UUID, key: Key): StoredGeneration = GenerationDocs.generation(
       find(GenerationDocs.collection, id.toString, key, Some(GenerationFields)).getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key))))
+    private val pins = mutable.Map.empty[UUID, StoredGeneration]
+    def linkPin(origin: UUID, key: Key): StoredGeneration = pins.getOrElseUpdate(origin, {
+      val gen = generation(origin, key)
+      ensure(gen.published, Refusal.UnrepresentableStaging, key.kind, Some(key))
+      ensure(!gen.retired, Refusal.MissingLink, key.kind, Some(key))
+      val live = find(Sources.collection, gen.source.toString, key, Some(LiveFields)).map(Stored(Sources.collection.name, _))
+      ensure(live.exists(!_.flag("tombstone")), Refusal.MissingLink, key.kind, Some(key))
+      gen
+    })
     private val origins = mutable.Map.empty[UUID, Binding]
     def binding(origin: UUID, key: Key): Binding = origins.getOrElseUpdate(origin, {
       val gen = generation(origin, key)
@@ -138,9 +190,7 @@ private[mongodb] object MongoTransferPublicationPieces {
   }
   private final case class Binding(generation: StoredGeneration, owner: String, width: Int)
   private def sameOrigin(binding: Binding, ordinal: Int, key: Key): Unit = {
-    val gen = binding.generation
-    ensure(ordinal < gen.pieces && Runs.ordinals(gen.holds.piece, ordinal.toLong, ordinal.toLong + 1L).exists(_.origin == gen.id),
-      Refusal.InvalidDensity, key.kind, Some(key))
+    ensure(PieceDocs.physicalOwns(binding.generation, ordinal), Refusal.InvalidDensity, key.kind, Some(key))
   }
 
   private def canonical(stored: Stored, key: Key): (Chunk, io.circe.Json, Bytes) = {
@@ -156,7 +206,7 @@ private[mongodb] object MongoTransferPublicationPieces {
     val extent = Content.extents(unit, gen.source, List(gen.revision)).getOrElse(gen.revision, refuse(Refusal.MissingLink, key.kind, Some(key)))
     chunk.spans match {
       case List(span) =>
-        ensure(span.start >= 0 && span.start < span.end, Refusal.InvalidBytes, key.kind, Some(key))
+        ensure(PieceDocs.validSpan(span), Refusal.InvalidBytes, key.kind, Some(key))
         Content.locate(unit, extent, span.messageId, None).map(_.position).getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key)))
       case _ => refuse(Refusal.InvalidRecord, key.kind, Some(key))
     }
@@ -211,14 +261,9 @@ private[mongodb] object MongoTransferPublicationPieces {
 
   /** The fixed prefix is the product codec's first JSON field, not a search row or a text-vector lookup. Project
     * its UUID as native binary. Corrupt prefixes and malformed ordinals become null, never an omitted locator. */
-  private def uuidOfChunk: BsonDocument = {
-    val text = field(PublicationRows.Value)
-    def head(n: Int, size: Int): BsonValue = op("$substrCP", text, Doc.int(n), Doc.int(size))
-    val prefix = op("$eq", head(0, ValuePrefix.length), Doc.text(ValuePrefix))
-    val uuid = Doc("$convert" -> Doc("input" -> head(ValuePrefix.length, ZeroId.toString.length), "to" -> Doc("type" -> Doc.text("binData"), "subtype" -> Doc.int(4)),
-      "format" -> Doc.text("uuid"), "onError" -> NilValue, "onNull" -> NilValue))
-    op("$cond", op("$eq", Doc("$type" -> text), Doc.text("string")), op("$cond", prefix, uuid, NilValue), NilValue)
-  }
+  private def uuidOfChunk: BsonDocument = Doc("$convert" -> Doc("input" -> PieceDocs.chunkIdText,
+    "to" -> Doc("type" -> Doc.text("binData"), "subtype" -> Doc.int(4)), "format" -> Doc.text("uuid"),
+    "onError" -> NilValue, "onNull" -> NilValue))
   private def ordinalPart: BsonDocument = {
     val suffix = op("$substrCP", field("_id"), Doc.int(OrdinalOffset), op("$strLenCP", field("_id")))
     val digits = Doc("$regexMatch" -> Doc("input" -> suffix, "regex" -> Doc.text(s"^[0-9]{$OrdinalDigits}$$")))
@@ -232,9 +277,24 @@ private[mongodb] object MongoTransferPublicationPieces {
   private val identity = Doc("_id" -> No, ChunkId -> uuidOfChunk)
   private val linkPoint = Doc("_id" -> No, ChunkId -> uuidOfChunk, PieceDocs.Passage -> Yes)
   private def afterFilter(after: Option[String]): Bson = after.fold(Query.all.filter)(Filters.gt("_id", _))
-  private def ids(unit: ReadUnit, store: Collection, after: Option[String], limit: Int): Vector[String] =
+  private val IdType = "keyType"
+  /** Other BSON types sort outside the string bracket. Audit both edges of the index before a
+    * census so a strict string range cannot silently jump past foreign keys. */
+  private def keyTypes(unit: ReadUnit, store: Collection, kind: Kind): Long = {
+    val bytes = Vector(1, -1).iterator.flatMap { direction =>
+      store.in(unit).first(Query.all.sorted(Doc("_id" -> Doc.int(direction))).hinted(ContentRows.ascending)
+        .projected(Doc("_id" -> No, IdType -> Doc("$type" -> field("_id")))))
+    }.map { doc =>
+      ensure(Stored(store.name, doc).text(IdType) == "string", Refusal.InvalidRecord, kind)
+      ContentRows.size(doc)
+    }.sum
+    bytes
+  }
+  private def ids(unit: ReadUnit, store: Collection, after: Option[String], limit: Int): Vector[String] = {
+    if (after.isEmpty) keyTypes(unit, store, Kind.Piece)
     store.in(unit).all(Query(afterFilter(after)).sorted(ContentRows.ascending).hinted(ContentRows.ascending).limited(limit).projected(ContentRows.keyAlone))
       .map(Stored(store.name, _).id)
+  }
   private def named(id: String): (UUID, Int) = PieceDocs.named(Stored(PieceDocs.collection.name, Doc("_id" -> Doc.text(id))))
   private def compareUuid(a: UUID, b: UUID): Int = {
     val compared = java.lang.Long.compareUnsigned(a.getMostSignificantBits, b.getMostSignificantBits)
@@ -245,36 +305,31 @@ private[mongodb] object MongoTransferPublicationPieces {
     if (n == 0) Integer.compare(a.ordinal, b.ordinal) else n
   }
 
-  /** Look only at the bounded key window, then filter on the server. `seen` also reports an exhausted gap, and
-    * `next` is only a single lookahead. Neither a filter on `passage` before the limit nor a skip is bounded. */
+  /** Count the actual bounded index window on the server. Only its census and the first link
+    * locator leave the statement, not a row per rejected candidate. */
   private def discover(unit: ReadUnit, work: Work, previous: Option[UUID]): Option[UUID] = {
-    val limit = GapLimit + 1
-    // The cursor may read ahead of the first answering row. Charge the whole bounded index window,
-    // including the shift's lookahead, before opening it rather than charging the returned prefix.
-    work.debit((limit.toLong + 1L) * ScanRow, linkRange(previous.getOrElse(ZeroId)))
     val pipeline = Seq(Aggregates.`match`(afterFilter(previous.map(_.toString + OriginEnd))), Aggregates.sort(ContentRows.ascending),
-      Aggregates.limit(limit + 1), Aggregates.project(ContentRows.only(PieceDocs.Passage)),
-      stage("$setWindowFields", Doc("sortBy" -> Doc("_id" -> Yes), "output" -> Doc(
-        Probe -> Doc("$documentNumber" -> Doc()), KeyBytes -> Doc("$shift" -> Doc("output" -> field("_id"), "by" -> Doc.int(1), "default" -> NilValue))))),
-      Aggregates.`match`(Filters.or(Filters.ne(PieceDocs.Passage, NilValue), Filters.eq(KeyBytes, NilValue), Filters.gte(Probe, limit))),
-      Aggregates.limit(1), Aggregates.project(ContentRows.only(Probe, PieceDocs.Passage)))
-    PieceDocs.collection.in(unit).aggregate(pipeline, None).headOption.flatMap { doc =>
-      val row = Stored(PieceDocs.collection.name, doc)
-      val (origin, _) = PieceDocs.named(row)
-      val linked = row.intOption(PieceDocs.Passage).nonEmpty
-      val visited = row.document.get(Probe).asNumber().longValue()
-      val gap = visited - (if (linked) 1L else 0L)
-      admitGap(gap, Option.when(linked)(origin))
-      work.gapVisits += visited + 1L
-      Option.when(linked)(origin)
-    }
+      Aggregates.limit(GapLimit + 1), Aggregates.project(ContentRows.only(PieceDocs.Passage)),
+      stage("$setWindowFields", Doc("sortBy" -> Doc("_id" -> Yes), "output" -> Doc(Probe -> Doc("$documentNumber" -> Doc())))),
+      stage("$facet", Doc(FirstLink -> Doc.array(Vector(Aggregates.`match`(Filters.ne(PieceDocs.Passage, NilValue)).toBsonDocument,
+        Aggregates.limit(1).toBsonDocument, Doc("$project" -> Doc(Probe -> Doc("$toLong" -> field(Probe)))))),
+        Census -> Doc.array(Vector(Doc("$count" -> Doc.text(Probe)), Doc("$project" -> Doc(Probe -> Doc("$toInt" -> field(Probe)))))))))
+    val table = PieceDocs.collection
+    val doc = table.in(unit).aggregate(pipeline, None).headOption.getOrElse(refuse(Refusal.InvalidRecord, Kind.PieceLink))
+    val result = Stored(table.name, doc)
+    val found = PublicationRows.documents(table, result, FirstLink).headOption
+    val visited = PublicationRows.documents(table, result, Census).headOption.fold(0)(_.int(Probe))
+    val following = found.map(PieceDocs.named(_)._1)
+    admitGap(found.fold(visited.toLong)(_.long(Probe) - 1L), following)
+    work.gapVisits += visited
+    work.debit(ContentRows.size(doc), linkRange(following.orElse(previous).getOrElse(ZeroId)))
+    following
   }
 
   /** A bounded heap retains only the best page plus one lookahead, in unsigned UUID order. Even a cursor at EOF
     * must identify a real, unique link; the projection that proves it contains no chunk JSON or embeddings. */
   private def order(unit: ReadUnit, work: Work, origin: UUID, after: Option[UUID], ask: Int): Vector[PieceId] = {
     val key = linkRange(origin)
-    work.debit((OriginLimit + 1L) * LocatorRow, key)
     val query = Query(Keys.under(Keys.id(origin))).sorted(ContentRows.ascending).hinted(ContentRows.ascending).limited(OriginLimit + 1)
       .projected(Doc("_id" -> No, ChunkId -> op("$cond", op("$eq", op("$ifNull", field(PieceDocs.Passage), NilValue), NilValue), NilValue, op("$ifNull", uuidOfChunk, Doc.flag(false))),
         Ordinal -> ordinalPart))
@@ -285,8 +340,10 @@ private[mongodb] object MongoTransferPublicationPieces {
     PieceDocs.collection.in(unit).foreach(query) { doc =>
       count += 1
       work.locatorVisits += 1L
-      work.locatorBson += ContentRows.size(doc)
+      val bytes = ContentRows.size(doc)
+      work.locatorBson += bytes
       admitOrigin(origin, count, 1L)
+      work.debit(bytes, key)
       val row = Stored(PieceDocs.collection.name, doc)
       val ordinal = row.intOption(Ordinal).getOrElse(refuse(Refusal.InvalidDensity, key.kind, Some(key)))
       ensure(ordinal > last, Refusal.InvalidDensity, key.kind, Some(key))
@@ -309,9 +366,16 @@ private[mongodb] object MongoTransferPublicationPieces {
     val key = Key(Kind.PieceLink, Vector(Part.Id(id.origin), Part.Id(id.id)))
     val row = PieceDocs.collection.in(unit).first(Query.id(PieceDocs.key(id.origin, id.ordinal)).projected(linkPoint))
       .map(Stored(PieceDocs.collection.name, _)).getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key)))
-    work.debit(ScanRow, key)
+    work.debit(ContentRows.size(row.document), key)
     ensure(uuid(row, key) == id.id, Refusal.MissingLink, key.kind, Some(key))
-    boundLink(unit, work, row, id, key.kind).getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key)))
+    val gen = work.linkPin(id.origin, key)
+    ensure(PieceDocs.physicalOwns(gen, id.ordinal), Refusal.InvalidDensity, key.kind, Some(key))
+    val link = PieceDocs.link(row, id).getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key)))
+    val passage = PassageDocs.collection.in(unit).first(Query.id(PassageDocs.key(id.origin, link.passageOrdinal)).projected(PassageDocs.identityFields))
+      .getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key)))
+    work.debit(ContentRows.size(passage), key)
+    ensure(PassageDocs.named(passage) == (id.origin -> link.passageOrdinal), Refusal.MissingLink, key.kind, Some(key))
+    link
   }
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page =
     measured(unit, at, kind, after, bounds).page
@@ -340,8 +404,9 @@ private[mongodb] object MongoTransferPublicationPieces {
           case Vector(Part.Id(origin), Part.Id(chunk)) => origin -> chunk
           case _ => refuse(Refusal.InvalidCursor, kind, Some(key))
         }}
+        if (cursor.isEmpty) work.debit(keyTypes(unit, PieceDocs.collection, kind), linkRange(ZeroId))
         val same = cursor.map { (origin, chunk) =>
-          work.binding(origin, linkRange(origin))
+          work.linkPin(origin, linkRange(origin))
           order(unit, work, origin, Some(chunk), ask)
         }.getOrElse(Vector.empty)
         val group = if (same.nonEmpty) same else discover(unit, work, cursor.map(_._1)).fold(Vector.empty[PieceId]) { origin =>
@@ -414,6 +479,18 @@ private[mongodb] object MongoTransferPublicationPieces {
     ensure(n >= 0, Refusal.InvalidCursor, Kind.Piece)
     Position(phase, id, n)
   }
+  private def noTail(unit: ReadUnit, gen: StoredGeneration, bounds: Bounds, key: Key): Unit = {
+    val ranges = Runs.ordinals(gen.holds.piece, gen.pieces.toLong, Int.MaxValue.toLong + 1L)
+    val filters = ranges.map { run =>
+      val from = PieceDocs.key(run.origin, Math.toIntExact(run.lo._2))
+      val ends = Vector(Keys.under(Keys.id(run.origin)), Filters.gte("_id", from)) ++
+        Option.when(run.hi._2 <= Int.MaxValue)(Filters.lt("_id", PieceDocs.key(run.origin, run.hi._2.toInt)))
+      Filters.and(ends*)
+    }
+    val extra = filters.grouped(bounds.records).exists(group => PieceDocs.collection.in(unit)
+      .first(Query(Filters.or(group*)).hinted(ContentRows.ascending).projected(ContentRows.keyAlone)).nonEmpty)
+    ensure(!extra, Refusal.InvalidDensity, key.kind, Some(key))
+  }
   /** Independent reverse obligations: every pin resolves a dense slice including its required links, and every
     * auxiliary row belongs to an actual physical piece. Forward bytes and posting evidence are checked in page. */
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = native { checked(Kind.Piece) {
@@ -433,7 +510,10 @@ private[mongodb] object MongoTransferPublicationPieces {
           val key = pieceRef(p.id, p.position)
           val gen = work.generation(p.id, key)
           ensure(gen.published, Refusal.UnrepresentableStaging, key.kind, Some(key))
-          if (gen.retired || p.position == gen.pieces) pin(Some(p.id)).orElse(auxiliary(Sweep.Words, None))
+          if (gen.retired || p.position == gen.pieces) {
+            if (!gen.retired) noTail(unit, gen, bounds, key)
+            pin(Some(p.id)).orElse(auxiliary(Sweep.Words, None))
+          }
           else {
             ensure(p.position < gen.pieces, Refusal.InvalidCursor, key.kind, Some(key))
             val until = p.position.toLong + math.min(bounds.records, gen.pieces - p.position)

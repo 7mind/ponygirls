@@ -282,6 +282,138 @@ final class MongoTransferPublicationPiecesTest extends munit.FunSuite with Mongo
     assertEquals(intercept[TransferFailure](storage.reading(MongoTransferPublicationPieces.checkProducts(_, orphan, first, one))).code, Refusal.MissingLink)
   } }}
 
+  private def checkAll(storage: MongoStorage, at: ExportWitness.Target): Unit = {
+    var next = storage.reading(MongoTransferPublicationPieces.checkProducts(_, at, None, one))
+    var fuel = 30
+    while (next.nonEmpty && fuel > 0) {
+      next = storage.reading(MongoTransferPublicationPieces.checkProducts(_, at, next, one)); fuel -= 1
+    }
+    assertEquals(next, None)
+  }
+
+  test("coverage fails when a child holds a physical carried piece beyond its declared count") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val claim = claimed(storage)
+    val root = id(0, 1)
+    val child = id(0, 2)
+    val rows = Vector.tabulate(2)(i => listed(claim, root, i, id(0, i + 10L), VectorBits.Absent, None))
+    plant(storage, claim, generation(claim, root, 2, current = false), rows, Vector.empty)
+    storage.writing(unit => GenerationDocs.insert(unit, generation(claim, child, 1, current = false).copy(
+      lineageId = Some(root), version = Some(1), parent = Some(root), held = Some(Runs.root(root))), None))
+    val at = witness(storage)
+    assertEquals(intercept[TransferFailure](checkAll(storage, at)).code, Refusal.InvalidDensity)
+  } }
+
+  test("an ObjectId auxiliary key cannot hide past a valid string key in either auxiliary sweep") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val claim = claimed(storage)
+    val origin = UUID.randomUUID()
+    val data = listed(claim, origin, 0, UUID.randomUUID(), bits(1.0f), Some(None -> bits(0.5f)))
+    plant(storage, claim, generation(claim, origin, 1, current = false), Vector(data), Vector(link(data._2)))
+    for (table <- Vector(SearchDocs.words, SearchDocs.vectors)) {
+      val rogue = new org.bson.BsonObjectId()
+      storage.writing(unit => table.in(unit).insert(Doc("_id" -> rogue)))
+      val at = witness(storage)
+      assertEquals(intercept[TransferFailure](checkAll(storage, at)).code, Refusal.InvalidRecord)
+      storage.writing(_.in(table.name).deleteAll(com.mongodb.client.model.Filters.eq("_id", rogue)))
+    }
+  } }
+
+  test("a dense slice at the maintenance key boundary retires in one unit") { MongoFixture { fixture =>
+    val rows = 2
+    val limits = Limits.production.copy(publications = Limits.production.publications.copy(maintenanceRows = rows))
+    val storage = started(fixture, limits = limits)
+    val made = source(storage)
+    val claim = claimed(storage)
+    assert(storage.publishProblems(claim, rootRows(claim, Outline.root(made.session, rows, rows, 1, "dense"))))
+    val origin = viewOf(storage, made.session).generationId.get
+    val entry = Leftover.Range(made.session, origin, 0L, 0L, rows.toLong)
+    storage.writing(Leftovers.put(_, entry))
+    val retiring = new Retiring(storage)
+    var more = true
+    val log = new StatementLog(fixture)
+    val sent = try log.during { while (more) more = storage.writing(retiring.step(_, entry)) } finally log.close()
+    assertEquals(sent.count(s => s.collection == SearchDocs.words.name && s.operation == "aggregate"), 1)
+    assertEquals(sent.count(s => s.collection == Leftovers.collection.name && s.operation == "query"), 1)
+  } }
+
+  test("wordless listing resolves the id without decoding its payload before reference admission") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val claim = claimed(storage)
+    val origin = UUID.randomUUID()
+    val row = listed(claim, origin, 0, UUID.randomUUID(), VectorBits.Absent, None)
+    plant(storage, claim, generation(claim, origin, 1, current = true), Vector(row), Vector(link(row._2)))
+    storage.writing { unit =>
+      val table = PieceDocs.collection.in(unit)
+      val key = PieceDocs.key(origin, 0)
+      table.put(table.get(key).get.append("value", Doc.text(s"""{"id":"${row._1.id}",<not decoded>""")))
+    }
+    import cats.effect.unsafe.implicits.global
+    val budget = ReadBudget.admitted(chronicle.ReadAdmission.limited(0L).unsafeRunSync())
+    val filter = SearchFilter(None, None, None, None, Nil)
+    val log = new StatementLog(fixture)
+    val sent = try log.during {
+      val refusal = intercept[chronicle.DomainError](storage.search("a", SearchQuery("", SearchMode.Lexical, filter, 10, 0), SessionScope.none, None, budget))
+      assertEquals(refusal.code, "read-budget")
+    } finally log.close()
+    assertEquals(sent.filter(_.collection == PieceDocs.collection.name).map(_.answered), Vector(1L))
+  } }
+
+  test("the pure preflight builder reports an oversized payload's range") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val claim = claimed(storage)
+    val origin = UUID.randomUUID()
+    val (chunk, row) = listed(claim, origin, 0, UUID.randomUUID(), VectorBits.Absent, None)
+    val oversized = ProductWire.encode(Chunk.codecJson, chunk.copy(summary = "雪" * (3 * BlockBytes)))
+    val refusal = intercept[TransferFailure](PieceWrite.checked(claim.owner, generation(claim, origin, 1, current = false), dimensions, row, oversized, None, 0))
+    assertEquals((refusal.code, refusal.kind, refusal.range), (Refusal.Limit, Some(Kind.Piece), Some(rangeOf(key(row)))))
+  } }
+
+  test("preflight rejects an empty message interval or a piece outside its physical origin") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val claim = claimed(storage)
+    val origin = UUID.randomUUID()
+    val (chunk, row) = listed(claim, origin, 0, UUID.randomUUID(), VectorBits.Absent, None)
+    val short = chunk.copy(spans = List(Span("k0-dense", 5, 5)))
+    val payload = ProductWire.encode(Chunk.codecJson, short)
+    val gen = generation(claim, origin, 1, current = false)
+    val refused = Vector(row.copy(payload = Value.SemanticJson(payload)) -> payload, row.copy(id = row.id.copy(ordinal = 1)) -> ProductWire.encode(Chunk.codecJson, chunk))
+      .map((r, json) => scala.util.Try(PieceWrite.checked(claim.owner, gen, dimensions, r, json, None, 0)).failed.toOption.collect { case e: TransferFailure => e.code })
+    assertEquals(refused, Vector(Some(Refusal.InvalidBytes), Some(Refusal.InvalidDensity)))
+  } }
+
+  test("a tiny link successor still fits a page after a pin with a nontrivial binding") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val claim = claimed(storage)
+    val a = id(0, 1)
+    val b = id(0, 2)
+    val x = listed(claim, a, 0, id(0, 10), VectorBits.Absent, None)
+    val y = listed(claim, b, 0, id(0, 20), VectorBits.Absent, None)
+    val gen = generation(claim, a, 1, current = false)
+    plant(storage, claim, gen, Vector(x), Vector(link(x._2)))
+    val second = generation(claim, b, 1, current = false)
+    val runs = Vector.tabulate(1300)(i => Run(a, (0, i.toLong), (0, i.toLong + 1))) :+ Run(a, (0, 1300L), Points.Open)
+    val wide = gen.copy(lineageId = Some(a), version = Some(0), held = Some(Runs.root(a).copy(passage = runs)))
+    val wideDoc = GenerationDocs.document(wide, None)
+    assert(ContentRows.size(wideDoc) > 102400L)
+    storage.writing { unit =>
+      GenerationDocs.collection.in(unit).put(wideDoc)
+      GenerationDocs.insert(unit, second, None)
+      val passage = Outline.root(claim.sessionId, 1, 1, 1, "flat").passage(0)
+      PassageDocs.collection.in(unit).insert(PassageDocs.document(b, passage))
+      PieceWrite.insert(unit, Vector(PieceWrite.checked(claim.owner, second, dimensions, y._2, ProductWire.encode(Chunk.codecJson, y._1), Some(link(y._2)), 0)))
+    }
+    val at = witness(storage)
+    val cursor = Some(Cursor(Kind.PieceLink, at.snapshot, CursorPosition.Keyset(key(link(x._2)))))
+    assertEquals(storage.reading(MongoTransferPublicationPieces.page(_, at, Kind.PieceLink, cursor, one)).records, Vector(link(y._2)))
+  } }
+
   test("a byte cut leaves the next piece for reopen and block windows come from the complete product payload") { timed("piece block window") { MongoFixture { fixture =>
     val storage = started(fixture)
     source(storage)
@@ -376,6 +508,57 @@ final class MongoTransferPublicationPiecesMeasurementsTest extends munit.FunSuit
       physical("early", None)
       physical("late", Some(n - 2))
       physical("EOF", Some(n - 1))
+      val other = id(Long.MinValue, 33)
+      val lastOrigin = id(-1L, 34)
+      population(storage, claim, other, n, linked = true, summary = "雪" * 1000)
+      population(storage, claim, lastOrigin, 1, linked = true)
+      val width = 1300
+      val spans = Vector.tabulate(width)(i => Run(origin, (0, i.toLong), (0, i.toLong + 1))) :+ Run(origin, (0, width.toLong), Points.Open)
+      val root = generation(claim, origin, n, current = false)
+      val wide = root.copy(lineageId = Some(origin), version = Some(0), held = Some(Runs.root(origin).copy(passage = spans)))
+      val binding = GenerationDocs.document(wide, None)
+      storage.writing(unit => GenerationDocs.collection.in(unit).put(binding))
+      val changed = witness(storage)
+      import MongoTransferPublicationPieces.{admitOrder, OriginCensus, linkBindingBson}
+      def shape(uuid: UUID, n: Int): OriginCensus = OriginCensus(uuid, n, n, 0,
+        linkBindingBson(storage.reading(GenerationDocs.collection.in(_).get(uuid.toString)).get))
+      val shapes = Vector(shape(origin, n), shape(other, n), shape(lastOrigin, 1))
+      val bound = Bounds.Production
+      admitOrder(shapes.iterator, bound)
+      def cross(label: String, from: Record.PieceLink): MongoTransferPublicationPieces.Measured = {
+        val cursor = Some(Cursor(Kind.PieceLink, changed.snapshot, CursorPosition.Keyset(key(from))))
+        val start = System.nanoTime()
+        val statements = log.during { actual = Some(storage.reading(MongoTransferPublicationPieces.measured(_, changed, Kind.PieceLink, cursor, bound))) }
+        val visits = statements.filter(_.collection == PieceDocs.collection.name).map(_.documents).sum
+        val answer = actual.get
+        val load = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+        println(s"chronicle-mongodb pieces: $label ${answer.locatorVisits} locators/$visits piece documents, ${answer.locatorBson}/${answer.nativeBytes} BSON/charged, ${(System.nanoTime() - start) / 1000000} ms load=$load")
+        answer
+      }
+      val pair = cross("adjacent origins", row(n))
+      assertEquals(pair.locatorVisits, 2L * n)
+      assertEquals(pair.page.records.headOption, Some(Record.PieceLink(other, id(0, 1), n - 1, 0)))
+      val stillA = cross("nonterminal anchor", row(n - 1))
+      assertEquals(stillA.page.records, Vector(row(n)))
+      val sameOrigin = cross("single full-page late", row(n - bound.records))
+      assertEquals(sameOrigin.page.records.lastOption, Some(row(n)))
+      val forged = Some(Cursor(Kind.PieceLink, changed.snapshot, CursorPosition.Keyset(key(row(n).copy(id = id(0, n + 4L))))))
+      assertEquals(intercept[TransferFailure](storage.reading(MongoTransferPublicationPieces.page(_, changed, Kind.PieceLink, forged, one))).code, Refusal.InvalidCursor)
+      val terminal = cross("one-link successor", row(n).copy(origin = other))
+      assertEquals(terminal.page, Page(Vector(Record.PieceLink(lastOrigin, id(0, 1), 0, 0)), None))
+      assertEquals(intercept[TransferFailure](admitOrder(shapes.updated(1, shapes(1).copy(pieces = n + 1L, links = n + 1L)).iterator, bound)).code, Refusal.Limit)
+      val wideOnly = shapes.head.bindingBson
+      assert(wideOnly > 102400L)
+      println(s"chronicle-mongodb pieces: charged wide binding $wideOnly BSON bytes")
+      val moreRuns = Limits.production.publications.runs - 4
+      val largeBinding = wide.copy(held = Some(wide.holds.copy(passage = Vector.tabulate(moreRuns)(i => Run(origin, (0, i.toLong), (0, i.toLong + 1))) :+
+        Run(origin, (0, moreRuns.toLong), Points.Open))))
+      val beforeAdmission = storage.reading(_.head)
+      val tooWide = shapes.head.copy(bindingBson = linkBindingBson(GenerationDocs.document(largeBinding, None)))
+      val rangeRefusal = intercept[TransferFailure](admitOrder(shapes.updated(0, tooWide).iterator, bound))
+      assertEquals((rangeRefusal.code, rangeRefusal.kind, rangeRefusal.range),
+        (Refusal.Limit, Some(Kind.PieceLink), Some(rangeOf(key(row(1).copy(origin = other))))))
+      assertEquals(storage.reading(_.head), beforeAdmission)
       val over = intercept[TransferFailure](MongoTransferPublicationPieces.admitOrigin(origin, n.toLong + 1L, n.toLong + 1L))
       assertEquals((over.code, over.kind, over.range), (Refusal.Limit, Some(Kind.PieceLink), Some(rangeOf(key(row(1))))))
       val chunk = Chunk(id(0L, n.toLong + 1L), claim.sessionId, "dense", "last", Nil, List(Span("k0-dense", 0, 5)), 0.0)
@@ -401,9 +584,11 @@ final class MongoTransferPublicationPiecesMeasurementsTest extends munit.FunSuit
     def atRow(at: ExportWitness.Target, r: Record.PieceLink): Option[Cursor] = Some(Cursor(Kind.PieceLink, at.snapshot, CursorPosition.Keyset(key(r))))
     val at = witness(storage)
     import MongoTransferPublicationPieces.{admitOrder, OriginCensus}
-    val census = Vector(OriginCensus(first, 1, 1, 0), OriginCensus(id(0L, 2L), gap / 2, 0, gap / 2),
-      OriginCensus(id(Long.MaxValue, 0L), gap - gap / 2, 0, gap - gap / 2), OriginCensus(following, 1, 1, 0))
-    admitOrder(census.iterator)
+    def shape(id: UUID, pieces: Long, links: Long, prefix: Long): OriginCensus = OriginCensus(id, pieces, links, prefix,
+      MongoTransferPublicationPieces.linkBindingBson(storage.reading(GenerationDocs.collection.in(_).get(id.toString)).get))
+    val census = Vector(shape(first, 1, 1, 0), shape(id(0L, 2L), gap / 2, 0, gap / 2),
+      shape(id(Long.MaxValue, 0L), gap - gap / 2, 0, gap - gap / 2), shape(following, 1, 1, 0))
+    admitOrder(census.iterator, one)
     def read(label: String, at: ExportWitness.Target, from: Record.PieceLink): MongoTransferPublicationPieces.Measured = {
       val log = new StatementLog(fixture)
       var actual = Option.empty[MongoTransferPublicationPieces.Measured]
@@ -422,14 +607,14 @@ final class MongoTransferPublicationPiecesMeasurementsTest extends munit.FunSuit
     val late = id(-1L, -2L)
     population(storage, claim, late, gap, linked = false)
     val trailed = witness(storage)
-    admitOrder((census :+ OriginCensus(late, gap, 0, gap)).iterator)
+    admitOrder((census :+ shape(late, gap, 0, gap)).iterator, one)
     val tail = read("trailing", trailed, end)
     assertEquals(tail.page, Page(Vector.empty, None))
     val middle = id(Long.MaxValue, -1L)
     population(storage, claim, middle, 1, linked = false)
     val after = witness(storage)
     val beforeRefusal = storage.reading(_.head)
-    val over = intercept[TransferFailure](admitOrder((census.init :+ OriginCensus(middle, 1, 0, 1) :+ census.last).iterator))
+    val over = intercept[TransferFailure](admitOrder((census.init :+ shape(middle, 1, 0, 1) :+ census.last).iterator, one))
     assertEquals((over.code, over.kind, over.range), (Refusal.Limit, Some(Kind.PieceLink), Some(rangeOf(key(end)))))
     assertEquals(intercept[TransferFailure](storage.reading(MongoTransferPublicationPieces.page(_, after, Kind.PieceLink, atRow(after, start), one))).code, Refusal.Limit)
     assertEquals(storage.reading(_.head), beforeRefusal)

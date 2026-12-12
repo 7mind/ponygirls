@@ -151,14 +151,17 @@ private[mongodb] object PieceWrite {
     val id = record.id
     demand(generation.id == id.origin && generation.published && !generation.retired && id.ordinal >= 0 && messagePosition >= 0 &&
       width > 0 && width <= ponygirls.retrieval.Vectors.maxDimensions, Refusal.InvalidRecord)
+    demand(PieceDocs.physicalOwns(generation, id.ordinal), Refusal.InvalidDensity)
     demand(link.forall(l => l.origin == id.origin && l.id == id.id && l.position == id.ordinal && l.passageOrdinal >= 0) &&
       (link.nonEmpty || !generation.current), Refusal.MissingLink)
     val chunk = chronicle.api.Chunk.codecJson.decode(chronicle.Wire.ctx, payload).toOption.getOrElse(throw TransferFailure(Refusal.InvalidRecord, Some(key.kind), Some(rangeOf(key))))
     demand(chunk.id == id.id && chunk.sessionId == generation.source && chunk.spans.size == 1 && java.lang.Double.isFinite(chunk.score), Refusal.InvalidRecord)
+    demand(chunk.spans.forall(PieceDocs.validSpan), Refusal.InvalidBytes)
     val encoded = chronicle.Wire.encode(chronicle.api.Chunk.codecJson, chunk)
     demand(encoded == payload, Refusal.InvalidRecord)
     val normalized = encoded.noSpaces
-    chronicle.PostgresTransferFrozenBudget.preflight(key.kind, normalized, window = false)
+    try chronicle.PostgresTransferFrozenBudget.preflight(key.kind, normalized, window = false)
+    catch { case r: TransferFailure if r.range.isEmpty => throw TransferFailure(r.code, Some(key.kind), Some(rangeOf(key))) }
     val bytes = canonicalJson(encoded)
     record.payload match {
       case Value.SemanticJson(expected) => demand(bytes.size <= BlockBytes && expected == encoded, Refusal.InvalidBytes)

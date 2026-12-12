@@ -44,6 +44,10 @@ private[mongodb] final class Removal(unit: WriteUnit, keys: Int, bounds: UnitBou
     }
   }
 
+  private var selectedPieces = Vector.empty[String]
+  def consumedSlice(origin: UUID, lo: Long, until: Long): Boolean =
+    selectedPieces.iterator.sameElements((lo until until).iterator.map(n => PieceDocs.key(origin, Math.toIntExact(n))))
+
   /** Removes what makes the pieces in `range` searchable, their documents of words and of vectors, and with `whole`
     * the pieces themselves, piece by piece in the order of their keys, as many as the unit may still take. Answers
     * the key of the last piece it removed. */
@@ -63,11 +67,12 @@ private[mongodb] final class Removal(unit: WriteUnit, keys: Int, bounds: UnitBou
       count += 1
     }
     if (count == 0 && taken == 0 && found.nonEmpty) bounds.admit(documents + 1L + others.size, entries + found.head._2)
+    selectedPieces = found.iterator.take(count).map(_._1).toVector
     if (count > 0) {
       import scala.jdk.CollectionConverters.*
       // A wordless piece between two word rows was not charged. Its native rows go through the bounded
       // single-key sweeps, not the span between those two rows.
-      val selected = Filters.in("_id", found.iterator.take(count).map(_._1).toVector.asJava)
+      val selected = Filters.in("_id", selectedPieces.asJava)
       (SearchDocs.words :: others).foreach(_.in(unit).deleteAll(selected))
       taken += count
     }
@@ -166,7 +171,7 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
         if (!removal.more) removal.rows(SearchDocs.vectors, keys)
         // A word frontier cannot pass a vector-only key. On an incomplete slice the deletes themselves
         // are progress: its indexed seeks start at the same lower bound but never revisit deleted keys.
-        val reached = if (removal.more) lo else until
+        val reached = if (removal.more && !removal.consumedSlice(origin, lo, until)) lo else until
         if (reached < hi && reached != lo) Leftovers.put(unit, range.copy(lo = reached))
         reached < hi
     }

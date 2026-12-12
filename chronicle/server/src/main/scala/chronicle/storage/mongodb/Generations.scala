@@ -152,6 +152,22 @@ private[mongodb] object PieceDocs {
   val costFields: Bson = ContentRows.only(Cost)
   val chunkFields: Bson = ContentRows.only(PublicationRows.Value)
   val pieceFields: Bson = ContentRows.only(PublicationRows.Value, Passage, Position, Archive)
+  // The compact writer above emits the chunk id first. The server projects just that fixed-width
+  // prefix for references; it must not return the payload before the serving budget admits it.
+  private val IdPrefix = "{\"id\":\""
+  private val IdWidth = new UUID(0L, 0L).toString.length
+  val chunkIdText: BsonDocument = {
+    def call(name: String, args: org.bson.BsonValue*): BsonDocument = Doc(name -> Doc.array(args))
+    val value = Doc.text("$" + PublicationRows.Value)
+    def part(start: Int, size: Int): BsonDocument = call("$substrCP", value, Doc.int(start), Doc.int(size))
+    val nil = org.bson.BsonNull.VALUE
+    val prefix = call("$eq", part(0, IdPrefix.length), Doc.text(IdPrefix))
+    call("$cond", call("$eq", Doc("$type" -> value), Doc.text("string")),
+      call("$cond", prefix, part(IdPrefix.length, IdWidth), nil), nil)
+  }
+  def physicalOwns(gen: StoredGeneration, ordinal: Int): Boolean = ordinal >= 0 && ordinal < gen.pieces &&
+    Runs.ordinals(gen.holds.piece, ordinal.toLong, ordinal.toLong + 1L).exists(_.origin == gen.id)
+  def validSpan(span: chronicle.api.Span): Boolean = span.start >= 0 && span.start < span.end
   def position(stored: Stored): Int = stored.int(Position)
   def link(stored: Stored, id: PieceId): Option[Record.PieceLink] =
     stored.intOption(Passage).map { passage =>

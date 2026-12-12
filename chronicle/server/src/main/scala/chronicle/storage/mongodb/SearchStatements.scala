@@ -217,6 +217,9 @@ private[mongodb] object SearchStatements {
   /** The chunks' ids of the entries under `keys`, each entry that there is. */
   def ids(keys: Vector[String]): SearchStatement[Map[String, UUID]] =
     SearchStatement(words, keyed(keys, Doc(SearchEntry.Id -> Yes)), found => rows(words, found).map(row => row.id -> id(row, SearchEntry.Id)).toMap)
+  /** References absent from the legacy words, projected from the already selected membership keys. */
+  def memberIds(keys: Vector[String]): SearchStatement[Map[String, UUID]] = SearchStatement(PieceDocs.collection,
+    keyed(keys, Doc(SearchEntry.Id -> PieceDocs.chunkIdText)), found => rows(PieceDocs.collection, found).map(row => row.id -> id(row, SearchEntry.Id)).toMap)
   /** The publications of `sessions`, each that has a scope document. */
   def publications(sessions: Vector[UUID]): SearchStatement[Map[UUID, SearchPublication]] = SearchStatement(published,
     keyed(sessions.map(_.toString), Doc(SearchPublication.shown.map(_ -> Yes)*)), found => rows(published, found).map(SearchPublication.of).map(of => of.source -> of).toMap)

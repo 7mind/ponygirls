@@ -4307,16 +4307,32 @@ bytes, not staged bytes or storage-engine allocation. Chunk payload and vector w
 A piece that does not fit is refused whole before reservation when this family is installed. There is no
 configuration that enables a larger native document or changes the wire block grid.
 
-The owned-replica order test planted 100,000 pieces of 3,323 BSON bytes each, with reversed chunk UUIDs.
-A link seek examined 108,774 / 100,001 / 100,000 keys and documents at the early / late / end cursors:
-1,135 / 685 / 547 ms in that run. Each ordered projection returned 3,600,000 BSON bytes in total, streamed
-into a heap bounded by the requested page and one lookahead. The early read charged 4,163,049 bytes,
-including the bounded discovery window. On the same plant, kind 46 examined 4 / 4 / 1 keys and 2 / 3 / 1
-documents. The final document was the end cursor's identity check, not an emitted row.
+The owned-replica test used 100,000 pieces per origin, 3,323 stored BSON bytes each, with reversed UUIDs.
+A one-link late page examined 100,001 piece documents (332,303,323 logical stored BSON bytes), returned
+3,600,975 charged BSON bytes including its binding, and took 523 ms. A late page of 256 links, including
+lookahead and a 136,233-byte binding, examined 109,028 piece documents (362,300,044 logical stored bytes),
+returned 3,774,754 charged BSON bytes, and took 764 ms. The latter was at load 102.84, in a suite started
+below 90. The 45-second runtime unit bound had 44.24 seconds of measured margin. On the same plant,
+kind 46 examined 6 / 4 / 1 keys and 2 / 3 / 1 documents at early / late / end cursors, including key-type
+and cursor checks. These are logical BSON and execution-work figures, not disk reads.
 
-The measured limit is 100,000 pieces in an emitting origin and a gap of 8,771 examined unlinked pieces.
-The cross-origin gap and the trailing gap took 111 and 78 ms and examined 8,775 and 8,772 keys/documents,
-including their cursor and lookahead work. The crossing charged 8,326,034 bytes against the 8 MiB native
-budget. The later importer's preflight must check the actual frozen origin and gap census and refuse either
-limit plus one before reservation, with `Limit`, kind and manifest range. Smaller output pages do not raise
-these limits. Preserve the frozen source and select a supported archive or target; nothing is trimmed.
+At an origin boundary, the page rescans the previous origin to verify its anchor and exhaustion before
+ordering the next one. Two adjacent 100,000-link origins fit with the 136,233-byte binding: 200,000
+locators, 209,028 piece documents examined (694,600,044 logical stored bytes), 7,200,000 locator BSON bytes,
+7,375,549 charged BSON bytes, and 3,203 ms at load 102.84 (41.80 seconds of unit margin). A larger
+binding can make the same pair exceed the budget. The one-link successor at EOF after 100,000 links charged
+3,601,927 bytes and took 432 ms. Budget debits are actual BSON returned, as for the registry's key-only
+sweep; server examination is reported separately. Preflight uses the exact projected generation documents
+and frozen census, including both bindings, point reads and lookahead, to refuse an over-budget transition
+with `Limit` and the range of the following link. One over the per-origin cap also refuses.
+
+With 256 links per page, 100,000 links require 391 pages and about 39.10 million locator examinations;
+80,096 links require 313 pages and about 25.07 million. At the fixture's document size those are 129.93 GB
+and 83.31 GB of logical stored BSON examined, respectively, before boundary and point reads. At 764 ms
+per late 100,000-link page this models about 299 seconds; scaling the locator work for 80,096 models about
+192 seconds. These quadratic estimates are not measurements of a complete transfer or an outage.
+
+A gap of 8,771 unlinked pieces fit; one more refused. Crossing and trailing gaps examined 8,775 and 8,772
+piece keys/documents, including their cursor and lookahead work, in 68 and 76 ms. The crossing charged
+1,963 returned BSON bytes. There is no persisted locator or new index. Smaller output pages do not raise
+these limits; preserve the frozen source and select a supported archive or target rather than trimming rows.
