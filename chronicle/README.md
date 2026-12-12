@@ -1424,6 +1424,44 @@ between a revision's typed and bound extents fail `internal`, not by scanning pa
 bounded pages of unfinished jobs only after admission; a replay does not query job history. Logical purge
 removes offsets before segment names; collection reclaims their old control versions and eligible unnamed payload.
 
+**Filesystem raw files (dark).** This placement is an explicit storage resource, not a configuration option.
+The archive first commits a root reservation (`ch.fileroot`: archive ID, nonce, format, device and inode).
+Only that reservation can finish adoption on disk; once ready, a missing or different marker or directory is
+refused, not adopted again. A previously prepared native archive, a different root, and a revision of the other
+placement (including one with only empty files) are refused. The resource uses one exclusive serving root in this
+cut; neither a second writer beside collection nor standby, transfer, uploads or deployment is enabled.
+
+One immutable object is installed per nonempty file delta; an append keeps the old prefix. Bytes are written to an
+exclusive temporary file, the inode is forced, its final name is installed without replacement, and the directory
+and its ancestors are forced before preparation returns. No `ch_raw` rows are staged. Before sending the head
+switch, the writer commits a point reservation for each prepared ID in a separate block. The shard's physical
+scope covers the install through the naming decision; the head switch re-admits the request and checks the
+reservation and its lease. It commits the names, revision, head, job and receipt together. A stop before the
+point reservation leaves an unnamed temp or final; a stop before a confirmed name leaves a pending reservation.
+After a committed name, a replay returns the receipt without installing another object.
+
+Filesystem windows seek `ch.filespan` under just the intersected 64 KiB logical buckets. The object indexed by
+`ch.fileobject` must still belong to that source, epoch, file and revision's segment range in the read snapshot.
+The adapter checks coverage before reading; it hashes each intersecting slice before returning any bytes. Disk
+I/O is bounded by the intersected proofs (one proof up to 64 KiB at either edge of a window), plus a length check
+per touched object. A reader admitted before a purge can finish with the original bytes or fail; erasing and
+reappearing under the same ID cannot substitute other bytes. Metadata and whole-read refusals do not read payload.
+SHA resumption keeps only the chaining words and length in the revision; it verifies the state using the authorized
+persisted tail (at most 63 logical bytes). The whole-ingest raw cap is 128 MiB; windows take at most 1 MiB and
+1,024 proof rows, further limited by the engine's wire bound. Predictable block and row excess is refused before
+installation. Structured rows still use ClickHouse staging; the engine's ordinary bounds still apply.
+
+Known purge work is found through `ch.fileowned` independently of revisions. The tombstone hides the source first.
+Under shard exclusion a committed claim fences the ID; durable erase then precedes acknowledgement. A disputed
+claim is not authority to erase. An interruption after claim or unlink leaves work to resume; acknowledgement
+retains the ID fence. The separate orphan scan is unscheduled and visits pages of at most 32 entries in one shard.
+A first observation in `ch.fileobserved` dates eligibility on the archive clock: seven days is necessary, never
+sufficient. A never-reserved ID or an ID proven not submitted may be claimed. A `Pending` row in `ch.fileobject`
+quarantines the ID even after seven days: check its key and `owner.length` to identify the object and its bytes.
+This can retain one prepared object per unresolved file delta. The scan does not update the pending row: after an
+unknown result, absence does not prove that a block the server has already judged will never name the object.
+No automatic reconciliation or operator tool clears such reservations in this cut.
+
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one
 `EngineConfig` it opens the engine with (the design's slice A7; the suites' fixture does so). That takes the
