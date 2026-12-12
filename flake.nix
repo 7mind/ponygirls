@@ -1021,6 +1021,7 @@
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
             chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-mongodb-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
+            chronicle-postgres-mongodb-jvm chronicle-postgres-clickhouse-jvm
             blabber-clickhouse-jvm blabber-mongodb-jvm manure-clickhouse-jvm manure-mongodb-jvm shared-jvm
             clickhouse-runtime-jvm mongodb-runtime-jvm
             service-auth-clickhouse-jvm service-auth-mongodb-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
@@ -1161,6 +1162,7 @@
                 chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm
                 # The shared Models view, which all four dashboards mount (shared/models-web).
                 models-web-browser
+                chronicle-postgres-mongodb-jvm chronicle-postgres-clickhouse-jvm
                 # Chronicle's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
                 chronicle-clickhouse-jvm clickhouse-runtime-jvm
