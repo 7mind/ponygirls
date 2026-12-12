@@ -8,13 +8,13 @@ import java.util.Base64
 
 private[mongodb] object MongoTransferControl {
   /** Logical focus + a separately framed family continuation. No physical collection name or block payload. */
-  final case class Position(promoting: Boolean, last: String, more: Option[Bytes], coverage: Option[FamilyOrder] = None) {
-    def bytes: Bytes = utf8(coverage.fold(if (promoting) "p" else "v")(f => "c" + f.toString) + ":" + last + more.fold("")(m => ":" + Base64.getUrlEncoder.withoutPadding().encodeToString(m.toArray)))
+  final case class Position(promoting: Boolean, last: String, more: Option[Bytes], coverage: Option[FamilyOrder] = None, group: Boolean = false) {
+    def bytes: Bytes = utf8(coverage.fold(if (promoting) "p" else if (group) "g" else "v")(f => "c" + f.toString) + ":" + last + more.fold("")(m => ":" + Base64.getUrlEncoder.withoutPadding().encodeToString(m.toArray)))
   }
   def position(bytes: Option[Bytes]): Position = bytes.fold(Position(false, "", None)) { token =>
     new String(token.toArray, UTF_8).split(":", -1).toList match {
-      case mode :: last :: tail if (Set("p", "v")(mode) || FamilyOrder.values.exists(f => mode == "c" + f.toString)) && tail.size <= 1 =>
-        Position(mode == "p", last, tail.headOption.map(t => Base64.getUrlDecoder.decode(t).toVector), FamilyOrder.values.find(f => mode == "c" + f.toString))
+      case mode :: last :: tail if (Set("p", "v", "g")(mode) || FamilyOrder.values.exists(f => mode == "c" + f.toString)) && tail.size <= 1 =>
+        Position(mode == "p", last, tail.headOption.map(t => Base64.getUrlDecoder.decode(t).toVector), FamilyOrder.values.find(f => mode == "c" + f.toString), group = mode == "g")
       case _ => throw TransferFailure(Refusal.InvalidCursor)
     }
   }

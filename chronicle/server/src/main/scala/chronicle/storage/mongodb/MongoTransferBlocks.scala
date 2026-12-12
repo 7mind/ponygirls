@@ -14,6 +14,8 @@ private[mongodb] object MongoTransferBlocks {
     "binding" -> Doc.bytes(b.binding.bytes.toArray), "form" -> Doc.text(b.form.toString), "length" -> Doc.long(b.ref.length),
     "digest" -> Doc.bytes(b.ref.sha256.bytes.toArray), "at" -> Doc.long(offset), "sha" -> Doc.optional(sha)(v => Doc.bytes(v.toArray)))
   def progressBytes(b: BlockObligation): Long = MongoTransferStage.size(position(b, 0, Some(begin(b).sha)))
+  def advancedBytes(b: BlockObligation, end: Long): Long =
+    if (end == b.ref.length) MongoTransferStage.size(position(b, end, None)) else progressBytes(b)
   def start(unit: WriteUnit, b: BlockObligation): Unit = progress.in(unit).insert(position(b, 0, Some(begin(b).sha)))
   private def read(unit: ReadUnit, binding: Digest, parent: Key, field: ValueField): (BlockObligation, Long, Option[Bytes]) = {
     val in = progress.in(unit).get(name(parent,field)).map(Stored(progress.name, _)).getOrElse(throw TransferFailure(Refusal.InvalidBytes, Some(parent.kind)))

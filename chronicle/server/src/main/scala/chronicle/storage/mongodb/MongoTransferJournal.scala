@@ -24,7 +24,7 @@ private[mongodb] object MongoTransferJournal {
     def verified: Verified = Verified(reservation, inspected.get, verifiedAt.get)
     def completed: Complete = Complete(verified, Retirement(reservation, verified, transition.get), head, None)
   }
-  final case class Admitted(declaration: Digest, accountKey: Digest, linkDocuments: Long, linkKeys: Long)
+  final case class Admitted(declaration: Digest, accountKey: Digest, linkDocuments: Long, linkKeys: Long, bounds: Bounds)
   final case class Certificate(count: Long, bytes: Long, sum: Digest) {
     def add(row: Record): Certificate = {
       val wire = encode(row)
@@ -100,7 +100,7 @@ private[mongodb] object MongoTransferJournal {
     def witness(field: String): Option[NativeHead] = optional(in, field)(value => native(Stored(control.name, value.asDocument()), reservation.target))
     val admitted = in.nested("admitted")
     State(reservation, progress(in.nested("progress")), native(in.nested("head"), reservation.target), Mode.valueOf(in.text("mode")),
-      certificates(in), Admitted(digest(admitted, "declaration"), digest(admitted, "accountKey"), admitted.long("documents"), admitted.long("keys")),
+      certificates(in), Admitted(digest(admitted, "declaration"), digest(admitted, "accountKey"), admitted.long("documents"), admitted.long("keys"), Bounds(admitted.int("rows"),admitted.long("bytes"))),
       optional(in, "catalogue")(v => Digest(v.asBinary().getData.toVector)), witness("inspected"), witness("verified"), in.textOption("transition").map(UUID.fromString))
   }
   def put(unit: WriteUnit, state: State): Unit = control.in(unit).put(document(state))
@@ -109,7 +109,8 @@ private[mongodb] object MongoTransferJournal {
     "progress" -> progress(state.progress), "head" -> native(state.head), "mode" -> Doc.text(state.mode.toString),
     "certificate" -> certificates(state.certificate), "catalogue" -> Doc.optional(state.catalogue)(digest),
     "admitted" -> Doc("declaration" -> digest(state.admitted.declaration), "accountKey" -> digest(state.admitted.accountKey),
-      "documents" -> Doc.long(state.admitted.linkDocuments), "keys" -> Doc.long(state.admitted.linkKeys)),
+      "documents" -> Doc.long(state.admitted.linkDocuments), "keys" -> Doc.long(state.admitted.linkKeys),
+      "rows" -> Doc.int(state.admitted.bounds.records), "bytes" -> Doc.long(state.admitted.bounds.bytes)),
     "inspected" -> Doc.optional(state.inspected)(native), "verified" -> Doc.optional(state.verifiedAt)(native),
     "transition" -> Doc.optional(state.transition)(uuid))
 

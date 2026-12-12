@@ -18,7 +18,7 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** Import-only capability: it prepares the runtime, never Chronicle's ordinary bootstrap. The source's witnesses
   * are the runner's authority. The database, reservation, catalogues and progress are verified here, independently. */
-private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEndpoint, config: MongoTransfer.Deployment, seam: MongoTransfer.Seam, extra: Vector[MongoTransferKindSeam])
+private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEndpoint, config: MongoTransfer.Deployment, runBounds: Bounds, seam: MongoTransfer.Seam, extra: Vector[MongoTransferKindSeam])
     extends StoreImport {
   import MongoTransfer.*
   import MongoTransferJournal.*
@@ -60,6 +60,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       throw TransferFailure(code)
     }
     check(state.reservation == r, Refusal.WrongReservation)
+    checkRun(state)
     state
   }
   private def observedHead(unit: ReadUnit, state: State): NativeHead = state.head.copy(generation = unit.head)
@@ -122,7 +123,9 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       Json.fromString(Digest.hash(utf8(user.credential)).hex))
   }))))
   private lazy val accountIdentity = Digest.hash(canonicalJson(config.accountKeyId.fold(Json.Null)(Json.fromString)))
+  private def checkRun(state: State): Unit = check(state.admitted.bounds == runBounds, Refusal.Deployment)
   private def checkDeployment(state: State): Unit = {
+    checkRun(state)
     checkDeployment(state.reservation.frozen.header)
     check(state.admitted.declaration == declarationIdentity, Refusal.Deployment)
     check(state.admitted.accountKey == accountIdentity, Refusal.AccountKey)
@@ -142,12 +145,12 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       visible.requireEmpty()
       Admission(r, visible)
     }
-    walk = new MongoTransferPreflight(r, source, owner, store.limits)
-    observed <- ExportView.scan(walk.view, Bounds.Production)
+    walk = new MongoTransferPreflight(r, source, owner, store.limits, runBounds)
+    observed <- ExportView.scan(walk.view, runBounds)
     _ <- IO {
       manifest.requireSame(observed)
       val (cert, docs, keys) = walk.totals
-      pending.set(Some(Pending(admission, cert, Admitted(declarationIdentity, accountIdentity, docs, keys))))
+      pending.set(Some(Pending(admission, cert, Admitted(declarationIdentity, accountIdentity, docs, keys, runBounds))))
     }
   } yield admission
 
@@ -158,7 +161,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       check(negative(unit, r.id).isEmpty, Refusal.Disabled)
       val state = current(unit)
       if (state.isEmpty) check(!anchored(unit), Refusal.TargetChanged)
-      state.map { state => check(state.reservation == r, Refusal.WrongReservation); state }
+      state.map { state => check(state.reservation == r, Refusal.WrongReservation); checkRun(state); state }
     }
     val state = found.getOrElse {
       val observed = inventory.empty(inventory.inspect())
@@ -169,7 +172,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       store.write { unit =>
         check(negative(unit, r.id).isEmpty, Refusal.Disabled)
         current(unit) match {
-          case Some(state) => check(state.reservation == r, Refusal.WrongReservation); state
+          case Some(state) => check(state.reservation == r, Refusal.WrongReservation); checkRun(state); state
           case None =>
             check(unit.head == observed.head.generation, Refusal.TargetChanged)
             check(!anchored(unit), Refusal.TargetChanged)
@@ -233,7 +236,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     MeasuredWrite.Record(MongoTransferJournal.journal.name, marker(held.reservation, expected, next, digest, head), (next, digest, head))
   }
 
-  private def runUnit(r: Reservation, expected: Progress, step: Step, kind: Option[Kind], maxBytes: Long = Long.MaxValue)(
+  private def runUnit(r: Reservation, expected: Progress, step: Step, kind: Option[Kind], maxBytes: Long)(
     replay: JournalEntry => Unit)(run: (WriteUnit, State) => MeasuredWrite.Record[(Progress, Digest, NativeHead)]): IO[JournalEntry] = backend(kind) {
     // A cold handle can recover a committed unit without preparing schema or applying its deployment.
     val prior = if (prepared.get().exists(_._1 == r)) None else store.read { unit =>
@@ -280,21 +283,18 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   }
 
   def commit(copy: ImportUnit): IO[JournalEntry] = IO.defer {
-    copy.check(Bounds.Production)
+    copy.check(runBounds)
     val kind = copy.expected.phase match {
       case Phase.Copy(k, _) => k
       case _ => throw TransferFailure(Refusal.NotImporting)
     }
     if (copy.page.records.nonEmpty && !supported(kind)) unsupported(kind)
-    runUnit(copy.reservation, copy.expected, Step.Copy, Some(kind)) { old =>
+    runUnit(copy.reservation, copy.expected, Step.Copy, Some(kind), runBounds.bytes) { old =>
       check(old.digest == copy.digest && old.next == copy.next, Refusal.JournalDivergence)
     } { (unit, held) =>
       val staging = new MongoTransferStage(held.reservation.binding, owner)
-      var bytes = 0L
       copy.page.records.foreach { row =>
         val staged = staging.document(row)
-        bytes = Math.addExact(bytes, MongoTransferAuthority.size(staged))
-        requireThat(bytes <= Bounds.Production.bytes, Refusal.Limit, kind)
         row match {
           case b: Record.ValueBlock => MongoTransferBlocks.copy(unit, staging.binding, b)
           case _ => ImportClosure.obligations(staging.binding, row).foreach(MongoTransferBlocks.start(unit, _))
@@ -317,7 +317,8 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       case Phase.Fill(_) => Step.Fill
       case _ => throw TransferFailure(Refusal.NotImporting)
     }
-    runUnit(r, progress, step, None, bounds.bytes)(_ => ()) { (unit, held) =>
+    check(bounds == runBounds, Refusal.Deployment)
+    runUnit(r, progress, step, None, runBounds.bytes)(_ => ()) { (unit, held) =>
       val staging = new MongoTransferStage(r.binding, owner)
       val view = new staging.View(unit, bounds)
       def fail(): Nothing = throw TransferFailure(Refusal.TargetChanged)
@@ -332,7 +333,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
                 .fold(MongoTransferControl.Position(true,"",None))(next => at.copy(coverage = Some(next.family), more = None))
               maint(unit, held, progress, Some(next.bytes), utf8(f.toString), step)
             case None =>
-              val document = if (at.more.nonEmpty) Some(view.byId(at.last).getOrElse(fail())) else view.after(at.last)
+              val document = if (at.more.nonEmpty || at.group) Some(view.byId(at.last).getOrElse(fail())) else view.after(at.last)
               document match {
                 case Some(doc) =>
                   val row = staging.restore(doc); val k = key(row); val kind = row.kind
@@ -341,8 +342,8 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
                     maint(unit, held, progress, Some(next.bytes), evidence, step)
                   }
                   if (step == Step.Validate) {
-                    val more = MongoTransferClosure.run(unit, staging, view, held, row, doc, at.more, owner)
-                    advanceRow(more, encode(row))
+                    val next = MongoTransferClosure.run(unit, staging, view, held, row, doc, at, owner)
+                    maint(unit, held, progress, Some(next.bytes), encode(row), step)
                   } else {
                     val (more, proof) = MongoTransferPromotion.run(unit, view, row, at.more, owner, () => seam.after(Step.Products))
                     advanceRow(more, proof)
@@ -376,6 +377,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
           val state = current(unit)
           if (state.isEmpty) check(!anchored(unit), Refusal.TargetChanged)
           check(state.forall(s => s.reservation.frozen == f && s.mode != Mode.Complete), Refusal.WrongReservation)
+          state.foreach(checkRun)
           val disabled = Disabled(f.request.id, identity, UUID.randomUUID())
           val documents = 2L + state.size
           unit.admit(documents, documents)
@@ -536,12 +538,12 @@ private[mongodb] object MongoTransfer {
   object Seam { val none: Seam = new Seam {} }
   private val DuplicateKey = 11000
 
-  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, seam: Seam = Seam.none, families: Vector[MongoTransferKindSeam] = Vector.empty): Resource[IO, MongoTransfer] =
+  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none, families: Vector[MongoTransferKindSeam] = Vector.empty): Resource[IO, MongoTransfer] =
     MongoStore.resource(endpoint, limits, "chronicle-transfer").evalMap { store => IO.blocking {
       // A genesis is the only initialization prior to admission; no account, adoption, layout or product row.
       val inventory = new MongoTransferInventory(store, endpoint)
       val observed = inventory.inspect()
       if (observed.objects.isEmpty) store.direct.prepare()
-      new MongoTransfer(store, endpoint, config, seam, families)
+      new MongoTransfer(store, endpoint, config, bounds, seam, families)
     } }
 }

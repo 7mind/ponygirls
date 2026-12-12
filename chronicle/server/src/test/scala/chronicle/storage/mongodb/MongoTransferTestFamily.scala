@@ -15,7 +15,7 @@ import ponygirls.retrieval.EmbeddingSpace
 
 /** Test-only, one registered space and its context-aware profiles. The product materializer is the
   * real Registry.registering, and exports read the product documents, never a copy of the input frame. */
-private[mongodb] final class MongoTransferTestFamily extends MongoTransferKindSeam {
+private[mongodb] final class MongoTransferTestFamily(runBounds: Bounds) extends MongoTransferKindSeam {
   import MongoTransferKindSeam.*
   val family = FamilyOrder.Registry
   val kinds = Set(Kind.Profile,Kind.Space)
@@ -46,8 +46,9 @@ private[mongodb] final class MongoTransferTestFamily extends MongoTransferKindSe
       case _ => bad(kind)
     }
   }
+  private def admitDatum(row: Record, ref: ValueRef, bounds: Bounds): Unit = MongoTransferStage.limited(ref.length <= bounds.bytes / 3,key(row))
   def cost(row: Record, source: FrozenRecord): IO[Cost] = IO {
-    val size = MongoTransferStage.size(stage(row).document) + values(row).collect { case (_,Value.Blocked(_,ref)) => ref.length }.sum + 256L
+    val size = MongoTransferStage.size(stage(row).document) + values(row).collect { case (_,Value.Blocked(_,ref)) => admitDatum(row,ref,runBounds); ref.length }.sum + 256L
     Cost(1L,1L,size,size)
   }
   def validate(stage: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = {
@@ -71,13 +72,16 @@ private[mongodb] final class MongoTransferTestFamily extends MongoTransferKindSe
       val space = chronicle.EmbeddingSpaceDescriptor.from(chronicle.Fixtures.config().embedding)
       Key(Kind.Space,Vector(Part.Text(space.id)))
     }
-    val actual = stage.next(Kind.Space, Vector.empty, None).map(key)
-    cover(CoverageStep(Kind.Space,None,expected,actual)); None
+    // The declaration contributes exactly one expected child. Resume strictly after the matched
+    // child to prove exhaustion of BOTH streams, even if a different space sorts later.
+    val previous = position.map(token => Key(Kind.Space,Vector(Part.Text(new String(token.toArray,UTF_8)))))
+    val actual = stage.next(Kind.Space,Vector.empty,previous).map(key)
+    cover(CoverageStep(Kind.Space,previous,expected.filter(_ => previous.isEmpty),actual)).map(k => utf8(k.parts.head.asInstanceOf[Part.Text].value))
   }
   private def resolved(p: Record.Profile, view: StageView): Json = p.descriptor match {
     case Value.SemanticJson(j) => j
     case Value.Blocked(_,ref) =>
-      MongoTransferStage.limited(ref.length <= view.bounds.bytes / 3,key(p))
+      admitDatum(p,ref,view.bounds)
       val bytes = MongoTransferBlocks.windows(obligations(view.binding,p).head,view).flatten.toArray
       Wire.parse(new String(bytes,UTF_8))
     case _ => bad(p.kind)

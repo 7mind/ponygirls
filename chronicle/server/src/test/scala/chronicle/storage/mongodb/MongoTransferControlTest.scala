@@ -45,7 +45,7 @@ final class MongoTransferControlTest extends ServerSuite {
     override def after(s: Step): Unit = { val p = armed.get(); if (p.contains(s) && armed.compareAndSet(p,None)) throw TransferFailure(Refusal.Interrupted) }
   }
   private def open(db: TestDatabase, seed: F.Seed, seam: MongoTransfer.Seam = MongoTransfer.Seam.none, limits: MongoLimits = ServerSuite.Limits) =
-    MongoTransfer.open(db.endpoint, limits, deployment(seed), seam, Vector(new MongoTransferTestFamily))
+    MongoTransfer.open(db.endpoint, limits, deployment(seed), Bounds.Production, seam, Vector(new MongoTransferTestFamily(Bounds.Production)))
   private def error[A](io: IO[A], code: Refusal): IO[TransferFailure] = io.attempt.map {
     case Left(e: TransferFailure) => assertEquals(e.code,code); e
     case Left(e) => throw e
@@ -132,7 +132,7 @@ final class MongoTransferControlTest extends ServerSuite {
     val parent = Record.Mutation(owner,request,retained.digest,Value.Blocked(ValueForm.SemanticJson,ValueRef(bytes.size,Digest.hash(bytes))),retained.token)
     val blocks = bytes.grouped(BlockBytes).zipWithIndex.map((b,i) => Record.ValueBlock(key(parent),ValueField.Result,i.toLong * BlockBytes,b)).toVector
     val seed = authoritySeed.copy(records = authoritySeed.records ++ Vector(parent) ++ blocks)
-    F.memory(seed,F.Options()).use { pair => MongoTransferProtocolTest.open(db,seed).use { target => for {
+    F.memory(seed,F.Options()).use { pair => MongoTransferProtocolTest.open(db,seed,bounds = Bounds.Production).use { target => for {
       rm <- MongoTransferProtocolTest.prepare(pair.source,target,seed); (r,m) = rm
       a <- pair.source.exporting(Bounds.Production)(target.preflight(r,m,_)); _ <- target.reserve(a)
       p <- copy(pair.source,target,r,Progress.Initial); _ <- fill(target,r,p)
@@ -167,13 +167,31 @@ final class MongoTransferControlTest extends ServerSuite {
       a <- pair.source.exporting(Bounds.Production)(target.preflight(r,m,_)); _ <- target.reserve(a)
       at <- copy(pair.source,target,r,Progress.Initial)
       // Even if there was no row of its own to journal, reopening without the registered family's obligations cannot skip them.
-      _ <- MongoTransferProtocolTest.open(db).use(other => error(other.fill(r,at,Bounds.Production),Refusal.Deployment))
+      _ <- MongoTransferProtocolTest.open(db,bounds = Bounds.Production).use(other => error(other.fill(r,at,Bounds.Production),Refusal.Deployment))
       failure <- error(fill(target,r,at),Refusal.InvalidDensity)
       _ <- IO { assertEquals(failure.kind,Some(Kind.Space)); assertEquals(db.rows(Users.collection.name),Vector.empty) }
     } yield () } }.unsafeRunSync()
   }
-  database.test("a frozen profile whose product and consumed bytes cannot join one unit is refused before reservation by kind and range") { db =>
-    val seed = fixture(db,1, (Bounds.Production.bytes / 2 + 1).toInt)
+  database.test("the coverage sweep rejects a real space after the required last space before any promotion") { db =>
+    val initial = fixture(db,1,16); val config = chronicle.Fixtures.config()
+    val current = chronicle.IndexProfileCatalog.current(config).preferred.embedding
+    val extra = (0 until 256).iterator.map(i => chronicle.IndexProfileCatalog.current(config.copy(
+      embedding = config.embedding.copy(revision = s"extra-$i"))).preferred).find(p => textOrder.gt(p.embedding.id,current.id)).get
+    Using.resource(new TestDatabase(db.server)) { donor =>
+      val store = donor.store(); store.write(u => Registry.registering(u,List(extra)).foreach((c,d) => c.in(u).insert(d)))
+      assertEquals(store.read(Registry.get(_,extra.profile)).map(_.space),Some(extra.embedding.id))
+    }
+    val e = extra.embedding
+    val seed = initial.copy(records = initial.records :+ Record.Space(e.id,e.dimensions,Value.SemanticJson(e.json)))
+    F.memory(seed,F.Options()).use { pair => open(db,seed).use { target => for {
+      rm <- MongoTransferProtocolTest.prepare(pair.source,target,seed); (r,m) = rm
+      a <- pair.source.exporting(Bounds.Production)(target.preflight(r,m,_)); _ <- target.reserve(a)
+      p <- copy(pair.source,target,r,Progress.Initial); err <- error(fill(target,r,p),Refusal.InvalidDensity)
+      _ <- IO { assertEquals(err.kind,Some(Kind.Space)); assertEquals(db.rows(Registry.spaces.name),Vector.empty); assertEquals(db.rows(Users.collection.name),Vector.empty) }
+    } yield () } }.unsafeRunSync()
+  }
+  for (modelBytes <- Seq(3 * BlockBytes,(Bounds.Production.bytes / 2 + 1).toInt)) database.test(s"a profile of $modelBytes model bytes beyond a whole-datum or unit charge refuses before reservation") { db =>
+    val seed = fixture(db,1,modelBytes)
     F.memory(seed,F.Options()).use { pair => open(db,seed).use { target => for {
       ready <- MongoTransferProtocolTest.prepare(pair.source,target,seed); (r,m) = ready
       failure <- error(pair.source.exporting(Bounds.Production)(target.preflight(r,m,_)),Refusal.Limit)
