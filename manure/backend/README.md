@@ -221,17 +221,23 @@ layout (one stored vector and one entry of the vector index for each distinct te
 vectors have them: `chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies
 search across the services extends to Haystack, Manure and Blabber.
 
-**What a page costs** was measured on 2026-12-12 on the shared index as both services construct it; the conditions,
-the table and what was not measured are in `haystack/server/README.md`, "The unified search on PostgreSQL", "What a
-page costs". At this service's size that day, 43 844 published chunks (read by a count statement), a hybrid page,
-which is the default mode, took 563 ms and a semantic page 790 ms (the medians of five calls each on a shared
-host at a load of 65 to 75; the calls took 544 to 931 and 615 to 1 527 ms); at 100 000 chunks 1 641 and 1 253 ms
-(a load of 48 to 62). The cost grows about in proportion to the chunks in scope, and no difference between the two
-pages shows through the scatter of the calls. The statement's bound of 30 s (`statementTimeoutMs`, and the role's
-own setting) was not approached: by the two costs a chunk at 100 000 chunks, a page would take 30 s at about two
-million chunks in scope, an extrapolation over about twenty times the largest size timed and no measurement. The
-figures are of vectors of 768 dimensions and of sources of four chunks; an artifact has a chunk for its name, for
-each path of its manifest and for each tag, so one with a long manifest counts for many.
+**What a page costs** was measured on 2026-12-12 in two synthetic runs on the shared index; the conditions, the
+tables and what was not measured are in `haystack/server/README.md`, "The unified search on PostgreSQL", "What a
+page costs". A figure is the time of the index's page statement in its transaction and not a request's latency,
+and none is this service's own cost: 43 844 is the number of published chunks its index held that day (read by a
+count statement), and the runs have that many chunks. In the synthetic run at 256 dimensions, the dimension of the
+model that both services are deployed with since 8 December 2026 (the embedding-models campaign's record of the
+rollout; not measured by this unit), a semantic page took 326 ms and a hybrid page 329 ms at 43 844 chunks (the
+medians of twelve calls each, a semantic and a hybrid call in turn, at a load of 46 to 48). In the synthetic run at
+768 dimensions at the same chunk count: 790 and 563 ms (five calls each, all semantic ones first, at a load of 65
+to 75), and at 100 000 chunks 1 253 and 1 641 ms (a load of 48 to 62). Hybrid is what a client's text search asks
+for where the server offers it and nothing selects the catalogue (`../docs/query.md`, "Mode selection"). Neither
+run isolates the cost of the word leg. Over the measured points the cost is roughly proportional to the chunks in
+scope. The statement's bound of 30 s (`statementTimeoutMs`, and the role's own setting) was not approached: by the
+costs a chunk at 100 000 chunks in the run at 768 dimensions a page would take 30 s at about two million chunks in
+scope, an extrapolation over about twenty times the largest size timed and no measurement. The runs' sources have
+four chunks; an artifact has a chunk for its name, for each path of its manifest and for each tag, so one with a
+long manifest counts for many.
 
 **Two kinds of identity.** The block says in one of two ways what the embedding service serves, and one never stands
 in for the other. The seven members `model`, `revision`, `dimensions`, `sendDimensions`, `queryPrefix`,

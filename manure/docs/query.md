@@ -95,10 +95,11 @@ semantic/hybrid require the configured provider and can report
 Retrieval results retain the backend's evidence, ranking, count scope and
 `pending` count. What a semantic or hybrid result is ranked from stays bounded:
 the semantic leg takes the 1 000 nearest artifacts, hybrid adds up to 1 000
-chunks that match the words, and a candidate-window count is of those
-candidates, not of the corpus. The semantic leg itself is exact: it ranks the
-nearest artifacts of the query's whole scope and reads no approximate index
-(`../backend/README.md`, "The semantic leg is the exact scan").
+chunks that match the words, and a candidate-window count is of the distinct
+artifacts in that window, not of the corpus. The semantic leg itself is
+exact: it ranks the nearest artifacts of the query's whole scope and reads no
+approximate index (`../backend/README.md`, "The semantic leg is the exact
+scan").
 
 ## Quoting and text
 
