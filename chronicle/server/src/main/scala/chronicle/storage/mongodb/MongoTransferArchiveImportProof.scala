@@ -184,7 +184,8 @@ private[mongodb] object MongoTransferArchiveImportProof {
         need(row.messageEnd == last.messages && row.recordEnd == last.prefix.fold(0)(_.recordCount), row, Refusal.InvalidDensity)
       }
       files.valuesIterator.foreach { row =>
-        need(rawCuts.get(row.id).flatMap(_.lastOption).exists(_._2.prefix == row.length), row, Refusal.InvalidBytes)
+        val cut = rawCuts.get(row.id).flatMap(_.lastOption).getOrElse(refuse(key(row), Refusal.MissingLink))._2
+        need(cut.prefix == row.length, row, Refusal.InvalidBytes)
       }
     }
 

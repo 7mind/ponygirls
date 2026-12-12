@@ -187,6 +187,34 @@ final class MongoTransferArchiveImportTest extends ServerSuite {
     }
   }
 
+  database.test("an origin cannot name an extra committed message position") { db =>
+    val seed = fixture("display")
+    val row = seed.records.collectFirst { case r: Record.Origin if r.id.isInstanceOf[ArchiveOrigin.Epoch] => r }.get
+    val bad = row.copy(messageEnd = row.messageEnd + 1)
+    refuseBeforeReservation(db, seed.replace { case r if key(r) == key(row) => bad }, key(bad), Refusal.InvalidDensity)
+  }
+
+  database.test("an empty file still needs a committed revision cut") { db =>
+    val seed = fixture("display")
+    val row = seed.records.collectFirst { case r: Record.Origin => r }.get
+    val orphan = Record.File(FileId(row.id, 1), F.ref(Vector.empty))
+    refuseBeforeReservation(db, seed.copy(records = seed.records :+ orphan), key(orphan), Refusal.MissingLink)
+  }
+
+  database.test("a tombstone and live source cannot own the same native key") { db =>
+    val seed = fixture("display")
+    val row = seed.records.collectFirst { case r: Record.Source if !r.tombstone => r }.get
+    val duplicate = row.copy(session = new UUID(-1L, -1L), tombstone = true)
+    refuseBeforeReservation(db, seed.copy(records = seed.records :+ duplicate), key(duplicate), Refusal.Duplicate)
+  }
+
+  database.test("a raw SHA midstate must describe the original committed cut") { db =>
+    val seed = fixture("display")
+    val row = seed.records.collectFirst { case r: Record.Revision if r.prefix.nonEmpty => r }.get
+    val bad = row.copy(prefix = row.prefix.map(p => p.copy(rawState = p.rawState.updated(p.rawState.size - 1, (p.rawState.last ^ 1).toByte))))
+    refuseBeforeReservation(db, seed.replace { case r if key(r) == key(row) => bad }, key(bad), Refusal.InvalidBytes)
+  }
+
   database.test("an oversized epoch raw line is refused whole before reservation") { db =>
     timed("raw line limit") {
       val line = "\"" + ("x" * (MongoTransferArchiveNative.production.lineBytes - 2)) + "\""
