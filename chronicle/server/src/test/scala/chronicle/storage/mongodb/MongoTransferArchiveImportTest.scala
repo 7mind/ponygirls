@@ -92,10 +92,12 @@ final class MongoTransferArchiveImportTest extends ServerSuite {
       val expected = seed.records.filter(r => MongoTransferArchiveImport.kinds(r.kind) || r.kind == Kind.ValueBlock)
       F.memory(seed, F.Options()).use { pair =>
         val source = pair.source
-        def reopen = open(db, seed, bounds = Wide)
+        def reopenWith(archive: MongoTransferArchiveImport) = {
+          val families = Vector(new MongoTransferRegistryImport(Wide), archive)
+          MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), Wide, families)
+        }
+        def reopen = reopenWith(new MongoTransferArchiveImport(Wide))
         val archive = new MongoTransferArchiveImport(Wide)
-        val families = Vector(new MongoTransferRegistryImport(Wide), archive)
-        def reopenAtReady = MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), Wide, families)
         def stopInProducts(t: MongoTransfer, r: Reservation, at: Progress): IO[JournalEntry] = t.fill(r, at, Wide).flatMap { receipt =>
           IO.blocking(db.rows(Heads.collection.name).nonEmpty).flatMap {
             case true => IO.pure(receipt)
@@ -150,7 +152,7 @@ final class MongoTransferArchiveImportTest extends ServerSuite {
             }
             done <- until(t, source, r, Wide, found)(_ => false)
           } yield done }
-          _ <- reopenAtReady.use { t => for {
+          _ <- reopenWith(archive).use { t => for {
             held <- t.journal(r)
             _ <- IO { assertEquals(held, ready); assertEquals(held.phase, Phase.Ready) }
             readback <- t.exporting(Wide) { view => for {
