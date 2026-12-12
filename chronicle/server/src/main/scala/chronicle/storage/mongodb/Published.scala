@@ -92,17 +92,29 @@ private[mongodb] object TagCounts {
   def change(added: Iterable[List[String]], taken: Iterable[List[String]]): Map[String, Long] =
     (counted(added).toVector ++ counted(taken).toVector.map((tag, count) => tag -> -count)).groupMapReduce(_._1)(_._2)(_ + _).filter(_._2 != 0L)
 
-  /** One of the two collections: its declaration and the field that holds a count. */
-  final case class Counted(collection: Collection, field: String) {
+  /** One of the two collections: a lineage count is positive; a retained delta can be signed or zero. */
+  final case class Counted(collection: Collection, field: String, signed: Boolean) {
     def key(of: UUID, tag: String): String = Keys.of(Keys.id(of), Keys.text(digest(tag)))
-    def document(of: UUID, tag: String, count: Long): BsonDocument = Doc("_id" -> Doc.text(key(of, tag)), Tag -> Doc.text(tag), field -> Doc.long(count))
-    private def read(document: BsonDocument): (String, Long) = { val stored = Stored(collection.name, document); stored.text(Tag) -> stored.long(field) }
+    def document(of: UUID, tag: String, count: Long): BsonDocument = {
+      require(signed || count > 0L, "a lineage tag count is positive")
+      require(valid(tag), "a tag is Unicode text")
+      Doc("_id" -> Doc.text(key(of, tag)), Tag -> Doc.text(tag), field -> Doc.long(count))
+    }
+    def checked(of: UUID, document: BsonDocument): (String, Long) = {
+      val stored = Stored(collection.name, document)
+      val tag = stored.text(Tag)
+      val count = stored.long(field)
+      if (!valid(tag)) PublicationRows.broken(collection, Tag)
+      if (stored.id != key(of, tag)) PublicationRows.broken(collection, "_id")
+      if (!signed && count <= 0L) PublicationRows.broken(collection, field)
+      tag -> count
+    }
     /** Every tag under `of` with its count, at most `limit` of them, in the order of their keys. */
     def under(unit: ReadUnit, of: UUID, limit: Int): Vector[(String, Long)] =
-      collection.in(unit).all(Query(Keys.under(Keys.id(of))).sorted(ContentRows.ascending).limited(limit)).map(read)
+      collection.in(unit).all(Query(Keys.under(Keys.id(of))).sorted(ContentRows.ascending).limited(limit)).map(checked(of, _))
     /** The counts under `of` of those of `tags` that have one: by their keys, [[KeysAsked]] a statement. */
     def of(unit: ReadUnit, of: UUID, tags: Iterable[String]): Map[String, Long] =
-      tags.toVector.distinct.map(key(of, _)).grouped(KeysAsked).flatMap(keys => collection.in(unit).all(Query(Filters.in("_id", keys.asJava))).map(read)).toMap
+      tags.toVector.distinct.map(key(of, _)).grouped(KeysAsked).flatMap(keys => collection.in(unit).all(Query(Filters.in("_id", keys.asJava))).map(checked(of, _))).toMap
     /** What changing the counts under `of` by `by` writes, decided of the unit's state before the unit's first
       * write: `by` names each tag whose count changes, and by how much. */
     def changing(unit: ReadUnit, of: UUID, by: Map[String, Long]): TagWrites = {
@@ -110,8 +122,9 @@ private[mongodb] object TagCounts {
       TagWrites(this, of, moved, this.of(unit, of, moved.keys))
     }
   }
-  val deltas: Counted = Counted(Collection("ch_tag_deltas", Vector.empty), "d")
-  val counts: Counted = Counted(Collection("ch_tag_counts", Vector.empty), "n")
+  def valid(tag: String): Boolean = !tag.codePoints().anyMatch(cp => cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE)
+  val deltas: Counted = Counted(Collection("ch_tag_deltas", Vector.empty), "d", signed = true)
+  val counts: Counted = Counted(Collection("ch_tag_counts", Vector.empty), "n", signed = false)
 
   /** A change of the counts under `of`, as a unit is about to write it: `by`, the tags whose counts change with the
     * amounts, none of them 0, and `held`, the counts that those tags have in the unit's state. A tag is written by
@@ -229,6 +242,30 @@ private[mongodb] object Published {
     val (own, others) = tagged(generated, described.tags)
     PublishedScope(generation.source, claim.owner, generation.id, generation.lineage, generation.profile, generation.revision, version, generation.current, generation.retired,
       Revisions.described(claim.snapshot), described.startedAt.flatMap(SearchPolicy.microsecond), described.project, described.gitBranch, runs(holds.piece, generation.pieces), own, others)
+  }
+  /** A flat compatibility scope binds the exact generated set to its own revision, not the current head
+    * envelope. An exact empty set wins over the own-origin inverse just like a nonempty one. */
+  def ofFlat(owner: String, document: BsonDocument, revision: DescribedRevision, derived: => Set[String], limits: PublicationLimits): PublishedScope = {
+    import chronicle.storage.transfer.{Manifest, Refusal, TransferFailure}
+    import Manifest.{Kind, Key, Part, rangeOf}
+    val gen = GenerationDocs.generation(document)
+    val kind = Kind.PublicationTag
+    def fail(code: Refusal): Nothing = throw TransferFailure(code, Some(kind), Some(rangeOf(Key(kind, Vector(Part.Id(gen.id))))))
+    if (!gen.flat || gen.lineageId.nonEmpty || gen.retired || revision.source != gen.source || revision.revision != gen.revision) fail(Refusal.InvalidRecord)
+    val request = revision.request
+    val description = request.metadata
+    val exact = GenerationDocs.publicationTags(document)
+    val generated = if (exact.isDefined) exact.get else {
+      val tags = derived
+      if (tags.size > GenerationDocs.PublicationTagRows) fail(Refusal.Limit)
+      if (!tags.forall(TagCounts.valid)) fail(Refusal.InvalidRecord)
+      tags
+    }
+    val (own, others) = tagged(generated, description.tags)
+    val scope = PublishedScope(gen.source, owner, gen.id, gen.id, gen.profile, gen.revision, 0, gen.current, retired = false,
+      Revisions.described(request), description.startedAt.flatMap(SearchPolicy.microsecond), description.project, description.gitBranch, runs(gen.holds.piece, gen.pieces), own, others)
+    if (tagBytes(scope) > limits.tagBytes || ContentRows.size(Published.document(scope)) > ponygirls.mongodb.MongoStore.DocumentBytes) fail(Refusal.Limit)
+    scope
   }
   /** What the three arrays of tags of `scope` measure in its document, in bytes. */
   def tagBytes(scope: PublishedScope): Long = ContentRows.size(Doc(tags(scope)*))

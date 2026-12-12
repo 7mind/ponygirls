@@ -4308,6 +4308,41 @@ not a promise of 9,938 for other shapes. Preflight counts both rows and bytes by
 an oversized group with `Limit`, kind and range, before reservation. Production's largest measured
 (lineage, segment kind) group was 1,595 (99th percentile 25); its largest lineage had 5,554 across kinds.
 
+#### MongoDB publication tag readback (unwired)
+
+Publication tags come from the closed passages that the generation wrote and, for parentless publications,
+its own pieces. Carried rows and the latest serving scope are not historical tag evidence. A flat publication
+can preserve a different exact set on its generation: the historical flattening used the surviving lineage
+counts, which can retain tags of an omitted tail. The set, even when empty, drives the flat serving scope;
+metadata and folds are made from the bound publication revision. Ordinary replacement keeps the exact set with
+the pin; the flat retirement codec clears it and purge deletes the generation. Cohort selection of flat pins
+still belongs to the work family. Native publication writes no such field.
+
+Lineage tags are the surviving positive counts, including those of a replaced lineage until retirement drains
+them. Delta documents distinguish negative, positive and present-zero counts, but native lineage stages do not
+emit wire deltas. The later importer's preflight must refuse a nonempty source delta group as
+`UnrepresentableStaging` with its kind and range until there is a compatible flat-stage writer. No applied deltas
+are reconstructed. Let in-flight work clear before freezing an unsupported shape. A versioned generation whose
+source tags differ from the inverse (for example, an old tag left by a discarded PostgreSQL piece batch)
+refuses `ManifestMismatch` with its kind and range before reservation; inspect or repair the source, then seal
+it again, rather than dropping the tag.
+
+The view prepares keys from product parents and native `_id` prefixes. Its reverse physical census rereads
+flat exception sets, including replaced pins with no live scope. Sizing sends only bounded native key fragments;
+a separate tail probe detects nontext keys that a string seek would skip. Pages order unsigned UUIDs and exact
+UTF-8 tags, never digests or folded strings. Every page and census continuation checks the same witnessed head
+and checks the existence and shape of its predecessor, including at EOF. The ceilings are 12,000 tags per parent, 8 MiB for a
+whole counted group or counted-page native payload, and a 512 MiB charged directory (keys and coordinates, no
+payloads). Preparation reads one bounded batch at a time. In the owned seek fixture, a 60-byte frame at the
+byte cut charged both documents it fetched (285 BSON bytes); late and EOF reads charged 141 and zero bytes.
+Sizing and fetching each examined one key and one document for early and late point seeks. The 48 nonemitting
+parents contributed to preparation's 18,851 charged bytes, not page work. The exact flat set added 95 BSON
+bytes to a 738-byte generation; its scope was 674 bytes. A native group of 12,000 deltas occupied 1,800,862 BSON
+bytes and prepared in 454 ms; the next row refused the whole group. A database-free directory measurement
+with 977,995 publication tags, 293,965 lineage tags, and 79,720 synthetic parents charged 302,777,015 bytes
+(1.26 s; sum of JVM heap-pool peaks 722,659,832 bytes). The directory charge is not a JVM heap cap. Neither
+sample measures production tag widths, full census time, or outage.
+
 #### MongoDB registry readback (codec and view only)
 
 Registry readback walks Chronicle's adoption ledger, spaces, profiles, owner targets (including disabled owners),
