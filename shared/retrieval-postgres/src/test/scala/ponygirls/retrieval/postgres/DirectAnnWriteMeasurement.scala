@@ -146,11 +146,16 @@ private[postgres] object DirectAnnWriteMeasurement {
     val small=size==Window.publications.map(_.vectors.size).sum
     val dims=if(small) Window.dimensions else 768
     val ps=Window.publications.map(p => p.copy(binding=p.binding.copy(space=p.binding.space.copy(dimensions=dims)),vectors=p.vectors.map(_.padTo(dims,0d))))
-    s.plant(ps)
-    if(mode!=Mode.Old) s.upgrade()
+    if(small) s.plant(ps)
+    if(mode!=Mode.Old) s.upgrade() // The scaled corpus starts from an EMPTY upgraded store.
     if(mode==Mode.Namespace) s.tx(Namespace.create)
     if(!small) {
       val ns=key(ps.head.namespace); val p=ps.head.binding
+      s.tx { c =>
+        val index=s.reader(ps.head.namespace,p,SemanticScan.Exact); index.bindRule(c)
+        LegacyCutoverCorpus.registerProfile(c,ns,p); index.setAdmissionEnabled(c,"reader",true)
+      }
+      ps.foreach { p => val op=stage(s,p); s.tx(c => runOp(c,mode,op,new Stats)) }
       if(size>=50000) println(s"GROW size=$size group=$group mode=$mode load=${largeStart()}")
       s.tx(c => exec(c,ManifestAnnIndex.createSql(dims)))
       // Bulk grow the physical corpus, never convert a large store. Across the seed generations stripe
@@ -160,7 +165,7 @@ private[postgres] object DirectAnnWriteMeasurement {
          CASE WHEN mod(i,2)=0 THEN 0.25::real ELSE -0.25::real END] || array_fill(0::real,ARRAY[${dims-3}]))::vector AS embedding
         FROM (VALUES (?::int)) config(n) CROSS JOIN generate_series(?::int,?::int) i"""
       val donors=List.fill(ps.size)("(?::int,?::text,?::int)").mkString(",")
-      val donorArgs=ps.zipWithIndex.flatMap((p,k) => List[Value](k,p.pin,p.vectors.size))
+      val donorArgs=ps.zipWithIndex.flatMap((p,k) => List[Value](k,key(p.projection.id)+":"+key(p.projection.chunks.head.id),p.vectors.size))
       val initial=ps.map(_.vectors.size).sum; val batch=400
       for(lo<-0 until size-initial by batch) s.tx { c =>
         val hi=(lo+batch-1).min(size-initial-1); val stored=RetrievalPlan(template,List(ns,p.id,p.space.id,group,lo,hi))
@@ -170,8 +175,8 @@ private[postgres] object DirectAnnWriteMeasurement {
         }
         val inserted=exec(c,s"""INSERT INTO pony_retrieval_chunks(namespace,generation,source_id,id,chunk_id,ordinal,body,provenance,${LexicalColumns.columns},embedding,profile$cols)
           SELECT d.namespace,d.generation,d.source_id,d.source_id||':'||chunk.id,chunk.id,shard.n+x.ref_key/${ps.size},d.body,d.provenance,${LexicalColumns.qualified("d")},x.embedding,d.profile$extra
-          FROM (${stored.sql}) x $join JOIN (VALUES $donors) AS shard(k,gen,n) ON mod(x.ref_key,${ps.size})=shard.k
-          JOIN pony_retrieval_chunks d ON d.namespace=x.namespace AND d.generation=shard.gen AND d.ordinal=0
+          FROM (${stored.sql}) x $join JOIN (VALUES $donors) AS shard(k,donor,n) ON mod(x.ref_key,${ps.size})=shard.k
+          JOIN pony_retrieval_chunks d ON d.namespace=x.namespace AND d.id=shard.donor
           CROSS JOIN LATERAL(SELECT translate(encode(convert_to('padding:'||x.ref_key,'UTF8'),'base64'),'+/=','-_') AS id) chunk""",
           (stored.args++args++donorArgs)*)
         require(inserted==hi-lo+1,s"incomplete padding at $lo")
@@ -213,7 +218,7 @@ private[postgres] object DirectAnnWriteMeasurement {
     PostgresBackend.tx { c =>
       println("SETTINGS "+rows(c,"SELECT name,setting FROM pg_settings WHERE name IN ('server_version','statement_timeout','lock_timeout','fsync','synchronous_commit','full_page_writes','shared_buffers','work_mem','wal_level','max_connections') ORDER BY name")(r => r.getString(1)->r.getString(2)))
     }
-    args(2).split(",").map(Mode.valueOf).foreach { mode => withPredecessor { s =>
+    try args(2).split(",").map(Mode.valueOf).foreach { mode => withPredecessor { s =>
       val startLoad=if(size>=50000) largeStart() else load
       println(s"START size=$size group=$group mode=$mode load=$startLoad")
       val ps=plant(s,size,group,mode); val degrees=args(3).split(",").map(_.toInt); degrees.foreach(bench(s,mode,ps,_))
@@ -226,6 +231,6 @@ private[postgres] object DirectAnnWriteMeasurement {
         }
       }
       println("REMAINING "+s.tx(c => one(c,s"SELECT (SELECT count(*) FROM pony_retrieval_chunks),(SELECT count(*) FROM $Entries)")(r => r.getLong(1)->r.getLong(2)).get))
-    } }
+    } } catch { case e: SQLException => System.err.println(s"measurement SQLSTATE=${e.getSQLState}"); throw e }
   }
 }
