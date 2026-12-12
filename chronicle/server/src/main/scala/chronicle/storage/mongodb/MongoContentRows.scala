@@ -74,13 +74,19 @@ private[mongodb] enum PublishedGeneration {
   case Lineage(id: UUID, contentRevision: Int, lineageId: UUID, lineageVersion: Int)
   case Flat(id: UUID, contentRevision: Int)
 
-  /** Compatibility accessors for serving paths that currently support only lineage publications. */
+  def generation: UUID = this match {
+    case Lineage(id, _, _, _) => id
+    case Flat(id, _) => id
+  }
+  def revision: Int = this match {
+    case Lineage(_, revision, _, _) => revision
+    case Flat(_, revision) => revision
+  }
+  /** Compatibility accessors for callers that require a position within a lineage. */
   private def lineaged: Lineage = this match {
     case point: Lineage => point
-    case _: Flat => throw DomainError("internal", "flat publication requires a flat reader")
+    case _: Flat => throw DomainError("internal", "flat publication has no lineage coordinates")
   }
-  def generation: UUID = lineaged.id
-  def revision: Int = lineaged.contentRevision
   def lineage: UUID = lineaged.lineageId
   def version: Int = lineaged.lineageVersion
 }
