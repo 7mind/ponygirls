@@ -236,27 +236,49 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
         override def reclaim(c: Cancelling, d: Disabled): IO[RootReclaim] = super.reclaim(c, d).flatTap(proof =>
           IO(crash.rootReclaim.foreach(first => assertEquals(proof, first))))
       })
-      recover <- s.runner(onRoots = roots)
+      recover <- if (thawed) s.runner(onRoots = noRoots, onSource = new SourcePort(s.source) {
+        override def thaw(c: Cancelling, d: Disabled, root: Option[RootReclaim]): IO[SourceStanding] = unexpected
+      }, onTarget = t => new TargetPort(t) {
+        override def disable(c: Cancelling): IO[Disabled] = unexpected
+      }) else s.runner(onRoots = roots)
+      _ <- if (thawed) recover.run.flatMap(cancelled(s, _)) else IO.unit
       done <- recover.cancel
       _ <- cancelled(s, done)
     } yield ()
   }
+
+  private def inspectComplete(s: Session, observe: Complete => Complete): IO[StoreMigration] =
+    s.runner(onSource = new SourcePort(s.source) {
+      override def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = unexpected
+      override def retire(r: Reservation, v: Verified): IO[Retirement] = unexpected
+    }, onTarget = t => new TargetPort(t) {
+      override def standing(f: Option[FreezeId]): IO[TargetStanding] = super.standing(f).map {
+        case TargetStanding.Complete(c) => TargetStanding.Complete(observe(c))
+        case other => other
+      }
+      override def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = unexpected
+      override def complete(v: Verified, r: Retirement, proof: Option[RootHandoff]): IO[Complete] = unexpected
+    }, onRoots = noRoots)
 
   exercise("matching Complete ignores serving writes with no export, mutation or FS reacquisition", seed(files)) { s =>
     for {
       result <- s.run
       expected <- completed(s, result)
       _ <- s.p.ordinaryWrite
-      reopened <- s.runner(onSource = new SourcePort(s.source) {
-        override def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = unexpected
-        override def retire(r: Reservation, v: Verified): IO[Retirement] = unexpected
-      }, onTarget = t => new TargetPort(t) {
-        override def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = unexpected
-        override def complete(v: Verified, r: Retirement, proof: Option[RootHandoff]): IO[Complete] = unexpected
-      }, onRoots = noRoots)
+      reopened <- inspectComplete(s, identity)
       done <- reopened.run
       _ <- IO(assertEquals(receipt(done), expected))
       _ <- rejects(reopened.cancel, Refusal.WrongRetirement)
+    } yield ()
+  }
+  exercise("reopened Complete cannot name the Ready or Verified head", seed(files)) { s =>
+    for {
+      result <- s.run
+      c <- completed(s, result)
+      _ <- Vector(c.verified.readHead, c.verified.verifiedHead).traverse_ { old =>
+        inspectComplete(s, _.copy(head = old)).flatMap(r => rejects(r.run, Refusal.TargetChanged))
+      }
+      _ <- completed(s, result)
     } yield ()
   }
 
@@ -316,7 +338,7 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
       _ <- rejects(r.run, Refusal.Disabled)
       state <- s.cancel
       _ <- cancelled(s, state)
-      _ <- rejects(s.run, Refusal.Disabled)
+      _ <- s.run.flatMap(cancelled(s, _))
     } yield ()
   }
   exercise("cancel can beat Verified, but an unreachable disable leaves the source in Cancelling") { s =>
@@ -422,6 +444,22 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
     } yield ()
   }
 
+  exercise("a locally valid Ready predecessor must start where the prior committed entry ended") { s =>
+    for {
+      r <- new Crash(s, Verify, FailurePoint.BeforeCommit).runner
+      _ <- rejects(r.run, Refusal.Interrupted)
+      _ <- heldReady(s)
+      reopened <- s.runner(onTarget = t => new TargetPort(t) {
+        override def committed(r: Reservation, seq: Sequence): IO[Option[JournalEntry]] = super.committed(r, seq).map(_.map { e =>
+          if (e.next.phase == Phase.Ready) e.copy(expected = e.expected.copy(phase = Phase.Fill(Some(utf8("wrong-position")))))
+          else e
+        })
+      })
+      _ <- rejects(reopened.run, Refusal.JournalDivergence)
+      _ <- heldReady(s)
+    } yield ()
+  }
+
   private def breakScan(base: ExportView): ExportView = new View(base) {
     override def page(k: Kind, after: Option[Cursor]): IO[Page] = if (k == Kind.Job) interrupted else super.page(k, after)
   }
@@ -478,6 +516,23 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
       after <- s.source.standing
       t <- s.standing
       _ <- IO { assertEquals(after, before); assert(t.isInstanceOf[TargetStanding.Verified]) }
+      _ <- rejects(s.p.ordinaryWrite, Refusal.NotReady)
+    } yield ()
+  }
+  exercise("head movement exposed inside a reopened Verified probe refuses retirement") { s =>
+    for {
+      r <- new Crash(s, Verify, FailurePoint.LostReply).runner
+      _ <- rejects(r.run, Refusal.Interrupted)
+      reopened <- s.runner(onTarget = t => new TargetPort(t) {
+        override def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = super.exporting(b)(v => work(new View(v) {
+          private var exposed = v.witness
+          override def witness: ExportWitness = exposed
+          override def requireUnchanged: IO[Unit] = super.requireUnchanged *> s.p.mutate(Mutation.MoveHead) *>
+            t.exporting(b)(latest => IO { exposed = latest.witness })
+        }))
+      })
+      _ <- rejects(reopened.run, Refusal.TargetChanged)
+      _ <- frozen(s)
       _ <- rejects(s.p.ordinaryWrite, Refusal.NotReady)
     } yield ()
   }
@@ -601,31 +656,64 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
       val own = page.records.collect { case row: Record.IndexPiece => row }
       page.next.fold(IO.pure(own))(c => indexPieces(v, Some(c)).map(own ++ _))
     }
-  exercise("same-count native posting substitution fails readback despite an unaffected scoped search sample") { s =>
-    // Test-only scoped probe. The vocabulary and known vector come from the query fixture, not from target chunks;
-    // a matching posting signature proves the sampled term is present in the selected actual native posting.
-    val terms = counted(chronicle.SessionProjection.pieceChunk(nativeChunk(id(40), session)).segments)
-    val term = counted(Vector("quartz")).head.word
-    def smoke(rows: Vector[Record.IndexPiece]): Boolean = rows.exists { r =>
-      r.installation == installation && r.postings.owner == owner && r.vector == vector && terms.exists(_.word == term) &&
-        r.postings == PostingEvidence.fromWords(owner, session, IndexSubject.Publication(gen), r.id, terms)
+  /** The fake owns one native posting's words. Its product export and its test-only query observe the same words. */
+  private final class PostingTarget(base: StoreImport, p: Pair) extends TargetPort(base) {
+    private var nativeWords = counted(chronicle.SessionProjection.pieceChunk(nativeChunk(id(40), session)).segments)
+    private def owns(row: Record.IndexPiece): Boolean = row.installation == installation && row.slot == 0
+
+    def search(scope: String, query: String): IO[Vector[String]] = super.exporting(bounds) { v =>
+      val queryWords = counted(Vector(query)).map(_.word)
+      indexPieces(v, None).map(_.collect {
+        case r if owns(r) && r.postings.owner == scope && queryWords.nonEmpty &&
+            queryWords.forall(q => nativeWords.exists(_.word == q)) => r.id
+      })
     }
+    def substitute(query: String, replacement: String): IO[Unit] = p.mutate(Mutation.MoveHead) *> IO {
+      val old = counted(Vector(query)).head.word
+      val next = counted(Vector(replacement)).head.word
+      nativeWords = nativeWords.map(w => if (w.word == old) w.copy(word = next) else w)
+    }
+    override def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = super.exporting(b)(v => work(new View(v) {
+      override def page(k: Kind, after: Option[Cursor]): IO[Page] = super.page(k, after).map { pg =>
+        pg.copy(records = pg.records.map {
+          case r: Record.IndexPiece if owns(r) =>
+            val actual = r.postings
+            r.copy(postings = PostingEvidence.fromWords(actual.owner, actual.session, actual.origin, actual.chunk, nativeWords))
+          case r => r
+        })
+      }
+    }))
+  }
+
+  exercise("same-count native posting substitution fails readback despite an unaffected scoped lexical hit") { s =>
     for {
-      r <- new Crash(s, Verify, FailurePoint.BeforeCommit).runner
-      _ <- rejects(r.run, Refusal.Interrupted)
-      t <- s.target
+      t <- s.target.map(new PostingTarget(_, s.p))
+      r <- s.runner(onTarget = _ => new TargetPort(t) {
+        override def verifyAt(r: Reservation, w: ReadbackWitness): IO[Verified] = interrupted
+      })
+      _ <- rejects(r.run, Refusal.Interrupted) // The fake export agreed with the independent seal before mutation.
       before <- t.exporting(bounds)(indexPieces(_, None))
-      _ <- s.p.mutate(Mutation.SubstituteHeadPosting)
+      goodBefore <- t.search(owner, "quartz")
+      changedBefore <- t.search(owner, "zebra")
+      denied <- t.search("reserved", "quartz")
+      _ <- t.substitute("zebra", "different")
       after <- t.exporting(bounds)(indexPieces(_, None))
+      goodAfter <- t.search(owner, "quartz")
+      changedAfter <- t.search(owner, "zebra")
       changes = before.zip(after).filter((a, b) => a != b)
       _ <- IO {
-        assert(smoke(before) && smoke(after))
+        assertEquals(goodBefore, Vector(id(40).toString))
+        assertEquals(goodAfter, goodBefore)
+        assertEquals(changedBefore, goodBefore)
+        assertEquals(changedAfter, Vector.empty)
+        assertEquals(denied, Vector.empty)
         assertEquals(changes.size, 1)
         val (a, b) = changes.head
         assertEquals(a.postings.terms, b.postings.terms)
         assertEquals(a.postings.occurrences, b.postings.occurrences)
       }
-      _ <- rejects(s.run, Refusal.ManifestMismatch)
+      reopened <- s.runner(onTarget = _ => t)
+      _ <- rejects(reopened.run, Refusal.ManifestMismatch)
       _ <- heldReady(s)
     } yield ()
   }

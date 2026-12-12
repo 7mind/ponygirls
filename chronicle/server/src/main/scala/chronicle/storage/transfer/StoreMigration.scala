@@ -37,7 +37,7 @@ private[chronicle] final class StoreMigration(source: StoreRetirement, target: S
   def run: IO[Result] = execute(cancelling = false)
   def cancel: IO[Result] = execute(cancelling = true)
 
-  private def check(ok: Boolean, code: Refusal): IO[Unit] = IO(demand(ok, code))
+  private def check(ok: => Boolean, code: Refusal): IO[Unit] = IO(demand(ok, code))
   private def refuse[A](code: Refusal): IO[A] = IO.raiseError(TransferFailure(code))
   private def active: SourceStanding = SourceStanding.Active(archive)
   private def observing: IO[Standing] = (source.standing, targetStanding).tupled
@@ -108,7 +108,8 @@ private[chronicle] final class StoreMigration(source: StoreRetirement, target: S
     _ <- IO {
       checkRetired(r)
       demand(c.retirement == r && c.verified == r.verified, Refusal.WrongRetirement)
-      demand(c.head.target == r.reservation.target && c.head != r.verified.verifiedHead, Refusal.TargetChanged)
+      demand(c.head.target == r.reservation.target && c.head != r.verified.readHead && c.head != r.verified.verifiedHead,
+        Refusal.TargetChanged)
       checkHandoff(r, c.handoff)
     }
     _ <- report(Notice.CutoverComplete)
@@ -117,7 +118,7 @@ private[chronicle] final class StoreMigration(source: StoreRetirement, target: S
   private def cancelled: IO[Result] = report(Notice.SourceActiveTargetDisabled).as(Result.ActiveWithTargetDisabled)
   private def terminal(states: Standing, cancelling: Boolean): Option[IO[Result]] = states match {
     case (SourceStanding.Retired(r), TargetStanding.Complete(c)) if !cancelling => Some(finished(r, c))
-    case (s: SourceStanding.Active, TargetStanding.Disabled(d)) if cancelling =>
+    case (s: SourceStanding.Active, TargetStanding.Disabled(d)) =>
       Some(check(s == active, Refusal.SourceChanged) *> IO(checkDisabled(d)) *> cancelled)
     case _ => None
   }
@@ -140,7 +141,6 @@ private[chronicle] final class StoreMigration(source: StoreRetirement, target: S
         demand(s == active && !cancelling, Refusal.SourceChanged)
         t match {
           case TargetStanding.Empty(i) => checkEmpty(i)
-          case TargetStanding.Disabled(_) => throw TransferFailure(Refusal.Disabled)
           case TargetStanding.Occupied => throw TransferFailure(Refusal.TargetOccupied)
           case _ => throw TransferFailure(Refusal.WrongReservation)
         }
@@ -200,7 +200,12 @@ private[chronicle] final class StoreMigration(source: StoreRetirement, target: S
     _ <- if (progress == Progress.Initial) IO.unit else {
       // A reopened source may split pages differently. The committed predecessor, not a fresh page, defines this cut.
       val seq = Sequence(progress.sequence.value - 1)
-      committed(r, seq).flatMap(e => check(e.next == progress, Refusal.JournalDivergence))
+      for {
+        last <- committed(r, seq)
+        _ <- check(last.next == progress, Refusal.JournalDivergence)
+        input <- if (seq.value == 0) IO.pure(Progress.Initial) else committed(r, Sequence(seq.value - 1)).map(_.next)
+        _ <- check(last.expected == input, Refusal.JournalDivergence)
+      } yield ()
     }
     result <- advance(r, manifest, progress, root)
   } yield result
