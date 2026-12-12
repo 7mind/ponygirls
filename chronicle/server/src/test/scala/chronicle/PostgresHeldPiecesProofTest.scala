@@ -72,18 +72,49 @@ final class PostgresHeldPiecesProofTest extends HeldPiecesProofContract(Postgres
       }; stale(p.withSeal(s)(_ => ()))
     }
   }}
-  for(foreign <- List(false,true)) test(if(foreign) "a child-labelled posting of an unrelated storage slot is not authenticated"
+  /** Keep the extra ID, its physical slot, and its search posting independently addressable. The
+    * posting gets the label's own session/profile/revision, but its legacy tie is always zero. */
+  private def addExtra(a: SessionArchive,template: UUID,storage: UUID,slot: Int,label: UUID): UUID = db(a).transaction { c =>
+    val extra=UUID.randomUUID()
+    assertEquals(Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,embedding,ordinal)
+      SELECT ?,?,jsonb_set(value,'{id}',to_jsonb(?::text)),embedding,? FROM ch_chunks WHERE generation=? AND ordinal=0""",
+      extra,storage,extra.toString,slot,template),1)
+    assertEquals(Sql.exec(c,"""INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,embedding,ordinal)
+      SELECT ch.id,g.id,g.session_id,g.revision,g.profile,ch.embedding,0 FROM ch_chunks ch CROSS JOIN ch_generations g WHERE g.id=? AND ch.id=?""",label,extra),1)
+    extra
+  }
+  private def admitted(a: SessionArchive,id: UUID,extra: UUID): (Int,Int) = db(a).transaction(c => Sql.one(c,
+    s"SELECT count(*),count(*) FILTER(WHERE s.id=?) FROM ch_search_chunks s WHERE s.session_id=? AND ${GenerationRows.publishedPiece("s")}",extra,id)(r => (r.getInt(1),r.getInt(2))).get)
+
+  for((foreign,inherited) <- List((false,false),(true,false),(true,true))) test(
+      if(inherited) "a parent-labelled posting ranked at inherited slot zero is not its chunk at slot 99"
+      else if(foreign) "a child-labelled posting of an unrelated storage slot is not authenticated"
       else "a child posting at an inherited slot is additional legacy content, not an ignored row") { withChild { (_,line,a,p) =>
-    val gen=line.key.candidate; val extra=UUID.randomUUID()
-    db(a).transaction { c =>
-      // In the second shape even scanning the child's physical chunks would miss this extra search row.
-      assertEquals(Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,embedding,ordinal)
-        SELECT ?,CASE WHEN ? THEN generation ELSE ? END,jsonb_set(value,'{id}',to_jsonb(?::text)),embedding,? FROM ch_chunks
-        WHERE generation=(SELECT parent FROM ch_generation_lineage WHERE generation=?) AND ordinal=0""",extra,foreign,gen,extra.toString,if(foreign) 99 else 0,gen),1)
-      assertEquals(Sql.exec(c,"""INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,embedding,ordinal)
-        SELECT ch.id,g.id,g.session_id,g.revision,g.profile,ch.embedding,0 FROM ch_chunks ch CROSS JOIN ch_generations g WHERE g.id=? AND ch.id=?""",gen,extra),1)
-    }
+    val gen=line.key.candidate
+    val parent=db(a).transaction(c => Sql.one(c,"SELECT parent FROM ch_generation_lineage WHERE generation=?",gen)(_.getObject(1,classOf[UUID])).get)
+    val extra=addExtra(a,parent,if(foreign) parent else gen,if(foreign) 99 else 0,if(inherited) parent else gen)
+    if(inherited) assertEquals(admitted(a,line.session,extra),(7,1))
     assertEquals(finish(p,line.session,1),Omitted(line.session,gen,Reason.Posting))
+  }}
+  test("a grandparent-labelled posting admitted through two generations still needs selected storage") {
+    PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
+      val line=new PiecesCarryFixture.Line(f,config,offered,Vector(4,6,8),true)
+      val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
+      val grandparent=line.key.candidate
+      val middle=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(middle,line.child(middle,6,Vector(0,5),Vector.empty))))
+      val child=line.next(3); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,8,Vector.empty,Vector.empty))))
+      val gen=line.key.candidate; val a=f.startTransitionProfile(next)._1
+      val extra=addExtra(a,grandparent,grandparent,99,grandparent)
+      assertEquals(admitted(a,line.session,extra),(9,1))
+      assertEquals(finish(new HeldPiecesProducer(store(a)),line.session,1),Omitted(line.session,gen,Reason.Posting))
+    }
+  }
+  test("an admitted inherited posting need not rank at its storage slot") { withChild { (_,line,a,p) =>
+    val gen=line.key.candidate
+    db(a).transaction(c => assertEquals(Sql.exec(c,"""UPDATE ch_search_chunks SET ordinal=1 WHERE ordinal=0 AND
+      generation=(SELECT parent FROM ch_generation_lineage WHERE generation=?)""",gen),1))
+    val s=proof(p,line.session,1); assertEquals(s.binding.count,6)
+    assertEquals(p.withSeal(s)(_.pieces(0,1)).map(_.ordinal),Vector(ponygirls.retrieval.HeldOrdinal.Legacy(Some(1))))
   }}
   test("a pre-lineage flat root proves its own slots, generated tags and nullable posting") { scenario(4,SpaceForm.Piece) { (_,h,a,p) =>
     db(a).transaction { c =>
