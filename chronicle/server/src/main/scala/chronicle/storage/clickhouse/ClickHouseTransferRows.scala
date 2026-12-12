@@ -25,6 +25,18 @@ private[clickhouse] object ClickHouseTransferRows {
   val Named = "ch.transfer.stage"
   val Claim = "ch.transfer.key"
   val Enrollment = "ch.transfer.enrollment"
+  val KindSpan = "ch.transfer.span"
+  val Capacity = "capacity"
+  val Remaining = "ch.transfer.remaining"
+  val Index = "ch.transfer.primary"
+  val Alias = "ch.transfer.alias"
+  val Checked = "ch.transfer.checked"
+  val BlockState = "ch.transfer.block"
+  val ValidatingBlock = "ch.transfer.checked.block"
+  val OpenBlocks = "open-blocks"
+  val RunKey = "run"
+  val LastIntent = "promotion-intent"
+  val FamilyTable: StagedTable = StagedTable("ch_transfer_family", List(StagedColumn.Text("record")), List(StageNames.s1(Named)))
   val AuthorityTable: StagedTable = StagedTable("ch_transfer_authority", List(StagedColumn.Text("record")), List(StageNames.s1(Named)))
 
   def check(ok: Boolean, code: Refusal, kind: Option[Manifest.Kind] = None): Unit =
@@ -104,16 +116,41 @@ private[clickhouse] object ClickHouseTransferRows {
   final case class SealProgress(sequence: Sequence, evidence: StagedSeal)
   given Codec[SealProgress] = Codec.forProduct2("sequence", "evidence")(SealProgress.apply)(s => (s.sequence, s.evidence))
 
-  final case class Receipt(expected: Progress, next: Progress, digest: Digest, stages: Vector[NamedStage], staged: Long, characters: Long)
-  given Codec[Receipt] = Codec.forProduct6("expected", "next", "digest", "stages", "staged", "characters")(Receipt.apply)(r =>
-    (r.expected, r.next, r.digest, r.stages, r.staged, r.characters))
+  /** Certified per-kind work envelopes, not a second list of the archive's keys. Actual addresses must
+    * fit the encoder charges certified for their table; only a fresh exact intent authorizes an insert. */
+  final case class InsertBound(rows: Int,characters: Long,bytes: Long,largest: Long,reference: Int,intent: Long,line: Long) {
+    def union(b: InsertBound): InsertBound = InsertBound(rows.max(b.rows),characters.max(b.characters),bytes.max(b.bytes),
+      largest.max(b.largest),reference.max(b.reference),intent.max(b.intent),line.max(b.line))
+  }
+  given Codec[InsertBound] = Codec.forProduct7("rows","characters","bytes","largest","reference","intent","line")(InsertBound.apply)(b =>
+    (b.rows,b.characters,b.bytes,b.largest,b.reference,b.intent,b.line))
+  final case class Erasures(additional: Int, windows: Int)
+  given Codec[Erasures] = Codec.forProduct2("additional","windows")(Erasures.apply)(e => (e.additional,e.windows))
+  /** Most records take only their focus. Preserve the *individual* price rather than letting a
+    * cheaper focus borrow another's allowance. Deviations are bounded admission evidence (an
+    * equality digest, not a cursor or payload index) in the existing capacity row. */
+  final case class Peak(versions: Long,bytes: Long,readBytes: Long,count: Int,tables: Map[String,InsertBound],batch: Boolean,position: Int,
+    common: Erasures, exceptions: Map[String,Erasures]) {
+    def erasures(k: Manifest.Key): Erasures = if (exceptions.isEmpty) common else exceptions.getOrElse(Digest.hash(Manifest.encodeKey(k)).hex,common)
+  }
+  given Codec[Peak] = Codec.forProduct9("versions","bytes","readBytes","count","tables","batch","position","common","exceptions")(Peak.apply)(p =>
+    (p.versions,p.bytes,p.readBytes,p.count,p.tables,p.batch,p.position,p.common,p.exceptions))
+  given Codec[Map[String,Peak]] = Codec.from(Decoder.decodeMap[String,Peak],Encoder.encodeMap[String,Peak])
   final case class At(table: String, namespace: String, source: String, id: String) {
     def key: String = Digest.hash(Manifest.canonicalJson(summon[Codec[At]].apply(this))).hex
   }
   given Codec[At] = Codec.forProduct4("table", "namespace", "source", "id")(At.apply)(a => (a.table, a.namespace, a.source, a.id))
-  final case class StageProof(at: At, kind: Manifest.Kind, frames: Vector[StageContent], content: StageContent)
-  given Codec[StageProof] = Codec.forProduct4("at", "kind", "frames", "content")(StageProof.apply)(s => (s.at, s.kind, s.frames, s.content))
+  final case class StageProof(at: At, kind: Manifest.Kind, frames: Vector[StageContent], content: StageContent,keys: Vector[String] = Vector.empty)
+  given Codec[StageProof] = Codec.forProduct5("at", "kind", "frames", "content","keys")(StageProof.apply)(s => (s.at,s.kind,s.frames,s.content,s.keys))
 
+  final case class Receipt(expected: Progress, next: Progress, digest: Digest, stages: Vector[NamedStage], staged: Long, characters: Long,
+    products: Vector[StageProof] = Vector.empty)
+  given Codec[Receipt] = Codec.forProduct7("expected","next","digest","stages","staged","characters","products")(Receipt.apply)(r =>
+    (r.expected,r.next,r.digest,r.stages,r.staged,r.characters,r.products))
+  val SizedStage = "0000000000000-00000000-0000-0000-0000-000000000000"
+  def intent(r: Reservation,c: At): Row = data(Intent,c.key,c,Columns.empty.copy(s1 = r.binding.hex))
+  def promotionIntent(r: Reservation,c: At,sequence: Sequence,prior: Digest): Vector[Row] = Vector(intent(r,c),
+    Row(State,LastIntent,c.key,Columns.empty.copy(s1 = prior.hex,n1 = sequence.value)))
   def pack[A: Codec](value: A): String = summon[Codec[A]].apply(value).noSpaces
   def unpack[A: Codec](text: String): A = try {
     val json = io.circe.parser.parse(text).fold(_ => refuse(Refusal.JournalDivergence), identity)
@@ -150,6 +187,7 @@ private[clickhouse] final class TransferChanges(view: WriteView, stageAdmission:
   }
   def servingLayout(previous: Option[Row]): Boolean = changes.getOrElse(ChronicleKinds.Layout.name -> ChronicleKinds.LayoutKey, previous)
     .exists(row => LayoutRow.version(row).contains(ChronicleKinds.LayoutVersion))
+  def changedRows: Vector[Row] = changes.valuesIterator.flatten.toVector
   def changed: Boolean = changes.nonEmpty
   def versions: Long = changes.size + 1L
   def bytes: Long = changes.iterator.map {

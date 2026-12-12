@@ -188,7 +188,9 @@ private[clickhouse] object ClickHouseTransferRegistry {
         measure <= answer && line <= units.rowJson &&
         units.rows >= 2 && measure <= units.bytes - Measure.HeaderBytes, Refusal.Limit, k)
       census.add(k, measure)
-      Cost(1L, measure, line, 0L, 0L, Vector.empty, 0, Set.empty)
+      // No import family promotes these records yet: the unit that adds one declares what its promotion
+      // consumes beside the focus; control refuses an under-declared promotion before any product INSERT.
+      Cost(1L, measure, line, 0L, 0L, Vector.empty, 0, Set.empty, additionalConsumed = 0)
     }
     r match {
       case a: Record.Adoption => IO {

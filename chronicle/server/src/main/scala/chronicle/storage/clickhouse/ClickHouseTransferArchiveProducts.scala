@@ -102,7 +102,10 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
     def statementBytes: Long = inserts.iterator.map(_.encodedBytes).sum
     def seam(continuationBytes: Int, streamed: Set[ValueField]): ClickHouseTransferKindSeam.Cost =
       ClickHouseTransferKindSeam.Cost(versions - 1L, bytes - Measure.HeaderBytes, largestRow, stagedRows,
-        inserts.iterator.map(_.characters).sum, inserts, continuationBytes, streamed)
+        inserts.iterator.map(_.characters).sum, inserts, continuationBytes, streamed,
+        // No import family promotes these records yet: the unit that adds one declares what its promotion
+        // consumes beside the focus; control refuses an under-declared promotion before any product INSERT.
+        additionalConsumed = 0)
   }
   def charge(key: Key, control: Iterable[Row], inserts: Iterable[ClickHouseTransferKindSeam.ProductInsert],
     limits: StorageLimits, maxInsertBytes: Long): ProductCharge = {

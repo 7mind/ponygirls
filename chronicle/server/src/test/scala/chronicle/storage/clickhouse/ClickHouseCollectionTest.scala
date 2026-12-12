@@ -108,7 +108,7 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     val engine = fixture.engine()
     fixture.storage(engine).start(declared(), _ => ())
     val table = ClickHouseTransferRows.AuthorityTable
-    engine.createTables(List(table)).unsafeRunSync()
+    engine.createTables(List(table, ClickHouseTransferRows.FamilyTable)).unsafeRunSync()
     val stamp = clock(fixture) - (CollectionLimits.production.stagingHorizon * 3).toMillis
     val accepted = orphan(fixture, table.name, stamp, "record", "'kept'")
     orphan(fixture, table.name, stamp, "record", "'abandoned'")

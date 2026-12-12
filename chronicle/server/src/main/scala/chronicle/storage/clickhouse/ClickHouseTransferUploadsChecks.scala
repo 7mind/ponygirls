@@ -116,7 +116,9 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     val largest = rows.iterator.map(RawFiles.maxControlLine).maxOption.getOrElse(0L)
     val bytes = rows.iterator.map(Measure.of).sum
     need(rows.size + 1 <= limits.rows && Measure.HeaderBytes + bytes <= limits.bytes && largest <= limits.rowJson, key(record), Refusal.Limit)
-    ClickHouseTransferKindSeam.Cost(rows.size.toLong, bytes, largest, 0L, 0L, Vector.empty, 0, Set.empty)
+    // No import family promotes these records yet: the unit that adds one declares what its promotion
+    // consumes beside the focus; control refuses an under-declared promotion before any product INSERT.
+    ClickHouseTransferKindSeam.Cost(rows.size.toLong, bytes, largest, 0L, 0L, Vector.empty, 0, Set.empty, additionalConsumed = 0)
   }
 
   /** An empty base has no records (zero raw bytes), no message bytes and no fragments (zero messages). */

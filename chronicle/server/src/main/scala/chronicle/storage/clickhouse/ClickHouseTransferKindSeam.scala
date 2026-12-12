@@ -52,9 +52,11 @@ private[clickhouse] object ClickHouseTransferKindSeam {
   /** Peak family work of one step, not a sum over a stream. Includes product control rows/names and joint
     * dependencies, largest encoded control row, separate physical INSERTs, and an upper bound on the
     * persisted family cursor. Control adds its intents, headers, claims, deletions, progress and receipt.
+    * additionalConsumed bounds erased records beyond the focus and its control-priced windows, including
+    * windows of co-consumed siblings; use zero if the promotion consumes nothing else.
     * streamed names fields consumed a grid window at a time rather than together with the parent. */
   final case class Cost(versions: Long, bytes: Long, largestRow: Long, stageRows: Long, characters: Long,
-    inserts: Vector[InsertCost], continuationBytes: Int, streamed: Set[ValueField])
+    inserts: Vector[InsertCost], continuationBytes: Int, streamed: Set[ValueField], additionalConsumed: Int)
   /** One indivisible product INSERT in plan order, including its exact private address. Bounds are
     * inclusive: rows, value characters, encoded bytes of all frames and the largest single frame,
     * and bytes of the eventual collector reference (before the receipt encoder). Control bounds the

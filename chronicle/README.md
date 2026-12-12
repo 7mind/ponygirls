@@ -707,8 +707,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 witness without using JDBC. It binds the declared users (including administrator roles), configured tokens and
 profiles, account-key identity, adoption, policy, and placement. An indeterminate role, an unrepresentable record or
 an authority key collision refuses the import. The supported records are users, groups, memberships, invitations
-(with microsecond expiry), mutation receipts and epochs, and the six shared account kinds. Nonempty kinds outside
-authority are refused, not dropped. Registry, archives and files, work, publications and search are not yet imported.
+(with microsecond expiry), typed mutation receipts and epochs, and the six shared account kinds. Blocked mutation
+results are assembled under a charge and re-emitted in 1 MiB windows from the native receipt; kind 57 is not a
+product table. Nonempty kinds 13–56 and filesystem placement (even without extents) are refused before reserve,
+not dropped. Registry, archive/files, work, publications and search have no registered import family.
 
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
@@ -736,17 +738,87 @@ collection are refused while reserved, importing, verified or disabled with part
 Each stage INSERT has its own preceding intent block identifying its exact table, namespace, source and stage ID.
 If the reply is lost, a new attempt gets a new ID; neither progress nor its journal receipt is written without an
 acknowledged, collector-named stage. Only this reservation's intents can explain orphan stages at the later inventories.
-Preflight certifies a digest-only seal of the source records against the frozen manifest. Before promotion,
-validation folds each bounded staged slice into running evidence in the same commit as its cursor and journal
-entry. Reopening resumes that evidence; the transition to installation compares the seals without rereading
-stages. A reopened importer rechecks its deployment, adoption, policy, key and placement bindings.
-The journal measures the final control versions (header included)
-and counts acknowledged staged rows and staged value characters. Each staged statement is limited to 20,000 rows
-and 4 Mi characters of values. The native three-user fixture charged 10 versions and 6,938 bytes for its copy block;
-the engine accepted that exact budget and refused one less row or byte. Its intent was a separate two-version,
-1,344-byte block. Opaque account rows are staged privately and written by the account adapter only at link;
-enrollment uniqueness reads the bounded enrollment set (at most one production manifest page and within one
-native answer budget in this slice).
+Run bounds are required and bound to the reservation. Preflight checks the actual frozen records, block windows and
+primary-prefix groups. It prices possible later page cuts and unordered accounts, full intent addresses, frame
+proofs, last-use deletions, partial positions, both cutover blocks and combined product work. A prepared copy is
+never split into smaller logical units. The last keyed page can still advance to its last key before an empty terminal
+probe; both cursor-bearing receipts must fit. Each focus also prices co-consumed records and their block windows.
+Admission stores the common per-kind erase allowance and digest-keyed exceptions in its bounded capacity row.
+The control checks actual last-use work against that focus's allowance before sending the first product INSERT.
+An exact native receipt is evidence of the final control versions and bytes
+(header included), separately from the rows and value characters of acknowledged stage INSERTs.
+
+Every registered family runs reverse coverage, even when it staged no records. Ordered frame hashes and unordered
+account fingerprints accumulate against the certified source seal. Exact and alternate links require matching
+restored frames. The checkpoint for a non-final block contains SHA chaining state on the grid, bound to its
+reservation, parent, field, form, length and digest. Validation progress and evidence commit with the receipt;
+continuation and transition check the preceding native sequence **and** commit ID. There is no terminal payload
+scan. Only after the seal and coverage pass can a step install products. Its single final control block names all
+acknowledged inserts, releases scratch names at last use and advances the journal. A lost final reply replays the
+stored evidence; an intent without an acknowledged stage authorizes no installation.
+
+A physical change outside the protocol to already validated coordinates does not move the control head. Each
+consumed frame is rechecked at installation: late damage can leave earlier products installed but fenced, not Ready
+or Verified. Disable and discard that target database and transfer again; the frozen source is untouched. Before
+first release, a target reserved by an earlier importer build is not continued by a later one.
+
+Native limits are 1,048,448 versions and 268,402,943 charged bytes including the header, the configured row JSON
+bound (536,870,848 bytes in production), 60 s/unit, 20 s server / 25 s client per statement and 64 MiB per
+answer in production. The importer
+also limits each staged statement to 20,000 rows and 4 Mi value characters, checking bytes separately. The wire
+allows at most 256 records / 8 MiB per page. Ending the three-user fixture directly charged 15 versions and
+10,158 bytes (three stage rows, 1,759 value characters), plus two versions / 1,344 bytes for its intent. That
+byte total is **not** sufficient to admit a run: the alternative last-key continuation costs more. A product
+INSERT must also fit its final single-statement verification read, including JSONEachRow framing and the native
+conservative answer allowance. Enrollment uniqueness is bounded to 256 records and one native
+multi-key answer budget. Whole mutation results must fit a third of the run's byte budget and the native answer
+budget. The product-only block directory charges `512 + 8 × encoded parent key bytes` per blocked field.
+There is no alternate stage order: a declared primary-prefix group must fit its row and byte ceilings before it
+is loaded and reordered. Narrow frame-prefix reads and point probes of copy receipts avoid late full-kind seeks.
+For escaped and opaque authority keys readback inventories actual prefixes once at the witnessed head, then reads
+those prefixes. The census rejects noncanonical native primary keys; multi-key reads are packed using the actual
+largest native row and the configured answer budget, not the key count alone. For example, 256 small native
+group rows charged 151,444 bytes: they need several reads with the 87,296-byte multi-key allowance of a
+512 KiB answer ceiling. Admission caps that initial census at 8 MiB of projected native rows per authority product kind
+(or the configured answer ceiling if smaller) and charges the prefix directory against the run budget.
+
+Scratch and installed products physically coexist. An abandoned INSERT retains its separate intent, and a released
+scratch name does not remove its data: uncollected attempts, consumed stages and old control versions may remain
+indefinitely if safe post-Complete collection never runs. Journal/intent keys are historical control records, not
+a constant-size log. At 256 records/page the three largest PostgreSQL streams alone imply about 289,000 pages and
+of the order of a million control commits. This is scale arithmetic, not promised downtime or space.
+
+**Original owned-server measurements, not a production rehearsal.** A warmed serving handle committed 64 control blocks
+in 4.50 s (14.23/s, load 62.30). For native groups, each row below measures a whole importer page; versions and
+charged bytes total **all** control blocks of that step, including the preceding successful copy intent. SQL counts
+include native inventory/head observations. The intentionally abandoned copy is outside the timed step.
+
+| Groups | Step | Records/s | Control versions | Charged bytes | Statements | 1-minute load |
+|---:|:---|---:|---:|---:|---:|---:|
+| 32 | stage | 33.11 | 72 | 51,265 | 45 | 69.95 |
+| 32 | validate | 44.99 | 36 | 26,626 | 42 | 69.02 |
+| 32 | promote | 20.83 | 133 | 78,677 | 101 | 69.02 |
+| 256 | stage | 280.35 | 520 | 370,917 | 46 | 62.92 |
+| 256 | validate | 289.48 | 260 | 192,835 | 44 | 66.99 |
+| 256 | promote | 31.31 | 1,029 | 606,802 | 549 | 66.99 |
+
+Observed active-part peaks at 32 / 256 groups were 70,777 / 178,342 bytes. At Ready, with **both scratch and
+products** still on disk and one abandoned stage, the totals were 58,701 / 152,078 bytes (66 / 514 physical
+scratch rows; loads 69.02 / 62.07). These samples do not bound background merge space, retries, or a full archive.
+At the reported production count of 86 mutation receipts, a one-record early / late product seek read
+1,545 / 923 server rows and 199,569 / 116,683 bytes in 281 / 127 ms (load 64.63); the early call also discovers
+prefixes. At the 8 MiB admission edge of this fixture (10,255 native receipts, 8,388,590 charged bytes), the
+same early / late calls read 104,969 / 23,092 rows and 20,193,751 / 1,328,772 bytes in 332 / 133 ms (load
+81.48). Small returned pages alone do not prove cheap native reads.
+
+One closed-link primary group of **16,466** fixture ingest receipts validated in 7.26 s (460 statements, load
+88.82): the unit including its two seek probes read 4,724,009 server rows / 1,045,356,909 bytes. Its frames
+were 8,205,428 bytes, with a 182,528-byte locator batch and room for the focus; the next
+receipt was refused before reserve. The early / late stage probes in that unit took 15 / 14 statements,
+275 / 215 ms and read 20,766,922 / 16,542,001 server bytes (load 84.83). The largest measured production
+interval group has 1,595 rows; another family's frame sizes and checks must be measured, not inferred from
+these receipts. Future families supply their product's collector declarations, not a namespace wildcard.
+
 Treat a reserved, importing or disabled target as a store of account secrets until completed or dropped; do not dump
 its stages or transfer rows. A completed successor remains an ordinary account store.
 

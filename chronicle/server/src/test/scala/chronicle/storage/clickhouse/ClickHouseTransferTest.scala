@@ -14,53 +14,53 @@ import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, Row, RuntimeInventory as Physical, UnitLimits, Wire, WireAnswer, WireLost, WireRequest}
 import scala.concurrent.duration.*
 
-final class ClickHouseTransferTest extends munit.FunSuite {
-  override val munitTimeout: Duration = ClickHouseAdapter.LegBound
-  private val config = ClickHouseFixture.config
-  private val profile = IndexProfileCatalog.current(config)
-  private val deployment = new ArchiveDeclaration {
+private[clickhouse] trait ClickHouseTransferFixtureData extends munit.Assertions {
+  protected val config = ClickHouseFixture.config
+  protected val profile = IndexProfileCatalog.current(config)
+  protected val deployment = new ArchiveDeclaration {
     def profiles: IndexProfileCatalog = profile
     def users: List[DeclaredUser] = List("owner", "reserved", "zz134").map(id =>
       DeclaredUser(id, id, id == "owner", id == "owner", SourceFixture.testCredential))
     def accountsEnabled: Boolean = true
     def tokens: List[ConfiguredToken] = Nil
   }
-  private val binding = ClickHouseTransferAuthority.deployment(deployment)
-  private val digest = SourceFixture.hash
-  private val batches = Bounds(32, Bounds.Production.bytes)
-  private val archive = UUID.randomUUID()
-  private val quiet = logstage.IzLogger(izumi.logstage.api.Log.Level.Info, Nil)
-  private def run[A](body: IO[A]): A = body.unsafeRunSync()
-  private def refused(code: Refusal, kind: Option[LogicalKind] = None)(body: => Any): TransferFailure = {
+  protected val binding = ClickHouseTransferAuthority.deployment(deployment)
+  protected val digest = SourceFixture.hash
+  protected val batches = Bounds(32, Bounds.Production.bytes)
+  protected val archive = UUID.randomUUID()
+  protected val quiet = logstage.IzLogger(izumi.logstage.api.Log.Level.Info, Nil)
+  protected def run[A](body: IO[A]): A = body.unsafeRunSync()
+  protected def refused(code: Refusal, kind: Option[LogicalKind] = None)(body: => Any): TransferFailure = {
     val result = intercept[TransferFailure](body)
     assertEquals(result.code, code)
     kind.foreach(wanted => assertEquals(result.kind, Some(wanted)))
     result
   }
-  private final class Target(fixture: ClickHouseFixture, val engine: ClickHouseEngine, units: UnitLimits) {
-    private val engineConfig = Engines.config(fixture.db, units)
-    val physical = new Physical(fixture.db.direct, fixture.db.name, units)
-    val importer = new ClickHouseTransfer(engine, physical, engineConfig, deployment, Placement.Store, digest, digest, digest)
+  protected final class Target(fixture: ClickHouseFixture, val engine: ClickHouseEngine, units: UnitLimits,
+    bounds: Bounds = batches, placement: Placement = Placement.Store, families: Vector[ClickHouseTransferKindSeam] = Vector.empty, physicalClient: Option[ponygirls.clickhouse.ClickHouseClient] = None) {
+    protected val engineConfig = Engines.config(fixture.db, units)
+    val physical = new Physical(physicalClient.getOrElse(fixture.db.direct), fixture.db.name, units)
+    val importer = new ClickHouseTransfer(engine, physical, engineConfig, deployment, placement, digest, digest, digest,bounds,families)
     val id = TargetId(physical.identity(), fixture.db.name, Backend.ClickHouse)
   }
-  private def target(fixture: ClickHouseFixture, units: UnitLimits = Engines.Units): Target = new Target(fixture, fixture.engine(units), units)
-  private val group = UUID.randomUUID()
-  private val invite = UUID.randomUUID()
-  private val expires = SourceFixture.now.plusSeconds(73L)
-  private val request = UUID.randomUUID()
-  private val response = Result.Mutation(MutationReceipt(request, "CreateGroup", Some(group)))
-  private val token = UUID.randomUUID()
-  private val authority: Vector[Record] = deployment.users.toVector.map(u => Record.User(u.id, u.login, u.enabled, u.credential)) ++ Vector(
+  protected def target(fixture: ClickHouseFixture, units: UnitLimits = Engines.Units): Target = new Target(fixture, fixture.engine(units), units)
+  protected val group = UUID.randomUUID()
+  protected val invite = UUID.randomUUID()
+  protected val expires = SourceFixture.now.plusSeconds(73L)
+  protected val request = UUID.randomUUID()
+  protected val response = Result.Mutation(MutationReceipt(request, "CreateGroup", Some(group)))
+  protected val token = UUID.randomUUID()
+  protected val authority: Vector[Record] = deployment.users.toVector.map(u => Record.User(u.id, u.login, u.enabled, u.credential)) ++ Vector(
     Record.Group(group, "owner", "friends"), Record.Member(group, "owner"), Record.Member(group, "reserved"),
     Record.Invite(invite, group, "zz134", expires, accepted = true),
     Record.Mutation("owner", request, digest.hex, Value.SemanticJson(chronicle.Wire.encode(Result.codecJson, response)), Some(token)), Record.Epochs(53L, 28L))
 
   /** Memory rows are the source, not a filtered executable leg of the frozen contract. Non-final empty opaque
     * pages and changed target page boundaries are exercised independently of ClickHouse's cursor encoding. */
-  private final class FrozenMemory(target: TargetId, records: Vector[Record]) extends ExportView {
+  protected final class FrozenMemory(target: TargetId, records: Vector[Record], limits: Bounds = batches, placement: Placement = Placement.Store, opaquePrefix: String = "", declarationHash: Digest = binding.identity) extends ExportView {
     val freeze = FreezeId(UUID.randomUUID())
-    val frozen = Frozen(FreezeRequest(freeze, target, Placement.Store), Header(PostgresLifecycle.searchFillSchema._2,
-      archive, freeze.value, SourceFixture.now, Placement.Store, binding.identity, digest, digest, digest))
+    val frozen = Frozen(FreezeRequest(freeze, target, placement), Header(PostgresLifecycle.searchFillSchema._2,
+      archive, freeze.value, SourceFixture.now, placement, declarationHash, digest, digest, digest))
     val witness = ExportWitness.Source(frozen)
     val issuer = UUID.randomUUID()
     def requireUnchanged: IO[Unit] = IO.unit
@@ -77,51 +77,58 @@ final class ClickHouseTransferTest extends munit.FunSuite {
       def cursor(position: CursorPosition): Cursor = Cursor(kind, witness.snapshot, position)
       if (kind.accountKind.nonEmpty) {
         val from = after.map(_.position match {
-          case CursorPosition.Account(id, bytes) if id == issuer => new String(bytes.toArray, UTF_8).toInt
+          case CursorPosition.Account(id, bytes) if id == issuer => new String(bytes.toArray, UTF_8).stripPrefix(opaquePrefix).toInt
           case _ => throw TransferFailure(Refusal.InvalidCursor, Some(kind))
         })
-        def at(index: Int): Cursor = cursor(CursorPosition.Account(issuer, utf8(index.toString)))
+        def at(index: Int): Cursor = cursor(CursorPosition.Account(issuer, utf8(opaquePrefix + index.toString)))
         from match {
           case None if available.nonEmpty => Page(Vector.empty, Some(at(0)))
           case _ =>
             val start = from.getOrElse(0)
-            val page = available.slice(start, start + batches.records)
+            val page = available.slice(start, start + limits.records)
             Page(page, Option.when(start + page.size < available.size)(at(start + page.size)))
         }
       } else {
         val last = after.map(_.position.asInstanceOf[CursorPosition.Keyset].last)
         val found = available.sortBy(key)(using keyOrder).filter(r => last.forall(k => keyOrder.lt(k, key(r))))
-        val selected = found.take(batches.records)
+        val selected = found.take(limits.records)
         Page(selected, Option.when(selected.size < found.size)(cursor(CursorPosition.Keyset(key(selected.last)))))
       }
     }
-    lazy val manifest: SealedManifest = run(ExportView.scan(this, batches))
+    lazy val manifest: SealedManifest = run(ExportView.scan(this, limits))
     def reservation: Reservation = Reservation(frozen, manifest.root)
     def incoming(at: Progress): ImportUnit = at.phase match {
-      case Phase.Copy(kind, after) => ImportUnit.prepare(reservation, at, run(page(kind, after)), batches)
+      case Phase.Copy(kind, after) => ImportUnit.prepare(reservation, at, run(page(kind, after)), limits)
       case _ => fail("not copying")
     }
     def admit(importer: StoreImport): Admission = run(importer.preflight(reservation, manifest, this))
     def cancel: Cancelling = Cancelling(frozen, UUID.randomUUID())
   }
-  private def copyTo(importer: StoreImport, source: FrozenMemory, stop: Progress => Boolean): Progress = {
+  protected def copyTo(importer: StoreImport, source: FrozenMemory, stop: Progress => Boolean): Progress = {
     var at = run(importer.journal(source.reservation))
     while (!stop(at)) at = run(importer.commit(source.incoming(at))).next
     at
   }
-  private def fill(importer: StoreImport, source: FrozenMemory, start: Progress): Progress = {
+  protected def fill(importer: StoreImport, source: FrozenMemory, start: Progress): Progress = {
     var at = start
     while (at.phase != Phase.Ready) at = run(importer.fill(source.reservation, at, batches)).next
     at
   }
-  private def ready(importer: StoreImport, source: FrozenMemory): ReadbackWitness = {
+  protected def ready(importer: StoreImport, source: FrozenMemory): ReadbackWitness = {
     fill(importer, source, copyTo(importer, source, !_.phase.isInstanceOf[Phase.Copy]))
     run(importer.exporting(batches)(ReadbackWitness.scan(source.manifest, _, batches)))
   }
-  private def verify(importer: StoreImport, source: FrozenMemory): Verified = run(importer.verifyAt(source.reservation, ready(importer, source)))
-  private def retire(v: Verified): Retirement = Retirement(v.reservation, v, UUID.randomUUID())
-  private def head(fixture: ClickHouseFixture): Long = fixture.db.rows("SELECT max(seq) AS head FROM control").head.whole("head")
+  protected def verify(importer: StoreImport, source: FrozenMemory): Verified = run(importer.verifyAt(source.reservation, ready(importer, source)))
+  protected def retire(v: Verified): Retirement = Retirement(v.reservation, v, UUID.randomUUID())
+  protected def head(fixture: ClickHouseFixture): Long = fixture.db.rows("SELECT max(seq) AS head FROM control").head.whole("head")
 
+}
+
+abstract class ClickHouseTransferFixture extends munit.FunSuite with ClickHouseTransferFixtureData {
+  override val munitTimeout: Duration = ClickHouseAdapter.LegBound
+}
+
+final class ClickHouseTransferTest extends ClickHouseTransferFixture {
   test("a pristine target and all six opaque account kinds survive reopen through Complete; ordinary mutations resume without changing its receipt") { ClickHouseFixture { fixture =>
     val first = target(fixture)
     val source = new FrozenMemory(first.id, authority ++ run(SourceFixture.accounts).map(Record.Account.apply))
@@ -424,7 +431,7 @@ final class ClickHouseTransferTest extends munit.FunSuite {
       def accountsEnabled: Boolean = deployment.accountsEnabled
     }
     val reopen = new ClickHouseTransfer(fixture.engine(), t.physical, Engines.config(fixture.db, Engines.Units), changed,
-      Placement.Store, digest, digest, digest)
+      Placement.Store, digest, digest, digest,batches)
     val before = head(fixture)
     refused(Refusal.Deployment)(run(reopen.commit(source.incoming(Progress.Initial))))
     assertEquals(head(fixture), before)
@@ -647,11 +654,17 @@ final class ClickHouseTransferTest extends munit.FunSuite {
   }}
 
   test("the copy receipt equals the native engine's exact control row and byte boundaries") {
+    // The highest-cost legal final cut keeps the last key in progress and the receipt.
+    // EOF can be a separate empty page. The engine's exact-fit proof must price this case too.
+    def lastKeyPage(source: FrozenMemory,rows: Vector[Record]): ImportUnit = {
+      val next = Cursor(LogicalKind.User,source.witness.snapshot,CursorPosition.Keyset(key(rows.last)))
+      ImportUnit.prepare(source.reservation,Progress.Initial,Page(rows,Some(next)),batches)
+    }
     val (charged, rows, attempt) = ClickHouseFixture { fixture =>
       val t = target(fixture)
       val source = new FrozenMemory(t.id, authority)
       run(t.importer.reserve(source.admit(t.importer)))
-      val entry = run(t.importer.commit(source.incoming(Progress.Initial)))
+      val entry = run(t.importer.commit(lastKeyPage(source,source.incoming(Progress.Initial).page.records)))
       val evidence = entry.evidence.asInstanceOf[CommitEvidence.ClickHouse]
       val rows = fixture.db.rows(s"SELECT kind, key, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2 FROM control WHERE seq = ${evidence.head.generation} AND kind != 'commit'")
         .map(row => Row(row.text("kind"), row.text("key"), row.text("body"), Columns(row.text("s1"), row.text("s2"), row.whole("n1"), row.whole("n2"),
@@ -678,13 +691,28 @@ final class ClickHouseTransferTest extends munit.FunSuite {
     engineEdge(fit.copy(rows = fit.rows - 1), Some(UnitTooLarge))
     engineEdge(fit.copy(bytes = fit.bytes - 1), Some(UnitTooLarge))
     ClickHouseFixture { f =>
+      val exact = target(f,fit); val source = new FrozenMemory(exact.id,authority.filter(r => Set(LogicalKind.User,LogicalKind.Epochs)(r.kind)))
+      run(exact.importer.reserve(source.admit(exact.importer)))
+      val stored = run(exact.importer.commit(lastKeyPage(source,source.incoming(Progress.Initial).page.records)))
+      assertEquals(stored.evidence.asInstanceOf[CommitEvidence.ClickHouse].cost,charged)
+      assertEquals(run(exact.importer.commit(source.incoming(stored.next))).next.phase,Phase.Copy(LogicalKind.Group,None))
+    }
+    ClickHouseFixture { f =>
+      val limited = target(f,fit.copy(rows = fit.rows-1)); val source = new FrozenMemory(limited.id,authority)
+      val e = refused(Refusal.Limit,Some(LogicalKind.User))(source.admit(limited.importer)); assert(e.range.nonEmpty)
+      assert(run(limited.importer.standing()).isInstanceOf[TargetStanding.Empty])
+    }
+    ClickHouseFixture { f =>
       val limited = target(f, fit.copy(bytes = fit.bytes - 1))
       val source = new FrozenMemory(limited.id, authority)
-      run(limited.importer.reserve(source.admit(limited.importer)))
-      val unit = source.incoming(Progress.Initial)
+      refused(Refusal.Limit, Some(LogicalKind.User))(source.admit(limited.importer))
+      assert(run(limited.importer.standing()).isInstanceOf[TargetStanding.Empty])
+      val fitting = new FrozenMemory(limited.id,authority.filter(_.kind == LogicalKind.Epochs))
+      run(limited.importer.reserve(fitting.admit(limited.importer)))
+      val unit = lastKeyPage(fitting,source.incoming(Progress.Initial).page.records)
       refused(Refusal.Limit, Some(LogicalKind.User))(run(limited.importer.commit(unit)))
-      assertEquals(run(limited.importer.journal(source.reservation)), Progress.Initial)
-      assertEquals(run(limited.importer.committed(source.reservation, Progress.Initial.sequence)), None)
+      assertEquals(run(limited.importer.journal(fitting.reservation)), Progress.Initial)
+      assertEquals(run(limited.importer.committed(fitting.reservation, Progress.Initial.sequence)), None)
     }
     println(s"chronicle-clickhouse transfer cost: ${charged.rowVersions} versions, ${charged.chargedBytes} charged bytes, " +
       s"${charged.stagedRows} staged rows, ${charged.statementCharacters} staged value characters; intent ${attempt.size + 1} versions, " +
