@@ -81,6 +81,23 @@ private[chronicle] object PostgresFrozenTransferArchiveLegacy {
     Projection(expected, r.getLong(3) == expected)
   }
 
+  // Use the native tuple lower bound and take the prefix before probing any parent revision.
+  def positions(c: PostgresFrozenTransferArchive.UnitRead, after: Option[(RevisionId, Int)], limit: Int): Query = {
+    import PostgresFrozenTransferArchive.{LegacyPositions, revArgs}
+    val where = after.fold("")(_ => "WHERE (session_id,revision,position)>(?,?,?)")
+    Query(s"""SELECT session_id,revision,position FROM ONLY ${c.table(LegacyPositions)} $where
+      ORDER BY session_id,revision,position LIMIT ?""", after.toVector.flatMap((id,n) => revArgs(id) :+ n) :+ limit)
+  }
+
+  def projectionParents(c: PostgresFrozenTransferArchive.UnitRead, ids: Vector[RevisionId]): Query = {
+    import PostgresFrozenTransferArchive.{Revisions, revArgs}
+    val points = ids.map(_ => "(?::uuid,?::integer)").mkString(",")
+    Query(s"""SELECT r.session_id,r.revision,r.epoch
+      FROM (VALUES $points) AS w(session_id,revision)
+      LEFT JOIN LATERAL (SELECT session_id,revision,epoch FROM ONLY ${c.table(Revisions)}
+        WHERE session_id=w.session_id AND revision=w.revision LIMIT 2) r ON true""", ids.flatMap(revArgs))
+  }
+
   def envelope(s: ReadSession, id: RevisionId): Query =
     select(s, id, "CASE WHEN epoch IS NULL THEN snapshot - ARRAY['messages', 'files'] ELSE envelope END")
 

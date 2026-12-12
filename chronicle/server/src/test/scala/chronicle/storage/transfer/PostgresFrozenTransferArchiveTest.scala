@@ -315,7 +315,9 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       assertEquals(snapshot.map(canonicalJson), json.toVector.map(canonicalJson))
       assertEquals(s.records(Kind.Message, Small).map(encode), expected.map(encode))
       assertEquals(s.records(Kind.Message, Wide).map(encode), expected.map(encode))
-      assertEquals(s.page(Kind.Message, Wide).read.page.records.map(encode), expected.take(2).map(encode))
+      val framed = expected.scanLeft(0L)((n, r) => n + encode(r).size).tail
+      assertEquals(s.page(Kind.Message, Wide).read.page.records.map(encode),
+        expected.zip(framed).takeWhile((_, n) => n <= Wide.bytes).map(_._1).take(Wide.records).map(encode))
       val shortened = s.page(Kind.Message, Bounds(2, encode(expected.head).size.toLong))
       assertEquals(shortened.read.page.records.map(encode), Vector(encode(expected.head)))
       val beforeBlock = s.page(Kind.Message, Small, shortened.read.page.next).read.page.next
