@@ -5,7 +5,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import manure.*
 import manure.storage.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval,RetrievalTables}
+import ponygirls.retrieval.postgres.{ManureLegacyCutoverCorpus as Historical,RetrievalTables}
 import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
 
 final class PostgresStoreRetirementSuite extends munit.FunSuite:
@@ -54,7 +54,7 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
         val transfer = new PostgresTransfer(db,config)
         val ledger = db.transaction(c => Jdbc.rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2)))
         for
-          _ <- db.transaction(TransferPostgresFixture.removeAnn)
+          _ <- TransferPostgresFixture.historical(db,None,Historical.backlogStore)
           applied <- ledger
           mark <- transfer.freeze { (origin,_,view,_) =>
             TransferDigest.read(view,_ => ()).map(d => ImportSource(origin,TransferDigest.id(d),TransferRoot.token(),"0" * 64))
@@ -75,7 +75,7 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("the current ledger without the ANN table and a ledger two migrations behind both prevent retirement") {
+  test("the current ledger without the ANN table and an unsupported held-layout ledger both prevent retirement") {
     BackendFixture.configuration.use { (config,_,_) =>
       Main.resources(config).use(_ => IO.unit) *> JdbcDatabase.resource(config.database).use { db =>
         val transfer = new PostgresTransfer(db,config)
@@ -86,9 +86,7 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
           _ <- refused
           _ <- db.transaction { c =>
             Jdbc.exec(c,"ALTER TABLE hidden_ann_entries RENAME TO pony_retrieval_mf_ann_entries")
-            TransferPostgresFixture.removeAnn(c)
-            Jdbc.exec(c,"ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at, DROP COLUMN from_purge")
-            Jdbc.exec(c,"DELETE FROM pony_retrieval_migrations WHERE version=?",PostgresRetrieval.migrationVersions.init.last)
+            Historical.unsupportedHeldStore(c)
           }
           _ <- refused
         yield ()

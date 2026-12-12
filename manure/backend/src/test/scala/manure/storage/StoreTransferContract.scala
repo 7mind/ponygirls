@@ -13,17 +13,21 @@ import io.circe.Json
 import io.circe.syntax.*
 import ponygirls.auth.{AccountSession,AttemptLimiter}
 import ponygirls.retrieval.{EmbeddingManifest,EmbeddingSpace,ManifestSource}
-import ponygirls.retrieval.postgres.{PostgresRetrieval,RetrievalTables}
+import ponygirls.retrieval.postgres.{ManureLegacyCutoverCorpus as Historical,RetrievalTables}
 import ponygirls.runtime.JdbcDatabase
 import ponygirls.storage.Files as PayloadFiles
 
 private[manure] object TransferPostgresFixture:
   type Source = Resource[IO,(Config,String,String)]
-  def sources: Vector[(String,Source)] =
+  type Identities = java.util.concurrent.atomic.AtomicReference[Map[String,Long]]
+  type Tracked = Resource[IO,(Config,String,String,Option[Identities])]
+  def sources: Vector[(String,Source)] = trackedSources.map { (name,r) => name -> r.map((c,t,o,_) => (c,t,o)) }
+  def trackedSources: Vector[(String,Tracked)] =
     if sys.env.contains("PONYGIRLS_OWNED_FIXTURE_ROOT") then Vector("role schema" -> owned)
     else Vector("public" -> BackendFixture.configuration,"role schema" -> BackendFixture.configurationInRoleSchema)
+      .map((name,r) => name -> r.map((c,t,o) => (c,t,o,None)))
 
-  private def owned: Source =
+  private def owned: Tracked =
     for
       section <- Resource.eval(IO.blocking(descriptor))
       temp <- BackendFixture.temporary
@@ -37,10 +41,10 @@ private[manure] object TransferPostgresFixture:
         Config.load(path)
       })
       // No idle fixture session may remain open during the test's root-identity commands.
-      _ <- Resource.make(prepare(config)) { known =>
-        JdbcDatabase.resource(config.database).use(_.transaction(c => cleanup(c,known)))
+      known <- Resource.make(prepare(config).map(new Identities(_))) { known =>
+        JdbcDatabase.resource(config.database).use(_.transaction(c => cleanup(c,known.get)))
       }
-    yield (config,token,other)
+    yield (config,token,other,Some(known))
 
   private def prepare(config: Config): IO[Map[String,Long]] = JdbcDatabase.resource(config.database).use { db =>
     val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
@@ -57,10 +61,19 @@ private[manure] object TransferPostgresFixture:
       }
   }
 
-  def removeAnn(c: Connection): Unit =
-    Jdbc.exec(c,"ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN ann_entry_id")
-    Jdbc.exec(c,"DROP TABLE pony_retrieval_mf_ann_entries")
-    Jdbc.exec(c,"DELETE FROM pony_retrieval_migrations WHERE version=?",PostgresRetrieval.migrationVersions.last)
+  /** Replace the owned Direct donor only. Keep the finalizer's original OIDs for every other relation;
+    * hand it the OIDs of the historical retrieval objects created in this committed transaction. */
+  def historical(db: JdbcDatabase,known: Option[Identities],install: Connection => Unit): IO[Unit] = IO.uncancelable { _ =>
+    db.transaction { c =>
+      val schema=Jdbc.rows(c,"SELECT quote_ident(current_schema())")(_.getString(1)).head
+      val names=RetrievalTables.names.map(n => s"$schema.$n")
+      val old=PostgresTransfer.layout(c).relations.filter((name,_) => names(name))
+      require(old.keySet==names && known.forall(k => old.forall((n,id) => k.get.get(n).contains(id))),"not the owned retrieval donor")
+      install(c)
+      val made=PostgresTransfer.layout(c).relations.filter((name,_) => names(name))
+      names -> made
+    }.flatMap { (names,made) => IO(known.foreach(k => k.set((k.get -- names) ++ made))) }
+  }
 
   private[manure] def cleanup(c: Connection,known: Map[String,Long]): Unit =
     val layout = PostgresTransfer.layout(c)
@@ -187,8 +200,12 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     yield Seed(id,uploading.artifact.id,identity,external.externalPassword.get,session,lexical)
   }
 
-  transferTest("a transfer retired under the preceding retrieval schema resumes with the same content") { source =>
-    (source,target).tupled.use { case ((config,token,_),to) =>
+  for
+    (shape,source) <- TransferPostgresFixture.trackedSources
+    (history,install) <- List[(String,Connection => Unit)]("backlog" -> Historical.backlogStore,"manifest entries" -> Historical.manifestAnnStore,
+      "linked Direct" -> Historical.linkPublications)
+  do test(s"a transfer retired under the $history retrieval schema resumes with the same content [$shape]") {
+    (source,target).tupled.use { case ((config,token,_,known),to) =>
       for
         _ <- seed(config,token)
         current <- JdbcDatabase.resource(config.database).use { db =>
@@ -201,7 +218,7 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
             _ = assertEquals(result,Left(Interrupted))
             content <- seen.get
             _ = assert(content.forall(_.count > 0) && content.nonEmpty)
-            _ <- db.transaction(TransferPostgresFixture.removeAnn)
+            _ <- TransferPostgresFixture.historical(db,known,install)
           yield content
         }
         stopped <- run(config,to,step => IO.raiseWhen(step == TransferStep.Retired)(Interrupted)).attempt

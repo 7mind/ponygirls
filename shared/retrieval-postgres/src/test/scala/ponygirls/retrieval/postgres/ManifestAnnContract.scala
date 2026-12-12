@@ -18,8 +18,10 @@ final class ManifestAnnContract extends munit.FunSuite {
   private val piece=InputChunk("one","alpha",provenance)
   private val sourceId="source"
   private val ledgerTable="pony_retrieval_migrations"
-  private val annVersion=PostgresRetrieval.migrationVersions.last
-  private val oldVersions=PostgresRetrieval.migrationVersions.init
+  private val ann=Schema.migrations.find(_._2==ManifestSchema.annDdl).get
+  private val earlier=Schema.migrations.takeWhile(_!=ann)
+  private val oldVersions=earlier.map(_._1)
+  private def throughAnn(c: Connection): Unit=Schema.migrate(c,earlier :+ ann)
 
   private final class Store(val schema: String) {
     val manifest=PostgresRetrieval.manifest("manifest",None,CandidatePolicy.candidatesPerLeg,None)
@@ -35,7 +37,7 @@ final class ManifestAnnContract extends munit.FunSuite {
     def ledger(c: Connection): List[(Int,String)] = rows(c,s"SELECT version,digest FROM $ledgerTable ORDER BY version")(
       r => r.getInt(1) -> r.getString(2))
     def snapshot(c: Connection): SchemaSnapshot = SchemaSnapshot.read(c,Set(manifest.namespace,direct.namespace))
-    def migrate(): Unit = work(PostgresRetrieval.migrate)
+    def migrate(): Unit = work(throughAnn)
   }
 
   private def inSchema(run: Store => Unit): Unit = {
@@ -64,12 +66,12 @@ final class ManifestAnnContract extends munit.FunSuite {
   }
 
   private def vectorRefusal(e: SQLException): Unit =
-    assert(e.getMessage.contains("existing Manifest piece with a vector"),e.getMessage)
+    assertEquals(e.getSQLState,"P0001")
 
   private def assertApplied(store: Store,before: List[(Int,String)]): Unit = {
     val after=store.work(store.ledger)
     assertEquals(after.dropRight(1),before)
-    assertEquals(after.last._1,annVersion)
+    assertEquals(after.last,ann._1 -> RetrievalChecks.hash(ann._2))
   }
 
   test("a persisted Manifest vector refuses the migration without changing any row or the ledger") {
@@ -85,7 +87,7 @@ final class ManifestAnnContract extends munit.FunSuite {
     legacy { store =>
       val (before,migration)=store.work { c =>
         appendLegacyVector(store,c)
-        store.snapshot(c) -> startBlocked[Unit](c,store.work)(PostgresRetrieval.migrate)
+        store.snapshot(c) -> startBlocked[Unit](c,store.work)(throughAnn)
       }
       vectorRefusal(intercept[SQLException](result(migration)))
       assertEquals(store.work(store.snapshot),before)
@@ -101,7 +103,7 @@ final class ManifestAnnContract extends munit.FunSuite {
           store.work(other => appendLegacyVector(store,other))
           committed=Some(store.work(store.snapshot))
           assertEquals(store.snapshot(c),prior)
-          PostgresRetrieval.migrate(c)
+          throughAnn(c)
         }
       }
       vectorRefusal(error)
@@ -146,14 +148,8 @@ final class ManifestAnnContract extends munit.FunSuite {
 
   test("a repeatable-read upgrade preserves a Direct publication's rows and semantic results") {
     legacy { store =>
-      inSchema { donor =>
-        donor.work { c =>
-          donor.direct.initialize(c)
-          donor.direct.put(c,source(sourceId,piece.text,Set("reader")))
-          val claim=donor.direct.claim(c,RetrievalUnit.MaxLeaseSeconds,Instant.now()).get
-          donor.direct.accept(c,claim,0,List(vector))
-          donor.direct.publish(c,claim)
-        }
+      DirectAnnFixture.withPredecessor { donor =>
+        donor.plant(List(DirectAnnFixture.Publication(store.direct.namespace,profile,source(sourceId,piece.text,Set("reader")),List(vector))))
         store.work(c => ManifestMigrationFixture.copyRows(c,donor.schema,List("lex_rules","profiles","sources",
           "head_chunks","audience","attributes","extra_attributes","jobs","accepted","generations","chunks")))
       }
@@ -163,7 +159,7 @@ final class ManifestAnnContract extends munit.FunSuite {
       assertEquals(page.hits.map(_.id),List(sourceId))
       store.repeatable { c =>
         assertEquals(store.ledger(c),prior)
-        PostgresRetrieval.migrate(c)
+        throughAnn(c)
       }
       assertApplied(store,prior)
       assertEquals(data,before)

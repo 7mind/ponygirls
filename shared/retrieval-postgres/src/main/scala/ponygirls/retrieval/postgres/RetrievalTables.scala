@@ -46,7 +46,13 @@ object RetrievalTables {
   private def kinds(layout: Inventory): Map[String, String] =
     (layout.tables.iterator.map(_ -> Table) ++ layout.views.iterator.map(_ -> View)).toMap
   private val CurrentKinds = kinds(current)
-  private lazy val Supported = List(Schema.migrations, Schema.migrations.init).map { migrations =>
+  // An offline source can be retired under any of these histories. Neither serving it to upgrade it nor
+  // guessing "one behind latest" is safe for a resumed transfer. Include the explicitly converted layout.
+  private lazy val Supported = {
+    val steps = Schema.migrations.takeWhile(_._1 < DirectAnnMigration.step._1) :+ DirectAnnMigration.step
+    val ends = Set(ManifestSchema.backlogDdl, ManifestSchema.annDdl, DirectAnnMigration.step._2)
+    steps.inits.filter(_.lastOption.exists((_, ddl) => ends(ddl)))
+  }.map { migrations =>
     val ledger = migrations.map((version, ddl) => version -> RetrievalChecks.hash(ddl))
     val layout = inventory(migrations)
     ledger -> (layout, kinds(layout))

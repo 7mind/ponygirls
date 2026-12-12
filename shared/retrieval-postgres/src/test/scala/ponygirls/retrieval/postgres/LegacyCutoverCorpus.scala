@@ -79,6 +79,6 @@ private[postgres] object LegacyCutoverCorpus {
     ()
   }
   def snapshot(c: Connection, namespace: String): List[List[String]] = paths.map { suffix =>
-    rows(c,s"SELECT (to_jsonb(t)-$lexFields)::text AS row FROM pony_retrieval_$suffix t WHERE namespace=? ORDER BY row",key(namespace))(_.getString(1))
+    rows(c,s"SELECT (to_jsonb(t)-$lexFields-'${ManifestAnn.EntryId}')::text AS row FROM pony_retrieval_$suffix t WHERE namespace=? ORDER BY row",key(namespace))(_.getString(1))
   }
 }
