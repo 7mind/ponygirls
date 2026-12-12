@@ -97,7 +97,7 @@ private[mongodb] object MongoTransferRegistryImportFixtures {
     loop(None)
   }
   def frames(rows: Vector[Record]): Vector[Bytes] = rows.sortBy(key)(using keyOrder).map(encode)
-  private val commands = Vector("find", "aggregate", "insert", "update", "delete", "commitTransaction")
+  private val commands = Vector("find", "aggregate", "getMore", "insert", "findAndModify", "update", "delete", "commitTransaction", "abortTransaction")
   def measured[A](db: TestDatabase, phase: String, records: Int)(action: IO[A]): IO[A] = for {
     before <- IO.blocking(commands.map(db.ran))
     start <- IO.monotonic
