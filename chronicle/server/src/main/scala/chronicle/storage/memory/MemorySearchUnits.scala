@@ -123,6 +123,13 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
   }
 
+  /** Archive admission and handle selection enclose this read. No policy refresh in observation. */
+  private[memory] def observeHeldRestore[A](id: java.util.UUID)(work: (RetrievalReads,PiecesPreparationJournal.Journal,MemoryHeldPiecesJournal,MemoryHeldRestoreJournal) => A): A = scopedRows { (joint,scope) =>
+    val index=scope.reads(piecesView(joint)); val check=() => { index.layout; () }
+    work(index,new MemoryPiecesPreparation(joint,state.preparation),new MemoryHeldPiecesJournal(joint,state.heldProof,id,check),
+      new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
+  }
+
   private[memory] def readCandidate[A](work: (PublicationPieces,RetrievalReads,
     PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = archive.committed {
     scopedRows { (joint,scope) =>

@@ -15,10 +15,12 @@ private[chronicle] object HeldRestoreJournal {
   final case class Seek(fixed: Option[Int],tag: String,digest: String)
   /** Stored in the exact sealed row: its cursor/attempt, stage, source binding, descriptor and
     * appended commitment are part of this receipt. Only the installed index point is new data. */
-  final case class Receipt(life: Incarnation,head: ManifestHead)
+  final case class Receipt(at: Cursor,token: RestoreToken,binding: HeldPiecesProof.Binding,content: StageProgress,life: Incarnation,head: ManifestHead)
   final case class Row(cursor: Cursor,seal: HeldPiecesProof.Seal,effective: RestoreSpec,phase: Phase,
     description: Option[DescriptionToken],pairs: HeldPiecesProof.Pairs,seek: Option[Seek],
-    stage: Option[RestoreToken],appended: StageProgress,verification: Option[SealProgress],receipt: Option[Receipt])
+    stage: Option[RestoreToken],appended: StageProgress,verification: Option[SealProgress],receipt: Option[Receipt]) {
+    def installed(life: Incarnation,head: ManifestHead): Receipt = Receipt(cursor,stage.get,seal.binding,appended,life,head)
+  }
   trait Journal {
     def current: Option[Row]
     def anchor(life: Incarnation,version: String): Option[StageToken]
