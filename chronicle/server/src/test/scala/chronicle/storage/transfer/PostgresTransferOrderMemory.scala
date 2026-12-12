@@ -15,7 +15,8 @@ private[chronicle] final class PostgresTransferOrderMemory {
   private var lease = new Object
 
   def open(frozen: Frozen, kinds: Set[Kind]): Index = synchronized {
-    if (!witness.contains(frozen)) {
+    demand(witness.forall(_ == frozen), Refusal.SourceChanged)
+    if (witness.isEmpty) {
       rows = kinds.iterator.map(_ -> new Rows).toMap
       witness = Some(frozen)
     } else demand(kinds == rows.keySet, Refusal.SourceLayout)

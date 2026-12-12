@@ -227,12 +227,10 @@ private[chronicle] abstract class PostgresTransferOrderContract extends munit.Fu
       refused(Refusal.SourceLayout)(ix.partition(frozen, Kind.Message, logicalOnly))
       val changed = frozen.copy(request = frozen.request.copy(successor = frozen.request.successor.copy(database = "other")))
       refused(Refusal.SourceChanged)(ix.partition(changed, k, logicalOnly).seek(None, 1))
-      val replacement = open(changed, kinds)
-      refused(Refusal.SourceChanged)(replacement.partition(frozen, k, logicalOnly))
-      val fresh = replacement.partition(changed, k, logicalOnly)
-      assertEquals(fresh.state, State.Absent)
-      assertEquals(replacement.partition(changed, other, logicalOnly).state, State.Absent)
-      refused(Refusal.NotReady)(fresh.seek(None, 1))
+      refused(Refusal.SourceChanged)(open(changed, kinds))
+      val preserved = open(frozen, kinds)
+      assertEquals(preserved.partition(frozen, k, logicalOnly).seek(None, 1), Vector.empty[Entry])
+      assertEquals(preserved.partition(frozen, other, logicalOnly).state, State.Preparing(at(7)))
     }
   }
 }
