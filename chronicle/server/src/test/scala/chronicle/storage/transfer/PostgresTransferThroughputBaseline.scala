@@ -88,11 +88,12 @@ private[transfer] object PostgresTransferThroughputBaseline {
     // 10,000 three-dimensional pieces, one in four with a posting. This sizes ASCII fixture
     // text only. No frame, vector proof or posting from here is supplied to a measured read.
     val bits = VectorBits.Present(historicalWidth,Vector(java.lang.Float.floatToRawIntBits(1f),0,0))
-    val sample = Record.Piece(PieceId(gen,1,seed.id),Value.SemanticJson(ProductWire.encode(Chunk.codecJson,seed)),bits,None)
+    def sample(legacy: Option[LegacySearch]): Record =
+      Record.Piece(PieceId(gen,1,seed.id),Value.SemanticJson(ProductWire.encode(Chunk.codecJson,seed)),bits,legacy)
     val terms = SearchWords.of(SearchWords.document(seed)).groupMapReduce(identity)(_ => 1L)(_+_).iterator.map(CountedWord.apply).toVector
     val posting = PostingEvidence.fromWords("a",target.session,IndexSubject.Publication(gen),seed.id.toString,terms)
-    val posted = sample.copy(legacySearch=Some(LegacySearch(Some(1),bits,posting)))
-    val extra = 19490000 / 10000 - (3*encode(sample).size + encode(posted).size)/4
+    val posted = sample(Some(LegacySearch(Some(1),bits,posting)))
+    val extra = 19490000 / 10000 - (3*encode(sample(None)).size + encode(posted).size)/4
     val sentence = " checked synthetic publication evidence under frozen history."
     val template = seed.copy(summary=seed.summary+(sentence*(extra/sentence.length+1)).take(extra))
     val text = f.db.transaction(c => StoredVector.ofProfile(c,f.config.profile)) match {
