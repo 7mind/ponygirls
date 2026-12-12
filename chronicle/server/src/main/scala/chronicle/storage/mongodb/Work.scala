@@ -83,6 +83,10 @@ private[mongodb] object Work {
     val filters = Vector(Filters.eq(Stage, IndexingStage.Embedding.toString), Filters.eq(Kind, Own)) ++ scope ++ after.map(Filters.gt(Id, _))
     Query(Filters.and(filters*)).sorted(StoredKeys.ascending).hinted(EmbeddingOwn.keys).limited(limit)
   }
+  /** One equality arm of a transfer seek, ordered solely by coordinates within the fixed stage. */
+  def transferRange(stage: IndexingStage, reference: Boolean, after: Option[String]): Bson =
+    Filters.and((Vector(Filters.eq(Stage, stage.toString), Filters.eq(Kind, if (reference) Referenced else Own)) ++ after.map(Filters.gt(Id, _)))*)
+
   def inbound(at: Coordinates, limit: Int): Query =
     Query(Filters.eq(Named, at.key)).sorted(StoredKeys.ascending).hinted(NamedKey.keys).limited(limit)
   private def internal(detail: String): Nothing = throw DomainError("internal", detail)
@@ -98,7 +102,7 @@ private[mongodb] object Work {
       Named -> Doc.optional(named)(at => Doc.text(at.key)))
   }
   /** The coordinates that `key` names, the key of a document as the field `field` holds it. */
-  private def coordinates(field: String, key: String): Coordinates = {
+  def coordinates(field: String, key: String): Coordinates = {
     val parts = StoredKeys.parts(collection, field, key, 5)
     Coordinates(StoredKeys.id(collection, field, parts(0)), StoredKeys.id(collection, field, parts(1)), StoredKeys.stage(collection, field, parts(2)), StoredKeys.int(collection, field, parts(3)),
       StoredKeys.int(collection, field, parts(4)))
