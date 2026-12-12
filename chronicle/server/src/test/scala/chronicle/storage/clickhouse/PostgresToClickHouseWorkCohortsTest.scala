@@ -143,9 +143,8 @@ final class PostgresToClickHouseWorkCohortsTest extends munit.FunSuite {
           assertEquals(replay.result, renewed)
           assertEquals(immutableReceipt, receiptBefore)
           assertEquals(cohortProducts, rowsBefore)
-          val afterFence = head
-          assertEquals(afterFence, before + 1L)
-          val changes = f.db.rows(s"SELECT kind, key FROM control WHERE seq = $afterFence AND kind != 'commit'")
+          // The ordinary mutation path's mutex buffers its fence row on a receipt hit: that is the only movement.
+          val changes = f.db.rows(s"SELECT kind, key FROM control WHERE seq > $before AND kind != 'commit'")
             .map(r => r.text("kind") -> r.text("key")).toVector
           assertEquals(changes, Vector(AccountFenceRow.row.kind -> AccountFenceRow.row.key))
           assertEquals(product.reading(CohortRows.latest(_, "a")).map(_.request), Some(newer))

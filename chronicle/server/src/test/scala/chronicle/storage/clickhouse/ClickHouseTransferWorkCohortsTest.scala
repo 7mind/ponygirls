@@ -141,7 +141,7 @@ final class ClickHouseTransferWorkCohortsTest extends ClickHouseTransferFixture 
     assertNotEquals(replaced.run, first.run)
     val source = new FrozenMemory(targetId(f), authority)
     val seam = new ClickHouseTransferWorkCohorts(deployment, Engines.config(f.db, Engines.Units), batches)
-    def reinstall(record: Record.CohortMember): Unit = {
+    def reinstall(record: Record): Unit = {
       val restored = seam.restore(record.kind, seam.stage(record).document)
       store.writing { v =>
         CohortRows.memberRows(CohortRows.member(v, ref).get).foreach(r => v.delete(r.kind, r.key))
@@ -160,7 +160,8 @@ final class ClickHouseTransferWorkCohortsTest extends ClickHouseTransferFixture 
     check()
     val b = store.ingest("a", Fixtures.snapshot())
     val jobB = store.reading(v => JobRows.value(JobRows.kind, v.get(JobRows.kind.name, JobRows.kind.key(b.jobId)).get.body))
-    val substituted = portable.copy(run = Run(jobB.id, jobB.run))
+    val substituted = Record.CohortMember(portable.owner, portable.request, portable.session, portable.revision, Run(jobB.id, jobB.run),
+      portable.targetEpoch, portable.previous, portable.completed, portable.retirement)
     def bindingRefused(work: => Any): Unit = {
       val error = refused(Refusal.MissingLink, Some(Logical.CohortMember))(work)
       assertEquals(error.range, Some(rangeOf(key(substituted))))
@@ -168,7 +169,7 @@ final class ClickHouseTransferWorkCohortsTest extends ClickHouseTransferFixture 
 
     // Exercise the sole Work part's frozen pass: this branch does not register Job or its archive parents.
     val requestRow = store.reading(v => ClickHouseTransferWorkCohortsProducts.project(CohortRows.request(v, "a", id).get))
-    val job = Record.Job(jobB.id, RevisionId(b.sessionId, b.revision), jobB.profile, jobB.run, jobB.state, jobB.attempts,
+    val job = Record.Job(jobB.id, RevisionId(b.sessionId, b.revision), jobB.profile, jobB.run, JobState.Queued, jobB.attempts,
       jobB.fence, jobB.until.map(Instant.ofEpochMilli), jobB.error, jobB.failureStage, jobB.completed, jobB.total,
       jobB.retryEpoch, jobB.consecutive, None, jobB.indexingEpoch, jobB.waitingSince.map(Instant.ofEpochMilli), jobB.bulk)
     val sources = Vector(a, b).map { ingest => store.reading { view =>

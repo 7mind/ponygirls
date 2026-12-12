@@ -818,11 +818,10 @@ complete census charges the whole suffix, including surrounding granules and ear
 `LIMIT` does not bound that work: physical reads throw above the statement guards of 65,536 rows, 32 MiB read
 and 96 MiB of query memory. These guards are not production-size claims.
 
-At start load 38.89, the owned default-entrance run copied the 160 cohort records in 22.647 s, validated and
-installed in 255.045 s, and independently read back in 16.162 s (7.07 / 0.63 / 9.90 cohort records/s with the
-other kinds' protocol work included). The active-part samples were 134,090 bytes after copy and 320,346 bytes
-with scratch and products coexisting, including the control log. A coexistence probe counted 3,968 control
-versions in six active marks. Retain space for both until post-Complete collection. This is not a production rehearsal.
+At a start load of 33.9 (falling to about 32), the owned default-entrance run copied the 160 cohort records in 17.854 s,
+validated and installed them in 229.455 s, and independently read them back in 10.905 s (8.96 / 0.70 / 14.67 cohort
+records/s, with the other kinds' protocol work included). The active parts measured 134,570 bytes after copy and
+320,162 bytes with scratch and products coexisting, including the control log. Retain space for both until post-Complete collection. This is not a production rehearsal.
 On limit refusal keep PostgreSQL; do not trim the manifest or split a prepared copy. If products contradict the
 seal after reservation, disable and discard the successor. A hardening review is owed before any production transfer.
 
