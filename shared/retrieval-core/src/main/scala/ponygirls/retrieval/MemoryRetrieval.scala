@@ -620,7 +620,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
         import RetrievalMode.*
         val mode=request.mode
         val limit=RankRequest.rankingLimit(mode,candidatesPerLeg)
-        request.check(limit)
+        request.checkWithRestriction(limit)
         val inScope=scopedBy(request.scope)
         val embedding=Option.when(mode!=Lexical) {
           val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
@@ -631,7 +631,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
         var manifestExpected=0L
         val pieces=rows.sources.iterator.flatMap { (id,source) =>
           time.check()
-          if(!inScope(id,source)) Iterator.empty
+          if(request.restriction.exists(!_.values(id)) || !inScope(id,source)) Iterator.empty
           else {
             val key=request.sourceOrder.key(id)
             if(mode==Lexical) {

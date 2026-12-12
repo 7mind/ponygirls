@@ -607,6 +607,11 @@ These T3 reads do not change `search`, and require no migration. By default each
 
 Exact Manifest vector rank materializes the admitted installations once (current scope, consent, and profile/space compatibility). It joins their exact namespace and install keys to the flat ranges, then reads bounded origin slots by namespace and part. It ranks the translated logical ordinal of the current install, not the origin slot. The vector cut carries its references forward without reopening heads through the general chunk view; word evaluation and explicit exclusions read shortlisted payload by exact physical key. Completed still compares the number of resolved logical rows against the sum of the compatible installations' declared counts, so a missing piece anywhere in the admitted universe is not an empty or short answer. Join choice is left to PostgreSQL: a selective scope can seek ranges and slots without scanning the origin table. Ordinary `search`, lexical-only rank, and maintenance use their existing paths.
 
+An internal `RankRequest.restriction` intersects the admitted sources, including any explicit `among`,
+for the whole rank. The ID batches bind one relation on the caller's connection; each count, scan and
+Hybrid word probe sees the same restriction before cutting candidates. Present-empty selects no sources.
+Unlike `among`, the internal IDs have no 1,000-ID bound and do not request an exact scan.
+
 **Opt-in Manifest completion.** `PostgresRetrieval.manifest(..., ManifestRankScan.Approximate)` selects the
 multi-statement path only for semantic/Hybrid `Completed` rank without explicit `among`. It requires the caller's
 existing REPEATABLE READ or SERIALIZABLE transaction (including any earlier writes); READ COMMITTED refuses
@@ -636,6 +641,13 @@ leaves earlier caller writes intact. Failure to restore abandons the caller tran
 `unavailable/incomplete` unless the caller's deadline has elapsed. Completion guarantees exactly
 `min(legSize, admitted logical pieces)` **before** exclusions, fusion, grouping and paging, not ANN recall.
 Neither exclusions nor words refill the vector leg.
+
+To measure this intersection, run `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestRankRestrictionMeasurement`
+on a fresh local `chronicle` test database with the Chronicle ownership marker (`CHRONICLE_TEST_JDBC` and
+`PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT`).
+The runner pairs both handles on one synthetic corpus. The one-head sample includes a 20,001-slot install;
+`small` instead selects one singleton. `plans=true` records the actual bound cursor plans in the server log
+with `auto_explain`; `plans=false` reports elapsed times without that instrumentation.
 
 ### Operating the Manifest vector index
 

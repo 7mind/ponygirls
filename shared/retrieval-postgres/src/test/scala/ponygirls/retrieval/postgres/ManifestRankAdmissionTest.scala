@@ -90,6 +90,9 @@ class ManifestRankAdmissionTest extends munit.FunSuite {
       val nextWhole=b.copy(ordinal=0,chunkId="word-only",distance=Some(1d),score=0d,placeInSource=2)
       assertEquals(rank(amongst(broad,whole,optedOut,hidden)),result(List(b,nextWhole),1,3,2))
       assertEquals(rank(amongst(broad)),result(Nil,0,3,0))
+      def restricted(ids: String*)=broad.copy(restriction=Some(RankRestriction.of(ids)))
+      assertEquals(rank(restricted(carried,optedOut,hidden)),result(List(a,a2),1,3,3))
+      assertEquals(rank(restricted(whole,optedOut,hidden)),result(List(b,nextWhole),1,3,2))
       val sources=broad.copy(window=SemanticWindow.Sources,scan=RankRequest.SemanticScan.BestEffort)
       assertEquals(rank(sources),result(List(a,b),2,3,2))
 

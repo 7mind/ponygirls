@@ -85,7 +85,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     val read = new RankRead(view, request.deadline, index.rankReadLimits)
     read.bounded {
       val limit = RankRequest.rankingLimit(request.mode, index.candidatesPerLeg)
-      request.check(limit)
+      request.checkWithRestriction(limit)
       val lexical = request.mode == RetrievalMode.Lexical
       val checked = Scope.checked(request.scope)
       val wanted = Option.unless(lexical) {
@@ -95,7 +95,10 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       val plan = request.plan.filter(_ => request.mode != RetrievalMode.Semantic)
       val exclusions = request.excluded.filter(_.plan.effective).distinctBy(_.plan.predicate)
       checkSelectionRule(read.select[Boolean], statements.scopedRuleBinding(ScopeSql(checked, statements.prefix)))
-      val scope = selectionIds(checked, request.scope.among, read)
+      val scope = request.restriction match {
+        case None => selectionIds(checked, request.scope.among, read)
+        case Some(ids) => restrictedSelectionIds(checked, request.scope.among, ids, read)
+      }
       val sql = new RankSql(index, scope, lexical, request.sourceOrder)
       val refs = List.newBuilder[RankedRef]
       var resume = 0L
@@ -202,6 +205,23 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 
   private def selectionIds(checked: Scope, among: Option[SourceIds], read: RankRead): Scope =
     withIds(checked, among, statement => read.selectWithin(statement)(_.text("generation")), admitted = true)
+
+  private def restrictedSelectionIds(scope: Scope, among: Option[SourceIds], restriction: RankRestriction, read: RankRead): Scope = {
+    val ids = among.fold(restriction.values)(explicit => explicit.values.intersect(restriction.values))
+    val batchLimit = (view.maxAnswerBytes / RetrievalStatements.HeadNameAnswerRowBytes).min(Int.MaxValue.toLong).toInt
+    if (ids.nonEmpty && batchLimit == 0) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+    val encoded = ids.iterator.map { id => read.check(); Names.base64(id) }
+    var packedBytes = -1L // no separator after the last generation
+    val admitted = resolveHeads(scope, encoded, statement => {
+      val found = read.selectWithin(statement)(_.text("generation"))
+      packedBytes += found.iterator.map(_.length.toLong + 1L).sum
+      ScopeParameters.checkBytes(packedBytes, RequestLimits.server.lineBytes.toLong)
+      found
+    }, targeted = false, batchLimit = batchLimit)
+    // These are current heads admitted by the full scope in this view. The global cuts still check the
+    // selected corpus's consent and compatibility, but no longer need current attribute pages for scope.
+    scope.copy(filters = AttributeFilter.compile(Vector.empty), among = Some(IdScope.PackedAdmittedGenerations(admitted)))
+  }
 
   protected val statements: RetrievalStatements = index.statements
   protected val controls: Boolean = index.controlsIndexing
@@ -551,38 +571,44 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   private def withIds(scope: Scope, among: Option[SourceIds], readNames: SnapshotQuery => Vector[String], admitted: Boolean): Scope = {
     val restricted = among.map { ids =>
       val encoded = ids.values.toVector.map(Names.base64).sorted
-      def weight(id: String): Long = id.length + RetrievalViews.IdArrayItemBytes
-      val most = RequestLimits.server.valueBytes - RetrievalViews.IdArrayBoundaryBytes
-      if (!admitted && encoded.iterator.map(weight).sum <= most) IdScope.Keys(encoded)
+      if (!admitted && encoded.iterator.map(idArrayWeight).sum <= idArrayBytes) IdScope.Keys(encoded)
       else {
-        val found = Vector.newBuilder[String]
-        def resolve(batch: Vector[String]): Unit = ScopeParameters.bounded {
-          try { found ++= readNames(statements.headNames(scope, batch, targeted = !admitted)); () }
-          catch {
-            case error: IllegalArgumentException if batch.size > 1 && ScopeParameters.exceedsRequestBound(error) =>
-              val (first, rest) = batch.splitAt(batch.size / 2)
-              resolve(first)
-              resolve(rest)
-          }
-        }
-        var batch = Vector.empty[String]
-        var bytes = 0L
-        encoded.foreach { id =>
-          val cost = weight(id)
-          if (batch.size == SnapshotTable.MaxPrefixes || bytes + cost > most) {
-            resolve(batch)
-            batch = Vector.empty
-            bytes = 0L
-          }
-          batch :+= id
-          bytes += cost
-        }
-        if (batch.nonEmpty) resolve(batch)
-        val selected = found.result().sorted
+        val selected = resolveHeads(scope, encoded.iterator, readNames, targeted = !admitted, batchLimit = SnapshotTable.MaxPrefixes)
         if (admitted) IdScope.AdmittedGenerations(selected) else IdScope.Generations(selected)
       }
     }
     scope.copy(among = restricted)
+  }
+
+  private def idArrayWeight(id: String): Long = id.length + RetrievalViews.IdArrayItemBytes
+  private def idArrayBytes: Long = RequestLimits.server.valueBytes - RetrievalViews.IdArrayBoundaryBytes
+
+  private def resolveHeads(scope: Scope, encoded: Iterator[String], readNames: SnapshotQuery => Vector[String], targeted: Boolean,
+    batchLimit: Int): Vector[String] = {
+    val found = Vector.newBuilder[String]
+    def resolve(batch: Vector[String]): Unit = ScopeParameters.bounded {
+      try { found ++= readNames(statements.headNames(scope, batch, targeted)); () }
+      catch {
+        case error: IllegalArgumentException if batch.size > 1 && ScopeParameters.exceedsRequestBound(error) =>
+          val (first, rest) = batch.splitAt(batch.size / 2)
+          resolve(first)
+          resolve(rest)
+      }
+    }
+    var batch = Vector.empty[String]
+    var bytes = 0L
+    encoded.foreach { id =>
+      val cost = idArrayWeight(id)
+      if (batch.size == batchLimit || bytes + cost > idArrayBytes) {
+        resolve(batch)
+        batch = Vector.empty
+        bytes = 0L
+      }
+      batch :+= id
+      bytes += cost
+    }
+    if (batch.nonEmpty) resolve(batch)
+    found.result().sorted
   }
 
   private def headNames(statement: SnapshotQuery): Vector[String] = view.select(statement)(_.text("generation"))

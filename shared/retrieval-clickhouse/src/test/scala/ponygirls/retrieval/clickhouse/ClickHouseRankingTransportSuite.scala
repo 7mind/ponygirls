@@ -290,4 +290,104 @@ final class ClickHouseRankingTransportSuite extends ServerSuite with SentStateme
       }
     } yield () })
   }
+
+  store.test("a redundant restriction batches its lookup answers without changing the exact page") { db =>
+    val index = new ClickHouseRetrieval("lookup-answer-envelope", None, 2, None)
+    val ids = Vector.tabulate(512)(n => new UUID(0L, n.toLong).toString)
+    val sources = ids.map { id =>
+      val pieces = if (id == ids.head) List(InputChunk("other", "alpha", provenance))
+        else if (id == ids.last) List(InputChunk("chosen", "alpha alpha", provenance)) else Nil
+      source(id, "alpha", Set("reader")).copy(chunks = pieces)
+    }
+    val rank = lexical.copy(scope = lexical.scope.copy(among = Some(SourceIds.of(ids.toSet))), page = RankPage.Page(0, 1))
+    val expected = Ranked(List(RankedRef(ids.last, sources.last.version, None, 0, "chosen", true, 2L, None, 2.0, 1)),
+      2L, CountScope.ExactMatches, None, None)
+    val config = ponygirls.clickhouse.Engines.config(db, ponygirls.clickhouse.Engines.Units).copy(maxAnswerBytes = 16L * 1024L)
+    run(ponygirls.clickhouse.ClickHouseEngine.resource(config).use { engine =>
+      val store = index.units(engine)
+      for {
+        _ <- engine.createTables(index.tables)
+        _ <- store.unit(_.putAll(sources))
+        _ <- store.read { u =>
+          assertEquals(u.rank(rank, None), expected)
+          assertEquals(u.rank(rank.copy(restriction = Some(RankRestriction.of(ids))), None), expected)
+        }
+      } yield ()
+    })
+  }
+
+  store.test("restricted Manifest rank reads installed metadata, including a description changed in its own unit") { db =>
+    val index = new ClickHouseRetrieval("restricted-manifest", None, 2, None, RetrievalLayout.Manifest)
+    val writer = ManifestAuthority("test", None)
+    val authority = Some(writer)
+    val description = ManifestDescription(Vector.empty, Set("reader"), eligible = true, archived = false, None)
+    val pair = ProjectionAttribute(field, AttributeValue("wanted"))
+    val piece = InputChunk("installed", "alpha", provenance)
+    val progress = StageProgress.append(StageProgress.Empty, piece, None)
+    def install(u: RetrievalUnit, id: String): Unit = {
+      val life = u.createIncarnation(id, Incarnation.Initial)(true)
+      val d = u.beginDescription(DescriptionSpec(id, life, DescriptionTarget.Install("v", None, Set.empty), "prepare", description, 1))
+      u.appendDescription(d, 0, Vector(pair))
+      val token = u.beginStage(StageSpec(id, life, "v", None, writer, LexicalRule.id, ManifestMode.WordsOnly, 1, d,
+        Set.empty, None, None, progress.digest, None))(authority)
+      u.stagePart(token, StagePart.Chunks(0, Vector(piece), Vector(None)))(authority)
+      assert(u.sealStage(token, progress, 0)(authority).sealedVersion)
+      u.installStage(token)(authority)
+    }
+    val rank = lexical.copy(scope = lexical.scope.copy(filters = Vector(AttributeFilter.Equal(pair.key, pair.value))),
+      restriction = Some(RankRestriction.of(List("inside"))))
+    val expected = Ranked(List(RankedRef("inside", "v", None, 0, "installed", true, 1L, None, 1.0, 1)), 1L, CountScope.ExactMatches, None, None)
+    run(recorded(db, index).use { (store, _) => for {
+      _ <- store.unit(install(_, "inside"))
+      _ <- store.unit(install(_, "outside"))
+      _ <- store.read(u => assertEquals(u.rank(rank, None), expected))
+      _ <- store.unit { u =>
+        assertEquals(u.rank(rank, None), expected)
+        u.describeManifest("inside", u.manifestHead("inside").get, description.copy(audience = Set("another")))
+        assertEquals(u.rank(rank, None), expected.copy(refs = Nil, total = 0L))
+      }
+    } yield () })
+  }
+
+  store.test("restricted lookup batches feed one veto and evidence continuation, or refuse a later oversized request whole") { db =>
+    val index = new ClickHouseRetrieval("restricted-envelope", Some(profile), 3, None, RankReadLimits.production.copy(answerBytes = 1024))
+    val pieceId = "p" * 440
+    val head = source("inside", "alpha", Set("reader")).copy(chunks = List.tabulate(3)(i =>
+      InputChunk(pieceId + i, if (i == 0) "tunnel" else "alpha", provenance)))
+    val wide = Vector.tabulate(16)(i => LexicalRule.compileTerm(Vector("q" * 50000 + i)))
+    val offered = Vector.tabulate(96)(i => "missing" + ("x" * 100) + i) :+ head.id
+    val rank = lexical.copy(mode = RetrievalMode.Semantic, scope = wideScope(775000), page = RankPage.WholeWindow,
+      excluded = wide :+ LexicalRule.compileTerm(Vector("tunnel")), restriction = Some(RankRestriction.of(offered)))
+    def lookup(r: WireRequest): Boolean = statement(r).contains(" AS generation FROM ")
+    def has(r: WireRequest, name: String): Boolean = r.query.exists(_._1.startsWith(name))
+    run(recorded(db, index).use { (store, wire) => for {
+      _ <- store.unit(_.put(head))
+      claim <- store.unit(_.claim(60, Instant.now()).get)
+      _ <- store.unit(_.accept(claim, 0, List.fill(head.chunks.size)(vector)))
+      pin <- store.unit(_.publish(claim))
+      accepted <- requests(wire)(store.unit { u =>
+        u.describe(head.id, head.version, head.attributes, head.audience + "extra", head.eligible, head.archived, head.expiresAt)
+        val expected = List(1, 2).map(i => RankedRef(head.id, head.version, Some(pin), i, pieceId + i, false, 0L, Some(0.0), 1.0, i))
+        assertEquals(u.rank(rank, Some(vector)), Ranked(expected, 1L, CountScope.CandidateWindow, Some(3L), Some(3L)))
+      })
+      refused <- requests(wire)(store.unit { u =>
+        u.describe(head.id, head.version, head.attributes, head.audience + "attempted", head.eligible, head.archived, head.expiresAt)
+        val wideTerm = LexicalRule.compileTerm(Vector("q" * 589000))
+        u.rank(rank.copy(excluded = Vector(wideTerm)), Some(vector))
+      }.attempt.map {
+        case Left(error: RetrievalError) => capacity(error)
+        case Left(error) => throw error
+        case Right(answer) => fail(s"rank answered despite the request bound: $answer")
+      })
+    } yield {
+      val lookups = accepted.filter(lookup)
+      assert(lookups.size >= 2)
+      assert(lookups.exists(r => targetBytes(r) >= 1_030_000L && r.contentType.exists(_.startsWith("multipart/"))))
+      assert(accepted.exists(r => has(r, "param_frame") && !has(r, "param_rank_veto_") && has(r, "param_rank_word_")))
+      assertEquals(accepted.count(has(_, "param_rank_veto_")), 2)
+      assert(refused.exists(lookup))
+      assert(!refused.exists(r => has(r, "param_frame") || named(r) == "block"))
+      assert((accepted ++ refused).forall(r => targetBytes(r) <= RequestLimits.server.lineBytes))
+    } })
+  }
 }
