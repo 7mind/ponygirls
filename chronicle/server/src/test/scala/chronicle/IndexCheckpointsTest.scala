@@ -350,4 +350,4 @@ final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(Postgr
     assert(!verified(claim.copy(profile="no such profile"),decision,input),"a claim of a profile that is not registered")
   }}
 }
-final class ClickHouseIndexCheckpointsTest extends IndexCheckpointsContract(chronicle.storage.clickhouse.ClickHouseAdapter)
+final class ClickHouseIndexCheckpointsTest extends IndexCheckpointsContract(chronicle.storage.clickhouse.ClickHouseCheckpointAdapter)

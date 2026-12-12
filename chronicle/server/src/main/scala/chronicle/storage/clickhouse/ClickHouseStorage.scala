@@ -266,14 +266,10 @@ private[clickhouse] trait StorageUnits {
   * ([[PublicationPorts]]: `publishProblems`, `publicationParent`, `retire`), of [[SessionReads]] the description of a
   * session, its messages, its chunks, its passages and their spans, where a message stands, Find within a session,
   * the context of a message and the status page, the upkeep of what publications leave ([[maintenance]]), and the
-  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). What
-  * a job reads of its source's publication and a window's decision ([[CheckpointPorts]], slice A3-3) are built for
-  * the state in which one embedding space of a claim's annotation identity is registered: where a second one is,
-  * `windowDecision` raises [[NotBuilt]] (slice A3-4). A start registers the profile that it declares, and a start
-  * under another embedding space retargets nobody here yet, so after such a start a job of that annotation identity
-  * that reaches an annotation window ends at the read of its first window's decision, until that slice; a job
-  * without windows (an empty source) reads no decision and does not meet the refusal. Beside it one member of
-  * those ports raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3). The account
+  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). Registration
+  * and window decisions use persisted profiles without retargeting any owner. A start under another embedding space
+  * still does not retarget; predecessor reuse and ended embedding-part retirement are not built. Beside them one
+  * member raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3). The account
   * units and run authority share the archive snapshot and writes with the shared account store. No configuration
   * selects it.
   *
@@ -612,6 +608,22 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def security(): Long = reading(Epochs.security)
   def indexing(): Long = reading(Epochs.indexing)
 
+  /** Register immutable declarations, without projecting accounts, moving targets, repairing jobs or changing the
+    * executable catalogue. Only an already prepared store can register; width provisioning is repeatable DDL. */
+  private[clickhouse] def registerProfiles(profiles: List[IndexProfile]): Unit = {
+    import ChronicleKinds.*
+    def prepared(view: ReadView): Unit = checkLayout(view.get(Layout.name, LayoutKey).getOrElse(
+      throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
+    val keys = ChronicleRegistry.keys(profiles)
+    reading(prepared)
+    run(engine.createTables(profiles.map(_.embedding.dimensions).distinct.map(ChronicleTables.vectors)))
+    writing { view =>
+      prepared(view)
+      val held = keys.grouped(ReadLimits.MaxKeys).flatMap(batch => batch.zip(Reads.all(view, batch).rows)).collect { case (key, Some(row)) => key -> row }.toMap
+      ChronicleRegistry.install(view, profiles, held)
+    }
+  }
+
   // ArchiveLifecycle.
   /** The tables, by repeatable statements that leave an existing table as it is (several statements, not atomic: what
     * a failed call created stays and the next call uses it); then the first phase, one unit ([[prepare]], [[project]]). This
@@ -675,7 +687,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private def prepare(view: WriteView, catalog: IndexProfileCatalog): Prepared = {
     import ChronicleKinds.*
     val profiles = catalog.profiles
-    val registry = (profiles.map(profile => Space.name -> SpaceRow.kind.key(profile.embedding.id)) ++ profiles.map(profile => Profile.name -> ProfileRow.kind.key(profile.profile))).distinct
+    val registry = ChronicleRegistry.keys(profiles)
     val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey)
     val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, 1))
     val asked = own ++ registry.take(ReadLimits.MaxKeys - own.size)
@@ -698,17 +710,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val filled = QueueStart.start(view, found.ranges(3).nonEmpty, limits.rowBytes)
 
     // 3. The registry of profiles.
-    profiles.foreach { (profile: IndexProfile) =>
-      Check(Keys.fits(profile.profile) && Keys.fits(profile.embedding.id), "config", "the name of an index profile or of an embedding space is too long for a key of this store")
-      stored.get(Space.name -> SpaceRow.kind.key(profile.embedding.id)) match {
-        case None => view.put(SpaceRow.row(profile))
-        case Some(row) => if (!SpaceRow.same(row, profile)) throw DomainError("config", "immutable embedding space descriptor mismatch")
-      }
-      stored.get(Profile.name -> ProfileRow.kind.key(profile.profile)) match {
-        case None => view.put(ProfileRow.row(profile))
-        case Some(row) => if (!ProfileRow.same(row, profile)) throw DomainError("config", "immutable index profile descriptor mismatch")
-      }
-    }
+    ChronicleRegistry.install(view, profiles, stored)
 
     Prepared(found.ranges(0), found.ranges(1), found.ranges(2), security, filled)
   }

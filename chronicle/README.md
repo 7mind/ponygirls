@@ -1756,6 +1756,23 @@ advancing leases, 94 s reading queue snapshots and 119 s planting job states. Th
 0.7 s for the 892 jobs, leaving about 744 s outside those measured operations. With the declared bound and
 unchanged leases, T10 passed in 1,093 s (launch load 81; sampled range 69–156).
 
+**Second-space decision reads (H7a).** A registration uses one block (or none on equivalent JSON replay), without
+moving any target or changing the running process's executable profiles. Provisioning a new vector width is repeatable
+DDL, separate from the logical registration. The scaled registry draft fit at four versions including the header,
+8,027 measured bytes and 3,821 escaped JSON bytes for its largest line (apart from the slot digits); one short at any
+of the three ceilings refused the whole draft. The production engine admits up to 1,048,448 versions and 268,402,943
+measured bytes per block, plus its separate escaped row-JSON ceiling and 60-second unit bound, not a guaranteed number
+of profiles or a return-time promise. Vectors are per piece only, not distinct-text stored form.
+
+An existing handle reads the committed registry in its next snapshot. For two compatible spaces, exact work wins,
+then the current other-space publication, then compatible hash work on nonexpected windows only. A candidate scan
+pages the hash postings and either selects over the whole scan or refuses. In the native fixture, the winning
+root-referred decision was on the second page of 257 postings (877 ms including the reference commit); this is a
+measured case, not a row-count guarantee. The second-page registry discriminator used five statements and no
+block to exclude Annotation/1, which the same lookup took under the one-space rule. An expected miss never borrows
+a decision from replaced work. Retargeting at start, predecessors and ended embedding-part retirement remain
+unbuilt, and the store remains unselectable. The older inventory below predates these decision reads.
+
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
 `NotBuilt` (A5), and the one contract case that reaches them in a contract with a leg here, `ClaimRuleContract`'s,

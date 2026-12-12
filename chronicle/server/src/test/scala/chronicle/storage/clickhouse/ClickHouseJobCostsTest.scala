@@ -124,7 +124,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     cost("windowDecision, a window no run has decided", reads)(assertEquals(storage.windowDecision(claim, window, false), WindowDecision.Undecided))
     cost("reserveAnnotation", unit, blocks = 1, rows = 1)(assertEquals(storage.reserveAnnotation(claim, window), AnnotationReservation.Reserved(1)))
     cost("checkpoint, a window's decision accepted", staged ++ recording, blocks = 1, rows = 2)(storage.checkpoint(claim, window, decision))
-    cost("windowWork, an embedding part no run has accepted", reads)(assertEquals(storage.windowWork(claim, part), None))
+    cost("windowWork, an embedding part no run has accepted", reads)(assertEquals(storage.windowWork(claim, part.copy(contentHash = None)), None))
     cost("authorizeModelDispatch, before the embedding call", reads)(storage.authorizeModelDispatch(claim))
     cost("checkpoint, an embedding part of 16 pieces of 1,024 dimensions accepted", staged ++ recording, blocks = 1, rows = 2)(storage.checkpoint(claim, part, vectors))
     cost("progress", unit, blocks = 1, rows = 4)(assert(storage.progress(claim, 1, 3)))
@@ -197,6 +197,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     val request = Fixtures.snapshot(); storage.ingest("a", request)
     val first = owned(storage).get
     storage.checkpoint(first, annotation(first, 0), decision)
+    storage.checkpoint(first, annotation(first, 6).copy(part = 1), decision)
     view.advance(301.seconds)
     storage.ingest("a", again(request, 1))
     val claim = owned(storage).get
@@ -224,9 +225,19 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     // A profile of the claim's annotation identity on another embedding space, registered beyond the first page.
     val second = IndexProfileCatalog.current(config.copy(embedding = config.embedding.copy(revision = "another-space"))).preferred
     val beyond = storage.reading(unit => unit.range(Registry.page).last.key)
-    storage.writing(_.put(ProfileRow.row(second.copy(profile = "zz-a-second-space-beyond-the-first-page"))))
+    val legacy = annotation(claim, 6)
+    assertEquals(storage.windowDecision(claim, legacy.copy(window = 9), true), WindowDecision.Reused(decision))
+    storage.writing { unit =>
+      unit.put(SpaceRow.row(second))
+      unit.put(ProfileRow.row(second.copy(profile = "zz-a-second-space-beyond-the-first-page")))
+    }
     assert(ProfileRow.kind.key("zz-a-second-space-beyond-the-first-page") > beyond && ProfileRow.kind.key(own.profile) < beyond, "the claim's profile is of the first page, the second space's of the second")
-    cost("windowDecision, refused by a second space of the registry's second page", reads ++ page)(intercept[NotBuilt](storage.windowDecision(claim, annotation(claim, 5), true)))
+    // A one-space lookup just took this hash's Annotation/1; only the second-space rule excludes it.
+    val before = slots(fixture)
+    cost("windowDecision, second-page registration excludes Annotation/1", reads ++ page ++ List("several reads", "several reads")) {
+      assertEquals(storage.windowDecision(claim, legacy, true), WindowDecision.Undecided)
+    }
+    assertEquals(slots(fixture), before)
   }}
 
   test("how long the units of a claimed job take, one after another and from several workers at once: the medians of a renewal, a progress report, a reservation, an accepted annotation, an accepted embedding part and a claim that takes a job, and how many renewals a second one queue carries") { ClickHouseFixture { fixture =>
