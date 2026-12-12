@@ -65,6 +65,32 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     }
   }
 
+  test("offline native downs refuse an external upload tag or pending inventory without changing either") {
+    placementDownDatabase { (config,db) =>
+      val f=new Fixture(config,"public",db)
+      def refuseDowns(): Unit = {
+        val before=db.transaction(placementDownCensus)
+        List("down-024-epoch-layout.sql","down-025-uploads.sql").foreach { script =>
+          val refused=placementDown(config,script)
+          assertEquals(refused.exit,3)
+          assert("(?m)ERROR:\\s+CH0FP:".r.findFirstIn(refused.err).nonEmpty,refused.err)
+          assertEquals(db.transaction(placementDownCensus),before)
+        }
+      }
+      val upload=db.transaction(c => placementExternalUpload(c,f.root))
+      refuseDowns() // There is no extent yet: the bound attempt alone bars downgrade.
+      db.transaction(c => placementRemoveUpload(c,upload))
+      val (o,t,_)=f.reserve()
+      val contents=utf8("private raw bytes")
+      val id=f.append(o,t,0,contents)
+      db.transaction(c => f.placement.retire(c,o))
+      f.bytes.before={ case Operation.Erase(`id`) => throw ByteFailure.Io("fixture erase",Stopped); case _ => () }
+      intercept[ByteFailure.Io](f.placement.reclaim(f.units(),id,Some(t.generation)))
+      refuseDowns() // Now a permanent claim exists even though no native upload or revision row names it.
+      assertEquals(f.bytes.read(id,0,contents.length).toVector,contents.toVector)
+    }
+  }
+
   test("additive startup leaves native epoch and legacy bytes in place across repeat starts") { fixture { f =>
     val request=Fixtures.snapshot()
     val legacy=new PostgresArchive(f.db,f.config,RevisionLayoutPolicy.Legacy)

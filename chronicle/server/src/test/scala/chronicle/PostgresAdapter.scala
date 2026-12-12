@@ -21,6 +21,54 @@ object SpaceForm {
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
 object PostgresAdapter extends StoreAdapter {
+  /** The down scripts are public-schema programs. Give them a database newly created on the owned runner's cluster. */
+  private[chronicle] def placementDownDatabase(run: (Config,Database) => Unit): Unit = {
+    required()
+    val config=Fixtures.config()
+    val name="file_down_"+UUID.randomUUID().toString.replace("-","")
+    val url=config.jdbcUrl.take(config.jdbcUrl.lastIndexOf('/')+1)+name
+    def admin[A](at: String)(work: java.sql.Connection => A): A =
+      scala.util.Using.resource(java.sql.DriverManager.getConnection(at,config.databaseUser,Fixtures.databasePassword))(work)
+    admin(config.jdbcUrl)(c => Sql.exec(c,s"CREATE DATABASE $name"))
+    try {
+      admin(url) { c => Sql.exec(c,"CREATE EXTENSION vector"); Sql.exec(c,"CREATE EXTENSION pg_trgm") }
+      val copied=config.copy(jdbcUrl=url)
+      scala.util.Using.resource(new Database(copied,IndexProfileCatalog.current(copied))) { db =>
+        db.initialize()
+        run(copied,db)
+      }
+    } finally admin(config.jdbcUrl)(c => Sql.exec(c,s"DROP DATABASE $name WITH (FORCE)"))
+  }
+  private[chronicle] def placementDown(config: Config,script: String): CheckChild.Result = {
+    import scala.concurrent.duration.*
+    val psql=java.nio.file.Path.of(sys.env("POSTGRES_HOME"),"bin","psql").toString
+    val url=java.net.URI.create(config.jdbcUrl.stripPrefix("jdbc:"))
+    val database=url.getPath.stripPrefix("/")
+    val env=Map("PGHOST"->url.getHost,"PGPORT"->url.getPort.toString,"PGDATABASE"->database,
+      "PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGOPTIONS"->"-c search_path=down_nowhere")
+    CheckChild.run(List(psql,"-X","-q","-v","VERBOSITY=verbose","-v","mode=apply","-v","apply_irreversible=yes",
+      "-v",s"confirm_database=$database","-v",s"expect_plan=${UUID.randomUUID().toString.replace("-","")}",
+      "-v","backup_reference=test-copy:none","-f",s"scripts/$script"),sys.env,env,90.seconds)
+  }
+  private[chronicle] def placementDownCensus(c: java.sql.Connection): Vector[List[String]] =
+    Vector("ch_schema_migrations","ch_uploads","ch_epochs","ch_revisions","ch_file_sources","ch_file_epochs",
+      "ch_file_generations","ch_file_tails","ch_file_segments","ch_file_objects","ch_file_manifest").map { table =>
+      Sql.rows(c,s"SELECT to_jsonb(t)::text FROM $table t ORDER BY 1")(_.getString(1))
+    }
+  private[chronicle] def placementExternalUpload(c: java.sql.Connection,root: storage.files.RootBinding): UUID = {
+    val id=UUID.randomUUID()
+    Sql.exec(c,"""INSERT INTO ch_uploads(id,owner,source_key,request_id,attempt,session_id,declaration,declaration_digest,
+      epoch,append,base_count,base_raw_bytes,base_records,base_message_bytes,base_fragment_count,raw_state,message_chain,
+      phase,expires_at,files_binding) VALUES(?,'a',?,?,1,?,'{}'::jsonb,'synthetic',?,false,0,0,0,0,0,
+      decode(?,'hex'),decode(?,'hex'),'Open',clock_timestamp()+interval '1 hour',decode(?,'hex'))""",
+      id,id.toString,UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID(),PostgresFileRows.hex(ResumableSha256().state),
+      PostgresFileRows.hex(MessageChain.initial),PostgresFileRows.hex(root.encode))
+    id
+  }
+  private[chronicle] def placementRemoveUpload(c: java.sql.Connection,id: UUID): Unit = {
+    Sql.exec(c,"DELETE FROM ch_uploads WHERE id=?",id); ()
+  }
+
   /** Placement tests already own an isolated schema via Fixtures.ownSchema; use an independent pool for peers. */
   private[chronicle] def placementPeer(config: Config,schema: String,profiles: IndexProfileCatalog,
       commitReply: Option[Boolean]=None): Database = {
@@ -92,6 +140,7 @@ object PostgresAdapter extends StoreAdapter {
     Sql.exec(c,"ALTER TABLE ch_revisions DROP COLUMN files_binding,DROP COLUMN files_count")
     Sql.exec(c,"ALTER TABLE ch_uploads DROP COLUMN files_binding")
     Sql.exec(c,"DROP FUNCTION ch_immutable_files()")
+    Sql.exec(c,"DROP FUNCTION ch_has_external_file_placement()")
     Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.searchFillSchema._2)
     ()
   }
