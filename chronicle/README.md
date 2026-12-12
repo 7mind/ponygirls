@@ -791,6 +791,39 @@ Registry charges both complete scratch frames for each descriptor window, includ
 read: installation reconstructs the descriptor, then reads the same windows again to consume them. At a
 2,820,000-byte run bound, a blocked profile with a 4,096-byte ID refuses before reservation, not during install.
 
+**Work cohorts.** The same dark entrance admits rebuild and mass-retry request and member kinds (32–33).
+The owner-qualified request keeps the original replay binding and result independently of current progress.
+The request profile supplies the member projection; replay uses the receipt profile if different. Latest uses
+creation instant then UUID, including two requests in one millisecond. Rows written by older ClickHouse builds
+without a sub-millisecond field retain their original instant. An unbound rebuild-shaped answer does not prove
+its operation: a positive, zero-invalidation cohort without a matching operation receipt refuses before reservation.
+Unsupported result shapes, including blocked results and extra JSON fields, also refuse; no selection is rerun.
+
+A live source's cohort has both exact-run and source/target postings, even when the member's run is historical.
+A purged or absent source leaves identity under the request only, with original prior pin and independent completion
+and retirement witnesses. A retirement-only member is not complete. Cleanup cannot fold an identity-only member
+again; an ordinary native purge that already folded a count cannot reconstruct the erased identities. Each
+promotion installs only its focus, prices its actual product rows (including latest or reverse updates), and
+consumes no additional scratch records. The control charges its own staged names, proofs, deletions and journal.
+
+The owned census exercised 32 requests and 128 members, with 32 in one owner/request group and in one owner/source
+history. Admission caps each primary/native kind at 128 rows, each owner at 32 requests and each request at
+32 members; the owner/source ceiling follows from one member per request. A kind's charged native answer and a
+scratch group each have at most 256 KiB (the native answer also respects the handle's smaller answer budget).
+The independent reverse census reads whole native kinds, even at logical EOF, and compares each exact posting
+in both directions. Individual group or point reads use the owner/request, owner/source or full key, but every
+complete census charges the whole suffix, including surrounding granules and earlier physical versions. An output
+`LIMIT` does not bound that work: physical reads throw above the statement guards of 65,536 rows, 32 MiB read
+and 96 MiB of query memory. These guards are not production-size claims.
+
+At start load 38.89, the owned default-entrance run copied the 160 cohort records in 22.647 s, validated and
+installed in 255.045 s, and independently read back in 16.162 s (7.07 / 0.63 / 9.90 cohort records/s with the
+other kinds' protocol work included). The active-part samples were 134,090 bytes after copy and 320,346 bytes
+with scratch and products coexisting, including the control log. A coexistence probe counted 3,968 control
+versions in six active marks. Retain space for both until post-Complete collection. This is not a production rehearsal.
+On limit refusal keep PostgreSQL; do not trim the manifest or split a prepared copy. If products contradict the
+seal after reservation, disable and discard the successor. A hardening review is owed before any production transfer.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer
