@@ -1454,14 +1454,16 @@ the engine's answer budget. Those pages share a snapshot, but the join scans the
 so reads or work can hit the deadline well before the byte cap. A read or deadline failure is not a partial plan
 or a stale-selection receipt. See `CONTRACT.md` for the whole-refusal result.
 
-Open performance point: the 892-job T10 shape in `ClaimOrderReplayClickHouseTest` ran for 969 s unprofiled
-and failed its unchanged 300 s case bound. Both starvation replays passed. The separately profiled T10 body
-(1,288 s, load 78.11 at launch and above 100 later) spent 306 s in 489 product claims: 13 statements, about
+Owner decision Q600 (12 December 2026) sets the `ClaimOrderReplayClickHouseTest` leg's bound to 40 minutes;
+newly registered ClickHouse cases get a bound based on their first reported measurements. The 892-job T10 shape
+ran for 969 s unprofiled at a host load of 56 to 103, exceeding the former 300 s bound. The separately profiled
+T10 body (1,288 s, load 78.11 at launch and above 100 later) spent 306 s in 489 product claims: 13 statements, about
 430,000 server rows read and 625 ms per call on average. These are physical reads, not distinct jobs. At
 893–909 total logical jobs the median was 342,000 rows per claim; it reached 519,000 at 936–968 and fell to
 337,000 at 969–997, so the scan cost did not grow monotonically with the live queue. The fixture spent 25 s
 advancing leases, 94 s reading queue snapshots and 119 s planting job states. The bulk apply itself took
-0.7 s for the 892 jobs. The replay stays registered with the same bound and leases.
+0.7 s for the 892 jobs, leaving about 744 s outside those measured operations. With the declared bound and
+unchanged leases, T10 passed in 1,093 s (launch load 81; sampled range 69–156).
 
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
