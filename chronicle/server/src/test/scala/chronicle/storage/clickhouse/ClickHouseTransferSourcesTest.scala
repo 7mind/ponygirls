@@ -475,7 +475,20 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
       assert(storage.mutations.mutate(owner)(_.purge(done.sessionId)))
       storage.maintenance.deletePurged.unsafeRunSync()
       val dead = new Record.Source(done.sessionId, owner, Uploads.sourceKey(open.source), done.revision, None, true)
-      prove(dead, nativeFieldSize(product(storage, Upload, Upload.key(upload)), "declaration"))
+      val declarationBytes = nativeFieldSize(product(storage, Upload, Upload.key(upload)), "declaration")
+      prove(dead, declarationBytes)
+      val digest = Uploads.declarationDigest(Uploads.stored(open))
+      val (r, result) = receipt(owner, dead, digest, done)
+      val binding = ClickHouseTransferArchiveProducts.CommittedUpload(upload, owner, dead.sourceKey, r.request, done.sessionId, digest, result)
+      def preflight(limits: Limits): Unit = {
+        val census = startCensus(Placement.Store, limits, fixture.limits.answerBytes)
+        admitSource(census, dead); census.owner(owner)
+        val proof = receipts(dead, limits)
+        proof.add(r, result, Vector(binding))
+        census.dead(proof, fixture.limits)
+        finishCensus(census)
+      }
+      checkRefused(Refusal.Limit, dead)(preflight(measured.copy(envelopeBytes = declarationBytes - 1L)))
     }
   }
 }
