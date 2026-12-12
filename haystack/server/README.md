@@ -504,14 +504,17 @@ ends.
 
 **The semantic leg is the exact scan, whatever the scope holds.** `PostgresStorage.apply` constructs the index with
 `SemanticScan.Exact` of `shared/retrieval-postgres`, as Blabber's storage does. A page of the index is one
-statement that computes the distance of every published chunk in the query's scope, keeps each record's nearest
-chunk and ranks the nearest 1 000 records. No count goes before it, and no statement of this storage reads the HNSW
-index, which the library still creates with the index's profile and keeps at every publication. So the window that
-a nearest set is read from is the exact nearest 1 000 records at every size, and what a page costs grows with the
-chunks in its scope. `PostgresFindTest`, case X3, records the statements of a semantic and a hybrid find and
-retrieve through the storage as `Main` opens it: none is of the approximate path. Beside them it records the same
-reads over the adaptive scan above its bound, which send that path's count, its four settings and its page over the
-vector index's expression.
+statement. Its semantic leg computes the distance of every published chunk in the query's scope, keeps each record's
+nearest chunk and takes the nearest 1 000 records. A find reads semantic pages alone; the page of a hybrid
+`retrieve` also takes up to 1 000 chunks that match its words and fuses the two legs, and after its page a
+`retrieve` reads each hit once more, a statement of the index for each (`RetrievalReads.visible`, in
+`HaystackRetrieval.search`), to check that it may still be delivered. No count goes before a page, and no statement
+of this storage reads the HNSW index, which the library still creates with the index's profile and keeps at every
+publication. So the window that a nearest set is read from is the exact nearest 1 000 records at every size, and
+what a page costs grows with the chunks in its scope. `PostgresFindTest`, case X3, records the statements of a
+semantic and a hybrid find and retrieve through the storage as `Main` opens it: none is of the approximate path.
+Beside them it records the same reads over the adaptive scan above its bound, which send that path's count, its four
+settings and its page over the vector index's expression.
 
 The scan this replaces, the adaptive one (`SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)`), counted the
 chunks in the query's scope before every page and answered a scope above 20 000 published chunks from the HNSW

@@ -197,15 +197,18 @@ store (`MetadataTxn.put`; on PostgreSQL the same transaction); model calls happe
 in explicit query/index worker paths, outside units of work.
 
 **The semantic leg is the exact scan, whatever the index holds.** On PostgreSQL `PostgresSearch.retrieval` constructs
-the index with `SemanticScan.Exact` of `shared/retrieval-postgres`, as Blabber's storage does. A semantic or hybrid
-query is one statement of the index that computes the distance of every published chunk in the query's scope, keeps
-each artifact's nearest chunk and ranks the nearest 1 000 artifacts. No count goes before it, and no statement of
-this service reads the HNSW index, which the library still creates with the index's profile and keeps at every
-publication. So a semantic answer is the exact ranking at every size, and what it costs grows with the chunks in its
-scope. `EmbeddingIdentityPostgresSuite` records the statements of a semantic and a hybrid search of a service started
-through `Main.resources`: none is of the approximate path. Beside them it records the same question of the adaptive
-scan above its bound, which sends that path's count, its four settings and its page over the vector index's
-expression.
+the index with `SemanticScan.Exact` of `shared/retrieval-postgres`, as Blabber's storage does. The ranked page of a
+semantic or hybrid query is one statement of the index. Its semantic leg computes the distance of every published
+chunk in the query's scope, keeps each artifact's nearest chunk and takes the nearest 1 000 artifacts; a hybrid page
+also takes up to 1 000 chunks that match the query's words and fuses the two legs. After the page the service reads
+each hit once more before it delivers it, a statement of the index for each (`RetrievalReads.visible`, in
+`Search.query`), to check that the reader may still see that publication. No count goes before the page, and no
+statement of this service reads the HNSW index, which the library still creates with the index's profile and keeps
+at every publication. So the semantic leg ranks exactly at every size, and what a page costs grows with the chunks
+in its scope. `EmbeddingIdentityPostgresSuite` records the statements of a semantic and a hybrid search of a service
+started through `Main.resources`: none is of the approximate path. Beside them it records the same question of the
+adaptive scan above its bound, which sends that path's count, its four settings and its page over the vector
+index's expression.
 
 The scan this replaces, the adaptive one (`SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)`), counted the
 chunks in the query's scope before every query and answered a scope above 20 000 published chunks from the HNSW
