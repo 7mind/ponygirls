@@ -31,9 +31,13 @@ final class MongoSearchUnitsTest extends SearchUnitsContract {
     assertEquals(seen, observations.map { (_, ops) => Vector.fill(ops.size)(true) -> Vector.fill(ops.size)(true) })
   }}
 
-  protected def fixture(run: JointStore => Unit): Unit = MongoFixture { fixture =>
+  registerHeldMaintenance(withHook)
+
+  protected def fixture(run: JointStore => Unit): Unit = withHook((_, _) => (), run)
+
+  private def withHook(afterMutation: (String, String) => Unit, run: JointStore => Unit): Unit = MongoFixture { fixture =>
     val config = Fixtures.config().copy(indexingPolicy = indexing)
-    val prepared = new MongoSearchAdmissionFixture(fixture, (_, _) => ())
+    val prepared = new MongoSearchAdmissionFixture(fixture, afterMutation)
     val storage = prepared.handle(config)
     prepared.start(storage, config, _ => ())
     val other = prepared.independent(config)
