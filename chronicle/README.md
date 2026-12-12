@@ -1177,7 +1177,7 @@ second write: the committed tuple is success, the unchanged Running tuple `Confl
 unknown. That conflict is sound only where the `control` table's `not_stale` bound equals the engine's unit duration,
 as in production: an engine of shorter units beside a longer table bound can still land a block after its caller was
 told, which the suite avoids by giving the case's first engine the short duration. First measurement of a root of one
-piece: one block of **24 versions including the header** (a legacy switch of 14 row versions plus the index's two stage
+piece: one block of **24 versions including the header** (a legacy switch of 18 row versions plus the index's two stage
 rows and the journal's three), 15,828 request-body bytes, 524 to 702 ms (loads 75.50 and 155.97, one run each); a
 lost acknowledgement resolved by readback 1,653 to 2,358 ms after the block landed, with a 2 s unit deadline (loads
 119.83 and 73.69); at a scaled unit bound of 23 versions the same switch refused `UnitTooLarge` whole, with no journal,
