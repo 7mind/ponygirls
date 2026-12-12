@@ -304,17 +304,15 @@ private[chronicle] object PostgresTransferFence {
         case _ => throw TransferFailure(Refusal.SourceLayout)
       }
     }
-    /** Check the three catalog kinds together, before dereferencing any substituted relation.
-      * Check the marker before opening control: e.g. a missing marker must not wait on a locked
-      * control table. The decision path and this read share the exact same typed singleton decoder.
+    /** The marker read can wait for DDL. Observe both control relation kinds in the next
+      * READ COMMITTED statement, not from the pre-wait snapshot used to identify the ledger.
       */
     def readState(c: Connection): State = {
+      check(installed(c),Refusal.SourceLayout)
       val kinds = Sql.rows(c,"""SELECT r.relname,r.relkind::text FROM pg_catalog.pg_class r
-        JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=? AND r.relname IN (?,?,?)""",
-        name,Ledger,Control,Closed)(r => r.getString(1) -> r.getString(2))
+        JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=? AND r.relname IN (?,?)""",
+        name,Control,Closed)(r => r.getString(1) -> r.getString(2))
       def heap(relation: String): Boolean = kinds.collect { case (`relation`,k) => k } == List("r")
-      check(heap(Ledger),Refusal.SourceLayout)
-      check(Sql.one(c,s"SELECT EXISTS(SELECT 1 FROM ONLY ${table(Ledger)} WHERE version=?)",Marker)(_.getBoolean(1)).contains(true),Refusal.SourceLayout)
       check(heap(Control) && heap(Closed),Refusal.SourceLayout)
       controlRow(c)
     }
@@ -344,7 +342,7 @@ private[chronicle] object PostgresTransferFence {
         ReadMember(Table(r.getLong(1),r.getString(2)),r.getString(3),r.getBoolean(4),r.getBoolean(5))
       }
       val (system,content) = members.partition(m => m.table.name == Control || m.table.name == Closed)
-      check(members.forall(m => m.owned && m.kind != "f") && system.map(_.table.name).toSet == Set(Control,Closed) &&
+      check(members.forall(m => m.owned && m.kind != "f") && system.forall(_.kind == "r") && system.map(_.table.name).toSet == Set(Control,Closed) &&
         content.map(_.table) == frozenTables && content.forall(_.guarded),Refusal.SourceLayout)
       content.map(_.table.name).toSet
     }

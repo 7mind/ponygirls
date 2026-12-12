@@ -99,6 +99,50 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
       Using.resource(Database.withFactory(f.config,f.db.profiles,cut))(db => use(db,cut))
     }
 
+  test("system relation kinds are observed after a blocked marker read") {
+    owned { f =>
+      import scala.jdk.CollectionConverters.*
+      f.db.initialize(); val frozen = run(current(f.db).freeze(request()))
+      val pids = java.util.concurrent.ConcurrentHashMap.newKeySet[Integer]()
+      val pool = new JdbcConnectionFactory {
+        def open(url: String, props: Properties): Connection = {
+          val c = DriverManager.getConnection(url,props)
+          pids.add(c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID)
+          c
+        }
+      }
+      Using.resource(Database.withFactory(f.config,f.db.profiles,pool)) { db =>
+        val reader = current(db)
+        def empty(s: PostgresTransferFence.ReadSession) = Sql.rows(s.connection,s"SELECT id FROM ONLY ${s.table("ch_groups")}")(_.getString(1))
+        assertEquals(run(reader.readFrozen(frozen)(empty)),Nil)
+        Using.resource(f.connection()) { writer =>
+          writer.setAutoCommit(false)
+          Sql.exec(writer,"LOCK TABLE ONLY ch_schema_migrations IN ACCESS EXCLUSIVE MODE")
+          Sql.exec(writer,"CREATE TABLE new_receipts (LIKE ch_transfer_cancellations INCLUDING ALL) PARTITION BY HASH(freeze_id)")
+          Sql.exec(writer,"DROP TABLE ch_transfer_cancellations")
+          Sql.exec(writer,"ALTER TABLE new_receipts RENAME TO ch_transfer_cancellations")
+          val entered = new java.util.concurrent.atomic.AtomicBoolean(false)
+          val pending = beside(run(reader.readFrozen(frozen) { s => entered.set(true); empty(s) }.attempt))
+          def waiting: Boolean = {
+            val readers = pids.asScala.iterator.map(_.intValue).toVector
+            Sql.one(writer,s"""SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks w JOIN pg_catalog.pg_locks h USING(locktype,database,relation)
+              WHERE w.locktype='relation' AND w.relation='ch_schema_migrations'::regclass AND h.pid=pg_catalog.pg_backend_pid()
+              AND h.mode='AccessExclusiveLock' AND h.granted AND w.mode='AccessShareLock' AND NOT w.granted
+              AND w.pid IN (${readers.map(_ => "?").mkString(",")}))""",readers*)(_.getBoolean(1)).get
+          }
+          val until = System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
+          var blocked = waiting
+          while (!blocked && !pending.isDone && System.nanoTime() < until) blocked = waiting
+          assert(blocked,"reader did not wait for this transaction's ledger lock")
+          writer.commit()
+          val reply = pending.get(10,TimeUnit.SECONDS)
+          assertEquals((reply.left.toOption.collect { case e: TransferFailure => e.code },entered.get),
+            (Some(Refusal.SourceLayout),false))
+        }
+      }
+    }
+  }
+
   test("bounded reads observe the complete ledger and preserve control precedence after the grant") {
     owned { f =>
       f.db.initialize()
