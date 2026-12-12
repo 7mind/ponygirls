@@ -298,9 +298,11 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
         Vector("a" -> 0,"b" -> 1,"c" -> 2,"a" -> 0).foreach { (owner,i) =>
           val job = archive.ingest(owner,WindowReuseFixtures.request(WindowReuseFixtures.messages(0,4)))
           val beforeRetry = take(archive,owner)
+          assertEquals(beforeRetry.jobId,job.jobId)
           archive.fail(beforeRetry,"model-timeout",IndexingStage.Annotation)
           archive.retry(owner,job.jobId)
           val claim = take(archive,owner)
+          assertEquals(claim.jobId,job.jobId)
           val source = ProblemPassages.Source(claim.messages.decoded).next(ProblemPassages.SourceCursor.start).get
           val k = IndexCheckpoints.annotation(claim,0,ProblemPassages.input(source,None))
           def reserve(prefix: Boolean): Int = archive.reserveAnnotation(claim,k,prefix) match {
@@ -348,7 +350,8 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
             archive.acceptAnnotation(claim,k,reserved,0,CheckpointJson.decision(decision))
             expectedAttempts += Record.Attempt(window,reserved,k.inputHash,claim.fence,None,Some(0),None,None)
           }
-          archive.fail(claim,"model-timeout",IndexingStage.Embedding)
+          // Leave each current run held, not claimable while setting up the next source of the same owner.
+          assert(archive.holdTransient(claim,Some(IndexingStage.Annotation),5.seconds.fromNow).isInstanceOf[TransientOutcome.Held])
         }
         val native = db.transaction(c => Sql.one(c,"SELECT max(pg_catalog.pg_column_size(kept)),max(pg_catalog.octet_length(kept::text)) FROM ch_annotation_partials")
           (r => (r.getLong(1),r.getLong(2)))).get
