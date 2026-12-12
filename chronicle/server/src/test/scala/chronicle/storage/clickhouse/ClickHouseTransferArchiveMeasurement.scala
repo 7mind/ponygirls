@@ -121,11 +121,12 @@ object ClickHouseTransferArchiveMeasurement {
     val hash = MessageDigest.getInstance("SHA-256")
     val stub = new Record.Revision(id, original.binding, origin, None, Value.SemanticJson(io.circe.Json.obj()), None, shape.messages, 1)
 
+    val coordinate = segmentCoordinate(stub, Some(original.epoch))
     def writeSegment(s: StoredSegment, inserts: Vector[ClickHouseTransferKindSeam.ProductInsert],
       index: Option[RawFiles.AtFile]): Unit = {
       val fixtureNames = inserts.map(i => ClickHouseTransferKindSeam.Acknowledged(i.table, i.namespace, i.source, RawFiles.StageWidthPlaceholder))
       val hypothetical = segmentRow(stub, s.copy(stages = ChronicleTables.SegmentTables.map(t => fixtureNames.find(_.table == t).fold("")(_.id)).toVector),
-        fixtureNames, Owner, original.epoch, (s.number, s.first, s.firstRecord))
+        fixtureNames, Owner, coordinate, (s.number, s.first, s.firstRecord))
       val chargeable = hypothetical +: index.iterator.flatMap(_.index(s.number, RawFiles.StageWidthPlaceholder)).toVector
       val cost = charge(key, chargeable, inserts, storage.limits, NativeStatementBytes)
       rows += cost.stagedRows; versions += cost.versions; charged += cost.bytes
@@ -136,7 +137,7 @@ object ClickHouseTransferArchiveMeasurement {
           ClickHouseTransferKindSeam.Acknowledged(in.table, in.namespace, in.source, view.record(stage))
         }
         val actual = s.copy(stages = ChronicleTables.SegmentTables.map(t => names.find(_.table == t).fold("")(_.id)).toVector)
-        view.put(segmentRow(stub, actual, names, Owner, original.epoch, (s.number, s.first, s.firstRecord)))
+        view.put(segmentRow(stub, actual, names, Owner, coordinate, (s.number, s.first, s.firstRecord)))
         index.foreach(_.index(s.number, actual.stages(1)).foreach(view.put))
       }
       segmentNumber += 1
@@ -201,7 +202,13 @@ object ClickHouseTransferArchiveMeasurement {
       val named = uuidPrefixes.flatMap(prefix => segments(view, prefix, None, bounds))
       require(cuts.map(_.id) == cuts.map(_.id).sortBy(revisionKey)(using keyOrder))
       require(named.count(_._2 == id.session) == segmentNumber)
-      prepareFromCensus(at, cuts, named, Vector.empty, Set.empty, 32L * BlockBytes, Batch, 1)
+      val spans = uuidPrefixes.flatMap { prefix =>
+        Iterator.unfold(Option.empty[String]) { after =>
+          val got = rawSpans(view, prefix, after, bounds)
+          got.lastOption.map(last => got -> Some(last.native))
+        }.flatten
+      }
+      prepareFromCensus(at, cuts, named, Vector.empty, spans, Set.empty, 32L * BlockBytes, Batch, 1)
     }
     parts("before probes")
     val reader = new ClickHouseTransferArchiveRead(native, locator, storage.limits, BlockBytes, 256L * BlockBytes, BlockBytes, Batch)
@@ -227,6 +234,50 @@ object ClickHouseTransferArchiveMeasurement {
     parts("after probes")
     println(s"product stagedRows=$rows versionsWithHeaders=$versions bytesWithHeaders=$charged")
   }
+  /** Separate diagnostic: no largest-shape replay. The measured target remains inside the kind-22 gate. */
+  private def sparse(before: Int): Unit = ClickHouseFixture { fixture =>
+    import chronicle.UploadFixtures.{Content as Data, request as snapshot}
+    val wire = new Meter(fixture.db.wire())
+    val physical = new Meter(fixture.db.wire())
+    val storage = fixture.storage(fixture.over(_ => wire))
+    val declared = new ClickHouseStore(ClickHouseFixture.config, storage, () => storage)
+    storage.start(declared.declaration(declared.config), _ => ())
+    val engine = Engines.config(fixture.db, Engines.Units)
+    val native = new RuntimeInventory(new ClickHouseClient(physical, fixture.db.name, engine.statements, () => UUID.randomUUID().toString),
+      fixture.db.name, Engines.Units)
+    val base = Data(List("{\"id\":\"start\"}"), Nil)
+    val seeds = Vector.fill(before + 1) {
+      val source = chronicle.UploadFixtures.source()
+      val result = storage.ingest(Owner, snapshot(source, 0, base))
+      val cut = storage.reading(_.get(ChronicleKinds.Rev.name, RevRow.key(result.sessionId, result.revision))).map(RevRow.value).get
+      (source, result, ArchiveOrigin.Epoch(cut.epoch))
+    }.sortBy { (_, _, origin) => Key(Kind.Origin, Vector(Part.Archive(origin))) }(using keyOrder)
+    val (source, head, origin) = seeds.last
+    val delta = Data(List("{}", "{}", "{}", "{\"id\":\"y\",\"uuid\":\"x\"}"), Nil)
+    storage.ingest(Owner, snapshot(source, head.revision, base ++ delta))
+    val at = witness(native)
+    val directory = storage.reading { view =>
+      val bounds = CensusBounds(32, 200000L, 16L * BlockBytes, storage.limits.admittedStatement)
+      val mapping = sources(view, ChronicleKinds.Source.prefix(Owner), None, bounds).map(_._2).map(s => s.session -> s).toMap
+      val cuts = uuidPrefixes.flatMap(prefix => revisions(view, prefix, None, bounds, 1, mapping.get).flatMap(_._2))
+      val segs = uuidPrefixes.flatMap(segments(view, _, None, bounds))
+      val spans = uuidPrefixes.flatMap(rawSpans(view, _, None, bounds))
+      prepareFromCensus(at, cuts, segs, Vector.empty, spans, Set.empty, 128 * 1024, 8, 1)
+    }
+    val reader = new ClickHouseTransferArchiveRead(native, directory, storage.limits, BlockBytes, BlockBytes, BlockBytes, 16)
+    def keyRecord(index: Int, text: String): Record = Record.RecordKey(origin, index, Digest.hash(utf8(text)))
+    val anchor = keyRecord(0, "start")
+    val dual = Vector(keyRecord(4, "x"), keyRecord(4, "y")).sortBy(key)(using keyOrder)
+    val cursor = Cursor(Kind.RecordKey, at.snapshot, CursorPosition.Keyset(key(anchor)))
+    def read(after: Option[Cursor]) = storage.reading(reader.page(_, at, Kind.RecordKey, after, Bounds(1, BlockBytes)))
+    val crossed = elapsed(wire, physical, s"sparse-gap preceding=$before") { read(Some(cursor)) }
+    require(crossed.records == dual.take(1))
+    val same = elapsed(wire, physical, s"sparse-dual preceding=$before") { read(crossed.next) }
+    require(same.records == dual.drop(1))
+    val eof = elapsed(wire, physical, s"sparse-EOF preceding=$before") { read(same.next) }
+    require(eof.records.isEmpty && eof.next.isEmpty)
+  }
+
   private def keyOfPosition(row: Record): Int = row match {
     case message: Record.Message => message.position
     case _ => throw new IllegalStateException("not a message")
@@ -240,8 +291,9 @@ object ClickHouseTransferArchiveMeasurement {
     args.toList match {
       case List("sample") => Small.foreach(run)
       case List("kind") => run(ManyOrigins)
+      case List("sparse") => Vector(0, 1).foreach(sparse)
       case List("legacy") => run(Largest)
-      case _ => throw new IllegalArgumentException("choose sample, kind or legacy")
+      case _ => throw new IllegalArgumentException("choose sample, kind, sparse or legacy")
     }
     println(s"JVM heap-pool peak upper bound=${heap.stream().filter(_.getType == java.lang.management.MemoryType.HEAP).mapToLong(_.getPeakUsage.getUsed).sum()}")
   }

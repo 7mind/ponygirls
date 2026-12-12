@@ -1,17 +1,18 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{ArchiveProjection, EpochWriter, MessageChain, ResumableSha256, Uploads, Wire}
-import chronicle.api.{IngestReceipt, IngestRequest, Message, UploadPhase}
+import chronicle.api.{IngestReceipt, IngestRequest, Message, UploadOpen, UploadPhase}
 import chronicle.storage.transfer.{Manifest, Refusal}
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
-import ponygirls.clickhouse.{ReadView, Row, StagedRow, StagedValue}
+import ponygirls.clickhouse.{Parameter, ReadView, Row, SnapshotQuery, SnapshotTable, StagedRow, StagedValue}
 
 private[clickhouse] object ClickHouseTransferArchiveProducts {
   import ClickHouseTransferArchiveValues.*
+  import Stored.*
 
   final case class MessageCut(count: Int, bytes: Long, fragments: Long, chain: Digest, latest: Option[Instant]) {
     def append(message: Message, compactBytes: Long): MessageCut = MessageCut(Math.incrementExact(count), Math.addExact(bytes, compactBytes),
@@ -132,10 +133,26 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
     snapshot
   }
 
-  def segmentRow(parent: Record.Revision, value: StoredSegment, acknowledged: Vector[ClickHouseTransferKindSeam.Acknowledged],
-    owner: String, epoch: UUID, previous: (Int, Int, Int)): Row = {
+  final class SegmentCoordinate private[ClickHouseTransferArchiveProducts] (val revision: RevisionId, val origin: ArchiveOrigin, val epoch: UUID)
+
+  /** The installer chooses the collision-checked private UUID once for a legacy revision. Epoch parents
+    * cannot choose a coordinate: it is the UUID of the portable origin. */
+  def segmentCoordinate(parent: Record.Revision, legacy: Option[UUID]): SegmentCoordinate = {
     val key = Manifest.key(parent)
-    check(key, value.source == parent.id.session && value.epoch == epoch &&
+    val epoch = parent.origin match {
+      case ArchiveOrigin.Epoch(id) => check(key, legacy.isEmpty, Refusal.MissingLink); id
+      case ArchiveOrigin.Legacy(id) =>
+        check(key, id == parent.id && parent.prefix.isEmpty, Refusal.MissingLink)
+        legacy.getOrElse(refuse(key, Refusal.MissingLink))
+    }
+    new SegmentCoordinate(parent.id, parent.origin, epoch)
+  }
+
+  def segmentRow(parent: Record.Revision, value: StoredSegment, acknowledged: Vector[ClickHouseTransferKindSeam.Acknowledged],
+    owner: String, coordinate: SegmentCoordinate, previous: (Int, Int, Int)): Row = {
+    val key = Manifest.key(parent)
+    check(key, coordinate.revision == parent.id && coordinate.origin == parent.origin && value.epoch == coordinate.epoch, Refusal.MissingLink)
+    check(key, value.source == parent.id.session &&
       (value.number, value.first, value.firstRecord) == previous && value.messages >= 0 && value.records >= 0 && value.fragments >= 0)
     check(key, acknowledged.map(_.table).distinct == acknowledged.map(_.table) && acknowledged.forall(a =>
       a.namespace == owner && a.source == value.source.toString && a.id.length == RawFiles.StageWidthPlaceholder.length &&
@@ -261,35 +278,61 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
     ReceiptRow.row(native, result(key, row.request, session, body))
   }
 
-  /** Reopen uses the latest intent, so classification must use that binding too. The reverse census separately
-    * checks committed uploads that have no matching receipt or are not the intent which reopen would find. */
+  def boundAttempt(view: ReadView, key: Key, upload: UUID, maxValueBytes: Long): (StoredUpload, Json) = {
+    val held = boundedRow(view, key, ChronicleKinds.Upload.name, ChronicleKinds.Upload.key(upload),
+      Vector("declaration", "receipt"), maxValueBytes).getOrElse(refuse(key, Refusal.MissingLink))
+    val fields = Stored.fields(ChronicleKinds.Upload, held.body)
+    val declaration = fields.json(ChronicleKinds.Upload, "declaration")
+    val receipt = fields.json(ChronicleKinds.Upload, "receipt")
+    canonicalSize(key, declaration, maxValueBytes)
+    if (!receipt.isNull) canonicalSize(key, receipt, maxValueBytes)
+    val attempt = ClickHouseUploadRows.attempt(held, view.stamp)
+    same(key, declaration, Wire.encode(UploadOpen.codecJson, attempt.declaration))
+    attempt.receipt.foreach(answer => same(key, receipt, Wire.encode(IngestReceipt.codecJson, answer)))
+    (attempt, receipt)
+  }
+
+  private def boundIntent(view: ReadView, key: Key, owner: String, sourceKey: String, request: UUID): Option[ClickHouseUploadRows.Binding] = {
+    val intent = ChronicleKinds.Intent
+    val prefix = intent.prefix(owner, sourceKey, request)
+    view.select(SnapshotQuery("SELECT key, length(body) AS idBytes, length(s1) AS digestBytes, " +
+      "if(idBytes=36,body,'') AS id, if(digestBytes=64,s1,'') AS digest FROM intents ORDER BY key DESC LIMIT 1",
+      List(SnapshotTable("intents", intent.name, prefix)), Nil)) { row =>
+      check(key, row.whole("idBytes") == 36 && row.whole("digestBytes") == 64)
+      ClickHouseUploadRows.Binding(Stored.number(intent, Stored.parts(intent, row.text("key"))(3), 10), row.text("digest"), Stored.id(intent, row.text("id")))
+    }.headOption
+  }
+
   def readReceipt(view: ReadView, owner: String, sourceKey: String, request: UUID, session: UUID,
-    maxValueBytes: Long): Option[Record.IngestReceipt] = {
+    maxValueBytes: Long): Option[Record.IngestReceipt] = readReceiptWithBody(view, owner, sourceKey, request, session, maxValueBytes).map(_._1)
+
+  /** Reopen uses the latest intent. Compare the actual stored JSON, not the projection returned by its decoder. */
+  def readReceiptWithBody(view: ReadView, owner: String, sourceKey: String, request: UUID, session: UUID,
+    maxValueBytes: Long): Option[(Record.IngestReceipt, Json)] = {
     val key = receiptKey(owner, sourceKey, request)
     checked(key, Refusal.InvalidRecord) {
-      val source = view.get(ChronicleKinds.Source.name, SourceRow.key(owner, sourceKey))
+      val source = boundedRow(view, key, ChronicleKinds.Source.name, SourceRow.key(owner, sourceKey), Vector.empty, maxValueBytes)
       check(key, source.exists(SourceRow.source(_) == session), Refusal.MissingLink)
-      view.get(ChronicleKinds.Receipt.name, ReceiptRow.key(session, request)).map { held =>
-        val (native, receipt) = ReceiptRow.value(held)
-        val body = Stored.fields(ChronicleKinds.Receipt, held.body).apply("receipt").getOrElse(refuse(key, Refusal.InvalidRecord))
-        check(key, ReceiptRow.row(native, receipt).key == held.key, Refusal.MissingLink)
-        val committed = ClickHouseUploadRows.latest(view, owner, sourceKey, request).flatMap { intent =>
-          val attempt = ClickHouseUploadRows.required(view, intent.upload)
+      boundedRow(view, key, ChronicleKinds.Receipt.name, ReceiptRow.key(session, request), Vector("receipt"), maxValueBytes).map { held =>
+        val fields = Stored.fields(ChronicleKinds.Receipt, held.body)
+        val native = fields.text(ChronicleKinds.Receipt, "digest")
+        val body = fields.json(ChronicleKinds.Receipt, "receipt")
+        val value = semantic(key, body, maxValueBytes)
+        val committed = boundIntent(view, key, owner, sourceKey, request).flatMap { intent =>
+          val (attempt, actual) = boundAttempt(view, key, intent.upload, maxValueBytes)
           check(key, attempt.serial == intent.serial && attempt.owner == owner && attempt.key == sourceKey && attempt.requestId == request &&
             intent.digest == Uploads.declarationDigest(attempt.declaration), Refusal.MissingLink)
           Option.when(attempt.phase == UploadPhase.Committed) {
-            val answer = attempt.receipt.getOrElse(refuse(key, Refusal.MissingLink))
-            CommittedUpload(attempt.id, attempt.owner, attempt.key, attempt.requestId, attempt.source, intent.digest,
-              Wire.encode(IngestReceipt.codecJson, answer))
+            CommittedUpload(attempt.id, attempt.owner, attempt.key, attempt.requestId, attempt.source, intent.digest, actual)
           }
         }.toVector
         val bare = committed.headOption.fold(native) { upload =>
           check(key, native == ClickHouseUploadRows.receiptDigest(upload.digest), Refusal.MissingLink)
           upload.digest
         }
-        val record = new Record.IngestReceipt(owner, sourceKey, request, bare, semantic(key, body, maxValueBytes))
+        val record = new Record.IngestReceipt(owner, sourceKey, request, bare, value)
         receiptBinding(record, session, body, committed)
-        record
+        record -> body
       }
     }
   }

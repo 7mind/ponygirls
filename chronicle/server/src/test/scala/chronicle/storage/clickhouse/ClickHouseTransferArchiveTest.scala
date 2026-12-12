@@ -10,9 +10,17 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
   override val munitTimeout = ClickHouseAdapter.LegBound
   private val owner = "a"
 
+  private def collectSpans(view: ponygirls.clickhouse.ReadView, prefix: String,
+    bounds: ClickHouseTransferArchiveOrder.CensusBounds): Iterator[ClickHouseTransferArchiveOrder.SpanAddress] =
+    Iterator.unfold(Option.empty[String]) { after =>
+      val next = ClickHouseTransferArchiveOrder.rawSpans(view, prefix, after, bounds)
+      next.lastOption.map(last => next -> Some(last.native))
+    }.flatten
+
   test("receipt conversion preserves exact replay and committed-upload reopen after content erasure") {
     ClickHouseFixture { fixture =>
-      val storage = started(fixture)
+      val (engine, wire) = fixture.answered()
+      val storage = started(fixture, engine)
       val request = revision(identity(), 0, List("m" -> "ordinary receipt"))
       val ordinary = storage.ingest(owner, request)
       val raw = UploadFixtures.header(3) ++ UploadFixtures.pi("q", "s", "user", "upload receipt", 1)
@@ -57,6 +65,28 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
       val failure = intercept[TransferFailure](ClickHouseTransferArchiveProducts.receiptRow(record, uploaded.sessionId, result(uploaded),
         Vector(nativeBinding, nativeBinding.copy(id = java.util.UUID.randomUUID())), BlockBytes))
       assertEquals(failure, TransferFailure(Refusal.Duplicate, Some(Kind.IngestReceipt), Some(Manifest.rangeOf(Manifest.key(record)))))
+      val attemptKey = ChronicleKinds.Upload.key(id)
+      val native = reopened.reading(_.get(ChronicleKinds.Upload.name, attemptKey)).get
+      val oversized = Wire.parse(native.body).mapObject { fields =>
+        fields.add("declaration", fields("declaration").get.mapObject(_.add("unretained", io.circe.Json.fromString("z" * (64 * 1024)))))
+      }
+      storage.writing(_.put(native.copy(body = oversized.noSpaces)))
+      val limit = oversized.hcursor.downField("declaration").focus.get.noSpaces.length.toLong - 1L
+      val before = wire.answers.size
+      assertEquals(intercept[TransferFailure](storage.reading(ClickHouseTransferArchiveProducts.readReceipt(_, owner, uploadKey,
+        open.requestId, uploaded.sessionId, limit))).code, Refusal.Limit)
+      assert(wire.answers.drop(before).forall(_._2 < 4096L))
+      Vector("receipt", "declaration").foreach { field =>
+        val changed = Wire.parse(native.body).mapObject { fields =>
+          fields.add(field, fields(field).get.mapObject(_.add("unretained", io.circe.Json.fromBoolean(true))))
+        }
+        val edited = native.copy(body = changed.noSpaces)
+        assertEquals(ClickHouseUploadRows.attempt(edited, 0), ClickHouseUploadRows.attempt(native, 0))
+        reopened.writing(_.put(edited))
+        val refused = intercept[TransferFailure](reopened.reading(ClickHouseTransferArchiveProducts.readReceipt(_, owner, uploadKey,
+          open.requestId, uploaded.sessionId, BlockBytes)))
+        assertEquals(refused, TransferFailure(Refusal.InvalidRecord, Some(Kind.IngestReceipt), Some(rangeOf(Manifest.key(record)))))
+      }
     }
   }
 
@@ -75,7 +105,7 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
       val a = storage.ingest(owner, first)
       val prefix = first.files.head.content + "{}\r\n{\"raw\":\""
       val raw = prefix + "x" * (BlockBytes - prefix.getBytes(UTF_8).length - 1) + "🙂\"}\r\n" +
-        "{\"id\":\"x\",\"uuid\":\"y\"}\r\n"
+        "{\"id\":\"y\",\"uuid\":\"x\"}\r\n"
       val bFile = RawFile(first.files.head.path, Wire.hash(raw), raw)
       val second = again(first, 1).copy(files = List(bFile), digest = bFile.sha256)
       val b = storage.ingest(owner, second)
@@ -115,10 +145,11 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
         val stages = uuidPrefixes.flatMap(prefix => ClickHouseTransferArchiveOrder.segments(view, prefix, None, budget))
         val permanent = uuidPrefixes.flatMap(prefix => receipts(view, prefix, None, budget, directory.get).map(_._2))
         assertEquals(cuts.map(_.id), cuts.map(_.id).sortBy(ClickHouseTransferArchiveProducts.revisionKey)(using keyOrder))
-        (cuts, stages, permanent)
+        val spans = uuidPrefixes.flatMap(prefix => collectSpans(view, prefix, budget))
+        (cuts, stages, permanent, spans)
       }
-      val catalogue = prepareFromCensus(at, locatorCensus._1, locatorCensus._2, locatorCensus._3, Set.empty,
-        maxLocatorBytes = 32 * 1024, maxSegmentsPerOrigin = 16, maxFilesPerRevision = 8)
+      val catalogue = prepareFromCensus(at, locatorCensus._1, locatorCensus._2, locatorCensus._3, locatorCensus._4, Set.empty,
+        maxLocatorBytes = 128 * 1024, maxSegmentsPerOrigin = 16, maxFilesPerRevision = 8)
       def reader = new ClickHouseTransferArchiveRead(native, catalogue, storage.limits, 4L * BlockBytes, 8L * BlockBytes, 2 * BlockBytes, 16)
       val reopened = started(fixture)
       def page(kind: Manifest.Kind, after: Option[Cursor] = None, bounds: Bounds = Bounds(1, Bounds.Production.bytes)) =
@@ -156,11 +187,44 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
         Record.RecordKey(next.origin, index, Digest.hash(utf8(text)))
       }.sortBy(Manifest.key)(using keyOrder)
       assertEquals(all(Kind.RecordKey).map(Manifest.encode), keys.map(Manifest.encode))
+      val beforeDual = keys(1)
+      val dual = page(Kind.RecordKey, Some(Cursor(Kind.RecordKey, at.snapshot, CursorPosition.Keyset(Manifest.key(beforeDual)))))
+      assertEquals(dual.records.map(Manifest.encode), Vector(Manifest.encode(keys(2))))
+      val another = started(fixture)
+      assertEquals(another.reading(reader.page(_, at, Kind.RecordKey, dual.next, Bounds(1, BlockBytes))).records.map(Manifest.encode),
+        Vector(Manifest.encode(keys(3))))
       def ref(file: RawFile): ValueRef = { val bytes = utf8(file.content); ValueRef(bytes.size.toLong, Digest.hash(bytes)) }
       val expectedFiles = List(next -> second.files, legacy -> third.files).flatMap { (a, files) =>
         files.zipWithIndex.map((f, index) => Record.File(FileId(a.origin, index), ref(f)))
       }.toVector
       assertEquals(all(Kind.File).map(Manifest.encode), expectedFiles.map(Manifest.encode))
+      def expectedRevision(a: RevisionAddress, ask: IngestRequest, recorded: Int): Record.Revision = {
+        val input = SnapshotProjection(ask)
+        val envelope = Wire.encode(IngestRequest.codecJson, input).mapObject(_.remove("files").remove("messages"))
+        val knownBinding = this.revisionOf(reopened, a.id.session, a.id.revision).binding
+        val prefix = Option.when(a.origin.isInstanceOf[ArchiveOrigin.Epoch]) {
+          val raw = input.files.head.content.getBytes(UTF_8)
+          val sha = ResumableSha256(); sha.update(raw)
+          val encoded = input.messages.map(m => Wire.encode(Message.codecJson, m).noSpaces.getBytes(UTF_8).length.toLong).sum
+          val blocks = input.messages.map(m => Math.ceilDiv(m.text.getBytes(UTF_8).length.toLong, EpochWriter.fragmentTextBytes.toLong)).sum
+          Prefix(input.messages.size, recorded, raw.length.toLong, encoded, blocks, sha.state.toVector,
+            Digest(MessageChain.extend(MessageChain.initial, input.messages.iterator).toVector),
+            input.messages.flatMap(_.timestamp.map(Instant.parse)).maxOption)
+        }
+        new Record.Revision(a.id, knownBinding, a.origin, Some(ask.digest), Value.SemanticJson(envelope), prefix, input.messages.size, input.files.size)
+      }
+      val revisionFrames = Vector(expectedRevision(old, first, 2), expectedRevision(next, second, 5), expectedRevision(legacy, third, 5))
+      assertEquals(all(Kind.Revision).map(Manifest.encode), revisionFrames.map(Manifest.encode))
+      val epochParent = revisionFrames(1)
+      val realSegment = reopened.reading(view => SegRow.value(view.get(ChronicleKinds.Seg.name,
+        ChronicleKinds.Seg.key(next.id.session, next.epoch, 0)).get))
+      val acknowledged = ChronicleTables.SegmentTables.zip(realSegment.stages).collect { case (table, name) if name.nonEmpty =>
+        ClickHouseTransferKindSeam.Acknowledged(table, owner, next.id.session.toString, name)
+      }.toVector
+      val coordinate = ClickHouseTransferArchiveProducts.segmentCoordinate(epochParent, None)
+      ClickHouseTransferArchiveProducts.segmentRow(epochParent, realSegment, acknowledged, owner, coordinate, (0, 0, 0))
+      assertEquals(intercept[TransferFailure](ClickHouseTransferArchiveProducts.segmentRow(epochParent,
+        realSegment.copy(epoch = legacy.epoch), acknowledged, owner, coordinate, (0, 0, 0))).code, Refusal.MissingLink)
       val expectedCuts = List(old -> first.files, next -> second.files, legacy -> third.files).flatMap { (a, files) =>
         files.zipWithIndex.map((f, index) => Record.RevisionFile(a.id, index, FileId(a.origin, index), f.path, ref(f)))
       }.toVector
@@ -194,6 +258,14 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
       assertEquals(intercept[TransferFailure](page(Kind.File, firstPage.next)).code, Refusal.InvalidCursor)
       val eofCursor = Some(Cursor(Kind.File, at.snapshot, CursorPosition.Keyset(Manifest.key(expectedFiles.last))))
       assertEquals(page(Kind.File, eofCursor).records, Vector.empty)
+      val impossible = Vector(1L, 3L * BlockBytes)
+      impossible.foreach { offset =>
+        val bogus = Cursor(Kind.FileBlock, at.snapshot, CursorPosition.Keyset(Key(Kind.FileBlock,
+          Vector(Part.Archive(legacy.origin), Part.Num(0), Part.Num(offset)))))
+        assertEquals(intercept[TransferFailure](page(Kind.FileBlock, Some(bogus))).code, Refusal.InvalidCursor)
+      }
+      val lastBlockKey = Manifest.key(blocks.last)
+      assertEquals(page(Kind.FileBlock, Some(Cursor(Kind.FileBlock, at.snapshot, CursorPosition.Keyset(lastBlockKey)))).records, Vector.empty)
 
       // Name a replacement stage with the original semantic row plus one extra, then with the committed
       // ordinal missing. Neither set can justify the existing product cut, even at a fresh exact head.
@@ -210,12 +282,49 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
         }
         val changed = native.current().get
         val fresh: ExportWitness.Target = ExportWitness.Target(at.reservation, NativeHead(target, changed.sequence, utf8(changed.id)))
-        val freshlyPrepared = prepareFromCensus(fresh, locatorCensus._1, locatorCensus._2, locatorCensus._3, Set.empty,
-          maxLocatorBytes = 32 * 1024, maxSegmentsPerOrigin = 16, maxFilesPerRevision = 8)
+        val freshlyPrepared = prepareFromCensus(fresh, locatorCensus._1, locatorCensus._2, locatorCensus._3, locatorCensus._4, Set.empty,
+          maxLocatorBytes = 128 * 1024, maxSegmentsPerOrigin = 16, maxFilesPerRevision = 8)
         val bad = new ClickHouseTransferArchiveRead(native, freshlyPrepared, reopened.limits, 4L * BlockBytes, 8L * BlockBytes, 2 * BlockBytes, 16)
         val last = Cursor(Kind.Revision, fresh.snapshot, CursorPosition.Keyset(ClickHouseTransferArchiveProducts.revisionKey(next.id)))
         assertEquals(intercept[TransferFailure](reopened.reading(bad.checkProducts(_, fresh, Some(utf8(encodeCursor(last))), Bounds.Production))).code,
           Refusal.InvalidDensity)
+      }
+      def freshCheck(after: RevisionAddress): TransferFailure = {
+        val moved = native.current().get
+        val fresh: ExportWitness.Target = ExportWitness.Target(at.reservation, NativeHead(target, moved.sequence, utf8(moved.id)))
+        val address = prepareFromCensus(fresh, locatorCensus._1, locatorCensus._2, locatorCensus._3, locatorCensus._4, Set.empty,
+          maxLocatorBytes = 128 * 1024, maxSegmentsPerOrigin = 16, maxFilesPerRevision = 8)
+        val view = new ClickHouseTransferArchiveRead(native, address, reopened.limits, 4L * BlockBytes, 8L * BlockBytes, 2 * BlockBytes, 16)
+        val last = Cursor(Kind.Revision, fresh.snapshot, CursorPosition.Keyset(ClickHouseTransferArchiveProducts.revisionKey(after.id)))
+        intercept[TransferFailure](reopened.reading(view.checkProducts(_, fresh, Some(utf8(encodeCursor(last))), Bounds.Production)))
+      }
+      reopened.writing(_.put(SegRow.row(heldSegment)))
+      Vector(true, false).foreach { wrong =>
+        reopened.writing { view =>
+          val name = if (wrong) {
+            val stage = view.staging.open(ChronicleTables.Fragments, owner, c.sessionId.toString)
+            val original = Content.messageFragments(large).zipWithIndex.map { (text, i) =>
+              Content.fragmentRow(i.toLong, if (i == 0) "wrong" else text)
+            }.toVector
+            stage.insert(original)
+            view.record(stage)
+          } else ""
+          view.put(SegRow.row(heldSegment.copy(stages = heldSegment.stages.updated(3, name))))
+        }
+        val failed = freshCheck(next)
+        assertEquals((failed.code, failed.kind), (Refusal.InvalidDensity, Some(Kind.Message)))
+      }
+      val delta = this.segments(reopened, b.sessionId, next.epoch).last
+      Vector(1, 5).foreach { excess =>
+        reopened.writing { view =>
+          val stage = view.staging.open(ChronicleTables.Records, owner, b.sessionId.toString)
+          val rows = Vector(excess -> Vector("foreign"), 4 -> Vector("y", "x")).flatMap((i, ids) =>
+            ClickHouseTransferArchiveProducts.keyRow(next.origin, i, ids.map(id => Digest.hash(utf8(id)))))
+          stage.insert(rows.sortBy(_.ordinal))
+          view.put(SegRow.row(delta.copy(stages = delta.stages.updated(2, view.record(stage)))))
+        }
+        val failed = freshCheck(old)
+        assertEquals((failed.code, failed.kind), (Refusal.InvalidDensity, Some(Kind.RecordKey)))
       }
       assert(reopened.mutations.mutate(owner)(_.purge(c.sessionId)))
       assertEquals(intercept[TransferFailure](page(Kind.File, eofCursor)).code, Refusal.TargetChanged)
@@ -236,6 +345,14 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
       val r = revisionOf(storage, b.sessionId, b.revision)
       val old = revisionOf(storage, a.sessionId, a.revision)
       assertEquals((r.epoch, r.messages), (old.epoch, old.messages))
+      val delta = segments(storage, b.sessionId, r.epoch).last
+      storage.writing { view =>
+        val stage = view.staging.open(ChronicleTables.Records, owner, b.sessionId.toString)
+        val digests = Vector("alternate-parent", "raw-parent").map(text => Digest.hash(utf8(text)))
+        val installed = ClickHouseTransferArchiveProducts.keyRow(ArchiveOrigin.Epoch(r.epoch), 3, digests).get
+        stage.insert(Vector(installed))
+        view.put(SegRow.row(delta.copy(stages = delta.stages.updated(2, view.record(stage)))))
+      }
       val child = pi("child", "raw-parent", "assistant", "child of raw-only record", whole.lines.size)
       val open = declaration(of, b.revision, whole ++ child, Some(whole))
       val uploads = storage.uploadStore(UploadPolicy.production)
@@ -275,6 +392,138 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
       assertEquals(rejected, TransferFailure(Refusal.Limit, Some(Kind.IngestReceipt), Some(rangeOf(key))))
       assertEquals(failure(short.writing(_.put(row)))._1, Some(StorageFailureClass.UnitTooLarge))
       assertEquals(shortWire.commits.size, preceding)
+    }
+  }
+
+  private def fixtureWitness(fixture: ClickHouseFixture): (ponygirls.clickhouse.RuntimeInventory, chronicle.storage.transfer.ExportWitness.Target) = {
+    import chronicle.storage.transfer.{Backend, ExportWitness, FreezeId, FreezeRequest, Frozen, NativeHead, Reservation, TargetId}
+    import java.util.UUID
+    import ponygirls.clickhouse.{Engines, RuntimeInventory}
+    val native = new RuntimeInventory(fixture.db.direct, fixture.db.name, Engines.Units)
+    val target = TargetId(native.identity(), native.database, Backend.ClickHouse)
+    val now = native.current().get
+    val freeze = FreezeId(UUID.randomUUID())
+    val digest = Digest.hash(utf8("checked archive correction"))
+    val header = Header(PostgresTransferFence.Marker, UUID.randomUUID(), freeze.value, java.time.Instant.EPOCH,
+      Placement.Store, digest, digest, digest, digest)
+    native -> ExportWitness.Target(Reservation(Frozen(FreezeRequest(freeze, target, Placement.Store), header), digest),
+      NativeHead(target, now.sequence, utf8(now.id)))
+  }
+
+  test("restored LF legacy refuses extension and proves the real bytes against altered, short and foreign native rows") {
+    import ClickHouseTransferArchiveOrder.*
+    import ClickHouseTransferArchiveProducts.*
+    import UploadFixtures.{Content as Data}
+    ClickHouseFixture { fixture =>
+      val storage = started(fixture)
+      val whole = Data(List("{\"a\":\"aa\"}"), Nil)
+      val ask = UploadFixtures.request(identity(), 0, whole)
+      val first = storage.ingest(owner, ask)
+      val pinned = this.revisionOf(storage, first.sessionId, first.revision)
+      val tail = whole ++ Data(List("{}"), Nil)
+      val append = UploadFixtures.declaration(ask.source, first.revision, tail, Some(whole))
+      val uploads = storage.uploadStore(UploadPolicy.production)
+      uploads.abort(owner, uploads.open(owner, append).uploadId)
+      val other = storage.ingest(owner, ask.copy(source = identity(), requestId = java.util.UUID.randomUUID()))
+      val foreign = this.revisionOf(storage, other.sessionId, other.revision)
+      val foreignStage = this.segments(storage, other.sessionId, foreign.epoch).head.stages(1)
+      val id = RevisionId(first.sessionId, first.revision)
+      val origin = ArchiveOrigin.Legacy(id)
+      val body = Wire.encode(IngestRequest.codecJson, ask).mapObject(_.remove("files").remove("messages"))
+      val raw = utf8(whole.raw)
+      val hash = Digest.hash(raw)
+      val file = new Record.RevisionFile(id, 0, FileId(origin, 0), ask.files.head.path, ValueRef(raw.size.toLong, hash))
+      val portable = new Record.Revision(id, pinned.binding, origin, Some(hash.hex), Value.SemanticJson(body), None, 0, 1)
+      val restored = revisionRow(portable, body, Some(pinned.epoch), pinned.segments, Vector(file), MessageCut.empty, RawCut(1, hash, None), BlockBytes)
+      storage.writing(_.put(restored))
+      assertEquals(code(uploads.open(owner, append))._1, "base-mismatch")
+      val segment = this.segments(storage, id.session, pinned.epoch).head
+      val address = RevisionAddress(id, owner, pinned.epoch, origin, pinned.segments, 0, 1, Vector(raw.size.toLong))
+      val nativeSeg = Vector((ChronicleKinds.Seg.key(id.session, pinned.epoch, 0), id.session, pinned.epoch,
+        SegmentAddress(0, 0, 0, 0, 1, sparse = false)))
+      val prefix = ChronicleKinds.RawSpan.prefix(id.session, pinned.epoch)
+      val bounds = CensusBounds(16, 200000L, 8L * BlockBytes, storage.limits.admittedStatement)
+      val named = storage.reading(_.range(ChronicleKinds.RawSpan.page(id.session, pinned.epoch)(None, 16)))
+      def readback(): (ClickHouseTransferArchiveRead, chronicle.storage.transfer.ExportWitness.Target) = {
+        val (native, at) = fixtureWitness(fixture)
+        val actual = storage.reading(v => collectSpans(v, prefix, bounds).toVector)
+        val cat = prepareFromCensus(at, Vector(address), nativeSeg, Vector.empty, actual, Set.empty, 128 * 1024, 8, 8)
+        new ClickHouseTransferArchiveRead(native, cat, storage.limits, BlockBytes, 2L * BlockBytes, BlockBytes, 8) -> at
+      }
+      val (initial, at) = readback()
+      assertEquals(storage.reading(initial.page(_, at, Kind.Revision, None, Bounds.Production)).records.map(Manifest.encode), Vector(Manifest.encode(portable)))
+      assert(storage.reading(initial.checkProducts(_, at, None, Bounds.Production)).nonEmpty)
+      Vector(Some("{\"a\":\"bb\"}\n"), Some("{}\n"), None).foreach { substitute =>
+        storage.writing { view =>
+          val name = substitute.fold(foreignStage) { replacement =>
+            val stage = view.staging.open(ChronicleTables.Raw, owner, id.session.toString)
+            import ponygirls.clickhouse.{StagedRow, StagedValue}
+            stage.insert(Vector(StagedRow(0L, List("0", "0", replacement).map(StagedValue.Text(_)))))
+            view.record(stage)
+          }
+          view.put(SegRow.row(segment.copy(stages = segment.stages.updated(1, name))))
+          named.foreach(row => view.put(row.copy(columns = row.columns.copy(s1 = name))))
+        }
+        val (damaged, fresh) = readback()
+        val refused = intercept[TransferFailure](storage.reading(damaged.checkProducts(_, fresh, None, Bounds.Production)))
+        assertEquals(refused, TransferFailure(Refusal.InvalidBytes, Some(Kind.RevisionFile), Some(rangeOf(Manifest.key(file)))))
+      }
+    }
+  }
+
+  test("the independent span census refuses an unowned prefix even with no expected archive") {
+    import ClickHouseTransferArchiveOrder.*
+    import java.util.UUID
+    import ponygirls.clickhouse.{Columns, Row}
+    ClickHouseFixture { fixture =>
+      val storage = started(fixture)
+      val source = UUID.randomUUID()
+      val epoch = UUID.randomUUID()
+      val kind = ChronicleKinds.RawSpan
+      val physical = kind.key(source, epoch, 0, 0L, 0L)
+      storage.writing(_.put(Row(kind.name, physical, "", Columns.empty.copy(n1 = 1L))))
+      val (_, at) = fixtureWitness(fixture)
+      val limits = CensusBounds(8, 100000L, 4L * BlockBytes, storage.limits.admittedStatement)
+      val spans = storage.reading(v => uuidPrefixes.flatMap(prefix => collectSpans(v, prefix, limits)))
+      val k = Key(Kind.File, Vector(Part.Archive(ArchiveOrigin.Epoch(epoch)), Part.Num(0)))
+      assertEquals(intercept[TransferFailure](prepareFromCensus(at, Vector.empty, Vector.empty, Vector.empty, spans, Set.empty, 4096, 8, 8)),
+        TransferFailure(Refusal.MissingLink, Some(Kind.File), Some(rangeOf(k))))
+      assertEquals(intercept[TransferFailure](prepareFromCensus(at, Vector.empty, Vector.empty, Vector.empty, spans, Set.empty, 1, 8, 8)),
+        TransferFailure(Refusal.Limit, Some(Kind.File), Some(rangeOf(k))))
+    }
+  }
+
+  test("one-over revision length refuses without receiving its native payload or rendering an expansive number") {
+    import ClickHouseTransferArchiveOrder.*
+    import ClickHouseTransferArchiveProducts.*
+    import java.nio.charset.StandardCharsets.UTF_8
+    import io.circe.Json
+    ClickHouseFixture { fixture =>
+      val (engine, wire) = fixture.answered()
+      val storage = started(fixture, engine)
+      val ask = revision(identity(), 0, List("m" -> "request for envelope admission"))
+      val put = storage.ingest(owner, ask)
+      val rev = this.revisionOf(storage, put.sessionId, put.revision)
+      val id = RevisionId(put.sessionId, put.revision)
+      val address = RevisionAddress(id, owner, rev.epoch, ArchiveOrigin.Epoch(rev.epoch), rev.segments, rev.messages, rev.records, rev.files.map(_.bytes).toVector)
+      val actual = rev.envelope.mapObject(_.add("unretained", Json.fromString("z" * (64 * 1024))))
+      storage.writing(_.put(RevRow.row(rev.copy(envelope = actual))))
+      val (native, at) = fixtureWitness(fixture)
+      val held = this.segments(storage, id.session, rev.epoch).map(s => SegmentAddress(s.number, s.first, s.messages, s.firstRecord, s.records, s.stages(2).nonEmpty))
+      val cat = prepare(at, Iterator(address), Iterator(OriginAddress(address, held)), Iterator.empty, 64 * 1024, 16, 8)
+      val max = actual.noSpaces.getBytes(UTF_8).length.toLong - 1L
+      val reader = new ClickHouseTransferArchiveRead(native, cat, storage.limits, max, BlockBytes, BlockBytes, 8)
+      val before = wire.answers.size
+      val key = revisionKey(id)
+      val observed = intercept[TransferFailure](storage.reading(reader.page(_, at, Kind.Revision, None, Bounds.Production)))
+      assertEquals(observed, TransferFailure(Refusal.Limit, Some(Kind.Revision), Some(rangeOf(key))))
+      assert(wire.answers.drop(before).forall(_._2 < 4096L))
+      val huge = io.circe.parser.parse("1e1000000000").toOption.get
+      assertEquals(intercept[TransferFailure](ClickHouseTransferArchiveValues.admitValue(key, Value.SemanticJson(huge), 1024)), observed)
+      val mixed = Json.obj("escape" -> Json.fromString("\u0000\u0084🙂\n\\"), "number" -> io.circe.parser.parse("-0.12300").toOption.get)
+      val bytes = canonicalJson(mixed).size.toLong
+      ClickHouseTransferArchiveValues.admitValue(key, Value.SemanticJson(mixed), bytes)
+      assertEquals(intercept[TransferFailure](ClickHouseTransferArchiveValues.admitValue(key, Value.SemanticJson(mixed), bytes - 1L)), observed)
     }
   }
 }

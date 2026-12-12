@@ -2,7 +2,6 @@ package chronicle.storage.clickhouse
 
 import chronicle.storage.transfer.{ExportWitness, Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
-import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.collection.immutable.SortedMap
 import ponygirls.clickhouse.{Parameter, ReadView, SnapshotQuery, SnapshotTable}
@@ -80,6 +79,30 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
     require(rows > 0 && rows <= Bounds.Production.records && nativeRows > 0 && nativeBytes > 0)
   }
   final case class SourceAddress(owner: String, key: String, session: UUID)
+  final case class SpanAddress(native: String, source: UUID, epoch: UUID, file: Int, bucket: Long, start: Long)
+
+  /** A source identifier is not enough to excuse an unexplained product row. Use this at the census head. */
+  def isErasing(view: ReadView, source: SourceAddress): Boolean = {
+    val id = source.session
+    view.get(ChronicleKinds.Tombstone.name, ChronicleKinds.Tombstone.key(id)).exists(_.body == source.owner) &&
+      view.get(ChronicleKinds.PurgeQ.name, ChronicleKinds.PurgeQ.key(id)).exists(_.body == source.owner) &&
+      view.get(ChronicleKinds.Src.name, ChronicleKinds.Src.key(id)).isEmpty &&
+      view.get(ChronicleKinds.Source.name, SourceRow.key(source.owner, source.key)).exists(SourceRow.source(_) == id)
+  }
+
+  /** Call before retaining a census page, and reserve the additional grouping budget before assembly. */
+  final class CensusBudget(maxBytes: Long) {
+    private var remaining = maxBytes
+    def left: Long = remaining
+    def revision(r: RevisionAddress): Unit = charge(revisionKey(r.id), 768L + r.owner.length * 4L + r.files.size * 32L)
+    def segment(native: String, epoch: UUID): Unit = charge(originKey(Kind.Origin, ArchiveOrigin.Epoch(epoch)), 512L + native.length * 4L)
+    def receipt(a: ReceiptAddress): Unit = charge(a.key, 256L + (a.owner.length + a.sourceKey.length) * 4L)
+    def span(a: SpanAddress): Unit = charge(Key(Kind.File, Vector(Part.Archive(ArchiveOrigin.Epoch(a.epoch)), Part.Num(a.file))), 256L + a.native.length * 4L)
+    def charge(key: Key, bytes: Long): Unit = {
+      check(key, bytes >= 0 && bytes <= remaining, Refusal.Limit)
+      remaining -= bytes
+    }
+  }
 
   /** Independent census can walk flat UUID keys by these leading byte prefixes. Their concatenation
     * orders canonical lowercase UUIDs as unsigned 128-bit IDs, without ordering escaped owner text. */
@@ -172,7 +195,8 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
   /** Independent reverse coverage of committed upload bindings, including after content erasure.
     * Two committed attempts of an identity cannot both be what ordinary reopen retrieves. */
   def checkCommitted(view: ReadView, id: UUID, maxValueBytes: Long): Unit = {
-    val attempt = ClickHouseUploadRows.get(view, id).getOrElse(throw TransferFailure(Refusal.MissingLink, Some(Kind.IngestReceipt)))
+    val bindingKey = Key(Kind.TerminalUpload, Vector(Part.Id(id)))
+    val (attempt, _) = ClickHouseTransferArchiveProducts.boundAttempt(view, bindingKey, id, maxValueBytes)
     val key = receiptKey(attempt.owner, attempt.key, attempt.requestId)
     check(key, attempt.phase == chronicle.api.UploadPhase.Committed, Refusal.MissingLink)
     val latest = ClickHouseUploadRows.latest(view, attempt.owner, attempt.key, attempt.requestId)
@@ -181,16 +205,44 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
       .getOrElse(refuse(key, Refusal.MissingLink))
   }
 
+  def rawSpans(view: ReadView, prefix: String, after: Option[String], bounds: CensusBounds): Vector[SpanAddress] = {
+    val kind = ChronicleKinds.RawSpan
+    seek(view, kind, "n1", "", prefix, after, bounds) { r =>
+      val key = r.text("key")
+      val parts = Stored.parts(kind, key)
+      val source = Stored.id(kind, parts(0)); val epoch = Stored.id(kind, parts(1))
+      val file = Stored.number(kind, parts(2), 10)
+      def coordinate(at: Int): Long = parts(at).toLongOption.filter(n => n >= 0 && Keys.number(n, 19) == parts(at)).getOrElse(Stored.broken(kind))
+      SpanAddress(key, source, epoch, file, coordinate(3), coordinate(4))
+    }
+  }
+
   /** The caller accumulates each native census page once. Keep its temporary vectors within the same charged
     * budget as the ordered catalogue, then release them. The segment scan is independent of the revision cuts. */
   def prepareFromCensus(at: ExportWitness.Target, revisions: Vector[RevisionAddress],
-    segments: Vector[(String, UUID, UUID, SegmentAddress)], receipts: Vector[ReceiptAddress],
+    segments: Vector[(String, UUID, UUID, SegmentAddress)], receipts: Vector[ReceiptAddress], spans: Vector[SpanAddress],
     erasing: Set[UUID], maxLocatorBytes: Long, maxSegmentsPerOrigin: Int, maxFilesPerRevision: Int): Catalogue = {
+    // Account for the grouping maps, their vectors, sorting and the still-live inputs before allocating any of them.
+    val peak = new CensusBudget(maxLocatorBytes)
+    revisions.foreach(peak.revision)
+    segments.foreach { (native, _, epoch, _) => peak.segment(native, epoch) }
+    receipts.foreach(peak.receipt)
+    spans.foreach(peak.span)
+    erasing.foreach(id => peak.charge(Key(Kind.Revision, Vector(Part.Id(id))), 128L))
     val byPhysical = revisions.groupBy(r => r.id.session -> r.epoch)
     val native = segments.groupMap(row => row._2 -> row._3)(_._4)
     native.keysIterator.foreach { case (source, epoch) =>
       val key = originKey(Kind.Origin, ArchiveOrigin.Epoch(epoch))
       check(key, byPhysical.contains(source -> epoch) || erasing(source), Refusal.MissingLink)
+    }
+    spans.foreach { a =>
+      val cuts = byPhysical.get(a.source -> a.epoch)
+      val id = cuts.fold[ArchiveOrigin](ArchiveOrigin.Epoch(a.epoch))(_.head.origin)
+      val key = Key(Kind.File, Vector(Part.Archive(id), Part.Num(a.file)))
+      check(key, cuts.nonEmpty || erasing(a.source), Refusal.MissingLink)
+      cuts.foreach { held =>
+        check(key, held.exists(r => r.files.lift(a.file).exists(a.start < _)), Refusal.InvalidDensity)
+      }
     }
     val origins = byPhysical.valuesIterator.map { cuts =>
       val first = cuts.head
@@ -207,7 +259,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
       check(key, held.size <= maxSegmentsPerOrigin, Refusal.Limit)
       OriginAddress(greatest, held.sortBy(_.number))
     }
-    prepare(at, revisions.iterator, origins, receipts.iterator, maxLocatorBytes, maxSegmentsPerOrigin, maxFilesPerRevision)
+    prepare(at, revisions.iterator, origins, receipts.iterator, peak.left, maxSegmentsPerOrigin, maxFilesPerRevision)
   }
 
   def prepare(at: ExportWitness.Target, revisions: Iterator[RevisionAddress], origins: Iterator[OriginAddress],
@@ -223,7 +275,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
     val sourceEpoch = scala.collection.mutable.HashMap.empty[UUID, ArchiveOrigin]
     revisions.foreach { r =>
       val key = revisionKey(r.id)
-      charge(key, 1024L + r.owner.getBytes(UTF_8).length * 2L + r.files.size * 32L)
+      charge(key, 1024L + r.owner.length * 8L + r.files.size * 32L)
       check(key, r.files.size <= maxFilesPerRevision, Refusal.Limit)
       check(key, r.id.revision > 0 && r.segments >= 0 && r.messages >= 0 && r.records >= 0 && r.files.forall(_ >= 0))
       check(key, !rs.contains(key), Refusal.Duplicate)
@@ -255,7 +307,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
         r.files.zip(o.head.files).forall(_ <= _), Refusal.InvalidDensity)
     }
     receipts.foreach { a =>
-      charge(a.key, 1024L + 2L * (a.owner.getBytes(UTF_8).length + a.sourceKey.getBytes(UTF_8).length))
+      charge(a.key, 1024L + 2L * (a.owner.length + a.sourceKey.length) * 4L)
       check(a.key, !as.contains(a.key), Refusal.Duplicate)
       as = as.updated(a.key, a)
     }

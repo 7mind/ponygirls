@@ -1,11 +1,11 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{ResumableSha256, Wire}
+import chronicle.{ArchiveProjection, ResumableSha256, Wire}
 import chronicle.storage.transfer.{Backend, ExportWitness, NativeHead, Refusal, TargetId, TransferFailure}
 import chronicle.storage.transfer.ImportClosure.BlockObligation
 import chronicle.storage.transfer.Manifest.*
 import java.nio.charset.StandardCharsets.UTF_8
-import ponygirls.clickhouse.{Parameter, ReadView, RuntimeInventory, SnapshotQuery, SnapshotTable, StagedValue}
+import ponygirls.clickhouse.{Parameter, ReadView, RuntimeInventory, SnapshotQuery, SnapshotTable, StagedRow, StagedValue}
 
 /** Dark reader over a caller-owned short unit. The order directory is an independently prepared,
   * payload-free census; none of these methods keeps a ReadView or reads an importer stage. */
@@ -30,8 +30,9 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     val key = revisionKey(address.id)
     val k = RevRow.key(address.id.session, address.id.revision)
     checked(key, Refusal.InvalidRecord) {
-      val held = view.get(ChronicleKinds.Rev.name, k).getOrElse(refuse(key, Refusal.MissingLink))
+      val held = boundedRow(view, key, ChronicleKinds.Rev.name, k, Vector("envelope"), maxValueBytes).getOrElse(refuse(key, Refusal.MissingLink))
       val value = RevRow.value(held)
+      canonicalSize(key, value.envelope, maxValueBytes)
       val c = held.columns
       check(key, RevRow.extent(k, c.s1, c.s2, c.n1) == value.extent && c.n2 == value.described && held.key == k &&
         value.revision == address.id.revision && value.source == address.id.session && origin(value) == address.origin &&
@@ -169,9 +170,64 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     check(key, actual == Vector(expected), Refusal.InvalidDensity)
   }
 
+  /** All named stage queries share the exact owner, source, stage and segment predicate. */
+  private def named[A](view: ReadView, owner: String, seg: StoredSegment, slot: Int, table: String,
+    projection: String, suffix: String, extra: List[(String, Parameter)])(decode: ponygirls.clickhouse.Record => A): Vector[A] = {
+    val key = ChronicleKinds.Seg.key(seg.source, seg.epoch, seg.number)
+    view.select(SnapshotQuery(s"SELECT $projection FROM $table WHERE namespace = {owner:String} AND source = {source:String} " +
+      s"AND stage = {stage:String} AND stage IN (SELECT a1[${slot + 1}] FROM naming WHERE key = {segment:String}) $suffix",
+      List(SnapshotTable("naming", ChronicleKinds.Seg.name, key)), List("owner" -> Parameter.Text(owner),
+        "source" -> Parameter.Text(seg.source.toString), "stage" -> Parameter.Text(seg.stages(slot)), "segment" -> Parameter.Text(key)) ++ extra,
+      Some(limits.admittedStatement)))(decode)
+  }
+
+  private def extent(view: ReadView, owner: String, seg: StoredSegment, slot: Int, table: String): (Long, Long, Long) =
+    named(view, owner, seg, slot, table, "count() AS total, min(ordinal) AS first, max(ordinal) AS last", "", Nil)(r =>
+      (r.whole("total"), r.whole("first"), r.whole("last"))).head
+
+  private[clickhouse] def recordCoverage(view: ReadView, owner: OriginAddress, address: SegmentAddress): Unit = {
+    val seg = segment(view, owner, address)
+    if (seg.stages(2).nonEmpty) {
+      val (count, min, max) = extent(view, owner.head.owner, seg, 2, ChronicleTables.Records.name)
+      val k = Key(Kind.RecordKey, Vector(Part.Archive(owner.head.origin), Part.Num(seg.firstRecord.toLong)))
+      check(k, count > 0 && count <= seg.records && min >= seg.firstRecord && max < seg.firstRecord.toLong + seg.records,
+        Refusal.InvalidDensity)
+    }
+  }
+
+  private[clickhouse] def fragmentRows(view: ReadView, owner: OriginAddress, address: SegmentAddress): (Long, Iterator[StagedRow]) = {
+    val s = segment(view, owner, address)
+    val key = Key(Kind.Message, Vector(Part.Archive(owner.head.origin), Part.Num(s.first.toLong)))
+    check(key, s.fragments >= 0 && s.stages(3).nonEmpty == (s.fragments > 0), Refusal.InvalidDensity)
+    if (s.fragments == 0) 0L -> Iterator.empty
+    else {
+      val (count, min, max) = extent(view, owner.head.owner, s, 3, ChronicleTables.Fragments.name)
+      check(key, count == s.fragments && min == 0 && max == count - 1L, Refusal.InvalidDensity)
+      val cap = ArchiveProjection.fragmentBytes.toLong
+      val batch = (view.maxAnswerBytes / (8 * (cap + 128))).min(16L)
+      check(key, batch > 0, Refusal.Limit)
+      val rows = Iterator.unfold(0L) { from =>
+        if (from >= count) None
+        else {
+          val take = batch.min(count - from)
+          val staged = named(view, owner.head.owner, s, 3, ChronicleTables.Fragments.name,
+            "ordinal, length(value) AS bytes, if(bytes <= {cap:UInt64},value,'') AS text",
+            "AND ordinal >= {from:UInt32} ORDER BY ordinal LIMIT {take:UInt64}",
+            List("from" -> Parameter.Whole(from), "take" -> Parameter.Whole(take), "cap" -> Parameter.Whole(cap))) { r =>
+            check(key, r.whole("bytes") <= cap, Refusal.Limit)
+            StagedRow(r.whole("ordinal"), List(StagedValue.Text(r.text("text"))))
+          }
+          check(key, staged.size == take && staged.zipWithIndex.forall((r, i) => r.ordinal == from + i), Refusal.InvalidDensity)
+          Some(staged -> (from + take))
+        }
+      }.flatten
+      count -> rows
+    }
+  }
+
   private[clickhouse] def keys(view: ReadView, o: OriginAddress, s: SegmentAddress, after: Option[Key]): Iterator[Record] = {
     val archive = o.head.origin
-    val anchor = originKey(Kind.RecordKey, archive)
+    val anchor = Key(Kind.RecordKey, Vector(Part.Archive(archive), Part.Num(s.firstRecord.toLong)))
     val prior = after.filter(_.parts.head == Part.Archive(archive))
     val index = prior.collect { case Key(_, Vector(_, Part.Num(n), _)) => n }.getOrElse(0L)
     val start = index.max(s.firstRecord.toLong)
@@ -180,7 +236,14 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     else {
       val seg = segment(view, o, s)
       def read(from: Long) = {
-        val found = view.staged(ChronicleTables.Records, o.head.owner, seg.source.toString, seg.stages(2), from, 2)
+        val found = named(view, o.head.owner, seg, 2, ChronicleTables.Records.name,
+          "ordinal, length(keys) AS bytes, if(bytes <= 129,keys,'') AS hashes",
+          "AND ordinal >= {from:UInt32} ORDER BY ordinal LIMIT 2", List("from" -> Parameter.Whole(from))) { r =>
+          val ordinal = r.whole("ordinal")
+          check(anchor, r.whole("bytes") <= 129, Refusal.Limit)
+          check(anchor, ordinal >= from && ordinal < end, Refusal.InvalidDensity)
+          StagedRow(ordinal, List(StagedValue.Text(r.text("hashes"))))
+        }
         check(anchor, (from != s.firstRecord.toLong || found.nonEmpty) &&
           (found.size != 2 || found(0).ordinal < found(1).ordinal), Refusal.InvalidDensity)
         found.headOption
@@ -262,7 +325,16 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
   def page(view: ReadView, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page = {
     bind(view, at)
     after.foreach(_.check(kind, at.snapshot))
-    val input = seek(view, kind, after.map(_.position.asInstanceOf[CursorPosition.Keyset].last)).buffered
+    val predecessor = after.map(_.position.asInstanceOf[CursorPosition.Keyset].last)
+    if (kind == Kind.FileBlock) predecessor.foreach { k =>
+      k.parts match {
+        case Vector(Part.Archive(id), Part.Num(file), Part.Num(offset)) =>
+          val length = catalogue.origin(id).flatMap(o => Option.when(file >= 0 && file.isValidInt)(file.toInt).flatMap(o.head.files.lift))
+          check(k, offset >= 0 && offset % BlockBytes == 0 && length.exists(offset < _), Refusal.InvalidCursor)
+        case _ => refuse(k, Refusal.InvalidCursor)
+      }
+    }
+    val input = seek(view, kind, predecessor).buffered
     val rows = Vector.newBuilder[Record]
     var count = 0
     var bytes = 0L
@@ -341,9 +413,7 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
         message(view, o, s, n.toInt)._3
       case (Kind.IngestReceipt, ValueField.Result, _) =>
         val a = catalogue.receipts.getOrElse(k, refuse(k, Refusal.MissingLink))
-        readReceipt(view, a.owner, a.sourceKey, a.request, a.session, maxValueBytes).getOrElse(refuse(k, Refusal.MissingLink))
-        val row = view.get(ChronicleKinds.Receipt.name, ReceiptRow.key(a.session, a.request)).getOrElse(refuse(k, Refusal.MissingLink))
-        Stored.fields(ChronicleKinds.Receipt, row.body).apply("receipt").getOrElse(refuse(k, Refusal.InvalidRecord))
+        readReceiptWithBody(view, a.owner, a.sourceKey, a.request, a.session, maxValueBytes).getOrElse(refuse(k, Refusal.MissingLink))._2
       case _ => refuse(k, Refusal.InvalidBytes)
     }
     val bytes = canonicalJson(body)
