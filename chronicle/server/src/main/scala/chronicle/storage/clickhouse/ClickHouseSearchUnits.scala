@@ -8,9 +8,11 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
 
 /** Dark binding: construction neither prepares the store nor selects a search door. */
-private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage, deployed: IndexProfile, beforeFence: () => Unit) extends SearchUnits {
+private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage, deployed: IndexProfile, beforeFence: () => Unit,
+    afterRestoreMutation: (String, String) => Unit) extends SearchUnits {
   import ClickHouseSearchUnits.ArchiveWrite
 
+  def this(storage: ClickHouseStorage, deployed: IndexProfile, beforeFence: () => Unit) = this(storage, deployed, beforeFence, (_, _) => ())
   def this(storage: ClickHouseStorage, deployed: IndexProfile) = this(storage, deployed, () => ())
 
   private val preferences = Some(PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Chronicle),
@@ -63,8 +65,11 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
       SearchUnitsViews.scoped { scope =>
         borrowed { check =>
           storage.accountUnits.joining(raw) { (archive, account) =>
-            def index(unit: RetrievalUnit): RetrievalUnit = new BoundWrites(scope.writes(unit, _ => ()), unit, check, scope)
-            work(new BorrowedWrite({ check(); archive }), scope.writeAccount(account), index(joint.view(pieces)), index(joint.view(heads)))
+            def index(backend: ClickHouseRetrieval): RetrievalUnit = {
+              val unit = joint.view(backend)
+              new BoundWrites(scope.writes(unit, _ => ()), unit, check, scope, backend.namespace)
+            }
+            work(new BorrowedWrite({ check(); archive }), scope.writeAccount(account), index(pieces), index(heads))
           }
         }
       }
@@ -120,20 +125,26 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
       additional(unit.publishedVectors(id, pin, first, count, deadline)(proof))
   }
 
-  private final class BoundWrites(guarded: RetrievalUnit, joint: RetrievalUnit, check: () => Unit, scope: SearchUnitsViews.Scope)
+  private final class BoundWrites(guarded: RetrievalUnit, joint: RetrievalUnit, check: () => Unit, scope: SearchUnitsViews.Scope,
+      namespace: String)
       extends BoundReads(guarded, joint, check) with RetrievalUnit {
     export guarded.{createIncarnation, beginStage, stagePart, sealStage, installStage, describeManifest, beginDescription, appendDescription,
       applyDescription, abandonDescription, abandonStage, collectManifest, purgeManifest, put, putAll, describe, setAdmissionEnabled,
       setAdmissionMembership, backfillPublishedOwners, remove, purge, purgeAll, claim, renew, accept, publish, fail}
     override protected def additional[A](call: => A): A = scope.mutate(call)
+    private def restoreMutation[A](operation: String)(write: => A): A = additional {
+      val answer = write
+      afterRestoreMutation(namespace, operation)
+      answer
+    }
     override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority], proof: HeldProof): RestoreToken =
-      additional(joint.beginRestore(spec)(authority, proof))
+      restoreMutation("beginRestore")(joint.beginRestore(spec)(authority, proof))
     override def restorePart(token: RestoreToken, part: RestorePart)(authority: => Option[ManifestAuthority], proof: HeldProof): StageProgress =
-      additional(joint.restorePart(token, part)(authority, proof))
+      restoreMutation("restorePart")(joint.restorePart(token, part)(authority, proof))
     override def sealRestore(token: RestoreToken, expected: StageProgress, checked: Int)(authority: => Option[ManifestAuthority], proof: HeldProof): SealProgress =
-      additional(joint.sealRestore(token, expected, checked)(authority, proof))
+      restoreMutation("sealRestore")(joint.sealRestore(token, expected, checked)(authority, proof))
     override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority], proof: HeldProof): ManifestPin =
-      additional(joint.restore(token)(authority, proof))
+      restoreMutation("restore")(joint.restore(token)(authority, proof))
   }
 }
 
