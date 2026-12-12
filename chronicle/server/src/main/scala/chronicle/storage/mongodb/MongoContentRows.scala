@@ -215,9 +215,10 @@ private[mongodb] final case class StoredFile(path: String, sha256: String, bytes
   * @param last the latest time of its messages as `Instant.toString` writes it, None where no message has a time
   * @param described what the members `metadata`, `source`, `completion` and `redacted` of its description cost a
   *                  read ([[Revisions.described]])
-  * @param envelope the request as it is stored, without messages and files, as JSON text (`EpochWriter.envelope`) */
+  * @param envelope the request as it is stored, without messages and files, as JSON text (`EpochWriter.envelope`)
+  * @param epochIdentity the portable identity of an origin from another store, on its base revision only */
 private[mongodb] final case class StoredRevision(source: UUID, revision: Int, binding: UUID, base: Int, messages: Int, files: List[StoredFile], chain: Vector[Byte],
-  extendable: Boolean, last: Option[String], described: Long, envelope: String) {
+  extendable: Boolean, last: Option[String], described: Long, envelope: String, epochIdentity: Option[UUID] = None) {
   def extent: RevisionExtent = RevisionExtent(source, revision, base, messages)
   /** The envelope as a request without messages and files. */
   def request: IngestRequest = Revisions.request(envelope)
@@ -233,6 +234,7 @@ private[mongodb] final case class DescribedRevision(source: UUID, revision: Int,
   * |---|---|---|
   * | `binding` | text | the binding's id |
   * | `base`, `messages` | int | the revision that began its epoch; its count of messages |
+  * | `epochIdentity` | optional text | the original identity of an imported epoch, on the extending base only |
   * | `files` | array of {`path` text, `sha256` text, `bytes` long} | its raw files |
   * | `chain` | bytes (32) | its message chain |
   * | `extendable` | flag | whether a later revision may extend it |
@@ -246,6 +248,7 @@ private[mongodb] object Revisions {
   val collection: Collection = Collection("ch_revisions", Vector.empty)
   private val Envelope = "envelope"
   private val Last = "last"
+  private val EpochIdentity = "epochIdentity"
   def key(source: UUID, revision: Int): String = Keys.of(Keys.id(source), Keys.number(revision))
   /** The source and the revision that the key of a document names. */
   def named(id: String): (UUID, Int) = {
@@ -259,11 +262,25 @@ private[mongodb] object Revisions {
     json <- io.circe.parser.parse(envelope).toOption
     request <- IngestRequest.codecJson.decode(chronicle.Wire.ctx, json.deepMerge(Json.obj("messages" -> Json.arr(), "files" -> Json.arr()))).toOption
   } yield request).getOrElse(ContentRows.broken(collection, Envelope))
-  def document(revision: StoredRevision): BsonDocument = Doc("_id" -> Doc.text(key(revision.source, revision.revision)), "binding" -> Doc.text(revision.binding.toString),
-    "base" -> Doc.int(revision.base), "messages" -> Doc.int(revision.messages),
-    "files" -> Doc.array(revision.files.map(file => Doc("path" -> Doc.text(file.path), "sha256" -> Doc.text(file.sha256), "bytes" -> Doc.long(file.bytes)))),
-    "chain" -> Doc.bytes(revision.chain.toArray), "extendable" -> Doc.flag(revision.extendable), Last -> Doc.optional(revision.last)(Doc.text),
-    "described" -> Doc.long(revision.described), Envelope -> Doc.text(revision.envelope))
+  private def checkEpochIdentity(number: Int, base: Int, extendable: Boolean): Unit =
+    if (number <= 0 || base != number || !extendable) ContentRows.broken(collection, EpochIdentity)
+  private def epochIdentity(document: BsonDocument, stored: Stored, number: Int, base: Int, extendable: Boolean): Option[UUID] =
+    Option.when(document.containsKey(EpochIdentity)) {
+      checkEpochIdentity(number, base, extendable)
+      ContentRows.uuid(collection, EpochIdentity, stored.text(EpochIdentity))
+    }
+  def document(revision: StoredRevision): BsonDocument = {
+    val row = Doc("_id" -> Doc.text(key(revision.source, revision.revision)), "binding" -> Doc.text(revision.binding.toString),
+      "base" -> Doc.int(revision.base), "messages" -> Doc.int(revision.messages),
+      "files" -> Doc.array(revision.files.map(file => Doc("path" -> Doc.text(file.path), "sha256" -> Doc.text(file.sha256), "bytes" -> Doc.long(file.bytes)))),
+      "chain" -> Doc.bytes(revision.chain.toArray), "extendable" -> Doc.flag(revision.extendable), Last -> Doc.optional(revision.last)(Doc.text),
+      "described" -> Doc.long(revision.described), Envelope -> Doc.text(revision.envelope))
+    revision.epochIdentity.foreach { id =>
+      checkEpochIdentity(revision.revision, revision.base, revision.extendable)
+      row.put(EpochIdentity, Doc.text(id.toString))
+    }
+    row
+  }
   /** The latest time of a revision's messages as its document holds it: the text that `Instant.toString` writes of
     * an instant, which is kept as it is, with every digit; None where no message has a time. Any other text is no
     * document of this storage. */
@@ -279,8 +296,10 @@ private[mongodb] object Revisions {
   def revision(document: BsonDocument): StoredRevision = {
     val stored = Stored(collection.name, document)
     val (source, number) = named(stored.id)
-    StoredRevision(source, number, ContentRows.uuid(collection, "binding", stored.text("binding")), stored.int("base"), stored.int("messages"), files(stored), stored.bytes("chain").toVector,
-      stored.flag("extendable"), last(stored), stored.long("described"), stored.text(Envelope))
+    val base = stored.int("base")
+    val extendable = stored.flag("extendable")
+    StoredRevision(source, number, ContentRows.uuid(collection, "binding", stored.text("binding")), base, stored.int("messages"), files(stored), stored.bytes("chain").toVector,
+      extendable, last(stored), stored.long("described"), stored.text(Envelope), epochIdentity(document, stored, number, base, extendable))
   }
   /** The fields of an extent, and the extent that a document of at least those fields holds. */
   val extentFields: Bson = ContentRows.only("base", "messages")
@@ -291,10 +310,13 @@ private[mongodb] object Revisions {
   }
   /** Every field of a revision's document but its envelope, its binding and what its description costs, and what a
     * document of at least those fields holds: what an ingest reads of a head that its request may extend. */
-  val layoutFields: Bson = ContentRows.only("base", "messages", "files", "chain", "extendable", Last)
+  val layoutFields: Bson = ContentRows.only("base", "messages", "files", "chain", "extendable", Last, EpochIdentity)
   def layout(document: BsonDocument): HeadLayout = {
     val stored = Stored(collection.name, document)
-    HeadLayout(extent(document), files(stored), stored.bytes("chain").toVector, stored.flag("extendable"), last(stored))
+    val extent = this.extent(document)
+    val extendable = stored.flag("extendable")
+    epochIdentity(document, stored, extent.revision, extent.base, extendable)
+    HeadLayout(extent, files(stored), stored.bytes("chain").toVector, extendable, last(stored))
   }
   /** The fields of a description, and the description that a document of at least those fields holds: the members
     * `metadata`, `source`, `completion` and `redacted` of its request are the revision's, as the wire wrote them. */

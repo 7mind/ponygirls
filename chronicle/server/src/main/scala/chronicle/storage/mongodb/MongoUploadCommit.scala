@@ -176,9 +176,13 @@ private[mongodb] object UploadCommit {
 
   /** Uploads can take one large record, including a message whose fields other than text do not fit in a head.
     * Such a head keeps the size of its JSON rest, whose bytes follow the text/fold pieces in the same key range. */
-  def message(epoch: ContentEpoch, position: Int, message: Message, limits: ContentLimits): Iterator[Written] = {
+  def message(epoch: ContentEpoch, position: Int, message: Message, limits: ContentLimits): Iterator[Written] =
+    storedMessage(epoch, position, message.copy(text = SnapshotProjection.text(message.text)), limits)
+
+  /** The native message form for a value already in the stored display projection. */
+  def storedMessage(epoch: ContentEpoch, position: Int, message: Message, limits: ContentLimits): Iterator[Written] = {
     def written(collection: Collection, row: org.bson.BsonDocument): Written = Written(collection, row, ContentRows.size(row))
-    val (head, pieces) = Cut.message(position, message.copy(text = SnapshotProjection.text(message.text)), limits)
+    val (head, pieces) = Cut.message(position, message, limits)
     val row = written(Heads.collection, Heads.document(epoch, head))
     val text = pieces.iterator.map(piece => written(Pieces.collection, Pieces.document(epoch, piece)))
     if (row.bytes <= MongoStore.DocumentBytes) Iterator.single(row) ++ text else {

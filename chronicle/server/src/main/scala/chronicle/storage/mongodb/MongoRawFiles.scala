@@ -30,10 +30,20 @@ private[mongodb] final class MongoFileBytes(val collection: Collection) extends 
       val document = Doc("_id" -> Doc.text(key(file, from + at)), "bytes" -> Doc.bytes(piece))
       Written(collection, document, ContentRows.size(document))
     }
-  def read(unit: ReadUnit, file: String, from: Long, until: Long)(each: (Array[Byte], Int, Int) => Unit): Unit = {
+  def read(unit: ReadUnit, file: String, from: Long, until: Long)(each: (Array[Byte], Int, Int) => Unit): Unit =
+    readRange(unit, file, from, until, None, _ => ())(each)
+
+  /** The transfer already knows its committed end. Count and bound the whole native rows touched, including
+    * the predecessor whose bytes may be almost entirely outside its logical window. */
+  def readLimited(unit: ReadUnit, file: String, from: Long, until: Long, maxRows: Int)(inspect: Long => Unit)(each: (Array[Byte], Int, Int) => Unit): Unit =
+    readRange(unit, file, from, until, Some(maxRows), row => inspect(ContentRows.size(row)))(each)
+
+  private def readRange(unit: ReadUnit, file: String, from: Long, until: Long, maxRows: Option[Int],
+    inspect: org.bson.BsonDocument => Unit)(each: (Array[Byte], Int, Int) => Unit): Unit = {
     var next = from
     def broken: Nothing = throw DomainError("internal", "raw file pieces do not cover the requested bytes")
     def accept(document: org.bson.BsonDocument): Unit = {
+      inspect(document)
       val row = Stored(collection.name, document)
       val at = ContentRows.long(collection, row.id.substring(file.length + Keys.Separator.length))
       val bytes = row.bytes("bytes")
@@ -45,7 +55,8 @@ private[mongodb] final class MongoFileBytes(val collection: Collection) extends 
     if (from < until) {
       if (from > 0) collection.in(unit).first(Query(ContentRows.between(key(file, 0), key(file, from + 1)))
         .sorted(Doc("_id" -> Doc.int(-1)))).fold(broken)(accept)
-      collection.in(unit).foreach(Query(ContentRows.between(key(file, if (from > 0) from + 1 else 0L), key(file, until))).sorted(ContentRows.ascending))(accept)
+      val range = Query(ContentRows.between(key(file, if (from > 0) from + 1 else 0L), key(file, until))).sorted(ContentRows.ascending)
+      collection.in(unit).foreach(maxRows.fold(range)(range.limited))(accept)
       if (next != until) broken
     }
   }
