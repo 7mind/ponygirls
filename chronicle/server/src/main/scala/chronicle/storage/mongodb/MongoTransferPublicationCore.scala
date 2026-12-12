@@ -53,7 +53,10 @@ private[mongodb] final class MongoTransferPublicationCore(order: Option[MongoTra
         val document = found(unit, GenerationDocs.collection, id.toString, parent)
         val generation = GenerationDocs.generation(document)
         ensure(generation.source == source && generation.published && generation.version.nonEmpty, Refusal.MissingLink, parent.kind, Some(parent))
-        GenerationDocs.cut(document).map(semantic(_, parent)._2)
+        GenerationDocs.cut(document).map { text =>
+          GenerationDocs.restored(text, generation.source, generation.id)
+          semantic(text, parent)._2
+        }
       case (Kind.Passage, Vector(Part.Id(origin), Part.Num(position), Part.Id(id)), _) if position >= 0 && position <= Int.MaxValue =>
         publishedOrigin(unit, origin, parent)
         val payload = PassageDocs.checked(found(unit, PassageDocs.collection, PassageDocs.key(origin, position.toInt), parent))
@@ -134,8 +137,9 @@ private[mongodb] object MongoTransferPublicationCore {
     ensure(gen.revision > 0 && gen.passages >= 0 && gen.pieces >= 0, Refusal.InvalidRecord, key.kind, Some(key))
     // Decoding an old cut for its stored boundary alone does not publish or resume any run. The parser's
     // namespace is not part of the cut's encoding, and is never written back into this generation.
+    val lastWindow = GenerationDocs.lastWindow(document, gen.source, gen.id)
     val lineage = gen.version.map { v =>
-      Lineage(gen.lineage, v, gen.parent, GenerationDocs.lastWindow(document, gen.source, gen.id), GenerationDocs.cut(document).map(jsonValue(_, key)), gen.pieces.toLong)
+      Lineage(gen.lineage, v, gen.parent, lastWindow, GenerationDocs.cut(document).map(jsonValue(_, key)), gen.pieces.toLong)
     }
     Record.Generation(GenerationId(gen.source, gen.id), gen.revision, gen.profile, gen.formatLabel, gen.passages.toLong, gen.retired, gen.publishingRun, lineage)
   }

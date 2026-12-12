@@ -359,6 +359,7 @@ private[mongodb] object Publication {
       Check(GenerationDocs.latest(unit, of.lineage).exists(latest => latest.generation == of.generation && latest.version == of.version), "internal",
         "an incremental publication's parent is not its lineage's latest version")
       val (stored, exact) = GenerationDocs.forSwitch(unit, of.generation).getOrElse(throw DomainError("internal", "an incremental publication's parent is not in the store"))
+      Check(stored.source == claim.sessionId, "stale-claim", "an incremental publication's parent belongs to another source")
       val written = staging.rewritten.toSet
       (stored, PublicationRules.ownRanges(of.cut, PublicationRules.rewriteWindows(of.cut).filter((lo, _) => written(lo)).toList), exact)
     }

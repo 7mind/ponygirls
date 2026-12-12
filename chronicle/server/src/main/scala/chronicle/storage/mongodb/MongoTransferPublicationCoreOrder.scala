@@ -18,6 +18,8 @@ private[mongodb] final class MongoTransferPublicationCoreOrder(expected: ExportW
   private var after = Option.empty[String]
   private var groups = Vector.empty[((UUID, Int), Vector[(Key, Endpoints)])]
   private var group = 0
+  private var sweep = Option.empty[LifetimeSweep]
+  private val versionCounts = mutable.HashMap.empty[UUID, Int]
   private var measured = 0L
   private val origins = mutable.HashMap.empty[UUID, (UUID, Option[UUID], Option[Int])]
   private val versions = mutable.HashSet.empty[(UUID, Int)]
@@ -75,6 +77,7 @@ private[mongodb] final class MongoTransferPublicationCoreOrder(expected: ExportW
             origins(gen.id) = ((gen.source, gen.lineageId, gen.version))
             gen.version.foreach { version =>
               ensure(versions.add(gen.lineage -> version), Refusal.Duplicate, Kind.Generation, Some(key))
+              versionCounts(gen.lineage) = versionCounts.getOrElse(gen.lineage, 0) + 1
               val slice = GenerationDocs.membership(document, gen, history = true).getOrElse(refuse(Refusal.InvalidInterval, Kind.Interval,
                 Some(Key(Kind.Interval, Vector(Part.Id(gen.lineage))))))
               PublicationMembership.lanes.foreach { lane =>
@@ -139,24 +142,13 @@ private[mongodb] final class MongoTransferPublicationCoreOrder(expected: ExportW
         case Phase.Intervals =>
           if (group == groups.size) phase = Phase.Done
           else {
-            val ((lineage, lane), entries) = groups(group)
-            val lookups = entries.flatMap { (key, ends) =>
-              val start = ends.start.getOrElse(refuse(Refusal.MissingLink, Kind.Interval, Some(key)))
-              start +: ends.end.toVector
+            val current = sweep.getOrElse {
+              val ((lineage, lane), entries) = groups(group)
+              val created = new LifetimeSweep(lineage, lane, entries)
+              sweep = Some(created)
+              created
             }
-            val rows = GenerationDocs.locatedIntervals(unit, lookups)
-            val exact = entries.map { (key, ends) =>
-              val start = rows(ends.start.get)
-              val row = ends.end.fold(start)(rows)
-              ensure(chronicle.storage.transfer.Manifest.key(row) == key && row.copy(until = None) == start,
-                Refusal.InvalidInterval, Kind.Interval, Some(key))
-              val source = origins.get(lineage).map(_._1)
-              ensure(source.nonEmpty && origins.get(row.origin).map(_._1) == source && row.stagedBy.forall(id => origins.get(id).map(_._1) == source),
-                Refusal.MissingLink, Kind.Interval, Some(key))
-              row
-            }
-            lifetimes(unit, lineage, lane, exact)
-            group += 1
+            if (current.step(unit)) { group += 1; sweep = None }
           }
         case Phase.Done => ()
       }
@@ -179,19 +171,38 @@ private[mongodb] final class MongoTransferPublicationCoreOrder(expected: ExportW
     }
   }
 
-  /** A point-ordered sweep at each lifetime event, including zero and the last open lifetime. Compare
-    * both ways with the active product snapshots, including a version that introduced nothing here. */
-  private def lifetimes(unit: ReadUnit, lineage: UUID, lane: Int, exact: Vector[Record.Interval]): Unit = {
+  /** One locator batch or one version/lane per witnessed read. The open tree and lifetime events
+    * contain only one group's bounded descriptors; repeated carried snapshots are not accumulated. */
+  private final class LifetimeSweep(lineage: UUID, lane: Int, entries: Vector[(Key, Endpoints)]) {
     import scala.math.Ordering.Implicits.*
-    val key = Key(Kind.Interval, Vector(Part.Id(lineage), Part.Num(lane)))
-    val starts = exact.groupBy(row => row.since.get)
-    val ends = exact.filter(_.until.nonEmpty).groupBy(_.until.get)
-    val active = mutable.TreeMap.empty[Position, Record.Interval]
-    val kind = chronicle.GenerationRows.Kind.valueOf(SegmentKind.values(lane).toString)
-    var seen = 0
-    GenerationDocs.activeByGroup(unit, lineage, kind, MongoTransferPublicationCoreOrder.IntervalGroup + 1) { (version, stored) =>
-      ensure(seen < MongoTransferPublicationCoreOrder.IntervalGroup, Refusal.Limit, Kind.Interval, Some(key))
-      ensure(version == seen, Refusal.InvalidInterval, Kind.Interval, Some(key))
+    private val key = Key(Kind.Interval, Vector(Part.Id(lineage), Part.Num(lane)))
+    private val exact = mutable.ArrayBuffer.empty[Record.Interval]
+    private var loaded = 0
+    private val active = mutable.TreeMap.empty[Position, Record.Interval]
+    private lazy val starts = exact.toVector.groupBy(_.since.get)
+    private lazy val ends = exact.toVector.filter(_.until.nonEmpty).groupBy(_.until.get)
+    private val kind = chronicle.GenerationRows.Kind.valueOf(SegmentKind.values(lane).toString)
+    private val versionsInGroup = versionCounts.getOrElse(lineage, 0)
+    private var seen = 0
+
+    def step(unit: ReadUnit): Boolean = if (loaded < entries.size) {
+      val batch = entries.slice(loaded, loaded + Bounds.Production.records)
+      val lookups = batch.flatMap { (key, ends) => ends.start.getOrElse(refuse(Refusal.MissingLink, Kind.Interval, Some(key))) +: ends.end.toVector }
+      val rows = GenerationDocs.locatedIntervals(unit, lookups)
+      exact ++= batch.map { (key, ends) =>
+        val start = rows(ends.start.get)
+        val row = ends.end.fold(start)(rows)
+        ensure(chronicle.storage.transfer.Manifest.key(row) == key && row.copy(until = None) == start, Refusal.InvalidInterval, Kind.Interval, Some(key))
+        val source = origins.get(lineage).map(_._1)
+        ensure(source.nonEmpty && origins.get(row.origin).map(_._1) == source && row.stagedBy.forall(id => origins.get(id).map(_._1) == source),
+          Refusal.MissingLink, Kind.Interval, Some(key))
+        row
+      }
+      loaded += batch.size
+      false
+    } else {
+      ensure(versions.contains(lineage -> seen), Refusal.InvalidInterval, Kind.Interval, Some(key))
+      val stored = GenerationDocs.activeAt(unit, lineage, kind, seen, MongoTransferPublicationCoreOrder.IntervalGroup)
       ends.getOrElse(seen, Vector.empty).foreach(row => ensure(active.remove(row.lo).contains(row), Refusal.InvalidInterval, Kind.Interval, Some(key)))
       starts.getOrElse(seen, Vector.empty).foreach { row =>
         val prior = active.maxBefore(row.lo)
@@ -199,10 +210,14 @@ private[mongodb] final class MongoTransferPublicationCoreOrder(expected: ExportW
         ensure(row.lo < row.hi && !active.contains(row.lo) && prior.forall(_._2.hi <= row.lo) && next.forall(row.hi <= _._1), Refusal.InvalidInterval, Kind.Interval, Some(key))
         active(row.lo) = row
       }
+      PublicationMembership.validateLane(lineage, kind, active.valuesIterator.map(r => ((r.lo.major, r.lo.minor), (r.hi.major, r.hi.minor))))
       ensure(stored.iterator.sameElements(active.valuesIterator.map(_.copy(until = None))), Refusal.InvalidInterval, Kind.Interval, Some(key))
       seen += 1
+      if (seen == versionsInGroup) {
+        ensure(starts.keysIterator.forall(_ < seen) && ends.keysIterator.forall(_ < seen), Refusal.InvalidInterval, Kind.Interval, Some(key))
+        true
+      } else false
     }
-    ensure(starts.keysIterator.forall(_ < seen) && ends.keysIterator.forall(_ < seen), Refusal.InvalidInterval, Kind.Interval, Some(key))
   }
 
   def result(): Order = {

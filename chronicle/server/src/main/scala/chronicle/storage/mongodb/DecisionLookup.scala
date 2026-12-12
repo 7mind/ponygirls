@@ -36,8 +36,7 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
     if (generation.source != claim.sessionId || generation.profile != published.profile || generation.lineage != published.lineage || !generation.published || generation.retired) None
     else for {
       run <- generation.publishingRun
-      jobId <- generation.publishingJob
-      of <- job(jobId) if of.revision == generation.revision && of.profile == generation.profile
+      of <- DecisionLookup.publishingJob(unit, generation) if identity.contains(of.profile)
       (binding, digest) <- stamp(of)
       start <- first(run)
     } yield Version(generation, of, run, binding, digest, start)
@@ -133,12 +132,12 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
       lazy val (lineageRuns, root) = point.fold(noPriority) { published =>
         generation.filter(g => g.published && !g.retired && g.source == claim.sessionId && matching(published, g)).fold(noPriority) { current =>
           if (current.flat) {
-            val at = for { job <- current.publishingJob; run <- current.publishingRun } yield job -> run
+            val at = for { job <- DecisionLookup.publishingJob(unit, current); run <- current.publishingRun } yield job.id -> run
             (at.toSet, at)
           } else if (current.version.contains(published.version)) {
             val versions = Generations.versions(unit, published.lineage, published.version)
             versions.headOption.filter(v => v.version == 0 && v.generation == published.lineage).fold(noPriority)(root =>
-              (versions.flatMap(_.coordinates).toSet, root.coordinates))
+              (versions.flatMap(DecisionLookup.versionCoordinates(unit, _)).toSet, DecisionLookup.versionCoordinates(unit, root)))
           } else noPriority
         }
       }
@@ -189,13 +188,32 @@ private[mongodb] final class DecisionLookup(unit: ReadUnit, claim: Claim) {
 }
 
 private[mongodb] object DecisionLookup {
+  /** Generation records name a historical run, not the job. A present native job id must agree with
+    * its binding; with no id, the existing unique source/revision/profile index resolves that binding. */
+  def publishingJob(unit: ReadUnit, generation: StoredGeneration): Option[StoredJob] = {
+    import com.mongodb.client.model.Filters
+    import ponygirls.mongodb.Query
+    val found = generation.publishingJob match {
+      case Some(id) => JobDocs.get(unit, id)
+      case None => JobDocs.collection.in(unit).first(Query(Filters.and(Filters.eq("source", generation.source.toString),
+        Filters.eq("revision", generation.revision), Filters.eq("profile", generation.profile))).hinted(JobDocs.Key.keys)).map(JobDocs.job)
+    }
+    found.filter(job => job.source == generation.source && job.revision == generation.revision && job.profile == generation.profile)
+  }
+  def versionCoordinates(unit: ReadUnit, version: StoredVersion): Option[(UUID, UUID)] =
+    version.coordinates.orElse(for {
+      run <- version.publishingRun
+      gen <- Generations.get(unit, version.generation)
+      job <- publishingJob(unit, gen)
+    } yield job.id -> run)
+
   /** Same-space work ranking also treats a flat pin as its own root. The current run of the job is
     * not evidence of what the historical run accepted or took by reference. */
   def flatWork(unit: ReadUnit, source: UUID, point: PublishedGeneration.Flat, stage: IndexingStage,
     candidates: Vector[StoredCheckpoint]): StoredCheckpoint => Boolean = {
     val generation = Generations.get(unit, point.id).filter(g => g.flat && g.lineageId.isEmpty && !g.retired && g.source == source && g.revision == point.contentRevision)
-    val accepted = generation.flatMap(_.publishingRun)
-    val coordinates = generation.flatMap(g => g.publishingJob.flatMap(job => g.publishingRun.map(job -> _)))
+    val coordinates = generation.flatMap(g => g.publishingRun.flatMap(run => publishingJob(unit, g).map(job => job.id -> run)))
+    val accepted = coordinates.map(_._2)
     val named = coordinates.fold(Set.empty[Coordinates])((job, run) => Work.naming(unit, job, run, stage, candidates.map(_.at)).map(_.named).toSet)
     candidate => accepted.contains(candidate.at.run) || named(candidate.at)
   }

@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.{Claim, GenerationRows, PassageStorage, ProblemPassages, ProblemRows, StagedPhase, StorageFailureClass, Wire}
 import chronicle.api.{ContentView, JobState}
 import chronicle.storage.transfer.*
-import chronicle.storage.transfer.Manifest.*
+import chronicle.storage.transfer.Manifest.{Run as _, *}
 import java.util.UUID
 import scala.concurrent.duration.*
 
@@ -191,6 +191,7 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     val initial = "goal\nwith decomposed e\u0301"
     val opened = base.copy(initialSummary = initial, summary = "not the final summary")
     val closed = base.copy(initialSummary = initial)
+    val suppliedClosure = closed.copy(initialSummary = "not the opening evidence")
     val id = UUID.randomUUID()
     val staging = StoredStaging(claim.jobId, claim.runId, id, claim.sessionId, id, None, horizon, StagedPhase.Passages, 0, None, false,
       Last.none, Vector.empty, Vector.empty, false, false, false, 0L)
@@ -210,7 +211,7 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
       val parent = None
       def passages(from: Int)(write: (Int, ProblemRows.Passages) => Unit): ProblemRows.Replayed = {
         val result = input.passages(from) { (step, rows) =>
-          write(step, rows.copy(opened = Vector.empty, closed = rows.closed.map(_ => closed)))
+          write(step, rows.copy(opened = Vector.empty, closed = rows.closed.map(_ => suppliedClosure)))
         }
         result.copy(cut = result.cut.map { cut =>
           import io.circe.Json
@@ -236,15 +237,22 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     val continuation = new ProblemRows {
       val parent = versionInput.parent
       def passages(from: Int)(write: (Int, ProblemRows.Passages) => Unit): ProblemRows.Replayed = versionInput.passages(from) { (step, rows) =>
-        write(step, rows.copy(opened = rows.opened.map(p => if (p.ordinal == 0) p.copy(initialSummary = initial) else p),
-          closed = rows.closed.map(p => if (p.ordinal == 0) p0 else p)))
+        write(step, rows.copy(opened = rows.opened.map(p => if (p.ordinal == 0) p.copy(initialSummary = cut.state.open.get.passage.initialSummary) else p),
+          closed = rows.closed.map(p => if (p.ordinal == 0) p.copy(initialSummary = cut.state.open.get.passage.initialSummary) else p)))
       }
       def pieces(from: Int, stored: ProblemRows.Stored)(write: (Int, Vector[ProblemRows.Piece]) => Unit): Unit = versionInput.pieces(from, stored)(write)
     }
     assert(reopened.publishProblems(next, continuation))
     val child = viewOf(reopened, made.session).generationId.get
     val finalWitness = witness(reopened)
+    val expected = Vector(passage(id, closed), passage(child, p0), passage(child, p1)).sortBy(key)(using keyOrder).map(encode)
     readback(reopened, new MongoTransferPublicationCore(), finalWitness, Kind.Passage, Vector(passage(id, closed), passage(child, p0), passage(child, p1)))
+    val changed = p0.copy(initialSummary = "a different valid opening")
+    reopened.writing(PassageDocs.collection.in(_).put(PassageDocs.document(child, changed)))
+    val fresh = witness(reopened)
+    val actual = reopened.reading(new MongoTransferPublicationCore().page(_, fresh, Kind.Passage, None, Bounds.Production)).records.map(encode)
+    assertNotEquals(actual, expected)
+    assert(actual.contains(encode(passage(child, changed))) && !actual.contains(encode(passage(child, p0))))
   } }}
 
   for (referenced <- Vector(false, true))
@@ -274,11 +282,12 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     val id = UUID.randomUUID()
     storage.writing { unit =>
       val gen = StoredGeneration(id, flatJob.sessionId, flatJob.profile, chronicle.api.PassageFormat.ContextAwareProblems.toString,
-        None, Some(flatJob.runId), Some(flatJob.jobId), flatJob.revision, 0, 0, None, None, retired = false, Some(Runs.root(id)))
+        None, Some(flatJob.runId), None, flatJob.revision, 0, 0, None, None, retired = false, Some(Runs.root(id)))
       GenerationDocs.insert(unit, gen, None)
       Sources.publish(unit, flatJob.sessionId, Some(PublishedGeneration.Flat(id, flatJob.revision)))
       Published.put(unit, Published.of(flatJob, gen, 0, gen.holds, Nil))
       end(unit, flatJob)
+      JobDocs.put(unit, JobDocs.get(unit, flatJob.jobId).get.copy(run = UUID.randomUUID()))
     }
     val later = appended(storage, flatSource, 5)
     val competitor = claimed(storage)
@@ -296,35 +305,289 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     assertEquals(storage.passages("a", latest.session, 0, 1, None).view.revision, latest.revision)
   } }}
 
-  test("a product passage gives the opaque final block at the exact grid; byte admission uses the rendered frame") { timed("blocked passage") { MongoFixture { fixture =>
+  private def checkToEnd(storage: MongoStorage, at: ExportWitness.Target, reader: MongoTransferPublicationCore): Unit = {
+    var next = storage.reading(reader.checkProducts(_, at, None, one))
+    var steps = 0
+    while (next.nonEmpty && steps < 100) {
+      next = storage.reading(reader.checkProducts(_, at, next, one)); steps += 1
+    }
+    assertEquals(next, None)
+  }
+
+  test("reverse density refuses an extra passage and an extra span in a live root") { timed("reverse root density") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val shape = Outline.root(made.session, pieces = 1, perPassage = 1, perWindow = 1, "root")
+    assert(storage.publishProblems(claim, rootRows(claim, shape)))
+    val root = viewOf(storage, made.session).generationId.get
+    val p = shape.passage(0)
+    def refusal(kind: Kind): Unit = {
+      val at = witness(storage)
+      val reader = ordered(storage, at)
+      val fault = intercept[TransferFailure](checkToEnd(storage, at, reader))
+      assertEquals((fault.code, fault.kind, fault.range), (Refusal.InvalidDensity, Some(kind), Some(rangeOf(Key(kind, Vector(Part.Id(root)))))))
+    }
+    storage.writing(unit => PassageDocs.collection.in(unit).insert(PassageDocs.document(root, p.copy(id = UUID.randomUUID(), ordinal = 1))))
+    refusal(Kind.Passage)
+    storage.writing { unit =>
+      PassageDocs.collection.in(unit).delete(PassageDocs.key(root, 1))
+      SpanDocs.collection.in(unit).insert(SpanDocs.document(root, 0, shape.span(0, 0).copy(ordinal = p.spanCount)))
+    }
+    refusal(Kind.Span)
+  } }}
+
+  test("reverse span density is checked on a child even when its extra span belongs to a dense parent") { timed("reverse carried density") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val shape = Outline.root(made.session, pieces = 3, perPassage = 3, perWindow = 1, "parent")
+    assert(storage.publishProblems(claim, rootRows(claim, shape)))
+    val parent = viewOf(storage, made.session).generationId.get
+    appended(storage, made, 5)
+    val childClaim = claimed(storage)
+    val grown = shape.continued(4, "child", relabel = true)
+    assert(storage.publishProblems(childClaim, versionRows(storage, childClaim, grown, shape)))
+    val child = viewOf(storage, made.session).generationId.get
+    val before = witness(storage)
+    checkToEnd(storage, before, ordered(storage, before))
+    storage.writing { unit =>
+      PassageDocs.collection.in(unit).put(PassageDocs.document(child, grown.passage(0).copy(spanCount = 1L)))
+      SpanDocs.collection.in(unit).delete(SpanDocs.key(child, 0, 2L))
+    }
+    val at = witness(storage)
+    val reader = ordered(storage, at)
+    val refusal = intercept[TransferFailure](checkToEnd(storage, at, reader))
+    assertEquals((refusal.code, refusal.kind, refusal.range), (Refusal.InvalidDensity, Some(Kind.Span), Some(rangeOf(Key(Kind.Span, Vector(Part.Id(child)))))))
+    assertEquals(storage.passageSpans("a", made.session, shape.passage(0).id, 0, 10, Some(ContentView(1, Some(parent)))).spans.size, 3)
+  } }}
+
+  test("an empty lane with a missing first point is refused by the builder and by an independent native sweep") { timed("gapped lane") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val root = UUID.randomUUID()
+    val gen = StoredGeneration(root, made.session, claim.profile, chronicle.api.PassageFormat.ContextAwareProblems.toString, root,
+      claim.runId, claim.jobId, 1, 0, 0, Some(0), None, retired = false, None)
+    val initial = PublicationMembership.root(root)
+    val lane = GenerationRows.Kind.Passage
+    val active = initial.of(lane).head
+    val gapped = initial.copy(open = initial.open.updated(lane, Vector(active.copy(run = active.run.copy(lo = (0, 1L))))))
+    val base = GenerationDocs.document(gen, None)
+    def refused(run: => Any): Unit = {
+      val found = intercept[TransferFailure](run)
+      assertEquals((found.code, found.kind, found.range), (Refusal.InvalidInterval, Some(Kind.Interval), Some(rangeOf(Key(Kind.Interval, Vector(Part.Id(root)))))))
+    }
+    refused(GenerationDocs.withMembership(base, gapped))
+    // Force an explicit valid group, then damage its native descriptor without involving the builder.
+    val explicit = initial.copy(open = initial.open.updated(lane, Vector(active.copy(stagedBy = None))))
+    val document = GenerationDocs.withMembership(base, explicit)
+    document.getDocument("held").getArray(lane.sql).get(0).asDocument().put("lo", ponygirls.mongodb.Doc.long(1L))
+    storage.writing(GenerationDocs.collection.in(_).insert(document))
+    refused(ordered(storage, witness(storage)))
+  } }}
+
+  test("a carried Context interval ending at the next major still owns every Context ordinal") { timed("cross-major context") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val parent = UUID.randomUUID(); val child = UUID.randomUUID()
+    val base = StoredGeneration(parent, made.session, claim.profile, chronicle.api.PassageFormat.ContextAwareProblems.toString, parent,
+      claim.runId, claim.jobId, 1, 0, 0, Some(0), None, retired = false, Some(Runs.root(parent)))
+    val root = PublicationMembership.root(parent)
+    val lane = GenerationRows.Kind.Context
+    val split = (1, 0L)
+    val before = root.of(lane).head
+    val after = root.copy(open = root.open.updated(lane, Vector(
+      before.copy(run = Run(parent, Points.First, split), since = 1), PublicationMembership.Active(Run(child, split, Points.Open), 1, Some(child)))),
+      closed = Vector(PublicationMembership.Closed(lane, before)))
+    val shape = Outline.root(made.session, pieces = 0, perPassage = 1, perWindow = 1, "context")
+    val cut = ProblemRows.Cut.json(shape.cut(claim.runId, horizon).copy(context = 2L)).noSpaces
+    val a = span(0L, "dense finding 0"); val b = span(1L, "dense finding 1")
+    storage.writing { unit =>
+      GenerationDocs.insert(unit, base, None)
+      GenerationDocs.collection.in(unit).insert(GenerationDocs.withMembership(GenerationDocs.document(base.copy(id = child, version = Some(1), parent = Some(parent)), Some(cut)), after))
+      SpanDocs.collection.in(unit).insertAll(Vector(SpanDocs.contextDocument(parent, 0, a), SpanDocs.contextDocument(parent, 1, b)))
+    }
+    val at = witness(storage)
+    val reader = ordered(storage, at)
+    checkToEnd(storage, at, reader)
+    readback(storage, reader, at, Kind.Context, Vector(context(parent, 0, a), context(parent, 1, b)))
+  } }}
+
+  test("a flat pin does not serve a foreign origin and a substituted lineage pointer is not a parent") { timed("foreign membership") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val foreign = source(storage)
+    val foreignClaim = claimed(storage)
+    val shape = Outline.root(foreign.session, pieces = 3, perPassage = 3, perWindow = 1, "foreign")
+    assert(storage.publishProblems(foreignClaim, rootRows(foreignClaim, shape)))
+    val foreignPoint = publishedOf(storage, foreign.session).get
+    val own = source(storage)
+    val ownClaim = claimed(storage)
+    appended(storage, own, 5)
+    val id = UUID.randomUUID()
+    storage.writing { unit =>
+      GenerationDocs.insert(unit, StoredGeneration(id, own.session, ownClaim.profile, chronicle.api.PassageFormat.ContextAwareProblems.toString,
+        None, Some(ownClaim.runId), None, 1, 1, 3, None, None, retired = false, Some(Runs.root(foreignPoint.generation))), None)
+      Sources.publish(unit, own.session, Some(PublishedGeneration.Flat(id, 1)))
+    }
+    assertEquals(code(storage.passages("a", own.session, 0, 1, None)), "not-found")
+    storage.writing { unit =>
+      Sources.publish(unit, own.session, Some(foreignPoint))
+      val old = JobDocs.get(unit, ownClaim.jobId).get
+      JobDocs.put(unit, old.copy(state = JobState.Complete, until = None))
+    }
+    // Both extents exist on the new claim's own source; only binding the generation detects substitution.
+    val newerClaim = claimed(storage)
+    assertEquals(storage.publicationParent(newerClaim), None)
+  } }}
+
+  test("nullable generation facts and explicit decision boundaries survive; a substituted invalid cut cannot render") { timed("cut override and substitution") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val flat = UUID.randomUUID()
+    val root = UUID.randomUUID()
+    val follower = UUID.randomUUID()
+    val shape = Outline.root(made.session, pieces = 0, perPassage = 1, perWindow = 1, "cut")
+    val value = ProblemRows.Cut.json(shape.cut(claim.runId, horizon))
+    val gen = StoredGeneration(root, made.session, claim.profile, chronicle.api.PassageFormat.ContextAwareProblems.toString, root, claim.runId,
+      claim.jobId, 1, 0, 0, Some(0), None, retired = true, Some(Runs.root(root)))
+    val old = gen.copy(id = flat, format = null, lineageId = None, publishingRun = None, publishingJob = None, version = None, held = Some(Runs.root(flat)))
+    val second = gen.copy(id = follower, version = Some(1), parent = Some(root))
+    val a = GenerationDocs.withLastWindow(GenerationDocs.document(gen, Some(value.noSpaces)), made.session, claim.runId, None)
+    val b = GenerationDocs.withLastWindow(GenerationDocs.withMembership(GenerationDocs.document(second, Some(value.noSpaces)), PublicationMembership.root(root)),
+      made.session, claim.runId, Some(1))
+    storage.writing { unit =>
+      GenerationDocs.insert(unit, old, None)
+      GenerationDocs.collection.in(unit).insertAll(Vector(a, b))
+    }
+    def record(id: UUID, v: Int, parent: Option[UUID], last: Option[Int]): Record.Generation = Record.Generation(GenerationId(made.session, id), 1,
+      gen.profile, gen.formatLabel, 0L, true, gen.publishingRun, Some(Lineage(root, v, parent, last, Some(Value.SemanticJson(value)), 0L)))
+    val archived = Record.Generation(GenerationId(made.session, flat), 1, gen.profile, None, 0L, true, None, None)
+    val at = witness(storage)
+    val reader = ordered(storage, at)
+    readback(storage, reader, at, Kind.Generation, Vector(archived, record(root, 0, None, None), record(follower, 1, Some(root), Some(1))))
+    checkToEnd(storage, at, reader)
+    val bad = b.clone()
+    bad.put(GenerationDocs.Cut, ponygirls.mongodb.Doc.text("{}"))
+    storage.writing(GenerationDocs.collection.in(_).put(bad))
+    val changed = witness(storage)
+    val check = ordered(storage, changed)
+    assertEquals(intercept[TransferFailure](storage.reading(check.page(_, changed, Kind.Generation, None, Bounds.Production))).code, Refusal.InvalidRecord)
+    assertEquals(intercept[TransferFailure](storage.reading(check.block(_, changed, key(record(follower, 1, Some(root), Some(1))), ValueField.Cut, 0L))).code, Refusal.InvalidRecord)
+    assertEquals(intercept[TransferFailure](checkToEnd(storage, changed, check)).code, Refusal.InvalidRecord)
+  } }}
+
+  test("a long single-passage cut gives its legitimate semantic blocks and admits the combined product precisely") { timed("blocked cut") { MongoFixture { fixture =>
     val storage = started(fixture)
     val made = source(storage)
     val claim = claimed(storage)
     val origin = UUID.randomUUID()
-    val p = Outline.root(made.session, pieces = 1, perPassage = 1, perWindow = 1, "block").passage(0)
-    val initial = "x" * (BlockBytes - 1) + "é"
-    val raw = utf8(initial)
-    val value = Wire.encode(chronicle.api.PassageInfo.codecJson, PassageStorage.info(p))
-    val doc = PassageDocs.document(origin, p.ordinal, p.id, initial, value.noSpaces, p.spanCount)
-    storage.writing { unit =>
-      GenerationDocs.insert(unit, StoredGeneration(origin, made.session, claim.profile, GenerationRows.formats.head, None, Some(claim.runId), Some(claim.jobId),
-        claim.revision, 1, 1, None, None, retired = false, Some(Runs.root(origin))), None)
-      PassageDocs.collection.in(unit).insert(doc)
-    }
-    val at = witness(storage)
+    // A legal prefix of repeating full windows: sixty-four one-byte messages per window,
+    // all in one continuing passage. Each message contributes one piece and one span. The
+    // window-head ordinal is thus the window number times maximumWindowFragments, and only
+    // the bounded tail is kept. Construct the equivalent checkpoint without millions of rows.
+    val windows = 145000
+    val perWindow = ProblemPassages.maximumWindowFragments
+    val pieces = windows.toLong * perWindow
+    val end = pieces.toInt - 1
+    import io.circe.Json
+    def msg(n: Int): String = s"m$n"
+    def spanAt(n: Int): Json = Json.obj("messageId" -> Json.fromString(msg(n)), "messagePosition" -> Json.fromInt(n),
+      "start" -> Json.fromInt(0), "end" -> Json.fromInt(1))
+    def point(n: Int, byte: Int): Json = Json.obj("messageId" -> Json.fromString(msg(n)), "messagePosition" -> Json.fromInt(n), "byteOffset" -> Json.fromInt(byte))
+    val first = ProblemPassages.Source((0 until perWindow).map(n => chronicle.PublicationFixtures.message(msg(n), n, "x")).toList)
+      .next(ProblemPassages.SourceCursor.start).get
+    val opened = ProblemPassages.accept(ProblemPassages.State.start(made.session, claim.runId), first,
+      ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), first.terminal, false, "long task", Nil))))
+    val passageId = opened.state.open.get.passage.id
+    val lastSpan = ProblemPassages.SourceSpan(msg(end), end, 0, 1)
+    val held = Json.obj("id" -> Json.fromString(passageId.toString), "ordinal" -> Json.fromInt(0), "initialSummary" -> Json.fromString("long task"),
+      "summary" -> Json.fromString("long task"), "tags" -> Json.arr(), "start" -> point(0, 0), "end" -> point(end, 1), "sourceBytes" -> Json.fromLong(pieces),
+      "spanCount" -> Json.fromLong(pieces), "pieceCount" -> Json.fromLong(pieces))
+    val state = ProblemPassages.restore(Json.obj("nextSource" -> Json.obj("messagePosition" -> Json.fromInt(end), "utf16Offset" -> Json.fromInt(1), "byteOffset" -> Json.fromInt(1)),
+      "nextPassageOrdinal" -> Json.fromInt(1), "nextPieceOrdinal" -> Json.fromLong(pieces), "open" -> Json.obj("passage" -> held, "lastSpan" -> spanAt(end),
+        "sourceTail" -> Json.arr((end + 1 - ProblemPassages.maximumTailFragments to end).map(n => Json.obj("span" -> spanAt(n), "role" -> Json.fromString("user"), "text" -> Json.fromString("x")))*))),
+      made.session, claim.runId)
+    val validation = ProblemRows.Validation.Snapshot(Some(end -> 1), 1, 0, pieces,
+      Some(ProblemRows.Validation.Open(passageId, 0, pieces, pieces, pieces - 1L, Some(lastSpan))), Vector.empty, Vector.empty)
+    val cut = ProblemRows.Cut(windows, horizon, state, 0L, validation, Vector.tabulate(windows + 1)(n => n.toLong * perWindow))
+    val json = ProblemRows.Cut.json(cut)
+    val raw = canonicalJson(json)
+    assert(raw.size > BlockBytes && raw.size < 2 * BlockBytes)
+    val gen = StoredGeneration(origin, made.session, claim.profile, chronicle.api.PassageFormat.ContextAwareProblems.toString,
+      Some(origin), Some(claim.runId), None, claim.revision, 1, (pieces + perWindow).toInt, Some(0), None, retired = true, None)
+    val base = GenerationDocs.document(gen, Some(json.noSpaces))
+    val root = PublicationMembership.root(origin)
+    val lane = GenerationRows.Kind.Context
+    val split = (0, 1L)
+    val membership = root.copy(open = root.open.updated(lane, Vector(
+      PublicationMembership.Active(Run(origin, Points.First, split), 0, Some(origin)),
+      PublicationMembership.Active(Run(origin, split, Points.Open), 0, Some(origin)))))
+    val combined = GenerationDocs.withMembership(base, membership)
+    val combinedBytes = ContentRows.size(combined)
+    val expected = Record.Generation(GenerationId(made.session, origin), claim.revision, claim.profile, gen.formatLabel, 1L, true, Some(claim.runId),
+      Some(Lineage(origin, 0, None, Some(cut.window), Some(Value.Blocked(ValueForm.SemanticJson, ValueRef(raw.size.toLong, Digest.hash(raw)))), gen.pieces.toLong)))
+    val parent = key(expected)
+    storage.writing(unit => GenerationDocs.collection.in(unit).insert(GenerationDocs.withMembership(base, membership, documentBytes = combinedBytes)))
+    val original = witness(storage)
+    val tooLarge = intercept[TransferFailure](storage.writing(unit => GenerationDocs.collection.in(unit).put(
+      GenerationDocs.withMembership(base, membership, documentBytes = combinedBytes - 1))))
+    assertEquals((tooLarge.code, tooLarge.kind, tooLarge.range), (Refusal.Limit, Some(Kind.Generation), Some(rangeOf(parent))))
     val reader = new MongoTransferPublicationCore()
-    val row = Record.Passage(origin, p.ordinal, p.id, Value.Blocked(ValueForm.Opaque, ValueRef(raw.size.toLong, Digest.hash(raw))), Value.SemanticJson(value), p.spanCount)
-    val parent = key(row)
-    val bytes = encode(row)
-    assertEquals(storage.reading(reader.page(_, at, Kind.Passage, None, Bounds(2, bytes.size.toLong))).records.map(encode), Vector(bytes))
-    val oneOver = intercept[TransferFailure](storage.reading(reader.page(_, at, Kind.Passage, None, Bounds(2, bytes.size.toLong - 1L))))
-    assertEquals((oneOver.code, oneOver.kind, oneOver.range), (Refusal.Limit, Some(Kind.Passage), Some(rangeOf(parent))))
-    val first = storage.reading(reader.block(_, at, parent, ValueField.Summary, 0L))
-    val last = storage.reading(reader.block(_, at, parent, ValueField.Summary, BlockBytes.toLong))
+    val bytes = encode(expected)
+    assertEquals(storage.reading(reader.page(_, original, Kind.Generation, None, Bounds(2, bytes.size.toLong))).records.map(encode), Vector(bytes))
+    assertEquals(intercept[TransferFailure](storage.reading(reader.page(_, original, Kind.Generation, None, Bounds(2, bytes.size.toLong - 1L)))).code, Refusal.Limit)
+    val first = storage.reading(reader.block(_, original, parent, ValueField.Cut, 0L))
+    val last = storage.reading(reader.block(_, original, parent, ValueField.Cut, BlockBytes.toLong))
     assertEquals(first.bytes ++ last.bytes, raw)
-    assertEquals(intercept[TransferFailure](storage.reading(reader.block(_, at, parent, ValueField.Payload, 0L))).code, Refusal.InvalidBytes)
-    assertEquals(intercept[TransferFailure](storage.reading(reader.block(_, at, parent, ValueField.Summary, 1L))).code, Refusal.InvalidBytes)
-    println(s"chronicle-mongodb core: blocked passage BSON ${ContentRows.size(doc)}, frame ${bytes.size}, tail ${last.bytes.size}")
+    assertEquals(intercept[TransferFailure](storage.reading(reader.block(_, original, parent, ValueField.Cut, 1L))).code, Refusal.InvalidBytes)
+    println(s"chronicle-mongodb core: combined cut/membership ${combinedBytes} BSON bytes, frame ${bytes.size}, tail ${last.bytes.size}")
+  } }}
+
+  test("two carried snapshots larger in sum than the interval group budget compare in separate witnessed reads") { timed("carried snapshot amplification") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val parent = UUID.randomUUID(); val child = UUID.randomUUID()
+    val root = PublicationMembership.root(parent)
+    val lane = GenerationRows.Kind.Context
+    val count = 6000
+    val carried = Vector.tabulate(count) { i =>
+      val high = if (i + 1 == count) Points.Open else (0, i + 1L)
+      PublicationMembership.Active(Run(parent, (0, i.toLong), high), 0, None)
+    }
+    val initial = root.copy(open = root.open.updated(lane, carried))
+    val evolved = root.copy(open = root.open.updated(lane, carried.init :+
+      PublicationMembership.Active(Run(child, carried.last.run.lo, Points.Open), 1, Some(child))),
+      closed = Vector(PublicationMembership.Closed(lane, carried.last)))
+    val base = StoredGeneration(parent, made.session, claim.profile, chronicle.api.PassageFormat.ContextAwareProblems.toString, parent,
+      claim.runId, claim.jobId, 1, 0, 0, Some(0), None, retired = false, None)
+    val first = GenerationDocs.withMembership(GenerationDocs.document(base, None), initial)
+    val second = GenerationDocs.withMembership(GenerationDocs.document(base.copy(id = child, version = Some(1), parent = Some(parent)), None), evolved)
+    storage.writing(GenerationDocs.collection.in(_).insertAll(Vector(first, second)))
+    val at = witness(storage)
+    val builder = new MongoTransferPublicationCoreOrder(at)
+    val log = new StatementLog(fixture)
+    var done = false
+    var steps = 0
+    var compared = 0
+    try while (!done && steps < 100) {
+      val statements = log.during { done = storage.reading(builder.step(_, at, Bounds.Production)) }
+      val snapshots = statements.filter(s => s.collection == GenerationDocs.collection.name && s.plan.exists(_.contains("lineage: 1, version: 1")))
+      assert(snapshots.map(_.answered).sum <= 1L)
+      compared += snapshots.map(_.answered.toInt).sum
+      steps += 1
+    } finally log.close()
+    assert(done)
+    assertEquals(compared, SegmentKind.values.length * 2)
+    val reader = new MongoTransferPublicationCore(Some(builder.result()))
+    val end = PublicationMembership.record(parent, lane, evolved.of(lane).last, None)
+    val before = PublicationMembership.record(parent, lane, carried.last, Some(1))
+    val cursor = Cursor(Kind.Interval, at.snapshot, CursorPosition.Keyset(key(before)))
+    assertEquals(storage.reading(reader.page(_, at, Kind.Interval, Some(cursor), one)).records, Vector(end))
+    println(s"chronicle-mongodb core: ${count * 2} carried comparisons in separate reads, ${count + 1} exact Context intervals; active BSON ${ContentRows.size(first)} and ${ContentRows.size(second)}")
   } }}
 
   test("adjacent equal-origin intervals keep their boundaries at the admitted group size; one more is a localized refusal") { timed("interval group limit") { MongoFixture { fixture =>

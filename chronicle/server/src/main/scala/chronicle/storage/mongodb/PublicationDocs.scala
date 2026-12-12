@@ -195,7 +195,7 @@ private[mongodb] final case class StoredGeneration(id: UUID, source: UUID, profi
   publishingJob: Option[UUID], revision: Int, passages: Int, pieces: Int, version: Option[Int], parent: Option[UUID], retired: Boolean, held: Option[Held]) extends ViewedGeneration {
   /** A flat singleton may use its own UUID in a serving projection. It still has no wire lineage. */
   def lineage: UUID = lineageId.getOrElse(id)
-  def flat: Boolean = version.isEmpty && held.nonEmpty && parent.isEmpty && lineageId.forall(_ == id)
+  def flat: Boolean = version.isEmpty && held.contains(Runs.root(id)) && parent.isEmpty && lineageId.forall(_ == id)
   def published: Boolean = flat || (held.nonEmpty && version.exists(_ >= 0) && lineageId.nonEmpty)
   def formatLabel: Option[String] = Option(format)
   def run: UUID = publishingRun.getOrElse(PublicationRows.broken(GenerationDocs.collection, "run"))
@@ -307,54 +307,63 @@ private[mongodb] object GenerationDocs {
     }
     PublicationMembership.record(lineage, at.kind, active, Option.when(at.closed)(version))
   }
-  /** Read just the one lane shared by the supplied locators, in bounded batches of generation ids. */
+  /** The comparison supplies one bounded locator batch. Project only those descriptors, never the
+    * carried active arrays of the introducing or closing generations. */
   def locatedIntervals(unit: ReadUnit, locations: Vector[IntervalLocation]): Map[IntervalLocation, Manifest.Record.Interval] = {
     if (locations.isEmpty) return Map.empty
-    val kind = locations.head.kind
-    if (!locations.forall(_.kind == kind)) PublicationRows.broken(collection, Exact)
-    val path = kind.sql
-    val fields = ContentRows.only(LineageOf, Version, Exact, s"$HeldField.$path", s"$Closed.$path")
-    locations.groupBy(_.generation).iterator.grouped(128).flatMap { batch =>
-      val next = batch.toMap
-      val rows = collection.in(unit).all(Query(Filters.in("_id", next.keysIterator.map(_.toString).toSeq.asJava)).projected(fields))
-      if (rows.size != next.size) PublicationRows.broken(collection, Exact)
-      rows.iterator.flatMap { document =>
-        val row = Stored(collection.name, document)
-        val generation = ContentRows.uuid(collection, "_id", row.id)
-        val lineage = PublicationRows.id(collection, row, LineageOf)
-        val version = row.int(Version)
-        val selected = next(generation)
-        val active = if (document.containsKey(Exact)) {
-          if (!row.flag(Exact)) PublicationRows.broken(collection, Exact)
-          PublicationRows.documents(collection, row.nested(HeldField), path).map(readInterval)
-        } else {
-          if (lineage != generation || version != 0) PublicationRows.broken(collection, Exact)
-          PublicationMembership.root(lineage).of(kind)
-        }
-        val shut = if (!selected.exists(_.closed)) Vector.empty else PublicationRows.documents(collection, row.nested(Closed), path).map(readInterval)
-        selected.iterator.map { address =>
-          val at = (if (address.closed) shut else active).lift(address.index).getOrElse(PublicationRows.broken(collection, Exact))
-          address -> PublicationMembership.record(lineage, kind, at, Option.when(address.closed)(version))
-        }
+    val requested = locations.groupBy(_.generation.toString)
+    def descriptor(address: IntervalLocation): BsonDocument = {
+      val path = (if (address.closed) Closed else HeldField) + "." + address.kind.sql
+      Doc("$arrayElemAt" -> Doc.array(List(Doc.text(s"$$$path"), Doc.int(address.index))))
+    }
+    val cases = requested.iterator.map { (id, addresses) =>
+      Doc("case" -> Doc("$eq" -> Doc.array(List(Doc.text("$_id"), Doc.text(id)))), "then" -> Doc.array(addresses.map(descriptor)))
+    }.toVector
+    val fields = Doc(LineageOf -> Doc.int(1), Version -> Doc.int(1), Exact -> Doc.int(1),
+      "selected" -> Doc("$switch" -> Doc("branches" -> Doc.array(cases), "default" -> Doc.array(Vector.empty))))
+    val rows = collection.in(unit).aggregate(Seq(Aggregates.`match`(Filters.in("_id", requested.keys.toSeq.asJava)), Aggregates.project(fields)), None)
+    if (rows.size != requested.size) PublicationRows.broken(collection, Exact)
+    rows.iterator.flatMap { doc =>
+      val row = Stored(collection.name, doc)
+      val lineage = PublicationRows.id(collection, row, LineageOf)
+      val version = row.int(Version)
+      val selected = requested(row.id)
+      val active = if (doc.containsKey(Exact)) {
+        if (!row.flag(Exact)) PublicationRows.broken(collection, Exact)
+        PublicationRows.documents(collection, row, "selected").map(readInterval)
+      } else selected.map { address =>
+        if (row.id != lineage.toString || version != 0 || address.closed || address.index != 0) PublicationRows.broken(collection, Exact)
+        PublicationMembership.root(lineage).of(address.kind).head
+      }
+      if (active.size != selected.size) PublicationRows.broken(collection, Exact)
+      selected.iterator.zip(active).map { (address, value) =>
+        address -> intervalAtVersion(lineage, address, value, version)
       }
     }.toMap
   }
-  /** Read the one projected lane needed by a membership group check; no cut or other lane is read. */
-  def activeByGroup(unit: ReadUnit, lineage: UUID, kind: GenerationRows.Kind, limit: Int)(consume: (Int, Vector[Manifest.Record.Interval]) => Unit): Unit = {
-    val path = kind.sql
-    val fields = ContentRows.only(Version, Exact, s"$HeldField.$path")
-    collection.in(unit).foreach(Query(versioned(lineage, None)).projected(fields).sorted(Lineage.keys).hinted(Lineage.keys).limited(limit)) { doc =>
-      val row = Stored(collection.name, doc)
-      val version = row.int(Version)
-      val active = if (doc.containsKey(Exact)) {
-        if (!row.flag(Exact)) PublicationRows.broken(collection, Exact)
-        PublicationRows.documents(collection, row.nested(HeldField), path).map(readInterval)
-      } else {
-        if (row.id != lineage.toString || version != 0) PublicationRows.broken(collection, Exact)
-        PublicationMembership.root(lineage).of(kind)
-      }
-      consume(version, active.map(PublicationMembership.record(lineage, kind, _, None)))
+  private def intervalAtVersion(lineage: UUID, address: IntervalLocation, value: PublicationMembership.Active, version: Int): Manifest.Record.Interval =
+    PublicationMembership.record(lineage, address.kind, value, Option.when(address.closed)(version))
+
+  /** A point seek to one version in one group, capped before materializing its descriptor array. */
+  def activeAt(unit: ReadUnit, lineage: UUID, kind: GenerationRows.Kind, version: Int, limit: Int): Vector[Manifest.Record.Interval] = {
+    val path = s"$HeldField.${kind.sql}"
+    val fields = Doc(Version -> Doc.int(1), Exact -> Doc.int(1), path -> Doc("$slice" -> Doc.int(limit + 1)))
+    val matching = Filters.and(Filters.eq(LineageOf, lineage.toString), Filters.eq(Version, Doc.int(version)))
+    val docs = collection.in(unit).all(Query(matching).projected(fields).hinted(Lineage.keys).limited(2))
+    if (docs.size != 1) PublicationRows.broken(collection, Version)
+    val doc = docs.head
+    val row = Stored(collection.name, doc)
+    val active = if (doc.containsKey(Exact)) {
+      if (!row.flag(Exact)) PublicationRows.broken(collection, Exact)
+      val raw = row.nested(HeldField)
+      val key = Manifest.Key(Manifest.Kind.Interval, Vector(Manifest.Part.Id(lineage)))
+      if (raw.array(kind.sql).size > limit) throw chronicle.storage.transfer.TransferFailure(chronicle.storage.transfer.Refusal.Limit, Some(key.kind), Some(Manifest.rangeOf(key)))
+      PublicationRows.documents(collection, raw, kind.sql).map(readInterval)
+    } else {
+      if (row.id != lineage.toString || version != 0) PublicationRows.broken(collection, Exact)
+      PublicationMembership.root(lineage).of(kind)
     }
+    active.map(PublicationMembership.record(lineage, kind, _, None))
   }
   def membership(document: BsonDocument, of: StoredGeneration, history: Boolean): Option[PublicationMembership.Slice] = {
     val stored = Stored(collection.name, document)
@@ -382,15 +391,20 @@ private[mongodb] object GenerationDocs {
     if (version == 0 && of == PublicationMembership.root(generation)) Vector(HeldField -> held(of.held))
     else Vector(HeldField -> open(of), Exact -> Doc.flag(true), Closed -> closed(of))
 
-  def withMembership(document: BsonDocument, of: PublicationMembership.Slice, limits: PublicationLimits = PublicationLimits.production): BsonDocument = {
+  def withMembership(document: BsonDocument, of: PublicationMembership.Slice, limits: PublicationLimits = PublicationLimits.production,
+    documentBytes: Long = ponygirls.mongodb.MongoStore.DocumentBytes): BsonDocument = {
     val gen = generation(document)
     val v = gen.version.getOrElse(PublicationRows.broken(collection, Version))
     val key = Manifest.Key(Manifest.Kind.Generation, Vector(Manifest.Part.Id(gen.source), Manifest.Part.Id(gen.id)))
     def limit(): Nothing = throw chronicle.storage.transfer.TransferFailure(chronicle.storage.transfer.Refusal.Limit, Some(key.kind), Some(Manifest.rangeOf(key)))
     if (of.held.size > limits.runs || cut(document).exists(_.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong > limits.cutBytes)) limit()
-    exactMembership(gen.id, v, of).foreach((field, value) => document.put(field, value))
-    if (ContentRows.size(document) > ponygirls.mongodb.MongoStore.DocumentBytes) limit()
-    document
+    PublicationMembership.lanes.foreach { kind =>
+      PublicationMembership.validateLane(gen.lineage, kind, of.of(kind).iterator.map(r => (r.run.lo, r.run.hi)))
+    }
+    val combined = document.clone()
+    exactMembership(gen.id, v, of).foreach((field, value) => combined.put(field, value))
+    if (ContentRows.size(combined) > math.min(documentBytes, ponygirls.mongodb.MongoStore.DocumentBytes.toLong)) limit()
+    combined
   }
   def preparingSwitch(unit: ReadUnit, id: UUID): Option[BsonDocument] = collection.in(unit).get(id.toString)
   def writeSwitch(unit: WriteUnit, document: BsonDocument, version: Int, holds: Held, membership: Option[PublicationMembership.Slice]): Unit = {
@@ -406,14 +420,14 @@ private[mongodb] object GenerationDocs {
   /** The generation `id` in the unit's state, without its cut; `within` is the statement's own time bound. */
   def get(unit: ReadUnit, id: UUID, within: Option[FiniteDuration]): Option[StoredGeneration] =
     collection.in(unit).first(ContentRows.bounded(Query.id(id.toString).projected(withoutCut), within)).map(generation)
-  /** Whether an origin can have published payload. No cut or membership array crosses the unit. */
+  /** Whether an origin can have published payload. Flat compatibility rows must also prove self-ownership. */
   def ownsPublishedPayload(unit: ReadUnit, id: UUID): Option[Boolean] = {
     val fields = Doc("heldType" -> Doc("$type" -> Doc.text(s"$$$HeldField")), Version -> Doc.int(1), LineageOf -> Doc.int(1), "parent" -> Doc.int(1))
     collection.in(unit).aggregate(Seq(Aggregates.`match`(Filters.eq("_id", id.toString)), Aggregates.project(fields)), None).headOption.map { doc =>
       val row = Stored(collection.name, doc)
       val lineage = PublicationRows.idOption(collection, row, LineageOf)
       row.text("heldType") == "object" && row.intOption(Version).fold(
-        lineage.forall(_ == id) && PublicationRows.idOption(collection, row, "parent").isEmpty)(v => v >= 0 && lineage.nonEmpty)
+        lineage.forall(_ == id) && PublicationRows.idOption(collection, row, "parent").isEmpty && get(unit, id, None).exists(_.flat))(v => v >= 0 && lineage.nonEmpty)
     }
   }
   def cut(document: BsonDocument): Option[String] = Stored(collection.name, document).textOption(Cut)
@@ -425,7 +439,8 @@ private[mongodb] object GenerationDocs {
     * distinction on the cut's owning document, only when it is not recoverable by decoding the cut. */
   def lastWindow(document: BsonDocument, session: UUID, namespace: UUID): Option[Int] = {
     val stored = Stored(collection.name, document)
-    if (document.containsKey(LastWindow)) stored.intOption(LastWindow) else cut(document).map(restored(_, session, namespace).window)
+    val inferred = cut(document).map(restored(_, session, namespace).window)
+    if (document.containsKey(LastWindow)) stored.intOption(LastWindow) else inferred
   }
   def withLastWindow(document: BsonDocument, session: UUID, namespace: UUID, exact: Option[Int]): BsonDocument = {
     if (exact.exists(_ < 0)) PublicationRows.broken(collection, LastWindow)

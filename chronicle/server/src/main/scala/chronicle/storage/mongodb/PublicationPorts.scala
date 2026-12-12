@@ -139,7 +139,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     var current = start
     val dimensions = deployment.embedding.dimensions
     def parentOf(unit: ReadUnit, parent: PublicationParent): StoredGeneration =
-      GenerationDocs.get(unit, parent.generation, None).filter(found => found.lineage == parent.lineage && found.version.contains(parent.version))
+      GenerationDocs.get(unit, parent.generation, None).filter(found => found.source == claim.sessionId && found.lineage == parent.lineage && found.version.contains(parent.version))
         .getOrElse(throw DomainError("internal", "a publication's parent is not the version of its lineage that the publication names"))
     val stored = new ProblemRows.Stored {
       private var finals = (0, Vector.empty[ProblemRows.Final])
@@ -198,7 +198,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
       source <- Sources.get(unit, claim.sessionId) if !source.tombstone && !Rebuilds.requiresRoot(unit, claim)
       published <- source.published.collect { case point: PublishedGeneration.Lineage => point }
       generation <- GenerationDocs.get(unit, published.id, None)
-      version <- generation.version if generation.published && version == published.lineageVersion && generation.lineageId.contains(published.lineageId)
+      version <- generation.version if generation.source == claim.sessionId && generation.published && version == published.lineageVersion && generation.lineageId.contains(published.lineageId)
       if generation.profile == claim.profile && !generation.retired && generation.current && generation.revision == published.contentRevision && generation.revision <= claim.revision
       extents = Content.extents(unit, source.id, List(generation.revision, claim.revision).distinct)
       of <- extents.get(generation.revision)

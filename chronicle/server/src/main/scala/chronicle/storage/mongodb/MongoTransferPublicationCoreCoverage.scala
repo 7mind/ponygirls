@@ -1,6 +1,8 @@
 package chronicle.storage.mongodb
 
 import chronicle.GenerationRows
+import com.mongodb.client.model.Filters
+import org.bson.conversions.Bson
 import chronicle.storage.transfer.{ExportWitness, Refusal}
 import chronicle.storage.transfer.Manifest.{Run as _, *}
 import java.nio.ByteBuffer
@@ -41,11 +43,13 @@ private[mongodb] object MongoTransferPublicationCoreCoverage {
         ensure(gen.holds == Runs.root(gen.id), Refusal.InvalidInterval, Kind.Generation, Some(gKey))
         PublicationMembership.root(gen.id)
       } else membership.getOrElse(refuse(Refusal.InvalidInterval, Kind.Interval, Some(gKey)))
+      if (p == start(p.id)) GenerationDocs.cut(unit, gen.id).foreach(GenerationDocs.restored(_, gen.source, gen.id))
       // A retired pin keeps identity/membership, but does not promise that its old payload was not erased.
       val more = if (gen.retired) next(unit, Some(p.id))
       else if (p.passage < gen.passages) Some(passage(unit, gen, p, bounds))
       else {
         ensure(p.passage == gen.passages && p.span == 0L, Refusal.InvalidCursor, Kind.Generation, Some(gKey))
+        if (p.contextRun == 0 && p.context == 0L) noExtraPassages(unit, gen)
         val contexts = resolved.of(GenerationRows.Kind.Context)
         if (p.contextRun < contexts.size) Some(context(unit, contexts(p.contextRun).run, p, bounds))
         else {
@@ -84,20 +88,59 @@ private[mongodb] object MongoTransferPublicationCoreCoverage {
       ensure(expected == part.hi._2, Refusal.InvalidDensity, Kind.Span, Some(sKey))
     }
     ensure(expected == until, Refusal.InvalidDensity, Kind.Span, Some(sKey))
-    if (until == pass.spanCount) p.copy(passage = p.passage + 1, span = 0L) else p.copy(span = until)
+    if (until == pass.spanCount) {
+      val extra = gen.holds.span.flatMap(run => onAxis(run, p.passage, until).map((lo, hi) =>
+        seek(Keys.under(Keys.id(run.origin), Keys.number(p.passage)), SpanDocs.key(run.origin, p.passage, lo), hi.map(SpanDocs.key(run.origin, p.passage, _)))))
+      absent(unit, SpanDocs.collection, extra, sKey)
+      p.copy(passage = p.passage + 1, span = 0L)
+    } else p.copy(span = until)
+  }
+
+  /** Intersect the actual lexicographic points with (major, n), for n >= from. */
+  private def onAxis(run: Run, major: Int, from: Long): Option[(Long, Option[Long])] = {
+    val lo = if (run.lo._1 == major) math.max(from, run.lo._2) else from
+    val hi = Option.when(run.hi._1 == major)(run.hi._2)
+    Option.when(run.lo._1 <= major && run.hi._1 >= major && hi.forall(_ > lo))(lo -> hi)
+  }
+  private def seek(prefix: Bson, first: String, end: Option[String]): Bson =
+    Filters.and((Vector(prefix, Filters.gte("_id", first)) ++ end.map(Filters.lt("_id", _)))*)
+
+  private def absent(unit: ReadUnit, collection: Collection, ranges: Vector[Bson], key: Key): Unit = {
+    // Each probe seeks on _id; bounding the OR fanout also bounds the command size.
+    val extras = ranges.grouped(Bounds.Production.records).exists(group => collection.in(unit)
+      .first(Query(Filters.or(group*)).projected(ContentRows.only("_id"))).nonEmpty)
+    ensure(!extras, Refusal.InvalidDensity, key.kind, Some(key))
+  }
+  private def noExtraPassages(unit: ReadUnit, gen: StoredGeneration): Unit = {
+    val passages = gen.holds.passage.flatMap { run =>
+      onAxis(run, 0, gen.passages.toLong).filter(_._1 <= Int.MaxValue).map { (lo, hi) =>
+        seek(Keys.under(Keys.id(run.origin)), PassageDocs.key(run.origin, lo.toInt),
+          hi.filter(_ <= Int.MaxValue).map(n => PassageDocs.key(run.origin, n.toInt)))
+      }
+    }
+    absent(unit, PassageDocs.collection, passages, Key(Kind.Passage, Vector(Part.Id(gen.id))))
+    val spans = gen.holds.span.flatMap { run =>
+      val lo = if (run.lo < (gen.passages, 0L)) (gen.passages, 0L) else (run.lo._1, math.max(0L, run.lo._2))
+      val hi = (run.hi._1, math.max(0L, run.hi._2))
+      Option.when(lo < hi)(ContentRows.between(SpanDocs.key(run.origin, lo._1, lo._2), SpanDocs.key(run.origin, hi._1, hi._2)))
+    }
+    absent(unit, SpanDocs.collection, spans, Key(Kind.Span, Vector(Part.Id(gen.id))))
   }
 
   private def context(unit: ReadUnit, run: Run, p: Progress, bounds: Bounds): Progress = {
     val key = Key(Kind.Context, Vector(Part.Id(p.id), Part.Num(p.context)))
-    val start = math.max(run.lo._2, p.context)
-    val filter = ContentRows.between(SpanDocs.contextKey(run.origin, start), SpanDocs.contextKey(run.origin, run.hi._2))
-    val keys = SpanDocs.collection.in(unit).all(Query(filter).sorted(ContentRows.ascending).projected(ContentRows.only("_id")).limited(bounds.records))
-    var expected = p.context
-    keys.foreach { found =>
-      val at = SpanDocs.position(found)
-      ensure(at.origin == run.origin && at.passage.isEmpty && at.ordinal == expected, Refusal.InvalidDensity, Kind.Context, Some(key))
-      expected += 1L
+    onAxis(run, 0, p.context) match {
+      case None => p.copy(contextRun = p.contextRun + 1)
+      case Some((start, end)) =>
+        val filter = seek(Keys.under(Keys.id(run.origin), Keys.text("context")), SpanDocs.contextKey(run.origin, start), end.map(SpanDocs.contextKey(run.origin, _)))
+        val keys = SpanDocs.collection.in(unit).all(Query(filter).sorted(ContentRows.ascending).projected(ContentRows.only("_id")).limited(bounds.records))
+        var expected = p.context
+        keys.foreach { found =>
+          val at = SpanDocs.position(found)
+          ensure(at.origin == run.origin && at.passage.isEmpty && at.ordinal == expected && expected < Long.MaxValue, Refusal.InvalidDensity, Kind.Context, Some(key))
+          expected += 1L
+        }
+        p.copy(context = expected, contextRun = if (keys.size < bounds.records || end.contains(expected)) p.contextRun + 1 else p.contextRun)
     }
-    p.copy(context = expected, contextRun = if (keys.size < bounds.records || expected == run.hi._2) p.contextRun + 1 else p.contextRun)
   }
 }

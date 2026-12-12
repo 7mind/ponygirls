@@ -60,6 +60,17 @@ private[mongodb] object PublicationMembership {
       Manifest.Position(lo._1, lo._2), origin, until, Manifest.Position(hi._1, hi._2))
   }
 
+  def validateLane(lineage: UUID, kind: Kind, rows: Iterator[(Point, Point)]): Unit = {
+    val key = Manifest.Key(Manifest.Kind.Interval, Vector(Manifest.Part.Id(lineage), Manifest.Part.Num(Manifest.SegmentKind.valueOf(kind.toString).ordinal)))
+    def invalid(): Nothing = throw TransferFailure(Refusal.InvalidInterval, Some(key.kind), Some(Manifest.rangeOf(key)))
+    var until = Points.First
+    rows.foreach { (lo, hi) =>
+      if (lo != until || hi <= lo) invalid()
+      until = hi
+    }
+    if (until != Points.Open) invalid()
+  }
+
   /** The input is the authoritative intervals visible at this version and those closed by its switch.
     * Promotion derives the serving runs here and does not take a separate resolved map from the caller. */
   def at(lineage: UUID, version: Int, active: Vector[Manifest.Record.Interval], closed: Vector[Manifest.Record.Interval]): Slice = {
@@ -72,7 +83,8 @@ private[mongodb] object PublicationMembership {
     if (active.exists(r => r.lineage != lineage || r.since.forall(_ > version) || r.until.exists(_ <= version)) ||
       closed.exists(r => r.lineage != lineage || !r.until.contains(version))) invalid()
     Manifest.validateIntervals(active ++ closed)
-    val lanes = active.groupMap(row => Kind.valueOf(row.segment.toString))(run).view.mapValues(_.sortBy(_.run.lo)).toMap
-    Slice(lanes, closed.map(row => Closed(Kind.valueOf(row.segment.toString), run(row))))
+    val open = active.groupMap(row => Kind.valueOf(row.segment.toString))(run).view.mapValues(_.sortBy(_.run.lo)).toMap
+    lanes.foreach(kind => validateLane(lineage, kind, open.getOrElse(kind, Vector.empty).iterator.map(r => (r.run.lo, r.run.hi))))
+    Slice(open, closed.map(row => Closed(Kind.valueOf(row.segment.toString), run(row))))
   }
 }
