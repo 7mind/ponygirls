@@ -5,7 +5,11 @@ import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{IndexingPreference,IndexingPreferenceSql,IndexingService}
 
 final class PostgresSearchUnitsTest extends SearchUnitsContract {
-  protected def fixture(run: JointStore => Unit): Unit = {
+  registerHeldMaintenance(fixtureWithHook)
+
+  protected def fixture(run: JointStore => Unit): Unit = fixtureWithHook((_,_) => (),run)
+
+  private def fixtureWithHook(afterMutation: (String,String) => Unit,run: JointStore => Unit): Unit = {
     PostgresAdapter.required()
     val config=Fixtures.config().copy(indexingPolicy=indexing)
     val catalog=IndexProfileCatalog.current(config)
@@ -13,7 +17,7 @@ final class PostgresSearchUnitsTest extends SearchUnitsContract {
       db.initialize()
       val postgres=new PostgresArchive(db,config)
       val accountUnits=new PostgresAccountUnits(db)
-      val units=new PostgresSearchUnits(db,indexing)
+      val units=new PostgresSearchUnits(db,indexing,afterMutation)
       db.transaction(units.initialize)
       val seeded=seed(postgres,new PostgresOwnerMutations(accountUnits))
       run(new JointStore {
