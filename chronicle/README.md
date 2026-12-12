@@ -853,6 +853,26 @@ Registry charges both complete scratch frames for each descriptor window, includ
 read: installation reconstructs the descriptor, then reads the same windows again to consume them. At a
 2,820,000-byte run bound, a blocked profile with a 4,096-byte ID refuses before reservation, not during install.
 
+**Retarget history (kind 17).** The earlier refusal of this kind no longer applies at the default entrance.
+Registry now installs the original positive IDs (including gaps), absolute microseconds and all seven counts
+using the existing retarget row. It checks the historical registration, not the current owner target, and
+neither runs retargeting nor inserts a product stage. Readback inventories the whole native kind and validates
+canonical keys and bodies even when the expected kind is empty. The next ordinary retarget uses the highest
+installed ID; an input ending at `Long.MaxValue` is refused before reservation.
+
+The native census admits at most 64 changes, with 32 KiB per encoded frame or control row and a 128 KiB
+weighted native total, lowered to the configured native answer allowance if smaller. A small page still reads
+the whole kind prefix. The snapshot queries throw past 65,536 physical rows, 32 MiB read or 96 MiB of query
+memory. The 65th individually small row refused `Limit` at kind 17 and its manifest range in 0.333 s with
+one-record pages; the target remained pristine. The other Registry bounds are unchanged.
+
+The owned PostgreSQL → ClickHouse pair at 64 events measured 54,336 weighted native row bytes in total,
+849 per largest row and a largest encoded control-line bound of 1,141 bytes. Copy (including admission and
+reservation), validation/install and readback took 29.682, 84.030 and 16.086 s respectively (2.16 / 0.76 /
+3.98 history rows/s including the other slice work). Scratch and product coexist until collection after Complete;
+sampled active parts peaked at 135,799 bytes across the fixture. A hardening review of the importers must
+precede any production transfer.
+
 **Store-placement Archive extension.** In addition to the authority-only control described above, the dark
 import resource installs the Archive family (18–25 and 27). It has a bounded frozen census
 and a separate product readback. A live source uses its first revision's producer and its assigned head epoch;
