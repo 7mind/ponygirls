@@ -4864,3 +4864,34 @@ charged); 2,048 collector locators / 4 MiB charged (2,049 locators were refused 
 response). The continuation census, window gaps and 1.5 MiB value ceiling use the measurements above.
 A capacity refusal (`Limit`) names the kind and range; preserve the frozen source rather than trimming
 history. A hardening review must precede any transfer of production.
+
+#### MongoDB search admission import (offline; supersedes the refusal of kinds 54 and 55 above)
+
+Limit of the readback, stated first: it enumerates admission facts by their canonical keys, through the shared
+retrieval adapter's `admissionAccounts` and `admissionMemberships`. A stored edge whose fields were changed
+outside the adapter while its key stayed the same is not detected. A fact changed through the adapter's own
+admission writes is detected.
+
+The default importer now installs one Search family with the enabled accounts and the memberships of both
+retrieval namespaces (kinds 54 and 55). Promotion calls the adapter's `setAdmissionEnabled` and
+`setAdmissionMembership` once for each supplied namespace fact, inside the control's unit; it writes no BSON of
+its own, does not initialize the retrieval layout and is not the startup reconciliation.
+
+Before anything is promoted, each fact is proved against the staged directory (an enabled user for an account,
+a directory member for an edge, a canonical group UUID, one of Chronicle's two namespaces, a key the adapter
+admits) and the directory is swept the other way: every enabled user has an account and every directory
+membership, a disabled member's included, has an edge in each namespace. The sweep runs also when no fact is
+staged. A missing namespace edge, an account of a disabled user, or a group substituted for another is refused
+with `MissingLink` and the fact's kind; a fact the adapter would refuse is `InvalidRecord`. Readback emits the
+facts in the manifest's order (the adapter's own order is that of its encoded keys) and checks them against the
+native directory in both directions again.
+
+The census of one namespace and kind is held in memory: at most 256 facts and 2,796,202 staged BSON bytes. On the
+owned fixture, 256 accounts of 1,030-byte keys in each namespace read back in 156.5 ms (two pages); the staged
+charge was 1,396,224 and 1,397,504 bytes and the frames 553,216 bytes. A 257th account was refused before
+reservation with `Limit`, kind `AdmissionAccount` and its range, leaving the target pristine. Splitting a copy
+page does not raise the limit; the operator keeps the frozen source and does not trim the directory.
+
+Still refused with their kind and range: nonempty index expectations, installations, pieces and omissions
+(51 to 53 and 56), and file placement. This is no serving or index-content import and no import command. A
+hardening review of the importers is required before any production transfer.
