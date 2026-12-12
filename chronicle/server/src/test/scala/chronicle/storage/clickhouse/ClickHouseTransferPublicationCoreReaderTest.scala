@@ -14,7 +14,9 @@ import java.util.UUID
 import ponygirls.clickhouse.{ClickHouseClient,ClickHouseEngine,Engines,ReadView,RuntimeInventory,Wire as NativeWire,WireRequest,WireAnswer}
 
 final class ClickHouseTransferPublicationCoreReaderTest extends munit.FunSuite with ClickHouseContentFixtures {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // First completed owned measurements, seconds (start load): 30.986 (83.25), 15.703 (95.89),
+  // 8.836 (97.05), 14.232 (101.53). Three times the largest, rounded up to 15 seconds (Q600/Q604).
+  override val munitTimeout = scala.concurrent.duration.FiniteDuration(105, java.util.concurrent.TimeUnit.SECONDS)
   import ClickHouseTransferPublicationCore as Core
   import ClickHouseTransferPublicationCoreIntervals as Intervals
   private val scan = ClickHouseTransferPublicationCoreInventory.Limits(131072,32L*BlockBytes,256,10000,16L*BlockBytes)
