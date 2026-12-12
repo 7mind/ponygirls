@@ -1,6 +1,7 @@
 package chronicle
 
 import java.time.Clock
+import scala.concurrent.duration.FiniteDuration
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{Ranked,RankRequest,RankRestriction,RetrievalReads}
 import chronicle.storage.memory.{ManifestArchiveJoined,MemoryStorage}
@@ -18,4 +19,14 @@ private[chronicle] object ManifestArchiveRanks {
 
   def rank(reads: RetrievalReads,request: RankRequest,ids: Option[QualifyingIds],vector: List[Double]): Ranked =
     reads.rank(request.copy(restriction=ids.map(RankRestriction.of)),Some(vector))
+}
+
+/** Independent of the snapshot lifetime: admission and its fresh fence spend the same page allowance. */
+private[chronicle] final class ManifestArchiveDeadline(within: FiniteDuration,ticker: () => Long) {
+  private val entered=ticker()
+  def leftNanos: Long = {
+    val left=within.toNanos-(ticker()-entered)
+    Check(left>0,"deadline","Archive read deadline exceeded")
+    left
+  }
 }

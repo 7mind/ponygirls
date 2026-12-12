@@ -161,9 +161,11 @@ final class PostgresManifestArchiveFieldsTest extends ManifestArchiveStoreContra
     private val observed=scala.collection.mutable.ArrayBuffer.empty[(RetrievalScope,ReadDeadline,Option[QualifyingIds])]
     private val fetchedIds=scala.collection.mutable.ArrayBuffer.empty[UUID]
     private var elapsed=0L
+    private val probe=new ManifestArchiveStoreContract.RankProbe(() => ())
+    def libraryRanks: Int=probe.count
     val joined: Joined=reader(SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact))
     def reader(settings: SearchDoor.SharedIndex): Joined = new PostgresManifestArchiveRead(store.postgres,store.config.indexingPolicy,
-      settings,Clock.systemUTC(),ManifestArchiveRanks.rank,() => System.nanoTime()+elapsed,new PostgresManifestArchiveRead.Observer {
+      settings,Clock.systemUTC(),probe.rank,() => System.nanoTime()+elapsed,new PostgresManifestArchiveRead.Observer {
         override def retrieval(scope: RetrievalScope,deadline: ReadDeadline,ids: Option[QualifyingIds]): Unit = observed+=((scope,deadline,ids))
         override def fetched(id: UUID): Unit = fetchedIds+=id
       })

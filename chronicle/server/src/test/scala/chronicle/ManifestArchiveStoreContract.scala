@@ -9,6 +9,26 @@ import scala.concurrent.duration.*
 import ManifestArchiveInterfaces.*
 
 private[chronicle] object ManifestArchiveStoreContract {
+  /** Wrap the read view the adapter actually received, downstream of dispatch. */
+  final class RankProbe(afterRank: () => Unit) {
+    private var calls=0
+    def count: Int=calls
+    def rank(reads: RetrievalReads,request: RankRequest,ids: Option[QualifyingIds],vector: List[Double]): Ranked =
+      ManifestArchiveRanks.rank(new RetrievalReads {
+        def rank(r: RankRequest,v: Option[List[Double]]): Ranked = {
+          calls+=1; val result=reads.rank(r,v); afterRank(); result
+        }
+        def accepted(claim: WorkClaim,first: Int,size: Int): Option[List[List[Double]]]=reads.accepted(claim,first,size)
+        def requireCurrent(claim: WorkClaim): Unit=reads.requireCurrent(claim)
+        def search(q: RetrievalQuery,v: Option[List[Double]]): RetrievalPage=reads.search(q,v)
+        def members[A](r: MembersRequest,initial: A)(append: (A,MemberRef) => A): A=reads.members(r,initial)(append)
+        def visible(q: RetrievalQuery,id: String): Boolean=reads.visible(q,id)
+        def visible(q: RetrievalQuery,hit: RetrievalHit): Boolean=reads.visible(q,hit)
+        def outstanding(sources: Seq[SourceProjection]): Outstanding=reads.outstanding(sources)
+        def values(q: ValuesQuery): List[ValueCount]=reads.values(q)
+        def facets(q: FacetsQuery): List[FacetValueCount]=reads.facets(q)
+      },request,ids,vector)
+  }
   /** All session, publication, ACL and preference writes go through the store used by the joined reader.
     * The probe is downstream of request construction; neither it nor the fixture evaluates a field or grants access. */
   trait Fixture {
@@ -21,6 +41,7 @@ private[chronicle] object ManifestArchiveStoreContract {
       * Chronicle's receipt. Models a broken cross-store installation, NOT a mock receipt verifier. */
     def replaceInstallWithoutReceipt(id: UUID): Unit
     def observations: Vector[(RetrievalScope,ReadDeadline,Option[QualifyingIds])]
+    def libraryRanks: Int
     def advanceReadClock(by: FiniteDuration): Unit
     def fetchedPieces: Vector[UUID]
   }
@@ -160,7 +181,9 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
         calls.windows.foreach { w =>
           // Put the only installed qualifier after the first thousand inputs, independent of UUID ordering.
           val ordered=ids.get(w.fields).map(values => values.filterNot(_==winnerId)++values.filter(_==winnerId))
+          val before=f.libraryRanks
           val ranked=snap.windows.get.rank(w,ordered,east)
+          assertEquals(f.libraryRanks-before,1,w.text)
           val found=Set("oak","elm","yew")(w.text)
           assertEquals(ranked.refs.map(identity),if(found) List(identity(winner,0)) else Nil, w.text)
           assertEquals((ranked.total,ranked.legRows),if(found) (1L,Some(1L)) else (0L,Some(0L)), w.text)
@@ -189,7 +212,9 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
       f.joined.joined("a",page,ReadBudget.unrestricted) { snap =>
         val restrictions=ManifestArchiveRules.restrictions(calls)(snap.fields.qualifyingIds)
         val facts=calls.windows.flatMap { w =>
+          val libraryBefore=f.libraryRanks
           val ranked=snap.windows.get.rank(w,restrictions.get(w.fields),east)
+          assertEquals(f.libraryRanks-libraryBefore,1,w.text)
           val near=w.text=="near"
           val expected=if(near) List(identity(x,0),identity(x,1)) else if(shared) List(identity(y,0)) else Nil
           assertEquals(ranked.refs.map(identity),expected)
@@ -390,6 +415,25 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
         assert(first<=within && second>Duration.Zero && first-second>=1.second)
       case _ => fail("unbounded cut")
     }
+  }}
+  test("caller admission spends the same page deadline after leaving the snapshot") { check { f =>
+    val pub=publish(f,request("source","body"))
+    val joined=f.reader(SearchDoor.SharedIndex(3.seconds,SearchDoor.Scan.Exact))
+    val page=ManifestArchiveRules.page(Surface.Cards,"a",query("mode:semantic copper").copy(preferRelevance=true))
+    var escaped=Option.empty[() => Fields]
+    var admitted=false
+    val caller=budget { _ =>
+      intercept[IllegalStateException](escaped.get.apply())
+      admitted=true
+      f.advanceReadClock(4.seconds)
+    }
+    refused("deadline") { joined.joined("a",page,caller) { snap =>
+      escaped=Some(() => snap.fields)
+      val rank=snap.windows.get.rank(ManifestArchiveRules.calls(page).windows.head,None,east)
+      assertEquals(rank.refs.map(identity),List(identity(pub,0)))
+      rank
+    }}
+    assert(admitted)
   }}
   test("semantic standing precedes contradicted empty clauses and ignores the filter's restriction") { check { f =>
     val s=f.store; publish(f,request("pending","body"),"b"); share(s,"b","a")

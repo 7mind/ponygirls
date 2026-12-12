@@ -20,25 +20,23 @@ private[chronicle] object PostgresManifestArchiveRead {
   private val active=new ThreadLocal[Boolean]
   private val timeout=ServerTimeout.tightenTransaction(ServerTimeout.Statement)
 
-  final class Guard(c: Connection,within: FiniteDuration,ticker: () => Long) {
+  private def statement[A](c: Connection,deadline: ManifestArchiveDeadline)(work: => A): A = try {
+    Sql.exec(c,timeout,deadline.leftNanos.nanos.toMillis.max(1L).min(ArchiveSearchPolicy.statementDeadlineMillis.toLong))
+    val result=work
+    deadline.leftNanos
+    result
+  } catch { case error if PostgresFailures.statementCancelled(error) =>
+    throw DomainError("deadline","Archive read statement deadline exceeded")
+  }
+
+  final class Guard(c: Connection,deadline: ManifestArchiveDeadline) {
     private val thread=Thread.currentThread()
-    private val entered=ticker()
     private var open=true
     def check(): Unit = {
       if(Thread.currentThread()!=thread || !open) throw new IllegalStateException("Archive read used outside its callback")
     }
-    def left: FiniteDuration = {
-      check()
-      val ns=within.toNanos-(ticker()-entered)
-      Check(ns>0,"deadline","Archive read deadline exceeded")
-      ns.nanos
-    }
-    def statement[A](work: => A): A = {
-      Sql.exec(c,timeout,left.toMillis.max(1L).min(ArchiveSearchPolicy.statementDeadlineMillis.toLong))
-      val result=work
-      left
-      result
-    }
+    def left: FiniteDuration = { check(); deadline.leftNanos.nanos }
+    def statement[A](work: => A): A = { check(); PostgresManifestArchiveRead.statement(c,deadline)(work) }
     def close(): Unit = open=false
   }
 }
@@ -66,6 +64,7 @@ private[chronicle] final class PostgresManifestArchiveRead(archive: PostgresArch
 
   protected def read[A](reader: String,page: Page,budget: ReadBudget)(work: ReadUnit => A): A = {
     if(active.get()) throw new IllegalStateException("nested Archive read")
+    val deadline=new ManifestArchiveDeadline(settings.within,ticker)
     val cards=page.surface==Surface.Cards
     var charge=0L
     val measured=if(cards) ArchiveSearchPolicy.budget(ReadBudget.admitted(new ReadAdmission {
@@ -76,7 +75,7 @@ private[chronicle] final class PostgresManifestArchiveRead(archive: PostgresArch
     val (answer,observed)=try db.transaction { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
       c.setReadOnly(true)
-      val guard=new Guard(c,settings.within,ticker)
+      val guard=new Guard(c,deadline)
       try {
         val epoch=guard.statement(IndexedRead.epoch(c))
         val sampled=EpochSeconds.fromInstant(clock.instant())
@@ -119,11 +118,11 @@ private[chronicle] final class PostgresManifestArchiveRead(archive: PostgresArch
         case None => PostgresManifestArchiveSql.mismatch()
       }
     } finally active.remove()
+    deadline.leftNanos
     if(cards) budget.admit(charge)
-    val current=db.transaction { c =>
-      Sql.exec(c,timeout,ArchiveSearchPolicy.statementDeadlineMillis)
-      IndexedRead.epoch(c)
-    }
+    deadline.leftNanos
+    val current=db.transaction(c => statement(c,deadline)(IndexedRead.epoch(c)))
+    deadline.leftNanos
     Check(current==observed,"unavailable",AccessEpochs.indexingChanged)
     answer
   }
