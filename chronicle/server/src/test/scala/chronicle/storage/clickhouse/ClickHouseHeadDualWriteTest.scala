@@ -154,6 +154,35 @@ final class ClickHouseHeadDualWriteTest extends HeadDualWriteContract {
     }
   }}
 
+  test("a singleton metadata pair that exceeds the row bound refuses the whole naming block") { ClickHouseFixture { fixture =>
+    import UploadFixtures.*
+    val engine = fixture.engine()
+    val storage = writer(engine, fixture.limits, None, new AfterHeadWrite)
+    prepare(engine, storage)
+    val reader = index(fixture.storage(fixture.engine(), config))
+    val input = request(source(), 0, header(3) ++ pi("u1", "s", "user", "base", 1))
+    val fieldBytes = 8192
+    val tooLarge = input.copy(metadata = input.metadata.copy(producer = 1.toChar.toString * fieldBytes))
+    def snapshot = reader.readSnapshot((view, _, _, heads) =>
+      (view.head, rows(view, Rev), rows(view, Receipt), heads.manifestRecords(None, 1)))
+    val before = snapshot
+    val refusal = intercept[StorageFailure](storage.ingest(owner, tooLarge))
+    assertEquals(refusal.failureClass, StorageFailureClass.UnitTooLarge)
+    assertEquals(snapshot, before)
+
+    val accepted = input.copy(metadata = input.metadata.copy(producer = "a" * fieldBytes))
+    val receipt = storage.ingest(owner, accepted)
+    reader.readSnapshot { (view, _, _, heads) =>
+      val source = receipt.sessionId.toString
+      val revision = SrcRow.value(view.get(Src.name, Src.key(receipt.sessionId)).get).head
+      val stored = Reads.revision(view, receipt.sessionId, revision)
+      val held = heads.manifestRecords(None, 1).head
+      assertEquals((revision, stored.request.metadata, held.source, held.head.pin.version),
+        (receipt.revision, accepted.metadata, source, receipt.revision.toString))
+      assert(held.description.attributes.contains(SessionProjection.Keys.producer.pair(accepted.metadata.producer)))
+    }
+  }}
+
   private def oneMinuteLoad: String = Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.takeWhile(_ != ' '))
   private def timed[A](work: => A): (A, Long) = { val start = System.nanoTime(); val result = work; (result, (System.nanoTime() - start) / 1000000L) }
 
