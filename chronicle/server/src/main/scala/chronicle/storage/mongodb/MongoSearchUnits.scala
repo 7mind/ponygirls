@@ -69,7 +69,7 @@ private[mongodb] final class MongoSearchUnits(storage: StorageUnits, accounts: M
       }
     }
 
-  // One driver for the owning search assembly. Independent writer processes do not participate in this gate.
+  // The serving assembly must use this one lane for the runtime, not start a lane on another handle.
   val piecesCollection = new MongoPiecesCollection(this)
 
   private def collectionIndex(namespace: PiecesCollection.Namespace): Int = namespace match {

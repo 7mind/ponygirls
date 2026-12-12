@@ -9,7 +9,7 @@ import izumi.logstage.api.logger.LogSink
 import java.time.{Clock, Instant, ZoneOffset}
 import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import ponygirls.mongodb.{ServerSuite, WriteUnit}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
@@ -50,7 +50,7 @@ final class MongoPiecesCollectionTest extends munit.FunSuite {
       ()
     }
     def fields(namespace: Namespace): Map[String, String] = lines.iterator().asScala.flatMap(_.split("; ")).find(_.contains(namespace.label))
-      .get.split(" ").iterator.filter(_.contains("=")).map { word =>
+      .iterator.flatMap(_.split(" ")).filter(_.contains("=")).map { word =>
         val index = word.indexOf('=')
         word.take(index) -> word.drop(index + 1)
       }.toMap
@@ -169,6 +169,78 @@ final class MongoPiecesCollectionTest extends munit.FunSuite {
       assertEquals(f.backlogs(Pieces), CollectionBacklog(1L, Some(at), Some(at)))
       val fields = report.fields(Pieces)
       assertEquals((fields("end"), fields("steps"), fields("reclaimedParts")), ("failed", "0", "0"))
+    }
+  }
+
+  for (committed <- Vector(false, true)) test(s"one lane coalesces an overlapping tick during recovery (committed=$committed)") {
+    val seam = new AroundStep
+    owned(seam) { f =>
+      val at = detach(f.port, source, lives(f.port, source))
+      val before = f.cursors
+      val runtime = f.prepared.runtime
+      val readersFull = new CountDownLatch(runtime.limits.readers.maxActive)
+      val release = new CountDownLatch(1)
+      val resolver = new AtomicReference[Thread]
+      val lost = StorageFailure(StorageFailureClass.OutcomeUnknown, None, new IllegalStateException("synthetic loss at the commit boundary"))
+      val armed = new AtomicBoolean(true)
+      def loseResult(): Unit = {
+        resolver.set(Thread.currentThread())
+        throw lost
+      }
+      seam.beforeCommit = (name, unit) =>
+        if (name == piecesStep && unit.wrote && !committed && armed.getAndSet(false)) loseResult()
+      seam.afterCommit = name => if (name == piecesStep) {
+        if (committed && armed.getAndSet(false)) loseResult()
+        // If an overlapping tick enters its writer, unblock both pass reports so the test observes the violation.
+        release.countDown()
+      }
+      val first = new Report
+      val second = new Report
+      val held = Vector.fill(runtime.limits.readers.maxActive) {
+        UploadHooks.started("hold-collection-reader") {
+          runtime.read { _ =>
+            readersFull.countDown()
+            val released = release.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS)
+            assert(released, "the held reader was not released")
+          }
+        }._2
+      }
+      val result = try {
+        val filled = readersFull.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS)
+        assert(filled, "the runtime's read slots must all be held before attempting recovery")
+        val (_, collecting) = UploadHooks.started("collect-with-unknown-result") {
+          scala.util.Try(f.run(one, clock, first.logger))
+        }
+        val recovering = UploadHooks.await {
+          Option(resolver.get()).exists { resolver =>
+            resolver.getState == Thread.State.TIMED_WAITING && resolver.getStackTrace.exists(frame =>
+              frame.getClassName == classOf[MongoSearchUnits].getName && frame.getMethodName == "collectionCursor")
+          }
+        }
+        assert(recovering, "the first tick must be queued for its checkpoint read before the second starts")
+        val (_, overlap) = UploadHooks.started("overlap-during-collection-recovery")(f.run(one, clock, second.logger))
+        UploadHooks.outcome(overlap)
+        release.countDown()
+        UploadHooks.outcome(collecting)
+      } finally {
+        release.countDown()
+        held.foreach(UploadHooks.outcome)
+      }
+      assertEquals(second.fields(Pieces), Map.empty[String, String])
+      assertEquals(second.fields(Heads), Map.empty[String, String])
+      assertEquals(f.cursors, (before._1 + (if (committed) 1L else 0L), before._2 + 1L))
+      assertEquals(first.fields(Heads)("steps"), "1")
+      if (committed) {
+        result.get
+        assertEquals(first.fields(Pieces)("steps"), "1")
+        assertEquals(f.backlogs(Pieces), idle)
+      } else {
+        assert(result.failed.toOption.contains(lost))
+        assertEquals(first.fields(Pieces)("steps"), "0")
+        assertEquals(f.backlogs(Pieces), CollectionBacklog(1L, Some(at), Some(at)))
+        f.run(one, clock, second.logger)
+        assertEquals((second.fields(Pieces)("steps"), f.cursors), ("1", (before._1 + 1L, before._2 + 1L)))
+      }
     }
   }
 

@@ -8,8 +8,10 @@ import logstage.IzLogger
 import ponygirls.retrieval.ManifestCollection
 import scala.util.control.NonFatal
 
-/** Dark upkeep lane. One owning search assembly drives it; all Manifest writes share the archive's MongoStore.
-  * Ordinary writers can take their turn between collection units, including between a step and its replay. */
+/** Dark upkeep lane. Serving must construct exactly one lane per MongoStore in this process. Two lane objects,
+  * even over the same writer queue, could both report the same commit when one is resolving a lost acknowledgement.
+  * The permit is for the lane, not the writer queue: ordinary writers can proceed between a step and its replay.
+  * A second writing process or a writer outside the owning MongoStore is unsupported during collection. */
 private[mongodb] final class MongoPiecesCollection private[mongodb] (search: MongoSearchUnits) {
   import PiecesCollection.Namespace
   import MongoPiecesCollection.*
