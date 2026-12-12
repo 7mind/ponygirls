@@ -52,7 +52,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
       rev
     }
     def purge(other: Database,source: UUID): Unit = {
-      assert(new PostgresOwnerMutations(new PostgresAccountUnits(other)).mutate("a")(_.purge(source)))
+      assert(new PostgresOwnerMutations(new PostgresAccountUnits(other),Some(new PostgresFileWrites.External(root,bytes))).mutate("a")(_.purge(source)))
       other.transaction(c => placement.retireSource(c,source))
     }
     def read(v: LogicalView,from: Long,until: Long): Vector[Byte] =

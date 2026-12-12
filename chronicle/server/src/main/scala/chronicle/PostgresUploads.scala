@@ -368,15 +368,54 @@ object PostgresUploads {
     * (also when another attempt took its tail over). True while staging remains. */
   private[chronicle] def sweep(c: Connection,id: UUID): Boolean =
     Sql.one(c,s"$selectAttempt WHERE u.id=? FOR UPDATE OF u",id)(attempt(None)).map(expired(c,_)).filter(a => a.phase!=UploadPhase.Open && !a.cleaned).exists { a =>
-      val owned=Sql.one(c,"SELECT 1 FROM ch_epochs WHERE id=? AND tail_upload=?",a.epoch,id)(_ => true).nonEmpty
-      val more=owned && PostgresMaintenance.deleteRows(c,a.epoch,PostgresMaintenance.Floors.staged(c,a.epoch))
+      val more=drainCompanions(c,a)
+      if(!more) Sql.exec(c,"UPDATE ch_uploads SET cleaned=true WHERE id=?",id)
+      more
+    }
+
+  private def ownsCompanions(c: Connection,a: Attempt): Boolean =
+    Sql.one(c,"SELECT 1 FROM ch_epochs WHERE id=? AND tail_upload=?",a.epoch,a.id)(_ => true).nonEmpty
+  private def drainCompanions(c: Connection,a: Attempt): Boolean =
+    ownsCompanions(c,a) && {
+      val more=PostgresMaintenance.deleteRows(c,a.epoch,PostgresMaintenance.Floors.staged(c,a.epoch))
       if(!more) {
-        if(owned) {
-          val referenced=Sql.one(c,"SELECT 1 FROM ch_revisions WHERE epoch=? LIMIT 1",a.epoch)(_ => true).nonEmpty
-          if(referenced) Sql.exec(c,"UPDATE ch_epochs SET tail_upload=NULL WHERE id=?",a.epoch) else Sql.exec(c,"DELETE FROM ch_epochs WHERE id=?",a.epoch)
-        }
-        Sql.exec(c,"UPDATE ch_uploads SET cleaned=true WHERE id=?",id)
+        val referenced=Sql.one(c,"SELECT 1 FROM ch_revisions WHERE epoch=? LIMIT 1",a.epoch)(_ => true).nonEmpty
+        if(referenced) Sql.exec(c,"UPDATE ch_epochs SET tail_upload=NULL WHERE id=?",a.epoch) else Sql.exec(c,"DELETE FROM ch_epochs WHERE id=?",a.epoch)
       }
       more
+    }
+
+  private[chronicle] enum FileSweep {
+    case Pass,MoreCompanions
+    case Retired(owner: chronicle.storage.files.ExtentOwner)
+  }
+  private def fileSweepAttempt(c: Connection,id: UUID,selected: PostgresFileWrites.External): Option[Attempt] =
+    Sql.one(c,s"$selectAttempt WHERE u.id=? FOR UPDATE OF u SKIP LOCKED",id)(attempt(Some(selected)))
+      .map(expired(c,_)).filter(a => a.phase!=UploadPhase.Open && !a.cleaned).map { a =>
+        PostgresFileRows.requireMeta(a.phase!=UploadPhase.Committed,"a committed upload still owns cleanup")
+        a
+      }
+  private def fileOwner(a: Attempt): chronicle.storage.files.ExtentOwner =
+    chronicle.storage.files.ExtentOwner(chronicle.storage.files.OwnerIdentity(a.sessionId,OwnerScope.Attempt,a.id),0)
+
+  /** The ingest lock excludes companion reuse while this unit owns it. Retirement follows from the locked
+    * terminal attempt even if another writer already detached its companions. No physical scope is taken here. */
+  private[chronicle] def retireForSweep(c: Connection,id: UUID,selected: PostgresFileWrites.External): FileSweep =
+    fileSweepAttempt(c,id,selected).fold[FileSweep](FileSweep.Pass) { a =>
+      if(drainCompanions(c,a)) FileSweep.MoreCompanions
+      else {
+        val owner=fileOwner(a)
+        selected.placement.retire(c,owner)
+        FileSweep.Retired(owner)
+      }
+    }
+
+  private[chronicle] def finishFileSweep(c: Connection,id: UUID,selected: PostgresFileWrites.External): Unit =
+    fileSweepAttempt(c,id,selected).foreach { a =>
+      val owner=fileOwner(a)
+      PostgresFileRows.requireMeta(!ownsCompanions(c,a) && PostgresFileRows.privateTail(c,owner).isEmpty,
+        "external upload cleanup has not retired its staging")
+      if(selected.placement.endedTails(c,owner,None,1).isEmpty)
+        Sql.exec(c,"UPDATE ch_uploads SET cleaned=true WHERE id=?",id)
     }
 }

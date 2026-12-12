@@ -311,6 +311,19 @@ cannot replace a checked path component. This does not defend against another pr
 directories or entries, including a swap between the file-type check and opening, or hostile hard links. NFS and
 multi-host use are unsupported.
 
+PostgreSQL's external placement is explicitly selected in fixtures only. A staging writer waits for a shared
+PostgreSQL shard gate before entering its physical staging scope. A reclaimer only tries the exclusive gate,
+then tries the physical scope, and releases the physical scope first. Separate gate sessions make a lost claim
+reply independent of that exclusion. Claim and acknowledgement pass over a held inventory row. Purge only
+hides and tombstones; upkeep retires the inventory after the committed tombstone and absence of revisions,
+once any open attempt that raced the purge has ended or expired. Upload upkeep retires only an ended attempt's private tail, even
+if the companion rows were already detached. Published prefixes and old readable revisions are not retired by
+upload upkeep. Acknowledgement keeps the root binding and object ID fence, including after a purge.
+
+Bytes that failed preparation or rolled-back naming left unnamed stay on disk. This upkeep never unlinks from a
+listing or from the absence of a row. Do not make the PostgreSQL placement selectable until orphan recovery can
+establish durable age and fence late naming under the same staging exclusion.
+
 ## Chronicle in-memory storage
 
 `chronicle.storage.memory.MemoryStorage` assembles the existing in-memory implementations without a database. It

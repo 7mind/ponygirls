@@ -54,7 +54,11 @@ import scala.concurrent.duration.FiniteDuration
   * and, at its first application alone, `ch_embedding_spaces`; the start that registers a space its two tables), so a
   * unit's order of tables crosses no order of a start's. */
 final class PostgresMaintenance private[chronicle] (db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
-    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection,indexSweep: PiecesSweep) extends StorageMaintenance {
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection,indexSweep: PiecesSweep,
+    files: Option[PostgresFileWrites.Staging]) extends StorageMaintenance {
+  private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection,indexSweep: PiecesSweep) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,indexCollection,indexSweep,None)
   private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
     vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection) =
     this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,indexCollection,
@@ -69,6 +73,7 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
   def this(db: Database,logger: logstage.IzLogger,clock: Clock) = this(db,logger,PiecesCollection.stepsPerNamespace,clock)
   def this(db: Database,logger: logstage.IzLogger) = this(db,logger,Clock.systemUTC())
   import PostgresMaintenance.rowsPerStatement
+  private val fileCleanup=files.map(new PostgresFileCleanup(db,_))
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))
   private def repeatWhile(step: IO[Boolean]): IO[Unit] = step.flatMap(more => if(more) repeatWhile(step) else IO.unit)
 
@@ -175,37 +180,53 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
   /** The erasure, then the purged sources' epochs. The epochs are deleted whether or not the erasure failed, and the
     * step then fails with the erasure's failure, or with the deletion's own where that failed
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A18). */
-  def deletePurged: IO[Unit] =
-    eraseVectors.attempt.flatMap(erased => transaction(c => Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
-      .flatMap(_.traverse_(deleteEpoch)) *> IO.fromEither(erased))
+  def deletePurged: IO[Unit] = eraseVectors.attempt.flatMap(erased =>
+    fileCleanup.fold(deleteNativePurged)(_.deletePurged(deleteEpoch)) *> IO.fromEither(erased))
+  private def deleteNativePurged: IO[Unit] = transaction { c =>
+    PostgresFileRows.requireMeta(Sql.one(c,"""SELECT NOT EXISTS(SELECT 1 FROM ch_file_sources f
+      JOIN ch_sources s ON s.id=f.source WHERE s.tombstone)""")(_.getBoolean(1)).contains(true),"raw file root mismatch")
+    Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(
+      r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3)))
+  }.flatMap(_.traverse_(deleteEpoch))
   /** Purge deleted the source's revisions, so the delete guard allows every row. Each statement runs under the source's
     * ingest lock, and the epoch is skipped for this pass while an ingest holds it (one that started before the purge and
     * still writes into the epoch fails at its switch). */
   private def deleteEpoch(epoch: UUID,owner: String,key: String): IO[Unit] = repeatWhile(transaction { c =>
     PostgresMaintenance.ingestLock(c,owner,key) && {
+      Sql.one(c,"SELECT f.binding FROM ch_epochs e LEFT JOIN ch_file_sources f ON f.source=e.session_id WHERE e.id=?",epoch) { r =>
+        PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(1)),files.map(_.selected.binding))
+      }
       val deleted=PostgresMaintenance.deleteRows(c,epoch,PostgresMaintenance.Floors.all)
       if(!deleted) Sql.exec(c,"DELETE FROM ch_epochs WHERE id=?",epoch)
       deleted
     }
   })
 
-  def sweepUploads: IO[Unit] =
+  def sweepUploads: IO[Unit] = fileCleanup.fold(sweepNativeUploads)(_.sweepUploads) *> deleteRetired
+  private def sweepNativeUploads: IO[Unit] =
     transaction(c => Sql.rows(c,"SELECT id,owner,source_key FROM ch_uploads WHERE (phase='Open' AND expires_at<=clock_timestamp()) OR (phase<>'Open' AND NOT cleaned) ORDER BY id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
-      .flatMap(_.traverse_ { case (id,owner,key) => repeatWhile(transaction(c => PostgresMaintenance.ingestLock(c,owner,key) && PostgresUploads.sweep(c,id))) }) *>
-      deleteRetired
+      .flatMap(_.traverse_ { case (id,owner,key) => repeatWhile(transaction(c => PostgresMaintenance.ingestLock(c,owner,key) && PostgresUploads.sweep(c,id))) })
   /** Ended attempts past the retention: their part receipts and pending parents first, then the attempts that have none
     * left, each statement bounded (one attempt may have thousands of receipts). Committed attempts are never retired. */
   private def deleteRetired: IO[Unit] = {
-    val retired=s"u.cleaned AND u.phase IN('Aborted','Expired','Failed') AND u.terminal_at<clock_timestamp()-?::bigint*interval '1 second'"
-    val seconds=Uploads.retention.toSeconds
+    val old="u.cleaned AND u.phase IN('Aborted','Expired','Failed') AND u.terminal_at<clock_timestamp()-?::bigint*interval '1 second'"
+    val chosen=files.fold("u.files_binding IS NULL")(_ => "u.files_binding IS NOT DISTINCT FROM decode(?,'hex')")
+    val args=Seq[Sql.Param](Uploads.retention.toSeconds) ++ files.map(_.selected.tag)
+    val retired=s"$old AND ($chosen)"
+    val bound=transaction(c => PostgresFileRows.requireMeta(Sql.one(c,
+      s"SELECT NOT EXISTS(SELECT 1 FROM ch_uploads u WHERE $old AND NOT ($chosen))",args*)(_.getBoolean(1)).contains(true),"upload file root mismatch"))
     def drain(table: String,key: String): IO[Unit] = repeatWhile(transaction(c =>
-      Sql.exec(c,s"DELETE FROM $table t USING (SELECT r.upload,r.$key FROM $table r JOIN ch_uploads u ON u.id=r.upload WHERE $retired LIMIT $rowsPerStatement) x WHERE t.upload=x.upload AND t.$key=x.$key",seconds)==rowsPerStatement))
-    drain("ch_upload_parts","ordinal") *> drain("ch_upload_parents","parent_key") *> repeatWhile(transaction(c =>
+      Sql.exec(c,s"DELETE FROM $table t USING (SELECT r.upload,r.$key FROM $table r JOIN ch_uploads u ON u.id=r.upload WHERE $retired LIMIT $rowsPerStatement) x WHERE t.upload=x.upload AND t.$key=x.$key",args*)==rowsPerStatement))
+    bound *> drain("ch_upload_parts","ordinal") *> drain("ch_upload_parents","parent_key") *> repeatWhile(transaction(c =>
       Sql.exec(c,s"""DELETE FROM ch_uploads WHERE id IN(SELECT u.id FROM ch_uploads u WHERE $retired AND NOT EXISTS(SELECT 1 FROM ch_upload_parts p WHERE p.upload=u.id)
-        AND NOT EXISTS(SELECT 1 FROM ch_upload_parents p WHERE p.upload=u.id) LIMIT $rowsPerStatement)""",seconds)==rowsPerStatement))
+        AND NOT EXISTS(SELECT 1 FROM ch_upload_parents p WHERE p.upload=u.id) LIMIT $rowsPerStatement)""",args*)==rowsPerStatement))
   }
 }
 object PostgresMaintenance {
+  private[chronicle] def external(db: Database,logger: logstage.IzLogger,clock: Clock,files: PostgresFileWrites.Staging): PostgresMaintenance =
+    new PostgresMaintenance(db,logger,partsPerStatement,statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait,
+      collection(db.searchUnits,PiecesCollection.stepsPerNamespace,clock),sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass),Some(files))
+
   private[chronicle] def sweep(db: Database,units: PostgresSearchUnits,budget: Int): PiecesSweep =
     new PiecesSweep(new PostgresPiecesSweep(db,units),budget)
 

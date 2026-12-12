@@ -247,12 +247,28 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
         VALUES(?,?,?,?,?,?,decode(?,'hex'))""",revisionBinding,source,v.epoch,v.fileIndex,v.committedEnd,file.path,file.digest.hex))
     }
   }
+  private def readManifestFile(r: java.sql.ResultSet): ManifestFile =
+    ManifestFile(key(r).view(r.getLong("committed_end")),r.getString("path"),Sha256.fromBytes(r.getBytes("sha256")))
+
+  /** A window rechecks only its selected file, on the manifest's primary key. A missing row inside the
+    * revision's declared range is an invariant failure, not a way of changing the authorized file list. */
+  def manifestFile(r: Connection,source: UUID,revisionBinding: UUID,index: Int): Option[ManifestFile] = {
+    val revision=revisionFiles(r,source,revisionBinding)
+    live(r,source)
+    Option.when(index>=0 && index<revision.count) {
+      val file=Sql.one(r,"SELECT * FROM ch_file_manifest WHERE revision_binding=? AND file_index=?",
+        revisionBinding,index)(readManifestFile).getOrElse(invalid("raw manifest file is absent"))
+      requireMeta(file.view.source==source && file.view.fileIndex==index,"raw revision has an inconsistent manifest")
+      revision.epochView.foreach(expected => requireMeta(revision.count==1 && file.view==expected,
+        "raw manifest differs from the revision's epoch or byte frontier"))
+      file
+    }
+  }
+
   def manifest(r: Connection,source: UUID,revisionBinding: UUID): Vector[ManifestFile] = {
     val revision=revisionFiles(r,source,revisionBinding)
     live(r,source)
-    val files=Sql.rows(r,"SELECT * FROM ch_file_manifest WHERE revision_binding=? ORDER BY file_index",revisionBinding) { x =>
-      ManifestFile(key(x).view(x.getLong("committed_end")),x.getString("path"),Sha256.fromBytes(x.getBytes("sha256")))
-    }.toVector
+    val files=Sql.rows(r,"SELECT * FROM ch_file_manifest WHERE revision_binding=? ORDER BY file_index",revisionBinding)(readManifestFile).toVector
     checkManifest(source,revision,files)
     files
   }
@@ -394,45 +410,64 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
     case _ => throw ByteFailure.Busy("no matching PostgreSQL reclaim scope")
   }
   private def ticket(o: Obj): EraseClaim.Ticket = EraseClaim.Ticket(binding,o.id,o.ticket.getOrElse(invalid("raw claim has no ticket")))
-  /** Look up just the lock key before locking; do not make a claim decision from that earlier statement. */
-  private def lockObject(w: Connection,id: ObjectId): Option[(Tail,Obj,Boolean)] = {
+  private enum LockedObject {
+    case Busy, Missing
+    case Held(tail: Tail,obj: Obj,retired: Boolean)
+  }
+  /** Look up just the lock key. A metadata-only publisher can own this row without staging on the shard;
+    * do not wait for it with the gate held. Decide only from inventory reread after the lock is acquired. */
+  private def lockObject(w: Connection,id: ObjectId): LockedObject = {
     writer(w)
     Sql.one(w,"""SELECT t.source FROM ch_file_objects o JOIN ch_file_tails t USING(tail)
-      WHERE o.object_id=decode(?,'hex')""",id.hex)(uuid(_,"source")).map { source =>
-      val retired=sourceState(w,source,lock=true)
-      val (tailId,obj)=objectById(w,id).getOrElse(invalid("raw inventory disappeared during claim"))
-      val held=knownTail(w,tailId)
-      requireMeta(held.key.source==source,"raw inventory moved between sources")
-      checkObject(held,obj)
-      (held,obj,retired)
+      WHERE o.object_id=decode(?,'hex')""",id.hex)(uuid(_,"source")).fold[LockedObject](LockedObject.Missing) { source =>
+      Sql.one(w,"SELECT binding,retired FROM ch_file_sources WHERE source=? FOR UPDATE SKIP LOCKED",source) { r =>
+        requireBinding(decodeBinding(r.getBytes(1)),Some(binding))
+        r.getBoolean(2)
+      }.fold[LockedObject](LockedObject.Busy) { retired =>
+        val (tailId,obj)=objectById(w,id).getOrElse(invalid("raw inventory disappeared during claim"))
+        val held=knownTail(w,tailId)
+        requireMeta(held.key.source==source,"raw inventory moved between sources")
+        checkObject(held,obj)
+        LockedObject.Held(held,obj,retired)
+      }
     }
   }
-  def claimForErase(w: Connection,id: ObjectId,generation: Option[WriterGeneration]): EraseClaim = {
+  private def tryClaim(w: Connection,id: ObjectId,generation: Option[WriterGeneration]): Option[EraseClaim] = {
     reclaimScope(id)
     lockObject(w,id) match {
-      case Some((held,o,retired)) if !o.erased && generation.contains(o.generation) && o.start==held.clean && collectible(w,held,retired) =>
-        if(o.ticket.nonEmpty) ticket(o)
-        else {
+      case LockedObject.Busy => None
+      case LockedObject.Held(held,o,retired) if !o.erased && generation.contains(o.generation) && o.start==held.clean && collectible(w,held,retired) =>
+        Some(if(o.ticket.nonEmpty) ticket(o) else {
           val claim=UUID.randomUUID()
           changed(Sql.exec(w,"UPDATE ch_file_objects SET ticket=? WHERE object_id=decode(?,'hex')",claim,id.hex))
           EraseClaim.Ticket(binding,id,claim)
-        }
-      case _ => EraseClaim.Skip
+        })
+      case _ => Some(EraseClaim.Skip)
     }
   }
-  def ackErased(w: Connection,t: EraseClaim.Ticket): Unit = {
+  def claimForErase(w: Connection,id: ObjectId,generation: Option[WriterGeneration]): EraseClaim =
+    tryClaim(w,id,generation).getOrElse(EraseClaim.Skip)
+
+  private def tryAcknowledge(w: Connection,t: EraseClaim.Ticket): Boolean = {
     requireBinding(Some(t.root),Some(binding))
     requireMeta(reclaimScope(t.id).erased.contains(t),"physical raw erase has not completed")
-    val (held,o,retired)=lockObject(w,t.id).getOrElse(invalid("raw erase ticket is not in inventory"))
-    requireMeta(ticket(o)==t,"wrong raw erase ticket")
-    if(!o.erased) {
-      requireMeta(o.start==held.clean && collectible(w,held,retired),"raw erase ticket is no longer at the cleanup cursor")
-      val stamp=seal(binding,held,o.id,o.generation,o.start,o.length,o.sha,Array.emptyByteArray)
-      changed(Sql.exec(w,"UPDATE ch_file_objects SET erased=true,proof=''::bytea,seal=decode(?,'hex') WHERE object_id=decode(?,'hex')",
-        hex(stamp),t.id.hex))
-      changed(Sql.exec(w,"UPDATE ch_file_tails SET clean=? WHERE tail=?",o.end,held.id))
+    lockObject(w,t.id) match {
+      case LockedObject.Busy => false
+      case LockedObject.Missing => invalid("raw erase ticket is not in inventory")
+      case LockedObject.Held(held,o,retired) =>
+        requireMeta(ticket(o)==t,"wrong raw erase ticket")
+        if(!o.erased) {
+          requireMeta(o.start==held.clean && collectible(w,held,retired),"raw erase ticket is no longer at the cleanup cursor")
+          val stamp=seal(binding,held,o.id,o.generation,o.start,o.length,o.sha,Array.emptyByteArray)
+          changed(Sql.exec(w,"UPDATE ch_file_objects SET erased=true,proof=''::bytea,seal=decode(?,'hex') WHERE object_id=decode(?,'hex')",
+            hex(stamp),t.id.hex))
+          changed(Sql.exec(w,"UPDATE ch_file_tails SET clean=? WHERE tail=?",o.end,held.id))
+        }
+        true
     }
   }
+  def ackErased(w: Connection,t: EraseClaim.Ticket): Unit =
+    if(!tryAcknowledge(w,t)) throw ByteFailure.Busy("raw erase acknowledgement source is held")
   private def possiblyLostReply(error: StorageFailure): Boolean =
     error.failureClass==StorageFailureClass.OutcomeUnknown ||
       (error.failureClass==StorageFailureClass.Unavailable && error.state.exists(s =>
@@ -444,28 +479,28 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
       bytes.tryReclaim(id.shard) {
         var issued=Option.empty[EraseClaim.Ticket]
         val claim=try units.write(EraseUnit.Claim) { c =>
-          val result=claimForErase(c,id,generation)
-          result match { case t: EraseClaim.Ticket => issued=Some(t); case EraseClaim.Skip => () }
+          val result=tryClaim(c,id,generation)
+          result.collect { case t: EraseClaim.Ticket => t }.foreach(t => issued=Some(t))
           result
         // A dropped COMMIT reply can surface as a disconnect. A definite fault must fail this step even
         // if readback would find a ticket from a previous successful claim.
         } catch { case error: StorageFailure if issued.nonEmpty && possiblyLostReply(error) =>
-          issued.filter(t => units.read { r =>
+          Some(issued.filter(t => units.read { r =>
             objectById(r,id).exists { (tailId,o) =>
               val held=knownTail(r,tailId)
               val retired=sourceState(r,held.key.source)
               checkObject(held,o)
               !o.erased && o.ticket.contains(t.claim) && o.start==held.clean && collectible(r,held,retired)
             }
-          }).getOrElse(throw error)
+          }).getOrElse(throw error))
         }
         claim match {
-          case EraseClaim.Skip => ReclaimResult.Skipped
-          case t: EraseClaim.Ticket =>
+          case None => ReclaimResult.Busy
+          case Some(EraseClaim.Skip) => ReclaimResult.Skipped
+          case Some(t: EraseClaim.Ticket) =>
             bytes.erase(id)
             guard.erased=Some(t)
-            units.write(EraseUnit.Acknowledge)(c => ackErased(c,t))
-            ReclaimResult.Erased
+            if(units.write(EraseUnit.Acknowledge)(c => tryAcknowledge(c,t))) ReclaimResult.Erased else ReclaimResult.Busy
         }
       }.getOrElse(ReclaimResult.Busy)
     }}.getOrElse(ReclaimResult.Busy)

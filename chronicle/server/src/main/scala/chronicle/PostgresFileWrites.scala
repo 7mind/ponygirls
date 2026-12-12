@@ -19,7 +19,7 @@ private[chronicle] object PostgresFileWrites {
   import PostgresFilePlacement.{Gate,ManifestFile,View}
   import PostgresFileRows.{decodeBinding,hex,requireBinding,requireMeta}
 
-  final class Staging(val selected: External,gate: Gate) {
+  final class Staging(val selected: External,val gate: Gate) {
     def apply[A](token: WriterToken)(work: => A): A =
       writerBoundary(gate.staging(token.shard)(selected.placement.staging(token)(work)))
   }
