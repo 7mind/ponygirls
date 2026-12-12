@@ -167,7 +167,7 @@ private[clickhouse] object LSegRow extends RowCodec[Segment] {
   def value(row: Row): Segment = {
     val key = parts(kind, row.key)
     val (lo, hi) = Points.range(kind, row.columns.a1)
-    if (!row.columns.n1.isValidInt) broken(kind)
+    if (!row.columns.n1.isValidInt || row.columns.n1 < 0 || lo._1 < 0 || lo._2 < 0) broken(kind)
     val segment = Segment(id(kind, key(0)), Points.kind(kind, text(kind, key(1))), row.columns.n1.toInt, lo, hi, id(kind, row.columns.s1), row.columns.n2)
     if (LSegRow.row(segment) != row) broken(kind)
     segment

@@ -566,6 +566,7 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
       if generation.published && generation.pointer == published
       cut <- generation.cut
       version <- generation.version
+      if !CohortRetirement.retired(view, generation)
       if generation.published && generation.profile == claim.profile && !generation.retired && generation.current && generation.revision <= claim.revision
       extents = Reads.extents(view, source.id, List(generation.revision, claim.revision).distinct)
       of <- extents.get(generation.revision)

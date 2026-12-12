@@ -96,10 +96,14 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
     val job = jobOf(storage, claim.jobId)
     def holdings = storage.reading { view =>
       val pieces = view.range(Batch.page(gen.lineage, GenerationRows.Kind.Piece.sql)(None, 100)).map(BatchRow.value)
-      pieces -> TagCounts.all(view, LTag, gen.lineage)
+      val words = fixture.db.rows(s"SELECT stage,ordinal,value,words,link FROM ch_pieces WHERE source='${foreign.id}' ORDER BY stage,ordinal").map(r =>
+        (r.text("stage"),r.whole("ordinal"),r.text("value"),r.text("words"),r.text("link")))
+      val vectors = fixture.db.rows(s"SELECT stage,ordinal,arrayMap(x -> reinterpretAsUInt32(x),embedding) AS bits FROM ${ChronicleTables.vectors(config.embedding.dimensions).name} WHERE source='${foreign.id}' ORDER BY stage,ordinal")
+        .map(r => (r.text("stage"),r.whole("ordinal"),r.wholes("bits")))
+      (pieces,TagCounts.all(view,LTag,gen.lineage),words,vectors)
     }
     val held = holdings
-    assert(held._1.exists(_.second.nonEmpty) && held._2.nonEmpty)
+    assert(held._1.exists(_.second.nonEmpty) && held._2.nonEmpty && held._3.nonEmpty && held._4.nonEmpty)
     val switched = outcome(writer.publishProblems(claim, new SyntheticRows(claim, 1, 2, config.embedding.dimensions)))
     val after = slots(fixture)
     val queued = storage.reading(_.range(Retire.page(a.id)(None, 10)))
@@ -108,6 +112,33 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
     assertEquals(source(storage, a.id).published, foreign.published)
     assertEquals(jobOf(storage, job.id), job)
   }}
+
+  for (what <- Vector("missing", "staged", "retired", "wrong revision", "wrong lineage", "wrong version", "wrong form"))
+    test(s"a replacement cannot commit over a $what pointer target") { ClickHouseFixture { f =>
+      val storage = started(f); val (src,gen) = root(storage,"a"); val job = jobOf(storage,gen.job)
+      storage.writing(JobRows.put(_,job.copy(state=JobState.Queued,run=UUID.randomUUID(),fence=job.fence+1)))
+      val c = claimed(storage,"a"); val leased = jobOf(storage,c.jobId); val gate = new UnitGate
+      val other = f.storage(f.engine(),config,f.limits,gate)
+      var before = -1L
+      val bad: PublishedGeneration = what match {
+        case "wrong revision" => PublishedGeneration.Lineage(gen.id,gen.revision+1,gen.lineage,gen.version.get)
+        case "wrong lineage" => PublishedGeneration.Lineage(gen.id,gen.revision,UUID.randomUUID(),gen.version.get)
+        case "wrong version" => PublishedGeneration.Lineage(gen.id,gen.revision,gen.lineage,gen.version.get+1)
+        case "wrong form" => PublishedGeneration.Flat(gen.id,gen.revision)
+        case _ => gen.pointer
+      }
+      gate.before = n => if (n==Units.PublishSwitch) {
+        storage.writing { v => what match {
+          case "missing" => v.delete(Gen.name,GenRow.key(src.id,gen.id))
+          case "staged" => v.put(GenRow.row(gen.copy(published=false,version=None)))
+          case "retired" => v.put(GenRow.row(gen.copy(retired=true)))
+          case _ => v.put(SrcRow.row(src.copy(published=Some(bad))))
+        }}; before = slots(f)
+      }
+      assertEquals(outcome(other.publishProblems(c,new SyntheticRows(c,1,1,config.embedding.dimensions))),invalid)
+      assertEquals(slots(f),before); assertEquals(jobOf(storage,c.jobId),leased)
+      assertEquals(source(storage,src.id).published,Some(bad)); assert(storage.reading(_.range(Retire.page(src.id)(None,1))).isEmpty)
+    }}
 
   test("an incremental switch rejects an absent parent generation even when its latest-version row and pointer survive") { ClickHouseFixture { fixture =>
     import PublicationFixtures.*
