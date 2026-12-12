@@ -52,7 +52,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected def afterHeadWrite(): Unit = ()
   protected def afterSearchMutation(namespace: String,operation: String): Unit = ()
   protected def afterPiecesPreparationUnit(): Unit = ()
-  protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane = lane
+  protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = lane
   protected def piecesCountLimit: Int = RetrievalUnit.MaxManifestPieces
   protected def afterPiecesSwitchUnit(): Unit = ()
   protected def installPreparedPieces(work: => Unit): Unit = work
@@ -1121,7 +1121,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   /** Staged in memory part by part and switched (MemoryPublications.publish): resumable by the job's run, a root or
     * the next version of the parent's lineage. */
-  def publishProblems(c: Claim,rows: ProblemRows): Boolean = locked(valid(c) && publications.publish(c,rows,attemptOf(c)))
+  def publishProblems(c: Claim,rows: ProblemRows): Boolean = publications.publish(c,rows,attemptOf(c))
   /** What the switches left for retirement. Queued (`ch_generation_retirements`): the generation a root's switch
     * replaced, and the generations an explicit rebuild's publication retired (their rows, search entries and own tags
     * went at that switch). Not queued: the search entries that a switch left without a published generation to hold
@@ -1162,21 +1162,28 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** Opens a read-only publication view. The caller holds this archive's lock. */
   private[chronicle] def publicationPieces: PublicationPieces = publications.publicationPieces
   protected lazy val publications=makePublications(new MemoryPublications.Archive {
+    def staging[A](claim: Claim)(work: => Option[A]): Option[A] = locked {
+      if(valid(claim)) work else None
+    }
     def unit[A](work: => A): A = atomic(work)
     def current(claim: Claim): Boolean = valid(claim)
     def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Option[PiecesPreparationJournal.Attempt] = {
       val units=publicationSearchUnits
-      PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.Lane {
+      PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.CandidateLane {
+        private def authorized: Boolean = units.publicationProfile==SearchUnits.profile(catalog.preferred) && valid(claim)
+        def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = units.readCandidate { (reader,pieces,latest) =>
+          guard()
+          work(PiecesPreparation.CandidateRead(reader,pieces,units.publicationProfile,catalog,latest,() => authorized))
+        }
         def unit[A](work: PiecesPreparation.Scope => A): A = {
           val answer=units.writePublicationJoined { (reader,_,pieces,_,journal) =>
             guard()
-            work(PiecesPreparation.Scope(reader,pieces,units.publicationProfile,catalog,journal,() =>
-              units.publicationProfile==SearchUnits.profile(catalog.preferred) && valid(claim)))
+            work(PiecesPreparation.Scope(reader,pieces,units.publicationProfile,catalog,journal,() => authorized))
           }
           afterPiecesPreparationUnit()
           answer
         }
-        def requireStaging(): Unit = guard()
+        def requireStaging(): Unit = locked(guard())
       }),piecesCountLimit)
     }
     def switchPieces(claim: Claim)(work: (PiecesSwitch.Switch,RetrievalUnit,PiecesPreparationJournal.Journal) => Boolean): Boolean = {

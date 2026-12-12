@@ -17,6 +17,8 @@ sealed trait BlockingJdbcTransactions {
   /** A transaction whose statements may run up to `timeout` (restart-robustness spec §4, publication), above the
     * configured statement timeout and a stricter role setting; lock and idle-in-transaction timeouts stay configured. */
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A
+  /** A read-only repeatable-read transaction with the same statement and socket budgets as an extended transaction. */
+  def extendedReadOnlyTransaction[A](timeout: FiniteDuration)(f: Connection => A): A
   /** One try (R-a2 M1, the transient failure record) by `deadline` D: refused `admission-timeout` with less than
     * [[BlockingJdbcDatabase.minimumTry]] left; the admission waits at most min(`queueTimeoutMs`, D − now), read right
     * before its semaphore; then [[JdbcTransactionEngine.transactionWithin]] (acquisition, setup, statements and COMMIT by
@@ -51,6 +53,7 @@ final class BlockingJdbcDatabase private (config: JdbcConfig, factory: JdbcConne
   def transaction[A](f: Connection => A): A = requests.transaction(f)
   private[runtime] def tryRequestTransaction[A](f: Connection => A): Option[A] = requests.tryTransaction(f)
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = requests.extendedTransaction(timeout)(f)
+  def extendedReadOnlyTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = requests.extendedReadOnlyTransaction(timeout)(f)
   def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = requests.transactionWithin(deadline)(f)
   /** The background view: the same pool through the background admission (the request admission without background
     * connections). */
@@ -132,6 +135,7 @@ private final class BlockingAdmission(policy: AdmissionConfig, engine: JdbcTrans
     else try Some(engine.transaction(f)) finally { permits.release(); release() }
   }
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = admitted(policy.queueTimeout)(engine.extendedTransaction(timeout)(f))
+  def extendedReadOnlyTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = admitted(policy.queueTimeout)(engine.extendedReadOnlyTransaction(timeout)(f))
   def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = {
     val left = deadline.timeLeft
     if (left < BlockingJdbcDatabase.minimumTry) throw RuntimeFailure("admission-timeout")

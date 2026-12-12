@@ -8,7 +8,45 @@ import ponygirls.retrieval.*
 
 final class MemoryPiecesFillTest extends PiecesFillContract(MemoryPiecesPreparationFixture)
 
-final class MemoryPiecesCarryTest extends PiecesCarryContract(MemoryPiecesPreparationFixture)
+final class MemoryPiecesCarryTest extends PiecesCarryContract(MemoryPiecesPreparationFixture) {
+  for(rewrite <- List(false,true)) test(if(rewrite) "a second thread invalidates a staged write between candidate pages"
+    else "a second thread renews the claim between candidate pages") {
+    import PiecesPreparationContract.{Owner,claim,request,rows}
+    import java.util.concurrent.{Callable,Executors,TimeUnit}
+    val config=Fixtures.config()
+    MemoryPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
+      val count=PiecesPreparation.WorkingRows+1
+      val session=f.archive.ingest(Owner,request(count,None,0)).sessionId
+      val current=claim(f,config)
+      val trace=new PiecesCarryFixture.Trace(PiecesCarry.WorkingSlots)
+      val other=Executors.newSingleThreadExecutor()
+      var entered=false
+      var readRefused=false
+      trace.readRefused=() => readRefused=true
+      trace.readCommitted=() => if(!entered && trace.legacy.nonEmpty) {
+        val moved=other.submit(new Callable[Boolean] {
+          def call(): Boolean = if(rewrite) { f.competing.discardCheckpoints(current,IndexingStage.Embedding,0); true }
+            else f.competing.renew(current,300)
+        })
+        entered=moved.get(10,TimeUnit.SECONDS)
+      }
+      def publish()=f.traceCarry(trace)(f.archive.publishProblems(current,rows(current,2,List(1.0,0.0,0.0))))
+      try {
+        if(rewrite) {
+          assertEquals(intercept[StorageFailure](publish()).failureClass,StorageFailureClass.ConflictWithWriter)
+          assert(readRefused)
+          val key=PiecesPreparationJournal.Key(session,f.staged(current))
+          assertEquals(f.joined((j,_) => j.latest(key)),None)
+        } else {
+          val installed=publish()
+          assert(installed)
+          assert(f.archive.session(Owner,session).view.generationId.nonEmpty)
+        }
+        assert(entered)
+      } finally { other.shutdownNow(); other.awaitTermination(10,TimeUnit.SECONDS) }
+    }
+  }
+}
 
 final class MemoryPiecesPreparationTest extends PiecesPreparationContract(MemoryPiecesPreparationFixture)
 
@@ -54,7 +92,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       carryTrace=Some(trace)
       try work finally carryTrace=None
     }
-    override protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane =
+    override protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane =
       if(omitPreparation) PiecesFillFixture.noPreparation(lane) else carryTrace.fold(lane)(_.lane(lane))
     private var countLimit=RetrievalUnit.MaxManifestPieces
     override protected def piecesCountLimit: Int = countLimit
