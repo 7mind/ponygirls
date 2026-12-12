@@ -3446,3 +3446,5 @@ another principal's destructive DDL against the import's data or control namespa
 that precedes a decision. A catalogue change visible before the inspection is refused, not repaired silently.
 Reopened importers must match the admitted deployment and account key before new work, and their native limits
 must fit every admitted singleton link before promotion. Receipt recovery does not require the deployment to match.
+
+If no surviving record names the reservation, standing reports the remaining target as Empty if pristine, otherwise Occupied.

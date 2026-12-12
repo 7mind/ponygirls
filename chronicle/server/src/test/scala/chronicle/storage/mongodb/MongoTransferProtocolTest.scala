@@ -424,6 +424,91 @@ final class MongoTransferProtocolTest extends ServerSuite {
     }.unsafeRunSync()
   }
 
+  database.test("renaming a genuine Complete marker over an unlaid import does not enable its ordinary writer or start") { db =>
+    val config = chronicle.Fixtures.config()
+    val catalog = chronicle.IndexProfileCatalog.current(config)
+    val declaration = chronicle.ArchiveDeclaration.of(config, catalog)
+    def ordinary(db: TestDatabase): MongoStorage = new MongoStorage(db.store(), config, catalog, Limits.production, UnitSeam.none)
+    val writeId = Doc("_id" -> Doc.text("ordinary"))
+    def code(work: => Unit): Option[String] = try { work; None } catch { case error: chronicle.DomainError => Some(error.code) }
+    Resource.fromAutoCloseable(IO.blocking(new TestDatabase(db.server))).use { donor =>
+      val completed = fixture(donor) { (source, target, admission, manifest) =>
+        val r = admission.reservation
+        for {
+          _ <- target.reserve(admission)
+          _ <- copyAndFill(source, target, r)
+          witness <- target.exporting(Single)(ReadbackWitness.scan(manifest, _, Single))
+          verified <- target.verifyAt(r, witness)
+          retirement <- source.retire(r, verified)
+          _ <- target.complete(verified, retirement, None)
+          _ <- IO.blocking {
+            val serving = ordinary(donor)
+            serving.start(declaration, _ => ())
+            serving.writing(_.in("serving_probe").insert(writeId))
+            assertEquals(donor.rows("serving_probe"), Vector(writeId))
+          }
+        } yield ()
+      }
+      completed *> fixture(db) { (source, target, admission, _) =>
+        val r = admission.reservation
+        def untilUser(at: Progress): IO[Unit] = target.fill(r, at, Single).flatMap { next =>
+          IO.blocking(db.rows(Users.collection.name).nonEmpty).flatMap { present =>
+            if (present) IO.unit
+            else IO.defer(untilUser(next.next))
+          }
+        }
+        for {
+          _ <- target.reserve(admission)
+          link <- copyAll(source, target, r, Progress.Initial)
+          _ <- untilUser(link)
+          head <- IO.blocking(db.store().read(_.head))
+          _ <- native(donor)(_.getCollection(MongoTransferJournal.control.name).renameCollection(
+            new com.mongodb.MongoNamespace(db.name, MongoTransferJournal.control.name), new com.mongodb.client.model.RenameCollectionOptions().dropTarget(true)))
+          _ <- IO.blocking {
+            val unproved = ordinary(db)
+            val write = code(unproved.writing(_.in("serving_probe").insert(writeId)))
+            val start = code(ordinary(db).start(declaration, _ => ()))
+            assertEquals((write, start), (Some("transfer-reserved"), Some("transfer-reserved")))
+            assertEquals(db.rows("serving_probe"), Vector.empty)
+            assertEquals(db.rows(Layout.collection.name), Vector.empty)
+            assertEquals(db.store().read(_.head), head)
+          }
+        } yield ()
+      }
+    }.unsafeRunSync()
+  }
+
+  database.test("loss of control and anchor reports a change while the asked reservation's journal survives") { db =>
+    fixture(db) { (source, target, admission, _) =>
+      val r = admission.reservation
+      for {
+        _ <- target.reserve(admission)
+        first <- nextCopy(source, r, Progress.Initial)
+        _ <- target.commit(first)
+        _ <- native(db) { native =>
+          native.getCollection(MongoTransferJournal.control.name).drop()
+          native.getCollection(MongoTransferJournal.anchor.name).drop()
+        }
+        standing <- open(db).use(_.standing(Some(r.id)).attempt)
+        progress <- open(db).use(_.journal(r).attempt)
+        unrelated <- open(db).use { reopened =>
+          reopened.standing(Some(FreezeId(TransferFixtures.id(9000)))) <*
+            expect(reopened.journal(r.copy(root = Digest.hash(Vector.empty))), Refusal.WrongReservation)
+        }
+        _ <- native(db) { native =>
+          native.getCollection(MongoTransferJournal.journal.name).drop()
+          native.getCollection(MongoTransferAuthority.stage.name).drop()
+        }
+        boundary <- open(db).use(_.standing(Some(r.id)))
+        _ <- IO {
+          assertEquals(unrelated, TargetStanding.Occupied)
+          assertEquals(boundary, TargetStanding.Occupied)
+          assertEquals((standing, progress), (Left(TransferFailure(Refusal.TargetChanged)), Left(TransferFailure(Refusal.TargetChanged))))
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
   database.test("losing the control collection cannot pass standing or start with unlaid imported product data") { db =>
     fixture(db) { (source, target, admission, manifest) =>
       val r = admission.reservation

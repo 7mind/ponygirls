@@ -48,7 +48,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private def matching(unit: ReadUnit, r: Reservation): State = {
     check(r.target == identity, Refusal.WrongReservation)
     val state = current(unit).getOrElse {
-      val code = if (anchored(unit)) Refusal.TargetChanged else Refusal.WrongReservation
+      val code = if (anchored(unit) || namesReservation(unit, r)) Refusal.TargetChanged else Refusal.WrongReservation
       throw TransferFailure(code)
     }
     check(state.reservation == r, Refusal.WrongReservation)
@@ -73,7 +73,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private def standingIn(unit: ReadUnit, freeze: Option[FreezeId]): Option[TargetStanding] =
     freeze.flatMap(negative(unit, _)).map(n => TargetStanding.Disabled(n._2)).orElse {
       val found = current(unit)
-      if (found.isEmpty) check(!anchored(unit), Refusal.TargetChanged)
+      if (found.isEmpty) check(!anchored(unit) && !freeze.exists(namesFreeze(unit, _, identity)), Refusal.TargetChanged)
       found.map { state =>
         check(state.reservation.target == identity, Refusal.TargetChanged)
         viewOf(unit, state)

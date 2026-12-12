@@ -140,8 +140,19 @@ private[mongodb] object MongoTransferJournal {
     "_id" -> Doc.text(negativeKey(disabled.id)), "source" -> frozen(cancelling.frozen),
     "cancelling" -> uuid(cancelling.transition), "disabled" -> uuid(disabled.transition)))
 
+  // The _id index serves both exact replay and a one-row reservation probe if standing was destroyed.
+  private def journalKey(r: Reservation, sequence: Sequence): String =
+    Keys.of(Keys.id(r.id.value), Keys.id(r.target.instance), Keys.text(r.binding.hex), Keys.number(sequence.value))
+  private def hasJournal(unit: ReadUnit, range: org.bson.conversions.Bson): Boolean =
+    journal.in(unit).first(Query(range).projected(ContentRows.only("_id"))).nonEmpty
+  def namesReservation(unit: ReadUnit, r: Reservation): Boolean =
+    hasJournal(unit, Keys.under(Keys.id(r.id.value), Keys.id(r.target.instance), Keys.text(r.binding.hex)))
+  def namesFreeze(unit: ReadUnit, freeze: FreezeId, target: => TargetId): Boolean =
+    hasJournal(unit, Keys.under(Keys.id(freeze.value))) &&
+      hasJournal(unit, Keys.under(Keys.id(freeze.value), Keys.id(target.instance)))
+
   def marker(r: Reservation, expected: Progress, next: Progress, sum: Digest, head: NativeHead): BsonDocument = Doc(
-    "_id" -> Doc.text(Keys.number(expected.sequence.value).toString), "binding" -> digest(r.binding),
+    "_id" -> Doc.text(journalKey(r, expected.sequence)), "binding" -> digest(r.binding),
     "expected" -> progress(expected), "next" -> progress(next), "digest" -> digest(sum), "nonce" -> token(head.token))
 
   def evidence(head: NativeHead, receipt: MeasuredCommit): CommitEvidence = {
@@ -150,7 +161,7 @@ private[mongodb] object MongoTransferJournal {
     CommitEvidence.Mongo(head, NativeCost.Mongo(cost.documents, cost.indexEntries, cost.bsonBytes))
   }
   def entry(unit: ReadUnit, r: Reservation, sequence: Sequence): Option[JournalEntry] =
-    journal.in(unit).get(Keys.number(sequence.value).toString).map { marker =>
+    journal.in(unit).get(journalKey(r, sequence)).map { marker =>
       val in = Stored(journal.name, marker)
       if (digest(in, "binding") != r.binding) throw TransferFailure(Refusal.WrongReservation)
       val receipt = MeasuredCommit.fromMarker(journal.name, marker)
@@ -160,7 +171,7 @@ private[mongodb] object MongoTransferJournal {
 
   def guard(unit: ReadUnit): Unit = {
     val refused = control.in(unit).first(Query.id(StateId)) match {
-      case Some(doc) => Stored(control.name, doc).text("mode") != Mode.Complete.toString
+      case Some(doc) => doc.get("mode") != Doc.text(Mode.Complete.toString) || !Layout.held(unit).contains(Layout.Number.toString)
       case None => anchored(unit) || (Layout.held(unit).isEmpty && MongoTransferInventory.unlaidData(unit))
     }
     if (refused) throw DomainError("transfer-reserved", "this MongoDB store is reserved for transfer or has lost its serving layout")
