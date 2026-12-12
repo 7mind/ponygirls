@@ -341,14 +341,16 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
   private def window(view: ReadView, claim: Claim, key: CheckpointKey, decision: Boolean): (Standing, StoredJob, Vector[Option[Row]], Option[Vector[Row]]) = {
     val registry = if (decision) Vector(Registry.page) else Vector.empty
     val candidates = key.contentHash.map(content => Checkpoints.candidates(claim, content)).toVector
-    val (found, rows, ranges) = standing(view, claim, coordinates(claim, key), registry ++ candidates)
+    val coordinatesAtKey = coordinates(claim, key)
+    val (found, rows, ranges) = standing(view, claim, coordinatesAtKey ++ CohortRetirement.runKeys(claim), registry ++ candidates)
     val job = authorized(found, prefix = false)
     if (decision) {
       Check(key.stage == IndexingStage.Annotation && key.part == 0, "internal", "a window's decision is read by a decision's key")
       if (Registry.read(view, ranges(0)).secondSpace(claim.profile))
         throw new NotBuilt("IndexCheckpoints.windowDecision where a second embedding space of the claim's annotation identity is registered", "A3-4")
     }
-    (found, job, rows, ranges.drop(registry.size).headOption)
+    val isolated = CohortRetirement.isolated(view, claim, rows.lift(coordinatesAtKey.size).flatten)
+    (found, job, rows.take(coordinatesAtKey.size), if (isolated) None else ranges.drop(registry.size).headOption)
   }
   /** The two reads of a window's work, `windowWork` and, with `decision`, `windowDecision`, which differ in what
     * [[window]] reads and refuses and in the name of the unit, and in nothing else.
@@ -429,14 +431,16 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     *
     * It answers the same where a second embedding space of the claim's annotation identity is registered: every
     * row of the rule is kept in that state too, and the rule does not ask on which space the generation's profile
-    * is. No run of this store is a rebuild's yet (slice A5), so the port's None for such a run has nothing to read. */
+    * is. An exact rebuild or renewal run resumes its own work only and answers None at any target epoch. */
   def publishedContent(claim: Claim): Option[PublishedContent] = reading { view =>
     // No key of this store holds a profile's name beyond its bound: such a claim is of no registered profile.
-    val (found, rows, _) = standing(view, claim, if (Keys.fits(claim.profile)) Vector(ChronicleKinds.Profile.name -> ProfileRow.kind.key(claim.profile)) else Vector.empty)
+    val profile = if (Keys.fits(claim.profile)) Vector(ChronicleKinds.Profile.name -> ProfileRow.kind.key(claim.profile)) else Vector.empty
+    val (found, rows, _) = standing(view, claim, profile ++ CohortRetirement.runKeys(claim))
     authorized(found, prefix = false)
     for {
       published <- found.source.flatMap(_.published)
-      claimed <- rows.headOption.flatten.map(ProfileRow.value)
+      claimed <- rows.take(profile.size).headOption.flatten.map(ProfileRow.value)
+      if !CohortRetirement.isolated(view, claim, rows.lift(profile.size).flatten)
       generation <- view.get(ChronicleKinds.Gen.name, GenRow.key(claim.sessionId, published.generation)).map(GenRow.value)
       held <- if (generation.profile == claim.profile) Some(claimed) else view.get(ChronicleKinds.Profile.name, ProfileRow.kind.key(generation.profile)).map(ProfileRow.value)
       if claimed.identifies(held)
