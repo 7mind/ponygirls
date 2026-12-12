@@ -4629,3 +4629,20 @@ the sibling's stage cleanup, in preflight. It must refuse incompatible or non-fi
 state by type, kind and range before reservation. Smaller pages do not fix an indivisible value or a complete
 census over its limit. Preserve the frozen source and use a build or target with measured room; do not trim
 history to make the transfer fit.
+
+#### MongoDB committed archive import
+
+The default importer also installs the committed archive family (18–25) for store placement. It preserves
+source identity and tombstones; revision bindings, original epoch UUIDs and historical cuts; ordered messages;
+and file paths, lengths, hashes and raw bytes. The target derives record keys from committed raw bytes and
+re-emits legacy and epoch origins from the actual product revision history. The frozen preflight compares
+message chains, message measures, raw states and every file cut; promotion uses product codecs only after
+the common controller validates the whole stage. No reserved archive can serve. Recovery uses the journaled
+position; an exact replay consumes no second copy. No record-key collection or transfer payload is installed
+in the serving layout.
+
+This family does not install extents, retained ingest receipts, terminal uploads or their part markers
+(26–29). A source that holds one is refused with its kind and occupied range before reservation. A published
+source also needs its generation imported by the publication family; this slice does not install it. Preserve
+the frozen PostgreSQL source when a bound or product inverse refuses rather than omitting or editing records.
+A hardening review precedes any transfer of production.

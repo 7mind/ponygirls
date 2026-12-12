@@ -570,11 +570,13 @@ final class MongoTransferProtocolTest extends ServerSuite {
 
   database.test("a deferred kind is a typed preflight refusal, not an empty copy lane") { db =>
     val seed = TransferFixtures.seed()
+    val installed = MongoTransfer.installedKinds(Single)
     TransferFixtures.memory(seed, TransferFixtures.Options()).use { pair =>
       open(db, seed).use { target => for {
         admitted <- prepare(pair.source, target, seed)
         error <- expect(pair.source.exporting(Single)(target.preflight(admitted._1, admitted._2, _)), Refusal.UnrepresentableStaging)
-        _ <- IO(assertEquals(error.kind, Some(Kind.Source)))
+        _ <- IO(assertEquals(error.kind, seed.records.map(_.kind).filter(k => k.family != Family.Authority &&
+          k != Kind.ValueBlock && !installed(k)).sortBy(_.id).headOption))
         state <- target.standing()
         _ <- IO(assert(state.isInstanceOf[TargetStanding.Empty]))
       } yield () }
