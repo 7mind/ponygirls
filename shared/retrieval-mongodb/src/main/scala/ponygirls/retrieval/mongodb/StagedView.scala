@@ -173,9 +173,12 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
         query.projection.map(x => Doc("$project" -> bson(x)))
       aggregate(collection, stages)
     }
-    def aggregate(collection: String, stages: Seq[BsonDocument]): Vector[BsonDocument] = {
+    def aggregate(collection: String, stages: Seq[BsonDocument], restricted: Boolean = false): Vector[BsonDocument] = {
       val from = snapshot.in(collection)
-      time.run(budget.fetchRank(from, stages)(pipeline => time.run(from.aggregate(pipeline, within()))))
+      time.run(budget.fetchRank(from, stages)(pipeline => time.run {
+        if (restricted) RankingScan.checkRankCommand(from.name, pipeline, limits.scopeCommandBytes)
+        rankAggregate(from, pipeline, within())
+      }))
     }
     def first(collection: String, query: Query): Option[BsonDocument] = fetch(collection, query.limited(1)).headOption
     def binding(): Unit = { time.run(checkBinding(first)); () }
@@ -371,8 +374,17 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     private var candidates = 0L
     def checkScope(selection: RetrievalScope): Unit = { new Scope(selection, read, envelope = true); () }
     def checkRule(): Unit = read.binding()
-    def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey], order: SourceOrder, scanOrder: SourceOrder):
-        Iterator[(Stored, Selected)] = headers(scope, scanOrder, read).flatMap { current =>
+    private def rankHeaders(scanOrder: SourceOrder, restriction: Option[RankRestriction]): Iterator[Stored] = restriction match {
+      case None => headers(scope, scanOrder, read)
+      case Some(ids) if measureSeekRestriction => headers(scope, scanOrder, read).filter(r => ids.values(r.text("source")))
+      case Some(ids) =>
+        RankingScan.restrictedIds(scope, ids, read.time).map(keys.head).grouped(RetrievalViews.ScopeKeysPerRead).flatMap { batch =>
+          val stages = Vector(RetrievalScopePlan.matching(queries.keyed(batch)))
+          read.aggregate(Staged, stages, restricted = true).iterator.map(Stored(Staged, _))
+        }
+    }
+    def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey], order: SourceOrder,
+      scanOrder: SourceOrder, restriction: Option[RankRestriction]): Iterator[(Stored, Selected)] = rankHeaders(scanOrder, restriction).flatMap { current =>
       read.time.check()
       val (load, scoped) = scopeFilter.select(current, attributes)
       Option.when(scoped && only.forall(compatible(current, _)) && read.consent(owners(current))) {
