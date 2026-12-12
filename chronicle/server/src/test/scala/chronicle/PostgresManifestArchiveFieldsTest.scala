@@ -58,6 +58,27 @@ final class PostgresManifestArchiveFieldsTest extends ManifestArchiveStoreContra
     }
   }
 
+  test("a live readable head without an install binds only its real metadata slots") {
+    PostgresAdapter.database(Fixtures.config()) { store =>
+      val fixture=new Fixture(store)
+      val base=PublicationFixtures.request(List(PublicationFixtures.message("m",0,"copper")))
+      val metadata=base.metadata.copy(project=Some("North"),workdir=Some("work"),gitRemote=None,gitBranch=None,gitCommit=None,
+        model=None,tags=List("first","last"))
+      val id=store.archive.ingest("a",base.copy(metadata=metadata)).sessionId
+      val life=store.db.searchUnits.writeJoined { (_,_,_,heads) =>
+        val source=id.toString
+        heads.purgeManifest(source,heads.incarnation(source))
+        heads.createIncarnation(source,heads.incarnation(source))(true)
+      }
+      val page=ManifestArchiveRules.page(Surface.Cards,"a",ArchiveQuery("mode:lexical copper",ArchiveSort.Title,SortDirection.Asc,None,1,false))
+      fixture.joined.joined("a",page,ReadBudget.unrestricted) { snap =>
+        def address(slot: Int)=Address(ValueCorpus.Heads,id,"1",None,life,slot,slot.toString)
+        for(slot <- List(0,7)) assertEquals(snap.hydration.bind(address(slot)),Bound(address(slot),ContentView(1,None),None))
+        for(slot <- List(-1,8)) assertEquals(intercept[DomainError](snap.hydration.bind(address(slot))).code,"projection")
+      }
+    }
+  }
+
   private final class Fixture(val store: PostgresStore) extends ManifestArchiveStoreContract.Fixture {
     def restart(config: Config): Fixture = new Fixture(store.under(config))
     private val observed=scala.collection.mutable.ArrayBuffer.empty[(RetrievalScope,ReadDeadline,Option[QualifyingIds])]

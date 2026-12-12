@@ -30,17 +30,10 @@ private[chronicle] final class PostgresManifestArchiveHydration(c: Connection,ar
     prepared.getOrElseUpdate(address,if(address.corpus==ValueCorpus.Heads) head(address) else currentPiece(address)._1)
   }
   private def head(a: Address): Bound = {
-    val source=Query(s"""SELECT s.revision,i.metadata,i.source FROM ch_sources s JOIN ch_revision_info i
-      ON i.session_id=s.id AND i.revision=s.revision WHERE s.id=? AND ${archive.indexVisible}""",List(a.session,reader,reader,reader))
-    val (revision,slots)=guard.statement(Sql.one(c,source.sql,source.args*) { r =>
-      val metadata=Wire.decode(Metadata.codecJson,Sql.json(r,"metadata"))
-      val identity=Wire.decode(SourceIdentity.codecJson,Sql.json(r,"source"))
-      (r.getInt(1),ArchiveProjection.metadataValues(metadata,identity).size)
-    }).getOrElse(mismatch())
-    if(a.slot<0 || a.slot>=slots) mismatch()
-    val current=installed(ValueCorpus.Heads,a.session).getOrElse(mismatch())
+    val source=headQuery(archive,reader,a.session,a.slot)
+    val revision=guard.statement(Sql.one(c,source.sql,source.args*)(_.getInt(1))).getOrElse(mismatch())
     val proven=Address(ValueCorpus.Heads,a.session,revision.toString,None,lifetime(ValueCorpus.Heads,a.session),a.slot,a.slot.toString)
-    ManifestArchiveRules.bind(a,Authority(proven,ContentView(revision,None),Some(current),None,None,true))
+    ManifestArchiveRules.bind(a,Authority(proven,ContentView(revision,None),installed(ValueCorpus.Heads,a.session),None,None,true))
   }
   private def currentPiece(a: Address): (Bound,Located) = {
     if(a.corpus!=ValueCorpus.Publications || a.slot<0 || a.publication.isEmpty) mismatch()
@@ -83,6 +76,14 @@ private[chronicle] final class PostgresManifestArchiveHydration(c: Connection,ar
 
 private[chronicle] object PostgresManifestArchiveHydration {
   private case class Located(id: UUID,origin: UUID,tie: Option[Int],retired: Boolean)
+  // ArchiveProjection.metadataValues assigns dense slots: four required values, the present
+  // optional fields, then each tag. Decide existence in SQL without delivering any of those values.
+  def headQuery(archive: PostgresArchive,reader: String,session: UUID,slot: Int): Query = Query(
+    s"""SELECT s.revision FROM ch_sources s JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision
+      WHERE s.id=? AND ${archive.indexVisible}
+        AND ? BETWEEN 0 AND 3+num_nonnulls(i.metadata->>'project',i.metadata->>'workdir',i.metadata->>'gitRemote',
+          i.metadata->>'gitBranch',i.metadata->>'gitCommit',i.metadata->>'model')+jsonb_array_length(i.metadata->'tags')""",
+    List(session,reader,reader,reader,slot))
   def pinQuery(archive: PostgresArchive,reader: String,session: UUID,version: String,pin: String,epoch: Long): Query = Query(
     s"""SELECT g.id,g.revision,g.retired,receipt.version,receipt.installed_pin FROM ch_sources s
       JOIN ch_generations g ON g.id=s.published AND g.session_id=s.id

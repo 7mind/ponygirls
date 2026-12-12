@@ -6,7 +6,7 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.auth.{IndexingPolicy,IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{ManifestRankScan,PostgresRetrieval}
+import ponygirls.retrieval.postgres.{ManifestAnnIndex,ManifestRankScan,PostgresRetrieval}
 import ponygirls.runtime.ServerTimeout
 import ManifestArchiveInterfaces.*
 
@@ -105,8 +105,12 @@ private[chronicle] final class PostgresManifestArchiveRead(archive: PostgresArch
         guard.left
         (result,epoch)
       } finally guard.close()
-    } catch { case error: RetrievalError =>
-      error.reason match {
+    } catch {
+      case error: RetrievalError if error.getCause.isInstanceOf[ManifestAnnIndex.NotReady] =>
+        val refused=DomainError("unavailable","semantic vector index unavailable")
+        refused.initCause(error.getCause)
+        throw refused
+      case error: RetrievalError => error.reason match {
         case Some(UnavailableReason.IndexingPolicyChanged) => throw DomainError("unavailable",AccessEpochs.indexingChanged)
         case Some(UnavailableReason.DeadlineExceeded) => throw DomainError("deadline","Archive retrieval deadline exceeded")
         case Some(reason) => throw DomainError("unavailable",reason.text)
@@ -115,7 +119,11 @@ private[chronicle] final class PostgresManifestArchiveRead(archive: PostgresArch
       }
     } finally active.remove()
     if(cards) budget.admit(charge)
-    IndexedRead.verify(db,observed)
+    val current=db.transaction { c =>
+      Sql.exec(c,timeout,ArchiveSearchPolicy.statementDeadlineMillis)
+      IndexedRead.epoch(c)
+    }
+    Check(current==observed,"unavailable",AccessEpochs.indexingChanged)
     answer
   }
 }

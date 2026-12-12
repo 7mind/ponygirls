@@ -96,54 +96,157 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
   }
   private val empty=Facts(Vector.empty,Vector.empty)
 
+  private val declarePage="DECLARE ch_mcp_selected_sources NO SCROLL CURSOR FOR "
+  private def isPage(sql: String): Boolean = (sql.startsWith(declarePage) || sql.startsWith("SELECT to_jsonb(selected_source)")) &&
+    sql.contains("page_no NULLS LAST")
+
   private final class Statements extends ponygirls.runtime.JdbcConnectionFactory {
     val calls=scala.collection.mutable.ListBuffer.empty[String]
+    val pages=scala.collection.mutable.ListBuffer.empty[Query]
+    def clear(): Unit = { calls.clear(); pages.clear() }
     private def invoke(target: AnyRef,method: Method,args: Array[AnyRef]): AnyRef =
       try method.invoke(target,Option(args).getOrElse(Array.empty[AnyRef])*) catch { case e: InvocationTargetException => throw e.getCause }
     private def proxy[A](tpe: Class[A])(run: (Method,Array[AnyRef]) => AnyRef): A =
       tpe.cast(Proxy.newProxyInstance(getClass.getClassLoader,Array(tpe),new InvocationHandler {
         def invoke(proxy: AnyRef,m: Method,args: Array[AnyRef]): AnyRef = run(m,args)
       }))
+    private def value(arg: AnyRef): Sql.Param = arg match {
+      case s: String => s
+      case n: java.lang.Integer => n.intValue
+      case n: java.lang.Long => n.longValue
+      case b: java.lang.Boolean => b.booleanValue
+      case id: UUID => id
+      case _ => fail("unexpected Archive page bind type")
+    }
     def open(url: String,properties: java.util.Properties): Connection = {
       val connection=DriverManager.getConnection(url,properties)
       proxy(classOf[Connection]) { (method,args) =>
         val result=invoke(connection,method,args)
         if(method.getName=="prepareStatement") {
           val text=args(0).asInstanceOf[String]
+          val bindings=scala.collection.mutable.TreeMap.empty[Int,Sql.Param]
           proxy(classOf[PreparedStatement]) { (statement,bind) =>
-            if(Set("execute","executeQuery","executeUpdate")(statement.getName)) calls.synchronized { calls+=text }
+            val name=statement.getName
+            if(isPage(text) && Set("setString","setInt","setLong","setBoolean","setObject")(name))
+              bindings.update(bind(0).asInstanceOf[java.lang.Integer].intValue,value(bind(1)))
+            if(Set("execute","executeQuery","executeUpdate")(name)) calls.synchronized {
+              calls+=text
+              if(isPage(text)) pages+=Query(text.stripPrefix(declarePage),bindings.values.toList)
+            }
             invoke(result,statement,bind)
           }
         } else result
       }
     }
   }
-  private def browseTraffic(store: PostgresStore): Unit = {
+  private def counts(trace: Statements): Map[String,Int] = trace.calls.toList.groupMapReduce { text =>
+    if(text.contains("SELECT indexing_revision")) "epoch"
+    else if(isPage(text)) "page-select"
+    else if(text.contains("ch_mcp_selected_sources") && text.startsWith("FETCH")) "page-fetch"
+    else if(text.contains("ch_mcp_selected_sources") && text.startsWith("CLOSE")) "page-close"
+    else if(text.startsWith("FETCH")) "port-fetch"
+    else if(text.contains("SELECT c.id FROM corpus c")) "qualifying-ids"
+    else if(text.contains("AND p.installed_pin=")) "publication-authority"
+    else if(text.contains("SELECT ch.id,m.origin,posting.ordinal")) "slot-authority"
+    else if(text.startsWith("SELECT s.revision") && text.contains("ch_revision_info")) "head-authority"
+    else if(text.contains("SELECT epoch,live FROM pony_retrieval_mf_lives")) "incarnation-authority"
+    else if(text.contains("SELECT h.*,array_to_string(h.owner_keys")) "manifest-pin-authority"
+    else if(text.startsWith("SELECT ch.value,posting.ordinal")) "piece-fetch"
+    else if(text.contains("source_bytes") && text.contains("SELECT ch.value,posting.ordinal")) "piece-measure"
+    else if(text.contains("source_bytes") && text.contains("ch_revision_info")) "view-measure"
+    else if(text.contains("statement_timeout")) "timeout"
+    else "other"
+  }(_ => 1)(_+_)
+  private def capturePlan(store: PostgresStore,trace: Statements,label: String): Unit = {
+    val page=trace.pages.toList match { case List(one) => one; case _ => fail("expected one executed page selection") }
+    store.db.transaction(c => plan(c,s"wrapped/$label",page))
+  }
+  private def traced(store: PostgresStore)(use: (Database,PostgresArchive,Statements) => Unit): Unit = {
     val trace=new Statements
     val db=Database.withFactory(store.config,store.catalog,trace)
-    try {
-      val archive=new PostgresArchive(db,store.config)
-      val joined=new PostgresManifestArchiveRead(archive,store.config.indexingPolicy,
-        SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact),Clock.systemUTC(),
-        (_,_,_,_) => fail("field browse ranked"))
-      for(surface <- List(Surface.Table,Surface.Cards)) {
-        val page=ManifestArchiveRules.page(surface,reader,query("project:wide OR project:rare"))
-        var charged=0L
-        val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes })
-        trace.calls.clear()
-        val found=joined.joined(reader,page,budget)(_.fields.browse())
-        assertEquals((found.rows.size,found.total,found.nextCursor.nonEmpty),(10,sources.toLong,true))
-        val groups=trace.calls.toList.groupMapReduce { text =>
-          if(text.contains("SELECT indexing_revision")) "epoch"
-          else if(text.startsWith("FETCH")) "cursor-fetch"
-          else if(text.startsWith("CLOSE")) "cursor-close"
-          else if(text.contains("corpus AS")) "browse"
-          else if(text.contains("statement_timeout")) "timeout"
-          else "other"
-        }(_ => 1)(_+_)
-        println(s"archive-traffic surface=$surface statements=$groups charged=$charged wireResultBytes=${JsonUtf8Size(Wire.encode(ArchiveResult.codecJson,found))}")
+    try use(db,new PostgresArchive(db,store.config),trace) finally db.close()
+  }
+  private def browseTraffic(store: PostgresStore): Unit = traced(store) { (_,archive,trace) =>
+    val joined=new PostgresManifestArchiveRead(archive,store.config.indexingPolicy,
+      SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact),Clock.systemUTC(),
+      (_,_,_,_) => fail("field browse ranked"))
+    for(surface <- List(Surface.Table,Surface.Cards)) {
+      val page=ManifestArchiveRules.page(surface,reader,query("project:wide OR project:rare"))
+      var charged=0L
+      val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes })
+      trace.clear()
+      val found=joined.joined(reader,page,budget)(_.fields.browse())
+      assertEquals((found.rows.size,found.total,found.nextCursor.nonEmpty),(10,sources.toLong,true))
+      println(s"archive-traffic surface=$surface statements=${counts(trace)} charged=$charged wireResultBytes=${JsonUtf8Size(Wire.encode(ArchiveResult.codecJson,found))}")
+      capturePlan(store,trace,s"production/browse/$surface")
+    }
+  }
+  /** Run the same row materializer as Fields on the production-size facts. These synthetic facts
+    * exercise the field/selection SQL; they are not claimed to be delivery authority. */
+  private def wrappedFinishes(store: PostgresStore,queries: List[(String,Surface,Query,Int)]): Unit = traced(store) { (db,_,trace) =>
+    for((label,surface,source,limit) <- queries) {
+      trace.clear()
+      var charged=0L
+      val rows=db.transaction { c =>
+        val budget=if(surface==Surface.Table) ReadBudget.unrestricted else
+          ArchiveSearchPolicy.budget(ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes }))
+        ReadMaterialization(budget).selected(c,ReadSources.Selection(source,"page_no NULLS LAST",limit))(identity)
       }
-    } finally db.close()
+      assertEquals(rows.size,limit)
+      println(s"archive-traffic wrapped-production=$label statements=${counts(trace)} charged=$charged")
+      capturePlan(store,trace,s"production/$label")
+    }
+  }
+
+  test("ten-row mixed-list and clause pages execute the measured delivery paths against real installs") {
+    PostgresAdapter.database(Fixtures.config()) { store =>
+      val east=List(1d,0d,0d)
+      val published=(1 to 12).map { n =>
+        val text="copper"
+        val base=PublicationFixtures.request(List(PublicationFixtures.message("m",0,text)))
+        val id=store.archive.ingest(reader,base.copy(metadata=base.metadata.copy(title=s"copper $n"))).sessionId
+        val claim=store.archive.claim(Set(store.config.profile),ClaimScope.Owner(reader),300).get
+        val chunk=Chunk(UUID.randomUUID(),id,text,"summary",Nil,List(Span("m",0,6)),0d)
+        assert(store.archive.publish(claim,List(IndexedChunk(chunk,east))))
+        id -> chunk
+      }.toMap
+      traced(store) { (_,archive,trace) =>
+        for((label,text) <- List("list" -> "copper OR project:wide", "clauses" -> "copper")) {
+          val page=ManifestArchiveRules.page(Surface.Cards,reader,query(text,true))
+          val calls=ManifestArchiveRules.calls(page)
+          var portCalls=0; var ranks=0; var fetchedBodies=0; var charged=0L
+          val joined=new PostgresManifestArchiveRead(archive,store.config.indexingPolicy,
+            SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact),Clock.systemUTC(),
+            (reads,request,ids,vector) => {
+              ranks+=1
+              assertEquals(ids,None) // Neither expression has a nontrivial pre-cut formula on the piece rank.
+              reads.rank(request,Some(vector))
+            },() => System.nanoTime(),new PostgresManifestArchiveRead.Observer {
+              override def retrieval(scope: RetrievalScope,deadline: ReadDeadline,ids: Option[QualifyingIds]): Unit = portCalls+=1
+              override def fetched(id: UUID): Unit = fetchedBodies+=1
+            })
+          val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes })
+          val found=joined.joined(reader,page,budget) { snap =>
+            val restricted=ManifestArchiveRules.restrictions(calls)(snap.fields.qualifyingIds)
+            val members=calls.members.flatMap(batch => snap.members(batch,Vector.empty[Word])((acc,r) => acc++ManifestArchiveRules.words(batch,r)))
+            val nearest=calls.windows.flatMap(w => snap.windows.get.rank(w,restricted.get(w.fields),east).refs.map(Candidate(w.index,_)))
+            val facts=Facts(members.toVector,nearest.toVector)
+            val selected=if(label=="list") snap.fields.finishList(facts) else snap.fields.finishClauses(facts)
+            for(row <- selected.page.rows) {
+              val places=selected.places(row.head.id)
+              assertEquals(places.size,1)
+              assertEquals(snap.hydration.piece(places.head.ref),PieceRead.Available(published(row.head.id)))
+            }
+            selected.page
+          }
+          assertEquals((found.rows.size,found.total,found.nextCursor.nonEmpty,fetchedBodies),(10,12L,true,10))
+          val statements=counts(trace)
+          println(s"archive-traffic route=$label statements=$statements qualifyingIds=${statements.getOrElse("qualifying-ids",0)} members=${portCalls-ranks} rank=$ranks fetched=$fetchedBodies charged=$charged")
+          capturePlan(store,trace,s"delivery/$label")
+          trace.clear()
+        }
+      }
+    }
   }
 
   test("authoritative statements use actual full-size bindings and count before an early or deep seek") {
@@ -151,7 +254,7 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
       store.share("b",reader)
       store.db.transaction(c => seeded(c,store))
       browseTraffic(store)
-      store.db.transaction { c =>
+      val wrapped=store.db.transaction { c =>
         val all=Sql.rows(c,"SELECT id FROM ch_sources ORDER BY substring(source_key from 6)::int")(_.getObject(1,classOf[UUID])).toVector
         assertEquals(all.size,sources)
         def deep(n: Int,last: String,score: Option[String])=Some(ArchiveCursor("","","","",Some(last),all(n-1),None,score))
@@ -190,22 +293,34 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
         val nextRank=newest.map(_.copy(relevanceScore=Some("0.01639344262295081967")))
         plan(c,"list/relevance/first",ranked.list(rankedFacts,None,true))
         plan(c,"list/relevance/deep",ranked.list(rankedFacts,nextRank,true))
+        val selected=List.newBuilder[(String,Surface,Query,Int)]
+        val (_,mixed)=compiler(store,query("mode:lexical (NOT copper OR tag:from-head)"),Surface.Cards)
+        val (_,table)=compiler(store,query("mode:lexical (copper OR user:a)"),Surface.Table)
+        for((label,position)<-List("first"->None,"deep"->deepTitle)) {
+          selected+=((s"list/table/$label",Surface.Table,table.list(Facts(words,Vector.empty),position,true),11))
+          selected+=((s"list/cards-tag-not/$label",Surface.Cards,mixed.list(Facts(words,Vector.empty),position,true),11))
+        }
         for(text<-List("(project:wide AND copper) OR (project:rare AND zinc)","(tag:from-head AND NOT tag:missing AND copper) OR (status:queued AND zinc)")) {
           val (page,sql)=compiler(store,query(text,true),Surface.Cards)
           val clauses=page.route match { case ClauseRoute.Clauses(xs) => xs; case _ => fail("not clauses") }
           val pos=newest.map(_.copy(relevanceScore=Some(ManifestArchiveRules.flatScore.toPlainString)))
           for((label,position)<-List("first"->None,"deep"->pos); facts<-List(empty,Facts(words,pieces)))
             plan(c,s"clauses/$text/$label/facts=${facts.words.size}+${facts.candidates.size}",sql.clauses(facts,clauses,position))
+          if(text.contains("NOT")) for((label,position)<-List("first"->None,"deep"->pos))
+            selected+=((s"clauses/tag-not/$label",Surface.Cards,sql.clauses(Facts(words,pieces),clauses,position),10))
         }
         val carried=uuid(c,"generation-",1)
         val own=uuid(c,"generation-",publications)
         for((label,generation,origin,n)<-List(("carried",carried,uuid(c,"generation-",publications+1),publications+1),("own",own,own,publications))) {
           val source=uuid(c,"source-",if(label=="carried") 1 else publications)
+          plan(c,s"head-authority/$label",PostgresManifestArchiveHydration.headQuery(store.postgres,reader,source,5))
           plan(c,s"pin/$label",PostgresManifestArchiveHydration.pinQuery(store.postgres,reader,source,generation.toString+".plan","receipt",1L))
           plan(c,s"slot/$label",PostgresManifestArchiveHydration.slotQuery(generation,0))
           plan(c,s"payload/$label",PostgresManifestArchiveHydration.payloadQuery(origin,0,uuid(c,"piece-",n)))
         }
+        selected.result()
       }
+      wrappedFinishes(store,wrapped)
     }
   }
 }
