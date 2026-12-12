@@ -13,15 +13,18 @@ import ponygirls.auth.mongodb.MongoAccountTransferData
 import ponygirls.mongodb.{ServerSuite, TestDatabase}
 
 final class PostgresToMongoAuthorityTest extends ServerSuite {
-  // Deliberately use the replacement-family entry: this authority slice is not a registry transfer.
-  private def open(db: TestDatabase, source: Inputs): Resource[IO, MongoTransfer] = {
+  private def deployment(source: Inputs): MongoTransfer.Deployment = {
     val b = source.binding
-    val deployment = MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), b.deployment, b.accountKeyIdentity,
+    MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), b.deployment, b.accountKeyIdentity,
       b.adoption, b.policy, source.declaration.users, source.keyId)
-    MongoTransfer.open(db.endpoint, ServerSuite.Limits, deployment, Wide, families = Vector.empty)
   }
 
-  database.test("a frozen PostgreSQL authority slice with disabled owners survives MongoDB native import") { mongo =>
+  /** Authority kinds only, with the extra family list replaced by none. This is not the normal transfer entrance:
+    * the installed registry family requires an OwnerTarget for every staged User. */
+  private def openAuthorityOnly(db: TestDatabase, source: Inputs): Resource[IO, MongoTransfer] =
+    MongoTransfer.open(db.endpoint, ServerSuite.Limits, deployment(source), Wide, families = Vector.empty)
+
+  database.test("the authority-only frozen PostgreSQL slice survives native MongoDB import with no extra families") { mongo =>
     postgres { config =>
       started(config) { db =>
         val auth = new Auth(db, config)
@@ -36,7 +39,7 @@ final class PostgresToMongoAuthorityTest extends ServerSuite {
       val disabled = config.copy(users = config.users.map(_.copy(enabled = false)))
       started(disabled) { db =>
         val source = inputs(disabled, db)
-        open(mongo, source).use { target => for {
+        openAuthorityOnly(mongo, source).use { target => for {
           empty <- pristine(target)
           slice <- capture(db, source.binding, empty.head.target, Authority)
           _ <- IO {
@@ -57,7 +60,7 @@ final class PostgresToMongoAuthorityTest extends ServerSuite {
   database.test("a product-written enabled PostgreSQL user is refused before MongoDB promotion") { mongo =>
     postgres { config => started(config) { db =>
       val source = inputs(config, db)
-      open(mongo, source).use { target => for {
+      MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, deployment(source), Wide).use { target => for {
         empty <- pristine(target)
         slice <- capture(db, source.binding, empty.head.target, Authority)
         staged <- copy(target, slice, Wide)
