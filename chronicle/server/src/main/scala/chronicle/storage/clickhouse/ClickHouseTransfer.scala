@@ -525,7 +525,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
         peak(v,kind).tables.getOrElse(table.name,throw TransferFailure(Refusal.Limit,Some(kind))) })
       _ <- IO { check(plan.rows.size <= certified.rows && chars <= certified.characters && content.length <= bounds.bytes.min(certified.bytes) &&
         frames.forall(f => f.length <= certified.largest && f.length + room <= config.units.rowJson) &&
-        BigInt(content.length)+BigInt(room)*frames.size <= bounds.bytes,Refusal.Limit,Some(kind)) }
+        BigInt(content.length)+BigInt(room)*frames.size <= bounds.bytes &&
+        ClickHouseTransferPromotion.verifiable(table,frames.size,content.length,config.maxAnswerBytes),Refusal.Limit,Some(kind)) }
       opened <- boundary(engine.staging(_.open(table,plan.namespace,plan.source)),Some(kind))
       coord = At(table.name,plan.namespace,plan.source,opened.id)
       _ <- write({ v => importing(v,r); fresh(v,r,expected); requireHead(v,r,expected,true)
@@ -623,6 +624,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
               requireSupported(kind); check(kind != LogicalKind.ValueBlock,Refusal.InvalidBytes,Some(kind)); access.focus(p)
               val plan = owner(kind).promote(view,access,p.row,pos.more)
               check(plan.inserts.size <= cap.count,Refusal.Limit,Some(kind))
+              val siblings = ClickHouseTransferPromotion.checkConsumption(view,access,p,plan,cap.erasures(key(p.row)),owner)
               if (plan.inserts.nonEmpty && sent.isEmpty) throw ClickHouseTransferPromotion.Required(plan.inserts,kind)
               // Replan before naming: the inputs are rechecked in this installing unit, not reused from the planning read.
               check(plan.inserts == sent.map(_.plan),Refusal.TargetChanged,Some(kind)); planSeen = true
@@ -634,7 +636,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
                 Acknowledged(s.stage.table,s.stage.namespace,s.stage.source,view.record(s.stage))
               }
               plan.install(ClickHouseTransferPromotion.products(view),stages)
-              ClickHouseTransferPromotion.consume(view,access,p,plan.consumed,plan.more.isEmpty,owner)
+              ClickHouseTransferPromotion.consume(view,access,p,siblings,plan.more.isEmpty,owner)
               if (plan.more.nonEmpty) partial(plan.more,false)
             }
           }

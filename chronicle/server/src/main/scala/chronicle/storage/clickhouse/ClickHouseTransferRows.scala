@@ -124,9 +124,17 @@ private[clickhouse] object ClickHouseTransferRows {
   }
   given Codec[InsertBound] = Codec.forProduct7("rows","characters","bytes","largest","reference","intent","line")(InsertBound.apply)(b =>
     (b.rows,b.characters,b.bytes,b.largest,b.reference,b.intent,b.line))
-  final case class Peak(versions: Long,bytes: Long,readBytes: Long,count: Int,tables: Map[String,InsertBound],batch: Boolean,position: Int)
-  given Codec[Peak] = Codec.forProduct7("versions","bytes","readBytes","count","tables","batch","position")(Peak.apply)(p =>
-    (p.versions,p.bytes,p.readBytes,p.count,p.tables,p.batch,p.position))
+  final case class Erasures(additional: Int, windows: Int)
+  given Codec[Erasures] = Codec.forProduct2("additional","windows")(Erasures.apply)(e => (e.additional,e.windows))
+  /** Most records take only their focus. Preserve the *individual* price rather than letting a
+    * cheaper focus borrow another's allowance. Deviations are bounded admission evidence (an
+    * equality digest, not a cursor or payload index) in the existing capacity row. */
+  final case class Peak(versions: Long,bytes: Long,readBytes: Long,count: Int,tables: Map[String,InsertBound],batch: Boolean,position: Int,
+    common: Erasures, exceptions: Map[String,Erasures]) {
+    def erasures(k: Manifest.Key): Erasures = if (exceptions.isEmpty) common else exceptions.getOrElse(Digest.hash(Manifest.encodeKey(k)).hex,common)
+  }
+  given Codec[Peak] = Codec.forProduct9("versions","bytes","readBytes","count","tables","batch","position","common","exceptions")(Peak.apply)(p =>
+    (p.versions,p.bytes,p.readBytes,p.count,p.tables,p.batch,p.position,p.common,p.exceptions))
   given Codec[Map[String,Peak]] = Codec.from(Decoder.decodeMap[String,Peak],Encoder.encodeMap[String,Peak])
   final case class At(table: String, namespace: String, source: String, id: String) {
     def key: String = Digest.hash(Manifest.canonicalJson(summon[Codec[At]].apply(this))).hex

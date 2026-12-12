@@ -15,6 +15,13 @@ private[clickhouse] object ClickHouseTransferPromotion {
     * newline. Measured values are charged separately; no copy of the engine’s INSERT encoder. */
   def wireRoom(table: StagedTable,namespace: String,source: String): Long =
     128L + Measure.json(namespace) + Measure.json(source) + SizedStage.length + table.columns.iterator.map(c => Measure.json(c.name)+2).sum
+  /** The installing unit re-reads one whole product statement. Reserve room for JSONEachRow
+    * ordinal/column names and use the runtime's conservative answer allowance (JSON escaping,
+    * quoted numbers, framing). Do not use the write-unit ceiling as an HTTP response limit. */
+  def verifiable(table: StagedTable,rows: Int,encoded: Long,answerBytes: Long): Boolean = {
+    val envelope = 32L + table.columns.iterator.map(c => Measure.json(c.name)+2).sum
+    BigInt(encoded) + BigInt(rows)*envelope <= ponygirls.clickhouse.ReadLimits.of(answerBytes).answerBytes
+  }
   def evidence(p: ProductInsert): (StageContent,Vector[StageContent],Long) = {
     // Frame column types and ordinal; the hash covers exactly what is handed to Stage.insert.
     check(p.rows.forall(r => r.ordinal >= 0 && r.ordinal <= 0xffffffffL) && p.rows.map(_.ordinal).distinct.size == p.rows.size,Refusal.InvalidRecord)
@@ -58,7 +65,37 @@ private[clickhouse] object ClickHouseTransferPromotion {
     check(found.size <= s.referenceBytes,Refusal.Limit,Some(s.proof.kind))
     NamedStage(s.proof.content,utf8(id),found)
   }
-  def consume(v: TransferChanges,view: ClickHouseTransferClosure,p: Prepared,other: Vector[Key],done: Boolean,
+  /** Count the actual last-use work without changing a row. Do this before Required leaves the
+    * planning read, and again in the installing unit. For a co-consumed parent its unconsumed
+    * value windows are additional records too. Explicit windows in the same plan count once. */
+  def checkConsumption(v: TransferChanges,view: ClickHouseTransferClosure,p: Prepared,plan: Promotion,priced: Erasures,
+    family: Logical => ClickHouseTransferKindSeam): Vector[Record] = {
+    val focus = key(p.row); val keys = plan.consumed; val done = plan.more.isEmpty
+    def limit(ok: Boolean): Unit = if (!ok) throw TransferFailure(Refusal.Limit,Some(focus.kind),Some(rangeOf(focus)))
+    limit(keys.size + (if (done) 1L else 0L) <= view.bounds.records)
+    check(keys.distinct.size == keys.size && !keys.contains(focus),Refusal.InvalidRecord,Some(focus.kind))
+    val ownExplicit = keys.count(k => k.kind == Logical.ValueBlock && k.parts.headOption.contains(Part.Parent(focus)))
+    var windows = BigInt(ownExplicit); var extra = BigInt(keys.size - ownExplicit)
+    def fits(): Unit = limit(windows <= priced.windows && extra <= priced.additional && windows+extra+(if (done) 1 else 0) <= view.bounds.records)
+    fits()
+    val others = keys.map { k =>
+      val r = view.get(Link.Exact(k)).getOrElse(throw TransferFailure(Refusal.MissingLink,Some(k.kind)))
+      val owner = r match { case b: Record.ValueBlock => b.parent.kind; case x => x.kind }
+      check(family(owner) == family(focus.kind),Refusal.InvalidRecord,Some(k.kind)); r
+    }
+    val explicit = others.zipWithIndex.collect { case (b: Record.ValueBlock,i) => (b.parent,b.field) -> (b.offset,i) }.groupMap(_._1)(_._2)
+    val finished = if (done) others :+ p.row else others
+    finished.zipWithIndex.foreach { (r,i) => obligations(view.binding,r).foreach { o =>
+      val at = ClickHouseTransferBlocks.remaining(v,o)
+      val prefix = explicit.getOrElse((o.parent,o.field),Vector.empty)
+      val left = if (at == o.ref.length) 0L else (o.ref.length-1-at)/BlockBytes+1L
+      check(prefix.size <= left && prefix.zipWithIndex.forall { case ((offset,j),n) => j < i && offset == at+n.toLong*BlockBytes },Refusal.InvalidBytes,Some(o.parent.kind))
+      if (o.parent == focus) windows += left-prefix.size else extra += left-prefix.size
+      fits()
+    }}
+    others
+  }
+  def consume(v: TransferChanges,view: ClickHouseTransferClosure,p: Prepared,other: Vector[Record],done: Boolean,
     family: Logical => ClickHouseTransferKindSeam): Unit = {
     var count = 0
     def erase(r: Record): Unit = {
@@ -84,11 +121,7 @@ private[clickhouse] object ClickHouseTransferPromotion {
       }
       erase(r)
     }
-    other.foreach { k =>
-      val r = view.get(Link.Exact(k)).getOrElse(throw TransferFailure(Refusal.MissingLink,Some(k.kind)))
-      check(k != key(p.row) && (r match { case b: Record.ValueBlock => family(b.parent.kind) == family(p.row.kind); case x => family(x.kind) == family(p.row.kind) }),Refusal.InvalidRecord,Some(k.kind))
-      finish(r)
-    }
+    other.foreach(finish)
     if (done) finish(p.row)
   }
 }

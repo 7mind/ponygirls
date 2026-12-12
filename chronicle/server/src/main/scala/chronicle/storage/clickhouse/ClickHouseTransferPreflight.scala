@@ -15,6 +15,7 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
   import ClickHouseTransferStage.*
   import ClickHouseTransferRows.{given, *}
   private var previousBlock = Option.empty[Key]
+  private var exceptionBytes = 0L; private var lastException = Option.empty[Key]
   private var expectedWindows = 0L; private var actualWindows = 0L
   private def inspectWindows(o: BlockObligation): IO[Unit] = {
     def loop(position: BlockProgress): IO[Unit] = {
@@ -25,7 +26,10 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
         if (!rows.hasNext) throw TransferFailure(Refusal.InvalidBytes,Some(o.parent.kind),Some(rangeOf(o.parent)))
         while (more.nonEmpty && rows.hasNext) {
           val b = rows.next().asInstanceOf[Record.ValueBlock]
-          more = append(o,more.get,r.binding,b) match { case BlockResult.Continue(next) => Some(next); case _: BlockResult.Complete => None }
+          val appended = try append(o,more.get,r.binding,b) catch {
+            case TransferFailure(code,kind,None) => throw TransferFailure(code,kind,Some(rangeOf(key(b))))
+          }
+          more = appended match { case BlockResult.Continue(next) => Some(next); case _: BlockResult.Complete => None }
           expectedWindows = Math.incrementExact(expectedWindows); previousBlock = Some(key(b))
         }
         more.fold(IO.unit)(p => IO.defer(loop(p)))
@@ -59,7 +63,7 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
   private val late = Sequence(Long.MaxValue - 1L)
   private def decide(p: Prepared,after: Option[Cursor],next: Option[Cursor],rows: Vector[Prepared]) =
     price(r, Progress(late,Phase.Copy(p.row.kind,after)),Page(Vector.empty,next),rows)
-  private def charge(record: Record,more: Boolean): IO[Unit] = IO.defer {
+  private def charge(record: Record): IO[Unit] = IO.defer {
     val k = key(record); val kind = k.kind
     val obs = obligationsAt(r.binding,record).sortBy(_.field.ordinal)
     var predecessors = Map.empty[ValueField,Option[Key]]
@@ -138,7 +142,8 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
         totalRows += insert.rows; totalChars += insert.characters; references += insert.collectorReferenceBytes; stageBytes += BigInt(insert.encodedBytes) + BigInt(room)*insert.rows
         checkPeak(k,totalRows <= cost.stageRows && totalChars <= cost.characters && totalRows*64 + references <= bounds.bytes &&
           stageBytes <= bounds.bytes && intentBytes <= config.units.bytes.min(bounds.bytes) && intents.size+1 <= config.units.rows && line <= config.units.rowJson &&
-          BigInt(insert.largestFrame) + room <= config.units.rowJson)
+          BigInt(insert.largestFrame) + room <= config.units.rowJson &&
+          ClickHouseTransferPromotion.verifiable(insert.table,insert.rows,insert.encodedBytes,config.maxAnswerBytes))
         val frame = StageContent(insert.largestFrame,r.root); val content = StageContent(insert.encodedBytes,r.root)
         // Price the variable lists with native encoders BEFORE constructing placeholder arrays.
         proofBytes += utf8(pack(StageProof(at,kind,Vector.empty,content))).size + BigInt(insert.rows)*(pack(frame).length+1) +
@@ -177,28 +182,40 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
       val validateRead = (semantic.iterator.map(o => BigInt(o.ref.length)).sum*4+2)/3 + windows*framing
       val read = BigInt(bytes) + validateRead.max((materialized*8+2)/3 + count*framing)
       checkPeak(k,cost.continuationBytes >= 0 && cost.streamed.subsetOf(obs.map(_.field).toSet) && cost.versions >= 0 && cost.bytes >= 0 && cost.largestRow >= 0 && cost.largestRow <= config.units.rowJson && totalRows == cost.stageRows && totalChars == cost.characters &&
-        count+1 <= bounds.records && windows+1 <= bounds.records && versions <= config.units.rows && charged <= bounds.bytes.min(config.units.bytes) && read <= bounds.bytes &&
+        cost.additionalConsumed >= 0 && count+1+cost.additionalConsumed <= bounds.records && windows+1 <= bounds.records && versions <= config.units.rows && charged <= bounds.bytes.min(config.units.bytes) && read <= bounds.bytes &&
         positionRow.forall(RawFiles.maxControlLine(_) <= config.units.rowJson) && overhead.forall(RawFiles.maxControlLine(_) <= config.units.rowJson) && proofs.forall(RawFiles.maxControlLine(_) <= config.units.rowJson))
       if (targets.nonEmpty) forwardRead = forwardRead.updated(region,forwardRead.getOrElse(region,0L).max(read.toLong))
-      val old = peaks.getOrElse(kind.toString,Peak(1,1,1,0,Map.empty,true,0))
+      val erasures = Erasures(cost.additionalConsumed,count.toInt)
+      val old = peaks.getOrElse(kind.toString,Peak(1,1,1,0,Map.empty,true,0,erasures,Map.empty))
+      val exceptions = if (erasures == old.common) old.exceptions else {
+        val id = Digest.hash(encodeKey(k)).hex
+        exceptionBytes = Math.addExact(exceptionBytes,id.length+4L+pack(erasures).length)
+        checkPeak(k,exceptionBytes <= bounds.bytes.min(config.units.bytes).min(config.units.rowJson.toLong)
+          .min(ponygirls.clickhouse.ReadLimits.of(config.maxAnswerBytes).answerBytes))
+        lastException = Some(k); old.exceptions.updated(id,erasures)
+      }
       val caps = declared.foldLeft(old.tables) { case (m,(name,c)) => m.updated(name,m.get(name).fold(c)(_.union(c))) }
       peaks = peaks.updated(kind.toString,Peak(old.versions.max(versions.toLong),old.bytes.max(charged.toLong),old.readBytes.max(read.toLong),
-        old.count.max(cost.inserts.size),caps,old.batch && cost.inserts.isEmpty && cost.continuationBytes == 0 && obs.isEmpty && (kind == Logical.ValueBlock || !family(kind).groups.contains(kind)),old.position.max(maxPosition)))
+        old.count.max(cost.inserts.size),caps,old.batch && cost.additionalConsumed == 0 && cost.inserts.isEmpty && cost.continuationBytes == 0 && obs.isEmpty && (kind == Logical.ValueBlock || !family(kind).groups.contains(kind)),old.position.max(maxPosition),old.common,exceptions))
       if (kind == Logical.Enrollment) {
         enrollment += bytes + Measure.HeaderBytes
         checkPeak(k,enrollment <= ponygirls.clickhouse.ReadLimits.of(config.maxAnswerBytes).answerBytes)
       }
       if (kind.accountKind.isEmpty) {
-        val next = Option.when(more)(cursor(k))
+        // A nonempty ordered page may end with its last key even when that key is the
+        // last in the archive; an empty terminal probe then ends the kind. The census's
+        // own choice of EOF is not a property of the frozen records.
+        val continued = Some(cursor(k)); val endings = Vector(None,continued)
         val progress = if (kind == Logical.values.head && lastKey.isEmpty) Progress.Initial else Progress(late,Phase.Copy(kind,lastKey))
-        val (versions,nativeBytes) = price(r,progress,Page(Vector.empty,next),Vector(p))
-        recent :+= ((p,encode(record).size,lastKey,versions,nativeBytes)); while (recent.size > bounds.records || recent.iterator.map(_._2).sum > bounds.bytes) recent = recent.tail
+        val singles = endings.map(n => price(r,progress,Page(Vector.empty,n),Vector(p)))
+        price(r,Progress(late,Phase.Copy(kind,continued)),Page(Vector.empty,None),Vector.empty)
+        recent :+= ((p,encode(record).size,lastKey,singles.map(_._1).max,singles.map(_._2).max)); while (recent.size > bounds.records || recent.iterator.map(_._2).sum > bounds.bytes) recent = recent.tail
         // The sum of individually framed blocks dominates every concatenation (including new statement cuts).
-        // Near a native edge price every legal suffix using the real predecessor and end cursor instead.
+        // Near a native edge price every legal suffix using the real predecessor and both end cursors.
         if (recent.iterator.map(_._1.frameBytes).sum > bounds.bytes || recent.iterator.map(_._4).sum > config.units.rows || recent.iterator.map(_._5).sum > config.units.bytes.min(bounds.bytes).min(config.units.rowJson/6L)) {
           recent.indices.foreach { i => val suffix = recent.drop(i); val after = suffix.head._3
             val expected = if (kind == Logical.values.head && after.isEmpty) Progress.Initial else Progress(late,Phase.Copy(kind,after))
-            price(r,expected,Page(Vector.empty,next),suffix.map(_._1))
+            endings.foreach(n => price(r,expected,Page(Vector.empty,n),suffix.map(_._1)))
           }
         }
         lastKey = Some(cursor(k))
@@ -211,7 +228,9 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
         opaqueBytes = (opaqueBytes :+ (b -> p)).sortBy(-_._1).take(bounds.records)
       }
       seal = seal.add(record)
-    }.adaptError { case TransferFailure(code,why,None) => TransferFailure(code,why.orElse(Some(kind)),Some(rangeOf(k))) }
+    }.adaptError { case TransferFailure(code,why,None) =>
+      val range = if (why.contains(Logical.ValueBlock) && kind != Logical.ValueBlock) kind.id else rangeOf(k)
+      TransferFailure(code,why.orElse(Some(kind)),Some(range)) }
   }
   def finish(): Unit = {
     if (expectedWindows != actualWindows) throw TransferFailure(Refusal.InvalidBytes,Some(Logical.ValueBlock),previousBlock.map(rangeOf))
@@ -221,6 +240,10 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
       val joined = BigInt(forwardRead(region))+extra
       if (joined > bounds.bytes) throw TransferFailure(Refusal.Limit,Some(k),Some(range))
       peaks = peaks.updated(k.toString,cap.copy(readBytes = cap.readBytes.max(joined.toLong)))
+    }
+    lastException.foreach { k =>
+      val capacity = data(State,Capacity,peaks)
+      checkPeak(k,RawFiles.maxControlLine(capacity) <= config.units.rowJson && Measure.of(capacity) <= bounds.bytes.min(ponygirls.clickhouse.ReadLimits.of(config.maxAnswerBytes).answerBytes))
     }
   }
   val view: ExportView = new ExportView {
@@ -240,7 +263,7 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
           throw failure.copy(range = bad.map(row => rangeOf(key(row))))
       }
       if (kind.accountKind.nonEmpty) largestOpaque = (largestOpaque.filter(_.kind == kind).toVector ++ after ++ page.next).maxByOption(encodeCursor(_).length)
-      page.records.zipWithIndex.traverse_((r,i) => charge(r,page.next.nonEmpty || i+1 < page.records.size)) *> IO {
+      page.records.traverse_(charge) *> IO {
         price(r,if (kind == Logical.values.head && after.isEmpty) Progress.Initial else Progress(late,Phase.Copy(kind,after)),page,page.records.map(prepare(_,r.binding,family)))
         if (kind.accountKind.nonEmpty && page.next.isEmpty && lastKind.contains(kind)) {
           // A multi-statement opaque permutation can pack very differently. The sum of individually

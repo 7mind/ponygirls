@@ -649,7 +649,11 @@ acknowledged, collector-named stage. Only this reservation's intents can explain
 Run bounds are required and bound to the reservation. Preflight checks the actual frozen records, block windows and
 primary-prefix groups. It prices possible later page cuts and unordered accounts, full intent addresses, frame
 proofs, last-use deletions, partial positions, both cutover blocks and combined product work. A prepared copy is
-never split into smaller logical units. An exact native receipt is evidence of the final control versions and bytes
+never split into smaller logical units. The last keyed page can still advance to its last key before an empty terminal
+probe; both cursor-bearing receipts must fit. Each focus also prices co-consumed records and their block windows.
+Admission stores the common per-kind erase allowance and digest-keyed exceptions in its bounded capacity row.
+The control checks actual last-use work against that focus's allowance before sending the first product INSERT.
+An exact native receipt is evidence of the final control versions and bytes
 (header included), separately from the rows and value characters of acknowledged stage INSERTs.
 
 Every registered family runs reverse coverage, even when it staged no records. Ordered frame hashes and unordered
@@ -670,15 +674,20 @@ Native limits are 1,048,448 versions and 268,402,943 charged bytes including the
 bound (536,870,848 bytes in production), 60 s/unit, 20 s server / 25 s client per statement and 64 MiB per
 answer in production. The importer
 also limits each staged statement to 20,000 rows and 4 Mi value characters, checking bytes separately. The wire
-allows at most 256 records / 8 MiB per page. The three-user copy fixture charged 15 versions and 10,158 bytes
-for its final block (three stage rows, 1,759 value characters), plus two versions / 1,344 bytes for its intent.
-The real engine accepted the exact final budget; preflight refused one less version or byte. Enrollment uniqueness is bounded to 256 records and one native
+allows at most 256 records / 8 MiB per page. Ending the three-user fixture directly charged 15 versions and
+10,158 bytes (three stage rows, 1,759 value characters), plus two versions / 1,344 bytes for its intent. That
+byte total is **not** sufficient to admit a run: the alternative last-key continuation costs more. A product
+INSERT must also fit its final single-statement verification read, including JSONEachRow framing and the native
+conservative answer allowance. Enrollment uniqueness is bounded to 256 records and one native
 multi-key answer budget. Whole mutation results must fit a third of the run's byte budget and the native answer
 budget. The product-only block directory charges `512 + 8 × encoded parent key bytes` per blocked field.
 There is no alternate stage order: a declared primary-prefix group must fit its row and byte ceilings before it
 is loaded and reordered. Narrow frame-prefix reads and point probes of copy receipts avoid late full-kind seeks.
 For escaped and opaque authority keys readback inventories actual prefixes once at the witnessed head, then reads
-those prefixes. Admission caps that initial census at 8 MiB of projected native rows per authority product kind
+those prefixes. The census rejects noncanonical native primary keys; multi-key reads are packed using the actual
+largest native row and the configured answer budget, not the key count alone. For example, 256 small native
+group rows charged 151,444 bytes: they need several reads with the 87,296-byte multi-key allowance of a
+512 KiB answer ceiling. Admission caps that initial census at 8 MiB of projected native rows per authority product kind
 (or the configured answer ceiling if smaller) and charges the prefix directory against the run budget.
 
 Scratch and installed products physically coexist. An abandoned INSERT retains its separate intent, and a released
@@ -687,7 +696,7 @@ indefinitely if safe post-Complete collection never runs. Journal/intent keys ar
 a constant-size log. At 256 records/page the three largest PostgreSQL streams alone imply about 289,000 pages and
 of the order of a million control commits. This is scale arithmetic, not promised downtime or space.
 
-**Owned-server measurements, not a production rehearsal.** A warmed serving handle committed 64 control blocks
+**Original owned-server measurements, not a production rehearsal.** A warmed serving handle committed 64 control blocks
 in 4.50 s (14.23/s, load 62.30). For native groups, each row below measures a whole importer page; versions and
 charged bytes total **all** control blocks of that step, including the preceding successful copy intent. SQL counts
 include native inventory/head observations. The intentionally abandoned copy is outside the timed step.

@@ -654,11 +654,17 @@ final class ClickHouseTransferTest extends ClickHouseTransferFixture {
   }}
 
   test("the copy receipt equals the native engine's exact control row and byte boundaries") {
+    // The highest-cost legal final cut keeps the last key in progress and the receipt.
+    // EOF can be a separate empty page. The engine's exact-fit proof must price this case too.
+    def lastKeyPage(source: FrozenMemory,rows: Vector[Record]): ImportUnit = {
+      val next = Cursor(LogicalKind.User,source.witness.snapshot,CursorPosition.Keyset(key(rows.last)))
+      ImportUnit.prepare(source.reservation,Progress.Initial,Page(rows,Some(next)),batches)
+    }
     val (charged, rows, attempt) = ClickHouseFixture { fixture =>
       val t = target(fixture)
       val source = new FrozenMemory(t.id, authority)
       run(t.importer.reserve(source.admit(t.importer)))
-      val entry = run(t.importer.commit(source.incoming(Progress.Initial)))
+      val entry = run(t.importer.commit(lastKeyPage(source,source.incoming(Progress.Initial).page.records)))
       val evidence = entry.evidence.asInstanceOf[CommitEvidence.ClickHouse]
       val rows = fixture.db.rows(s"SELECT kind, key, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2 FROM control WHERE seq = ${evidence.head.generation} AND kind != 'commit'")
         .map(row => Row(row.text("kind"), row.text("key"), row.text("body"), Columns(row.text("s1"), row.text("s2"), row.whole("n1"), row.whole("n2"),
@@ -687,7 +693,9 @@ final class ClickHouseTransferTest extends ClickHouseTransferFixture {
     ClickHouseFixture { f =>
       val exact = target(f,fit); val source = new FrozenMemory(exact.id,authority.filter(r => Set(LogicalKind.User,LogicalKind.Epochs)(r.kind)))
       run(exact.importer.reserve(source.admit(exact.importer)))
-      assertEquals(run(exact.importer.commit(source.incoming(Progress.Initial))).evidence.asInstanceOf[CommitEvidence.ClickHouse].cost,charged)
+      val stored = run(exact.importer.commit(lastKeyPage(source,source.incoming(Progress.Initial).page.records)))
+      assertEquals(stored.evidence.asInstanceOf[CommitEvidence.ClickHouse].cost,charged)
+      assertEquals(run(exact.importer.commit(source.incoming(stored.next))).next.phase,Phase.Copy(LogicalKind.Group,None))
     }
     ClickHouseFixture { f =>
       val limited = target(f,fit.copy(rows = fit.rows-1)); val source = new FrozenMemory(limited.id,authority)
@@ -701,7 +709,7 @@ final class ClickHouseTransferTest extends ClickHouseTransferFixture {
       assert(run(limited.importer.standing()).isInstanceOf[TargetStanding.Empty])
       val fitting = new FrozenMemory(limited.id,authority.filter(_.kind == LogicalKind.Epochs))
       run(limited.importer.reserve(fitting.admit(limited.importer)))
-      val unit = ImportUnit.prepare(fitting.reservation,Progress.Initial,source.incoming(Progress.Initial).page,batches)
+      val unit = lastKeyPage(fitting,source.incoming(Progress.Initial).page.records)
       refused(Refusal.Limit, Some(LogicalKind.User))(run(limited.importer.commit(unit)))
       assertEquals(run(limited.importer.journal(fitting.reservation)), Progress.Initial)
       assertEquals(run(limited.importer.committed(fitting.reservation, Progress.Initial.sequence)), None)

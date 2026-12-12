@@ -121,6 +121,15 @@ final class ClickHouseTransferClosureTest extends munit.FunSuite with ImportClos
     ClickHouseTransferRangeFixture.checkOnTarget()
   }
 
+  test("the authority prefix census detects an extra user under either canonical or malformed addressing") { ClickHouseTransferReviewChecks.extraPrimary() }
+  test("admitted group products page at the configured answer ceiling") { ClickHouseTransferReviewChecks.nativeAnswer() }
+  test("a product too large for the mandatory installing read refuses before reserve") { ClickHouseTransferReviewChecks.installingRead() }
+  test("a paired product does not reserve a one-record run") { ClickHouseTransferReviewChecks.pairAdmission() }
+  test("a sibling claim cannot borrow another focus's allowance or send an insert on replay") { ClickHouseTransferReviewChecks.pairExecution() }
+  test("an additional-consumption upper bound need not be exhausted") { ClickHouseTransferReviewChecks.pairUpperBound() }
+  test("the last nonempty Copy may advance to its last key before an empty terminal page") { ClickHouseTransferReviewChecks.terminalProbe() }
+  test("a damaged tail reports its value-block kind and the observed block's range") { ClickHouseTransferReviewChecks.damagedRange() }
+
 }
 
 private object ClickHouseTransferRangeFixture extends ClickHouseTransferFixtureData {
@@ -138,5 +147,126 @@ private object ClickHouseTransferRangeFixture extends ClickHouseTransferFixtureD
     val failure = intercept[TransferFailure](run(t.importer.preflight(source.reservation,source.manifest,altered)))
     assertEquals(failure,TransferFailure(Refusal.InvalidRecord,Some(Logical.Mutation),Some(rangeOf(key(later)))))
     assert(run(t.importer.standing()).isInstanceOf[TargetStanding.Empty])
+  }
+}
+
+private object ClickHouseTransferReviewChecks extends ClickHouseTransferFixtureData {
+  import cats.effect.IO
+  import ponygirls.clickhouse.{ClickHouseEngine,EngineConfig,Engines,RuntimeInventory as Physical}
+  private def configured[A](f: ClickHouseFixture,answer: Long)(use: (EngineConfig,ClickHouseEngine,Physical,TargetId) => A): A = {
+    val cfg = Engines.config(f.db,Engines.Units).copy(maxAnswerBytes = answer)
+    val inventory = new Physical(f.db.direct,f.db.name,cfg.units)
+    run(ClickHouseEngine.resource(cfg).use(e => IO(use(cfg,e,inventory,TargetId(inventory.identity(),f.db.name,Backend.ClickHouse)))))
+  }
+  def extraPrimary(): Unit = ClickHouseFixture { f =>
+    val t = target(f); val native = new ClickHouseTransferAuthority(binding,Engines.config(f.db,Engines.Units),batches)
+    val owner = authority.head.asInstanceOf[Record.User]; val r = new FrozenMemory(t.id,Vector(owner,Record.Epochs(0,0))).reservation
+    run(t.engine.createTables(Nil))
+    def add(u: Record.User): Row = {
+      val row = UserRow.row(StoredUser(u.id,u.login,u.enabled,binding.directory.admins(u.id),u.credentialIdentity))
+      run(t.engine.write(v => { v.put(row); v.put(LoginRow.row(u.login -> u.id)) })); row
+    }
+    def users = { val h = t.physical.current().get; val at: ExportWitness.Target = ExportWitness.Target(r,NativeHead(t.id,h.sequence,utf8(h.id)))
+      run(t.engine.read(v => native.page(v,at,Logical.User,None,batches))).records }
+    val primary = add(owner); assertEquals(users,Vector(owner: Record))
+    val extra = authority(1).asInstanceOf[Record.User]; add(extra)
+    assertEquals(users,Vector(owner: Record,extra: Record).sortBy(key)(using keyOrder))
+    run(t.engine.write(_.put(primary.copy(key = "/orphan"))))
+    refused(Refusal.InvalidRecord,Some(Logical.User))(users)
+  }
+  def nativeAnswer(): Unit = ClickHouseFixture { f => configured(f,512L*1024) { (cfg,e,physical,id) =>
+    val b = Bounds.Production
+    val importer = new ClickHouseTransfer(e,physical,cfg,deployment,Placement.Store,digest,digest,digest,b)
+    val groups = (1 to b.records).toVector.map(i => Record.Group(TestReceiptFamily.uuid(i),"owner",s"g$i"))
+    val source = new FrozenMemory(id,Vector(authority.head,Record.Epochs(0,0)) ++ groups,b); source.admit(importer)
+    run(e.createTables(Nil)); val u = authority.head.asInstanceOf[Record.User]
+    run(e.write { v => v.put(UserRow.row(StoredUser(u.id,u.login,u.enabled,true,u.credentialIdentity))); v.put(LoginRow.row(u.login -> u.id))
+      groups.foreach { case g: Record.Group => v.put(Sharing.groupRow(g.id,g.owner,g.name)); case _ => fail("not a group") }
+    })
+    val h = physical.current().get; val at: ExportWitness.Target = ExportWitness.Target(source.reservation,NativeHead(id,h.sequence,utf8(h.id)))
+    val reader = new ClickHouseTransferAuthority(binding,cfg,b)
+    assertEquals(run(e.read(v => reader.page(v,at,Logical.Group,None,b))).records,groups)
+  }}
+  private def receiptRows(n: Int) = Vector(authority.head,Record.Epochs(n,0)) ++ (1 to n).map(TestReceiptFamily.record)
+  def installingRead(): Unit = ClickHouseFixture { f => configured(f,1024L*1024) { (cfg,e,physical,id) =>
+    val p = new TestReceiptFamily(false,None,batches.bytes,paddedBytes = 2*BlockBytes)
+    val importer = new ClickHouseTransfer(e,physical,cfg,deployment,Placement.Store,digest,digest,digest,batches,Vector(p))
+    val source = new FrozenMemory(id,receiptRows(1))
+    run(importer.preflight(source.reservation,source.manifest,source).attempt) match {
+      case Left(e: TransferFailure) => assertEquals(e,TransferFailure(Refusal.Limit,Some(Logical.IngestReceipt),Some(rangeOf(key(TestReceiptFamily.record(1))))))
+      case Left(e) => throw e
+      case Right(a) =>
+        run(importer.reserve(a)); val at = copyTo(importer,source,!_.phase.isInstanceOf[Phase.Copy])
+        intercept[TransferFailure](fill(importer,source,at))
+        assert(f.db.rows(s"SELECT ordinal FROM ${p.table.name} LIMIT 1").nonEmpty)
+        fail("the product insert landed but its mandatory verification read could not finish")
+    }
+    assert(run(importer.standing()).isInstanceOf[TargetStanding.Empty])
+  }}
+  def pairAdmission(): Unit = ClickHouseFixture { f =>
+    val b = Bounds(1,batches.bytes); val fam = new TestReceiptFamily(true,None,b.bytes); val t = new Target(f,f.engine(),Engines.Units,b,Placement.Store,Vector(fam))
+    val source = new FrozenMemory(t.id,receiptRows(2),b)
+    run(t.importer.preflight(source.reservation,source.manifest,source).attempt) match {
+      case Left(e: TransferFailure) => assertEquals(e,TransferFailure(Refusal.Limit,Some(Logical.IngestReceipt),Some(rangeOf(key(TestReceiptFamily.record(1))))))
+      case Left(e) => throw e
+      case Right(a) =>
+        run(t.importer.reserve(a)); val at = copyTo(t.importer,source,!_.phase.isInstanceOf[Phase.Copy])
+        refused(Refusal.Limit,Some(Logical.IngestReceipt))(fill(t.importer,source,at))
+        assert(f.db.rows(s"SELECT ordinal FROM ${fam.table.name} LIMIT 1").nonEmpty)
+        fail("each product fit separately, but this admitted pair could not consume its two records")
+    }
+    assert(run(t.importer.standing()).isInstanceOf[TargetStanding.Empty])
+  }
+  def pairExecution(): Unit = ClickHouseFixture { f =>
+    val fam = new TestReceiptFamily(true,None,batches.bytes,priceSiblings = (r,_) => if (r == TestReceiptFamily.record(1)) 0 else 1)
+    def open() = new Target(f,f.engine(),Engines.Units,batches,Placement.Store,Vector(fam))
+    val t = open(); val source = new FrozenMemory(t.id,receiptRows(2)); val r = source.reservation
+    run(t.importer.reserve(source.admit(t.importer))); var p = copyTo(t.importer,source,!_.phase.isInstanceOf[Phase.Copy])
+    while (run(t.engine.read(ClickHouseTransferAuthority.epochs)).isEmpty) p = run(t.importer.fill(r,p,batches)).next
+    val before = head(f)
+    for (handle <- Vector(t.importer,open().importer)) {
+      refused(Refusal.Limit,Some(Logical.IngestReceipt))(run(handle.fill(r,p,batches)))
+      assertEquals(head(f),before); assertEquals(run(handle.journal(r)),p); assertEquals(run(handle.committed(r,p.sequence)),None)
+      assert(f.db.rows(s"SELECT ordinal FROM ${fam.table.name} LIMIT 1").isEmpty)
+    }
+  }
+  def pairUpperBound(): Unit = ClickHouseFixture { f =>
+    val fam = new TestReceiptFamily(false,None,batches.bytes,priceSiblings = (_,_) => 1)
+    val t = new Target(f,f.engine(),Engines.Units,batches,Placement.Store,Vector(fam)); val source = new FrozenMemory(t.id,receiptRows(1))
+    run(t.importer.reserve(source.admit(t.importer))); ready(t.importer,source)
+  }
+  def terminalProbe(): Unit = {
+    val rows = authority.filter(r => Set(Logical.User,Logical.Epochs)(r.kind))
+    val terminal = ClickHouseFixture { f =>
+      val t = target(f); val s = new FrozenMemory(t.id,rows); run(t.importer.reserve(s.admit(t.importer)))
+      run(t.importer.commit(s.incoming(Progress.Initial))).evidence.asInstanceOf[CommitEvidence.ClickHouse].cost.chargedBytes
+    }
+    ClickHouseFixture { f =>
+      val t = target(f,Engines.Units.copy(bytes = terminal)); val s = new FrozenMemory(t.id,rows)
+      run(t.importer.preflight(s.reservation,s.manifest,s).attempt) match {
+        case Left(e: TransferFailure) => assertEquals(e.code,Refusal.Limit); assertEquals(e.kind,Some(Logical.User))
+        case Left(e) => throw e
+        case Right(a) =>
+          run(t.importer.reserve(a)); val u = s.incoming(Progress.Initial)
+          val c = Cursor(Logical.User,s.witness.snapshot,CursorPosition.Keyset(key(u.page.records.last)))
+          refused(Refusal.Limit,Some(Logical.User))(run(t.importer.commit(ImportUnit.prepare(s.reservation,u.expected,u.page.copy(next=Some(c)),batches))))
+          assertEquals(run(t.importer.journal(s.reservation)),Progress.Initial)
+          fail("a legal final-key continuation did not fit the admitted Copy")
+      }
+      assert(run(t.importer.standing()).isInstanceOf[TargetStanding.Empty])
+    }
+  }
+  def damagedRange(): Unit = ClickHouseFixture { f =>
+    val t = target(f); val json = chronicle.Wire.encode(chronicle.api.Result.codecJson,
+      chronicle.api.Result.Mutation(chronicle.api.MutationReceipt(request,"x" * BlockBytes,None)))
+    val bytes = canonicalJson(json); val m = Record.Mutation("owner",request,digest.hex,Value.Blocked(ValueForm.SemanticJson,ValueRef(bytes.size,Digest.hash(bytes))),None)
+    val blocks = bytes.grouped(BlockBytes).zipWithIndex.map((v,i) => Record.ValueBlock(key(m),ValueField.Result,i.toLong*BlockBytes,v)).toVector
+    val source = new FrozenMemory(t.id,Vector(authority.head,Record.Epochs(1,1),m) ++ blocks)
+    val altered = new ExportView { export source.{witness,requireUnchanged,validateClosure,fileWindow}
+      def page(k: Logical,after: Option[Cursor]) = source.page(k,after).map(p => p.copy(records = p.records.map {
+        case b: Record.ValueBlock if b.offset > 0 => b.copy(bytes = b.bytes.updated(0,(b.bytes.head ^ 1).toByte)); case r => r
+      })) }
+    val err = refused(Refusal.InvalidBytes,Some(Logical.ValueBlock))(run(t.importer.preflight(source.reservation,source.manifest,altered)))
+    assertEquals(err.range,Some(rangeOf(key(blocks.last)))); assert(run(t.importer.standing()).isInstanceOf[TargetStanding.Empty])
   }
 }

@@ -311,7 +311,8 @@ final class ClickHouseTransferControlTest extends ClickHouseTransferFixture {
 
 /** Test-only receipt store. Product requests replay the native ReceiptRow codec. The product key is a
   * directory entry, the immutable value lives in its named stage; there is no shadow archive to export. */
-private[clickhouse] final class TestReceiptFamily(pair: Boolean, groupMax: Option[Int],maxDatum: Long,namespacePrefix: String = "") extends ClickHouseTransferKindSeam {
+private[clickhouse] final class TestReceiptFamily(pair: Boolean, groupMax: Option[Int],maxDatum: Long,namespacePrefix: String = "", paddedBytes: Int = 0,
+  priceSiblings: (Record,Int) => Int = (_,n) => n) extends ClickHouseTransferKindSeam {
   import cats.effect.IO
   import chronicle.api.IngestReceipt
   import chronicle.storage.transfer.ImportClosure.*
@@ -367,7 +368,7 @@ private[clickhouse] final class TestReceiptFamily(pair: Boolean, groupMax: Optio
       val changes = namingRows.iterator.map(Measure.of).sum + extra.iterator.map(Measure.deletion).sum
       val joinedRead = siblings.iterator.map(s => ClickHouseTransferStage.prepare(s,source.source.witness.snapshot,_ => this).frameBytes).sum
       Cost(namingRows.size+extra.size,changes+joinedRead,namingRows.map(RawFiles.maxControlLine).max,products.size,
-        inserts.map(_.characters).sum,inserts,0,Set.empty,siblings.size)
+        inserts.map(_.characters).sum,inserts,0,Set.empty,priceSiblings(r,siblings.size))
     }
   }
   def validate(v: StageView,row: Record,pos: Option[Bytes]): Option[Bytes] = {
@@ -389,7 +390,7 @@ private[clickhouse] final class TestReceiptFamily(pair: Boolean, groupMax: Optio
     cover(CoverageStep(Logical.IngestReceipt,after,expected,actual)).map(_ => java.nio.ByteBuffer.allocate(4).putInt(previous+1).array.toVector)
   }
   private def name(p: Payload,id: String) = Row(naming,p.request.toString,"",Columns.empty.copy(s1 = id,s2 = p.source,a1 = Vector(p.owner)))
-  private def product(r: Row,p: Payload) = ProductInsert(table,namespacePrefix + p.owner,p.request.toString,Vector(StagedRow(0,List(StagedValue.Text(r.body)))))
+  private def product(r: Row,p: Payload) = ProductInsert(table,namespacePrefix + p.owner,p.request.toString,Vector(StagedRow(0,List(StagedValue.Text(r.body.padTo(paddedBytes,' '))))))
   def promote(u: ReadView,v: StageView,row: Record,pos: Option[Bytes]): Promotion = {
     val extra = if (pair) v.next(row.kind,key(row).parts.take(2),Some(key(row))).toVector else Vector.empty
     val products = (row +: extra).map(checked)

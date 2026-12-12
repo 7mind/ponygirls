@@ -217,7 +217,19 @@ private[clickhouse] object ClickHouseTransferAuthority {
     val select = fields.zip(names).map((field, name) => s"$field AS $name").mkString(", ")
     val textFirst = kind == Logical.User || kind == Logical.Mutation
     val prefixExpr = s"substringUTF8(${fields.head},1,2)"
-    val partitions = prefixes(view,head,native.name,"",prefixExpr)
+    def canonicalText(i: Int): String = {
+      val decoded = text(i)
+      s"${component(i)} = if($decoded = '', '%', replaceAll(replaceAll($decoded, '%', '%25'), '/', '%2F'))"
+    }
+    def canonicalId(i: Int) = s"${component(i)} = toString(toUUIDOrZero(${component(i)}))"
+    val canonical = kind match {
+      case Logical.User => canonicalText(1)
+      case Logical.Member => s"${canonicalId(1)} AND ${canonicalText(2)}"
+      case Logical.Mutation => s"${canonicalText(1)} AND ${canonicalId(2)}"
+      case _ => canonicalId(1)
+    }
+    val valid = s"length(splitByChar('/',key)) = ${fields.size} AND $canonical"
+    val (partitions,answerRows) = prefixes.ordered(view,head,native.name,kind,prefixExpr,valid)
     val out = Vector.newBuilder[String]; var left = limit
     val first = parts.headOption.map { case Part.Text(t) => t; case Part.Id(id) => id.toString; case _ => throw TransferFailure(Refusal.InvalidCursor,Some(kind)) }
     val it = partitions.iterator.filter(p => first.forall(k => k.startsWith(p) || Manifest.textOrder.gt(p,k)))
@@ -229,7 +241,7 @@ private[clickhouse] object ClickHouseTransferAuthority {
       val got = view.select(query)(_.text("key")); out ++= got; left -= got.size
     }
     val keys = out.result()
-    keys.grouped(ReadLimits.MaxKeys).flatMap { page =>
+    ClickHouseTransferStage.keyPages(keys)(k => native.name -> k).iterator.flatMap(_.grouped(answerRows)).flatMap { page =>
       view.getAll(page.map(key => native.name -> key), Vector.empty).rows.map { row =>
         val observed = read(view, kind, kept(row, kind))
         Manifest.links(observed).foreach {
