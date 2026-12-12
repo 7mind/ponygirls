@@ -744,7 +744,9 @@ On the owned ClickHouse fixture, 513 small, individually admissible profiles rea
 products/s including the other work in each phase). The Registry/window copy receipts charged 45 versions
 and 33,650 bytes across final control blocks, excluding the earlier intent blocks and physical stage inserts.
 Validation/install across all kinds charged 249 versions and 1,215,618 bytes. Both control totals include
-block headers. These small closed slices measure the protocol, not production throughput.
+block headers. These small closed slices measure the protocol, not production throughput. The source's
+separate PostgreSQL TOAST charge still applies: a repetitive string just above 1 MiB refused `Limit:Profile`
+before export. The paired blocked fixture crosses the canonical block grid through JSON escaping instead.
 
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede

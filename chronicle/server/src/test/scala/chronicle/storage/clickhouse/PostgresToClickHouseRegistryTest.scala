@@ -58,7 +58,12 @@ final class PostgresToClickHouseRegistryTest extends munit.FunSuite {
           dimensions = current.embedding.dimensions + 2, revision = "retained earlier space"))).preferred
         val alternative = IndexProfileCatalog.current(config.copy(annotation = config.annotation.copy(model = "earlier annotation")))
         val (history, previous) = db.transaction { c =>
-          val blocked = IndexProfileCatalog.contextAware(historical.embedding, Json.arr(Json.fromString("x" * BlockBytes + "😀")))
+          // The source prices the stored TOAST datum conservatively. This value crosses the block grid
+          // through JSON escaping, while its binary JSONB fits that separate source-side budget.
+          val escaped = "\u0001"
+          val escapedBytes = canonicalJson(Json.fromString(escaped)).size - 2 // enclosing quotes
+          val descriptor = Json.arr(Json.fromString(escaped * (BlockBytes / escapedBytes + 1) + "😀"))
+          val blocked = IndexProfileCatalog.contextAware(historical.embedding, descriptor)
           IndexProfiles.register(c, blocked)
           alternative.register(c)
           val plan = OwnerProfileSwitch.preview(c, "a", alternative)
