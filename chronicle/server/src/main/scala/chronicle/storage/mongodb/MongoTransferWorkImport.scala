@@ -20,12 +20,15 @@ private[mongodb] final class MongoTransferWorkImport(bounds: Bounds) extends Mon
   val family = FamilyOrder.Work
   val kinds = Supported
   val collections = Vector(JobDocs.collection, Collectors.collection, ContinuedRuns.collection, Work.collection,
-    Attempts.collection, Windows.collection, Values.collection, EndedWindows.collection, WindowLeftovers.collection)
+    Attempts.collection, Windows.collection, Values.collection, EndedWindows.collection, WindowLeftovers.collection, Rebuilds.requests, Rebuilds.members)
   private val limits = CheckpointLimits.production
   private val shape = new MongoTransferStage(Shape, _ => this)
+  private val cohorts = new MongoTransferWorkImportCohorts(bounds, stageSize)
 
   def stage(row: Record): NativeRow = NativeRow(MongoTransferWorkImportRows.stage(row), row match {
     case r: Record.Job => Vector("revision/profile" -> Keys.of(Keys.id(r.revision.session), Keys.number(r.revision.revision), Keys.text(r.profile)))
+    // The control rechecks this envelope in validation; the stage's unique index spans all pages.
+    case r: Record.CohortMember => Vector("job/run" -> Keys.of(Keys.id(r.run.job), Keys.id(r.run.run)))
     case _ => Vector.empty
   })
   def restore(kind: Kind, native: BsonDocument): Record = MongoTransferWorkImportRows.restore(kind, native)
@@ -101,6 +104,7 @@ private[mongodb] final class MongoTransferWorkImport(bounds: Bounds) extends Mon
     def job(id: UUID): IO[Record.Job] = frozenJob(source, id, k)
     def value(field: ValueField): IO[Bytes] = assemble(row, field)(input.block(field, _))
     row match {
+      case r if MongoTransferWorkImportCohorts.Kinds(r.kind) => cohorts.cost(r, source)
       case r: Record.Job =>
         frozen(source, Key(Kind.Source, Vector(Id(r.revision.session)))).map { peer =>
           val parent = peer.collect { case s: Record.Source => s }.getOrElse(refuse(Refusal.MissingLink, k))
@@ -182,6 +186,7 @@ private[mongodb] final class MongoTransferWorkImport(bounds: Bounds) extends Mon
       demand(position.contains(Inverse), Refusal.InvalidCursor, k)
       def job(id: UUID): JobBinding = stagedJob(view, id, k)
       row match {
+        case r if MongoTransferWorkImportCohorts.Kinds(r.kind) => cohorts.validate(view, r)
         case r: Record.Job =>
           val peer = view.get(Link.Exact(Key(Kind.Source, Vector(Id(r.revision.session)))))
             .collect { case s: Record.Source => s }.getOrElse(refuse(Refusal.MissingLink, k))
@@ -221,6 +226,7 @@ private[mongodb] final class MongoTransferWorkImport(bounds: Bounds) extends Mon
     def job(id: UUID): JobBinding = nativeJob(unit, id, k)
     var consumed = Vector.empty[Key]
     row match {
+      case r if MongoTransferWorkImportCohorts.Kinds(r.kind) => cohorts.promote(unit, r)
       case r: Record.Job =>
         val b = new MongoTransferWorkAcceptedNative.Budget(bounds.bytes)
         val source = Stored(Sources.collection.name, MongoTransferWorkAcceptedNative.sourceBinding(unit, r.revision.session.toString, k, b))
@@ -249,6 +255,7 @@ private[mongodb] final class MongoTransferWorkImport(bounds: Bounds) extends Mon
 
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page = kind match {
     case Kind.Job | Kind.Collector => MongoTransferWorkQueue.page(unit, at, kind, after, limits)
+    case Kind.CohortRequest | Kind.CohortMember => cohorts.reader(unit, at).page(unit, at, kind, after, limits)
     case _ => MongoTransferWorkAccepted.page(unit, at, kind, after, limits)
   }
   def productBlock(unit: ReadUnit, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes =
@@ -259,7 +266,9 @@ private[mongodb] final class MongoTransferWorkImport(bounds: Bounds) extends Mon
     case Some(0) if after.exists(_.size > 1) =>
       MongoTransferWorkQueue.checkProducts(unit, at, after.map(_.tail), limits).map(QueueSweep ++ _).orElse(Some(AcceptedSweep))
     case Some(1) =>
-      MongoTransferWorkAccepted.checkProducts(unit, at, after.map(_.tail).filter(_.nonEmpty), limits).map(AcceptedSweep ++ _)
+      MongoTransferWorkAccepted.checkProducts(unit, at, after.map(_.tail).filter(_.nonEmpty), limits).map(AcceptedSweep ++ _).orElse(Some(CohortSweep))
+    case Some(2) =>
+      cohorts.reader(unit, at).checkProducts(unit, at, after.map(_.tail).filter(_.nonEmpty), limits).map(CohortSweep ++ _)
     case _ => throw TransferFailure(Refusal.InvalidCursor)
   }
 }
@@ -267,11 +276,12 @@ private[mongodb] final class MongoTransferWorkImport(bounds: Bounds) extends Mon
 private[mongodb] object MongoTransferWorkImport {
   import Part.{Id, Num}
   import MongoTransferWorkAcceptedCodec.refuse
-  val Supported = Set(Kind.Job, Kind.Collector, Kind.Continuation, Kind.Checkpoint, Kind.CheckpointRef, Kind.Attempt, Kind.Partial, Kind.ActiveChain)
+  val Supported = Set(Kind.Job, Kind.Collector, Kind.Continuation, Kind.Checkpoint, Kind.CheckpointRef, Kind.Attempt, Kind.Partial, Kind.ActiveChain) ++ MongoTransferWorkImportCohorts.Kinds
   private val Shape = Digest.hash(Vector.empty)
   private val Inverse: Bytes = Vector(0)
   private val QueueSweep: Bytes = Vector(0)
   private val AcceptedSweep: Bytes = Vector(1)
+  private val CohortSweep: Bytes = Vector(2)
   private def jobKey(id: UUID): Key = Key(Kind.Job, Vector(Id(id)))
   private def located[A](row: Record)(work: IO[A]): IO[A] = work.adaptError {
     case e: TransferFailure if e.range.isEmpty => e.copy(kind = Some(row.kind), range = Some(rangeOf(key(row))))

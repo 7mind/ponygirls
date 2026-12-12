@@ -53,6 +53,11 @@ private[mongodb] object MongoTransferWorkImportRows {
       "epoch" -> Doc.long(r.indexingEpoch), "waiting" -> Doc.optional(r.waitingSince)(instant), "bulk" -> Doc.optional(r.bulk)(Doc.flag))
     case r: Record.Collector => Doc("owner" -> Doc.text(r.owner), "collector" -> Doc.text(r.collector), "sequence" -> Doc.long(r.sequence),
       "value" -> value(r.report, key(r)), "received" -> instant(r.receivedAt))
+    case r: Record.CohortRequest => Doc("owner" -> Doc.text(r.owner), "request" -> id(r.request),
+      "profile" -> Doc.text(r.targetProfile), "selection" -> Doc.text(r.selectionHash), "value" -> value(r.result, key(r)), "created" -> instant(r.createdAt))
+    case r: Record.CohortMember => Doc("owner" -> Doc.text(r.owner), "request" -> id(r.request), "source" -> id(r.session),
+      "revision" -> Doc.int(r.revision), "run" -> run(r.run), "epoch" -> Doc.long(r.targetEpoch),
+      "previous" -> Doc.optional(r.previous)(id), "completed" -> Doc.optional(r.completed)(id), "retirement" -> Doc.optional(r.retirement)(id))
     case r: Record.Continuation => Doc("run" -> run(r.run), "donor" -> run(r.ended))
     case r: Record.Checkpoint => Doc("at" -> checkpoint(r.id), "input" -> Doc.text(r.inputHash), "output" -> Doc.text(r.outputHash),
       "content" -> Doc.optional(r.contentHash)(Doc.text), "value" -> value(r.payload, key(r)))
@@ -76,6 +81,9 @@ private[mongodb] object MongoTransferWorkImportRows {
         in.textOption("error"), in.textOption("failed"), in.int("completed"), in.intOption("total"), in.long("retry"), in.int("transient"),
         in.intOption("range"), in.long("epoch"), optional(in, "waiting")(time(in, "waiting")), optional(in, "bulk")(in.flag("bulk")))
       case Kind.Collector => Record.Collector(in.text("owner"), in.text("collector"), in.long("sequence"), value(in, kind), time(in, "received"))
+      case Kind.CohortRequest => Record.CohortRequest(in.text("owner"), readId(in, "request"), in.text("profile"), in.text("selection"), value(in, kind), time(in, "created"))
+      case Kind.CohortMember => Record.CohortMember(in.text("owner"), readId(in, "request"), readId(in, "source"), in.int("revision"),
+        run(in.nested("run")), in.long("epoch"), optId(in, "previous"), optId(in, "completed"), optId(in, "retirement"))
       case Kind.Continuation => Record.Continuation(run(in.nested("run")), run(in.nested("donor")))
       case Kind.Checkpoint => Record.Checkpoint(checkpoint(in.nested("at"), kind), in.text("input"), in.text("output"), in.textOption("content"), value(in, kind))
       case Kind.CheckpointRef => Record.CheckpointRef(checkpoint(in.nested("at"), kind), checkpoint(in.nested("donor"), kind), in.text("input"), in.text("output"))
