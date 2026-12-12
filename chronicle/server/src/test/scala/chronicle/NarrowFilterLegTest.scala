@@ -749,6 +749,35 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         } finally said(each)
       }
     },
+    "unit LC (the list counts first), after a count that stopped at the limit above the gate: the gate lets the count before the walk stop early and decides nothing of what follows a short walk, so the read goes on as a read does that sends no count before its walk: the page through the index, and where a leg comes back short the count against the exact bound and, the set being within it, the page once more with the leg exact; the answer is the exact ranking's, also where the completion's bound is below the set; of the list and of a search in a column's order" -> { (s,made) =>
+      val pieces=made.rare.size*each
+      // The first pass ends after one batch of the scan, which holds no admitted row. The project's 9,000 recorded
+      // pieces are one above the gate, so the count stops at the limit above the gate, of 5,000 pieces; the exact
+      // bound is the set's 9,000. The completion's bound is 5,000 too: a read that took the bound of the count's
+      // limit for the exact bound would walk twice and then refuse, its set above the completion's bound.
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=pieces)
+      val gatedBound=5000
+      for(search <- List(false,true)) {
+        val route=if(search) "a search in a column's order" else "the list"
+        val request=Request("a","mode:semantic project:rare needle",east,search)
+        // The exact ranking's answer: the recorded pieces within the gate, the count finds the set within the bound.
+        val expected=door(s,starved.copy(gatePieces=pieces)) { d =>
+          val (page,sent)=d.executed(request.send(d.index))
+          assertEquals(sequence(sent),countedFirst(search,locked=false),s"$route: the exact ranking")
+          (page.rows.map(_.head.id),page.total)
+        }
+        assert(expected._1.nonEmpty && expected._1.forall(made.rare.contains),s"$route: the exact ranking's page is of sessions of rare: $expected")
+        door(s,starved.copy(gatePieces=pieces-1,gatedScanChunks=gatedBound,completedScanChunks=gatedBound)) { d =>
+          val (page,sent)=d.executed(request.send(d.index))
+          assertEquals(((page.rows.map(_.head.id),page.total),sequence(sent)),
+            (expected,List.fill(5)("set")++List("gated count")++sentPage(search,exact=false)++List("count")++sentPage(search,exact=true)),route)
+          // The count behind the gate stopped one piece above its limit's bound; the count that follows the short
+          // walk goes to the exact bound's limit and finds the set.
+          val counts=sentBy(sent)._1
+          assertEquals((gatedRow(s,counts.head),counts.tail.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get))),((gatedBound+1L,false),List(pieces.toLong)),route)
+        }
+      }
+    },
     "unit LC (the list counts first), who may be found above the bound through the product's scan: a request under a required field whose set the count found above the bound of its limit sends its page through the index, and the walk fills its window: the page is of the sessions that the field admits, each row one of the project's sessions and none twice, with as many rows as the total or as a page holds, and the total is of at least as many sessions as a window's pieces need of the archive's sessions and of no more than the project has; no nearest neighbour is named; of the list and of a search in a column's order; where the count went to the exact bound's limit and where it stopped at the limit above the gate" -> { (s,made) =>
       val pieces=made.rare.size*each
       // A window's pieces lie in at least this many of the archive's sessions, which hold `each` pieces.
