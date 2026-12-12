@@ -202,7 +202,7 @@ final class PoolWiringTest extends munit.FunSuite {
 
   test("D9 database unavailable (a lost connection, a fenced role, a saturated admission): REST and the account plane 503 unavailable with Retry-After 5, WS error unavailable, MCP 503 in the bearer phase or tool error unavailable in 200; recovered, 200") {
     CurrentIndexDatabase.withDatabase { (fixture,_,_) =>
-      val port=Using.resource(new java.net.ServerSocket(0))(_.getLocalPort)
+      val port=TestPorts.free()
       // Two connections, one admission (a probe runtime); queue 1 s; connect 2 s: a fenced borrow waits its whole 2 s
       // budget, and the pool's login back-off sleep then in progress is at most 1.28 s (PoolSuite D4).
       val config=fixture.copy(listenPort=port,allowedOrigin=s"http://127.0.0.1:$port",

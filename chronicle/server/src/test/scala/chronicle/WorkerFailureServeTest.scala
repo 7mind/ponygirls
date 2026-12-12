@@ -7,7 +7,6 @@ import org.http4s.{Http as _,*}
 import org.http4s.client.Client
 import org.http4s.ember.client.EmberClientBuilder
 import java.util.concurrent.CountDownLatch
-import scala.util.Using
 import scala.concurrent.duration.*
 
 /** PostgreSQL only: a held row lock under the statement and lock timeouts makes the failure, in the production graph. */
@@ -15,7 +14,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
   private val answerBound = 1.second
   test("Blackbox-GoodCommunication regression: /api/versions keeps answering while the worker's database path is blocked and its failure record fails") {
     CurrentIndexDatabase.withDatabase { (fixture,db,archive) =>
-      val port=Using.resource(new java.net.ServerSocket(0))(_.getLocalPort)
+      val port=TestPorts.free()
       // One lane; every worker statement waits at most one second for the source row held below.
       val config=fixture.copy(listenPort=port,allowedOrigin=s"http://127.0.0.1:$port",indexing=fixture.indexing.copy(annotationSessions=1),
         databaseLimits=fixture.databaseLimits.copy(statementTimeout=1.second,lockTimeout=1.second))

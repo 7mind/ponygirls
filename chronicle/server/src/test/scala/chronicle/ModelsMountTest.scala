@@ -64,7 +64,7 @@ object ModelsMountCases extends munit.Assertions {
     Answer(response.statusCode,response.headers,response.body)
   }
   /** A port that was free a moment ago, for a server whose configured origin must name the port it listens on. */
-  def freePort(): Int = Using.resource(new java.net.ServerSocket(0))(_.getLocalPort)
+  def freePort(): Int = TestPorts.free()
   /** Runs `body` while another transaction holds `tables` against every reader, and answers what it answered. */
   def locked[A](db: Database,tables: String)(body: => A): A = {
     val (taken,release)=(new CountDownLatch(1),new CountDownLatch(1))
