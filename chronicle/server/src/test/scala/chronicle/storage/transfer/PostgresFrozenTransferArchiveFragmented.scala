@@ -66,7 +66,7 @@ object PostgresFrozenTransferArchiveFragmented {
       val frozen = fence.freeze(PostgresTransferFenceFixture.request(placement)).unsafeRunSync()
       Using.resource(disk.openExclusive(root)) { bytes =>
         val observed = DiskByteFixture.observed(bytes)
-        val reader = new PostgresFrozenTransferArchive(PostgresTransferDatumRenderer,
+        val reader = new PostgresFrozenTransferArchive(frozen, PostgresTransferDatumRenderer,
           new PostgresTransferOrderMemory().open(frozen, PostgresFrozenTransferArchive.orderKinds),
           new PostgresFrozenTransferArchiveFiles.Reads(Some(PostgresFrozenTransferArchiveFiles.RootBytes(root, observed))))
         var ready = false

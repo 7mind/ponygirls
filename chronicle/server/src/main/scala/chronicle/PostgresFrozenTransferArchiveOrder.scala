@@ -48,6 +48,7 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
     val extra = c.kind match {
       case Kind.RecordKey => Vector(EpochKeys)
       case Kind.Message => Vector(EpochMessages, LegacyPositions)
+      case Kind.Origin => Vector(LegacyPositions)
       case _ => Vector.empty
     }
     val _ = c.table(Revisions)
@@ -133,6 +134,42 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
   private def produce(c: UnitRead, before: Frontier, rev: RevisionMeta, slot: Option[Int], walk: Int): Step =
     step(before, at(walk, rev.id, slot), emissions(c, rev, slot))
 
+  private def nativeStep(c: UnitRead, before: Frontier, id: RevisionId, reverse: Boolean): Step = {
+    val legacy = PostgresFrozenTransferArchiveLegacy
+    val proof = Option.when(c.kind == Kind.Origin && epochOf(c, id).isEmpty)(legacy.projection(c, legacy.projectionQuery(c, id)))
+    val rev = revision(c, id, proof.map(_.end))
+    if (reverse && c.kind == Kind.Message) certifyLegacyEnds(c, rev)
+    val slot = slots(c, rev, if (reverse) rev.files else -1, reverse)
+    val through = at(if (reverse) 2 else 0, id, slot)
+    val entries = proof.filter(_.equal) match {
+      case Some(p) =>
+        val origin = identified(Kind.Origin, Part.Archive(ArchiveOrigin.Legacy(id)))
+        Vector(Entry(Span.One(origin), address(id, Some(p.end))))
+      case None => emissions(c, rev, slot)
+    }
+    step(before, through, entries)
+  }
+
+  def legacyEvidence(c: UnitRead, frozen: Frozen): Partition = {
+    val p = borrowed(c, frozen, Kind.Origin)
+    c.need(p.state == State.Complete && p.compared == Frontier.End, Refusal.NotReady)
+    p
+  }
+
+  def legacyRow(c: UnitRead, p: Partition, id: RevisionId, position: Int): Boolean = {
+    val part: Part.Archive = Part.Archive(ArchiveOrigin.Legacy(id))
+    val entry = p.exact(Key(Kind.Origin, Vector(part))).getOrElse(c.fail(Refusal.ManifestMismatch))
+    val expected = address(id)
+    c.need(entry.span == Span.One(identified(Kind.Origin, part)) && entry.locator.tuple.isEmpty, Refusal.ManifestMismatch)
+    if (entry.locator == expected) false // value mismatch or completed pre-certificate directory
+    else entry.locator.parts match {
+      case Vector(session, rev, Coordinate.Number(end)) if Vector(session, rev) == expected.parts =>
+        c.need(position >= 0 && position < c.count(end, Refusal.ManifestMismatch), Refusal.InvalidRecord)
+        true
+      case _ => c.fail(Refusal.ManifestMismatch)
+    }
+  }
+
   def prepareStep(s: ReadSession, f: Frozen, k: Kind): Boolean = {
     val c = new UnitRead(s, k, f.header.placement)
     walkOrders(c)
@@ -147,7 +184,7 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
       case None => nativeRevision(c, readAddress(before).map(addressId(c, _))) match {
         case None => step(before, Frontier.End)
         case Some(id) if k == Kind.RevisionFile || committed(epochOf(c, id), c, id) =>
-          val rev = revision(c, id); produce(c, before, rev, slots(c, rev, -1, backwards = false), 0)
+          nativeStep(c, before, id, reverse = false)
         case Some(id) => step(before, at(0, id))
       }
     }
@@ -282,10 +319,7 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
         case Some((r, file)) => produce(c, before, r, Some(file), 2)
         case None => nativeRevision(c, revCursor.map(addressId(c, _)), backwards = true) match {
           case None => if (k == Kind.Message) projectionCensus(c, before) else step(before, Frontier.End)
-          case Some(id) if epochOf(c, id).isEmpty =>
-            val r = revision(c, id)
-            if (k == Kind.Message) certifyLegacyEnds(c, r)
-            produce(c, before, r, slots(c, r, r.files, backwards = true), 2)
+          case Some(id) if epochOf(c, id).isEmpty => nativeStep(c, before, id, reverse = true)
           case Some(id) => step(before, at(2, id))
         }
       }
