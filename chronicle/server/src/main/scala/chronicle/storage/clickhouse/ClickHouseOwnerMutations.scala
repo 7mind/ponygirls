@@ -8,6 +8,9 @@ import java.util.UUID
 import ponygirls.clickhouse.{Columns, ReadView, Row, WriteView}
 
 private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStorage, catalog: IndexProfileCatalog) extends OwnerMutations {
+  private val mass = new ClickHouseMassRetry(catalog, storage.indexingPolicy, CohortRetirement)
+  private val switch = new ClickHouseProfileSwitch(catalog)
+
   def mutate[A](owner: String)(work: OwnerUnit => A): A = storage.writing { raw =>
     storage.accountUnits.joining(raw) { (view, joined) =>
       joined.mutex(owner)
@@ -18,19 +21,34 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
   def receipt(owner: String, request: UUID): Result = storage.reading(view =>
     MutationRow.get(view, owner, request).map(_.result).getOrElse(throw OwnerMutations.noReceipt))
   def retryFailedPlan(owner: String): RetryFailedPlan = storage.reading(OwnerRetries.plan(_, owner, catalog, storage.indexingPolicy))
-  def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = throw new NotBuilt("OwnerMutations.massRetryPlan", "A5")
-  def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = throw new NotBuilt("OwnerMutations.reindexPlan", "A5")
-  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = throw new NotBuilt("OwnerMutations.profileSwitchPlan", "A5")
-  def reindexStatus(owner: String, request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = throw new NotBuilt("OwnerMutations.reindexStatus", "A5")
+  private def reading[A](judged: AccountReading => Unit)(read: ReadView => A): A = storage.reading { view =>
+    storage.accountUnits.joinReading(view) { joined => judged(joined); read(view) }
+  }
+  def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = reading(judged)(mass.plan(_, owner))
+  def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = reading(judged)(storage.rebuilds.plan(_, owner))
+  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = reading(judged)(switch.plan(_, owner))
+  def reindexStatus(owner: String, request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = reading(judged)(storage.rebuilds.status(_, owner, request))
 
   private final class Owning(view: AccountWrites, unit: AccountUnit, owner: String) extends OwnerUnit {
     export unit.*
+    private final class ReceiptExecution(val request: UUID) {
+      var bindingFailure = Option.empty[DomainError]
+    }
+    private var executingReceipt = Option.empty[ReceiptExecution]
     def receipted(request: UUID, digest: String, token: Option[UUID])(execute: => Result): Receipted = MutationRow.get(view, owner, request) match {
       case Some(prior) =>
         OwnerMutations.bound(prior.digest, digest)
         Receipted(prior.result, true, prior.token)
       case None =>
-        val response = execute
+        val outer = executingReceipt
+        val receipt = new ReceiptExecution(request)
+        executingReceipt = Some(receipt)
+        val response = try view.attempt {
+          val result = execute
+          // Even if an inner attempt handled the conflict, undo this receipt's whole callback before it can be kept.
+          receipt.bindingFailure.foreach(throw _)
+          result
+        } finally executingReceipt = outer
         view.required(view.put(MutationRow.row(owner, request, StoredMutation(digest, OwnerMutations.kept(response), token))))
         Receipted(response, false, token)
     }
@@ -59,9 +77,25 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
     def retryJob(job: UUID): Unit = OwnerRetries.one(view, owner, job, catalog, storage.indexingPolicy)
     def retryFailed(request: UUID, profile: String, selectionHash: String, confirm: Boolean): RetryFailedResult =
       OwnerRetries.bulk(view, owner, request, profile, selectionHash, confirm, catalog, storage.indexingPolicy)
-    def massRetry(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): MassRetryResult = throw new NotBuilt("OwnerUnit.massRetry", "A5")
-    def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = throw new NotBuilt("OwnerUnit.reindex", "A5")
-    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = throw new NotBuilt("OwnerUnit.profileSwitch", "A5")
+    // The fence is already buffered. The callback decides the receipt after the handler returns;
+    // the engine charges it (and any other work of the callback) in the final distinct rows.
+    private def fence = OwnerOperationChange.Put(AccountFenceRow.row)
+    def massRetry(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): MassRetryResult =
+      mass.applyWithCompanions(view, owner, request, targetProfile, selectionHash, confirm, Iterator.single(fence))
+    def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = {
+      val receipt = executingReceipt.filter(_.request == request)
+      val draft = try storage.rebuilds.prepare(view, owner, request, targetProfile, selectionHash, confirm) catch {
+        case failure: DomainError if receipt.nonEmpty && failure.code == "conflict" &&
+            CohortRows.request(view, owner, request).nonEmpty =>
+          // A cohort already under the id makes this a binding failure, not a stale plan.
+          receipt.foreach(r => r.bindingFailure = r.bindingFailure.orElse(Some(failure)))
+          throw failure
+      }
+      draft.write(view, List(fence))
+      draft.outcome
+    }
+    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit =
+      switch.applyWithCompanions(view, owner, request, Iterator.single(fence))
     def purge(source: UUID): Boolean = PurgedSources.mark(view, owner, source)
   }
 }

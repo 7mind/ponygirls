@@ -11,6 +11,7 @@ final class OwnerMutationsClickHouseTest extends OwnerMutationsContract(ClickHou
 final class IndexingReadPolicyClickHouseTest extends IndexingReadPolicyContract(ClickHouseAdapter)
 final class OwnerProfilesClickHouseTest extends OwnerProfileContract(ClickHouseAdapter)
 final class OwnerOperationBoundClickHouseTest extends OwnerOperationBoundContract(ClickHouseAdapter)
+final class RebuildRetirementClickHouseTest extends RebuildRetirementContract(ClickHouseAdapter)
 
 final class ClickHouseRunAuthorizationTest extends RunAuthorizationContract {
   def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = ClickHouseAdapter.withStore(Fixtures.config()) { store =>

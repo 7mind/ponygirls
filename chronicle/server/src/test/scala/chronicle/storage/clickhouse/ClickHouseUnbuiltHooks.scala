@@ -29,9 +29,6 @@ trait ClickHouseUnbuiltHooks { self: ClickHouseStore =>
   def form: SpaceForm = throw DomainError("test", "an embedding space on this store has no stored form")
   def textVectors: Set[(String, String)] = throw DomainError("test", "an embedding space on this store has no stored form")
 
-  // OwnerRebuild (slice A5).
-  def reindex: OwnerReindex = later("OwnerReindex", "A5")
-
   // BulkRetry (slice A5).
   def retryFailed(owner: String): Long = later("OwnerMutations", "A5")
 

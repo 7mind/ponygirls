@@ -245,7 +245,7 @@ the published-piece index, and folded substring matching in the Archive's Lexica
 
 The `config` refusals for the unfinished stores list the remaining work:
 
-- **ClickHouse:** accounts and owner mutations (including rebuild and profile switch); the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; serving wiring.
+- **ClickHouse:** the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence and cleanup of staged or obsolete rows; serving wiring.
 - **MongoDB:** the archive index and embedding progress; second-space rules; serving wiring.
 
 ClickHouse has a dark native `UploadStore` as described below; neither selection nor filesystem upload placement is enabled by it.
@@ -1956,8 +1956,7 @@ engine's slot-token invariant (see “What remains believed” in `shared/clickh
 below the floor is refused rather than answered with a partial read. The engine's restart behavior is not a
 power-loss durability guarantee for mutations.
 
-**ClickHouse bulk retry (A5 handoff).** This supersedes the bulk-retry deferral immediately below, not the deferrals
-of mass retry, rebuild or profile switch. The preview joins owned job-index rows to the owner's live heads before
+**ClickHouse bulk retry (A5 handoff).** The preview joins owned job-index rows to the owner's live heads before
 counting; it streams the selected IDs and fences in key order into the owner/profile/indexing-epoch hash. Counts
 for the other populations are not hashed. Apply repeats the selection inside the joined owner mutation, checks
 the canonical jobs in bounded groups, and reuses the established digest-bound receipt: the account fence, jobs
@@ -2016,10 +2015,56 @@ unbuilt, and the store remains unselectable. The older inventory below predates 
 `LVer` locates versions above zero: rows are removed only after generation retirement or during lineage purge,
 so a missing row for a live published generation above the root is corruption outside this guarantee.
 
-**What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
-jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
-`NotBuilt` (A5), and the one contract case that reaches them in a contract with a leg here, `ClaimRuleContract`'s,
-waits on `StorePart.UnchangedEpochCohort`. A publication's
+**ClickHouse owner rebuild, mass retry and same-space profile switch.** The adapter implements these operations;
+serving selection remains refused. Browser previews and cohort status judge credentials in their read snapshot. An apply
+judges credentials before it looks up the digest-bound receipt, reselects inside its writer if it executes, and
+commits the final job/cohort changes and receipt together. A rebuild or mass retry with a stale selection keeps the
+refusal, not its abandoned writes. Other failures, including a stale switch and an unknown commit outcome, are not
+stored as stale. To recover a landed apply after reply loss, present the same owner, request ID and payload.
+
+A rebuild queues fresh runs for every owned live head, increments the target epoch and fences obsolete claims. A
+mass retry only queues owned live failed heads at the target, keeps ordinary runs, and records a cohort just for
+renewed runs. A same-space switch ends obsolete unfinished work but creates no jobs and changes no publication.
+Rebuild and mass retry reserve retirement per source at acceptance; a refusal of any member refuses the whole
+operation. No stage is prepared by acceptance. A qualifying replacement root's committed ticket retires the earlier
+pins at once; a staged, failed or abandoned replacement does not. A later run can fulfil retirement without
+completing an older captured member. Purge removes admission immediately and folds members before erasing their
+witnesses, so the finite cohort totals survive cleanup and reopening.
+
+The three browser applies include the header, account fence and receipt. Retirement preparation is a separate block:
+
+| Operation | Row versions |
+|---|---|
+| Rebuild of *N* heads | `5 + 7N + K + 4E + P + [latest changes]`, for *K* new job keys, *E* ended non-replacements and *P* deleted partial rows. |
+| Mass retry of *N* jobs | `3 + 4N + 3U + [U > 0] + [latest changes]`, for *U* renewals. |
+| Switch ending *N* jobs | `4 + 4N + P`, for *P* deleted partial rows. |
+| Retirement prepare for one source | `3 + G + D`, for *G* earlier pins and *D* distinct member updates; the header, guard and ticket are fixed. A lone exact member without prior pins can be completed in the ordinary switch. |
+
+Direct calls omit any companion they do not write. The handlers check their drafts and the known account fence
+before buffering changes; the engine checks the final distinct rows, including the real receipt. The production
+limits are **1,048,448 versions**, **268,402,943 measured bytes**, and **536,870,848 bytes per escaped JSON line**
+(slot digits excluded). Measured bytes include 512 per version (including deletes and header), UTF-8 field bytes
+and 16 per array item. Bytes bind before versions even without field bytes, so there is no fixed safe job count.
+The draft's separate escaped-line ceiling allows for worst-case header metadata. Admission (30 s), snapshot-to-commit-start
+(60 s) and individual server/client statement deadlines (20/25 s) are not size limits.
+
+The native handler fixtures fitted a 257-head rebuild at 1,933 versions, 1,775,436 measured bytes and a 2,689-byte
+escaped-line ceiling; a 257-job switch with one partial at 1,033 versions (the three-job byte/JSON fixture fitted at
+17,920 and 3,196 bytes); a three-job mixed mass retry at 23 versions, 20,792 measured bytes and a 2,770-byte
+escaped-line ceiling. Through real Auth a one-source rebuild, renewing mass retry and same-space switch fitted at
+13 / 12 / 8 versions and 11,303 / 10,796 / 6,816 measured bytes, respectively. Their handler-and-fence escaped-line
+ceilings were 2,822 / 2,822 / 2,848 bytes (actual longest lines: 1,095 / 1,095 / 1,121). One fewer version or byte
+refused each final block without sending it; one fewer byte in the respective draft line ceiling refused before
+buffering the handler's rows. These are fixture edges, not guaranteed input counts. The 18-version contract engine
+keeps its account and bulk-retry sizes. The separate 32-version retirement fixture allows 28 pins and one member or 27
+pins and two members for one source, not one more pin. With Unicode keys, the 28-pin, one-member prepare fit at
+23,013 measured bytes and a 2,730-byte escaped-line ceiling. One byte less at either ceiling refused before staging.
+These are fixture edges, not production pin limits. For two members of different sources, acceptance used 20
+versions for rebuild and 19 for mass retry; the tagged replacement switch used 18 in both fixtures. The executing
+engine checks the prepare budget before changing staging; a later oversize switch leaves dormant work without
+retiring pins. Purge folds one member in five versions.
+
+**What is not built.** A publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
 (U7): the rule of a window's decision where a second embedding space of an annotation identity is registered, the
 start's retargeting under another space with its record, and the runs that a run continues (A3-4). A start under
@@ -2030,11 +2075,7 @@ slice, and a job without windows (an empty source) reads no decision and does no
 before this store can be selected. `SearchIndex.embeddingProgress` and the widths of a session's vectors are A4b-3's. In the
 reuse of accepted work the second
 precedence, of a checkpoint that the published lineage's root took by reference, is not built (PostgreSQL prefers
-it; this store keeps no row by which a reference is found from the checkpoint it names). Only a run that accepts
-work of its own while a candidate exists can show the difference, which here a rebuild's run alone does: it is a
-precondition of rebuilds on this store (A5), with a case on the leg. Also A5's: the retirement of the generations
-that an explicit rebuild's publication retires (the marker and the removal of their rows), and a rebuild's refusal
-of a parent. Activity's reads and the
+it; this store keeps no row by which a reference is found from the checkpoint it names). Activity's reads and the
 hints of the job list and of the collectors as statements on the server (A4c, before a configuration may select this
 store: above), and with them, also A4c's: what one read may keep in the heap (today every row it read until it
 answers: 175 MB of answers at 100,000 jobs with small envelopes, a revision's row bounded only at 11 MB; to be a
@@ -2238,13 +2279,13 @@ without any partial effect; the smaller inputs committed. These are fixture meas
 production ceilings. The runtime production block limits are 1,048,448 rows and 268,402,943 bytes.
 
 Remaining account-related registrations, by owner (line numbers in `chronicle/server/src/test/scala/chronicle/`,
-including every variant of a listed registration):
+including every variant of a listed registration). Bulk retry and the owner-operation legs above are registered;
+their cases with another prerequisite still wait:
 
 | Unit | Registrations still waiting |
 |---|---|
-| H2 — bulk retry | `ClaimOrderColumnsTest:162`, `ClaimOrderReplayTest:48,136,141`, `ProviderHoldTest:451`, `OwnerMutationsTest:301,360,408`, `OwnerOperationBoundTest:84`. |
-| H3 — rebuild/retirement | `ArchiveLifecycleTest:151,173`, `ClaimOrderColumnsTest:171`, `JobHoldsTest:228`, `OwnerMutationsTest:437,458,471,482,508`, `OwnerProfilesTest:18,34,61,75`, `OwnerOperationBoundTest:43,215`, `PublicationTest:346,394,431`, `SessionReadsTest:498,663`, `WindowReuseTest:108,149`, `RebuildRetirementTest:17` and `SearchMaintenanceTest:161`. Publication at 394 also needs a last phase; search maintenance also needs Archive. |
-| H4 — profile switch and mass retry | `ClaimRuleContract:179`, `OwnerMutationsTest:255,696,740,758,797,825,838,872,889,916,929,949`, `OwnerOperationBoundTest:62,109,266`, `RebuildRetirementTest:34,93,124`. The change at 872 is seven cases; 758, 889 and 929 still need `SecondSpace` (H7a/H7b). Cohort/status cases retain the H2/H3 guards they name. |
+| Rebuild and retirement | `PublicationTest:394` also needs a last phase; `SearchMaintenanceTest:161` needs Archive. |
+| Mass retry | `OwnerMutationsTest:758,889,929` still need `SecondSpace`. |
 | H5 — raw windows | `RawStoreTest:78,111,134,173,193,224,244,262,282,298,320,372,416,437`. The historical-pin case uses the prior fixture read, not the RawStore port. |
 | H6 — uploads | `OwnerMutationsTest:541`, the atomic compound write with an open upload. |
 | H10b — Archive | `IndexingReadPolicyTest:50`, `SearchIndexTest:901`, `SearchMaintenanceTest:114,161,189,216`. The first and third search maintenance registrations also need a last phase. |
