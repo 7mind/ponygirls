@@ -14,7 +14,6 @@ import ponygirls.clickhouse.{Row, UnitLimits}
 private[clickhouse] object ClickHouseTransferUploadsChecks {
   val MaxMarkers = 256
   val MaxRenderBytes = 4096
-  val MaxDependencyBytes = 256 * 1024
   val MaxPopulation = 80000L
   val MaxUploadPrefix = 512L
   val MaxMarkerPrefix = 1024L
@@ -124,12 +123,48 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     need(Origin.precedes(ends(b)) && ends(b).precedes(ends(e)) && b.messageBytes >= 0L && b.messageBytes <= e.messageBytes &&
       b.fragmentCount >= 0L && b.fragmentCount <= e.fragmentCount, at)
 
-  /** Charge the announcement before resolving any blocks. The measured upload render cap is below one wire block. */
+  /** Size canonical JSON without sorting objects, expanding numeric exponents or rendering the value. The
+    * iterator stack grows only while there is budget for another container. */
+  private def inlineSize(json: Json, at: Key): Unit = {
+    var room = MaxRenderBytes.toLong
+    def take(n: Long): Unit = { need(n <= room, at, Refusal.Limit); room -= n }
+    def quoted(s: String): Unit = {
+      // Even one UTF-8 byte per UTF-16 code unit would have to fit before counting escapes.
+      need(s.length.toLong + 2L <= room, at, Refusal.Limit)
+      take(Measure.json(s))
+    }
+    def number(n: io.circe.JsonNumber): Unit = {
+      val parsed = n.toBigDecimal.getOrElse(refuse(at, Refusal.InvalidRecord)).bigDecimal
+      if (parsed.signum == 0) take(1L)
+      else {
+        // Bound the significand work as well as the expansion of a small number with a large exponent.
+        need(parsed.unscaledValue().bitLength() <= MaxRenderBytes * 4, at, Refusal.Limit)
+        val plain = checked(at, Refusal.Limit)(parsed.stripTrailingZeros())
+        val digits = plain.precision().toLong
+        val scale = plain.scale().toLong
+        take((if (scale <= 0L) digits - scale else if (scale >= digits) scale + 2L else digits + 1L) + (if (plain.signum < 0) 1L else 0L))
+      }
+    }
+    var frames: List[Iterator[(Option[String], Json)]] = List(Iterator.single(None -> json))
+    while (frames.nonEmpty) {
+      val head = frames.head
+      if (!head.hasNext) frames = frames.tail
+      else {
+        val (name, value) = head.next()
+        name.foreach(quoted)
+        value.fold(take(4L), b => take(if (b) 4L else 5L), number, quoted,
+          array => { take(2L + math.max(0, array.size - 1)); frames = array.iterator.map(v => None -> v) :: frames },
+          fields => { take(2L + math.max(0, fields.size - 1) + fields.size.toLong); frames = fields.toIterable.iterator.map((k, v) => Some(k) -> v) :: frames })
+      }
+    }
+  }
+
+  /** Charge both fields before decoding either one or resolving any blocks. */
   def charge(record: Record.TerminalUpload): Unit = {
     val at = key(record)
     (record.declaration +: record.receipt.toVector).foreach {
       case Value.Blocked(_, ref) => need(ref.length <= MaxRenderBytes, at, Refusal.Limit)
-      case _: Value.SemanticJson => ()
+      case Value.SemanticJson(json) => inlineSize(json, at)
       case _ => refuse(at, Refusal.InvalidRecord)
     }
   }
@@ -137,6 +172,7 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
   /** Whole values have already been charged before they get here. A typed re-encode must account for every option
     * and member of the admitted semantic value, not just the fields the product happens to interpret. */
   def semantic[A](wire: Value, resolved: Json, at: Key)(decode: Json => Either[?, A], encode: A => Json): A = {
+    inlineSize(resolved, at)
     val a = checked(at, Refusal.InvalidRecord)(decode(resolved).fold(_ => refuse(at, Refusal.InvalidRecord), identity))
     val json = encode(a)
     need(resolved == json, at)
@@ -177,10 +213,17 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
       cut.epoch == record.epoch && cut.path == path && cut.digest == digest, at, Refusal.MissingLink)
 
   /** Only a bound committed revision (or the genuinely empty stream) can stand in for the retained SHA state.
-    * A historical append without its base keeps just the three measures that the declaration does not already hold. */
-  def inverses(record: Record.TerminalUpload, open: UploadOpen, baseCut: Option[Cut], committedCut: Option[Cut]): (Boolean, Boolean) = {
+    * Without a base cut, unchanged raw/message frontiers still give back their respective base measures. */
+  def inverses(record: Record.TerminalUpload, open: UploadOpen, baseCut: Option[Cut], committedCut: Option[Cut]): (Option[UploadBaseMeasures], Boolean) = {
     val at = key(record)
-    val derivesBase = open.base match {
+    val b = record.base
+    val e = record.end
+    val sameRaw = b.rawBytes == e.rawBytes
+    val sameMessages = b.messageCount == e.messageCount
+    need(record.parts != 0 || (sameRaw && sameMessages), at)
+    if (sameRaw) need(b.recordCount == e.recordCount, at)
+    if (sameMessages) need(b.messageBytes == e.messageBytes && b.fragmentCount == e.fragmentCount, at)
+    val knownBase = open.base match {
       case None => need(baseCut.isEmpty, at); true
       case Some(declared) => baseCut.exists { cut =>
         bound(cut, record, open.expectedRevision, open.rawPath, declared.digest, at)
@@ -194,13 +237,15 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
       need(cut.prefix == record.end, at, Refusal.InvalidBytes)
       true
     } else { need(committedCut.isEmpty, at); false }
-    derivesBase -> (derivesState || record.end.rawBytes == 0L)
+    val retained = Option.unless(knownBase || (sameRaw && sameMessages))(UploadBaseMeasures(
+      Option.unless(sameRaw)(b.recordCount), Option.unless(sameMessages)(b.messageBytes), Option.unless(sameMessages)(b.fragmentCount)))
+    retained -> (derivesState || record.end.rawBytes == 0L)
   }
 
   final case class ReceiptBinding(owner: String, sourceKey: String, request: UUID, digest: String, result: IngestReceipt)
   final case class Dependencies(base: Option[Cut], committed: Option[Cut], ingest: Option[ReceiptBinding])
   final case class Values(declaration: Json, receipt: Option[Json])
-  final case class Checked(declaration: UploadOpen, receipt: Option[IngestReceipt], expires: Long, ended: Long, derivesBase: Boolean, derivesState: Boolean)
+  final case class Checked(declaration: UploadOpen, receipt: Option[IngestReceipt], expires: Long, ended: Long, retainedBase: Option[UploadBaseMeasures], derivesState: Boolean)
 
   /** A direct receipt can coexist with an abandoned attempt. Only the exact committed attempt is evidence for
     * treating a kind-27 bare digest as an upload digest. The caller also checks native intent uniqueness. */
@@ -226,8 +271,8 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
       need(open.rawBytes == record.end.rawBytes && open.messageCount == record.end.messageCount && open.digest == Content.hex(raw.digest) &&
         open.messageChain == Content.hex(record.end.messageChain.bytes.toArray) && record.maxRecordIndex < record.end.recordCount && record.failure.isEmpty, at)
     }
-    val (derivesBase, derivesState) = inverses(record, open, related.base, related.committed)
-    Checked(open, accepted, expires, ended, derivesBase, derivesState)
+    val (retainedBase, derivesState) = inverses(record, open, related.base, related.committed)
+    Checked(open, accepted, expires, ended, retainedBase, derivesState)
   }
 
   def declaration(record: Record.TerminalUpload, resolved: Json): UploadOpen =

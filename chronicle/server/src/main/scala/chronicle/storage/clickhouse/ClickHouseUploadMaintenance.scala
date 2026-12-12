@@ -20,7 +20,8 @@ private[clickhouse] object ClickHouseUploadMaintenance {
       view.delete(Intent.name, intentKey(a))
       view.delete(Upload.name, Upload.key(a.id))
     } else {
-      parts.filter(_.segment.nonEmpty).foreach(p => view.put(partRow(p.released)))
+      parts.filter(p => p.segment.nonEmpty || (a.parts == 1 && p.ends.nonEmpty))
+        .foreach(p => view.put(partRow(p.released(keepEnds = a.parts > 1))))
       view.put(attemptRow(a.copy(frontier = a.frontier.copy(pending = Set.empty), cleaned = true)))
     }
     if (!a.cleaned) dropPurgeCursor(view, a)

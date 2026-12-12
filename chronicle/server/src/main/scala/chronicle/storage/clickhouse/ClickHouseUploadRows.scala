@@ -38,11 +38,11 @@ private[clickhouse] final case class StoredUpload(id: UUID, owner: String, key: 
 private[clickhouse] final case class UploadHistory(expires: Long, ended: Long, base: Option[UploadBaseMeasures], retained: Option[Bytes]) {
   override def toString: String = "UploadHistory(<redacted>)"
 }
-private[clickhouse] final case class UploadBaseMeasures(records: Int, messageBytes: Long, fragments: Long)
+private[clickhouse] final case class UploadBaseMeasures(records: Option[Int], messageBytes: Option[Long], fragments: Option[Long])
 
 /** A private part is the sole keeper of every stage it names. Releasing it leaves the marker but not its authority. */
 private[clickhouse] final case class StoredUploadPart(upload: UUID, ordinal: Int, digest: String, segment: Option[StoredSegment], lengths: Vector[Int], ends: Option[Ends]) {
-  def released: StoredUploadPart = copy(segment = None, lengths = Vector.empty)
+  def released(keepEnds: Boolean): StoredUploadPart = copy(segment = None, lengths = Vector.empty, ends = ends.filter(_ => keepEnds))
 }
 
 private[clickhouse] object ClickHouseUploadRows {
@@ -79,8 +79,8 @@ private[clickhouse] object ClickHouseUploadRows {
       "lease" -> Json.fromLong(a.history.fold(a.lease)(_.expires)), "terminal" -> a.history.map(_.ended).orElse(a.terminal).fold(Json.Null)(Json.fromLong),
       "failure" -> maybe(a.failure), "receipt" -> a.receipt.fold(Json.Null)(Wire.encode(IngestReceipt.codecJson, _)))
     val json = a.history.fold(body) { history =>
-      val base = history.base.fold(Json.Null)(b => Json.obj("records" -> Json.fromInt(b.records),
-        "messageBytes" -> Json.fromLong(b.messageBytes), "fragments" -> Json.fromLong(b.fragments)))
+      val base = history.base.fold(Json.Null)(b => Json.obj("records" -> b.records.fold(Json.Null)(Json.fromInt),
+        "messageBytes" -> b.messageBytes.fold(Json.Null)(Json.fromLong), "fragments" -> b.fragments.fold(Json.Null)(Json.fromLong)))
       body.deepMerge(Json.obj("history" -> Json.obj("base" -> base, "retained" -> maybe(history.retained.map(bytes => Content.hex(bytes.toArray))))))
     }
     Row(Upload.name, Upload.key(a.id), json.noSpaces,
@@ -108,7 +108,8 @@ private[clickhouse] object ClickHouseUploadRows {
       val h = member.asObject.getOrElse(broken(Upload))
       val base = Option.unless(h.json(Upload, "base").isNull) {
         val b = h.json(Upload, "base").asObject.getOrElse(broken(Upload))
-        UploadBaseMeasures(b.number(Upload, "records"), b.whole(Upload, "messageBytes"), b.whole(Upload, "fragments"))
+        val records = b.maybeWhole(Upload, "records").map(n => if (n.isValidInt) n.toInt else broken(Upload))
+        UploadBaseMeasures(records, b.maybeWhole(Upload, "messageBytes"), b.maybeWhole(Upload, "fragments"))
       }
       val retained = h.maybeText(Upload, "retained").map { text =>
         val bytes = try HexFormat.of().parseHex(text).toVector catch { case _: IllegalArgumentException => broken(Upload) }
@@ -139,8 +140,8 @@ private[clickhouse] object ClickHouseUploadRows {
         frontier.recordEnd < 0 || frontier.messageBytes < 0L || frontier.fragments < 0L || frontier.maxRecordIndex < -1 ||
         !ClickHouseTransferUploadsChecks.digest(frontier.chain) || receipt.exists(r => r.requestId != declaration.requestId || r.sessionId != value.source ||
           r.revision.toLong != declaration.expectedRevision.toLong + 1L) ||
-        h.base.exists(b => declaration.base.isEmpty || b.records < 0 || b.records > frontier.recordEnd ||
-          b.messageBytes < 0L || b.messageBytes > frontier.messageBytes || b.fragments < 0L || b.fragments > frontier.fragments) ||
+        h.base.exists(b => declaration.base.isEmpty || b.records.exists(n => n < 0 || n > frontier.recordEnd) ||
+          b.messageBytes.exists(n => n < 0L || n > frontier.messageBytes) || b.fragments.exists(n => n < 0L || n > frontier.fragments)) ||
         a.json(Upload, "declaration") != Wire.encode(UploadOpen.codecJson, declaration) ||
         a.json(Upload, "receipt") != receipt.fold(Json.Null)(Wire.encode(IngestReceipt.codecJson, _))) broken(Upload)
     }
@@ -160,7 +161,9 @@ private[clickhouse] object ClickHouseUploadRows {
     val tables = List(SnapshotTable("attempt_row", Upload.name, key))
     val fields = List("wanted" -> Parameter.Text(key))
     val where = "FROM attempt_row WHERE key = {wanted:String}"
-    val (size, columns) = view.select(SnapshotQuery(s"SELECT length(body) AS bytes, s1, s2, n1, n2, t1 $where", tables, fields)) { row =>
+    val (size, columns) = view.select(SnapshotQuery(s"SELECT length(body) AS bytes, s1, s2, n1, n2, t1, " +
+      s"if(JSONHas(body, 'history'), length(a1) + length(a2), 0) AS history_bindings $where", tables, fields)) { row =>
+      if (row.whole("history_bindings") != 0L) broken(Upload)
       val length = row.whole("bytes")
       if (length <= 0L || !length.isValidInt) broken(Upload)
       length.toInt -> Columns.empty.copy(s1 = row.text("s1"), s2 = row.text("s2"), n1 = row.whole("n1"), n2 = row.whole("n2"), t1 = row.whole("t1"))
@@ -236,8 +239,7 @@ private[clickhouse] object ClickHouseUploadRows {
     val c = check.terminal(record, values, related)
     val b = record.base
     val e = record.end
-    val history = UploadHistory(c.expires, c.ended, Option.unless(c.derivesBase)(UploadBaseMeasures(b.recordCount, b.messageBytes, b.fragmentCount)),
-      Option.unless(c.derivesState)(e.rawState))
+    val history = UploadHistory(c.expires, c.ended, c.retainedBase, Option.unless(c.derivesState)(e.rawState))
     val frontier = UploadFrontier(record.parts, Math.subtractExact(e.messageCount, b.messageCount), Math.subtractExact(e.rawBytes, b.rawBytes),
       e.messageCount, e.rawBytes, e.recordCount, e.messageBytes, e.fragmentCount, 0, 0L, None, Content.hex(e.messageChain.bytes.toArray),
       record.maxRecordIndex, None, e.messageTime.map(_.toString), Set.empty)

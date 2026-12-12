@@ -56,13 +56,15 @@ private[clickhouse] object ClickHouseUploadCommit {
     }
     Check((segmentNumber, offset, messages, records, indexes) == (f.segments, f.rawEnd, f.messageEnd, f.recordEnd, f.indexRows),
       "internal", "the upload's part names do not reproduce its frontiers")
-    val minimumRows = 1L + 2L * rawPlans.size + indexes
+    val singleEmpty = parts.filter(p => a.parts == 1 && p.segment.isEmpty && p.ends.nonEmpty)
+    val minimumRows = 1L + 2L * rawPlans.size + indexes + singleEmpty.size
     if (minimumRows > view.unitLimits.rows) RawFiles.oversized("upload-promotion", s"the upload's parts and offsets alone need $minimumRows versions with the header")
     rawPlans.foreach { (part, segment, raw) =>
       raw.foreach(file => RawFiles.Native.name(RawFiles.Naming(view, segment, file), ExtentOwner(file.plan.token.owner, file.file), file.offset, file.plan))
       view.put(SegRow.row(segment))
-      view.put(partRow(part.released))
+      view.put(partRow(part.released(keepEnds = a.parts > 1)))
     }
+    singleEmpty.foreach(p => view.put(partRow(p.released(keepEnds = false))))
     val receipt = Ingest.uploaded(view, limits, a.owner, a.key, envelope, receiptDigest(Uploads.declarationDigest(a.declaration)), source, target, indexing, revision,
       () => Content.insert(view.staging, ChronicleTables.Fragments, a.owner, a.source,
         Content.metadataFragments(envelope).iterator.zipWithIndex.map((value, ordinal) => Content.fragmentRow(ordinal.toLong, value))).fold("")(view.record))

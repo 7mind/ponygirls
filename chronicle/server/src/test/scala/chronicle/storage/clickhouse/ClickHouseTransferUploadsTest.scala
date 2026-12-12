@@ -1,14 +1,14 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.unsafe.implicits.global
-import chronicle.{EpochWriter, MessageChain, PostgresLifecycle, ResumableSha256, UploadFixtures, UploadPolicy, Uploads, Wire}
+import chronicle.{EpochWriter, MessageChain, PostgresLifecycle, ResumableSha256, StorageFailure, StorageFailureClass, UploadFixtures, UploadPolicy, Uploads, Wire}
 import chronicle.api.{IngestReceipt, Message, UploadOpen, UploadPhase, UploadState}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, Part as Component, Prefix as LogicalPrefix, *}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
-import ponygirls.clickhouse.{Columns, Engines, Parameter, Row, RuntimeInventory, SnapshotQuery, SnapshotTable, WireAnswer, WireRequest, Wire as NativeWire, WriteView}
+import ponygirls.clickhouse.{AnswerTooLarge, Columns, Engines, Parameter, Row, RuntimeInventory, SnapshotQuery, SnapshotTable, UnitLimits, WireAnswer, WireRequest, Wire as NativeWire, WriteView}
 
 final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouseContentFixtures {
   override val munitTimeout = ClickHouseAdapter.LegBound
@@ -67,6 +67,18 @@ final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouse
     assertEquals((error.code, error.kind, error.range), (reason, Some(at.kind), Some(rangeOf(at))))
   }
   private val noLinks = check.Dependencies(None, None, None)
+  private def narrow(fixture: ClickHouseFixture): ClickHouseStorage = {
+    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 24 * 1024))
+    val storage = fixture.storage(engine, config, limits)
+    storage.start(declared(), _ => ())
+    storage
+  }
+  private def canonical(storage: ClickHouseStorage, fixture: ClickHouseFixture, record: Record.TerminalUpload): Unit = {
+    val at = fixed(storage, fixture)
+    val got = storage.reading(ClickHouseTransferUploads.page(_, at, Logical.TerminalUpload, None, Bounds.Production))
+    val exact = got.records.map(encode) == Vector(encode(record))
+    assert(exact && got.next.isEmpty, "terminal proof differs from the accepted inputs and product receipt")
+  }
 
   private def coordinates(c: Data): (Int, Long, Int) =
     (c.messages.size, c.raw.getBytes(UTF_8).length.toLong, c.lines.size)
@@ -192,7 +204,8 @@ final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouse
     val storage = started(fixture)
     val uploads = storage.uploadStore(UploadPolicy.production)
     val src = identity()
-    val base = storage.ingest(owner, request(src, 0, question))
+    val initial = request(src, 0, question)
+    val base = storage.ingest(owner, initial.copy(metadata = initial.metadata.copy(title = "w" * 8192)))
     val open = declaration(src, 1, question ++ answer, Some(question))
     val id = uploads.open(owner, open).uploadId
     send(uploads, owner, id, uploadPart(0, answer))
@@ -210,6 +223,28 @@ final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouse
     assertEquals(attempt.frontier.chain, Content.hex(MessageChain.extend(MessageChain.initial, (question ++ answer).messages)))
     assert(result.rawState.exists(state => Content.unhex(state).sameElements(ResumableSha256().update((question ++ answer).raw.getBytes(UTF_8)).state)),
       "the exact committed SHA state is on the bound revision")
+    val observed = uploads.status(owner, id)
+    val (spec, values) = specimen(attempt, observed, open, question, answer, Instant.ofEpochMilli(attempt.terminal.get))
+    val record = spec.copy(expiresAt = Instant.ofEpochMilli(attempt.lease))
+    val reading = narrow(fixture)
+    intercept[AnswerTooLarge] {
+      reading.reading(_.getAll(Vector(Rev.name -> Rev.key(base.sessionId, base.revision)), Nil))
+    }
+    canonical(reading, fixture, record)
+    def cut(r: IngestReceipt, data: Data): check.Cut =
+      check.Cut(owner, Uploads.sourceKey(src), RevisionId(r.sessionId, r.revision), attempt.epoch, open.rawPath, data.base.digest, proof(data))
+    val linked = check.Dependencies(Some(cut(base, question)), Some(cut(receipt, question ++ answer)),
+      Some(check.ReceiptBinding(owner, Uploads.sourceKey(src), open.requestId, Uploads.declarationDigest(open), receipt)))
+    val sole = specimenPart(id, 0, answer, question ++ answer)
+    assert(storage.reading(view => partsOf(view, required(view, id)).forall(_.ends.isEmpty)), "one released marker needs no cut of its own")
+    storage.writing(view => admit(view, record, values, linked, Vector(sole)))
+    val reopened = narrow(fixture)
+    assert(reopened.reading(required(_, id)).history.exists(h => h.base.isEmpty && h.retained.isEmpty), "bound cuts, not copies on the attempt, supply the proof")
+    canonical(reopened, fixture, record)
+    val replay = reopened.uploadStore(UploadPolicy.production)
+    assertEquals(replay.status(owner, id), observed)
+    assertEquals(replay.open(owner, open), observed)
+    assertEquals(replay.commit(owner, id), receipt)
     assert(storage.mutations.mutate(owner)(_.purge(receipt.sessionId)))
     storage.maintenance.deletePurged.unsafeRunSync()
     assert(storage.reading(_.get(Rev.name, Rev.key(receipt.sessionId, receipt.revision))).isEmpty)
@@ -320,10 +355,6 @@ final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouse
       val cutoff = Instant.ofEpochMilli(stamp)
       val (r, values) = specimen(a, state, d, empty, empty, cutoff.minusNanos(1000L))
       val dense = r.copy(parts = markers.size)
-      val (chargedRows, chargedBytes) = check.forgetCost(dense, markers, view.unitLimits)
-      check.forgetCost(dense, markers, view.unitLimits.copy(rows = chargedRows.toInt, bytes = chargedBytes))
-      refused(Refusal.Limit, key(dense))(check.forgetCost(dense, markers, view.unitLimits.copy(rows = chargedRows.toInt - 1)))
-      refused(Refusal.Limit, key(dense))(check.forgetCost(dense, markers, view.unitLimits.copy(bytes = chargedBytes - 1L)))
       val over = markers :+ specimenPart(old, markers.size, empty, empty)
       refused(Refusal.Limit, key(markers.head))(check.markers(dense.copy(parts = over.size), over))
       admit(view, dense, values, noLinks, markers)
@@ -334,11 +365,8 @@ final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouse
         failure = Some("content-mismatch"), terminalAt = cutoff.plusNanos(1000L))
       admit(view, eq, values, noLinks, Vector.empty)
       admit(view, later, values, noLinks, Vector.empty)
-      val t = System.nanoTime()
       assert(ClickHouseUploadMaintenance.step(view))
-      val seconds = (System.nanoTime() - t).toDouble / 1e9
       assert(!ClickHouseUploadMaintenance.step(view))
-      println(f"dense upload forget: $chargedRows%d versions, $chargedBytes%d bytes, ${markers.size / seconds}%.0f markers/s")
     }
     assertEquals(code(uploads.status(owner, old))._1, "not-found")
     assertEquals(uploads.status(owner, competing).phase, UploadPhase.Open)
@@ -409,5 +437,146 @@ final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouse
     val at = fixed(storage, fixture)
     assert(storage.reading(ClickHouseTransferUploads.page(_, at, Logical.TerminalUpload, None, Bounds.Production)).records.isEmpty)
     refused(Refusal.MissingLink, key(p))(storage.reading(ClickHouseTransferUploads.checkProducts(_, at, None, Bounds.Production)))
+  }}
+
+  test("a wide protected row cannot hide stage bindings behind sliced point reads") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val uploads = storage.uploadStore(UploadPolicy.production)
+    val d = declaration(identity(), 0, question, None)
+    val id = uploads.open(owner, d).uploadId
+    send(uploads, owner, id, uploadPart(0, question))
+    val observed = uploads.abort(owner, id)
+    storage.maintenance.sweepUploads.unsafeRunSync()
+    val (record, values) = specimen(storage.reading(required(_, id)), observed, d, empty, question, time)
+    val rows = terminalRows(record, values, noLinks)
+    val marker = terminalPartRow(record, specimenPart(id, 0, question, question))
+    val wide = rows.head.copy(columns = rows.head.columns.copy(a1 = Vector("x" * 8192)))
+    storage.writing { view => view.put(wide); rows.tail.foreach(view.put); view.put(marker) }
+    val reopened = narrow(fixture)
+    intercept[AnswerTooLarge](reopened.reading(_.getAll(Vector(Upload.name -> Upload.key(id)), Nil)))
+    val failure = intercept[StorageFailure](reopened.uploadStore(UploadPolicy.production).status(owner, id))
+    assertEquals(failure.state, Some("stored-row"))
+    val at = fixed(reopened, fixture)
+    refused(Refusal.InvalidRecord, key(record)) {
+      reopened.reading(ClickHouseTransferUploads.page(_, at, Logical.TerminalUpload, None, Bounds.Production))
+    }
+  }}
+
+  test("both inline fields are charged before decoding or reprinting") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val uploads = storage.uploadStore(UploadPolicy.production)
+    val small = declaration(identity(), 0, empty, None)
+    val d = small.copy(metadata = small.metadata.copy(title = "w" * 8192))
+    val id = uploads.open(owner, d).uploadId
+    val observed = uploads.abort(owner, id)
+    val (record, values) = specimen(storage.reading(required(_, id)), observed, d, empty, empty, time)
+    refused(Refusal.Limit, key(record))(check.charge(record))
+    refused(Refusal.Limit, key(record))(terminalRows(record, values, noLinks))
+    val smallJson = Wire.encode(UploadOpen.codecJson, small)
+    val wideReceipt = io.circe.Json.obj("extra" -> io.circe.Json.fromString("w" * 8192))
+    val excess: Record.TerminalUpload = record.copy(declaration = Value.SemanticJson(smallJson), receipt = Some(Value.SemanticJson(wideReceipt)))
+    refused(Refusal.Limit, key(excess))(check.charge(excess))
+    val invalidAfterCharge = io.circe.parser.parse("""{"unknown":1e1000000}""").toOption.get
+    val expanded: Record.TerminalUpload = record.copy(declaration = Value.SemanticJson(invalidAfterCharge))
+    refused(Refusal.Limit, key(expanded))(check.charge(expanded))
+  }}
+
+  test("even deleted private bindings consume the physical budget for the empty-family audit") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val keys = Vector.fill(8)(UploadBy.key(owner, UUID.randomUUID()))
+    storage.writing(view => keys.foreach(k => view.put(Row(UploadBy.name, k, "", Columns.empty))))
+    storage.writing(view => keys.foreach(k => view.delete(UploadBy.name, k)))
+    val at = fixed(storage, fixture)
+    assertEquals(storage.reading(ClickHouseTransferUploads.checkProducts(_, at, None, Bounds.Production)), None)
+    val error = intercept[TransferFailure](storage.reading(ClickHouseTransferUploads.checkPrivateBindings(_, 1)))
+    assertEquals((error.code, error.kind), (Refusal.Limit, Some(Logical.TerminalUpload)))
+  }}
+
+  test("a terminal append without accepted work derives every base measure after purge") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val uploads = storage.uploadStore(UploadPolicy.production)
+    val src = identity()
+    val base = storage.ingest(owner, request(src, 0, question))
+    val open = declaration(src, 1, question ++ answer, Some(question))
+    val id = uploads.open(owner, open).uploadId
+    val observed = uploads.abort(owner, id)
+    assert(storage.mutations.mutate(owner)(_.purge(base.sessionId)))
+    storage.maintenance.deletePurged.unsafeRunSync()
+    val (record, values) = specimen(storage.reading(required(_, id)), observed, open, question, empty, time)
+    val brokenBase: Record.TerminalUpload = record.copy(base = record.base.copy(recordCount = record.base.recordCount - 1))
+    refused(Refusal.InvalidRecord, key(record))(terminalRows(brokenBase, values, noLinks))
+    storage.writing(view => admit(view, record, values, noLinks, Vector.empty))
+    assert(storage.reading(required(_, id)).history.exists(_.base.isEmpty), "the unchanged frontier is already the base")
+    val reopened = started(fixture)
+    canonical(reopened, fixture, record)
+    assertEquals(reopened.uploadStore(UploadPolicy.production).status(owner, id), observed)
+  }}
+
+  test("single empty markers discard their redundant cut at commit and at cleanup") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val uploads = storage.uploadStore(UploadPolicy.production)
+    val d = declaration(identity(), 0, empty, None)
+    val done = uploads.open(owner, d).uploadId
+    send(uploads, owner, done, uploadPart(0, empty))
+    uploads.commit(owner, done)
+    val stopped = uploads.open(owner, declaration(identity(), 0, empty, None)).uploadId
+    send(uploads, owner, stopped, uploadPart(0, empty))
+    uploads.abort(owner, stopped)
+    storage.maintenance.sweepUploads.unsafeRunSync()
+    for (id <- Vector(done, stopped)) {
+      val state = uploads.status(owner, id)
+      assertEquals(state.lastPartSha256, Some(uploadPart(0, empty).sha256))
+      assert(storage.reading(view => partsOf(view, required(view, id)).forall(_.ends.isEmpty)), "one empty terminal marker needs no cut of its own")
+    }
+  }}
+
+  test("the isolated product forget charges exactly the observed dense deletion block") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val uploads = storage.uploadStore(UploadPolicy.production)
+    val d = declaration(identity(), 0, empty, None)
+    val id = uploads.open(owner, d).uploadId
+    val observed = uploads.abort(owner, id)
+    storage.maintenance.sweepUploads.unsafeRunSync()
+    val (plain, values) = storage.reading { view =>
+      val older = Instant.ofEpochMilli(view.stamp - Uploads.retention.toMillis).minusSeconds(1L)
+      specimen(required(view, id), observed, d, empty, empty, older)
+    }
+    val markers = Vector.tabulate(256)(i => specimenPart(id, i, empty, empty))
+    val record: Record.TerminalUpload = plain.copy(parts = markers.size)
+    def install(): Unit = storage.writing(view => admit(view, record, values, noLinks, markers))
+    install()
+    val begin = System.nanoTime()
+    assert(storage.writing(ClickHouseUploadMaintenance.step))
+    val elapsed = (System.nanoTime() - begin).toDouble / 1e9
+    assertEquals(code(uploads.status(owner, id))._1, "not-found")
+
+    val at = new RuntimeInventory(fixture.db.direct, fixture.db.name, Engines.Units).current().get.sequence
+    // Observe the actual native versions, not an expected deletion list supplied by the estimator.
+    val block = fixture.db.rows(s"SELECT count() AS versions, countIf(deleted = 1) AS deletes, " +
+      s"sum(${Measure.HeaderBytes} + if(kind = 'commit', 0, length(kind) + length(key))) AS charged FROM control WHERE seq = $at").head
+    val rows = block.whole("versions")
+    val bytes = block.whole("charged")
+    assertEquals(block.whole("deletes"), rows - 1L)
+    assertEquals(check.forgetCost(record, markers, Engines.Units), (rows, bytes))
+    println(f"isolated upload forget: $rows%d versions, $bytes%d charged bytes, ${markers.size / elapsed}%.0f markers/s")
+
+    def handle(limits: UnitLimits): ClickHouseStorage = {
+      val handle = started(fixture, fixture.engine(limits))
+      handle.writing(view => view.put(view.get(Layout.name, LayoutKey).get))
+      handle
+    }
+    val exact = Engines.Units.copy(rows = rows.toInt, bytes = bytes)
+    install()
+    for (limits <- Vector(exact.copy(rows = rows.toInt - 1), exact.copy(bytes = bytes - 1L))) {
+      refused(Refusal.Limit, key(record))(check.forgetCost(record, markers, limits))
+      val tight = handle(limits)
+      val previous = tight.reading(_.head)
+      val error = intercept[Throwable](tight.writing(ClickHouseUploadMaintenance.step))
+      assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.UnitTooLarge))
+      assertEquals(tight.reading(_.head), previous)
+      assertEquals(tight.reading(view => partsOf(view, required(view, id)).size), markers.size)
+    }
+    assert(handle(exact).writing(ClickHouseUploadMaintenance.step))
+    assertEquals(code(uploads.status(owner, id))._1, "not-found")
   }}
 }

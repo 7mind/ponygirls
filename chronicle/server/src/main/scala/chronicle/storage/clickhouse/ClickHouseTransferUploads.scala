@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{ResumableSha256, Uploads, Wire}
+import chronicle.{ResumableSha256, StorageFailure, Uploads, Wire}
 import chronicle.api.{IngestReceipt, UploadOpen, UploadPhase}
 import chronicle.storage.transfer.{ExportWitness, Manifest as M, Refusal, TransferFailure}
 import chronicle.storage.transfer.ImportClosure.BlockObligation
@@ -8,7 +8,7 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, Part as Component, 
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
-import java.util.UUID
+import java.util.{HexFormat, UUID}
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseFailure, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable}
 
 /** The upload family at the caller's checked native head. This reader never opens its own snapshot or uses transfer
@@ -88,7 +88,8 @@ private[clickhouse] object ClickHouseTransferUploads {
       check.need(bytes >= 0L && bytes <= limit, at, Refusal.Limit)
       try view.getAll(Vector(table.name -> wanted), Nil).rows.head
       catch {
-        case _: AnswerTooLarge if table == Upload => Some(sliced(view, wanted))
+        case _: AnswerTooLarge if table == Upload =>
+          try Some(sliced(view, wanted)) catch { case f: StorageFailure if f.state.contains("stored-row") => check.refuse(at, Refusal.InvalidRecord) }
         case _: AnswerTooLarge => check.refuse(at, Refusal.Limit)
       }
     }
@@ -98,17 +99,48 @@ private[clickhouse] object ClickHouseTransferUploads {
     check.checked(at, Refusal.InvalidRecord)(attempt(loaded, view.stamp))
   }
 
+  // A cut's only wide member is its one file path, already bounded by the matching declaration. The remainder
+  // is fixed identifiers, counters, digests and timestamp, independent of the revision envelope or its answer size.
+  private val MaxCutBytes = check.MaxRenderBytes + 1024
+  private val CutFrameBytes = 512L
+  private val CutFields = Vector("epoch", "messages", "records", "messageBytes", "fragments", "files", "chain", "rawState", "messageTime")
+  private val CutProjection = CutFields.map(n => s"ifNull(nullIf(JSONExtractRaw(body, '$n'), ''), 'null')")
+    .mkString("concat('[', arrayStringConcat([", ", ", "], ','), ']')")
   private def cut(view: ReadView, a: StoredUpload, rev: Int, key: Key): Option[check.Cut] = if (rev <= 0) None else {
-    row(view, Rev, Rev.key(a.source, rev), key, check.MaxDependencyBytes).map { raw =>
-      val r = check.checked(key, Refusal.InvalidRecord)(RevRow.value(raw))
-      val (placement, state) = RevRow.rawEncoding(r.rawState)
-      check.need(placement.isEmpty && r.files.size == 1 && state.nonEmpty, key, Refusal.InvalidRecord)
-      val file = r.files.head
-      val proof = check.checked(key, Refusal.InvalidBytes) {
-        M.Prefix(r.messages, r.records, file.bytes, r.messageBytes, r.fragments, Content.unhex(state.get).toVector,
-          Digest(Content.unhex(r.chain).toVector), r.messageTime.map(Instant.parse))
+    val wanted = Rev.key(a.source, rev)
+    val tables = List(SnapshotTable("upload_cut", Rev.name, wanted))
+    val parameters = List("wanted" -> Parameter.Text(wanted))
+    val from = "FROM upload_cut WHERE key = {wanted:String}"
+    val meta = view.select(SnapshotQuery(s"SELECT length($CutProjection) AS bytes, JSONHas(body, 'rawRoot') AS placed $from", tables, parameters)) {
+      r => r.whole("bytes") -> r.whole("placed")
+    }.headOption
+    meta.map { (size, placed) =>
+      check.need(placed == 0L && size > 0L, key)
+      check.need(size <= MaxCutBytes, key, Refusal.Limit)
+      val width = math.min(size, (view.maxAnswerBytes - CutFrameBytes) / 2L).toInt
+      check.need(width > 0, key, Refusal.Limit)
+      val bytes = new Array[Byte](size.toInt)
+      var offset = 0
+      while (offset < bytes.length) {
+        val length = math.min(width, bytes.length - offset)
+        val windows = view.select(SnapshotQuery(s"SELECT hex(substring($CutProjection, {start:UInt64}, {length:UInt64})) AS slice $from", tables,
+          parameters ++ List("start" -> Parameter.Whole(offset.toLong + 1L), "length" -> Parameter.Whole(length.toLong))))(_.text("slice"))
+        val window = check.checked(key, Refusal.InvalidRecord)(HexFormat.of().parseHex(windows.head))
+        check.need(window.length == length, key)
+        System.arraycopy(window, 0, bytes, offset, length)
+        offset += length
       }
-      check.Cut(a.owner, a.key, RevisionId(r.source, r.revision), r.epoch, file.path, file.sha256, proof)
+      val fields = io.circe.parser.parse(new String(bytes, UTF_8)).toOption.flatMap(_.asArray).filter(_.size == CutFields.size)
+        .getOrElse(check.refuse(key, Refusal.InvalidRecord))
+      val cut = io.circe.JsonObject.fromIterable(CutFields.zip(fields))
+      import Stored.*
+      check.checked(key, Refusal.InvalidRecord) {
+        val file = cut.json(Rev, "files").asArray.filter(_.size == 1).flatMap(_.head.asObject).getOrElse(broken(Rev))
+        val length = file.whole(Rev, "bytes")
+        val proof = M.Prefix(cut.number(Rev, "messages"), cut.number(Rev, "records"), length, cut.whole(Rev, "messageBytes"), cut.whole(Rev, "fragments"),
+          Content.unhex(cut.text(Rev, "rawState")).toVector, Digest(Content.unhex(cut.text(Rev, "chain")).toVector), cut.maybeText(Rev, "messageTime").map(Instant.parse))
+        check.Cut(a.owner, a.key, RevisionId(a.source, rev), cut.id(Rev, "epoch"), file.text(Rev, "path"), file.text(Rev, "sha256"), proof)
+      }
     }
   }
   private def mapped(view: ReadView, a: StoredUpload): Boolean =
@@ -136,16 +168,21 @@ private[clickhouse] object ClickHouseTransferUploads {
     val baseMessages = check.checked(at, Refusal.InvalidRecord)(Math.subtractExact(f.messageEnd, f.messages))
     val baseRaw = check.checked(at, Refusal.InvalidRecord)(Math.subtractExact(f.rawEnd, f.rawBytes))
     val retainedBase = a.history.flatMap(_.base)
-    for (c <- related; b <- retainedBase) {
-      val p = c.prefix
-      check.need(b.records == p.recordCount && b.messageBytes == p.messageBytes && b.fragments == p.fragmentCount, at)
+    def measure[A](inverse: Option[A], retained: Option[A]): A = {
+      for (known <- inverse; stored <- retained) check.need(known == stored, at)
+      inverse.orElse(retained).getOrElse(check.refuse(at, Refusal.InvalidRecord))
     }
     val base = if (a.declaration.base.isEmpty) {
       check.need(baseMessages == 0 && baseRaw == 0L, at)
       check.Zero
-    } else related.map(_.measures).orElse(retainedBase.map { b =>
-      UploadBase(baseMessages, baseRaw, b.records, b.messageBytes, b.fragments)
-    }).getOrElse(check.refuse(at, Refusal.InvalidRecord))
+    } else {
+      val bound = related.map(_.measures)
+      check.need(bound.forall(b => b.messageCount == baseMessages && b.rawBytes == baseRaw), at)
+      UploadBase(baseMessages, baseRaw,
+        measure(bound.map(_.recordCount).orElse(Option.when(f.rawBytes == 0L)(f.recordEnd)), retainedBase.flatMap(_.records)),
+        measure(bound.map(_.messageBytes).orElse(Option.when(f.messages == 0)(f.messageBytes)), retainedBase.flatMap(_.messageBytes)),
+        measure(bound.map(_.fragmentCount).orElse(Option.when(f.messages == 0)(f.fragments)), retainedBase.flatMap(_.fragments)))
+    }
     check.need(base.messageCount == baseMessages && base.rawBytes == baseRaw, at)
     val retainedSha = a.history.flatMap(_.retained)
     for (c <- revision; bytes <- retainedSha) check.need(c.prefix.rawState == bytes, at, Refusal.InvalidBytes)
@@ -240,13 +277,23 @@ private[clickhouse] object ClickHouseTransferUploads {
     index -> Some(key)
   }
 
+  private[clickhouse] def checkPrivateBindings(view: ReadView, maxVersions: Int): Unit = {
+    require(maxVersions > 0)
+    val live = Vector(UploadBy, UploadSrc, UploadPurge).exists { kind =>
+      physicalLimit(Logical.TerminalUpload, 0) {
+        view.select(SnapshotQuery(s"SELECT 1 AS present FROM private_uploads LIMIT 1 SETTINGS max_rows_to_read = $maxVersions",
+          List(SnapshotTable("private_uploads", kind.name, "")), Nil))(_.whole("present")).nonEmpty
+      }
+    }
+    if (live) throw TransferFailure(Refusal.LiveWork, Some(Logical.TerminalUpload))
+  }
+
   /** A reverse sweep is necessary even at an empty kind's EOF: a rogue marker or intent has no parent page. */
   def checkProducts(view: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
     fixed(view, at)
     val (index, previous) = resume(at, after)
     if (after.isEmpty) {
-      if (view.hasAnyKind(Set(UploadBy.name, UploadSrc.name, UploadPurge.name)))
-        throw TransferFailure(Refusal.LiveWork, Some(Logical.TerminalUpload))
+      checkPrivateBindings(view, MaxLocatorVersions)
       val uploads = census(view, Upload, Logical.TerminalUpload, "")
       val intents = census(view, Intent, Logical.TerminalUpload, "")
       census(view, Markers, Logical.UploadPart, "/[0-9]{10}")
