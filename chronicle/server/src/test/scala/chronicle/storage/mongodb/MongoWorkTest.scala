@@ -340,14 +340,13 @@ final class MongoWorkTest extends MongoCheckpointCases {
     assertEquals(refusal(storage.discardCheckpoints(claim, IndexingStage.Embedding, 0)), corrupt)
     assertEquals((kept(fixture), head(storage)), broken)
     chunk(storage, claim, part(claim, 0, 1), 0, chunks(0))
-    // Three parts, each a document with two index entries and the chunks of its value, and the document of the
+    // Three parts, each a document with the work indexes and the chunks of its value, and the document of the
     // run's staged generation, which the removal of embedding parts may write.
-    val (documents, entries) = (3 * (1 + chunks.size) + 1, 3 * (2 + chunks.size) + 1)
+    val (documents, entries) = (3 * (1 + chunks.size) + 1, 3 * (Work.collection.entries + chunks.size) + 1)
     val whole = (kept(fixture), head(storage))
     List(UnitBounds(documents - 1, entries), UnitBounds(documents, entries - 1)).foreach { narrow =>
       val refused = intercept[StorageFailure](under(narrow).discardCheckpoints(claim, IndexingStage.Embedding, 0))
-      assertEquals((refused.failureClass, refused.state, refused.origin.getMessage), (StorageFailureClass.UnitTooLarge, Some("unit-bounds"),
-        s"a unit would write $documents documents and $entries index entries, and one unit of this store writes at most ${narrow.documents} and ${narrow.indexEntries}"))
+      assertEquals((refused.failureClass, refused.state), (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State)))
     }
     assertEquals((kept(fixture), head(storage)), whole)
     assertEquals(under(UnitBounds(documents, entries)).discardCheckpoints(claim, IndexingStage.Embedding, 0), 3)

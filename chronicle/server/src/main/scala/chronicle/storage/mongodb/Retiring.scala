@@ -202,20 +202,23 @@ private[mongodb] object Retiring {
 
 /** [[StorageMaintenance]] on this store. `sweepStaged` is [[Retiring]]'s. `retire` completes what the switches of
   * every source left ([[Retiring]]) and then removes what ended jobs kept for their windows and the units that ended
-  * them left to remove (`ended`: one bounded step of it, which answers whether anything is left;
-  * `CheckpointPorts.clearEnded`), step by step until nothing is left: every step is a unit of its own under the
-  * bounds of a unit, a pass has no other bound, and a pass that fails between two steps has done the steps before.
-  * `deletePurged` removes what the purge left in bounded, resumable units ([[PurgedSources]]). [[UploadSweep]] expires
-  * and cleans uploads. The embedding parts of other ended runs are not removed on this store. There is no candidate
-  * mask to prune (Find reads the folds that the pieces of the messages hold) and no store tuning step; those steps
+  * them left to remove (`ended`: `CheckpointPorts.clearEnded`, step by step until nothing is left). The final
+  * phase is [[PartRetiring]]'s bounded pass over ended-run embedding parts. A pass that fails between two units
+  * has done the units before. `deletePurged` removes what the purge left in bounded, resumable units ([[PurgedSources]]).
+  * [[UploadSweep]] expires and cleans uploads. There is no candidate mask to prune (Find reads the folds that
+  * the pieces of the messages hold) and no store tuning step; those steps
   * succeed and change nothing. */
-private[mongodb] final class MongoMaintenance(retiring: Retiring, purged: PurgedSources, ended: () => Boolean, uploads: UploadSweep) extends StorageMaintenance {
+private[mongodb] final class MongoMaintenance(retiring: Retiring, partRetiring: PartRetiring, purged: PurgedSources, ended: () => Boolean, uploads: UploadSweep) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
   def deletePurged: IO[Unit] = purged.complete()
   def sweepUploads: IO[Unit] = IO.blocking(uploads.run())
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())
-  def retire: IO[Unit] = IO.blocking { retiring.all(Retiring.switched); while (ended()) {} }
+  def retire: IO[Unit] = IO.blocking {
+    retiring.all(Retiring.switched)
+    while (ended()) {}
+    partRetiring.pass()
+  }
   // This store's Chronicle writes do not reach the shared retrieval index yet.
   def collectIndex: IO[Unit] = IO.unit
 }

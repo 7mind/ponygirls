@@ -1,0 +1,7 @@
+package chronicle.storage.mongodb
+
+import chronicle.{ContextWorkerRecoveryContract, PassagePersistenceContract, PassageWorkerContract}
+
+final class PassagePersistenceMongoTest extends PassagePersistenceContract(MongoAdapter)
+final class PassageWorkerMongoTest extends PassageWorkerContract(MongoAdapter)
+final class ContextWorkerRecoveryMongoTest extends ContextWorkerRecoveryContract(MongoAdapter)

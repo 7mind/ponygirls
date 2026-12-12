@@ -2584,6 +2584,16 @@ spans of a publication, which no member of a port reads.
   Owner-mutation receipts also remain replayable and can retain source or job IDs. Group deletion removes
   sharing and makes invitations unusable in its unit; `deletePurged` removes the invitation history afterwards.
   `pruneCandidates` and `tune` have no work on this store and succeed; `sweepUploads` expires and cleans uploads.
+- **Ended-run embedding parts (MongoDB G2a).** After the publication switch the worker retires only its claim's
+  run, separately from the source's lineage upkeep. Maintenance visits all runs, up to eight units per pass
+  and 256 candidates per unit, resuming from a durable wrapping keyset cursor. Exact legacy references from
+  live or unprovably ended holders pin the named part. A deletion group is the checkpoint, its `c` chunks
+  and its `r` inbound embedding references: `1+c+r` documents and `4(1+r)+c` index entries, plus a cursor
+  mutation if needed. The unit counts those against 25,000 documents and 100,000 index entries, and bounds
+  measured BSON preimages to 64 MiB without returning chunk texts. The runtime's 45-second bound still applies.
+  A group that cannot fit stays whole and reports `UnitTooLarge` (`unit-bounds`); only background bookkeeping
+  can advance past it. G2b must handle fan-in beyond one unit before MongoDB can serve. The full
+  `EmbeddingPartRetirementContract` leg waits for G1b: its three other-space start cases are unconditional.
 - **Other than on ClickHouse.** There are no stage tables: a part's rows and its record are one unit, so no rows
   exist that nothing names, and a retirement deletes documents where ClickHouse renames stages. The lease at the
   switch is judged by the statement that completes the job (there: the server refuses the unit's block). A switch

@@ -41,7 +41,12 @@ trait MongoCheckpointHooks {
       documents ::: chunks.toList
   }
   /** The job's own checkpoints of the stage, of every run. */
-  def acceptedParts(job: UUID, stage: IndexingStage): Int = storage.reading(unit => work(unit, job).count { case own: StoredCheckpoint => own.at.stage == stage; case _: StoredReference => false })
+  def acceptedParts(job: UUID, stage: IndexingStage): Int = storage.reading { unit =>
+    if (JobDocs.get(unit, job).isEmpty) 0 else work(unit, job).count {
+      case own: StoredCheckpoint => own.at.stage == stage
+      case _: StoredReference => false
+    }
+  }
   /** The references of the job's current run: at its own coordinates the job, the window and the part of the
     * checkpoint that each names. */
   def run(job: UUID): UUID = storage.reading(unit => kept(unit, job).run)
