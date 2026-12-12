@@ -222,7 +222,7 @@ private[clickhouse] final class ClickHouseTransferWorkAccepted(config: EngineCon
             prefix(table, table.prefix(a.window.run.job, a.window.run.run), k)
             val rows = attempts.getOrElse(a.window, Vector.empty) :+ a
             checkLedger(rows, a.window, binding, k); attempts = attempts.updated(a.window, rows)
-          case m: Record.ActiveChain => demand(m.window.retry <= binding.retry, Refusal.InvalidRecord, k)
+          case m: Record.ActiveChain => demand(binding.admitsEpoch(m.window), Refusal.InvalidRecord, k)
           case _ => ()
         }
         if (coInstalled(k)) Cost(0, 0, 0, 0, 0, Vector.empty, coverageBytes, Set.empty, 0)
@@ -281,8 +281,8 @@ private[clickhouse] final class ClickHouseTransferWorkAccepted(config: EngineCon
     row match {
       case a: Record.Attempt => checkAttempt(a, binding)
       case r: Record.Partial => demand(m.exists(n => n.window == r.window && n.chain.forall(_ == r.chain)) &&
-        r.profile == binding.profile && r.window.retry <= binding.retry, Refusal.MissingLink, k)
-      case r: Record.ActiveChain => demand(r.window.retry <= binding.retry, Refusal.MissingLink, k)
+        r.profile == binding.profile && binding.admitsEpoch(r.window), Refusal.MissingLink, k)
+      case r: Record.ActiveChain => demand(binding.admitsEpoch(r.window), Refusal.MissingLink, k)
       case r: Record.Checkpoint => demand(Read.point(unit, CkRefRow.kind, refKey(r.id), k).isEmpty, Refusal.Duplicate, k)
       case r: Record.CheckpointRef =>
         demand(Read.point(unit, CkptRow.kind, ckptKey(r.id), k).isEmpty, Refusal.Duplicate, k)

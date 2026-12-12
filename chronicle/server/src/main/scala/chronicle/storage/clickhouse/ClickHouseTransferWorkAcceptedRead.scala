@@ -163,13 +163,14 @@ private[clickhouse] object ClickHouseTransferWorkAcceptedRead {
         val w = PartialRow.value(row)
         demand(PartialRow.row(w) == row, Refusal.InvalidRecord, k)
         val j = job(w.job)
-        demand(j.kept && w.epoch <= j.retryEpoch, Refusal.MissingLink, k)
-        val m: Record.ActiveChain = Record.ActiveChain(scope(w), w.active)
+        val h = holder(j)
+        val coordinates = scope(w)
+        demand(j.kept && h.admitsEpoch(coordinates), Refusal.MissingLink, k)
+        val m: Record.ActiveChain = Record.ActiveChain(coordinates, w.active)
         if (k.kind == Logical.ActiveChain) only(m)
         else w.partial match {
           case None => None -> None
           case Some(p) =>
-            val h = holder(j)
             val text = named(v, row, p.value, p.rows, h, k)
             val (value, bytes) = Values.emit(k, text)
             val r = kept(w, p, value)

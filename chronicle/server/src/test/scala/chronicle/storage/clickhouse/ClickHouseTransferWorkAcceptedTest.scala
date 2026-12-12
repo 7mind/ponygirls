@@ -22,7 +22,7 @@ final class ClickHouseTransferWorkAcceptedTest extends ClickHouseTransferFixture
   private val cpInput = Digest.hash(utf8("input")).hex
   private val refInput = Digest.hash(utf8("receiving input")).hex
   private val content = Digest.hash(utf8("content shared by two stages")).hex
-  private val parent = Record.Job(job, RevisionId(session, 1), base.profile, now.run, JobState.Queued, 0, 7L,
+  private val parent: Record.Job = Record.Job(job, RevisionId(session, 1), base.profile, now.run, JobState.Queued, 0, 7L,
     None, None, None, 0, Some(10), 1L, 0, None, 0L, Some(java.time.Instant.ofEpochMilli(Source.now.toEpochMilli)), Some(false))
   private val parents = Parents.archive("owner", Parents.empty(Product.snapshot()), session) :+ parent
   private def open(f: ClickHouseFixture, engine: ClickHouseEngine, b: Bounds): Target = {
@@ -113,6 +113,20 @@ final class ClickHouseTransferWorkAcceptedTest extends ClickHouseTransferFixture
     assertEquals(result.range, Some(rangeOf(key(planted.last))))
     assertEquals(stood(target.importer), empty)
     println(f"work ledger prefix ${planted.size} rows rejected in ${(System.nanoTime() - start) / 1e9}%.3f s")
+  }}
+
+  test("ended-run attempts and retained windows survive the current run's retry reset") { ClickHouseFixture { f =>
+    val target = open(f, f.engine(), batches)
+    val returned = parent.copy(retryEpoch = 0L)
+    val old = partials.map {
+      case a: Record.Attempt => a.copy(window = a.window.copy(run = ended))
+      case p: Record.Partial => p.copy(window = p.window.copy(run = ended))
+      case m: Record.ActiveChain => m.copy(window = m.window.copy(run = ended))
+      case _ => fail("not window evidence")
+    }
+    val source = new FrozenMemory(target.id, authority ++ registry ++ parents.dropRight(1) ++ Vector(returned) ++ old)
+    run(target.importer.reserve(source.admit(target.importer)))
+    verify(open(f, f.engine(), batches).importer, source)
   }}
 
   test("after an unacknowledged values insert, reopen installs only named work; the worker reads the run and its window") { ClickHouseFixture { f =>

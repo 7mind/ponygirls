@@ -63,11 +63,14 @@ private[clickhouse] object ClickHouseTransferWorkAcceptedRows {
   def kept(w: StoredWindow, r: KeptPartial, value: Value): Record.Partial = Record.Partial(scope(w), r.profile, r.content, r.input,
     r.attempt, r.windowFragments, r.covered, r.continuations, r.stops, r.chain, r.format, value, r.keptHash)
 
-  final case class Holder(source: UUID, owner: String, profile: String, revision: Int, fence: Long, retry: Long) {
+  final case class Holder(source: UUID, owner: String, profile: String, revision: Int, fence: Long, retry: Long, current: Run) {
+    // Retargeting can reset the epoch under the same job ID without erasing its ended runs' evidence.
+    def admitsEpoch(w: AttemptWindow): Boolean =
+      w.run.job == current.job && w.retry >= 0L && (w.run != current || w.retry <= retry)
     def posting(c: StoredCheckpoint, hash: String): Row = CkHashRow.row(CkHashRow.of(source, profile, revision, c, hash))
   }
-  def holder(j: StoredJob): Holder = Holder(j.source, j.owner, j.profile, j.revision, j.fence, j.retryEpoch)
-  def holder(j: Record.Job, owner: String): Holder = Holder(j.revision.session, owner, j.profile, j.revision.revision, j.fence, j.retryEpoch)
+  def holder(j: StoredJob): Holder = Holder(j.source, j.owner, j.profile, j.revision, j.fence, j.retryEpoch, Run(j.id, j.run))
+  def holder(j: Record.Job, owner: String): Holder = Holder(j.revision.session, owner, j.profile, j.revision.revision, j.fence, j.retryEpoch, Run(j.job, j.run))
   def checkReference(r: Record.CheckpointRef, receiving: Holder, donor: StoredCheckpoint, binding: Holder): Unit = {
     val k = key(r)
     demand(r.id != r.source && r.id.stage == r.source.stage && receiving.source == binding.source &&
@@ -77,7 +80,7 @@ private[clickhouse] object ClickHouseTransferWorkAcceptedRows {
     val k = key(a)
     // The last non-final answer may be rejected with the same reason without keeping a part.
     demand(a.attempt > 0 && a.attempt <= AnnotationAttempts.reservationLimit && a.fence >= 0L && a.fence <= job.fence &&
-      a.window.retry <= job.retry && a.acceptedContinuations.forall(n => n >= 0 && n <= AnnotationAttempts.continuationLimit) &&
+      job.admitsEpoch(a.window) && a.acceptedContinuations.forall(n => n >= 0 && n <= AnnotationAttempts.continuationLimit) &&
       !(a.rejection.nonEmpty && a.acceptedContinuations.nonEmpty) &&
       a.continuedKeptHash.nonEmpty == a.chain.nonEmpty && (a.chain.isEmpty || a.rejection.contains(AnnotationAttempts.continuedReason)), Refusal.InvalidRecord, k)
     a.rejection.foreach(reason => checked(k)(AnnotationAttempts.validateReason(reason)))
@@ -92,7 +95,7 @@ private[clickhouse] object ClickHouseTransferWorkAcceptedRows {
   }
   def checkPartial(p: Record.Partial, m: Record.ActiveChain, attempts: Vector[Record.Attempt], job: Holder): Unit = {
     val k = key(p)
-    demand(p.window == m.window && m.chain.forall(_ == p.chain) && p.profile == job.profile && p.window.retry <= job.retry,
+    demand(p.window == m.window && m.chain.forall(_ == p.chain) && p.profile == job.profile && job.admitsEpoch(p.window),
       Refusal.MissingLink, k)
     demand(p.continuations > 0 && p.continuations <= AnnotationAttempts.continuationLimit &&
       p.stops.size == p.continuations && p.stops.lastOption.contains(p.coveredFragments) && p.coveredFragments < p.windowFragments &&
