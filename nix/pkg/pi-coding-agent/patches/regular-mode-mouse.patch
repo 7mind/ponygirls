@@ -2,9 +2,8 @@ From 31cf211c82e3ccdf21def5b2aec6c302e05a8ee8 Mon Sep 17 00:00:00 2001
 From: Pavel Shirshov <pshirshov@eml.cc>
 Date: Fri, 6 Nov 2026 12:57:05 +0000
 Subject: [PATCH] feat(tui): backport opt-in regular-mode component mouse input
-
 diff --git a/packages/coding-agent/docs/settings.md b/packages/coding-agent/docs/settings.md
-index c9ac1e3..f79f2fa 100644
+index 0b431ac..d52002a 100644
 --- a/packages/coding-agent/docs/settings.md
 +++ b/packages/coding-agent/docs/settings.md
 @@ -98,6 +98,7 @@ See [Compaction Reference](compaction.md) for trigger, summarization, and valida
@@ -44,10 +43,10 @@ index b523935..8ed7494 100644
  See [`retained-border-details.ts`](../examples/extensions/retained-border-details.ts) for a repeat-click detail view with a command and keyboard dismissal path. See [`overlay-qa-tests.ts`](../examples/extensions/overlay-qa-tests.ts) for positioning, stacking, focus, responsive visibility, and animation behavior.
  
 diff --git a/packages/coding-agent/schemas/settings.schema.json b/packages/coding-agent/schemas/settings.schema.json
-index f1dce70..3e76a4c 100644
+index 773b475..610b8de 100644
 --- a/packages/coding-agent/schemas/settings.schema.json
 +++ b/packages/coding-agent/schemas/settings.schema.json
-@@ -728,6 +728,11 @@
+@@ -732,6 +732,11 @@
        ],
        "default": "fullscreen"
      },
@@ -60,7 +59,7 @@ index f1dce70..3e76a4c 100644
        "anyOf": [
          {
 diff --git a/packages/coding-agent/src/core/settings-defaults.ts b/packages/coding-agent/src/core/settings-defaults.ts
-index 9f11f6b..f3a1320 100644
+index 77bcf32..bf9be05 100644
 --- a/packages/coding-agent/src/core/settings-defaults.ts
 +++ b/packages/coding-agent/src/core/settings-defaults.ts
 @@ -64,6 +64,7 @@ export const SETTINGS_DEFAULTS = {
@@ -72,10 +71,10 @@ index 9f11f6b..f3a1320 100644
  	fullscreenScrollbar: "auto",
  	fullscreenCopyOnSelect: true,
 diff --git a/packages/coding-agent/src/core/settings-manager.ts b/packages/coding-agent/src/core/settings-manager.ts
-index 7b6ba56..9996fd1 100644
+index 139832c..396aece 100644
 --- a/packages/coding-agent/src/core/settings-manager.ts
 +++ b/packages/coding-agent/src/core/settings-manager.ts
-@@ -1290,6 +1290,10 @@ export class SettingsManager {
+@@ -1300,6 +1300,10 @@ export class SettingsManager {
  		this.save();
  	}
  
@@ -87,10 +86,10 @@ index 7b6ba56..9996fd1 100644
  		return this.settings.fullscreenExitOutput === "resume-hint"
  			? "resume-hint"
 diff --git a/packages/coding-agent/src/core/settings-schema.ts b/packages/coding-agent/src/core/settings-schema.ts
-index 2002e71..20d2a5d 100644
+index 828d331..2efd6c3 100644
 --- a/packages/coding-agent/src/core/settings-schema.ts
 +++ b/packages/coding-agent/src/core/settings-schema.ts
-@@ -444,6 +444,13 @@ export const SettingsSchema = Type.Object(
+@@ -447,6 +447,13 @@ export const SettingsSchema = Type.Object(
  				default: SETTINGS_DEFAULTS.tuiMode,
  			}),
  		),
@@ -105,10 +104,10 @@ index 2002e71..20d2a5d 100644
  			Type.Union([Type.Literal("transcript"), Type.Literal("resume-hint")], {
  				description: "No effect in regular TUI mode.",
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index e65a7a9..0a3319c 100644
+index 7bc8ac8..fdeebec 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-@@ -808,6 +808,7 @@ export class InteractiveMode {
+@@ -833,6 +833,7 @@ export class InteractiveMode {
  			logDirectory: getAgentDir(),
  			terminal: options.terminal,
  			onRightClickPaste: this.onRightClickPaste,
@@ -116,7 +115,7 @@ index e65a7a9..0a3319c 100644
  			fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
  			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
  			onCapturedOutput: (text, stream) => this.handleCapturedTerminalOutput(text, stream),
-@@ -1116,6 +1117,7 @@ export class InteractiveMode {
+@@ -1137,6 +1138,7 @@ export class InteractiveMode {
  			logDirectory: getAgentDir(),
  			terminal,
  			onRightClickPaste: this.onRightClickPaste,
@@ -503,10 +502,10 @@ index 0000000..8f3a99a
 +	}
 +}
 diff --git a/packages/tui/src/index.ts b/packages/tui/src/index.ts
-index c1efd46..0696245 100644
+index 7bd72df..ea476d3 100644
 --- a/packages/tui/src/index.ts
 +++ b/packages/tui/src/index.ts
-@@ -197,7 +197,7 @@ export {
+@@ -198,7 +198,7 @@ export {
  	type ViewportTUI,
  } from "./tui.ts";
  export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
@@ -890,7 +889,7 @@ index c9af698..906bae3 100644
  	start(onInput: (data: string) => void, onResize: () => void): void;
  
 diff --git a/packages/tui/src/tui-main-screen.ts b/packages/tui/src/tui-main-screen.ts
-index fae22ea..4a78f09 100644
+index e5f8fea..333b11d 100644
 --- a/packages/tui/src/tui-main-screen.ts
 +++ b/packages/tui/src/tui-main-screen.ts
 @@ -1,6 +1,8 @@
@@ -899,10 +898,10 @@ index fae22ea..4a78f09 100644
  import * as path from "node:path";
 +import { DISABLE_MAIN_SCREEN_MOUSE, MainScreenMouse } from "./main-screen-mouse.ts";
 +import type { Terminal } from "./terminal.ts";
- import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
- import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+ import { deleteKittyImage, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
+ import { SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
  import { visibleWidth } from "./utils.ts";
-@@ -123,6 +125,11 @@ export interface TuiMainScreenRenderState {
+@@ -138,6 +140,11 @@ export interface TuiMainScreenRenderState {
  	previousViewportTop: number;
  }
  
@@ -914,7 +913,7 @@ index fae22ea..4a78f09 100644
  /** TUI implementation that renders into the terminal's main screen and scrollback. */
  export class TuiMainScreen extends TuiBase implements TUI {
  	readonly mode = "regular" as const;
-@@ -134,6 +141,57 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -153,6 +160,57 @@ export class TuiMainScreen extends TuiBase implements TUI {
  	private hardwareCursorRow = 0;
  	private maxLinesRendered = 0;
  	private previousViewportTop = 0;
@@ -972,25 +971,25 @@ index fae22ea..4a78f09 100644
  
  	captureRenderState(): TuiMainScreenRenderState {
  		return {
-@@ -148,6 +206,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -167,6 +225,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
  	}
  
  	restoreRenderState(state: TuiMainScreenRenderState): void {
 +		this.mouseOriginKnown = false;
 +		this.mouse?.invalidate();
- 		this.previousLines = state.previousLines.map((line) => (isImageLine(line) ? "" : line));
- 		this.previousKittyImageIds = new Set();
- 		this.previousWidth = state.previousWidth;
-@@ -159,6 +219,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
+ 		this.previousLines = state.previousLines.map((line) => (isImageLine(line) ? REDRAW_LINE : line));
+ 		this.previousRawLines = [];
+ 		this.previousPureRows = 0;
+@@ -181,6 +241,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
  	}
  
  	protected override resetRenderState(): void {
 +		this.mouseOriginKnown = false;
 +		this.mouse?.invalidate();
  		this.previousLines = [];
- 		this.previousWidth = -1;
- 		this.previousHeight = -1;
-@@ -169,6 +231,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
+ 		this.previousRawLines = [];
+ 		this.previousPureRows = 0;
+@@ -194,6 +256,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
  	}
  
  	protected override beforeTerminalStop(options: TuiStopOptions): void {
@@ -998,7 +997,7 @@ index fae22ea..4a78f09 100644
  		if (options.preserveScreen || this.previousLines.length === 0) return;
  		this.terminal.write(" ");
  		const targetRow = this.previousLines.length;
-@@ -247,8 +310,29 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -348,8 +411,29 @@ export class TuiMainScreen extends TuiBase implements TUI {
  		return this.deleteKittyImages(ids);
  	}
  
@@ -1028,15 +1027,15 @@ index fae22ea..4a78f09 100644
  		const width = this.terminal.columns;
  		const height = this.terminal.rows;
  		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
-@@ -316,6 +400,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -406,6 +490,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
  			}
  			const bufferLength = Math.max(height, newLines.length);
  			this.previousViewportTop = Math.max(0, bufferLength - height);
 +			this.mouseOriginKnown = clear || newLines.length >= height;
  			this.positionHardwareCursor(cursorPos, newLines.length);
- 			this.previousLines = newLines;
- 			this.previousKittyImageIds = this.collectKittyImageIds(newLines);
-@@ -632,6 +717,9 @@ export class TuiMainScreen extends TuiBase implements TUI {
+ 			this.commitFrame(frame);
+ 			this.previousWidth = width;
+@@ -722,6 +807,9 @@ export class TuiMainScreen extends TuiBase implements TUI {
  	 */
  	private positionHardwareCursor(cursorPos: { row: number; col: number } | null, totalLines: number): void {
  		if (!cursorPos || totalLines <= 0) {
@@ -1047,7 +1046,7 @@ index fae22ea..4a78f09 100644
  			return;
  		}
 diff --git a/packages/tui/src/tui.ts b/packages/tui/src/tui.ts
-index 6672529..957b355 100644
+index 561cae0..38f3bc3 100644
 --- a/packages/tui/src/tui.ts
 +++ b/packages/tui/src/tui.ts
 @@ -66,6 +66,8 @@ export interface TuiMouseEventResult {
@@ -1185,7 +1184,7 @@ index 6672529..957b355 100644
  		return this.childLines.lines;
  	}
  }
-@@ -633,6 +699,7 @@ export abstract class TuiBase extends Container implements TUI {
+@@ -631,6 +697,7 @@ export abstract class TuiBase extends Container implements TUI {
  	private focusOrderCounter = 0;
  	private overlayStack: OverlayStackEntry[] = [];
  	private renderedOverlayLayouts: RenderedOverlayLayout[] = [];
@@ -1193,7 +1192,7 @@ index 6672529..957b355 100644
  
  	get hasOverlayEntries(): boolean {
  		return this.overlayStack.length > 0;
-@@ -656,6 +723,18 @@ export abstract class TuiBase extends Container implements TUI {
+@@ -654,6 +721,18 @@ export abstract class TuiBase extends Container implements TUI {
  
  	protected afterTerminalStart(): void {}
  
@@ -1212,7 +1211,7 @@ index 6672529..957b355 100644
  	protected beforeTerminalStop(_options: TuiStopOptions): void {}
  
  	protected afterTerminalStop(_options: TuiStopOptions): void {}
-@@ -944,7 +1023,7 @@ export abstract class TuiBase extends Container implements TUI {
+@@ -942,7 +1021,7 @@ export abstract class TuiBase extends Container implements TUI {
  			isFocused: () => this.focusedComponent === component,
  			getBounds: () => {
  				if (!this.overlayStack.includes(entry) || !this.isOverlayVisible(entry) || !entry.bounds) return undefined;
@@ -1221,7 +1220,7 @@ index 6672529..957b355 100644
  			},
  		};
  	}
-@@ -997,21 +1076,36 @@ export abstract class TuiBase extends Container implements TUI {
+@@ -995,21 +1074,36 @@ export abstract class TuiBase extends Container implements TUI {
  	protected dispatchMouseToOverlay(event: TuiMouseEvent): { hit: boolean; result?: TuiMouseDispatchResult } {
  		for (let index = this.renderedOverlayLayouts.length - 1; index >= 0; index--) {
  			const layout = this.renderedOverlayLayouts[index]!;
@@ -1261,7 +1260,7 @@ index 6672529..957b355 100644
  			return result
  				? {
  						hit: true,
-@@ -1057,7 +1151,7 @@ export abstract class TuiBase extends Container implements TUI {
+@@ -1055,7 +1149,7 @@ export abstract class TuiBase extends Container implements TUI {
  		this.beforeTerminalStart();
  		this.terminal.start(
  			(data) => this.handleTerminalInput(data),
@@ -1270,7 +1269,7 @@ index 6672529..957b355 100644
  		);
  		this.afterTerminalStart();
  		this.terminal.hideCursor();
-@@ -1211,6 +1305,8 @@ export abstract class TuiBase extends Container implements TUI {
+@@ -1209,6 +1303,8 @@ export abstract class TuiBase extends Container implements TUI {
  	}
  
  	private handleTerminalInput(data: string): void {
@@ -1279,7 +1278,7 @@ index 6672529..957b355 100644
  		if (this.consumeTerminalColorResponse(data)) {
  			return;
  		}
-@@ -1542,13 +1638,27 @@ export abstract class TuiBase extends Container implements TUI {
+@@ -1540,13 +1636,27 @@ export abstract class TuiBase extends Container implements TUI {
  			rendered.push({ entry, overlayLines, row, col, w: width });
  			minLinesNeeded = Math.max(minLinesNeeded, row + overlayLines.length);
  		}

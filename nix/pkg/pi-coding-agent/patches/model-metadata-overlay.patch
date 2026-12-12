@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/docs/custom-provider.md b/packages/coding-agent/docs/custom-provider.md
-index ec8ea52..253fae1 100644
+index 1192f2f..e0a6e4f 100644
 --- a/packages/coding-agent/docs/custom-provider.md
 +++ b/packages/coding-agent/docs/custom-provider.md
 @@ -123,6 +123,38 @@ Calls made after initial extension loading take effect immediately. Use `pi.unre
@@ -42,18 +42,19 @@ index ec8ea52..253fae1 100644
  
  Static providers can resolve an API key from a literal, environment interpolation, or a command. These values use the same syntax as `models.json`:
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index c0a29c4..70baf10 100644
+index 2f9529c..e59c39c 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
-@@ -69,6 +69,7 @@ import type { McpServerConfig, McpServerRegistry, RegisteredMcpServer } from "..
+@@ -68,7 +68,7 @@ import type { McpServerConfig, McpServerRegistry, RegisteredMcpServer } from "..
  import type { CustomMessage } from "../messages.ts";
  import type { ModelRegistry } from "../model-registry.ts";
  import type { ScopedModel } from "../model-resolver.ts";
-+import type { ProviderModelMetadata } from "../provider-composer.ts";
+-import type { ProviderModelConfig } from "../provider-composer.ts";
++import type { ProviderModelConfig, ProviderModelMetadata } from "../provider-composer.ts";
  import type {
  	BranchSummaryEntry,
  	CompactionEntry,
-@@ -2050,6 +2051,8 @@ export interface ProviderConfig {
+@@ -2096,6 +2096,8 @@ export interface ProviderConfig {
  	authHeader?: boolean;
  	/** Models to register. If provided, replaces all existing models for this provider. */
  	models?: ProviderModelConfig[];
@@ -63,11 +64,11 @@ index c0a29c4..70baf10 100644
  	 * Refresh this provider's model list. The returned list replaces extension-provided models.
  	 * Use context.publish({ persist: entry }) when the catalog should persist across sessions.
 diff --git a/packages/coding-agent/src/core/provider-composer.ts b/packages/coding-agent/src/core/provider-composer.ts
-index 9bbde0a..17b8adf 100644
+index 5e9575d..d6a3e42 100644
 --- a/packages/coding-agent/src/core/provider-composer.ts
 +++ b/packages/coding-agent/src/core/provider-composer.ts
-@@ -89,6 +89,13 @@ export interface ProviderClassifierModelConfig extends ProviderModelConfigBase {
- 
+@@ -114,6 +114,13 @@ export interface ProviderClassifierModelConfig extends ProviderModelConfigBase {
+ /** Configuration for a model within a provider. */
  export type ProviderModelConfig = ProviderChatModelConfig | ProviderImageModelConfig | ProviderClassifierModelConfig;
  
 +/** Portable chat limits only; never model identity, authentication, endpoints, or transport. */
@@ -80,7 +81,7 @@ index 9bbde0a..17b8adf 100644
  /** Input type for the extension registerProvider API. */
  export interface ProviderConfigInput {
  	name?: string;
-@@ -106,6 +113,7 @@ export interface ProviderConfigInput {
+@@ -131,6 +138,7 @@ export interface ProviderConfigInput {
  	authHeader?: boolean;
  	oauth?: ExtensionOAuthConfig;
  	models?: ProviderModelConfig[];
@@ -88,7 +89,7 @@ index 9bbde0a..17b8adf 100644
  	refreshModels?(context: RefreshModelsContext): Promise<ProviderModelConfig[]>;
  }
  
-@@ -540,7 +548,34 @@ export function validateExtensionProvider(
+@@ -567,7 +575,34 @@ export function validateExtensionProvider(
  	if (extension.streamSimple && !extension.api) {
  		throw new Error(`Provider ${providerId}: "api" is required when registering streamSimple.`);
  	}
@@ -124,7 +125,7 @@ index 9bbde0a..17b8adf 100644
  }
  
  /** Compose built-in, models.json, and extension layers without reading credentials. */
-@@ -573,7 +608,7 @@ export function composeModelProvider(
+@@ -600,7 +635,7 @@ export function composeModelProvider(
  				...models.filter((model) => !isModelType(model, "chat")),
  			];
  		}
@@ -133,7 +134,7 @@ index 9bbde0a..17b8adf 100644
  			const override = config?.modelOverrides?.[model.id];
  			return override && isModelType(model, "chat") ? applyModelOverride(model, override) : model;
  		});
-@@ -622,11 +657,27 @@ export function composeModelProvider(
+@@ -649,11 +684,27 @@ export function composeModelProvider(
  		getAllModels,
  		// Extension hooks read context.credential, so they need the default credential refresh.
  		refreshModelsAuth:
