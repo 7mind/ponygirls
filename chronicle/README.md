@@ -2478,6 +2478,57 @@ job), `ClickHousePublicationCostsTest` (a publication, a version's switch, a ret
 generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseActivityTest` (`ActivityIndex`,
 `ExpressionHintStore`) and `ClickHouseSearchCostsTest` (`SearchIndex`, and the hints' published tags).
 
+### ClickHouse source and tombstone readback (transfer kind 18, unwired)
+
+The offline PostgreSQL-to-ClickHouse transfer view reads product rows at one witnessed native head. It is not a
+new export direction, and it does not select a store or reserve a target. The caller supplies the import control's
+**unfiltered** read unit: the ordinary serving projection hides producer entries left by an in-progress purge.
+The product census checks both live and dead authority, the permanent reverse mapping, and independent whole-kind
+coverage. It keeps only bounded locators. A live source uses its assigned head epoch (including a private legacy
+assignment), the first revision's producer and the head's description, time and exactly named metadata fragments.
+A versioned published pointer is joined to its own session and revision, even when indexing is disabled. A flat
+published pointer refuses `SourceLayout` at the source's range until publication supports the flat serving form.
+
+A permanent tombstone uses its unique owner/key/session mapping and the greatest positive revision of the group's
+permanent receipts, including committed uploads. Frozen preflight must check **every** declared tombstone against
+that maximum. Missing or inconsistent evidence, or a tombstone with a published pointer, refuses the whole transfer;
+no live row or cleanup request is created to remember the deletion. Files placement refuses before reservation,
+even without extents. Keep PostgreSQL if the archive exceeds these limits or needs flat publication; investigate
+inconsistent source evidence before another transfer rather than dropping records.
+
+The admission ceilings are **64 sources total, 32 per owner and 8 receipts per tombstone**, with 128 KiB charged
+locators, a 16 KiB selected semantic-value budget, 32 metadata fragments / 64 KiB of escaped fragment values,
+and 128 KiB of encoded metadata INSERT frames. The native point projection is capped at 80 KiB. Readback checks
+bounds again; it does not change a prepared page. Whole-kind statements have a separate 65,536-row / 16 MiB
+native scan guard; prefix statements have 32,768 rows / 8 MiB. `LIMIT` does not stop these scans at the last
+returned row: ClickHouse reads retained versions and adjacent granules. Pages merge the UUID-leading live and
+tombstone prefixes; the census audits the whole kinds, including receipt parents not reached by a session prefix.
+Mapping/description/producer groups use the escaped owner and separator, receipt results use the session prefix,
+other dependencies use exact native keys, and metadata uses the exact owner/session/named stage and ordinals.
+
+Owned ClickHouse sample: 64 sources in two skewed groups, five control parts / 617 physical rows / ten marks,
+one source with eight receipts, and 92,416 charged locator bytes. The table counts physical rows and bytes over all
+product statements in each call, **excluding** the runtime snapshot and physical witness statements:
+
+| Call | Product rows / bytes | Answer bytes | Seconds |
+|---|---:|---:|---:|
+| Whole-kind census | 6,906 / 655,154 | 37,141 | 0.487 |
+| Early seek (eight receipts) | 3,250 / 339,119 | 3,846 | 0.353 |
+| Gap seek | 4,367 / 55,159 | 2,681 | 0.250 |
+| Late seek | 3,110 / 388,025 | 801 | 0.167 |
+| EOF | 0 / 0 | 0 | 0.047 |
+| Full page | 121,011 / 14,954,712 | 56,189 | 6.467 |
+| Reverse check (eight receipts) | 2,377 / 320,332 | 3,846 | 0.356 |
+
+The full page averaged 9.9 sources/s, and the census 131.4 sources/s. Full-page snapshot/witness cost was
+1,088 / 1,630 rows (44,410 / 103,414 bytes); at EOF it was 815 / 1,630 rows (44,137 / 103,414 bytes).
+At the exact source and receipt counts the sample read back; the 65th mapping and ninth receipt refused `Limit`
+with 5,850 / 2,142 product answer bytes and no page. One live plan cost five versions / 3,165 charged bytes
+including the product header, and seven metadata frames / 1,090 encoded bytes; a tombstone installs two rows and
+no fragments. Control prices the reservation, intents, receipt and other journal work separately. These are sample
+costs, not an outage estimate or end-to-end admission: the already measured kind-27 archive ceiling (319 receipts)
+is unchanged. No index, layout or protocol is added to raise any ceiling.
+
 ## Storage on MongoDB
 
 `chronicle.storage.mongodb` (main sources of the server) is Chronicle's storage in one database of a MongoDB replica
