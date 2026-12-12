@@ -50,7 +50,10 @@ private[chronicle] object PostgresTransferClosureInventory {
       pony_retrieval_model_minutes pony_retrieval_model_hours pony_retrieval_model_adoptions""",
     Control -> """ch_schema_migrations ch_transfer_control ch_transfer_cancellations pony_retrieval_migrations
       ponygirls_account_schema ponygirls_imperative_schema""",
-    PrivateStage -> """ch_upload_parents ch_file_generations ch_held_pieces_proof pony_retrieval_mf_verified""",
+    // ch_held_restore_preparation is the journal of a held publication's restore preparation (migration 070):
+    // like the held proof beside it, private working state of this store, classified here and not carried.
+    PrivateStage -> """ch_upload_parents ch_file_generations ch_held_pieces_proof ch_held_restore_preparation
+      pony_retrieval_mf_verified""",
     UnusedDirect -> """pony_retrieval_jobs pony_retrieval_accepted pony_retrieval_generations pony_retrieval_chunks
       pony_retrieval_manifests""",
     Compatibility -> """ch_sessions ch_tokens pony_retrieval_mf_read_sources pony_retrieval_mf_read_source_admission
