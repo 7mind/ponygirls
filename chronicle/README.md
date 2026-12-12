@@ -791,6 +791,37 @@ Registry charges both complete scratch frames for each descriptor window, includ
 read: installation reconstructs the descriptor, then reads the same windows again to consume them. At a
 2,820,000-byte run bound, a blocked profile with a 4,096-byte ID refuses before reservation, not during install.
 
+**Accepted-work extension (kinds 34–39).** The default dark entrance also registers run continuations,
+checkpoints, references, attempts, kept partials and active-chain markers. It does not supply their Job or
+Archive parents. Continuations derive the source from the receiving job and keep both exact run pairs,
+even if the ended job is absent. Checkpoints keep the original UTF-8 bytes and the nullable content hash;
+the stage participates in the posting key. A reference cannot coexist with an owned checkpoint at the same
+coordinates. Kept parts and a present-but-cleared chain marker remain distinct. A partial without its marker
+refuses before reserving. Installing a partial consumes that marker in the same control block; a marker-only
+window installs on its own turn. Other focuses consume only their own control-priced windows. Product readback
+reads only named `ch_values` stages, checks attempt prefixes and audits reverse postings, not retry debris.
+
+Admission bounds each physical kind census at 512 rows / 2 MiB of charged metadata, a row at 16 KiB, and each
+job/run attempt and source/profile/hash posting prefix at 64 rows. Job bindings retained for preflight use the
+same 2 MiB budget. One checkpoint or kept value is capped at 1.5 MiB and must also fit the exact INSERT,
+installing reread, scratch reads and joint control block. An owned admission refused 65 small attempts in one
+job/run even with one-record pages, and refused a 1,572,865-byte value whose individual windows fit. A
+whole-prefix census is charged even at EOF. Physical query guards (65,536 scanned rows / 32 MiB / 96 MiB of
+memory) cover retained versions and adjacent granules; they are not a physical-work certificate derived from
+the manifest. PostgreSQL's own extraction bounds still apply. Keep PostgreSQL on a typed capacity refusal;
+for contradictory installed state, disable and discard the successor. PostgreSQL remains the production
+store, and an importer hardening review is owed before any production transfer.
+
+In the owned fixture, 513 markers reached the census refusal in 0.298 s, 65 attempts the prefix refusal
+in 0.308 s, and the too-large value refused in 0.495 s. A closed slice with 13 accepted-work records and
+two opaque windows, including reopen after a lost value INSERT reply, measured 0.41 / 0.28 / 0.77 work
+records/s for admission and copy, validation and install, and independent readback respectively (each
+includes the other kinds' work). Scratch and product bytes coexist until collection after Complete. Active
+parts sampled after copy, after the fault and at Verified peaked at 18,726 bytes of family scratch, 4,175
+of authority scratch, 6,243 in the product values table (including the unnamed attempt), and 80,206 in
+control (journal, scratch locators and products together). This is a compressed fixture footprint, not a
+production capacity or outage estimate.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer
