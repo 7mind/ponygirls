@@ -38,6 +38,13 @@ private[clickhouse] object Reads {
     val indexing = if (source.owner == reader) OwnerAccess.indexing(found.rows(3), policy) else OwnerAccess.indexing(view, source.owner, policy)
     (source, found.rows(2).map(EpochRow.value).getOrElse(Epochs.indexing(view)), indexing.allowed)
   }
+  /** Raw access is the same visibility rule without reading preferences, publication or indexing epochs. */
+  def rawSource(view: ReadView, reader: String, id: UUID): StoredSource = {
+    if (!Keys.fits(reader)) noSession
+    val found = all(view, Vector(Src.name -> Src.key(id), User.name -> User.key(reader)), Vector(OwnerAccess.firstGroups(reader)))
+    found.rows(0).map(SrcRow.value).filter(source => !source.tombstone && found.rows(1).map(UserRow.value).exists(_.enabled) &&
+      OwnerAccess.canRead(view, reader, source.owner, found.ranges(0))).getOrElse(noSession)
+  }
   /** What a session shows of its published generation: nothing while nothing is published or while its owner's
     * indexing is off (`allowed`). */
   def published(source: StoredSource, allowed: Boolean): Option[PublishedGeneration] = source.published.filter(_ => allowed)

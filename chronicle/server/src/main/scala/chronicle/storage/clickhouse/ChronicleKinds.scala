@@ -170,6 +170,10 @@ object ChronicleKinds {
     "n1 first position, n2 messages, a1 the stages of its messages, raw segments, records and fragments",
     "the rows below a revision's counts of ch_epoch_*", "A1")
 
+  /** One reference per logical bucket intersected by a native payload row. The segment, not this row, names the stage. */
+  val RawSpan: Kind = kind("rawspan", List(Id("source"), Id("epoch"), Number("file", 10), Number("bucket", 19), Number("start", 19)),
+    "none", "s1 stage, s2 segment, n1 length, n2 stage ordinal", "byte seeks in ch_raw", "H5a")
+
   // Uploads.
   val Upload: Kind = kind("upload", List(Id("upload")), "declaration, phase, counters, digest state, terminal time", "s1 owner, s2 source, t1 lease end", "ch_uploads", "A6")
   val UploadBy: Kind = kind("uploadby", List(Text("owner"), Id("upload")), "none", "", "the owner's count of live attempts", "A6")
@@ -300,7 +304,7 @@ object ChronicleKinds {
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
   val All: Vector[Kind] = Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src, Tombstone, PurgeQ,
-    SrcBy, Receipt, Rev, Seg, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, LVer, Pub,
+    SrcBy, Receipt, Rev, Seg, RawSpan, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, LVer, Pub,
     PubTag, LTag, GCount, Producer, Retire, Reindex, Cohort, Collector, Layout, AccountFence)
 
   val AccountFenceKey: String = AccountFence.key("account")
@@ -373,10 +377,9 @@ object ChronicleTables {
     * the UTF-8 bytes of `value`, in digits, by which a read bounds what one statement fetches. Stages named by `a1` of
     * `ch.seg`, of the segments that a `ch.rev` holds. */
   val Messages: StagedTable = StagedTable("ch_messages", List(Text("message_id"), Text("value"), Text("fold"), Text("cost"), Text("size")), segmentNames)
-  /** The raw files' whole lines. Ordinal: the number of the row in its stage, in the order of the files and of their
-    * bytes. `file` the file's place among the revision's files and `byte_offset` where `content` begins in it, both in
-    * digits; `content` whole lines of at most `EpochWriter.segmentBytes` together, unless one line is longer (a file
-    * that does not end with a line break ends with a row that does not). Stages named by `a1` of `ch.seg`. */
+  /** Raw UTF-8 bytes in scalar-aligned rows. Ordinal: the number of the row in its stage, in file and byte order.
+    * `file` is the file's index; `byte_offset` is the byte position of `content` in it. Stages are named by `a1`
+    * of `ch.seg`; `ch.rawspan` locates bytes without scanning a stage. */
   val Raw: StagedTable = StagedTable("ch_raw", List(Text("file"), Text("byte_offset"), Text("content")), segmentNames)
   /** The keys of a raw record that a message's parent may name. Ordinal: the number of the record among the revision's
     * records. `keys` the SHA-256 of each of its keys (its `id` and its `uuid`), in hexadecimal, separated by a space; a
