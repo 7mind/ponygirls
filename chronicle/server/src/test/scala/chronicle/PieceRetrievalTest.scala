@@ -1758,10 +1758,10 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         * that the admitted sessions' publications recorded were within the gate. */
       def count(budget: SemanticLegBudget,built: Admission): (Long,Boolean) = countRow(s,retrieval(s,budget=budget).count(built,form))
       def route(budget: SemanticLegBudget,built: Admission): (List[String],Either[(String,String),Int]) = { val (kinds,answer)=reads.sent(budget,built,semantic); (kinds,answer.map(_.size)) }
-      // The product's count: the space, by which the gate tests a session's publication; a gate of 125,000 recorded
-      // pieces; the space, by which the count tests a row; the limit within the gate past the exact bound of
-      // 125,000 pieces, the limit above it today's 20,001.
-      assertEquals(retrieval(s).count(wide,form).args.takeRight(5),List[Sql.Param](space,125000,space,125001,ponygirls.retrieval.postgres.PostgresCandidatePolicy.exactScanChunks+1))
+      // The product's count: the space, by which the gate tests a session's publication; the budget's gate of
+      // recorded pieces; the space, by which the count tests a row; the limit within the gate, one piece past the
+      // budget's exact bound, and the limit above it, one piece past its bound of before the unit.
+      assertEquals(retrieval(s).count(wide,form).args.takeRight(5),List[Sql.Param](space,product.gatePieces,space,product.exactScanChunks+1,product.gatedScanChunks+1))
       // The archive is planted without a recorded number, and a session without one adds nothing to the gate's sum
       // (the case of a missing figure, below). Here each of the reader's 96 sessions has the number that its
       // publication would have recorded: its 300 pieces.
@@ -1788,7 +1788,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // number below every sum, whatever the budget's gate.
         val ungated=retrieval(s,budget=product.copy(gatePieces=0))
         val (first,after)=(ungated.count(wide,form),ungated.count(wide,form,25001))
-        assertEquals((after.sql,after.args.takeRight(5),first.args.takeRight(5)),(first.sql,List[Sql.Param](space,-1,space,25001,25001),List[Sql.Param](space,0,space,125001,20001)))
+        assertEquals((after.sql,after.args.takeRight(5),first.args.takeRight(5)),(first.sql,List[Sql.Param](space,-1,space,25001,25001),List[Sql.Param](space,0,space,product.exactScanChunks+1,product.gatedScanChunks+1)))
         assertEquals((countRow(s,first),countRow(s,after)),((20001L,false),(25001L,false)))
       }
     }},

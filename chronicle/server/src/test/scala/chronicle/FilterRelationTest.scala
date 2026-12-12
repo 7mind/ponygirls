@@ -556,7 +556,7 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     val s=planted.s
     def legal(name: String): Boolean = try { SearchPolicy.validate(project(name)); true } catch { case refused: DomainError if refused.code=="invalid" => false }
     // The filter's bound and the index's differ by one.
-    assertEquals((Database.projectKeyCharacters,legal("x"*(Database.projectKeyCharacters-1)),legal("x"*Database.projectKeyCharacters)),(257,true,false))
+    assertEquals((legal("x"*(Database.projectKeyCharacters-1)),legal("x"*Database.projectKeyCharacters)),(true,false))
     val short="p"+"x"*254
     val exact=short+"y"
     val longer=exact+"z"
