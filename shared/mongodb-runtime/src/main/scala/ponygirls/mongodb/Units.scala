@@ -126,6 +126,7 @@ sealed trait WriteUnit extends ReadUnit {
     * ([[MongoStore.UnitDocuments]]). A count that is refused is not counted: a caller that goes on with the unit has
     * what the unit had declared before. Outside [[attempt]] the runtime counts nothing itself. */
   def admit(documents: Long, indexEntries: Long): Unit
+  private[mongodb] def measured[A](work: WriteUnit => MeasuredWrite[A]): MeasuredResult[A]
 }
 
 /** The unit a store runs: a transaction, or a read-only snapshot session. */
@@ -136,7 +137,37 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   private var written = false
   private var documents = 0L
   private var indexEntries = 0L
+  private var meter = Option.empty[BsonMeter]
+  private var measuredFence = false
   def wrote: Boolean = written
+
+  private[mongodb] def measured[A](work: WriteUnit => MeasuredWrite[A]): MeasuredResult[A] = attempts.measured {
+    val measuring = new BsonMeter
+    meter = Some(measuring)
+    def cost = WriteCost(documents, indexEntries, measuring.bytes)
+    try attempts.attempt(work(this))(PartialFunction.empty) match {
+      case MeasuredWrite.Observed(answer) =>
+        require(!wrote, "a measured observation wrote data without a marker")
+        MeasuredResult.Observed(answer)
+      case MeasuredWrite.Record(collection, marker, answer) => attempts.attempt {
+        require(collection != MongoStore.StoreCollection, "the runtime's own collection cannot hold a marker")
+        val next = Math.incrementExact(head)
+        fence()
+        expire()
+        val held = new View(collection)
+        // Int64s keep the size and key cardinality identical to the final BSON; the insert still measures that BSON.
+        val blank = MeasuredCommit(next, cost).attach(marker)
+        require(blank.containsKey("_id"), "a marker names its id")
+        // Touch the collection in this transaction before asking for its indexes outside it.
+        require(held.first(Query(Filters.eq("_id", blank.get("_id")))).isEmpty, "a new marker must not already exist")
+        val total = MeasuredCommit(next, WriteCost(Math.incrementExact(documents),
+          Math.addExact(indexEntries, held.measuredEntries(None, blank)), Math.addExact(measuring.bytes, measuring.size(blank))))
+        held.insert(total.attach(marker))
+        require(cost == total.cost, "recording the charge changed the marker's native cost")
+        MeasuredResult.Recorded(answer, total)
+      }(PartialFunction.empty)
+    } finally meter = None
+  }
   private val attempts = new Attempts(charge)
   private val layouts = mutable.Map.empty[String, IndexEntries]
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = attempts.attempt(step)(refusal)
@@ -170,9 +201,21 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     * another transaction's change of it is open. It is the last write so that a unit holds the head for the time of
     * its commit alone: a unit that dies earlier holds nothing that every other writer needs. */
   private[mongodb] def fence(): Unit = {
+    if (measuredFence) return
+    val measured = meter.map { measuring =>
+      val held = new View(MongoStore.StoreCollection)
+      val before = held.get(MongoStore.HeadId)
+      writes()
+      (measuring, held, before)
+    }
     val head = raw(MongoStore.StoreCollection).findOneAndUpdate(session, Filters.eq("_id", MongoStore.HeadId), new BsonDocument("$inc", new BsonDocument("n", new BsonInt64(1L))),
       new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).maxTime(bound(None), TimeUnit.MILLISECONDS))
     if (head == null) throw MongoFailure(MongoFailure.Kind.Layout)
+    measured.foreach { (measuring, held, before) =>
+      charge(1L, held.measuredEntries(before, head))
+      measuring.record(head)
+      measuredFence = true
+    }
   }
   /** A write of the unit is about to be sent. */
   private def writes(): Unit = {
@@ -232,6 +275,7 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
       } catch { case missing: MongoCommandException if missing.getErrorCode == OpenUnit.NamespaceNotFound => Vector.empty }
       new IndexEntries(specs, limits.unitIndexEntries)
     })
+    private[OpenUnit] def measuredEntries(before: Option[BsonDocument], after: BsonDocument): Long = layout.cost(before, Some(after))
     private def found(query: Query, read: ClientSession, millis: Long) = {
       val answer = collection.find(read, query.filter).maxTime(millis, TimeUnit.MILLISECONDS)
       query.sort.foreach(answer.sort)
@@ -270,6 +314,7 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     private def key(doc: BsonDocument): Bson = Filters.eq("_id", doc.get("_id"))
     private def after(id: BsonValue): BsonDocument = first(Query(Filters.eq("_id", id))).getOrElse(throw new IllegalStateException("written document missing in its transaction"))
     private def added(document: BsonDocument): Unit = {
+      meter.foreach(_.record(document))
       val query = new RawBsonDocument(Doc("_id" -> document.get("_id")), new BsonDocumentCodec())
       attempts.record(layout.cost(None, Some(document))) { writes(); require(collection.deleteOne(session, query).getDeletedCount == 1, "inserted document missing at undo") }
     }
@@ -277,11 +322,18 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
       writes(); require(collection.replaceOne(session, key(before), before).getMatchedCount == 1, "changed document missing at undo")
     }
     private def replaced(before: BsonDocument, next: => BsonDocument): Unit = {
+      if (meter.isDefined) {
+        val resulting = next
+        meter.foreach(_.record(resulting))
+        attempts.record(measuredEntries(Some(before), resulting)) { () }
+        return
+      }
       val cost = if (layout.hasSecondary) layout.cost(Some(before), Some(next)) else 1L
       attempts.record(cost)(replace(before))
     }
     private def removed(before: BsonDocument): Unit = attempts.record(layout.cost(Some(before), None)) { writes(); collection.insertOne(session, before); () }
     def insert(document: BsonDocument): Unit = sent { collection.insertOne(session, identified(document)); () } {
+      meter.foreach(_.size(document))
       collection.insertOne(session, identified(document)); added(document)
     }
     def insertAll(documents: Seq[BsonDocument]): Unit = if (documents.nonEmpty) {
@@ -292,6 +344,7 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     def put(document: BsonDocument): Unit = sent {
       collection.replaceOne(session, key(identified(document)), document, new ReplaceOptions().upsert(true)); ()
     } {
+      meter.foreach(_.size(document))
       val before = collection.findOneAndReplace(session, key(identified(document)), document, new FindOneAndReplaceOptions().upsert(true).maxTime(bound(None), TimeUnit.MILLISECONDS))
       if (before == null) added(document) else replaced(before, document)
     }
@@ -326,6 +379,7 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     }
     private def remove(filter: Bson, options: FindOneAndDeleteOptions): Option[BsonDocument] = {
       val before = Option(collection.findOneAndDelete(session, filter, options.maxTime(bound(None), TimeUnit.MILLISECONDS)))
+      meter.foreach(m => before.foreach(m.record))
       before.foreach(removed)
       before
     }

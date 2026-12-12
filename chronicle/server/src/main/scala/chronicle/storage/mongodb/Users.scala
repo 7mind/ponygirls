@@ -18,9 +18,9 @@ private[mongodb] final case class StoredUser(id: String, login: String, enabled:
   * never meets, because it reads who holds a login before it writes one. */
 private[mongodb] object Users {
   val collection: Collection = Collection("ch_users", Vector(Index("login", Doc("login" -> Doc.int(1)), unique = true)))
-  private def document(user: StoredUser): BsonDocument = Doc("_id" -> Doc.text(user.id), "login" -> Doc.text(user.login), "enabled" -> Doc.flag(user.enabled),
+  def document(user: StoredUser): BsonDocument = Doc("_id" -> Doc.text(user.id), "login" -> Doc.text(user.login), "enabled" -> Doc.flag(user.enabled),
     "admin" -> Doc.flag(user.admin), "credential" -> Doc.text(user.credential))
-  private def user(document: BsonDocument): StoredUser = {
+  def user(document: BsonDocument): StoredUser = {
     val stored = Stored(collection.name, document)
     StoredUser(stored.id, stored.text("login"), stored.flag("enabled"), stored.flag("admin"), stored.text("credential"))
   }
