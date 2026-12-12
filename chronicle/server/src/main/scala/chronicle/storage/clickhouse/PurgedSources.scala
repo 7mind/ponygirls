@@ -59,7 +59,7 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
         (if (entry.what == RetireRow.Staged) eraseGeneration(view, entry.lineage, entry.id) else eraseLineage(view, entry.lineage)) ||
           delete(view, Retire, row.key)
       }
-    if (!erased) delete(view, PurgeQ, marker)
+    if (!erased && !remove(view, Continue, Continue.prefix(source), bound)) delete(view, PurgeQ, marker)
     true
   }
 

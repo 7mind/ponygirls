@@ -692,6 +692,16 @@ of the models' readings and the ledger of adopted manifests are not built for it
 absent (`ModelsMount.Absent`): no route, no loop that writes readings, and the dashboard's Activity section is the
 live table alone.
 
+**Embedding-space start.** A preferred space change for the same registered annotation identity moves all
+matching targets, even for disabled owners or owners with indexing off. Installation and the owner switch fit
+one engine unit or refuse together. In the [bounded install fixture](CONTRACT.md#a-change-of-the-embedding-space-no-wire-change-190),
+40 versions including the header (34,581 measured bytes; 26,977 encoded bytes) committed in 1.062 s at load
+86.79; a 34-version unit refused that shape. This does not establish a production-sized transfer or deployment.
+A replacement run can continue an earlier run's verified annotation, never its embedding or unfinished answers.
+Continuation rows are keyed by source, job and run and are hidden as soon as the source is purged. Change history
+is ordered by its native sequence, not by timestamp. Before any production transfer, the importers still owe a
+hardening review.
+
 A store that was laid out before the engine's `control` had the server's check of the head is refused where it
 is opened (`store-layout`), and no upgrade is built: an operator of a test store has an administrator of the
 server drop the store's tables and opens the store again, which lays it out; nothing of the old store is carried

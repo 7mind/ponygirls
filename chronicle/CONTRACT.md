@@ -168,6 +168,15 @@ There is no exactly-once provider-call claim across response/commit crashes: onl
 
 ## A change of the embedding space (no wire change, 1.9.0)
 
+On ClickHouse, registration, account installation, the owner switch, queue repair, run continuations and the
+change record share one committed unit. Idempotent width-table creation precedes that unit and is not registration.
+The unit admits at most 1,048,448 versions and 268,402,943 measured bytes including its header, enforces the
+per-row JSON bound, and has a 60-second deadline. A nonfit refuses the whole installation (`unit-too-large`),
+not just the job writes; expiration is `unit-too-long`. In an owned-server fixture with three moved owners,
+two unfinished jobs, one kept partial, one carried failure, one completed publication and a changed account,
+the combined start took 1.062 s and wrote 40 versions (34,581 measured bytes, 26,977 encoded bytes). A 34-version
+unit refused that shape without committing any prefix. These are unit bounds, not owner or head counts.
+
 On MongoDB, registration, installation and the whole owner retarget are one fenced writer. Its budget is 25,000 written documents and 100,000 index entries, and at most 45 seconds before commit starts. The installation's registry and account writes share that budget with the target, job, continuation, change record and exact-scope cleanup writes. An over-capacity install refuses `unit-too-large`; an expired writer refuses `unit-too-long`. Neither commits a prefix, moves any target or job, or publishes a new registry row. Queue repair runs in separate units only **after** installation commits.
 
 Each replaced job charges its old and new index keys together; a queued head ended with a new successor and a continuation uses 3 documents and 13 entries. With just one target, two registry documents and a record beside such heads, 7,692 is the arithmetic entry ceiling, not a head limit or time guarantee. On owned MongoDB, 640 such heads changed 1,924 documents and committed in 371 ms; their index charge is calculated at 8,324 entries. A scaled admission test with two owners, a partial answer and a managed-token insert fit at 14 documents and 36 entries; reducing either bound by one refused the whole install. With a same-ID token rotation instead of an insertion, 36 entries refused and 37 fit: the old digest key also counts. The runtime's own fence adds one metadata row, outside the admission meter.
