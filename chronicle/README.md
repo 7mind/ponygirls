@@ -726,19 +726,20 @@ append state. Files placement, uploads (28–29) and a published pointer whose k
 before reserve; a receipt is never reclassified as an upload without a proved committed attempt.
 
 The Archive receives at most five raw records per origin within the current checked envelope. Other ceilings
-include the source reader's locator and receipt limits, the archive view's per-kind/per-origin limits, and a
+include a message whose value and companions exceed an eighth of the engine's answer budget (refused `Limit` at that
+message before reservation, not at readback), the source reader's locator and receipt limits, the archive view's per-kind/per-origin limits, and a
 joint frozen proof no larger than the configured transfer byte allowance. These are admission ceilings, not
 production throughput or size claims. The importer remains dark, PostgreSQL stays in production, and a
 hardening review and production-sized rehearsal are owed before any production transfer.
 
-An owned PostgreSQL → ClickHouse slice through the dark default resource carried 28 Archive records, including
-a five-record raw origin, a split scalar, an empty file and out-of-order permanent receipts. With authority and
-empty-kind work included, copy took 55.08 s (0.51 Archive records/s), validation plus promotion 82.96 s (0.34/s)
-and readback 41.43 s (0.68/s). One-minute load was 70.24 at suite start and 83.90 at the Ready sample. The Ready
-active parts held 160,506 bytes of control, scratch and products together. A one-origin lost-INSERT/replay
-fixture sampled after Copy and at Ready reached 91,278 active bytes, including abandoned scratch (start load
-67.41). Neither observation bounds merge space or rehearses the complete manifest. The registry-joined pair
-additionally requires the real owner target to exercise the ordinary append that consumes a raw-only record key.
+An owned PostgreSQL → ClickHouse slice through the dark default resource, without the Registry kinds, carried 28
+Archive records, including a five-record raw origin, a split scalar, an empty file and out-of-order permanent
+receipts. With authority and empty-kind work included, copy took 41.66 s (0.67 Archive records/s), validation plus
+promotion 69.46 s (0.40/s) and readback 30.20 s (0.93/s). One-minute load was 49.00 at suite start and 53.65 at the
+Ready sample. The Ready active parts held 160,311 bytes of control, scratch and products together. A one-origin
+lost-INSERT/replay fixture reached 91,311 active bytes, including abandoned scratch. Neither observation bounds merge
+space or rehearses the complete manifest. The pair test in its registry-joined form (real owner target, then the
+ordinary append that consumes a raw-only record key) has not been run: it needs the Registry family beside this one.
 
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
