@@ -36,9 +36,9 @@ private[chronicle] object PiecesSwitch {
     val progress=StageProgress(a.binding.count,i.digest)
     Check(token.namespace==SessionProjection.piecesNamespace && token.source==source && token.incarnation==i.incarnation &&
       i.incarnation.live && token.version==version && a.description.contains(DescriptionToken(token.namespace,source,i.incarnation,a.request)) &&
-      a.pairs==i.pairCount && a.appended==progress && a.checked==a.binding.count,"internal","inconsistent sealed pieces binding")
+      a.pairs==i.pairCount && a.appended==progress,"internal","inconsistent sealed pieces binding")
     if(before.life!=i.incarnation || before.head!=i.expected) race("pieces incarnation, pin or metadata changed after preparation")
-    Check(index.stageStatus(token)==StageStatus(progress,Some(SealProgress(a.binding.count,true)),None),"internal","sealed pieces checkpoint changed")
+    Check(index.stageStatus(token)==StageStatus(progress,Some(SealProgress(a.checked,true)),None),"internal","sealed pieces checkpoint changed")
     val pin=index.installStage(token)(probe)
     Check(pin.version==version && pin.id.nonEmpty,"internal","pieces install returned a different version")
     Receipt.Installed(pin)

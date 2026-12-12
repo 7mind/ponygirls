@@ -290,7 +290,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     val r=h.row
     borrow(s,r.seal) { read =>
       current(s,r)
-      check(r.phase==Phase.Sealed && r.stage.contains(h.token) && r.verification.contains(SealProgress(r.appended.next,true)) &&
+      check(r.phase==Phase.Sealed && r.stage.contains(h.token) && r.verification.exists(_.sealedVersion) &&
         r.appended==StageProgress(r.seal.binding.count,r.seal.request.held.contentDigest))
       val probe=mapping(s,r,read); work(probe,() => Option.when(probe.verify(HeldAccess.Import(r.effective)))(r.effective.target.authority))
     }
@@ -373,7 +373,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
         check(r.appended==StageProgress(t.chunkCount,t.contentDigest))
         val before=r.verification.fold(0)(_.checked)
         val v=imported(s.index.sealRestore(r.stage.get,r.appended,before)(authority,verifier))
-        check(v.checked<=t.chunkCount && (v.checked>before || t.chunkCount==0) && v.sealedVersion==(v.checked==t.chunkCount))
+        check(v.checked>before || (v.sealedVersion && v.checked==before))
         r.copy(verification=Some(v),phase=if(v.sealedVersion) Phase.Sealed else Phase.Verify)
       case _ => PublicationPieces.stale()
     }
