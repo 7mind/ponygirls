@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
-import chronicle.{ArchiveDeclaration, Config, EmbeddingLedger, Fixtures, IndexProfile, IndexProfileCatalog, OwnerProfileSwitch, OwnerTarget, PostgresTransferFence}
+import chronicle.{ArchiveDeclaration, Config, EmbeddingLedger, Fixtures, IndexProfile, IndexProfileCatalog, OwnerProfileSwitch, OwnerTarget, PostgresLifecycle}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.ImportClosure.BlockObligation
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -37,7 +37,7 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
     val commit = db.current().get
     val freeze = FreezeId(UUID.randomUUID())
     val digest = SourceFixture.hash
-    val header = Header(PostgresTransferFence.Marker, UUID.randomUUID(), freeze.value, epoch, Placement.Store, digest, digest, digest, digest)
+    val header = Header(PostgresLifecycle.searchFillSchema._2, UUID.randomUUID(), freeze.value, epoch, Placement.Store, digest, digest, digest, digest)
     val reservation = Reservation(Frozen(FreezeRequest(freeze, id, Placement.Store), header), digest)
     ExportWitness.Target(reservation, NativeHead(id, commit.sequence, utf8(commit.id)))
   }
