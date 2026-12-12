@@ -221,6 +221,18 @@ layout (one stored vector and one entry of the vector index for each distinct te
 vectors have them: `chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies
 search across the services extends to Haystack, Manure and Blabber.
 
+**What a page costs** was measured on 2026-12-12 on the shared index as both services construct it; the conditions,
+the table and what was not measured are in `haystack/server/README.md`, "The unified search on PostgreSQL", "What a
+page costs". At this service's size that day, 43 844 published chunks (read by a count statement), a hybrid page,
+which is the default mode, took 563 ms and a semantic page 790 ms (the medians of five calls each on a shared
+host at a load of 65 to 75; the calls took 544 to 931 and 615 to 1 527 ms); at 100 000 chunks 1 641 and 1 253 ms
+(a load of 48 to 62). The cost grows about in proportion to the chunks in scope, and no difference between the two
+pages shows through the scatter of the calls. The statement's bound of 30 s (`statementTimeoutMs`, and the role's
+own setting) was not approached: by the two costs a chunk at 100 000 chunks, a page would take 30 s at about two
+million chunks in scope, an extrapolation over about twenty times the largest size timed and no measurement. The
+figures are of vectors of 768 dimensions and of sources of four chunks; an artifact has a chunk for its name, for
+each path of its manifest and for each tag, so one with a long manifest counts for many.
+
 **Two kinds of identity.** The block says in one of two ways what the embedding service serves, and one never stands
 in for the other. The seven members `model`, `revision`, `dimensions`, `sendDimensions`, `queryPrefix`,
 `documentPrefix` and `normalization` are the embedding space: with the corpus policy they are the profile of the index,

@@ -324,7 +324,8 @@ returns twice is taken once.
   whatever the query's scope holds: the index ranks every published chunk in
   the scope for each page it is asked for, and reads no approximate index. A
   search by meaning therefore takes longer the more is published in its
-  scope (`../server/README.md`, "The unified search on PostgreSQL").
+  scope; what a page costs at a size is measured in `../server/README.md`,
+  "The unified search on PostgreSQL", "What a page costs".
   Until 2026-12-12 a scope above 20 000 published chunks was answered by the
   index's approximate scan (HNSW), which can miss records: where many
   published chunks share one vector (each tag that the corpus policy projects

@@ -526,6 +526,55 @@ of the vector index for each distinct text of an owner, as Chronicle's text vect
 `chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies search across the
 services extends to Haystack, Manure and Blabber.
 
+**What a page costs.** Measured on 2026-12-12 by a harness that is not committed (unit XS; commit `581713df5`): the
+library's own `search` in a unit of work of the services' engine (`JdbcDatabase.transaction`: a pooled connection,
+reset when it is borrowed, with the pool's statement timeout of 30 s), over the index as `PostgresStorage.apply`
+constructs it, filled by the library's own `put`, `claim`, `accept` and `publish`; a page of 100 hits with every
+source in scope. An owned PostgreSQL 18.7 with pgvector 0.8.7 and `initdb`'s settings (128 MB of shared buffers, at
+most two parallel workers a gather, JIT on) under a role with the deployment's two settings, `work_mem` 4 MB and a
+statement timeout of 30 s; synthetic sources of four chunks (a title, a description, two tags), vectors of 768
+dimensions that are random directions and a function of the text. The first two sizes are those of the deployed
+indexes that day, read by two count statements: 6 564 published chunks in Haystack's, 43 844 in Manure's.
+Milliseconds of five calls after one that is not counted, each with a text and so a vector of its own. *The
+semantic page* is the exact semantic leg with the page's rerank and its `pending` count, which is what a find
+reads; *the hybrid page*, as a hybrid `retrieve` reads it, adds the word leg, here for a word that one source in
+200 holds. At each size the semantic page was timed first, within three minutes of the size's fill, and the hybrid
+page after it. The host is shared (128 processors) and was not calm: its 1-minute load was 83 when the run
+began and 62 when it ended, and is beside each row as it was at the row's calls.
+
+| Published chunks in scope | Sources | Semantic page: the five calls | Median | Hybrid page: the five calls | Median | Load |
+|---|---|---|---|---|---|---|
+| 6 564 | 1 641 | 84, 97, 92, 81, 80 | 84 | 85, 85, 90, 86, 86 | 86 | 63 |
+| 43 844 | 10 961 | 615, 1 527, 790, 884, 634 | 790 | 931, 585, 563, 559, 544 | 563 | 65 to 75 |
+| 100 000 | 25 000 | 1 271, 1 211, 1 199, 1 253, 1 416 | 1 253 | 1 409, 2 310, 1 641, 1 379, 1 773 | 1 641 | 48 to 62 |
+
+- **At the sizes of 12 December** a semantic page took 84 ms over 6 564 chunks (Haystack's index) and 790 ms
+  over 43 844 (Manure's), a hybrid page 86 and 563 ms (the medians, at a load of 63 and of 65 to 75).
+- **The cost grows about in proportion to the chunks in scope**: 12.5 to 18.0 µs a chunk for the semantic
+  page and 12.8 to 16.4 for the hybrid one (the medians). In the instrumented plans (`EXPLAIN (ANALYZE,
+  BUFFERS)`, once a size after the timed calls) 622 of 750 ms at 43 844 chunks and 1 229 of 1 463 ms at 100 000
+  are the pass over the scope's chunks: for each chunk a look at its publication and one at its audience, and its
+  distance, for which the vector is fetched from out of line. From 43 844 chunks on, the sort that keeps each
+  record's nearest chunk no longer fits `work_mem` and is written to disk (3 264 kB there, 7 440 kB at 100 000).
+- **No difference between the two pages shows through the scatter**: the word leg adds little for such a word.
+  Single calls scatter with the host's load (615 to 1 527 ms for the semantic page at 43 844 chunks, 1 379 to
+  2 310 ms for the hybrid page at 100 000), and where one page's median is far from the other's (790 against
+  563 ms; 1 253 against 1 641 ms) that scatter is the difference, not the mode.
+- **The 30 s were not approached.** The largest size timed, 100 000 chunks, took 1 253 and 1 641 ms. By those two
+  costs a chunk, a page would take 30 s at about two million chunks in scope (2 400 000 and 1 800 000): an
+  extrapolation over about twenty times the largest size timed, on this host and with the data in memory, and no
+  measurement. A statement that reaches the bound is ended (`statementTimeoutMs`) and its request is answered
+  `503 unavailable`.
+- **A find** reads one such page for each search text, and up to ten for a text whose context the index cannot
+  filter, 80 at most: the bound is each statement's, and a find takes its pages' times together.
+- *Not measured:* 200 000 chunks, which the run was to time and did not reach before the host was needed again
+  (on the loaded host the fill to 100 000 chunks took 21 minutes, most of them with one connection publishing: a
+  fault of the harness's fill, on which no timed call depends); a calm host; a model's vectors; the deployed
+  services, of which nothing but the two counts was read; concurrent requests; a server with other settings or
+  with less memory than the data.
+- Raw output, the instrumented plans and the harness: `.local/embedding-models-20261205/evidence/XS/author/measure/`
+  of the main checkout (`run-4`), outside git.
+
 *What follows, to the end of this section, was measured under the adaptive scan*, the setting this storage selected
 until 2026-12-12: a bounded count before every semantic page, and above 20 000 published chunks in a query's scope
 the approximate scan of the HNSW index. It stays as that setting's measured history. Its exact pages (a scope within
