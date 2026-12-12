@@ -126,11 +126,12 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
 
   /** Read the names in the reverse direction as well. A raw stage cannot hide an extra row merely
     * because no RawSpan refers to it; every actual row must tile the segment's declared file ranges. */
-  private[clickhouse] def rawCoverage(view: ReadView, o: OriginAddress, address: SegmentAddress, cap: Int): Unit = {
+  private[clickhouse] def rawCoverage(view: ReadView, o: OriginAddress, address: SegmentAddress, cap: Int): Long = {
     val s = segment(view, o, address)
     val k = originKey(Kind.Origin, o.head.origin)
     check(k, s.stages(1).nonEmpty == s.raw.nonEmpty, Refusal.InvalidDensity)
-    if (s.raw.nonEmpty) {
+    if (s.raw.isEmpty) 0L
+    else {
       val nativeKey = ChronicleKinds.Seg.key(s.source, s.epoch, s.number)
       val rows = view.select(SnapshotQuery(s"SELECT ordinal, file, byte_offset, length(content) AS bytes " +
         s"FROM ${ChronicleTables.Raw.name} WHERE namespace = {owner:String} AND source = {source:String} AND stage = {stage:String} " +
@@ -145,6 +146,7 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
         r.offset >= 0 && r.bytes > 0 && r.bytes <= o.head.files(r.file) - r.offset), Refusal.InvalidDensity)
       val ends = s.raw.map(r => r.file -> (r.offset, r.offset + r.bytes)).toMap
       val cuts = scala.collection.mutable.Map.from(s.raw.map(r => r.file -> r.offset))
+      var spans = 0L
       rows.zipWithIndex.foreach { case ((ordinal, f, start, bytes), index) =>
         val file = f.getOrElse(refuse(k, Refusal.InvalidDensity))
         val offset = cuts.getOrElse(file, refuse(k, Refusal.InvalidDensity))
@@ -152,9 +154,19 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
         check(k, ordinal == index && start.contains(offset) && bytes > 0 && bytes <= stop - offset && bytes <= chronicle.EpochWriter.segmentBytes,
           Refusal.InvalidDensity)
         cuts.update(file, offset + bytes)
+        spans = Math.addExact(spans, (offset + bytes - 1L) / RawFiles.BucketBytes - offset / RawFiles.BucketBytes + 1L)
       }
       check(k, ends.forall { (file, ends) => cuts(file) == ends._2 }, Refusal.InvalidDensity)
+      spans
     }
+  }
+
+  private[clickhouse] def rawSpanCoverage(view: ReadView, address: RevisionAddress, expected: Long): Unit = {
+    val key = originKey(Kind.Origin, address.origin)
+    val prefix = ChronicleKinds.RawSpan.prefix(address.id.session, address.epoch)
+    val actual = view.select(SnapshotQuery("SELECT count() AS total FROM spans", List(SnapshotTable("spans", ChronicleKinds.RawSpan.name, prefix)),
+      Nil, Some(limits.admittedStatement)))(_.whole("total"))
+    check(key, actual == Vector(expected), Refusal.InvalidDensity)
   }
 
   private[clickhouse] def keys(view: ReadView, o: OriginAddress, s: SegmentAddress, after: Option[Key]): Iterator[Record] = {
@@ -167,7 +179,12 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     if (!s.sparse || start >= end) Iterator.empty
     else {
       val seg = segment(view, o, s)
-      def read(from: Long) = view.staged(ChronicleTables.Records, o.head.owner, seg.source.toString, seg.stages(2), from, 1).headOption
+      def read(from: Long) = {
+        val found = view.staged(ChronicleTables.Records, o.head.owner, seg.source.toString, seg.stages(2), from, 2)
+        check(anchor, (from != s.firstRecord.toLong || found.nonEmpty) &&
+          (found.size != 2 || found(0).ordinal < found(1).ordinal), Refusal.InvalidDensity)
+        found.headOption
+      }
       Iterator.unfold(start) { from =>
         if (from >= end) None
         else read(from).map { row =>
@@ -183,7 +200,7 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     }
   }
 
-  private def candidates(view: ReadView, kind: Kind, after: Option[Key]): Iterator[Record] = {
+  private def seek(view: ReadView, kind: Kind, after: Option[Key]): Iterator[Record] = {
     def beginning(a: ArchiveOrigin, part: Int): Long = after.filter(_.parts.head == Part.Archive(a)).flatMap(_.parts.lift(part)).collect {
       case Part.Num(n) => n + 1L
     }.getOrElse(0L)
@@ -245,7 +262,7 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
   def page(view: ReadView, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page = {
     bind(view, at)
     after.foreach(_.check(kind, at.snapshot))
-    val input = candidates(view, kind, after.map(_.position.asInstanceOf[CursorPosition.Keyset].last)).buffered
+    val input = seek(view, kind, after.map(_.position.asInstanceOf[CursorPosition.Keyset].last)).buffered
     val rows = Vector.newBuilder[Record]
     var count = 0
     var bytes = 0L
@@ -285,16 +302,26 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     bind(view, at)
     val position = after.map(bytes => decodeCursor(checked(Key(Kind.Revision, Vector.empty), Refusal.InvalidCursor)(
       UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toArray)).toString)))
-    position.foreach(_.check(Kind.Revision, at.snapshot))
+    position.foreach { c =>
+      if (c.kind != Kind.Revision && c.kind != Kind.IngestReceipt) throw TransferFailure(Refusal.InvalidCursor, Some(c.kind))
+      c.check(c.kind, at.snapshot)
+    }
     val last = position.map(_.position.asInstanceOf[CursorPosition.Keyset].last)
-    val next = catalogue.revisionRanges(Kind.Revision, last).find(a => last.forall(keyOrder.lt(_, revisionKey(a.id))))
+    val next = if (last.exists(_.kind == Kind.IngestReceipt)) None
+      else catalogue.revisionRanges(Kind.Revision, last).find(a => last.forall(keyOrder.lt(_, revisionKey(a.id))))
     val result = next.map { a =>
-      val o = catalogue.origin(a.origin).getOrElse(refuse(revisionKey(a.id), Refusal.MissingLink))
+      val k = revisionKey(a.id)
+      val o = catalogue.origin(a.origin).getOrElse(refuse(k, Refusal.MissingLink))
       ClickHouseTransferArchiveChecks.revision(this, view, a, o, maxProductCheckBytes, maxLineBytes, maxValueBytes, maxRawRows)
-      utf8(encodeCursor(Cursor(Kind.Revision, at.snapshot, CursorPosition.Keyset(revisionKey(a.id)))))
+      k
+    }.orElse {
+      catalogue.receiptRanges(last.filter(_.kind == Kind.IngestReceipt)).nextOption().map { a =>
+        readReceipt(view, a.owner, a.sourceKey, a.request, a.session, maxValueBytes).getOrElse(refuse(a.key, Refusal.MissingLink))
+        a.key
+      }
     }
     bind(view, at)
-    result
+    result.map(k => utf8(encodeCursor(Cursor(k.kind, at.snapshot, CursorPosition.Keyset(k)))))
   }
 
   def productBlock(view: ReadView, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes = {

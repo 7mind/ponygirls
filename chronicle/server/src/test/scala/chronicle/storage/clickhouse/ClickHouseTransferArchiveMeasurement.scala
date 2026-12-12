@@ -16,9 +16,11 @@ object ClickHouseTransferArchiveMeasurement {
   import ClickHouseTransferArchiveOrder.*
   import ClickHouseTransferArchiveProducts.*
 
-  private final case class Shape(messages: Int, rawBytes: Int, textBytes: Int)
+  private final case class Shape(messages: Int, rawBytes: Int, textBytes: Int, precedingOrigins: Int = 0)
   private val Largest = Shape(38403, 146057486, 91700000)
-  private val Small = Vector(Shape(256, 2 * BlockBytes + 1024, 600000), Shape(4096, 8 * BlockBytes + 1024, 9780000))
+  private val Small = Vector(Shape(256, 2 * BlockBytes + 1024, 600000), Shape(4096, 8 * BlockBytes + 1024, 9780000),
+    Shape(256, 2 * BlockBytes + 1024, 600000, precedingOrigins = 15))
+  private val ManyOrigins = Shape(256, 2 * BlockBytes + 1024, 600000, precedingOrigins = 159)
   private val Owner = "a"
   private val Batch = 256
   private val MaxFilePlan = 4 * BlockBytes
@@ -26,30 +28,39 @@ object ClickHouseTransferArchiveMeasurement {
 
   private final case class Counts(statements: Long = 0, blocks: Long = 0, in: Long = 0, out: Long = 0,
     readRows: Long = 0, readBytes: Long = 0, writtenRows: Long = 0, writtenBytes: Long = 0) {
+    def +(other: Counts): Counts = Counts(statements + other.statements, blocks + other.blocks, in + other.in, out + other.out,
+      readRows + other.readRows, readBytes + other.readBytes, writtenRows + other.writtenRows, writtenBytes + other.writtenBytes)
     def -(other: Counts): Counts = Counts(statements - other.statements, blocks - other.blocks, in - other.in, out - other.out,
       readRows - other.readRows, readBytes - other.readBytes, writtenRows - other.writtenRows, writtenBytes - other.writtenBytes)
   }
   private final class Meter(inner: Wire) extends Wire {
     private var totals = Counts()
+    private var snapshot = Counts()
     def current: Counts = synchronized(totals)
+    def snapshotReads: Counts = synchronized(snapshot)
     def send(request: WireRequest): WireAnswer = {
       val answer = inner.send(request)
       val summary = answer.summary.flatMap(io.circe.parser.parse(_).toOption).map(_.hcursor)
       def count(name: String): Long = summary.flatMap(c => c.get[Long](name).toOption.orElse(c.get[String](name).toOption.flatMap(_.toLongOption))).getOrElse(0L)
+      val name = ClickHouseFixture.named(request)
+      val next = Counts(1L, if (name == "block") 1L else 0L, request.body.length, answer.body.length,
+        count("read_rows"), count("read_bytes"), count("written_rows"), count("written_bytes"))
       synchronized {
-        val prior = totals
-        totals = Counts(prior.statements + 1, prior.blocks + (if (ClickHouseFixture.named(request) == "block") 1L else 0L),
-          prior.in + request.body.length, prior.out + answer.body.length, prior.readRows + count("read_rows"), prior.readBytes + count("read_bytes"),
-          prior.writtenRows + count("written_rows"), prior.writtenBytes + count("written_bytes"))
+        totals += next
+        if (name == "opening read" || name == ClickHouseFixture.Floor) snapshot += next
       }
       answer
     }
   }
-  private def elapsed[A](meter: Meter, label: String)(run: => A): A = {
+  private def elapsed[A](meter: Meter, witness: Meter, label: String)(run: => A): A = {
     val before = System.nanoTime()
     val initial = meter.current
+    val engineReads = meter.snapshotReads
+    val physicalReads = witness.current
     val result = run
-    println(f"$label seconds=${(System.nanoTime() - before) / 1e9}%.4f native=${meter.current - initial}")
+    val snapshot = meter.snapshotReads - engineReads
+    println(f"$label seconds=${(System.nanoTime() - before) / 1e9}%.4f products=${meter.current - initial - snapshot} " +
+      s"snapshot=$snapshot witness=${witness.current - physicalReads}")
     result
   }
   private def rawWindow(total: Int, offset: Int): Bytes = {
@@ -68,13 +79,31 @@ object ClickHouseTransferArchiveMeasurement {
 
   private def run(shape: Shape): Unit = ClickHouseFixture { fixture =>
     val wire = new Meter(fixture.db.wire())
+    val witnessWire = new Meter(fixture.db.wire())
     val storage = fixture.storage(fixture.over(_ => wire))
     val declared = new ClickHouseStore(ClickHouseFixture.config, storage, () => storage)
     storage.start(declared.declaration(declared.config), _ => ())
     // One ordinary acknowledged unit before charging. It installs the source identity, without any native segments.
     val empty = RawFile("archive.jsonl", ChronicleWire.hash(""), "")
-    val request = Fixtures.snapshot().copy(files = List(empty), digest = empty.sha256, messages = Nil)
-    val planted = storage.ingest(Owner, request)
+    val seeds = Vector.fill(shape.precedingOrigins + 1) {
+      val base = Fixtures.snapshot()
+      val ask = base.copy(requestId = UUID.randomUUID(), source = base.source.copy(collectorNamespace = UUID.randomUUID().toString),
+        files = List(empty), digest = empty.sha256, messages = Nil)
+      ask -> storage.ingest(Owner, ask)
+    }.sortBy { (_, r) => Key(Kind.Revision, Vector(Part.Id(r.sessionId), Part.Num(r.revision))) }(using keyOrder)
+    val (request, planted) = seeds.last
+    if (shape.precedingOrigins > 0) {
+      val rawSize = 6 * BlockBytes / shape.precedingOrigins
+      val raw = new String(rawWindow(rawSize, 0).toArray, UTF_8)
+      val f = RawFile(empty.path, ChronicleWire.hash(raw), raw)
+      val messages = List.tabulate(shape.messages)(i => Message(s"preceding-$i", None, "user", "p" * (shape.textBytes / shape.messages), None, 0))
+      elapsed(wire, witnessWire, s"plant ${shape.precedingOrigins} preceding legacy origins") {
+        seeds.init.foreach { (base, prior) =>
+          storage.ingest(Owner, base.copy(requestId = UUID.randomUUID(), expectedRevision = prior.revision,
+            files = List(f), digest = f.sha256, messages = messages))
+        }
+      }
+    }
     val original = storage.reading(_.get(ChronicleKinds.Rev.name, RevRow.key(planted.sessionId, planted.revision))).map(RevRow.value).get
     require(original.segments == 0)
     val id = RevisionId(planted.sessionId, planted.revision)
@@ -82,7 +111,7 @@ object ClickHouseTransferArchiveMeasurement {
     val file = FileId(origin, 0)
     val key = revisionKey(id)
     val engine = Engines.config(fixture.db, Engines.Units)
-    val native = new RuntimeInventory(new ClickHouseClient(wire, fixture.db.name, engine.statements, () => UUID.randomUUID().toString), fixture.db.name, Engines.Units)
+    val native = new RuntimeInventory(new ClickHouseClient(witnessWire, fixture.db.name, engine.statements, () => UUID.randomUUID().toString), fixture.db.name, Engines.Units)
     var messageCut = MessageCut.empty
     var records = 0
     var segmentNumber = 0
@@ -113,7 +142,7 @@ object ClickHouseTransferArchiveMeasurement {
       segmentNumber += 1
     }
 
-    elapsed(wire, s"plant messages=${shape.messages} rawBytes=${shape.rawBytes}") {
+    elapsed(wire, witnessWire, s"plant messages=${shape.messages} rawBytes=${shape.rawBytes} precedingOrigins=${shape.precedingOrigins}") {
       (0 until shape.messages).grouped(Batch).foreach { positions =>
         val msgRows = Vector.newBuilder[StagedRow]
         val fragments = Vector.newBuilder[StagedRow]
@@ -154,28 +183,48 @@ object ClickHouseTransferArchiveMeasurement {
       storage.writing(_.put(row))
     }
 
+    def parts(label: String): Unit = {
+      val layout = fixture.db.rows("SELECT name, extract(engine_full, 'index_granularity = ([0-9]+)') AS mark " +
+        "FROM system.tables WHERE database = currentDatabase() AND name IN ('control', 'ch_messages', 'ch_raw') ORDER BY name")
+        .map(row => row.text("name") -> row.text("mark"))
+      val default = fixture.db.rows("SELECT value FROM system.merge_tree_settings WHERE name = 'index_granularity'").head.text("value")
+      val counts = fixture.db.rows("SELECT table, count() AS parts, sum(rows) AS rows, sum(marks) AS marks FROM system.parts " +
+        "WHERE database = currentDatabase() AND active AND table IN ('control','ch_messages','ch_raw') GROUP BY table ORDER BY table")
+        .map(row => (row.text("table"), row.whole("parts"), row.whole("rows"), row.whole("marks")))
+      println(s"$label active name/parts/rows/marks=$counts markRows=$layout default=$default")
+    }
     val at = witness(native)
     val locator = storage.reading { view =>
       val bounds = CensusBounds(Batch, 2000000L, 64L * BlockBytes, storage.limits.admittedStatement)
-      val mapping = sources(view, "", None, bounds).map(_._2).map(s => s.session -> s).toMap
-      val cuts = revisions(view, "", None, bounds, 1, mapping.get).flatMap(_._2)
-      val named = segments(view, "", None, bounds)
-      require(named.size == segmentNumber)
+      val mapping = sources(view, ChronicleKinds.Source.prefix(Owner), None, bounds).map(_._2).map(s => s.session -> s).toMap
+      val cuts = uuidPrefixes.flatMap(prefix => revisions(view, prefix, None, bounds, 1, mapping.get).flatMap(_._2))
+      val named = uuidPrefixes.flatMap(prefix => segments(view, prefix, None, bounds))
+      require(cuts.map(_.id) == cuts.map(_.id).sortBy(revisionKey)(using keyOrder))
+      require(named.count(_._2 == id.session) == segmentNumber)
       prepareFromCensus(at, cuts, named, Vector.empty, Set.empty, 32L * BlockBytes, Batch, 1)
     }
+    parts("before probes")
     val reader = new ClickHouseTransferArchiveRead(native, locator, storage.limits, BlockBytes, 256L * BlockBytes, BlockBytes, Batch)
     def cursor(position: Int) = Cursor(Kind.Message, at.snapshot, CursorPosition.Keyset(Key(Kind.Message, Vector(Part.Archive(origin), Part.Num(position)))))
-    val last = elapsed(wire, "late-message") { storage.reading(reader.page(_, at, Kind.Message, Some(cursor(shape.messages - 2)), Bounds(1, BlockBytes))) }
+    val last = elapsed(wire, witnessWire, "late-message") { storage.reading(reader.page(_, at, Kind.Message, Some(cursor(shape.messages - 2)), Bounds(1, BlockBytes))) }
     require(last.records.map(keyOfPosition) == Vector(shape.messages - 1))
-    val end = elapsed(wire, "message-EOF") { storage.reading(reader.page(_, at, Kind.Message, last.next, Bounds(1, BlockBytes))) }
+    val batch = elapsed(wire, witnessWire, "late-message-page-32") {
+      storage.reading(reader.page(_, at, Kind.Message, Some(cursor(shape.messages - 33)), Bounds(32, BlockBytes)))
+    }
+    require(batch.records.map(keyOfPosition) == (shape.messages - 32 until shape.messages).toVector)
+    val end = elapsed(wire, witnessWire, "message-EOF") { storage.reading(reader.page(_, at, Kind.Message, last.next, Bounds(1, BlockBytes))) }
     require(end.records.isEmpty && end.next.isEmpty)
     val offset = (shape.rawBytes - 1) / BlockBytes * BlockBytes
-    val bytes = elapsed(wire, "late-window") { storage.reading(reader.fileWindow(_, at, file, offset.toLong, shape.rawBytes - offset)) }
+    val bytes = elapsed(wire, witnessWire, "late-window") { storage.reading(reader.fileWindow(_, at, file, offset.toLong, shape.rawBytes - offset)) }
     require(bytes == rawWindow(shape.rawBytes, offset))
     val rawKey = Key(Kind.FileBlock, Vector(Part.Archive(origin), Part.Num(0), Part.Num(offset.toLong - BlockBytes)))
-    val blocks = elapsed(wire, "late-file-block") { storage.reading(reader.page(_, at, Kind.FileBlock, Some(Cursor(Kind.FileBlock, at.snapshot,
+    val blocks = elapsed(wire, witnessWire, "late-file-block") { storage.reading(reader.page(_, at, Kind.FileBlock, Some(Cursor(Kind.FileBlock, at.snapshot,
       CursorPosition.Keyset(rawKey))), Bounds(1, 2L * BlockBytes))) }
     require(blocks.records == Vector(Record.FileBlock(file, offset.toLong, bytes)))
+    if (shape == Small.head) elapsed(wire, witnessWire, "check-one-entire-revision") {
+      require(storage.reading(reader.checkProducts(_, at, None, Bounds.Production)).nonEmpty)
+    }
+    parts("after probes")
     println(s"product stagedRows=$rows versionsWithHeaders=$versions bytesWithHeaders=$charged")
   }
   private def keyOfPosition(row: Record): Int = row match {
@@ -190,8 +239,9 @@ object ClickHouseTransferArchiveMeasurement {
     heap.forEach(_.resetPeakUsage())
     args.toList match {
       case List("sample") => Small.foreach(run)
+      case List("kind") => run(ManyOrigins)
       case List("legacy") => run(Largest)
-      case _ => throw new IllegalArgumentException("choose sample or legacy")
+      case _ => throw new IllegalArgumentException("choose sample, kind or legacy")
     }
     println(s"JVM heap-pool peak upper bound=${heap.stream().filter(_.getType == java.lang.management.MemoryType.HEAP).mapToLong(_.getPeakUsage.getUsed).sum()}")
   }

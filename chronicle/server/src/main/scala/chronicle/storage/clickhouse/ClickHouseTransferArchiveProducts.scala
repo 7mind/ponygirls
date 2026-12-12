@@ -139,6 +139,80 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
   def placement(value: Placement): Unit = if (value != Placement.Store)
     throw chronicle.storage.transfer.TransferFailure(Refusal.Placement, Some(Kind.FileExtent))
 
+  /** Shape-based admission, not a promise that a native seek has population-independent work. Supply
+    * ceilings from the owned measurement; the importer runs both passes BEFORE it reserves a target. */
+  final case class PopulationCaps(kindRows: Long, kindFrameBytes: Long, originMessages: Int, originRecords: Int,
+    originMessageBytes: Long, originRawBytes: Long, valueBytes: Long) {
+    require(kindRows > 0 && kindFrameBytes > 0 && originMessages > 0 && originRecords > 0 &&
+      originMessageBytes > 0 && originRawBytes > 0 && valueBytes > 0)
+  }
+  private val archiveKinds = Set(Kind.Revision, Kind.Origin, Kind.Message, Kind.RecordKey, Kind.RevisionFile,
+    Kind.File, Kind.FileBlock, Kind.IngestReceipt)
+
+  /** A conservative initial receiving envelope from the owned probes. The late-seek population is
+    * not a full-cut proof: keep the per-origin limit at the separately checked 256-message shape. */
+  val measuredPopulation: PopulationCaps = PopulationCaps(40960L, 96L * BlockBytes, 256, 5,
+    BlockBytes.toLong + 1024L, 2L * BlockBytes + 1024L, BlockBytes.toLong + 1024L)
+  private val companionRows = Map(Kind.Revision -> 319L, Kind.Origin -> 319L, Kind.RecordKey -> 4L,
+    Kind.RevisionFile -> 319L, Kind.File -> 319L, Kind.FileBlock -> 162L, Kind.IngestReceipt -> 319L)
+
+  def admitMeasuredManifest(manifest: SealedManifest): Unit = admitManifest(manifest, measuredPopulation, companionRows)
+
+  /** Use exact summary ranges to locate the first whole-kind row/frame charge that cannot fit. */
+  def admitManifest(manifest: SealedManifest, caps: PopulationCaps, kindRows: Map[Kind, Long]): Unit = {
+    placement(manifest.header.placement)
+    manifest.check()
+    manifest.kinds.iterator.filter(k => archiveKinds(k.kind)).foreach { summary =>
+      var rows = kindRows.get(summary.kind).fold(caps.kindRows)(_.min(caps.kindRows))
+      var bytes = caps.kindFrameBytes
+      summary.ranges.foreach { range =>
+        if (range.count > rows || range.bytes > bytes)
+          throw chronicle.storage.transfer.TransferFailure(Refusal.Limit, Some(summary.kind), Some(range.range))
+        rows -= range.count
+        bytes -= range.bytes
+      }
+    }
+  }
+
+  /** Fold admitted parents in Manifest order. Keep only the current origin's charge in each ordered family.
+    * Blocked parents contribute their entire semantic length, not their reference frame size. */
+  final class FrozenPopulation(caps: PopulationCaps) {
+    private var last = Option.empty[Key]
+    private var group = Option.empty[(Kind, ArchiveOrigin)]
+    private var bytes = 0L
+    private var kindPayload = 0L
+    private def add(key: Key, origin: ArchiveOrigin, charge: Long, limit: Long): Unit = {
+      val current = key.kind -> origin
+      if (!group.contains(current)) { group = Some(current); bytes = 0L }
+      check(key, charge >= 0 && charge <= limit - bytes, Refusal.Limit)
+      bytes += charge
+    }
+    def observe(record: Record): Unit = if (archiveKinds(record.kind)) {
+      val key = Manifest.key(record)
+      check(key, last.forall(keyOrder.lt(_, key)), Refusal.InvalidCursor)
+      if (!last.exists(_.kind == key.kind)) kindPayload = 0L
+      last = Some(key)
+      values(record).foreach { (_, value) =>
+        val charge = admitValue(key, value, caps.valueBytes)
+        check(key, charge <= caps.kindFrameBytes - kindPayload, Refusal.Limit)
+        kindPayload += charge
+      }
+      record match {
+        case r: Record.Origin =>
+          val messages = Key(Kind.Message, Vector(Part.Archive(r.id), Part.Num(r.messageEnd.toLong)))
+          val keys = Key(Kind.RecordKey, Vector(Part.Archive(r.id), Part.Num(r.recordEnd.toLong), Part.Hash(MessageCut.empty.chain)))
+          check(messages, r.messageEnd >= 0 && r.messageEnd <= caps.originMessages, Refusal.Limit)
+          check(keys, r.recordEnd >= 0 && r.recordEnd <= caps.originRecords, Refusal.Limit)
+        case r: Record.Revision =>
+          check(key, r.digest.nonEmpty)
+          r.prefix.foreach(p => check(key, p.rawBytes <= caps.originRawBytes, Refusal.Limit))
+        case m: Record.Message => add(key, m.origin, admitValue(key, m.message, caps.valueBytes), caps.originMessageBytes)
+        case f: Record.File => add(key, f.id.origin, f.length.length, caps.originRawBytes)
+        case _ => ()
+      }
+    }
+  }
+
   /** A census must pass every committed kind-28 row of the request identity, before filtering by digest,
     * result or session. Otherwise a conflicting/multiply bound request would look like an ordinary ingest. */
   final case class CommittedUpload(id: UUID, owner: String, sourceKey: String, request: UUID, session: UUID,

@@ -81,15 +81,22 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
   }
   final case class SourceAddress(owner: String, key: String, session: UUID)
 
-  private def census[A](view: ReadView, kind: chronicle.storage.clickhouse.Kind, fields: String, filter: String,
+  /** Independent census can walk flat UUID keys by these leading byte prefixes. Their concatenation
+    * orders canonical lowercase UUIDs as unsigned 128-bit IDs, without ordering escaped owner text. */
+  val uuidPrefixes: Vector[String] = "0123456789abcdef".iterator.map(_.toString).toVector
+
+  /** Single native locator seek. SnapshotTable may read all earlier versions under a parent prefix.
+    * Frozen admission, not LIMIT, bounds the supported product population. */
+  private def seek[A](view: ReadView, kind: chronicle.storage.clickhouse.Kind, fields: String, filter: String,
     prefix: String, after: Option[String], bounds: CensusBounds)(decode: ponygirls.clickhouse.Record => A): Vector[A] = {
+    require(prefix.nonEmpty && after.forall(_.startsWith(prefix)), "census seek must name a native prefix")
     view.select(SnapshotQuery(s"SELECT key, $fields FROM inventory WHERE key > {after:String} $filter ORDER BY key ASC LIMIT {count:UInt64} " +
       s"SETTINGS max_rows_to_read = ${bounds.nativeRows}, max_bytes_to_read = ${bounds.nativeBytes}, read_overflow_mode = 'throw'",
       List(SnapshotTable("inventory", kind.name, prefix)), List("after" -> Parameter.Text(after.getOrElse("")),
         "count" -> Parameter.Whole(bounds.rows.toLong)), Some(bounds.statement)))(decode)
   }
   def sources(view: ReadView, prefix: String, after: Option[String], bounds: CensusBounds): Vector[(String, SourceAddress)] = {
-    census(view, ChronicleKinds.Source, "body", "", prefix, after, bounds) { r =>
+    seek(view, ChronicleKinds.Source, "body", "", prefix, after, bounds) { r =>
       val key = r.text("key")
       val parts = Stored.parts(ChronicleKinds.Source, key)
       val owner = Keys.textOf(parts(0)); val source = Keys.textOf(parts(1))
@@ -104,7 +111,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
     val fields = "s1, s2, n1, JSONExtractInt(body,'records') AS records, JSONHas(body,'rawRoot') AS fs, " +
       "JSONExtractString(body,'rawState') != '' AS epoch_state, JSONLength(body,'files') AS files, " +
       s"if(files <= $maxFiles, toString(arrayMap(f -> JSONExtractInt(f,'bytes'), JSONExtractArrayRaw(body,'files'))), '') AS ends"
-    census(view, ChronicleKinds.Rev, fields, "", prefix, after, bounds) { r =>
+    seek(view, ChronicleKinds.Rev, fields, "", prefix, after, bounds) { r =>
       val key = r.text("key")
       val parts = Stored.parts(ChronicleKinds.Rev, key)
       val id = RevisionId(Stored.id(ChronicleKinds.Rev, parts(0)), Stored.number(ChronicleKinds.Rev, parts(1), 10))
@@ -130,7 +137,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
   }
   def segments(view: ReadView, prefix: String, after: Option[String], bounds: CensusBounds): Vector[(String, UUID, UUID, SegmentAddress)] = {
     val fields = "n1, n2, notEmpty(a1[3]) AS sparse, JSONExtractInt(body,'firstRecord') AS first_record, JSONExtractInt(body,'records') AS records"
-    census(view, ChronicleKinds.Seg, fields, "", prefix, after, bounds) { r =>
+    seek(view, ChronicleKinds.Seg, fields, "", prefix, after, bounds) { r =>
       val key = r.text("key")
       val parts = Stored.parts(ChronicleKinds.Seg, key)
       def count(name: String): Int = {
@@ -145,7 +152,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
   }
   def receipts(view: ReadView, prefix: String, after: Option[String], bounds: CensusBounds,
     resolve: UUID => Option[SourceAddress]): Vector[(String, ReceiptAddress)] = {
-    census(view, ChronicleKinds.Receipt, "length(body) AS size", "", prefix, after, bounds) { r =>
+    seek(view, ChronicleKinds.Receipt, "length(body) AS size", "", prefix, after, bounds) { r =>
       val key = r.text("key")
       val parts = Stored.parts(ChronicleKinds.Receipt, key)
       val session = Stored.id(ChronicleKinds.Receipt, parts(0)); val request = Stored.id(ChronicleKinds.Receipt, parts(1))
@@ -155,7 +162,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
   }
 
   def committedUploads(view: ReadView, prefix: String, after: Option[String], bounds: CensusBounds): Vector[(String, UUID)] = {
-    census(view, ChronicleKinds.Upload, "n1", s"AND n1 = ${ClickHouseUploadRows.phase(chronicle.api.UploadPhase.Committed)}",
+    seek(view, ChronicleKinds.Upload, "n1", s"AND n1 = ${ClickHouseUploadRows.phase(chronicle.api.UploadPhase.Committed)}",
       prefix, after, bounds) { r =>
       val key = r.text("key")
       key -> Stored.id(ChronicleKinds.Upload, key)

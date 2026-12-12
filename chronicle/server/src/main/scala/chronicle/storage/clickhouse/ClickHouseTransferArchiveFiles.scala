@@ -108,7 +108,7 @@ private[clickhouse] object ClickHouseTransferArchiveFiles {
           io.circe.parser.parse(text).fold(_ => refuse(key, Refusal.InvalidBytes), identity)
         }
         UploadValidation.parentKeys(List("id", "uuid").flatMap(json.hcursor.get[String](_).toOption).distinct)
-          .map(value => Digest.hash(value.getBytes(UTF_8).toVector)).distinct.sortBy(_.hex).toVector
+          .map(value => Digest.hash(value.getBytes(UTF_8).toVector)).sortBy(_.hex).toVector
       }
     }
     lines

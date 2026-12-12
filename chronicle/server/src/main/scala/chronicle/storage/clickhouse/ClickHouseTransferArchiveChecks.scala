@@ -27,9 +27,10 @@ private[clickhouse] object ClickHouseTransferArchiveChecks {
     }
     check(key, cut.messageBytes >= 0 && cut.messageBytes <= maxBytes - bytes, Refusal.Limit)
     val held = origin.segments.take(address.segments)
+    var spans = 0L
     val chain = held.foldLeft(MessageCut.empty) { (before, s) =>
       reader.messageCoverage(view, origin, s)
-      reader.rawCoverage(view, origin, s, maxRawRows)
+      spans = Math.addExact(spans, reader.rawCoverage(view, origin, s, maxRawRows))
       (s.first until Math.addExact(s.first, s.messages)).foldLeft(before) { (count, index) =>
         val (_, product, _) = reader.message(view, origin, s, index)
         check(key, count.count == index && product.bytes <= cut.messageBytes - count.bytes, Refusal.InvalidDensity)
@@ -70,6 +71,7 @@ private[clickhouse] object ClickHouseTransferArchiveChecks {
       proof.finish()
     }
     check(key, !nativeKeys.hasNext && count == cut.records, Refusal.InvalidDensity)
+    if (address == origin.head) reader.rawSpanCoverage(view, address, spans)
     val rebuilt = revisionRow(logical, cut.envelope, Option.when(sha.isEmpty)(address.epoch), address.segments, files, chain,
       RawCut(count, Digest(aggregate.digest().toVector), sha.map(_.state.toVector)), maxValueBytes)
     check(key, RevRow.value(rebuilt) == cut, Refusal.InvalidBytes)
