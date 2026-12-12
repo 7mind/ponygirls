@@ -3750,3 +3750,7 @@ Reopened importers must match the admitted deployment and account key before new
 must fit every admitted singleton link before promotion. Receipt recovery does not require the deployment to match.
 
 If no surviving record names the reservation, standing reports the remaining target as Empty if pristine, otherwise Occupied.
+The identity of a transfer target is the native identity of the runtime's head collection. A database whose head collection
+was dropped and created again is therefore another target: it is reported by what it holds (Occupied, and a journal
+read for the old reservation answers a wrong reservation), also when records of the old reservation survive in it. In
+both cases the transfer does not go on and the source stays frozen until an operator has looked.
