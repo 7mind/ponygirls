@@ -12,6 +12,7 @@ private[chronicle] final class ObservedImmutableBytes(
   @volatile var chooseId: Shard => Option[ObjectId] = _ => None
   @volatile var before: Operation => Unit = _ => ()
   @volatile var afterPrepare: Prepared => Unit = _ => ()
+  @volatile var beforeUnnamedMaintenance: () => Unit = () => ()
 
   private def record(operation: Operation): Unit = {
     synchronized { history += operation }
@@ -22,7 +23,10 @@ private[chronicle] final class ObservedImmutableBytes(
   def unnamedReclaimBytes: Option[UnnamedReclaimBytes] = underlying match {
     case disk: UnnamedReclaimBytes => Some(new UnnamedReclaimBytes {
       def tryReclaim[A](shard: Shard)(work: => A): Option[A] = disk.tryReclaim(shard)(work)
-      def withUnnamedMaintenance[A](root: RootBinding)(work: (() => Boolean) => A): A = disk.withUnnamedMaintenance(root)(work)
+      def withUnnamedMaintenance[A](root: RootBinding)(work: (() => Boolean) => A): A = {
+        beforeUnnamedMaintenance()
+        disk.withUnnamedMaintenance(root)(work)
+      }
       def probeUnnamed(root: RootBinding, id: ObjectId): Unit = {
         record(Operation.UnnamedProbe(id))
         disk.probeUnnamed(root, id)

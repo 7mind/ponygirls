@@ -25,6 +25,7 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
   private val ticketUpdate="UPDATE ch_file_objects SET ticket="
   private val ackUpdate="UPDATE ch_file_objects SET erased=true WHERE object_id="
   private val exactRead="SELECT reservation_binding,generation,"
+  private val discoveryRead="SELECT object_id FROM ch_file_objects WHERE tail IS NULL"
   private def uuid(): UUID = UUID.randomUUID()
   private def id(n: Long): ObjectId = ObjectId(shard.value.toLong << 56,n)
 
@@ -59,10 +60,11 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
   }
   private def latch(l: CountDownLatch): Unit = assert(l.await(UploadHooks.patience.toMillis,TimeUnit.MILLISECONDS))
 
-  private final class Write(f: FileIntegration) {
+  private final class Write(f: FileIntegration,partition: Shard) {
+    def this(f: FileIntegration) = this(f,shard)
     val prefix=LogicalView(uuid(),uuid(),0,0)
     val owner=ExtentOwner(OwnerIdentity(prefix.source,OwnerScope.Writer,uuid()),0)
-    val token=WriterToken(owner.identity,WriterGeneration(uuid()),shard)
+    val token=WriterToken(owner.identity,WriterGeneration(uuid()),partition)
     val placement=f.selection.placement
     def staged[A](work: => A): A = placement.staging(token,f.gate)(work)
     def put(c: Connection): Unit = {
@@ -86,7 +88,7 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
       WHERE object_id=decode(?,'hex') AND first_observed_at IS NOT NULL AND ticket IS NULL""",age,key.hex),1))
   }
   private def abandon(f: FileIntegration,key: ObjectId): Write = {
-    val w=new Write(f)
+    val w=new Write(f,key.shard)
     f.bytes.chooseId=_ => Some(key)
     f.bytes.afterPrepare=_ => throw stopped
     try intercept[ByteFailure.Io](w.staged(f.db.transaction(w.put)))
@@ -134,9 +136,10 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
     assert(named.nonEmpty)
     uploads.abort("a",upload)
     f.controlled { (at,sql) =>
-      sql.afterSql("SELECT object_id FROM ch_file_objects WHERE tail IS NULL")(_ => throw stopped)
+      sql.afterSql(discoveryRead)(_ => throw stopped)
       val before=f.bytes.operations.size
-      sweep(f.maintenance(at))
+      f.bytes.beforeUnnamedMaintenance=() => throw stopped
+      try sweep(f.maintenance(at)) finally f.bytes.beforeUnnamedMaintenance=() => ()
       assertEquals(f.bytes.operations.drop(before).collect { case Operation.Erase(key) => key },named)
       assert(!f.bytes.operations.drop(before).exists {
         case _: Operation.UnnamedProbe | _: Operation.UnnamedErase => true
@@ -454,7 +457,7 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
   test("unnamed gate yields without queueing to a staging writer; reclaim first fences staging and other collectors") { fixture { lab =>
     val f=lab.f; val key=id(1); val upkeep=armed(f)
     val w=new Write(f); abandon(f,key); mature(f,key,upkeep)
-    f.peer { peer =>
+    f.peer { peer => f.controlled { (at,sql) =>
       w.staged {
         val (_,loser)=UploadHooks.started("collector behind staging")(sweep(armed(peer,f.selection,f.gate)))
         UploadHooks.outcome(loser)
@@ -463,10 +466,28 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
       val erasing=new CountDownLatch(1); val release=new CountDownLatch(1)
       f.bytes.before={ case Operation.UnnamedErase(`key`) => erasing.countDown(); release.await(); case _ => () }
       val (_,collector)=UploadHooks.started("unnamed erase holding both gates")(sweep(upkeep))
+      val competitor=armed(at,f.selection,new PostgresFilePlacement.Gate(peer))
+      val other=ObjectId((shard.value.toLong+1) << 56,1L)
       var waiter=Option.empty[java.util.concurrent.FutureTask[Unit]]
       try {
         latch(erasing)
         assertEquals(childProbe(lab,"maintain"),"busy")
+        // Install in another shard after the winner has loaded its page, so its shard lock and page
+        // cannot account for this object staying untouched during the competing pass.
+        abandon(f,other)
+        f.connection(c => assertEquals(Sql.exec(c,observeUpdate+"clock_timestamp() WHERE object_id=decode(?,'hex')",other.hex),1))
+        age(f,other,past=true)
+        val ready=state(f,other)
+        val tried=new AtomicInteger()
+        sql.afterSql("SELECT pg_catalog.pg_try_advisory_xact_lock_shared(")(_ => { tried.incrementAndGet(); () })
+        val (_,commands)=sql.traceSql {
+          val (_,loser)=UploadHooks.started("unnamed pass behind maintenance leadership")(sweep(competitor))
+          UploadHooks.outcome(loser)
+        }
+        assertEquals(tried.get(),1)
+        assertEquals(f.names(other),(true,false))
+        assertEquals(state(f,other),ready)
+        assert(!commands.exists(_.startsWith(discoveryRead)))
         val (_,writer)=UploadHooks.started("staging behind unnamed reclaim")(w.staged(peer.transaction(w.put)))
         waiter=Some(writer)
         waitFor(f.blockedSql("SELECT pg_advisory_lock_shared"))
@@ -478,7 +499,10 @@ final class PostgresUnnamedFileReclaimTest extends munit.FunSuite {
       unlinked(f,key)
       assert(state(f,key).exists(_.erased))
       assert(f.named.nonEmpty)
-    }
+      sweep(competitor)
+      assert(state(f,other).exists(s => s.erased && s.ticket.nonEmpty))
+      unlinked(f,other)
+    }}
   }}
 
   test("refused work admission does not hold a shard waiting; a peer can start during a live point lock") { fixture { lab =>
