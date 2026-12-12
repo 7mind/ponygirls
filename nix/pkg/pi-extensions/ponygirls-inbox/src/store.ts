@@ -145,7 +145,7 @@ export interface InboxStore {
 	respond(project: string, input: RespondInput): Answer;
 	/** Every successful compare-and-swap increments revision, including a same-value edit. */
 	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem;
-	/** Records a nonterminal change with the same compare-and-swap used for resolutions. */
+	/** A follow-up preserves any item's status; blocking and unblocking are for open decisions only. */
 	discuss(project: string, id: string, revision: number, update: DiscussionUpdate): InboxItem;
 	/**
 	 * Closes an operator action as done because its marker appeared. A comment leaves the marker armed;
@@ -403,16 +403,16 @@ function withDiscussion(item: InboxItem, update: DiscussionUpdate): InboxItem {
 	if (!update || (update.kind !== "comment" && update.kind !== "block" && update.kind !== "unblock")) {
 		throw new InboxStoreError("validation", "A discussion update must be a comment, block or unblock");
 	}
-	if (item.kind === "answer") throw new InboxStoreError("validation", `${item.id} is an answer: it takes no comment or blocker`);
-	if (!isOpen(item.status)) throw new InboxStoreError("validation", `${item.id} is not open`);
-	if (update.kind === "unblock") {
-		if (item.status !== "blocked") throw new InboxStoreError("validation", `${item.id} is not blocked`);
-	} else text(update.comment, "comment", INBOX_LIMITS.comment, true);
-	const status = update.kind === "block" ? "blocked" : update.kind === "unblock" ? "pending" : item.status;
+	if (update.kind !== "unblock") text(update.comment, "comment", INBOX_LIMITS.comment, true);
 	const revision = item.revision + 1, updatedAt = new Date().toISOString();
 	const entry: ItemActivity = update.kind === "unblock" ? { kind: update.kind, revision, at: updatedAt }
 		: { kind: update.kind, comment: update.comment, revision, at: updatedAt };
-	return { ...item, status, revision, updatedAt, activity: [...item.activity, entry] };
+	const change = { revision, updatedAt, activity: [...item.activity, entry] };
+	if (update.kind === "comment") return { ...item, ...change };
+	if (item.kind === "answer") throw new InboxStoreError("validation", `${item.id} is an answer: it takes no blocker`);
+	if (!isOpen(item.status)) throw new InboxStoreError("validation", `${item.id} is not open`);
+	if (update.kind === "unblock" && item.status !== "blocked") throw new InboxStoreError("validation", `${item.id} is not blocked`);
+	return { ...item, ...change, status: update.kind === "block" ? "blocked" : "pending" };
 }
 
 /** An operator action with a marker; one that `awaitsMarker` is still to be closed on it. */
@@ -701,8 +701,8 @@ function answerFromRow(row: Row): Answer {
 		validatePose(row.project as string, { question: row.question as string, context: row.context as string, sessionId: row.session_id as string, toolCallId: row.tool_call_id as string });
 		validateEntryId(row.entry_id);
 		validateAnswerState(row.status, row.answer);
-		// Answers take no discussion: their activity is always empty.
-		const item = rowBase({ ...row, activity: "[]" }, "answer");
+		const item = rowBase(row, "answer");
+		if (item.activity.some((entry) => entry.kind !== "comment")) throw new Error("An answer cannot have blocker activity");
 		return { ...item, kind: "answer", question: row.question as string, answer: row.answer as string | null, entryId: row.entry_id as string | null, status: row.status as AnswerStatus };
 	} catch (cause) {
 		throw new InboxStoreError("schema", "Invalid answer record; database was not reset", { cause });
@@ -796,7 +796,7 @@ export class SqliteInboxStore implements InboxStore {
 		this.extend();
 		this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions LIMIT 0`).all();
 		this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions LIMIT 0`).all();
-		this.database.prepare(`SELECT ${ANSWER_COLUMNS} FROM answers LIMIT 0`).all();
+		this.database.prepare(`SELECT ${ANSWER_COLUMNS}, activity FROM answers LIMIT 0`).all();
 		this.database.prepare("SELECT project, next_number, next_action_number, next_answer_number FROM projects LIMIT 0").all();
 	}
 
@@ -857,7 +857,7 @@ export class SqliteInboxStore implements InboxStore {
 				CHECK((status = 'asked' AND answer IS NULL) OR (status = 'unread' AND answer IS NOT NULL) OR status = 'viewed')
 			) STRICT;
 		`);
-		for (const table of ["decisions", "operator_actions"]) {
+		for (const table of ["decisions", "operator_actions", "answers"]) {
 			if (!has(table, "activity")) this.database.exec(`ALTER TABLE ${table} ADD COLUMN activity TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(activity) AND json_type(activity) = 'array')`);
 		}
 	}
@@ -882,13 +882,13 @@ export class SqliteInboxStore implements InboxStore {
 	list(project: string): InboxItem[] {
 		this.ensureOpen();
 		validateProject(project);
-		// Two tables, one state: inside a read transaction no other connection commits between the two reads.
+		// Read every kind from one state: no other connection commits between the reads.
 		// It is not a change, so it does not go through transaction() and leaves the generation alone.
 		this.database.exec("BEGIN");
 		try {
 			const questions = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? ORDER BY number`).all(project).map(questionFromRow);
 			const actions = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? ORDER BY number`).all(project).map(actionFromRow);
-			const answers = this.database.prepare(`SELECT ${ANSWER_COLUMNS} FROM answers WHERE project = ? ORDER BY number`).all(project).map(answerFromRow);
+			const answers = this.database.prepare(`SELECT ${ANSWER_COLUMNS}, activity FROM answers WHERE project = ? ORDER BY number`).all(project).map(answerFromRow);
 			return interleave(questions, actions, answers);
 		} finally {
 			this.database.exec("COMMIT");
@@ -904,7 +904,7 @@ export class SqliteInboxStore implements InboxStore {
 			return row ? questionFromRow(row) : notFound(id);
 		}
 		if (kind === "answer") {
-			const row = this.database.prepare(`SELECT ${ANSWER_COLUMNS} FROM answers WHERE project = ? AND number = ?`).get(project, number);
+			const row = this.database.prepare(`SELECT ${ANSWER_COLUMNS}, activity FROM answers WHERE project = ? AND number = ?`).get(project, number);
 			return row ? answerFromRow(row) : notFound(id);
 		}
 		const row = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? AND number = ?`).get(project, number);
@@ -980,7 +980,7 @@ export class SqliteInboxStore implements InboxStore {
 				const updated = answered(item, input, new Date().toISOString());
 				if (updated === null) return item as Answer;
 				this.database.prepare("UPDATE answers SET status = ?, answer = ?, entry_id = ?, revision = ?, updated_at = ? WHERE project = ? AND number = ? AND revision = ?")
-					.run(updated.status, updated.answer, updated.entryId, updated.revision, updated.updatedAt, project, updated.number, item.revision);
+					.run(updated.status, updated.answer, updated.entryId, lifecycleRevision(updated), updated.updatedAt, project, updated.number, lifecycleRevision(item));
 				return updated;
 			}
 			const existing = this.answerByOrigin(project, input);
@@ -993,7 +993,7 @@ export class SqliteInboxStore implements InboxStore {
 	}
 
 	private answerByOrigin(project: string, origin: { sessionId: string; toolCallId: string }): Answer | null {
-		const row = this.database.prepare(`SELECT ${ANSWER_COLUMNS} FROM answers WHERE project = ? AND session_id = ? AND tool_call_id = ?`).get(project, origin.sessionId, origin.toolCallId);
+		const row = this.database.prepare(`SELECT ${ANSWER_COLUMNS}, activity FROM answers WHERE project = ? AND session_id = ? AND tool_call_id = ?`).get(project, origin.sessionId, origin.toolCallId);
 		return row ? answerFromRow(row) : null;
 	}
 
@@ -1020,8 +1020,8 @@ export class SqliteInboxStore implements InboxStore {
 			checkRevision(item, revision);
 			const updated = apply(item);
 			if (updated.kind === "answer") {
-				this.database.prepare("UPDATE answers SET status = ?, revision = ?, updated_at = ? WHERE project = ? AND number = ? AND revision = ?")
-					.run(updated.status, updated.revision, updated.updatedAt, project, item.number, item.revision);
+				this.database.prepare("UPDATE answers SET status = ?, revision = ?, updated_at = ?, activity = ? WHERE project = ? AND number = ? AND revision = ?")
+					.run(updated.status, lifecycleRevision(updated), updated.updatedAt, JSON.stringify(updated.activity), project, item.number, lifecycleRevision(item));
 				return this.get(project, id);
 			}
 			const statement = updated.kind === "question"

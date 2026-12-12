@@ -47,8 +47,7 @@ test("blocked items stay in the compact index, and comments are not mistaken for
     { ...request, status: "pending", revision: 3, activity: [{ kind: "unblock", revision: 3, at: request.updatedAt }] },
   ], "s", deliveryHistory([persisted(index)], "p", "s"));
   assert.ok(changed);
-  assert.match(changed.content, /Q1: comment added; still blocked/);
-  assert.match(changed.content, /OA1: unblocked; pending/);
+  assert.deepEqual(changed.records.map(({ id, status }) => [id, status]), [["Q1", "blocked"], ["OA1", "pending"]]);
   assert.doesNotMatch(changed.content, /SECRET|reopened|withdrawn/);
 });
 
