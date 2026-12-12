@@ -91,7 +91,8 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
       after.toVector.flatMap((s,c,i) => Vector[Sql.Param](s,c,i)) :+ limit,limit)(r => (uuid(r,"session_id"),uuid(r,"candidate"),r.getInt(3)))
   }
   private def installationAttempt(w: Read,id: IndexId,g: Generation,head: Library.Head): Attempt = {
-    w.nativeIndex(Attempts,"ch_pieces_preparation_replacement",Vector("session_id","candidate","binding_kind","version","incarnation","attempt"),Some("(stage_token IS NOT NULL)"))
+    w.nativeIndex(Attempts,"ch_pieces_preparation_replacement",Vector("session_id","candidate","binding_kind","version","incarnation","attempt"),
+      Some("(stage_token IS NOT NULL)"),descendingLast=true)
     val seek = s"""${where(w)} WHERE session_id=? AND candidate=? AND binding_kind=? AND version=?
       AND incarnation=? AND stage_token IS NOT NULL ORDER BY attempt DESC LIMIT 1"""
     val found = Vector("claimed","published-fill").flatMap { mode =>

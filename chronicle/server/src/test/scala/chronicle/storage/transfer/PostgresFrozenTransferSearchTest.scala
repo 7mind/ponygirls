@@ -68,6 +68,35 @@ private[chronicle] abstract class PostgresFrozenTransferSearchContract extends m
   private def search(f: PostgresTransferFenceFixture.Fixture,w: Frozen,open: (Frozen,Set[Kind]) => PostgresTransferOrderSeam.Index): PostgresFrozenTransferSearch =
     new PostgresFrozenTransferSearch(w,PostgresTransferDatumRenderer,open(w,partitions),f.db.profiles,f.config.indexingPolicy.defaultEnabled)
 
+  private def uninstalled(f: PostgresTransferFenceFixture.Fixture,stop: Option[RuntimeException] = None): PostgresArchive =
+    new PostgresArchive(f.db,f.config) {
+      // Same predecessor publication path as the fill contract: a real archive switch without a pieces installation.
+      override protected def piecesPreparationLane(l: PiecesPreparation.Lane): PiecesPreparation.Lane = PiecesFillFixture.noPreparation(l)
+      override protected def installPreparedPieces(work: => Unit): Unit = ()
+      override protected def piecesFillLane(real: PiecesFill.Lane): PiecesFill.Lane = stop.fold(real) { paused =>
+        new PiecesFill.Lane {
+          def read[A](work: PiecesFill.Entrance => A): A = real.read(work)
+          def unit[A](work: PiecesFill.Scope => A): A = real.unit(work)
+          def finish[A](work: PiecesFill.Scope => A): A = throw paused
+          def observe(k: PiecesPreparationJournal.Key,n: Int): PiecesFill.Observed = real.observe(k,n)
+        }
+      }
+    }
+
+  private final case class ReceiptScan(node: String,loops: Long,rows: Long,filtered: Long,rechecked: Long) {
+    def visits: Long = loops*(rows+filtered+rechecked)
+  }
+  private def receiptScans(plan: io.circe.Json): Vector[ReceiptScan] = {
+    val h = plan.hcursor
+    val children = h.get[Vector[io.circe.Json]]("Plans").getOrElse(Vector.empty).flatMap(receiptScans)
+    val node = h.get[String]("Node Type").toOption.get
+    val scan = Option.when(node.contains("Scan")) {
+      ReceiptScan(node,h.get[Long]("Actual Loops").toOption.get,h.get[Long]("Actual Rows").toOption.get,
+        h.get[Long]("Rows Removed by Filter").getOrElse(0L),h.get[Long]("Rows Removed by Index Recheck").getOrElse(0L))
+    }
+    scan.toVector ++ children
+  }
+
   test("freeze, bounded seeks and reopen preserve real head, publication, omission and admission evidence") {
     owned { fixture =>
       val f = fixture
@@ -159,17 +188,17 @@ private[chronicle] abstract class PostgresFrozenTransferSearchContract extends m
         val rest = scan(reopened,witness,reader(k),Kind.IndexExpectation,Bounds.Production,first.next.map(x => decodeCursor(encodeCursor(x))))
         assertEquals(first.records ++ rest,all(Kind.IndexExpectation))
       }
-      val receiptPlan = run(fence.readFrozen(witness) { s =>
-        val read = new PostgresFrozenTransferSearchNative.Read(s,Kind.IndexOmission,PostgresTransferDatumRenderer)
-        val e = new PostgresFrozenTransferSearchEvidence(db.profiles,f.config.indexingPolicy.defaultEnabled)
-        val q = e.latestPlan(read,omitted.session,omitted.generation)
-        Sql.one(s.connection,"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+q.sql,q.args*)(r =>
-          io.circe.parser.parse(r.getString(1)).toOption.get.asArray.get.head).get
-      })
-      val leaf = receiptPlan.hcursor.downField("Plan").downField("Plans").downArray
-      assertEquals(leaf.get[Long]("Actual Rows").toOption,Some(1L))
-      assertEquals(leaf.get[Long]("Rows Removed by Filter").getOrElse(0L),0L)
-      println(s"SEARCH RECEIPT SEEK type=${leaf.get[String]("Node Type").toOption.get} visits=1 blocks=${leaf.get[Long]("Shared Hit Blocks").getOrElse(0L)}")
+      val lastPiece = all(Kind.IndexPiece).last
+      val last = Some(decodeCursor(encodeCursor(Cursor(Kind.IndexPiece,ExportWitness.Source(witness).snapshot,CursorPosition.Keyset(key(lastPiece))))))
+      val checkedPieces = reader(k)
+      val eof = run(fence.readFrozen(witness)(checkedPieces.parents(_,witness,Kind.IndexPiece,last,one))).read.page
+      assert(eof.records.isEmpty && eof.next.isEmpty)
+      db.transaction(c => Sql.exec(c,"ALTER TABLE pony_retrieval_mf_verified DROP CONSTRAINT pony_retrieval_mf_verified_pkey"))
+      f.reopened { reopened =>
+        val reopenedReader = reader(k)
+        val missing = intercept[TransferFailure](run(reopened.readFrozen(witness)(reopenedReader.parents(_,witness,Kind.IndexPiece,last,one))))
+        assertEquals(missing.code,Refusal.SourceLayout)
+      }
       db.transaction(c => Sql.exec(c,"ALTER TABLE ch_pieces_preparation DROP CONSTRAINT ch_pieces_preparation_pkey"))
       val checked = reader(k)
       val absentOrder = intercept[TransferFailure](run(fence.readFrozen(witness)(checked.parents(_,witness,Kind.IndexOmission,None,one))))
@@ -180,38 +209,13 @@ private[chronicle] abstract class PostgresFrozenTransferSearchContract extends m
     }
   }
 
-  test("a committed Vector decision before fill switch changes policy but emits no omission or installation") {
+  test("a real count-limited fill decision before switch changes policy without a receipt") {
     owned { f =>
       f.db.initialize()
       val stopped = new RuntimeException("fixture stopped before switch",null,false,false) {}
-      // The product writes a real legacy publication, then a real fill decision. The controlled
-      // read fault represents an absent vector; the database rows are never fabricated or edited.
-      val archive = new PostgresArchive(f.db,f.config) {
-        override protected def piecesPreparationLane(l: PiecesPreparation.Lane): PiecesPreparation.Lane = PiecesFillFixture.noPreparation(l)
-        override protected def installPreparedPieces(work: => Unit): Unit = ()
-        override protected def piecesFillLane(real: PiecesFill.Lane): PiecesFill.Lane = new PiecesFill.Lane {
-          def read[A](work: PiecesFill.Entrance => A): A = real.read { entrance =>
-            val source = entrance.reader
-            val reader = new PublicationPieces {
-              import PublicationPieces.*
-              def plan(t: Target): Plan = source.plan(t)
-              def recheck(p: Plan): Unit = source.recheck(p)
-              def vectorForm(p: Plan): ponygirls.retrieval.ManifestVectorForm = source.vectorForm(p)
-              def pieces(p: Plan,first: Int,n: Int,sel: Selection): Vector[Piece] =
-                source.pieces(p,first,n,sel).map(_.copy(vector=PublicationPieces.VectorBits.Absent))
-              def tags(p: Plan,after: Option[String],n: Int): TagPage = source.tags(p,after,n)
-              def facts(p: Plan): Facts = source.facts(p)
-              override def fillSegments(p: Plan,after: Option[Long],n: Int): Option[Vector[FillSegment]] = source.fillSegments(p,after,n)
-            }
-            work(entrance.copy(reader=reader))
-          }
-          def unit[A](work: PiecesFill.Scope => A): A = real.unit(work)
-          def finish[A](work: PiecesFill.Scope => A): A = throw stopped
-          def observe(k: PiecesPreparationJournal.Key,n: Int): PiecesFill.Observed = real.observe(k,n)
-        }
-      }
+      val archive = uninstalled(f,Some(stopped))
       val (target,_) = PublicationPiecesContract.publishOne(archive,f.config,List(0.125,-0.5,0.875))
-      assert(intercept[RuntimeException](archive.fillPieces(target.session,ponygirls.retrieval.RetrievalUnit.MaxManifestPieces)) eq stopped)
+      assert(intercept[RuntimeException](archive.fillPieces(target.session,0)) eq stopped)
       val decision = f.db.searchUnits.readForFill { (c,p,_) =>
         val journal = new PostgresPiecesPreparation(c)
         val a = journal.latest(PiecesPreparationJournal.Key(target.session,target.generation)).get
@@ -219,16 +223,113 @@ private[chronicle] abstract class PostgresFrozenTransferSearchContract extends m
         val entrance = new PostgresPiecesFill(f.db,target.session).entrance(c,new PostgresPublicationPieces(c),p)
         PiecesFill.expected(target.session,entrance.authority,ponygirls.retrieval.RetrievalUnit.MaxManifestPieces).expected
       }
-      assertEquals(decision,PiecesFill.Expected.NotIndexable(PiecesPreparationJournal.Reason.Vector))
+      assertEquals(decision,PiecesFill.Expected.NotIndexable(PiecesPreparationJournal.Reason.Count))
       val fence = current(f.db)
       val witness = run(fence.freeze(request()))
       val r = search(f,witness,volume())
       prepare(fence,witness,r)
       val row = scan(fence,witness,r,Kind.IndexExpectation,one).collectFirst { case e: Record.IndexExpectation if e.namespace == pieces => e }.get
-      assertEquals(row.policy,Manifest.IndexPolicy.MetadataOnly(Omission.Vector))
+      assertEquals(row.policy,Manifest.IndexPolicy.MetadataOnly(Omission.Count))
       assertEquals(row.installation,None)
       assertEquals(scan(fence,witness,r,Kind.IndexOmission,one),Vector.empty)
       assert(!scan(fence,witness,r,Kind.IndexInstallation,one).exists { case i: Record.IndexInstallation => i.id.namespace == pieces; case _ => false })
+    }
+  }
+
+  test("an ordinary omission successor exports the actual detached fill pin and both lives") {
+    owned { f =>
+      import PiecesPreparationContract.{request as input,rows}
+      import PiecesPreparationJournal.{Key as JournalKey,Receipt}
+      import ponygirls.retrieval.RetrievalUnit
+      f.db.initialize()
+      val archive = uninstalled(f)
+      val base = input(1,None,0)
+      val session = archive.ingest("a",base).sessionId
+      def claim(a: PostgresArchive): Claim = a.claim(Set(f.config.profile),ClaimScope.Owner("a"),300).get
+      val vector = PiecesCarryFixture.OrdinaryVector
+      val first = claim(archive)
+      assert(archive.publishProblems(first,rows(first,2,vector)))
+      val prior = archive.session("a",session).view.generationId.get
+      assertEquals(archive.fillPieces(session,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Installed)
+      val (head,priorLife) = f.db.searchUnits.readForFill { (_,p,_) => (p.manifestHead(session.toString).get.pin,p.incarnation(session.toString)) }
+      val small = new PostgresArchive(f.db,f.config) { override protected def piecesCountLimit: Int = 1 }
+      small.ingest("a",input(2,Some(base.source),1))
+      val successor = claim(small)
+      assert(small.publishProblems(successor,rows(successor,2,vector)))
+      val candidate = small.session("a",session).view.generationId.get
+      val (attempt,life) = f.db.searchUnits.readForFill { (c,p,_) =>
+        assertEquals(p.manifestHead(session.toString),None)
+        (new PostgresPiecesPreparation(c).latest(JournalKey(session,candidate)).get,p.incarnation(session.toString))
+      }
+      val expected = attempt.receipt.get match {
+        case Receipt.NotIndexed(Some(PiecesPreparationJournal.Detached(detached,Some(pin))),remaining) =>
+          assertEquals((detached,pin,remaining),(priorLife,head,life))
+          OmissionReceipt(Some(Detached(IndexLife(detached.epoch,detached.live),Some(LogicalPin(pin.version,Some(prior),None)))),
+            IndexLife(remaining.epoch,remaining.live))
+        case _ => fail("the product did not detach the installed fill pin")
+      }
+      val fence = current(f.db)
+      val witness = run(fence.freeze(request()))
+      val r = search(f,witness,volume())
+      prepare(fence,witness,r)
+      val got = scan(fence,witness,r,Kind.IndexOmission,one).collect { case e: Record.IndexOmission => (e.session,e.candidate,e.attempt,e.receipt) }
+      assertEquals(got,Vector((session,candidate,attempt.number,expected)))
+    }
+  }
+
+  test("receipt lookup examines the same late suffix with a long and a short real attempt prefix") {
+    owned { f =>
+      import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
+      import PiecesPreparationJournal.{Key as JournalKey,Receipt}
+      f.db.initialize()
+      val stopped = new RuntimeException("fixture stopped before switch",null,false,false) {}
+      val archive = uninstalled(f,Some(stopped))
+      val (target,_) = PublicationPiecesContract.publishOne(archive,f.config,List(0.125,-0.5,0.875))
+      val key = JournalKey(target.session,target.generation)
+      def history = f.db.transaction(c => new PostgresPiecesPreparation(c).history(key))
+      def bumpPreference(): Unit = f.db.transaction { c =>
+        val prefs = IndexingPreferenceSql.store(c,IndexingService.Chronicle,f.config.indexingPolicy)
+        prefs.setChoice("a",IndexingChoice.Disable)
+        prefs.setChoice("a",IndexingChoice.Enable)
+        ()
+      }
+      val prefixSize = 9
+      (1 to prefixSize).foreach { _ =>
+        assert(intercept[RuntimeException](archive.fillPieces(target.session,0)) eq stopped)
+        bumpPreference()
+      }
+      val finisher = new PostgresArchive(f.db,f.config)
+      assertEquals(finisher.fillPieces(target.session,0),PiecesFill.Outcome.NotIndexed(PiecesPreparationJournal.Reason.Count))
+      val original = history
+      assertEquals(original.size,prefixSize+1)
+      val suffix = original.last
+      assert(suffix.receipt.exists { case Receipt.NotIndexed(_,_) => true; case _ => false })
+      val fence = current(f.db)
+      def measured(w: Frozen): Vector[ReceiptScan] = run(fence.readFrozen(w) { s =>
+        val read = new PostgresFrozenTransferSearchNative.Read(s,Kind.IndexOmission,PostgresTransferDatumRenderer)
+        val evidence = new PostgresFrozenTransferSearchEvidence(f.db.profiles,f.config.indexingPolicy.defaultEnabled)
+        val found = evidence.omission(read,read.source(target.session).get).get
+        assertEquals((found.session,found.candidate,found.attempt),(suffix.key.session,suffix.key.candidate,suffix.number))
+        val q = evidence.latestPlan(read,target.session,target.generation)
+        val plan = Sql.one(s.connection,"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+q.sql,q.args*)(r =>
+          io.circe.parser.parse(r.getString(1)).toOption.get.asArray.get.head.hcursor.downField("Plan").focus.get).get
+        receiptScans(plan)
+      })
+      val before = run(fence.freeze(request()))
+      val long = measured(before)
+      val cancelling = run(fence.beginCancel(before.request.id))
+      run(fence.thaw(cancelling,negative(cancelling),None))
+      val sweep = new PostgresPiecesSweep(f.db,f.db.searchUnits)
+      original.dropRight(2).foreach { a =>
+        val selected = PiecesSweep.Selected(PiecesSweep.Position.of(a),a.binding.origin)
+        assertEquals(sweep.examine(selected),PiecesSweep.Result.Settled(removed=true))
+      }
+      assertEquals(history,original.takeRight(2))
+      val short = measured(run(fence.freeze(request())))
+      assert(long.nonEmpty && short.nonEmpty)
+      assertEquals(long.map(_.visits).sum,1L)
+      assertEquals(short.map(_.visits).sum,long.map(_.visits).sum)
+      println(s"SEARCH RECEIPT SEEK earlier=$prefixSize/1 long=$long short=$short")
     }
   }
 
@@ -286,10 +387,20 @@ private[chronicle] abstract class PostgresFrozenTransferSearchContract extends m
         io.circe.Json.arr(io.circe.Json.fromString(p.key.value),io.circe.Json.fromString(p.value.value)))))
       assertEquals(installations.head.description.digest,Digest.hash(refreshedOracle))
       assertEquals(installations.head.description.audience,Vector("refresh fixture"))
-      assertEquals(scan(fence,w,r,Kind.IndexPiece,Bounds.Production).collect { case p: Record.IndexPiece if p.installation.namespace == pieces =>
-        p.slot -> p.piece.get.origin
-      },origins)
+      val pieceRows = scan(fence,w,r,Kind.IndexPiece,Bounds.Production)
+      assertEquals(pieceRows.collect { case p: Record.IndexPiece if p.installation.namespace == pieces => p.slot -> p.piece.get.origin },origins)
       assert(origins.exists(_._2 == prior))
+      val lastHead = pieceRows.collect { case p: Record.IndexPiece if p.installation.namespace == heads => p }.last
+      val after = Some(decodeCursor(encodeCursor(Cursor(Kind.IndexPiece,ExportWitness.Source(w).snapshot,CursorPosition.Keyset(key(lastHead))))))
+      f.db.transaction { c =>
+        Sql.exec(c,"DROP INDEX ch_lineage_segments_open")
+        Sql.exec(c,"""CREATE INDEX ch_lineage_segments_open ON ch_lineage_segments(lineage,kind,hi_major ASC,hi DESC)
+          WHERE since IS NOT NULL AND until IS NULL""")
+      }
+      f.reopened { reopened =>
+        val mixed = intercept[TransferFailure](run(reopened.readFrozen(w)(r.parents(_,w,Kind.IndexPiece,after,one))))
+        assertEquals(mixed.code,Refusal.SourceLayout)
+      }
     }
   }
 

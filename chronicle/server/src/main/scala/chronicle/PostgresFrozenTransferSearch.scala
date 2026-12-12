@@ -295,6 +295,7 @@ private[chronicle] final class PostgresFrozenTransferSearch(frozen: Frozen, rend
   }
   private def startSlot(w: Read,i: Installed,k: Key): Int = {
     val (n,id) = w.need(slot(k),Refusal.InvalidCursor)
+    w.orders(Library.Verified -> Vector("namespace","token","ordinal"))
     w.check(n >= 0 && n < i.head.count && w.lib.verifiedSlot(i.id.namespace,i.head.pin.id,n).contains(id),Refusal.InvalidCursor)
     Math.incrementExact(n)
   }

@@ -115,7 +115,8 @@ private[chronicle] object PostgresFrozenTransferSearchNative {
       Sql.exec(s.connection,"SET LOCAL enable_bitmapscan=off")
     }
     private var checkedNative = Set.empty[String]
-    def nativeIndex(table: String,index: String,columns: Vector[String],predicate: Option[String]): Unit = {
+    /** Require the product's exact key directions, not an independent choice of direction per column. */
+    def nativeIndex(table: String,index: String,columns: Vector[String],predicate: Option[String],descendingLast: Boolean = false): Unit = {
       if (!checkedNative(index)) {
         t(table)
         val present = one("""SELECT EXISTS(
@@ -127,10 +128,11 @@ private[chronicle] object PostgresFrozenTransferSearchNative {
           AND coalesce(pg_catalog.pg_get_expr(i.indpred,i.indrelid),'')=?
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(string_to_array(?,',')) WITH ORDINALITY AS p(col,n)
             LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attname=p.col
-            WHERE a.attnum IS NULL OR i.indkey[p.n::int-1]<>a.attnum OR i.indoption[p.n::int-1] NOT IN(0,3)
+            WHERE a.attnum IS NULL OR i.indkey[p.n::int-1]<>a.attnum
+              OR i.indoption[p.n::int-1]<>CASE WHEN ? AND p.n=i.indnkeyatts THEN 3 ELSE 0 END
               OR i.indcollation[p.n::int-1]<>a.attcollation
               OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc WHERE oc.oid=i.indclass[p.n::int-1] AND oc.opcdefault)))""",
-          s.schema,table,index,columns.size,predicate.getOrElse(""),columns.mkString(","))(_.getBoolean(1))
+          s.schema,table,index,columns.size,predicate.getOrElse(""),columns.mkString(","),descendingLast)(_.getBoolean(1))
         check(present.contains(true),Refusal.SourceLayout)
         checkedNative += index
       }
