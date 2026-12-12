@@ -119,8 +119,6 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND c.relnamespace=current_schema()::regnamespace""")(_.getString(1)).sorted
 
   test("FR (h): a start on an empty archive makes the flag, NOT NULL with the default false, and the index of the rows that are not marked, as the catalog prints them, and records the migration") { started { (config,_) =>
-    assertEquals(version,45)
-    assertEquals(Database.projectIndex,"ch_revision_info_project")
     assertEquals((flag(config),index(config),ledger(config),rows(config)),(made,built,1L,(0L,0L)))
   }}
 

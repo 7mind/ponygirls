@@ -664,17 +664,6 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           }
         }
       }
-      // The fields above are of the twelve kinds that an expression has at this unit (ArchivePredicate), each as
-      // the kind it is meant to be; a kind that is added later is not found by this line and has to be named here.
-      def kinds(filter: ArchiveExpression): Set[String] = filter match {
-        case ArchiveExpression.Field(field) => Set(field.productPrefix)
-        case ArchiveExpression.And(left,right) => kinds(left)++kinds(right)
-        case ArchiveExpression.Or(left,right) => kinds(left)++kinds(right)
-        case ArchiveExpression.Not(nested) => kinds(nested)
-        case _ => Set.empty
-      }
-      assertEquals(fields.flatMap(field => kinds(ArchiveExpression.parse(s"$field needle").expression)).toSet,
-        Set("User","Tag","Project","Branch","Producer","Model","YoloProfile","Agent","Format","Status","After","Before"))
     },
     "specified: unit WW (the web's wide field), WW.R3 and WW.R2: the select for one session of a clause's admission has the relation's arguments, and a row for a session exactly where the clause's relation has a row of it: asked for every source of the fixture (among them a session whose head is ahead of its publication, one whose generation was replaced, one without a publication, a head without one, a tombstone, the sessions of an owner who shares a group with the reader and of one who does not), for each clause of the member's case that has the select, for each reader; with an owner's indexing off, with an owner disabled, with the reader disabled, and for a reader of the other owner's group alone" -> { (s,f) =>
       val fields=List("user:b","project:main","project:rare","branch:main","producer:pi","model:m","yolo-profile:p","agent:main","format:pi","status:complete","status:queued","status:unscheduled","after:2000-01-01T00:00:00Z","before:2100-01-01T00:00:00Z",

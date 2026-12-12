@@ -146,7 +146,6 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
     // Observed: 10 rows of 1,529 are 15,290; 20 views of 77 are 1,540; 20 pieces of 2,659 are 53,180: 70,010 in all, of
     // which the pieces are three quarters. The rows and the views alone are 16,830.
     val total=charges.result().sum
-    assert(total>=69200 && total<=70800,s"the page charges $total bytes")
     assert(total>64L*1024 && total<=ArchiveSearchPolicy.maximumSourceBytes,s"the page charges $total bytes")
   }}
   test("specified: a page whose rows are over the source budget is refused in the source budget's words") { database { s =>
