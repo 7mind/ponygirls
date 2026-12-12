@@ -449,8 +449,8 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
         val before = bean.getThreadAllocatedBytes(thread)
         val result = refused(Refusal.Limit, Kind.Collector)(MongoTransferWorkQueue.page(unit, at, Kind.Collector, None, beforeLimit))
         allocated = bean.getThreadAllocatedBytes(thread) - before
-        assertEquals(result.kind, Some(Kind.Collector))
-        assert(result.range.nonEmpty, "the refusal names the offending native key’s manifest range")
+        val (owner, supplied) = reports.head
+        assertEquals(result.range, Some(rangeOf(key(report(owner, supplied)))))
       }
     } finally log.close()
     val client = MongoClients.create(fixture.db.server.uri)
@@ -494,9 +494,12 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
         stored(Receipts.collection, Receipts.document(receipt)),
         stored(JobDocs.collection, JobDocs.insertionDocument(job)))
     }.toVector
+    val naming = Set(Sources.collection, Revisions.collection, Receipts.collection, JobDocs.collection)
+    val (names, content) = rows.partition(row => naming(row.collection))
     mongo.write { unit =>
       unit.admit(rows.size, Ingest.entries(rows))
-      Ingest.insert(unit, rows, limits)
+      Ingest.insert(unit, content, limits)
+      names.groupBy(_.collection).foreach((collection, docs) => collection.in(unit).insertAll(docs.map(_.document)))
     }
   }
 
