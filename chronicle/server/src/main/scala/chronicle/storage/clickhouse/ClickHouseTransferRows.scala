@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.*
-import chronicle.storage.transfer.Manifest.{Bytes, Cursor, Digest, Header, Placement}
+import chronicle.storage.transfer.Manifest.{Bytes, Cursor, Digest, Header, Placement, Record}
 import io.circe.{Codec, Decoder, Encoder}
 import java.util.Base64
 import java.util.UUID
@@ -14,6 +14,8 @@ private[clickhouse] object ClickHouseTransferRows {
   val Archive = "archive"
   val Approved = "admitted"
   val ProgressKey = "progress"
+  val SourceSeal = "authority-seal"
+  val RunningSeal = "authority-validation"
   val Serving = "complete"
   val Negative = "ch.transfer.negative"
   val VerifiedEvent = "ch.transfer.verified"
@@ -79,6 +81,29 @@ private[clickhouse] object ClickHouseTransferRows {
   given Codec[Progress] = Codec.forProduct2("sequence", "phase")(Progress.apply)(p => (p.sequence, p.phase))
   given Codec[StageContent] = Codec.forProduct2("length", "digest")(StageContent.apply)(s => (s.length, s.digest))
   given Codec[NamedStage] = Codec.forProduct3("content", "stage", "reference")(NamedStage.apply)(s => (s.content, s.stage, s.collectorReference))
+  /** A private content witness for the already-sealed manifest: canonical record hashes in order for keyed
+    * records, and a count and modular sum for unordered accounts. Unlike a streaming SHA-256 midstate, neither
+    * accumulator needs to keep the unfinished bytes of a record. */
+  final case class StagedSeal(ordered: Digest, opaque: Digest, orderedCount: Long, opaqueCount: Long) {
+    def add(row: Record): StagedSeal = {
+      val hashed = Digest.hash(Manifest.encode(row))
+      if (row.kind.accountKind.isEmpty)
+        copy(ordered = Digest.hash(ordered.bytes ++ hashed.bytes), orderedCount = Math.incrementExact(orderedCount))
+      else {
+        val sum = (BigInt(1, opaque.bytes.toArray) + BigInt(1, hashed.bytes.toArray)).toByteArray.takeRight(opaque.bytes.size).toVector
+        copy(opaque = Digest(Vector.fill(opaque.bytes.size - sum.size)(0.toByte) ++ sum), opaqueCount = Math.incrementExact(opaqueCount))
+      }
+    }
+  }
+  object StagedSeal {
+    private val DigestBytes = 32
+    val empty: StagedSeal = StagedSeal(Digest.hash(Manifest.utf8("chronicle-authority-validation-v1")), Digest(Vector.fill(DigestBytes)(0.toByte)), 0L, 0L)
+  }
+  given Codec[StagedSeal] = Codec.forProduct4("ordered", "opaque", "orderedCount", "opaqueCount")(StagedSeal.apply)(s =>
+    (s.ordered, s.opaque, s.orderedCount, s.opaqueCount))
+  final case class SealProgress(sequence: Sequence, evidence: StagedSeal)
+  given Codec[SealProgress] = Codec.forProduct2("sequence", "evidence")(SealProgress.apply)(s => (s.sequence, s.evidence))
+
   final case class Receipt(expected: Progress, next: Progress, digest: Digest, stages: Vector[NamedStage], staged: Long, characters: Long)
   given Codec[Receipt] = Codec.forProduct6("expected", "next", "digest", "stages", "staged", "characters")(Receipt.apply)(r =>
     (r.expected, r.next, r.digest, r.stages, r.staged, r.characters))

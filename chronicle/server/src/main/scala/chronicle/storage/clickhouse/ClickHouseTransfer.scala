@@ -18,7 +18,7 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
   * never goes through ordinary start, account reconciliation, indexing or file placement. */
 private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, native: Physical, config: EngineConfig,
   declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest, adoption: Digest, policy: Digest) extends StoreImport {
-  import ClickHouseTransfer.{CompleteRows, Continue, PhysicalCatalog, Transition, stageDigest}
+  import ClickHouseTransfer.{CertifiedAdmission, CompleteRows, Continue, PhysicalCatalog, Transition, stageDigest}
   import ClickHouseTransferRows.{given, *}
   import ClickHouseTransferAuthority.{Item, claim, item, requireSupported, supported, given}
 
@@ -26,7 +26,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private val ordinaryTables = ChronicleTables.all(deployment.dimensions)
   private val tables = ordinaryTables :+ AuthorityTable
   private val byName = tables.map(table => table.name -> table).toMap
-  private val issued = new AtomicReference[Option[Admission]](None)
+  private val issued = new AtomicReference[Option[CertifiedAdmission]](None)
   require(config.endpoint.database == native.database, "import engine and physical inventory name different databases")
 
   private def read[A](work: ReadView => A): IO[A] = boundary(engine.read(work), None)
@@ -124,28 +124,34 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     c <- catalog
     _ <- IO(pins(r, c.target))
     empty <- pristine(c)
-    verified <- ExportView.scan(new ExportView {
-      def witness: ExportWitness = source.witness
-      def validateClosure: IO[Unit] = source.validateClosure
-      def requireUnchanged: IO[Unit] = source.requireUnchanged
-      def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = source.fileWindow(file, offset, length)
-      private var enrollmentBytes = 0L
-      def page(kind: LogicalKind, after: Option[Cursor]): IO[Page] = source.page(kind, after).map { p =>
-        p.records.foreach { record =>
-          val projected = item(record, deployment.directory, config.units, config.maxAnswerBytes)
-          check(stageFits(pack(projected)), Refusal.Limit, Some(kind))
-          if (kind == LogicalKind.Enrollment) {
-            enrollmentBytes += projected.rows.iterator.map(row => Measure.of(enrollmentClaim(row))).sum
-            check(enrollmentBytes <= ponygirls.clickhouse.ReadLimits.of(config.maxAnswerBytes).answerBytes, Refusal.Limit, Some(kind))
+    // The verified frozen stream certifies a digest-only seal, without checkpointing a raw SHA-256 tail.
+    certified <- IO.defer {
+      var evidence = StagedSeal.empty
+      ExportView.scan(new ExportView {
+        def witness: ExportWitness = source.witness
+        def validateClosure: IO[Unit] = source.validateClosure
+        def requireUnchanged: IO[Unit] = source.requireUnchanged
+        def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = source.fileWindow(file, offset, length)
+        private var enrollmentBytes = 0L
+        def page(kind: LogicalKind, after: Option[Cursor]): IO[Page] = source.page(kind, after).map { p =>
+          p.records.foreach { record =>
+            val projected = item(record, deployment.directory, config.units, config.maxAnswerBytes)
+            check(stageFits(pack(projected)), Refusal.Limit, Some(kind))
+            if (kind == LogicalKind.Enrollment) {
+              enrollmentBytes += projected.rows.iterator.map(row => Measure.of(enrollmentClaim(row))).sum
+              check(enrollmentBytes <= ponygirls.clickhouse.ReadLimits.of(config.maxAnswerBytes).answerBytes, Refusal.Limit, Some(kind))
+            }
+            evidence = evidence.add(record)
           }
+          p
         }
-        p
+      }, Bounds.Production).map { verified =>
+        manifest.requireSame(verified)
+        CertifiedAdmission(Admission(r, empty), evidence)
       }
-    }, Bounds.Production)
-    _ <- IO(manifest.requireSame(verified))
-    result = Admission(r, empty)
-    _ <- IO(issued.set(Some(result)))
-  } yield result
+    }
+    _ <- IO(issued.set(Some(certified)))
+  } yield certified.admission
 
   def reserve(admission: Admission): IO[TargetStanding] = {
     val r = admission.reservation
@@ -158,7 +164,10 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       case found @ TargetStanding.Complete(saved) => IO { check(saved.verified.reservation == r, Refusal.WrongReservation); bindings(r); found }
       case TargetStanding.Reserved(saved, _) => IO(check(saved == r, Refusal.WrongReservation)) *> approved
       case TargetStanding.Empty(_) => for {
-        _ <- IO { bindings(r); check(issued.get().contains(admission), Refusal.WrongReservation); admission.inventory.requireEmpty() }
+        certified <- IO {
+          bindings(r); admission.inventory.requireEmpty()
+          issued.get().filter(_.admission == admission).getOrElse(refuse(Refusal.WrongReservation))
+        }
         c <- catalog
         _ <- IO(pins(r, c.target))
         before <- pristine(c)
@@ -169,8 +178,9 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
           check(negative(view, r.id).isEmpty, Refusal.Disabled)
           check(view.head == before.head.generation && view.get(State, Archive).isEmpty, Refusal.TargetOccupied)
           view.put(state(r, serving = false)); setProgress(view, Progress.Initial)
+          view.put(data(State, SourceSeal, certified.evidence, Columns.empty.copy(s1 = r.binding.hex)))
         }, None)
-        _ <- IO { issued.updateAndGet(_.filterNot(_ == admission)); () }
+        _ <- IO { issued.updateAndGet(_.filterNot(_ == certified)); () }
         result <- approved
       } yield result
       case _ => IO.raiseError(TransferFailure(Refusal.TargetOccupied))
@@ -390,45 +400,18 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     (proof, items, at.copy(last = Some(row.key), skip = if (consumed == proof.frames.size) 0 else consumed))
   }
 
-  /** A scan of actual staged values, not the digests submitted by Copy. Each slice uses its own bounded read
-    * at the same head. Interruption restarts the seal scan, not the durable validation or copy journal. */
-  private def sealStaged(r: Reservation, head: NativeHead, bounds: Bounds): IO[NativeHead] = IO.defer {
-    val sums = LogicalKind.values.map(new KindAccumulator(_))
-    def loop(at: Continue): IO[NativeHead] = read { view =>
-      importing(view, r)
-      check(view.head == head.generation, Refusal.TargetChanged)
-      namedStage(view, at).map { row =>
-        val (proof, items, next) = slice(view, row, at, bounds)
-        val put = sums(proof.kind.ordinal)
-        items.foreach(i => put.add(ClickHouseTransferAuthority.logical(i, proof.kind, deployment.directory, config.units, view.maxAnswerBytes)))
-        next
-      }
-    }.flatMap {
-      case Some(next) => IO.defer(loop(next))
-      case None => IO {
-        check(seal(r.frozen.header, sums.iterator.map(_.finish()).toVector).root == r.root, Refusal.ManifestMismatch)
-        head
-      }
-    }
-    loop(Continue(validating = true, None, 0))
-  }
-
-  private def sealBeforeLink(r: Reservation, expected: Progress, bounds: Bounds): IO[Option[NativeHead]] = expected.phase match {
-    case Phase.Link(position) =>
-      val atPosition = position.fold(Continue(validating = true, None, 0))(Continue.unpack)
-      if (!atPosition.validating) IO.pure(None)
-      else read { view =>
-        importing(view, r)
-        Option.when(progress(view) == expected && namedStage(view, atPosition).isEmpty)(at(r.target, view))
-      }.flatMap(_.traverse(head => sealStaged(r, head, bounds)))
-    case _ => IO.pure(None)
+  private def validationSeal(view: ReadView, expected: Progress, position: Option[Bytes]): StagedSeal = position match {
+    case None => StagedSeal.empty
+    case Some(_) =>
+      val saved = unpack[SealProgress](lookup(view, State, RunningSeal).body)
+      check(saved.sequence == expected.sequence, Refusal.JournalDivergence)
+      saved.evidence
   }
 
   def fill(r: Reservation, expected: Progress, bounds: Bounds): IO[JournalEntry] = for {
     id <- physicalTarget
     _ <- IO(pins(r, id))
     _ <- approve(r)
-    sealedHead <- sealBeforeLink(r, expected, bounds)
     _ <- write({ raw =>
       importing(raw, r); check(accepted(raw, r), Refusal.NotReady)
       receipt(raw, r, expected.sequence) match {
@@ -436,7 +419,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
         case None =>
           fresh(raw, r, expected)
           val view = new TransferChanges(raw, () => ())
-          val change = maintenance(view, r, expected, bounds, sealedHead)
+          val change = maintenance(view, r, expected, bounds)
           val next = Progress.maintained(expected, change.after)
           val digest = TheJournal.maintenanceDigest(r, expected, change.after, change.digest)
           record(view, Receipt(expected, next, digest, Vector.empty, 0L, 0L), bounds.bytes, change.kind)
@@ -445,7 +428,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     done <- committed(r, expected.sequence).map(_.getOrElse(refuse(Refusal.JournalGap)))
   } yield done
 
-  private def maintenance(view: WriteView, r: Reservation, expected: Progress, bounds: Bounds, sealedHead: Option[NativeHead]): Transition = expected.phase match {
+  private def maintenance(view: WriteView, r: Reservation, expected: Progress, bounds: Bounds): Transition = expected.phase match {
     case Phase.Link(position) =>
       val at = position.fold(Continue(validating = true, None, 0))(Continue.unpack)
       namedStage(view, at) match {
@@ -457,6 +440,11 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
             val dependencies = items.flatMap(_.dependencies).distinct
             dependencies.grouped(ponygirls.clickhouse.ReadLimits.MaxKeys).foreach(chunk =>
               check(view.getAll(chunk.map(Claim -> _), Vector.empty).rows.forall(_.nonEmpty), Refusal.MissingLink, Some(proof.kind)))
+            val evidence = items.foldLeft(validationSeal(view, expected, position)) { (running, staged) =>
+              running.add(ClickHouseTransferAuthority.logical(staged, proof.kind, deployment.directory, config.units, view.maxAnswerBytes))
+            }
+            // The evidence, cursor and receipt are final changes of this same control block.
+            view.put(data(State, RunningSeal, SealProgress(expected.sequence.next, evidence)))
           } else if (proof.kind.accountKind.nonEmpty) {
             val records = items.map(i => ClickHouseTransferAuthority.accountOf(i.rows, proof.kind, view.unitLimits, view.maxAnswerBytes))
             ClickHouseTransferAuthority.accountImport(view, records, proof.kind)
@@ -465,7 +453,9 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
             io.circe.Json.fromString(proof.content.digest.hex))
           Transition(Some(next.bytes), Digest.hash(Manifest.canonicalJson(work)), Some(proof.kind))
         case None if at.validating =>
-          check(sealedHead.contains(this.at(r.target, view)), Refusal.TargetChanged)
+          val committed = lookup(view, State, SourceSeal)
+          check(committed.columns.s1 == r.binding.hex, Refusal.WrongReservation)
+          check(validationSeal(view, expected, position) == unpack[StagedSeal](committed.body), Refusal.ManifestMismatch)
           Transition(Some(Continue(validating = false, None, 0).bytes), r.root, None)
         case None => Transition(None, Digest.hash(utf8("authority-link-boundary")), None)
       }
@@ -658,7 +648,8 @@ private[chronicle] object ClickHouseTransfer {
         rows.forall(RawFiles.maxControlLine(_) <= view.unitLimits.rowJson)
     }
   }
-    final case class PhysicalCatalog(target: TargetId, names: Vector[String], unexpected: Boolean)
+  private final case class CertifiedAdmission(admission: Admission, evidence: ClickHouseTransferRows.StagedSeal)
+  final case class PhysicalCatalog(target: TargetId, names: Vector[String], unexpected: Boolean)
   final case class Transition(after: Option[Bytes], digest: Digest, kind: Option[LogicalKind])
   val EnrollmentRows = Bounds.Production.records
   final case class Continue(validating: Boolean, last: Option[String], skip: Int) {

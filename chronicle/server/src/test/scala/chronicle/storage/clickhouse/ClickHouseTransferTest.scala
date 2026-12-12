@@ -486,6 +486,82 @@ final class ClickHouseTransferTest extends munit.FunSuite {
     assert(run(t.engine.read(ClickHouseTransferAuthority.epochs)).isEmpty)
   }
 
+  test("one-record validation reads one slice per journal entry and resumes after its commit reply is lost") { ClickHouseFixture { fixture =>
+    final case class PayloadRead(limit: Long, positions: Vector[(String, Long)])
+    val counts = new java.util.concurrent.ConcurrentLinkedQueue[Long]
+    val payloads = new java.util.concurrent.ConcurrentLinkedQueue[PayloadRead]
+    val lose = new AtomicBoolean(false)
+    val table = ClickHouseTransferRows.AuthorityTable.name
+    def number(row: io.circe.Json, field: String): Long = {
+      val value = row.hcursor.downField(field).focus.getOrElse(fail(s"missing $field"))
+      value.asNumber.flatMap(_.toLong).orElse(value.asString.flatMap(_.toLongOption)).getOrElse(fail(s"invalid $field"))
+    }
+    def observing(): Target = new Target(fixture, fixture.over(inner => new Wire {
+      def send(request: WireRequest): WireAnswer = {
+        val answer = inner.send(request)
+        val text = ClickHouseFixture.text(request)
+        def rows = new String(answer.body, UTF_8).linesIterator.filter(_.nonEmpty)
+          .map(line => io.circe.parser.parse(line).fold(throw _, identity)).toVector
+        if (text.startsWith(s"SELECT ordinal, record FROM $table")) {
+          val params = request.query.toMap
+          payloads.add(PayloadRead(params("param_limit").toLong, rows.map(row => params("param_stage") -> number(row, "ordinal"))))
+        } else if (text.contains(s"SELECT count() AS records FROM $table")) counts.add(number(rows.head, "records"))
+        if (writes(request, ClickHouseTransferRows.Journal) && lose.compareAndSet(true, false))
+          throw new java.io.IOException("synthetic loss after the validation commit")
+        answer
+      }
+    }), Engines.Units)
+    val original = observing()
+    val source = new FrozenMemory(original.id, authority)
+    val r = source.reservation
+    run(original.importer.reserve(source.admit(original.importer)))
+    val start = copyTo(original.importer, source, !_.phase.isInstanceOf[Phase.Copy])
+    val bound = Bounds(1, batches.bytes)
+    import scala.jdk.CollectionConverters.*
+    def measured[A](work: => A): (A, Vector[PayloadRead], Vector[Long]) = {
+      val before = (payloads.size(), counts.size())
+      val result = work
+      (result, payloads.iterator().asScala.drop(before._1).toVector, counts.iterator().asScala.drop(before._2).toVector)
+    }
+    def one(reads: Vector[PayloadRead], checked: Vector[Long]): Unit = {
+      assertEquals(checked, Vector(1L))
+      assertEquals(reads.map(_.limit), Vector(1L))
+      assertEquals(reads.flatMap(_.positions).size, 1)
+    }
+    val (first, firstReads, firstCounts) = measured(run(original.importer.fill(r, start, bound)))
+    one(firstReads, firstCounts)
+    lose.set(true)
+    val (_, lostReads, lostCounts) = measured(refused(Refusal.Interrupted)(run(original.importer.fill(r, first.next, bound))))
+    one(lostReads, lostCounts)
+    val resumed = observing()
+    val reopened = resumed.importer
+    val recovered = run(reopened.committed(r, first.next.sequence)).get
+    assertEquals(run(reopened.journal(r)), recovered.next)
+    val (replayed, replayReads, replayCounts) = measured(run(reopened.fill(r, first.next, bound)))
+    assertEquals(replayed, recovered)
+    assertEquals(replayReads, Vector.empty)
+    assertEquals(replayCounts, Vector.empty)
+    def validating(p: Progress): Boolean = p.phase match {
+      case Phase.Link(position) => position.forall(ClickHouseTransfer.Continue.unpack(_).validating)
+      case _ => false
+    }
+    var seen = (firstReads ++ lostReads).flatMap(_.positions)
+    var at = recovered.next
+    while (validating(at)) {
+      val (entry, reads, checked) = measured(run(reopened.fill(r, at, bound)))
+      at = entry.next
+      if (validating(at)) { one(reads, checked); seen ++= reads.flatMap(_.positions) }
+      else { assertEquals(reads, Vector.empty); assertEquals(checked, Vector.empty) }
+    }
+    assertEquals(seen.size, authority.size)
+    assertEquals(seen.distinct.size, authority.size, "reopening and the final seal must not reread validated positions")
+    assert(run(resumed.engine.read(Users.all)).isEmpty)
+    val (linked, reads, checked) = measured(run(reopened.fill(r, at, bound)))
+    one(reads, checked)
+    assertNotEquals(linked.next, at)
+    assertEquals(run(resumed.engine.read(Users.all)).size, 1)
+  }}
+
   test("a correctly digested omission of the singleton fails the staged seal before promotion") {
     rejectsChangedCopy(LogicalKind.Epochs, page => page.copy(records = Vector.empty))
   }

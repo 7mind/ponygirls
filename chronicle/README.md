@@ -548,8 +548,10 @@ collection are refused while reserved, importing, verified or disabled with part
 Each stage INSERT has its own preceding intent block identifying its exact table, namespace, source and stage ID.
 If the reply is lost, a new attempt gets a new ID; neither progress nor its journal receipt is written without an
 acknowledged, collector-named stage. Only this reservation's intents can explain orphan stages at the later inventories.
-Validation reads the staged data before promotion and checks its complete logical seal at a fixed head before
-installation. A reopened importer rechecks its deployment, adoption, policy, key and placement bindings.
+Preflight certifies a digest-only seal of the source records against the frozen manifest. Before promotion,
+validation folds each bounded staged slice into running evidence in the same commit as its cursor and journal
+entry. Reopening resumes that evidence; the transition to installation compares the seals without rereading
+stages. A reopened importer rechecks its deployment, adoption, policy, key and placement bindings.
 The journal measures the final control versions (header included)
 and counts acknowledged staged rows and staged value characters. Each staged statement is limited to 20,000 rows
 and 4 Mi characters of values. The native three-user fixture charged 10 versions and 6,938 bytes for its copy block;
