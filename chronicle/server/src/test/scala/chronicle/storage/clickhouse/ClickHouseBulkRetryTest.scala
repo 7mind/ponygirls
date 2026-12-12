@@ -106,20 +106,41 @@ final class ClickHouseBulkRetryTest extends munit.FunSuite {
     assertEquals(applied.result, Result.RetryFailed(RetryFailedResult(request.requestId, chosen.targetProfile, jobs.size.toLong, chosen.counts)))
     assertEquals(jobs.map(stored(seed, _)).map(row => row.state -> row.attempts), jobs.map(_ => JobState.Queued -> 0))
     assertEquals(seed.mutations.receipt(owner, request.requestId), applied.result)
+
+    if (!byRows) {
+      jobs.foreach(failJob(seed, _))
+      val preview = narrow.mutations.retryFailedPlan(owner)
+      val apply = asked(preview)
+      val digest = chronicle.Wire.hash(chronicle.Wire.canonical(chronicle.Wire.encode(Operation.codecJson, apply.operation)))
+      val shorter = Result.Mutation(MutationReceipt(apply.requestId, "retry", None))
+      val actor = token.token.map(_.id)
+      // Same payload shape and token as the bearer path, but the port stores the result returned by this callback.
+      val joined = narrow.mutations.mutate(owner) { unit => unit.receipted(apply.requestId, digest, actor) {
+        assertEquals(unit.retryFailed(apply.requestId, preview.targetProfile, preview.selectionHash, true).retried, jobs.size.toLong)
+        shorter
+      }}
+      assertEquals(joined, Receipted(shorter, false, actor))
+      assertEquals(seed.mutations.receipt(owner, apply.requestId), shorter)
+      assert(jobs.forall(id => stored(seed, id).state == JobState.Queued))
+    }
   }
 
   test("preview writes nothing and a confirmed retry queues exactly the failed job") {
-    ClickHouseAdapter.withStore(Fixtures.config()) { store =>
-      val owner = "a"
-      val job = store.archive.ingest(owner, Fixtures.snapshot()).jobId
-      store.plant(job)(_.copy(state = JobState.Failed, attempts = Jobs.attemptLimit, error = Some("model-http")))
-      val before = store.queueRow(job)
-      val plan = store.mutations.retryFailedPlan(owner)
+    ClickHouseFixture { fixture =>
+      val (engine, wire) = fixture.recorded()
+      val storage = start(fixture.storage(engine, config))
+      val job = failed(storage, 1).head
+      val before = stored(storage, job)
+      val blocks = wire.commits.size
+      val plan = storage.mutations.retryFailedPlan(owner)
+      assertEquals(wire.commits.size, blocks)
       assertEquals(plan.counts.eligibleCurrentFailed, 1L)
-      assertEquals((store.queueRow(job), store.receipts(owner)), (before, 0))
-      val applied = store.mutations.mutate(owner)(_.retryFailed(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true))
-      assertEquals((applied.retried, store.queueRow(job).state, store.queueRow(job).fence, store.receipts(owner)),
-        (1L, JobState.Queued, before.fence + 1L, 0))
+      assertEquals(stored(storage, job), before)
+      val request = UUID.randomUUID()
+      val applied = storage.mutations.mutate(owner)(_.retryFailed(request, plan.targetProfile, plan.selectionHash, true))
+      val queued = stored(storage, job)
+      assertEquals((applied.retried, queued.state, queued.fence), (1L, JobState.Queued, before.fence + 1L))
+      absent(storage, request)
     }
   }
 

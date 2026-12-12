@@ -58,7 +58,9 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
   override val ownerOperationBound: Option[OwnerOperationBound] = Some(new OwnerOperationBound {
     private val rows = 18
     // The row capacity is shared by the three Accounts cases and the BulkRetry case.
-    val sizes = OwnerOperationSizes(rebuild = 0, switch = 0, bulkRetry = Math.toIntExact(OwnerRetries.maxBulkJobs(rows, receipted = true)), massRetry = 0, sessionRevocation = 5,
+    private val bulkFixedVersions = 3 // header, account fence, receipt
+    private val bulkVersionsPerJob = 4
+    val sizes = OwnerOperationSizes(rebuild = 0, switch = 0, bulkRetry = (rows - bulkFixedVersions) / bulkVersionsPerJob, massRetry = 0, sessionRevocation = 5,
       groupMembers = 2, retryWindows = 11, retirement = 0)
     def store(initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = ClickHouseFixture { fixture =>
       val faults = new StoreFaults

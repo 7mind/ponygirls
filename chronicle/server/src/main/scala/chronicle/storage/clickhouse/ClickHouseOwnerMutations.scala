@@ -25,19 +25,13 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
 
   private final class Owning(view: AccountWrites, unit: AccountUnit, owner: String) extends OwnerUnit {
     export unit.*
-    private var enclosingReceipt = Option.empty[(UUID, String, Option[UUID])]
-    private def receiptRow(request: UUID, digest: String, token: Option[UUID], result: Result): Row =
-      MutationRow.row(owner, request, StoredMutation(digest, OwnerMutations.kept(result), token))
-
     def receipted(request: UUID, digest: String, token: Option[UUID])(execute: => Result): Receipted = MutationRow.get(view, owner, request) match {
       case Some(prior) =>
         OwnerMutations.bound(prior.digest, digest)
         Receipted(prior.result, true, prior.token)
       case None =>
-        val enclosing = enclosingReceipt
-        enclosingReceipt = Some((request, digest, token))
-        val response = try execute finally enclosingReceipt = enclosing
-        view.required(view.put(receiptRow(request, digest, token, response)))
+        val response = execute
+        view.required(view.put(MutationRow.row(owner, request, StoredMutation(digest, OwnerMutations.kept(response), token))))
         Receipted(response, false, token)
     }
     def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = try view.attempt(step) catch {
@@ -64,16 +58,7 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
     def deleted(group: UUID): Unit = Sharing.delete(view, group)
     def retryJob(job: UUID): Unit = OwnerRetries.one(view, owner, job, catalog, storage.indexingPolicy)
     def retryFailed(request: UUID, profile: String, selectionHash: String, confirm: Boolean): RetryFailedResult =
-      OwnerRetries.bulk(view, owner, request, profile, selectionHash, confirm, catalog, storage.indexingPolicy, {
-        // An arbitrary receipt callback need not return this operation's result. Only the RPC envelope fixes its shape.
-        enclosingReceipt match {
-          case None => OwnerRetries.Overhead.Direct
-          case Some((id, digest, token)) if request == id &&
-              digest == Wire.hash(Wire.canonical(Wire.encode(Operation.codecJson, Operation.ApplyRetryFailed(profile, selectionHash, confirm)))) =>
-            OwnerRetries.Overhead.Receipted(result => receiptRow(request, digest, token, Result.RetryFailed(result)))
-          case Some(_) => OwnerRetries.Overhead.Engine
-        }
-      })
+      OwnerRetries.bulk(view, owner, request, profile, selectionHash, confirm, catalog, storage.indexingPolicy)
     def massRetry(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): MassRetryResult = throw new NotBuilt("OwnerUnit.massRetry", "A5")
     def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = throw new NotBuilt("OwnerUnit.reindex", "A5")
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = throw new NotBuilt("OwnerUnit.profileSwitch", "A5")

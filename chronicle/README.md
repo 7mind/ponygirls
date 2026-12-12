@@ -1436,12 +1436,14 @@ path nor this operation automatically repeats an execution of uncertain outcome.
 For *N* jobs, a normal receipted apply has `4N + 3` row versions: job by ID, owner, and source, and its queue row,
 plus the account fence, receipt, and header. The measured size is 512 bytes for the header plus `Measure.of`
 for each of the other versions (512 bytes and UTF-8 field bytes per version, with 16 extra bytes per array item).
-The ordinary request preflights those actual versions before buffering the jobs. The engine is authoritative over
-the whole block and its row JSON lines. The 1,048,448-version cap would allow 262,111 jobs alone, but even the fixed
+The engine measures the final block, including the actual receipt returned by the callback, and enforces the block
+and per-row JSON limits before sending it. The request digest identifies the payload, not the receipt size.
+The 1,048,448-version cap would allow 262,111 jobs alone, but even the fixed
 row overhead would exceed the 268,402,943-byte cap there. On owned engines a three-job bearer apply with a
-multibyte failure code used 15 versions, 14,524 measured bytes and 11,615 HTTP body bytes, in 265–627 ms end to end
+multibyte failure code used 15 versions, 14,524 measured bytes and 11,615 HTTP body bytes, in 440–643 ms end to end
 (not including preview). On scaled engines the same work fit at 15 versions or 14,524 measured bytes and was
-refused whole with one fewer version or byte, respectively. An owned, paged browser apply of 257 jobs took 532 ms
+refused whole with one fewer version or byte, respectively. A shorter receipt with the same apply digest fit at the
+smaller byte capacity. An owned, paged browser apply of 257 jobs took 380 ms
 and 16 statements, with 1,031 versions, 1,064,276 measured bytes and 865,068 HTTP body bytes. These samples are
 not a throughput guarantee.
 

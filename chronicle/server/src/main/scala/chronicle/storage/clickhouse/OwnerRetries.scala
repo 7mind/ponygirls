@@ -7,20 +7,14 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.{HexFormat, UUID}
 import ponygirls.auth.IndexingPolicy
-import ponygirls.clickhouse.{Parameter, ReadLimits, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
-import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import ponygirls.clickhouse.{Parameter, ReadLimits, ReadView, SnapshotQuery, SnapshotTable, WriteView}
 
 private[clickhouse] object OwnerRetries {
-  import ChronicleKinds.{AccountFence, AccountFenceKey, Job, JobBy, Profile, Src, SrcBy, Target}
+  import ChronicleKinds.{Job, JobBy, Profile, Src, SrcBy, Target}
   private val HashVersion = "retry-current-failed-v1"
   private val PageRows = ReadLimits.MaxKeys
   // A page returns only two UUIDs and three integers per row, in JSONEachRow.
   private val SelectionRowBytes = 256
-  private val JobVersions = 4L
-  private val DirectVersions = 2L // unit header and account fence
-
-  def maxBulkJobs(unitRows: Int, receipted: Boolean): Long =
-    Math.floorDiv(unitRows.toLong - DirectVersions - (if (receipted) 1L else 0L), JobVersions)
 
   private final case class Selected(id: UUID, source: UUID, revision: Long, fence: Long, bodyBytes: Long) {
     def key: String = Job.key(id)
@@ -105,15 +99,8 @@ private[clickhouse] object OwnerRetries {
     RetryFailedPlan(chosen.profile, chosen.hash(counts.eligibleCurrentFailed)(_ => ()), counts)
   }
 
-  private def tooLarge(): Nothing = throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
-
-  enum Overhead {
-    case Direct, Engine
-    case Receipted(row: RetryFailedResult => Row)
-  }
-
   def bulk(view: WriteView, owner: String, request: UUID, askedProfile: String, askedHash: String, confirm: Boolean,
-      catalog: IndexProfileCatalog, policy: IndexingPolicy, overhead: => Overhead): RetryFailedResult = {
+      catalog: IndexProfileCatalog, policy: IndexingPolicy): RetryFailedResult = {
     RetryFailedJobs.text(owner)
     RetryFailedJobs.text(askedProfile)
     Check(request != null && askedHash != null && askedHash.matches("[0-9a-f]{64}") && confirm,
@@ -122,27 +109,12 @@ private[clickhouse] object OwnerRetries {
     Check(chosen.profile == askedProfile, "conflict", "retry selection changed; preview again")
     val counts = chosen.counts
     val count = counts.eligibleCurrentFailed
-    val cost = overhead
-    val fitsRows = cost match {
-      case Overhead.Direct => count <= maxBulkJobs(view.unitLimits.rows, receipted = false)
-      case Overhead.Receipted(_) => count <= maxBulkJobs(view.unitLimits.rows, receipted = true)
-      case Overhead.Engine => true
-    }
     val jobs = Vector.newBuilder[Selected]
-    val hash = chosen.hash(count)(job => if (fitsRows) { jobs += job; () })
+    val hash = chosen.hash(count)(job => { jobs += job; () })
     Check(hash == askedHash, "conflict", "retry selection changed; preview again")
-    if (!fitsRows) tooLarge()
 
-    val result = RetryFailedResult(request, chosen.profile, count, counts)
-    val fence = Measure.deletion(AccountFence.name, AccountFenceKey)
-    val base = Math.addExact(Measure.HeaderBytes, fence)
-    var bytes = cost match {
-      case Overhead.Receipted(make) => Math.addExact(base, Measure.of(make(result)))
-      case _ => base
-    }
-    val rows = Vector.newBuilder[Row]
-    def budget(): Unit = if (cost != Overhead.Engine && bytes > view.unitLimits.bytes) tooLarge()
-    budget()
+    // The engine sizes the final block before sending it, including any receipt the caller actually returns.
+    // These are only buffered writes; no batch is committed on its own.
     val limits = ReadLimits.of(view.maxAnswerBytes)
     val ownerBytes = owner.getBytes(UTF_8).length.toLong
     val pending = jobs.result().iterator.buffered
@@ -167,15 +139,10 @@ private[clickhouse] object OwnerRetries {
         val queued = job.copy(state = JobState.Queued, attempts = 0, until = None, consecutive = 0,
           fence = Math.incrementExact(job.fence), retryEpoch = Math.incrementExact(job.retryEpoch), waitingSince = Some(view.stamp),
           bulk = Some(true), completed = 0, total = None)
-        (JobRows.rows(queued) :+ JobRows.queue(queued)).foreach { row =>
-          bytes = Math.addExact(bytes, Measure.of(row))
-          budget()
-          rows += row
-        }
+        JobRows.put(view, queued)
       }
     }
-    rows.result().foreach(view.put)
-    result
+    RetryFailedResult(request, chosen.profile, count, counts)
   }
   private def enabled(view: ReadView, owner: String): Unit = Check(Users.get(view, owner).exists(_.enabled), "unauthorized", "owner disabled")
   private def target(view: ReadView, owner: String): OwnerTarget = view.get(Target.name, Target.key(owner)).map(TargetRow.value(_)._2)
