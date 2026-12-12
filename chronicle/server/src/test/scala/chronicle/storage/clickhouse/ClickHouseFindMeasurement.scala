@@ -184,6 +184,7 @@ object ClickHouseFindMeasurement {
       val messages = List.tabulate(LargestMessages)(i => FindPlanting.message(i, texts.target(i)))
       val targetBytes = messages.iterator.map(message => bytes(message.text).toLong).sum
       require(targetBytes == LargestBytes, "target text bytes differ from fixture size")
+      println(s"find no-hit scope: all ${messages.size} target folds ($targetBytes UTF-8 bytes of message text); the HTTP read_bytes counter is not the text volume searched")
       val limits = fixture.limits
       val last = List(LargestMessages / 3, 2 * LargestMessages / 3, LargestMessages).foldLeft(Option.empty[StoredRevision]) { (base, count) =>
         val req = FindPlanting.request(template, target, messages.take(count), base, true)
@@ -260,7 +261,7 @@ object ClickHouseFindMeasurement {
         println(s"find read: $name elapsed_ms=$elapsed load=$before/$load")
         wire.sent.zipWithIndex.foreach { (s, i) =>
           val name = if (i > 0 && s.name == "opening read") "epoch opening read" else s.name
-          println(s"  $name: rows=${s.rows} examined=${s.read} response=${s.answered} elapsed_ms=${ms(s.nanos)} bound=${s.bound} status=${s.status} code=${s.code.getOrElse("-")}")
+          println(s"  $name: read_rows=${s.readRows} read_bytes=${s.readBytes} response=${s.answered} elapsed_ms=${ms(s.nanos)} bound=${s.bound} status=${s.status} code=${s.code.getOrElse("-")}")
         }
       }
     }

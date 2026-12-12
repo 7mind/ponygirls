@@ -8,11 +8,12 @@ import ponygirls.clickhouse.{Wire, WireAnswer, WireRequest}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
-/** A wire that tells of every statement what the server answered and read for it, and that can answer one statement
+/** A wire that records each answer and its summary counters, and that can answer one statement
   * as the server answers a statement it ended at its time bound. */
 private[clickhouse] final class MeasuredWire(inner: Wire) extends Wire {
-  /** Transport time includes the server's work; rows and bytes examined are from the server's HTTP summary. */
-  final case class Sent(name: String, answered: Long, read: Long, rows: Long, bound: BigDecimal, nanos: Long, status: Int, code: Option[String])
+  /** Transport time includes the server's work. `readRows` and `readBytes` are the HTTP summary's `read_rows`
+    * and `read_bytes`, not a measure of how much text was searched. */
+  final case class Sent(name: String, answered: Long, readBytes: Long, readRows: Long, bound: BigDecimal, nanos: Long, status: Int, code: Option[String])
   private val record = new java.util.concurrent.CopyOnWriteArrayList[Sent]
   @volatile var capturing = true
   def clear(): Unit = record.clear()
@@ -133,8 +134,8 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals(found.statements, List(List("opening read", "several reads"), List("statement: extent of a revision", floor, "statement: find", floor), List("statement: ids of a page", floor)))
     val sent = wire.sent.takeRight(8)
     val scan = sent.find(_.name == "statement: find").get
-    assert(scan.read >= 2L * half && scan.answered < 1024, s"the statement of Find read ${scan.read} bytes and answered ${scan.answered}")
-    println(s"chronicle-clickhouse find: a message of ${bytes(giant)} bytes among four: the statement read ${scan.read} bytes and answered ${scan.answered}; the read's ${sent.size} statements answered ${sent.map(_.answered).sum} bytes")
+    assert(scan.readBytes >= 2L * half && scan.answered < 1024, s"the statement of Find reported read_bytes=${scan.readBytes} and answered ${scan.answered} bytes")
+    println(s"chronicle-clickhouse find: a message of ${bytes(giant)} bytes among four: the statement reported read_bytes=${scan.readBytes} and answered ${scan.answered} bytes; the read's ${sent.size} statements answered ${sent.map(_.answered).sum} bytes")
     // A page of one and its lookahead: both are charged, one id is fetched.
     val paged = new Marked(wire)
     val one = storage.searchSessionMessages("a", id, view(1), "needle", None, 1, paged.budget)
@@ -152,7 +153,7 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals((around.charges.head, around.charges.last, around.charges.size), (viewCharge(1, None), excerpts(excerpt), 3))
     val cut = wire.sent.takeRight(10)
     assert(cut.map(_.answered).sum < 2048, s"the context of a giant message was answered in ${cut.map(_.answered).sum} bytes")
-    println(s"chronicle-clickhouse context: 64 bytes a side in a message of ${bytes(giant)} bytes: ${cut.size} statements answered ${cut.map(_.answered).sum} bytes and read ${cut.map(_.read).sum}")
+    println(s"chronicle-clickhouse context: 64 bytes a side in a message of ${bytes(giant)} bytes: ${cut.size} statements answered ${cut.map(_.answered).sum} bytes and reported total read_bytes=${cut.map(_.readBytes).sum}")
     val refused = statements(wire)(assertEquals(intercept[DomainError](storage.readMessageContext("a", id, view(1), Span("big", start, start + 6), 64, 64, limited(around.charges.sum - 1))).code, "read-budget"))
     assertEquals(refused.map(_.name).takeRight(2), List("statement: costs of excerpts", floor))
     // An anchor at the giant message's end goes on in the next messages: an id and a text that the measure escapes.
@@ -220,8 +221,8 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
       val at = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
       val (of, ofLarge) = (statements(wire)(read(id)), statements(wire)(read(large)))
       val started = System.nanoTime(); read(id); val millis = (System.nanoTime() - started) / 1000000
-      def each(sent: List[MeasuredWire#Sent]): String = sent.map(statement => s"${statement.name} ${statement.answered}/${statement.read}").mkString(", ")
-      println(s"chronicle-clickhouse cost: $what: ${of.size} statements, bytes answered/read: ${each(of)}; with a title of $titleBytes bytes: ${each(ofLarge)}; $millis ms (one run; load $at)")
+      def each(sent: List[MeasuredWire#Sent]): String = sent.map(statement => s"${statement.name} ${statement.answered}/${statement.readBytes}").mkString(", ")
+      println(s"chronicle-clickhouse cost: $what: ${of.size} statements, response bytes/reported read_bytes: ${each(of)}; with a title of $titleBytes bytes: ${each(ofLarge)}; $millis ms (one run; load $at)")
       assertEquals(of.map(_.name), expected, what)
       assertEquals(of.map(_.bound), bounds, s"$what: the time bounds")
       assertEquals(ofLarge.map(_.name), expected, s"$what, under a larger legal envelope")
@@ -318,8 +319,8 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
       assert(!denied.exists(s => s.name == "statement: find" || s.name == "statement: ids of a page"))
       wire.capturing = false
       for ((label, sample) <- List("page" -> first, "tail" -> tail))
-        println(s"chronicle-clickhouse find test: $archive other heads of $otherMessages messages, $label at load $load: " +
-          sample.map(s => s"${s.name} ${s.rows}/${s.read}/${s.answered}/${s.nanos.nanos.toMillis}ms").mkString(", "))
+        println(s"chronicle-clickhouse find test: $archive other heads of $otherMessages messages, $label at load $load (read_rows/read_bytes/response bytes/time): " +
+          sample.map(s => s"${s.name} ${s.readRows}/${s.readBytes}/${s.answered}/${s.nanos.nanos.toMillis}ms").mkString(", "))
       first -> tail
     }
     plant(0, smallHeads)
@@ -336,7 +337,7 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     def work(sent: List[MeasuredWire#Sent], name: String): (Long, Long) = {
       val statements = sent.filter(_.name == name)
       assert(statements.nonEmpty, name)
-      (statements.map(_.rows).sum, statements.map(_.read).sum)
+      (statements.map(_.readRows).sum, statements.map(_.readBytes).sum)
     }
     def delta(more: List[MeasuredWire#Sent], less: List[MeasuredWire#Sent], name: String, units: Int): (Double, Double) = {
       val (moreRows, moreBytes) = work(more, name)
@@ -345,23 +346,23 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     }
     val matchRows = "statement: find"
     val pageIds = "statement: ids of a page"
-    // Per head, the settled native parts showed 12.13 rows / 498 bytes for opening and 6.06 rows /
-    // 1,780–2,169 bytes for the metadata reads. The message statements gained 0.012 rows / 4.24 bytes
-    // per added message, including their segment subquery. Allow room for granule boundaries, not a scan of the additions.
+    // The settled native parts reported 12.13 read_rows / 498 read_bytes per head for opening and 6.06 / 1,780–2,169
+    // for the metadata reads. Match and IDs grew by 0.012 / 4.24 per added message, including their segment subquery.
+    // Allow room for granule boundaries, not a scan of the additions.
     val growth = List(("opening read", addedHeads, 18.0, 1000.0), ("several reads", addedHeads, 10.0, 3500.0),
       ("statement: extent of a revision", addedHeads, 10.0, 3000.0), (floor, addedHeads, 1.0, 10.0),
       (matchRows, addedMessages, 0.04, 12.0), (pageIds, addedMessages, 0.04, 12.0))
     for ((before, after) <- List(small -> large, smallTail -> largeTail); (name, units, rowLimit, byteLimit) <- growth) {
-      val (rows, read) = delta(after, before, name, units)
-      assert(math.abs(rows) <= rowLimit && math.abs(read) <= byteLimit, s"$name gained $rows rows and $read bytes per addition")
+      val (rows, readBytes) = delta(after, before, name, units)
+      assert(math.abs(rows) <= rowLimit && math.abs(readBytes) <= byteLimit, s"$name reported a delta of read_rows=$rows and read_bytes=$readBytes per addition")
     }
-    // Remaining target work contrasts with unrelated growth: charged-message rows and bytes avoided as the
-    // cursor advances past the first page, including physical granules at the last segment's boundary.
+    // Contrast unrelated growth with the change in the summary counters after the cursor advances past the
+    // first page, including the granules at the last segment's boundary.
     for ((first, tail) <- List(small -> smallTail, large -> largeTail)) {
-      val (rows, read) = delta(first, tail, matchRows, skipped)
-      assert(rows >= 0.75 && rows <= 1.25 && read >= 2.5 && read <= 10.0, s"match saved $rows rows and $read bytes per skipped position")
-      val (idsRows, idsRead) = delta(first, tail, pageIds, skipped)
-      assert(idsRows >= 0.45 && idsRows <= 0.85 && idsRead >= 0.75 && idsRead <= 4.0, s"ids saved $idsRows rows and $idsRead bytes per skipped position")
+      val (rows, readBytes) = delta(first, tail, matchRows, skipped)
+      assert(rows >= 0.75 && rows <= 1.25 && readBytes >= 2.5 && readBytes <= 10.0, s"match read_rows dropped by $rows and read_bytes by $readBytes per skipped position")
+      val (idsRows, idsBytes) = delta(first, tail, pageIds, skipped)
+      assert(idsRows >= 0.45 && idsRows <= 0.85 && idsBytes >= 0.75 && idsBytes <= 4.0, s"ids read_rows dropped by $idsRows and read_bytes by $idsBytes per skipped position")
     }
   }}
 
@@ -413,7 +414,7 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
       val ended = sent.filter(_.name == statement)
       assertEquals(ended.map(_.code), List(Some("159")), "one native timeout, no retry")
       assert(ended.head.nanos >= bound.toNanos, s"server expired after ${ended.head.nanos.nanos}, below the fixture's $bound")
-      assert(!sent.dropWhile(_.name != statement).drop(1).exists(_.name == ids), "no ids were fetched after expiry")
+      assertEquals(sent.lastOption.map(_.name), Some(statement), "no statement followed expiry, including a floor check or ID fetch")
       println(s"chronicle-clickhouse find test: $statement expired in ${ended.head.nanos.nanos.toMillis} ms, load $load")
     }
     stall = Some(matching -> slow)

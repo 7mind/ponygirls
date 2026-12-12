@@ -1176,10 +1176,11 @@ messages/5,941,460,148 text bytes in about 40 minutes; four staging workers reac
 pins: no hit, final hit, short/dense and sparse first and continuation pages. At 24,000 heads the calls took
 144–260 ms (host one-minute load 77–79); match statements took 42–153 ms, ID statements 21–33 ms.
 
-For the same four-hit published page spanning the target, cells are **examined rows / examined decimal MB /
-response bytes / transport ms**, from ClickHouse's HTTP summaries and the wire. The two loaders used the same
-product read; part placement/merges differ. The first call after each planting step and its immediate repeat
-were observed without flushing caches; these are not cold-cache guarantees or physical disk-read bytes.
+For the same four-hit published page spanning the target, cells are **reported `read_rows` / reported
+`read_bytes` in decimal MB / response bytes / transport ms**. The first two figures come from ClickHouse's
+HTTP summary. `read_bytes` is neither the volume of text searched nor the bytes read from disk. The two
+loaders used the same product read; part placement and merges differ. The first call after each planting
+step and its immediate repeat were observed without flushing caches.
 
 | Statement | 12,000 serial | 14,368 serial | 12,000 four workers | 24,000 four workers |
 | --- | ---: | ---: | ---: | ---: |
@@ -1193,31 +1194,35 @@ were observed without flushing caches; these are not cold-cache guarantees or ph
 | Final epoch opening | 15,375 / 0.94 / 35 / 10 | 5,296 / 0.25 / 35 / 7 | 15,375 / 0.84 / 35 / 7 | 13,895 / 0.71 / 35 / 10 |
 | Whole call, ms (host load) | 232 (36.79) | 178 (34.37) | 194 (56.97) | 219 (76.98) |
 
-At full scale a source-pin no-hit repeat examined 63,770 rows/3.24 MB in the match statement and sent no IDs;
-its first short/dense page examined 65,573 rows/25.08 MB in matching and returned 100 locators. The wide
-page's match examined essentially the same number of rows when adding 1.36 million messages from 12,000 to
-24,000 heads; the ID statement gained 41,432 rows but already counted 70,708 at the 14,368-head checkpoint
-of that same run. Part/granule effects are not a linear archive-size slope.
+At full scale the source-pin no-hit search starts from the first ordinal and searches all 54,416 target folds:
+about 150.66 MB of message text in this fixture. On the repeat, the match statement reported `read_rows` of
+63,770 and `read_bytes` of 3.24 MB; no ID statement was sent. The first short/dense page reported 65,573
+`read_rows` and 25.08 MB of `read_bytes` for matching and returned 100 locators. The wide page's reported
+match `read_rows` barely changed when adding 1.36 million messages from 12,000 to 24,000 heads. The ID
+statement's `read_rows` grew by 41,432 but already counted 70,708 at the 14,368-head checkpoint of that
+same run. Part/granule effects are not a linear archive-size slope.
 
-The cost is not the size of the reply. A nonmatching literal still examines the remaining folds. A charged
+The cost is not the size of the reply. A charged
 sparse page may read granules in the gap between its first and last hit. In a separate settled-parts native
 fixture, adding 96 heads (all of one other owner) and 49,152 matching messages changed neither a two-locator
-page nor its one-locator continuation. Per added head, opening gained 12.13 examined
-rows/498 bytes, the other metadata statements 6.06 rows/1,780–2,169 bytes; match and IDs each gained 0.012
-rows/4.24 bytes per added message, including the segment subquery. Advancing the cursor avoided about one
-examined match row and two-thirds of an ID row per skipped position; the last segment's granule still cost work.
+page nor its one-locator continuation. Per added head, opening gained 12.13 `read_rows` and 498 `read_bytes`;
+the other metadata statements gained 6.06 and 1,780–2,169, respectively. Match and IDs each gained 0.012
+`read_rows` and 4.24 `read_bytes` per added message, including the segment subquery. Advancing the cursor
+reduced `read_rows` by about one for matching and two-thirds for IDs per skipped position; the last segment's
+granule still cost work.
 
-A numeric `ordinal IN` did not reduce the 49,286/49,868 examined ID rows at the two archive sizes. A pinned
-`(namespace, source, stage, ordinal)` tuple set reduced those to 32,902/33,484 for the two-locator page, but
-raised examined bytes from 1.09/1.30 MB to 1.81/2.01 MB; the one-locator continuation's work was unchanged
-(16,518/17,100 rows). Replies were identical. Neither candidate was kept. There is no new Find index,
+A numeric `ordinal IN` did not reduce the ID statement's `read_rows` of 49,286/49,868 at the two archive
+sizes. A pinned `(namespace, source, stage, ordinal)` tuple set reduced those to 32,902/33,484 for the
+two-locator page, but raised `read_bytes` from 1.09/1.30 MB to 1.81/2.01 MB. Neither counter changed on the
+one-locator continuation (`read_rows` of 16,518/17,100). Replies were identical. Neither candidate was kept. There is no new Find index,
 layout, runtime protocol, or readable-owner ceiling.
 
-To reproduce, use the owned ClickHouse runner, keep the fork's temp files inside its private directory, and
-run `ClickHouseFindMeasurement` with the desired checkpoints (`--serial` uses one staging worker):
+To reproduce, use a short temp parent for the owned ClickHouse runner's Unix socket and keep the fork's
+temp files inside the private directory the runner creates. Run `ClickHouseFindMeasurement` with the desired
+checkpoints (`--serial` uses one staging worker):
 
 ```bash
-nix develop .#chronicle --command python3 nix/tests/with-owned-clickhouse.py bash -c '
+TMPDIR=/tmp nix develop .#chronicle --command python3 nix/tests/with-owned-clickhouse.py bash -c '
   opt="-Djava.io.tmpdir=$PONYGIRLS_OWNED_CLICKHOUSE_ROOT"
   exec bash scripts/backend-sbt.sh "set chronicleServer / Test / javaOptions += \"$opt\"" "$@"
 ' -- 'chronicleServer/Test/runMain chronicle.storage.clickhouse.ClickHouseFindMeasurement 202 12000 14368 24000'
