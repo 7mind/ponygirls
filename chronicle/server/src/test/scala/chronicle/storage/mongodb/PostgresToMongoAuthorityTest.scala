@@ -171,16 +171,18 @@ final class PostgresToMongoAuthorityTest extends ServerSuite {
           }
         }
         val open = MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, deployment(source), Wide, fault)
-        val kinds = Authority ++ Kind.values.filter(_.family == Family.Registry)
         Hotswap.create[IO, MongoTransfer].use { handles =>
           val reopen = handles.swap(open)
-          for {
-            target <- reopen
-            empty <- pristine(target)
-            slice <- capture(db, source.binding, empty.head.target, kinds)
+          val prepared = for {
+            target <- Resource.eval(reopen)
+            empty <- Resource.eval(pristine(target))
+            slice <- MongoTransferSearchAdmissionPair.capture(db, source.binding, empty.head.target, disabled.indexingPolicy.defaultEnabled)
+          } yield (target, slice)
+          prepared.use { (target, slice) => for {
             _ <- IO {
               assert(slice.rows(Kind.User).exists { case u: Record.User => u.id == disabledId && !u.enabled; case _ => false })
               assert(slice.rows(Kind.Member).contains(Record.Member(group, disabledId)))
+              Vector(Kind.AdmissionAccount, Kind.AdmissionMember).foreach(k => assert(slice.rows(k).nonEmpty, s"missing actual $k"))
             }
             staged <- copy(target, slice, Wide)
             verified <- promoteWithRecovery(mongo, slice, staged, target, reopen, step => armed.set(Some(step)))
@@ -203,7 +205,7 @@ final class PostgresToMongoAuthorityTest extends ServerSuite {
               assertEquals(storage.messages(memberId, targetSession, 0, 10, None, ReadBudget.unrestricted), expected)
               assertEquals(intercept[DomainError](storage.messages(disabledId, targetSession, 0, 10, None, ReadBudget.unrestricted)).code, pgDenied)
             }
-          } yield ()
+          } yield () }
         }.unsafeRunSync()
       }
     }
