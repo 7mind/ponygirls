@@ -133,7 +133,7 @@ object ClickHouseFindMeasurement {
       val indexing = OwnerAccess.indexing(view, "a", storage.indexingPolicy)
       require(target.profile == profile && indexing.allowed, "synthetic target cannot be published")
       JobRows.queued(view, StoredJob(UUID.randomUUID(), revision.source, "a", revision.revision, target.profile, JobState.Queued, 0L,
-        UUID.randomUUID(), 0, None, None, None, 0, None, indexing.epoch, target.epoch, Some(ClickHouseJobTimes.fromMillis(view.stamp)), Some(false), 0))
+        UUID.randomUUID(), 0, None, None, None, 0, None, indexing.epoch, target.epoch, Some(JobWait.fromMillis(view.stamp)), Some(false), 0))
     }
     val claim = storage.claim(Set(profile), ClaimScope.Owner("a"), 300, LargeJobs.Admitted).get
     require(claim.sessionId == revision.source && claim.revision == revision.revision, "claimed a different revision")

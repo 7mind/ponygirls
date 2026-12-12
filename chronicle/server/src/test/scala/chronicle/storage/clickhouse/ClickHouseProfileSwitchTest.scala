@@ -258,7 +258,7 @@ final class ClickHouseProfileSwitchTest extends munit.FunSuite {
     val jobs = Vector.tabulate(count) { index =>
       val n = index.toLong + from
       StoredJob(id(n), id(100000L + n), who, 1, old.profile, JobState.Queued, 0L, id(200000L + n), 0,
-        None, None, None, 0, None, 0L, 0L, Some(1L), Some(false), 0)
+        None, None, None, 0, None, 0L, 0L, Some(JobWait.fromMillis(1)), Some(false), 0)
     }
     store.writing { view => jobs.foreach { job =>
       view.put(SrcRow.row(StoredSource(job.source, who, job.source.toString, 1, id(300000L), None, false)))

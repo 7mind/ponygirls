@@ -14,9 +14,10 @@ private[clickhouse] object CollectorRow extends RowCodec[StoredReport] {
   val kind: Kind = ChronicleKinds.Collector
   def row(value: StoredReport): Row = Row(kind.name, kind.key(value.owner, value.report.collectorId),
     Json.obj("report" -> Wire.encode(CollectorProgressUpdate.codecJson, value.report), "received" -> Json.fromString(value.received.toString)).noSpaces, Columns.empty.copy(n1 = value.report.sequence))
+  private val strict = new io.circe.jawn.JawnParser(None, allowDuplicateKeys = false)
   def value(row: Row): StoredReport = checked(row, _ => ())._1
   def checked[A](row: Row, admit: Json => A): (StoredReport, A) = {
-    val body = fields(kind, row.body)
+    val body = strict.parse(row.body).toOption.flatMap(_.asObject).getOrElse(broken(kind))
     val raw = body.json(kind, "report")
     val proof = admit(raw)
     val report = try Wire.decode(CollectorProgressUpdate.codecJson, raw) catch { case _: chronicle.DomainError => broken(kind) }

@@ -236,7 +236,7 @@ private[clickhouse] final class ClickHouseOwnerReindex(catalog: IndexProfileCata
         if (key.map(row => Stored.id(JobKey, row.body)) != prior.map(_.id)) Stored.broken(JobKey)
         val job = StoredJob(prior.fold(UUID.randomUUID())(_.id), source.id, owner, source.head, profile, JobState.Queued,
           prior.fold(0L)(old => nextFence(old, if (old.unfinished) 2 else 1)), UUID.randomUUID(), 0, None, None, None, 0, None,
-          indexingEpoch, epoch, Some(ClickHouseJobTimes.fromMillis(stamp)), Some(true), 0)
+          indexingEpoch, epoch, Some(JobWait.fromMillis(stamp)), Some(true), 0)
         val member = CohortMember(MemberRef(owner, request, source.id), source.head, profile, epoch, job.id, job.run,
           source.published.map(_.generation), MemberWitness.empty, MemberWitness.empty)
         members += member

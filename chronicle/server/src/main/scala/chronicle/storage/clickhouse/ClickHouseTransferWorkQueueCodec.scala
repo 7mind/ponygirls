@@ -62,9 +62,10 @@ private[clickhouse] trait ClickHouseTransferWorkQueueCodec {
     check(k, j.state == ProductState.Queued || j.until.isEmpty)
     check(k, j.failureStage.forall(value => IndexingStage.values.exists(_.toString == value)))
     check(k, j.error.forall(_.length <= JobRows.ErrorChars), Refusal.Limit)
+    check(k, j.waitingSince.forall(_.microseconds.isValidLong), Refusal.QueuePrecision)
     Record.Job(j.id, RevisionId(j.source, j.revision), j.profile, j.run, JobState.valueOf(j.state.toString), j.attempts, j.fence,
       j.until.map(ClickHouseJobTimes.instant), j.error, j.failureStage, j.completed, j.total, j.retryEpoch, j.consecutive, None, j.indexingEpoch,
-      j.waitingSince.map(ClickHouseJobTimes.instant), j.bulk)
+      j.waitingSince.map(_.instant), j.bulk)
   }
   /** checkedSource must be the closed kind-18 link of this revision. A job installed before
     * its first native take has no lease authority. Later WORK promotion sets kept in the same
@@ -78,7 +79,7 @@ private[clickhouse] trait ClickHouseTransferWorkQueueCodec {
     check(k, row.failureStage.forall(s => IndexingStage.values.exists(_.toString == s)), Refusal.UnrepresentableStaging)
     check(k, java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(checkedSource.owner), Refusal.InvalidBytes)
     val hold = row.holdUntil.map(at => ClickHouseTransferUploadsChecks.micros(at, k)) // t1's range, not a body's range
-    val wait = row.waitingSince.map(at => checked(k, Refusal.QueuePrecision)(ClickHouseJobTimes.micros(at)))
+    val wait = row.waitingSince.map(at => JobWait.fromMicros(checked(k, Refusal.QueuePrecision)(ClickHouseJobTimes.micros(at))))
     val job = StoredJob(row.job, row.revision.session, checkedSource.owner, row.revision.revision, row.profile, ProductState.parse(row.state.toString).get,
       row.fence, row.run, row.attempts, hold, row.error, row.failureStage, row.completedWindows, row.totalWindows, row.indexingEpoch, 0L, wait, row.bulk,
       row.transientFailures, row.retryEpoch)

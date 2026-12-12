@@ -85,7 +85,7 @@ object ActivityReadBoundsMeasurement {
           view.put(RevRow.row(StoredRevision(id, r, uuid(300000L + 4L * n + r), epoch, 0, 0, 0, 0L, 0L, Nil, "0" * 64, None, None, desc, chronicle.Wire.parse(EpochWriter.envelope(request)))))
           JobRows.put(view, StoredJob(jid, id, owner, r, config.profile, if (waiting) JobState.Queued else if (r != head) JobState.Failed else JobState.Complete,
             1L, uuid(500000L + 4L * n + r), 0, None, Option.when(r != head)(Jobs.supersededRevision), None, 0, None, 0L, 0L,
-            Option.when(waiting)(ClickHouseJobTimes.micros(now.minusSeconds(n % 97))), Option.when(waiting)(n % 11 == 0), 0))
+            Option.when(waiting)(JobWait.fromMicros(ClickHouseJobTimes.micros(now.minusSeconds(n % 97)))), Option.when(waiting)(n % 11 == 0), 0))
           if (owner == "a") heldJobs += jid -> r
           if (r == head && publish) {
             view.put(PubRow.row(PublishedScope(owner, id, generation, r, generation, 0, config.profile, current = true, retired = false,
@@ -190,7 +190,7 @@ final class ClickHouseReadBoundsTest extends munit.FunSuite with ClickHouseConte
       view.put(SrcRow.row(StoredSource(source, "a", source.toString, 1, epoch, None, false)))
       view.put(SrcByRow.row(HeadDescription("a", source, 1, 0, None, "")))
       JobRows.put(view, StoredJob(new UUID(3L,n.toLong), source, "a", 1, config.profile, JobState.Queued, 1L, new UUID(4L,n.toLong),
-        0, None, None, None, 0, None, 0L, 0L, Some(ClickHouseJobTimes.micros(at)), Some(false), 0))
+        0, None, None, None, 0, None, 0L, 0L, Some(JobWait.fromMicros(ClickHouseJobTimes.micros(at))), Some(false), 0))
     }}}
     def probe(target: ExpressionHintTarget, field: HintField, prefix: String, expected: List[String], truncated: Boolean): Unit = {
       val before = wire.sent.size

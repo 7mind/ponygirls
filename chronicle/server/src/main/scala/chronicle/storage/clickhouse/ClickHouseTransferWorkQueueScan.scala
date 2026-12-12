@@ -95,15 +95,25 @@ private[clickhouse] object ClickHouseTransferWorkQueueScan {
   }
   private val uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
   def census(v: ReadView, t: Kind, maxVersions: Int = Versions, maxBytes: Long = PhysicalBytes): Unit = {
-    val isId = t == ChronicleKinds.Job || t == ChronicleKinds.JobQ
-    val syntax = if (isId) s"NOT match(key,'^$uuid$$')" else "0"
     require(maxVersions > 0 && maxVersions <= Versions && maxBytes > 0 && maxBytes <= PhysicalBytes)
-    val (n,bad,widest,bytes) = select(v,JobZero,t,List(""),s"SELECT count() AS n,countIf($syntax) AS bad,max(length(key)) AS widest,sum($charge) AS bytes FROM items",maxVersions=maxVersions,maxBytes=maxBytes)(r => (r.whole("n"),r.whole("bad"),r.whole("widest"),r.whole("bytes"))).head
-    check(JobZero,n <= Jobs && widest <= LocatorBytes && bytes <= PhysicalBytes,Refusal.Limit)
-    check(JobZero,bad == 0)
-    if (t == ChronicleKinds.Job) {
-      val wide = select(v,JobZero,t,List(""),"SELECT substring(key,1,2) AS bucket,count() AS n FROM items GROUP BY bucket ORDER BY n DESC LIMIT 1")(r => r.text("bucket") -> r.whole("n")).headOption
-      wide.filter(_._2 > JobPrefix).foreach { (p,_) => throw TransferFailure(Refusal.Limit,Some(Logical.Job),Some(Integer.parseInt(p,16))) }
+    val id = t match {
+      case ChronicleKinds.Job | ChronicleKinds.JobQ => "key"
+      case ChronicleKinds.JobBy | ChronicleKinds.JobSrc => "substring(key,-36)"
+      case ChronicleKinds.JobKey => "body"
+      case _ => throw new IllegalArgumentException("not a job projection")
+    }
+    // Aggregate at most 256 UUID ranges (and one malformed group). The running counts use
+    // canonical range order, just like frozen preflight. Only the first failing range travels.
+    val prefixTest = if (t == ChronicleKinds.Job) s"n > $JobPrefix OR " else ""
+    val sql = s"""SELECT bucket FROM (
+      SELECT *, sum(n) OVER (ORDER BY bucket) AS population, sum(bytes) OVER (ORDER BY bucket) AS volume FROM (
+        SELECT if(match($id,'^$uuid$$'), toInt16(reinterpretAsUInt8(unhex(substring($id,1,2)))), -1) AS bucket,
+          count() AS n, sum($charge) AS bytes, max(length(key)) AS widest FROM items GROUP BY bucket))
+      WHERE bucket < 0 OR $prefixTest population > $Jobs OR widest > $LocatorBytes OR volume > $PhysicalBytes
+      ORDER BY bucket LIMIT 1"""
+    select(v,JobZero,t,List(""),sql,maxVersions=maxVersions,maxBytes=maxBytes)(_.whole("bucket")).headOption.foreach { bucket =>
+      if (bucket < 0) throw TransferFailure(Refusal.InvalidRecord,Some(Logical.Job))
+      throw TransferFailure(Refusal.Limit,Some(Logical.Job),Some(bucket.toInt))
     }
   }
   /** B calls this on the frozen range summaries before any reservation; the projections have at most

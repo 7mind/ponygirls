@@ -289,7 +289,7 @@ private[clickhouse] object ActivityQueueProjection {
       s"queue_zero_lease AS (SELECT key, ifNull(toString(${ClickHouseJobTimes.bodySql("body", "until")}), '') AS epoch_us FROM queue_job_index " +
         s"WHERE key IN (SELECT key FROM unfinished_index WHERE $zeroIsAmbiguous))",
       s"queue_joined AS (SELECT q.key AS claim_id, q.a1[1] AS source_id, q.s1 AS queue_owner, s.queue_head AS queue_head, q.s2 AS queue_profile, q.n2 AS queue_revision, q.n1 AS queue_state, " +
-        s"q.a1[2] AS bulk_class, ${ClickHouseJobTimes.waitSql("q.a1[3]")} AS waiting_us, toInt64OrNull(q.a1[4]) AS total_windows, toInt64OrZero(q.a1[5]) AS attempts, " +
+        s"q.a1[2] AS bulk_class, ${JobWait.queueSql("q.a1[3]")} AS waiting_us, toInt64OrNull(q.a1[4]) AS total_windows, toInt64OrZero(q.a1[5]) AS attempts, " +
         s"toInt64OrZero(q.a1[6]) AS attempt_epoch, $encodedOwner AS owner_key, d.target_profile AS queue_target, d.enabled AS owner_enabled, " +
         s"if(c.key = '', $policyDefault, ifNull(c.choice_enabled, $policyDefault)) AS indexing_on, c.indexing_epoch AS policy_epoch, " +
         s"if(q.t1 = 0, toDecimal128(toInt64OrNull(z.epoch_us), 9) / 1000000, toDecimal128(q.t1, 9) / 1000000) AS lease_time " +
@@ -378,7 +378,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     import ActivitySelection.*
     val sort = claim.flatten match {
       case None => ActivitySelection.jobs(q.sort)
-      case Some(ActivityClaimOrderSort.WaitingSince) => Sort(s"toDecimal128(${ClickHouseJobTimes.bodySql("job_body", "waitingSince")}, 9) / 1000000", ActivityPositionKind.Time, true)
+      case Some(ActivityClaimOrderSort.WaitingSince) => Sort(s"toDecimal128(${JobWait.bodySql("job_body")}, 9) / 1000000", ActivityPositionKind.Time, true)
       case Some(ActivityClaimOrderSort.JobClass) => Sort("transform(JSONExtractRaw(job_body, 'bulk'), ['true','false'], ['bulk','fresh'], CAST(NULL AS Nullable(String)))", ActivityPositionKind.Text, true)
       case Some(ActivityClaimOrderSort.WaitingReason) => Sort("nullIf(toInt64(reason_ordinal), 0)", ActivityPositionKind.Count, true)
     }
@@ -427,7 +427,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
       ActivityCursor.encodeJob(q, of.id, sort.cursor, claim, ActivityPosition(position, ref.id.toString), ref.revision)
     }
     val ranks = if (queue.isEmpty) Nil else kept.zip(rows).map { case (ref, (_, job)) =>
-      ActivityJobClaimOrder(job.id, job.waitingSince.map(instant(_).toString), job.bulk,
+      ActivityJobClaimOrder(job.id, job.waitingSince.map(_.instant.toString), job.bulk,
         ActivityQueueSql.waiting(Option.when(ref.waiting.nonEmpty)(ref.waiting), job.until.filter(_ => job.state == JobState.Queued).map(instant), Option.when(ref.older > 0)(ref.older)),
         Option.when(ref.rank >= 0)(ref.rank))
     }.toList
@@ -559,7 +559,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     val result = view.select(queue.copy(parameters = args).query(sql)) { r =>
       def group(kind: String): ActivityClassQueue = {
         val n = r.wholes(kind + "_counts")
-        ActivityClassQueue(n(0), n(1), n(2), n(3), r.text(kind + "_oldest").toLongOption.map(instant(_).toString))
+        ActivityClassQueue(n(0), n(1), n(2), n(3), Option(r.text(kind + "_oldest")).filter(_.nonEmpty).map(s => JobWait.instant(BigInt(s)).toString))
       }
       ActivityQueue(ActivityQueueSql.claimOrder(order.mode), group("fresh"), group("bulk"), group("unclassified"), r.whole("awaiting"), Option.when(r.whole("ahead") >= 0)(r.whole("ahead")), r.whole("active"))
     }.head

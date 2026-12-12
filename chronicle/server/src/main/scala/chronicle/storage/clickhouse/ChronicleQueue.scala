@@ -97,14 +97,14 @@ private[clickhouse] object QueueStart {
     Partials.superseded(view, older.map(_._1))
     val missing = heads.map(_._1).filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
     val bulk = bulkWork(view, missing.filter(_.bulk.isEmpty))
-    missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(ClickHouseJobTimes.fromMillis(view.stamp))), bulk = job.bulk.orElse(Some(bulk(job.id))))))
+    missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(JobWait.fromMillis(view.stamp))), bulk = job.bulk.orElse(Some(bulk(job.id))))))
     missing.size
   }
   /** `reseedClaimOrder`: every unfinished job waits from the unit's one time and is filed by `bulkWork`. */
   def reseed(view: WriteView, bytes: Long): chronicle.ClaimOrderReseed = {
     val jobs = unfinished(view, bytes).map(_._1)
     val bulk = bulkWork(view, jobs)
-    jobs.foreach(job => JobRows.put(view, job.copy(waitingSince = Some(ClickHouseJobTimes.fromMillis(view.stamp)), bulk = Some(bulk(job.id)))))
+    jobs.foreach(job => JobRows.put(view, job.copy(waitingSince = Some(JobWait.fromMillis(view.stamp)), bulk = Some(bulk(job.id)))))
     chronicle.ClaimOrderReseed(jobs.size, bulk.size)
   }
 }

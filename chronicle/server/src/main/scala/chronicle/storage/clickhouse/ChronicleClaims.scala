@@ -124,7 +124,7 @@ private[clickhouse] object Claims {
   ), admitted AS (
     SELECT q.key AS job_key, q.a1[1] AS source, q.s1 AS owner, q.n2 AS revision, h.n1 AS live_head,
       q.n1 = 1 AS running, q.t1 AS until, a.owner_epoch AS owner_epoch, toInt64(q.a1[6]) AS job_epoch,
-      toInt64(q.a1[5]) AS attempts, q.a1[2] AS job_class, ${ClickHouseJobTimes.waitSql("q.a1[3]")} AS waiting_since, q.a1[4] AS total
+      toInt64(q.a1[5]) AS attempts, q.a1[2] AS job_class, ${JobWait.queueSql("q.a1[3]")} AS waiting_since, q.a1[4] AS total
     FROM q ALL INNER JOIN asked AS a ON q.s1 = a.owner AND q.s2 = a.profile
     ALL INNER JOIN h ON h.key = concat(if(q.s1 = '', '%', replaceAll(replaceAll(q.s1, '%', '%25'), '/', '%2F')), '/', q.a1[1])
   ), checked AS (

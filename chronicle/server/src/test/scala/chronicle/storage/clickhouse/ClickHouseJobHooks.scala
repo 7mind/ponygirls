@@ -37,7 +37,7 @@ trait ClickHouseJobHooks { self: ClickHouseStore =>
     view.get(JobRows.kind.name, JobRows.kind.key(job)).map(row => JobRows.value(JobRows.kind, row.body)).getOrElse(throw new NoSuchElementException(s"no job $job"))
   private def stage(job: StoredJob): Option[IndexingStage] = job.failureStage.map(IndexingStage.valueOf)
   private def queueRow(row: StoredJob): QueueRow =
-    QueueRow(row.state, row.attempts, row.fence, row.until.map(instant), row.indexingEpoch, row.waitingSince.map(instant), row.bulk, row.total, row.completed, row.error, row.consecutive)
+    QueueRow(row.state, row.attempts, row.fence, row.until.map(instant), row.indexingEpoch, row.waitingSince.map(_.instant), row.bulk, row.total, row.completed, row.error, row.consecutive)
   def queueRow(job: UUID): QueueRow = storage.reading { view =>
     val row = stored(view, job)
     val byOwner = ChronicleKinds.JobBy
@@ -50,7 +50,7 @@ trait ClickHouseJobHooks { self: ClickHouseStore =>
   def plant(job: UUID)(change: QueueRow => QueueRow): Unit = storage.writing { view =>
     val kept = stored(view, job); val row = change(queueRow(kept))
     JobRows.put(view, kept.copy(state = row.state, attempts = row.attempts, fence = row.fence, until = row.until.map(ClickHouseJobTimes.micros), indexingEpoch = row.indexingEpoch,
-      waitingSince = row.waitingSince.map(ClickHouseJobTimes.micros), bulk = row.bulk, total = row.total, completed = row.completed, error = row.error, consecutive = row.consecutive))
+      waitingSince = row.waitingSince.map(t => if (t.getNano % 1000000 == 0) JobWait.fromMillis(t.toEpochMilli) else JobWait.fromMicros(ClickHouseJobTimes.micros(t))), bulk = row.bulk, total = row.total, completed = row.completed, error = row.error, consecutive = row.consecutive))
   }
   def job(id: UUID): JobRecord = storage.reading { view => val row = stored(view, id); JobRecord(row.state, row.attempts, row.error, stage(row), row.consecutive, row.until.map(instant)) }
   def failureStage(job: UUID): Option[IndexingStage] = storage.reading(view => stage(stored(view, job)))

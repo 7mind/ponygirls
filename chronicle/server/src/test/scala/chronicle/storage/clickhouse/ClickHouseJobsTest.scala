@@ -52,7 +52,7 @@ private[clickhouse] object ClaimPopulation {
   }
   def job(id: Int, source: Int, owner: String, profile: String, waiting: Long): StoredJob =
     StoredJob(new UUID(0L, id.toLong), new UUID(1L, source.toLong), owner, 1, profile, JobState.Queued, 0L,
-      new UUID(2L, id.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(waiting), Some(false), 0)
+      new UUID(2L, id.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(JobWait.fromMicros(waiting)), Some(false), 0)
 }
 
 /** Jobs on the ClickHouse storage (slice A2 of the design): what stands in the place of PostgreSQL's row locks, and
@@ -331,7 +331,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     storage.writing { rows =>
       val job = JobRows.value(JobRows.kind, rows.get(JobRows.kind.name, JobRows.kind.key(receipt.jobId)).get.body)
       JobRows.put(rows, job.copy(state = JobState.Queued, attempts = 0, fence = job.fence + 1, run = rebuilt, until = None, consecutive = 0, error = None, failureStage = None, completed = 0, total = None,
-        waitingSince = Some(ClickHouseJobTimes.fromMillis(rows.stamp)), bulk = Some(true)))
+        waitingSince = Some(JobWait.fromMillis(rows.stamp)), bulk = Some(true)))
     }
     val next = owned(storage).get
     assertEquals((next.jobId, next.runId, jobOf(storage, receipt.jobId).retryEpoch), (receipt.jobId, rebuilt, 0L))

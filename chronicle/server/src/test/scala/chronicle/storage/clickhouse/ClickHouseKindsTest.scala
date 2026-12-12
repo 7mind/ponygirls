@@ -198,7 +198,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       assertEquals(SrcByRow.value(SrcByRow.row(described)), described)
       assertEquals((SrcByRow.row(described).key, SrcByRow.row(described).columns), (SrcBy.key(owner, source), Columns.empty.copy(s1 = "a-stage", n1 = 3L)))
       assertEquals(SrcByRow.value(SrcByRow.row(described.copy(last = None, metadataStage = ""))), described.copy(last = None, metadataStage = ""))
-      val kept = StoredJob(job, source, owner, 3, "profile/1", JobState.Running, 4L, epoch, 2, Some(1700000000123000L), Some("model-http"), Some("Embedding"), 1, Some(3), 5L, 6L, Some(1700000000000000L), bulk = Some(true), 2)
+      val kept = StoredJob(job, source, owner, 3, "profile/1", JobState.Running, 4L, epoch, 2, Some(1700000000123000L), Some("model-http"), Some("Embedding"), 1, Some(3), 5L, 6L, Some(JobWait.fromMillis(1700000000000L)), bulk = Some(true), 2)
       List(kept, kept.copy(state = JobState.Queued, until = None, error = None, failureStage = None, total = None, bulk = Some(false))).foreach { job =>
         val List(byId, byOwner, bySource) = JobRows.rows(job)
         assertEquals(List(byId, byOwner, bySource).map(_.body).distinct, List(JobRows.body(job)))
@@ -248,7 +248,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       () => RevRow.extent(s"$source/0000000012", "not-an-id", "3", 40L),
       () => RevRow.extent("not-a-key", epoch.toString, "3", 40L),
       () => SegRow.value(SegRow.row(segment).copy(columns = Columns.empty.copy(a1 = Vector("one")))),
-      () => JobRows.value(Job, JobRows.body(StoredJob(job, source, "a", 1, "p", JobState.Queued, 0L, epoch, 0, None, None, None, 0, None, 0L, 0L, Some(0L), Some(false), 0)).replace("Queued", "Waiting")),
+      () => JobRows.value(Job, JobRows.body(StoredJob(job, source, "a", 1, "p", JobState.Queued, 0L, epoch, 0, None, None, None, 0, None, 0L, 0L, Some(JobWait.fromMillis(0)), Some(false), 0)).replace("Queued", "Waiting")),
       () => ReceiptRow.value(Row("ch.receipt", "k", """{"digest":"d","receipt":{}}""", Columns.empty)))
     unreadable.foreach(read => assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.Fault))
   }

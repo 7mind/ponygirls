@@ -83,7 +83,7 @@ private[clickhouse] object OwnerRetries {
     val cleared = Partials.dropped(view, Vector(job)).head
     val complete = cleared.state == JobState.Complete
     JobRows.put(view, cleared.copy(state = JobState.Queued, attempts = 0, until = None, consecutive = 0,
-      fence = Math.incrementExact(cleared.fence), retryEpoch = Math.incrementExact(cleared.retryEpoch), waitingSince = Some(ClickHouseJobTimes.fromMillis(view.stamp)), bulk = Some(false),
+      fence = Math.incrementExact(cleared.fence), retryEpoch = Math.incrementExact(cleared.retryEpoch), waitingSince = Some(JobWait.fromMillis(view.stamp)), bulk = Some(false),
       run = if (complete) UUID.randomUUID() else cleared.run, error = if (complete) None else cleared.error, failureStage = if (complete) None else cleared.failureStage,
       completed = 0, total = None))
   }

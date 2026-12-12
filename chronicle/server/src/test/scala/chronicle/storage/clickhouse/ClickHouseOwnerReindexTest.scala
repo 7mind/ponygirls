@@ -389,7 +389,7 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
         view.put(SrcRow.row(StoredSource(source, who, Wire.hash(source.toString), 1, epoch, None, tombstone = false)))
         view.put(SrcByRow.row(HeadDescription(who, source, 1, 0, None, "")))
         if (index % 2 == 0) JobRows.queued(view, StoredJob(new UUID(4L, index.toLong), source, who, 1, profile, JobState.Queued,
-          0L, new UUID(5L, index.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(ClickHouseJobTimes.fromMillis(view.stamp)), Some(false), 0))
+          0L, new UUID(5L, index.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(JobWait.fromMillis(view.stamp)), Some(false), 0))
       }
     }
   }

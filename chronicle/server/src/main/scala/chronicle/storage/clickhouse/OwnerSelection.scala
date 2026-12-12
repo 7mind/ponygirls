@@ -111,6 +111,6 @@ private[clickhouse] object OwnerSelection {
   def failed(view: ReadView, owner: String, profile: String): Failed = new Failed(view, owner, profile)
 
   def reset(job: StoredJob, stamp: Long): StoredJob = job.copy(state = JobState.Queued, attempts = 0, until = None, consecutive = 0,
-    fence = Math.incrementExact(job.fence), retryEpoch = Math.incrementExact(job.retryEpoch), waitingSince = Some(ClickHouseJobTimes.fromMillis(stamp)),
+    fence = Math.incrementExact(job.fence), retryEpoch = Math.incrementExact(job.retryEpoch), waitingSince = Some(JobWait.fromMillis(stamp)),
     bulk = Some(true), completed = 0, total = None)
 }

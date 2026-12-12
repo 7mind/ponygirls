@@ -415,7 +415,7 @@ private[clickhouse] object ReceiptRow {
   * @param kept whether a unit has written a row of the job under [[ChronicleKinds.Partial]] that no unit has removed
   *             with the job's rows since: a unit that ends the job reads those rows only then */
 private[clickhouse] final case class StoredJob(id: UUID, source: UUID, owner: String, revision: Int, profile: String, state: JobState, fence: Long, run: UUID, attempts: Int,
-  until: Option[Long], error: Option[String], failureStage: Option[String], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long, waitingSince: Option[Long],
+  until: Option[Long], error: Option[String], failureStage: Option[String], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long, waitingSince: Option[JobWait],
   bulk: Option[Boolean], consecutive: Int, retryEpoch: Long = 0L, kept: Boolean = false) {
   def unfinished: Boolean = state == JobState.Queued || state == JobState.Running
   /** The job as a status page shows a job that is kept as it is shown. */
@@ -428,7 +428,7 @@ private[clickhouse] final case class StoredJob(id: UUID, source: UUID, owner: St
   def superseded: StoredJob = copy(state = JobState.Failed, error = Some(chronicle.Jobs.supersededRevision), failureStage = None, fence = fence + 1, until = None)
   /** The job as the claim's rule reads it (`ClaimRule.Job`). */
   def ruled: chronicle.ClaimRule.Job = chronicle.ClaimRule.Job(id, source, revision, profile, state, attempts, until.map(ClickHouseJobTimes.instant), indexingEpoch, total,
-    waitingSince.map(ClickHouseJobTimes.instant), bulk)
+    waitingSince.map(_.instant), bulk)
 }
 /** The rows of a job: [[ChronicleKinds.Job]] by its id, the same body under its owner ([[ChronicleKinds.JobBy]]) and
   * under its source ([[ChronicleKinds.JobSrc]]), the row that says which job a source's revision has for a profile
@@ -459,7 +459,7 @@ private[clickhouse] object JobRows {
       "revision" -> Json.fromInt(job.revision), "profile" -> Json.fromString(job.profile), "state" -> Json.fromString(job.state.toString), "fence" -> Json.fromLong(job.fence),
       "run" -> Json.fromString(job.run.toString), "attempts" -> Json.fromInt(job.attempts), ClickHouseJobTimes.field("until", job.until), "error" -> maybe(job.error),
       "failureStage" -> maybe(job.failureStage), "completed" -> Json.fromInt(job.completed), "total" -> whole(job.total), "indexingEpoch" -> Json.fromLong(job.indexingEpoch),
-      "targetEpoch" -> Json.fromLong(job.targetEpoch), ClickHouseJobTimes.field("waitingSince", job.waitingSince), "bulk" -> job.bulk.fold(Json.Null)(Json.fromBoolean),
+      "targetEpoch" -> Json.fromLong(job.targetEpoch), JobWait.field(job.waitingSince), "bulk" -> job.bulk.fold(Json.Null)(Json.fromBoolean),
       "consecutive" -> Json.fromInt(job.consecutive), "retryEpoch" -> Json.fromLong(job.retryEpoch), "kept" -> Json.fromBoolean(job.kept)).noSpaces
   }
   /** The job of a body that [[body]] wrote, whichever of the three kinds holds it. */
@@ -468,7 +468,7 @@ private[clickhouse] object JobRows {
     StoredJob(body.id(of, "id"), body.id(of, "source"), body.text(of, "owner"), body.number(of, "revision"), body.text(of, "profile"),
       JobState.parse(body.text(of, "state")).getOrElse(broken(of)), body.whole(of, "fence"), body.id(of, "run"), body.number(of, "attempts"), ClickHouseJobTimes.read(of, body, "until"),
       body.maybeText(of, "error"), body.maybeText(of, "failureStage"), body.number(of, "completed"), body.maybeWhole(of, "total").map(total => if (total.isValidInt) total.toInt else broken(of)),
-      body.whole(of, "indexingEpoch"), body.whole(of, "targetEpoch"), ClickHouseJobTimes.read(of, body, "waitingSince"),
+      body.whole(of, "indexingEpoch"), body.whole(of, "targetEpoch"), JobWait.read(of, body),
       body("bulk").filterNot(_.isNull).map(_.asBoolean.getOrElse(broken(of))), body.number(of, "consecutive"), body.whole(of, "retryEpoch"), body.flag(of, "kept"))
   }
   def rows(job: StoredJob): List[Row] = {
@@ -486,7 +486,7 @@ private[clickhouse] object JobRows {
   /** The row a claim selects by, of an unfinished job ([[ChronicleKinds.JobQ]]): what the claim's statement filters and
     * orders by, in typed columns, the last of them the name of the job's owner and profile ([[pair]]). */
   def queue(job: StoredJob): Row = Row(ChronicleKinds.JobQ.name, ChronicleKinds.JobQ.key(job.id), "", Columns.empty.copy(s1 = job.owner, s2 = job.profile, n1 = state(job.state),
-    n2 = job.revision.toLong, t1 = job.until.getOrElse(0L), a1 = Vector(job.source.toString, queueClass(job.bulk), ClickHouseJobTimes.waitText(job.waitingSince),
+    n2 = job.revision.toLong, t1 = job.until.getOrElse(0L), a1 = Vector(job.source.toString, queueClass(job.bulk), job.waitingSince.fold("")(_.queueText),
       job.total.fold("")(_.toString), job.attempts.toString, job.indexingEpoch.toString, pair(job.owner, job.profile))))
   /** A job as a unit leaves it: its three rows, and its row of the queue, put while the job is unfinished and deleted
     * once it has ended. */
