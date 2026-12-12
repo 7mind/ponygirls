@@ -16,6 +16,11 @@ final class RuntimeInventorySuite extends ServerSuite {
         val inventory = new RuntimeInventory(db.direct, db.name, Engines.Units)
         val before = inventory.catalog(Nil)
         assert(!before.unexpected)
+        inventory.requireUnfilteredControl()
+        val policy = "control_policy_" + db.name
+        db.command(s"CREATE ROW POLICY $policy ON ${db.name}.control FOR SELECT USING kind != 'import-event' TO CURRENT_USER")
+        try intercept[CollectionNotPermitted](inventory.requireUnfilteredControl())
+        finally db.command(s"DROP ROW POLICY $policy ON ${db.name}.control")
         plan(db.direct, "control", "kind", "empty MergeTree")
         plan(db.direct, "incarnation", "session", "empty Join")
         val empty = scala.util.Try(inventory.occupied("control"))

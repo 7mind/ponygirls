@@ -82,6 +82,16 @@ final class RuntimeInventory(client: ClickHouseClient, val database: String, uni
     case _ => allowed.find(_.name == name).exists(table => TableCheck.same(definition, table.held(database)))
   }
 
+  /** A policy on an empty MergeTree can disappear from its ReadNothing plan. Prove that no policy can hide
+    * transfer markers before writing any, including when control has not yet been created. */
+  def requireUnfilteredControl(): Unit = {
+    requireGrants(List("SELECT ON system.row_policies", "SHOW ROW POLICIES ON *.*"))
+    unfiltered("system.row_policies", "database")
+    val policies = read("SELECT 1 AS present FROM system.row_policies WHERE (database = currentDatabase() OR database IN ('', '*')) " +
+      "AND table IN ('control', '', '*') LIMIT 1")(_.whole("present"))
+    if (policies.nonEmpty) throw new CollectionNotPermitted(List("control without a filtering row policy"))
+  }
+
   /** Physical presence for an exact, catalog-verified MergeTree table. An empty MergeTree reads from NullSource:
     * do not infer physical emptiness from that plan or from a table read potentially filtered by a row policy.
     * Even a physical row without a control header (or with a lightweight delete mask) occupies the target. */
