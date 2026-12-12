@@ -63,7 +63,7 @@ final class PostgresHeldPiecesProofTest extends HeldPiecesProofContract(Postgres
     assertEquals(StorageFailure.state(failure),Some("22000"))
   }}
   for((damage,why) <- List("wrong-source" -> Reason.Posting,"wrong-posting-profile" -> Reason.Posting,"hole" -> Reason.Coverage,"duplicate-slot" -> Reason.Coverage,
-    "duplicate-id" -> Reason.Identity,"future-closed" -> Reason.Lineage,"future-open" -> Reason.Lineage,"overlap" -> Reason.Coverage,"oversized-singleton" -> Reason.Piece,"wrong-width" -> Reason.Vector,"zero" -> Reason.Vector))
+    "duplicate-id" -> Reason.Identity,"future-closed" -> Reason.Lineage,"future-open" -> Reason.Lineage,"overlap" -> Reason.Coverage,"oversized-singleton" -> Reason.Piece,"malformed-tags" -> Reason.Piece,"malformed-metadata" -> Reason.Attributes,"wrong-width" -> Reason.Vector,"zero" -> Reason.Vector))
     test(s"damaged PostgreSQL evidence: $damage") { scenario(3,SpaceForm.Piece) { (_,h,a,p) =>
       val foreign=Option.when(damage=="wrong-source")(a.ingest(PiecesPreparationContract.Owner,PiecesPreparationContract.request(1,None,0)).sessionId)
       db(a).transaction { c => damage match {
@@ -74,6 +74,8 @@ final class PostgresHeldPiecesProofTest extends HeldPiecesProofContract(Postgres
         case "duplicate-id" => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{id}',to_jsonb(?::text)) WHERE id=?",h.chunks.head.id.toString,h.chunks.last.id)
         case "overlap" => Sql.exec(c,"""INSERT INTO ch_lineage_segments(lineage,origin,kind,since,lo_major,lo,hi_major,hi)
           SELECT lineage,origin,kind,since,lo_major,lo,0,1 FROM ch_lineage_segments WHERE lineage=? AND kind='piece'""",h.generation)
+        case "malformed-metadata" => Sql.exec(c,"UPDATE ch_revision_info SET metadata='{}'::jsonb WHERE session_id=? AND revision=?",h.id,h.job.revision)
+        case "malformed-tags" => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{tags}',to_jsonb(repeat('w',?))) WHERE id=?",1024*1024+1,h.chunks.last.id)
         case "oversized-singleton" => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{text}',to_jsonb(repeat('w',?))) WHERE id=?",4*1024*1024+1,h.chunks.last.id)
         case "future-closed" => Sql.exec(c,"UPDATE ch_lineage_segments SET until=since+1 WHERE lineage=? AND kind='piece'",h.generation)
         case "future-open" => Sql.exec(c,"UPDATE ch_lineage_segments SET since=since+1 WHERE lineage=? AND kind='piece'",h.generation)

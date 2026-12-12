@@ -67,7 +67,8 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
           requireFact(!r.getBoolean(17) || target.nonEmpty,Reason.Profile)
           val fence=Fence(r.getBoolean(17),target,ChronicleIndexing.Eligibility(r.getBoolean(21),r.getLong(22)),deployed.profile,
             index.incarnation(id.toString),index.manifestHead(id.toString))
-          Subject.Ready(Binding(source,registered,form,LexicalRule.id,count.toInt,fence),fixed(source,Wire.decode(Metadata.codecJson,Sql.json(r,"metadata"))),r.getString(23))
+          val metadata=Metadata.codecJson.decode(Wire.ctx,Sql.json(r,"metadata")).fold(_ => throw new Invalid(Reason.Attributes),identity)
+          Subject.Ready(Binding(source,registered,form,LexicalRule.id,count.toInt,fence),fixed(source,metadata),r.getString(23))
         }
       } catch { case e: Invalid => Subject.Bad(generation,e.reason) }
     }.getOrElse(Subject.Absent)
@@ -176,7 +177,8 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
           CASE WHEN sized.fits THEN ch.value->'tags' END, sized.fits
         FROM bounded slots JOIN ch_chunks ch ON ch.id=slots.id JOIN ch_generations g ON g.id=slots.origin
         LEFT JOIN ch_search_chunks s ON s.id=ch.id $refs
-        CROSS JOIN LATERAL(SELECT CASE WHEN slots.bytes<=? THEN true ELSE
+        CROSS JOIN LATERAL(SELECT CASE WHEN jsonb_typeof(ch.value->'tags') IS DISTINCT FROM 'array' THEN false
+          WHEN slots.bytes<=? THEN true ELSE
           2::bigint*octet_length(ch.value->>'text')+octet_length(ch.value->>'summary')+
           (SELECT coalesce(sum(octet_length(t)::bigint),0)+greatest(count(*)-1,0) FROM jsonb_array_elements_text(ch.value->'tags') t)<=? END AS fits) sized ORDER BY o""",
         (args++List[Sql.Param](b.profile.embedding.dimensions*4+256,pageBytes,first,pageBytes,manifestLeafBytes))*) { r =>
