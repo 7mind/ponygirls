@@ -126,7 +126,7 @@ final class ClickHousePartRetirementTest extends munit.FunSuite with ClickHouseC
     }
   }
 
-  test("after interruption at retirement, reopening removes the live source's part but leaves purge-owned work to erasure") {
+  test("after interruption and server restart, maintenance retires the live source's part but leaves purge-owned work to erasure") {
     ClickHouseFixture { fixture =>
       val interrupt = new java.util.concurrent.atomic.AtomicBoolean(true)
       val seam = new UnitSeam {
@@ -152,6 +152,8 @@ final class ClickHousePartRetirementTest extends munit.FunSuite with ClickHouseC
       assertEquals(failure(storage.retire(live))._1, Some(StorageFailureClass.Unavailable))
       assertEquals((store(storage).job(live.jobId).state, state(fixture)), (JobState.Complete, before))
 
+      fixture.db.server.kill()
+      fixture.db.server.start()
       val reopened = started(fixture)
       assert(reopened.mutations.mutate("a")(_.purge(purged.sessionId)))
       assertEquals(store(reopened).acceptedParts(purged.jobId, embedding), 0)
@@ -159,8 +161,9 @@ final class ClickHousePartRetirementTest extends munit.FunSuite with ClickHouseC
       assert(partKeys(purged, retained).subsetOf(marked.keySet))
       reopened.retire(purged)
       assertEquals(state(fixture), marked)
+      val beforeRetirement = slots(fixture)
       reopened.maintenance.retire.unsafeRunSync()
-      assertEquals(state(fixture), marked -- partKeys(live, reclaimable))
+      assertEquals((state(fixture), slots(fixture)), (marked -- partKeys(live, reclaimable), beforeRetirement + 1L))
       assertEquals(PublicationFixtures.content(store(reopened), "a", live.sessionId, pinned), read)
       val settled = slots(fixture)
       reopened.maintenance.retire.unsafeRunSync()

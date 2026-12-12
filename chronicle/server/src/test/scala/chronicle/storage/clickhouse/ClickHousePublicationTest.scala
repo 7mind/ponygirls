@@ -257,7 +257,9 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
         (ContentView(1, None), 0, (0L, 70L)))
       assertEquals(intercept[DomainError](steady.pageChunks("a", receipt.sessionId, 0, 10, Some(ContentView(1, Some(staged.head.generation))))).code, "not-found")
       // An engine that had written nothing before the server went away, as a process started afterwards.
-      assertEquals(tried(fixture.storage(fixture.engine(), config).publishProblems(claim, rows)), Right(true))
+      val reopened = fixture.storage(fixture.engine(), config)
+      assertEquals(tried(reopened.publishProblems(claim, rows)), Right(true))
+      reopened.retire(claim)
       assertEquals(view(steady, receipt.sessionId), ContentView(1, Some(staged.head.generation)), "the run's staged generation is the one published")
     }
     assertEquals((own("ch_pieces"), own("ch_vectors_3")), ((70L, 70L), (70L, 70L)), "the generation's rows are named; the first attempt's are not")
