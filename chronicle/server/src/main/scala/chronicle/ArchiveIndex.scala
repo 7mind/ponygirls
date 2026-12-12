@@ -326,7 +326,15 @@ object PostgresArchiveIndex {
     * of its migrations, and the statements of a search by clauses name these three in another order than a source
     * search of the release before the stored forms did: this statement names them in that release's order first
     * (StartLockOrderTest pins it for each mode), so that a search and a start wait for each other in no cycle. The
-    * mode is the one a read of them takes. */
+    * mode is the one a read of them takes.
+    *
+    * `hybridLocks` is also sent by a list request, and by a search that is not answered by clauses, that counts
+    * its visible set before its page ([[PostgresArchiveIndex]]: a text that is not lexical under a required
+    * field), where the page statement names the lineages' segments before the search rows: where the expression's
+    * first term has a word query, whose relations stand before the term's leg. The count names the search rows
+    * first, so the lock statement before it keeps the order in which the transaction asked for the three before
+    * it counted first. Where the first term has no word query, in `Semantic` and for a term without a word in
+    * `Hybrid`, the page names the search rows first, as the count does, and no lock statement is sent. */
   private[chronicle] val semanticLocks = "LOCK TABLE ch_revision_info,ch_search_chunks,ch_lineage_segments IN ACCESS SHARE MODE"
   private[chronicle] val hybridLocks = "LOCK TABLE ch_revision_info,ch_lineage_segments,ch_search_chunks IN ACCESS SHARE MODE"
 }
@@ -538,6 +546,27 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
     Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed),named=false)} SELECT count(*) FROM (SELECT 1 FROM ${visibleRows("1",stored,"",restrictions.text)} LIMIT ?) visible",
       (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(cap))*)(_.getLong(1)).get
+  }
+  /** The count that precedes the legs of an expression under its required fields ([[execute]]): the rows that
+    * [[visibleCount]] counts and that an exact leg ranks ([[visibleRows]]), counted behind the gate of the
+    * retrieval of pieces ([[PieceRetrieval.gated]], one text for both): up to [[SemanticLeg.visibleCap]] of the
+    * budget's `exactScanChunks` where the pieces that the publications of the admitted sessions recorded sum to at
+    * most its `gatePieces`, and of its `gatedScanChunks` where they sum to more ([[SemanticLegBudget]] has why).
+    * The gate's sessions are the count's: the rows of `corpus` whose owner's indexing is on and that pass the
+    * required fields, each with its published generation, in the order in which `corpus` gives them; `corpus` is
+    * made once, as far as the gate and the count ask for rows. The gate reads the published generation's row, the
+    * space of its profile and the recorded number of each session that it adds, and no search row.
+    *
+    * The pieces counted, and whether the recorded pieces were within the gate, which says which limit applied and
+    * so which bound the number is read against.
+    * Arguments: the reader's three; the space, the fields' and the gate's pieces, for the gate; the space and the
+    * fields', for the rows; the two limits. */
+  private def gatedCount(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,stored: StoredVector): (Long,Boolean) = {
+    val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
+    val admitted=List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args
+    val sessions=s"(SELECT c.published FROM corpus c WHERE c.indexing_allowed AND (${restrictions.text}))"
+    Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed),named=false)},${retrieval.gated(sessions,visibleRows("1",stored,"",restrictions.text))}",
+      (List[Sql.Param](reader,reader,reader)++admitted++List[Sql.Param](budget.gatePieces)++admitted++List[Sql.Param](SemanticLeg.visibleCap(budget.exactScanChunks),SemanticLeg.visibleCap(budget.gatedScanChunks)))*)(r => (r.getLong(1),r.getBoolean(2))).get
   }
 
   /** `passes`: the terms (by index) whose windows are evaluated otherwise than by the first pass through the index.
@@ -946,17 +975,32 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       }
       (r.getLong("total"),result)
     }
+    /** The page statement's executions, with the legs' rows of each. Under a required field (a top-level conjunct
+      * without a text, [[ParsedArchiveExpression.candidateFilter]]; a field under OR is none) the terms' one
+      * visible set is counted first, behind the gate ([[gatedCount]]), and the legs are completed as
+      * [[SemanticLeg.counted]] decides: a set within the exact bound of the count's limit is ranked exactly in
+      * one execution, and no pass through the vector index is sent. The count names the search rows before the
+      * lineages' segments; where the page names the segments first, which it does where its first term has a
+      * word query, the lock statement of that order is sent before the count
+      * ([[PostgresArchiveIndex.hybridLocks]]). Without a required field the legs go through the index first, and
+      * are counted where they came back short ([[SemanticLeg.complete]]); without a leg the page is sent once. */
+    def completed[A](execute: Map[Int,LegPass] => A)(rows: A => Map[Int,Long]): A =
+      if(bounded && parsed.candidateFilter!=True) {
+        if(wordQueries(parsed).contains(legs.head)) Sql.exec(c,PostgresArchiveIndex.hybridLocks)
+        val (size,few)=gatedCount(c,reader,query,parsed,PostgresSearch.compared(stored))
+        SemanticLeg.counted(c,budget,legs,size,if(few) budget.exactScanChunks else budget.gatedScanChunks)(visible)(execute)(rows)
+      } else SemanticLeg.complete(c,budget,legs)(execute)(rows)((_,cap) => visible(cap))
     val rows=materialization match {
       case None =>
-        SemanticLeg.complete(c,budget,legs) { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2)((_,cap) => visible(cap)).map(_._1)
+        completed { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2).map(_._1)
       case Some(admission) =>
         // Keep the page in a transaction-local relation so witnesses and the count come from the same ANN execution.
-        SemanticLeg.complete(c,budget,legs) { passes =>
+        completed { passes =>
           val sql=pageSql(passes)
           Sql.exec(c,"DROP TABLE IF EXISTS pg_temp.ch_archive_search_page")
           Sql.exec(c,"CREATE TEMP TABLE ch_archive_search_page ON COMMIT DROP AS "+sql.text,sql.args*)
           if(legs.isEmpty) Map.empty[Int,Long] else Sql.one(c,s"SELECT ${legs.map(annRows).mkString(",")} FROM ch_archive_search_page LIMIT 1")(legRows).get
-        }(identity)((_,cap) => visible(cap))
+        }(identity)
         // The literal positions are bounded by construction (at most maximumMatches per row and operand), checked here
         // before any is decoded, and not charged: the page admits the bytes it admitted before they existed (nor are the
         // semantic legs' row counts, which only SemanticLeg reads).

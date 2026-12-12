@@ -109,27 +109,31 @@ private[chronicle] object SemanticLeg {
     val short=sizes.filter((leg,size) => counted(leg)<needed(size))
     if(short.isEmpty) first else again(c,budget,legs,budget.exactScanChunks,sizes,short)(execute)(rows)(visible)
   }
-  /** A leg whose visible set was counted before its first execution (a leg under a filter,
-    * docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.8): `visible` of it, counted up to [[visibleCap]]
-    * of `exact`, the exact bound that the count was taken against: the budget's `exactScanChunks`, or its
-    * `gatedScanChunks` where the count's statement found that the pieces which the admitted sessions' publications
-    * recorded sum to more than `gatePieces`. The statement says which limit it applied, and the caller gives the
-    * bound of that limit: a count that stopped at its limit is above that bound, and is never read as a set within
-    * another. `execute(pass)` runs the statement with the leg in that pass, `rows` reports the leg's rows,
-    * `recount(cap)` counts the set again up to `cap`. A set of at most `exact` is ranked exactly, and no index pass
-    * is sent. A larger one goes through the index, and where the leg came back short it is run again and completed
-    * as [[complete]] does ([[again]]). A leg that is short in its last execution fails the request: never a
-    * silently partial window. */
-  def counted[A](c: Connection,budget: SemanticLegBudget,visible: Long,exact: Int)(recount: Int => Long)(execute: LegPass => A)(rows: A => Long): A =
+  /** The legs of one visible set that was counted before their first execution: the one leg of a search under a
+    * filter (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.8), and the legs of the terms of an
+    * Archive expression under its required fields, which all rank one set ([[PostgresArchiveIndex]]). `visible`:
+    * the set, counted up to [[visibleCap]] of `exact`, the exact bound that the count was taken against: the
+    * budget's `exactScanChunks`, or its `gatedScanChunks` where the count's statement found that the pieces which
+    * the admitted sessions' publications recorded sum to more than `gatePieces`. The statement says which limit it
+    * applied, and the caller gives the bound of that limit: a count that stopped at its limit is above that bound,
+    * and is never read as a set within another. `execute(passes)` runs the statement (legs absent from `passes`
+    * through the index) and `rows` reports each leg's rows by key, as [[complete]] takes them; `recount(cap)`
+    * counts the set again up to `cap`. A set of at most `exact` is ranked exactly, every leg in the one execution,
+    * and no index pass is sent. A larger one goes through the index, and the legs that came back short are run
+    * again and completed as [[complete]] does ([[again]]), with the set's size known for every leg. A leg that is
+    * short in its last execution fails the request: never a silently partial window. */
+  def counted[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K],visible: Long,exact: Int)(recount: Int => Long)(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long]): A =
     if(visible<=exact) {
-      val only=execute(LegPass.Exact)
-      if(rows(only)<needed(visible)) incomplete
+      val only=execute(legs.map(_ -> LegPass.Exact).toMap)
+      val ranked=rows(only)
+      if(legs.exists(leg => ranked(leg)<needed(visible))) incomplete
       only
     } else {
-      val first=execute(LegPass.Index)
-      val sizes=Map(() -> visible)
-      if(rows(first)>=needed(visible)) first
-      else again(c,budget,List(()),exact,sizes,sizes)(passes => execute(passes(())))(result => Map(() -> rows(result)))((_,cap) => recount(cap))
+      val first=execute(Map.empty)
+      val walked=rows(first)
+      val sizes=legs.map(_ -> visible).toMap
+      val short=sizes.filter((leg,_) => walked(leg)<needed(visible))
+      if(short.isEmpty) first else again(c,budget,legs,exact,sizes,short)(execute)(rows)((_,cap) => recount(cap))
     }
   /** What follows a first execution that left the legs of `short` short, each with the size of its visible set as
     * counted up to [[visibleCap]] of `exact`; `sizes`: every size counted so far.
