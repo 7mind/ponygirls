@@ -17,6 +17,7 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
   val Tails = Ordered("ch_file_tails", Vector("tail"))
   val Objects = Ordered("ch_file_objects", Vector("tail", "start_offset"))
   private val Generations = "ch_file_generations"
+  private val LegacySnapshotFileMaxBytes = 146057486L // measured checked units; see the internal source-fence README section
 
   /** A borrow of disk bytes under the *caller-owned* live exclusive root lease. Acquire/recheck that
     * authority before the checked PostgreSQL unit and hold it through the unit, including at EOF. */
@@ -91,7 +92,15 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
         case _: ArchiveOrigin.Epoch => epochCut(c, rev)
         case _: ArchiveOrigin.Legacy =>
           val queries = PostgresFrozenTransferArchiveLegacy.fileMetadata(c.s, rev.id, file)
-          read(queries.size, queries.payload, false)
+          // This scalar is the selected string's UTF-8 byte length (walkOrders already requires UTF-8).
+          // It costs detoast/extraction, but no raw conversion or window has happened. Order preparation
+          // reaches this same cut for every retained snapshot file, including those with no blocks.
+          val selected = read(queries.size, queries.payload, false)
+          if (selected.ref.length > LegacySnapshotFileMaxBytes) {
+            val k = key(Record.File(selected.file, selected.ref))
+            throw TransferFailure(Refusal.Limit, Some(k.kind), Some(rangeOf(k)))
+          }
+          selected
       }
     }
 
