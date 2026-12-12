@@ -12,6 +12,7 @@ private[chronicle] final class ObservedImmutableBytes(
   @volatile var chooseId: Shard => Option[ObjectId] = _ => None
   @volatile var before: Operation => Unit = _ => ()
   @volatile var afterPrepare: Prepared => Unit = _ => ()
+  @volatile var beforeUnnamedMaintenance: () => Unit = () => ()
 
   private def record(operation: Operation): Unit = {
     synchronized { history += operation }
@@ -19,6 +20,24 @@ private[chronicle] final class ObservedImmutableBytes(
   }
   def withStaging[A](token: WriterToken)(body: => A): A = underlying.withStaging(token)(body)
   def tryReclaim[A](shard: Shard)(body: => A): Option[A] = underlying.tryReclaim(shard)(body)
+  def unnamedReclaimBytes: Option[UnnamedReclaimBytes] = underlying match {
+    case disk: UnnamedReclaimBytes => Some(new UnnamedReclaimBytes {
+      def tryReclaim[A](shard: Shard)(work: => A): Option[A] = disk.tryReclaim(shard)(work)
+      def withUnnamedMaintenance[A](root: RootBinding)(work: (() => Boolean) => A): A = {
+        beforeUnnamedMaintenance()
+        disk.withUnnamedMaintenance(root)(work)
+      }
+      def probeUnnamed(root: RootBinding, id: ObjectId): Unit = {
+        record(Operation.UnnamedProbe(id))
+        disk.probeUnnamed(root, id)
+      }
+      def eraseUnnamed(root: RootBinding, id: ObjectId): Unit = {
+        record(Operation.UnnamedErase(id))
+        disk.eraseUnnamed(root, id)
+      }
+    })
+    case _ => None
+  }
   def put(token: WriterToken, input: BoundedBlocks): Prepared = {
     record(Operation.Put(token, input.length))
     val prepared = chooseId(token.shard) match {
@@ -53,6 +72,8 @@ private[chronicle] object ObservedImmutableBytes {
     case Read(id: ObjectId, offset: Long, count: Int)
     case Erase(id: ObjectId)
     case List(shard: Shard, limit: Int)
+    case UnnamedProbe(id: ObjectId)
+    case UnnamedErase(id: ObjectId)
   }
   def memory(): ObservedImmutableBytes = {
     val memory = new MemoryImmutableBytes

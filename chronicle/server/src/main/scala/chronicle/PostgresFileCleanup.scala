@@ -9,7 +9,7 @@ import chronicle.storage.files.ImmutableBytes
 /** Physical work discovers candidates only from committed inventory. Archive proofs and companion cleanup
   * commit before any shard scope is entered; reclaim itself takes a fresh claim and acknowledgement unit.
   * A busy or stale candidate ends that tail's work for the pass, never a loop on an unchanged cursor. */
-private[chronicle] final class PostgresFileCleanup(db: Database,writers: PostgresFileWrites.Staging) {
+private[chronicle] final class PostgresFileCleanup(db: Database,writers: PostgresFileWrites.Staging,armUnnamedReclaim: Boolean) {
   import PostgresFilePlacement.{EraseAdmissionBusy,EraseUnit,EraseUnits,ReclaimResult}
   import PostgresUploads.FileSweep
   import PostgresFileRows.uuid
@@ -17,6 +17,8 @@ private[chronicle] final class PostgresFileCleanup(db: Database,writers: Postgre
 
   private val selected=writers.selected
   private val placement=selected.placement
+  private val unnamed=Option.when(armUnnamedReclaim)(selected.unnamedReclaim(db,writers.gate))
+  def reclaimUnnamed: IO[Unit] = unnamed.fold(IO.unit)(_.pass)
   private val pageSize=ImmutableBytes.MaxPageSize
   private val units=new EraseUnits {
     def gate: PostgresFilePlacement.Gate = writers.gate

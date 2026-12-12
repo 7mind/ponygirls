@@ -165,6 +165,25 @@ private[chronicle] object PostgresTransferFence {
   // standing with a fresh READ COMMITTED statement and keep it through consumption of that unit.
   private val TransferLock = "SELECT pg_catalog.pg_advisory_xact_lock(71393721,1)"
   private val TransferReadLock = TransferLock.replace("pg_advisory_xact_lock", "pg_advisory_xact_lock_shared")
+  private val TrySessionTransferRead = TransferReadLock.replace("pg_advisory_xact_lock_shared", "pg_try_advisory_lock_shared")
+  private val TryUnitTransferRead = TransferReadLock.replace("pg_advisory_xact_lock_shared", "pg_try_advisory_xact_lock_shared")
+  private val UnlockSessionTransferRead = TransferReadLock.replace("pg_advisory_xact_lock_shared", "pg_advisory_unlock_shared")
+
+  private[chronicle] def tryUnnamedTransfer(c: Connection,sessionScoped: Boolean): Boolean =
+    Sql.one(c,if(sessionScoped) TrySessionTransferRead else TryUnitTransferRead)(_.getBoolean(1)).contains(true)
+
+  private[chronicle] def unlockUnnamedTransfer(c: Connection): Unit =
+    PostgresFileRows.requireMeta(Sql.one(c,UnlockSessionTransferRead)(_.getBoolean(1)).contains(true),
+      "unnamed raw transfer guard was not held")
+
+  /** Called after root authority and the nonblocking shared transfer lock, on a fresh statement snapshot. */
+  private[chronicle] def unnamedReclaimActive(c: Connection,root: RootBinding): Boolean = {
+    val schema=Schema.current(c)
+    schema.installed(c) && (schema.state(c).standing match {
+      case SourceStanding.Active(archive) => archive==root.archive
+      case _ => false
+    })
+  }
 
   private[chronicle] final class ReadSession private[PostgresTransferFence] (val connection: Connection, val schema: String, relations: Set[String]) {
     def table(name: String): String = {

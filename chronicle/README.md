@@ -402,9 +402,18 @@ once any open attempt that raced the purge has ended or expired. Upload upkeep r
 if the companion rows were already detached. Published prefixes and old readable revisions are not retired by
 upload upkeep. Acknowledgement keeps the root binding and object ID fence, including after a purge.
 
-Bytes that failed preparation or rolled-back naming left unnamed stay on disk. This upkeep never unlinks from a
-listing or from the absence of a row. Do not make the PostgreSQL placement selectable until orphan recovery can
-establish durable age and fence late naming under the same staging exclusion.
+Drain old file writers before upgrading. PostgreSQL reserves each ID before creating bytes. Unnamed reclaim is
+unarmed in every current assembly. When armed, it reads one bounded page of actionable IDs from PostgreSQL, never
+from a directory listing. First observation fences late naming; at least 168 hours on the database clock later, a
+confirmed ticket allows deletion of just that ID's two private names. After interruption the same ticket is replayed,
+including forcing the directories on absence, before acknowledgement. Frozen, cancelling and retired sources do not
+observe or resume unnamed work. Known (named) retirement is unchanged.
+
+**After restoring the database from backup, do not arm reclaim until the database and directory are known to be a
+pair.** Restore offline from a verified quiescent pair; a matching root marker is not pairing evidence. Quarantine an
+unpaired root rather than running either cleanup path. No unreserved files are adopted. A private regular file replaced
+by the service user at a reserved name can be indistinguishable from the original; modifying the private root behind
+Chronicle is unsupported. Filesystem export still needs exclusive root handoff and a decision about pending tickets.
 
 ## Chronicle in-memory storage
 

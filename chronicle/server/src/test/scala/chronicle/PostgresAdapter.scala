@@ -225,7 +225,7 @@ object PostgresAdapter extends StoreAdapter {
       prefix+"%")(r => r.getBoolean(1)).get)
     def nativeSweep(id: UUID): Boolean = db.transaction(c => PostgresUploads.sweep(c,id))
     def maintenance(at: Database,selected: PostgresFileWrites.External=selection): StorageMaintenance =
-      PostgresMaintenance.external(at.maintenance,logstage.IzLogger(),java.time.Clock.systemUTC(),new PostgresFileWrites.Staging(selected,gate))
+      PostgresMaintenance.external(at.maintenance,logstage.IzLogger(),java.time.Clock.systemUTC(),new PostgresFileWrites.Staging(selected,gate),armUnnamedReclaim=false)
     def seedSource(owner: String,key: String,id: UUID): Unit = db.transaction { c =>
       Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?)",id,owner,key); ()
     }
@@ -250,6 +250,13 @@ object PostgresAdapter extends StoreAdapter {
     import java.lang.reflect.{InvocationTargetException,Method,Proxy}
     import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
     private val fileRows=new AtomicReference[AtomicInteger]()
+    private val statementTrace=new AtomicReference[java.util.concurrent.ConcurrentLinkedQueue[String]]()
+    def traceSql[A](work: => A): (A,Vector[String]) = {
+      import scala.jdk.CollectionConverters.*
+      val commands=new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      assert(statementTrace.compareAndSet(null,commands))
+      try (work,commands.iterator().asScala.toVector) finally statementTrace.set(null)
+    }
     private val afterQuery=new AtomicReference[(String,Connection => Unit)]()
     def afterSql(prefix: String)(work: Connection => Unit): Unit = assert(afterQuery.compareAndSet(null,(prefix,work)))
     private def afterStatement(statement: PreparedStatement,work: => Unit): PreparedStatement =
@@ -307,6 +314,12 @@ object PostgresAdapter extends StoreAdapter {
     def wrap(actual: Connection): Connection = java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,
       Array[Class[?]](classOf[Connection]),new java.lang.reflect.InvocationHandler {
         def invoke(self: AnyRef,method: java.lang.reflect.Method,args: Array[AnyRef]): AnyRef = {
+          val trace=statementTrace.get()
+          if(trace!=null) method.getName match {
+            case "prepareStatement" => trace.add(args(0).toString)
+            case "commit" => trace.add("COMMIT")
+            case _ => ()
+          }
           if(method.getName=="abort") aborted.add(actual.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID)
           if(method.getName=="commit") Option(nextCommit.getAndSet(null)).foreach(_(actual))
           if(method.getName=="rollback" && (args==null || args.isEmpty)) Option(nextRollback.getAndSet(null)).foreach(_(actual))
@@ -345,6 +358,27 @@ object PostgresAdapter extends StoreAdapter {
         scala.util.Using.resource(disk.openWithStops(root)(before)) { bytes =>
           scala.util.Using.resource(placementPeer(config.copy(databaseLimits=limits),schema,db.profiles)) { sessions =>
             run(new FileIntegration(config,schema,db,new PostgresFilePlacement.Gate(sessions),root,disk.path,DiskByteFixture.observed(bytes)))
+          }
+        }
+      }
+    }
+  }
+
+  private[chronicle] def unnamedReclaimFixture(before: storage.files.DiskByteFixture.ReclaimStep => Unit)
+      (run: (FileIntegration,storage.files.DiskByteFixture.Root,storage.files.DiskImmutableBytes) => Unit): Unit = {
+    required()
+    val config=Fixtures.config()
+    Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,db) =>
+      db.initialize()
+      val archive=db.transaction(c => Sql.one(c,"SELECT archive FROM ch_transfer_control")(_.getObject(1,classOf[UUID])).get)
+      import storage.files.DiskByteFixture
+      DiskByteFixture.unbound { disk =>
+        val root=disk.reserve(archive)
+        disk.adopt(root)
+        scala.util.Using.resource(disk.openForReclaim(root)(before)) { bytes =>
+          val limits=config.databaseLimits.copy(maxConnections=2,maxQueued=0)
+          scala.util.Using.resource(placementPeer(config.copy(databaseLimits=limits),schema,db.profiles)) { sessions =>
+            run(new FileIntegration(config,schema,db,new PostgresFilePlacement.Gate(sessions),root,disk.path,DiskByteFixture.observed(bytes)),disk,bytes)
           }
         }
       }
@@ -993,7 +1027,7 @@ final class PostgresStore private[chronicle] (val config: Config,val catalog: In
   val epochs: AccessEpochs = new PostgresEpochs(db)
   /** As the server wires it: on the view of long background work. */
   val maintenance: StorageMaintenance = files.fold(new PostgresMaintenance(db.maintenance,logstage.IzLogger()))(writers =>
-    PostgresMaintenance.external(db.maintenance,logstage.IzLogger(),java.time.Clock.systemUTC(),writers))
+    PostgresMaintenance.external(db.maintenance,logstage.IzLogger(),java.time.Clock.systemUTC(),writers,armUnnamedReclaim=false))
   /** Each call is a process's: its lifecycle is under the embedding identity the configuration declares, decided on
     * the adoption the ledger holds then, as a start reads it before it is built. */
   val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {

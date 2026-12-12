@@ -64,11 +64,11 @@ import scala.concurrent.duration.FiniteDuration
   * unit's order of tables crosses no order of a start's. */
 final class PostgresMaintenance private[chronicle] (db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
     vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int,indexCollection: PiecesCollection,indexSweep: PiecesSweep,
-    files: Option[PostgresFileWrites.Staging]) extends StorageMaintenance {
+    files: Option[PostgresFileWrites.Staging],armUnnamedReclaim: Boolean) extends StorageMaintenance {
   /** The production bounds of the marking of superseded revisions; the store placement of file bytes. */
   private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
     vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection,indexSweep: PiecesSweep) =
-    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,PostgresMaintenance.rowsPerStatement,PostgresMaintenance.markStatementsPerPass,indexCollection,indexSweep,None)
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,PostgresMaintenance.rowsPerStatement,PostgresMaintenance.markStatementsPerPass,indexCollection,indexSweep,None,false)
   
   private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
     vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection) =
@@ -78,7 +78,7 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
   def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int) =
     this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,marksPerStatement,markStatementsPerPass,
       PostgresMaintenance.collection(db.searchUnits,PiecesCollection.stepsPerNamespace,Clock.systemUTC()),
-      PostgresMaintenance.sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass),None)
+      PostgresMaintenance.sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass),None,false)
   private[chronicle] def this(db: Database,logger: logstage.IzLogger,stepsPerNamespace: Int,clock: Clock) =
     this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,
       TextVectorErasure.vectorLockWait,PostgresMaintenance.collection(db.searchUnits,stepsPerNamespace,clock))
@@ -89,7 +89,7 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
   def this(db: Database,logger: logstage.IzLogger,clock: Clock) = this(db,logger,PiecesCollection.stepsPerNamespace,clock)
   def this(db: Database,logger: logstage.IzLogger) = this(db,logger,Clock.systemUTC())
   import PostgresMaintenance.rowsPerStatement
-  private val fileCleanup=files.map(new PostgresFileCleanup(db,_))
+  private val fileCleanup=files.map(new PostgresFileCleanup(db,_,armUnnamedReclaim))
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))
   private def repeatWhile(step: IO[Boolean]): IO[Unit] = step.flatMap(more => if(more) repeatWhile(step) else IO.unit)
 
@@ -263,7 +263,7 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
     }
   })
 
-  def sweepUploads: IO[Unit] = fileCleanup.fold(sweepNativeUploads)(_.sweepUploads) *> deleteRetired
+  def sweepUploads: IO[Unit] = fileCleanup.fold(sweepNativeUploads)(_.sweepUploads) *> deleteRetired *> fileCleanup.traverse_(_.reclaimUnnamed)
   private def sweepNativeUploads: IO[Unit] =
     transaction(c => Sql.rows(c,"SELECT id,owner,source_key FROM ch_uploads WHERE (phase='Open' AND expires_at<=clock_timestamp()) OR (phase<>'Open' AND NOT cleaned) ORDER BY id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
       .flatMap(_.traverse_ { case (id,owner,key) => repeatWhile(transaction(c => PostgresMaintenance.ingestLock(c,owner,key) && PostgresUploads.sweep(c,id))) })
@@ -284,9 +284,9 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
   }
 }
 object PostgresMaintenance {
-  private[chronicle] def external(db: Database,logger: logstage.IzLogger,clock: Clock,files: PostgresFileWrites.Staging): PostgresMaintenance =
+  private[chronicle] def external(db: Database,logger: logstage.IzLogger,clock: Clock,files: PostgresFileWrites.Staging,armUnnamedReclaim: Boolean): PostgresMaintenance =
     new PostgresMaintenance(db,logger,partsPerStatement,statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait,
-      rowsPerStatement,markStatementsPerPass,collection(db.searchUnits,PiecesCollection.stepsPerNamespace,clock),sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass),Some(files))
+      rowsPerStatement,markStatementsPerPass,collection(db.searchUnits,PiecesCollection.stepsPerNamespace,clock),sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass),Some(files),armUnnamedReclaim)
 
   private[chronicle] def sweep(db: Database,units: PostgresSearchUnits,budget: Int): PiecesSweep =
     new PiecesSweep(new PostgresPiecesSweep(db,units),budget)

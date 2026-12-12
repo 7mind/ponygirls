@@ -10,9 +10,11 @@ private[chronicle] object DiskByteFixture {
   private val privateDirectory = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
 
   enum InstallStep { case Write, Inode, BeforeLink, AfterLink, ShardForce, ObjectsForce, RootForce }
+  enum ReclaimStep { case FinalUnlinked, TempUnlinked, ShardForce, ObjectsForce, RootForce, Forced }
 
   final case class Root(base: Path, path: Path) {
     def reserve(): RootBinding = DiskImmutableBytes.reserveFrom(base, path, UUID.randomUUID())
+    def reserve(archive: UUID): RootBinding = DiskImmutableBytes.reserveFrom(base, path, archive)
     def adopt(binding: RootBinding): Unit = adopt(binding, ByteDiskIo)
     private[files] def adopt(binding: RootBinding, io: ByteDiskIo): Unit = DiskImmutableBytes.adoptFrom(base, path, binding, io)
     def open(binding: RootBinding): DiskImmutableBytes = open(binding, ByteDiskIo)
@@ -40,6 +42,24 @@ private[chronicle] object DiskByteFixture {
       }
     })
     def openExclusive(binding: RootBinding): DiskImmutableBytes = DiskImmutableBytes.openFrom(base, path, binding, shared = false, ByteDiskIo)
+    def openForReclaim(binding: RootBinding)(before: ReclaimStep => Unit): DiskImmutableBytes = open(binding,new ByteDiskIo {
+      import ReclaimStep.*
+      override def point(at: DiskPoint): Unit = at match {
+        case DiskPoint.AfterUnnamedFinal => before(FinalUnlinked)
+        case DiskPoint.AfterUnnamedTemporary => before(TempUnlinked)
+        case DiskPoint.AfterUnnamedForce => before(Forced)
+        case _ => ()
+      }
+      override def force(file: java.nio.channels.FileChannel,target: ForceTarget): Unit = {
+        target match {
+          case ForceTarget.Shard => before(ShardForce)
+          case ForceTarget.Objects => before(ObjectsForce)
+          case ForceTarget.Root => before(RootForce)
+          case _ => ()
+        }
+        super.force(file,target)
+      }
+    })
   }
 
   def fresh[A](run: Path => A): A = {
