@@ -85,8 +85,13 @@ private[clickhouse] object Sharing {
   import Stored.*
   private val ListLimit = 100
   private val InviteLifetime = java.time.Duration.ofHours(OwnerMutations.invitationHours.toLong)
+  private val MicrosPerMilli = 1000L
+  private val MicrosPerSecond = 1000000L
+  private val NanosPerMicro = 1000L
+  private def clockMicros(now: Long): Long = Math.multiplyExact(now, MicrosPerMilli)
   final case class Invitation(id: UUID, group: UUID, target: String, until: Long, accepted: Boolean) {
-    def open(now: Long): Boolean = !accepted && until > now
+    def open(now: Long): Boolean = !accepted && until > clockMicros(now)
+    def expires: Instant = Instant.ofEpochSecond(until / MicrosPerSecond, (until % MicrosPerSecond) * NanosPerMicro)
   }
   private def rows(view: ReadView, kind: Kind, prefix: KeyValue): Iterator[Row] = {
     def page(after: Option[String]): Vector[Row] = view.range(kind.page(prefix)(after, Users.PageRows))
@@ -101,10 +106,12 @@ private[clickhouse] object Sharing {
   }
   private def invitationRow(value: Invitation): Row = Row(Invite.name, Invite.key(value.id), Json.obj("group" -> Json.fromString(value.group.toString),
     "target" -> Json.fromString(value.target), "until" -> Json.fromLong(value.until), "accepted" -> Json.fromBoolean(value.accepted)).noSpaces,
-    Columns.empty.copy(t1 = Math.multiplyExact(value.until, 1000L)))
+    Columns.empty.copy(t1 = value.until))
   def invitation(view: ReadView, key: UUID): Option[Invitation] = view.get(Invite.name, Invite.key(key)).map { row =>
     val body = fields(Invite, row.body)
-    Invitation(key, id(Invite, body.text(Invite, "group")), body.text(Invite, "target"), body.whole(Invite, "until"), body.flag(Invite, "accepted"))
+    val until = body.whole(Invite, "until")
+    if (row.columns.t1 != until) broken(Invite)
+    Invitation(key, id(Invite, body.text(Invite, "group")), body.text(Invite, "target"), until, body.flag(Invite, "accepted"))
   }
   def invites(view: ReadView, kind: Kind, prefix: KeyValue): Iterator[Invitation] = rows(view, kind, prefix).map(row =>
     invitation(view, id(kind, parts(kind, row.key)(1))).getOrElse(broken(kind)))
@@ -112,19 +119,26 @@ private[clickhouse] object Sharing {
   def invite(view: WriteView, key: UUID, group: UUID, target: String): Unit = {
     Check(Sharing.group(view, group).nonEmpty, "not-found", "group not found")
     Check(invitation(view, key).isEmpty, "conflict", "invitation already exists")
-    view.put(invitationRow(Invitation(key, group, target, Math.addExact(view.stamp, InviteLifetime.toMillis), false)))
-    view.put(Row(InviteByGroup.name, InviteByGroup.key(group, key), "", Columns.empty))
-    view.put(Row(InviteByUser.name, InviteByUser.key(target, key), "", Columns.empty))
+    invitationRows(Invitation(key, group, target, clockMicros(Math.addExact(view.stamp, InviteLifetime.toMillis)), false)).foreach(view.put)
+  }
+  private def invitationRows(value: Invitation): Vector[Row] = Vector(invitationRow(value),
+    Row(InviteByGroup.name, InviteByGroup.key(value.group, value.id), "", Columns.empty),
+    Row(InviteByUser.name, InviteByUser.key(value.target, value.id), "", Columns.empty))
+  def transferredInvitation(key: UUID, group: UUID, target: String, expires: Instant, accepted: Boolean): Vector[Row] = {
+    require(expires.getNano % NanosPerMicro == 0L, "invitation expiry is not a microsecond instant")
+    val until = Math.addExact(Math.multiplyExact(expires.getEpochSecond, MicrosPerSecond), expires.getNano / NanosPerMicro)
+    invitationRows(Invitation(key, group, target, until, accepted))
   }
   def accepted(view: WriteView, value: Invitation): Unit = view.put(invitationRow(value.copy(accepted = true)))
-  def expire(view: WriteView, value: Invitation): Unit = view.put(invitationRow(value.copy(until = view.stamp)))
+  def expire(view: WriteView, value: Invitation): Unit = view.put(invitationRow(value.copy(until = clockMicros(view.stamp))))
   private def changed(view: AccountWrites, count: Int)(work: => Unit): Unit = view.required {
     work
     Epochs.secure(view, Epochs.security(view), count)
   }
+  def transferredMember(group: UUID, user: String): Vector[Row] = Vector(Row(Member.name, Member.key(group, user), "", Columns.empty),
+    Row(MemberOf.name, MemberOf.key(user, group), "", Columns.empty))
   def add(view: AccountWrites, group: UUID, user: String): Unit = if (view.get(Member.name, Member.key(group, user)).isEmpty) changed(view, 1) {
-    view.put(Row(Member.name, Member.key(group, user), "", Columns.empty))
-    view.put(Row(MemberOf.name, MemberOf.key(user, group), "", Columns.empty))
+    transferredMember(group, user).foreach(view.put)
   }
   def remove(view: AccountWrites, group: UUID, user: String): Unit = if (Keys.fits(user) && view.get(Member.name, Member.key(group, user)).nonEmpty) changed(view, 1) {
     view.delete(Member.name, Member.key(group, user))
@@ -150,7 +164,7 @@ private[clickhouse] object Sharing {
       GroupInfo(key, name, owner, members(view, key).toList.sorted(using Claims.textOrder).take(ListLimit))
     }.toList
     val invitations = open(view, invites(view, InviteByUser, user)).take(ListLimit).map(value =>
-      InviteInfo(value.id, value.group, value.target, Instant.ofEpochMilli(value.until).toString)).toList
+      InviteInfo(value.id, value.group, value.target, value.expires.toString)).toList
     GroupsResult(listed, invitations)
   }
 }
