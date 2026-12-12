@@ -6,30 +6,24 @@ import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 import scala.util.Using
 
-final class DirectAnnReclaimTest extends DirectAnnReclaimCases(false)
-final class DirectAnnNamespaceReclaimTest extends DirectAnnReclaimCases(true)
-
-abstract class DirectAnnReclaimCases(namespaceFence: Boolean) extends munit.FunSuite {
+final class DirectAnnReclaimTest extends munit.FunSuite {
   import DirectAnnFixture.*
   import DirectAnnWritePlant.*
   import Jdbc.*
   import ManifestAnn.{Entries,EntryId}
 
-  private def prepared[A](s: Store)(run: Store => A): A = {
-    if(namespaceFence) s.tx(DirectAnnWriteMeasurement.Namespace.create)
-    run(s)
-  }
-  private def fresh[A](run: Store => A): A=empty(s => prepared(s)(run))
-  private def replace(c: Connection,j: Job): Unit =
-    if(namespaceFence) DirectAnnWriteMeasurement.Namespace.replace(c,j.ns,j.source,j.fresh) else j.replace(c)
   private def erase(c: Connection,ns: String,source: String,purge: Boolean): Unit =
-    if(namespaceFence) DirectAnnWriteMeasurement.Namespace.erase(c,ns,source,purge) else DirectAnnMutation.erase(c,ns,source,purge)
+    DirectAnnMutation.fenced(c,ns)(_.erase(source,purge))
+  private def change(c: Connection,j: Job,publish: Boolean): Unit = DirectAnnMutation.fenced(c,j.ns) { links =>
+    lock(c,j); if(publish) links.replace(j.source,j.fresh) else links.erase(j.source,true)
+  }
   private def entries(c: Connection)=rows(c,s"SELECT namespace,id FROM $Entries")(r => r.getString(1)->r.getLong(2)).toSet
   private def chunks(c: Connection)=rows(c,s"SELECT namespace,id,source_id,generation,$EntryId FROM pony_retrieval_chunks") { r =>
     (r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getLong(5))
   }.toSet
   test("remove and source-or-generation purge reclaim only the named, physically unreferenced parents") {
-    withLinked { s => prepared(s) { _ =>
+    withLinked { s =>
+      provision(s)
       val ns=key(Mixed.namespace); val src=key("serving"); val gen=Mixed.publications.head.pin
       // Simulate cross-kind physical retention, not a second legal writer of this namespace.
       val held=s.tx { c =>
@@ -68,15 +62,15 @@ abstract class DirectAnnReclaimCases(namespaceFence: Boolean) extends munit.FunS
       // A caller can issue several erases before commit. No stale named keys cross operations.
       val batch=List("retired","absent","retired","incompatible")
       val gone=physical.filter(r => r._1==ns && batch.map(key).contains(r._3))
-      s.tx(c => batch.foreach(id => erase(c,ns,key(id),true)))
+      s.tx(c => DirectAnnMutation.fenced(c,ns)(links => batch.foreach(id => links.erase(key(id),true))))
       assertEquals(s.tx(chunks),physical--gone)
       assertEquals(s.tx(entries),parents--gone.map(r => ns->r._5))
-    } }
+    }
   }
   test("two legal layouts in distinct namespaces intern identical bytes independently") {
-    fresh { s =>
+    empty { s =>
       val p=Mixed.publications.head
-      val j=s.tx(c => stage(c,p)); s.tx(c => replace(c,j))
+      val j=s.tx(c => stage(c,p)); s.tx(c => j.replace(c))
       val other="manifest-other"; val index=PostgresRetrieval.manifest(other,Some(p.binding),CandidatePolicy.candidatesPerLeg,None)
       val owner=Set("witness"); val auth=Some(ManifestAuthority("held",None)); val chunk=p.projection.chunks.head; val vector=Some(p.vectors.head)
       s.tx { c => PostgresRetrieval.joint(c,List(index)) { group =>
@@ -97,6 +91,7 @@ abstract class DirectAnnReclaimCases(namespaceFence: Boolean) extends munit.FunS
   }
   test("the restrictive link refuses null, a foreign namespace and parent deletion without disturbing either side") {
     withLinked { s =>
+      provision(s)
       val ns=key(Mixed.namespace); val other=key(Mixed.other); val old=s.tx(chunks); val parents=s.tx(entries)
       val row=old.find(_._1==ns).get; val foreign=old.find(_._1==other).get
       def state(f: Connection => Int)=intercept[SQLException](s.tx(f)).getSQLState
@@ -140,12 +135,11 @@ abstract class DirectAnnReclaimCases(namespaceFence: Boolean) extends munit.FunS
   }
   for((isolation,name)<-List(rc->"read committed",rr->"repeatable read",ss->"serializable"); (publishA,publishB)<-List(true->true,false->true,true->false,false->false);
       commit<-List(false,true)) test(s"$name: ${if(publishA) "publish" else "purge"} then ${if(publishB) "publish" else "purge"}, holder commit=$commit") {
-    fresh { s =>
+    empty { s =>
       val jobs=stagePair(s,"contended"); val a=jobs.head; val b=jobs.last
-      val initial=jobs.zip(List(publishA,publishB)).collect { case (j,false) => s.tx(c => replace(c,j)); j.source }.toSet
-      def change(c: Connection,j: Job,pub: Boolean): Unit = { lock(c,j); if(pub) replace(c,j) else erase(c,j.ns,j.source,true) }
+      val initial=jobs.zip(List(publishA,publishB)).collect { case (j,false) => s.tx(c => j.replace(c)); j.source }.toSet
       val bCommitted=open(s,isolation) { h => open(s,isolation) { w =>
-        val hp=pid(h); val wp=pid(w); entries(w) // Fix the snapshot before either mutation.
+        val hp=pid(h); val wp=pid(w); exec(w,"SELECT pg_current_snapshot()") // Fix the snapshot before either mutation.
         change(h,a,publishA)
         val work=start { try { change(w,b,publishB); w.commit(); true } catch {
           case e: SQLException if isolation!=rc && e.getSQLState=="40001" => w.rollback(); false
@@ -158,35 +152,71 @@ abstract class DirectAnnReclaimCases(namespaceFence: Boolean) extends munit.FunS
       assertRefs(s,a.ns,if(bCommitted) after(first,b,publishB) else first)
     }
   }
+  test("repeatable-read publisher after committed last-reference purge: scan parents against the accepted ordinal") {
+    empty { s =>
+      val seed=Mixed.publications.head
+      def job(id: String,n: Int): Job = {
+        val vectors=List.tabulate(n)(i => List(1d,i.toDouble,0d))
+        val heads=List.tabulate(n)(i => seed.projection.chunks.head.copy(id=s"piece-$i"))
+        s.tx(c => stage(c,seed.copy(namespace="stale-reresolution",vectors=vectors,projection=seed.projection.copy(id=id,chunks=heads))))
+      }
+      val a=job("purged",256); val b=job("incoming",1)
+      s.tx { c =>
+        a.replace(c)
+        List(Entries,"pony_retrieval_accepted","pony_retrieval_head_chunks").foreach(t => exec(c,s"ANALYZE $t"))
+      }
+      val committed=open(s,rr) { w =>
+        exec(w,"SELECT pg_current_snapshot()") // A still holds the only reference to B's vector.
+        s.tx(h => change(h,a,false))
+        exec(w,"SET LOCAL enable_nestloop=off"); exec(w,"SET LOCAL enable_mergejoin=off"); exec(w,"SET LOCAL jit=off")
+        try { change(w,b,true); w.commit(); true } catch {
+          case e: SQLException if e.getSQLState=="40001" => w.rollback(); false
+        }
+      }
+      assertRefs(s,b.ns,if(committed) Set(b.source) else Set.empty[String])
+    }
+  }
   test("competing deletions through different arms of the purge predicate cannot recreate a detached parent") {
-    fresh { s =>
+    empty { s =>
       val jobs=stagePair(s,"two-arms"); val a=jobs.head; val b=jobs.last
-      s.tx { c => replace(c,a); exec(c,"UPDATE pony_retrieval_chunks SET source_id=? WHERE namespace=? AND generation=?",b.source,a.ns,a.fresh.generation) }
+      s.tx { c => a.replace(c); exec(c,"UPDATE pony_retrieval_chunks SET source_id=? WHERE namespace=? AND generation=?",b.source,a.ns,a.fresh.generation) }
       open(s,rc) { h => open(s,rc) { w =>
-        val hp=pid(h); val wp=pid(w); lock(h,b); erase(h,b.ns,b.source,false)
-        val work=start { lock(w,a); erase(w,a.ns,a.source,true); w.commit() }
+        val hp=pid(h); val wp=pid(w); DirectAnnMutation.fenced(h,b.ns) { links => lock(h,b); links.erase(b.source,false) }
+        val work=start { change(w,a,false); w.commit() }
         try edge(s,hp,wp,work) finally h.commit()
         result(work)
       } }
       assertRefs(s,a.ns,Set.empty)
     }
   }
+  test("lock deadline at the namespace fence leaves only the holder's publication") {
+    empty { s =>
+      val jobs=stagePair(s,"role-timeout"); val a=jobs.head; val b=jobs.last
+      open(s,rc) { h => open(s,rc) { w =>
+        val hp=pid(h); val wp=pid(w); change(h,a,true)
+        exec(w,"SET LOCAL lock_timeout='2s'")
+        val work=start { val e=intercept[SQLException](change(w,b,true)); w.rollback(); e.getSQLState }
+        edge(s,hp,wp,work); assertEquals(result(work),"55P03"); h.commit()
+      } }
+      assertRefs(s,a.ns,Set(a.source))
+    }
+  }
   test("opposite source and serializer acquisition reports a deadlock, with exactly the survivor's links") {
-    fresh { s =>
+    empty { s =>
       val jobs=stagePair(s,"cycle"); val a=jobs.head; val b=jobs.last
       open(s,rc) { h => open(s,rc) { w =>
-        val hp=pid(h); val wp=pid(w); lock(w,b); lock(h,a); replace(h,a)
+        val hp=pid(h); val wp=pid(w); lock(w,b); change(h,a,true)
         def finish(c: Connection)(op: => Unit): Boolean=try { op; c.commit(); true } catch {
           case e: SQLException if e.getSQLState=="40P01" => c.rollback(); false
         }
-        val waiter=start(finish(w)(replace(w,b)))
+        val waiter=start(finish(w)(change(w,b,true)))
         edge(s,hp,wp,waiter); val holder=finish(h)(lock(h,b)); val other=result(waiter)
         assert(holder!=other); assertRefs(s,a.ns,Set(if(holder) a.source else b.source))
       } }
     }
   }
   for(directFirst<-List(true,false);commit<-List(true,false)) test(s"first layout binding: direct first=$directFirst, commit=$commit") {
-    fresh { s =>
+    empty { s =>
       val ns="unbound"; val p=Mixed.publications.head
       val direct=s.reader(ns,p.binding,SemanticScan.Exact); val manifest=PostgresRetrieval.manifest(ns,None,CandidatePolicy.candidatesPerLeg,None)
       def bind(c: Connection,d: Boolean): Unit = if(d) direct.put(c,p.projection) else { manifest.on(c).createIncarnation("other",Incarnation.Initial)(true); () }

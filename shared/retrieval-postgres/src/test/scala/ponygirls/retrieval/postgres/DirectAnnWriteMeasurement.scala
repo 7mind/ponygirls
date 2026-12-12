@@ -4,33 +4,23 @@ import java.lang.management.ManagementFactory
 import java.lang.reflect.{InvocationTargetException,Method,Proxy}
 import java.sql.{Connection,DriverManager,PreparedStatement,SQLException}
 import java.time.Instant
-import java.util.concurrent.{CountDownLatch,Executors,TimeUnit}
+import java.util.concurrent.{CompletableFuture,CountDownLatch,Executors,FutureTask,TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.retrieval.*
 import scala.collection.mutable
 import scala.util.Using
 
 /** Opt-in durable SQL/JVM comparison. Arguments: physical rows, equal-group size, modes (comma-separated),
-  * writer counts (comma-separated). Each mode owns a fresh schema. For the linked modes, splice just the
-  * chunk DML into the real publish/purge so lease checks, savepoints, lock order and commit are measured
-  * on both sides. Nothing in the shipped writer selects an experimental strategy. */
+  * writer counts (comma-separated). Each mode owns a fresh schema. For linked publications fence first,
+  * then splice the chunk DML into real publish/purge to include lease checks, savepoints and commit.
+  * The rejected entry-key and experimental unfenced paths are not writer modes. */
 private[postgres] object DirectAnnWriteMeasurement {
   import DirectAnnFixture.*
-  import DirectAnnMutation.{Fresh,accepted,affected,detach,insert,sweep}
+  import DirectAnnMutation.{FenceTable,Fresh}
   import ManifestAnn.{Entries,EntryId}
   import Jdbc.*
 
-  private enum Mode { case Old,Control,Namespace,Entry }
-  private val fence="pony_retrieval_direct_ann_fence"
-  object Namespace {
-    def create(c: Connection): Unit={ exec(c,s"CREATE TABLE $fence(namespace text PRIMARY KEY)"); () }
-    def hold(c: Connection,ns: String): Unit={ exec(c,s"INSERT INTO $fence AS f(namespace) VALUES(?) ON CONFLICT(namespace) DO UPDATE SET namespace=f.namespace",ns); () }
-    def replace(c: Connection,ns: String,src: String,f: Fresh): Unit = {
-      hold(c,ns); val stored=accepted(ns,f); DirectAnnContracts.intern(c,stored)
-      val n=detach(c,affected(ns,src,false)); insert(c,ns,src,f,stored); if(n!=0) sweep(c)
-    }
-    def erase(c: Connection,ns: String,src: String,purge: Boolean): Unit={ hold(c,ns); if(detach(c,affected(ns,src,purge))!=0) sweep(c) }
-  }
+  private enum Mode { case Old,Namespace }
   private def load=ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
   private def now=System.nanoTime()
   private def ms(ns: Long)=ns/1e6
@@ -61,8 +51,7 @@ private[postgres] object DirectAnnWriteMeasurement {
         else (if(q.getName=="executeUpdate") replace(sql,bound.toMap) else None) match {
           case Some(n) => Int.box(n)
           case None =>
-            val serializer=sql.startsWith(s"INSERT INTO $fence ") || sql.startsWith(s"INSERT INTO $Entries AS held") ||
-              sql.startsWith("SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks ch")
+            val serializer=sql.startsWith(s"INSERT INTO $FenceTable ")
             stat.statements+=1; val began=now
             val result=try invoke(out,q,b) finally if(serializer) stat.fenceNs+=now-began
             if(sql.startsWith(s"DELETE FROM $Entries ")) stat.deleted+=result.asInstanceOf[Int]
@@ -76,31 +65,21 @@ private[postgres] object DirectAnnWriteMeasurement {
     val p=op.p; val index=new PostgresRetrieval(p.namespace,Some(p.binding),CandidatePolicy.candidatesPerLeg,SemanticScan.Exact)
     val ns=key(p.namespace); val src=key(p.projection.id)
     val physical=trace(raw,stat)((_,_) => None)
-    val c=if(mode==Mode.Old) physical else trace(raw,stat) { (sql,args) =>
-      if(sql.startsWith("DELETE FROM pony_retrieval_chunks ")) {
-        if(op.claim.isEmpty) mode match {
-          case Mode.Namespace => Namespace.erase(physical,ns,src,true)
-          case Mode.Entry => DirectAnnMutation.erase(physical,ns,src,true)
-          case Mode.Control => if(detach(physical,affected(ns,src,true))!=0) sweep(physical)
-          case Mode.Old => throw new IllegalStateException("old writer uses its own delete")
-        }
-        Some(0)
-      } else if(sql.startsWith("INSERT INTO pony_retrieval_chunks(")) {
-        val claim=op.claim.get; val fresh=Fresh(claim.jobId,p.binding,args(1).toString,claim.chunks.size)
-        mode match {
-          case Mode.Namespace => Namespace.replace(physical,ns,src,fresh)
-          case Mode.Entry => DirectAnnMutation.replace(physical,ns,src,fresh)
-          case Mode.Control =>
-            val stored=accepted(ns,fresh); DirectAnnContracts.intern(physical,stored); val n=detach(physical,affected(ns,src,false))
-            insert(physical,ns,src,fresh,stored); if(n!=0) sweep(physical)
-          case Mode.Old => throw new IllegalStateException("old writer uses its own insert")
-        }
-        Some(fresh.count)
-      } else None
-    }
-    op.claim match {
-      case Some(claim) => index.publish(c,claim)
+    def drive(c: Connection): Unit=op.claim match {
+      case Some(claim) => index.publish(c,claim); ()
       case None => index.purge(c,p.projection.id)
+    }
+    if(mode==Mode.Old) drive(physical)
+    else DirectAnnMutation.fenced(physical,ns) { links =>
+      drive(trace(raw,stat) { (sql,args) =>
+        if(sql.startsWith("DELETE FROM pony_retrieval_chunks ")) {
+          if(op.claim.isEmpty) links.erase(src,true)
+          Some(0)
+        } else if(sql.startsWith("INSERT INTO pony_retrieval_chunks(")) {
+          val claim=op.claim.get; val fresh=Fresh(claim.jobId,p.binding,args(1).toString,claim.chunks.size)
+          links.replace(src,fresh); Some(fresh.count)
+        } else None
+      })
     }
   }
   private def stage(s: Store,p: Publication): Op=s.tx { c =>
@@ -114,13 +93,16 @@ private[postgres] object DirectAnnWriteMeasurement {
     val done=new AtomicBoolean(false); val waits=new java.util.concurrent.ConcurrentHashMap[Int,Long]()
     val tag="direct-measure-"+s.schema
     // Sample actual heavyweight lock waits, independently of total serializer statement time.
-    val sampler=new Thread(() => s.tx { c =>
+    val ready=new CompletableFuture[Unit]()
+    val observed=new FutureTask[Unit](() => try s.tx { c =>
       var before=now
       while(!done.get()) {
         val blocked=rows(c,"SELECT pid FROM pg_stat_activity WHERE application_name=? AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0",tag)(_.getInt(1))
-        c.commit(); val stamp=now; blocked.foreach(id => waits.merge(id,stamp-before,(a,b) => a+b)); before=stamp; Thread.sleep(2)
+        c.commit(); val stamp=now; blocked.foreach(id => waits.merge(id,stamp-before,(a,b) => a+b)); before=stamp
+        ready.complete(()); Thread.sleep(2)
       }
-    },"direct-wait-sampler")
+    } catch { case scala.util.control.NonFatal(e) => ready.completeExceptionally(e); throw e })
+    val sampler=new Thread(observed,"direct-wait-sampler")
     sampler.start()
     try {
       val tasks=(0 until writers).map(i => pool.submit(() => Using.resource(DriverManager.getConnection(PostgresBackend.url,"postgres","")) { c =>
@@ -135,7 +117,8 @@ private[postgres] object DirectAnnWriteMeasurement {
           Sample(ops.count(_.claim.nonEmpty),ops.filter(_.claim.nonEmpty).map(_.p.vectors.size).sum,ops.count(_.claim.isEmpty),st,now-t,ms(waits.getOrDefault(id,0L)-prior),refused)
         }
       }))
-      require(armed.await(30,TimeUnit.SECONDS)); val t=now; fire.countDown(); val samples=tasks.flatMap(_.get(5,TimeUnit.MINUTES)); val seconds=(now-t)/1e9
+      ready.get(30,TimeUnit.SECONDS); require(armed.await(30,TimeUnit.SECONDS)); val t=now; fire.countDown(); val samples=tasks.flatMap(_.get(5,TimeUnit.MINUTES)); val seconds=(now-t)/1e9
+      done.set(true); observed.get(30,TimeUnit.SECONDS) // Never report a partially observed wait distribution.
       val ok=samples.filter(_.refusal.isEmpty); def pct(xs: Seq[Double],q: Double)=if(xs.isEmpty) 0d else xs.sorted.apply((math.ceil(xs.size*q).toInt-1).max(0))
       val pubs=ok.map(_.pubs).sum; val n=ok.map(_.chunks).sum; val purges=ok.filter(_.purges>0); val wait=samples.map(_.waitMs)
       println(f"CELL $mode $writers $label elapsedMs=${seconds*1000}%.1f committed=${ok.size} pubs=$pubs chunks=$n pubs/s=${pubs/seconds}%.1f chunks/s=${n/seconds}%.1f statements=${samples.map(_.stat.statements).sum} lockP95ms=${pct(wait,.95)}%.1f lockMaxMs=${wait.max}%.1f serializerP95ms=${pct(samples.map(x => ms(x.stat.fenceNs)),.95)}%.1f purgeUnits=${purges.size} purgeUnitP95ms=${pct(purges.map(x => ms(x.elapsed)),.95)}%.1f detached=${ok.map(_.stat.detached).sum} deleted=${ok.map(_.stat.deleted).sum} refusals=${samples.flatMap(_.refusal).groupMapReduce(identity)(_ => 1)(_+_)} load=$load%.1f")
@@ -148,7 +131,7 @@ private[postgres] object DirectAnnWriteMeasurement {
     val ps=Window.publications.map(p => p.copy(binding=p.binding.copy(space=p.binding.space.copy(dimensions=dims)),vectors=p.vectors.map(_.padTo(dims,0d))))
     if(small) s.plant(ps)
     if(mode!=Mode.Old) s.upgrade() // The scaled corpus starts from an EMPTY upgraded store.
-    if(mode==Mode.Namespace) s.tx(Namespace.create)
+    if(mode==Mode.Namespace) s.tx(c => exec(c,DirectAnnMutation.FenceDdl))
     if(!small) {
       val ns=key(ps.head.namespace); val p=ps.head.binding
       s.tx { c =>
@@ -167,7 +150,7 @@ private[postgres] object DirectAnnWriteMeasurement {
       val donors=List.fill(ps.size)("(?::int,?::text,?::int)").mkString(",")
       val donorArgs=ps.zipWithIndex.flatMap((p,k) => List[Value](k,key(p.projection.id)+":"+key(p.projection.chunks.head.id),p.vectors.size))
       val initial=ps.map(_.vectors.size).sum; val batch=400
-      for(lo<-0 until size-initial by batch) s.tx { c =>
+      def pad(c: Connection,lo: Int): Unit = {
         val hi=(lo+batch-1).min(size-initial-1); val stored=RetrievalPlan(template,List(ns,p.id,p.space.id,group,lo,hi))
         val (cols,extra,join,args)=if(mode==Mode.Old) ("","","",List.empty[Value]) else {
           DirectAnnContracts.intern(c,stored); val v=DirectAnnContracts.verified(stored)
@@ -180,6 +163,9 @@ private[postgres] object DirectAnnWriteMeasurement {
           CROSS JOIN LATERAL(SELECT translate(encode(convert_to('padding:'||x.ref_key,'UTF8'),'base64'),'+/=','-_') AS id) chunk""",
           (stored.args++args++donorArgs)*)
         require(inserted==hi-lo+1,s"incomplete padding at $lo")
+      }
+      for(lo<-0 until size-initial by batch) s.tx { c =>
+        if(mode==Mode.Old) pad(c,lo) else DirectAnnMutation.fenced(c,ns)(_ => pad(c,lo))
       }
     }
     s.tx { c =>

@@ -1,7 +1,7 @@
 package ponygirls.retrieval.postgres
 
 import java.security.MessageDigest
-import java.sql.Connection
+import java.sql.{Connection,SQLException}
 import java.time.Instant
 import java.util.UUID
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
@@ -11,7 +11,7 @@ private[postgres] object DirectAnnWritePlant {
   import DirectAnnFixture.{Publication,Store}
   import Jdbc.*
   final case class Job(ns: String,source: String,fresh: DirectAnnMutation.Fresh,claim: WorkClaim,uncontrolled: PostgresRetrieval) {
-    def replace(c: Connection): Unit=DirectAnnMutation.replace(c,ns,source,fresh)
+    def replace(c: Connection): Unit=DirectAnnMutation.fenced(c,ns)(_.replace(source,fresh))
   }
   /** Stage inputs, not a publication. The generation row is the FK target expected by the physical writer;
     * there is deliberately no simulated pointer switch, savepoint, completion or lease check here. */
@@ -32,7 +32,8 @@ private[postgres] object DirectAnnWritePlant {
       generation,p.binding.id,p.binding.space.id,bytes(p.binding.policy),ns,id)
     Job(ns,id,DirectAnnMutation.Fresh(claim.jobId,p.binding,generation,claim.chunks.size),claim,new PostgresRetrieval(p.namespace,Some(p.binding),CandidatePolicy.candidatesPerLeg,SemanticScan.Exact))
   }
-  def empty[A](run: Store => A): A=DirectAnnFixture.withPredecessor { s => s.upgrade(); run(s) }
+  def provision(s: Store): Unit={ s.tx(c => exec(c,DirectAnnMutation.FenceDdl)); () }
+  def empty[A](run: Store => A): A=DirectAnnFixture.withPredecessor { s => s.upgrade(); provision(s); run(s) }
   def snapshot(c: Connection,tables: String*): List[List[String]]=tables.toList.map(t => rows(c,s"SELECT to_jsonb(t)::text FROM pony_retrieval_$t t ORDER BY 1")(_.getString(1)))
 }
 
@@ -42,6 +43,13 @@ final class DirectAnnWriteTest extends munit.FunSuite {
   import Jdbc.*
   import ManifestAnn.{Entries,EntryId}
 
+  test("an unprovisioned namespace fence refuses the write without changing links") {
+    withPredecessor { s =>
+      s.upgrade(); val job=s.tx(c => stage(c,Mixed.publications.head))
+      def physical=s.tx(c => snapshot(c,"chunks","mf_ann_entries")); val before=physical
+      assertEquals(intercept[SQLException](s.tx(job.replace)).getSQLState,"42P01"); assertEquals(physical,before)
+    }
+  }
   test("physical links use each accepted ordinal's full stored bytes and binding, independent of owner") {
     empty { store =>
       val inputs=Mixed.publications.map { p =>
