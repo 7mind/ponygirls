@@ -535,7 +535,8 @@ check refuses above 1,024 tables rather than inspecting a prefix.
 The reservation competes with the first ordinary write in the runtime's control log. A racing start may leave only
 its allowed DDL and writer registration; it cannot publish a serving layout after reservation. Acknowledged layout
 proof is local to a storage handle. Replacing or restoring a database (or its control log) under a running process is
-outside this claim. This is detection, not a DDL or privilege lock: inspect before reservation, record a second passing
+outside this claim. Old builds and direct writes that bypass Chronicle's admission are not fenced by the guard.
+This is detection, not a DDL or privilege lock: inspect before reservation, record a second passing
 inventory after reservation before copying, and inventory again before verification. Another principal's DDL or
 foreign staging between inventories is detected by the next inventory that can observe it, not prevented. Foreign
 objects found before reservation leave the target occupied; remove them before asking the runner to cancel. A refusal
