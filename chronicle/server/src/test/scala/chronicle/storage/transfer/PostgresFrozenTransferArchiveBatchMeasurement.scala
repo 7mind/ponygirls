@@ -207,9 +207,9 @@ object PostgresFrozenTransferArchiveBatchMeasurement {
       if (layouts.distinct.size > 1) mixed += 1
       val next = page.read.page.next
       cuts(if (rs.size == bounds.records) "rows" else if (next.isEmpty) "end-of-data" else "bytes-or-charge") += 1
-      if (rs.size == bounds.records) {
-        fullPages += 1; fullNanos += spent
-        val shape = full.getOrElseUpdate(layouts.distinct.sorted.mkString("+"), new Full)
+      if (rs.size == bounds.records) { fullPages += 1; fullNanos += spent }
+      if (rs.nonEmpty) {
+        val shape = full.getOrElseUpdate(layouts.distinct.sorted.mkString("+") + s" x${rs.size}", new Full)
         shape.pages += 1; shape.nanos += spent; shape.occupancy += page.read.frameBytes
         shape.statements += counting.statements.get - statementsBefore; shape.commits += counting.commits.get - commitsBefore
         counting.nanos.foreach { (family, n) => shape.sql(family) += n - sqlBefore.getOrElse(family, 0L) }
@@ -225,10 +225,10 @@ object PostgresFrozenTransferArchiveBatchMeasurement {
       f"directory-ms=${ms(directory)}%.3f checked-ms=$wall%.3f occupied=${timing.toVector.sortBy(_._1).map { case (n, (sum, p)) =>
         f"$n:$p:${ms(sum) / p}%.3f:${ms(sum) / p - fixed}%.3f" }.mkString(",")} (rows:pages:gross-ms:own-ms) " +
       s"layout-rows=$layoutRows mixed-pages=$mixed cuts=$cuts full-pages=$fullPages full-ms=${ms(fullNanos)}")
-    if (counting.profiling) full.toVector.sortBy(_._1).foreach { (layout, shape) =>
+    if (counting.profiling) full.toVector.sortBy(_._1).filter(_._2.pages >= 5).foreach { (layout, shape) =>
       val n = shape.pages.toDouble
       val sql = shape.sql.values.sum
-      println(f"$kind $phase PROFILE full pages of $layout (${shape.pages}): statements=${shape.statements / n}%.1f commits=${shape.commits / n}%.1f " +
+      println(f"$kind $phase PROFILE pages of $layout (${shape.pages}): statements=${shape.statements / n}%.1f commits=${shape.commits / n}%.1f " +
         f"frame-KB=${shape.occupancy / n / 1024}%.1f whole-ms=${ms(shape.nanos) / n}%.3f sql-ms=${ms(sql) / n}%.3f " +
         shape.sql.toVector.sortBy(_._1).map((k, v) => f"$k-ms=${ms(v) / n}%.3f").mkString(" ") +
         f" outside-sql-ms=${(ms(shape.nanos) - ms(sql)) / n}%.3f (rendering, framing, directory, driver)")
