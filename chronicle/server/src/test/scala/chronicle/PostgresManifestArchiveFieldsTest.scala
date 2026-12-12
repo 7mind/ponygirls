@@ -66,7 +66,7 @@ final class PostgresManifestArchiveFieldsTest extends ManifestArchiveStoreContra
     val joined: Joined = new PostgresManifestArchiveRead(store.postgres,store.config.indexingPolicy,
       SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact),Clock.systemUTC(),
       (reads,request,ids,vector) => {
-        require(ids.isEmpty,"D3 restriction is not on the store contract's base")
+        if(ids.nonEmpty) throw ManifestArchiveStoreContract.RestrictionObserved
         reads.rank(request,Some(vector))
       },() => System.nanoTime()+elapsed,new PostgresManifestArchiveRead.Observer {
         override def retrieval(scope: RetrievalScope,deadline: ReadDeadline,ids: Option[QualifyingIds]): Unit = observed+=((scope,deadline,ids))
