@@ -59,8 +59,15 @@ private[memory] final class ManifestArchiveFields(archive: MemoryArchive,reader:
       if(cursor.relevanceScore.isEmpty && ArchiveRows.numeric(q.sort)) cursor.last.foreach(k=>Check(k.matches("-?[0-9]{1,19}(\\.[0-9]{1,9})?"),"invalid","invalid numeric Archive cursor"))
       cursor
   }}
-  private def wordRef(w: Word): Bound=hydrate.bind(hydrate.address(w.corpus,uuid(w.source),w.version,w.publication,w.hit.ordinal,w.hit.chunkId))
-  private def pieceRef(ref: RankedRef): Bound=hydrate.bind(hydrate.address(ValueCorpus.Publications,uuid(ref.source),ref.version,ref.publication,ref.ordinal,ref.chunkId))
+  private def wordAddress(w: Word): Address=hydrate.address(w.corpus,uuid(w.source),w.version,w.publication,w.hit.ordinal,w.hit.chunkId)
+  private def pieceAddress(ref: RankedRef): Address=hydrate.address(ValueCorpus.Publications,uuid(ref.source),ref.version,ref.publication,ref.ordinal,ref.chunkId)
+  private def bindEvidence(addresses: Vector[Address]): Map[Address,Bound] = {
+    val unique=addresses.distinct
+    // A realized slot vector cannot independently disambiguate a repeated chunk ID. Check all claims of this row.
+    val slots=scala.collection.mutable.Map.empty[String,Int]
+    if(unique.exists(a=>a.corpus==ValueCorpus.Publications && slots.getOrElseUpdate(a.id,a.slot)!=a.slot)) mismatch()
+    unique.iterator.map(a=>a->hydrate.bind(a)).toMap
+  }
 
   def browse(): ArchiveResult = {
     check(); if(parsed.expression.containsText) mismatch()
@@ -109,9 +116,11 @@ private[memory] final class ManifestArchiveFields(archive: MemoryArchive,reader:
       else ArchivePaging.cursor(q,reader,ArchiveRows.key(q.sort,last).map(_.text),last.head.id,last.head.revision)
     }
     val evidence=values.filter(r=>admitted(r.head.id.toString)).flatMap { row =>
-      val id=row.head.id.toString; val ws=words.getOrElse(id,Vector.empty).filter(w=>positives(w.index)).map(w=>w.index->wordRef(w))
-      val ns=cut.getOrElse(id,Vector.empty).filter(c=>positives(c.index)).map(c=>(c.index,c.ref.distance.getOrElse(mismatch()),pieceRef(c.ref)))
-      val places=ManifestArchiveRules.listPlaces(parsed,ws.toList,ns.toList); ManifestArchiveRules.checkPlaces(row,places)
+      val id=row.head.id.toString; val ws=words.getOrElse(id,Vector.empty).filter(w=>positives(w.index)).map(w=>w.index->wordAddress(w))
+      val ns=cut.getOrElse(id,Vector.empty).filter(c=>positives(c.index)).map(c=>(c.index,c.ref.distance.getOrElse(mismatch()),pieceAddress(c.ref)))
+      val bindings=bindEvidence(ws.map(_._2)++ns.map(_._3))
+      val places=ManifestArchiveRules.listPlaces(parsed,ws.toList.map((i,a)=>i->bindings(a)),ns.toList.map((i,d,a)=>(i,d,bindings(a))))
+      ManifestArchiveRules.checkPlaces(row,places)
       Option.when(places.nonEmpty)(row.head.id->places)
     }.toMap
     Selection(result(values,matched.size,next,ranked),evidence)
@@ -130,26 +139,39 @@ private[memory] final class ManifestArchiveFields(archive: MemoryArchive,reader:
       Option.when(accepted.nonEmpty || (entry.indexing && candidates.contains(id)))((entry,accepted,ArchiveClauseHead(row.head.id,timestamp(row),accepted.map(_.index).toSet,
         Option.when(accepted.nonEmpty)(ManifestArchiveRules.flatScore))))
     }.toList
-    val pins=heads.iterator.map((entry,ws,_)=>entry.row.head.id->(entry,ws)).toMap
-    val pieces=facts.candidates.map { c =>
+    val pins=heads.iterator.map((entry,ws,h)=>entry.row.head.id->(entry,ws,h)).toMap
+    val scored=facts.candidates.map { c =>
       if(!clauses.indices.contains(c.index)) mismatch()
       val id=uuid(c.ref.chunkId); val session=uuid(c.ref.source)
-      ArchiveClausePiece(c.index,session,id,Some(c.ref.ordinal),ManifestArchiveRules.pieceScore(c.ref.score,session,id),c.ref.matched)
-    }.toList
-    val sessions=ArchiveClauseMerge.sessions(pieces,heads.map(_._3)); val after=page.cursor.fold(sessions)(c=>sessions.filter(ArchiveClauseMerge.after(c)))
+      if(!pins.contains(session)) mismatch()
+      session -> (c,id,ManifestArchiveRules.pieceScore(c.ref.score,session,id))
+    }.groupMap(_._1)(_._2)
+    // Session scores need no tie resolution. Do not rank, deduplicate or cut pieces until their row is returned.
+    val recent=ArchiveRows.ordering(ArchiveSort.LastTimestamp,SortDirection.Desc)
+    val sessions=heads.map { (_,_,h) =>
+      val scores=scored.getOrElse(h.id,Vector.empty).iterator.map(_._3)++h.flat.iterator
+      ArchiveClauseSession(h.id,scores.reduceOption(_.max(_)).getOrElse(mismatch()),h.lastTimestamp,Nil)
+    }.sortWith { (a,b) =>
+      val order=a.score.compareTo(b.score)
+      order>0 || (order==0 && recent.lt(pins(a.id)._1.row,pins(b.id)._1.row))
+    }
+    val after=page.cursor.fold(sessions)(c=>sessions.filter(ArchiveClauseMerge.after(c)))
     val selected=after.take(q.limit); val next=Option.when(after.size>selected.size)(ManifestArchiveRules.clauseCursor(q,reader,selected.last))
-    val values=selected.map { session => val (entry,ws)=pins(session.id); val row=entry.tagged
-      delivered(row.copy(matchedView=ManifestArchiveRules.matchedView(row,ws.nonEmpty,session.pieces.nonEmpty)))
+    val values=selected.map { session => val (entry,ws,_)=pins(session.id); val row=entry.tagged
+      delivered(row.copy(matchedView=ManifestArchiveRules.matchedView(row,ws.nonEmpty,scored.contains(session.id))))
     }
     charge(values,None)
     val evidence=selected.zip(values).flatMap { (session,row) =>
-      pins(session.id)._2.foreach(wordRef)
-      val refs=candidates.getOrElse(session.id.toString,Vector.empty)
-      val bound=session.pieces.take(ArchiveSearchPolicy.maximumMatches).map { chosen =>
-        val ref=refs.find(c=>c.index==chosen.clause && c.ref.chunkId==chosen.id.toString).getOrElse(mismatch())
-        (chosen.clause,chosen.id)->pieceRef(ref.ref)
-      }.toMap
-      val places=ManifestArchiveRules.clausePlaces(clauses,session,bound); ManifestArchiveRules.checkPlaces(row,places)
+      val headAddresses=pins(session.id)._2.map(wordAddress)
+      val candidates=scored.getOrElse(session.id,Vector.empty).map((c,id,score)=>(c,id,score,pieceAddress(c.ref)))
+      val bindings=bindEvidence(headAddresses++candidates.map(_._4))
+      val refs=candidates.map { (c,id,score,address) =>
+        val bound=bindings(address)
+        ArchiveClausePiece(c.index,session.id,id,bound.tieOrdinal,score,c.ref.matched) -> bound
+      }
+      val bound=refs.iterator.map((piece,b)=>(piece.clause,piece.id)->b).toMap
+      val merged=ArchiveClauseMerge.sessions(refs.map(_._1).toList,List(pins(session.id)._3)).head
+      val places=ManifestArchiveRules.clausePlaces(clauses,merged,bound); ManifestArchiveRules.checkPlaces(row,places)
       Option.when(places.nonEmpty)(session.id->places)
     }.toMap
     Selection(result(values,sessions.size,next,true),evidence)

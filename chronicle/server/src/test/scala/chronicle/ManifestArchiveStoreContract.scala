@@ -333,6 +333,30 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
       }
     }
   }
+  test("returned clause pieces are ordered across clauses and deduplicated after binding") { check { f =>
+    val p=publish(f,request("head","copper","copper","zinc"))
+    val sameScore=0.1
+    val facts=Facts(Vector.empty,Vector(p.cand(1,0,0.2,sameScore),p.cand(1,2,0.2,0.2),
+      p.cand(0,1,0.2,sameScore),p.cand(0,0,0.2,sameScore),p.cand(0,0,0.2,sameScore)))
+    use(f,query("copper OR zinc").copy(preferRelevance=true),Surface.Cards) { snap =>
+      val places=snap.fields.finishClauses(facts).places(p.id)
+      assertEquals(places.map(x => (x.operand,x.ref.address)),List("zinc"->p.addr(2),"copper"->p.addr(0)))
+      assertEquals(places.map(x=>snap.hydration.piece(x.ref)),List(PieceRead.Available(p.chunks(2)),PieceRead.Available(p.chunks.head)))
+    }
+  }}
+  test("a contradictory losing address refuses the entire returned list or clause selection") { check { f =>
+    val p=publish(f,request("head","first","second","third"))
+    val good=p.cand(0,2,0.3,0.1)
+    val bad=good.copy(ref=good.ref.copy(chunkId=p.chunks.head.id.toString))
+    val facts=Facts(Vector.empty,Vector(p.cand(0,0,0.1,0.3),p.cand(0,1,0.2,0.2),good,bad))
+    for(surface<-List(Surface.Table,Surface.Cards)) {
+      val before=f.fetchedPieces
+      use(f,query("copper").copy(preferRelevance=surface==Surface.Cards),surface) { snap =>
+        refused("projection")(if(surface==Surface.Table) snap.fields.finishList(facts) else snap.fields.finishClauses(facts))
+      }
+      assertEquals(f.fetchedPieces,before)
+    }
+  }}
   test("binding and fetch reject substitutions in pin, source, namespace lifetime, view, slot and id; only an exact retired ref is retirement") { check { f =>
     val p=publish(f,request("head","é copper door","second")); val a=p.addr(0); val other=f.store.archive.ingest("b",request("foreign","other")).sessionId
     val q=query("mode:lexical copper")

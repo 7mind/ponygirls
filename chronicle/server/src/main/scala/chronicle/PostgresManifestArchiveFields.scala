@@ -91,14 +91,16 @@ private[chronicle] final class PostgresManifestArchiveFields(c: Connection,archi
       val id=entry.row.head.id
       val ownWords=words.getOrElse(id.toString,Vector.empty)
       val ownCandidates=candidates.getOrElse(id.toString,Vector.empty)
-      def word(w: Word): Bound = hydration.selected(w.corpus,id,w.version,w.publication,w.hit.ordinal,w.hit.chunkId)
-      def candidate(fact: Candidate): Bound = {
+      def word(w: Word): Address = hydration.address(w.corpus,id,w.version,w.publication,w.hit.ordinal,w.hit.chunkId)
+      def candidate(fact: Candidate): Address = {
         val r=fact.ref
-        hydration.selected(ValueCorpus.Publications,id,r.version,r.publication,r.ordinal,r.chunkId)
+        hydration.address(ValueCorpus.Publications,id,r.version,r.publication,r.ordinal,r.chunkId)
       }
       val selected=if(byClause) {
-        if(entry.headMatch) ownWords.filter(_.corpus==ValueCorpus.Heads).foreach(word)
-        val bound=ownCandidates.map(f => f -> candidate(f))
+        val headAddresses=if(entry.headMatch) ownWords.filter(_.corpus==ValueCorpus.Heads).map(word) else Vector.empty
+        val addresses=ownCandidates.map(f => f -> candidate(f))
+        val bindings=hydration.boundAll(headAddresses++addresses.map(_._2))
+        val bound=addresses.map((f,a)=>f->bindings(a))
         val pieces=bound.map { (f,b) =>
           val piece=uuid(f.ref.chunkId)
           ArchiveClausePiece(f.index,id,piece,b.tieOrdinal,ManifestArchiveRules.pieceScore(f.ref.score,id,piece),f.ref.matched)
@@ -109,8 +111,12 @@ private[chronicle] final class PostgresManifestArchiveFields(c: Connection,archi
       } else {
         val positive=ownWords.filter(w => positives(w.index) &&
           (if(w.corpus==ValueCorpus.Heads) entry.headMatch else entry.pieceMatch))
-        val wordPins=positive.map(w => w.index -> word(w)).toList
-        val semantic=ownCandidates.filter(f => entry.pieceMatch && positives(f.index)).map(f => (f.index,f.ref.distance.getOrElse(mismatch()),candidate(f))).toList
+        val wordAddresses=positive.map(w => w.index -> word(w))
+        val semanticAddresses=ownCandidates.filter(f => entry.pieceMatch && positives(f.index))
+          .map(f => (f.index,f.ref.distance.getOrElse(mismatch()),candidate(f)))
+        val bindings=hydration.boundAll(wordAddresses.map(_._2)++semanticAddresses.map(_._3))
+        val wordPins=wordAddresses.map((i,a)=>i->bindings(a)).toList
+        val semantic=semanticAddresses.map((i,d,a)=>(i,d,bindings(a))).toList
         ManifestArchiveRules.listPlaces(page.parsed,wordPins,semantic)
       }
       ManifestArchiveRules.checkPlaces(entry.row,selected)
