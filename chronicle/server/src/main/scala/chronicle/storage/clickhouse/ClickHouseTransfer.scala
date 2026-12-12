@@ -57,6 +57,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private def readyTables(c: PhysicalCatalog): Boolean = c.names.contains("control") && c.names.contains("incarnation")
 
   private def pristine(c: PhysicalCatalog): IO[RuntimeInventory] = physical {
+    native.requireUnfilteredControl()
     check(!c.unexpected && !c.names.contains(AuthorityTable.name) && target(native.identity()) == c.target, Refusal.TargetOccupied)
     if (c.names.contains("control")) check(!native.occupied("control"), Refusal.TargetOccupied)
     if (c.names.contains("incarnation")) check(!native.invalidRegistrations(), Refusal.TargetOccupied)
@@ -153,8 +154,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     }
     standing(Some(r.id)).flatMap {
       case TargetStanding.Disabled(_) => IO.raiseError(TransferFailure(Refusal.Disabled))
-      case found @ TargetStanding.Verified(saved) => IO { check(saved.reservation == r, Refusal.WrongReservation); found }
-      case found @ TargetStanding.Complete(saved) => IO { check(saved.verified.reservation == r, Refusal.WrongReservation); found }
+      case found @ TargetStanding.Verified(saved) => IO { check(saved.reservation == r, Refusal.WrongReservation); bindings(r); found }
+      case found @ TargetStanding.Complete(saved) => IO { check(saved.verified.reservation == r, Refusal.WrongReservation); bindings(r); found }
       case TargetStanding.Reserved(saved, _) => IO(check(saved == r, Refusal.WrongReservation)) *> approved
       case TargetStanding.Empty(_) => for {
         _ <- IO { bindings(r); check(issued.get().contains(admission), Refusal.WrongReservation); admission.inventory.requireEmpty() }
@@ -163,6 +164,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
         before <- pristine(c)
         _ <- IO(check(before.head == admission.inventory.head, Refusal.TargetChanged))
         _ <- boundary(engine.createTables(ordinaryTables), None)
+        _ <- physical(native.requireUnfilteredControl())
         _ <- write({ view =>
           check(negative(view, r.id).isEmpty, Refusal.Disabled)
           check(view.head == before.head.generation && view.get(State, Archive).isEmpty, Refusal.TargetOccupied)
@@ -178,6 +180,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private def matching(view: ReadView, r: Reservation): Unit = {
     check(negative(view, r.id).isEmpty, Refusal.Disabled)
     check(view.get(State, Archive).exists(row => reservation(row) == r), Refusal.WrongReservation)
+    bindings(r)
   }
   private def importing(view: ReadView, r: Reservation): Unit = {
     matching(view, r)
@@ -202,8 +205,12 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private def inspectReserved(r: Reservation, head: NativeHead): IO[Unit] = for {
     _ <- read { view => importing(view, r); check(at(r.target, view) == head, Refusal.TargetChanged) }
     c <- catalog
-    _ <- IO { check(c.target == r.target, Refusal.TargetChanged); check(!c.unexpected && readyTables(c), Refusal.TargetOccupied) }
+    _ <- IO {
+      check(c.target == r.target, Refusal.TargetChanged)
+      check(!c.unexpected && readyTables(c) && tables.forall(table => c.names.contains(table.name)), Refusal.TargetOccupied)
+    }
     _ <- physical {
+      native.requireUnfilteredControl()
       check(!native.invalidRegistrations() && !native.foreignControl(Set(State, Intent, Journal, Negative), head.generation), Refusal.TargetOccupied)
     }
     _ <- c.names.filter(byName.contains).traverse_ { name =>
@@ -306,7 +313,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
               case Some(old) => replay(old); ()
               case None =>
                 fresh(raw, r, expected)
-                val view = new TransferChanges(raw)
+                val view = new TransferChanges(raw, () => ())
                 claimKeys(view, kind, projected)
                 val names = stages.zipWithIndex.map { case ((opened, s, _), i) =>
                   val key = s"${slot(expected.sequence)}/${slot(Sequence(i.toLong))}"
@@ -371,18 +378,65 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     }
   }
 
+  private def namedStage(view: ReadView, at: Continue): Option[Row] =
+    if (at.skip == 0) view.range(single(Named, "", at.last)).headOption
+    else Some(at.last.flatMap(view.get(Named, _)).getOrElse(refuse(Refusal.JournalDivergence)))
+
+  private def slice(view: ReadView, row: Row, at: Continue, bounds: Bounds): (StageProof, Vector[Item], Continue) = {
+    val proof = unpack[StageProof](row.body)
+    check(row.columns.s1 == proof.at.id && supported(proof.kind), Refusal.InvalidBytes, Some(proof.kind))
+    val items = content(view, row.key, proof, at.skip, bounds)
+    val consumed = at.skip + items.size
+    (proof, items, at.copy(last = Some(row.key), skip = if (consumed == proof.frames.size) 0 else consumed))
+  }
+
+  /** A scan of actual staged values, not the digests submitted by Copy. Each slice uses its own bounded read
+    * at the same head. Interruption restarts the seal scan, not the durable validation or copy journal. */
+  private def sealStaged(r: Reservation, head: NativeHead, bounds: Bounds): IO[NativeHead] = IO.defer {
+    val sums = LogicalKind.values.map(new KindAccumulator(_))
+    def loop(at: Continue): IO[NativeHead] = read { view =>
+      importing(view, r)
+      check(view.head == head.generation, Refusal.TargetChanged)
+      namedStage(view, at).map { row =>
+        val (proof, items, next) = slice(view, row, at, bounds)
+        val put = sums(proof.kind.ordinal)
+        items.foreach(i => put.add(ClickHouseTransferAuthority.logical(i, proof.kind, deployment.directory, config.units, view.maxAnswerBytes)))
+        next
+      }
+    }.flatMap {
+      case Some(next) => IO.defer(loop(next))
+      case None => IO {
+        check(seal(r.frozen.header, sums.iterator.map(_.finish()).toVector).root == r.root, Refusal.ManifestMismatch)
+        head
+      }
+    }
+    loop(Continue(validating = true, None, 0))
+  }
+
+  private def sealBeforeLink(r: Reservation, expected: Progress, bounds: Bounds): IO[Option[NativeHead]] = expected.phase match {
+    case Phase.Link(position) =>
+      val atPosition = position.fold(Continue(validating = true, None, 0))(Continue.unpack)
+      if (!atPosition.validating) IO.pure(None)
+      else read { view =>
+        importing(view, r)
+        Option.when(progress(view) == expected && namedStage(view, atPosition).isEmpty)(at(r.target, view))
+      }.flatMap(_.traverse(head => sealStaged(r, head, bounds)))
+    case _ => IO.pure(None)
+  }
+
   def fill(r: Reservation, expected: Progress, bounds: Bounds): IO[JournalEntry] = for {
     id <- physicalTarget
     _ <- IO(pins(r, id))
     _ <- approve(r)
+    sealedHead <- sealBeforeLink(r, expected, bounds)
     _ <- write({ raw =>
       importing(raw, r); check(accepted(raw, r), Refusal.NotReady)
       receipt(raw, r, expected.sequence) match {
         case Some(old) => check(old.expected == expected && (expected.phase.isInstanceOf[Phase.Link] || expected.phase.isInstanceOf[Phase.Fill]), Refusal.JournalDivergence)
         case None =>
           fresh(raw, r, expected)
-          val view = new TransferChanges(raw)
-          val change = maintenance(view, expected, bounds)
+          val view = new TransferChanges(raw, () => ())
+          val change = maintenance(view, r, expected, bounds, sealedHead)
           val next = Progress.maintained(expected, change.after)
           val digest = TheJournal.maintenanceDigest(r, expected, change.after, change.digest)
           record(view, Receipt(expected, next, digest, Vector.empty, 0L, 0L), bounds.bytes, change.kind)
@@ -391,18 +445,13 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     done <- committed(r, expected.sequence).map(_.getOrElse(refuse(Refusal.JournalGap)))
   } yield done
 
-  private def maintenance(view: WriteView, expected: Progress, bounds: Bounds): Transition = expected.phase match {
+  private def maintenance(view: WriteView, r: Reservation, expected: Progress, bounds: Bounds, sealedHead: Option[NativeHead]): Transition = expected.phase match {
     case Phase.Link(position) =>
       val at = position.fold(Continue(validating = true, None, 0))(Continue.unpack)
-      val row = if (at.skip == 0) view.range(single(Named, "", at.last)).headOption
-        else at.last.flatMap(view.get(Named, _)).orElse(refuse(Refusal.JournalDivergence))
-      row match {
+      namedStage(view, at) match {
         case Some(row) =>
-          val proof = unpack[StageProof](row.body)
-          check(row.columns.s1 == proof.at.id && supported(proof.kind), Refusal.InvalidBytes, Some(proof.kind))
-          val items = content(view, row.key, proof, at.skip, bounds)
+          val (proof, items, next) = slice(view, row, at, bounds)
           val consumed = at.skip + items.size
-          val next = at.copy(last = Some(row.key), skip = if (consumed == proof.frames.size) 0 else consumed)
           if (at.validating) {
             checkLinkBudget(view, bounds, row.key, proof, items)
             val dependencies = items.flatMap(_.dependencies).distinct
@@ -415,8 +464,10 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
           val work = io.circe.Json.arr(io.circe.Json.fromString(row.key), io.circe.Json.fromInt(at.skip), io.circe.Json.fromInt(consumed),
             io.circe.Json.fromString(proof.content.digest.hex))
           Transition(Some(next.bytes), Digest.hash(Manifest.canonicalJson(work)), Some(proof.kind))
-        case None =>
-          Transition(Option.when(at.validating)(Continue(validating = false, None, 0).bytes), Digest.hash(utf8("authority-link-boundary")), None)
+        case None if at.validating =>
+          check(sealedHead.contains(this.at(r.target, view)), Refusal.TargetChanged)
+          Transition(Some(Continue(validating = false, None, 0).bytes), r.root, None)
+        case None => Transition(None, Digest.hash(utf8("authority-link-boundary")), None)
       }
     case Phase.Fill(None) =>
       check(ClickHouseTransferAuthority.epochs(view).nonEmpty, Refusal.MissingLink, Some(LogicalKind.Epochs))

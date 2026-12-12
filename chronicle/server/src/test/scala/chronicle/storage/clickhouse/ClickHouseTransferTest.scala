@@ -413,6 +413,134 @@ final class ClickHouseTransferTest extends munit.FunSuite {
     refused(Refusal.Disabled)(run(reopened.verifyAt(r, observed)))
   }}
 
+  test("a changed administrator declaration on reopen refuses before staging or progress") { ClickHouseFixture { fixture =>
+    val t = target(fixture)
+    val source = new FrozenMemory(t.id, authority)
+    run(t.importer.reserve(source.admit(t.importer)))
+    val changed = new ArchiveDeclaration {
+      def users: List[DeclaredUser] = deployment.users.map(u => if (u.id == "reserved") u.copy(admin = true) else u)
+      def profiles: IndexProfileCatalog = deployment.profiles
+      def tokens: List[ConfiguredToken] = deployment.tokens
+      def accountsEnabled: Boolean = deployment.accountsEnabled
+    }
+    val reopen = new ClickHouseTransfer(fixture.engine(), t.physical, Engines.config(fixture.db, Engines.Units), changed,
+      Placement.Store, digest, digest, digest)
+    val before = head(fixture)
+    refused(Refusal.Deployment)(run(reopen.commit(source.incoming(Progress.Initial))))
+    assertEquals(head(fixture), before)
+    assertEquals(run(t.importer.journal(source.reservation)), Progress.Initial)
+    assert(fixture.db.rows(s"SELECT ordinal FROM ${ClickHouseTransferRows.AuthorityTable.name} LIMIT 1").isEmpty)
+  }}
+
+  test("a layout discarded on interruption proves nothing even when the ordinary unit returns successfully") { ClickHouseFixture { fixture =>
+    val t = target(fixture)
+    run(t.engine.createTables(Nil))
+    val ordinary = fixture.storage(t.engine)
+    ordinary.writing { view =>
+      try view.attempt {
+        view.put(LayoutRow.row(ChronicleKinds.LayoutVersion))
+        throw new InterruptedException("discard this scope")
+      } catch { case _: InterruptedException => () }
+    }
+    assertEquals(head(fixture), 0L)
+    val other = target(fixture)
+    val source = new FrozenMemory(other.id, authority)
+    run(other.importer.reserve(source.admit(other.importer)))
+    refused(Refusal.NotReady)(ordinary.writing(_.put(Row("outside", "key", "", Columns.empty))))
+  }}
+
+  test("a pristine write view cannot stage even when another handle then reserves and the callback has no control writes") { ClickHouseFixture { fixture =>
+    val t = target(fixture)
+    run(t.engine.createTables(ChronicleTables.all(List(profile.preferred.embedding.dimensions))))
+    val source = new FrozenMemory(t.id, authority)
+    val admission = source.admit(t.importer)
+    val table = ChronicleTables.Values
+    refused(Refusal.NotReady) {
+      fixture.storage().writing { view =>
+        run(t.importer.reserve(admission))
+        view.staging.open(table, "ordinary", "unprepared").insert(Vector(ponygirls.clickhouse.StagedRow(0L,
+          List(ponygirls.clickhouse.StagedValue.Text("must never land")))))
+      }
+    }
+    assert(fixture.db.rows(s"SELECT ordinal FROM ${table.name} LIMIT 1").isEmpty)
+    assertEquals(run(t.importer.journal(source.reservation)), Progress.Initial)
+  }}
+
+  private def rejectsChangedCopy(kind: LogicalKind, alter: Page => Page): Unit = ClickHouseFixture { fixture =>
+    val t = target(fixture)
+    val source = new FrozenMemory(t.id, authority)
+    val r = source.reservation
+    run(t.importer.reserve(source.admit(t.importer)))
+    var at = Progress.Initial
+    while (at.phase.isInstanceOf[Phase.Copy]) {
+      val next = source.incoming(at)
+      val supplied = at.phase match {
+        case Phase.Copy(k, _) if k == kind => ImportUnit.prepare(r, at, alter(next.page), batches)
+        case _ => next
+      }
+      at = run(t.importer.commit(supplied)).next
+    }
+    val reopen = target(fixture).importer
+    refused(Refusal.ManifestMismatch)(fill(reopen, source, at))
+    assert(run(t.engine.read(Users.all)).isEmpty)
+    assert(run(t.engine.read(ClickHouseTransferAuthority.epochs)).isEmpty)
+  }
+
+  test("a correctly digested omission of the singleton fails the staged seal before promotion") {
+    rejectsChangedCopy(LogicalKind.Epochs, page => page.copy(records = Vector.empty))
+  }
+
+  test("a correctly digested replacement fails the staged seal before promotion") {
+    rejectsChangedCopy(LogicalKind.User, page => page.copy(records = page.records.map {
+      case u: Record.User if u.id == "reserved" => u.copy(enabled = true)
+      case row => row
+    }))
+  }
+
+  test("a missing registered stage table at the last inventory prevents Verified without a head move") { ClickHouseFixture { fixture =>
+    val t = target(fixture)
+    val source = new FrozenMemory(t.id, authority)
+    run(t.importer.reserve(source.admit(t.importer)))
+    val proof = ready(t.importer, source)
+    val before = head(fixture)
+    fixture.db.command(s"DROP TABLE ${ClickHouseTransferRows.AuthorityTable.name} SYNC")
+    refused(Refusal.TargetOccupied)(run(t.importer.verifyAt(source.reservation, proof)))
+    assertEquals(head(fixture), before)
+    assertEquals(run(t.importer.standing(Some(source.freeze))), TargetStanding.Reserved(source.reservation, run(t.importer.journal(source.reservation))))
+  }}
+
+  test("a competing native commit invalidates a live Ready page and its scanned verification CAS") { ClickHouseFixture { fixture =>
+    val t = target(fixture)
+    val source = new FrozenMemory(t.id, authority)
+    val r = source.reservation
+    run(t.importer.reserve(source.admit(t.importer)))
+    val observed = ready(t.importer, source)
+    refused(Refusal.TargetChanged)(run(t.importer.exporting(batches) { view =>
+      view.page(LogicalKind.User, None) *> t.engine.write(_.put(Row("other", "event", "", Columns.empty))) *>
+        view.page(LogicalKind.User, None)
+    }))
+    refused(Refusal.TargetChanged)(run(t.importer.verifyAt(r, observed)))
+    assertEquals(run(t.importer.standing(Some(r.id))), TargetStanding.Reserved(r, run(t.importer.journal(r))))
+  }}
+
+  test("visibility of an initially empty control table cannot be attested by a role that hides the reservation marker") { ClickHouseFixture { fixture =>
+    val t = target(fixture)
+    run(t.engine.createTables(Nil))
+    val source = new FrozenMemory(t.id, authority)
+    val policy = "hide_" + UUID.randomUUID().toString.replace("-", "")
+    val db = fixture.db
+    // The importer and ordinary storage use the same owned-server principal.
+    db.command(s"CREATE ROW POLICY $policy ON ${db.name}.control FOR SELECT USING kind != 'ch.transfer.state' TO CURRENT_USER")
+    try {
+      assertEquals(run(t.importer.standing(Some(source.freeze))), TargetStanding.Occupied)
+      refused(Refusal.TargetOccupied) { run(t.importer.reserve(source.admit(t.importer))) }
+      assertEquals(head(fixture), 0L)
+      fixture.storage().start(deployment, _ => ())
+      assertEquals(run(t.importer.standing()), TargetStanding.Occupied)
+    } finally db.command(s"DROP ROW POLICY $policy ON ${db.name}.control")
+    assert(db.rows("SELECT key FROM control WHERE kind = 'ch.transfer.state'").isEmpty)
+  }}
+
   test("the copy receipt equals the native engine's exact control row and byte boundaries") {
     val (charged, rows, attempt) = ClickHouseFixture { fixture =>
       val t = target(fixture)

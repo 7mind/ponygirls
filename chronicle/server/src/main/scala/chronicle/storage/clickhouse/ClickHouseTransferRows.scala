@@ -108,14 +108,20 @@ private[clickhouse] object ClickHouseTransferRows {
 
 /** Final changes, not calls to put/delete. Delegate even a repeated write to the real unit, and track a discarded
   * scope as the runtime does. The receipt's own two costs go in fixed-width native columns. */
-private[clickhouse] final class TransferChanges(view: WriteView) extends WriteView {
-  export view.{head, stamp, maxAnswerBytes, unitLimits, range, get, getAll, select, staged, staging, record, relyOnLease}
+private[clickhouse] final class TransferChanges(view: WriteView, stageAdmission: () => Unit) extends WriteView {
+  export view.{head, stamp, maxAnswerBytes, unitLimits, range, get, getAll, select, staged, record, relyOnLease}
+  def staging: ponygirls.clickhouse.Staging = { stageAdmission(); view.staging }
   private var changes = Map.empty[(String, String), Option[Row]]
   def put(row: Row): Unit = { view.put(row); changes = changes.updated((row.kind, row.key), Some(row)) }
   def delete(kind: String, key: String): Unit = { view.delete(kind, key); changes = changes.updated((kind, key), None) }
   def attempt[A](work: => A): A = {
     val before = changes
-    try view.attempt(work) catch { case NonFatal(error) => changes = before; throw error }
+    var kept = false
+    try {
+      val result = view.attempt(work)
+      kept = true
+      result
+    } finally if (!kept) changes = before
   }
   def servingLayout(previous: Option[Row]): Boolean = changes.getOrElse(ChronicleKinds.Layout.name -> ChronicleKinds.LayoutKey, previous)
     .exists(row => LayoutRow.version(row).contains(ChronicleKinds.LayoutVersion))

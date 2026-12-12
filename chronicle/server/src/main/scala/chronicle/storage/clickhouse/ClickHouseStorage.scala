@@ -337,7 +337,10 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       else {
         val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
         val imported = admitted(found(0))
-        val checked = new TransferChanges(view)
+        val checked = new TransferChanges(view, () => {
+          ClickHouseTransferRows.check(found(1).nonEmpty, chronicle.storage.transfer.Refusal.NotReady)
+          preparedLayout(found(1))
+        })
         val result = work(checked)
         result -> Option.when(checked.changed && checked.servingLayout(found(1)))(imported)
       }

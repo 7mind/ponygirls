@@ -530,7 +530,9 @@ visibility to prove absence, not merely an empty result from a privilege-filtere
 checked in unfiltered active-part metadata, not inferred from a table's visible rows or an empty read plan. The
 importer refuses non-Atomic databases and configurations that cannot expose the full catalog, mutation list, active
 parts, incarnation registrations or occupied stages (including an applicable filtering row policy). The catalog
-check refuses above 1,024 tables rather than inspecting a prefix.
+check refuses above 1,024 tables rather than inspecting a prefix. Before reserving it also proves visibility of the
+row-policy catalog (`SHOW ROW POLICIES` and unfiltered `SELECT` on `system.row_policies`) and refuses a policy
+on `control`, even if the table has no rows yet. Import and ordinary start use the same database principal.
 
 The reservation competes with the first ordinary write in the runtime's control log. A racing start may leave only
 its allowed DDL and writer registration; it cannot publish a serving layout after reservation. Acknowledged layout
@@ -546,7 +548,9 @@ collection are refused while reserved, importing, verified or disabled with part
 Each stage INSERT has its own preceding intent block identifying its exact table, namespace, source and stage ID.
 If the reply is lost, a new attempt gets a new ID; neither progress nor its journal receipt is written without an
 acknowledged, collector-named stage. Only this reservation's intents can explain orphan stages at the later inventories.
-Validation reads the staged data before promotion; the journal measures the final control versions (header included)
+Validation reads the staged data before promotion and checks its complete logical seal at a fixed head before
+installation. A reopened importer rechecks its deployment, adoption, policy, key and placement bindings.
+The journal measures the final control versions (header included)
 and counts acknowledged staged rows and staged value characters. Each staged statement is limited to 20,000 rows
 and 4 Mi characters of values. The native three-user fixture charged 10 versions and 6,938 bytes for its copy block;
 the engine accepted that exact budget and refused one less row or byte. Its intent was a separate two-version,

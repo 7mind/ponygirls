@@ -92,6 +92,28 @@ private[clickhouse] object ClickHouseTransferAuthority {
     Item(rows, Manifest.links(record).map(reference))
   }
 
+  /** Read the staged product values through their native codecs and require the exact projection, including the
+    * role supplied by the bound declaration and the derived keys not carried by the logical record. */
+  def logical(staged: Item, kind: Logical, directory: DeclaredDirectory, limits: UnitLimits, answerBytes: Long): Record = {
+    val view = new Scratch(limits, answerBytes, staged.rows)
+    val record = if (kind.accountKind.nonEmpty) Record.Account(accountOf(staged.rows, kind, limits, answerBytes))
+    else if (kind == Logical.Epochs) epochs(view).headOption.getOrElse(throw TransferFailure(Refusal.MissingLink, Some(kind)))
+    else {
+      val primary = kind match {
+        case Logical.User => User
+        case Logical.Group => Group
+        case Logical.Member => Member
+        case Logical.Invite => Invite
+        case Logical.Mutation => Mutation
+        case _ => throw TransferFailure(Refusal.InvalidRecord, Some(kind))
+      }
+      val row = staged.rows.find(_.kind == primary.name).getOrElse(throw TransferFailure(Refusal.MissingLink, Some(kind)))
+      read(view, kind, row)
+    }
+    check(item(record, directory, limits, answerBytes) == staged, Refusal.InvalidBytes, Some(kind))
+    record
+  }
+
   def accountImport(view: WriteView, records: Vector[AccountRecord], kind: Logical): Unit =
     try ClickHouseAccounts.imported(view, records) catch {
       case e: AccountImportRefused => throw TransferFailure(if (e.refusal == AccountImportRefusal.Duplicate) Refusal.Duplicate else Refusal.InvalidRecord, Some(kind))
