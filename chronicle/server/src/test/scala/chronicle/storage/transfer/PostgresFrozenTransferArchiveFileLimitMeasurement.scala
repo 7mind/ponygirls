@@ -80,7 +80,7 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
 
   private def backendPid(c: java.sql.Connection): Int = c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID
 
-  /** A new immutable revision and its message rows only: this measures reads, not ingest/search projections.
+  /** An immutable synthetic revision and the projections the diagnostic's reads need.
     * Entropy is concentrated in the file to get comparable TOAST size with deterministic message text. */
   private def plantLarge(db: Database, archive: PostgresArchive, initial: chronicle.api.IngestRequest,
     bytes: Array[Byte], hash: Digest): RevisionId = {
@@ -104,6 +104,16 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
         CROSS JOIN LATERAL jsonb_array_elements(r.snapshot->'messages') WITH ORDINALITY AS m(value,n)
         WHERE r.session_id=? AND r.revision=?""", id.session, id.revision)
       require(planted == LargeMessages)
+      // Same revision-info row as ArchiveProjection.persist -> info for a legacy revision. The
+      // synthetic messages have no timestamps, so the latest instant comes from the envelope.
+      val time = ArchiveProjection.latest(initial.metadata, Iterator.empty)
+      Sql.exec(c, """INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,
+        last_timestamp,last_timestamp_order,message_count,lexical_version)
+        VALUES(?,?,?::jsonb,?::jsonb,?,?,nullif(?,''),nullif(?,'')::numeric,?,?)""", id.session, id.revision,
+        chronicle.Wire.encode(chronicle.api.Metadata.codecJson,initial.metadata).noSpaces,
+        chronicle.Wire.encode(chronicle.api.SourceIdentity.codecJson,initial.source).noSpaces,
+        initial.completion.toString, initial.redacted, time.fold("")(_.toString), time.fold("")(ArchiveProjection.timestampOrder),
+        LargeMessages, ArchiveProjection.lexicalVersion)
     } }
     id
   }
