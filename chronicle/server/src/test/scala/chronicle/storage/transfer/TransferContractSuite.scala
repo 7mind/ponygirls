@@ -72,6 +72,16 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
         s.records.collect { case r: Record.IndexPiece => (r.installation, r.slot, r.rank, r.vector) }.toSet))
       bytes <- reopened.exporting(one)(_.fileWindow(file, BlockBytes - 1L, 3))
       _ <- IO(assertEquals(bytes, utf8("€")))
+      prefixes <- reopened.exporting(one)(records(_, Kind.Revision))
+      _ <- IO {
+        val first = prefixes.collectFirst { case r: Record.Revision if r.id == RevisionId(session, 1) => r.prefix.get }.get
+        val resumed = chronicle.ResumableSha256.resume(first.rawState.toArray).update(tail.toArray)
+        assertEquals(Digest(resumed.digest.toVector), ref(fileBytes).sha256)
+        assertEquals(resumed.length, fileBytes.size.toLong)
+        val extended = chronicle.MessageChain.extend(first.messageChain.bytes.toArray, Vector(secondMessage))
+        val end = prefixes.collectFirst { case r: Record.Revision if r.id == RevisionId(session, 2) => r.prefix.get }.get
+        assertEquals(Digest(extended.toVector), end.messageChain)
+      }
       holes <- p.emptyNonfinalPages
       _ <- IO(assert(holes > 0))
     } yield ()
@@ -131,12 +141,30 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
   rejectsSeed("chunk ordinal ties are rejected despite distinct stable IDs", seed().copy(records = seed().records :+
     seed().records.collectFirst { case p: Record.Piece => p.copy(id = p.id.copy(id = id(217))) }.get), Refusal.InvalidDensity)
   rejectsSeed("a sparse publication cannot seal", seed().copy(records = seed().records.filter {
-    case p: Record.Piece => p.id.ordinal != 1
-    case p: Record.PieceLink => p.position != 1
+    case p: Record.Piece => p.id.origin != gen || p.id.ordinal != 1
+    case p: Record.PieceLink => p.origin != gen || p.position != 1
     case _: Record.IndexPiece | _: Record.IndexInstallation | _: Record.IndexExpectation => false
     case _ => true
   }), Refusal.InvalidDensity)
   rejectsSeed("broken passage link cannot seal", seed().replace { case r: Record.PieceLink => r.copy(passageOrdinal = 25) }, Refusal.MissingLink)
+  rejectsSeed("a revision cannot borrow a different session's valid file and prefix proof", seed().replace {
+    case r: Record.RevisionFile if r.revision == RevisionId(session, 1) => r.copy(origin = FileId(legacy, 0), prefix = ref(Vector.empty))
+  }, Refusal.MissingLink)
+  private def flat(ordinal: Int, linked: Boolean): Seed = {
+    val source = seed()
+    val generation = id(603)
+    val a = id(604); val b = id(605); val passage = id(606)
+    val rows = Vector(
+      Record.Generation(GenerationId(legacySession, generation), 1, profile, Some("ContextAwareProblems"), 1, false, None, None),
+      Record.Passage(generation, 0, passage, value("summary"), nil, 1),
+      Record.Piece(PieceId(generation, 0, a), chunk(PieceId(generation, 0, a), legacySession), vector, None),
+      Record.Piece(PieceId(generation, ordinal, b), chunk(PieceId(generation, ordinal, b), legacySession), vector, None),
+      Record.PieceLink(generation, a, 0, 0)
+    ) ++ Option.when(linked)(Record.PieceLink(generation, b, ordinal, 0))
+    source.copy(records = source.records ++ rows)
+  }
+  rejectsSeed("flat generation ordinals are checked for gaps", flat(2, linked = true), Refusal.InvalidDensity)
+  rejectsSeed("a flat generation must link each piece to its passage", flat(1, linked = false), Refusal.MissingLink)
   rejectsSeed("piece bytes of a referenced value cannot silently disappear", seed(large = true).copy(records = seed(large = true).records.filter {
     case b: Record.ValueBlock => b.offset == 0
     case _ => true
@@ -201,7 +229,15 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       reopened <- p.reopenTarget
       stored <- reopened.committed(r, beforeLink.sequence).map(_.get)
       replay <- reopened.fill(r, beforeLink, one)
-      _ <- IO(assertEquals(replay, stored))
+      _ <- IO {
+        assertEquals(replay, stored)
+        assert(stored.next.phase match { case Phase.Link(Some(_)) => true; case _ => false }, "more than one link unit must remain")
+        val workBytes = stored.evidence match {
+          case CommitEvidence.Mongo(_, cost) => cost.bsonBytes
+          case CommitEvidence.ClickHouse(_, cost, _) => cost.chargedBytes
+        }
+        assert(workBytes > 0)
+      }
       _ <- copyAndFill(p, r, one)
       _ <- readback(reopened, ready)
     } yield ()
@@ -263,6 +299,26 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
     } yield ()
   }
 
+  exercise("cancellation can disable a verified target before retirement, including after reopen") { (p, s) =>
+    for {
+      ready <- imported(p, s)
+      r = ready.reservation
+      read <- readback(p.target, ready)
+      verified <- p.target.verifyAt(r, read)
+      cancelling <- p.source.beginCancel(r.id)
+      reopened <- p.reopenTarget
+      disabled <- reopened.disable(cancelling)
+      restarted <- p.reopenTarget
+      retry <- restarted.disable(cancelling)
+      state <- restarted.standing(Some(r.id))
+      _ <- IO { assertEquals(retry, disabled); assertEquals(state, TargetStanding.Disabled(disabled)) }
+      _ <- check(restarted.verifyAt(r, read), Refusal.Disabled)
+      _ <- check(p.source.retire(r, verified), Refusal.WrongRetirement)
+      thawed <- p.source.thaw(cancelling, disabled, None)
+      _ <- IO(assertEquals(thawed, SourceStanding.Active(ready.manifest.header.archive)))
+    } yield ()
+  }
+
   exercise("native head changes invalidate a live read view and an already-scanned CAS witness") { (p, s) =>
     for {
       ready <- imported(p, s)
@@ -273,6 +329,97 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       _ <- check(p.target.verifyAt(ready.reservation, at), Refusal.TargetChanged)
       rescanned <- readback(p.target, ready)
       _ <- p.target.verifyAt(ready.reservation, rescanned)
+    } yield ()
+  }
+
+  exercise("readback cannot relabel a good manifest from H1 as a successful observation at H2") { (p, s) =>
+    for {
+      ready <- imported(p, s)
+      old <- p.target.exporting(many)(ExportView.scan(_, many))
+      at <- readback(p.target, ready)
+      _ <- p.mutate(Mutation.SubstituteHeadPosting)
+      _ <- p.target.exporting(many)(newView => check(ReadbackWitness.scan(old, newView, many), Refusal.ManifestMismatch))
+      _ <- check(p.target.verifyAt(ready.reservation, at), Refusal.TargetChanged)
+    } yield ()
+  }
+
+  exercise("ingested unpublished heads have string IDs, independently verified metadata chunks and postings") { (p, s) =>
+    for {
+      ready <- imported(p, s)
+      _ <- readback(p.target, ready)
+      _ <- p.target.exporting(one) { v => for {
+        sources <- records(v, Kind.Source)
+        installations <- records(v, Kind.IndexInstallation)
+        pieces <- records(v, Kind.IndexPiece)
+        _ <- IO {
+          val source = sources.collectFirst { case r: Record.Source if r.session == legacySession => r }.get
+          assertEquals(source.published, None)
+          val head = installations.collectFirst { case r: Record.IndexInstallation if r.id.session == legacySession => r }.get
+          assertEquals(head.id.subject, IndexSubject.Head(source.revision))
+          assertEquals(head.vectorForm, None)
+          val part = pieces.collect { case r: Record.IndexPiece if r.installation == head.id => r }
+          assert(part.nonEmpty)
+          assertEquals(part.head.id, "0")
+          assert(part.forall(_.piece.isEmpty))
+        }
+      } yield () }
+      _ <- p.mutate(Mutation.SubstituteHeadPosting)
+      _ <- check(readback(p.target, ready), Refusal.ManifestMismatch)
+    } yield ()
+  }
+
+  exercise("identical widened bits do not make held Float16 and Float32 proofs interchangeable") { (p, s) =>
+    val relabeled = s.replace { case i: Record.IndexInstallation if i.id == held => i.copy(vectorForm = Some(HeldVectorForm.Float32)) }
+    for {
+      installed <- imported(p, s)
+      _ <- readback(p.target, installed)
+      _ <- pair(relabeled, Options(backend = backend)).use { other => for {
+        alternative <- imported(other, relabeled)
+        _ <- readback(other.target, alternative)
+        _ <- IO {
+          assertNotEquals(alternative.manifest.root, installed.manifest.root)
+          assertEquals(alternative.manifest.kinds.find(_.kind == Kind.IndexPiece), installed.manifest.kinds.find(_.kind == Kind.IndexPiece))
+        }
+      } yield () }
+    } yield ()
+  }
+
+  exercise("legacy NULL rank without a shared installation is compared independently of chunk order") { (p, s) =>
+    for {
+      ready <- imported(p, s)
+      _ <- readback(p.target, ready)
+      _ <- p.target.exporting(one) { v => for {
+        installations <- records(v, Kind.IndexInstallation)
+        pieces <- records(v, Kind.Piece)
+        _ <- IO {
+          assert(!installations.exists { case i: Record.IndexInstallation => i.id.subject == IndexSubject.Publication(omitted); case _ => false })
+          val row = pieces.collectFirst { case r: Record.Piece if r.id == omittedPiece => r }.get
+          assertEquals(row.legacySearch.get.rank, None)
+          val summaryAndTag = PostingEvidence.fromWords(owner, unindexed, IndexSubject.Publication(omitted), omittedPiece.id.toString, expectedWords)
+          val bodyOnly = PostingEvidence.fromWords(owner, unindexed, IndexSubject.Publication(omitted), omittedPiece.id.toString,
+            expectedWords.filterNot(w => w.word == summaryText || w.word == tagText))
+          assertEquals(row.legacySearch.get.postings, summaryAndTag)
+          assertNotEquals(row.legacySearch.get.postings.digest, bodyOnly.digest)
+        }
+      } yield () }
+      _ <- p.mutate(Mutation.ChangeLegacyRank)
+      _ <- check(readback(p.target, ready), Refusal.ManifestMismatch)
+    } yield ()
+  }
+
+  exercise("current noninstalled candidate retains detach-without-pin versus no detach") { (p, s) =>
+    val noDetach = s.replace { case r: Record.IndexOmission => r.copy(receipt = OmissionReceipt(None, IndexLife(2, true)))
+      case r: Record.IndexExpectation if r.session == unindexed && r.namespace == held.namespace => r.copy(live = true) }
+    for {
+      ready <- imported(p, s)
+      _ <- readback(p.target, ready)
+      actual <- p.target.exporting(one)(records(_, Kind.IndexOmission))
+      _ <- IO(assertEquals(actual, s.records.filter(_.kind == Kind.IndexOmission)))
+      _ <- pair(noDetach, Options(backend = backend)).use { other => for {
+        alternative <- imported(other, noDetach)
+        _ <- readback(other.target, alternative)
+        _ <- IO(assertNotEquals(ready.manifest.kinds.find(_.kind == Kind.IndexOmission), alternative.manifest.kinds.find(_.kind == Kind.IndexOmission)))
+      } yield () }
     } yield ()
   }
 
@@ -321,7 +468,7 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
 
   /** Only the capability double can switch precision at will. Native legs exercise the queue layout they ship with. */
   protected final def precisionCases(): Unit = {
-    val second = jobRow(job.copy(job = id(501), run = id(502))).copy(revision = legacyRevision,
+    val second = jobRow(job.copy(job = id(501), run = id(502))).copy(revision = omittedRevision,
       waitingSince = Some(waitTime.plusNanos(100000)), holdUntil = Some(holdTime.plusNanos(100000)))
     def collisions: Seed = seed().copy(records = seed().records :+ second)
     refusesForeign(Backend.ClickHouse)
@@ -368,6 +515,25 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       _ <- check(readback(p.target, prepared), Refusal.InvalidBytes)
     } yield () }
   }
+  private val differentIdentity: Digest = Digest.hash(utf8("another target configuration"))
+  Vector[(String, Options, Refusal)](
+    ("account key", Options(backend = backend, targetAccountKey = Some(differentIdentity)), Refusal.AccountKey),
+    ("deployment", Options(backend = backend, targetDeployment = Some(differentIdentity)), Refusal.Deployment),
+    ("adoption", Options(backend = backend, targetAdoption = Some(differentIdentity)), Refusal.Deployment),
+    ("policy", Options(backend = backend, targetPolicy = Some(differentIdentity)), Refusal.Deployment)
+  ).foreach { (label, options, refusal) =>
+    exercise(s"target $label mismatch refuses preflight without writes", seed(), options) { (p, s) =>
+      for {
+        ready <- prepare(p, s)
+        pristine <- p.target.standing(Some(ready.request.id))
+        _ <- check(admission(p, ready), refusal)
+        reopened <- p.reopenTarget
+        after <- reopened.standing(Some(ready.request.id))
+        _ <- IO { assert(pristine.isInstanceOf[TargetStanding.Empty]); assertEquals(after, pristine) }
+      } yield ()
+    }
+  }
+
   exercise("filesystem cancel needs reclaim after durable disable", seed(Placement.Files(fileRoot))) { (p, s) =>
     p.roots.exclusively(request(p, s)) { root => for {
       prepared <- prepare(p, s)
@@ -379,4 +545,23 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       _ <- IO(assertEquals(thaw, SourceStanding.Active(s.header.archive)))
     } yield () }
   }
+
+  exercise("two filesystem cancellations on the same bound root get separate reclaim receipts", seed(Placement.Files(fileRoot))) { (p, s) =>
+    def cancel(request: FreezeRequest): IO[RootReclaim] = p.roots.exclusively(request) { root => for {
+      _ <- p.source.freeze(request)
+      c <- p.source.beginCancel(request.id)
+      d <- p.target.disable(c)
+      proof <- root.reclaim(c, d)
+      retry <- root.reclaim(c, d)
+      thawed <- p.source.thaw(c, d, Some(proof))
+      _ <- IO { assertEquals(proof, retry); assertEquals(thawed, SourceStanding.Active(s.header.archive)) }
+    } yield proof }
+    val first = request(p, s)
+    for {
+      a <- cancel(first)
+      b <- cancel(first.copy(id = FreezeId(id(182))))
+      _ <- IO { assertEquals(a.root, b.root); assertNotEquals(a.cancelling, b.cancelling); assertNotEquals(a.transition, b.transition) }
+    } yield ()
+  }
+
 }
