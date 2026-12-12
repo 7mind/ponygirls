@@ -11,12 +11,12 @@ import scala.concurrent.duration.*
 
 final class MongoSpaceRetargetTest extends munit.FunSuite {
   private def declaration(config: Config): ArchiveDeclaration = ArchiveDeclaration.of(config, IndexProfileCatalog.current(config))
-  private def withToken(declared: ArchiveDeclaration, label: String): ArchiveDeclaration = new ArchiveDeclaration {
+  private def token(label: String): ConfiguredToken = ConfiguredToken(UUID.randomUUID(), "a", label, List(Scope.Read), false, Wire.hash(label))
+  private def withToken(declared: ArchiveDeclaration, token: ConfiguredToken): ArchiveDeclaration = new ArchiveDeclaration {
     def users: List[DeclaredUser] = declared.users
     def profiles: IndexProfileCatalog = declared.profiles
     def accountsEnabled: Boolean = declared.accountsEnabled
     def tokens: List[ConfiguredToken] = List(token)
-    private val token = ConfiguredToken(UUID.randomUUID(), "a", label, List(Scope.Read), false, Wire.hash(label))
   }
   private def started(fixture: MongoFixture, config: Config): MongoStorage = {
     val storage = fixture.storage(config)
@@ -247,18 +247,20 @@ final class MongoSpaceRetargetTest extends munit.FunSuite {
     publish(back, 3)
   }}
 
-  test("the two-owner install and a managed token fit together at the boundary, not one document or entry over it") { MongoFixture { fixture =>
+  private def boundary(rotate: Boolean): Unit = MongoFixture { fixture =>
     val first = Fixtures.config()
+    val managed = token("boundary-install")
     val old = started(fixture, first)
+    if (rotate) old.start(withToken(declaration(first), managed.copy(hash = Wire.hash("previous secret"))), _ => ())
     val heads = List("a", "b").map(owner => old.ingest(owner, Fixtures.snapshot()))
     val a = claim(old, "a")
     EmbeddingSpaceCases.chain(new MongoContractStore(first, fixture), a)
     val unregistered = OwnerTarget("unknown-to-the-registry", 7L)
     old.writing(Targets.put(_, "c", unregistered))
     val next = EmbeddingSpaceCases.space(first, "space-2")
-    val supplied = withToken(declaration(next), "boundary-install")
-    // Two heads at (3,13), two targets, two registry rows, a record, a window and its chunk, and an indexed token (1,3).
-    val fit = UnitBounds(14, 36)
+    val supplied = withToken(declaration(next), managed)
+    // Two heads at (3,13), two targets, two registry rows, a record, a window and its chunk, and an indexed token.
+    val fit = UnitBounds(14, if (rotate) 37 else 36)
     val before = state(fixture, old)
     List(fit.copy(documents = fit.documents - 1), fit.copy(indexEntries = fit.indexEntries - 1)).foreach { bounds =>
       val storage = process(fixture, next, bounds, UnitSeam.none)
@@ -280,10 +282,21 @@ final class MongoSpaceRetargetTest extends munit.FunSuite {
     assertEquals(storage.reading(SpaceChanges.all).last.chainsDropped, 1)
     assertEquals(fixture.db.rows(Windows.collection.name), Vector.empty)
     assertEquals(fixture.db.rows(Values.collection.name), Vector.empty)
+    assertEquals(fixture.db.rows("ponygirls_account_tokens").map(row => row.getString("_id").getValue -> row.getString("digest").getValue),
+      Vector(managed.id.toString -> managed.hash))
     val profile = fixture.db.rows("system.profile")
     def recorded(field: String): Long = profile.iterator.flatMap(row => Option(row.get(field)).map(_.asNumber.longValue)).sum
-    println(s"chronicle-mongodb retarget with account token: $changed changed rows including the fence, ${fit.indexEntries} admitted index entries, $elapsed ms with profiling, ${recorded("keysInserted")} keys inserted and ${recorded("keysDeleted")} deleted, ${statements.count(_.operation == "findAndModify")} writer fence")
-  }}
+    println(s"chronicle-mongodb retarget with account token (rotation=$rotate): $changed changed rows including the fence, ${fit.indexEntries} admitted index entries, $elapsed ms with profiling, ${recorded("keysInserted")} keys inserted and ${recorded("keysDeleted")} deleted")
+    assertEquals(statements.count(statement => statement.collection == "ponygirls_store" && statement.operation == "findAndModify"), 1)
+  }
+
+  test("the two-owner install and a managed token fit together at the boundary, not one document or entry over it") {
+    boundary(rotate = false)
+  }
+
+  test("rotating a managed token under the same ID spends one more index entry in the retarget unit") {
+    boundary(rotate = true)
+  }
 
   test("a retarget plan crosses read pages without splitting the install or omitting any head") { MongoFixture { fixture =>
     val first = Fixtures.config()
@@ -321,7 +334,7 @@ final class MongoSpaceRetargetTest extends munit.FunSuite {
     assertEquals(jobs.count(job => job.state == JobState.Queued && job.profile == next.profile), count)
     assertEquals(jobs.count(job => job.state == JobState.Failed && job.profile == first.profile), count)
     assertEquals(fixture.db.rows(ContinuedRuns.collection.name).size, count)
-    println(s"chronicle-mongodb retarget with $count queued heads: $changed changed rows including the fence, ${count * 13 + 4} admitted index entries, $elapsed ms through commit")
+    println(s"chronicle-mongodb retarget with $count queued heads: $changed changed rows including the fence, ${count * 13 + 4} calculated index entries, $elapsed ms through commit")
   }}
 
   test("the install can expire after its writes without publishing any of them") { MongoFixture { fixture =>
@@ -353,7 +366,7 @@ final class MongoSpaceRetargetTest extends munit.FunSuite {
     old.ingest("a", Fixtures.snapshot())
     val second = EmbeddingSpaceCases.space(first, "space-2")
     val third = EmbeddingSpaceCases.space(first, "space-3")
-    val supplied = withToken(declaration(third), "switch-install")
+    val supplied = withToken(declaration(third), token("switch-install"))
     var compete = false
     var refuse = false
     var lose = false

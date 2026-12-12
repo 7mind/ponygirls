@@ -56,7 +56,7 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
       ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
     val writes = new AccountWrites(unit, limits.unit)
 
-    var projection = Option.empty[(Map[String, OwnerTarget], () => Unit)]
+    var projection = Option.empty[(Map[String, OwnerTarget], JobWrites)]
     def project(): Unit = {
       // The shared installation has ruled out imperative name collisions before judging retained projection logins.
       val known = Users.all(unit).map(user => user.id -> user).toMap
@@ -79,8 +79,8 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
       val targets = Targets.all(unit)
       val preferred = OwnerTarget(profiles.preferred.profile, 0L)
       val untargeted = users.map(_.id).filterNot(targets.contains)
-      val written = (if (laidOut) Vector.empty else LifecyclePorts.laying) ++ registered.map(_._1) ++ differing.map(_ => Users.collection) ++
-        (if (changes > 0) Vector(Epochs.collection) else Vector.empty) ++ untargeted.map(_ => Targets.collection)
+      val written = (if (laidOut) Vector.empty else LifecyclePorts.laying) ++ differing.map(_ => Users.collection) ++
+        (if (changes > 0) Vector(Epochs.collection) else Vector.empty)
       val changingLogins = differing.count(user => known.get(user.id).exists(_.login != user.login))
       writes.admit(written.size, written.map(_.entries.toLong).sum + changingLogins)
       // Account installation may end sessions after this hook. The Chronicle layout, projection and security counter
@@ -91,19 +91,26 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
       }
       differing.foreach(user => Users.put(unit, known.get(user.id), user))
       Epochs.secure(unit, changes)
-      projection = Some((targets ++ untargeted.map(_ -> preferred)) -> (() => {
-        registered.foreach((collection, document) => collection.in(unit).insert(document))
-        untargeted.foreach(owner => Targets.put(unit, owner, preferred))
-      }))
+      val deferred = registered.map(_._1) ++ untargeted.map(_ => Targets.collection)
+      val planned = JobWrites(deferred.size, deferred.iterator.map(_.entries.toLong).sum, write => {
+        registered.foreach((collection, document) => collection.in(write).insert(document))
+        untargeted.foreach(owner => Targets.put(write, owner, preferred))
+      })
+      projection = Some((targets ++ untargeted.map(_ -> preferred)) -> planned)
     }
     try {
       MongoAccounts.initializeLayout(unit)
-      MongoAccounts.writing(unit, Clock.systemUTC(), identity, ChronicleAccounts.rules, writes.effects(() => project()))(
+      def accounts(): Unit = MongoAccounts.writing(unit, Clock.systemUTC(), identity, ChronicleAccounts.rules, writes.effects(() => project()))(
         _.install(accountsEnabled, directory, directory.users, Some(managed)))
+      // A token's declared entries cover its new keys. The journal charges the actual union, including the
+      // removed digest on a rotation. Admit deferred writes outside that scope so their credit cannot mask it.
+      if (managed.nonEmpty) unit.attempt(accounts())(PartialFunction.empty)
+      else accounts()
     } catch { case failure: AccountFailure => throw DomainError(failure.code, PostgresLifecycle.installationRefused) }
     val (targets, writeProjection) = projection.getOrElse(throw DomainError("internal", "account installation did not project the directory"))
+    writes.admit(writeProjection.documents, writeProjection.indexEntries)
     val changed = EmbeddingSpaceRetarget.plan(unit, writes, profiles, targets, limits.jobs.checkpoints.superseded)
-    writeProjection()
+    writeProjection.write(unit)
     changed.foreach((_, write) => write(unit))
     unit.now -> changed.map(_._1).orElse(SpaceChanges.latest(unit))
   }

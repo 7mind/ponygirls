@@ -2486,9 +2486,10 @@ MongoDB. This does not add archive search, embedding standing or embedding-part 
 single-precision vector per piece (including pieces with equal text), not the `text` stored form.
 
 The install shares one 25,000-document, 100,000-index-entry, 45-second unit with the account and registry writes;
-see `CONTRACT.md`, “A change of the embedding space”. The checked cost depends on the work: the owned-server
-sample of 640 queued heads committed in 371 ms (1,924 documents and 8,324 charged entries beside the runtime
-fence). No partial retarget is visible if the installation does not fit.
+see `CONTRACT.md`, “A change of the embedding space”. On an owned server, 640 queued heads changed 1,924
+application documents and committed in 371 ms; 8,324 index entries is the calculated cost, not a measured
+admission boundary. The scaled two-owner test fits at 36 entries with a managed-token insert and at 37 with
+its same-ID rotation, each refusing one entry below. No partial retarget is visible if the installation does not fit.
 
 **Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
 `PublicationDocs.scala`, `Generations.scala`, `Published.scala`, `Publication.scala`, `PublicationPorts.scala`,
