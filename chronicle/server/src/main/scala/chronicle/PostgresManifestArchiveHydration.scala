@@ -111,25 +111,30 @@ private[chronicle] object PostgresManifestArchiveHydration {
   def slotQuery(generation: UUID,slot: Int): Query = slotQuery(generation,Vector(slot))
   def slotQuery(generation: UUID,slots: Vector[Int]): Query = slotQuery(Query(
     "SELECT id,session_id,profile,lineage,lineage_version,revision,retired FROM ch_generations WHERE id=?",List(generation)),slots,receipt=false)
-  // Do not discard an invalid segment or chunk before checking multiplicity. Two rows are enough to refuse a slot.
+  // Scan lineage ranges once, intersecting with the sparse request before materializing any ranges. Do not discard
+  // an invalid range or chunk before checking multiplicity. The exact composite chunk seek cannot use a generation-only index.
   private def slotQuery(serving: Query,slots: Vector[Int],receipt: Boolean): Query = Query(
-    s"""WITH serving AS MATERIALIZED(${serving.sql})
+    s"""WITH serving AS MATERIALIZED(${serving.sql}), wanted AS MATERIALIZED(SELECT slot FROM unnest(?::int[]) w(slot)),
+      coverage AS (SELECT range_agg(int8range(slot::bigint,slot::bigint+1)) AS slots FROM wanted),
+      ranges AS MATERIALIZED(SELECT seg.origin,seg.lo,seg.hi FROM serving g CROSS JOIN coverage
+        JOIN ch_lineage_segments seg ON seg.lineage=g.lineage AND seg.kind='${GenerationRows.Kind.Piece.sql}'
+          AND seg.since<=g.lineage_version AND (seg.until IS NULL OR seg.until>g.lineage_version)
+        WHERE g.lineage_version IS NOT NULL AND int8range(seg.lo,greatest(seg.lo,seg.hi)) && coverage.slots)
       SELECT ch.id,m.origin,posting.ordinal AS tie_ordinal,w.slot,posting.id AS posting_id,
         count(*) OVER(PARTITION BY w.slot) AS members,g.id AS serving_id,g.revision,g.retired
         ${if(receipt) ",g.version,g.installed_pin" else ""}
-      FROM serving g CROSS JOIN unnest(?::int[]) w(slot)
+      FROM serving g CROSS JOIN wanted w
       CROSS JOIN LATERAL (
         SELECT g.id AS origin WHERE g.lineage_version IS NULL
         UNION ALL
-        SELECT segment.origin FROM (SELECT seg.origin FROM ch_lineage_segments seg
-          WHERE g.lineage_version IS NOT NULL AND seg.lineage=g.lineage AND seg.kind='${GenerationRows.Kind.Piece.sql}'
-            AND seg.since<=g.lineage_version AND (seg.until IS NULL OR seg.until>g.lineage_version)
-            AND seg.lo<=w.slot AND seg.hi>w.slot LIMIT 2) segment
+        SELECT segment.origin FROM (SELECT seg.origin FROM ranges seg WHERE seg.lo<=w.slot AND seg.hi>w.slot LIMIT 2) segment
       ) m
-      LEFT JOIN LATERAL (SELECT id FROM ch_chunks WHERE generation=m.origin AND ordinal=w.slot LIMIT 2) ch ON true
-      LEFT JOIN ch_generations origin ON origin.id=m.origin AND origin.session_id=g.session_id AND origin.profile=g.profile
-      LEFT JOIN ch_search_chunks posting ON posting.id=ch.id AND posting.generation=origin.id
-        AND posting.session_id=g.session_id AND posting.profile=g.profile AND posting.revision=origin.revision""",
+      LEFT JOIN LATERAL (SELECT id FROM ch_chunks WHERE (generation,ordinal)>=(m.origin,w.slot)
+        AND (generation,ordinal)<=(m.origin,w.slot) LIMIT 2) ch ON true
+      LEFT JOIN LATERAL (SELECT o.id,o.revision FROM ch_generations o
+        WHERE o.id=m.origin AND o.session_id=g.session_id AND o.profile=g.profile LIMIT 1) origin ON true
+      LEFT JOIN LATERAL (SELECT p.id,p.ordinal FROM ch_search_chunks p WHERE p.id=ch.id AND p.generation=origin.id
+        AND p.session_id=g.session_id AND p.profile=g.profile AND p.revision=origin.revision LIMIT 1) posting ON true""",
     serving.args:+slots.mkString("{",",","}"))
 
   def payloadQuery(origin: UUID,slot: Int,id: UUID): Query = Query(
