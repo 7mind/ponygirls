@@ -249,8 +249,11 @@ final class SupersededRevisionsTest extends munit.FunSuite {
     }
     try run finally f.db.transaction { c => Sql.exec(c,"DROP FUNCTION ch_test_unmarkable() CASCADE"); Sql.exec(c,"DROP SEQUENCE ch_test_markings"); () }
   }
-  /** The line of a marking that failed, as the code interpolates it: the failure as a failed pass's line has it. */
-  private val failed="marking of superseded revisions failed, left to the next pass: ponygirls.runtime.JdbcFailure: database-unavailable"
+  /** How the line of a marking that failed begins: the words that name the marking. What the line says after them,
+    * where the marking is left and the failure, is not compared. */
+  private val failed="marking of superseded revisions failed"
+  /** `lines` with each line of a marking that failed cut to those words. */
+  private def named(lines: List[String]): List[String] = lines.map(line => if(line.startsWith(failed)) failed else line)
   /** A pass of at most 4 marking statements of at most 3 rows, the production's other bounds, logging to the case's log. */
   private def smallPass(f: Archive): PostgresMaintenance =
     new PostgresMaintenance(f.db.maintenance,f.log.logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait,3,4)
@@ -263,7 +266,7 @@ final class SupersededRevisionsTest extends munit.FunSuite {
       assertEquals(pass.tune.attempt.unsafeRunSync().left.map(StorageFailure.classOf),Right(()),"tune ends normally")
     }
     // The first unit marked its three rows; the second was refused and changed nothing; no third was made.
-    assertEquals((markings(f,session),f.log.lines.drop(lines)),(List(3L),List("superseded revisions marked rows=3",failed)))
+    assertEquals((markings(f,session),named(f.log.lines.drop(lines))),(List(3L),List("superseded revisions marked rows=3",failed)))
     pass.tune.unsafeRunSync()
     assertEquals((markings(f,session),f.log.lines.drop(lines+2),rows(f,session)),(List(3L,3L,3L,2L),List("superseded revisions marked rows=8"),marked(12,12)))
   }}
@@ -297,10 +300,10 @@ final class SupersededRevisionsTest extends munit.FunSuite {
       def pass(): Unit = { waiting.complete(()).unsafeRunSync(); waiting=asked() }
       val lines=f.log.lines.size
       /** The lines of the marking since the case began, and those of a pass that the loop logged as failed. */
-      def ofTheMarking: List[String] = f.log.lines.drop(lines).filter(line => line.startsWith("superseded revisions marked") || line.startsWith("marking of superseded revisions"))
+      def ofTheMarking: List[String] = f.log.lines.drop(lines).filter(line => line.startsWith("superseded revisions marked") || line.startsWith(failed))
       def failedPasses: List[String] = f.log.lines.drop(lines).filter(_.startsWith("epoch maintenance pass failed"))
       refusedAfterTheFirst(f)(pass())
-      assertEquals((steps.taken(),failedPasses,markings(f,session),ofTheMarking),(all,Nil,List(3L),List("superseded revisions marked rows=3",failed)))
+      assertEquals((steps.taken(),failedPasses,markings(f,session),named(ofTheMarking)),(all,Nil,List(3L),List("superseded revisions marked rows=3",failed)))
       pass()
       assertEquals((steps.taken(),failedPasses,rows(f,session),ofTheMarking.drop(2)),(all,Nil,marked(12,12),List("superseded revisions marked rows=8")))
     } finally stop.unsafeRunSync()

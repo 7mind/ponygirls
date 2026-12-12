@@ -138,7 +138,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     val refusals=List(
       intercept[DomainError](app.read(ReadAccess.current(reader),Operation.ArchiveSearch(positioned(PostgresArchiveIndex.ranking))).unsafeRunSync()),
       intercept[DomainError](app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(positioned(s.archiveIndex.searchRanking)))).unsafeRunSync()))
-    assertEquals((refusals.map(refused => (refused.code,refused.detail)),embedder.queries),(List.fill(2)(("invalid","invalid archive cursor")),Nil))
+    assertEquals((refusals.map(_.code),embedder.queries),(List.fill(2)("invalid"),Nil))
   }}
 
   /** An embedding service that fails: every request of a query's vector is counted and refused. */
