@@ -117,7 +117,7 @@ private[clickhouse] object ClickHouseTransferUploadsChecks {
     val largest = rows.iterator.map(RawFiles.maxControlLine).maxOption.getOrElse(0L)
     val bytes = rows.iterator.map(Measure.of).sum
     need(rows.size + 1 <= limits.rows && Measure.HeaderBytes + bytes <= limits.bytes && largest <= limits.rowJson, key(record), Refusal.Limit)
-    ClickHouseTransferKindSeam.Cost(rows.size.toLong, bytes, largest, 0L, 0L, 0, 0, Set.empty)
+    ClickHouseTransferKindSeam.Cost(rows.size.toLong, bytes, largest, 0L, 0L, Vector.empty, 0, Set.empty)
   }
 
   def coordinates(b: UploadBase, e: Prefix, at: Key): Unit =
