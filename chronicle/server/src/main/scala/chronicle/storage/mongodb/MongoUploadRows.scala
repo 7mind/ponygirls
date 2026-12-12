@@ -56,7 +56,7 @@ private[mongodb] object UploadRows {
     val committed = a.phase == UploadPhase.Committed
     check(a.phase != UploadPhase.Open && a.ended.nonEmpty && a.cleaned && a.writer.isEmpty && a.partWriter.isEmpty && a.lastPart.isEmpty, RetainedField)
     check(a.parts >= 0 && a.attempt > 0 && open.expectedRevision >= 0 && a.owner.nonEmpty && a.key == Uploads.sourceKey(open.source) &&
-      a.digest == MongoUploads.receiptDigest(Uploads.declarationDigest(open)), RetainedField)
+      open == Uploads.stored(open) && a.digest == MongoUploads.receiptDigest(Uploads.declarationDigest(open)), RetainedField)
     check(open.base.isEmpty || (open.expectedRevision > 0 && baseRaw <= open.rawBytes && baseCount <= open.messageCount), RetainedField)
     check(baseRaw >= 0 && baseCount >= 0 && a.rawBytes >= 0 && a.messages >= 0 && a.recordEnd >= 0 && a.recordEnd <= Int.MaxValue &&
       a.rawBytes <= Long.MaxValue - baseRaw && a.messages <= Int.MaxValue - baseCount && a.maxRecordIndex >= -1, RetainedField)
@@ -75,6 +75,10 @@ private[mongodb] object UploadRows {
     val sha = try terminalSha(a) catch { case _: DomainError => ContentRows.broken(attempts, "sha") }
     check(sha.length == a.rawEnd && (a.rawEnd != 0L || a.rawState.isEmpty), "sha")
     check(a.chain.length == 32 && (a.messageEnd != 0 || (a.last.isEmpty && a.chain.sameElements(MessageChain.initial))), "chain")
+    open.base.foreach { declared =>
+      check(a.rawBytes != 0L || EpochWriter.hex(sha.digest) == declared.digest, "sha")
+      check(a.messages != 0 || EpochWriter.hex(a.chain) == declared.messageChain, "chain")
+    }
     check(a.receipt.isDefined == committed && a.receipt.forall(r => r.requestId == a.requestId && r.sessionId == a.source &&
       open.expectedRevision >= 0 && open.expectedRevision < Int.MaxValue && r.revision == open.expectedRevision + 1), "receipt")
     check(!committed || (a.rawEnd == open.rawBytes && a.messageEnd == open.messageCount && open.digest == EpochWriter.hex(sha.digest) &&
@@ -140,6 +144,7 @@ private[mongodb] object UploadRows {
       a.textOption("last").map(Instant.parse), expires, a.longOption("ended").map(Doc.ofMicros),
       a.textOption("receipt").map(receipt => Wire.decode(IngestReceipt.codecJson, Wire.parse(receipt))), a.textOption("failure"), a.flag("cleaned"), now,
       a.textOption("writer").map(uuid("writer", _)), a.textOption("partWriter").map(uuid("partWriter", _)), retained)
+    if (retained.nonEmpty) check(uuid("request", a.text("request")) == found.requestId, "request")
     checkedTerminal(found)
     found
   }
@@ -208,7 +213,9 @@ private[mongodb] object UploadRows {
   }
   case class Part(writer: UUID, bytes: Int, digest: String)
   final case class PartEnds(messages: Int, raw: Long, records: Int) {
-    def precedes(other: PartEnds): Boolean = messages <= other.messages && raw <= other.raw && records <= other.records
+    /** Even across missing ordinals, records cannot advance without new raw bytes. */
+    def precedes(other: PartEnds): Boolean = messages <= other.messages && raw <= other.raw && records <= other.records &&
+      (raw != other.raw || records == other.records)
   }
   final case class TerminalPart(ordinal: Int, digest: String, end: PartEnds)
   private val Ends = "ends"

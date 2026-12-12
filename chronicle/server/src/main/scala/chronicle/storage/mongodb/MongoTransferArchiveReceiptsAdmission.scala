@@ -172,7 +172,7 @@ private[mongodb] object MongoTransferArchiveReceiptsAdmission {
       coordinatesCharge(record, meter)
       val open = value(record.declaration, supplied.declaration, UploadOpen.codecJson, meter)
       need(open.requestId == record.request && Uploads.sourceKey(open.source) == record.sourceKey &&
-        Uploads.declarationDigest(open) == record.declarationDigest, at)
+        open == Uploads.stored(open) && Uploads.declarationDigest(open) == record.declarationDigest, at)
       coordinates(record, open, at)
       instant(record.expiresAt, at); instant(record.terminalAt, at)
       val b = record.base
@@ -181,6 +181,12 @@ private[mongodb] object MongoTransferArchiveReceiptsAdmission {
       need(e.rawState.size == emptySha.length + (e.rawBytes % ShaBlockBytes).toInt, at, Refusal.InvalidBytes)
       val sha = try ResumableSha256.resume(e.rawState.toArray) catch { case _: DomainError => refuse(at, Refusal.InvalidBytes) }
       need(sha.length == e.rawBytes && (e.rawBytes != 0 || e.rawState == emptySha.toVector), at, Refusal.InvalidBytes)
+      // An unchanged frontier is still bound by the declaration when the base revision has been purged.
+      lazy val rawDigest = EpochWriter.hex(sha.digest)
+      open.base.foreach { declared =>
+        if (b.rawBytes == e.rawBytes) need(rawDigest == declared.digest, at, Refusal.InvalidBytes)
+        if (b.messageCount == e.messageCount) need(e.messageChain.hex == declared.messageChain, at)
+      }
       val committed = record.terminal == Terminal.Committed
       need(committed == record.receipt.nonEmpty && committed == supplied.receipt.nonEmpty, at)
       need(record.terminal != Terminal.Expired || !record.terminalAt.isBefore(record.expiresAt), at)
@@ -194,7 +200,7 @@ private[mongodb] object MongoTransferArchiveReceiptsAdmission {
       result.foreach { r =>
         need(open.expectedRevision < Int.MaxValue && r.revision == open.expectedRevision + 1 && r.requestId == record.request && r.sessionId == record.session &&
           related.ingest.contains(Binding(record.owner, record.sourceKey, record.declarationDigest, r)), at, Refusal.MissingLink)
-        need(e.rawBytes == open.rawBytes && e.messageCount == open.messageCount && EpochWriter.hex(sha.digest) == open.digest &&
+        need(e.rawBytes == open.rawBytes && e.messageCount == open.messageCount && rawDigest == open.digest &&
           e.messageChain.hex == open.messageChain && record.maxRecordIndex < e.recordCount && record.failure.isEmpty, at)
       }
       related.base.foreach { actual =>

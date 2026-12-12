@@ -80,6 +80,9 @@ final class MongoTransferArchiveReceiptsTest extends munit.FunSuite with MongoCo
     val failure = intercept[TransferFailure](work)
     assertEquals((failure.code, failure.kind, failure.range), (expected, Some(row.kind), Some(rangeOf(key(row)))))
   }
+  private def refusalOf(work: => Any): Option[(Refusal, Option[Kind], Option[Int])] =
+    try { work; None } catch { case f: TransferFailure => Some((f.code, f.kind, f.range)) }
+  private def refused(row: Record, code: Refusal) = Some((code, Some(row.kind), Some(rangeOf(key(row)))))
   private val one = Bounds(1, Bounds.Production.bytes)
   private def nativeSource(storage: MongoStorage, owner: String, key: String): StoredSource = storage.reading(Sources.keyed(_, owner, key)).get
   private def nativeReceipt(owner: String, sourceKey: String, digest: String, result: IngestReceipt): Record.IngestReceipt =
@@ -341,4 +344,71 @@ final class MongoTransferArchiveReceiptsTest extends munit.FunSuite with MongoCo
     val oversized = r.copy(declaration = Value.Blocked(ValueForm.SemanticJson, ref.copy(length = ref.length + 1L)))
     refusal(oversized, Refusal.Limit)(Admission.charge(oversized))
   }}
+
+  test("changing only a retained attempt's indexed request is refused by paging and reverse coverage") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val (r, v) = terminal(declaration(source(), 0, empty, None), empty, empty, Terminal.Aborted, 0)
+    val a = Admission.terminal(r, v, none)
+    storage.writing { unit =>
+      UploadRows.insertTerminal(unit, a)
+      val row = UploadRows.attempts.in(unit).get(a.id.toString).get
+      row.put("request", Doc.text(UUID.randomUUID().toString))
+      UploadRows.attempts.in(unit).put(row)
+    }
+    val at = witness(storage, "substituted indexed request")
+    val view = preparation(storage, at)
+    val page = refusalOf(storage.reading(view.page(_, at, Kind.TerminalUpload, None, one)))
+    val reverse = refusalOf(storage.reading(view.checkProducts(_, at, None, one)))
+    assertEquals((page, reverse), (refused(r, Refusal.InvalidRecord), refused(r, Refusal.InvalidRecord)))
+  }}
+
+  test("an unchanged append frontier must match the declared base even after the base is purged") {
+    val open = declaration(source(), 1, first ++ additional, Some(first))
+    val (r, v) = terminal(open, first, empty, Terminal.Aborted, 0)
+    Admission.terminal(r, v, none)
+    val otherState = prefix(first.copy(lines = List("[]"))).rawState
+    val raw = r.copy(end = r.end.copy(rawState = otherState))
+    val chain = r.copy(end = r.end.copy(messageChain = Digest(MessageChain.initial.toVector)))
+    assertEquals((refusalOf(Admission.terminal(raw, v, none)), refusalOf(Admission.terminal(chain, v, none))),
+      (refused(r, Refusal.InvalidBytes), refused(r, Refusal.InvalidRecord)))
+  }
+
+  test("a marker cannot advance records at an unchanged raw offset, including across a gap") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val line = Data(List("{}"), Nil)
+    val (short, sv) = terminal(declaration(source(), 0, line, None), empty, line, Terminal.Aborted, 2)
+    val a = Admission.terminal(short, sv, none)
+    val early = marker(short.upload, 0, empty, empty)
+    val badEarly: Record.UploadPart = early.copy(recordEnd = 1)
+    val full = line ++ line ++ line
+    val (long, lv) = terminal(declaration(source(), 0, full, None), empty, full, Terminal.Aborted, 4)
+    val b = Admission.terminal(long, lv, none)
+    val prev = marker(long.upload, 0, line, line)
+    val next = marker(long.upload, 2, line, line ++ line)
+    val badNext: Record.UploadPart = next.copy(rawEnd = prev.rawEnd)
+    storage.writing { unit =>
+      UploadRows.insertTerminal(unit, a)
+      UploadRows.insertTerminal(unit, b)
+      UploadRows.insertTerminalPart(unit, b, Admission.marker(b, prev))
+      val row = UploadRows.terminalPartDocument(b, Admission.marker(b, next))
+      row.getDocument("ends").put("raw", Doc.long(prev.rawEnd))
+      UploadRows.parts.in(unit).insert(row)
+    }
+    val at = witness(storage, "records without raw progress")
+    val view = preparation(storage, at)
+    val after = Some(Cursor(Kind.UploadPart, at.snapshot, CursorPosition.Keyset(key(prev))))
+    val single = refusalOf(Admission.marker(a, badEarly))
+    val group = refusalOf(Admission.markers(b, Vector(prev, badNext).iterator))
+    val page = refusalOf(storage.reading(view.page(_, at, Kind.UploadPart, after, one)))
+    assertEquals((single, group, page), (refused(badEarly, Refusal.InvalidRecord), refused(badNext, Refusal.InvalidRecord), refused(badNext, Refusal.InvalidRecord)))
+  }}
+
+  test("terminal admission refuses a declaration the product would project before replay") {
+    val original = declaration(source(), 0, empty, None)
+    val unprojected = original.copy(metadata = original.metadata.copy(title = "a\u0000b"))
+    val (projected, _) = terminal(unprojected, empty, empty, Terminal.Aborted, 0)
+    val json = ProductWire.encode(UploadOpen.codecJson, unprojected)
+    val r = projected.copy(declaration = wire(json), declarationDigest = Uploads.declarationDigest(unprojected))
+    refusal(r, Refusal.InvalidRecord)(Admission.terminal(r, Admission.Values(json, None), none))
+  }
 }
