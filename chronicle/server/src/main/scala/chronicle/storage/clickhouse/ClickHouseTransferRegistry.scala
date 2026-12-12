@@ -85,16 +85,25 @@ private[clickhouse] object ClickHouseTransferRegistry {
   /** Start at zero for each kind and carry across all frozen pages, including User for reverse owner coverage.
     * Charge actual product weights returned by `cost` (the authority codec prices User). Bounding singletons alone
     * cannot admit a complete locator census. */
-  final case class Census(rows: Int, keyBytes: Long, nativeBytes: Long) {
+  final case class Census private[ClickHouseTransferRegistry] (kind: Logical, keyBudget: Long, rows: Int, keyBytes: Long, nativeBytes: Long) {
     def add(k: Key, weight: Long): Census = {
       val address = if (k.kind == Logical.Adoption) ClickHouseManifestHistory.nativeKey(adoptionNamespace, place(k))
         else native(k.kind).key(name(k, Refusal.Limit))
       val bytes = utf8(address).size
-      requireKey(rows < CensusRows && bytes <= CensusKeyBytes - keyBytes && weight > 0L && weight <= CensusNativeBytes - nativeBytes, Refusal.Limit, k)
-      Census(rows + 1, keyBytes + bytes, nativeBytes + weight)
+      requireKey(k.kind == kind, Refusal.InvalidRecord, k)
+      requireKey(rows < CensusRows && bytes <= keyBudget - keyBytes && weight > 0L && weight <= CensusNativeBytes - nativeBytes, Refusal.Limit, k)
+      copy(rows = rows + 1, keyBytes = keyBytes + bytes, nativeBytes = nativeBytes + weight)
     }
   }
-  val emptyCensus: Census = Census(0, 0L, 0L)
+  /** Preflight starts this for each family even when its stream is empty, with the target's configured answer cap.
+    * User is included because owner coverage independently reads its locator census. */
+  def startCensus(kind: Logical, answerBytes: Long): Census = startCensus(kind, answerBytes, None)
+  private def startCensus(kind: Logical, answerBytes: Long, focus: Option[Key]): Census = {
+    val answer = ReadLimits.of(answerBytes).answerBytes
+    val envelope = if (kind == Logical.Adoption) 0L else (CensusRows + 1) * Measure.HeaderBytes
+    check(answer >= envelope, Refusal.Limit, kind, focus)
+    Census(kind, CensusKeyBytes.min(answer - envelope), 0, 0L, 0L)
+  }
 
   def space(r: Record.Space, descriptor: Json): EmbeddingSpaceDescriptor = {
     val k = key(r)
@@ -152,15 +161,33 @@ private[clickhouse] object ClickHouseTransferRegistry {
   /** One product version. The control adds its own header, deletions, progress and receipt and tests the combined
     * unit. This prices the actual read/row and canonical materialization before admitting it, including a blocked
     * descriptor (which must be assembled whole for the product codec). No stages are created by these four kinds. */
-  def cost(r: Record, frozen: FrozenRecord, declared: Seq[IndexProfile], units: UnitLimits, answerBytes: Long): IO[Cost] = {
+  def cost(r: Record, frozen: FrozenRecord, declared: Seq[IndexProfile], units: UnitLimits, answerBytes: Long): IO[Cost] = IO.defer {
     val k = key(r)
+    val census = startCensus(r.kind, answerBytes, Some(k))
+    val answer = ReadLimits.of(answerBytes).answerBytes
+    // Reserve capacity for the whole canonical wire value and known product framing before opening any windows.
+    // Exact row/JSON prices (which can grow on re-encoding) are still checked after the value is proved.
+    def descriptorLimit(frame: Row, placeholder: Long): Long = {
+      val native = Measure.of(frame) - placeholder
+      val line = RawFiles.maxControlLine(frame) - placeholder
+      (units.bytes - Measure.HeaderBytes - native).min(units.rowJson.toLong - line)
+        .min(answer - native).min(PageNativeBytes - native).min(Blocks.BodyBytes.toLong)
+    }
+    def descriptor(frame: => Row, placeholder: Long): IO[(Json, Bytes)] = {
+      val limit = values(r).head._2 match {
+        case _: Value.Blocked => descriptorLimit(frame, placeholder)
+        case _ => Blocks.ValueBytes.toLong
+      }
+      Blocks.descriptor(r, frozen, limit)
+    }
     def priced(row: Row, canonicalBytes: Long): Cost = {
       val measure = Measure.of(row)
       val line = RawFiles.maxControlLine(row)
       Blocks.syntax(row.body, k)
       requireKey(canonicalBytes <= Blocks.ValueBytes && utf8(row.body).size <= Blocks.BodyBytes && measure <= PageNativeBytes &&
-        measure <= ReadLimits.of(answerBytes).answerBytes && line <= units.rowJson &&
+        measure <= answer && line <= units.rowJson &&
         units.rows >= 2 && measure <= units.bytes - Measure.HeaderBytes, Refusal.Limit, k)
+      census.add(k, measure)
       Cost(1L, measure, line, 0L, 0L, Vector.empty, 0, Set.empty)
     }
     r match {
@@ -172,13 +199,13 @@ private[clickhouse] object ClickHouseTransferRegistry {
           Columns.empty.copy(s1 = a.id, s2 = if (a.reported) "reported" else "declared", t1 = micros))
         priced(row, 0L)
       }
-      case s: Record.Space => Blocks.descriptor(r, frozen).map { (descriptor, bytes) =>
+      case s: Record.Space => descriptor(Row(SpaceRow.kind.name, SpaceRow.kind.key(name(k, Refusal.Limit)), "", Columns.empty), 0L).map { (descriptor, bytes) =>
         val canonical = io.circe.parser.parse(Blocks.text(bytes, k)).getOrElse(rangeError(Refusal.InvalidRecord, k))
         val value = space(s, canonical)
         checkDeclaration(s, descriptor, declared)
         priced(SpaceRow.row(value), bytes.size.toLong)
       }
-      case p: Record.Profile => Blocks.descriptor(r, frozen).map { (descriptor, bytes) =>
+      case p: Record.Profile => descriptor(ProfileRow.row(profile(p, Json.Null)), Json.Null.noSpaces.length.toLong).map { (descriptor, bytes) =>
         checkDeclaration(p, descriptor, declared)
         priced(ProfileRow.row(profile(p, descriptor)), bytes.size.toLong)
       }
@@ -211,10 +238,8 @@ private[clickhouse] object ClickHouseTransferRegistry {
     * surrounding index granules even with a small returned limit. Suppress keys server-side if their aggregate
     * answer would exceed the budget. No body is returned here. */
   private def census(view: ReadView, kind: Logical): Vector[Locator] = {
-    val envelope = (CensusRows + 1) * Measure.HeaderBytes
-    val answer = ReadLimits.of(view.maxAnswerBytes).answerBytes
-    check(answer >= envelope, Refusal.Limit, kind, None)
-    val budget = CensusKeyBytes.min(answer - envelope)
+    val plan = startCensus(kind, view.maxAnswerBytes)
+    val budget = plan.keyBudget
     val sql = s"SELECT if(sum(key_bytes) OVER () <= $budget, key, '') AS native_key, key_bytes, weight, body_bytes, arrays FROM " +
       s"(SELECT key, length(key) AS key_bytes, ${weight(kind)} AS weight, length(body) AS body_bytes, length(a1) + length(a2) AS arrays FROM registry ORDER BY key LIMIT ${CensusRows + 1})"
     val rows = bounded(view, kind, sql, "", Nil, None)(r => (r.text("native_key"), r.whole("key_bytes"), r.whole("weight"), r.whole("body_bytes"), r.whole("arrays")))
@@ -224,7 +249,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
       requireKey(arrays == 0, Refusal.InvalidRecord, found.logical)
       found
     }.sortBy(_.logical)(using keyOrder)
-    locators.foldLeft(emptyCensus)((c, l) => c.add(l.logical, l.weight))
+    locators.foldLeft(plan)((c, l) => c.add(l.logical, l.weight))
     locators
   }
 
@@ -239,7 +264,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
   }
 
   private final case class Product(record: Record, descriptorBytes: Option[Bytes])
-  private def product(view: ReadView, l: Locator): Product = {
+  private def product(view: ReadView, l: Locator, work: Blocks.Materialization): Option[Product] = {
     val k = l.logical
     val answer = ReadLimits.of(view.maxAnswerBytes).answerBytes
     requireKey(l.weight <= answer && l.weight <= PageNativeBytes && l.bodyBytes <= Blocks.BodyBytes, Refusal.Limit, k)
@@ -256,16 +281,17 @@ private[clickhouse] object ClickHouseTransferRegistry {
     try k.kind match {
       case Logical.Space =>
         val json = io.circe.parser.parse(row.body).getOrElse(rangeError(Refusal.InvalidRecord, k))
-        val bytes = Blocks.canonical(json, k)
-        val space = SpaceRow.checked(row)
-        Product(Record.Space(space.id, space.dimensions, Blocks.value(json, bytes)), Some(bytes))
+        work.canonical(json, k).map { bytes =>
+          val space = SpaceRow.checked(row)
+          Product(Record.Space(space.id, space.dimensions, Blocks.value(json, bytes)), Some(bytes))
+        }
       case Logical.Profile =>
         val profile = ProfileRow.checked(row)
-        val bytes = Blocks.canonical(profile.descriptor, k)
-        Product(Record.Profile(profile.profile, profile.space, profile.policy, Blocks.value(profile.descriptor, bytes)), Some(bytes))
+        work.canonical(profile.descriptor, k).map(bytes =>
+          Product(Record.Profile(profile.profile, profile.space, profile.policy, Blocks.value(profile.descriptor, bytes)), Some(bytes)))
       case Logical.OwnerTarget =>
         val (owner, target) = TargetRow.checked(row)
-        Product(Record.OwnerTarget(owner, target.profile, target.epoch), None)
+        Some(Product(Record.OwnerTarget(owner, target.profile, target.epoch), None))
       case _ => rangeError(Refusal.InvalidRecord, k)
     } catch { case _: StorageFailure => rangeError(Refusal.InvalidRecord, k) }
   }
@@ -285,6 +311,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
     try work
     catch {
       case _: ClickHouseManifestHistory.Limit => throw TransferFailure(Refusal.Limit, Some(Logical.Adoption), Some(rangeOf(textKey(Logical.Adoption, adoptionNamespace))))
+      case _: ClickHouseManifestHistory.InvalidDensity => throw TransferFailure(Refusal.InvalidDensity, Some(Logical.Adoption), Some(rangeOf(textKey(Logical.Adoption, adoptionNamespace))))
       case _: ClickHouseManifestHistory.InvalidRow => throw TransferFailure(Refusal.InvalidRecord, Some(Logical.Adoption), Some(rangeOf(textKey(Logical.Adoption, adoptionNamespace))))
     }
 
@@ -307,14 +334,20 @@ private[clickhouse] object ClickHouseTransferRegistry {
     rows -> got.more
   }
 
-  def page(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): Page = {
+  def page(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): Page =
+    readPage(view, at, kind, after, bounds).page
+
+  /** Canonical descriptor work, including any rendered candidate not emitted because of the wire-frame bound. */
+  final case class PageRead(page: Page, expandedBytes: Long)
+  def readPage(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): PageRead = {
     atHead(view, at)
     check(kinds(kind), Refusal.InvalidRecord, kind, None)
     val last = position(kind, at, after)
     val cap = bounds.records.min(PageCandidates)
-    val (candidates, total, more) = if (kind == Logical.Adoption) {
+    val work = new Blocks.Materialization(PageValueBytes)
+    val selected: (Iterator[(Key, () => Option[Product])], Int, Boolean) = if (kind == Logical.Adoption) {
       val (rows, rest) = adoptions(view, last, cap)
-      (rows.iterator.map(r => () => Product(r, None)), rows.size, rest)
+      (rows.iterator.map(r => key(r) -> (() => Some(Product(r, None)))), rows.size, rest)
     } else {
       last.foreach(name(_, Refusal.InvalidCursor))
       val keys = census(view, kind)
@@ -327,28 +360,32 @@ private[clickhouse] object ClickHouseTransferRegistry {
         fits
       }
       if (admitted.isEmpty) afterLast.headOption.foreach(l => rangeError(Refusal.Limit, l.logical))
-      (admitted.iterator.map(l => () => product(view, l)), admitted.size, admitted.size < afterLast.size)
+      (admitted.iterator.map(l => l.logical -> (() => product(view, l, work))), admitted.size, admitted.size < afterLast.size)
     }
+    val (candidates, total, more) = selected
     val records = Vector.newBuilder[Record]
     var framed = 0L
-    var materialized = 0L
     var emitted = 0
     var full = false
     while (!full && candidates.hasNext) {
-      val item = candidates.next()()
-      val frame = encode(item.record).size.toLong
-      val value = item.descriptorBytes.fold(0L)(_.size.toLong)
-      if (frame > bounds.bytes - framed || value > PageValueBytes - materialized) {
-        requireKey(emitted > 0, Refusal.Limit, key(item.record)); full = true
-      } else {
-        records += item.record; emitted += 1; framed += frame; materialized += value
+      val (focus, load) = candidates.next()
+      load() match {
+        case Some(item) =>
+          val frame = encode(item.record).size.toLong
+          if (frame > bounds.bytes - framed) {
+            requireKey(emitted > 0, Refusal.Limit, focus); full = true
+          } else {
+            records += item.record; emitted += 1; framed += frame
+          }
+        case None =>
+          requireKey(emitted > 0, Refusal.Limit, focus); full = true
       }
     }
     val rows = records.result()
     val next = Option.when(more || emitted < total)(Cursor(kind, at.snapshot, CursorPosition.Keyset(key(rows.last))))
     val result = Page(rows, next)
     result.check(kind, after, at.snapshot, bounds)
-    result
+    PageRead(result, work.written)
   }
 
   def productBlock(view: ReadView, at: ExportWitness.Target, o: BlockObligation, offset: Long): Bytes = {
@@ -358,7 +395,8 @@ private[clickhouse] object ClickHouseTransferRegistry {
       o.field == ValueField.Descriptor && o.form == ValueForm.SemanticJson && o.ref.length > BlockBytes &&
       offset >= 0 && offset < o.ref.length && offset % BlockBytes == 0, Refusal.InvalidBytes, k)
     requireKey(o.ref.length <= Blocks.ValueBytes, Refusal.Limit, k)
-    val item = product(view, lookup(view, k))
+    val item = product(view, lookup(view, k), new Blocks.Materialization(Blocks.ValueBytes))
+      .getOrElse(rangeError(Refusal.Limit, k))
     requireKey(key(item.record) == k, Refusal.InvalidBytes, k)
     Blocks.window(o, offset, item.descriptorBytes.getOrElse(rangeError(Refusal.InvalidBytes, k)))
   }

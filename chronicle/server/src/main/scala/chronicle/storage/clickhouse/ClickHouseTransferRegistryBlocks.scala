@@ -51,7 +51,7 @@ private[clickhouse] object ClickHouseTransferRegistryBlocks {
 
   /** Price the *expanded* number from precision and scale, not by calling `toPlainString`. Also bound the compact
     * form which the product codec writes, even when a short canonical number came from a long native lexeme. */
-  def canonical(json: Json, k: Key): Bytes = {
+  private def canonicalCharge(json: Json, k: Key): Long = {
     var nodes = 0
     var raw = 0L
     var plain = 0L
@@ -90,16 +90,33 @@ private[clickhouse] object ClickHouseTransferRegistryBlocks {
       })
     }
     loop(json, 0)
-    val bytes = canonicalJson(json)
-    check(bytes.size <= ValueBytes, k, Refusal.Limit)
-    bytes
+    plain
   }
+
+  /** A rejected value never calls the canonical materializer. Charge even a rendered value whose frame won't fit
+    * on the page. One instance belongs to one page or point read, not to the captured export view. */
+  final class Materialization(limit: Long) {
+    private var used = 0L
+    def written: Long = used
+    def canonical(json: Json, k: Key): Option[Bytes] = {
+      val charge = canonicalCharge(json, k)
+      if (charge > limit - used) None
+      else {
+        val bytes = canonicalJson(json)
+        check(bytes.size <= charge, k, Refusal.Limit)
+        used += bytes.size
+        Some(bytes)
+      }
+    }
+  }
+  def canonical(json: Json, k: Key): Bytes =
+    new Materialization(ValueBytes).canonical(json, k).getOrElse(throw TransferFailure(Refusal.Limit, Some(k.kind), Some(rangeOf(k))))
 
   def value(json: Json, bytes: Bytes): Value =
     if (bytes.size <= BlockBytes) Value.SemanticJson(json)
     else Value.Blocked(ValueForm.SemanticJson, ValueRef(bytes.size.toLong, Digest.hash(bytes)))
 
-  def descriptor(row: Record, source: ClickHouseTransferKindSeam.FrozenRecord): IO[(Json, Bytes)] = IO.defer {
+  def descriptor(row: Record, source: ClickHouseTransferKindSeam.FrozenRecord, materializationLimit: Long): IO[(Json, Bytes)] = IO.defer {
     val k = key(row)
     val field = ValueField.Descriptor
     values(row) match {
@@ -110,7 +127,7 @@ private[clickhouse] object ClickHouseTransferRegistryBlocks {
       }
       case Vector((`field`, Value.Blocked(ValueForm.SemanticJson, ref))) =>
         check(ref.length > BlockBytes, k, Refusal.InvalidBytes)
-        check(ref.length <= ValueBytes, k, Refusal.Limit)
+        check(ref.length <= ValueBytes && ref.length <= materializationLimit, k, Refusal.Limit)
         val hash = new ByteCheck(ref)
         val buffer = new Array[Byte](ref.length.toInt)
         def read(): IO[(Json, Bytes)] = if (hash.offset == ref.length) IO {

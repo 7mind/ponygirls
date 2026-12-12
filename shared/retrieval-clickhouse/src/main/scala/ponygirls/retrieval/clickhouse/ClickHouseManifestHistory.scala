@@ -15,6 +15,7 @@ object ClickHouseManifestHistory {
   final case class Page(rows: Vector[Entry], more: Boolean, candidates: Int, nativeBytes: Long)
   final class Limit extends RuntimeException("manifest history exceeds its read bound")
   final class InvalidRow extends IllegalStateException("invalid manifest ledger row")
+  final class InvalidDensity extends IllegalStateException("nonconsecutive manifest ledger places")
 
   private val MicrosPerSecond = 1000000L
   private val NanosPerMicro = 1000L
@@ -49,18 +50,18 @@ object ClickHouseManifestHistory {
     val range = KeyRange(Kind, prefixOf(namespace), afterPlace.map(nativeKey(namespace, _)), rowLimit, reverse = false)
     val params = range.beyond.toList.map("beyond" -> Parameter.Text(_))
     val where = if (range.beyond.isDefined) " WHERE key > {beyond:String}" else ""
-    read(view, namespace, range.prefix, where, params, range.limit, nativeBytes)
+    read(view, namespace, range.prefix, where, params, range.limit, nativeBytes, Some(afterPlace.getOrElse(0L)))
   }
 
   /** A known place uses its entire native key as the prefix, not the rest of the history to find one row. */
   def get(view: ReadView, namespace: String, place: Long, nativeBytes: Long): Option[Entry] = {
     require(nativeBytes > 0)
     val held = nativeKey(namespace, place)
-    read(view, namespace, held, " WHERE key = {held:String}", List("held" -> Parameter.Text(held)), 1, nativeBytes).rows.headOption
+    read(view, namespace, held, " WHERE key = {held:String}", List("held" -> Parameter.Text(held)), 1, nativeBytes, None).rows.headOption
   }
 
   private def read(view: ReadView, namespace: String, prefix: String, where: String, params: List[(String, Parameter)],
-    rowLimit: Int, nativeBytes: Long): Page = {
+    rowLimit: Int, nativeBytes: Long, prior: Option[Long]): Page = {
     val ns = prefixOf(namespace)
     def position(key: String): Long = {
       val digits = key.stripPrefix(ns)
@@ -71,11 +72,16 @@ object ClickHouseManifestHistory {
     val size = s"$RowOverhead + length(key) + length(body) + length(s1) + length(s2) + ${Kind.length}"
     val candidates = bounded(view, s"SELECT if(length(key) = $keyBytes, key, '') AS address, $size AS weight, length(a1) + length(a2) AS arrays " +
       s"FROM ledger$where ORDER BY key LIMIT ${rowLimit + 1}", prefix, params)(r => (r.text("address"), r.whole("weight"), r.whole("arrays")))
+    // Check the lookahead as well: neither a byte cut nor a row cut can certify a page across a known gap.
+    candidates.foldLeft(prior) { case (previous, (address, _, arrays)) =>
+      if (arrays != 0) throw new InvalidRow
+      val current = position(address)
+      previous.foreach { place => if (place == Long.MaxValue || current != place + 1L) throw new InvalidDensity }
+      Some(current)
+    }
     val budget = nativeBytes.min(ReadLimits.of(view.maxAnswerBytes).answerBytes)
     var used = 0L
-    val admitted = candidates.take(rowLimit).takeWhile { (address, weight, arrays) =>
-      if (arrays != 0) throw new InvalidRow
-      position(address)
+    val admitted = candidates.take(rowLimit).takeWhile { (_, weight, _) =>
       val fits = weight <= budget - used
       if (fits) used += weight
       fits

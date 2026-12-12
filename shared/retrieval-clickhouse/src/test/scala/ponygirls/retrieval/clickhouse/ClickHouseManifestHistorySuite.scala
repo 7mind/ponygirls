@@ -3,13 +3,13 @@ package ponygirls.retrieval.clickhouse
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import ponygirls.clickhouse.{Columns, Engines, Row, ServerSuite}
-import ponygirls.retrieval.{AdoptedManifest, ManifestSource}
+import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, ManifestSource}
 import ponygirls.retrieval.contract.LedgerFixtures.*
 import scala.concurrent.duration.*
 
 final class ClickHouseManifestHistorySuite extends ServerSuite {
   import ClickHouseManifestLedger.Kind
-  import ClickHouseManifestHistory.{InvalidRow, Limit, seek}
+  import ClickHouseManifestHistory.{InvalidDensity, InvalidRow, Limit, nativeKey, seek}
   import ManifestSource.{Declared, Reported}
 
   override val munitTimeout: Duration = ServerSuite.TestBound + 5.seconds
@@ -68,4 +68,54 @@ final class ClickHouseManifestHistorySuite extends ServerSuite {
       }
     }}.unsafeRunSync()
   }
+
+  store.test("a missing successor refuses even in the lookahead of a row or byte cut") { db =>
+    Engines.engine(db, Engines.Units).use { engine =>
+      val ledger = new ClickHouseManifestLedger(namespace)
+      for {
+        _ <- ledger.units(engine).unit { live =>
+          Vector(first, second, first).foreach(live.adopt(_, Reported, start))
+        }
+        one <- engine.read(seek(_, namespace, None, 1, budget).nativeBytes)
+        _ <- engine.write(_.delete(Kind, nativeKey(namespace, 2L)))
+        _ <- engine.read { view =>
+          intercept[InvalidDensity](seek(view, namespace, None, 3, budget))
+          intercept[InvalidDensity](seek(view, namespace, None, 1, budget))
+          intercept[InvalidDensity](seek(view, namespace, None, 3, one))
+          intercept[InvalidDensity](seek(view, namespace, Some(1L), 1, budget))
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  store.test("a forward traversal outlasts the serving history window without dropping the next place") { db =>
+    val ledger = new ClickHouseManifestLedger(namespace)
+    val n = ManifestLedger.MaxHistory + 2
+    val expected = Vector.tabulate(n)(i => if (i % 2 == 0) first else second)
+    Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        _ <- ledger.units(engine).unit { live =>
+          live.adopt(first, Reported, start)
+          live.adopt(second, Reported, start)
+        }
+        // Use the writer's actual two row forms in one fixture insert; the subject is the forward read, not
+        // a thousand network round trips through the adoption writer.
+        _ <- engine.write { view =>
+          val forms = (1L to 2L).map(p => view.get(Kind, nativeKey(namespace, p)).get)
+          (3 to n).foreach(p => view.put(forms((p - 1) % forms.size).copy(key = nativeKey(namespace, p.toLong))))
+        }
+        _ <- engine.read { view =>
+          val firstPage = seek(view, namespace, None, ManifestLedger.MaxHistory, budget * 8)
+          assert(firstPage.more)
+          val lastPage = seek(view, namespace, Some(firstPage.rows.last.place), ManifestLedger.MaxHistory, budget * 8)
+          assert(!lastPage.more)
+          val seen = firstPage.rows ++ lastPage.rows
+          assertEquals(seen.map(_.place), (1L to n.toLong).toVector)
+          assertEquals(seen.map(_.document), expected.map(_.json.noSpaces))
+          assertEquals(ledger.history(view, ManifestLedger.MaxHistory).map(_.manifest.id), expected.takeRight(ManifestLedger.MaxHistory).reverse.map(_.id).toList)
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
 }

@@ -31,14 +31,14 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
     out
   }
   private def native(f: ClickHouseFixture): RuntimeInventory = new RuntimeInventory(f.db.direct, f.db.name, Engines.Units)
-  private def witness(f: ClickHouseFixture): ExportWitness.Target = {
+  private def witness(f: ClickHouseFixture, held: Option[Reservation] = None): ExportWitness.Target = {
     val db = native(f)
     val id = TargetId(db.identity(), f.db.name, Backend.ClickHouse)
     val commit = db.current().get
     val freeze = FreezeId(UUID.randomUUID())
     val digest = SourceFixture.hash
     val header = Header(PostgresLifecycle.searchFillSchema._2, UUID.randomUUID(), freeze.value, epoch, Placement.Store, digest, digest, digest, digest)
-    val reservation = Reservation(Frozen(FreezeRequest(freeze, id, Placement.Store), header), digest)
+    val reservation = held.getOrElse(Reservation(Frozen(FreezeRequest(freeze, id, Placement.Store), header), digest))
     ExportWitness.Target(reservation, NativeHead(id, commit.sequence, utf8(commit.id)))
   }
   private def page(e: ClickHouseEngine, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], b: Bounds): Page =
@@ -180,8 +180,9 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
       refusal(Refusal.InvalidRecord, key(text))(RegistryRead.adoption(text))
       run(a.write(_.delete(ClickHouseManifestLedger.Kind, ClickHouseManifestHistory.nativeKey(namespace, 2L))))
       val broken = witness(source)
-      val p = page(a, broken, Logical.Adoption, None, Bounds(1, Bounds.Production.bytes))
-      refusal(Refusal.InvalidDensity, key(logical.last))(page(a, broken, Logical.Adoption, p.next, Bounds.Production))
+      val cursor = Cursor(Logical.Adoption, broken.snapshot, CursorPosition.Keyset(key(logical.head)))
+      refusal(Refusal.InvalidDensity, key(logical.last))(page(a, broken, Logical.Adoption, None, Bounds(1, Bounds.Production.bytes)))
+      refusal(Refusal.InvalidDensity, key(logical.last))(page(a, broken, Logical.Adoption, Some(cursor), Bounds.Production))
     }}
   }
 
@@ -205,30 +206,43 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
       val sent = wire.requests.drop(before).map(ClickHouseFixture.text)
       assertEquals(sent.count(_.contains("AS native_key")), 1)
       assertEquals(sent.count(_.contains("SELECT key, body, s1, s2")), 0)
+      def profileSeal(rs: Vector[Record]): SealedManifest = seal(at.reservation.frozen.header, Logical.values.toVector.map { k =>
+        val acc = new KindAccumulator(k)
+        if (k == Logical.Profile) rs.foreach(acc.add)
+        acc.finish()
+      })
+      val planned = profileSeal(expected)
+      planned.requireSame(profileSeal(all(reopened, at, Logical.Profile, Bounds.Production)))
       val replacement = base.copy(profile = expected.last.id, descriptor = Json.obj("later" -> Json.fromString("replacement")))
       run(e.write(_.put(ProfileRow.row(replacement))))
       assertEquals(intercept[TransferFailure](page(reopened, at, Logical.Profile, first.next, Bounds.Production)).code, Refusal.TargetChanged)
-      val changed = witness(f)
+      val changed = witness(f, Some(at.reservation))
       assertEquals(intercept[TransferFailure](page(reopened, changed, Logical.Profile, first.next, Bounds.Production)).code, Refusal.InvalidCursor)
-      assertEquals(all(reopened, changed, Logical.Profile, Bounds.Production).map(encode), (expected.init :+ record(replacement)).map(encode))
+      val actual = all(reopened, changed, Logical.Profile, Bounds.Production)
+      assertEquals(actual.map(encode), (expected.init :+ record(replacement)).map(encode))
+      assertEquals(actual.size, expected.size)
+      refusal(Refusal.ManifestMismatch, key(expected.last))(planned.requireSame(profileSeal(actual)))
     }
   }
 
   test("blocked product descriptors are resolved by typed parent and grid across reopen, with admission before expansion") {
-    ClickHouseFixture { f =>
+    ClickHouseFixture { f => ClickHouseFixture { destination =>
       val e = f.recorded()._1
       val large = base.copy(descriptor = Json.obj("f" -> Json.fromString("é" * ((Blocks.ValueBytes - 8) / 2))))
       run(e.write { v => v.put(SpaceRow.row(base)); v.put(ProfileRow.row(large)) })
       val at = witness(f)
       val canonical = canonicalJson(large.descriptor)
       val expected = record(large).copy(descriptor = Value.Blocked(ValueForm.SemanticJson, ValueRef(canonical.size.toLong, Digest.hash(canonical))))
-      assertEquals(page(e, at, Logical.Profile, None, Bounds.Production).records.map(encode), Vector(encode(expected)))
-      val o = ImportClosure.obligations(at.reservation.binding, expected).head
+      val observed = page(e, at, Logical.Profile, None, Bounds.Production).records
+      assertEquals(observed.map(encode), Vector(encode(expected)))
+      val wireProfile = observed.head.asInstanceOf[Record.Profile]
+      val o = ImportClosure.obligations(at.reservation.binding, wireProfile).head
       def window(target: BlockObligation, offset: Long): Bytes = {
         val reopened = f.engine()
         run(reopened.read(RegistryRead.productBlock(_, at, target, offset)))
       }
-      assertEquals(window(o, 0L) ++ window(o, BlockBytes.toLong), canonical)
+      val wireBytes = window(o, 0L) ++ window(o, BlockBytes.toLong)
+      assertEquals(wireBytes, canonical)
       refusal(Refusal.InvalidBytes, o.parent)(window(o, 1L))
       refusal(Refusal.InvalidBytes, o.parent)(window(o.copy(field = ValueField.Document), 0L))
       refusal(Refusal.InvalidBytes, o.parent)(window(o.copy(binding = Digest.hash(Vector.empty)), 0L))
@@ -241,9 +255,29 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
       assertEquals(run(RegistryRead.cost(expected, boundary(expected, canonical), Nil, fit, ServerAnswer)), admitted)
       val short = fit.copy(bytes = fit.bytes - 1L)
       refusal(Refusal.Limit, key(expected))(run(RegistryRead.cost(expected, boundary(expected, canonical), Nil, short, ServerAnswer)))
-      val restored = ProfileRow.row(RegistryRead.profile(expected, large.descriptor))
-      run(f.engine(fit).write(_.put(restored)))
-      val refused = intercept[ponygirls.storage.StorageFailure](run(f.engine(short).write(_.put(restored))))
+      var reads = Vector.empty[Long]
+      val frozen = new ClickHouseTransferKindSeam.FrozenRecord {
+        def source: ExportView = fail("this profile needs only its wire windows")
+        def block(field: ValueField, offset: Long): IO[Record.ValueBlock] = IO { reads :+= offset } *> boundary(wireProfile, wireBytes).block(field, offset)
+      }
+      Vector((config.copy(bytes = BlockBytes), ServerAnswer), (config.copy(rowJson = BlockBytes), ServerAnswer),
+        (config, 3L * BlockBytes)).foreach { (limits, answer) =>
+        refusal(Refusal.Limit, key(expected))(run(RegistryRead.cost(wireProfile, frozen, Nil, limits, answer)))
+      }
+      assertEquals(reads, Vector.empty)
+      val (decoded, _) = run(Blocks.descriptor(wireProfile, frozen, Blocks.ValueBytes.toLong))
+      assertEquals(reads, Vector(0L, BlockBytes.toLong))
+      val restored = ProfileRow.row(RegistryRead.profile(wireProfile, decoded))
+      val other = destination.engine(fit)
+      run(other.createTables(Nil))
+      run(other.write(_.put(SpaceRow.row(base))))
+      run(other.write(_.put(restored)))
+      val reopened = destination.engine()
+      val native = run(reopened.read(_.get(ProfileRow.kind.name, ProfileRow.kind.key(large.profile)).get))
+      assert(ProfileRow.same(native, large))
+      assertEquals(canonicalJson(ProfileRow.value(native).descriptor), canonical)
+      assertEquals(page(reopened, witness(destination), Logical.Profile, None, Bounds.Production).records.map(encode), Vector(encode(expected)))
+      val refused = intercept[ponygirls.storage.StorageFailure](run(destination.engine(short).write(_.put(restored))))
       assertEquals(refused.failureClass, ponygirls.storage.StorageFailureClass.UnitTooLarge)
       println(s"registry largest descriptor: ${canonical.size} canonical bytes, ${admitted.bytes} native charge, ${admitted.largestRow} JSON line bound")
       val tooLong = expected.copy(descriptor = Value.Blocked(ValueForm.SemanticJson, ValueRef(Blocks.ValueBytes.toLong + 1L, Digest.hash(Vector.empty))))
@@ -251,6 +285,44 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
       val explosive = large.copy(descriptor = io.circe.parser.parse("[1e2000000000]").toOption.get)
       run(e.write(_.put(ProfileRow.row(explosive))))
       refusal(Refusal.Limit, key(expected))(page(e, witness(f), Logical.Profile, None, Bounds.Production))
+    }}
+  }
+
+  test("a page cuts before rendering the third decimal expansion and resumes at its last emitted profile") {
+    ClickHouseFixture { f =>
+      val e = f.recorded()._1
+      val count = 7000
+      val packed = io.circe.parser.parse(Vector.fill(count)("1e250").mkString("[", ",", "]")).toOption.get
+      val plain = utf8(Vector.fill(count)("1" + "0" * 250).mkString("[", ",", "]"))
+      val descriptor = Value.Blocked(ValueForm.SemanticJson, ValueRef(plain.size.toLong, Digest.hash(plain)))
+      val profiles = Vector("a", "b", "c").map(id => base.copy(profile = id, descriptor = packed))
+      val expected = profiles.map(p => record(p).copy(descriptor = descriptor))
+      run(e.write(v => profiles.foreach(p => v.put(ProfileRow.row(p)))))
+      val at = witness(f)
+      val first = run(e.read(RegistryRead.readPage(_, at, Logical.Profile, None, Bounds.Production)))
+      assertEquals(first.page.records.map(encode), expected.take(2).map(encode))
+      assertEquals(first.expandedBytes, plain.size.toLong * 2L)
+      assertEquals(first.page.next.map(_.position), Some(CursorPosition.Keyset(key(expected(1)))))
+      assertEquals(page(e, at, Logical.Profile, first.page.next, Bounds.Production).records.map(encode), expected.drop(2).map(encode))
+    }
+  }
+
+  test("preflight and readback agree about a narrow locator answer, including an empty kind") {
+    ClickHouseFixture { f =>
+      val (e, _) = f.configured(_.copy(maxAnswerBytes = BlockBytes.toLong))
+      run(e.createTables(Nil))
+      run(e.write(_.put(SpaceRow.row(base))))
+      val at = witness(f)
+      val r = embedded(base)
+      val units = UnitLimits.production
+      run(RegistryRead.cost(r, boundary(r, Vector.empty), Nil, units, ServerAnswer))
+      refusal(Refusal.Limit, key(r))(run(RegistryRead.cost(r, boundary(r, Vector.empty), Nil, units, BlockBytes)))
+      Vector(Logical.Space, Logical.Profile).foreach { kind =>
+        val admission = intercept[TransferFailure](RegistryRead.startCensus(kind, BlockBytes))
+        val observed = intercept[TransferFailure](page(e, at, kind, None, Bounds.Production))
+        assertEquals((admission.code, admission.kind), (Refusal.Limit, Some(kind)))
+        assertEquals((observed.code, observed.kind), (admission.code, admission.kind))
+      }
     }
   }
 
@@ -299,7 +371,7 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
       val late = Cursor(Logical.Profile, at.snapshot, CursorPosition.Keyset(key(wanted(cap - 2))))
       val tail = page(e, at, Logical.Profile, Some(late), Bounds.Production)
       assertEquals(tail.records.map(encode), Vector(encode(wanted.last)))
-      val census = wanted.zip(rows).foldLeft(RegistryRead.emptyCensus) { case (c, (r, stored)) => c.add(key(r), Measure.of(stored)) }
+      val census = wanted.zip(rows).foldLeft(RegistryRead.startCensus(Logical.Profile, ServerAnswer)) { case (c, (r, stored)) => c.add(key(r), Measure.of(stored)) }
       val over = record(base.copy(profile = "unadmitted"))
       refusal(Refusal.Limit, key(over))(census.add(key(over), Measure.of(ProfileRow.row(base.copy(profile = over.id)))))
       val plan = f.db.rows(s"EXPLAIN indexes=1 SELECT key, argMax(body, seq) FROM control WHERE kind = '${ProfileRow.kind.name}' AND seq <= ${at.head.generation} GROUP BY key ORDER BY key LIMIT ${cap + 1}")
