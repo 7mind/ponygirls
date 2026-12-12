@@ -712,6 +712,31 @@ results are assembled under a charge and re-emitted in 1 MiB windows from the na
 product table. Nonempty kinds 13–56 and filesystem placement (even without extents) are refused before reserve,
 not dropped. Registry, archive/files, work, publications and search have no registered import family.
 
+**Store-placement Archive extension.** The Archive family (18–25 and 27) has a bounded frozen census
+and a separate product readback. A live source uses its first revision's producer and its assigned head epoch;
+a tombstone keeps only the mapping and tombstone, and its head is proved by the greatest permanent receipt
+revision for that exact identity. Historical cuts independently prove message density, sparse raw-record keys
+and every file prefix. Wire file blocks can split a UTF-8 scalar; native raw rows cannot. Each revision installs
+only its delta; later scratch foci release the shared wire data after the last revision uses it. No siblings or their
+windows are erased by a revision step. The final block names products with their actual collector references,
+not with a journal-only stage name. The readback audits native keys outside the UUID seek prefixes and hashes
+named product content, never unnamed scratch. Legacy cuts have private collision-checked coordinates and no
+append state. Files placement, uploads (28–29) and a published pointer whose kind 41 is not installed refuse
+before reserve; a receipt is never reclassified as an upload without a proved committed attempt.
+
+The Archive receives at most five raw records per origin within the current checked envelope. Other ceilings
+include the source reader's locator and receipt limits, the archive view's per-kind/per-origin limits, and a
+joint frozen proof no larger than the configured transfer byte allowance. These are admission ceilings, not
+production throughput or size claims. The importer remains dark, PostgreSQL stays in production, and a
+hardening review and production-sized rehearsal are owed before any production transfer.
+
+An owned PostgreSQL → explicit-family ClickHouse slice carried 28 Archive records, including a five-record
+raw origin, a split scalar, an empty file and out-of-order permanent receipts. With authority and empty-kind
+work included, copy took 46.13 s (0.61 Archive records/s), validation plus promotion 77.17 s (0.36/s) and
+readback 39.38 s (0.71/s). One-minute load was 82.61 at suite start and 68.52 at the Ready sample. The Ready
+active parts held 160,270 bytes of control, scratch and products together. This is a sample, not a bound on
+merge space or a rehearsal of the complete manifest or default entrance.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer

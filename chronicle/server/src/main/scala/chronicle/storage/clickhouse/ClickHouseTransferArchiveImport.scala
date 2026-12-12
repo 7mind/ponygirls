@@ -27,11 +27,8 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
       Logical.RevisionFile -> rule(2, 319), Logical.File -> rule(1, 319), Logical.FileBlock -> rule(2, 162),
       Logical.IngestReceipt -> rule(2, 319))
   }
-  private def frames(record: Record): Long = {
-    val doc = ClickHouseTransferArchiveImportFrames.stage(record).document
-    // Binding and logical hash plus the frame as the family table stores it. The control separately prices its locators.
-    utf8(doc.noSpaces).size.toLong + 256L
-  }
+  private val FrameRoom = 256L // Binding, logical hash and framing; control separately prices its locators.
+  private val ScratchRoom = 1024L
 
   final class Certified private[ClickHouseTransferArchiveImport] (priced: Map[Key, (Digest, Cost)]) {
     def cost(row: Record): Cost = {
@@ -60,13 +57,20 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
     def retain(row: Record): Unit = {
       val k = key(row)
       val encoded = encode(row).size.toLong
-      check(k, encoded <= room, Refusal.Limit)
+      val address = encodeKey(k).size.toLong
+      val base64 = (encoded * 4 + 2) / 3
+      // Reserve room for expansion before producing a native JSON or Base64 frame.
+      val expansion = row match {
+        case _: Record.FileBlock | _: Record.ValueBlock => base64
+        case _ => encoded * 6L // JSON escaping can write six bytes for a single control character.
+      }
+      check(k, expansion + ScratchRoom + address <= room, Refusal.Limit)
       val weight = row match {
-        case _: Record.ValueBlock => (encoded * 4 + 2) / 3 + 1024L + encodeKey(k).size
+        case _: Record.ValueBlock => base64 + ScratchRoom + address
         case other =>
           val native = ClickHouseTransferArchiveImportFrames.stage(other)
           check(k, native.identities.forall(unique.add), Refusal.Duplicate)
-          frames(other) + 128L + encodeKey(k).size
+          utf8(native.document.noSpaces).size.toLong + FrameRoom + address + 128L
       }
       check(k, weight <= room, Refusal.Limit)
       room -= weight
