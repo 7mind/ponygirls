@@ -147,7 +147,7 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
         all.add(r1, v1, Vector.empty)
         val digest = Uploads.declarationDigest(Uploads.stored(ask))
         val (r2, v2) = receipt(owner, dead, digest, latest)
-        all.add(r2, v2, Vector(ClickHouseTransferArchiveProducts.CommittedUpload(id, owner, dead.sourceKey, r2.request, latest.sessionId, digest, v2)))
+        all.add(r2, v2, Vector(product(reopened, Upload, Upload.key(id))))
         all
       }
       val frozen = startCensus(Placement.Store, measured, fixture.limits.answerBytes)
@@ -162,8 +162,7 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
       admitSource(early, claimedEarly); early.owner(owner); early.dead(unsettled, fixture.limits)
       val uploadDigest = Uploads.declarationDigest(Uploads.stored(ask))
       val (later, laterBody) = receipt(owner, dead, uploadDigest, latest)
-      val binding = ClickHouseTransferArchiveProducts.CommittedUpload(id, owner, dead.sourceKey, later.request, latest.sessionId, uploadDigest, laterBody)
-      checkRefused(Refusal.InvalidRecord, claimedEarly)(unsettled.add(later, laterBody, Vector(binding)))
+      checkRefused(Refusal.InvalidRecord, claimedEarly)(unsettled.add(later, laterBody, Vector(product(reopened, Upload, Upload.key(id)))))
       val wrong = dead.copy(revision = latest.revision + 1)
       checkRefused(Refusal.ManifestMismatch, wrong)(tombstoneRows(wrong, proved(wrong)))
       checkRefused(Refusal.MissingLink, dead)(tombstoneRows(dead, receipts(dead, measured)))
@@ -475,19 +474,20 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
       assert(storage.mutations.mutate(owner)(_.purge(done.sessionId)))
       storage.maintenance.deletePurged.unsafeRunSync()
       val dead = new Record.Source(done.sessionId, owner, Uploads.sourceKey(open.source), done.revision, None, true)
-      val declarationBytes = nativeFieldSize(product(storage, Upload, Upload.key(upload)), "declaration")
-      prove(dead, declarationBytes)
+      val retained = product(storage, Upload, Upload.key(upload))
+      val declarationBytes = nativeFieldSize(retained, "declaration")
       val digest = Uploads.declarationDigest(Uploads.stored(open))
       val (r, result) = receipt(owner, dead, digest, done)
-      val binding = ClickHouseTransferArchiveProducts.CommittedUpload(upload, owner, dead.sourceKey, r.request, done.sessionId, digest, result)
       def preflight(limits: Limits): Unit = {
         val census = startCensus(Placement.Store, limits, fixture.limits.answerBytes)
         admitSource(census, dead); census.owner(owner)
         val proof = receipts(dead, limits)
-        proof.add(r, result, Vector(binding))
+        proof.add(r, result, Vector(retained))
         census.dead(proof, fixture.limits)
         finishCensus(census)
       }
+      preflight(measured.copy(envelopeBytes = declarationBytes))
+      prove(dead, declarationBytes)
       checkRefused(Refusal.Limit, dead)(preflight(measured.copy(envelopeBytes = declarationBytes - 1L)))
     }
   }

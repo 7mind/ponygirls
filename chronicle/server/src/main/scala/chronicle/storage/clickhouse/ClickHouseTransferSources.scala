@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{ArchiveProjection, Uploads, Wire}
-import chronicle.api.IngestReceipt
+import chronicle.api.{IngestReceipt, UploadOpen, UploadPhase}
 import chronicle.storage.transfer.{Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
@@ -11,7 +11,7 @@ import ponygirls.clickhouse.{Columns, Row}
 
 /** Kind 18 plans. These build product rows, not migration rows. The caller owns all units and INSERTs. */
 private[clickhouse] object ClickHouseTransferSources {
-  import ClickHouseTransferArchiveProducts.{ProductCharge, charge, envelope, origin, receiptRow}
+  import ClickHouseTransferArchiveProducts.{CommittedUpload, ProductCharge, charge, envelope, origin, receiptRow}
   import ClickHouseTransferArchiveValues.*
   import ClickHouseTransferKindSeam.{Acknowledged, ProductInsert}
 
@@ -66,13 +66,21 @@ private[clickhouse] object ClickHouseTransferSources {
     private var largest = Option.empty[Int]
     private var room = limits.receiptBytes
     private var sealedGroup = false
-    def add(receipt: Record.IngestReceipt, result: Json,
-      committed: Vector[ClickHouseTransferArchiveProducts.CommittedUpload]): Unit = atSource(key) {
+    /** Kind 28 supplies the checked, planned header of the latest attempt for this receipt identity,
+      * if present. Its declaration and enclosing native row must fit the same projection as readback. */
+    def add(receipt: Record.IngestReceipt, result: Json, latestAttempts: Vector[Row]): Unit = atSource(key) {
       checked(key, Refusal.InvalidRecord) {
         check(key, !sealedGroup)
         check(key, (receipt.owner, receipt.sourceKey) == ((source.owner, source.sourceKey)), Refusal.MissingLink)
         check(key, !requests(receipt.request), Refusal.Duplicate)
         check(key, requests.size < limits.byReceipt, Refusal.Limit)
+        check(key, latestAttempts.size <= 1, Refusal.Duplicate)
+        val committed = latestAttempts.flatMap { row =>
+          val upload = checkedUpload(key, row, 0L, limits)
+          val attempt = upload.attempt
+          check(key, (attempt.owner, attempt.key, attempt.requestId) == ((source.owner, source.sourceKey, receipt.request)), Refusal.MissingLink)
+          upload.committed
+        }
         // Retain only the request identity and maximum, never a receipt or upload payload.
         val native = receiptRow(receipt, source.session, result, committed, limits.envelopeBytes)
         val weight = projectionBytes(native)
@@ -110,6 +118,31 @@ private[clickhouse] object ClickHouseTransferSources {
   private[clickhouse] def checkSelected(key: Key, value: Json, bytes: Long): Unit = {
     canonicalSize(key, value, bytes)
     check(key, value.noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong <= bytes, Refusal.Limit)
+  }
+
+  private[clickhouse] def uploadFields(limits: Limits): Vector[(String, Long)] =
+    Vector("declaration" -> limits.envelopeBytes, "receipt" -> limits.envelopeBytes)
+
+  private[clickhouse] final case class CheckedUpload(attempt: StoredUpload, result: Json) {
+    val digest: String = Uploads.declarationDigest(attempt.declaration)
+    def committed: Option[CommittedUpload] = Option.when(attempt.phase == UploadPhase.Committed)(
+      CommittedUpload(attempt.id, attempt.owner, attempt.key, attempt.requestId, attempt.source, digest, result))
+  }
+  private[clickhouse] def checkedUpload(key: Key, native: Row, stamp: Long, limits: Limits): CheckedUpload = {
+    import Stored.*
+    val kind = ChronicleKinds.Upload
+    check(key, native.kind == kind.name && native.columns.a1.isEmpty && native.columns.a2.isEmpty)
+    check(key, native.key.length.toLong + native.body.length + native.columns.s1.length + native.columns.s2.length <= PointRow &&
+      projectionBytes(native) <= PointRow, Refusal.Limit)
+    val fields = Stored.fields(kind, native.body)
+    val selected = uploadFields(limits).map { (name, bytes) =>
+      val value = fields.json(kind, name)
+      checkSelected(key, value, bytes)
+      value
+    }
+    val attempt = ClickHouseUploadRows.attempt(native, stamp)
+    same(key, selected.head, Wire.encode(UploadOpen.codecJson, attempt.declaration))
+    CheckedUpload(attempt, selected(1))
   }
 
   /** Later B obtains these cuts from the checked kind-19 assignment, including its private legacy epoch.

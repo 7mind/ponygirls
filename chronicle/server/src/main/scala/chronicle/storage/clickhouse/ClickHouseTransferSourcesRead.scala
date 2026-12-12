@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{ArchiveProjection, Uploads, Wire}
-import chronicle.api.{IngestReceipt, UploadPhase}
+import chronicle.{ArchiveProjection, Wire}
+import chronicle.api.IngestReceipt
 import chronicle.storage.transfer.{Backend, ExportWitness, NativeHead, Refusal, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import java.nio.ByteBuffer
@@ -295,30 +295,24 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
   /** Use kind 27's binding check for both receipt varieties. The intent's latest row and the committed
     * attempt are found under their own measured prefix and exact key, not by a scan of all uploads. */
   private def checkedReceipt(view: ReadView, a: Address, request: UUID, row: Row, limits: Limits): IngestReceipt = {
-    import ClickHouseTransferArchiveProducts.{CommittedUpload, receiptBinding}
+    import ClickHouseTransferArchiveProducts.receiptBinding
     val fields = Stored.fields(Receipt, row.body)
     import Stored.*
     val body = fields.json(Receipt, "receipt")
     val native = fields.text(Receipt, "digest")
-    canonicalSize(a.key, body, limits.envelopeBytes)
+    checkSelected(a.key, body, limits.envelopeBytes)
     val intentKey = Intent.prefix(a.owner, a.digest, request)
     val last = scan(view, a.key, Intent, intentKey, 1, PointRow, None, latest = true).headOption
     val upload = last.flatMap { intent =>
       val serial = Stored.number(Intent, Stored.parts(Intent, intent.key)(3), 10)
       check(a.key, intent.key == Intent.key(a.owner, a.digest, request, serial))
       val id = Stored.id(Intent, intent.body)
-      val product = required(view, a.key, Upload, Upload.key(id), Vector("declaration" -> limits.envelopeBytes, "receipt" -> limits.envelopeBytes))
-      val fields = Stored.fields(Upload, product.body)
-      val declaration = fields.json(Upload, "declaration")
-      val result = fields.json(Upload, "receipt")
-      canonicalSize(a.key, declaration, limits.envelopeBytes)
-      canonicalSize(a.key, result, limits.envelopeBytes)
-      val attempt = ClickHouseUploadRows.attempt(product, view.stamp)
-      same(a.key, declaration, Wire.encode(chronicle.api.UploadOpen.codecJson, attempt.declaration))
-      check(a.key, (attempt.owner, attempt.key, attempt.requestId, attempt.serial, Uploads.declarationDigest(attempt.declaration)) ==
+      val native = required(view, a.key, Upload, Upload.key(id), uploadFields(limits))
+      val held = checkedUpload(a.key, native, view.stamp, limits)
+      val attempt = held.attempt
+      check(a.key, (attempt.owner, attempt.key, attempt.requestId, attempt.serial, held.digest) ==
         ((a.owner, a.digest, request, serial, intent.columns.s1)), Refusal.MissingLink)
-      Option.when(attempt.phase == UploadPhase.Committed)(CommittedUpload(id, attempt.owner, attempt.key, attempt.requestId,
-        attempt.source, intent.columns.s1, result))
+      held.committed
     }
     val bare = upload.fold(native) { bound =>
       check(a.key, native == ClickHouseUploadRows.receiptDigest(bound.digest), Refusal.MissingLink)
