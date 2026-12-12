@@ -47,6 +47,7 @@ object PostgresTransferThroughput {
     val initial = PgFixtures.config(); val suffix = UUID.randomUUID().toString.replace("-","")
     val role = s"fence_$suffix"; val database = s"fence_db_$suffix"; val outside = s"Behind $suffix"
     verifiedAdmin(None) { (c,_) =>
+      require(Vector("fsync","synchronous_commit","full_page_writes").forall(n => Sql.one(c,"SELECT current_setting(?)",n)(_.getString(1)).contains("on")),"use the durable pg-one mode for a measurement")
       Sql.exec(c,s"CREATE ROLE $role LOGIN PASSWORD '${PgFixtures.databasePassword}'")
       Sql.exec(c,s"CREATE DATABASE $database TEMPLATE template0")
     }

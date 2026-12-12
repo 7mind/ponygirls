@@ -197,6 +197,26 @@ private[transfer] object PostgresTransferThroughputBaseline {
       volume = Some(d); blocks=blockKinds; orderKinds=orders; d
     }
   }
+  private def directReads(f: Fixture,w: Frozen,fence: PostgresTransferFence,volume: CombinedDirectory): (Kind,Option[Cursor]) => PostgresFrozenTransferRead.ReadPage = {
+    val reg = new PostgresFrozenTransferRegistry(fence,w); val index = volume.order
+    val render = PostgresTransferDatumRenderer
+    val readers = Vector(new PostgresFrozenTransferRegistryBlocks(reg,render),new PostgresFrozenTransferWork(fence,render),
+      new PostgresFrozenTransferPublication(render,index),new PostgresFrozenTransferArchive(render,index,new PostgresFrozenTransferArchiveFiles.Reads(None)),
+      new PostgresFrozenTransferSearch(w,render,index,f.db.profiles,f.config.indexingPolicy.defaultEnabled))
+    (k,after) => readers.find(_.kinds(k)).fold(reg.page(k,after,wide))(owner => fence.readFrozen(w)(owner.parents(_,w,k,after,wide).read)).unsafeRunSync()
+  }
+  /** Separate warm cell on its own plant: prime the worker, catalogue and actual native seeks
+    * on this fixture, not the measured volume. No prepared order or observation is reused. */
+  private def prime(f: Fixture,w: Frozen): Unit = directory { dir =>
+    val start = System.nanoTime(); val open = new Open; val fence = current(f.db)
+    val (prep,close) = PostgresTransferPreparation.openWith(fence,w,dir,f.db.profiles,f.config.indexingPolicy.defaultEnabled,None,open).allocated.unsafeRunSync()
+    try {
+      prep.prepareOrder.unsafeRunSync()
+      val direct = directReads(f,w,fence,open.volume.get)
+      val rows = Kind.values.iterator.filterNot(_ == Kind.ValueBlock).map(k => direct(k,None).page.records.size).sum
+      println(s"PRIMER complete-order-and-census plus first native page per directly readable kind; rows=$rows seconds=${(System.nanoTime()-start)/1e9}; not a full payload scan")
+    } finally close.unsafeRunSync()
+  }
   private def walk(label: String,f: Fixture,w: Frozen,m: Traffic,path: Path,profile: Boolean,historicalLimit: Boolean): Unit = {
     val r = new Reporter(label,f,m,path,profile); val factory = new Open; val fence = current(f.db)
     def open() = PostgresTransferPreparation.openWith(fence,w,path,f.db.profiles,f.config.indexingPolicy.defaultEnabled,None,factory).allocated.unsafeRunSync()
@@ -217,15 +237,11 @@ private[transfer] object PostgresTransferThroughputBaseline {
           while (!end) { end = p.orderStep(k,compare).unsafeRunSync(); st.steps += 1 }
         }
       }
-      val reg = new PostgresFrozenTransferRegistry(fence,w); val index = factory.volume.get.order
-      val render = PostgresTransferDatumRenderer
-      val readers = Vector(new PostgresFrozenTransferRegistryBlocks(reg,render),new PostgresFrozenTransferWork(fence,render),
-        new PostgresFrozenTransferPublication(render,index),new PostgresFrozenTransferArchive(render,index,new PostgresFrozenTransferArchiveFiles.Reads(None)),
-        new PostgresFrozenTransferSearch(w,render,index,f.db.profiles,f.config.indexingPolicy.defaultEnabled))
+      val direct = directReads(f,w,fence,factory.volume.get)
       println(s"M fixture=$label phase=reader-only kind=${Kind.ValueBlock} NA=composed-only; measured in assembly-page")
       for (k <- Kind.values if k != Kind.ValueBlock) r.phase("reader-only",Some(k)) { st =>
         pages(k,st) { after =>
-          val read = readers.find(_.kinds(k)).fold(reg.page(k,after,wide))(owner => fence.readFrozen(w)(owner.parents(_,w,k,after,wide).read)).unsafeRunSync()
+          val read = direct(k,after)
           st.read(read); read.page
         }
       }
@@ -277,7 +293,7 @@ private[transfer] object PostgresTransferThroughputBaseline {
       use(f,current(f.db).freeze(PostgresTransferFenceFixture.request()).unsafeRunSync(),meter)
     }
   }
-  private def child(suffix: String,width: Int,label: String,profile: Boolean,id: UUID,sample: Boolean): Unit = {
+  private def child(suffix: String,width: Int,label: String,profile: Boolean,id: UUID,sample: Boolean,cache: String): Unit = {
     require(suffix.matches("[0-9a-f]{32}")); val role = s"fence_$suffix"
     val base = PgFixtures.config(); val cfg = base.copy(databaseUser=role,jdbcUrl=base.jdbcUrl.take(base.jdbcUrl.lastIndexOf('/')+1)+s"fence_db_$suffix",embedding=base.embedding.copy(dimensions=width))
     val meter = new Traffic
@@ -287,39 +303,33 @@ private[transfer] object PostgresTransferThroughputBaseline {
         case SourceStanding.Frozen(w) if w.request.id.value == id => w
         case _ => throw TransferFailure(Refusal.SourceChanged)
       }
-      for (cache <- Vector("evicted-fixture-buffers-fresh-jvm-os-uncontrolled","same-server-warm-jvm")) directory { p =>
-        println(s"VOLUME fixture=$label cache=$cache filesystem=${Files.getFileStore(p).`type`()} newVolume=true; cold describes startup, not cold storage for subsequent phases; reader-only and assembly are separate invocations")
-        walk(s"$label/$cache",f,frozen,meter,p,profile,sample)
+      if (cache == "warm") prime(f,frozen)
+      directory { p =>
+        val state = if (cache == "cold") "evicted-fixture-buffers-fresh-jvm-os-uncontrolled" else "same-worker-primed-first-pages"
+        println(s"VOLUME fixture=$label cache=$state filesystem=${Files.getFileStore(p).`type`()} newVolume=true; cache condition at startup, not cold storage for subsequent phases; reader-only and assembly are separate invocations")
+        walk(s"$label/$state",f,frozen,meter,p,profile,sample)
       }
     }
   }
   def run(args: Array[String]): Unit = {
-    if (args.headOption.contains("child")) { child(args(1),args(2).toInt,args(3),args(4).toBoolean,UUID.fromString(args(5)),args(6).toBoolean); return }
-    source()
-    val controls = Vector("initialized" -> 0,"product" -> 64)
-    val fixtures = args.toVector match {
-      case Vector("initialized") => controls.take(1)
-      case Vector("product") => controls.drop(1)
-      case Vector(shape,size) if Set("diverse","historical")(shape) => Vector(shape -> size.toInt)
-      case sizes => controls ++ sizes.flatMap(s => Vector("historical" -> s.toInt,"diverse" -> s.toInt))
+    if (args.headOption.contains("child")) { child(args(1),args(2).toInt,args(3),args(4).toBoolean,UUID.fromString(args(5)),args(6).toBoolean,args(7)); return }
+    val (shape,n,profile,cache) = args.toVector match {
+      case Vector(s,n,mode,c) if Set("wall","profile")(mode) && Set("cold","warm")(c) => (s,n.toInt,mode == "profile",c)
+      case _ => throw new IllegalArgumentException("expected: initialized|product|historical|diverse population wall|profile cold|warm (one owned cell)")
     }
-    for ((shape,n) <- fixtures) {
-      withPlant(shape,n) { (f,frozen,_) =>
-        val width = f.config.embedding.dimensions
-        for (profile <- Vector(false,true)) {
-          cold(f.config.jdbcUrl.split('/').last)
-          val name = PostgresTransferThroughput.getClass.getName.stripSuffix("$")
-          val process = new ProcessBuilder(Path.of(sys.props("java.home"),"bin","java").toString,"-cp",sys.props("java.class.path"),name,
-            "child",f.schema.stripPrefix("fence_"),width.toString,s"$shape-$n",profile.toString,frozen.request.id.value.toString,(shape=="historical" && n>=100000).toString)
-          val child = process.inheritIO().start()
-          try {
-            require(child.waitFor(1,java.util.concurrent.TimeUnit.DAYS),s"measurement did not finish in one day: $shape/$n")
-            require(child.exitValue()==0,s"baseline child failed: $shape/$n profile=$profile")
-          } finally if (child.isAlive) {
-            child.destroy()
-            if (!child.waitFor(5,java.util.concurrent.TimeUnit.SECONDS)) child.destroyForcibly()
-          }
-        }
+    source()
+    withPlant(shape,n) { (f,frozen,_) =>
+      if (cache == "cold") cold(f.config.jdbcUrl.split('/').last)
+      val name = PostgresTransferThroughput.getClass.getName.stripSuffix("$")
+      val process = new ProcessBuilder(Path.of(sys.props("java.home"),"bin","java").toString,"-cp",sys.props("java.class.path"),name,
+        "child",f.schema.stripPrefix("fence_"),f.config.embedding.dimensions.toString,s"$shape-$n",profile.toString,frozen.request.id.value.toString,(shape=="historical" && n>=100000).toString,cache)
+      val child = process.inheritIO().start()
+      try {
+        require(child.waitFor(1,java.util.concurrent.TimeUnit.DAYS),s"measurement did not finish in one day: $shape/$n")
+        require(child.exitValue()==0,s"baseline child failed: $shape/$n profile=$profile")
+      } finally if (child.isAlive) {
+        child.destroy()
+        if (!child.waitFor(5,java.util.concurrent.TimeUnit.SECONDS)) child.destroyForcibly()
       }
     }
   }
