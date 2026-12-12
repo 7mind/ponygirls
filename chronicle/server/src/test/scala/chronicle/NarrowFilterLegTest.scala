@@ -1099,6 +1099,28 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         val rare=texts.find(t => t.expression=="mode:semantic project:rare needle" && !t.search).get
         assertEquals(d.index.browse("a",listed(rare.expression),rare.parsed,rare.parsed.textOperands.map(ArchiveVector(_,east))).rows.map(_.head.id).toSet,Set(f.rare,f.sharedRare,f.plain))
       }
+    },
+    "unit LC (the list counts first), the lock statement and the requests without a leg: under a required field a request in the mode Lexical and a request without a term send no lock statement before their page, and a request by meaning sends none before its count; a request of the default mode whose first term has a word query sends exactly one, the statement of the order of its page, before its count; of the list and of a search in a column's order" -> { (s,f) =>
+      // The lock statement keeps the order in which a request asks for the tables of its page where the count would
+      // ask for them in another (PostgresArchiveIndex.execute). A request without a leg counts nothing, and a
+      // request by meaning counts in the order of its page: neither has a reason to send it.
+      def locks(sent: List[SentStatements.Sent]): List[String] = sent.map(_.sql).filter(_.startsWith("LOCK TABLE"))
+      door(s,SemanticLegBudget.production) { d =>
+        for(search <- List(false,true)) {
+          val route=if(search) "a search in a column's order" else "the list"
+          for((expression,what) <- List("mode:lexical project:rare needle" -> "in the mode Lexical","project:rare" -> "without a term","mode:semantic project:rare needle" -> "by meaning")) {
+            val (_,sent)=d.executed(Request("a",expression,east,search).send(d.index))
+            // The request sent its page, so the statements of this read were recorded.
+            assert(sent.exists(_.sql.contains(corpus)),s"$route: `$expression` sent a statement of its page")
+            assertEquals(locks(sent),Nil,s"$route: a request $what, `$expression`, sends no lock statement")
+          }
+          // The same recorder sees the statement where it is due: once, and before the count.
+          val (_,sent)=d.executed(Request("a","project:rare needle",east,search).send(d.index))
+          assertEquals(locks(sent),List(PostgresArchiveIndex.hybridLocks),s"$route: the default mode, the first term with a word query: one lock statement, of the order of its page")
+          val (lock,count)=(sent.indexWhere(_.sql==PostgresArchiveIndex.hybridLocks),sent.indexWhere(statement => isGated(statement.sql)))
+          assert(lock>=0 && lock<count,s"$route: the lock statement stands before the count: places $lock and $count of ${sent.size}")
+        }
+      }
     }
   )
 
