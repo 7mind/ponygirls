@@ -611,6 +611,58 @@ ClickHouseEngine.resource(engineConfig)                                         
 new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineConfig))   // ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads, as far as built
 ```
 
+**Offline successor (not wired).** The dark PostgreSQL-to-ClickHouse importer checks the frozen source's layout
+witness without using JDBC. It binds the declared users (including administrator roles), configured tokens and
+profiles, account-key identity, adoption, policy, and placement. An indeterminate role, an unrepresentable record or
+an authority key collision refuses the import. The supported records are users, groups, memberships, invitations
+(with microsecond expiry), mutation receipts and epochs, and the six shared account kinds. Nonempty kinds outside
+authority are refused, not dropped. Registry, archives and files, work, publications and search are not yet imported.
+
+Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
+freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
+reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer
+registrations. Foreign objects, unnamed stages and pending mutations occupy the target. Admission requires sufficient
+visibility to prove absence, not merely an empty result from a privilege-filtered catalog. MergeTree presence is
+checked in unfiltered active-part metadata, not inferred from a table's visible rows or an empty read plan. The
+importer refuses non-Atomic databases and configurations that cannot expose the full catalog, mutation list, active
+parts, incarnation registrations or occupied stages (including an applicable filtering row policy). The catalog
+check refuses above 1,024 tables rather than inspecting a prefix. Before reserving it also proves visibility of the
+row-policy catalog (`SHOW ROW POLICIES` and unfiltered `SELECT` on `system.row_policies`) and refuses a policy
+on `control`, even if the table has no rows yet. Import and ordinary start use the same database principal.
+
+The reservation competes with the first ordinary write in the runtime's control log. A racing start may leave only
+its allowed DDL and writer registration; it cannot publish a serving layout after reservation. Acknowledged layout
+proof is local to a storage handle. Replacing or restoring a database (or its control log) under a running process is
+outside this claim. Old builds and direct writes that bypass Chronicle's admission are not fenced by the guard.
+This is detection, not a DDL or privilege lock: inspect before reservation, record a second passing
+inventory after reservation before copying, and inventory again before verification. Another principal's DDL or
+foreign staging between inventories is detected by the next inventory that can observe it, not prevented. Foreign
+objects found before reservation leave the target occupied; remove them before asking the runner to cancel. A refusal
+after reservation leaves it reserved so that the runner can disable it. Ordinary start, writes, staging and physical
+collection are refused while reserved, importing, verified or disabled with partial data.
+
+Each stage INSERT has its own preceding intent block identifying its exact table, namespace, source and stage ID.
+If the reply is lost, a new attempt gets a new ID; neither progress nor its journal receipt is written without an
+acknowledged, collector-named stage. Only this reservation's intents can explain orphan stages at the later inventories.
+Preflight certifies a digest-only seal of the source records against the frozen manifest. Before promotion,
+validation folds each bounded staged slice into running evidence in the same commit as its cursor and journal
+entry. Reopening resumes that evidence; the transition to installation compares the seals without rereading
+stages. A reopened importer rechecks its deployment, adoption, policy, key and placement bindings.
+The journal measures the final control versions (header included)
+and counts acknowledged staged rows and staged value characters. Each staged statement is limited to 20,000 rows
+and 4 Mi characters of values. The native three-user fixture charged 10 versions and 6,938 bytes for its copy block;
+the engine accepted that exact budget and refused one less row or byte. Its intent was a separate two-version,
+1,344-byte block. Opaque account rows are staged privately and written by the account adapter only at link;
+enrollment uniqueness reads the bounded enrollment set (at most one production manifest page and within one
+native answer budget in this slice).
+Treat a reserved, importing or disabled target as a store of account secrets until completed or dropped; do not dump
+its stages or transfer rows. A completed successor remains an ordinary account store.
+
+Verified compares the head that supplied the independent authority readback, then records the Verified event's
+own native commit. Complete compares that later head and the retirement and handoff witnesses; a matching replay
+never compares or rewrites later serving data. Native witnesses use the committed event row's physical sequence
+and commit ID and survive collection of an old header.
+
 **What exists.**
 
 `ClickHouseSearchUnits` is not wired to either search door. It joins archive, accounts and the pieces and heads

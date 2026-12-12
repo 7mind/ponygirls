@@ -66,6 +66,58 @@ final class ClickHouseStartTest extends munit.FunSuite {
     assertEquals(storage.reading(view => view.range(TargetRow.kind.page()(None, 10)).map(TargetRow.value)).toMap, users.map(_ -> OwnerTarget(profile.profile, 0L)).toMap)
   }}
 
+  test("invitation readback keeps a fractional microsecond-precision expiry") { ClickHouseFixture { fixture =>
+    val storage = fixture.storage()
+    started(storage, base)
+    val (group, invite) = (UUID.randomUUID(), UUID.randomUUID())
+    val stamp = storage.reading(_.stamp)
+    val expires = java.time.Instant.ofEpochMilli(stamp).plusSeconds(60L).plusNanos(123000L)
+    val micros = Math.addExact(Math.multiplyExact(expires.getEpochSecond, 1000000L), expires.getNano / 1000L)
+    val (i, byUser, byGroup) = (ChronicleKinds.Invite, ChronicleKinds.InviteByUser, ChronicleKinds.InviteByGroup)
+    storage.writing { view =>
+      view.put(Sharing.groupRow(group, "a", "shared"))
+      view.put(Row(i.name, i.key(invite), io.circe.Json.obj("group" -> io.circe.Json.fromString(group.toString),
+        "target" -> io.circe.Json.fromString("b"), "until" -> io.circe.Json.fromLong(micros), "accepted" -> io.circe.Json.False).noSpaces,
+        Columns.empty.copy(t1 = micros)))
+      view.put(Row(byUser.name, byUser.key("b", invite), "", Columns.empty))
+      view.put(Row(byGroup.name, byGroup.key(group, invite), "", Columns.empty))
+    }
+    assertEquals(storage.mutations.groups("b").invitations.map(value => java.time.Instant.parse(value.expiresAt)), List(expires))
+  }}
+
+  test("a committed layout with an unknown outcome does not prove a serving handle") { ClickHouseFixture { fixture =>
+    import cats.effect.IO
+    import cats.effect.unsafe.implicits.global
+    import java.util.concurrent.atomic.AtomicBoolean
+    import ponygirls.clickhouse.{Engines, ManualPace, RecordingWire, Wire, WireAnswer, WireLost, WireRequest}
+    val first = new AtomicBoolean(true)
+    val pace = new ManualPace
+    val wire = new RecordingWire(new Wire {
+      private val inner = fixture.db.wire()
+      def send(request: WireRequest): WireAnswer = {
+        val response = inner.send(request)
+        if (ClickHouseFixture.named(request) == "block" && response.status == 200 && first.compareAndSet(true, false)) {
+          pace.advance(Engines.Units.duration)
+          throw WireLost(WireLost.Reason.Connection)
+        }
+        response
+      }
+    })
+    Engines.over(fixture.db, Engines.Units, wire, pace).use { engine => IO.blocking {
+      val ordinary = fixture.storage(engine)
+      val unknown = intercept[StorageFailure](ordinary.writing(_.put(LayoutRow.row(ChronicleKinds.LayoutVersion))))
+      assertEquals(unknown.failureClass, StorageFailureClass.OutcomeUnknown)
+      assertEquals(ordinary.reading(_.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey)), Some(LayoutRow.row(ChronicleKinds.LayoutVersion)))
+      val before = wire.requests.size
+      ordinary.writing(_.put(Row("fixture", "after", "", Columns.empty)))
+      def guardReads(from: Int): Int = wire.requests.drop(from).count(_.query.exists(_._2 == ClickHouseTransferRows.State))
+      assertEquals(guardReads(before), 1, "the first acknowledged write has to judge transfer admission itself")
+      val proved = wire.requests.size
+      ordinary.writing(_.put(Row("fixture", "proved", "", Columns.empty)))
+      assertEquals(guardReads(proved), 0, "proof is retained after acknowledgement")
+    }}.unsafeRunSync()
+  }}
+
   test("what the operations cost: a reading of an epoch two statements; a start the tables' statements and one unit for reconciliation of the archive and shared accounts, with a block and its read-back only when it changes a row") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
     val storage = fixture.storage(engine)
@@ -91,16 +143,17 @@ final class ClickHouseStartTest extends munit.FunSuite {
     // store (the recorded floor), the last statement of every `createTables`.
     val definitions = List("SELECT groupArray(name) AS names, groupArray(create_table_qu")
     val recorded = List("SELECT groupArray(n1) AS floors, groupArray(n2) AS horizons,")
+    val admission = List("SELECT countIf(name = 'control') AS control, countIf(name = ", "opening read", "key of ch.transfer.state")
     assertEquals(costs.toMap, Map(
       // The first unit of an engine registers its writer before it opens.
-      "start, empty store" -> (creates ++ definitions ++ recorded ++ List("registration", "opening read") ++ changed),
+      "start, empty store" -> (admission ++ creates ++ definitions ++ recorded ++ List("registration", "opening read", "several reads") ++ changed),
       "start, laid out, same declaration" -> (creates ++ recorded ++ List("opening read") ++ unchanged),
       "start, laid out, one user changed" -> (creates ++ recorded ++ List("opening read") ++ changed),
       "security" -> List("opening read", "key of ch.epoch"),
       "indexing" -> List("opening read", "key of ch.epoch"),
       "a user enabled" -> (unit ++ block),
       "a user enabled that is enabled" -> unit,
-      "start, reconcile fingerprints on another engine" -> (creates ++ definitions ++ recorded ++ List("registration", "opening read", "chain page") ++ changed)))
+      "start, reconcile fingerprints on another engine" -> (admission ++ creates ++ definitions ++ recorded ++ List("registration", "opening read", "chain page", "several reads") ++ changed)))
   }}
 
   test("a store of another layout is refused migration-required before any other row of it is read, and nothing is written: one that holds the layout's row alone and one this release laid out") { ClickHouseFixture { fixture =>

@@ -431,6 +431,11 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     val reply = new AnsweredWire(fixture.db.wire())
     val wire = new RecordingWire(reply)
     val fitting = fixture.storage(fixture.over(_ => wire, exact))
+    // Republish the same layout through ordinary admission; the measured unit starts after that acknowledgement.
+    fitting.writing { view =>
+      view.put(view.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey).getOrElse(fail("missing serving layout")))
+    }
+    val warmupBlocks = wire.commits.size
     val at = reply.answers.size
     val calls = wire.requests.size
     val started = System.nanoTime()
@@ -440,11 +445,13 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     assertEquals(versions(fixture), measure.rows)
     assertEquals(fixture.db.rows("SELECT uniqExact(_block_number) AS n FROM control WHERE seq = (SELECT max(seq) FROM control)").head.whole("n"), 1L)
     assertEquals(readStatus(storage, service, request, who).pending, heads.toLong)
-    val blocks = wire.commits
+    val blocks = wire.commits.drop(warmupBlocks)
     assertEquals(blocks.size, 1)
     val inserts = wire.requests.drop(calls).map(ClickHouseFixture.named)
     assert(!inserts.exists(_.startsWith("staged ")))
-    assertEquals(inserts.size, 33)
+    // Cold: 34 includes registration, the first chain page and the guard read.
+    // ClickHouseStartTest pins the guard read before proof and its absence afterward.
+    assertEquals(inserts.size, 31)
     println(s"chronicle-clickhouse rebuild: heads=$heads new=$newJobs versions=${measure.rows} bytes=${measure.bytes} json-ceiling=${measure.rowJsonBytes} " +
       s"block-wire=${blocks.head.body.length} max-line-wire=${OwnerFreezeEngineBlock.lineBytes(blocks.head.body)} read-wire=${reply.answers.drop(at).map(_._2).sum} statements=${inserts.size} preview-ms=$previewMs accept-ms=$applyMs")
   }}
