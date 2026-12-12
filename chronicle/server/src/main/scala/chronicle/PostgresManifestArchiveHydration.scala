@@ -97,11 +97,11 @@ private[chronicle] object PostgresManifestArchiveHydration {
     List(session,reader,reader,reader,slot))
   def pinQuery(archive: PostgresArchive,reader: String,session: UUID,version: String,pin: String,epoch: Long): Query = Query(
     s"""SELECT g.id,g.revision,g.retired,g.session_id,g.profile,g.lineage,g.lineage_version,
-      receipt.version,receipt.installed_pin FROM ch_sources s
+      receipt.version,receipt.installed_pin,receipt.piece_count FROM ch_sources s
       JOIN ch_generations g ON g.id=s.published AND g.session_id=s.id
       JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=g.revision
       JOIN ch_revisions r ON r.session_id=s.id AND r.revision=g.revision
-      JOIN LATERAL (SELECT p.version,p.installed_pin FROM ch_pieces_preparation p WHERE p.session_id=s.id AND p.candidate=g.id
+      JOIN LATERAL (SELECT p.version,p.installed_pin,p.piece_count FROM ch_pieces_preparation p WHERE p.session_id=s.id AND p.candidate=g.id
         AND p.revision=g.revision AND p.revision_binding=r.binding_id AND p.profile=g.profile AND p.owner=s.owner
         AND p.state='sealed' AND p.version=? AND p.installed_pin=? AND p.incarnation=?
         ORDER BY p.attempt DESC LIMIT 1) receipt ON true
@@ -114,7 +114,8 @@ private[chronicle] object PostgresManifestArchiveHydration {
   // Scan lineage ranges once, intersecting with the sparse request before materializing any ranges. Do not discard
   // an invalid range or chunk before checking multiplicity. Scalar equalities expose both keys of ch_chunks_order.
   private def slotQuery(serving: Query,slots: Vector[Int],receipt: Boolean): Query = Query(
-    s"""WITH serving AS MATERIALIZED(${serving.sql}), wanted AS MATERIALIZED(SELECT slot FROM unnest(?::int[]) w(slot)),
+    s"""WITH serving AS MATERIALIZED(${serving.sql}), wanted AS MATERIALIZED(SELECT slot FROM unnest(?::int[]) w(slot)
+        ${if(receipt) "WHERE slot < (SELECT piece_count FROM serving)" else ""}),
       coverage AS (SELECT range_agg(int8range(slot::bigint,slot::bigint+1)) AS slots FROM wanted),
       ranges AS MATERIALIZED(SELECT seg.origin,seg.lo,seg.hi FROM serving g CROSS JOIN coverage
         JOIN ch_lineage_segments seg ON seg.lineage=g.lineage AND seg.kind='${GenerationRows.Kind.Piece.sql}'
