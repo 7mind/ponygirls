@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{ArchiveProjection, Check, ClaimRule, DomainError, EpochWriter, IndexProfileCatalog, Jobs, OwnerTarget, StorageFailure, StorageFailureClass, Wire}
+import chronicle.{ArchiveProjection, Check, ClaimRule, DomainError, EpochWriter, IndexProfileCatalog, Jobs, OwnerTarget, StorageFailure, StorageFailureClass, Uploads, Wire}
 import chronicle.api.{IngestReceipt, IngestRequest, JobState}
 import chronicle.storage.files.ExtentOwner
 import java.util.UUID
@@ -13,7 +13,8 @@ private[clickhouse] enum Ingested {
   /** The request may become the next revision of its source: the owner's target, the source as the head holds it (none
     * for a source's first revision), its head revision where that was asked for, the head's description for the
     * archive index. No jobs are read to make the decision. */
-  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], indexing: Ingest.Indexing)
+  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], indexing: Ingest.Indexing,
+    expired: Option[ClickHouseUploadRows.Pointer])
 }
 
 /** An ingest's reads and its one block (the design's 2.4, "Ingest and revisions"; `SessionArchive.ingest`).
@@ -43,13 +44,11 @@ private[clickhouse] enum Ingested {
   * again, a route answers it 413 `too-large`, and nothing of it exists, staged or named. PostgreSQL has no such
   * bound: there an envelope is bounded by the request's size alone.
   *
-  * '''Before the unit''' ([[read]] without a hint) the same reads and the same refusals are made in a unit that only
-  * reads, so that a request that is refused or replayed stages nothing, and so that the rows are staged for the head
-  * that is there. Its answers decide nothing: the unit decides again at its own head. A head that moved in between is
-  * no longer the request's expected revision, so the unit then refuses `conflict` (or answers the receipt that a
-  * racing repeat of the request left), and what was staged stays unnamed; the design's "stages again" has no case
-  * here. Both admission and commit read the owner's indexing preference. Upload attempts (`upload-busy`) are
-  * not built here (slice A6). */
+  * '''Before the unit''' ([[read]] without a hint) the same reads and refusals run on the writer's queue, after any
+  * upload commit already in flight but with no changes and no block. A replay stages nothing and an upload holding
+  * the owner's source key refuses `upload-busy`, including a key with no revision yet. A head or upload that arrived
+  * while the request staged is judged again at commit; a lost decision's stages stay unnamed. Only a new head that
+  * takes effect records expiry of an old attempt. */
 private[clickhouse] object Ingest {
   import ChronicleKinds.*
   import Ingested.*
@@ -73,7 +72,13 @@ private[clickhouse] object Ingest {
     hint: Option[UUID], revision: Boolean): Ingested = {
     def about(source: UUID): Vector[(String, String)] = Vector(Src.name -> Src.key(source), Receipt.name -> ReceiptRow.key(source, request.requestId),
       SrcBy.name -> SrcBy.key(owner, source)) ++ Option.when(revision && request.expectedRevision >= 1)(Rev.name -> RevRow.key(source, request.expectedRevision))
-    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner)) ++ hint.toVector.flatMap(about))
+    val authority = Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner),
+      UploadSrc.name -> UploadSrc.key(owner, key))
+    val found = Reads.all(view, authority ++ hint.toVector.flatMap(about))
+    def expired(): Option[ClickHouseUploadRows.Pointer] = found.rows(4).map(ClickHouseUploadRows.pointer).map { open =>
+      if (open.live(view)) throw Uploads.ingestBusy
+      open
+    }
     /** The store's own bound of a request the port admits: the row of its revision, at its longest. */
     def kept(): Unit = {
       val row = Measure.of(RevRow.row(RevRow.largest(snapshot)))
@@ -91,17 +96,19 @@ private[clickhouse] object Ingest {
     }
     found.rows(2).map(SourceRow.source) match {
       case None =>
+        val past = expired()
         val admitted = target
         Check(request.expectedRevision == 0, "conflict", "expected revision mismatch; current=0")
         kept()
-        Admitted(admitted, None, None, None, indexing)
+        Admitted(admitted, None, None, None, indexing, past)
       case Some(source) =>
-        val rows = if (hint.contains(source)) found.rows.drop(4) else Reads.all(view, about(source)).rows
+        val rows = if (hint.contains(source)) found.rows.drop(authority.size) else Reads.all(view, about(source)).rows
         rows(1).map(ReceiptRow.value) match {
           case Some((bound, receipt)) =>
             Check(bound == digest, "conflict", "request ID bound to different payload")
             Replayed(receipt)
           case None =>
+            val past = expired()
             val admitted = target
             val stored = rows(0).map(SrcRow.value).getOrElse {
               Check(view.get(Tombstone.name, Tombstone.key(source)).isEmpty, "gone", "source purged; use a new collector namespace to restore")
@@ -112,7 +119,7 @@ private[clickhouse] object Ingest {
             Check(stored.head < MaxRevision, "too-large", RevisionLimit)
             val head = Option.when(revision)(rows.lift(3).flatten.map(RevRow.value).getOrElse(throw DomainError("internal", "head revision of a live source is missing")))
             kept()
-            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), indexing)
+            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), indexing, past)
         }
     }
   }
@@ -188,8 +195,9 @@ private[clickhouse] object Ingest {
   def commit(view: WriteView, catalog: IndexProfileCatalog, policy: ponygirls.auth.IndexingPolicy, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
     staged: StagedRevision): IngestReceipt = read(view, catalog, policy, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false) match {
     case Replayed(receipt) => receipt
-    case Admitted(target, source, _, described, indexing) =>
+    case Admitted(target, source, _, described, indexing, expired) =>
       Check(source.forall(_.id == staged.source) && source.map(_.head) == staged.base.map(_.revision), "internal", "an ingest's rows were staged for another head")
+      expired.foreach(ClickHouseUploadRows.expire(view, owner, key, _))
       staged.metadata.foreach {
         case MetadataFragments.Kept(stage) => Check(described.exists(_.metadataStage == stage), "internal", "the head's description names other fragments than the ingest kept")
         case MetadataFragments.Fresh(_) => ()
@@ -207,30 +215,40 @@ private[clickhouse] object Ingest {
       }
       val revision = StoredRevision(staged.source, next, UUID.randomUUID(), staged.epoch, staged.segments, staged.messages, staged.records, staged.messageBytes, staged.fragments,
         staged.files, staged.chain, staged.rawState, staged.messageTime, RevRow.described(snapshot), Wire.parse(EpochWriter.envelope(snapshot)))
-      // The row is within the bound that the request was admitted under: its facts are no longer than the longest.
-      Check(Measure.of(RevRow.row(revision)) <= limits.rowBytes, "internal", "a revision's row is larger than its request was admitted for")
-      view.put(RevRow.row(revision))
-      // The head switch: the source names the new revision in the block that holds it.
-      if (source.isEmpty) { view.put(SourceRow.row(owner, key, staged.source)); view.put(ProducerRow.row(owner, staged.source, request.source)) }
-      view.put(SrcRow.row(StoredSource(staged.source, owner, key, next, staged.epoch, source.flatMap(_.published), tombstone = false)))
-      val last = staged.messageTime.orElse(ArchiveProjection.parsedTime(snapshot.metadata.endedAt).map(_.toString)).orElse(ArchiveProjection.parsedTime(snapshot.metadata.startedAt).map(_.toString))
-      view.put(SrcByRow.row(HeadDescription(owner, staged.source, next, staged.messages, last, staged.metadata.fold("") {
+      switch(view, limits, owner, key, snapshot, digest, source, target, indexing, jobs, revision, () => staged.metadata.fold("") {
         case MetadataFragments.Fresh(stage) => view.record(stage)
         case MetadataFragments.Kept(stage) => stage
-      })))
-      // The jobs (Jobs.switched): the unfinished ones of older revisions end superseded, but a Running one whose lease
-      // has not ended; the new head's job waits since, and in the class of, the predecessor that Jobs.successorOrder names.
-      val (kept, ended) = jobs.filter(job => job.unfinished && job.revision < next).partition(job => job.state == JobState.Running && job.until.exists(_ > view.stamp))
-      Partials.superseded(view, ended)
-      def predecessors(of: Vector[StoredJob]): List[Jobs.Predecessor] =
-        of.toList.map(job => Jobs.Predecessor(job.id, job.revision, job.state == JobState.Queued, ClaimRule.invalidated(job.state, job.indexingEpoch, indexing.epoch)))
-      val inherited = Jobs.successorOrder(predecessors(ended), predecessors(kept)).flatMap(id => jobs.find(_.id == id))
-      // A predecessor without a time or a class (a case planted it so) gives none: the new job waits from now, as fresh work.
-      val job = StoredJob(UUID.randomUUID(), staged.source, owner, next, target.profile, JobState.Queued, 0L, UUID.randomUUID(), 0, None, None, None, 0, None, 0L, target.epoch,
-        Some(inherited.flatMap(_.waitingSince).getOrElse(view.stamp)), Some(inherited.flatMap(_.bulk).getOrElse(false)), 0)
-      JobRows.queued(view, job)
-      val receipt = IngestReceipt(request.requestId, staged.source, next, job.id)
-      view.put(ReceiptRow.row(digest, receipt))
-      receipt
+      })
+  }
+
+  /** A promoted upload has already named its segments, just as a whole ingest has here. */
+  def uploaded(view: WriteView, limits: StorageLimits, owner: String, key: String, snapshot: IngestRequest, digest: String,
+    source: Option[StoredSource], target: OwnerTarget, indexing: Indexing, revision: StoredRevision, metadata: () => String): IngestReceipt =
+    switch(view, limits, owner, key, snapshot, digest, source, target, indexing, source.toVector.flatMap(known => unfinished(view, known.id)), revision, metadata)
+
+  private def switch(view: WriteView, limits: StorageLimits, owner: String, key: String, snapshot: IngestRequest, digest: String,
+    source: Option[StoredSource], target: OwnerTarget, indexing: Indexing, jobs: Vector[StoredJob], revision: StoredRevision, metadata: () => String): IngestReceipt = {
+    val next = revision.revision
+    val id = revision.source
+    Check(Measure.of(RevRow.row(revision)) <= limits.rowBytes, "internal", "a revision's row is larger than its request was admitted for")
+    view.put(RevRow.row(revision))
+    if (source.isEmpty) { view.put(SourceRow.row(owner, key, id)); view.put(ProducerRow.row(owner, id, snapshot.source)) }
+    view.put(SrcRow.row(StoredSource(id, owner, key, next, revision.epoch, source.flatMap(_.published), tombstone = false)))
+    val last = revision.messageTime.orElse(ArchiveProjection.parsedTime(snapshot.metadata.endedAt).map(_.toString)).orElse(ArchiveProjection.parsedTime(snapshot.metadata.startedAt).map(_.toString))
+    view.put(SrcByRow.row(HeadDescription(owner, id, next, revision.messages, last, metadata())))
+    // The jobs (Jobs.switched): the unfinished ones of older revisions end superseded, but a Running one whose lease
+    // has not ended; the new head's job waits since, and in the class of, the predecessor that Jobs.successorOrder names.
+    val (kept, ended) = jobs.filter(job => job.unfinished && job.revision < next).partition(job => job.state == JobState.Running && job.until.exists(_ > view.stamp))
+    Partials.superseded(view, ended)
+    def predecessors(of: Vector[StoredJob]): List[Jobs.Predecessor] =
+      of.toList.map(job => Jobs.Predecessor(job.id, job.revision, job.state == JobState.Queued, ClaimRule.invalidated(job.state, job.indexingEpoch, indexing.epoch)))
+    val inherited = Jobs.successorOrder(predecessors(ended), predecessors(kept)).flatMap(id => jobs.find(_.id == id))
+    // A predecessor without a time or a class (a case planted it so) gives none: the new job waits from now, as fresh work.
+    val job = StoredJob(UUID.randomUUID(), id, owner, next, target.profile, JobState.Queued, 0L, UUID.randomUUID(), 0, None, None, None, 0, None, 0L, target.epoch,
+      Some(inherited.flatMap(_.waitingSince).getOrElse(view.stamp)), Some(inherited.flatMap(_.bulk).getOrElse(false)), 0)
+    JobRows.queued(view, job)
+    val receipt = IngestReceipt(snapshot.requestId, id, next, job.id)
+    view.put(ReceiptRow.row(digest, receipt))
+    receipt
   }
 }

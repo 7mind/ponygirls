@@ -104,7 +104,7 @@ private[clickhouse] object Content {
   private def text(value: String): StagedValue = StagedValue.Text(value)
   /** Inserts `rows` under a new stage of `table`, in statements within [[BatchCharacters]] and [[BatchRows]]; None
     * without a row. */
-  private def insert(staging: Staging, table: StagedTable, owner: String, source: UUID, rows: Iterator[StagedRow]): Option[Stage] = if (!rows.hasNext) None else {
+  def insert(staging: Staging, table: StagedTable, owner: String, source: UUID, rows: Iterator[StagedRow]): Option[Stage] = if (!rows.hasNext) None else {
     val stage = staging.open(table, owner, source.toString)
     val batch = mutable.ArrayBuffer.empty[StagedRow]
     var characters = 0L
@@ -128,6 +128,17 @@ private[clickhouse] object Content {
         new IllegalArgumentException(s"a row of ${table.name} of $bytes bytes is more than the $most that one staged row may travel in"))
     }
   }
+  def encodeMessage(message: Message, room: Long): (String, Long) = {
+    val encoded = Wire.encode(Message.codecJson, message)
+    val value = encoded.noSpaces
+    if (value.length.toLong * 24L > room) within(room, ChronicleTables.Messages, message.id, value, TextFold.fold(message.text))
+    value -> ReadBudget.bytes(Json.obj("value" -> encoded))
+  }
+  def messageRow(position: Long, message: Message, value: String, cost: Long, size: Long): StagedRow =
+    StagedRow(position, List(text(message.id), text(value), text(TextFold.fold(message.text)), text(cost.toString), text(size.toString)))
+  def messageFragments(message: Message): Iterator[String] = ArchiveProjection.fragments(TextFold.fold(message.text))
+  def fragmentRow(ordinal: Long, value: String): StagedRow = StagedRow(ordinal, List(text(value)))
+
   /** The values the archive's literal matching reads of a revision's description, as the fragments of their folds. */
   def metadataFragments(snapshot: IngestRequest): List[String] =
     ArchiveProjection.metadataValues(snapshot.metadata, snapshot.source).flatMap(value => ArchiveProjection.fragments(TextFold.fold(value)))
@@ -201,22 +212,17 @@ private[clickhouse] object Content {
     // characters for each of its text (`TextFold`: U+0130 alone folds to two), and a character travels in six bytes
     // at the most: so a row travels in at most twenty-four bytes for each character of its value, and only a value
     // that long is measured as it travels.
-    val stored = delta.map { message =>
-      val encoded = Wire.encode(Message.codecJson, message)
-      val value = encoded.noSpaces
-      if (value.length.toLong * 24L > room) within(room, ChronicleTables.Messages, message.id, value, TextFold.fold(message.text))
-      value -> ReadBudget.bytes(Json.obj("value" -> encoded))
-    }
+    val stored = delta.map(encodeMessage(_, room))
     var (messageBytes, fragmentBound, fragmentRows) = (0L, 0L, 0)
     val messages = delta.iterator.zip(stored).zipWithIndex.map { case ((message, (value, cost)), index) =>
       val size = value.getBytes(UTF_8).length.toLong
       messageBytes += size
       fragmentBound += (message.text.getBytes(UTF_8).length + EpochWriter.fragmentTextBytes - 1) / EpochWriter.fragmentTextBytes
-      StagedRow((firstPosition + index).toLong, List(text(message.id), text(value), text(TextFold.fold(message.text)), text(cost.toString), text(size.toString)))
+      messageRow((firstPosition + index).toLong, message, value, cost, size)
     }
-    val fragments = delta.iterator.flatMap(message => ArchiveProjection.fragments(TextFold.fold(message.text))).map { fragment =>
+    val fragments = delta.iterator.flatMap(messageFragments).map { fragment =>
       fragmentRows += 1
-      StagedRow((fragmentRows - 1).toLong, List(text(fragment)))
+      fragmentRow((fragmentRows - 1).toLong, fragment)
     }
     val plannedRaw = raw.toList
     val plannedRanges = ranges.toList
