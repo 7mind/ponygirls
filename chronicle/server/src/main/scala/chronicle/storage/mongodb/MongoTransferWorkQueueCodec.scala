@@ -12,14 +12,20 @@ import ponygirls.mongodb.{Doc, WriteUnit}
 
 /** Admission and insertion share the product encoders; no source field is kept separately for readback. */
 private[mongodb] object MongoTransferWorkQueueCodec {
-  // BSON bytes are charged before the native point read. The separate decode charge allows for the BSON string,
-  // JSON decoding, re-encoding, both canonical byte vectors and wire framing; no blocked reports are admitted.
+  // The route limits the body to 64 KiB and validates the only variable strings: the ASCII collector id and error
+  // code, and an ISO instant. Re-encoding drops unknown members and uses bounded decimal/string forms for numbers
+  // and a fixed set of fields; its canonical form is well below the body limit. Leave room also for direct store
+  // callers while keeping a whole report inside the 24 MiB decode budget. No blocked reports are admitted.
   val JobBytes = 32 * 1024
-  val ReportBytes = BlockBytes + 8 * 1024
+  val ReportCanonicalBytes = 128 * 1024
+  val ReportBytes = ReportCanonicalBytes + 8 * 1024
   val LocatorBytes = 4096
   // BSON of one string `_id`: length/terminator, element tag, cstring key, string length/terminator.
   val LocatorBsonOverhead = 15
-  def decodeCharge(bsonBytes: Long): Long = 4096L + 16L * bsonBytes
+  /** BSON is charged before the point read. The separate collector charge includes parsing, re-encoding, both
+    * canonical byte vectors and framing: a 1,048,646-byte BSON fixture allocated about 103 MB cumulatively on the
+    * read thread, not 16 MiB. Use 160 times BSON with margin, and admit a smaller inline value. */
+  def decodeCharge(kind: Kind, bsonBytes: Long): Long = 4096L + (if (kind == Kind.Collector) 160L else 16L) * bsonBytes
 
   final class Insertion private[MongoTransferWorkQueueCodec] (collection: Collection, document: BsonDocument, val bsonBytes: Int) {
     def documents: Long = 1L
@@ -85,11 +91,14 @@ private[mongodb] object MongoTransferWorkQueueCodec {
   }
 
   private def canonicalReport(json: Json, decoded: CollectorProgressUpdate, k: Key): Json = {
+    // These are the only unbounded strings in the codec. UTF-16 units give a lower bound before rendering.
+    val text = decoded.collectorId.length.toLong + decoded.startedAt.length + decoded.error.fold(0)(_.length)
+    check(text <= ReportCanonicalBytes, Refusal.Limit, k)
     val product = Collectors.reportJson(decoded)
     // Check structure before canonicalizing untrusted numbers: for example `1e1000000000` must not expand.
     check(json == product, Refusal.UnrepresentableStaging, k)
     val rendered = canonicalJson(product)
-    check(rendered.size <= BlockBytes, Refusal.Limit, k)
+    check(rendered.size <= ReportCanonicalBytes, Refusal.Limit, k)
     check(canonicalJson(json) == rendered, Refusal.UnrepresentableStaging, k)
     product
   }

@@ -59,10 +59,13 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
     try body finally println(f"WORK queue: $name ${(System.nanoTime() - start) / 1e6}%.1f ms load $before -> $load")
   }
 
+  private def nativeJob(fixture: MongoFixture, id: UUID): BsonDocument =
+    fixture.db.rows("ch_jobs").find(_.getString("_id").getValue == id.toString).get
+
   /** Independent native observation of a serving write, without `JobDocs.job` or the transfer converter. The
     * on-wire range is not expected to be present in work written by MongoDB. */
   private def observed(fixture: MongoFixture, id: UUID): Record.Job = {
-    val row = fixture.db.rows("ch_jobs").find(_.getString("_id").getValue == id.toString).get
+    val row = nativeJob(fixture, id)
     def micros(name: String): Option[Instant] = opt(name)(value => {
       val micro = value.asInt64().getValue
       Instant.ofEpochSecond(Math.floorDiv(micro, 1000000L), Math.floorMod(micro, 1000000L) * 1000L)
@@ -154,8 +157,9 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
     val current = open(fixture, reopened).claim(storage.knownProfiles, scope, lease).get
     assertEquals((current.jobId, current.runId, current.fence, MongoAttempt.epoch(current)), (first.job, first.run, first.fence + 1L, first.retryEpoch))
     assertEquals(current.targetEpoch, storage.reading(Targets.get(_, a.owner)).get.epoch)
-    assertEquals(observed(fixture, first.job).attempts, first.attempts + 1)
-    assertEquals(observed(fixture, first.job).transientFailures, first.transientFailures)
+    val running = nativeJob(fixture, first.job)
+    assertEquals(running.getInt32("attempts").getValue, first.attempts + 1)
+    assertEquals(running.getInt32("consecutive").getValue, first.transientFailures)
   }}}
 
   test("both claim orders take a hold ending one microsecond after the cached server tick; preflight refuses it and a present transient range") { measured("one microsecond hold") { MongoFixture { fixture =>
@@ -249,13 +253,22 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
     assertEquals(error.server, Some(11000))
   }}}
 
-  test("an inline report fits the whole canonical block; a longer native value cannot be emitted as if it were the same record") { measured("whole report byte ceiling") { MongoFixture { fixture =>
+  test("report admission refuses a full block before writing; the measured ceiling reads back exactly") { measured("whole report byte ceiling") { MongoFixture { fixture =>
     val mongo = fixture.store()
     val storage = start(fixture, mongo)
     val base = update("wide", big).copy(error = Some(""))
     val baseBytes = canonicalJson(report("a", base).report.asInstanceOf[Value.SemanticJson].json).size
-    val fits = base.copy(error = Some("x" * (BlockBytes - baseBytes)))
+    def sized(bytes: Int): CollectorProgressUpdate = base.copy(error = Some("x" * (bytes - baseBytes)))
+    val fullBlock = report("a", sized(BlockBytes))
+    val ceiling = MongoTransferWorkQueueCodec.ReportCanonicalBytes
+    val fits = sized(ceiling)
     val expected = report("a", fits)
+    val oneMore = report("a", sized(ceiling + 1))
+    Vector(fullBlock, oneMore).foreach { tooLarge =>
+      assertEquals(refused(Refusal.Limit, Kind.Collector)(MongoTransferWorkQueueCodec.prepareCollector(tooLarge)).range,
+        Some(rangeOf(key(tooLarge))))
+    }
+    assertEquals(storage.collectors.status("a"), Nil)
     assert(storage.collectors.update("a", fits, instant).accepted)
     val cost = MongoTransferWorkQueueCodec.prepareCollector(expected)
     val at = witness(mongo, fixture)
@@ -267,7 +280,8 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
       result -> (bean.getThreadAllocatedBytes(thread) - before)
     }
     assertEquals(actual.records, Vector(expected))
-    println(s"WORK queue wide report BSON=${cost.bsonBytes}, native decode charge=${MongoTransferWorkQueueCodec.decodeCharge(cost.bsonBytes)}, on-thread allocated bytes=$allocated")
+    val charge = MongoTransferWorkQueueCodec.decodeCharge(Kind.Collector, cost.bsonBytes)
+    println(s"WORK queue report ceiling $ceiling canonical bytes, BSON=${cost.bsonBytes}, decode charge=$charge, on-thread allocated bytes=$allocated")
     val longer = fits.copy(sequence = big + 1L, error = fits.error.map(_ + "x"))
     assert(storage.collectors.update("a", longer, instant.plusNanos(1000L)).accepted)
     val changed = witness(mongo, fixture)

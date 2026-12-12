@@ -159,7 +159,7 @@ private[mongodb] object MongoTransferWorkQueue {
     def full: Boolean = rows.size == bounds.records
     def room(p: Probe, k: Key, max: Int): Boolean = {
       if (p.bytes > max) refuse(Refusal.Limit, k)
-      val charge = decodeCharge(p.bytes)
+      val charge = decodeCharge(kind, p.bytes)
       if (native + p.bytes <= PageNativeBytes && decode + charge <= PageDecodeBytes) {
         native += p.bytes
         decode += charge
