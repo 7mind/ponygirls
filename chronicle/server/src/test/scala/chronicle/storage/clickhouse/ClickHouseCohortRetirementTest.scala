@@ -161,6 +161,58 @@ final class ClickHouseCohortRetirementTest extends munit.FunSuite with ClickHous
     assertEquals(slots(fixture), before)
   }}
 
+  test("a later revision switches on its original ticket after the sweeper clears the earlier run's completion field") { ClickHouseFixture { fixture =>
+    val (storage, first, prior) = initial(fixture)
+    val (_, member, old) = stoppedReplacement(fixture, storage, first, prior)
+    val later = successor(storage, member)
+    val gate = new UnitGate
+    val publishing = fixture.storage(fixture.engine(), config, fixture.limits, gate)
+    var prepared = Option.empty[TicketWitness]
+    def stored: CohortMember = storage.reading(view => CohortRows.member(view, member.ref).get)
+    beforeSwitch(gate) {
+      val current = guard(storage, first).get
+      prepared = Some(current.witness)
+      assertEquals((stored.completion.conditional, stored.retirement.conditional), (Some(old.binding.witness), prepared))
+      while (storage.writing(RetirementCleanup.step(_, old, 1))) {}
+      assertEquals(guard(storage, first), Some(current))
+      assertEquals((stored.completion.conditional, stored.retirement.conditional), (None, prepared))
+      assert(!retired(storage, first, prior))
+    }
+    val published = publishing.publishProblems(later, rows(later))
+    assert(published)
+    val root = head(storage, later)
+    assert(prepared.exists(gen(storage, later, root).activates))
+    assertEquals(tickets(storage, first).map(_.binding.witness), prepared.toVector)
+    assert(retired(storage, first, prior))
+    assertEquals(effects(storage, member), (None, Some(root)))
+  }}
+
+  test("pin cleanup does not point-read a source's unrelated member history to find no match") { ClickHouseFixture { fixture =>
+    val (storage, first, prior) = initial(fixture)
+    val replacement = reload(storage, first)
+    val current = enrolled(storage, replacement, prior)
+    val history = (1L to 64L).map(epoch => prospective(replacement.copy(targetEpoch = epoch, runId = UUID.randomUUID()), Some(prior)))
+    storage.writing { view => history.foreach { member =>
+      view.put(CohortRequestRow.row(CohortRequest(member.ref.owner, member.ref.request, RequestFamily.Rebuild, member.profile,
+        OwnerOperationRows.digest("selection"), 1, 0, view.stamp, 0, 0)))
+      CohortRows.memberRows(member).foreach(view.put)
+    }}
+    assert(storage.publishProblems(replacement, rows(replacement)))
+    val entry = tickets(storage, first).head
+    val (engine, wire) = fixture.recorded()
+    val cleanup = fixture.storage(engine)
+    assert(cleanup.writing(RetirementCleanup.step(_, entry, 1))) // release the guard
+    val memberPoint = s"key of ${CohortMemberRow.kind.name}"
+    val matched = sent(wire) { assert(cleanup.writing(RetirementCleanup.step(_, entry, 1))) }
+    assertEquals(matched.count(_ == memberPoint), 1)
+    val materialized = storage.reading(view => CohortRows.member(view, current.ref).get)
+    assertEquals(materialized.retirement, MemberWitness(Some(head(storage, first)), None))
+    val trace = sent(wire) { assert(cleanup.writing(RetirementCleanup.step(_, entry, 1))) }
+    assertEquals(trace.count(_ == memberPoint), 0)
+    assert(gen(storage, first, prior).retired)
+    println(s"chronicle-clickhouse retirement cleanup: ${history.size} historical members, ${trace.size} statements in the no-match pin step")
+  }}
+
   test("purge between prepare and switch leaves no active root; a raw reopening folds the superseded member and drains every conditional row") { ClickHouseFixture { fixture =>
     val (storage, first, prior) = initial(fixture)
     val replacement = reload(storage, first)

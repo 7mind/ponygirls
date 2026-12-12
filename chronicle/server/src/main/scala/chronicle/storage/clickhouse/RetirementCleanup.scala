@@ -43,6 +43,30 @@ private[clickhouse] object RetirementCleanup {
       got(1).map(SGenRow.value).exists(staging => staging.generation == root.id && !staging.abandoned && !staging.invalid)
   }
 
+  /** Select just one canonical key, using the owner-qualified source links on the same snapshot. The member key
+    * exchanges the source index's final request component for the middle component of the canonical key. */
+  private def markedMember(view: ReadView, owner: String, source: UUID, witness: TicketWitness): Option[CohortMember] = {
+    val members = CohortMemberRow.kind
+    val links = SourceMemberLinkRow.kind
+    val predicates = List("completion", "retirement").map { effect =>
+      s"(JSONExtractString(body, '$effect', 'conditional', 'root') = {root:String} AND JSONExtractString(body, '$effect', 'conditional', 'ticket') = {ticket:String})"
+    }.mkString(" OR ")
+    val memberKeys = "SELECT concat({ownerPrefix:String}, substringIndex(key, {separator:String}, -1), {sourceSuffix:String}) FROM cohort_links"
+    val selected = view.select(SnapshotQuery(s"SELECT key FROM cohort_members WHERE key IN ($memberKeys) AND ($predicates) ORDER BY key ASC LIMIT 1",
+      List(SnapshotTable("cohort_members", members.name, members.prefix(owner)), SnapshotTable("cohort_links", links.name, links.prefix(owner, source))),
+      List("root" -> Parameter.Text(witness.root.toString), "ticket" -> Parameter.Text(witness.ticket.toString),
+        "ownerPrefix" -> Parameter.Text(members.prefix(owner)), "separator" -> Parameter.Text(Keys.Separator),
+        "sourceSuffix" -> Parameter.Text(Keys.Separator + source.toString))))(_.text("key"))
+    selected.headOption.map { key =>
+      val member = view.get(members.name, key).map(CohortMemberRow.value).filter(m => m.ref.owner == owner && m.ref.source == source &&
+        (m.completion.conditional.contains(witness) || m.retirement.conditional.contains(witness))).getOrElse(Stored.broken(members))
+      val link = SourceMemberLink(member.ref, OwnerOperationRows.digest(member.profile), member.targetEpoch)
+      val index = SourceMemberLinkRow.row(link)
+      if (!view.get(index.kind, index.key).map(SourceMemberLinkRow.value).contains(link)) Stored.broken(links)
+      member
+    }
+  }
+
   /** One committing step of an observed ticket; repeat until false. A purged source is left to the raw eraser. */
   def step(view: WriteView, listed: RetirementTicket, bound: Int): Boolean = {
     val source = listed.source
@@ -64,7 +88,7 @@ private[clickhouse] object RetirementCleanup {
         def matches(field: MemberWitness): Boolean = field.conditional.contains(witness)
         def clear(field: MemberWitness): MemberWitness = if (!matches(field)) field else
           MemberWitness(field.materialized.orElse(Option.when(active)(witness.root)), None)
-        CohortRows.bySource(view, head.owner, source).find(m => matches(m.completion) || matches(m.retirement)) match {
+        markedMember(view, head.owner, source, witness) match {
           case Some(member) => put(view, CohortMemberRow.row(member.copy(completion = clear(member.completion), retirement = clear(member.retirement))))
           case None => pin(view, source, witness) match {
             case Some(mark) if active => reclaim(view, head, mark, bound)

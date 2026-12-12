@@ -108,9 +108,21 @@ private[clickhouse] object CohortRetirement extends RetirementReservation {
 
   final case class Prepared(binding: PrepareBinding, prior: Option[PublishedGeneration], described: StoredGeneration)
 
+  // Bind the member's identity and the effects this ticket owns, not another ticket's independent witness.
+  // The actual rows are still sized and written whole, and the switch checks the installed owned fields below.
+  private def bind(witness: TicketWitness, claim: Claim, staging: StoredStaging, plan: Plan): PrepareBinding = {
+    val owned = plan.members.map { obligation =>
+      val member = obligation.member
+      obligation.copy(member = member.copy(
+        completion = if (obligation.complete) member.completion else MemberWitness.empty,
+        retirement = if (obligation.retire) member.retirement else MemberWitness.empty))
+    }
+    PrepareBinding.bound(witness, claim, staging, plan.priorPins, owned)
+  }
+
   def prepare(view: WriteView, claim: Claim, staging: StoredStaging, described: StoredGeneration, prior: Option[PublishedGeneration], plan: Plan): Prepared = {
     plan.requireFits(view.unitLimits)
-    val binding = PrepareBinding.bound(TicketWitness(staging.generation, UUID.randomUUID()), claim, staging, plan.priorPins, plan.members)
+    val binding = bind(TicketWitness(staging.generation, UUID.randomUUID()), claim, staging, plan)
     val draft = plan.draft(binding)
     PrepareBudget.requireFits(view.unitLimits, draft)
     draft.rows.foreach(view.put)
@@ -122,7 +134,7 @@ private[clickhouse] object CohortRetirement extends RetirementReservation {
     val binding = held.binding
     val witness = binding.witness
     held.prior == prior && held.described == described && plan.needsPrepare &&
-      PrepareBinding.bound(witness, claim, staging, plan.priorPins, plan.members) == binding && {
+      bind(witness, claim, staging, plan) == binding && {
         val keys = Vector(GuardKind.name -> GuardKind.key(source), TicketKind.name -> TicketKind.key(source, witness.ticket))
         val got = Reads.all(view, keys).rows
         got(0).map(RetirementGuardRow.value).contains(RetirementGuard(source, binding)) &&
