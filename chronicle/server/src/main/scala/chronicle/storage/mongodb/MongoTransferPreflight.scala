@@ -51,7 +51,9 @@ private[mongodb] final class MongoTransferPreflight(r: Reservation, input: Expor
   }
 
   private def check(row: Record): IO[Unit] = IO.defer {
-    val k = key(row); val kind = row.kind; val obs = obligations(binding, row).sortBy(_.field.ordinal)
+    val k = key(row); val kind = row.kind
+    val obs = try obligations(binding, row).sortBy(_.field.ordinal)
+    catch { case e: TransferFailure if e.range.isEmpty => throw e.copy(range = Some(rangeOf(k))) }
     val predecessors = obs.map { b =>
       directoryBytes = Math.addExact(directoryBytes, MongoTransferControl.locatorBytes(b)); limited(directoryBytes <= Bounds.Production.bytes, k)
       announced.append(b)

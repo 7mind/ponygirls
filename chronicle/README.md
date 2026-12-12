@@ -4326,3 +4326,44 @@ represent the value. The reader and the native codecs are not wired into import 
 A registry read fetches each admitted native row only as rendering reaches it. The first row's allocation charge
 therefore does not depend on other sized candidates. Reverse owner coverage charges projected owner keys, not
 login or credential bytes.
+
+#### MongoDB registry import (12 December; supersedes the dispatch note above)
+
+The default importer now installs the registry family (adoptions, spaces, profiles, owner targets and space
+changes) beside authority. Kind 57 remains control-owned. A new family adds one bounds-taking factory line
+in `MongoTransfer.installed`; explicitly injected families replace this list. Targets reserved by a build
+with a different set of installed families cannot be continued by this build.
+
+The registry stages typed fields, proves both directions of disabled and enabled user-to-target coverage, and
+promotes only after the control reaches Validated. Adoptions use the native ledger writer: compact manifest
+bytes, source, microsecond instant and a dense, nonsuppressed ordinal must survive it, including a return to
+an earlier manifest. Spaces check the descriptor's derived identity and width; profiles keep their original
+space, policy and semantic descriptor. The importer keeps original target epochs and gapped change IDs;
+it refuses negative or exhausted target epochs, nonpositive or exhausted change IDs and inexact times.
+A later ordinary retarget appends above the maximum preserved change ID, even if its native head is lower.
+
+A sealed row that cannot be reproduced, including a wrong-form or corrupt block reference, is refused
+before reservation with kind and range. For indivisible work, `Limit` also includes the kind and range:
+preflight charges descriptor expansion, the product document, staged reads and deletes, control and the
+receipt. A blocked profile needs room for at least its staged parent and every window together. Smaller copy
+pages cannot fix an indivisible value. Preserve the frozen source and use a target capable of keeping the
+whole value; do not truncate history or edit the archive to satisfy the check.
+
+On the owned MongoDB fixture, a 229-byte profile frame referenced 1,048,760 canonical descriptor bytes in
+one full window and one tail. The least admitted unit byte budget for that shape was **2,106,045 bytes**;
+2,106,044 bytes refused before reservation. Eight native document changes fit and seven refused, including
+the product, stage and obligation cleanup, control, receipt and fence. Adoption writes measured 168 BSON
+bytes plus the exact compact manifest octets (350, 590 and 350 BSON bytes for the three test adoptions).
+Wide readback sized and fetched descriptors on demand; adoption seeks fetch one manifest at a time.
+Validation budgets stage bytes for the focus with its linked rows, and separately for the registry coverage
+continuation. At an 8 MiB unit bound the reserved staged-row envelopes are about 1.17 MiB for a profile and
+171 KiB for an owner target; these conservative caps leave room for their linked user even on the largest
+admitted authority-row shape. None of these measurements is a capacity or outage claim for the full archive.
+
+Preflight also charges a singleton's cumulative readback allocation: native BSON, render work where needed,
+and its emitted frame. With a 256 MiB JVM heap, a change with a 1 MiB ASCII profile label fit, while a
+3 MiB label refused before reservation even though its BSON and frame individually fit the unit byte bound.
+
+None of this enables an import command or a storage selection, initializes the shared retrieval layout,
+or supports filesystem placement or nonempty archive/work/publication/search kinds. There is no new fence
+against independent native MongoDB writes. The two-store PostgreSQL-to-MongoDB rehearsal remains required.
