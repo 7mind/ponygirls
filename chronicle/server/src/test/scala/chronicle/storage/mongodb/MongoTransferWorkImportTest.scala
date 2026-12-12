@@ -198,7 +198,8 @@ private[mongodb] object MongoTransferWorkImportFixtures {
     MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), Wide, seam, families(Wide))
   def capture(source: StoreRetirement, target: MongoTransfer, seed: F.Seed): IO[TransferPairSupport.Slice] =
     MongoTransferProtocolTest.prepare(source, target, seed).map { (r, seal) =>
-      TransferPairSupport.Slice(source, seal, r, seed.records.groupBy(_.kind))
+      val framesInOrder = seed.records.sortBy(key)(using keyOrder).groupBy(_.kind)
+      TransferPairSupport.Slice(source, seal, r, framesInOrder)
     }
 
   def blocked(run: Run, size: Int): (Record.Checkpoint, Vector[Record.ValueBlock]) = {
