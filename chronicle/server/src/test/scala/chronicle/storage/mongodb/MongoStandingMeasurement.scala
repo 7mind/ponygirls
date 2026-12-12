@@ -35,6 +35,11 @@ private[mongodb] final class MongoStandingPlant(fixture: MongoFixture) {
   private val HistoryDepth = 8
   private val RichHistoryEvery = 16
   private val Head = 3
+  private var producerPadding = ""
+  def wideProducer(bytes: Int): Unit = {
+    require(size == 0)
+    producerPadding = "x" * bytes
+  }
   private def uuid(domain: Long, n: Int): UUID = new UUID(domain, n.toLong)
   def session(n: Int): UUID = uuid(1L, n)
   val privateSession: UUID = session(-1)
@@ -45,21 +50,25 @@ private[mongodb] final class MongoStandingPlant(fixture: MongoFixture) {
     val dead = variant == 0
     val at = if (variant == 3) Head - 1 else Head
     val pin = Option.when(!dead && variant != 1)(PublishedGeneration.Lineage(generation(n), at, generation(n), 0))
-    StoredSource(session(n), owner, f"${n.toLong}%064x", Head, dead, if (dead) "" else s"standing-$n", None, pin)
+    StoredSource(session(n), owner, f"${n.toLong}%064x", Head, dead, if (dead) "" else s"standing-$n$producerPadding", None, pin)
   }
   private def create(unit: ponygirls.mongodb.WriteUnit, n: Int, owner: String): Unit = {
     val stored = source(n, owner)
     val variant = Math.floorMod(n, Mixed)
     stored.published.foreach { pin =>
       val profile = if (variant == 2 || variant == 6) config.profile else old.profile
+      val publishingJob = if (profile == config.profile) jobId(n, pin.revision) else uuid(16L, n)
+      val run = uuid(20L + pin.revision, n)
       GenerationDocs.insert(unit, StoredGeneration(pin.generation, stored.id, profile, GenerationRows.formats.head,
-        pin.lineage, uuid(17L, n), jobId(n, pin.revision), pin.revision, variant, if (variant == 6) 0 else variant + 1,
+        pin.lineage, run, publishingJob, pin.revision, variant, if (variant == 6) 0 else variant + 1,
         Some(pin.version), None, retired = false, Some(Runs.root(pin.lineage))), None)
+      putJob(unit, n, owner, pin.revision, JobState.Complete, 0L, profile, publishingJob)
     }
-    if (variant != 7) putJob(unit, n, owner, Head, if (variant == 5) JobState.Queued else JobState.Failed, if (variant == 5) 1L else 0L)
+    val ready = variant == 2 || variant == 6
+    if (!ready && variant != 7) putJob(unit, n, owner, Head, if (variant == 5) JobState.Queued else JobState.Failed, if (variant == 5) 1L else 0L)
     if (n % RichHistoryEvery == 4) {
       (1 until Head).foreach(rev => putJob(unit, n, owner, rev, JobState.Complete, 0L))
-      // Foreign profiles at the same revision are also excluded by the exact target key.
+      // Additional occupiers of the same (source, revision) prefix cannot be used as the current job.
       (1 to HistoryDepth).foreach { i => putJob(unit, n, owner, Head, JobState.Complete, 0L, s"historical-$i", uuid(32L + i, n)) }
     }
   }
@@ -106,11 +115,19 @@ private[mongodb] final class MongoStandingPlant(fixture: MongoFixture) {
 
 object MongoStandingMeasurement {
   private val Bounds = MongoStandingRows.production
-  private val Sizes = Vector(500, 2000)
+  private val Sizes = Vector(500, 1500)
   private val LargestPlant = 9000
+  private val ScaledWork = 2048
+  private val WideBytes = 32 * 1024
+  private val WideHeads = 320
   private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
 
   def main(arguments: Array[String]): Unit = MongoFixture { fixture =>
+    val scaled = arguments.toList match {
+      case Nil => false
+      case "--scaled" :: Nil => true
+      case _ => throw new IllegalArgumentException("expected no arguments or --scaled")
+    }
     val plant = new MongoStandingPlant(fixture)
     plant.privateHead()
     plant.overlap(0, 20)
@@ -124,18 +141,18 @@ object MongoStandingMeasurement {
     def measure(name: String)(body: => Any): Unit = {
       val before = plant.stateHead
       var answer = ""
-      var ms = 0L
+      var micros = 0L
       val beforeLoad = load
       val trace = log.during {
         cost = MongoStandingRows.Cost(0L, 0L)
         val began = System.nanoTime()
         answer = result(body)
-        ms = (System.nanoTime() - began) / 1000000L
+        micros = (System.nanoTime() - began) / 1000L
       }
       require(!trace.exists(_.scanned) && plant.stateHead == before, s"standing scan or mutation: $name")
       val plans = trace.flatMap(_.plan).distinct.mkString(";")
       println(s"standing $name heads=${plant.heads} work=${cost.work} bson=${cost.bson} keys=${trace.map(_.keys).sum} docs=${trace.map(_.documents).sum} " +
-        s"returned=${trace.map(_.answered).sum} calls=${trace.count(!_.further)} getMore=${trace.count(_.further)} ms=$ms load=$beforeLoad/${load} answer=$answer plans=$plans")
+        s"returned=${trace.map(_.answered).sum} calls=${trace.count(!_.further)} getMore=${trace.count(_.further)} micros=$micros load=$beforeLoad/${load} answer=$answer plans=$plans")
     }
     try {
       val normal = port(Bounds)
@@ -155,10 +172,13 @@ object MongoStandingMeasurement {
       measure("status inaccessible 100 groups")(normal.status("b", plant.privateSession))
       plant.overlap(100, 102)
       measure("status inaccessible 102 groups")(normal.status("b", plant.privateSession))
+      val statusFit = Bounds.copy(probesAndRows = cost.work.toInt)
+      measure("status at scaled key fit")(port(statusFit).status("b", plant.privateSession))
+      measure("status at scaled first key refusal")(port(statusFit.copy(probesAndRows = statusFit.probesAndRows - 1)).status("b", plant.privateSession))
 
-      def boundary(name: String)(body: => Any): Unit = {
+      def boundary(name: String, largest: Int)(body: => Any): Unit = {
         var lo = 0
-        var hi = LargestPlant
+        var hi = largest
         def fits(n: Int): Boolean = {
           plant.setHeads(n)
           try { body; true } catch {
@@ -173,11 +193,18 @@ object MongoStandingMeasurement {
         plant.setHeads(lo); measure(s"$name fit")(body)
         plant.setHeads(hi); measure(s"$name first refusal")(body)
       }
-      boundary("dominant visible")(normal.visible("a"))
-      boundary("overlap visible")(normal.visible("b"))
-      boundary("archive")(normal.archive)
-      boundary("rebuilding absent")(normal.rebuilding)
-      plant.pending(4, true); measure("rebuilding early above exhaustion envelope")(normal.rebuilding)
+      val limited = if (scaled) port(Bounds.copy(probesAndRows = ScaledWork)) else normal
+      val largest = if (scaled) Sizes.last else LargestPlant
+      val label = if (scaled) " scaled" else ""
+      boundary(s"dominant visible$label", largest)(limited.visible("a"))
+      boundary(s"overlap visible$label", largest)(limited.visible("b"))
+      boundary(s"archive$label", largest)(limited.archive)
+      boundary(s"rebuilding absent$label", largest)(limited.rebuilding)
+      plant.pending(4, true); measure("rebuilding early above exhaustion envelope")(limited.rebuilding); plant.pending(4, false)
+
+      plant.setHeads(0)
+      plant.wideProducer(WideBytes)
+      boundary("archive wide BSON", WideHeads)(normal.archive)
     } finally log.close()
   }
 }
