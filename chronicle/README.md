@@ -1427,8 +1427,12 @@ removes offsets before segment names; collection reclaims their old control vers
 **Filesystem raw files (dark).** This placement is an explicit storage resource, not a configuration option.
 The archive first commits a root reservation (`ch.fileroot`: archive ID, nonce, format, device and inode).
 Only that reservation can finish adoption on disk; once ready, a missing or different marker or directory is
-refused, not adopted again. A previously prepared native archive, a different root, and a revision of the other
-placement (including one with only empty files) are refused. The resource uses one exclusive serving root in this
+refused, not adopted again. An archive with any state (accounts, profiles, counters, sources: its layout row need not
+survive), a different root, and a revision of the other placement (including one with only empty files) are refused.
+A native handle over an archive bound to a root refuses to ingest, a fresh source included, and the check is made again
+where the publication is judged, from the same grouped reading of the head switch: an adoption that commits after a
+native ingest's admission cannot be followed by that ingest's publication. A filesystem ingest whose head names another
+placement or root is refused by binding before its shard's physical scope is entered. The resource uses one exclusive serving root in this
 cut; neither a second writer beside collection nor standby, transfer, uploads or deployment is enabled.
 
 One immutable object is installed per nonempty file delta; an append keeps the old prefix. Bytes are written to an
@@ -1442,16 +1446,18 @@ After a committed name, a replay returns the receipt without installing another 
 
 Filesystem windows seek `ch.filespan` under just the intersected 64 KiB logical buckets. The object indexed by
 `ch.fileobject` must still belong to that source, epoch, file and revision's segment range in the read snapshot.
-The adapter checks coverage before reading; it hashes each intersecting slice before returning any bytes. Disk
+The adapter pages the proof rows and checks each page's coverage before reading that page's bytes; it hashes each
+intersecting slice before returning any bytes, and returns nothing when any page fails. Disk
 I/O is bounded by the intersected proofs (one proof up to 64 KiB at either edge of a window), plus a length check
 per touched object. A reader admitted before a purge can finish with the original bytes or fail; erasing and
 reappearing under the same ID cannot substitute other bytes. Metadata and whole-read refusals do not read payload.
 SHA resumption keeps only the chaining words and length in the revision; it verifies the state using the authorized
-persisted tail (at most 63 logical bytes). The whole-ingest raw cap is 128 MiB; windows take at most 1 MiB and
-1,024 proof rows, further limited by the engine's wire bound. Predictable block and row excess is refused before
+persisted tail (at most 63 logical bytes). The whole-ingest raw cap is 128 MiB; windows take at most 1 MiB. A window
+has no limit on its number of proof rows, so a file of many short appends reads whole and by pin: the rows are fetched
+in pages of at most 1,024 (fewer under a small wire bound), each page with its own statements. Predictable block and row excess is refused before
 installation. Structured rows still use ClickHouse staging; the engine's ordinary bounds still apply.
-On the owned server, the ceiling case installed 134,217,728 disk bytes in one object in 4,585 ms end to end,
-with zero native raw rows and 2,048 proof rows. The ingest sent 18 statements, including a 1,163-byte
+On the owned server, the ceiling case installed 134,217,728 disk bytes in one object in 4,753 ms end to end,
+with zero native raw rows and 2,048 proof rows. The ingest sent 15 statements, including a 1,163-byte
 reservation block and a 1,111,759-byte head-switch block. A 61-byte window near the end sent eight statements
 and received 2,243 wire bytes (control and admission); it read one 65,536-byte proof from disk plus its length
 check. On a scaled engine, 128 KiB fit a 17-version head switch; one more byte needed another proof row and
@@ -1464,9 +1470,14 @@ claim is not authority to erase. An interruption after claim or unlink leaves wo
 retains the ID fence. The separate orphan scan is unscheduled and visits pages of at most 32 entries in one shard.
 A shard's outstanding orphan ticket is also discoverable via `ch.fileorphan`, even when unlink already removed
 its last directory entry; acknowledgement clears the ticket and keeps the ID fence. A first observation in `ch.fileobserved` dates eligibility on the archive clock: seven days is necessary, never
-sufficient. A never-reserved ID or an ID proven not submitted may be claimed. A `Pending` row in `ch.fileobject`
+sufficient. A never-reserved ID or an ID proven not submitted may be claimed. A naming block that the engine or the writers' queue
+refused (`lease-ended`, an admission refusal, a conflict, a deadline or a layout or availability failure: the engine
+documents that nothing of such a unit exists) settles its IDs as `Failed`, which age out; a failure after the commit
+(a caller's hook) does not settle anything. A `Pending` row in `ch.fileobject`
 quarantines the ID even after seven days: check its key and `owner.length` to identify the object and its bytes.
-This can retain one prepared object per unresolved file delta. The scan does not update the pending row: after an
+This can retain one prepared object per unresolved file delta. If such a block lands late on an already purged
+source, its name is confirmed: the scan puts the source's queue marker back (`ch.purgeq`, body the owner from the
+tombstone) and the ordinary purge claims, erases and acknowledges it. The scan does not update the pending row: after an
 unknown result, absence does not prove that a block the server has already judged will never name the object.
 No automatic reconciliation or operator tool clears such reservations in this cut.
 

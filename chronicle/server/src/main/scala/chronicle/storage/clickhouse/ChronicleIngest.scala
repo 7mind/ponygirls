@@ -13,7 +13,8 @@ private[clickhouse] enum Ingested {
   /** The request may become the next revision of its source: the owner's target, the source as the head holds it (none
     * for a source's first revision), its head revision where that was asked for, the head's description for the
     * archive index. No jobs are read to make the decision. */
-  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], indexing: Ingest.Indexing)
+  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], indexing: Ingest.Indexing,
+    placement: Option[ClickHouseFileRows.Root])
 }
 
 /** An ingest's reads and its one block (the design's 2.4, "Ingest and revisions"; `SessionArchive.ingest`).
@@ -73,7 +74,8 @@ private[clickhouse] object Ingest {
     hint: Option[UUID], revision: Boolean): Ingested = {
     def about(source: UUID): Vector[(String, String)] = Vector(Src.name -> Src.key(source), Receipt.name -> ReceiptRow.key(source, request.requestId),
       SrcBy.name -> SrcBy.key(owner, source)) ++ Option.when(revision && request.expectedRevision >= 1)(Rev.name -> RevRow.key(source, request.expectedRevision))
-    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner)) ++ hint.toVector.flatMap(about))
+    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner),
+      FileRoot.name -> ClickHouseFileRows.RootKey) ++ hint.toVector.flatMap(about))
     /** The store's own bound of a request the port admits: the row of its revision, at its longest. */
     def kept(): Unit = {
       val row = Measure.of(RevRow.row(RevRow.largest(snapshot)))
@@ -84,6 +86,7 @@ private[clickhouse] object Ingest {
     /** The owner's target, admitted as `Database.ingestTarget` admits it: a profile this deployment does not execute
       * refuses the ingest while the owner's indexing is on. */
     val indexing = OwnerAccess.indexing(found.rows(3), policy)
+    val placement = found.rows(4).map(ClickHouseFileRows.root)
     def target: OwnerTarget = {
       val target = found.rows(1).map(TargetRow.value(_)._2).getOrElse(throw DomainError("internal", "missing owner target profile"))
       if (!catalog.knownProfiles(target.profile) && indexing.allowed) catalog.resolve(target.profile)
@@ -94,9 +97,9 @@ private[clickhouse] object Ingest {
         val admitted = target
         Check(request.expectedRevision == 0, "conflict", "expected revision mismatch; current=0")
         kept()
-        Admitted(admitted, None, None, None, indexing)
+        Admitted(admitted, None, None, None, indexing, placement)
       case Some(source) =>
-        val rows = if (hint.contains(source)) found.rows.drop(4) else Reads.all(view, about(source)).rows
+        val rows = if (hint.contains(source)) found.rows.drop(5) else Reads.all(view, about(source)).rows
         rows(1).map(ReceiptRow.value) match {
           case Some((bound, receipt)) =>
             Check(bound == digest, "conflict", "request ID bound to different payload")
@@ -112,7 +115,7 @@ private[clickhouse] object Ingest {
             Check(stored.head < MaxRevision, "too-large", RevisionLimit)
             val head = Option.when(revision)(rows.lift(3).flatten.map(RevRow.value).getOrElse(throw DomainError("internal", "head revision of a live source is missing")))
             kept()
-            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), indexing)
+            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), indexing, placement)
         }
     }
   }
@@ -193,7 +196,7 @@ private[clickhouse] object Ingest {
   def commit(view: WriteView, catalog: IndexProfileCatalog, policy: ponygirls.auth.IndexingPolicy, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
     staged: StagedRevision): IngestReceipt = read(view, catalog, policy, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false) match {
     case Replayed(receipt) => receipt
-    case Admitted(target, source, _, described, indexing) =>
+    case Admitted(target, source, _, described, indexing, placement) =>
       Check(source.forall(_.id == staged.source) && source.map(_.head) == staged.base.map(_.revision), "internal", "an ingest's rows were staged for another head")
       staged.metadata.foreach {
         case MetadataFragments.Kept(stage) => Check(described.exists(_.metadataStage == stage), "internal", "the head's description names other fragments than the ingest kept")
@@ -202,7 +205,7 @@ private[clickhouse] object Ingest {
       val next = request.expectedRevision + 1
       val jobs = source.toVector.flatMap(known => unfinished(view, known.id))
       // The staged rows get their names: the unit records each stage, and the block alone makes them a revision's.
-      RevRow.rawEncoding(staged.rawState)._1.foreach(ClickHouseFileRows.checkRoot(view, _))
+      ClickHouseFileRows.checkPlacement(placement, RevRow.rawEncoding(staged.rawState)._1)
       val segment = staged.segment.map(of => StoredSegment(staged.source, staged.epoch, of.number, of.first, of.messages, of.raw, of.firstRecord, of.records, of.fragments,
         of.stages.map(_.fold("")(view.record))))
       segment.zip(staged.segment).foreach { (of, prepared) =>

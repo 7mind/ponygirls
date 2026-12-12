@@ -390,9 +390,14 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private[clickhouse] def publishFiles[A](work: WriteView => A): A = {
     val name = ClickHouseFilePlacement.PublishUnit
     val commit = seam.unit(name, work)
-    val answer = run(engine.writeHolding { raw =>
+    // Only the engine's own answer is judged here: a hook after the commit (`left`) cannot unsettle or settle an ID.
+    val answer = try engine.writeHolding { raw =>
       try commit(LiveSources.writing(raw)) catch { case scala.util.control.NonFatal(error) => throw new ClickHouseFilePlacement.Unsubmitted(error) }
-    })
+    }.unsafeRunSync()(using runtime) catch {
+      case error: ClickHouseFilePlacement.Unsubmitted => throw error
+      case scala.util.control.NonFatal(error) if ClickHouseFilePlacement.refused(error) => throw new ClickHouseFilePlacement.Unsubmitted(error)
+      case scala.util.control.NonFatal(error) => throw Failures.ofStore(error)
+    }
     seam.left(name)
     answer
   }
@@ -424,6 +429,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       case Right((ready, source, preflight)) =>
         filePlacement match {
           case None =>
+            ClickHouseFileRows.checkPlacement(ready.placement, None)
             val rows = run(engine.staging(Content.stage(_, owner, source, ready.head, ready.described, snapshot, limits, preflight.native)))
             staged(rows)
             writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows))
@@ -707,7 +713,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val root = stored.get(FileRoot.name -> ClickHouseFileRows.RootKey).map(ClickHouseFileRows.root)
     files match {
       case None => if (root.nonEmpty) ClickHouseFileRows.bindingFailure()
-      case Some(selection) => selection.start(view, root, unprepared = !stored.contains(Layout.name -> LayoutKey))
+      case Some(selection) => selection.start(view, root, unprepared = !stored.contains(Layout.name -> LayoutKey) && !stored.contains(Epoch.name -> SecurityKey) && !stored.contains(Epoch.name -> IndexingKey))
     }
     // The security epoch as the unit holds it: 0 in a store this unit lays out. A laid-out store without it is
     // inconsistent, and no counter is ever started again.

@@ -4,13 +4,14 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.{IngestRequest, RawFile}
-import chronicle.storage.files.{BoundedBlocks, ByteFailure, Candidate, Cursor, DiskImmutableBytes, FileLayout, ObjectId, ObservedImmutableBytes, RootBinding, WriterGeneration}
+import chronicle.storage.files.{BoundedBlocks, ByteFailure, Candidate, Cursor, DiskImmutableBytes, FileLayout, ImmutableBytes, ObjectId, ObservedImmutableBytes, RootBinding, WriterGeneration, WriterToken}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.atomic.AtomicReference
-import ponygirls.clickhouse.{Engines, Planted, RecordingWire, Wire as ClickHouseWire, WireAnswer, WireLost, WireRequest, WriteView}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import ponygirls.clickhouse.{ClickHouseFailure, Engines, Planted, RecordingWire, Wire as ClickHouseWire, WireAnswer, WireLost, WireRequest, WriteView}
+import ponygirls.runtime.AdmissionConfig
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -377,29 +378,38 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     }
   }}
 
-  test("orphan aging erases never-submitted temp/final and definitely failed files, but preserves an unknown block's late bytes") { withDisk { (fixture, path) =>
-    // The existing ClickHouse fixture models publication after judgement by releasing the original block with the
-    // three judgement constraints suspended. A small dedup window makes its old token actually expire.
-    val late = new AtomicReference[WireRequest]()
+  // Model publication after judgement by releasing the original block with the existing fixture's judgement
+  // constraints suspended. A small deduplication window makes its old token actually expire.
+  private final class HeldNaming(fixture: ClickHouseFixture, held: IngestRequest, val window: Int) {
+    private val saved = new AtomicReference[WireRequest]()
     val duration = 5.seconds
     val units = Engines.Units.copy(duration = duration)
-    val window = 6
-    val req = input(raw("unknown publication 🔒"))
-    val aborted = stop
-    val writerWire = fixture.db.wire()
-    val dropped = new ClickHouseWire {
+    private val writer = fixture.db.wire()
+    val dropped: ClickHouseWire = new ClickHouseWire {
       def send(request: WireRequest): WireAnswer = {
         val block = ClickHouseFixture.named(request) == "block"
         val body = if (block) new String(request.body, UTF_8) else ""
-        if (block && body.contains(req.requestId.toString) && body.contains(s"\"kind\":\"${Rev.name}\"")) {
-          late.compareAndSet(null, request)
+        if (block && body.contains(held.requestId.toString) && body.contains(s"\"kind\":\"${Rev.name}\"")) {
+          saved.compareAndSet(null, request)
           throw WireLost(WireLost.Reason.Connection)
         }
-        if (late.get() != null && block && body.contains("\"void\":1")) throw WireLost(WireLost.Reason.Connection)
-        writerWire.send(request)
+        if (saved.get() != null && block && body.contains("\"void\":1")) throw WireLost(WireLost.Reason.Connection)
+        writer.send(request)
       }
     }
-    val (failed, uncertain, temp, orphan) = Engines.narrow(fixture.db, units, dropped, window).use { engine => IO.blocking {
+    def release(): Unit = {
+      val block = saved.get()
+      assert(block != null)
+      val answer = Planted.unfenced(fixture.db, duration.toSeconds.toInt)(fixture.db.wire().send(block))
+      assertEquals(answer.status, 200, new String(answer.body, UTF_8))
+    }
+  }
+
+  test("orphan aging erases never-submitted temp/final and definitely failed files, but preserves an unknown block's late bytes") { withDisk { (fixture, path) =>
+    val req = input(raw("unknown publication 🔒"))
+    val held = new HeldNaming(fixture, req, 6)
+    val aborted = stop
+    val (failed, uncertain, temp, orphan) = Engines.narrow(fixture.db, held.units, held.dropped, held.window).use { engine => IO.blocking {
       Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
         val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
         val bad = input(raw("never got to submit"))
@@ -416,11 +426,10 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
         Files.setPosixFilePermissions(temporary, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
         assertEquals(failure(storage.ingest("a", req))._1, Some(StorageFailureClass.OutcomeUnknown))
         val uncertain = entries(storage).find(_.disposition == Disposition.Pending).get.id
-        assert(late.get() != null)
         (failed, uncertain, temp, orphan)
       }
     }}.unsafeRunSync()
-    Engines.narrow(fixture.db, units, fixture.db.wire(), window).use { engine => IO.blocking {
+    Engines.narrow(fixture.db, held.units, fixture.db.wire(), held.window).use { engine => IO.blocking {
       Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
         val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
         val placement = byteStore(storage)
@@ -442,14 +451,227 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
         val pending = entries(storage).filter(_.disposition == Disposition.Pending)
         assertEquals(pending.map(_.id), Vector(uncertain))
         println(s"chronicle-clickhouse filesystem quarantine: ${pending.size} id, ${Files.size(bytePath(path, uncertain))} bytes")
-        val block = late.get()
         val source = pending.head.owner.get.source
         assertEquals(code(storage.rawStore(64).raw("a", source, None))._1, "not-found")
-        val answer = Planted.unfenced(fixture.db, duration.toSeconds.toInt)(fixture.db.wire().send(block))
-        assertEquals(answer.status, 200, new String(answer.body, UTF_8))
+        held.release()
         assertEquals(contents(storage, source, 1), req.files)
       }
     }}.unsafeRunSync()
+  }}
+
+  test("a late confirmed append to a purged source is rediscovered and erased after the original queue has drained") { withDisk { (fixture, path) =>
+    val initial = input(raw("first version"))
+    val next = initial.files.head.content + "{}\n"
+    val append = again(initial, 1).copy(files = List(RawFile("raw.jsonl", Wire.hash(next), next)), digest = Wire.hash(next))
+    val held = new HeldNaming(fixture, append, 3)
+    val afterClaim = stop
+    var cut = false
+    val faults = seam((_, _) => (), name => if (cut && name == ClickHouseFileRecovery.ClaimUnit) throw afterClaim)
+    val (source, id) = Engines.narrow(fixture.db, held.units, held.dropped, held.window).use { engine => IO.blocking {
+      Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+        val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
+        val source = storage.ingest("a", initial).sessionId
+        assertEquals(failure(storage.ingest("a", append))._1, Some(StorageFailureClass.OutcomeUnknown))
+        source -> entries(storage).find(_.disposition == Disposition.Pending).get.id
+      }
+    }}.unsafeRunSync()
+    Engines.narrow(fixture.db, held.units, fixture.db.wire(), held.window).use { engine => IO.blocking {
+      Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+        val storage = open(engine, fixture.limits, config, selection, faults)
+        val placement = byteStore(storage)
+        val collector = new ClickHouseFileRecovery(storage, placement)
+        purge(storage, source)
+        storage.maintenance.deletePurged.unsafeRunSync()
+        assert(!state(fixture).contains(PurgeQ.name -> PurgeQ.key(source)))
+        collector.scan(id.shard, None)
+        storage.writing(view => view.put(observation(placement.binding, id, view.stamp - (ClickHouseFileRecovery.OrphanAge + 1.hour).toMillis)))
+        collector.scan(id.shard, None)
+        assert(Files.exists(bytePath(path, id)))
+        assert(entries(storage).exists(e => e.id == id && e.disposition == Disposition.Pending))
+        held.release()
+        assert(entries(storage).exists(e => e.id == id && e.disposition == Disposition.Named))
+        assertEquals(code(storage.rawStore(64).raw("a", source, None))._1, "not-found")
+        collector.scan(id.shard, None)
+        assert(state(fixture).contains(PurgeQ.name -> PurgeQ.key(source)))
+        cut = true
+        assertEquals(intercept[IllegalStateException](storage.maintenance.deletePurged.unsafeRunSync()), afterClaim)
+        cut = false
+        assert(entries(storage).exists(e => e.id == id && e.disposition == Disposition.PurgeClaim))
+        assert(Files.exists(bytePath(path, id)))
+        storage.maintenance.deletePurged.unsafeRunSync()
+        assert(!Files.exists(bytePath(path, id)))
+        assert(entries(storage).exists(e => e.id == id && e.disposition == Disposition.Erased))
+        assert(!state(fixture).contains(PurgeQ.name -> PurgeQ.key(source)))
+      }
+    }}.unsafeRunSync()
+  }}
+
+  test("a small file with a long append history is readable whole and in an advertised window") { ClickHouseFixture { fixture =>
+    val bytes = ObservedImmutableBytes.memory()
+    Using.resource(memory(bytes)) { selection =>
+      val storage = make(fixture, selection)
+      val placement = byteStore(storage)
+      val request = input(file("raw.jsonl", List("{}")))
+      val id = storage.ingest("a", request).sessionId
+      var data = request.files.head.content
+      def extend(n: Int): RawFile = { data += line(n.toString, "") + "\n"; RawFile("raw.jsonl", Wire.hash(data), data) }
+      def append(n: Int): IngestRequest = { val next = extend(n); again(request, n - 1).copy(files = List(next), digest = next.sha256) }
+      assertEquals(storage.ingest("a", append(2)).revision, 2)
+      val template = revisionOf(storage, id, 2)
+      val shape = segments(storage, id, template.epoch).find(_.number == 1).get
+      // A thousand more one-line appends, as their durable output: one block of the rows their head switches write
+      // (object, names, proofs, segment, revision), prepared on the production path; a real ingest follows them. Each
+      // ingest of such a history fits; the history is below 64 KiB, so every proof lies in one bucket.
+      val last = 1025
+      val seeded = (3 to last).map { n => val start = data.length; val delta = extend(n); (n, start, delta.content.length - start) }
+      val head = source(storage, id).copy(head = last)
+      val token = RawFiles.token(id, template.epoch, UUID.randomUUID())
+      bytes.withStaging(token) {
+        val prepared = seeded.map { (n, start, length) =>
+          n -> placement.prepare(token, id, template.epoch, n - 1, ClickHouseFilePlacement.Delta(0, start.toLong, length.toLong, data.substring(start, start + length), 0))
+        }
+        storage.writing { view =>
+          prepared.foreach { (n, made) =>
+            val owner = made.owner
+            val segment = shape.copy(number = n - 1, raw = List(RawRange(0, owner.start, owner.length)), stages = shape.stages.map(_ => ""))
+            view.put(objectRow(placement.binding, Entry(made.id, Disposition.Pending, Some(owner), None, Some(Math.addExact(view.stamp, ClickHouseFilePlacement.NameLease.toMillis)))))
+            ClickHouseFilePlacement.name(view, segment, made)
+            view.put(SegRow.row(segment))
+            val content = data.take(owner.end.toInt)
+            val hash = ResumableSha256().update(content.getBytes(UTF_8))
+            view.put(RevRow.row(template.copy(revision = n, binding = UUID.randomUUID(), segments = n, files = List(StoredFile("raw.jsonl", Wire.hash(content), owner.end)),
+              rawState = RevRow.packedRaw(placement.binding, Some(ClickHouseFilePlacement.midstate(hash))))))
+          }
+          view.put(SrcRow.row(head))
+        }
+      }
+      assertEquals(storage.ingest("a", append(last + 1)).revision, last + 1)
+      val expected = data.getBytes(UTF_8)
+      assert(expected.length < ProofBytes)
+      assertEquals(count(fixture, s"control WHERE kind = '${FileSpan.name}'"), last + 1L)
+      val port = storage.rawStore(64 * 1024)
+      val pin = port.pin("a", judge, id, last + 1, 0)
+      assert(pin.file.bytes <= pin.windowBytes)
+      assertEquals(port.raw("a", id, Some(last + 1)).files.head.content, data)
+      assertEquals(port.window("a", judge, pin, 0L, expected.length.toLong).toList, expected.toList)
+    }
+  }}
+
+  test("server lease refusal of the naming block settles the object without publishing") { ClickHouseFixture { fixture =>
+    val req = input(raw("lease refused by the server"))
+    val lease = "\"valid_until\":\"[^\"]+\"".r
+    val engine = fixture.over { inner => new ClickHouseWire {
+      def send(request: WireRequest): WireAnswer = {
+        val body = new String(request.body, UTF_8)
+        if (ClickHouseFixture.named(request) == "block" && body.contains(req.requestId.toString) && body.contains(s"\"kind\":\"${Rev.name}\"")) {
+          val expired = lease.replaceAllIn(body, "\"valid_until\":\"1970-01-01 00:00:00.000\"")
+          inner.send(request.copy(body = expired.getBytes(UTF_8)))
+        } else inner.send(request)
+      }
+    }}
+    Using.resource(memory(ObservedImmutableBytes.memory())) { selection =>
+      val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
+      assertEquals(intercept[ClickHouseFailure](storage.ingest("a", req)).kind, ClickHouseFailure.Kind.LeaseEnded)
+      assert(entries(storage).nonEmpty && entries(storage).forall(_.disposition == Disposition.Failed))
+      assertEquals(count(fixture, s"control WHERE kind = '${Receipt.name}'"), 0L)
+      val reported = ClickHouseFailure(ClickHouseFailure.Kind.LeaseEnded, None)
+      val hook = seam((_, _) => (), name => if (name == ClickHouseFilePlacement.PublishUnit) throw reported)
+      val other = unopened(engine, fixture.limits, config, selection, hook)
+      val succeeded = input(raw("the post-commit hook reports the same code"))
+      assertEquals(intercept[ClickHouseFailure](other.ingest("a", succeeded)), reported)
+      val receipt = storage.ingest("a", succeeded)
+      assertEquals(contents(storage, receipt.sessionId, 1), succeeded.files)
+      assert(entries(storage).exists(e => e.owner.exists(_.source == receipt.sessionId) && e.disposition == Disposition.Named))
+      assertEquals(reported.getSuppressed.toList, Nil)
+    }
+  }}
+
+  test("a naming unit refused at writer admission never ran its callback and settles the object") { ClickHouseFixture { fixture =>
+    val (engine, limits) = fixture.configured(base => base.copy(writers = AdmissionConfig(1, 1, 1.second)))
+    val (held, release) = (new CountDownLatch(1), new CountDownLatch(1))
+    // The blocker leaves the writers' queue when the settling unit is about to be submitted, as a drained queue would.
+    val settling = new UnitSeam {
+      def unit[A](name: String, work: WriteView => A): WriteView => A = { if (name == ClickHouseFilePlacement.FailUnit) release.countDown(); work }
+      def left(name: String): Unit = ()
+    }
+    Using.resource(memory(ObservedImmutableBytes.memory())) { selection =>
+      val storage = open(engine, limits, config, selection, settling)
+      val req = input(raw("refused at the writers' queue"))
+      val blocker = new AtomicReference[java.util.concurrent.FutureTask[Unit]]()
+      val refused = failure(storage.ingest("a", req, req, _ => {
+        blocker.set(UploadHooks.started("clickhouse-fs-writer-queue")(storage.writing { _ => held.countDown(); Engines.await(release) })._2)
+        Engines.await(held)
+      }))
+      release.countDown() // where nothing settled, the blocker is still holding
+      UploadHooks.outcome(blocker.get())
+      assertEquals(refused, (Some(StorageFailureClass.Unavailable), Some("admission-timeout")))
+      assert(entries(storage).nonEmpty && entries(storage).forall(_.disposition == Disposition.Failed))
+      assertEquals(count(fixture, s"control WHERE kind = '${Receipt.name}'"), 0L)
+    }
+  }}
+
+  test("an unopened native handle cannot stage or publish into a filesystem archive") { withDisk { (fixture, path) =>
+    Using.resource(ClickHouseFilePlacement.disk(path))(selection => make(fixture, selection))
+    val native = fixture.storage()
+    val req = input(raw("new native source"))
+    val before = (state(fixture), stages(fixture), count(fixture, ChronicleTables.Raw.name))
+    intercept[ByteFailure.Binding](native.ingest("a", req))
+    assertEquals((state(fixture), stages(fixture), count(fixture, ChronicleTables.Raw.name)), before)
+  }}
+
+  test("a filesystem adoption after native staging wins against native publication") { withDisk { (fixture, path) =>
+    val native = started(fixture)
+    val req = input(raw("native work staged before the binding"))
+    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      intercept[ByteFailure.Binding](native.ingest("a", req, req, _ => {
+        // Remove the native authority to model an empty archive available for adoption. With any native
+        // authority still present, first adoption must itself refuse. Keep the already prepared native stage.
+        val oldKeys = state(fixture).keySet
+        native.writing(view => oldKeys.foreach((kind, key) => view.delete(kind, key)))
+        make(fixture, selection)
+      }))
+      assertEquals(count(fixture, s"control WHERE kind = '${Receipt.name}'"), 0L)
+      assertEquals(count(fixture, s"control WHERE kind = '${Seg.name}'"), 0L)
+    }
+  }}
+
+  test("a filesystem ingest rejects a wrong-placement base before taking a physical scope") { ClickHouseFixture { fixture =>
+    val underlying = ObservedImmutableBytes.memory()
+    val scopes = new AtomicInteger(0)
+    val bytes = new ImmutableBytes {
+      export underlying.{tryReclaim, put, read, erase, candidates}
+      def withStaging[A](token: WriterToken)(body: => A): A = { scopes.incrementAndGet(); underlying.withStaging(token)(body) }
+    }
+    val binding = RootBinding(FileLayout.Version, UUID.randomUUID(), UUID.randomUUID(), 0L, 0L)
+    Using.resource(ClickHouseFilePlacement.withBytes(binding, bytes)) { selection =>
+      val storage = make(fixture, selection)
+      val req = input(raw("first"))
+      val saved = storage.ingest("a", req)
+      val base = revisionOf(storage, saved.sessionId, 1)
+      val before = scopes.get()
+      val next = raw("next")
+      val attempt = again(req, 1).copy(files = List(next), digest = next.sha256)
+      List(None, RevRow.packedRaw(binding.copy(nonce = UUID.randomUUID()), None)).foreach { state =>
+        storage.writing(_.put(RevRow.row(base.copy(rawState = state))))
+        intercept[ByteFailure.Binding](storage.ingest("a", attempt))
+        assertEquals(scopes.get(), before)
+      }
+    }
+  }}
+
+  test("first adoption refuses a populated archive whose layout row is missing") { withDisk { (fixture, path) =>
+    val native = started(fixture)
+    def refused(): Unit = Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      val before = state(fixture)
+      val fs = unopened(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)
+      intercept[ByteFailure.Binding](fs.start(declared(), _ => ()))
+      assertEquals(state(fixture), before)
+      assert(!Files.exists(path.resolve(FileLayout.Marker)))
+    }
+    native.writing(_.delete(Layout.name, LayoutKey))
+    refused() // the accounts, profiles and counters remain
+    native.writing { view => view.delete(Epoch.name, SecurityKey); view.delete(Epoch.name, IndexingKey) }
+    refused() // the accounts and profiles alone
   }}
 
   test("a counted filesystem head switch refuses one more proof row before any object or stage is installed") { ClickHouseFixture { fixture =>

@@ -34,6 +34,10 @@ private[clickhouse] object ClickHouseFileRows {
   def archiveRoot(view: ReadView): Option[Root] = view.get(FileRoot.name, RootKey).map(root)
   def checkRoot(view: ReadView, binding: RootBinding): Unit =
     if (!archiveRoot(view).contains(Root(binding, ready = true))) bindingFailure()
+  /** A revision is staged and named only in the placement its archive is bound to: the archive's root as an ingest's
+    * own read found it against the root of the handle's selection (None for a native handle). */
+  def checkPlacement(archive: Option[Root], selected: Option[RootBinding]): Unit =
+    if (archive != selected.map(Root(_, ready = true))) bindingFailure()
 
   // UUID is just the fixed-width control key encoding. Only ObjectId can reach the filesystem.
   def keyId(id: ObjectId): UUID = new UUID(id.high, id.low)

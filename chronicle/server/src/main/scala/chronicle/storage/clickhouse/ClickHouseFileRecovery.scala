@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.storage.files.{Cursor, EraseClaim, ObjectId, Shard}
 import java.util.UUID
-import ponygirls.clickhouse.{ReadView, WriteView}
+import ponygirls.clickhouse.{Columns, ReadView, Row, WriteView}
 import scala.concurrent.duration.*
 
 private[clickhouse] object ClickHouseFileRecovery {
@@ -35,6 +35,16 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
     if (state == OrphanClaim) rememberOrphan(view, id)
     view.put(objectRow(binding, Entry(id, state, prior.flatMap(_.owner), Some(key))))
     claimed(id, Some(key))
+  }
+  /** A name that was confirmed after its source's purge queue had drained (a held naming block that landed late) is
+    * known work, not an orphan: put the source's queue marker back so the ordinary purge claims, erases and
+    * acknowledges it. Only a confirmed name does this; a pending reservation stays quarantined. */
+  private def requeue(view: WriteView, current: Entry): Unit = current.owner.foreach { owner =>
+    val rows = view.getAll(Vector(Tombstone.name -> Tombstone.key(owner.source), PurgeQ.name -> PurgeQ.key(owner.source)), Nil).rows
+    (rows(0), rows(1)) match {
+      case (Some(tombstone), None) => view.put(Row(PurgeQ.name, PurgeQ.key(owner.source), tombstone.body, Columns.empty))
+      case _ => ()
+    }
   }
   private def erase(ticket: EraseClaim.Ticket, source: Option[UUID]): Unit = {
     check(ticket.root == binding)
@@ -107,7 +117,8 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
           checkRoot(view, binding)
           val current = get(view, binding, id)
           current.map(_.disposition) match {
-            case Some(Named | PurgeClaim) => None
+            case Some(Named) => requeue(view, current.get); None
+            case Some(PurgeClaim) => None
             case Some(OrphanClaim) =>
               rememberOrphan(view, id)
               Some(claimed(id, current.flatMap(_.ticket)))

@@ -8,7 +8,9 @@ import java.nio.ByteBuffer
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.UUID
-import ponygirls.clickhouse.{Parameter, ReadLimits, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
+import ponygirls.clickhouse.{ClickHouseFailure, Parameter, ReadLimits, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
+import ponygirls.runtime.RuntimeFailure
+import ponygirls.storage.{StorageFailure as UnitFailure, StorageFailureClass as UnitClass}
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
@@ -23,7 +25,10 @@ private[clickhouse] object ClickHouseFilePlacement {
   val ReserveUnit = "reserveRawFiles"
   val PublishUnit = "publishRawFiles"
   val FailUnit = "failRawFiles"
-  val MaxSlices = 1024
+  private val ProofPageRows = 1024
+  /** Every kind of the archive except the two this very unit's layout step has just put: a first adoption needs
+    * none of the others to hold a row, whether or not the layout row survives. */
+  private val Populated: Set[String] = All.iterator.map(_.name).toSet - Layout.name - Epoch.name
   private val AnswerPerSlice = 384L // fixed-width ASCII keys, object IDs and hash, JSON framing and byte count
   private val HashStateBytes = 8 * Integer.BYTES + java.lang.Long.BYTES
   private val HashBlockBytes = 64
@@ -43,8 +48,7 @@ private[clickhouse] object ClickHouseFilePlacement {
     def start(view: WriteView, current: Option[Root], unprepared: Boolean): Unit = current match {
       case Some(value) => inspect(value.binding)
       case None =>
-        if (!unprepared || view.range(Source.page()(None, 1)).nonEmpty || view.range(Rev.page()(None, 1)).nonEmpty ||
-            view.range(FileObject.page()(None, 1)).nonEmpty) bindingFailure()
+        if (!unprepared || view.hasAnyKind(Populated)) bindingFailure()
         view.put(rootRow(Root(reserved(), ready = false)))
     }
     def activate(storage: ClickHouseStorage): Unit = synchronized {
@@ -160,9 +164,17 @@ private[clickhouse] object ClickHouseFilePlacement {
     view.put(objectRow(p.binding, current.copy(disposition = Named, lease = None)))
   }
 
-  /** A failure thrown while constructing a block is positive evidence it was not submitted. Engine exceptions
-    * after that callback (even a lost reply carrying a familiar code) are not used to erase an ID. */
+  /** A failure thrown while constructing a block, or one the engine documents as leaving nothing of the unit (the
+    * unit did not start, the server refused its block, the unit was refused before it was sent), is positive evidence
+    * that the block did not commit. Everything else that ends the unit, above all `outcome-unknown` and a lost reply,
+    * and everything after the commit (a hook of the caller) is not used to settle an ID. */
   final class Unsubmitted(val error: Throwable) extends RuntimeException(error)
+  def refused(error: Throwable): Boolean = error match {
+    case failure: UnitFailure => failure.failureClass != UnitClass.OutcomeUnknown
+    case _: ClickHouseFailure => true
+    case failure: RuntimeFailure => Set("admission-full", "admission-timeout", "runtime-closed").contains(failure.code)
+    case _ => false
+  }
   private final class Replay(val receipt: IngestReceipt) extends RuntimeException
 }
 
@@ -173,7 +185,9 @@ private[clickhouse] final class ClickHouseFilePlacement(val binding: RootBinding
 
   def ingest(storage: ClickHouseStorage, catalog: IndexProfileCatalog, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest,
       digest: String, ready: Ingested.Admitted, source: UUID, budget: Ingest.RawBudget, staged: StagedRevision => Unit): IngestReceipt = {
-    storage.reading(checkRoot(_, binding))
+    // Refuse by binding before the physical scope is entered, from the admission's own reading of the archive.
+    checkPlacement(ready.placement, Some(binding))
+    ready.head.foreach(previous => if (RevRow.rawEncoding(previous.rawState)._1 != Some(binding)) bindingFailure())
     val generation = UUID.randomUUID()
     val token = WriterToken(OwnerIdentity(source, OwnerScope.Writer, request.requestId), WriterGeneration(generation),
       Shard((generation.getMostSignificantBits >>> 56).toInt))
@@ -245,7 +259,7 @@ private[clickhouse] final class ClickHouseFilePlacement(val binding: RootBinding
     check(from >= 0L && until > from && until <= logicalEnd && until - from <= RawFiles.windowBytes(view.maxAnswerBytes))
     val prefixes = (from / ProofBytes to (until - 1) / ProofBytes).toList.map(FileSpan.prefix(manifest.id, manifest.epoch, file, _))
     val keyStart = prefixes.head.length + 1L
-    val pageSize = (view.maxAnswerBytes / AnswerPerSlice).max(1L).min(MaxSlices.toLong)
+    val pageSize = (view.maxAnswerBytes / AnswerPerSlice).max(1L).min(ProofPageRows.toLong)
     def page(after: String): Vector[(String, SliceProof)] = view.select(SnapshotQuery(
       "SELECT key, s1, n1, body, toUInt64OrZero(substring(key, {keyStart:UInt64})) AS start FROM raw_slices " +
         "WHERE key > {after:String} AND start < {end:UInt64} AND (start >= {begin:UInt64} OR n1 > {begin:UInt64} - start) " +
@@ -255,40 +269,42 @@ private[clickhouse] final class ClickHouseFilePlacement(val binding: RootBinding
       val key = row.text("key")
       key -> sliceProof(manifest.id, manifest.epoch, file, key, row.text("s1"), row.whole("n1"), row.text("body"))
     }
-    val slices = Iterator.iterate(page(prefixes.head))(last => if (last.size == pageSize) page(last.last._1) else Vector.empty)
-      .takeWhile(_.nonEmpty).flatten.take(MaxSlices + 1).map(_._2).toVector
-    if (slices.size > MaxSlices) RawFiles.oversized("raw-window", s"one filesystem raw window exceeds $MaxSlices slices")
-    val ids = slices.map(_.id).distinct
     val pointBatch = (ReadLimits.of(view.maxAnswerBytes).answerBytes / 1024L).max(1L).min(ReadLimits.MaxKeys.toLong).toInt
-    val owners = ids.grouped(pointBatch).flatMap { batch =>
-      val found = view.getAll(batch.map(id => FileObject.name -> FileObject.key(keyId(id))), Nil).rows
-      batch.zip(found).map { (id, row) =>
-        val e = row.map(entry(binding, _)).getOrElse(invalid())
-        check(e.id == id && e.disposition == Disposition.Named)
-        val o = e.owner.getOrElse(invalid())
-        check(o.source == manifest.id && o.epoch == manifest.epoch && o.segment < manifest.segments && o.file == file && o.end <= logicalEnd)
-        id -> o
-      }
-    }.toMap
     var at = from
-    slices.foreach { proof =>
-      val owner = owners(proof.id)
-      val block = proof.from / ProofBytes * ProofBytes
-      check(proof.from == block.max(owner.start) && proof.until == owner.end.min(block + (Long.MaxValue - block).min(ProofBytes)))
-      check(proof.from.max(from) == at && proof.until.min(until) > at)
-      at = proof.until.min(until)
-    }
-    check(at == until)
     val result = new Array[Byte]((until - from).toInt)
     val digest = MessageDigest.getInstance("SHA-256")
-    ids.foreach(id => bytes.read(id, owners(id).length, 0))
-    slices.foreach { proof =>
-      val data = bytes.read(proof.id, proof.from - owners(proof.id).start, proof.length.toInt)
-      if (data.length != proof.length) throw ByteFailure.Short(proof.id)
-      check(Sha256.fromBytes(digest.digest(data)) == proof.sha)
-      val start = proof.from.max(from)
-      System.arraycopy(data, (start - proof.from).toInt, result, (start - from).toInt, (proof.until.min(until) - start).toInt)
+    // Batch the proof and owner work; a valid window has no fixed limit on the number of short deltas.
+    val pages = Iterator.iterate(page(prefixes.head))(last => if (last.size == pageSize) page(last.last._1) else Vector.empty)
+    pages.takeWhile(_.nonEmpty).foreach { batch =>
+      val slices = batch.map(_._2)
+      val ids = slices.map(_.id).distinct
+      val owners = ids.grouped(pointBatch).flatMap { batch =>
+        val found = view.getAll(batch.map(id => FileObject.name -> FileObject.key(keyId(id))), Nil).rows
+        batch.zip(found).map { (id, row) =>
+          val e = row.map(entry(binding, _)).getOrElse(invalid())
+          check(e.id == id && e.disposition == Disposition.Named)
+          val o = e.owner.getOrElse(invalid())
+          check(o.source == manifest.id && o.epoch == manifest.epoch && o.segment < manifest.segments && o.file == file && o.end <= logicalEnd)
+          id -> o
+        }
+      }.toMap
+      slices.foreach { proof =>
+        val owner = owners(proof.id)
+        val block = proof.from / ProofBytes * ProofBytes
+        check(proof.from == block.max(owner.start) && proof.until == owner.end.min(block + (Long.MaxValue - block).min(ProofBytes)))
+        check(proof.from.max(from) == at && proof.until.min(until) > at)
+        at = proof.until.min(until)
+      }
+      ids.foreach(id => bytes.read(id, owners(id).length, 0))
+      slices.foreach { proof =>
+        val data = bytes.read(proof.id, proof.from - owners(proof.id).start, proof.length.toInt)
+        if (data.length != proof.length) throw ByteFailure.Short(proof.id)
+        check(Sha256.fromBytes(digest.digest(data)) == proof.sha)
+        val start = proof.from.max(from)
+        System.arraycopy(data, (start - proof.from).toInt, result, (start - from).toInt, (proof.until.min(until) - start).toInt)
+      }
     }
+    check(at == until)
     result
   }
 }
