@@ -124,7 +124,7 @@ object PostgresManifestLedger {
   }
   private val sources: Map[String,ManifestSource] = ManifestSource.values.map(source => code(source) -> source).toMap
   private def fault(detail: String): Nothing = throw new IllegalStateException("retrieval invariant: "+detail)
-  private def read(r: ResultSet): (Long,AdoptedManifest) = {
+  private[postgres] def read(r: ResultSet): (Long,AdoptedManifest) = {
     val document=r.getString("document")
     val manifest=try EmbeddingManifest.parse(document) catch { case _: RetrievalError => fault("a row of the manifest ledger holds no valid manifest") }
     // A reader of JSON keeps one of two equal members and passes over spaces: only the text `adopt` writes is the row's.

@@ -282,6 +282,29 @@ nix develop .#chronicle --command bash scripts/backend-sbt.sh \
   'chronicleServer/Test/runMain chronicle.storage.transfer.PostgresTransferPreviousRelease'
 ```
 
+#### Frozen PostgreSQL authority and registry reads (internal)
+
+The reader covers only the directory and owner authority, Chronicle's account records, the embedding-adoption
+history, registered spaces and profiles, owner targets and recorded retargets. It is not a complete exporter.
+Every page or value window begins a read-only READ COMMITTED transaction, takes the transfer lock shared, then
+checks the whole Frozen witness, registered layout, relation inventory and write guards. Cancellation, thaw,
+retirement or a different freeze invalidates the old reader. Materialization ends before the lock is released;
+there is no snapshot or lock between pages.
+
+These ordered reads require UTF-8 and a native B-tree whose effective key collations compare in byte order (the
+C family, POSIX or a built-in code-point collation). The reader refuses an incompatible source layout rather than
+sorting the archive. Account pages keep the account library's opaque records and scoped Chronicle preferences;
+account fingerprints are not native byte charges or transport sort keys. Adoption pages use the ledger's
+validation and preserve the stored document, source and time of every adoption in ordinal order.
+
+A unit selects at most 256 records, with a separate 8 MiB native charge cap before payload is fetched, as well
+as the manifest's frame bound. Native charges allow for TOAST expansion and rendering; they are not physical
+I/O measurements. A bounded preference lookup may read its admitted prefix a second time to obtain a shortened
+continuation. A value too large for the native charge, or a singleton frame that does not fit the requested page,
+is refused without advancing. This reader also refuses an authority or registry record whose semantic value would
+need blocks, before emitting the record. Inline semantic values use the manifest's canonical JSON; adoption documents
+keep their exact stored bytes. Reading and assembling value blocks is later work.
+
 ## Chronicle immutable byte placement
 
 The internal `chronicle.storage.files` seam places immutable raw and upload bytes; it does not yet change the
