@@ -22,6 +22,53 @@ final class BlockingPostgresSuite extends FunSuite {
       assertEquals(db.transaction(c => integer(c, "SELECT 1")), 1)
     }
   } }
+  test("an extended read-only transaction keeps both publication budgets") { configured { config =>
+    val limits=config.limits.copy(maxConnections=1,statementTimeout=100.millis,socketTimeout=1.second)
+    Using.resource(new BlockingJdbcDatabase(config.copy(limits=limits))) { db =>
+      val ordinary=intercept[JdbcFailure](db.background.transaction(c => execute(c,"SELECT pg_sleep(0.25)")))
+      assertEquals(ordinary.sqlState,Some("57014"))
+      assertEquals(db.background.extendedReadOnlyTransaction(3.seconds) { c =>
+        integer(c,"SELECT 1 FROM pg_sleep(1.25)")
+      },1)
+    }
+  } }
+
+  for(exit <- List("success","callback","timeout","rollback","attempted write"))
+    test(s"return to read-write read-committed after an extended snapshot ends: $exit") { units { (witness,db) =>
+      val rejected=new IllegalStateException("callback refused")
+      var physical=0
+      val outcome=Try(db.background.extendedReadOnlyTransaction(3.seconds) { c =>
+        physical=pid(c)
+        assertEquals(rows(c,"1, 2"),1)
+        execute(witness,"INSERT INTO runtime_unit VALUES (2)")
+        assertEquals(rows(c,"1, 2"),1)
+        exit match {
+          case "success" => ()
+          case "callback" => throw rejected
+          case "timeout" => execute(c,"SELECT pg_sleep(5)")
+          case "rollback" => execute(c,"SELECT pg_terminate_backend(pg_backend_pid())")
+          case "attempted write" => execute(c,"INSERT INTO runtime_unit VALUES (3)")
+        }
+      })
+      exit match {
+        case "success" => assert(outcome.isSuccess)
+        case "callback" => assert(outcome.failed.get eq rejected)
+        case "timeout" => assertEquals(outcome.failed.get.asInstanceOf[JdbcFailure].sqlState,Some("57014"))
+        case "rollback" => assert(outcome.failed.get.getSuppressed.exists { case e: JdbcFailure => e.code=="database-rollback-failed"; case _ => false })
+        case "attempted write" => assertEquals(outcome.failed.get.asInstanceOf[JdbcFailure].sqlState,Some("25006"))
+      }
+      val next=db.transaction { c =>
+        val backend=pid(c)
+        execute(c,"INSERT INTO runtime_unit VALUES (3)")
+        assertEquals(rows(c,"1, 2, 3, 4"),3)
+        execute(witness,"INSERT INTO runtime_unit VALUES (4)")
+        assertEquals(rows(c,"1, 2, 3, 4"),4)
+        backend
+      }
+      assertEquals(next==physical,exit!="rollback")
+      assertEquals(rows(witness,"1, 2, 3, 4"),4)
+    } }
+
   test("blocking admission bounds active plus queued and waiting expires without callback") { configured { config =>
     Using.resource(new BlockingJdbcDatabase(config.copy(limits = config.limits.copy(maxConnections = 1, maxQueued = 1, queueTimeout = 300.millis)))) { db =>
       val executor = Executors.newFixedThreadPool(2)
