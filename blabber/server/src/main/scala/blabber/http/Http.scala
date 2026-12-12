@@ -3,6 +3,7 @@ package blabber.http
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
 import blabber.application.{ChatService, SearchService, StoreFailures}
+import blabber.storage.TransferRefused
 import blabber.domain.{Caller, Fault, FaultCode, Limits}
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
@@ -46,6 +47,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
   private def failure(route: String, error: Throwable): IO[Response[IO]] = {
     val (fault, unexpected) = error match {
       case fault: Fault => (fault, false)
+      case TransferRefused.RetiredWrite => (RetiredStore, true)
       case refused if StoreFailures.refusedForWriter(refused) => (RefusedForWriter, false)
       // Everything else (admission, pool and database failures included) has nothing the caller may be told.
       case _ => (Unavailable, true)
@@ -279,6 +281,7 @@ object Http {
 
   /** The request header that names the contract version a client speaks. */
   val VersionHeader = "X-Blabber-Version"
+  private val RetiredStore = Fault(FaultCode.Unavailable, TransferRefused.RetiredWrite.text, None, None)
   private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None, None)
   /** The wait a request is told after the store refused its unit of work for another writer: it may be made again at once. */
   val RefusedRetryAfterSeconds = 1L

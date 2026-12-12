@@ -394,7 +394,7 @@ When launching `yolo-darwin`, environment variable precedence is:
 2. **Profile environment variables** (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`).
 3. **Configured Podman/Docker socket variables**.
 4. **Extra-package `PATH`**, when packages are configured.
-5. **Declarative `sessionVariables`**.
+5. **Shared `sessionVariables`**, then the selected profile's `sessionVariables` (see [sandbox environment variables](../../../README.md#sandbox-environment-variables)).
 6. **Explicit `--env KEY=VAL` pairs**.
 7. **Secret-file-backed variables**.
 8. **Environment exported by sandbox pre-start hooks**.

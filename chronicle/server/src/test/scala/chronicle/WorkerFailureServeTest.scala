@@ -7,7 +7,6 @@ import org.http4s.{Http as _,*}
 import org.http4s.client.Client
 import org.http4s.ember.client.EmberClientBuilder
 import java.util.concurrent.CountDownLatch
-import scala.util.Using
 import scala.concurrent.duration.*
 
 /** PostgreSQL only: a held row lock under the statement and lock timeouts makes the failure, in the production graph. */
@@ -15,7 +14,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
   private val answerBound = 1.second
   test("Blackbox-GoodCommunication regression: /api/versions keeps answering while the worker's database path is blocked and its failure record fails") {
     CurrentIndexDatabase.withDatabase { (fixture,db,archive) =>
-      val port=Using.resource(new java.net.ServerSocket(0))(_.getLocalPort)
+      val port=TestPorts.free()
       // One lane; every worker statement waits at most one second for the source row held below.
       val config=fixture.copy(listenPort=port,allowedOrigin=s"http://127.0.0.1:$port",indexing=fixture.indexing.copy(annotationSessions=1),
         databaseLimits=fixture.databaseLimits.copy(statementTimeout=1.second,lockTimeout=1.second))
@@ -30,7 +29,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
           def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
             annotating.complete(()) *> annotated.get.as(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),window.terminal,false,"synthetic goal",Nil))))
         }
-        production: Module=_root_.chronicle.plugins.ChroniclePlugin
+        production: Module=PostgresTestGraph.module
         module=production.overriddenBy(new ModuleDef {
           make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config,db))
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
@@ -49,7 +48,7 @@ final class WorkerFailureServeTest extends munit.FunSuite {
             override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = observed(super.holdTransient(c,stage,deadline))
           })}
         })
-        _ <- ChronicleInjector().produceGet[RuntimeServices](module).use { services =>
+        _ <- PostgresTestGraph.produce[RuntimeServices](module).use { services =>
           val versions: IO[List[FiniteDuration]] = EmberClientBuilder.default[IO].build.use { client =>
             client.expect[String](Uri.unsafeFromString(s"http://127.0.0.1:$port/api/versions")).timed.timeout(answerBound).map(_._1).replicateA(5)
           }

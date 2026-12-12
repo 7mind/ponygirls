@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{Config, IndexProfileCatalog}
 import ponygirls.mongodb.{Direct, ReadUnit, WriteUnit}
-import scala.concurrent.duration.Deadline
+import scala.concurrent.duration.{Deadline, FiniteDuration}
 
 /** An owner's indexing as a unit finds it: whether it is on, and its indexing epoch. */
 private[mongodb] final case class Indexing(allowed: Boolean, epoch: Long)
@@ -17,9 +17,9 @@ private[mongodb] trait StorageUnits {
   protected def executable: IndexProfileCatalog
   /** The bounds that the units keep: what any unit may write, and each concern's own. */
   private[mongodb] def limits: Limits
-  /** Every owner's indexing: the configuration's default, in epoch 0. No owner can choose on this store: an owner's
-    * choice is the account plane's, which is not built on MongoDB, and would be read here. */
-  private[mongodb] def ownersIndexing: Indexing
+  private[mongodb] def files: MongoFilePlacement = MongoFilePlacement.Native
+  private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing
+  private[mongodb] def prepareAccounts(): Unit
   /** A unit that only reads: one state for all it reads, and no wait for a unit that writes. */
   private[mongodb] def reading[A](work: ReadUnit => A): A
   /** A unit that may write: its writes take effect together, when `work` has returned, or not at all. */
@@ -76,6 +76,8 @@ private[mongodb] object Units {
   val PublishSwitch = "publishSwitch"
   /** A unit of a retirement, and of the sweep of the staged generations. */
   val Retire = "retire"
+  val RetireParts = "retireParts"
+  val PassOversizedPart = "passOversizedPart"
   val SweepStaged = "sweepStaged"
 }
 
@@ -97,6 +99,11 @@ trait UnitSeam {
   def unit[A](name: String, work: WriteUnit => A): WriteUnit => A
   def left(name: String): Unit
   def part(part: StagedPart): Unit
+  def uploadPartChecked(): Unit = ()
+  /** The ordinary (unnamed) startup writer, with fault injection only when a case supplies it. */
+  def archiveInstallation[A](work: WriteUnit => A): WriteUnit => A = work
+  /** The installation committed; the start has not yet answered. */
+  def archiveInstalled(): Unit = ()
 }
 object UnitSeam {
   val none: UnitSeam = new UnitSeam {

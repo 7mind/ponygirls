@@ -38,13 +38,13 @@ private[postgres] object SchemaSnapshot {
     val rows=tables.map { (table,scoped) =>
       // Table names come from the catalogue, not from a caller.
       val where=if(scoped) s" WHERE namespace IN (${keys.map(_ => "?").mkString(",")})" else ""
-      table -> Jdbc.rows(c,s"SELECT row_to_json(t)::text FROM $table t$where",(if(scoped) keys else Nil)*)(r => io.circe.parser.parse(r.getString(1)).toOption.get).toSet
+      table -> Jdbc.rows(c,s"SELECT row_to_json(t)::text FROM ONLY $table t$where",(if(scoped) keys else Nil)*)(r => io.circe.parser.parse(r.getString(1)).toOption.get).toSet
     }.toMap
     val foreignKeys=Jdbc.rows(c,"""SELECT child.relname,parent.relname,
         array_to_string(array(SELECT a.attname FROM unnest(k.conkey) WITH ORDINALITY u(n,i) JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=u.n ORDER BY u.i),','),
         array_to_string(array(SELECT a.attname FROM unnest(k.confkey) WITH ORDINALITY u(n,i) JOIN pg_attribute a ON a.attrelid=k.confrelid AND a.attnum=u.n ORDER BY u.i),',')
       FROM pg_constraint k JOIN pg_class child ON child.oid=k.conrelid JOIN pg_class parent ON parent.oid=k.confrelid JOIN pg_namespace n ON n.oid=child.relnamespace
-      WHERE k.contype='f' AND n.nspname=current_schema() AND child.relname LIKE 'pony\_retrieval\_%'""")(r => ForeignKey(r.getString(1),r.getString(2),r.getString(3).split(',').toList.zip(r.getString(4).split(',').toList)))
+      WHERE k.contype='f' AND n.nspname=current_schema() AND child.relname LIKE 'pony\_retrieval\_%' ORDER BY 1,2,3,4""")(r => ForeignKey(r.getString(1),r.getString(2),r.getString(3).split(',').toList.zip(r.getString(4).split(',').toList)))
     assert(rows.contains(SourcesTable) && foreignKeys.forall(fk => rows.contains(fk.child) && rows.contains(fk.parent)),"retrieval schema not found")
     SchemaSnapshot(rows,foreignKeys)
   }
@@ -66,6 +66,20 @@ class PostgresPurgeTest extends PurgeTest with OnPostgres {
 
   claimCase("Effectual-GoodCommunication: purge deletes every row derived from the source in every table, and nothing of another source or namespace") {
     val history=new History(fixture())
+    // Extend the neutral history with rows of the two new source-dependent tables, leaving the parked heads intact.
+    PostgresBackend.tx { c =>
+      import Jdbc.*
+      for ((namespace,ids) <- List(history.index.namespace -> List("purged","kept"),history.other.namespace -> List("purged"))) {
+        val ns=key(namespace)
+        ids.foreach { id =>
+          exec(c,"INSERT INTO pony_retrieval_source_admission VALUES(?,?,?)",ns,key(id),bytes("owner"))
+          exec(c,"INSERT INTO pony_retrieval_extra_attributes(namespace,source_id,key,value,ordinal) VALUES(?,?,?,?,?)",
+            ns,key(id),field.value,bytes("extra"),1)
+        }
+        exec(c,"INSERT INTO pony_retrieval_enabled_accounts VALUES(?,?)",ns,bytes("owner"))
+        exec(c,"INSERT INTO pony_retrieval_memberships VALUES(?,?,?)",ns,bytes("owner"),bytes("group"))
+      }
+    }
     val namespaces=Set(history.index.namespace,history.other.namespace)
     val before=snapshot(namespaces)
     val derived=before.derived(history.index.namespace,"purged")

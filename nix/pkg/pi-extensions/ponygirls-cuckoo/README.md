@@ -914,11 +914,15 @@ delivers that text in the user role; it says that the quoted titles are the
 model's own earlier wording, not instructions. A round whose saved report
 cannot be read is closed without that note.
 
-The prompt asks for brief, concise, human-friendly plain language in every field,
-preferably one short sentence or phrase. It discourages jargon, repetition, filler
-and unnecessary implementation details without sacrificing accuracy, material
-blockers, rule scope/attribution or uncertainty. This is a prose instruction,
-not an additional length limit or a guarantee of model behavior.
+The prompt says that the user reads the report at a glance and asks for clarity
+first, then length: one sentence or phrase of at most about 25 words per string,
+the point first, understandable without the conversation; an issue only when it
+changes what the user would do, decide or expect; no file paths, hashes, branch
+names or account of how the work was done; a standing answer of at most about 50
+words. Accuracy, material blockers, rule scope/attribution and uncertainty are
+not to be given up for it. The description of `cuckoo_update` asks the same of
+its texts. This is a prose instruction: nothing enforces the sizes, and the
+limits of the report stay as they are.
 
 The prompt and the description of `cuckoo_update` also ask for the third
 person: "the assistant" and "the user", never I, we or you. The user reads

@@ -15,7 +15,7 @@ import scala.concurrent.duration.FiniteDuration
 /** What an ingest staged of a segment: its place in the epoch, what it holds, and the stage of its rows in each table of
   * [[ChronicleTables.SegmentTables]] (None: no row of that table). */
 private[clickhouse] final case class StagedSegment(number: Int, first: Int, messages: Int, raw: List[RawRange], firstRecord: Int, records: Int, fragments: Int,
-  stages: Vector[Option[Stage]])
+  stages: Vector[Option[Stage]], rawFiles: List[RawFiles.AtFile])
 /** The fragments of a head's metadata values: staged for this head, or the stage the head before it names, whose
   * metadata values are the same. */
 private[clickhouse] enum MetadataFragments {
@@ -142,9 +142,12 @@ private[clickhouse] object Content {
     * what it stored. A message or a raw row that would travel in more than `rowBytes` is refused before any row is
     * staged, with a storage failure of the class `UnitTooLarge` ([[within]]): a message by its stored value, which
     * holds its every field, and the fold of its text; a raw row by its lines. */
-  def stage(staging: Staging, owner: String, source: UUID, base: Option[StoredRevision], described: Option[HeadDescription], snapshot: IngestRequest, rowBytes: Long): StagedRevision = {
+  def stage(staging: Staging, owner: String, source: UUID, base: Option[StoredRevision], described: Option[HeadDescription], snapshot: IngestRequest, limits: StorageLimits, preflight: (List[RawFiles.AtFile], Int, List[RawRange], Boolean) => Unit): StagedRevision = {
     // What a row's values may travel in: the bound of a row, less the owner's name, which every row carries.
-    val room = rowBytes - Measure.json(owner)
+    val room = limits.stagedRowBytes - Measure.json(owner)
+    val bytes = snapshot.files.iterator.map(file => RawFiles.utf8Bytes(file.content, 0)).toVector
+    val total = bytes.sum
+    if (total > limits.rawIngestBytes) RawFiles.oversized("raw-ingest", s"$total raw bytes exceed the ${limits.rawIngestBytes} byte ClickHouse ingest bound")
     val extension = base.flatMap(head => extendedFrom(head, snapshot).map(head -> _))
     val head = extension.map(_._1)
     val epoch = head.fold(UUID.randomUUID())(_.epoch)
@@ -152,31 +155,33 @@ private[clickhouse] object Content {
     val firstRecord = head.fold(0)(_.records)
     val delta = snapshot.messages.drop(firstPosition)
 
-    // The raw: whole lines in rows of at most a segment's bytes, each file from its start, or the one file from where
-    // the head's raw ends. The records of the lines are counted across the files, as the validation counts them.
+    // Raw byte cuts and record provenance are independent. In an append both begin at the validated prefix end.
     val digest = if (extendable(snapshot)) Some(head.flatMap(_.rawState).fold(ResumableSha256())(state => ResumableSha256.resume(unhex(state)))) else None
-    val raw = mutable.ArrayBuffer.empty[StagedRow]
+    val raw = mutable.ListBuffer.empty[RawFiles.AtFile]
     val keys = mutable.ArrayBuffer.empty[StagedRow]
     val ranges = mutable.ListBuffer.empty[RawRange]
     val files = mutable.ListBuffer.empty[StoredFile]
     val keyDigest = MessageDigest.getInstance("SHA-256")
+    val token = RawFiles.token(source, epoch, UUID.randomUUID())
     var records = 0
+    var ordinal = 0L
     snapshot.files.zipWithIndex.foreach { (file, place) =>
       val content = file.content
       val offset = head.fold(0L)(_.files.head.bytes)
-      var (segmentOffset, start, end, size) = (offset, extension.fold(0)(_._2), extension.fold(0)(_._2), 0L)
-      def segment(): Unit = if (end > start) {
-        val lines = content.substring(start, end)
-        within(room, ChronicleTables.Raw, lines)
-        raw += StagedRow(raw.size.toLong, List(text(place.toString), text(segmentOffset.toString), text(lines)))
-        segmentOffset += size; start = end; size = 0L
+      val length = bytes(place) - offset
+      var end = extension.fold(0)(_._2)
+      val blocks = RawFiles.blocks(content, end, length)
+      val prepared = RawFiles.Native.prepare(token, blocks)
+      if (length > 0) {
+        val plan = RawFiles.AtFile(place, offset, ordinal, prepared)
+        raw += plan
+        ordinal += prepared.lengths.size
+        ranges += RawRange(place, offset, length)
       }
       while (end < content.length) {
         val stop = lineEnd(content, end)
         val line = content.substring(end, stop)
-        val bytes = line.getBytes(UTF_8)
-        if (size > 0 && size + bytes.length > EpochWriter.segmentBytes) segment()
-        digest.foreach(_.update(bytes)); size += bytes.length; end = stop
+        digest.foreach(_.update(line.getBytes(UTF_8))); end = stop
         UploadValidation.recordLines(line).foreach { record =>
           val json = io.circe.parser.parse(record).fold(_ => throw DomainError("internal", "validated raw record does not parse"), identity)
           val hashed = UploadValidation.parentKeys(List("id", "uuid").flatMap(field => json.hcursor.get[String](field).toOption).distinct).map(key => hex(keyDigest.digest(key.getBytes(UTF_8))))
@@ -184,9 +189,7 @@ private[clickhouse] object Content {
           records += 1
         }
       }
-      segment()
-      if (segmentOffset > offset) ranges += RawRange(place, offset, segmentOffset - offset)
-      files += StoredFile(file.path, file.sha256, segmentOffset)
+      files += StoredFile(file.path, file.sha256, bytes(place))
     }
     // The stored state must give the digest the request was validated with: the head's state continued over the delta.
     digest.foreach(state => Check(hex(state.digest) == snapshot.digest, "internal", "stored raw digest state does not reproduce the request digest"))
@@ -215,9 +218,15 @@ private[clickhouse] object Content {
       fragmentRows += 1
       StagedRow((fragmentRows - 1).toLong, List(text(fragment)))
     }
-    val stages = Vector(insert(staging, ChronicleTables.Messages, owner, source, messages), insert(staging, ChronicleTables.Raw, owner, source, raw.iterator),
+    val plannedRaw = raw.toList
+    val plannedRanges = ranges.toList
+    val number = head.fold(0)(_.segments)
+    val hasSegment = delta.nonEmpty || plannedRaw.nonEmpty || keys.nonEmpty
+    val payload = RawFiles.payload(owner, source, plannedRaw, limits.stagedRowBytes)
+    preflight(plannedRaw, number, plannedRanges, hasSegment)
+    val stages = Vector(insert(staging, ChronicleTables.Messages, owner, source, messages), RawFiles.stage(staging, owner, source, payload),
       insert(staging, ChronicleTables.Records, owner, source, keys.iterator), insert(staging, ChronicleTables.Fragments, owner, source, fragments))
-    val segment = Option.when(stages.exists(_.nonEmpty))(StagedSegment(head.fold(0)(_.segments), firstPosition, delta.size, ranges.toList, firstRecord, records, fragmentRows, stages))
+    val segment = Option.when(stages.exists(_.nonEmpty))(StagedSegment(number, firstPosition, delta.size, plannedRanges, firstRecord, records, fragmentRows, stages, plannedRaw.map(_.indexOnly)))
 
     // The fragments of the metadata values: the head's own, under a stage that its description alone names.
     val values = metadataFragments(snapshot)
@@ -328,7 +337,12 @@ private[clickhouse] object Content {
   *
   * Each read is a unit of `storage` that only reads. */
 private[clickhouse] final class StagedMessages(storage: ClickHouseStorage, held: Content.Held) extends ClaimedMessages {
-  private def reading[A](work: ReadView => A): A = storage.reading(work)
+  private def reading[A](work: ReadView => A): A = storage.reading { view =>
+    import ChronicleKinds.Src
+    val live = view.get(Src.name, Src.key(held.revision.source)).map(SrcRow.value)
+    if (!live.exists(source => source.owner == held.owner && !source.tombstone)) Authority.stale
+    work(view)
+  }
   val count: Int = held.revision.messages
   /** What the row `{"value"}` of a message costs beyond the value: its braces, the key, the colon and the space. */
   private val RowBytes = 11L

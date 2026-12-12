@@ -6,12 +6,17 @@
 # The other suites of the server, in memory and on PostgreSQL, are blabber/scripts/test-postgres.sh.
 # JUnit XML lands in blabber/server/target/test-reports; scripts/junit-gate.py fails the run on any failure, error or
 # skip and on an empty run.
+# The transfer cases use a PostgreSQL source owned by the same run.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 usage='Usage: blabber/scripts/test-clickhouse.sh [--docker]'
 owner=()
 if (( $# == 1 )) && [[ $1 == --docker ]]; then owner=(--docker); elif (( $# != 0 )); then echo "$usage" >&2; exit 2; fi
 if (( ${#owner[@]} == 0 )); then : "${CLICKHOUSE_BIN:?use the pinned shell (nix develop .#backend), or pass --docker}"; fi
+if [[ -z "${PONYGIRLS_OWNED_FIXTURE_ROOT:-}" ]]; then
+  fixture=$(nix build --no-link --print-out-paths .#service-test-fixture-tools)
+  exec "$fixture/bin/with-service-postgres" bash blabber/scripts/test-clickhouse.sh "$@"
+fi
 mkdir -p blabber/target/validation-runs
 report=$(mktemp -d "$PWD/blabber/target/validation-runs/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 # Earlier XML is moved aside: it must not count for this run.

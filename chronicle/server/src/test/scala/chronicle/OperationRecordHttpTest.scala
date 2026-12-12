@@ -55,13 +55,13 @@ final class OperationRecordHttpTest extends munit.FunSuite {
   private def withServer(run: Served => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val config=Fixtures.config(); val clock=new OperationClock; val log=new WorkerLog; val embedder=new TimedEmbedder(clock)
-    val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+    val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
       make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
       make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
       make[Embedder].fromValue(embedder)
       make[OperationRecord].fromValue(new OperationRecord(log.logger,clock))
     })
-    ChronicleInjector().produceGet[RuntimeServices](module).use { services =>
+    PostgresTestGraph.produce[PostgresTestServices](module).use { services =>
       IO.blocking {
         services.database.initialize()
         services.database.transaction { c =>

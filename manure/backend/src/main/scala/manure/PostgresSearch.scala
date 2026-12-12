@@ -6,8 +6,8 @@ import java.time.Instant
 import manure.{api => wire}
 import manure.storage.RootLease
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
-import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,CandidatePolicy,IndexProbe,ModelReadingsStore,ModelReadingsWriter,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
-import ponygirls.retrieval.postgres.{PostgresManifestLedger,PostgresModelReadings,PostgresRetrieval,RetrievalTransactions,SemanticScan}
+import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,IndexProbe,ModelReadingsStore,ModelReadingsWriter,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
+import ponygirls.retrieval.postgres.{PostgresCandidatePolicy,PostgresLexicalRebuild,PostgresManifestLedger,PostgresModelReadings,PostgresRetrieval,RetrievalTransactions,SemanticScan}
 
 object PostgresSearch:
   /** The namespace of the index of the artifacts and of the ledger of its manifests. */
@@ -18,7 +18,7 @@ object PostgresSearch:
     * opens the index applies), in the index's namespace. */
   private[manure] val modelReadings: PostgresModelReadings = new PostgresModelReadings(PostgresModelReadings.AdapterTables,Namespace)
   private[manure] def retrieval(policy: IndexingPolicy,profile: Option[RetrievalProfile]): PostgresRetrieval =
-    new PostgresRetrieval(Namespace,profile,IndexingService.Manure,policy,SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
+    new PostgresRetrieval(Namespace,profile,IndexingService.Manure,policy,SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks))
 
 /** The search side of the store on PostgreSQL: the shared retrieval index, the ledger of the manifests it was built
   * with and `manure.search_versions`, the snapshots of the projected versions. Every method that takes a connection
@@ -142,6 +142,11 @@ final class PostgresSearchStore(database: JdbcTransactions,root: RootLease,searc
   val adoptions: AdoptionHistory = new AdoptionHistory:
     def last(limit: Int): IO[List[AdoptedManifest]] = unleased.transaction(c => PostgresSearch.ledger.on(c).history(limit))
   def probe(clock: IO[Instant]): IndexProbe = search.probe(unleasedBackground,clock)
+  override def prepareIndex(): IO[Unit] =
+    val owner = new RetrievalTransactions:
+      def transaction[A](run: Connection => A): IO[A] = database.transaction(run)
+    owner.transaction(PostgresRetrieval.migrate) *>
+      PostgresLexicalRebuild.atStartup(PostgresSearch.Namespace,owner,reportEmpty=true)(line => IO(System.err.println(line)))
   def adopted(): IO[Option[AdoptedManifest]] = database.transaction(search.adopted)
   def opening(opening: Option[IndexOpening]): IO[Unit] = IO(search.opening(opening))
   def reproject(): IO[Unit] =

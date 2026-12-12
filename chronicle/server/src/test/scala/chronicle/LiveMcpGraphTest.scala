@@ -46,13 +46,13 @@ final class LiveMcpGraphTest extends munit.FunSuite {
           reply.mapObject(_.add("usage",usage))
         }.flatTap(_ => requests.update(_+1)).map(reply => Response[IO](Status.Ok).withEntity(reply.noSpaces))
       })
-      production: Module=_root_.chronicle.plugins.ChroniclePlugin
+      production: Module=PostgresTestGraph.module
       module=production.overriddenBy(new ModuleDef {
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(Client.fromHttpApp(provider))
         make[LiveMcpGraph]
       })
-      _ <- ChronicleInjector().produceGet[LiveMcpGraph](module).use { graph =>
+      _ <- PostgresTestGraph.produce[LiveMcpGraph](module).use { graph =>
         for {
           _ <- IO {
             assert(graph.wire eq graph.encoding)
@@ -116,7 +116,7 @@ final class LiveMcpGraphTest extends munit.FunSuite {
       cancelled <- Deferred[IO,Unit]
       telemetry <- ModelTelemetry.make(new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]))
       provider: HttpApp[IO]=cats.data.Kleisli(_ => entered.complete(()).void *> IO.never[Response[IO]].onCancel(cancelled.complete(()).void))
-      production: Module=_root_.chronicle.plugins.ChroniclePlugin
+      production: Module=PostgresTestGraph.module
       module=production.overriddenBy(new ModuleDef {
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(Client.fromHttpApp(provider))
@@ -124,7 +124,7 @@ final class LiveMcpGraphTest extends munit.FunSuite {
         make[LiveMcpGraph]
       })
       _ <- Resource.make(Ref.of[IO,IO[Unit]](IO.unit))(_.get.flatten).use { socketCleanup =>
-        ChronicleInjector().produceGet[LiveMcpGraph](module).use { graph =>
+        PostgresTestGraph.produce[LiveMcpGraph](module).use { graph =>
           for {
             owner <- IO.blocking { graph.database.initialize(); graph.auth.browser(Fixtures.signIn(graph.auth,LoginRequest("a","synthetic"))._2) }
             lease <- IO.uncancelable(_ => graph.rpc.connection(UUID.randomUUID()).allocated.flatTap(pair => socketCleanup.set(pair._2))).map(_._1)

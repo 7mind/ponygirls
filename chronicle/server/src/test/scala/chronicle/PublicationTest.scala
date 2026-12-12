@@ -343,7 +343,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     views.foreach((pin,read) => assertEquals(content(store,"a",first.sessionId,pin),read,s"the view of revision ${pin.revision}"))
   }}
 
-  on(published:+StorePart.Accounts*)("the parent of a publication: none for a source's first publication, a replacement, a rebuild's run, a published generation that is retired, in an old format or without a cut; the published generation, as the next version of its lineage, for an append") { adapter.store(Fixtures.config()) { store =>
+  on(published++List(StorePart.Accounts,StorePart.OwnerRebuild)*)("the parent of a publication: none for a source's first publication, a replacement, a rebuild's run, a published generation that is retired, in an old format or without a cut; the published generation, as the next version of its lineage, for an append") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted
     def publish(values: List[Message],source: Option[SourceIdentity],revision: Int): (UUID,Option[PublicationParent]) = {
       val asked=archive.parents.size
@@ -391,7 +391,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(content(store,"a",first.sessionId,view(store,first.sessionId)).chunks.size,25)
   }}
 
-  if(adapter.lastPhase) on(published:+StorePart.Accounts*)("a claim that is no longer current publishes nothing: a publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued by the next claim of its run, and abandoned, never a view, once the job publishes as another run") { adapter.store(Fixtures.config()) { store =>
+  if(adapter.lastPhase) on(published++List(StorePart.Accounts,StorePart.OwnerRebuild)*)("a claim that is no longer current publishes nothing: a publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued by the next claim of its run, and abandoned, never a view, once the job publishes as another run") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted
     val receipt=archive.ingest("a",request(dense(120)))
     // The lease ends after the passages are staged and the last window's pieces are handed over, before the store
@@ -428,7 +428,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     absent(store,second.sessionId,ContentView(1,Some(left)))
   }}
 
-  on(published:+StorePart.Accounts*)("an explicit rebuild's publication retires every earlier generation of the source at once, each version of a lineage: their views answer indexed-view-retired, the revisions' raw stays, and the rebuild's run asks the models for every window") { adapter.store(Fixtures.config()) { store =>
+  on(published++List(StorePart.Accounts,StorePart.OwnerRebuild)*)("an explicit rebuild's publication retires every earlier generation of the source at once, each version of a lineage: their views answer indexed-view-retired, the revisions' raw stays, and the rebuild's run asks the models for every window") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=store.archive; val model=new Scripted
     val first=archive.ingest("a",request(long(150))); drain(archive,config,model)
     val root=view(store,first.sessionId)
@@ -473,6 +473,48 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((resumed.jobId,resumed.runId),(old.jobId,old.runId))
     assert(archive.publishProblems(resumed,rows))
     assertEquals(archive.session("a",receipt.sessionId).view,ContentView(1,staged))
+  }}
+
+  on(published:+StorePart.StoredForm*)("a refused text-vector batch keeps no piece or vector from its prefix") { adapter.store(Fixtures.config()) { store =>
+    assertEquals(store.form,SpaceForm.Text)
+    val archive=store.archive
+    val messages=List(message("first",0,"synthetic accepted text"),message("second",1,"synthetic missing text"))
+    val receipt=archive.ingest("a",request(messages))
+    val claim=archive.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get
+    val chunks=Fragments.split(messages).map(chunk => IndexedChunk(chunk.copy(sessionId=receipt.sessionId),List(1.0,0.0,0.0)))
+    assertEquals(chunks.size,2)
+    val complete=ProblemsPublication.rows(TestPublications.from(claim,chunks))
+    var passageRuns=0
+    var broken=true
+    var generation=Option.empty[UUID]
+    val missing=UUID.randomUUID()
+    val rows=new ProblemRows {
+      def parent: Option[PublicationParent] = complete.parent
+      def passages(from: Int)(write: (Int,ProblemRows.Passages) => Unit): ProblemRows.Replayed = {
+        passageRuns+=1
+        complete.passages(from)(write)
+      }
+      def pieces(from: Int,stored: ProblemRows.Stored)(write: (Int,Vector[ProblemRows.Piece]) => Unit): Unit = {
+        if(broken) generation=store.staged(receipt.jobId)
+        complete.pieces(from,stored) { (step,parts) =>
+          write(step,parts.map(piece => if(broken && piece.ordinal==1) piece.copy(embedded=ProblemRows.Embedded.Rewritten(missing,None)) else piece))
+        }
+      }
+    }
+    val before=store.textVectors
+    assertEquals(code(archive.publishProblems(claim,rows)),"internal")
+    assertEquals(store.textVectors,before)
+    assert(generation.nonEmpty,"the generation was staged before the refused batch")
+    assertEquals(store.staged(receipt.jobId),generation)
+    assertEquals(view(store,receipt.sessionId),ContentView(1,None))
+    broken=false
+    assert(archive.publishProblems(claim,rows))
+    val publishedView=view(store,receipt.sessionId)
+    assertEquals(publishedView,ContentView(1,generation))
+    assertEquals(store.chunks("a",receipt.sessionId,publishedView).chunks.map(_.text),chunks.map(_.chunk.text))
+    assertEquals(store.textVectors,before++chunks.map(chunk => "a" -> StoredVector.key(chunk.chunk.text)),
+      "the retry must write both pieces, including the prefix of the failed batch")
+    assertEquals(passageRuns,1,"the earlier completed phase was not rolled back")
   }}
 }
 final class PublicationDummyTest extends PublicationContract(MemoryAdapter)

@@ -120,7 +120,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     override def withZone(zone: java.time.ZoneId): java.time.Clock = this
     override def instant(): Instant = now
   }
-  private final case class Fixture(config: Config,services: RuntimeServices,recorder: Recorder,client: Client[IO],base: String,clock: TestClock) {
+  private final case class Fixture(config: Config,services: PostgresTestServices,recorder: Recorder,client: Client[IO],base: String,clock: TestClock) {
     val authority: String=java.net.URI.create(config.allowedOrigin).getRawAuthority
     /** Exactly `headers` beside the entity's length: no other `Content-Type`. */
     def send(method: Method,path: String,body: String,headers: List[(String,String)]): IO[Reply] = {
@@ -188,13 +188,13 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     clock=new TestClock(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS))
     runtimeClient <- EmberClientBuilder.default[IO].build
     services <- {
-      val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+      val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(runtimeClient)
         make[logstage.IzLogger].fromValue(logger(recorder))
         make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs,clock) }
       })
-      ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
+      PostgresTestGraph.produce[PostgresTestServices](module).toCats[IO]
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
@@ -701,7 +701,8 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         // and the projection row, where it was one statement; a sign-in also reads the directory, and Chronicle's sessions
         // for the core take the library's exclusion beside the owner's mutex and read the projection row before a session
         // is written. Before that move the numbers were (1,3),(2,11),(2,5),(0,0),(1,1),(2,4),(2,5),(2,7),(2,7),(2,11),(2,5).
-        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((2,7),(2,16),(2,10),(0,0),(1,3),(2,9),(2,10),(2,14),(2,10),(2,14),(2,7)))
+        // Active sign-up sets one admission fact per search namespace in its existing write transaction.
+        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((2,7),(2,18),(2,10),(0,0),(1,3),(2,9),(2,10),(2,14),(2,10),(2,14),(2,7)))
       }
     } yield () }.unsafeRunSync()
   }

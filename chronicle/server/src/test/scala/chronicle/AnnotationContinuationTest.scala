@@ -141,6 +141,24 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals(job(f,receipt.jobId).state,"Complete")
     receipt
   }
+  on(worked*)("refused annotation acceptance leaves the checkpoint, partial and chain unchanged") { withStore { (_,f,archive) =>
+    val receipt=archive.ingest("a",source(texts(4)))
+    val claim=claimed(archive,Set(f.config.profile),ClaimScope.Owner("a"),300).get
+    val key=IndexCheckpoints.annotation(claim,0,Json.obj())
+    def reserve(prefix: Boolean): Int = archive.reserveAnnotation(claim,key,prefix) match {
+      case AnnotationReservation.Reserved(attempt) => attempt
+      case other => fail(s"expected a reservation: $other")
+    }
+    archive.continueAnnotation(claim,key,reserve(false),AnnotationPartial(upTo(1,false),4,1,1,Vector(1),UUID.randomUUID()))
+    val rejected=reserve(true)
+    archive.rejectAnnotation(claim,key,rejected,"annotation-partition-incomplete",true)
+    val before=(f.partials(receipt.jobId),f.chainMarkers(receipt.jobId),f.ledger(receipt.jobId,0))
+    assert(before._1.nonEmpty && before._2.exists(_.nonEmpty))
+    assertEquals(intercept[DomainError](archive.acceptAnnotation(claim,key,rejected,1,CheckpointJson.decision(upTo(4,false)))).code,"internal")
+    assertEquals(archive.checkpoint(claim,key),None)
+    assertEquals((f.partials(receipt.jobId),f.chainMarkers(receipt.jobId),f.ledger(receipt.jobId,0)),before)
+  }}
+
   on(worked*)("G2-T2(a,c): kept, rejected and kept answers share the five non-final answers; a rejected rest is asked again unchanged") { withStore { (config,f,archive) =>
     // (a) kept at 10, noncanonical, kept at 20, range, then a fifth boundary stop: exhausted after exactly five answers.
     val exhausted=archive.ingest("a",source(texts(64)))

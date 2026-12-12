@@ -9,6 +9,7 @@ import scala.util.Using
 import scala.jdk.CollectionConverters.*
 import manure.plugins.{RuntimeTransactions,UnleasedTransactions}
 import manure.storage.*
+import manure.storage.memory.{MemoryChoices,MemoryMetadata,MemoryRootBinding,MemoryRootMigration,MemoryRootState,MemoryStore}
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
 import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,IndexProbe,ManifestLedger,ManifestSource,ModelReadingsStore,RetrievalProfile}
 import scala.concurrent.duration.FiniteDuration
@@ -32,6 +33,7 @@ object Stores:
     * work of one. Nothing else of a unit changes: its work, its result and its failure are the store's. */
   def counted(stores: Stores): Stores = Stores(new CountedMetadata(stores.metadata),new CountedSearch(stores.search))
   private final class CountedMetadata(underlying: Metadata) extends Metadata:
+    override def uploadReceiptCapacity: Option[Long] = underlying.uploadReceiptCapacity
     def transaction[A](body: MetadataTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
     override def read[A](body: MetadataReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     override lazy val background: Metadata = new CountedMetadata(underlying.background)
@@ -39,6 +41,7 @@ object Stores:
     def transaction[A](body: SearchTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
     override def read[A](body: SearchReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     def indexing: ponygirls.retrieval.RetrievalStore = underlying.indexing
+    override def prepareIndex(): IO[Unit] = underlying.prepareIndex()
     def adopted(): IO[Option[AdoptedManifest]] = underlying.adopted()
     def opening(opening: Option[IndexOpening]): IO[Unit] = underlying.opening(opening)
     def reproject(): IO[Unit] = underlying.reproject()
@@ -122,7 +125,7 @@ object BackendFixture:
     * whole run ([[SharedKinds]]). PostgreSQL's fixtures take the kinds its wiring picks, whatever is set here. */
   private[manure] val kinds = new java.util.concurrent.atomic.AtomicReference(ProcessKinds.exclusive)
   val source: Path = Path.of(sys.env.getOrElse("MANURE_SOURCE_ROOT",throw new IllegalArgumentException("MANURE_SOURCE_ROOT required")))
-  private def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-backend-test-"))) { path => IO.blocking {
+  private[manure] def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-backend-test-"))) { path => IO.blocking {
     Using.resource(Files.walk(path))(_.iterator().asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)))
   }}
   private def ownedDatabase: Resource[IO,String] =
@@ -140,8 +143,8 @@ object BackendFixture:
   /** Every production-adapter scenario uses a real non-owner runtime role.
     * Administration exists only in this freshly created disposable fixture.
     */
-  private def runtimeRole(temp: Path,url: String): Resource[IO,(String,Path)] =
-    val user="manure_runtime_"+java.util.UUID.randomUUID().toString.replace("-","")
+  private def runtimeRole(temp: Path,url: String,roleSchema: Boolean): Resource[IO,(String,Path)] =
+    val user=if roleSchema then "manure" else "manure_runtime_"+java.util.UUID.randomUUID().toString.replace("-","")
     val password=SecretCodec.token();val file=temp.resolve("runtime-password")
     val admin=sys.env.getOrElse("MANURE_TEST_JDBC_USER","postgres")
     val adminPassword=Files.readString(Path.of(sys.env("MANURE_TEST_JDBC_PASSWORD_FILE"))).stripSuffix("\n")
@@ -198,12 +201,15 @@ object BackendFixture:
       "database" -> Json.obj("jdbcUrl" -> Json.fromString(url),"user" -> Json.fromString(sys.env.getOrElse("MANURE_TEST_JDBC_USER","postgres")),"passwordFile" -> Json.fromString(password),
         "limits" -> Json.obj("maxConnections" -> Json.fromInt(4),"maxQueued" -> Json.fromInt(16),"queueTimeoutMs" -> Json.fromInt(5000),"connectTimeoutMs" -> Json.fromInt(5000),"statementTimeoutMs" -> Json.fromInt(30000),"lockTimeoutMs" -> Json.fromInt(5000),"idleTransactionTimeoutMs" -> Json.fromInt(30000),"socketTimeoutMs" -> Json.fromInt(30000))))
     Files.writeString(configFile,json.noSpaces); Config.load(configFile)
-  def configuration: Resource[IO,(Config,String,String)] = for
+  def configuration: Resource[IO,(Config,String,String)] = configuration(roleSchema=false)
+  // Transfer suites run serially against an owned cluster and use the production role and its same-named schema.
+  def configurationInRoleSchema: Resource[IO,(Config,String,String)] = configuration(roleSchema=true)
+  private def configuration(roleSchema: Boolean): Resource[IO,(Config,String,String)] = for
     temp <- temporary
     url <- ownedDatabase
     token <- Resource.eval(IO(SecretCodec.token()))
     other <- Resource.eval(IO(SecretCodec.token()))
-    role <- runtimeRole(temp,url)
+    role <- runtimeRole(temp,url,roleSchema)
     base <- Resource.eval(IO.blocking(config(temp,url,token,other,21474836480L)))
     cfg = base.copy(database=base.database.copy(user=role._1,passwordFile=role._2))
   yield (cfg,token,other)
@@ -215,7 +221,7 @@ object BackendFixture:
     url <- if postgres then ownedDatabase else Resource.pure[IO,String]("jdbc:postgresql://127.0.0.1:1/unused")
     token <- Resource.eval(IO(SecretCodec.token()))
     otherToken <- Resource.eval(IO(SecretCodec.token()))
-    role <- if postgres then runtimeRole(temp,url).map(Some(_)) else Resource.pure[IO,Option[(String,Path)]](None)
+    role <- if postgres then runtimeRole(temp,url,roleSchema=false).map(Some(_)) else Resource.pure[IO,Option[(String,Path)]](None)
     base <- Resource.eval(IO.blocking(config(temp,url,token,otherToken,quota)))
     cfg = role.map(r => base.copy(database=base.database.copy(user=r._1,passwordFile=r._2))).getOrElse(base)
     bridge <- Resource.eval(IO.blocking(PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY"))))
@@ -277,19 +283,19 @@ object BackendFixture:
     yield Deployment(base,ownerToken,otherToken,new MemoryDeployment(new MemoryStore(MemoryChoices.asPostgres)))
   private def started(services: manure.plugins.RuntimeServices): Started =
     Started(services.artifacts,services.search,services.worker,services.metadata,services.accounts,services.embedding)
+  private[manure] def administrator[A](base: Config)(body: Connection => A): IO[A] = IO.blocking {
+    val owned = sys.env("MANURE_TEST_JDBC_URL")
+    val prefix = owned.substring(0,owned.lastIndexOf('/')+1)
+    Require(sys.env.get("MANURE_TEST_ALLOW_CREATEDB").contains("1") && base.database.jdbcUrl.startsWith(prefix) &&
+      base.database.jdbcUrl.stripPrefix(prefix).matches("manure_test_[0-9a-f]{32}") &&
+      base.database.user.matches("manure_runtime_[0-9a-f]{32}"),"owned-fixture-required")
+    val password = Files.readString(Path.of(sys.env("MANURE_TEST_JDBC_PASSWORD_FILE"))).stripSuffix("\n")
+    Using.resource(DriverManager.getConnection(base.database.jdbcUrl,sys.env("MANURE_TEST_JDBC_USER"),password))(body)
+  }
   /** The store of `base`'s database. Its arrangements run as the runtime role, except the import record, which the
     * converter's administrator writes: that one refuses any database but a disposable one of this fixture. */
   private final class PostgresDeployment(base: Config) extends DeploymentStore:
     private def runtime[A](body: Connection => A): IO[A] = JdbcDatabase.resource(base.database).use(_.transaction(body))
-    private def administrator[A](body: Connection => A): IO[A] = IO.blocking {
-      val owned = sys.env("MANURE_TEST_JDBC_URL")
-      val prefix = owned.substring(0,owned.lastIndexOf('/')+1)
-      Require(sys.env.get("MANURE_TEST_ALLOW_CREATEDB").contains("1") && base.database.jdbcUrl.startsWith(prefix) &&
-        base.database.jdbcUrl.stripPrefix(prefix).matches("manure_test_[0-9a-f]{32}") &&
-        base.database.user.matches("manure_runtime_[0-9a-f]{32}"),"owned-fixture-required")
-      val password = Files.readString(Path.of(sys.env("MANURE_TEST_JDBC_PASSWORD_FILE"))).stripSuffix("\n")
-      Using.resource(DriverManager.getConnection(base.database.jdbcUrl,sys.env("MANURE_TEST_JDBC_USER"),password))(body)
-    }
     def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
       authority.fold(Main.resources(config))(Main.resourcesWithAuthority(config,_)).map(started)
     def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] = Main.resourcesWatching(config,watch,lines).map(started)
@@ -334,7 +340,7 @@ object BackendFixture:
       Require(Jdbc.rows(c,"UPDATE manure.root_owner SET identity=? WHERE singleton RETURNING true",identity)(_.getBoolean(1)).size == 1,"fixture-unbound")
     }
     def unbind: IO[Unit] = runtime(c => Jdbc.exec(c,"DELETE FROM manure.root_owner"))
-    def imported(record: ImportedDestination): IO[Unit] = administrator { c =>
+    def imported(record: ImportedDestination): IO[Unit] = administrator(base) { c =>
       Jdbc.exec(c,"CREATE SCHEMA manure_offline; CREATE TABLE manure_offline.destination(id text PRIMARY KEY,root text NOT NULL,source text,writes_started boolean NOT NULL)")
       Jdbc.exec(c,"INSERT INTO manure_offline.destination VALUES(?,?,?,?)",record.id,record.root,record.source,record.writesStarted)
       Jdbc.exec(c,"GRANT USAGE ON SCHEMA manure_offline TO "+base.database.user)

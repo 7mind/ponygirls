@@ -10,7 +10,8 @@
 # Options: --server EXECUTABLE runs that blabber-server (the packaged native one) instead of the JVM build;
 # --owned-database takes the database blabber of the owned PostgreSQL fixture this runs under
 # (nix/tests/with-owned-postgres.py: PONYGIRLS_TEST_DATABASE_BLABBER, checked against the fixture's record, else refused
-# with exit 2 before anything starts) instead of a cluster of the instance's own; --report DIR writes the report there (an
+# with exit 2 before anything starts) instead of a cluster of the instance's own. --owned-mongodb uses the replica
+# set of nix/tests/with-owned-mongodb.py instead. --report DIR writes the report there (an
 # absent or empty directory) instead of a new temporary one. The flake check blabber-contract-native uses all three.
 # Waits for the server's own readiness line, not on a timer; on every way out ends the two processes it started (the
 # cases' run and the server's), each by its id (TERM, then KILL after a bounded wait). Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py);
@@ -21,11 +22,12 @@ set -euo pipefail
 suite=$(cd "$(dirname "$0")/.." && pwd -P)
 repository=$(cd "$suite/../.." && pwd -P)
 refuse() { printf 'run-real.sh: refused: %s\n' "$1" >&2; exit 2; }
-server_executable="" owned_database=false report=""
+server_executable="" owned_database=false owned_mongodb=false report=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --server) [[ $# -ge 2 ]] || refuse "--server needs EXECUTABLE"; server_executable=$2; shift 2 ;;
     --owned-database) owned_database=true; shift ;;
+    --owned-mongodb) owned_mongodb=true; shift ;;
     --report) [[ $# -ge 2 ]] || refuse "--report needs DIR"; report=$2; shift 2 ;;
     *) refuse "unknown argument: $1" ;;
   esac
@@ -35,7 +37,8 @@ tools=(node python3 setsid)
 for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null || { printf 'run-real.sh: %s not found on PATH; run inside nix develop .#backend\n' "$tool" >&2; exit 1; }
 done
-[[ $owned_database == true ]] || : "${POSTGRES_HOME:?run inside nix develop .#backend}"
+[[ $owned_database == false || $owned_mongodb == false ]] || refuse "select at most one owned database fixture"
+[[ $owned_database == true || $owned_mongodb == true ]] || : "${POSTGRES_HOME:?run inside nix develop .#backend}"
 pilot="$repository/blabber/scripts/pilot-server.sh"
 pilot_init=()
 if [[ $owned_database == true ]]; then
@@ -89,6 +92,8 @@ PY
   if (( binding_status != 0 )); then refuse "the fixture binding could not be read (exit $binding_status)"; fi
   mapfile -t database <<<"$binding"
   pilot_init=(--database-url "${database[0]}" --database-user "${database[1]}" --database-password-file "${database[2]}")
+elif [[ $owned_mongodb == true ]]; then
+  pilot_init=(--owned-mongodb)
 fi
 pilot_run=()
 [[ -z "$server_executable" ]] || pilot_run=(--server "$server_executable")

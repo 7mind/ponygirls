@@ -33,8 +33,8 @@ final class ClickHouseScopeHintSuite extends ServerSuite with SentStatements {
       page <- store.read(_.search(query, Option.when(query.mode != RetrievalMode.Lexical)(vector)))
       sent <- IO(wire.requests.drop(before))
     } yield {
-      assertEquals((sent.map(named).take(1), sent.map(named).drop(2)), (List("opening read"), List(Floor)), query.mode)
-      (page, sent(1))
+      assertEquals((sent.map(named).take(2), sent.map(named).drop(3)), (List("opening read", key(Names.Rule)), List(Floor)), query.mode)
+      (page, sent(2))
     }
   /** For each kind a statement declares tables of, the number of beginnings of keys of each table. */
   private def declared(request: WireRequest): Map[String, List[Int]] = {
@@ -91,9 +91,11 @@ final class ClickHouseScopeHintSuite extends ServerSuite with SentStatements {
         }
       } yield {
         // Each query's statement, and the engine's read of the floor after each, which is apart here.
-        val (pages, sent) = (inside._1, inside._2.filterNot(request => named(request) == Floor))
+        val pages = inside._1
+        assertEquals(inside._2.map(named).grouped(3).map(g => (g.head, g.last)).toList, List.fill(6)((key(Names.Rule), Floor)))
+        val sent = inside._2.grouped(3).map(_(1)).toList
         pages.foreach((hinted, plain) => assertEquals((hinted, hinted.hits.map(_.id).contains("room1:4")), (plain, true)))
-        assertEquals((sent.size, inside._2.size), (6, 12))
+        assertEquals((sent.size, inside._2.size), (6, 18))
         sent.foreach { request =>
           // The statement travels in the request's line then, as a field of at most 131 072 bytes; a request has at most 1 000 fields.
           val text = request.query.toMap.getOrElse("query", fail("a statement with rows of its unit travels beside them"))

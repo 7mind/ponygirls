@@ -7,13 +7,26 @@ import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
-import java.util.Base64
 import scala.concurrent.duration.*
 
 /** What every index guarantees a caller, stated against the port and run on every implementation. */
-abstract class RetrievalContractTest extends BackendSuite {
+abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsContract with ScopeContract with RankingContract with ManifestContract {
   import ControlledFixtures.*
   protected def fresh(): IndexUnderTest = fixture().index
+  test("lexical rule identity binds the first data, including without a profile; incompatible reads and writes fail closed") {
+    val f=fixture(None); val index=f.index; val s=source("head","red",Set("reader"))
+    index.put(s)
+    val q=query(RetrievalMode.Lexical).copy(text="red")
+    val hit=index.search(q).hits.head
+    val current=lexical.LexicalRule.id.specSha256; val other=RetrievalChecks.hash("incompatible lexical fixture")
+    assert(f.backend.replaceRuleDigest(f.namespace,current,other),"the namespace must persist the active lexical identity with its first data")
+    def refused(work: => Any): Unit = assertEquals(intercept[RetrievalError](work).code,"config")
+    refused(index.search(q)); refused(index.visible(q,s.id)); refused(index.read(_.visible(q,hit)))
+    refused(index.read(_.outstanding(Seq(s)))); refused(index.put(s.copy(id="other")))
+    refused(f.open(None,f.candidatesPerLeg,None).search(q))
+    assert(f.backend.replaceRuleDigest(f.namespace,other,current))
+    assertEquals(index.search(q).hits,List(hit))
+  }
   test("Blackbox: opaque non-UUID IDs, NUL metadata/content round trip without invalidating writes") {
     val store=fresh(); val s=source("not-a-uuid\u0000/α","alpha\u0000original",Set("reader")).copy(version="v\u0000one",attributes=Vector(ProjectionAttribute(field,AttributeValue("with\u0000nul"))))
     store.put(s); store.publishAll()
@@ -169,7 +182,7 @@ abstract class RetrievalContractTest extends BackendSuite {
   claimCase("Blackbox: sources of equal score are ordered, and their jobs claimed, by the base64url form of their ids") {
     val store=fresh()
     val ids=List("a","B","-","z","я","é","0","_")
-    val expected=ids.sortBy(id => Base64.getUrlEncoder.withoutPadding.encodeToString(id.getBytes(UTF_8)))
+    val expected=List("я","-","0","B","_","a","z","é")
     // Not the order of the ids themselves: the form of "я" begins with a digit, before every letter.
     assertEquals(expected.head,"я"); assertNotEquals(expected,ids.sorted)
     ids.foreach(id => store.put(source(id,"alpha",Set("reader"))))
@@ -311,8 +324,12 @@ abstract class RetrievalContractTest extends BackendSuite {
     val (observed,last)=(for {
       done <- IO.ref(false)
       seen <- IO.ref(Vector.empty[(Long,Int)])
-      reader = store.read(_.search(lexical,None)).flatMap(page => seen.update(_ :+ (page.total,page.hits.size))).whileM_(done.get.map(!_))
-      _ <- (writer.guarantee(done.set(true)),reader,reader).parTupled
+      // The writer starts after a reader's first observation: where forty units take less than a reader's start (the
+      // in-memory store on a loaded host), it would otherwise end before anyone had looked, and nothing was observed.
+      looked <- IO.deferred[Unit]
+      reader = store.read(_.search(lexical,None)).flatMap(page => seen.update(_ :+ (page.total,page.hits.size)) *> looked.complete(()).void)
+        .whileM_(done.get.map(!_))
+      _ <- ((looked.get *> writer).guarantee(done.set(true)),reader,reader).parTupled
       observed <- seen.get
       last <- store.read(_.search(lexical,None))
     } yield (observed,last)).timeout(60.seconds).unsafeRunSync()
@@ -454,7 +471,7 @@ abstract class RetrievalContractTest extends BackendSuite {
     store.put(sources.head)
     store.unit(_.putAll(sources.tail))
     assertEquals(store.read(_.outstanding(sources)),Outstanding(Set.empty,Set.empty))
-    val ordered=longestIds.sortBy(id => Base64.getUrlEncoder.withoutPadding.encodeToString(id.getBytes(UTF_8)))
+    val ordered=List(longestIds(1),longestIds(2),longestIds(3),longestIds(0))
     val t0=Instant.parse("2030-01-01T00:00:00Z")
     // The calls of a worker with a claim, each in a unit of its own. The leases are long: no step of the case waits for one.
     val first=store.claim(600,t0).get

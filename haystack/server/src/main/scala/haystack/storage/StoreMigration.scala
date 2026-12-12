@@ -22,6 +22,8 @@ enum StoreMigrationRefusal(val code: String, val text: String) {
     "the source was written during the run: the migration is not completed; stop every server of the source, empty the target store and run again")
   case TargetChanged extends StoreMigrationRefusal("target-changed",
     "the target was written while the run read it back: the migration is not completed; stop whatever else writes the target store and run the command again")
+  case TargetChangedAfterRetire extends StoreMigrationRefusal("target-changed",
+    "the source is retired and the target is unfinished: the completion could not use the verified target state; stop target writers and verify again with migrate-store, or go back with revert-store")
   case Interrupted extends StoreMigrationRefusal("interrupted", "interrupted: run the command again to go on")
   /** `successor`: the store the source was left for, as its retirement names it. */
   case SourceRetired(successor: String) extends StoreMigrationRefusal("source-retired",
@@ -29,6 +31,8 @@ enum StoreMigrationRefusal(val code: String, val text: String) {
   /** What going back says of a source that was left for another store than the one it was given. */
   case RetiredForAnother(successor: String) extends StoreMigrationRefusal("source-retired",
     s"the source was retired by a migration to $successor, which is not the store of this file's section clickhouse: nothing was done; give the command the file that names that store")
+  case RetiredForAnotherMongo(successor: String) extends StoreMigrationRefusal("source-retired",
+    s"the source was retired by a migration to $successor, which is not the store of this file's section mongodb: nothing was done; give the command the file that names that store")
   /** A target that going back left: it holds an import and takes no other, whatever became of that run. */
   case TargetRetired extends StoreMigrationRefusal("target-retired",
     "the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration")
@@ -78,10 +82,12 @@ final case class StoreMigrationRefused(refusal: StoreMigrationRefusal) extends R
   *     during the run, which fails it (answers that differ are told as that too, when it is the reason).
   *  5. `retire`. The run's one write to the source ([[StoreRetirement]]): it is retired for `successor`, the name of
   *     the target, with the digest of the content the run carried. From here on no server starts on the source.
-  *  6. `complete`. The target's last unit of the import. From here on a server starts on the target.
-  * At no instant do both stores take a server: the source is retired before the target is completed, and a run that
-  * dies between the two leaves both refused. A run that fails or dies before step 6 leaves the target in the middle of
-  * the import, which no server starts on; the next run goes on from it or refuses it.
+  *  6. `complete`. The target's last unit of the import. A target that returned a verification fence checks it
+  *     inside that unit; a mismatch leaves the target unfinished and the outcome says the source is already retired.
+  * At no instant do both stores take a server: the source is retired before the target is completed, so a crash or
+  * a completion refusal between those writes leaves both unservable rather than enabling two writers to diverge.
+  * A verification refusal before retirement leaves the source as it was. A subsequent run verifies again before
+  * attempting completion, or an operator can go back with `revert-store`.
   *
   * '''A source that is retired''' when a run begins is one that an earlier run retired. Retired for this target and
   * with the content the source holds, it is the source of a run that died between steps 5 and 6, or of a completed
@@ -199,20 +205,32 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
   }.recoverWith { case TransferRefused(TransferRefusal.SourceRetiredEarlier) => retiredEarlier }).flatMap { (carried, origin, pieces) =>
     // What the source holds now, outside the export the copy read: anything written since is seen here.
     val unchanged = source.exporting(bounds)(view => content(view).map(_ -> view.origin)).map(_ == (carried, origin))
-    stage("verify", for {
-      // The target's own export says "written during the export" of the target: here that is not the source.
-      held <- target.exporting(bounds)(content).adaptError { case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChanged) }
-      _ <- if (held == carried) report("verify content " + held.counts) else report("verify content differs in " + carried.differing(held).mkString(",")) *> refuse(StoreMigrationRefusal.ContentDiffers)
-      // Answers that differ are the target's fault only if the source still holds what was carried.
-      _ <- answers.recoverWith { case StoreMigrationRefused(StoreMigrationRefusal.AnswersDiffer) =>
-        unchanged.flatMap(same => refuse(if (same) StoreMigrationRefusal.AnswersDiffer else StoreMigrationRefusal.SourceChanged)) }
-      // The last read of the run: the source as it is when everything else was compared.
-      _ <- unchanged.flatMap(same => if (same) report("verify source unchanged") else refuse(StoreMigrationRefusal.SourceChanged))
-      _ <- after(Step.Verified)
-    } yield ()) *>
-      // The source first: from its retirement to the target's last unit neither store takes a server.
+    def targetRead[A](work: IO[A]): IO[A] = work.adaptError {
+      case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChanged)
+    }
+    stage("verify", target.exporting(bounds) { view =>
+      val sameHead = targetRead(view.requireUnchanged)
+      for {
+        held <- targetRead(content(view))
+        _ <- if (held == carried) report("verify content " + held.counts) else report("verify content differs in " + carried.differing(held).mkString(",")) *> refuse(StoreMigrationRefusal.ContentDiffers)
+        _ <- sameHead
+        // Don't attribute mixed-state answers to corrupt data. If the target is steady, a difference is the
+        // target's fault only if the source still holds what was carried.
+        _ <- answers.attempt.flatMap(result => sameHead *> IO.fromEither(result)).recoverWith {
+          case StoreMigrationRefused(StoreMigrationRefusal.AnswersDiffer) =>
+            unchanged.flatMap(same => refuse(if (same) StoreMigrationRefusal.AnswersDiffer else StoreMigrationRefusal.SourceChanged))
+        }
+        _ <- unchanged.flatMap(same => if (same) report("verify source unchanged") else refuse(StoreMigrationRefusal.SourceChanged))
+        _ <- after(Step.Verified)
+        _ <- sameHead
+      } yield view.completionFence
+    }).flatMap { fence =>
+      val complete = target.completeVerifiedImport(pieces, fence).adaptError {
+        case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChangedAfterRetire)
+      }
       stage("retire", proceed *> source.retire(Retirement.of(successor, carried.text)) *> report("retire source") *> after(Step.Retired)) *>
-      stage("complete", proceed *> target.completeImport(pieces) *> report(s"complete pieces=$pieces")).as(Summary(carried, pieces))
+        stage("complete", proceed *> complete *> report(s"complete pieces=$pieces")).as(Summary(carried, pieces))
+    }
   }
 }
 object StoreMigration {
@@ -281,13 +299,16 @@ object StoreMigration {
   *  3. `restore`. The source's retirement is removed ([[StoreRetirement.restore]]): a server starts on it again.
   * A run that dies between steps 2 and 3 leaves both stores refused; the next run finds the target left and
   * completes. `report` gets one line for each step; `after` runs when a step has ended, with which one. */
-final class StoreReturn(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit]) {
+final class StoreReturn(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit],
+    wrongTarget: String => StoreMigrationRefusal) {
+  def this(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit]) =
+    this(source, target, successor, report, after, StoreMigrationRefusal.RetiredForAnother.apply)
   private def refuse[A](refusal: StoreMigrationRefusal): IO[A] = IO.raiseError(StoreMigrationRefused(refusal))
 
   def run: IO[Unit] = for {
     found <- stage("source", source.standing.flatMap {
       case StoreStanding(_, None) => refuse[(String, Retirement)](StoreMigrationRefusal.SourceNotRetired)
-      case StoreStanding(_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](StoreMigrationRefusal.RetiredForAnother(held.successor))
+      case StoreStanding(_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](wrongTarget(held.successor))
       case StoreStanding(origin, Some(held)) => report("source retired").as(origin -> held)
     })
     (origin, retirement) = found

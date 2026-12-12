@@ -31,7 +31,7 @@ import { checkoutDirectories, directoryChain } from "../../child-context/filesys
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
-import { intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
+import { intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
 import { GoverningToolDispatcher, type GoverningRegistry } from "./external-dispatcher.ts";
 import { snapshotGoverningHandles } from "./governing-runtime.ts";
 import type { DelegatedCall } from "./delegated-call.ts";
@@ -1391,6 +1391,19 @@ export class Supervisor implements GateHost {
     return this.scheduler.snapshot();
   }
 
+  /** Replace the admission limits without revoking leases or identity reservations. */
+  setSchedulerLimits(limits: SchedulerLimits): void {
+    if (this.disposed) throw err("NOT_RUNNING", "subagent supervisor is shut down");
+    const next = validateSchedulerLimits(limits);
+    const old = this.scheduler.getLimits();
+    if (next.maxRunnable === old.maxRunnable && next.maxResidentWorkers === old.maxResidentWorkers && next.maxOpenAgents === old.maxOpenAgents) return;
+    this.scheduler.setLimits(next);
+    if (next.maxRunnable > old.maxRunnable || next.maxResidentWorkers > old.maxResidentWorkers || next.maxOpenAgents > old.maxOpenAgents) {
+      this.detached(() => this.pumpRunnable());
+    }
+    this.notifyChanged();
+  }
+
   get gateController(): GateController {
     return this.gate;
   }
@@ -1574,9 +1587,13 @@ export class Supervisor implements GateHost {
     return `resident worker capacity saturated (${resident} resident, maxResidentWorkers ${limits.maxResidentWorkers})`;
   }
 
-  /** Resident capacity, evicting one idle worker when the house is full. */
+  /** Resident capacity, evicting idle workers only when they can make room. */
   private acquireResident(agentId: AgentId): LeaseTicket | null {
-    return this.scheduler.tryAcquireResident(agentId) ?? (this.evictOneIdle(agentId) ? this.scheduler.tryAcquireResident(agentId) : null);
+    let lease = this.scheduler.tryAcquireResident(agentId);
+    while (lease === null && this.evictIdleIfRoomCanBeMade(agentId)) {
+      lease = this.scheduler.tryAcquireResident(agentId);
+    }
+    return lease;
   }
 
   /**
@@ -5573,14 +5590,16 @@ export class Supervisor implements GateHost {
     rt.record.detail = "evicted; native session retained for resume";
   }
 
-  /** Evict one idle loaded worker to make room; false when none exists. */
-  private evictOneIdle(exclude: AgentId): boolean {
+  private evictIdleIfRoomCanBeMade(exclude: AgentId): boolean {
     const idle = [...this.agents.values()].filter((rt) =>
       rt.record.id !== exclude && rt.worker !== null && !rt.activeRun && rt.residentLease !== null && rt.parkedStartup === null && !rt.checkpointing && !rt.queue.some((q) => !q.dispatched),
     );
+    const { resident, limits } = this.scheduler.snapshot();
+    // A lower cap can leave several excess residents. Don't evict anyone
+    // when the remaining (non-evictable) residents already fill the cap.
+    if (resident - idle.length >= limits.maxResidentWorkers) return false;
     // Settled agents first; a main paused for review is next (repair reloads it).
-    const victim = idle.find((rt) => rt.record.taskPhase === "terminal") ?? idle[0];
-    if (!victim) return false;
+    const victim = idle.find((rt) => rt.record.taskPhase === "terminal") ?? idle[0]!;
     this.evict(victim);
     return true;
   }

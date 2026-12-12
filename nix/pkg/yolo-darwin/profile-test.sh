@@ -405,6 +405,23 @@ assert_not_contains "--disable beats --enable for the same tag" "$OUT" "audio li
 assert_contains "--enable leaves default-on fragments intact" "$OUT" "shared line"
 
 # ── configured environment, secrets, packages, and hooks ─────────────────────
+check_profile_env() {
+  local expected="$1" out
+  shift
+  out="$(cd "$PROJECT_DIR" && HOME="$FAKE_HOME" \
+    YOLO_SANDBOX_EXEC="$FAKE_BIN/capture-sandbox" \
+    YOLO_SESSION_VARS=$'COMMON=shared\nMODE=global' \
+    YOLO_PROFILE_SESSION_VARS_JSON='{"":{"MODE":"unnamed"},"work.v2":{"MODE":" x=y $HOME\\bin ","WORK_ONLY":""},"personal":{"MODE":"personal"}}' \
+    bash "$SCRIPT" "$@" cmd "$_bash_path" -c 'printf "<%s>|<%s>|<%s>\n" "$COMMON" "$MODE" "${WORK_ONLY-unset}"' 2>&1)"
+  assert_zero "profile environment ($*) launches" "$?"
+  assert_eq "profile environment ($*) reaches the child" "$expected" "$out"
+}
+check_profile_env '<shared>|<unnamed>|<unset>'
+check_profile_env '<shared>|< x=y $HOME\bin >|<>' --profile work.v2
+check_profile_env '<shared>|<personal>|<unset>' --profile personal
+check_profile_env '<shared>|<global>|<unset>' --profile default
+check_profile_env '<shared>|<cli>|<>' -p work.v2 --env MODE=cli
+
 EXTRA_BIN="$WORKDIR/extra-bin"
 mkdir -p "$EXTRA_BIN"
 printf '%s\n' "#!$_bash_path" 'exit 0' > "$EXTRA_BIN/yolo-extra-tool"
@@ -941,6 +958,16 @@ for CHANNEL in YOLO_SESSION_VARS YOLO_SECRET_VARS; do
     done
   done
 done
+
+export YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$TOKEN_FILE"
+PROFILE_TOKEN_JSON="$("$_jq_path" -nc --arg value "$OTHER_TOKEN" '{foo:{HAYSTACK_TOKEN:$value}}')"
+PROBE_PREFIX=(env SHELLOPTS=xtrace)
+YOLO_PROFILE_SESSION_VARS_JSON="$PROFILE_TOKEN_JSON" run_token_probe --profile foo "${TOKEN_CHILD[@]}"
+PROBE_PREFIX=()
+assert_eq "a profile cannot set a registered token variable" 3 "$STATUS"
+assert_contains "the profile's token refusal names the variable" "$OUT" "HAYSTACK_TOKEN is a registered token variable"
+assert_not_contains "the profile's token refusal does not trace the value" "$OUT" "$OTHER_TOKEN"
+assert_absent "the profile's token refusal starts no sandbox" "$PROBE_DIR/argv"
 
 # 4b. A token file that resolves into the Nix store is refused.
 FIXTURE_STORE="$WORKDIR/fixture-store"

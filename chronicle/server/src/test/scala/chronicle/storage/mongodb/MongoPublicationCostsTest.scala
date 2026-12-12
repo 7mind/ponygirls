@@ -20,16 +20,16 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
   private def insert(collection: String): String = s"$collection insert"
   private def put(collection: String): String = s"$collection update"
   private def remove(collection: String): String = s"$collection remove"
-  private val (staged, generations, passages, spans, pieces, words, vectors, deltas, counts, published, leftovers) =
-    ("ch_staged", "ch_generations", "ch_passages", "ch_spans", "ch_pieces", "ch_words", "ch_vectors", "ch_tag_deltas", "ch_tag_counts", "ch_published", "ch_leftovers")
-  /** The authority of a claim: its job, its source, its owner's user and target, each by its id. */
-  private val authority = List(read("ch_jobs"), read("ch_sources"), read("ch_users"), read("ch_targets"))
+  private val (staged, generations, passages, spans, pieces, words, vectors, deltas, counts, published, leftovers, members) =
+    ("ch_staged", "ch_generations", "ch_passages", "ch_spans", "ch_pieces", "ch_words", "ch_vectors", "ch_tag_deltas", "ch_tag_counts", "ch_published", "ch_leftovers", "ch_rebuild_members")
+  /** The authority of a claim: its job, its source, its owner's user, target and preference, each by its id. */
+  private val authority = "ponygirls_indexing_preferences query" :: List("ch_jobs aggregate", read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
   /** What every unit of a call reads first: the claim's authority and the run's staged generation. */
   private val held = authority :+ read(staged)
   private def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
 
-  test("what the units of a publication cost: each reads the claim's authority by four ids and the run's staged generation by its key, then what it decides of, and writes its rows, a statement a collection, the staged generation and the store's head; the reads between two units are units that only read; the switch writes the generation, the source, the scope document, the lineage's tag counts, the staged changes removed, what it leaves, the staged generation removed and the job; a retirement reads its entry, counts the words of what it takes and removes them with their vectors") { MongoFixture { fixture =>
+  test("what the units of a publication cost: each reads the claim's authority by five ids and the run's staged generation by its key, then what it decides of, and writes its rows, a statement a collection, the staged generation and the store's head; the reads between two units are units that only read; the switch writes the generation, the source, the scope document, the lineage's tag counts, the staged changes removed, what it leaves, the staged generation removed and the job; a retirement reads its entry, counts the words of what it takes and removes them with their vectors") { MongoFixture { fixture =>
     val storage = started(fixture)
     val log = new StatementLog(fixture)
     try {
@@ -40,7 +40,14 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
         assert(!sent.exists(_.scanned), s"$what: no statement reads a collection without an index")
         sent
       }
-      val start = authority ++ List(read(staged), insert(staged), head)
+      // A root's start asks, before the job's staged generations, what its switch will write for the cohorts of its
+      // source: the source's members at the claim's target, by the members' index of source and epoch.
+      val start = authority ++ List(read(members), read(staged), insert(staged), head)
+      // A version's start asks, after the job's staged generations, whether its claim must publish a root: whether
+      // its run is a cohort member's, by the members' index of job and run, and whether a member of its source
+      // waits for its retirement, by the index of source and epoch.
+      val versionStart = authority ++ List(read(staged), read(members), read(members), insert(staged), head)
+      val (memberRun, sourceMembers) = ("IXSCAN { job: 1, run: 1 }", "IXSCAN { source: 1, epoch: 1 }")
       val lastPassages = held ++ List(insert(passages), insert(spans), insert(generations), put(staged), head)
       val finals = held :+ read(passages)
       val made = source(storage)
@@ -49,27 +56,29 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
       cost("publishProblems, a root of 3 passages and 9 pieces",
         start ++ lastPassages ++ finals ++
           held ++ List(read(deltas), insert(pieces), insert(words), insert(vectors), insert(deltas), put(staged), head) ++
-          held ++ List(read(generations), read(deltas), put(generations), put("ch_sources"), put(published), insert(counts), remove(deltas), remove(staged), put("ch_jobs"), head))(
+          held ++ List(read(generations), read(deltas), read(members), put(generations), put("ch_sources"), put(published), insert(counts), remove(deltas), remove(staged), put("ch_jobs"), head))(
         assert(storage.publishProblems(first, rootRows(first, root))))
       cost("publishProblems, a claim whose job is Complete", authority :+ read(staged))(assert(!storage.publishProblems(first, rootRows(first, root))))
-      cost("retire, a source whose switches left nothing", List(read(leftovers)))(storage.retire(first))
-      cost("publicationParent, a source without a later revision's claim", List(read("ch_sources"), read(generations), read("ch_revisions"), read(generations)))(assert(storage.publicationParent(first).nonEmpty))
+      cost("retire, a source whose switches left nothing", List(read(leftovers), read("ch_work")))(storage.retire(first))
+      val asked = cost("publicationParent, a source without a later revision's claim", List(read("ch_sources"), read(members), read(members), read(generations), read("ch_revisions"), read(generations)))(assert(storage.publicationParent(first).nonEmpty))
+      assertEquals(List(asked(1), asked(2)).map(read => (read.plan, read.keys, read.answered)), List((Some(memberRun), 0L, 0L), (Some(sourceMembers), 0L, 0L)),
+        "the claim's run is no member's and its source has none: asked by the members' index of job and run, then by the one of source and epoch")
       appended(storage, made, 5)
       val next = claimed(storage)
       val grown = root.continued(pieces = 12, label = "next", relabel = true)
       val written = versionRows(storage, next, grown, root)
       val parent = List(read(generations), read(generations))
       cost("publishProblems, a version that writes 3 of its parent's pieces again and 6 of its own",
-        start ++ lastPassages ++
+        versionStart ++ lastPassages ++
           held ++ parent ++ List(read(pieces)) ++
           held ++ parent ++ List(read(vectors), read(pieces)) ++
           finals ++
           held ++ List(read(generations), read(pieces), read(deltas), insert(pieces), insert(words), insert(vectors), insert(deltas), put(staged), head) ++
-          held ++ List(read(generations), read(generations), read(generations), read(deltas), read(counts), read(published), put(generations), put("ch_sources"), put(published), put(counts), put(counts), insert(counts),
+          held ++ List(read(generations), read(generations), read(generations), read(deltas), read(counts), read(published), read(members), put(generations), put("ch_sources"), put(published), put(counts), put(counts), insert(counts),
             remove(deltas), put(leftovers), remove(staged), put("ch_jobs"), head))(
         assert(storage.publishProblems(next, written)))
-      cost("retire, the pieces that a version wrote again", List(read(leftovers), read(leftovers), s"$words aggregate", remove(words), remove(vectors), read(vectors), remove(leftovers), head))(storage.retire(next))
-      cost("StorageMaintenance.retire and sweepStaged, a store without work", List(read(leftovers), read("ch_window_leftovers"), read(staged), read(leftovers))) {
+      cost("retire, the pieces that a version wrote again", List(read(leftovers), read(leftovers), s"$words aggregate", remove(words), remove(vectors), read(vectors), remove(leftovers), head, read("ch_work")))(storage.retire(next))
+      cost("StorageMaintenance.retire and sweepStaged, a store without work", List(read(leftovers), read("ch_window_leftovers"), read("ch_ended_windows"), read("ch_part_retirement"), read("ch_work"), s"$staged aggregate", read(leftovers))) {
         import cats.effect.unsafe.implicits.global
         storage.maintenance.retire.unsafeRunSync(); storage.maintenance.sweepStaged.unsafeRunSync()
       }
@@ -125,7 +134,7 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
       // The two reads of the port: no budget, so the store's bound, on every statement of the frame and of the page.
       val store = Some(ServerSuite.Limits.statement.toMillis)
       // The frame: the source and its reader, the view's generation, the extent of the view's revision.
-      val frame = List("ch_sources query", "ch_users query", "ch_generations query", "ch_revisions query")
+      val frame = List("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_generations query", "ch_revisions query")
       val epoch = "ch_epochs query"
       def port(what: String, expected: List[String])(work: => Unit): Unit = {
         val sent = log.during(work)
@@ -135,7 +144,7 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
       port("passages, a page of the version's", frame ++ List("ch_passages query", epoch, epoch))(assertEquals(storage.passages("a", made.session, 0, 100, Some(view)).total, grown.passages.toLong))
       port("passageSpans, a passage of the version's", frame ++ List("ch_passages query", "ch_spans query", epoch, epoch))(
         assertEquals(storage.passageSpans("a", made.session, grown.id(99), 0, 100, Some(view)).total, Outline.Spans.toLong))
-      port("passages, a view without a generation", List("ch_sources query", "ch_users query", "ch_revisions query"))(
+      port("passages, a view without a generation", List("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_revisions query"))(
         assertEquals(storage.passages("a", made.session, 0, 100, Some(ContentView(2, None))).total, 0L))
     } finally log.close()
   }}

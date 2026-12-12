@@ -7,6 +7,8 @@ final case class OwnerReindexPreview(currentTargetProfile: String,targetProfile:
 final case class OwnerReindexOutcome(requestId: UUID,targetProfile: String,heads: Long,queued: Long,alreadyCurrent: Long,invalidatedClaims: Long)
 trait OwnerReindex {
   def preview(owner: String): OwnerReindexPreview
+  /** A store may bound this operation by what one unit of its work holds (for MongoDB, documents and index entries);
+    * beyond that bound it is refused `unit-too-large` and nothing is written. */
   def apply(owner: String,requestId: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome
   def completed(owner: String): Boolean
   def status(owner: String,requestId: UUID): chronicle.api.ReindexStatusResult

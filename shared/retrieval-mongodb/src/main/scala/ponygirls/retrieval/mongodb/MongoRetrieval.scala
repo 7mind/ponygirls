@@ -2,8 +2,10 @@ package ponygirls.retrieval.mongodb
 
 import cats.effect.IO
 import java.time.Instant
-import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, ReadUnit, Stored, WriteUnit}
-import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import org.bson.BsonDocument
+import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, Query, ReadUnit, Reads, WriteUnit}
+import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalLayout, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
 import scala.concurrent.duration.*
@@ -51,7 +53,7 @@ final case class PreferenceDocuments(collection: String, prefix: String, key: St
   *   the calls are made through. The document of an adoption in the ledger is not counted
   * @param pageChunks the most chunks a page of chunks holds
   * @param pageBytes the most bytes a page of chunks has, by an upper estimate of its encoding; at most what a document
-  *   may hold (`MongoStore.DocumentBytes`). A chunk whose text does not fit is cut over several pages */
+  *   may hold (`MongoStore.DocumentBytes`). A chunk whose payload does not fit is cut over several pages */
 final case class RetrievalLimits(unitBytes: Int, pageChunks: Int, pageBytes: Int) {
   /** `config` for bounds no index can have. */
   def validate(): Unit = RetrievalChecks(unitBytes >= 1 && pageChunks >= 1 && pageBytes >= 1 && pageBytes <= MongoStore.DocumentBytes,
@@ -102,16 +104,10 @@ object RetrievalLimits {
   *    no job, a `fail` of a claim that is not current. A unit of such calls moves no head and cannot be refused for
   *    another writer.
   *
-  * '''Search rules of this store''' (the port leaves them to the store).
-  *  - ''Words:'' [[Words]], rule `words-v1`: every word of the text, folded, no stemming, no query syntax; a chunk's
-  *    score is the number of its words that are words of the text. The cost of a query by words grows with the
-  *    sources in its scope, whatever its words.
-  *  - ''The semantic leg is exact:'' a scan of every vector that the publications in the query's scope name, by the
-  *    server's `$similarityCosine` in double precision over the single-precision components. No source is missed.
-  *  - ''Order:'' by score, then by the source's id in the port's order. Of a source's chunks with equal scores the
-  *    first in the source's order is the hit; where a hybrid query ranks equal candidates, it takes them in the order
-  *    of their sources and then of their chunks.
-  *  - ''A query's id prefixes'' (`RetrievalQuery.under`) are ignored: every query reads its scope.
+  * '''Search rules.''' The database narrows candidates by digest keys and computes cosine over stored vectors;
+  * the process evaluates the shared lexical rule on the stored analysis and uses the port's `Fusion.rank` for the
+  * candidate union. Query id prefixes (`RetrievalQuery.under`) are ignored. The read bounds and page layout are
+  * described in `shared/retrieval-mongodb/README.md`.
   *
   * '''The bound of a unit.''' The count of what a unit writes is the unit's, not a view's. Before its first write
   * every call declares to its unit what it is about to write (`WriteUnit.admit`): the documents it writes, changes
@@ -125,7 +121,7 @@ object RetrievalLimits {
   * that goes on with the unit has what the unit had counted before. A write of the caller that the caller does not
   * declare is counted by nobody. Beside it the index bounds the bytes of the sources' documents and the pages that
   * its calls write in a unit (`limits.unitBytes`), counted for the unit over all the views and indexes of the
-  * library, with the same failure; the document of an adoption in the ledger is not in that count.
+  * library, with the same failure; the new namespace rule document is counted, but a ledger adoption is not.
   *
   * '''The room of one source.''' What a projection admits can always be removed and purged, each in one unit, and
   * replaced by a projection as large as far as documents and index entries go; the rule is not of bytes, and a
@@ -150,15 +146,20 @@ object RetrievalLimits {
   * `purgeAll` exceed with the sources they are given (beyond 12 500 small new sources, beyond 8 333 small ones):
   * their caller gives fewer a unit. A source whose new head's chunks are more than `limits.unitBytes` cannot be
   * projected on this store; nor can one whose document (its audience, attributes and owners, and a number for each
-  * page of its chunks) is beyond what a document holds (`MongoStore.DocumentBytes`), nor one with a chunk whose
-  * words do not fit a page.
+  * page of its chunks) is beyond what a document holds (`MongoStore.DocumentBytes`).
   *
   * `candidatesPerLeg`: the candidate window of a leg of a semantic or hybrid query. `preferences`: the accounts'
   * indexing preferences; None for an index that is not account-controlled. `limits`: the library's own bounds
   * ([[RetrievalLimits.production]] in a service).
   */
-final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalProfile], private[mongodb] val candidatesPerLeg: Int,
-  private[mongodb] val preferences: Option[PreferenceDocuments], private[mongodb] val limits: RetrievalLimits) {
+final class MongoRetrieval private[mongodb] (val namespace: String, val profile: Option[RetrievalProfile], private[mongodb] val candidatesPerLeg: Int,
+  private[mongodb] val preferences: Option[PreferenceDocuments], private[mongodb] val limits: RetrievalLimits, private[mongodb] val searchLimits: SearchLimits, val layout: RetrievalLayout) {
+  private[mongodb] def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceDocuments], limits: RetrievalLimits, searchLimits: SearchLimits) =
+    this(namespace, profile, candidatesPerLeg, preferences, limits, searchLimits, RetrievalLayout.Direct)
+  def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceDocuments], limits: RetrievalLimits, layout: RetrievalLayout) =
+    this(namespace, profile, candidatesPerLeg, preferences, limits, SearchLimits.production, layout)
+  def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceDocuments], limits: RetrievalLimits) =
+    this(namespace, profile, candidatesPerLeg, preferences, limits, SearchLimits.production)
   RetrievalChecks(candidatesPerLeg > 0, "config", "candidate window must be positive")
   RetrievalChecks.text(namespace, 128)
   profile.foreach(_.validate())
@@ -171,15 +172,22 @@ final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalP
   /** The index inside the caller's unit of work: every call reads and writes through `unit` and takes part in it.
     * Nothing here opens or ends a unit. Every call declares what it writes to `unit`: any number of views of one
     * unit, of this index and of others, share the unit's one count. */
-  def on(unit: WriteUnit): RetrievalUnit = new RetrievalWrites(this, unit)
+  def on(unit: WriteUnit): RetrievalUnit = layout match {
+    case RetrievalLayout.Direct => new RetrievalWrites(this, unit)
+    case RetrievalLayout.Manifest => new StagedWrites(this, unit, None)
+  }
   /** As [[on]], for a unit of the caller that only reads: the view has no call that writes. */
-  def reads(unit: ReadUnit): RetrievalReads = new RetrievalViews(this, unit)
+  def reads(unit: ReadUnit): RetrievalReads = readView(unit)
+  private def readView(unit: ReadUnit): RetrievalViews = layout match {
+    case RetrievalLayout.Direct => new RetrievalViews(this, unit)
+    case RetrievalLayout.Manifest => new StagedView(this, unit)
+  }
 
   /** The state of the index at `now`, for the models' readings: `MemoryRetrieval.indexState` states the four
     * numbers, and this is the same call on MongoDB, in the caller's unit. It is no call of the port. One statement
     * at the unit's state (after the read of the accounts' preferences, in an account-controlled index), which the
     * server ends at the store's bound of a statement; nothing is written. `config` for an index without a profile. */
-  def indexState(unit: ReadUnit, now: Instant): IndexState = new RetrievalViews(this, unit).indexState(now, None)
+  def indexState(unit: ReadUnit, now: Instant): IndexState = readView(unit).indexState(now, None)
   /** The index's probe for a writer loop of the models' readings: each `state` is [[indexState]] at the instant
     * `clock` gives, in one unit of `store` that only reads, which waits for no unit that writes. `deadline` is the
     * statement's own bound on the server: the server ends a statement that has run that long, and the probe fails
@@ -192,7 +200,7 @@ final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalP
       "the probe of an index needs a deadline of whole milliseconds, at least one and at most the store's bound of a statement")
     val index = this
     new IndexProbe {
-      def state: IO[Option[IndexState]] = clock.flatMap(now => IO.blocking(store.read(unit => Some(new RetrievalViews(index, unit).indexState(now, Some(deadline))))))
+      def state: IO[Option[IndexState]] = clock.flatMap(now => IO.blocking(store.read(unit => Some(index.readView(unit).indexState(now, Some(deadline))))))
     }
   }
 
@@ -221,10 +229,13 @@ final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalP
     new RetrievalStore {
       def namespace: String = index.namespace
       def controlsIndexing: Boolean = index.controlsIndexing
-      def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(store.write(unit => work(index.on(unit))))
+      def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(store.write { unit =>
+        if (index.layout == RetrievalLayout.Manifest) MongoRetrieval.joint(unit, Vector(index))(views => work(views.head))
+        else work(index.on(unit))
+      })
       def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(store.read(unit => work(index.reads(unit))))
       def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] =
-        IO.blocking(store.read(unit => new RetrievalViews(index, unit).due(leaseSeconds, now).nonEmpty)).flatMap(due => if (due) found *> unit(_.claim(leaseSeconds, now)) else IO.pure(None))
+        IO.blocking(store.read(unit => index.readView(unit).due(leaseSeconds, now).nonEmpty)).flatMap(due => if (due) found *> unit(_.claim(leaseSeconds, now)) else IO.pure(None))
       def failureCode(error: Throwable): Option[String] = error match {
         case failure: StorageFailure => Some(failure.failureClass.code)
         case failure: MongoFailure => Some(failure.code)
@@ -235,6 +246,21 @@ final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalP
   }
 }
 object MongoRetrieval {
+  /** One switch per listed namespace. Run this as the entire body of `store.write`, with all
+    * authority and caller effects inside it, including any final lease check. A refusal caught
+    * by the body is raised again on scope exit and so aborts the caller's whole transaction. */
+  def joint[A](unit: WriteUnit, indexes: Vector[MongoRetrieval])(work: Vector[RetrievalUnit] => A): A =
+    joint(unit, indexes, indexes.iterator.map(_.namespace -> 1).toMap)(work)
+
+  /** A scope with a caller-planned number of switches per namespace. Replays consume no reservation. */
+  def joint[A](unit: WriteUnit, indexes: Vector[MongoRetrieval], switches: Map[String, Int])(work: Vector[RetrievalUnit] => A): A = {
+    RetrievalChecks(indexes.nonEmpty && indexes.forall(_.layout == RetrievalLayout.Manifest) &&
+      indexes.distinctBy(_.namespace).size == indexes.size, "config", "a joint manifest scope requires distinct Manifest namespaces")
+    RetrievalChecks(switches.keySet == indexes.iterator.map(_.namespace).toSet && switches.values.forall(_ >= 0), "config", "invalid manifest switch reservation")
+    val scope = new StagedWrites.Scope(unit, indexes, switches)
+    scope.result(work(indexes.map(new StagedWrites(_, unit, Some(scope)))))
+  }
+
   private val MicrosPerMilli = 1000L
   /** The production candidate window. */
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
@@ -252,20 +278,48 @@ object MongoRetrieval {
   val Vectors = "retrieval_vectors"
   /** One document an adoption of a manifest ([[MongoManifestLedger]]), read by ranges of `_id`. */
   val Manifests = "retrieval_manifests"
-  /** The one document that holds the number of the layout. */
+  /** The database layout and the rule identities of its namespaces. */
   val Layouts = "retrieval_layout"
+  val Staged = "retrieval_staged"
+  val AdmissionAccounts = "retrieval_admission_accounts"
+  val AdmissionEdges = "retrieval_admission_edges"
   /** Every collection of the library with its indexes, as [[prepare]] makes them. A store that holds no document of
     * them holds nothing of an index. */
   val Collections: List[(String, List[Index])] = List(
     Sources -> List(Index("audience", Doc("ns" -> Doc.int(1), "audience" -> Doc.int(1)), unique = false), Index("queue", Doc("ns" -> Doc.int(1), "queue" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)),
-    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil)
+    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil, Staged -> Nil, AdmissionAccounts -> Nil,
+    AdmissionEdges -> List(Index("account", Doc("account" -> Doc.int(1)), unique = false)))
 
-  /** The layout of the library's documents that this code reads and writes: a number for a database, in the one
-    * document of [[Layouts]]. */
-  val Layout: Int = 1
-  private val LayoutId = "layout"
-  /** What [[prepare]] is refused with (`config`) on a database of another layout than this binary's. */
-  val OtherLayout = "the retrieval index is laid out by a version this binary does not know"
+  /** The layout of the library's documents, independent of the namespace's lexical identity. */
+  val Layout: Int = 2
+  private[mongodb] val LayoutId = "layout"
+  private[mongodb] val LayoutField = "n"
+  val OtherLayout = s"the MongoDB retrieval layout is not version $Layout; rebuild the retrieval index in a fresh layout"
+
+  private[mongodb] def ruleDocument(ns: String): BsonDocument = {
+    val rule = LexicalRule.id
+    Doc("_id" -> Doc.text(s"rule/$ns"), "name" -> Doc.text(rule.name), "revision" -> Doc.int(rule.revision), "spec_sha256" -> Doc.text(rule.specSha256))
+  }
+  /** Whether the namespace already has a compatible rule. Only a genuinely empty namespace can be unbound. */
+  private[mongodb] def checkRule(unit: ReadUnit, namespace: String, ns: String, within: () => Option[FiniteDuration] = () => None): Boolean =
+    checkRuleWith(unit, namespace, ns) { (rows, filter, projection) =>
+      rows.first(Query(filter).copy(projection = projection, within = within()))
+    }
+
+  private[mongodb] def checkRuleWith(unit: ReadUnit, namespace: String, ns: String)(first: (Reads, BsonDocument, Option[BsonDocument]) => Option[BsonDocument]): Boolean = {
+    val layouts = unit.in(Layouts)
+    RetrievalChecks(first(layouts, Doc("_id" -> Doc.text(LayoutId)), None).exists(doc => Doc.int(Layout) == doc.get(LayoutField)), "config", OtherLayout)
+    val expected = ruleDocument(ns)
+    val message = s"the MongoDB retrieval namespace '$namespace' has a missing or incompatible lexical rule; rebuild the retrieval index"
+    first(layouts, Doc("_id" -> expected.get("_id")), None) match {
+      case Some(found) =>
+        RetrievalChecks(expected == found, "config", message)
+        true
+      case None =>
+        RetrievalChecks(first(unit.in(Sources), Doc("ns" -> Doc.text(ns)), Some(Doc("_id" -> Doc.int(1)))).isEmpty, "config", message)
+        false
+    }
+  }
 
   /** Lays the library's part of a store's database out: its collections and indexes, made where they are missing
     * (`store.direct.ensure`, which leaves what exists as it is), and the number of the layout, written where the
@@ -275,16 +329,34 @@ object MongoRetrieval {
     * beside the calls that make nothing. The number is written in a unit of the store, which is told of the one
     * document: of two processes that lay one database out for the first time at once, one can fail
     * `conflict-with-writer`, and finds the number when it calls again. */
-  def prepare(store: MongoStore): Unit = {
+  def prepare(store: MongoStore): Unit = initialize(store)
+
+  def initialize(store: MongoStore): Unit = {
+    prepareCollections(store)
+    store.write(unit => initialize(unit))
+  }
+
+  /** Ensures the index and ledger collections and indexes without writing the layout marker. */
+  def prepareCollections(store: MongoStore): Unit =
     Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
-    store.write { unit =>
-      val layouts = unit.in(Layouts)
-      layouts.get(LayoutId) match {
-        case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
-        case None =>
-          UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
-          layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
-      }
+
+  private val IdentityOnly = Query.all.projected(Doc("_id" -> Doc.int(1)))
+
+  /** Whether this snapshot contains any retrieval or admission data. Layout and rule markers
+    * are not data. */
+  def hasData(unit: ReadUnit): Boolean =
+    Collections.iterator.map(_._1).filterNot(_ == Layouts).exists(name => unit.in(name).first(IdentityOnly).nonEmpty)
+
+  /** Checks or records the layout in the caller's transaction, after collection preparation. The first projection
+    * binds its namespace's rule in its own caller's transaction, not during collection preparation. */
+  def initialize(unit: WriteUnit): Unit = {
+    val layouts = unit.in(Layouts)
+    layouts.get(LayoutId) match {
+      case Some(held) => RetrievalChecks(Doc.int(Layout) == held.get(LayoutField), "config", OtherLayout)
+      case None =>
+        RetrievalChecks(!hasData(unit) && layouts.first(IdentityOnly).isEmpty, "config", OtherLayout)
+        UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
+        layouts.insert(Doc("_id" -> Doc.text(LayoutId), LayoutField -> Doc.int(Layout)))
     }
   }
 }

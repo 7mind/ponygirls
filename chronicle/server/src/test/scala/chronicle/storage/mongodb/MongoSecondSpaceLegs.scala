@@ -1,0 +1,5 @@
+package chronicle.storage.mongodb
+
+import chronicle.PublishedDecisionContract
+
+final class PublishedDecisionMongoTest extends PublishedDecisionContract(MongoAdapter)

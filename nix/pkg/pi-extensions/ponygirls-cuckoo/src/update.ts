@@ -89,6 +89,7 @@ export function createUpdateTool(dependencies: UpdateToolDependencies): ToolDefi
     description:
       'cuckoo_update edits the numbered record of this session\'s objectives (AO1, AO2, …) and session-local rules (AR1, AR2, …) that the user reads in the Cuckoo panel, between Cuckoo checkpoints. ' +
       'Write its texts in the third person: "the assistant" and "the user", never I, we or you. ' +
+      'The user reads them at a glance: each text is one sentence or phrase of at most about 25 words, the point first, without file paths, hashes or other names of your own work unless the user needs them to act. ' +
       'One edit per call, and one objective per deliverable: a request for several things takes several add_objective calls. add_objective (objective; optional progress, issues, eta) and add_rule (rule, source, scope) create an entry and return its ID; never supply an ID for a new entry. ' +
       'update (id and any of objective, progress, issues, eta for an objective; rule, source, scope for a rule) changes what an active entry or a completed objective says, not its status. ' +
       'complete (id, progress: what was delivered, issues: remaining defects, risks and caveats, [] when none are known) closes an objective as done. ' +

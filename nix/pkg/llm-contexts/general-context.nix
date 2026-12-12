@@ -105,9 +105,15 @@
           '';
         }
         {
-          rule = "test-before-done";
+          rule = "verify-before-done";
           text = ''
-            - **Test before done**: Test your code before declaring it done.
+            - **Verify before done**: Before declaring a change done, observe that it does what was intended: run it, build it, render it, or read the result where it is used. Say which command you ran and what it showed. Verifying a change is not the same as adding a test: every change is verified; the next rule says which changes also get a test.
+          '';
+        }
+        {
+          rule = "tests-catch-mistakes";
+          text = ''
+            - **Tests catch mistakes, not edits**: Add a test when you can name a mistake that would make it fail: a broken rule (a condition, a derivation, the route of a value from where it is set to where it is used, a parser, an effect on an external system), two places that stopped agreeing, or a dependency that changed its behaviour. Do not add a test that repeats what the code states (a sentence, a default, a version, a hash, a list of names): it fails only when that value is edited on purpose, and then the test is edited to match. Text written for a model or a person is not tested by matching its wording. A refusal is told apart by its type or code; where the code has neither, match the shortest stable part of its message. Give a test its own inputs, or take a value from its definition by name, so that a rewording or a new default leaves the test green; compare two cases that must differ rather than one output with a copy of it. When your own edit of a text or a value breaks a test that only repeats it, do not copy the new value into the test: make the test take the value from its definition or check the rule behind it, or remove the assertion, and name in your report every assertion you changed or removed and why. To check a test, break the rule and see it fail; then change a wording or a default and see it pass.
           '';
         }
         {
@@ -283,6 +289,7 @@
           rule = "success-criteria";
           text = ''
             - "Refactor X" → "Ensure tests pass before and after"
+            - "Reword a text, change a default or a name" → "Build or render it and read the result where it is used; add no test that repeats the new value"
 
           '';
         }
@@ -451,12 +458,14 @@
       text = ''
         ## 11. Writing for People
 
-        A page that a person will read (a brief, summary, explanation, announcement, proposal, design to decide from, status report) takes that person's time. Its size is a requirement, like its correctness.
+        A page that a person will read (a brief, summary, explanation, announcement, proposal, design to decide from, status report, the description of a merge or pull request, a commit message) takes that person's time. Its size is a requirement, like its correctness.
 
         - **One reader, one use**: Before writing, name who reads the page and what they do with it. What serves another reader or another use (your evidence, an audit, the complete list) goes into a separate document that the page links.
         - **Size first**: Unless the reader names a size, a brief, summary, explanation or announcement is one screen, about 300 words; a proposal or a design to decide from is one page, about 500. Count the words before you publish. Over the size, cut or move text into the linked document; never restate the size to fit the text.
         - **Plain form**: The point first, then what the reader needs in order to act, then what is not known. One column, short sentences, short lists; a table only where the reader compares rows. The reader's words, not the names of your own work (unit numbers, question ids, branch names).
         - **Accuracy stays, completeness goes**: Keep what changes the reader's decision or action, caveats included. Cut a true detail that the reader does not need; do not qualify it. Every sentence that stays is checked.
+        - **Merge and pull requests**: The reader is the reviewer, who decides what to check and whether to approve. The title names the change. The description opens with one screen, about 200 words: what changes and why, where to look first, each check that was run with its result in one line, and what is not done or not known. Everything else (the account by file, logs, measurements, how the work went) comes after it: in a collapsed block where the forge renders one (`<details>` with a `<summary>` on GitHub and GitLab), otherwise in a last section headed "Details". A repository's template keeps its headings; the size holds for what the reviewer reads before the details.
+        - **Commit messages**: The reader looks through the history later and decides whether this commit concerns them. The subject names the change in about 70 characters. A body, when the subject is not enough, has up to about 100 words: why, and what the diff does not show (a constraint, a rejected alternative, a known limit). It does not retell the diff file by file, nor the work or its reviews. Detail that must stay with the commit follows the body under a line `Details:`. The repository's commit conventions come first.
         - **Not such pages**: Specifications, references, runbooks, records and briefs for agents are as long as their use needs. One that a person must read opens with a one-screen summary.
       '';
     }

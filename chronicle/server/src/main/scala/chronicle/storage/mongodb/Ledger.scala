@@ -216,7 +216,7 @@ private[mongodb] object Windows {
 }
 
 /** The jobs that one unit ended superseded and whose windows it left to remove: in the order of their keys, under
-  * the id of the job that was the first of them when the unit listed them. */
+  * the id of the job that was first when the unit listed them, or an opaque UUID if a purge erased that id. */
 private[mongodb] final case class StoredLeftover(first: UUID, jobs: Vector[UUID])
 
 /** What ended jobs kept for their windows and the unit that ended them did not remove (`ch_window_leftovers`): a
@@ -247,6 +247,19 @@ private[mongodb] object WindowLeftovers {
   }
   /** The first `limit` lists, in the order of their keys. */
   def first(unit: ReadUnit, limit: Int): Vector[StoredLeftover] = collection.in(unit).all(Query.all.sorted(StoredKeys.ascending).limited(limit)).map(leftover)
+  /** A retarget can reuse an ID. Unlink it from legacy job-wide tickets in the same commit, after planning its
+    * old windows by exact scope. A ticket whose key is the reused ID must also vacate that key. */
+  def detaching(unit: ReadUnit, reused: Set[UUID])(stage: JobWrites => Unit): Unit = if (reused.nonEmpty) {
+    val ids = reused.iterator.map(_.toString).toVector
+    val query = Query(Filters.or(Filters.in(Id, ids*), Filters.in(Jobs, ids*))).sorted(StoredKeys.ascending)
+    collection.in(unit).foreach(query) { doc =>
+      val entry = leftover(doc)
+      val rest = entry.jobs.filterNot(reused)
+      if (rest.isEmpty) stage(removing(entry))
+      else if (reused(entry.first)) stage(removing(entry).and(inserting(StoredLeftover(UUID.randomUUID(), rest))))
+      else stage(putting(entry.copy(jobs = rest)))
+    }
+  }
   /** What writing `stored` as a new list holds. */
   def inserting(stored: StoredLeftover): JobWrites = JobWrites(1L, collection.entries.toLong, unit => collection.in(unit).insert(document(stored)))
   /** What writing `stored` in the place of the list of its key holds. */

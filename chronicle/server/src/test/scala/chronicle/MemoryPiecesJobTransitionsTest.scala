@@ -1,0 +1,3 @@
+package chronicle
+
+final class MemoryPiecesJobTransitionsTest extends PiecesJobTransitionsContract(MemoryPiecesPreparationFixture)

@@ -200,13 +200,6 @@ declarative session/secret variables to pass them explicitly.
 EOF
 }
 
-if [[ -n "${YOLO_SESSION_VARS:-}" ]]; then
-  while IFS= read -r _session_pair; do
-    [[ -z "$_session_pair" ]] && continue
-    validate_env_pair "$_session_pair"
-    SESSION_ENV_PAIRS+=("$_session_pair")
-  done <<< "$YOLO_SESSION_VARS"
-fi
 if [[ -n "${YOLO_SANDBOX_BIN:-}" ]]; then
   SANDBOX_PACKAGE_ENV_PAIRS+=("PATH=$YOLO_SANDBOX_BIN:$PATH")
 fi
@@ -500,6 +493,18 @@ case "$SUBCMD" in
     ;;
 esac
 
+# Append only the selected profile, before checking the declarative inputs
+# against registered token names.
+credential_section
+if [[ -n "${YOLO_PROFILE_SESSION_VARS_JSON:-}" ]]; then
+  _profile_session_vars="$("$YOLO_JQ" -r --arg profile "$PROFILE" \
+    '(.[$profile] // {}) | to_entries[] | "\(.key)=\(.value)"' <<< "$YOLO_PROFILE_SESSION_VARS_JSON")" || exit 1
+  YOLO_SESSION_VARS+=$'\n'"$_profile_session_vars"
+  unset _profile_session_vars
+fi
+unset YOLO_PROFILE_SESSION_VARS_JSON
+end_credential_section
+
 # Registered runtime tokens captured at the start: their sources are checked
 # here, early; the token files are read after the host pre-start hooks (one
 # may create them), when the credentials are composed. A registered name and
@@ -532,6 +537,14 @@ check_registered_token_sources() {
   end_credential_section
 }
 check_registered_token_sources
+
+if [[ -n "${YOLO_SESSION_VARS:-}" ]]; then
+  while IFS= read -r _session_pair; do
+    [[ -z "$_session_pair" ]] && continue
+    validate_env_pair "$_session_pair"
+    SESSION_ENV_PAIRS+=("$_session_pair")
+  done <<< "$YOLO_SESSION_VARS"
+fi
 
 # Each registration's resolver, the runtime-token helper, receives only that
 # registration's own sources. Results wait in arrays: the token for a

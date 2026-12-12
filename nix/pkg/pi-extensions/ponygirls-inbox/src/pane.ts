@@ -5,7 +5,7 @@ import {
   type Component, type DefaultTextStyle, type Focusable, type MarkdownTheme, type TUI,
 } from "@earendil-works/pi-tui";
 import { HINT, KEY, MARKER_WIDTH, PanelLayout, type PanelParts, ctrlKey, fit as fitCell, frameRule, frameTitle, keyHints, listRow, type KeyHint, type UiFg } from "@ponygirls/pi-ui";
-import { blockerOf, isOpen, type DiscussionUpdate, type InboxItem, type ItemStatus, type Resolution } from "./store.ts";
+import { blockerOf, isOpen, isWaiting, type Answer, type DiscussionUpdate, type InboxItem, type ItemStatus, type Resolution } from "./store.ts";
 import { relativeTime } from "./time.ts";
 
 /** What the user means to do with an item. */
@@ -36,6 +36,11 @@ export interface InboxPaneCallbacks {
   /** Must throw on a stale revision or failed save; the pane retains the draft. */
   resolve(item: InboxItem, resolution: Resolution): void;
   discuss(item: InboxItem, update: DiscussionUpdate): void;
+  /**
+   * Scrolls the chat to the message that asked an answer's question and returns null, the pane being closed;
+   * or returns why it could not, for the pane to show.
+   */
+  reveal(item: Answer): string | null;
   close(): void;
   requestRender(): void;
 }
@@ -69,16 +74,18 @@ function clean(text: string, styling: boolean): string {
 }
 const sanitize = (text: string) => clean(text, false);
 const oneLine = (text: string) => sanitize(text).replace(/\n/g, " ");
-const titleOf = (item: InboxItem) => (item.kind === "question" ? item.question : item.request);
+const titleOf = (item: InboxItem) => (item.kind === "action" ? item.request : item.question);
 
-const PENDING_GLYPH: Readonly<Record<InboxItem["kind"], string>> = { question: "?", action: "!" };
 const STATUS_STYLE: Readonly<Record<Exclude<ItemStatus, "pending">, { glyph: string; color: UiFg }>> = {
   answered: { glyph: "✓", color: "success" },
   done: { glyph: "✓", color: "success" },
   dismissed: { glyph: "–", color: "muted" },
   blocked: { glyph: "⏸", color: "warning" },
+  asked: { glyph: "◌", color: "muted" },
+  unread: { glyph: "✉", color: "accent" },
+  viewed: { glyph: "✓", color: "success" },
 };
-const statusLabel = (item: InboxItem) => `${item.status === "pending" ? PENDING_GLYPH[item.kind] : STATUS_STYLE[item.status].glyph} ${item.status}`;
+const statusLabel = (item: InboxItem) => `${item.status === "pending" ? (item.kind === "action" ? "!" : "?") : STATUS_STYLE[item.status].glyph} ${item.status}`;
 const statusColor = (item: InboxItem): UiFg => (item.status === "pending" ? "warning" : STATUS_STYLE[item.status].color);
 /** Widest status cell: "– dismissed". */
 const STATUS_WIDTH = 11;
@@ -95,6 +102,26 @@ const MIN_EDITOR_ROWS = 3;
 const MAX_WARNING_LINES = 2;
 const MAX_HINT_LINES = 4;
 
+/** Orders of the all tab, cycled by `s`; the first is the default. */
+const SORTS: readonly { label: string; key: "createdAt" | "updatedAt"; direction: 1 | -1 }[] = [
+  { label: "created ↓", key: "createdAt", direction: -1 },
+  { label: "modified ↓", key: "updatedAt", direction: -1 },
+  { label: "created ↑", key: "createdAt", direction: 1 },
+  { label: "modified ↑", key: "updatedAt", direction: 1 },
+];
+
+/** Everything an item says, lower-cased, for the all tab's search. */
+function searchText(item: InboxItem): string {
+  const own = item.kind === "question" ? [item.question, ...item.options, item.recommendation, item.answer ?? ""]
+    : item.kind === "action" ? [item.request, item.instructions, item.note ?? ""]
+    : [item.question, item.answer ?? ""];
+  const comments = item.activity.flatMap((entry) => entry.kind === "unblock" ? [] : [entry.comment]);
+  return [item.id, item.context, ...own, ...comments].join("\n").toLowerCase();
+}
+
+/** Whether every word of the query is in the item's text. */
+const matches = (text: string, words: readonly string[]): boolean => words.every((word) => text.includes(word));
+
 const SAVE_KEY = ctrlKey("s");
 const REBASE_KEY = ctrlKey("r");
 const LIST_HINTS: readonly KeyHint[] = [
@@ -102,6 +129,8 @@ const LIST_HINTS: readonly KeyHint[] = [
   { key: KEY.page, action: "scroll detail" }, HINT.close,
 ];
 const DETAIL_HINTS: readonly KeyHint[] = [HINT.scroll, HINT.page, HINT.back, { key: KEY.tab, action: "pending/all" }];
+const ALL_HINTS: readonly KeyHint[] = [{ key: "/", action: "search" }, { key: "s", action: "sort" }];
+const SEARCH_HINTS: readonly KeyHint[] = [{ key: "type", action: "filter" }, { key: `${KEY.enter}/↓`, action: "done typing" }, { key: KEY.esc, action: "clear search" }];
 const editorHints = (item: InboxItem): KeyHint[] => [
   { key: KEY.enter, action: "newline" }, { key: SAVE_KEY, action: "save" },
   { key: KEY.page, action: item.kind === "question" ? "scroll question" : "scroll action" }, { key: KEY.esc, action: "back" },
@@ -112,6 +141,13 @@ const CHOICE_HINTS: readonly KeyHint[] = [
 ];
 
 function itemHints(item: InboxItem): KeyHint[] {
+  if (item.kind === "answer") {
+    return [
+      ...(item.status === "unread" ? [{ key: "v", action: "mark viewed" }] : item.status === "asked" ? [{ key: "v", action: "set aside unanswered" }]
+        : item.answer !== null ? [{ key: "u", action: "mark unread" }] : []),
+      ...(item.entryId !== null ? [{ key: "g", action: "go to question in chat" }] : []),
+    ];
+  }
   const hints = item.kind === "question"
     ? [{ key: "1–9", action: "choose an option" }, { key: "a/e", action: "write an answer" }]
     : [{ key: "x", action: "done" }];
@@ -156,7 +192,14 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
 
   private items: readonly InboxItem[] = [];
   /** What the tab lists, derived once per loaded array and tab; frames only read it. */
-  private listing: { items: readonly InboxItem[]; all: boolean; list: readonly InboxItem[]; pending: number; idWidth: number } | null = null;
+  private listing: { items: readonly InboxItem[]; all: boolean; query: string; sort: number; list: readonly InboxItem[]; pending: number; idWidth: number } | null = null;
+  /** The all tab's search: its text, and whether keys type into it. */
+  private query = "";
+  private searching = false;
+  /** Index into SORTS of the all tab's order. */
+  private sort = 0;
+  /** Search texts by item, rebuilt when the items change. */
+  private searchTexts = new WeakMap<InboxItem, string>();
   private selectedId: string | null;
   private all = false;
   private detail = false;
@@ -208,7 +251,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     this.refresh();
     const initial = this.items.find((d) => d.id === initialId);
     if (initial) {
-      this.all = !isOpen(initial.status);
+      this.all = !isWaiting(initial);
       this.selectedId = initial.id;
       this.detail = true;
     } else if (initialId) this.notice = "The requested item was not found.";
@@ -264,14 +307,28 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
   }
 
   private listed(): { list: readonly InboxItem[]; pending: number; idWidth: number } {
-    if (this.listing === null || this.listing.items !== this.items || this.listing.all !== this.all) {
-      const pending = this.items.filter((d) => isOpen(d.status));
-      const list = this.all ? this.items : pending;
+    const listing = this.listing;
+    if (listing === null || listing.items !== this.items || listing.all !== this.all || listing.query !== this.query || listing.sort !== this.sort) {
+      const pending = this.items.filter(isWaiting);
+      const list = this.all ? this.allTab() : pending;
       let idWidth = 0;
       for (const item of list) idWidth = Math.max(idWidth, visibleWidth(oneLine(item.id)));
-      this.listing = { items: this.items, all: this.all, list, pending: pending.length, idWidth };
+      this.listing = { items: this.items, all: this.all, query: this.query, sort: this.sort, list, pending: pending.length, idWidth };
     }
-    return this.listing;
+    return this.listing!;
+  }
+
+  /** The all tab: the items that hold every word of the search, in the chosen order. */
+  private allTab(): InboxItem[] {
+    const words = this.query.toLowerCase().split(/\s+/).filter(Boolean);
+    const text = (item: InboxItem): string => {
+      let cached = this.searchTexts.get(item);
+      if (cached === undefined) { cached = searchText(item); this.searchTexts.set(item, cached); }
+      return cached;
+    };
+    const { key, direction } = SORTS[this.sort]!;
+    return this.items.filter((item) => words.length === 0 || matches(text(item), words))
+      .sort((a, b) => direction * (Date.parse(a[key]) - Date.parse(b[key])) || direction * a.id.localeCompare(b.id, "en", { numeric: true }));
   }
 
   private visible(): readonly InboxItem[] { return this.listed().list; }
@@ -407,9 +464,34 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       this.notice = SAVE_MESSAGE[draft.intent];
       this.refresh();
       const settled = draft.intent === "answer" || draft.intent === "done";
-      if (isOpen(draft.base.status) && settled && !this.loadError
-        && !this.items.some((item) => isOpen(item.status))) this.callbacks.close();
+      if (isOpen(draft.base.status) && settled && !this.loadError && !this.items.some(isWaiting)) this.callbacks.close();
     } catch (error) { this.notice = `Save failed; draft retained: ${String(error)}`; }
+  }
+
+  /** Marks an answer viewed or unread: no text and nothing to undo but the opposite key, so it is saved at once. */
+  private mark(item: Answer, status: "viewed" | "unread"): void {
+    if (this.loadError) { this.notice = "Cannot save while loading the inbox fails."; return; }
+    try {
+      this.saving = true;
+      try { this.callbacks.resolve(item, { status }); } finally { this.saving = false; }
+      this.notice = status === "viewed" ? "Marked viewed." : "Marked unread.";
+      // As after a save: the list, not the detail of whatever item moves under the selection.
+      this.detail = false;
+      this.scroll = 0;
+      this.refresh();
+      if (status === "viewed" && !this.loadError && !this.items.some(isWaiting)) this.callbacks.close();
+    } catch (error) { this.notice = `Save failed: ${String(error)}`; }
+  }
+
+  /** A key typed into the all tab's search. */
+  private searchInput(data: string): void {
+    if (matchesKey(data, Key.escape) || matchesKey(data, "ctrl+c")) { this.query = ""; this.searching = false; }
+    else if (matchesKey(data, Key.enter) || matchesKey(data, Key.down) || matchesKey(data, Key.tab)) this.searching = false;
+    else if (matchesKey(data, Key.backspace)) this.query = [...this.query].slice(0, -1).join("");
+    else if (!data.startsWith("\x1b") && [...data].every((ch) => ch >= " " && ch !== "\x7f")) this.query += sanitize(data);
+    else return;
+    this.keepSelection(0);
+    this.scroll = 0;
   }
 
   private editorInput(data: string): void {
@@ -494,13 +576,30 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       this.redraw();
       return;
     }
+    if (this.searching) {
+      if (escape && (isKeyRepeat(data) || isKeyRelease(data))) return;
+      this.searchInput(data);
+      this.redraw();
+      return;
+    }
     const item = this.current();
     const question = item?.kind === "question" ? item : undefined;
-    if (cancel || data === "q") {
+    const answer = item?.kind === "answer" ? item : undefined;
+    if (cancel && this.all && !this.detail && this.query !== "") { this.query = ""; this.keepSelection(0); this.scroll = 0; }
+    else if (data === "/") { this.all = true; this.detail = false; this.searching = true; this.keepSelection(0); this.scroll = 0; }
+    else if (data === "s" && this.all && !this.detail) { this.sort = (this.sort + 1) % SORTS.length; this.keepSelection(0); }
+    else if (answer && data === "v" && answer.status !== "viewed") this.mark(answer, "viewed");
+    else if (answer && data === "u" && answer.status === "viewed" && answer.answer !== null) this.mark(answer, "unread");
+    else if (answer && data === "g") {
+      const reason = this.callbacks.reveal(answer);
+      if (reason === null) return;
+      this.notice = reason;
+    }
+    else if (cancel || data === "q") {
       if (this.detail) { this.detail = false; this.scroll = 0; }
       else { this.callbacks.close(); return; }
     } else if (matchesKey(data, Key.tab)) {
-      this.all = !this.all; this.refresh(); this.keepSelection(0); this.scroll = 0;
+      this.all = !this.all; this.searching = false; this.refresh(); this.keepSelection(0); this.scroll = 0;
     } else if (data === "r") this.notice = "Refreshed.";
     else if (matchesKey(data, Key.enter)) { this.detail = true; this.scroll = 0; }
     else if (question && (data === "a" || data === "e")) this.start("editor", "answer", 0);
@@ -509,9 +608,9 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     else if (item?.kind === "action" && data === "x") this.start("editor", "done", 0);
     // A question is dismissed once; an action's note can be written again, as an answer can be edited.
     else if (item?.kind === "action" && data === "d") this.start("editor", "dismiss", 0);
-    else if (item && data === "d" && item.status !== "dismissed") this.start("confirm", "dismiss", 0);
+    else if (item && item.kind !== "answer" && data === "d" && item.status !== "dismissed") this.start("confirm", "dismiss", 0);
     else if (item && isOpen(item.status) && (data === "c" || data === "b")) this.start("editor", data === "c" ? "comment" : "block", 0);
-    else if (item && data === "u" && item.status !== "pending") this.start("confirm", item.status === "blocked" ? "unblock" : "reopen", 0);
+    else if (item && item.kind !== "answer" && data === "u" && item.status !== "pending") this.start("confirm", item.status === "blocked" ? "unblock" : "reopen", 0);
     else {
       const previous = up || data === "k", next = down || data === "j";
       if (pgUp || pgDown) this.scrollBy((pgUp ? -1 : 1) * this.detailRows);
@@ -577,6 +676,15 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     const activity: Block[] = item.activity.flatMap((entry, index) => index === activeBlock ? []
       : entry.kind === "unblock" ? [{ label: "Unblocked", body: "Blocker cleared." }]
       : [{ label: entry.kind === "comment" ? "Comment" : "Marked blocked", body: entry.comment }]);
+    if (item.kind === "answer") {
+      return [
+        { label: "Your question", body: item.question },
+        { label: "Answer", body: item.answer ?? "Not answered yet." },
+        ...(item.context ? [{ label: "Before the question, the assistant said", body: item.context }] : []),
+        ...this.times(item, now),
+        origin,
+      ];
+    }
     if (item.kind === "action") {
       return [
         { label: "Action", body: item.request },
@@ -666,19 +774,30 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     const hints: (readonly KeyHint[])[] = draft?.mode === "editor" ? [editorHints(draft.base), REBASE_HINTS]
       : draft?.mode === "choice" ? [CHOICE_HINTS]
       : draft ? [[{ key: SAVE_KEY, action: `confirm ${draft.intent}` }, { key: KEY.esc, action: "cancel" }]]
-      : [this.detail ? DETAIL_HINTS : LIST_HINTS, d === undefined ? [] : itemHints(d)];
+      : this.searching ? [SEARCH_HINTS]
+      : [this.detail ? DETAIL_HINTS : this.all ? [...LIST_HINTS, ...ALL_HINTS] : LIST_HINTS, d === undefined ? [] : itemHints(d)];
     const foot = [
       ...warning ? wrapTextWithAnsi(this.theme.fg("warning", oneLine(warning)), w).slice(0, MAX_WARNING_LINES) : [],
       ...hints.flatMap((group) => (group.length > 0 ? keyHints(this.theme, w, group).lines : [])).slice(0, MAX_HINT_LINES),
     ].slice(0, Math.max(0, height - (draft?.mode === "editor" ? MIN_EDITOR_ROWS : 1) - 1));
     const bottom = foot.length ? [frameRule(this.theme, w), ...foot] : [];
-    const { pending } = this.listed();
+    const { pending, list: shownList } = this.listed();
     const out = [frameTitle(this.theme, w, {
       title: "Inbox",
-      tabs: { labels: [`pending ${pending}`, "all"], active: this.all ? 1 : 0 },
+      tabs: { labels: [`pending ${pending}`, `all ${this.items.length}`], active: this.all ? 1 : 0 },
       right: dim(oneLine(this.projectName)),
     }, "none").line];
     let rows = Math.max(0, height - bottom.length - 1);
+    // The all tab's search and order stand above its list, while the list is shown.
+    if (rows > 1 && this.all && !this.detail && (!draft || draft.mode === "choice")) {
+      const search = this.searching ? `search: ${oneLine(this.query)}▏` : this.query !== "" ? `search: ${oneLine(this.query)}` : "/ search";
+      const counts = this.query === "" ? `${shownList.length} items` : `${shownList.length} of ${this.items.length}`;
+      const right = dim(`${counts} · sort: ${SORTS[this.sort]!.label} (s)`);
+      const left = this.searching ? this.theme.fg("accent", search) : dim(search);
+      const gap = Math.max(1, w - visibleWidth(left) - visibleWidth(right) - 1);
+      out.push(` ${left}${" ".repeat(gap)}${right}`);
+      rows--;
+    }
     /** The instants whose ages this frame writes. */
     const instants: string[] = [];
     // Choosing an option changes nothing around it: the list stays when the choice started there.
@@ -712,7 +831,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       if (rows - listing.lines.length < needed) listing = within(Math.max(1, rows - needed));
       const listLines = listing.lines;
       for (const item of listing.items) instants.push(item.createdAt, item.updatedAt);
-      out.push(...(listLines.length ? listLines : [dim(`Nothing pending. ${KEY.tab} shows history.`)]));
+      out.push(...(listLines.length ? listLines : [dim(this.all ? (this.query === "" ? "The inbox is empty." : "No item holds every word of the search.") : `Nothing pending. ${KEY.tab} shows history.`)]));
       rows -= listLines.length || 1;
       if (d && rows > 1) { out.push(frameRule(this.theme, w)); rows--; }
     }

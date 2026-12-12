@@ -182,8 +182,10 @@ export class AdmissionScheduler {
     return this.queue.length;
   }
 
-  setLimits(next: Partial<SchedulerLimits>): void {
-    this.limits = { ...this.limits, ...next };
+  setLimits(next: SchedulerLimits): void {
+    const grew = next.maxRunnable > this.limits.maxRunnable;
+    this.limits = { ...next };
+    if (grew) this.pumpQueue();
   }
 
   snapshot(): CapacitySnapshot {

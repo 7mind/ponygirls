@@ -144,6 +144,10 @@ buildNpmPackage (finalAttrs: {
     ./patches/session-leaf-path.patch
     # Resolve scoped prompt cache options before provider dispatch and warming.
     ./patches/prompt-cache-request-options.patch
+    # Extensions could not move the fullscreen transcript: ctx.ui.revealEntry(entryId)
+    # scrolls it to the user message of a session entry (the inbox's answers jump to
+    # the question they answer). Local, not filed upstream.
+    ./patches/reveal-entry.patch
   ] ++ lib.optional loginModelWorkaround ./patches/startup-model-refresh.patch;
 
   npmDepsHash = "sha256-Sl3iRL7kaEJZ7zOJV1iZarUYyw0wqAD+VrmXWK0mmC8=";
@@ -205,6 +209,7 @@ buildNpmPackage (finalAttrs: {
       test/error-body.test.ts)
     (cd packages/coding-agent && ../../node_modules/.bin/vitest run \
       test/chat-viewport.test.ts \
+      test/reveal-entry.test.ts \
       test/custom-editor-border-content.test.ts \
       test/custom-editor-border-gesture.test.ts \
       test/custom-editor-border-registration.test.ts \

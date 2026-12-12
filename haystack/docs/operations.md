@@ -99,6 +99,33 @@ its content identity. External edges serving unpackaged files must provide an
 equivalent content-aware validator or unconditional fresh responses for these
 two fixed entrypoints, not modification-time/length validation alone.
 
+## Selecting or moving storage
+
+Use `storage: postgresql` (the default) and `database` for PostgreSQL, `storage: clickhouse` and `clickhouse`
+for ClickHouse, or `storage: mongodb` and `mongodb` for a MongoDB replica set. `storage: memory` has no store
+section and loses items, accounts, index and manifest history at shutdown. See the [configuration reference](../server/README.md#selecting-a-store).
+MongoDB and memory are executable options; the Nix deployment modules do not render those configurations here.
+
+To move PostgreSQL to MongoDB, stop every process serving the source, retain a PostgreSQL backup, and prepare a
+configuration with the source `database` section and a dedicated empty `mongodb` target. Set `storage: mongodb`
+so the same file selects the target when serving (without `storage`, `serve` defaults to PostgreSQL). Preserve the
+activity project and keep both configurations for rollback.
+
+```sh
+haystack-server check-config /runtime/transfer.json
+haystack-server migrate-store /runtime/transfer.json
+# After successful verification and cut-over, serve with storage: mongodb.
+haystack-server serve /runtime/transfer.json
+```
+
+The command copies immutable revisions, recorded write outcomes and accounts. It verifies the target before retiring
+PostgreSQL and marking the target complete. After interruption, rerun with the same unchanged source and target;
+do not start a server on either store until the transfer has completed. The index is rebuilt on startup. The old
+PostgreSQL model readings are not copied. To return to PostgreSQL, stop the target service (including its collector)
+and wait for every standalone `collect-store` to finish. Do not start collection during revert. Run
+`haystack-server revert-store /runtime/transfer.json` with the same target configuration. This does not carry any
+writes made after cut-over; keep a target backup if those writes are needed. Never serve a target left by rollback.
+
 ## Backup and restore
 
 Automated `pg_dump -Fc` runs on `backup.schedule` into `backup.directory`
@@ -138,6 +165,19 @@ a namespace change needs a reviewed migration, never a fresh database.
   run before listen) → verify `/api/v1/health` + `whoami` + a replayed
   write → keep the old package generation until verified.
 
+**PostgreSQL lexical upgrade (retrieval v6).** Stop old readers and workers and take a tested pre-upgrade
+backup. The first `serve` rebuilds the `haystack` retrieval namespace after schema migration and before
+projection and listen; the schema-only `migrate` command does not do this rebuild. It logs the count or that
+there was nothing to do. Interruption leaves the namespace refused until a new start resumes it. It sends
+nothing to the embedding endpoint and retains publications and vectors. Expect different lexical and hybrid
+results. An owned-server rehearsal with the legacy HNSW index rebuilt 10,000 chunks in 9.699 s (1,031/s) and 100,000 in 81.273 s (1,230/s),
+excluding DDL and normal startup. Size the window and disk space on a backup copy of your corpus.
+
+Do not roll back only the package: old `tsvector` and parked token values are no longer maintained. The old
+binary can only search still-retained legacy values and cannot write new chunks to v6. Restore the pre-upgrade
+backup and replay any subsequent authoritative writes under the old layout, or use a separately rehearsed
+old-layout rebuild. See the [adapter runbook](../../shared/retrieval-postgres/README.md#offline-upgrade-from-v1v5).
+
 ## Resource tuning
 
 Role/database-scoped settings via `tuning` (applied by `haystack-setup`
@@ -173,8 +213,7 @@ Models view".
 - A server without `retrieval.embedding` shows "Not configured" and records nothing. Readings left from a time with
   the block then stay as they are: only a server with the block runs the expiry, which keeps minutes from the start
   of the UTC day two days back and hours from the start of the UTC day thirty days back.
-- **A server whose `storage` is `clickhouse` has no Models view**: the store for the readings is not built for that
-  engine, the menu has no entry, and the server says `haystack: models view: not on this store` at its start.
+- **A server whose `storage` is `clickhouse` or `mongodb` has no Models view**: those stores do not keep the readings, the menu has no entry, and the server says `haystack: models view: not on this store` at its start.
   After `migrate-store` the readings stay in the retired PostgreSQL store and are not carried.
 - What is not written is a gap on the page ("not recorded"), never a zero. While the database does not take a
   minute's readings they wait in the server's memory, the ten latest minutes at the most; an older one is dropped,
@@ -260,3 +299,20 @@ service reports another one until a restart adopts it (server/README, "The
 embedding identity"). Approvals never infer secrets from arbitrary
 fields. Dynamic logs carry fixed allowlisted labels/counters only. Per-role PG
 logging controls must come from the per-host provider, not cluster-wide changes.
+
+## ClickHouse collection
+
+The serving writer runs a pass every ten minutes after the last pass finishes. It reclaims old superseded or
+purged rows, tombstones and unnamed index stages, including stages in old vector dimensions. Look for
+`haystack: collection` and the floors, conflicts, removed counts, `unfinished` and `ended` fields. Partial and failed
+passes are not retried until the next interval. Shutdown waits for a pass already running, which can exceed the
+stop timeout: the ten-minute cutoff is per mutation wait, not per pass.
+
+Run `haystack-server collect-store CONFIG.json` for one pass on an already migrated ClickHouse store. It prints
+`Collected.line`; if run beside a writer it may remove rows at the recorded floor without moving it. The pass needs
+`ALTER DELETE` on `control` and the staged tables and `SELECT ON system.mutations`. The managed provider deliberately
+withholds these: both paths name the missing grants and say that deleted data stays until they are granted. Serving
+continues. The command checks the configured activity project. Do not run it during `revert-store`.
+Do not elevate the managed tenant identity; use an isolated server where collection is required. Stop
+old binaries before upgrading to ClickHouse layout 4. See [Collection](../server/README.md#collection) for the
+horizons, failure handling and disk-space implications.

@@ -11,15 +11,16 @@
 # the server's suites on memory and PostgreSQL, `clickhouse` their ClickHouse legs and the suites of the ClickHouse
 # storage, against a ClickHouse server the runner owns, `provisioned` the storage as the restricted user of a database
 # the managed ClickHouse provider made (nix/clickhouse), `both-stores` the migration from PostgreSQL to ClickHouse,
-# against a cluster and a server the runner owns. Without arguments every part runs.
+# against a cluster and a server the runner owns. `mongodb` runs the MongoDB contracts and transfer legs,
+# on its own MongoDB replica set and PostgreSQL cluster. Without arguments every part runs.
 set -euo pipefail
-usage='Usage: haystack/scripts/test.sh [jvm|clickhouse|provisioned|both-stores|native|clickhouse-native|migrate-store-native|web|browser|cli]...'
-all_parts=(jvm clickhouse provisioned both-stores native clickhouse-native migrate-store-native web browser cli)
+usage='Usage: haystack/scripts/test.sh [jvm|clickhouse|provisioned|both-stores|mongodb|native|clickhouse-native|migrate-store-native|web|browser|cli]...'
+all_parts=(jvm clickhouse provisioned both-stores mongodb native clickhouse-native migrate-store-native web browser cli)
 # `browser` reinstalls haystack/node_modules (npm ci --offline), which `native`, `clickhouse-native` and `web` read: they
 # run in sequence.
 node_parts=(browser native clickhouse-native migrate-store-native web)
 # The sbt parts share one build (and haystack/server/target/test-reports): they run in sequence.
-sbt_parts=(jvm clickhouse provisioned both-stores)
+sbt_parts=(jvm clickhouse provisioned both-stores mongodb)
 cd "$(dirname "$0")/../.."
 
 # The server's suites on memory and on an owned PostgreSQL cluster (the runner of the haystack-jvm check).
@@ -31,6 +32,7 @@ part_clickhouse() { bash haystack/scripts/test-clickhouse.sh; }
 part_provisioned() { bash haystack/scripts/test-clickhouse-provisioned.sh; }
 # The migration from PostgreSQL to ClickHouse on an owned cluster and an owned server (the runner of haystack-both-stores-jvm).
 part_both-stores() { bash haystack/scripts/test-both-stores.sh; }
+part_mongodb() { bash haystack/scripts/test-mongodb.sh; }
 part_native() {
   HAYSTACK_ARTIFACT_KIND=native HAYSTACK_SERVER_ARTIFACT_FILE="$server" HAYSTACK_SERVER_COMMAND="$server" \
     bash haystack/scripts/test-current.sh

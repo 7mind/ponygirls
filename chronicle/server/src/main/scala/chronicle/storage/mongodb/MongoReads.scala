@@ -26,8 +26,7 @@ private[mongodb] object Reads {
 
   /** A read's unit and, for a read that can return indexed content (`indexed`), the port's last step: the indexing
     * epoch read again in a second unit of that one statement, and the read refused `unavailable` when it is another
-    * than the one of the state that the read answered of (an owner's indexing was switched meanwhile). Nothing of
-    * this storage moves that epoch: an owner's choice is the account plane's. `within` is the time bound of each of
+    * than the one of the state that the read answered of (an owner's indexing was switched meanwhile). `within` is the time bound of each of
     * the two statements that read the epoch: the bound of the read's statements ([[bound]]). */
   def answered[A](storage: StorageUnits, indexed: Boolean, within: Option[FiniteDuration])(work: ReadUnit => A): A = {
     val (answer, epoch) = storage.reading(unit => (work(unit), Option.when(indexed)(Epochs.indexing(unit, within))))
@@ -71,17 +70,18 @@ private[mongodb] object Reads {
     * order: whether the reader may read the source ([[Sources.readable]]), `not-found`, "session not found",
     * otherwise and before anything is charged; the session's view charged; the view refused ([[Views.selected]]).
     * What the read then needs of the view's revision it asks afterwards: its extent ([[paged]]) or its document. */
-  def viewed(unit: ReadUnit, indexing: Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration]) = {
+  def viewed(unit: ReadUnit, ownerIndexing: String => Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration], Indexing) = {
     val source = Sources.readable(unit, reader, id, within).getOrElse(noSession)
+    val indexing = ownerIndexing(source.owner)
     budget.admit(viewCharge(source, indexing))
     val (selected, generation) = Views.selected(unit, source, selector, indexing, within)
-    (source, selected, generation)
+    (source, selected, generation, indexing)
   }
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by a statement that
     * answers nothing of the revision's envelope. `not-found`, "content view not found", a revision that the source
     * does not have. */
-  def paged(unit: ReadUnit, indexing: Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration], RevisionExtent) = {
-    val (source, selected, generation) = viewed(unit, indexing, reader, id, selector, budget, within)
+  def paged(unit: ReadUnit, ownerIndexing: String => Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration], RevisionExtent) = {
+    val (source, selected, generation, _) = viewed(unit, ownerIndexing, reader, id, selector, budget, within)
     (source, selected, generation, Content.extent(unit, id, selected.revision, within).getOrElse(noView))
   }
 }

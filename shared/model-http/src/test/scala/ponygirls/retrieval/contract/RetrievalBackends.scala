@@ -35,9 +35,47 @@ private[retrieval] final class ManualClock(start: Instant) {
   def advance(by: FiniteDuration): Unit = current.updateAndGet(_.plusNanos(by.toNanos))
 }
 
+private[retrieval] final case class ManifestCapabilities(stagedVersions: Boolean,carriedRanges: Boolean,e13: Boolean,
+  raisedPieceLimit: Boolean=false,collectionBacklog: Boolean=false) {
+  require(stagedVersions || (!carriedRanges && !e13 && !raisedPieceLimit && !collectionBacklog),
+    "carried ranges, E13, the raised piece limit and collection backlog require staged versions")
+}
+private[retrieval] object ManifestCapabilities {
+  val Neither: ManifestCapabilities = ManifestCapabilities(false,false,false)
+}
+private[retrieval] final case class ManifestCallerRows(authority: Option[ManifestAuthority],allowed: Boolean,policyEpoch: Long,
+  rows: Map[Incarnation,String],detached: Set[Incarnation])
+private[retrieval] trait ManifestCaller {
+  def get: ManifestCallerRows
+  def set(value: ManifestCallerRows): Unit
+}
+private[retrieval] trait ManifestFixture {
+  def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A
+  def withTargetProfile[A](profile: RetrievalProfile)(work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A =
+    throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
+  def publishedVectorPagePieces: Int = throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
+  def maxSealSteps(logicalPieces: Int): Int
+  def maxCollectionSteps: Int
+  def storeTime(): Instant = throw RetrievalError.unavailable(UnavailableReason.CollectionBacklogNotImplemented)
+  def descriptionPagePairs: Int
+  def hasDescriptionPage(token: DescriptionToken,first: Int): Boolean
+  def hasPart(token: StageToken,first: Int): Boolean
+  def omitPiece(source: String,ordinal: Int,wholePart: Boolean): Unit
+  def purge(source: String,expected: Incarnation,both: Boolean): Unit
+  def collectServiceRow(): Boolean
+  def heldServiceRow(incarnation: Incarnation): Option[String]
+  def visibleServiceRow(incarnation: Incarnation): Option[String]
+}
+
 /** What the contract suites ask of an implementation beyond the port: indexes over one set of durable rows, the account
   * preferences an account-controlled index reads, and the end of leases. */
 private[retrieval] trait Backend {
+  def manifestCapabilities: ManifestCapabilities
+  def manifestFixture(profile: RetrievalProfile,window: Int,initial: ManifestCallerRows): ManifestFixture =
+    throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+  /** A profileless Manifest view of a namespace already opened by the admission readback case. */
+  def admissionManifest(namespace: String): RetrievalStore =
+    throw RetrievalError.unavailable(UnavailableReason.AdmissionReadbackNotImplemented)
   /** An index of `namespace` over the backend's rows, with its ranking window; account-controlled under `policy` when given. */
   def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore
   /** The account's own choice, as its account plane sets it under `policy`. */
@@ -48,13 +86,73 @@ private[retrieval] trait Backend {
     * own ([[IndexProbe.memory]], `PostgresRetrieval.probe`, `ClickHouseRetrieval.probe`), at the instants of `clock`,
     * its statement ended by the store at `deadline` where the store has a statement to end. */
   def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe
+  /** Replace the digest in the namespace's existing lexical identity row, only if it holds `from`.
+    * False if the namespace has no such marker. Used to exercise a live handle across a rule change. */
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean
   /** What the backend holds of the namespace, as one value: two answers are equal exactly while nothing of the
     * namespace was written between them. */
   def held(namespace: String): AnyRef
+  /** T3 fault fixture: keep independently counted admitted pieces and remove a required physical vector.
+    * Durable T3 legs must supply this fault in their own test backends (see T3.md); no successful skip. */
+  def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit =
+    throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
 }
 /** The in-memory index: rows of its own for each backend, preferences kept as the account library keeps them, and the
   * system clock moved ahead by what a case lets pass. */
+private[retrieval] object MemoryBackend {
+  val capabilities: ManifestCapabilities = ManifestCapabilities(true,true,true,raisedPieceLimit=true,collectionBacklog=true)
+}
 private[retrieval] final class MemoryBackend extends Backend {
+  def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities
+  override def manifestFixture(profile: RetrievalProfile,window: Int,initial: ManifestCallerRows): ManifestFixture = new ManifestFixture {
+    import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
+    private val cell=rows.cell(initial)
+    private def preference(value: ManifestCallerRows): ManifestPolicy = ManifestPolicy(OwnerPolicy(value.allowed,value.policyEpoch),Map.empty)
+    private val policy=rows.cell(preference(initial))
+    private val clock=new AtomicReference(now())
+    override def storeTime(): Instant = clock.updateAndGet(_.plusMillis(1))
+    private def index(namespace: String,space: RetrievalProfile): MemoryRetrieval =
+      MemoryRetrieval.manifest(namespace,Some(space),window,rows,() => clock.get(),Some(policy))
+    private val left=index(s"manifest-${UUID.randomUUID()}",profile)
+    private val right=index(s"manifest-${UUID.randomUUID()}",profile)
+    def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = run(right)(work)
+    override def withTargetProfile[A](space: RetrievalProfile)(work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A =
+      run(index(right.namespace,space))(work)
+    private def run[A](target: MemoryRetrieval)(work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = rows.unit { joint =>
+      val caller=new ManifestCaller {
+        def get: ManifestCallerRows = joint.get(cell)
+        def set(value: ManifestCallerRows): Unit = {
+          joint.set(cell,value)
+          joint.set(policy,preference(value))
+        }
+      }
+      work(joint.view(left),joint.view(target),caller)
+    }
+    override def publishedVectorPagePieces: Int = MemoryManifest.MaxPage
+    def maxSealSteps(logicalPieces: Int): Int = logicalPieces+1
+    def maxCollectionSteps: Int = 128
+    def descriptionPagePairs: Int = MemoryManifest.MaxPage
+    def hasDescriptionPage(token: DescriptionToken,first: Int): Boolean = rows.hasManifestDescriptionPage(token,first)
+    def hasPart(token: StageToken,first: Int): Boolean = rows.hasManifestPart(token,first)
+    def omitPiece(source: String,ordinal: Int,wholePart: Boolean): Unit = rows.omitManifestPiece(left.namespace,source,ordinal,wholePart)
+    def purge(source: String,expected: Incarnation,both: Boolean): Unit = unit { (l,r,c) =>
+      l.purgeManifest(source,expected)
+      if(both) r.purgeManifest(source,expected)
+      c.set(c.get.copy(detached=c.get.detached+expected))
+    }
+    def collectServiceRow(): Boolean = rows.unit { joint =>
+      val before=joint.get(cell)
+      before.detached.minByOption(_.epoch).exists { retired =>
+        joint.set(cell,before.copy(rows=before.rows-retired,detached=before.detached-retired))
+        true
+      }
+    }
+    def heldServiceRow(incarnation: Incarnation): Option[String] = rows.unit(_.get(cell).rows.get(incarnation))
+    def visibleServiceRow(incarnation: Incarnation): Option[String] = rows.unit { joint =>
+      val state=joint.get(cell)
+      state.rows.get(incarnation).filterNot(_ => state.detached(incarnation))
+    }
+  }
   private val rows=new MemoryRetrieval.Rows
   private var ahead=Duration.ZERO
   private var preferences=Map.empty[String,IndexingPreference]
@@ -67,10 +165,18 @@ private[retrieval] final class MemoryBackend extends Backend {
     } },rows,() => now())
   def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore =
     RetrievalStore.memory(memory(namespace,profile,candidatesPerLeg,policy))
+  override def admissionManifest(namespace: String): RetrievalStore =
+    RetrievalStore.memory(MemoryRetrieval.manifest(namespace,None,CandidatePolicy.candidatesPerLeg,rows,() => now(),None))
   /** Nothing bounds the in-memory probe: `deadline` has nothing to end. */
   def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe =
     IndexProbe.memory(memory(namespace,profile,CandidatePolicy.candidatesPerLeg,policy),clock)
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean = rows.synchronized {
+    rows.lexicalRules.get(namespace).filter(_.specSha256==from).exists { id =>
+      rows.lexicalRules.update(namespace,id.copy(specSha256=to)); true
+    }
+  }
   def held(namespace: String): AnyRef = rows.held(namespace)
+  override def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit = rows.omitPublishedVector(namespace,source,ordinal)
   /** As `IndexingPreferenceSql` changes a row: the epoch advances when the effective setting changes. */
   def choose(policy: IndexingPolicy,owner: String,choice: IndexingChoice): Unit = synchronized {
     val before=preference(owner); val requested=before.copy(choice=choice)
@@ -119,7 +225,7 @@ private[retrieval] final class IndexUnderTest(val store: RetrievalStore) {
   def visible(query: RetrievalQuery,id: String): Boolean = read(_.visible(query,id))
 }
 /** A call of the index that a unit of work makes. */
-private[retrieval] enum IndexCall { case Put, BackfillPublishedOwners, Remove, Purge, Claim, Renew, Accepted, Accept, Publish, Fail, RequireCurrent, Search, Visible, Outstanding }
+private[retrieval] enum IndexCall { case Put, Describe, AdmissionEnabled, AdmissionMembership, Values, Facets, BackfillPublishedOwners, Remove, Purge, Claim, Renew, Accepted, Accept, Publish, Fail, RequireCurrent, Search, Rank, Members, Visible, Outstanding }
 /** Where a failure of the store falls. */
 private[retrieval] enum FailurePoint {
   /** The store runs `work` to its end and then refuses the unit: nothing of it exists. */
@@ -151,12 +257,21 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
     def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = { made(IndexCall.Accepted); view.accepted(claim,firstOrdinal,count) }
     def requireCurrent(claim: WorkClaim): Unit = { made(IndexCall.RequireCurrent); view.requireCurrent(claim) }
     def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = { made(IndexCall.Search); view.search(query,vector) }
+    def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = { made(IndexCall.Rank); view.rank(request,vector) }
+    def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = { made(IndexCall.Members); view.members(request,initial)(append) }
     def visible(query: RetrievalQuery,id: String): Boolean = { made(IndexCall.Visible); view.visible(query,id) }
     def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = { made(IndexCall.Visible); view.visible(query,hit) }
+    def values(query: ValuesQuery): List[ValueCount] = { made(IndexCall.Values); view.values(query) }
+    def facets(query: FacetsQuery): List[FacetValueCount] = { made(IndexCall.Facets); view.facets(query) }
     def outstanding(sources: Seq[SourceProjection]): Outstanding = { made(IndexCall.Outstanding); view.outstanding(sources) }
   }
-  private final class Whole(view: RetrievalUnit,made: IndexCall => Unit) extends Reads(view,made) with RetrievalUnit {
+  private final class Whole(view: RetrievalUnit,made: IndexCall => Unit) extends Reads(view,made) with UnbuiltManifest {
     def put(source: SourceProjection): Unit = { made(IndexCall.Put); view.put(source) }
+    def describe(id: String,expectedVersion: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit = {
+      made(IndexCall.Describe); view.describe(id,expectedVersion,attributes,audience,eligible,archived,expiresAt)
+    }
+    def setAdmissionEnabled(account: String,enabled: Boolean): Unit = { made(IndexCall.AdmissionEnabled); view.setAdmissionEnabled(account,enabled) }
+    def setAdmissionMembership(account: String,group: String,member: Boolean): Unit = { made(IndexCall.AdmissionMembership); view.setAdmissionMembership(account,group,member) }
     def putAll(sources: Seq[SourceProjection]): Unit = { made(IndexCall.Put); view.putAll(sources) }
     def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = { made(IndexCall.BackfillPublishedOwners); view.backfillPublishedOwners(id)(ownersForVersion) }
     def remove(id: String): Unit = { made(IndexCall.Remove); view.remove(id) }
@@ -232,6 +347,10 @@ private[retrieval] final class IndexFixture(val backend: Backend,val profile: Op
 private[retrieval] abstract class BackendSuite extends munit.FunSuite {
   /** The backend of a case; rows of its own at each call where the implementation has them to give. */
   protected def backend(): Backend
+  protected def manifestCapabilities: ManifestCapabilities = ManifestCapabilities.Neither
+  protected def admissionReadback: Boolean = false
+  // PostgreSQL and MongoDB route even the inherited E13 refusal through their joint scope.
+  protected def unbuiltRestoreDoomsJoint: Boolean = false
   protected def fixture(profile: Option[RetrievalProfile],candidatesPerLeg: Int): IndexFixture = new IndexFixture(backend(),profile,candidatesPerLeg)
   protected def fixture(profile: Option[RetrievalProfile]): IndexFixture = fixture(profile,CandidatePolicy.candidatesPerLeg)
   protected def fixture(): IndexFixture = fixture(Some(ControlledFixtures.profile))
@@ -250,5 +369,7 @@ private[retrieval] object BackendSuite {
   val ByCall=" [claimed by the store's own call]"
 }
 private[retrieval] trait OnMemory extends BackendSuite {
+  override protected def admissionReadback: Boolean = true
+  override protected def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities
   protected def backend(): Backend = new MemoryBackend
 }

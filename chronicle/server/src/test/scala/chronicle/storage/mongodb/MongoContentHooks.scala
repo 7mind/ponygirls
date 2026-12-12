@@ -8,7 +8,7 @@ import ponygirls.mongodb.ReadUnit
 
 /** What the cases of content arrange and read of this store beside its ports (`ContractStore`): the head revision as
   * it is stored, an ingest of a start that only an earlier release admitted, a revision's raw files by a read of the
-  * store's own (the raw files' port is not built on MongoDB), and a page of messages under another bound. Each goes
+  * store's own, and a page of messages under another bound. Each goes
   * through the storage's own units and building blocks ([[MongoContentHooks]], the object). */
 trait MongoContentHooks {
   protected def storage: MongoStorage
@@ -46,5 +46,18 @@ object MongoContentHooks {
     Sources.readable(unit, reader, id).getOrElse(Reads.noSession)
     Check(revision > 0, "invalid", "content revision must be positive")
     RawResult(files(unit, Content.revision(unit, id, revision).getOrElse(Reads.noView)), revision)
+  }
+}
+
+private[mongodb] object MongoPlacedContentHooks {
+  def files(unit: ReadUnit, stored: StoredRevision, placement: MongoFilePlacement): List[RawFile] = stored.files.zipWithIndex.map { (file, index) =>
+    RawFile(file.path, file.sha256, new String(placement.window(unit, stored.extent.epoch, index, file.bytes, 0L, file.bytes), UTF_8))
+  }
+  def snapshot(unit: ReadUnit, stored: StoredRevision, placement: MongoFilePlacement): IngestRequest = {
+    val page = 1000
+    val messages = (0 until stored.messages by page).toList.flatMap { at =>
+      Content.values(unit, stored.extent, Content.sizes(unit, stored.extent, at, math.min(stored.messages, at + page), None), None)
+    }
+    stored.request.copy(messages = messages, files = files(unit, stored, placement))
   }
 }

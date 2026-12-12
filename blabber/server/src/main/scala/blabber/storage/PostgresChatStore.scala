@@ -57,10 +57,11 @@ private[storage] object Sql {
   * (`lockParticipants`), which makes the two one state. It excludes by row locks, which the later unit waits for: it
   * never fails a unit `conflict-with-writer`. It bounds neither what a unit changes nor, by itself, how long a unit
   * lasts (the role's statement and lock timeouts fail a unit with the JDBC runtime's failure, which carries no
-  * class), so `unit-too-long` and `unit-too-large` never occur, and it classifies none of its failures: each is the
-  * JDBC runtime's and is to be taken as an unknown outcome. */
+  * class), so `unit-too-long` and `unit-too-large` never occur. The retirement trigger has its own refusal; other
+  * JDBC failures are taken as an unknown outcome. */
 final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, standing: Standing, accounts: SharedAccountStorage) extends ChatStore {
-  def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index, standing, accounts)))
+  def transaction[A](work: ChatTransaction => A): IO[A] =
+    database.transaction(connection => work(PostgresChatStore.on(connection, index, standing, accounts))).adaptError(PostgresTransfer.retirementFailure)
   /** A transaction as `transaction`'s, over a view that has no statement that writes or locks: each call is one
     * statement and so one state (the caller's standing is several); the unit waits for no row lock, and no unit that
     * writes waits for it. */
@@ -122,17 +123,17 @@ object PostgresChatStore {
     case None => Seq.fill(6)(None)
   }
 
-  private val RoomColumns = "id,topic,retention_days,last_seq,created_by,created_at,archived_at,archived_by"
+  private[storage] val RoomColumns = "id,topic,retention_days,last_seq,created_by,created_at,archived_at,archived_by"
   /** The room of a row whose room columns carry `prefix`. */
   private def room(r: ResultSet, prefix: String): Room = Room(r.getString(prefix + "id"), r.getString(prefix + "topic"), r.getInt(prefix + "retention_days"),
     r.getInt(prefix + "last_seq"), r.getString(prefix + "created_by"), r.getTimestamp(prefix + "created_at").toInstant,
     Option(r.getTimestamp(prefix + "archived_at")).map(at => Archive(at.toInstant, r.getString(prefix + "archived_by"))))
-  private def room(r: ResultSet): Room = room(r, "")
+  private[storage] def room(r: ResultSet): Room = room(r, "")
   /** The room columns of `alias` renamed with the prefix `r_`, for a statement that also selects participant columns. */
   private def prefixedRoom(alias: String): String = RoomColumns.split(',').map(column => s"$alias.$column AS r_$column").mkString(",")
 
-  private val ParticipantColumns = s"id,room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at,reported_at"
-  private def participant(r: ResultSet): Participant = Participant(
+  private[storage] val ParticipantColumns = s"id,room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at,reported_at"
+  private[storage] def participant(r: ResultSet): Participant = Participant(
     r.getLong("id"), r.getString("room_id"), r.getString("owner"), r.getString("nick"), decode(Kinds, r.getString("kind")), r.getString("display_name"),
     agent(r), Option(r.getString("session_key")), r.getString("about"), decode(States, r.getString("state")), decode(Accepts, r.getString("accept")),
     r.getInt("acked_seq"), Option(r.getTimestamp("last_seen_at")).map(_.toInstant), r.getTimestamp("active_since").toInstant, decode(Activities, r.getString("activity")),
@@ -152,13 +153,13 @@ object PostgresChatStore {
     Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting", Outlook.Present -> "present", Outlook.Unknown -> "unknown")
 
   /** A message with its recipients, read by the statement that selects the message. */
-  private val MessageColumns = "m.room_id,m.seq,m.kind,m.event,m.sender_owner,m.sender_id,m.sender_handle,m.sender_kind,m.body,m.reply_to,m.created_at," +
+  private[storage] val MessageColumns = "m.room_id,m.seq,m.kind,m.event,m.sender_owner,m.sender_id,m.sender_handle,m.sender_kind,m.body,m.reply_to,m.created_at," +
     "m.agent_username,m.agent_hostname,m.agent_harness,m.agent_session_id,m.agent_model,m.agent_effort," +
     Vector("participant_id" -> "recipient_ids", "owner" -> "recipient_owners", "handle" -> "recipient_handles").map { case (column, name) =>
       s"ARRAY(SELECT r.$column FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq ORDER BY r.position) AS $name"
     }.mkString(",")
   private def texts(r: ResultSet, column: String): Vector[String] = r.getArray(column).getArray.asInstanceOf[Array[String]].toVector
-  private def message(r: ResultSet): Message = {
+  private[storage] def message(r: ResultSet): Message = {
     val replyTo = Option(r.getObject("reply_to", classOf[Integer])).map(_.intValue)
     val ids = r.getArray("recipient_ids").getArray.asInstanceOf[Array[java.lang.Long]].toVector.map(_.longValue)
     val recipients = ids.lazyZip(texts(r, "recipient_owners")).lazyZip(texts(r, "recipient_handles")).map(Recipient(_, _, _))
@@ -166,6 +167,9 @@ object PostgresChatStore {
     Message(r.getString("room_id"), r.getInt("seq"), decode(MessageKinds, r.getString("kind")), r.getString("sender_owner"), sender, agent(r),
       Option(r.getString("event")).map(decode(Events, _)), recipients, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
   }
+
+  private[storage] def recordedPost(r: ResultSet): StoredPost =
+    StoredPost(message(r), texts(r, "outlook_handles").zip(texts(r, "outlooks").map(decode(Outlooks, _))).map(RecipientOutlook(_, _)))
 
   /** The reads on a connection: a view with no statement that writes or locks. `standing`: the rule over the account
     * reads of this connection, which reads them when a judgement is asked. */
@@ -209,9 +213,7 @@ object PostgresChatStore {
     def message(room: String, seq: Int): Option[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.room_id=? AND m.seq=?", room, seq)(PostgresChatStore.message).headOption
     def postByRequest(senderId: Long, requestId: String): Option[StoredPost] =
-      rows(c, s"SELECT $MessageColumns,m.outlook_handles,m.outlooks FROM messages m WHERE m.sender_id=? AND m.request_id=?", senderId, requestId) { r =>
-        StoredPost(PostgresChatStore.message(r), texts(r, "outlook_handles").zip(texts(r, "outlooks")).map((handle, outlook) => RecipientOutlook(handle, decode(Outlooks, outlook))))
-      }.headOption
+      rows(c, s"SELECT $MessageColumns,m.outlook_handles,m.outlooks FROM messages m WHERE m.sender_id=? AND m.request_id=?", senderId, requestId)(recordedPost).headOption
     def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = {
       // One statement: the messages up to the given head (Message.deliverableTo, evaluated by the database), their
       // recipients and the count are one snapshot. A room without a deliverable message is one row without a message.
@@ -283,8 +285,8 @@ object PostgresChatStore {
 
     def chatMessagesOf(bytes: Int): Vector[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.kind='chat' AND octet_length(m.body)>=?", bytes)(PostgresChatStore.message)
-    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.search(c, query, vector)
-    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = index.visible(c, query, hit)
+    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.reads(c).search(query, vector)
+    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = index.reads(c).visible(query, hit)
   }
 
   private final class Transaction(c: Connection, index: PostgresRetrieval, standing: CallerStanding) extends Reads(c, index, standing) with ChatTransaction {
@@ -359,15 +361,15 @@ object PostgresChatStore {
           message.room, message.seq, position, recipient.participantId, recipient.owner, recipient.handle)
       }
     }
-    def indexSource(source: SourceProjection): Unit = index.put(c, source)
+    def indexSource(source: SourceProjection): Unit = index.on(c).put(source)
     // The statements of `indexSource` for each source, in the order given: this index is asked nothing beforehand.
     def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
-    def purgeSource(id: String): Unit = index.purge(c, id)
+    def purgeSource(id: String): Unit = index.on(c).purge(id)
     def absent(room: String, seenBefore: Instant, at: Instant): Int =
       update(c, "UPDATE participants SET state='left',left_at=? WHERE room_id=? AND state='active' AND GREATEST(last_seen_at,active_since)<?", at, room, seenBefore)
     def expire(room: String, cutoff: Instant): ExpiredPart = {
       // Under the room's lock: no message of the room is stored between this read and the delete.
-      rows(c, "SELECT seq FROM messages WHERE room_id=? AND created_at<?", room, cutoff)(_.getInt("seq")).foreach(seq => index.purge(c, SearchSource.id(room, seq)))
+      rows(c, "SELECT seq FROM messages WHERE room_id=? AND created_at<?", room, cutoff)(_.getInt("seq")).foreach(seq => index.on(c).purge(SearchSource.id(room, seq)))
       val messages = update(c, "DELETE FROM messages WHERE room_id=? AND created_at<?", room, cutoff)
       val participants = update(c, "DELETE FROM participants WHERE room_id=? AND state='left' AND left_at<?", room, cutoff)
       // Everything in one call: PostgreSQL bounds neither what a transaction deletes nor, by itself, how long it lasts.

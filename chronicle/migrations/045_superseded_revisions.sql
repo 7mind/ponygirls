@@ -15,7 +15,8 @@
 --    before it.
 -- 2. ch_revision_info_project: the first 257 characters of the project of a row's metadata, its session and its
 --    revision, over the rows that are not marked. The key is bounded because a stored project is not, within what a
---    B-tree takes (a whole ingest takes a project of any length, an upload's declaration one of 4,096 bytes):
+--    B-tree takes (a whole ingest took a project of any length when this migration was written and an upload's
+--    declaration one of 4,096 bytes; both take one of at most 8,192 bytes since):
 --    PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB, and with the whole text as the
 --    key a project that is long and does not compress stopped this build, and every later insert of such a row. 257
 --    characters are at most 1,028 bytes. They are one more than the 256 that the project of a search's filter may

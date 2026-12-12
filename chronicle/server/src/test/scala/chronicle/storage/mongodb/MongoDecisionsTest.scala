@@ -2,35 +2,26 @@ package chronicle.storage.mongodb
 
 import chronicle.*
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
 import org.bson.BsonDocument
 import ponygirls.mongodb.{Doc, WriteUnit}
-import scala.jdk.CollectionConverters.*
 
-/** What a job reads of its source's publication and phase W's read of a window's decision on the MongoDB storage
-  * (`IndexCheckpoints.publishedContent` and `windowDecision`, CheckpointPorts), over generations that the cases plant
-  * through the publications' own writers: each answer of the first from the documents this store keeps; the second
-  * as `windowWork` reads where one embedding space of the claim's annotation identity is registered; its refusal
-  * where a second one is, by the read and by the unit, with nothing written; and the order of reusable work under a
-  * published lineage, with the root run's reference, which the port states and the storage on ClickHouse leaves
-  * out. The contract of the two members across a change of the embedding space (PublishedDecisionContract) has no
-  * leg on this store: the rule of that state is not built. */
+/** Native cases of the registry-activated decision rule, including states not reached through the start. */
 final class MongoDecisionsTest extends MongoCheckpointCases {
   /** The suite's configuration under another embedding space of its annotation identity, and under another
     * annotation identity on its embedding space: each declares one profile, as every configuration does. */
   private val spaced: Config = config.copy(embedding = config.embedding.copy(revision = "another-space"))
   private val annotated: Config = config.copy(annotation = config.annotation.copy(model = "another-annotation-model"))
   private def profileOf(of: Config): IndexProfile = IndexProfileCatalog.current(of).preferred
-  /** A storage of a process of `of` on the fixture's database, started: its start registers its profile and its
-    * embedding space, and retargets nobody on this store. */
+  /** A process registered on the fixture's database without fencing its current claims. */
   private def deployed(fixture: MongoFixture, of: Config): MongoStorage = {
     val storage = fixture.storage(fixture.store(), of, Limits.production, UnitSeam.none)
-    storage.start(declared(of), _ => ())
+    register(storage, of)
     storage
   }
-  /** What the refusal of a decision's read says where a second embedding space is registered. */
-  private val notBuilt = "IndexCheckpoints.windowDecision where a second embedding space of the claim's annotation identity is registered is not built on MongoDB"
   private val noDecision = DomainError("internal", "a window's decision is read by a decision's key")
+  private def unmatched(generation: UUID, version: Option[Int], held: UnmatchedDecision.Held, matched: UnmatchedDecision.Matched, keyed: Boolean): WindowDecision =
+    WindowDecision.Unmatched(UnmatchedDecision(generation, version, held, matched, keyed))
+  private def register(storage: MongoStorage, of: Config): Unit = Registry.register(storage, IndexProfileCatalog.current(of).profiles)
   private def references(storage: MongoStorage, job: UUID): Vector[StoredReference] =
     storage.reading(unit => Work.collection.in(unit).all(Work.ofJob(job)).map(Work.work).collect { case reference: StoredReference => reference })
   private def registered(of: IndexProfile, name: String): BsonDocument =
@@ -98,7 +89,7 @@ final class MongoDecisionsTest extends MongoCheckpointCases {
     assertEquals(read, (before._1.size + 1, before._2, before._3 + 7), "the reads wrote nothing: the head moved by the units that planted")
   }}
 
-  test("the published generation is a job's publication only where its profile and the claim's are registered profiles of one annotation identity: nothing for a claim of another annotation identity, and for a generation whose profile no start registered; the generation of a second profile of the identity on the claim's space, and of another embedding space of the identity, is answered as one of the claim's own profile, for a claim of either space; where that second space is registered the publication is answered as before and the read of a decision is refused") { MongoFixture { fixture =>
+  test("the published generation is a job's publication only where its profile and the claim's are registered profiles of one annotation identity: nothing for a claim of another annotation identity, and for a generation whose profile no start registered; the generation of a second profile of the identity on the claim's space, and of another embedding space of the identity, is answered as one of the claim's own profile, for a claim of either space; where that second space is registered a missing published decision is unmatched only on the other space and for expected content") { MongoFixture { fixture =>
     val storage = started(fixture)
     val source = planted(storage)
     val own = claimed(storage, source, 1)
@@ -126,16 +117,17 @@ final class MongoDecisionsTest extends MongoCheckpointCases {
     storage.writing(_.in("ch_profiles").put(registered(profileOf(config), "a-second-profile-of-the-space")))
     val second = published("a-second-profile-of-the-space")
     assertEquals((storage.publishedContent(own.claim), storage.windowDecision(own.claim, decision(own.claim, 0), true)), (Some(PublishedContent(second, 1, 0)), WindowDecision.Undecided))
-    // A start under another embedding space of the annotation identity registers its profile: the publication is
+    // Register the other embedding space of the annotation identity without moving the target: the publication is
     // answered as before, for the claim of the publication's own profile and for a claim of the other space, and a
-    // decision's read is refused for both.
+    // missing published decision matters only to a reader on the other space, for expected content.
     val moved = deployed(fixture, spaced)
     val third = published(profile)
     assertEquals(storage.publishedContent(own.claim), Some(PublishedContent(third, 1, 0)))
-    assertEquals(intercept[NotBuilt](storage.windowDecision(own.claim, decision(own.claim, 0), true)).getMessage, notBuilt)
+    assertEquals(storage.windowDecision(own.claim, decision(own.claim, 0), true), WindowDecision.Undecided)
     under(moved) { claim =>
       assertEquals((claim.profile, moved.publishedContent(claim)), (profileOf(spaced).profile, Some(PublishedContent(third, 1, 0))))
-      assertEquals(intercept[NotBuilt](moved.windowDecision(claim, decision(claim, 0), false)).getMessage, notBuilt)
+      assertEquals(moved.windowDecision(claim, decision(claim, 0), false), WindowDecision.Undecided)
+      assertEquals(moved.windowDecision(claim, decision(claim, 0), true), unmatched(third, Some(0), UnmatchedDecision.Held.Nothing, UnmatchedDecision.Matched.Nothing, false))
     }
     // The generation of that other space is the publication of a claim of the suite's own.
     val fourth = published(profileOf(spaced).profile)
@@ -165,49 +157,65 @@ final class MongoDecisionsTest extends MongoCheckpointCases {
     assertEquals(List(decision(gone, 0), decision(gone, 0).copy(part = 1)).map(key => refusal(storage.windowDecision(gone, key, true))), List(stale, stale))
   }}
 
-  test("where a second embedding space of the claim's annotation identity is registered the read of a window's decision is refused as not built, for a window with a decision to take and for one without, whatever the caller says of the window, and is never answered as with one space; nothing is written; a claim that is not current and a key that is no decision's are refused first, as with one space; the read of a window's work is the same in either state") { MongoFixture { fixture =>
+  test("a second space activates part-zero filtering for a decision, not for generic Annotation work; own work still wins under the same authority and key checks") { MongoFixture { fixture =>
     val scene = new Scene(started(fixture)); import scene.{storage, first, next, reference}
-    // A start under another embedding space registers its profile, and retargets nobody on this store.
+    storage.checkpoint(first.claim, decision(first.claim, 7).copy(part = 1), value("not a decision"))
     deployed(fixture, spaced)
     val before = (kept(fixture), head(storage))
-    for (published <- List(true, false); window <- List(0, 7))
-      assertEquals(intercept[NotBuilt](storage.windowDecision(next.claim, decision(next.claim, window), published)).getMessage, notBuilt, s"window $window, published $published")
+    for (published <- List(true, false)) assertEquals(storage.windowDecision(next.claim, decision(next.claim, 7), published), WindowDecision.Undecided)
     val gone = first.claim.copy(fence = first.claim.fence + 1)
-    assertEquals(refusal(storage.windowDecision(gone, decision(gone, 0), true)), stale)
-    assertEquals(refusal(storage.windowDecision(next.claim, decision(next.claim, 0).copy(part = 1), true)), noDecision)
-    assertEquals((storage.publishedContent(next.claim), storage.windowWork(next.claim, part(next.claim, 0, 0)), storage.windowWork(next.claim, decision(next.claim, 7))), (None, None, None))
+    assertEquals(refusal(storage.windowDecision(gone, decision(gone, 0), true)).code, "stale-claim")
+    assertEquals(refusal(storage.windowDecision(next.claim, decision(next.claim, 0).copy(part = 1), true)).code, "internal")
+    assertEquals((storage.publishedContent(next.claim), storage.windowWork(next.claim, part(next.claim, 0, 0))), (None, None))
     assertEquals((kept(fixture), head(storage)), before)
     assertEquals(storage.windowWork(next.claim, decision(next.claim, 0)), Some(WindowWork.Reused(value("earlier 0"))))
     assertEquals(references(storage, next.job.id), Vector(reference(0)))
-    // The run's accepted work is no answer of a decision's read there either.
-    assertEquals(intercept[NotBuilt](storage.windowDecision(next.claim, decision(next.claim, 0), true)).getMessage, notBuilt)
+    assertEquals(storage.windowDecision(next.claim, decision(next.claim, 0), true), WindowDecision.Accepted(value("earlier 0")))
     assertEquals(storage.checkpoint(next.claim, decision(next.claim, 0)), Some(value("earlier 0")))
+    assertEquals(storage.windowWork(next.claim, decision(next.claim, 7)), Some(WindowWork.Reused(value("not a decision"))))
   }}
 
-  test("a start that registers a second embedding space after the read of a decision found a decision to take, and before the unit that records the reference: the unit decides again in its own state and is refused as not built; it leaves no reference and no authorization behind, and the store holds what the start wrote and nothing else") { MongoFixture { fixture =>
+  test("registering a second space after the reuse snapshot but before its writer makes that writer reselect a decision rather than Annotation part one") { MongoFixture { fixture =>
     val seam = new Around
-    val scene = new Scene(started(fixture, Limits.production, seam)); import scene.{storage, next}
-    val made = new ConcurrentLinkedQueue[String]
-    seam.asked = name => { made.add(name); if (name == Units.WindowDecision && made.size == 1) { deployed(fixture, spaced); () } }
-    val before = (kept(fixture), fixture.db.rows("ch_profiles").size, fixture.db.rows("ch_spaces").size)
-    val refused = try intercept[NotBuilt](storage.windowDecision(next.claim, decision(next.claim, 0), true)) finally seam.asked = _ => ()
-    assertEquals((refused.getMessage, made.asScala.toList), (notBuilt, List(Units.WindowDecision)))
-    assertEquals((kept(fixture), fixture.db.rows("ch_profiles").size, fixture.db.rows("ch_spaces").size), (before._1, before._2 + 1, before._3 + 1))
+    val scene = new Scene(started(fixture, Limits.production, seam)); import scene.{storage, first, next}
+    val reader = decision(next.claim, 7)
+    storage.checkpoint(first.claim, decision(first.claim, 7).copy(part = 1), value("not a decision"))
+    val beside = fixture.storage(spaced)
+    val before = (kept(fixture), head(storage), fixture.db.rows("ch_profiles").size, fixture.db.rows("ch_spaces").size)
+    seam.asked = name => if (name == Units.WindowDecision) register(beside, spaced)
+    try assertEquals(storage.windowDecision(next.claim, reader, true), WindowDecision.Undecided) finally seam.asked = _ => ()
+    assertEquals((kept(fixture), head(storage), fixture.db.rows("ch_profiles").size, fixture.db.rows("ch_spaces").size), (before._1, before._2 + 1, before._3 + 1, before._4 + 1))
     assertEquals(references(storage, next.job.id), Vector.empty)
   }}
 
-  test("a start that registers a second embedding space while the unit that records the reference is open: the unit, which read one space in its state, is refused for the other writer and nothing of it exists; made again, as a worker makes a unit that was refused so, the read is refused as not built") { MongoFixture { fixture =>
-    val seam = new Around
-    val scene = new Scene(started(fixture, Limits.production, seam)); import scene.{storage, next}
-    seam.before = name => if (name == Units.WindowDecision) { seam.before = _ => (); deployed(fixture, spaced); () }
-    val before = kept(fixture)
-    assertEquals(failed(storage.windowDecision(next.claim, decision(next.claim, 0), true))._1, StorageFailureClass.ConflictWithWriter)
-    assertEquals((kept(fixture), references(storage, next.job.id)), (before, Vector.empty))
-    assertEquals(intercept[NotBuilt](storage.windowDecision(next.claim, decision(next.claim, 0), true)).getMessage, notBuilt)
-    assertEquals(kept(fixture), before)
+  test("registering a second space while the reuse writer is open aborts stale writes; a lost reply after reuse commits leaves one direct reference for replay") { MongoFixture { fixture =>
+    val beside = fixture.storage(spaced)
+    var registerDuring = true
+    var loseReply = false
+    val seam = new UnitSeam {
+      def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = unit => {
+        unit.head
+        if (name == Units.WindowDecision && registerDuring) { registerDuring = false; register(beside, spaced) }
+        work(unit)
+      }
+      def left(name: String): Unit = if (name == Units.WindowDecision && loseReply) throw StorageFailure(StorageFailureClass.OutcomeUnknown, None, new IllegalStateException("lost reply"))
+      def part(part: StagedPart): Unit = ()
+    }
+    val scene = new Scene(started(fixture, Limits.production, seam)); import scene.{storage, next, reference}
+    val key = decision(next.claim, 0)
+    val before = (kept(fixture), head(storage))
+    assertEquals(failed(storage.windowDecision(next.claim, key, true))._1, StorageFailureClass.ConflictWithWriter)
+    assertEquals((kept(fixture), head(storage), references(storage, next.job.id)), (before._1, before._2 + 1, Vector.empty))
+    loseReply = true
+    try assertEquals(failed(storage.windowDecision(next.claim, key, true))._1, StorageFailureClass.OutcomeUnknown) finally loseReply = false
+    val committed = (kept(fixture), head(storage))
+    assertEquals(committed._1 -- before._1.keySet, Map((Work.collection.name, reference(0).at.key) -> Work.document(reference(0))))
+    assertEquals(committed._2, before._2 + 2)
+    assertEquals(storage.windowDecision(next.claim, key, true), WindowDecision.Accepted(value("earlier 0")))
+    assertEquals((kept(fixture), head(storage)), committed)
   }}
 
-  test("a second embedding space of another annotation identity is none of the claim's: where a profile of another annotation identity is registered on another embedding space, and that identity has two spaces, a claim of the suite's own profile reads a window's decision as windowWork reads it, and a claim of that other identity is refused") { MongoFixture { fixture =>
+  test("a second embedding space of another annotation identity is none of the claim's: where a profile of another annotation identity is registered on another embedding space, and that identity has two spaces, a claim of the suite's own profile reads a window's decision as windowWork reads it, and a claim of that other identity uses decision filtering") { MongoFixture { fixture =>
     val storage = started(fixture)
     // Another annotation identity on the suite's embedding space and on another one: the start of each of its two
     // deployments registers its profile. The suite's own identity keeps its one space.
@@ -218,15 +226,17 @@ final class MongoDecisionsTest extends MongoCheckpointCases {
     assertEquals(storage.windowDecision(next.claim, decision(next.claim, 0), false), WindowDecision.Reused(value("earlier 0")))
     assertEquals(references(storage, next.job.id), Vector(reference(0)))
     // A job of the other identity, on the suite's space: its identity has a second space.
-    val foreign = storage.writing { unit =>
-      Targets.put(unit, "b", OwnerTarget(profileOf(annotated).profile, 0L))
+    val (donor, foreign) = storage.writing { unit =>
+      val foreignProfile = profileOf(annotated).profile
+      Targets.put(unit, "b", OwnerTarget(foreignProfile, 0L))
       val source = UUID.randomUUID()
       MongoPlanting.revision(unit, source, 1, Fixtures.snapshot(), None)
       MongoPlanting.source(unit, source, "b", 1, Fixtures.snapshot(), tombstone = false, None)
-      claimed(unit, source, 1, profileOf(annotated).profile).claim
+      (claimed(unit, source, 1, foreignProfile).claim, claimed(unit, source, 2, foreignProfile).claim)
     }
-    assertEquals(intercept[NotBuilt](other.windowDecision(foreign, decision(foreign, 0), true)).getMessage, notBuilt)
-    assertEquals(other.windowWork(foreign, decision(foreign, 0)), None)
+    other.checkpoint(donor, decision(donor, 0).copy(part = 1), value("foreign part"))
+    assertEquals(other.windowDecision(foreign, decision(foreign, 0), true), WindowDecision.Undecided)
+    assertEquals(other.windowWork(foreign, decision(foreign, 0)), Some(WindowWork.Reused(value("foreign part"))))
   }}
 
   test("the order of reusable work under a published lineage: what the run of a version of the lineage accepted, of the versions up to the published one, is taken before a newer revision's, and so is what the run of the lineage's root took by reference; among those the newest revision's; without a publication, and of the runs of later versions, the newest revision's alone decides") { MongoFixture { fixture =>

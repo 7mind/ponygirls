@@ -32,6 +32,7 @@ final class WiringDiagnosticSuite extends munit.FunSuite:
   /** The known notices a fresh JVM prints on stderr that are not the service's, matched exactly: the JDK's warnings about
     * the native library load (a block ending in an empty line) and Scala's LazyVals, SLF4J's no-binding notice and
     * cats-effect's CPU-starvation warning on a loaded host. */
+  private val LexicalDone = "manure lexical rebuild: no chunks to rebuild"
   private val knownJvmNotices = Vector(
     """WARNING: A restricted method in java\.lang\.System has been called""",
     """WARNING: java\.lang\.System::load has been called by manure\.storage\.PosixNative in an unnamed module \(file:[^)]+\)""",
@@ -150,7 +151,7 @@ final class WiringDiagnosticSuite extends munit.FunSuite:
       val root = Files.createTempDirectory("manure-wiring-diagnostic-")
       try
         val config = deploymentConfig(root,Password.hash("fixture-password".toCharArray)+"\n",reachable(fixture.database))
-        assertEquals(runCommand("migrate",config.toString),(0,""))
+        assertEquals(runCommand("migrate",config.toString),(0,LexicalDone + "\n"))
       finally cleanup(root)
     }}.unsafeRunSync()
   }
@@ -215,7 +216,7 @@ final class WiringDiagnosticSuite extends munit.FunSuite:
           "dashboard_dir" -> Json.Null,"unlock_shell_dir" -> Json.Null,"viewer_dir" -> Json.Null,
           // The smallest start wait passes a healthy database without a wait line.
           "database" -> Json.obj("limits" -> Json.obj("startWaitMs" -> Json.fromInt(1000)))).deepMerge(reachable(fixture.database)))
-        assertEquals(child(root,"serve",config.toString),(1,List(s"manure failure stage=bind code=address-in-use error=BindException message=\"address in use\" port=$port"),""))
+        assertEquals(child(root,"serve",config.toString),(1,List(LexicalDone,s"manure failure stage=bind code=address-in-use error=BindException message=\"address in use\" port=$port"),""))
       }
       finally cleanup(root)
     }}.unsafeRunSync()

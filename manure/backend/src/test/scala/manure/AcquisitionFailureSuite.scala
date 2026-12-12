@@ -9,7 +9,7 @@ import java.nio.file.Files
 import java.sql.DriverManager
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.Using
-import manure.storage.{ConfinedFile,OpenRootLeases}
+import manure.storage.OpenRootLeases
 import munit.FunSuite
 
 /** Regression: real PostgreSQL backend termination AFTER pinned payload open,
@@ -18,10 +18,10 @@ import munit.FunSuite
 final class AcquisitionFailureSuite extends FunSuite:
   test("failed PG commit during content resource acquisition closes the pinned file") {
     BackendFixture.resource(true).use { f =>
-      var captured: Option[ConfinedFile] = None
+      var captured: Option[OpenedPayload] = None
       val payloads = new Payloads:
         export f.payloads.{initialize,stage,sidecar,write,receiptValid,truncateTo,complete,structureComplete,publish,forceLive,cleanupStage,cleanup,cleanupOrphans}
-        def open(a: Artifact,path: String): ConfinedFile =
+        def open(a: Artifact,path: String): OpenedPayload =
           val file = f.payloads.open(a,path); captured=Some(file); file
       val armed = new AtomicBoolean(false)
       val transactions = new JdbcTransactions:

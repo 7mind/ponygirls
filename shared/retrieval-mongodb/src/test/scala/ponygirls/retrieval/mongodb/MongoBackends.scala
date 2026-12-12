@@ -7,7 +7,7 @@ import org.bson.{BsonDocument, BsonNull}
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.mongodb.{Doc, MongoStore, OwnedMongo, Query, ReadUnit, Stored, TestDatabase, WriteUnit}
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, ManifestLedgerStore, RetrievalChecks, RetrievalProfile, RetrievalStore, RetrievalUnit}
-import ponygirls.retrieval.contract.{Backend, BackendSuite, LedgerBackend}
+import ponygirls.retrieval.contract.{Backend, BackendSuite, LedgerBackend, ManifestCapabilities}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -44,6 +44,11 @@ private[mongodb] object TestPreferences {
 /** MongoDB through `MongoRetrieval`: one store over a database of the owned server, a unit of the store for each unit
   * of work. Every index of the backend shares the database's collections, as the namespaces of a service do. */
 private[mongodb] final class MongoBackend(val db: TestDatabase, val store: MongoStore) extends Backend {
+  def manifestCapabilities: ManifestCapabilities = MongoBackend.capabilities
+  override def manifestFixture(profile: RetrievalProfile, window: Int, initial: ponygirls.retrieval.contract.ManifestCallerRows): ponygirls.retrieval.contract.ManifestFixture = {
+    adapter("manifest-preparation", Some(profile), window, None)
+    new MongoStagedFixture(store, profile, window, initial)
+  }
   import MongoRetrieval.{Chunks, Sources, Vectors}
   private var prepared = false
   /** The adapter itself, over a database that is laid out. */
@@ -61,9 +66,31 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
     adapter(namespace, profile, candidatesPerLeg, policy, RetrievalLimits.production)
   def index(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, policy: Option[IndexingPolicy]): RetrievalStore =
     adapter(namespace, profile, candidatesPerLeg, policy).units(store)
+  override def admissionManifest(namespace: String): RetrievalStore =
+    new MongoRetrieval(namespace, None, CandidatePolicy.candidatesPerLeg, None, RetrievalLimits.production,
+      ponygirls.retrieval.RetrievalLayout.Manifest).units(store)
   def choose(policy: IndexingPolicy, owner: String, choice: IndexingChoice): Unit = store.write(TestPreferences.choose(_, policy, owner, choice))
   def probe(namespace: String, profile: Option[RetrievalProfile], policy: Option[IndexingPolicy], clock: IO[Instant], deadline: FiniteDuration): IndexProbe =
     adapter(namespace, profile, CandidatePolicy.candidatesPerLeg, policy).probe(store, clock, deadline)
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean = store.write { unit =>
+    val id="rule/" + Keys.base64(namespace)
+    val layouts=unit.in(MongoRetrieval.Layouts)
+    if(layouts.get(id).isEmpty) false else {
+      unit.admit(1L,1L)
+      layouts.updateAll(Doc("_id" -> Doc.text(id),"spec_sha256" -> Doc.text(from)),Doc("$set" -> Doc("spec_sha256" -> Doc.text(to))))==1L
+    }
+  }
+  override def omitPublishedVector(namespace: String, source: String, ordinal: Int): Unit = store.write { unit =>
+    val sourceKey = Keys.source(Keys.base64(namespace), source)
+    val held = Stored(Sources, unit.in(Sources).get(sourceKey).get)
+    val pub = PubDoc.of(held.nested("pub"))
+    val key = Keys.vectorPage(pub.job, Keys.firstOf(ordinal))
+    val vectors = unit.in(Vectors)
+    unit.admit(1L, 1L)
+    val filter = Doc("_id" -> Doc.text(key), "held.n" -> Doc.int(ordinal))
+    val change = Doc("$pull" -> Doc("held" -> Doc("n" -> Doc.int(ordinal))))
+    munit.Assertions.assertEquals(vectors.updateAll(filter, change), 1L)
+  }
   /** One unit that sets the lease of every claimed job of the namespace a second into the past of the store's clock.
     * A claimed job stays in its queue, so no document's `queue` changes. */
   def endLeases(namespace: String): Unit = store.write { unit =>
@@ -139,12 +166,16 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
   }
 }
 private[mongodb] object MongoBackend {
+  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = true, e13 = true, raisedPieceLimit = true, collectionBacklog = true)
   private val PastMicros = 1000000L
 }
 
 /** The cases of a contract suite on MongoDB: one database of the owned server and one store for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[mongodb] trait OnMongo extends BackendSuite {
+  override protected def admissionReadback: Boolean = true
+  override protected def unbuiltRestoreDoomsJoint: Boolean = true
+  override protected def manifestCapabilities: ManifestCapabilities = MongoBackend.capabilities
   private var opened = Option.empty[MongoBackend]
   /** The suite's backend, opened by its first case. */
   protected def mongo: MongoBackend = synchronized {

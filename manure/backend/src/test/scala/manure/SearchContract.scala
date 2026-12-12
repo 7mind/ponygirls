@@ -371,7 +371,6 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
     val configured=modelled(f.config)
     val stores=f.backend.stores(configured)
     val faults=new StoreFaults
-    val worker=new SearchWorker(faults.search(stores.search).indexing,Some(embedding),configured.embedding)
     val search=new Search(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),Some(embedding))
     /** The artifacts a semantic query finds, and how many wait for the worker. */
     def found: IO[(Int,Long)] = search.query(f.other,wire.SearchQuery("faultneedle",wire.SearchMode.Semantic,unfiltered,10,None),f.config.apiOrigin)
@@ -379,6 +378,10 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
     def raises[A](cause: Throwable,work: IO[A]): IO[Unit] = work.attempt.map(result => assertEquals(result.left.toOption,Some(cause)))
     val conflict=ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.ConflictWithWriter,None)
     for
+      now <- IO.realTimeInstant
+      // This case injects unit failures, not elapsed back-off: the earlier failed jobs must remain pending when
+      // the worker tries the next source, regardless of how long the intervening database operations took.
+      worker = new SearchWorker(faults.search(stores.search).indexing,Some(embedding),configured.embedding,IO.pure(now))
       gate <- Semaphore[IO](1L)
       artifacts=new Artifacts(stores.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       ready=(name: String) => artifacts.init(f.identity,named(name)).flatMap(initialized => artifacts.finish(f.identity,initialized.artifact.id))

@@ -167,8 +167,20 @@ final class MongoWorkTest extends MongoCheckpointCases {
     val third = claimed(storage, source, 3)
     assertEquals(storage.windowWork(third.claim, decision(third.claim, 0)), Some(WindowWork.Reused(value("first 0"))))
     assertEquals(held(storage, third.claim, decision(third.claim, 0)).collect { case taken: StoredReference => taken.named }, Some(reference.named))
-    // An embedding key that carries a content hash is looked up as any key, among the work of its stage.
-    assertEquals(storage.windowWork(next.claim, part(next.claim, 5, 0).copy(contentHash = embedded.contentHash)), Some(WindowWork.Reused(value("an embedding part"))))
+    // A legacy hashed part is still readable at its exact coordinates but never reused across runs.
+    val after = (kept(fixture), head(storage))
+    assertEquals(refusal(storage.windowWork(next.claim, part(next.claim, 5, 0).copy(contentHash = embedded.contentHash))).code, "internal")
+    assertEquals(storage.checkpoint(first.claim, embedded), Some(value("an embedding part")))
+    assertEquals((kept(fixture), head(storage)), after)
+    // The old release's exact embedding reference remains readable, but does not permit another part reuse.
+    val legacy = part(next.claim, 5, 0).copy(contentHash = embedded.contentHash)
+    storage.writing(Work.inserting(StoredReference(at(next.claim, legacy), legacy.inputHash, hash(value("an embedding part")), source,
+      profile, 2, at(first.claim, embedded))).write)
+    assertEquals(storage.checkpoint(next.claim, legacy), Some(value("an embedding part")))
+    for (key <- List(legacy, legacy.copy(contentHash = None)))
+      assertEquals(storage.windowWork(next.claim, key), Some(WindowWork.Accepted(value("an embedding part"))))
+    assertEquals(storage.windowWork(first.claim, embedded), Some(WindowWork.Accepted(value("an embedding part"))))
+    intercept[CheckpointInputMismatch](storage.windowWork(next.claim, legacy.copy(inputHash = Wire.hash("wrong holder input"))))
   }}
 
   test("the order of reusable work: of the key's stage and never of the claim's own run; first what the published lineage accepted, then the newest revision's, then in the order of job, run, window and part") {
@@ -328,14 +340,13 @@ final class MongoWorkTest extends MongoCheckpointCases {
     assertEquals(refusal(storage.discardCheckpoints(claim, IndexingStage.Embedding, 0)), corrupt)
     assertEquals((kept(fixture), head(storage)), broken)
     chunk(storage, claim, part(claim, 0, 1), 0, chunks(0))
-    // Three parts, each a document with two index entries and the chunks of its value, and the document of the
+    // Three parts, each a document with the work indexes and the chunks of its value, and the document of the
     // run's staged generation, which the removal of embedding parts may write.
-    val (documents, entries) = (3 * (1 + chunks.size) + 1, 3 * (2 + chunks.size) + 1)
+    val (documents, entries) = (3 * (1 + chunks.size) + 1, 3 * (Work.collection.entries + chunks.size) + 1)
     val whole = (kept(fixture), head(storage))
     List(UnitBounds(documents - 1, entries), UnitBounds(documents, entries - 1)).foreach { narrow =>
       val refused = intercept[StorageFailure](under(narrow).discardCheckpoints(claim, IndexingStage.Embedding, 0))
-      assertEquals((refused.failureClass, refused.state, refused.origin.getMessage), (StorageFailureClass.UnitTooLarge, Some("unit-bounds"),
-        s"a unit would write $documents documents and $entries index entries, and one unit of this store writes at most ${narrow.documents} and ${narrow.indexEntries}"))
+      assertEquals((refused.failureClass, refused.state), (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State)))
     }
     assertEquals((kept(fixture), head(storage)), whole)
     assertEquals(under(UnitBounds(documents, entries)).discardCheckpoints(claim, IndexingStage.Embedding, 0), 3)

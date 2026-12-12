@@ -3,7 +3,7 @@ package chronicle
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import java.util.UUID
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 import scala.util.Using
 
 /** Connections that keep the statements of each transaction apart: the text of every statement prepared on a
@@ -262,7 +262,7 @@ final class StartLockOrderTest extends munit.FunSuite {
       receipt.sessionId
     }
     // The other owner's pieces have a text each: in a space of the form `text` they are as many entries of the index.
-    val hidden=CandidatePolicy.efSearch
+    val hidden=PostgresCandidatePolicy.efSearch
     (0 until 2).foreach(n => session("c",s"hidden $n",List.tabulate(hidden)(index => (s"needle hidden $n piece $index",Nil,turned(0.002+0.08*(n*hidden+index)/(2*hidden),index*2.399)))))
     // The reader's pieces are the message's first word, by its span: pieces that an Archive read can show as evidence.
     val own=session("a","own",List.tabulate(3)(index => ("needle",List(Span("n0-alpha",0,6)),turned(0.3+0.001*index,index*2.399))))

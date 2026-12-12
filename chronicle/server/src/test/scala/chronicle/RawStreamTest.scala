@@ -35,12 +35,12 @@ final class RawStreamTest extends munit.FunSuite {
     def get(path: String,cookie: Option[String],headers: (String,String)*): IO[Answer] = respond(request(path,cookie,headers*)).flatMap(read)
   }
   private def routes(f: (Browser,RawStreamGraph,String) => IO[Unit]): Unit = database { (config,_,_) =>
-    val production: Module=_root_.chronicle.plugins.ChroniclePlugin
+    val production: Module=PostgresTestGraph.module
     val module=production.overriddenBy(new ModuleDef {
       make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[org.http4s.client.Client[IO]].fromValue(org.http4s.client.Client.fromHttpApp[IO](HttpApp.notFound[IO]))
       make[RawStream.Policy].fromValue(RawStream.Policy(window,window,1)); make[RawStreamGraph]
     })
-    ChronicleInjector().produceGet[RawStreamGraph](module).use { graph => for {
+    PostgresTestGraph.produce[RawStreamGraph](module).use { graph => for {
       ws <- WebSocketBuilder2[IO]
       cookie <- IO.blocking(Fixtures.signIn(graph.auth,LoginRequest("a","synthetic"))._2)
       _ <- graph.http.accountPlane.use(plane => f(new Browser(graph.http.routes(ws,plane).orNotFound,config),graph,cookie))
@@ -62,7 +62,7 @@ final class RawStreamTest extends munit.FunSuite {
 
   test("windows of an injected size concatenate to the GetRaw bytes of epoch and legacy revisions; manifests, ranges, validators and production sizes") { routes { (client,graph,cookie) => IO.blocking {
     assertEquals(RawStream.Policy.production,RawStream.Policy(4*1024*1024,16*1024*1024,4))
-    assertEquals(ChronicleInjector().produceGet[RawStream.Policy](_root_.chronicle.plugins.ChroniclePlugin: Module).use(IO.pure).unsafeRunSync(),RawStream.Policy.production)
+    assertEquals(PostgresTestGraph.produce[RawStream.Policy](PostgresTestGraph.module).use(IO.pure).unsafeRunSync(),RawStream.Policy.production)
     val (id,contents)=epochSession(graph.archive)
     graph.db.transaction { c =>
       assertEquals(Sql.rows(c,"SELECT octet_length(content) FROM ch_epoch_raw WHERE epoch=? ORDER BY byte_offset",epochOf(c,id,3).get)(_.getInt(1)).map(size => if(size<window) "short" else "long"),List("long","short","long"))

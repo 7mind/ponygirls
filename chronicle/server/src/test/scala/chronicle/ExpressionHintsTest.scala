@@ -4,7 +4,6 @@ import chronicle.api.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Instant,ZoneOffset}
-import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 private object HintTestData {
@@ -38,6 +37,7 @@ private object HintTestData {
 }
 private trait HintFixture {
   def index: ExpressionHintIndex
+  def ingest(owner: String,request: IngestRequest): IngestReceipt
   def sharing(reader: String,owner: String,enabled: Boolean): Unit
   def enabled(user: String,value: Boolean): Unit
   def purge(id: UUID): Unit
@@ -69,6 +69,14 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
       assertEquals(labels(f,"a",target,"project:missing AND agent:SU"),List("subagent"))
     }
     assertEquals(labels(f,"a",collectors,"agent:"),Nil)
+  }}
+  on(StorePart.Content)("specified: Archive hints see a head ingested after opening the index") { fixture(seed.copy(heads=Nil,jobs=Nil,reports=Nil)) { f =>
+    val profile=Fixtures.config().profile
+    f.target("a",profile)
+    assertEquals(labels(f,"a",archive,"project:"),Nil)
+    val request=Fixtures.snapshot()
+    f.ingest("a",request.copy(metadata=request.metadata.copy(project=Some("live-project"))))
+    assertEquals(labels(f,"a",archive,"project:"),List("live-project"))
   }}
   on(StorePart.Publications,StorePart.Search)("Blackbox Atomic/GoodCommunication specified: Archive uses authorized live HEAD metadata plus the published tag union, independent of clauses") { fixture(seed) { f =>
     assertEquals(labels(f,"a",archive,"project:"),List("current-project","literal-percent","orphan-project","wildcard-neighbor"))
@@ -221,71 +229,56 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
   }
 }
 
-final class ExpressionHintsDummyTest extends ExpressionHintsContract(MemoryAdapter)
+final class ExpressionHintsDummyTest extends ExpressionHintsContract(MemoryAdapter) {
+  import HintTestData.{archive,now}
+  private def hintQuery(expr: String): ExpressionHintQuery = ExpressionHintQuery(archive,expr,expr.length,20)
+
+  test("specified: reentrant port calls cannot see an ingest or report that rolls back") {
+    val clock=new ReenteringArchiveClock(now)
+    val store=clock.startedStore()
+    val request=Fixtures.snapshot()
+    val project=hintQuery("project:")
+    val report=ActivityTestData.report("a","collector",0)
+    val failure=new IllegalArgumentException("refuse the ingest after the clock callback")
+    var reentered=List.empty[scala.util.Try[Any]]
+    clock.once {
+      import scala.util.Try
+      reentered=List(Try(store.hints.hints("a",project)),Try(store.collectors.update("a",report.value,report.received)),Try(store.collectors.status("a")))
+      throw failure
+    }
+    assert(intercept[IllegalArgumentException](store.archive.ingest("a",request)) eq failure)
+    assertEquals(store.hints.hints("a",project).hints,Nil)
+    assertEquals(store.collectors.status("a"),Nil)
+    assertEquals(reentered.size,3)
+    reentered.foreach(result => assert(result.failed.toOption.exists(_.isInstanceOf[IllegalStateException]),result.toString))
+  }
+
+  test("specified: Archive tag hints cannot return generated values across an indexing opt-out") {
+    import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingService}
+    val clock=new ReenteringArchiveClock(now)
+    val store=clock.startedStore()
+    val request=Fixtures.snapshot()
+    val receipt=store.archive.ingest("a",request)
+    val taken=store.archive.claim(store.catalog.knownProfiles,ClaimScope.Owner("a"),300).get
+    val piece=Fragments.split(request.messages).head.copy(sessionId=receipt.sessionId,tags=List("generated-only"))
+    assert(store.archive.publish(taken,List(IndexedChunk(piece,List(1.0,0.0,0.0)))))
+    val tags=hintQuery("tag:")
+    def labels(query: ExpressionHintQuery): Set[String] = store.hints.hints("a",query).hints.map(_.label).toSet
+    assertEquals(labels(tags),Set("synthetic","generated-only"))
+    clock.once {
+      store.accounts.write { unit =>
+        unit.accounts.indexing(IndexingService.Chronicle,IndexingPolicy.defaults).setChoice("a",IndexingChoice.Disable)
+        ()
+      }
+    }
+    assertEquals(intercept[DomainError](labels(tags)).code,"unavailable")
+    assertEquals(labels(tags),Set("synthetic"))
+    assertEquals(labels(hintQuery("project:")),Set("project"))
+  }
+}
 /** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseExpressionHints): the cases that need neither a published
   * generation's tags (slice A3) nor sharing or a purge (slice A5). */
 final class ExpressionHintsClickHouseTest extends ExpressionHintsContract(chronicle.storage.clickhouse.ClickHouseAdapter)
-/** The in-memory side of the hint contract: a store over the seed's rows and the changes the cases make to them. */
-private final class DummyHints(initial: HintTestData.Seed) extends HintFixture {
-  import HintTestData.*
-  private var state=initial
-  private var profiles=initial.users.map(_ -> HintTestData.target).toMap
-  private def live(reader: String): List[Head] = state.heads.filter(head => !head.tombstone && !state.disabled.contains(head.owner) && (head.owner==reader || state.shared.contains((reader,head.owner))))
-  private def assignment(reader: String,head: Head): String = {
-    val namespace=head.current.source.collectorNamespace
-    state.reports.filter(r => r.owner==reader && (namespace==r.collector || namespace.startsWith(r.collector+"/"))).map(_.collector).sortWith { (a,b) =>
-      val lengths=Integer.compare(b.codePointCount(0,b.length),a.codePointCount(0,a.length))
-      if(lengths!=0) lengths<0 else TextOrder.codePoints.lt(a,b)
-    }.headOption.getOrElse(namespace)
-  }
-  private def metadata(owner: String,revision: Revision,tags: List[String],field: HintField): List[String] = field match {
-    case HintField.User => List(owner)
-    case HintField.Project => revision.metadata.project.toList
-    case HintField.Branch => revision.metadata.gitBranch.toList
-    case HintField.Producer => List(revision.metadata.producer)
-    case HintField.Model => revision.metadata.model.toList
-    case HintField.YoloProfile => RecordedYoloProfile.fromRootId(revision.source.discoveryRootId).toList
-    case HintField.Tag | HintField.Tags => revision.metadata.tags++tags
-    case HintField.After | HintField.Before => List(revision.time)
-    case _ => throw new AssertionError("unexpected metadata hint field")
-  }
-  val index: ExpressionHintIndex = new CorpusExpressionHintIndex(new ExpressionHintStore {
-    def read(reader: String,target: ExpressionHintTarget,field: Option[HintField],prefix: String,limit: Int): HintValues = {
-      Check(state.users.contains(reader) && !state.disabled.contains(reader),"unauthorized","reader disabled")
-      val owned=live(reader).filter(_.owner==reader)
-      val universe=field.toList.flatMap { selected => target match {
-        case _: ExpressionHintTarget.Archive => live(reader).flatMap(h => metadata(h.owner,h.current,h.publishedTags,selected))
-        case _: ExpressionHintTarget.ActivityCollectors => selected match {
-          case HintField.Collector => state.reports.filter(_.owner==reader).map(_.collector)++owned.map(assignment(reader,_))
-          case HintField.After | HintField.Before => state.reports.filter(_.owner==reader).map(r => DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC).format(r.received))
-          case _ => throw new AssertionError("unexpected collector hint field")
-        }
-        case ExpressionHintTarget.ActivityJobs(scope,collector) => owned.flatMap { head =>
-          state.jobs.filter(_.session==head.id).filter { job =>
-            val current=job.revision==head.current.number && job.profile==profiles(reader)
-            (scope==ActivityJobScope.All || ((scope==ActivityJobScope.Current)==current)) && collector.forall(_==assignment(reader,head))
-          }.flatMap { job => selected match {
-            case HintField.Collector => List(assignment(reader,head))
-            case HintField.Profile => List(job.profile)
-            case HintField.Reason => List(job.reason)
-            case _ => metadata(head.owner,head.revisions.find(_.number==job.revision).get,Nil,selected)
-          }}
-        }
-      }}
-      val matched=universe.distinct.filter(value => TextFold.fold(value).startsWith(TextFold.fold(prefix)))
-      // ExpressionHintStore.read: by their folds and then by themselves, both by code point.
-      val bounded=matched.filter(value => value.nonEmpty && value.getBytes(UTF_8).length<=512).sortBy(value => (TextFold.fold(value),value))(using Ordering.Tuple2(using TextOrder.codePoints,TextOrder.codePoints))
-      HintValues(now,bounded.take(limit),bounded.size!=matched.size)
-    }
-  })
-  def sharing(reader: String,owner: String,enabled: Boolean): Unit = state=state.copy(shared=if(enabled) state.shared+((reader,owner)) else state.shared-((reader,owner)))
-  def enabled(user: String,value: Boolean): Unit = state=state.copy(disabled=if(value) state.disabled-user else state.disabled+user)
-  def purge(id: UUID): Unit = state=state.copy(heads=state.heads.map(h => if(h.id==id) h.copy(tombstone=true) else h))
-  def append(id: UUID,project: String): Unit = state=state.copy(heads=state.heads.map(h => if(h.id==id) h.copy(revisions=h.revisions:+h.current.copy(number=h.current.number+1,metadata=h.current.metadata.copy(project=Some(project)))) else h))
-  def report(owner: String,collector: String): Unit = state=state.copy(reports=state.reports.filterNot(r => r.owner==owner && r.collector==collector):+Report(owner,collector,now))
-  def target(owner: String,profile: String): Unit = profiles=profiles.updated(owner,profile)
-}
-
 final class ExpressionHintsPostgresTest extends ExpressionHintsContract(PostgresAdapter) {
   import HintTestData.*
   test("Blackbox GoodCommunication specified: numeric preflight and bounded fetch share one RR authority/metadata snapshot") {

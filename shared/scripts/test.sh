@@ -6,9 +6,9 @@
 # clickhouse-runtime-jvm, service-auth-clickhouse-jvm and retrieval-clickhouse-jvm checks of `haystack`, whose ClickHouse
 # storage is built on them, and of `all`). Without arguments every part runs.
 set -euo pipefail
-usage='Usage: shared/scripts/test.sh [jvm|clickhouse|accounts-clickhouse|retrieval-clickhouse|account-web]...'
-all_parts=(jvm clickhouse accounts-clickhouse retrieval-clickhouse account-web)
-sbt_parts=(jvm clickhouse accounts-clickhouse retrieval-clickhouse)
+usage='Usage: shared/scripts/test.sh [jvm|clickhouse|accounts-clickhouse|accounts-mongodb|retrieval-clickhouse|account-web]...'
+all_parts=(jvm clickhouse accounts-clickhouse accounts-mongodb retrieval-clickhouse account-web)
+sbt_parts=(jvm clickhouse accounts-clickhouse accounts-mongodb retrieval-clickhouse)
 cd "$(dirname "$0")/../.."
 
 # The six shared sbt modules against one owned PostgreSQL cluster (the runner of the shared-jvm check).
@@ -17,6 +17,8 @@ part_jvm() { bash nix/tests/shared-jvm.sh; }
 part_clickhouse() { bash shared/clickhouse-runtime/scripts/test-clickhouse.sh; }
 # shared/service-auth-clickhouse against an owned ClickHouse server (the runner of the service-auth-clickhouse-jvm check).
 part_accounts-clickhouse() { bash shared/service-auth-clickhouse/scripts/test-clickhouse.sh; }
+# shared/service-auth-mongodb against owned MongoDB and PostgreSQL fixtures.
+part_accounts-mongodb() { bash shared/service-auth-mongodb/scripts/test-mongodb.sh; }
 # shared/retrieval-clickhouse against an owned ClickHouse server (the runner of the retrieval-clickhouse-jvm check).
 part_retrieval-clickhouse() { bash shared/retrieval-clickhouse/scripts/test-clickhouse.sh; }
 part_account-web() {

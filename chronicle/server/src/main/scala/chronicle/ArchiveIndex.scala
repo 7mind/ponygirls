@@ -1,7 +1,7 @@
 package chronicle
 
 import chronicle.api.*
-import ponygirls.retrieval.CandidateSql
+import ponygirls.retrieval.postgres.CandidateSql
 import ponygirls.runtime.ServerTimeout
 import io.circe.Json
 import java.nio.ByteBuffer
@@ -111,7 +111,17 @@ trait ArchiveIndex {
   def ranking: ArchiveRanking
   /** The rule that ranks this index's pages of a search that is answered by clauses ([[sourceSearch]]), as their
     * cursors name it: its scores are of another rule than [[ranking]]'s, so a cursor of the one is refused,
-    * `invalid`, where the other ranks the page, and the page is asked again from its start. */
+    * `invalid`, where the other ranks the page, and the page is asked again from its start.
+    *
+    * '''The stores.''' This member and the answer by clauses of [[sourceSearch]] are built on PostgreSQL
+    * ([[PostgresArchiveIndex]]) and in the in-memory archive (`storage.memory.MemorySearch`), which the contract
+    * suites run on and which `storage: memory` selects, with their contract cases on the two
+    * (`ArchiveClauseSearchContract`). Chronicle's storages on MongoDB and on ClickHouse do not have them until
+    * their archive index is built (owner's answer Q591): neither has an object of this port. The storage on
+    * MongoDB answers its `NotBuilt` where it is asked for one (`storage.mongodb.UnbuiltPorts.archiveIndex`); the
+    * storage on ClickHouse has no such member, and its design builds the archive index in a slice of its own
+    * (A4b-2). The cases of a search by clauses have no leg on either storage, as those of the rest of this port
+    * (`ArchiveIndexContract`) have none. */
   def searchRanking: ArchiveRanking
   /** One page of the archive: at most `query.limit` rows (1 to 100, else `invalid`) after the cursor's position.
     * `parsed` is `query.expression` parsed; `vectors` holds the vector of the text of each of its terms

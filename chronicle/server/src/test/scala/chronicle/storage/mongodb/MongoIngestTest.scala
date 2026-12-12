@@ -102,7 +102,7 @@ private[mongodb] trait MongoContentFixtures { self: munit.FunSuite =>
         val collection = kept.getString("ns").getValue.stripPrefix(fixture.db.name + ".")
         val command = kept.getDocument("command", new BsonDocument())
         val operation = kept.getString("op").getValue match { case "command" => command.getFirstKey; case other => other }
-        Option.when(collection.startsWith("ch_"))(Sent(s"$collection $operation", Option(kept.get("responseLength")).fold(0L)(_.asNumber.longValue),
+        Option.when(StatementLog.archiveCollection(collection))(Sent(s"$collection $operation", Option(kept.get("responseLength")).fold(0L)(_.asNumber.longValue),
           bound(command).orElse(Option(kept.get("originatingCommand")).flatMap(first => bound(first.asDocument)))))
       }
     } finally client.close()
@@ -192,8 +192,8 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     assertEquals(head(storage, id), request)
     // Nothing of the ingest says that content is unnamed: the ownership is read, in the unit that writes, and never written.
     assertEquals(fixture.db.rows("ch_ingests"), Vector.empty)
-    val decision = Vector("ch_users query", "ch_sources query", "ch_targets query", "ch_ingests query")
-    assertEquals(statements.map(_.named), decision ++ decision ++ Vector("ch_messages insert", "ch_message_pieces insert", "ch_raw insert", "ch_revisions insert", "ch_sources insert", "ch_jobs insert",
+    val decision = Vector("ch_users query", "ch_sources query", "ch_uploads query", "ch_targets query", "ch_ingests query")
+    assertEquals(statements.map(_.named), decision ++ decision ++ Vector("ponygirls_indexing_preferences query", "ch_messages insert", "ch_message_pieces insert", "ch_raw insert", "ch_revisions insert", "ch_sources insert", "ch_jobs insert",
       "ch_receipts insert", "ponygirls_store findAndModify"), "a unit that reads, and the one unit that writes, which decides again")
     assert(!statements.exists(_.scanned), statements.mkString("\n"))
     // Neither epoch of AccessEpochs moves for new content.
@@ -225,8 +225,8 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     val two = held
     val log = new StatementLog(fixture)
     val statements = try log.during(assertEquals(storage.ingest("a", again(second, 2)).revision, 3)) finally log.close()
-    val decision = Vector("ch_users query", "ch_sources query", "ch_receipts query", "ch_targets query")
-    assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ch_jobs query", "ch_windows query", "ch_revisions insert", "ch_sources update", "ch_jobs update",
+    val decision = Vector("ch_users query", "ch_sources query", "ch_receipts query", "ch_uploads query", "ch_targets query")
+    assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ponygirls_indexing_preferences query", "ch_purged_sources query", "ch_jobs query", "ch_windows query", "ch_revisions insert", "ch_sources update", "ch_jobs update",
       "ch_jobs insert", "ch_receipts insert", "ponygirls_store findAndModify"),
       "the head's document is read once, without its envelope, and the one unit that writes reads the head's job and what it keeps for its windows, ends it and queues the next")
     assert(!statements.exists(_.scanned), statements.mkString("\n"))
@@ -460,27 +460,49 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("no document of this store holds more than the server's bound of one: a request whose revision's document, which holds the request without messages and files, or one of whose messages without its text would measure more is refused whole, as a unit too large, before a unit that may write begins; one at the bound is stored and read, extended and repeated") { MongoFixture { fixture =>
-    val storage = started(fixture)
+    val storage = started(fixture, of = config.copy(maxBodyBytes = 32 * 1024 * 1024))
+    // With short file paths, metadata can no longer put this document over the store's bound.
+    // Saturate all eight fields, the tags and every source identity string. Display NULs take seven JSON bytes
+    // after projection and escaping; workdir, tags and identity use other controls for six JSON bytes per unit.
+    val metadataBytes = 8192
+    val display = "\u0000" * metadataBytes
+    val workdir = "\u0001" * metadataBytes
+    val (identityUnits, tagCount, tagUnits) = (256, 32, 128)
+    val identityText = "\u0001" * identityUnits
+    val of = SourceIdentity(identityText, identityText, SourceFormat.Historian, identityText, Some(identityText))
+    val metadata = Metadata(title = display, project = Some(display), workdir = Some(workdir), gitRemote = Some(display),
+      gitBranch = Some(display), gitCommit = Some(display), producer = display, model = Some(display),
+      startedAt = Some("2026-01-01T00:00:00.123456789+00:00:01"), endedAt = Some("+1000000000-01-01T00:00:00.123456789+00:00:01"),
+      tags = List.fill(tagCount)("\u0001" * tagUnits))
+    val saturated = revision(of, 0, List("u1" -> "first question")).copy(metadata = metadata)
+    val projected = SnapshotProjection(saturated)
+    val saturatedId = storage.ingest("a", saturated).sessionId
+    val sizes = fixture.db.rows("ch_revisions").map(ContentRows.size)
+    assertEquals(sizes, Vector(482292L))
+    assertEquals(MongoStore.DocumentBytes.toLong, 16777216L)
+    assert(sizes.head < MongoStore.DocumentBytes)
+    assertEquals(head(storage, saturatedId), projected)
     val base = revision(identity(), 0, List("u1" -> "first question"))
-    def titled(request: IngestRequest, characters: Int): IngestRequest = request.copy(metadata = request.metadata.copy(title = "t" * characters))
+    def withPath(request: IngestRequest, bytes: Int): IngestRequest =
+      request.copy(files = request.files.map(_.copy(path = "x" * bytes)))
     def measured(request: IngestRequest): Long = ContentRows.size(Revisions.document(Cut.revision(UUID.randomUUID(), 1, None, SnapshotProjection(request), ContentLimits.production).revision))
-    // What the document of the request leaves for a title: a request at the bound, and one a byte beyond it.
-    val room = (MongoStore.DocumentBytes - measured(titled(base, 0))).toInt
-    val (largest, beyond) = (titled(base, room), titled(base, room + 1))
+    // A legal ASCII file path can still fill the document: each character adds exactly one BSON byte.
+    val room = (MongoStore.DocumentBytes - measured(withPath(base, 0))).toInt
+    val (largest, beyond) = (withPath(base, room), withPath(base, room + 1))
     val before = (everything(fixture), units(storage))
     val log = new StatementLog(fixture)
     val refusal = try log.during {
       val refused = raised(storage.ingest("a", beyond))
       assertEquals((StorageFailure.classOf(refused), StorageFailure.state(refused)), (Some(StorageFailureClass.UnitTooLarge), Some("revision-row")))
     } finally log.close()
-    assertEquals(refusal.map(_.named), Vector("ch_users query", "ch_sources query", "ch_targets query", "ch_ingests query"), "decided after the unit that reads, before a unit that may write")
+    assertEquals(refusal.map(_.named), Vector("ch_users query", "ch_sources query", "ch_uploads query", "ch_targets query", "ch_ingests query"), "decided after the unit that reads, before a unit that may write")
     assertEquals((everything(fixture), units(storage)), before)
     val receipt = storage.ingest("a", largest)
     val id = receipt.sessionId
-    assertEquals(fixture.db.rows("ch_revisions").map(document => ContentRows.size(document)), Vector(MongoStore.DocumentBytes.toLong))
-    assertEquals(head(storage, id).metadata.title.length, room)
+    assertEquals(fixture.db.rows("ch_revisions").map(ContentRows.size).sorted, sizes :+ MongoStore.DocumentBytes.toLong)
+    assert(head(storage, id).files.head.path == largest.files.head.path)
     // The next revision extends it; a stale expectation is a conflict; a repeat answers its first receipt.
-    val next = titled(revision(base.source, 1, List("u1" -> "first question", "a1" -> "an answer")), room)
+    val next = withPath(revision(base.source, 1, List("u1" -> "first question", "a1" -> "an answer")), room)
     val second = storage.ingest("a", next)
     assertEquals((second.sessionId, second.revision, revisionOf(storage, id, 2).base), (id, 2, 1))
     assertEquals(code(storage.ingest("a", again(largest, 1))), ("conflict", "expected revision mismatch; current=2"))
@@ -542,7 +564,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     def observe(): Unit = {
       val now = content(fixture).keySet
       val fresh = now -- known
-      wrote :+= (fresh.size, fresh.toList.map((collection, _) => if (collection == "ch_messages") 2 else 1).sum, fresh.exists(_._1 == "ch_messages"))
+      wrote :+= (fresh.size, fresh.toList.map((collection, _) => if (collection == "ch_messages") 3 else 1).sum, fresh.exists(_._1 == "ch_messages"))
       known = now
       owners += owner(storage, second)
       // The head is the first revision, whole, and what is being written beside it is no content of any revision.
@@ -625,7 +647,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
       case (Ingest.ClearingUnit | Ingest.ContentUnit | Ingest.NamingUnit, _) =>
         val now = content(fixture).keySet
         val gone = known -- now
-        if (gone.nonEmpty) deleted :+= (gone.size, gone.toList.map((collection, _) => if (collection == "ch_messages") 2 else 1).sum)
+        if (gone.nonEmpty) deleted :+= (gone.size, gone.toList.map((collection, _) => if (collection == "ch_messages") 3 else 1).sum)
         assert(gone.isEmpty || (now -- known).isEmpty, "a unit deletes or inserts")
         if ((now -- known).nonEmpty) inserted :+= (now -- known).size
         known = now
@@ -675,7 +697,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     var receipt = Option.empty[IngestReceipt]
     val statements = sent(fixture) { receipt = Some(storage.ingest("a", next)) }.map(_.named)
     val asked = statements.filter(name => contentCollections.exists(collection => name.startsWith(collection.name + " ")) && !name.endsWith(" insert"))
-    assertEquals(asked, Vector("ch_messages query", "ch_messages remove", "ch_message_pieces query", "ch_message_pieces remove", "ch_raw query", "ch_raw remove"), statements.mkString(", "))
+    assertEquals(asked, Vector("ch_messages query", "ch_messages remove", "ch_message_pieces query", "ch_message_pieces remove", "ch_raw query"), statements.mkString(", "))
     assertEquals((receipt.map(_.revision), content(fixture).keySet, fixture.db.rows("ch_ingests")), (Some(2), cut(id, small, List(first, next)), Vector.empty))
   }}
 

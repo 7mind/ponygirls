@@ -18,13 +18,12 @@ import scala.collection.mutable
   * and what its installation refuses of them; a disabled owner's tokens, kept, refused and working again, and those
   * of an owner that is no longer declared, the configured one removed and made again with its declaration and the
   * issued ones kept; the imperative accounts, suspended with their sessions deleted while the master switch is off
-  * and enabled again while it is on, with the diagnostic that counts the active ones. Not here, PostgreSQL's alone:
+  * and enabled again while it is on, with the diagnostics that count the active ones and those sealed by another key.
+  * Not here, PostgreSQL's alone:
   * a session past its end, which a start deletes (no port writes a session's end, so only rows written by SQL have
   * one: PersistentBrowserSessionTest); a configured token whose row is marked revoked, which a start makes active
   * again (no operation of the shared account library marks such a row revoked, so the state exists only as rows
-  * that an earlier release left, which the in-memory store cannot hold and no case plants there: StaticTokenTest);
-  * the diagnostic that counts the accounts whose second factor another key sealed (the library reads no account's
-  * key for a caller, and the in-memory store refuses the call: AccountHttpTest).
+  * that an earlier release left, which the in-memory store cannot hold and no case plants there: StaticTokenTest).
   * A third store, on ClickHouse, runs the cases whose parts it has (StorePart); what only that store has of a start is
   * chronicle.storage.clickhouse.ClickHouseStartTest. */
 abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.FunSuite {
@@ -32,6 +31,14 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
   import ArchiveStateFixtures.*
   import AccountFixtures.{Dispatcher,anotherPassword,bearerRefused,configured,everyScope,imperativePassword,refusal,rotate,sessionRefused,signIn,switchedOn,username}
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  test("epoch reads and reseed refuse before the first successful start") {
+    adapter.unstarted(Fixtures.config()) { (lifecycle,epochs) =>
+      assertEquals(code(lifecycle.reseedClaimOrder()),"migration-required")
+      intercept[StorageFailure](epochs.security())
+      intercept[StorageFailure](epochs.indexing())
+    }
+  }
+
   private def code(body: => Any): String = intercept[DomainError](body).code
   /** A start of the store with what `declared` declares: the lines it reported. */
   private def started(s: ContractStore,declared: Config): List[String] = {
@@ -141,7 +148,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(claim(s,"a").jobId,head.jobId)
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("a start gives every unfinished job the claim-order values it lacks, from one time: bulk for a current rebuild's member and for a retried job, fresh otherwise") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.OwnerRebuild)("a start gives every unfinished job the claim-order values it lacks, from one time: bulk for a current rebuild's member and for a retried job, fresh otherwise") { store { s =>
     val plain=queued(s,"a")
     val retried=queued(s,"a"); s.retry(retried.jobId)
     val member=rebuilt(s,"b",queued(s,"b").sessionId)
@@ -163,7 +170,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(started(s,s.config),filled(0))
     assertEquals(lacking.map(order(s,_)._1),times)
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("reseedClaimOrder renews every unfinished job's values from one time, files them as a start does, leaves the finished ones, and converges") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.OwnerRebuild)("reseedClaimOrder renews every unfinished job's values from one time, files them as a start does, leaves the finished ones, and converges") { store { s =>
     val plain=queued(s,"a"); s.plant(plain.jobId)(_.copy(bulk=Some(true)))
     val retried=queued(s,"a"); s.retry(retried.jobId); s.plant(retried.jobId)(_.copy(bulk=Some(false)))
     val member=rebuilt(s,"b",queued(s,"b").sessionId)
@@ -392,6 +399,24 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(auth.browser(declared),kept)
     assertEquals(s.lifecycle.activeImperativeAccounts(),before+1)
   }}
+  on(StorePart.Accounts)("the wrong-key diagnostic counts stored imperative accounts even when disabled or suspended") { store { s =>
+    val on=switchedOn(s.config)
+    started(s,on)
+    val auth=s.auth(on)
+    val key=auth.accounts.get.settings.vault.keyId
+    val other="another key"
+    def counts = (s.lifecycle.imperativeAccountsSealedByAnotherKey(key),s.lifecycle.imperativeAccountsSealedByAnotherKey(other))
+    assertEquals(counts,(0,0))
+    val dispatcher=new Dispatcher(auth)
+    val disabled=username()
+    dispatcher.signUp(disabled)
+    dispatcher.signUp(username())
+    assertEquals(counts,(0,2))
+    dispatcher.setEnabled("a",signIn(auth,"a"),disabled,false)
+    assertEquals(counts,(0,2))
+    started(s,on.copy(accounts=None))
+    assertEquals(counts,(0,2))
+  }}
   on(StorePart.Accounts)("a start reconciles the configured tokens: it adds one, writes one whose secret changed again under its id with its creation time kept, and removes one that is no longer configured; an issued token is as it was throughout") { store { s =>
     val (first,firstSecret)=configured("a"); val (second,secondSecret)=configured("b",List(Scope.Ingest))
     val declared=s.config.copy(staticTokens=List(first,second))
@@ -532,6 +557,12 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(listed.map(token => (token.info.id,token.source,token.info.revoked)),List((token.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
   }}
 }
-final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter)
+final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter) {
+  test("the first start initializes both epoch counters and an empty claim order") {
+    MemoryAdapter.store(Fixtures.config()) { s =>
+      assertEquals((s.epochs.security(),s.epochs.indexing(),s.lifecycle.reseedClaimOrder().rows),(0L,0L,0))
+    }
+  }
+}
 final class ArchiveLifecyclePostgresTest extends ArchiveLifecycleContract(PostgresAdapter)
 final class ArchiveLifecycleClickHouseTest extends ArchiveLifecycleContract(chronicle.storage.clickhouse.ClickHouseAdapter)

@@ -41,11 +41,18 @@ trait MongoCheckpointHooks {
       documents ::: chunks.toList
   }
   /** The job's own checkpoints of the stage, of every run. */
-  def acceptedParts(job: UUID, stage: IndexingStage): Int = storage.reading(unit => work(unit, job).count { case own: StoredCheckpoint => own.at.stage == stage; case _: StoredReference => false })
+  def acceptedParts(job: UUID, stage: IndexingStage): Int = storage.reading { unit =>
+    if (JobDocs.get(unit, job).isEmpty) 0 else work(unit, job).count {
+      case own: StoredCheckpoint => own.at.stage == stage
+      case _: StoredReference => false
+    }
+  }
   /** The references of the job's current run: at its own coordinates the job, the window and the part of the
     * checkpoint that each names. */
-  def references(job: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = storage.reading { unit =>
-    val run = kept(unit, job).run
+  def run(job: UUID): UUID = storage.reading(unit => kept(unit, job).run)
+  def references(job: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = storage.reading(unit => references(unit, job, kept(unit, job).run))
+  def references(job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = storage.reading(references(_, job, run))
+  private def references(unit: ReadUnit, job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = {
     work(unit, job).collect { case reference: StoredReference if reference.at.run == run =>
       (reference.at.stage, reference.at.window, reference.at.part) -> (reference.named.job, reference.named.window, reference.named.part)
     }.toMap

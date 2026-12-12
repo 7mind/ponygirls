@@ -9,6 +9,77 @@ vocabulary with three orthogonal axes — **Intent**, **Encapsulation**,
 Intent splits into three sub-axes (Purpose, Status, Origin); Origin is
 provenance metadata rather than a classification tag.
 
+## Before the Axes: Is It a Test?
+
+The axes grade what a test costs to keep. First ask whether it tests
+anything.
+
+A test is a detector of mistakes. It is worth keeping when some plausible
+mistake that nobody would see in the diff makes it fail, and correct changes
+leave it green. Every test fails when its own requirement is changed on
+purpose; a test earns its place by the other times it fails.
+
+A mistake can hide in three places. A test needs at least one of them between
+what is edited and what it observes:
+
+- a **rule**: a condition, a derivation, the route of a value from where it
+  is set to where it is used, a parser, a state transition, an effect on an
+  external system. A value that a machine interprets (a regular expression, a
+  query, a template, a script, a schema) is a rule: run it, do not match its
+  text;
+- **two places that must agree** and are edited separately: client and
+  server, a document and the behaviour it describes, a granted name and the
+  registered one; or one place in the repository and one outside it that
+  cannot change in the same commit (a wire format, stored data, a published
+  interface, a standard's test vector);
+- the **environment**: a dependency or platform whose behaviour the code
+  relies on.
+
+Two kinds of test carry no evidence. Both take the expected value from the
+code under test:
+
+| Kind        | Where the expected value comes from                         | Fails                                                  |
+|-------------|-------------------------------------------------------------|--------------------------------------------------------|
+| Cannot fail | computed at run time by the code it judges; or the guarded thing can no longer happen; or nothing reads the result | never |
+| Restatement | copied from what the code states: a sentence, a default, a version, a hash, a length, a list of names, a whole rendered output | at every edit of the copied value, and at nothing else |
+
+A restatement is worse than no test: each deliberate edit is made twice, its
+failures teach that a red test is repaired by editing the test, and it is
+precedent for the next one. Text written for a model or a person is the
+commonest case. Matching its wording (by substring, regular expression,
+length or hash) tests nothing; what the text makes a model do is shown only
+by runs with the model.
+
+### Writing a test that is one
+
+1. **Name the mistake** that the test would catch and that no existing check
+   catches. No mistake to name: no test. The change is still verified, once:
+   build or render it, read the result where it is used, and report that.
+2. **Subtract** every value copied from the code under test. What remains
+   must contrast two cases that must differ (on and off, valid and invalid,
+   one scope and another), or carry the test's own value from input to
+   output, or relate two places. If nothing remains, there was no test.
+3. **Supply or refer.** A value that passes through the rule is the test's
+   own (as awkward as real ones: empty, long, with characters that need
+   escaping) or is taken from its definition by name. The expected result of
+   the rule itself comes from the requirement, worked out by hand or by
+   another route, never from the code under test: that would make a test
+   that cannot fail.
+4. **Control.** Break the rule: the test fails for the stated reason. Change
+   a wording or a default that the rule handles: the test passes.
+
+Where two places must agree, first derive one from the other; assert the
+agreement only where that is impossible.
+
+Kept on purpose, each named and none a default: a pin that the repository's
+own rule or the owner orders as a stop (a production timing default, when
+tests shorten the interval); a baseline that compares old code with new
+during a migration, removed when the migration ends.
+
+Two of the weights below price the same thing for two more dependencies a
+verdict should not have: internal structure (Whitebox) and a world you do not
+control (Evil Communication).
+
 ## Problem with Unit / Integration / E2E
 
 - A "unit test" that mocks a database is simultaneously unit-level (one class)
@@ -184,7 +255,8 @@ Treat the formula as a mnemonic for the hierarchy, not a model of reality.
 
 ## Applying the Taxonomy in Practice
 
-When you are about to write or review a test, tag it:
+When you are about to write or review a test, first name the mistake it
+catches ("Before the Axes"). Then tag it:
 
 - *Purpose?* Behavioral or Performance?
 - *Status?* Active or Progression?
@@ -208,6 +280,9 @@ tests become unnecessary. An unreachable test is a design success, not a gap.
 
 ## Summary
 
+- A test must be able to fail because a rule broke, two places stopped
+  agreeing or a dependency changed, and must stay green when a wording or a
+  default is edited. A test that repeats what the code states is not one.
 - Replace Unit/Integration/E2E with three orthogonal axes (Intent,
   Encapsulation, Isolation); Intent splits into Purpose, Status, and Origin.
 - Origin is **provenance metadata**, not a classification — keep it in

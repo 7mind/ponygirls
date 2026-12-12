@@ -14,13 +14,13 @@ final class ModelGraphTest extends munit.FunSuite {
     val config=Fixtures.config().copy(indexing=IndexingCapacity(2,3,4))
     val reply="""{"usage":{"prompt_tokens":11,"completion_tokens":7,"completion_tokens_details":{"reasoning_tokens":3}}}"""
     val client=Client.fromHttpApp[IO](cats.data.Kleisli(_ => IO.pure(Response[IO](Status.Ok).withEntity(reply))))
-    val production: Module=_root_.chronicle.plugins.ChroniclePlugin
+    val production: Module=PostgresTestGraph.module
     val module=production.overriddenBy(new ModuleDef {
       make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
       make[Client[IO]].fromValue(client)
       make[ModelUsageGraph]
     })
-    ChronicleInjector().produceGet[ModelUsageGraph](module).use { graph =>
+    PostgresTestGraph.produce[ModelUsageGraph](module).use { graph =>
       val owner=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
       val other=Identity(UserInfo("b","b",List(Scope.Read)),false,"synthetic")
       for {

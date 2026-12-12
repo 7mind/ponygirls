@@ -721,7 +721,8 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
 
   test("the rows of the store are what the design's 3.2 names: the kinds, the keys, and the bodies of the layout, the store's number, the mark of a start and the binding") {
     assertEquals(ManureKinds.All,Vector("manure.layout","manure.store","manure.root","manure.artifact","manure.manifest","manure.listed","manure.password","manure.receipt",
-      "manure.onetime","manure.content","manure.onetime-of","manure.content-of","manure.onetime-by","manure.content-by","manure.search-version"))
+      "manure.onetime","manure.content","manure.onetime-of","manure.content-of","manure.onetime-by","manure.content-by","manure.search-version",
+      "manure.editing","manure.value","manure.edit"))
     assertEquals(ManureRows.layout,Row("manure.layout","version","1",Columns.empty))
     assertEquals(ManureRows.identity(Long.MaxValue),Row("manure.store","identity","9223372036854775807",Columns.empty))
     assertEquals(ManureRows.start(1764856789123L),Row("manure.store","start","1764856789123",Columns.empty))

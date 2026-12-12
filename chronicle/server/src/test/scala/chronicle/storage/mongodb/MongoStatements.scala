@@ -41,7 +41,7 @@ final class StatementLog(fixture: MongoFixture) extends AutoCloseable {
       case StatementLog.CommandOperation => kept.getDocument("command").getFirstKey
       case other => other
     }
-    Option.when(collection.startsWith(StatementLog.Storage) || collection == StatementLog.Units)(Statement(collection, operation,
+    Option.when(StatementLog.archiveCollection(collection) || collection == StatementLog.Units)(Statement(collection, operation,
       Option(kept.get("planSummary")).map(_.asString.getValue), number(kept.get("keysExamined")), number(kept.get("docsExamined")), number(kept.get("nreturned")),
       Option(kept.getDocument("command").get(StatementLog.Bound)).map(_.asNumber.longValue)))
   }
@@ -72,4 +72,6 @@ object StatementLog {
   /** The collections whose statements a case counts: the storage's, and the one of the store's head. */
   private val Storage = "ch_"
   private val Units = "ponygirls_store"
+  private val Preferences = "ponygirls_indexing_preferences"
+  private[mongodb] def archiveCollection(collection: String): Boolean = collection.startsWith(Storage) || collection == Preferences
 }

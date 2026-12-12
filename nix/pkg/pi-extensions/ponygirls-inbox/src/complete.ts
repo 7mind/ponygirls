@@ -8,11 +8,13 @@ const TITLE_LIMIT = 80;
 const VERBS: readonly { verb: string; label: string; description: string; continues: boolean; applies: (item: InboxItem) => boolean }[] = [
   { verb: "answer", label: "answer Qn text", description: "save an answer to a question", continues: true, applies: (item) => item.kind === "question" && isOpen(item.status) },
   { verb: "done", label: "done OAn [note]", description: "report an operator action as done", continues: true, applies: (item) => item.kind === "action" && isOpen(item.status) },
-  { verb: "dismiss", label: "dismiss Qn|OAn", description: "close an item without answering or doing it", continues: false, applies: (item) => item.status !== "dismissed" },
-  { verb: "reopen", label: "reopen Qn|OAn", description: "return a resolved item to the inbox", continues: false, applies: (item) => !isOpen(item.status) },
+  { verb: "dismiss", label: "dismiss Qn|OAn", description: "close an item without answering or doing it", continues: false, applies: (item) => item.kind !== "answer" && item.status !== "dismissed" },
+  { verb: "reopen", label: "reopen Qn|OAn", description: "return a resolved item to the inbox", continues: false, applies: (item) => item.kind !== "answer" && !isOpen(item.status) },
   { verb: "comment", label: "comment Qn|OAn text", description: "add a comment without resolving the item", continues: true, applies: (item) => isOpen(item.status) },
   { verb: "block", label: "block Qn|OAn reason", description: "mark an item blocked or update its blocker", continues: true, applies: (item) => isOpen(item.status) },
   { verb: "unblock", label: "unblock Qn|OAn", description: "clear a blocker and return an item to pending", continues: false, applies: (item) => item.status === "blocked" },
+  { verb: "viewed", label: "viewed An", description: "mark an answer viewed", continues: false, applies: (item) => item.kind === "answer" && item.status !== "viewed" },
+  { verb: "unread", label: "unread An", description: "mark an answer unread again", continues: false, applies: (item) => item.kind === "answer" && item.status === "viewed" && item.answer !== null },
 ];
 
 /** Control characters are stripped by the caller-supplied `plain` before display. */

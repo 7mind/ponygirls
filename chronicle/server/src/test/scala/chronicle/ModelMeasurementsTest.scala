@@ -220,7 +220,7 @@ final class ModelMeasurementsTest extends munit.FunSuite {
     val measurements=measured(s)
     val adoption=AdoptionKey.of(s.db.transaction(EmbeddingLedger.saved).getOrElse(fail("the fixture's start adopted")))
     measurements.recording.unit { stored => stored.record(writer,minute,completed(3L)); stored.recordIndex(adoption,minute,IndexState(10,7,2,1)) }.unsafeRunSync()
-    assertEquals(s.db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_model_minutes),(SELECT count(*) FROM ch_model_adoptions),to_regclass('pony_retrieval_model_minutes') IS NULL")(r => (r.getInt(1),r.getInt(2),r.getBoolean(3))).get),(2,1,true))
+    assertEquals(s.db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_model_minutes),(SELECT count(*) FROM ch_model_adoptions),(SELECT count(*) FROM pony_retrieval_model_minutes)=0")(r => (r.getInt(1),r.getInt(2),r.getBoolean(3))).get),(2,1,true))
     def read: Map[String,Aggregate] = measurements.readings.read(5.seconds)(_.read(minute,minute+1,1)).unsafeRunSync().map(point => point.series.name -> point.held).toMap
     assertEquals(read,Map[String,Aggregate]("recorder/minute" -> Aggregate.Covered(1,60L),"embedding/documents/completed" -> Aggregate.Count(3L)))
     assertEquals(measurements.readings.read(5.seconds)(_.lastIndex(List(adoption))).unsafeRunSync(),List(AdoptionReading(adoption,minute,IndexState(10,7,2,1))))

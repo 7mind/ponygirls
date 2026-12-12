@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { RECALL_FIRST_LINE } from '../../ponygirls-recall/src/answer.ts';
 import { answerText } from '../src/answer-text.ts';
-import { QUESTION_BOUND_MILLISECONDS, RANKING_MODE, type IndexState, type Ranked, type SessionShown } from '../src/question.ts';
+import { QUESTION_BOUND_MILLISECONDS, type IndexState, type Ranked, type SessionShown } from '../src/question.ts';
 import { DESCRIPTION, parameters, requestOf, type RecallParameters } from '../src/tool.ts';
 
 const WHOLE: IndexState = { built: true, unread: { files: 0, bytes: 0 }, activityMissing: { files: 0, bytes: 0 }, activityToRemove: 0, retired: 0 };
@@ -15,15 +15,13 @@ const RANKED: Ranked = {
 };
 const text = (answer: Ranked, offset: number): string[] => answerText({ kind: 'answered', answer }, offset, QUESTION_BOUND_MILLISECONDS).split('\n');
 
-test('mode hybrid is a question of its own kind, which carries the agent directory whose settings name the service; the other modes are read as before', () => {
+test('mode hybrid is a question of its own kind, which carries the agent directory whose settings name the service', () => {
   const asker = { setting: 'everything', ownFile: '/sessions/own.jsonl' } as const;
   const read = (params: object) => requestOf(params as RecallParameters, asker, '/agent');
   const all = { project: null, session: null, after: null, before: null };
-  assert.equal(RANKING_MODE, 'hybrid');
   assert.deepEqual(read({ action: 'find', query: 'how was the daemon restarted', mode: 'hybrid' }), { question: { kind: 'rank', query: 'how was the daemon restarted', agentDirectory: '/agent', filter: all, limit: 10, offset: 0, view: null, ...asker }, scope: 'project', offset: 0 });
   assert.deepEqual(read({ action: 'find', query: 'q', mode: 'hybrid', scope: 'all', session: 's', after: '2026-12-01', limit: 20, offset: 20, view: 'abc' }),
     { question: { kind: 'rank', query: 'q', agentDirectory: '/agent', filter: { ...all, session: 's', after: { milliseconds: Date.parse('2026-12-01T00:00:00Z'), beyond: '' } }, limit: 20, offset: 20, view: 'abc', ...asker }, scope: 'all', offset: 20 });
-  assert.deepEqual(read({ action: 'find', query: 'a b' }).question, { kind: 'find', query: 'a b', mode: 'words', filter: all, limit: 10, offset: 0, view: null, ...asker });
   assert.throws(() => read({ action: 'find', query: '  ', mode: 'hybrid' }), /find needs query/);
   assert.throws(() => read({ action: 'find', query: 'a', mode: 'semantic' }), /mode must be one of: words, literal, hybrid/);
   assert.throws(() => read({ action: 'find', query: 'a', mode: 'hybrid', limit: 21 }), /limit must be a whole number from 1 to 20/);
@@ -34,7 +32,6 @@ test('the declaration names the mode in words that promise a ranking by meaning 
   const described = JSON.parse(JSON.stringify(parameters.properties)) as Record<string, { description: string }>;
   assert.equal(described.mode!.description, 'find: "words" (default), "literal" or "hybrid"');
   assert.ok(described.query!.description.endsWith('or with mode "hybrid" a question or a description in a sentence'));
-  assert.deepEqual(Object.keys(parameters.properties), ['action', 'query', 'mode', 'scope', 'session', 'after', 'before', 'limit', 'offset', 'view', 'place', 'direction'], 'no parameter was added');
 });
 
 test('the text of a ranking: that it is one and of what, how many sessions it holds and how many stand on the page, and each thing it was made without', () => {

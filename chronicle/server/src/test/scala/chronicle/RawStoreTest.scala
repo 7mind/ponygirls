@@ -458,5 +458,29 @@ object RawStoreContract {
   val window: Int = 8
 }
 
-final class RawStoreDummyTest extends RawStoreContract(MemoryAdapter)
+final class RawStoreDummyTest extends RawStoreContract(MemoryAdapter) {
+  List(false,true).foreach { windowed => test(s"${if(windowed) "a tiny UTF-8 window" else "a refused raw read"} allocates no whole-file bytes") {
+    val fileBytes=1024*1024
+    val windowBytes=3
+    val config=Fixtures.config().copy(maxRawReadBytes=1L)
+    MemoryAdapter.store(config) { s =>
+      val prefix="{\"id\":\"raw\",\"text\":\""
+      val content=prefix+"λ🐎"+("x"*fileBytes)+"\"}\n"
+      val digest=Wire.hash(content)
+      val first=Fixtures.snapshot().copy(messages=Nil,files=List(RawFile("raw.jsonl",digest,content)),digest=digest)
+      val id=s.archive.ingest("a",first).sessionId
+      val raws=s.raws(windowBytes)
+      val pin=raws.pin("a",_ => (),id,1,0)
+      val bean=java.lang.management.ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+      assert(bean.isThreadAllocatedMemoryEnabled)
+      def small(read: => Unit): Unit = {
+        val start=bean.getCurrentThreadAllocatedBytes()
+        read
+        assert(bean.getCurrentThreadAllocatedBytes()-start<fileBytes,"the read allocated at least a whole file of bytes")
+      }
+      if(windowed) small { assertEquals(raws.window("a",_ => (),pin,prefix.length+1L,prefix.length+4L).toList,"λ🐎".getBytes(java.nio.charset.StandardCharsets.UTF_8).slice(1,4).toList) }
+      else small { assertEquals(intercept[DomainError](raws.raw("a",id,None)).code,"too-large") }
+    }
+  }}
+}
 final class RawStorePostgresTest extends RawStoreContract(PostgresAdapter)

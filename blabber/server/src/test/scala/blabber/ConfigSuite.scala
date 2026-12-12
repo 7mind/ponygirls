@@ -401,6 +401,58 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(selected.copy(store = Config.load(example).store, clickhouse = None), Config.load(example))
   }
 
+  test("storage memory selects the process's own store: no section is required, and a database or clickhouse section beside it is read and not selected") {
+    val alone = Config.load(write(storage(without(exampleJson, "database"), Json.fromString("memory"))))
+    assertEquals((alone.store, alone.postgresql, alone.clickhouse), (StoreConfig.Memory, None, None))
+    val both = Config.load(write(beside(storage(exampleJson, Json.fromString("memory")), clickhouse())))
+    assertEquals((both.store, both.postgresql, both.clickhouse.isDefined), (StoreConfig.Memory, Config.load(example).postgresql, true))
+    assertEquals(alone.copy(store = Config.load(example).store, postgresql = Config.load(example).postgresql), Config.load(example))
+  }
+
+  test("storage memory accepts a declared embedding endpoint, as every store does") {
+    val file = Files.writeString(temp.file("blabber-embedding", ".credential"), "").toAbsolutePath.toString
+    assert(Config.load(write(storage(withEmbedding(file)(identity), Json.fromString("memory")))).retrieval.embedding.nonEmpty)
+  }
+
+  private val MongoUri = "mongodb://127.0.0.1:1/?replicaSet=blabber"
+  private def onMongo(members: (String, Json)*): Json = {
+    val section = Json.fromFields(Vector("uri" -> Json.fromString(MongoUri), "database" -> Json.fromString("blabber_synthetic")) ++ members)
+    without(storage(exampleJson, Json.fromString("mongodb")), "database").mapObject(_.add("mongodb", section))
+  }
+
+  test("storage mongodb selects one replica set database and accepts a bounded start wait and a password file login") {
+    val selected = Config.load(write(onMongo()))
+    val endpoint = ponygirls.mongodb.MongoEndpoint(MongoUri, "blabber_synthetic", None)
+    assertEquals(selected.store, StoreConfig.Mongodb(MongodbConfig(endpoint, 120.seconds)))
+    assertEquals(selected.postgresql, None)
+    val login = Json.obj("user" -> Json.fromString("blabber"), "source" -> Json.fromString("admin"), "passwordFile" -> Json.fromString("/test/password"))
+    val configured = Config.load(write(onMongo("login" -> login, "startWaitMs" -> Json.fromInt(1000))))
+    assertEquals(configured.store, StoreConfig.Mongodb(MongodbConfig(endpoint.copy(login =
+      Some(ponygirls.mongodb.MongoLogin("blabber", Path.of("/test/password"), "admin"))), 1.second)))
+  }
+
+  test("MongoDB configuration refuses a missing section, standalone URI, inline login, and an invalid wait") {
+    assertEquals(refused(storage(exampleJson, Json.fromString("mongodb"))), "invalid configuration: mongodb")
+    Vector("mongodb://127.0.0.1/", "mongodb://user:password@127.0.0.1/?replicaSet=blabber", "mongodb://127.0.0.1/blabber?replicaSet=blabber").foreach { uri =>
+      assertEquals(refused(onMongo("uri" -> Json.fromString(uri))), "invalid configuration: mongodb.uri")
+    }
+    assertEquals(refused(onMongo("startWaitMs" -> Json.fromInt(999))), "invalid configuration: mongodb.startWaitMs")
+  }
+
+  test("MongoDB accepts a runtime-valid replica set URI with maxPoolSize") {
+    val uri = MongoUri + "&maxPoolSize=10"
+    val admitted = Config.load(write(onMongo("uri" -> Json.fromString(uri))))
+    assertEquals(admitted.mongodb.map(_.endpoint.uri), Some(uri))
+    assert(!admitted.toString.contains(uri))
+  }
+
+  test("a runtime-refused MongoDB URI names mongodb.uri without exposing an option value") {
+    val uri = MongoUri + "&maxPoolSize=synthetic-option-marker"
+    val failure = intercept[ConfigFault](Config.load(write(onMongo("uri" -> Json.fromString(uri)))))
+    assertEquals(failure.message, "invalid configuration: mongodb.uri")
+    assertEquals(Option(failure.getCause), None)
+  }
+
   test("the clickhouse section admits what the engine's endpoint admits, and a start wait of a second to an hour") {
     def admitted(members: (String, Json)*): ClickHouseConfig = clickhouseOf(Config.load(write(onClickHouse(without(exampleJson, "database"), clickhouse(members*)))))
     Vector("http://clickhouse.test", "http://127.0.0.1:8123/", "https://[::1]:8443", "http://127.0.0.1:65535").foreach { url =>

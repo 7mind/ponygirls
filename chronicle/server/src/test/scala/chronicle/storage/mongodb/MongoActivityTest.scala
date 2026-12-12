@@ -5,7 +5,9 @@ import chronicle.api.*
 import java.time.{Clock, Instant, ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import ponygirls.mongodb.{ServerSuite, WriteUnit}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
+import java.util.concurrent.locks.LockSupport
+import ponygirls.mongodb.{MongoLimits, ReadUnit, ServerSuite, WriteUnit}
 import scala.concurrent.duration.*
 
 /** Sources with their revisions and jobs as an ingest and the units of a job leave them, planted through the writers
@@ -64,6 +66,7 @@ final class MongoActivityTest extends munit.FunSuite {
   private def claimed(limit: Int): ActivityClaimOrderJobsQuery = ActivityClaimOrderJobsQuery(jobs(limit, None), None)
   private val collectors = ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 100)
   private def code(body: => Any): String = intercept[DomainError](body).code
+  private def hintDeadline(): MongoHintDeadline = new MongoHintDeadline(ContentLimits.production.admittedStatement, () => System.nanoTime())
   private def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
   private def report(collector: String): CollectorProgressUpdate =
     CollectorProgressUpdate(collector, 1, UUID.randomUUID(), CollectorPhase.Uploading, at.toString, CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None)
@@ -71,10 +74,12 @@ final class MongoActivityTest extends munit.FunSuite {
     * user, of its target and of its target's profile, each by its id; of the owner's collectors, sources and jobs; of
     * the revisions' descriptions; and of the queue, which are every target, every user, every unfinished job and the
     * sources of the other owners' unfinished jobs. */
-  private val Viewer = List("ch_users query", "ch_targets query", "ch_profiles query")
-  private val Owned = List("ch_collectors query", "ch_sources query", "ch_jobs query")
+  private val Preference = "ponygirls_indexing_preferences query"
+  private val Viewer = List("ch_users query", "ch_targets query", "ch_profiles query", Preference)
+  private val Owned = List("ch_collectors query", "ch_sources query", "ch_purged_sources query", "ch_jobs query")
   private val Described = "ch_revisions query"
-  private val Queue = List("ch_targets query", "ch_users query", "ch_jobs query", "ch_sources query")
+  private val Epoch = List.fill(2)("ch_epochs query")
+  private val Queue = List("ch_targets query", "ch_users query") ++ List.fill(config.users.size)(Preference) ++ List("ch_purged_sources query", "ch_jobs query", "ch_sources query")
 
   test("a read names at most a thousand revisions a statement and reads the others by further statements of its unit: an owner of 1,100 jobs of 110 sources, a job a revision, is read by one statement of its sources, one of its jobs and two of its revisions, each by an index, and the list with its total holds every job") { MongoFixture { fixture =>
     val storage = started(fixture)
@@ -85,7 +90,7 @@ final class MongoActivityTest extends munit.FunSuite {
     try {
       var first = Option.empty[ActivityJobsResult]
       val statements = log.during { first = Some(index.jobs("a", jobs(100, None))) }
-      assertEquals(statements.filterNot(_.further).map(_.named).toList, Viewer ++ Owned ++ List(Described, Described))
+      assertEquals(statements.filterNot(_.further).map(_.named).toList, Viewer ++ Owned ++ List(Described, Described) ++ Epoch)
       assert(!statements.exists(_.scanned), statements.toString)
       def answered(collection: String): Long = statements.filter(_.collection == collection).map(_.answered).sum
       assertEquals((answered("ch_sources"), answered("ch_jobs"), answered("ch_revisions")), (110L, 1100L, 1100L))
@@ -119,17 +124,189 @@ final class MongoActivityTest extends munit.FunSuite {
         assertEquals(statements.filter(_.scanned).map(_.named).toList, scans, what)
       }
       val ordinary = Viewer ++ Owned ++ List(Described)
-      cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary, Nil)(assertEquals(index.jobs("a", jobs(50, None)).total, 5L))
-      cost("ActivityIndex.summary, an owner's collectors", ordinary, Nil)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
-      cost("ActivityIndex.claimOrderSummary", ordinary ++ Queue, whole)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
-      cost("ActivityIndex.claimOrderJobs", ordinary ++ Queue, whole)(assertEquals(index.claimOrderJobs("a", claimed(50)).jobs.size, 5))
+      cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary ++ Epoch, Nil)(assertEquals(index.jobs("a", jobs(50, None)).total, 5L))
+      cost("ActivityIndex.summary, an owner's collectors", ordinary ++ Epoch, Nil)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
+      cost("ActivityIndex.claimOrderSummary", ordinary ++ Queue ++ Epoch, whole)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
+      cost("ActivityIndex.claimOrderJobs", ordinary ++ Queue ++ Epoch, whole)(assertEquals(index.claimOrderJobs("a", claimed(50)).jobs.size, 5))
+      val badCursor = jobs(50, Some("not an encoded cursor"))
+      val refused = log.during {
+        assertEquals(intercept[DomainError](index.jobs("a", badCursor)).code, "invalid")
+        assertEquals(intercept[DomainError](index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(badCursor, None))).code, "invalid")
+      }
+      assert(!refused.exists(_.collection == "ch_epochs"), "a page that failed materialization did not reach its epoch check")
       // What the hints of an expression read: no profile is asked, and every statement of the read travels under its
       // bound, the reads of the viewer by its id among them.
-      val hinted = log.during(assertEquals(index.read("a", at, 5.seconds).jobs.size, 5))
-      assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ Owned ++ List(Described))
+      var elapsed = 0L
+      val hintClock = () => { elapsed += 1.milli.toNanos; elapsed }
+      val deadline = new MongoHintDeadline(ContentLimits.production.admittedStatement, hintClock)
+      val hinted = log.during(assertEquals(index.read("a", at, deadline).jobs.size, 5))
+      assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ List(Preference) ++ Owned ++ List(Described))
       val store = ServerSuite.Limits.statement.toMillis
-      assertEquals(hinted.map(_.bound).toList, List.fill(6)(Some(5000L)))
-      assertEquals(log.during { index.jobs("a", jobs(50, None)); () }.map(_.bound).toList, List.fill(7)(Some(store)), "Activity's own reads have the store's bound of a statement")
+      val bounds = hinted.map(_.bound.getOrElse(fail("missing hint statement limit")))
+      assert(bounds.forall(_ <= ContentLimits.production.admittedStatement.toMillis))
+      assert(bounds.sliding(2).forall { pair => pair.head >= pair.last }, bounds.toString)
+      assert(bounds.head > bounds.last, bounds.toString)
+      assertEquals(log.during { index.jobs("a", jobs(50, None)); () }.map(_.bound).toList, List.fill(11)(Some(store)), "Activity's own reads have the store's bound of a statement")
+    } finally log.close()
+  }}
+
+  test("production Activity snapshots and the cooperative hint deadline use the deployment's normal timings") {
+    assertEquals(MongoLimits.production.unit, 45.seconds)
+    assertEquals(MongoLimits.production.statement, 20.seconds)
+    assertEquals(ContentLimits.production.admittedStatement, 5.seconds)
+  }
+
+  private abstract class ObservedReads(storage: MongoStorage, private[mongodb] val limits: Limits) extends StorageUnits {
+    override protected def deployment: Config = config
+    override protected def executable: IndexProfileCatalog = IndexProfileCatalog.current(config)
+    export storage.{ownerIndexing, prepareAccounts, writing, unit, within, direct, refusing}
+  }
+
+  test("a list, a collector summary and a hint exceeding a short read unit all fail whole as DeadlineExceeded") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val planted = ActivityPlanting.plant(storage, "a", config.profile, 110, 10, 20, at.minusSeconds(60))
+    val hint = ExpressionHintQuery(ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), "collector:", "collector:".length, 20)
+    val view = ActivityClaimOrderView.of(config)
+    val clock = Clock.fixed(at, ZoneOffset.UTC)
+    val catalog = IndexProfileCatalog.current(config)
+    val unitLimit = 2.seconds
+    val short = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = unitLimit)), config, Limits.production, UnitSeam.none)
+    val barrierLimit = 10.seconds
+    def index(units: StorageUnits): MongoActivity = new MongoActivity(units, catalog, view, clock)
+    val log = new StatementLog(fixture)
+    try {
+      def acrossExpiry[A](name: String, firstEpochReads: Int)(read: StorageUnits => A)(verify: A => Unit): Unit = {
+        verify(read(short))
+        val materialized = new CompletableFuture[Deadline]()
+        val release = new CountDownLatch(1)
+        val held = new ObservedReads(short, short.limits) {
+          private[mongodb] def reading[B](work: ReadUnit => B): B = short.reading { admitted =>
+            // This clock starts inside the admitted unit, so its deadline cannot precede the runtime's.
+            val until = unitLimit.fromNow
+            val answer = work(admitted)
+            if (!materialized.isDone) {
+              // Mark the boundary with an indexed miss in this snapshot. Inspect the trace after release,
+              // without an observer query against the profiler while the snapshot is held.
+              Sources.get(admitted, new UUID(0L, 0L), None)
+              materialized.complete(until)
+              release.await()
+            }
+            answer
+          }
+        }
+        val statements = log.during {
+          val result = new FutureTask[A](() => read(held))
+          val worker = new Thread(result, "mongo-activity-expiry")
+          worker.setDaemon(true)
+          worker.start()
+          try {
+            val until = materialized.get(barrierLimit.toNanos, TimeUnit.NANOSECONDS)
+            assert(!result.isDone, s"$name must not return the materialized answer before the unit accepts it")
+            while (until.hasTimeLeft()) LockSupport.parkNanos(until.timeLeft.toNanos)
+            release.countDown()
+            val failure = intercept[ExecutionException](result.get(barrierLimit.toNanos, TimeUnit.NANOSECONDS)).getCause
+            val trace = new java.io.StringWriter()
+            failure.printStackTrace(new java.io.PrintWriter(trace))
+            assertEquals(StorageFailure.classOf(failure), Some(StorageFailureClass.DeadlineExceeded), s"$name\n$trace")
+          } finally {
+            release.countDown()
+            worker.join(barrierLimit.toMillis)
+          }
+        }
+        def returned(collection: String): Long = statements.iterator.filter(_.collection == collection).map(_.answered).sum
+        assertEquals(returned("ch_sources"), 110L, name)
+        assertEquals(returned("ch_jobs"), planted.size.toLong, name)
+        assertEquals(returned("ch_revisions"), planted.size.toLong, name)
+        assertEquals(statements.count(_.collection == "ch_epochs"), firstEpochReads, name)
+        val boundary = statements.filter(statement => statement.collection == "ch_sources" && statement.answered == 0L)
+        assertEquals(boundary, statements.takeRight(1), s"$name must send nothing after the snapshot's boundary marker")
+      }
+      acrossExpiry("list", 1)(units => index(units).jobs("a", jobs(50, None))) { page =>
+        assertEquals((page.jobs.size, page.total), (50, planted.size.toLong))
+      }
+      acrossExpiry("summary", 1)(units => index(units).summary(user, collectors)) { summary =>
+        assertEquals((summary.archiveHeads, summary.current.total, summary.historical.total), (110L, 110L, 990L))
+      }
+      acrossExpiry("hint", 0)(units => new CorpusExpressionHintIndex(new MongoExpressionHints(units, index(units), clock)).hints("a", hint)) { answer =>
+        assertEquals(answer.hints.map(_.label), (0 until 7).map(n => s"collector-$n/host").toList)
+      }
+    } finally log.close()
+  }}
+
+  test("an Activity hint expires during local evaluation after the corpus has been read") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    ActivityPlanting.plant(storage, "a", config.profile, 2, 1, 2, at.minusSeconds(60))
+    val clock = Clock.fixed(at, ZoneOffset.UTC)
+    val budget = storage.limits.content.admittedStatement.toNanos
+    val log = new StatementLog(fixture)
+    try {
+      for (expire <- List(false, true)) {
+        var corpusRead = false
+        val observed = new ObservedReads(storage, storage.limits) {
+          private[mongodb] def reading[A](work: ReadUnit => A): A = {
+            val result = storage.reading(work)
+            corpusRead = true
+            result
+          }
+        }
+        // Leave time for the return from the snapshot and the first job's evaluation. The next job sees expiry.
+        val localTimes = Iterator(budget - 1L, budget - 1L) ++ Iterator.continually(budget)
+        val nanos = () => if (!corpusRead) 0L else if (expire) localTimes.next() else budget - 1L
+        val hints = new MongoExpressionHints(observed, new MongoActivity(observed, IndexProfileCatalog.current(config), ActivityClaimOrderView.of(config), clock), clock, nanos)
+        val target = ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None)
+        def read(): HintValues = hints.read("a", target, Some(HintField.Collector), "collector-", 20)
+        val statements = log.during {
+          if (expire) assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.DeadlineExceeded)
+          else assertEquals(read().values, List("collector-0/host", "collector-1/host"))
+        }
+        assertEquals(statements.last.collection, "ch_revisions")
+        assertEquals(statements.last.answered, 2L)
+      }
+    } finally log.close()
+  }}
+
+  test("the generated-tag hint shares one deadline with its final epoch fence, and cannot start that fence or return an answer after expiry") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val snapshot = Fixtures.snapshot()
+    val source = UUID.randomUUID()
+    storage.writing { unit =>
+      MongoSearchCorpus.source(unit, "a", source, snapshot)
+      MongoSearchCorpus.switched(unit, "a", source, UUID.randomUUID(), 1, config.profile, snapshot, None, 0, List("generated"))
+      ()
+    }
+    val clock = Clock.fixed(at, ZoneOffset.UTC)
+    val short = Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 500.millis))
+    val budget = short.content.admittedStatement.toNanos
+    val log = new StatementLog(fixture)
+    try {
+      // Advance the hint's monotonic clock at the second snapshot boundary; MongoDB still executes the real reads.
+      def atFence(elapsed: Long, before: Boolean, expectExpiry: Boolean): Vector[Statement] = {
+        var ticks = 0L
+        val timed = new ObservedReads(storage, short) {
+          private var reads = 0
+          private[mongodb] def reading[A](work: ReadUnit => A): A = {
+            reads += 1
+            storage.reading { unit =>
+              if (reads == 2 && before) ticks = elapsed
+              val result = work(unit)
+              if (reads == 2 && !before) ticks = elapsed
+              result
+            }
+          }
+        }
+        val hints = new MongoExpressionHints(timed, activity(storage), clock, () => ticks)
+        def read(): HintValues = hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "gen", 20)
+        log.during {
+          if (expectExpiry) {
+            assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.DeadlineExceeded)
+            assert(ticks >= budget)
+          } else assertEquals(read().values, List("generated"))
+        }
+      }
+      def fences(statements: Vector[Statement]): Int = statements.count(_.collection == "ch_epochs")
+      assertEquals(fences(atFence(budget - 1L, before = false, expectExpiry = false)), 2)
+      assertEquals(fences(atFence(budget, before = true, expectExpiry = true)), 1)
+      assertEquals(fences(atFence(budget, before = false, expectExpiry = true)), 2)
     } finally log.close()
   }}
 
@@ -201,7 +378,7 @@ final class MongoActivityTest extends munit.FunSuite {
     assertEquals((queue.fresh.queued, queue.fresh.claimable, queue.awaitingLarge), (2L, 0L, 0L))
     assertEquals(code(index.jobs("a", jobs(50, None))), "unavailable", "the job list of a deployment that does not execute the owner's target")
     assertEquals(code(index.summary(user, collectors)), "unavailable")
-    assertEquals(index.read("a", at, 5.seconds).jobs.map(_.job.id).toSet, planted, "what the hints read asks no profile")
+    assertEquals(index.read("a", at, hintDeadline()).jobs.map(_.job.id).toSet, planted, "what the hints read asks no profile")
     // The deployment whose start registered the profile reads all four.
     val own = activity(storage)
     assertEquals((own.jobs("a", jobs(50, None)).total, own.summary(user, collectors).current.total, own.claimOrderSummary(user).queue.fresh.claimable), (2L, 2L, 2L))
@@ -217,7 +394,7 @@ final class MongoActivityTest extends munit.FunSuite {
     List("c", "nobody").foreach { owner =>
       val unknown = UserInfo(owner, owner, List(Scope.Read))
       List[() => Any](() => own.claimOrderSummary(unknown), () => own.claimOrderJobs(owner, claimed(50)), () => own.jobs(owner, jobs(50, None)), () => own.summary(unknown, collectors),
-        () => own.read(owner, at, 5.seconds)).foreach(read => assertEquals(code(read()), "unauthorized", owner))
+        () => own.read(owner, at, hintDeadline())).foreach(read => assertEquals(code(read()), "unauthorized", owner))
     }
   }}
 
@@ -259,32 +436,163 @@ final class MongoActivityTest extends munit.FunSuite {
   }}
 }
 
-/** An Activity page over an owner of many jobs, measured: run by hand on a server of its own,
-  * `chronicleServer/Test/runMain chronicle.storage.mongodb.MongoActivityMeasurement 1000 10000 100000` under
-  * `nix/tests/with-owned-mongodb.py`. For each number of jobs (ten revisions a source, a job a revision): a database
-  * of its own, the documents planted ([[ActivityPlanting]]), then each read once, with its statements, the documents
-  * the server answered, the time and the host's load. No case of a lane: it holds nothing and takes minutes. */
+/** Owned-server measurement, not a lane case. Run under `nix/tests/with-owned-mongodb.py`:
+  * `chronicleServer/Test/runMain chronicle.storage.mongodb.MongoActivityMeasurement 24000`.
+  * The argument is the number of sources of the dominant owner, not the number of jobs. */
 object MongoActivityMeasurement {
-  def main(arguments: Array[String]): Unit = arguments.toList.map(_.toInt).foreach(size => MongoFixture { fixture =>
+  private val Owner = "a"
+  private val Minority = "b"
+  private val MinoritySources = 32
+  private val CollectorCount = 24
+  private val SourcesAUnit = 100
+  private val JobPageSize = 100
+  private val CollectorPageSize = 8
+  private val TagFanOut = 8
+  private val at = Instant.parse("2026-12-12T00:00:00Z")
+  private val clock = Clock.fixed(at, ZoneOffset.UTC)
+  private def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+  private def collector(number: Int): String = f"collector-$number%02d"
+  private def revisions(number: Int): Int = if (number % 4 == 0) 2 else 1
+  private def published(number: Int): Boolean = number % 2 == 0
+  private def running(number: Int): Boolean = number % 10 == 1
+  private def candidate(number: Int): Boolean = !published(number) && !running(number)
+  private def sourceId(number: Int): UUID = new UUID(0L, number.toLong)
+  private def jobId(number: Int, revision: Int): UUID = new UUID(1L, number * 2L + revision)
+  private def report(number: Int): CollectorProgressUpdate =
+    CollectorProgressUpdate(collector(number), 1, UUID.randomUUID(), CollectorPhase.Uploading, at.toString,
+      CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None)
+
+  private def plant(storage: MongoStorage, config: Config, dominant: Int): Unit = {
+    val base = Fixtures.snapshot()
+    (0 until dominant + MinoritySources).grouped(SourcesAUnit).foreach(group => storage.writing { unit =>
+      group.foreach { number =>
+        val owner = if (number < dominant) Owner else Minority
+        val source = sourceId(number)
+        val head = revisions(number)
+        def described(revision: Int): IngestRequest = base.copy(
+          source = SourceIdentity(s"${collector(number % CollectorCount)}/host", "native", SourceFormat.Pi, source.toString, None),
+          metadata = base.metadata.copy(title = f"session $number%06d revision $revision", project = Some(if (number == dominant - 1) "unique-late-project" else s"project-${number % 97}"),
+            tags = List(s"metadata-${number % 83}", "head-tag"), workdir = Some("/synthetic/" + "x" * (number % 509))))
+        MongoPlanting.source(unit, source, owner, head, described(head), tombstone = false, None)
+        (1 to head).foreach { revision =>
+          MongoPlanting.revision(unit, source, revision, described(revision), Some(at.minusSeconds(number.toLong)))
+          val job = ActivityPlanting.queued(jobId(number, revision), source, owner, revision, config.profile, at.minusSeconds(60))
+          val stored = if (revision < head) job.superseded.copy(waitingSince = None, bulk = None)
+          else if (published(number)) job.copy(state = JobState.Complete)
+          else if (running(number)) job.copy(state = JobState.Running, until = Some(at.plusSeconds(60)), attempts = 1)
+          else job.copy(bulk = Some(number % 3 == 0), total = Option.when(number % 13 == 0)(150))
+          JobDocs.put(unit, stored)
+        }
+        if (published(number)) {
+          val tags = (0 until TagFanOut).map(tag => s"generated-${number % 1009}-$tag") ++
+            Option.when(number == (dominant - 1) / 2 * 2)("unique-late-tag")
+          MongoSearchCorpus.switched(unit, owner, source, UUID.randomUUID(), head, config.profile, described(head), None, 0, tags)
+        }
+      }
+    })
+    storage.writing(unit => (0 until CollectorCount).foreach(n => MongoPlanting.report(unit, Owner, report(n), at)))
+  }
+
+  private def positions(total: Int, pageSize: Int): List[(String, Int)] =
+    List("first" -> 0, "middle" -> ((total / 2 / pageSize) * pageSize), "last" -> (((total - 1) / pageSize) * pageSize))
+
+  def main(arguments: Array[String]): Unit = arguments.toList.map(_.toInt).foreach(dominant => MongoFixture { fixture =>
+    require(dominant > JobPageSize * 2)
     val config = Fixtures.config()
     val storage = fixture.storage(config)
     storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
-    def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
-    val planting = System.nanoTime()
-    ActivityPlanting.plant(storage, "a", config.profile, size / 10, 10, 100, Instant.now().minusSeconds(60))
-    println(s"chronicle-mongodb activity: $size jobs of ${size / 10} sources planted in ${(System.nanoTime() - planting) / 1000000} ms; load $load")
-    val index = storage.activity(ActivityClaimOrderView.of(config), Clock.systemUTC())
-    val user = UserInfo("a", "a", List(Scope.Read))
+    val plantedAt = System.nanoTime()
+    val plantingLoad = load
+    plant(storage, config, dominant)
+    val ids = (0 until dominant).flatMap(n => (1 to revisions(n)).map(jobId(n, _))).toVector
+    val candidateIds = (0 until dominant).filter(candidate)
+    println(s"activity fixture: $dominant+$MinoritySources sources, ${ids.size} dominant jobs, ${candidateIds.size} dominant candidates, $CollectorCount reports, put in ${(System.nanoTime() - plantedAt) / 1000000} ms; load $plantingLoad->$load")
+    val sourceOrder = ActivityClaimOrderView(ClaimOrderMode.SourceId, 1)
+    val waitingOrder = ActivityClaimOrderView(ClaimOrderMode.Waiting(1, 1), 3)
+    val index = storage.activity(sourceOrder, clock)
+    val user = UserInfo(Owner, Owner, List(Scope.Read))
     val log = new StatementLog(fixture)
+    val profiler = com.mongodb.client.MongoClients.create(fixture.db.server.uri)
+    val profile = profiler.getDatabase(fixture.db.name).getCollection("system.profile", classOf[org.bson.BsonDocument])
     try {
-      def measured(what: String)(read: => Any): Unit = {
-        val statements = log.during { read; () }
-        val started = System.nanoTime(); read; val millis = (System.nanoTime() - started) / 1000000
-        println(s"chronicle-mongodb activity: $size jobs: $what: ${statements.count(!_.further)} statements, ${statements.map(_.answered).sum} documents answered, $millis ms; load $load")
+      def measured[A](what: String)(read: => A)(verify: A => Unit): Unit = {
+        import scala.jdk.CollectionConverters.*
+        var result = Option.empty[A]
+        var refused = Option.empty[String]
+        var took = 0.0
+        var before = ""
+        var after = ""
+        val statements = log.during {
+          before = load
+          val began = System.nanoTime()
+          try result = Some(read)
+          catch {
+            case error: DomainError => refused = Some(error.code)
+            case error: StorageFailure => refused = Some(error.failureClass.toString)
+          } finally {
+            took = (System.nanoTime() - began) / 1e6
+            after = load
+          }
+        }
+        val responseBytes = profile.find().asScala.iterator.filter { row =>
+          val collection = row.getString("ns").getValue.stripPrefix(fixture.db.name + ".")
+          StatementLog.archiveCollection(collection)
+        }.flatMap(row => Option(row.get("responseLength"))).map(_.asNumber.longValue).sum
+        println(f"activity cost: $what: ${refused.getOrElse("ok")}; ${statements.count(!_.further)} statements + ${statements.count(_.further)} getMore, ${statements.map(_.documents).sum} docs, ${statements.map(_.keys).sum} keys, ${statements.map(_.answered).sum} rows, $responseBytes response bytes, $took%.1f ms; load $before->$after")
+        println(statements.groupBy(_.collection).toList.sortBy(_._1).map { (name, ops) => s"$name ${ops.size}/${ops.map(_.documents).sum}/${ops.map(_.keys).sum}" }.mkString("  ", "; ", ""))
+        result.foreach(verify)
       }
-      measured("a page of the job list")(index.jobs("a", ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 50)))
-      measured("the summary")(index.summary(user, ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 100)))
-      measured("claimOrderSummary")(index.claimOrderSummary(user))
-    } finally log.close()
+      val collectors = ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, CollectorPageSize)
+      positions(CollectorCount, CollectorPageSize).foreach { (position, offset) =>
+        val cursor = Option.when(offset > 0) {
+          val id = collector(offset - 1)
+          ActivityCursor.encodeCollector(collectors, Owner, ActivityOrder("", ActivityPositionKind.Text, false), ActivityPosition(Some(id), id))
+        }
+        measured(s"collector summary $position")(index.summary(user, collectors.copy(cursor = cursor))) { page =>
+          require(page.archiveHeads == dominant && page.current.total == dominant && page.historical.total == ids.size - dominant && page.totalCollectors == CollectorCount, s"incorrect collector totals: $position")
+          require(page.collectors.map(_.collectorId) == (offset until math.min(offset + CollectorPageSize, CollectorCount)).map(collector).toList &&
+            page.nextCursor.nonEmpty == (offset + CollectorPageSize < CollectorCount), s"incorrect collector page: $position")
+        }
+      }
+      val jobs = ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, JobPageSize)
+      def pageAt(offset: Int, claim: Option[Option[ActivityClaimOrderSort]]): ActivityJobsQuery = jobs.copy(cursor = Option.when(offset > 0) {
+        val id = ids(offset - 1).toString
+        ActivityCursor.encodeJob(jobs, Owner, ActivityOrder("", ActivityPositionKind.Uuid, false), claim, ActivityPosition(Some(id), id), 1)
+      })
+      def verifyPage(page: ActivityJobsResult, offset: Int): Unit = {
+        require(page.total == ids.size, s"incorrect job total at $offset: ${page.total} != ${ids.size}")
+        require(page.jobs.map(_.job.id) == ids.slice(offset, offset + JobPageSize).toList &&
+          page.nextCursor.nonEmpty == (offset + JobPageSize < ids.size), s"incorrect job page at $offset")
+      }
+      positions(ids.size, JobPageSize).foreach { (position, offset) =>
+        measured(s"jobs $position")(index.jobs(Owner, pageAt(offset, None)))(verifyPage(_, offset))
+      }
+      for ((mode, view) <- List("source-id" -> sourceOrder, "waiting" -> waitingOrder)) {
+        val claims = storage.activity(view, clock)
+        measured(s"claim summary $mode")(claims.claimOrderSummary(user)) { summary =>
+          require(summary.queue.fresh.claimable + summary.queue.bulk.claimable == candidateIds.size, s"incorrect claim summary: $mode")
+        }
+        positions(ids.size, JobPageSize).foreach { (position, offset) =>
+          measured(s"claim jobs $mode $position")(claims.claimOrderJobs(Owner, ActivityClaimOrderJobsQuery(pageAt(offset, Some(None)), None))) { page =>
+            verifyPage(page.page, offset)
+            require(page.jobs.map(_.jobId) == page.page.jobs.map(_.job.id), s"incorrect claim entries: $mode/$position")
+          }
+        }
+      }
+      val hints = storage.hints(sourceOrder, clock)
+      val archive = ExpressionHintTarget.Archive()
+      val targets = ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None)
+      val reports = ExpressionHintTarget.ActivityCollectors()
+      for ((name, target, expression, expected) <- List(
+        ("no field", archive, "", "project"), ("fixed", archive, "status:", "complete"),
+        ("archive project", archive, "project:unique-late", "unique-late-project"),
+        ("archive tag", archive, "tag:unique-late", "unique-late-tag"),
+        ("activity collectors", reports, "collector:collector-23", "collector-23"),
+        ("activity jobs", targets, "project:unique-late", "unique-late-project"))) {
+        measured(s"hint $name")(hints.hints(Owner, ExpressionHintQuery(target, expression, expression.length, 20))) { answer =>
+          require(answer.hints.exists(_.label == expected), s"missing $name hint $expected: $answer")
+        }
+      }
+    } finally { log.close(); profiler.close() }
   })
 }

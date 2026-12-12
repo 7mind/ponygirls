@@ -1,21 +1,21 @@
 /** Texts the model reads about an item; the pane has its own. */
 import { TOOL_NAME } from "./delivery.ts";
-import { awaitsMarker, blockerOf, currentActivity, type InboxItem } from "./store.ts";
+import { awaitsMarker, blockerOf, currentActivity, type DecisionItem, type InboxItem } from "./store.ts";
 
 export const ACTIVITY_PAGE_SIZE = 5;
 
 const origin = (item: InboxItem, sessionId: string): string => (item.sessionId === sessionId ? "current session" : "other session");
 
-/** What an item is listed by: a question's question, an operator action's request. */
+/** What an item is listed by: a question's question, an operator action's request, the question an answer answers. */
 export function title(item: InboxItem): string {
-  return item.kind === "question" ? item.question : item.request;
+  return item.kind === "action" ? item.request : item.question;
 }
 
 export function summary(item: InboxItem, sessionId: string): string {
   return `${item.id} [${item.status}] ${title(item)}\nOrigin: ${origin(item, sessionId)}`;
 }
 
-function recentActivity(item: InboxItem): string[] {
+function recentActivity(item: DecisionItem): string[] {
   const present = item.activity.slice(-ACTIVITY_PAGE_SIZE);
   const latestBlock = present.findLast((entry) => entry.kind === "block");
   const blocker = blockerOf(item);
@@ -27,7 +27,7 @@ function recentActivity(item: InboxItem): string[] {
 }
 
 /** The message the requesting session receives when its item changes. */
-export function notice(item: InboxItem, sessionId: string): string {
+export function notice(item: DecisionItem, sessionId: string): string {
   const head = `${item.kind === "question" ? "Decision update" : "Operator action update"}\nProject: ${item.project}\nID: ${item.id}\nRevision: ${item.revision}\nStatus: ${item.status}\nOrigin: ${origin(item, sessionId)}`;
   const subject = item.kind === "question" ? `Question:\n${item.question}` : `Requested action:\n${item.request}`;
   const update = currentActivity(item);
@@ -62,7 +62,7 @@ export function notice(item: InboxItem, sessionId: string): string {
 }
 
 /** Replaces a notice whose revision is no longer the item's current one. */
-export function superseded(item: InboxItem, historicalRevision: unknown): string {
+export function superseded(item: DecisionItem, historicalRevision: unknown): string {
   const [name, response] = item.kind === "question" ? ["Decision", "answer"] : ["Operator action", "report"];
   const consequence = item.status === "blocked" ? "This item is open and blocked; the historical update is not approval."
     : item.status === "pending" ? currentActivity(item) === undefined ? `Any previous ${response} has been withdrawn; it is pending again.`
@@ -73,7 +73,13 @@ export function superseded(item: InboxItem, historicalRevision: unknown): string
 
 export const UNVERIFIED = `Inbox verification is unavailable. Historical answers and reports in this notification are not current evidence. Do not act on them until ${TOOL_NAME} get succeeds.`;
 
-export function created(item: InboxItem): string {
+/** `chatShowsCall`: the user's interface shows a respond call with its answer (the terminal interface does). */
+export function created(item: InboxItem, chatShowsCall: boolean): string {
+  if (item.kind === "answer") {
+    return chatShowsCall
+      ? `${item.id} saved (${item.status}). The user reads the answer in the inbox, and the chat shows this call with it: do not repeat the answer in your reply; name ${item.id} instead.`
+      : `${item.id} saved (${item.status}). This interface does not show the call to the user: give the answer in your reply as well.`;
+  }
   return item.kind === "question"
     ? `${item.id} created (${item.status}). The user can answer via /inbox or chat; record explicit chat responses with answer/dismiss. Continue independent work; this is not an answer or approval.`
     : !awaitsMarker(item)
