@@ -84,4 +84,33 @@ final class PostgresManifestArchiveOrdinalTest extends munit.FunSuite {
       reject()
     }
   }
+
+  test("the ordinary receipt must describe the published revision, not the current head") {
+    PostgresAdapter.database(Fixtures.config()) { store =>
+      val base=PublicationFixtures.request(List(PublicationFixtures.message("m",0,"copper")))
+      val id=store.archive.ingest(owner,base).sessionId
+      val claim=store.archive.claim(Set(store.config.profile),ClaimScope.Owner(owner),300).get
+      val chunk=Chunk(UUID.randomUUID(),id,"copper","summary",Nil,List(Span("m",0,6)),0d)
+      assert(store.archive.publish(claim,List(IndexedChunk(chunk,east))))
+      val view=store.archive.session(owner,id).view
+      val address=store.db.searchUnits.read { (_,pieces,_) =>
+        val pin=pieces.manifestHead(id.toString).get.pin
+        Address(ValueCorpus.Publications,id,pin.version,Some(pin.id),pieces.incarnation(id.toString),0,chunk.id.toString)
+      }
+      store.archive.ingest(owner,base.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=base.metadata.copy(title="new head")))
+      assertEquals(store.archive.session(owner,id).revision,2)
+      val bound=read(store,Surface.Cards) { snap =>
+        val bound=snap.hydration.bind(address)
+        assertEquals(bound.view,view)
+        assertEquals(snap.hydration.piece(bound),PieceRead.Available(chunk))
+        bound
+      }
+      assertEquals(store.db.transaction(c=>Sql.exec(c,"""UPDATE ch_pieces_preparation p SET revision_binding=r.binding_id
+        FROM ch_sources s JOIN ch_revisions r ON r.session_id=s.id AND r.revision=s.revision
+        WHERE p.session_id=s.id AND p.candidate=s.published AND p.installed_pin=? AND s.id=?""",address.publication.get,id)),1)
+      read(store,Surface.Cards) { snap =>
+        refused(snap.hydration.bind(address)); refused(snap.hydration.piece(bound))
+      }
+    }
+  }
 }
