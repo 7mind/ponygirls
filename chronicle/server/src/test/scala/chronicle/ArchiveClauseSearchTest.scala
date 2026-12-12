@@ -341,16 +341,17 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       assert(semantic.indexWhere(_.sql.startsWith(locks))<semantic.indexWhere(_.sql.contains(admitted)))
     }
   }}
-  test("OR.R16: the lock statement of each mode asks for the lock of a read and for no other: executed in a transaction of the case's own, it leaves its backend holding ACCESS SHARE on ch_revision_info, on ch_search_chunks and on ch_lineage_segments, and no other mode on any of the three") { database { s =>
-    val named=lockedTables.map(table => "'"+table+"'").mkString(",")
-    /** The locks that this backend holds on the three tables, as `table mode`, in the order of the tables' names. */
-    def held(c: java.sql.Connection): List[String] = Sql.rows(c,s"""SELECT t.relname||' '||l.mode FROM pg_locks l JOIN pg_class t ON t.oid=l.relation
+  test("OR.R16: the lock statement of each mode asks for the lock of a read on its three tables and for no other lock: executed in a transaction of the case's own, it leaves its backend holding ACCESS SHARE on ch_revision_info, on ch_search_chunks and on ch_lineage_segments, no other mode on any of the three, and no lock on any other relation") { database { s =>
+    /** Every lock that this backend holds on a relation outside the system schemas, as `relation mode`, in the
+      * order of the relations' names: no relation is left out by its name. */
+    def held(c: java.sql.Connection): List[String] = Sql.rows(c,"""SELECT t.relname||' '||l.mode FROM pg_locks l JOIN pg_class t ON t.oid=l.relation
       WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.granted AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
-        AND t.relnamespace=current_schema()::regnamespace AND t.relname IN ($named) ORDER BY 1""")(_.getString(1))
+        AND t.relnamespace NOT IN ('pg_catalog'::regnamespace,'pg_toast'::regnamespace) ORDER BY 1""")(_.getString(1))
     for((mode,statement) <- List("the default mode" -> PostgresArchiveIndex.hybridLocks,"by meaning" -> PostgresArchiveIndex.semanticLocks)) {
-      // Nothing of the three is held before the statement, so what is held after it is the statement's.
+      // The transaction holds no such lock before the statement. What it holds after the statement and did not
+      // hold before it is the statement's: the three tables, each in the mode of a read, and nothing else.
       val (before,after)=s.db.transaction { c => val first=held(c); Sql.exec(c,statement); (first,held(c)) }
-      assertEquals((before,after),(Nil,lockedTables.map(_+" AccessShareLock")),mode)
+      assertEquals((before,after.diff(before)),(Nil,lockedTables.map(_+" AccessShareLock")),mode)
     }
   }}
 
