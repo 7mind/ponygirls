@@ -5,7 +5,7 @@ import java.lang.management.ManagementFactory
 import java.lang.reflect.{InvocationTargetException,Method,Proxy}
 import java.net.{InetAddress,Socket}
 import java.sql.{Connection,PreparedStatement,Statement}
-import java.util.Properties
+import java.util.{Properties,UUID}
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 import ponygirls.runtime.JdbcConnectionFactory
@@ -19,7 +19,11 @@ object PostgresHeldPiecesProofMeasurement {
     val sent,received,statements=new AtomicLong
     var locked=0L; var lockDuration=0L
   }
-  private[chronicle] val opening=new ThreadLocal[Counters]
+  // pgjdbc can connect on its login-timeout worker, not the thread opening the metered pool. Its
+  // SocketFactory constructor gets the driver properties; a fresh key lives only for that login.
+  private val opening=new java.util.concurrent.ConcurrentHashMap[String,Counters]
+  private[chronicle] def forLogin(properties: Properties): Counters =
+    Option(opening.get(properties.getProperty("socketFactoryArg"))).getOrElse(throw new IllegalStateException("no meter for this login"))
   private def call(ref: AnyRef,m: Method,args: Array[AnyRef]): AnyRef =
     try m.invoke(ref,Option(args).getOrElse(Array.empty[AnyRef])*) catch { case e: InvocationTargetException => throw e.getCause }
   private def wrap[A](t: Class[A])(run: (Method,Array[AnyRef]) => AnyRef): A =
@@ -28,8 +32,8 @@ object PostgresHeldPiecesProofMeasurement {
     def open(url: String,properties: Properties): Connection = {
       require(url==owned)
       val p=new Properties; p.putAll(properties); p.setProperty("socketFactory",classOf[HeldPiecesProofCountingSocket].getName)
-      opening.set(count)
-      val c=try JdbcConnectionFactory.driverManager.open(url,p) finally opening.remove()
+      val key=UUID.randomUUID().toString; p.setProperty("socketFactoryArg",key); opening.put(key,count)
+      val c=try JdbcConnectionFactory.driverManager.open(url,p) finally opening.remove(key)
       def command[A<:Statement](kind: Class[A],s: A,sql: String): A = wrap(kind) { (m,args) =>
         val executes=m.getName.startsWith("execute"); if(executes) count.statements.incrementAndGet()
         val answer=call(s,m,args); if(executes && sql.contains("pg_try_advisory_xact_lock")) count.locked=System.nanoTime(); answer
@@ -51,17 +55,20 @@ object PostgresHeldPiecesProofMeasurement {
     val b=a.copy(embedding=a.embedding.copy(revision="held-measure-successor"))
     val components=List.tabulate(dimensions)(i => ((i%47)+1).toDouble/47)
     PostgresPiecesPreparationFixture.use(a,SpaceForm.Piece) { f =>
-      val line=new PiecesCarryFixture.Line(f,a,components,Vector(1),false)
-      val first=line.next(1)
-      require(f.withoutPreparation(f.archive.publishProblems(first,line.root(first,count,Vector.empty))))
-      val db=f.startTransitionProfile(b)._1.asInstanceOf[PostgresArchive].db
-      try {
-        val heap=db.transaction(c => Sql.one(c,"SHOW work_mem")(_.getString(1)).get)
+      val meters=new Counters
+      Using.resource(Database.withFactory(b,IndexProfileCatalog.current(b),meter(b.jdbcUrl,meters))) { measured =>
+        measured.transaction(c => Sql.one(c,"SELECT 1")(_.getInt(1))) // establish the meter before planting
+        require(meters.sent.get()>0 && meters.received.get()>0,"no measured socket traffic")
         val load=ManagementFactory.getOperatingSystemMXBean
-        println(s"HELD PROOF shape=$count x $dimensions Float32, v0 root, one generated tag; pageRows=$width work_mem=$heap load=${load.getSystemLoadAverage}")
-        val meters=new Counters
-        Using.resource(Database.withFactory(b,db.profiles,meter(b.jdbcUrl,meters))) { measured =>
-          measured.transaction(c => Sql.one(c,"SELECT 1")(_.getInt(1))) // warm the measured pool
+        require(load.getSystemLoadAverage<100,"host too busy to start the measurement plant")
+        println(s"HELD PLANT count=$count load=${load.getSystemLoadAverage}")
+        val line=new PiecesCarryFixture.Line(f,a,components,Vector(1),false)
+        val first=line.next(1)
+        require(f.withoutPreparation(f.archive.publishProblems(first,line.root(first,count,Vector.empty))))
+        val db=f.startTransitionProfile(b)._1.asInstanceOf[PostgresArchive].db
+        try {
+          val heap=db.transaction(c => Sql.one(c,"SHOW work_mem")(_.getString(1)).get)
+          println(s"HELD PROOF shape=$count x $dimensions Float32, v0 root, one generated tag; pageRows=$width work_mem=$heap load=${load.getSystemLoadAverage}")
           val p=new PostgresHeldPiecesProof(measured).producer
           var units=0; var maxSent=0L; var maxReceived=0L; var maxStatements=0L; var maxLock=0L; var maxRow=0L; var writtenTupleBytes=0L
           var observedSlot=0; var rawBytes=0L; var maxRaw=0L
@@ -92,15 +99,15 @@ object PostgresHeldPiecesProofMeasurement {
           println(s"HELD TOTAL units=$units sql=${meters.statements.get()-statements} sent=${meters.sent.get()-sent} received=${meters.received.get()-received} " +
             s"maxSql=$maxStatements maxSent=$maxSent maxReceived=$maxReceived rawComponents=$rawBytes maxRawComponents=$maxRaw " +
             s"writtenTupleBytes=$writtenTupleBytes maxTupleBytes=$maxRow maxLockReplyToCommitMs=${maxLock/1e6} elapsedMs=${(System.nanoTime()-start)/1e6} load=${load.getSystemLoadAverage}")
-        }
-      } finally f.purgeFilled(line.session)
+        } finally f.purgeFilled(line.session)
+      }
     }
   }
 }
 
-final class HeldPiecesProofCountingSocket extends SocketFactory {
+final class HeldPiecesProofCountingSocket(properties: Properties) extends SocketFactory {
+  private val meter=PostgresHeldPiecesProofMeasurement.forLogin(properties)
   override def createSocket(): Socket = {
-    val meter=Option(PostgresHeldPiecesProofMeasurement.opening.get()).get
     new Socket {
       private lazy val input=new FilterInputStream(super.getInputStream()) {
         override def read(): Int = { val n=in.read(); if(n>=0) meter.received.incrementAndGet(); n }
