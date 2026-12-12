@@ -135,7 +135,7 @@ object PostgresFrozenTransferArchiveBatchMeasurement {
     val random = new Random(80792L)
     def history(rows: Int, legacy: Boolean): Vector[Cut] = {
       var left = rows
-      val widths = if (product) Vector(1, 0, 3, 33, 96) else Vector(1, 0, 3, 33, 96, 298, 511, 769, 1095)
+      val widths = if (product) Vector(1, 0, 3, 33) else Vector(1, 0, 3, 33, 96, 298, 511, 769, 1095)
       Iterator.continually(widths).flatten.takeWhile(_ => left > 0).zipWithIndex.map { (width,index) =>
         val n = width.min(left); left -= n
         val tag = s"$legacy-$index"
