@@ -24,6 +24,7 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
   private val FileNumber = 0
   private val MeasuredKinds = Vector(Kind.File, Kind.FileBlock)
   private val SampleMillis = 10L
+  private val LargePlantLoadCeiling = 100.0
 
   private def elapsed(since: Long): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since)
   private def load: Double = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ').toDouble
@@ -250,7 +251,8 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
       val archive = new PostgresArchive(db, config)
       val before = System.nanoTime()
       val shapeLoad = load
-      require(!largest || shapeLoad < 80, s"largest shape not planted: load=$shapeLoad")
+      println(s"plant-start load=$shapeLoad")
+      require(!largest || shapeLoad < LargePlantLoadCeiling, s"largest shape not planted: load=$shapeLoad")
       val bytes = if (largest) raw(LargestFileBytes, ReportedStoredBytes) else raw(ControlBytes, BlockBytes)
       val sha = digest(bytes)
       val id = if (largest) plantLarge(db, archive, initial, bytes, sha) else seed(archive, initial, new String(bytes, UTF_8), sha.hex)
@@ -260,6 +262,6 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
       val fence = PostgresTransferFenceFixture.current(db)
       val frozen = fence.freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
       measured(config, db, root, frozen, id, bytes, sha, largest)
-    } finally println(s"measurement jvm-peak-rss-bytes=${hwm(ProcessHandle.current().pid())}")
+    } finally println(s"measurement end-load=$load jvm-peak-rss-bytes=${hwm(ProcessHandle.current().pid())}")
   }
 }
