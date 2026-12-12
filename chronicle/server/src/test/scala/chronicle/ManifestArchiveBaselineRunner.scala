@@ -54,7 +54,7 @@ private[chronicle] object ManifestArchiveBaselineRunner {
 
   enum Door { case Legacy, Shared }
   final case class Observation(answer: Answer,lookups: List[String],charges: List[Long])
-  final case class Step(label: String,surface: Surface,query: ArchiveQuery,reader: String,observation: Observation)
+  final case class Step(label: String,surface: Surface,query: ArchiveQuery,reader: String,deployment: String,observation: Observation)
 
   final class Driver(caseName: String,backend: Backend,corpus: Corpus,makeRequest: Backend => Request,side: Door,observe: Step => Unit) {
     private val request = makeRequest(backend)
@@ -81,6 +81,7 @@ private[chronicle] object ManifestArchiveBaselineRunner {
       })
       val (answer,traffic) = backend.traffic.measured(side==Door.Shared)(request(surface,reader,q,budget,lookup))(_.toOption.map(_.page.rows.map(_.head.id).toSet))
       val used = looked.result(); val charges = charged.result()
+      // A diagnostic of the expression after execution, not a preplanner for either door.
       val route = Try(ArchiveExpression.parse(q.expression)).toOption.map { parsed =>
         if(surface==Surface.Table) "list"
         else ArchiveClauses.route(q,parsed) match {
@@ -108,7 +109,7 @@ private[chronicle] object ManifestArchiveBaselineRunner {
         "routeByExpression" -> route.fold(Json.Null)(text),"replay" -> cursor(q.cursor),
         "vectorsRequested" -> array(used.map(string)),"admissionAttempts" -> array(attempts.result().map(number)),"admitted" -> array(charges.map(number)),"answer" -> body,"traffic" -> traffic)))
       val observation = Observation(answer,used,charges)
-      observe(Step(label,surface,q,reader,observation))
+      observe(Step(label,surface,q,reader,backend.config.profile,observation))
       observation
     }
 

@@ -145,7 +145,8 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
           val (x,y) = (l.step,r.step)
           val request = s"$key reader=${x.reader} ${x.query.copy(cursor=None)}; cursor ${x.query.cursor.map(decoded)} / ${y.query.cursor.map(decoded)}"
           def finding(reason: String): Unit = issues += s"FINDING $request: $reason; Legacy ${describe(l)}; Shared ${describe(r)}"
-          if(x.reader!=y.reader || x.query.copy(cursor=None)!=y.query.copy(cursor=None) || x.query.cursor.isDefined!=y.query.cursor.isDefined)
+          if(x.deployment!=y.deployment || x.reader!=y.reader || x.query.copy(cursor=None)!=y.query.copy(cursor=None) ||
+            x.query.cursor.isDefined!=y.query.cursor.isDefined)
             finding("requests differ")
           if(x.observation.lookups!=y.observation.lookups) finding(s"vector lookups ${x.observation.lookups} / ${y.observation.lookups}")
           (l.answer,r.answer) match {

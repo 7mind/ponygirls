@@ -21,6 +21,8 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
   private final class Row {
     var idRead = false
     var id: Option[UUID] = None
+    var indexSource: Option[Boolean] = None
+    var windowRows: Option[Long] = None
     val bytes = mutable.Map.empty[String,Long]
     var unmeasured = 0
   }
@@ -40,6 +42,7 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     var tagProjections = 0
     var fieldTags = 0L
     var sharedPageCursor = false
+    val retrievalCursors = mutable.Map.empty[String,String]
   }
   private var active: Option[Reading] = None
 
@@ -87,6 +90,7 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     val lastList = read.executions.findLast(e => e.phase=="list-rows" && e.rows.nonEmpty)
     val materialized = read.executions.flatMap(e => e.rows.map { row =>
       val kind = e.phase match {
+        case "shared-candidate-refs" | "shared-word-members" if row.indexSource.contains(false) => s"${e.phase}-empty-frame"
         case "shared-page-fetch" if !row.idRead => "shared-page-frame"
         case "shared-page-fetch" if row.id.isEmpty => "shared-empty-count-frame"
         case "shared-page-fetch" => delivery match {
@@ -115,6 +119,7 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     val tags = read.executions.flatMap(_.tagConstruction).groupMapReduce(identity)(_ => 1)(_+_).toList.sortBy(_._1)
     Json.obj("sql" -> Json.obj(count*),"rows" -> Json.obj(materialized*),
       "tagConstructionStatementShapes" -> Json.obj(tags.map((kind,n) => kind -> number(n))*),
+      "sharedWindowRowsReported" -> Json.fromValues(read.executions.iterator.flatMap(_.rows).flatMap(_.windowRows).map(number).toList),
       "snapshotCalls" -> Json.Null,"serverRowsVisited" -> Json.Null,"wireBytes" -> Json.Null)
   }
 
@@ -123,7 +128,20 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     val sharedPage = sql.contains("positions AS (SELECT *,row_number()") && sql.contains("selected AS MATERIALIZED(SELECT p.page_no")
     val selectedCursor = sql.startsWith("DECLARE ch_mcp_selected_sources")
     if(selectedCursor) reading.sharedPageCursor = sharedPage
-    if(sql==Fixtures.runtimeSetupSql) "pool-setup"
+    val rankDeclare = "DECLARE pony_rank_"
+    val rankFetch = "FETCH FORWARD 1 FROM pony_rank_"
+    val rankClose = "CLOSE pony_rank_"
+    if(sql.startsWith(rankDeclare)) {
+      val cursor = sql.stripPrefix("DECLARE ").takeWhile(_!=' ')
+      val kind = if(sql.endsWith("ORDER BY page.page_order,page.place")) "shared-candidate-refs"
+        else if(sql.endsWith("ORDER BY page.source_key,page.clause")) "shared-word-members"
+        else "shared-other-index-stream"
+      reading.retrievalCursors(cursor) = kind
+      s"$kind-control"
+    }
+    else if(sql.startsWith(rankFetch)) reading.retrievalCursors.getOrElse(sql.stripPrefix("FETCH FORWARD 1 FROM "),"other")
+    else if(sql.startsWith(rankClose)) reading.retrievalCursors.remove(sql.stripPrefix("CLOSE ")).fold("other")(k => s"$k-control")
+    else if(sql==Fixtures.runtimeSetupSql) "pool-setup"
     else if(sql.startsWith("SELECT indexing_revision FROM ch_security_epoch")) "epoch"
     else if(sql.startsWith("SET ") || sql.startsWith("LOCK TABLE") || sql.contains("set_config(")) "settings-locks"
     else if(sql.startsWith("DROP TABLE IF EXISTS pg_temp.ch_archive_search_page") ||
@@ -133,14 +151,12 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     else if(sql.contains("counted.total,page.*") || sql.startsWith("SELECT * FROM ch_archive_search_page")) "list-rows"
     else if(sql.startsWith("FETCH FORWARD") && sql.endsWith("FROM ch_archive_search_rows")) "clause-page-fetch"
     else if(sql.startsWith("DECLARE ch_archive_search_rows") || sql.startsWith("CLOSE ch_archive_search_rows")) "clause-page-control"
-    else if(sharedPage && selectedCursor || reading.sharedPageCursor && sql.startsWith("CLOSE ch_mcp_selected_sources")) "shared-page-control"
-    else if(sharedPage || reading.sharedPageCursor && sql.startsWith("FETCH FORWARD") && sql.endsWith("FROM ch_mcp_selected_sources")) "shared-page-fetch"
+    else if((sharedPage && selectedCursor) || (reading.sharedPageCursor && sql.startsWith("CLOSE ch_mcp_selected_sources"))) "shared-page-control"
+    else if(sharedPage || (reading.sharedPageCursor && sql.startsWith("FETCH FORWARD") && sql.endsWith("FROM ch_mcp_selected_sources"))) "shared-page-fetch"
     else if(sql.contains("posting.ordinal AS tie_ordinal,w.slot")) "shared-piece-bind"
     else if(sql.startsWith("SELECT ch.value,posting.ordinal")) "shared-witness-fetch"
     else if(sql.contains(" AS source_bytes FROM (")) "materialization-measure"
     else if(sql.contains("SELECT c.id FROM corpus c WHERE")) "shared-field-ids"
-    else if(sql.contains("total,result.* FROM vector_stats")) "shared-candidate-refs"
-    else if(sql.contains(" AS clause FROM (") && sql.startsWith("WITH scoped AS MATERIALIZED")) "shared-word-members"
     else if(sql.contains("pony_retrieval_")) "shared-retrieval-control"
     else if(sql.startsWith("FETCH FORWARD") && sql.endsWith("FROM ch_mcp_selected_sources")) "witness-fetch"
     else if(sql.startsWith("DECLARE ch_mcp_selected_sources") || sql.startsWith("CLOSE ch_mcp_selected_sources")) "witness-control"
@@ -205,6 +221,10 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
       } else if(name.startsWith("get") && args.nonEmpty) current.foreach { row =>
         val column = args(0).toString
         if(column=="id" && name=="getObject") { row.idRead = true; row.id = Option(value).collect { case id: UUID => id } }
+        if((sent.phase=="shared-candidate-refs" || sent.phase=="shared-word-members") && column=="source_id")
+          row.indexSource = Some(value!=null)
+        if(sent.phase=="shared-candidate-refs" && column=="leg_rows" && name=="getLong")
+          row.windowRows = Some(value.asInstanceOf[java.lang.Long].longValue)
         if(sent.phase=="shared-page-fetch" && column=="source_value" && value.isInstanceOf[String]) {
           row.idRead = true
           row.id = Wire.parse(value.asInstanceOf[String]).hcursor.get[Option[String]]("id").toOption.flatten.map(UUID.fromString)
