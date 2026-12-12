@@ -1,17 +1,16 @@
 name: izumi
 description: >-
-  Best-practice playbook for the izumi Scala ecosystem — distage (DI),
-  distage-framework (roles/RoleAppMain), distage-testkit (test harness with
-  memoization), distage-framework-docker (test containers), logstage
-  (structured logging), and BIO (bifunctor effect typeclasses). Covers
-  idiomatic bindings, Activation/Axis switching, Lifecycle discipline,
-  plugin layout, and how to apply the `dual-tests` pattern inside distage
-  so one test body runs against both a dummy and a real-DB adapter.
-  TRIGGER when: writing or reviewing Scala code that imports
-  `izumi.distage.*`, `izumi.logstage.*`, `izumi.functional.bio.*`,
-  `distage.*`, `logstage.*`; designing a new distage plugin or Role;
-  wiring a testkit `SpecZIO`/`Spec2`/`Spec1`; configuring
-  `ContainerDef`/`DockerSupportModule`; choosing between `StandardAxis.Repo`
-  or `Scene` tags; or implementing the dual-tests pattern in a distage
-  project. The canonical reference project is
-  https://github.com/7mind/distage-example.
+  The preferred stack and design for Scala applications and services, and how
+  to use the izumi libraries as one design instead of as a DI container and a
+  logger: tagless final components over a bifunctor F[+_, +_] with BIO
+  typeclasses and typed errors; distage wiring with activation axes; a
+  hand-written Dummy beside the real implementation of every integration
+  point; roles and RoleAppMain as entrypoints; distage-testkit suites run on
+  dummies and on real implementations; logstage through LogIO2. Holds the
+  mandatory shape with a definition of done, a compiled skeleton of a small
+  service, references for BIO, distage, roles, testkit, docker and logstage,
+  and a table of symptoms. TRIGGER when writing, designing, reviewing or
+  delegating Scala application or service code, whether or not it imports
+  izumi yet; when a request names izumi, distage, logstage, BIO, roles or
+  testkit; when choosing a Scala effect type, DI or test framework. For
+  changes inside code of another stack it says what still applies.

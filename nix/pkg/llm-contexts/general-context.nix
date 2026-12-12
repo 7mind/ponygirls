@@ -408,6 +408,12 @@
           '';
         }
         {
+          rule = "dual-tests-driven-design";
+          text = ''
+            - **Dual-tests-driven design**: Build new applications, services and their components this way by default, in any language (one-off scripts and pure libraries excepted). Every component has an interface; business logic depends on interfaces only; every integration point (database, queue, transport, file system, third-party API, another service) has a hand-written in-memory dummy beside its real implementation, both in the main sources and chosen by configuration at start, so that the application runs with nothing external. Write the logic and the dummies first and test both through the interfaces; then write the real implementations and run the same abstract tests on them. Dummies, not automatic mocks. These interfaces, dummies and the choice between them are part of the design, not unrequested flexibility. Before designing or adding a component, load the skill `dual-tests-driven-design`; for Scala also `izumi`, the default stack for Scala applications (tagless final over BIO, distage, roles, distage-testkit, logstage). A change inside existing code follows that project's established architecture, stack and test conventions: apply this to the components you add, and propose the rest instead of converting it unasked.
+          '';
+        }
+        {
           rule = "ignore-rules";
           text = ''
             - **Gitignore**: Create or update ignore rules when the current task introduces generated or local-only artifacts; preserve unrelated entries.
