@@ -35,7 +35,8 @@ final class MongoTransferArchiveContentTest extends munit.FunSuite with MongoPub
     val storage = started(fixture)
     val made = source(storage)
     val next = appended(storage, made, 4)
-    val flat = PublishedGeneration.Flat(UUID.randomUUID(), made.revision)
+    val generation = UUID.randomUUID()
+    val flat = PublishedGeneration.Flat(generation, made.revision)
     storage.writing { unit =>
       val source = Sources.get(unit, made.session).get
       Sources.collection.in(unit).put(Sources.document(source.copy(published = Some(flat))))
@@ -44,7 +45,7 @@ final class MongoTransferArchiveContentTest extends munit.FunSuite with MongoPub
     val found = reopened.reading(Sources.get(_, made.session)).get
     assertEquals((found.head, found.published), (next.revision, Some(flat): Option[PublishedGeneration]))
     val pointer = found.published.get
-    assertEquals((pointer.generation, pointer.revision), (flat.id, made.revision))
+    assertEquals((pointer.generation, pointer.revision), (generation, made.revision))
     assertEquals(intercept[DomainError](pointer.lineage).code, "internal")
     assertEquals(intercept[DomainError](pointer.version).code, "internal")
   }}
