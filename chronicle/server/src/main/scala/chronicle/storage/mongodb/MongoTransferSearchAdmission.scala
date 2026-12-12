@@ -13,7 +13,7 @@ import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored, WriteUnit}
 import ponygirls.retrieval.{AdmissionEdge, AdmissionPage, RetrievalChecks, RetrievalError, RetrievalLayout}
 import ponygirls.retrieval.mongodb.{MongoRetrieval, RetrievalLimits}
 
-/** The search admission facts (kinds 54 and 55) as one installed family. A fact is written through the shared
+/** The installed metadata heads and the search admission facts. A fact is written through the shared
   * adapter's admission writes and read back through its admission reads; nothing here writes or parses the
   * adapter's documents (the BSON built below only costs them). The facts are proved against the staged directory
   * in both directions before any is promoted, and against the native directory again at readback. */
@@ -22,15 +22,20 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
   import MongoTransferSearchAdmission.*
 
   val family = FamilyOrder.Search
-  val kinds = Set(Kind.AdmissionAccount, Kind.AdmissionMember)
-  val collections = Vector(Accounts, Edges, Layouts)
+  private val admissionKinds = Set(Kind.AdmissionAccount, Kind.AdmissionMember)
+  val kinds = admissionKinds ++ MongoTransferSearchHeadsRows.kinds
+  val collections = Vector(Accounts, Edges, Layouts) ++ MongoTransferSearchHeads.collections
+  private val heads = new MongoTransferSearchHeads(bounds)
+  private val readHeads = new MongoTransferSearchHeadsRead
+  private def headKind(kind: Kind): Boolean = MongoTransferSearchHeadsRows.kinds(kind)
   // One fixed _id and an int32, including BSON framing. The adapter declares the document and its primary key.
   override val firstCopy = Some(FirstCopy(1, 1, 64, MongoRetrieval.initialize(_: WriteUnit)))
   /** One census of a namespace's keys is held in memory at readback, ordered by the manifest. */
   private val census = GroupLimit(1, bounds.records, bounds.bytes / 3)
-  override val groups = kinds.map(_ -> census).toMap
+  override val groups = admissionKinds.map(_ -> census).toMap
 
-  def stage(row: Record): NativeRow = checked(row) {
+  def stage(row: Record): NativeRow = if (headKind(row.kind)) NativeRow(MongoTransferSearchHeadsRows.stage(row), Vector.empty)
+  else checked(row) {
     admissible(row)
     NativeRow(row match {
       case r: Record.AdmissionAccount => Doc("namespace" -> Doc.text(r.namespace), "account" -> Doc.text(r.account))
@@ -38,7 +43,8 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
       case _ => throw failure(row, Refusal.UnrepresentableStaging)
     }, Vector.empty)
   }
-  def restore(kind: Kind, native: BsonDocument): Record = {
+  def restore(kind: Kind, native: BsonDocument): Record = if (headKind(kind)) MongoTransferSearchHeadsRows.restore(kind, native)
+  else {
     val held = Stored(MongoTransferStage.collection.name, native)
     val row = kind match {
       case Kind.AdmissionAccount => Record.AdmissionAccount(held.text("namespace"), held.text("account"))
@@ -49,7 +55,8 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
     row
   }
 
-  def cost(row: Record, source: FrozenRecord): IO[Cost] = IO(checked(row) {
+  def cost(row: Record, source: FrozenRecord): IO[Cost] = if (headKind(row.kind)) heads.cost(row, source)
+  else IO(checked(row) {
     admissible(row)
     val (collection, document) = native(row)
     val bytes = MongoTransferAuthority.size(document)
@@ -61,7 +68,10 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
     Cost(1L, collection.entries.toLong, bytes, bytes, continuationBytes = parent)
   })
 
-  def validate(view: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = checked(row) {
+  def validate(view: StageView, row: Record, position: Option[Bytes]): Option[Bytes] =
+    if (headKind(row.kind)) heads.validate(view, row, position) else validateFact(view, row, position)
+
+  private def validateFact(view: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = checked(row) {
     need(position.isEmpty, Refusal.InvalidCursor, row)
     admissible(row)
     row match {
@@ -80,7 +90,7 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
       val c = decodeCursor(new String(bytes.toArray, UTF_8))
       c.check(c.kind, view.binding)
       c.position match {
-        case CursorPosition.Keyset(last) if last.kind == Kind.User || last.kind == Kind.Member => last
+        case CursorPosition.Keyset(last) if Set(Kind.Source, Kind.User, Kind.Member)(last.kind) => last
         case _ => throw TransferFailure(Refusal.InvalidCursor, Some(c.kind))
       }
     }
@@ -107,11 +117,15 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
       }
     at match {
       case Some(last) if last.kind == Kind.Member => members(Some(last), CoverageParents)
-      case other => users(other, CoverageParents)
+      case Some(last) if last.kind == Kind.User => users(Some(last), CoverageParents)
+      case other => heads.coverage(view, other).orElse(users(None, CoverageParents))
     }
   }
 
-  def promote(unit: WriteUnit, view: StageView, row: Record, position: Option[Bytes]): Promotion = checked(row) {
+  def promote(unit: WriteUnit, view: StageView, row: Record, position: Option[Bytes]): Promotion =
+    if (headKind(row.kind)) heads.promote(unit, row, position) else promoteFact(unit, row, position)
+
+  private def promoteFact(unit: WriteUnit, row: Record, position: Option[Bytes]): Promotion = checked(row) {
     need(position.isEmpty, Refusal.InvalidCursor, row)
     admissible(row)
     row match {
@@ -122,8 +136,15 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
     Promotion(None, Vector.empty)
   }
 
+  override def preparePage(at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds)(
+    held: (ReadUnit => Boolean) => IO[Boolean]): IO[Unit] =
+    if (kind == Kind.IndexExpectation) readHeads.prepare(at, after)(held) else IO.unit
+
+  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page =
+    if (headKind(kind)) readHeads.page(unit, at, kind, after, limits) else factsPage(unit, at, kind, after, limits)
+
   /** The facts the adapter reports, in the manifest's order (the adapter's own order is that of its encoded keys). */
-  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page = {
+  private def factsPage(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page = {
     val last = after.map(_.position match {
       case CursorPosition.Keyset(k) if k.kind == kind => k
       case _ => throw TransferFailure(Refusal.InvalidCursor, Some(kind))
