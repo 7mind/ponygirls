@@ -955,3 +955,22 @@ the memoization roots.
   `guidelines.html`, the workflow this skill follows.
 - The tag `v<version>` of https://github.com/7mind/izumi when a signature
   is in doubt. Check a signature before guessing it.
+
+## 12. distage in other languages
+
+The model of section 5 (modules, a plan made before anything is built,
+activation axes, lifecycles) exists as ports for other languages. When to
+take one, and when only to propose it, is in `dual-tests-driven-design`.
+
+| Language | Port | Install | Has |
+|---|---|---|---|
+| Go | [gore](https://github.com/7mind/gore) | `go get github.com/7mind/gore` | roles, verification; Go 1.26+; unreleased |
+| C#, Unity | [DICS](https://github.com/PlayQ/dics) | NuGet `DICS`; Unity `com.playq.dics` | axes, lifecycles; no role launcher documented |
+| C++26 | [dicxx](https://github.com/7mind/dicxx) | header-only | roles, verification in the compiler; GCC 16 or Clang 23 |
+| Python | [chibi-izumi](https://github.com/7mind/izumi-chibi-py) | `pip install chibi-izumi` | roles, verification; Python 3.12+ |
+| TypeScript | [izumi-chibi-ts](https://github.com/7mind/izumi-chibi-ts) | `npm install @izumi-framework/izumi-chibi-ts` | roles, verification; Node 22+, ESM |
+
+"Roles" is a launcher with `-u axis:choice :role`; "verification" checks
+that every activation gives a plan. The ports are young: none documents a
+testkit, config binding or integration checks. Read the README of the one
+in use.
