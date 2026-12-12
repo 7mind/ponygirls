@@ -156,16 +156,20 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
     p
   }
 
-  def legacyRow(c: UnitRead, p: Partition, id: RevisionId, position: Int): Boolean = {
+  def legacyRow(c: UnitRead, p: Partition, id: RevisionId, position: Int): Boolean = legacyEnd(c, p, id).exists { end =>
+    c.need(position >= 0 && position < end, Refusal.InvalidRecord)
+    true
+  }
+
+  private def legacyEnd(c: UnitRead, p: Partition, id: RevisionId): Option[Int] = {
     val part: Part.Archive = Part.Archive(ArchiveOrigin.Legacy(id))
     val entry = p.exact(Key(Kind.Origin, Vector(part))).getOrElse(c.fail(Refusal.ManifestMismatch))
     val expected = address(id)
     c.need(entry.span == Span.One(identified(Kind.Origin, part)) && entry.locator.tuple.isEmpty, Refusal.ManifestMismatch)
-    if (entry.locator == expected) false // no equivalent rendering proved, or completed pre-certificate directory
+    if (entry.locator == expected) None // no equivalent rendering proved, or completed pre-certificate directory
     else entry.locator.parts match {
       case Vector(session, rev, Coordinate.Number(end)) if Vector(session, rev) == expected.parts =>
-        c.need(position >= 0 && position < c.count(end, Refusal.ManifestMismatch), Refusal.InvalidRecord)
-        true
+        Some(c.count(end, Refusal.ManifestMismatch))
       case _ => c.fail(Refusal.ManifestMismatch)
     }
   }
@@ -262,21 +266,38 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
     val low = position("ASC"); val high = position("DESC")
     c.need(if (r.messages == 0) low.isEmpty && high.isEmpty else low.contains(0) && high.contains(r.messages-1), Refusal.InvalidDensity)
   }
-  private def projectionAt(c: UnitRead, after: Option[(RevisionId, Int)]): Option[(RevisionId, Int)] = {
-    val where = after.fold("")(_ => "WHERE (session_id,revision,position)>(?,?,?)")
-    c.one(Query(s"SELECT session_id,revision,position FROM ONLY ${c.table(LegacyPositions)} $where ORDER BY session_id,revision,position LIMIT 1",
-      after.toSeq.flatMap((id,n) => revArgs(id) :+ n)))(r => RevisionId(c.uuid(r, 1), r.getInt(2)) -> r.getInt(3))
+  private def projectionPositions(c: UnitRead, after: Option[(RevisionId, Int)], limit: Int): Vector[(RevisionId, Int)] = {
+    val q = PostgresFrozenTransferArchiveLegacy.positions(c, after, limit)
+    Sql.rows(c.s.connection, q.sql, q.args*)(r => RevisionId(c.uuid(r, 1), r.getInt(2)) -> r.getInt(3)).toVector
   }
+  private def projectionAt(c: UnitRead, after: Option[(RevisionId, Int)]): Option[(RevisionId, Int)] =
+    projectionPositions(c, after, 1).headOption
   private def projectionCensus(c: UnitRead, before: Frontier): Step = {
     val old = before match {
       case Frontier.At(3, loc, _, _) => Some(addressId(c, loc) -> addressFile(c, loc))
       case _ => None
     }
-    projectionAt(c, old) match {
-      case None => step(before, Frontier.End)
-      case Some((id, n)) =>
-        c.need(epochOf(c, id).isEmpty && n >= 0 && n.toLong == old.filter(_._1 == id).fold(0L)(_._2.toLong+1), Refusal.InvalidDensity)
-        step(before, at(3, id, Some(n)))
+    val rows = projectionPositions(c, old, Bounds.Production.records)
+    if (rows.isEmpty) step(before, Frontier.End)
+    else {
+      val parents = rows.map(_._1).distinct
+      val q = PostgresFrozenTransferArchiveLegacy.projectionParents(c, parents)
+      val hits = Sql.rows(c.s.connection, q.sql, q.args*) { r =>
+        val id = RevisionId(c.optId(r, 1).getOrElse(c.fail(Refusal.MissingLink)), r.getInt(2))
+        id -> c.optId(r, 3)
+      }.groupMap(_._1)(_._2)
+      parents.foreach(id => hits.getOrElse(id, Nil) match {
+        case epoch :: Nil => c.need(epoch.isEmpty, Refusal.InvalidDensity)
+        case Nil => c.fail(Refusal.MissingLink)
+        case _ => c.fail(Refusal.Duplicate)
+      })
+      var prior = old
+      rows.foreach { case (id, n) =>
+        c.need(n >= 0 && n.toLong == prior.filter(_._1 == id).fold(0L)(_._2.toLong+1), Refusal.InvalidDensity)
+        prior = Some(id -> n)
+      }
+      val (id, n) = rows.last
+      step(before, at(3, id, Some(n)))
     }
   }
   /** Walk the base revisions in reverse. The frontier is the actual successor of the next row this
@@ -356,6 +377,8 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
       Record.Message(origin, position, id, value)
     }
   }
+  def messageCandidate(c: UnitRead, pos: MessagePosition): Candidate = message(c, pos.origin, pos.position, pos.cut)
+
   private def archive(c: UnitRead, key: Key): ArchiveOrigin = key.parts.headOption match {
     case Some(Part.Archive(o)) => o
     case _ => c.fail(Refusal.InvalidCursor)
@@ -420,6 +443,179 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
     row.foreach(r => c.need(inside(c, entry.span, r.key), Refusal.ManifestMismatch))
     row
   }
+  private def batchPartition(c: UnitRead, f: Frozen): Partition = {
+    walkOrders(c)
+    val p = borrowed(c, f, c.kind)
+    c.need(p.state == State.Complete, Refusal.NotReady)
+    p
+  }
+
+  private final case class EpochRange(entry: Entry, epoch: UUID, id: RevisionId, first: Key, last: Key)
+  private def epochRange(c: UnitRead, entry: Entry): EpochRange = entry.span match {
+    case Span.Closed(a, b) =>
+      val first = toKey(c, a); val last = toKey(c, b)
+      val epoch = (first.parts.headOption, last.parts.headOption) match {
+        case (Some(Part.Archive(ArchiveOrigin.Epoch(e))), Some(Part.Archive(ArchiveOrigin.Epoch(other)))) if e == other => e
+        case _ => c.fail(Refusal.ManifestMismatch)
+      }
+      c.need(entry.locator.parts.size == 2, Refusal.ManifestMismatch)
+      EpochRange(entry, epoch, addressId(c, entry.locator), first, last)
+    case _ => c.fail(Refusal.ManifestMismatch)
+  }
+  private def cuts(c: UnitRead, ranges: Vector[EpochRange]): Vector[RevisionMeta] =
+    epochCuts(c, ranges.map(_.id)).zip(ranges).map { (rev, range) =>
+      c.need(rev.origin == ArchiveOrigin.Epoch(range.epoch), Refusal.ManifestMismatch)
+      rev
+    }
+
+  private def nativePrefix[A](all: Vector[A], limit: Int): PostgresFrozenTransferBatch.NativePrefix[A] = {
+    import PostgresFrozenTransferBatch.{NativePrefix, Suffix}
+    NativePrefix(all.take(limit), all.lift(limit).fold[Suffix[A]](Suffix.Exhausted)(Suffix.Lookahead.apply))
+  }
+
+  // Epoch ranges name compulsory dense slots. Metadata from the bounded set of selected cuts and the exact
+  // stored endpoints have to agree even if the last slot of a cut is absent from the message heap.
+  def messagePrefix(c: UnitRead, f: Frozen, after: Option[Key], limit: Int):
+      PostgresFrozenTransferBatch.NativePrefix[MessagePosition] = {
+    val p = batchPartition(c, f)
+    val origins = legacyEvidence(c, f) // also required in the epoch and EOF arms
+    val room = limit + 1
+    val epochPrior = after.filter(k => archive(c, k).isInstanceOf[ArchiveOrigin.Epoch])
+    val continued = epochPrior.map(k => epochRange(c, p.covering(k).getOrElse(c.fail(Refusal.InvalidCursor))))
+    val legacyPrior = after.flatMap(k => archive(c, k) match {
+      case ArchiveOrigin.Legacy(id) => Some(id -> c.count(number(c, k, 1), Refusal.InvalidCursor))
+      case _ => None
+    })
+    val start = epochPrior.fold(0L)(number(c, _, 1) + 1)
+    val first = if (legacyPrior.nonEmpty) None else continued.orElse(p.seek(after, 1).headOption.map(epochRange(c, _)))
+    def width(r: EpochRange, from: Long): Long = number(c, r.last, 1) - from + 1
+    val selected = first.toVector.flatMap { range =>
+      val initial = width(range, start)
+      if (initial >= room) Vector(range)
+      else {
+        val following = p.seek(Some(range.first), (room-initial).toInt).map(epochRange(c, _))
+        var remaining = room-initial
+        range +: following.takeWhile { r =>
+          val include = remaining > 0
+          if (include) remaining -= width(r, 0)
+          include
+        }
+      }
+    }
+    val revisions = cuts(c, selected)
+    val previousEpoch = epochPrior.map { k =>
+      val cut = revisions.head
+      val n = c.count(number(c, k, 1), Refusal.InvalidCursor)
+      c.need(n < cut.messages, Refusal.InvalidCursor)
+      MessagePosition(cut.origin, n, Some(cut.id), provedRow = true)
+    }
+    var remaining = room
+    val dense = selected.zip(revisions).zipWithIndex.flatMap { case ((range, r), i) =>
+      c.need(number(c, range.first, 1) == 0 && number(c, range.last, 1) == r.messages.toLong - 1,
+        Refusal.ManifestMismatch)
+      val from = if (i == 0) start.toInt else 0
+      val until = math.min(r.messages.toLong, from.toLong + remaining).toInt
+      remaining -= until - from
+      from.until(until).map(n => MessagePosition(r.origin, n, Some(r.id), provedRow = true))
+    }
+    val ends = scala.collection.mutable.Map.empty[RevisionId, Option[Int]]
+    def end(id: RevisionId): Option[Int] = ends.getOrElseUpdate(id, legacyEnd(c, origins, id))
+    val previousLegacy = legacyPrior.map { (id,n) =>
+      val e = end(id)
+      c.need(e.forall(n < _), Refusal.InvalidCursor)
+      MessagePosition(ArchiveOrigin.Legacy(id), n, None, e.nonEmpty)
+    }
+    previousEpoch.orElse(previousLegacy).foreach { pos =>
+      val q = messagePoint(c, pos)
+      c.need(c.one(q)(matchesMessage(c, pos, _, 1)).contains(true), Refusal.InvalidCursor)
+    }
+    if (dense.size == room) nativePrefix(dense, limit)
+    else {
+      val legacy = projectionPositions(c, legacyPrior, room-dense.size)
+      var prior = legacyPrior
+      val projected = legacy.map { (id,n) =>
+        val e = end(id)
+        c.need(n >= 0 && n.toLong == prior.filter(_._1 == id).fold(0L)(_._2.toLong+1), Refusal.InvalidDensity)
+        prior.filter(_._1 != id).foreach { (p,k) => c.need(end(p).forall(_.toLong == k.toLong+1), Refusal.InvalidDensity) }
+        c.need(e.forall(n < _), Refusal.InvalidDensity)
+        prior = Some(id -> n)
+        MessagePosition(ArchiveOrigin.Legacy(id), n, None, e.nonEmpty)
+      }
+      if (legacy.size < room-dense.size)
+        prior.foreach { (id,n) => c.need(end(id).forall(_.toLong == n.toLong+1), Refusal.InvalidDensity) }
+      nativePrefix(dense ++ projected, limit)
+    }
+  }
+
+  private def recordPosition(c: UnitRead, k: Key): (Int, Digest) = k.parts match {
+    case Vector(_, Part.Num(n), Part.Hash(h)) => c.count(n, Refusal.InvalidCursor) -> h
+    case _ => c.fail(Refusal.InvalidCursor)
+  }
+
+  def recordKeyPrefix(c: UnitRead, f: Frozen, after: Option[Key], limit: Int): PostgresFrozenTransferBatch.NativePrefix[Record] = {
+    val p = batchPartition(c, f)
+    val continued = after.map(k => epochRange(c, p.covering(k).getOrElse(c.fail(Refusal.InvalidCursor))))
+    val room = limit + 1
+    val following = p.seek(after, room - continued.size).map(epochRange(c, _))
+    val ranges = continued.toVector ++ following
+    val revisions = cuts(c, ranges)
+    val lower = after.map(recordPosition(c, _))
+    lower.foreach { (i,d) =>
+      val r = revisions.head
+      val epoch = ranges.head.epoch
+      c.need(i < r.prefix.get.recordCount && c.one(Query(s"""SELECT record_index,record_key FROM ONLY ${c.table(EpochKeys)}
+        WHERE epoch=? AND record_index=? AND record_key=decode(?,'hex')""", Seq(epoch, i, d.hex)))(row =>
+        row.getInt(1) -> c.digest(row, 2)).contains(i -> d), Refusal.InvalidCursor)
+    }
+    if (ranges.isEmpty) return nativePrefix(Vector.empty, limit)
+    val points = ranges.indices.map(i => s"($i,?::uuid,?::integer,?::integer,decode(?,'hex'))").mkString(",")
+    val args = ranges.zip(revisions).zipWithIndex.flatMap { case ((range, r), i) =>
+      val (index, digest) = lower.filter(_ => i == 0).fold(-1 -> "")((n,d) => n -> d.hex)
+      Vector[Sql.Param](range.epoch, r.prefix.get.recordCount, index, digest)
+    }
+    // Each parent is entered only while demand remains. Its native tuple seek, including both digest
+    // and index, is limited by the REMAINING demand, so the sum of child visits is bounded by room.
+    val q = Query(s"""WITH RECURSIVE ranges(slot,epoch,stop,prev_index,prev_key) AS (VALUES $points),
+      walk(slot,used,ii,hh) AS (
+        SELECT -1,0,ARRAY[]::integer[],ARRAY[]::bytea[]
+        UNION ALL
+        SELECT r.slot,w.used+cardinality(a.ii),a.ii,a.hh
+        FROM walk w JOIN ranges r ON r.slot=w.slot+1
+        CROSS JOIN LATERAL (
+          SELECT coalesce(array_agg(k.record_index ORDER BY k.record_index,k.record_key),ARRAY[]::integer[]) ii,
+            coalesce(array_agg(k.record_key ORDER BY k.record_index,k.record_key),ARRAY[]::bytea[]) hh
+          FROM (SELECT record_index,record_key FROM ONLY ${c.table(EpochKeys)}
+            WHERE epoch=r.epoch AND record_index>=0 AND record_index<r.stop
+            AND (record_index,record_key)>(r.prev_index,r.prev_key)
+            ORDER BY record_index,record_key LIMIT greatest(0,?-w.used)) k
+        ) a WHERE w.used<?
+      ) SELECT w.slot,k.record_index,k.record_key FROM walk w
+      LEFT JOIN LATERAL unnest(w.ii,w.hh) k(record_index,record_key) ON true WHERE w.slot>=0""", args ++ Vector(room, room))
+    val indexed = Sql.rows(c.s.connection, q.sql, q.args*) { row =>
+      val slot = row.getInt(1)
+      c.need(slot >= 0 && slot < ranges.size, Refusal.ManifestMismatch)
+      val n = row.getInt(2)
+      slot -> Option.when(!row.wasNull()) {
+        val r = Record.RecordKey(revisions(slot).origin, n, c.digest(row, 3))
+        c.need(inside(c, ranges(slot).entry.span, key(r)), Refusal.ManifestMismatch)
+        r
+      }
+    }.groupMap(_._1)(_._2)
+    var used = 0
+    val all = indexed.toVector.sortBy(_._1).flatMap { (slot, rows) =>
+      val records = rows.flatten.toVector.sortBy(key)(using keyOrder)
+      val resumed = slot == 0 && continued.nonEmpty
+      // A parent that did not fill the remaining demand was read to its end: its stored keys start and end
+      // exactly at the prepared endpoints (the resumed one starts at the verified predecessor).
+      val edges = (if (resumed) after.toVector else Vector.empty) ++ records.map(key)
+      if (!resumed) c.need(edges.headOption.contains(ranges(slot).first), Refusal.ManifestMismatch)
+      if (records.size < room - used) c.need(edges.lastOption.contains(ranges(slot).last), Refusal.ManifestMismatch)
+      used += records.size
+      records
+    }
+    nativePrefix(all, limit)
+  }
+
   private def revisionFile(c: UnitRead, p: Partition, after: Option[Key]): Option[Candidate] = {
     def at(rev: RevisionMeta, i: Int): Candidate = {
       val cut = files.cut(c, rev, i)

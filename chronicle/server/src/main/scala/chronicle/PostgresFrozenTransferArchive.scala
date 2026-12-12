@@ -66,6 +66,12 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
       case CursorPosition.Keyset(last) => last
       case _ => ctx.fail(Refusal.InvalidCursor)
     }}
+    if (kind == Kind.Message) return messagePage(ctx, frozen, after, at, snap, bounds)
+    if (kind == Kind.RecordKey) {
+      val native = prepared.recordKeyPrefix(ctx, frozen, at, bounds.records)
+      return framedPage(ctx, native, native.positions.map(r => (r, Vector.empty)), after, snap, bounds,
+        keyCharge(native.positions.size))
+    }
     val next: Option[Key] => Option[Candidate] = kind match {
       case Kind.Source | Kind.Revision | Kind.IngestReceipt | Kind.TerminalUpload | Kind.UploadPart =>
         val layout = directOrder(kind)
@@ -73,8 +79,6 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
         cursor => direct(ctx, layout, cursor)
       case _ => prepared.reader(ctx, frozen)
     }
-    val origins = Option.when(kind == Kind.Message)(prepared.legacyEvidence(ctx, frozen))
-    // Legacy snapshot selections still detoast a whole snapshot. Only proved Messages batch like epoch rows.
     val single = kind == Kind.Revision || kind == Kind.RevisionFile || kind == Kind.FileBlock ||
       kind == Kind.File || kind == Kind.Origin || kind == Kind.TerminalUpload
     val limit = if (single) 1 else math.min(bounds.records, 2)
@@ -90,8 +94,7 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
         case None => ended = true
         case Some(candidate) =>
           examined += 1
-          val rowLookup = legacyRow(ctx, candidate.key, origins.getOrElse(ctx.fail(Refusal.NotReady)))
-          val proven = try Some(prove(ctx, candidate, rowLookup)) catch {
+          val proven = try Some(prove(ctx, candidate, rowLookup = false)) catch {
             case TransferFailure(Refusal.Limit, _, _) if consumed > 0 => None
           }
           proven match {
@@ -102,10 +105,6 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
               else {
                 records += row; entries ++= fields; prior = Some(key(row)); consumed += 1
                 framed += frame
-                row match {
-                  case Record.Message(_: ArchiveOrigin.Legacy, _, _, _) if !rowLookup => shortened = true
-                  case _ => ()
-                }
               }
             case None => shortened = true
           }
@@ -115,6 +114,96 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
     val page = Page(records.result(), Option.when(!ended)(Cursor(kind, snap, CursorPosition.Keyset(prior.get))))
     page.check(kind, after, snap, bounds)
     ParentPage(ReadPage(page, examined, native, framed), entries.result())
+  }
+
+  private def messagePage(c: UnitRead, f: Frozen, after: Option[Cursor], at: Option[Key], snap: Digest, bounds: Bounds): ParentPage = {
+    val native = prepared.messagePrefix(c, f, at, bounds.records)
+    val assembled = messageBatch(c, native.positions)
+    framedPage(c, native, assembled.rows, after, snap, bounds, assembled.charge,
+      singletonSnapshot = native.positions.headOption.exists(p => !p.provedRow))
+  }
+
+  private final case class Messages(rows: Vector[(Record, Vector[PreparedField])], charge: PostgresFrozenTransferBatch.Charge)
+  private def messageBatch(c: UnitRead, native: Vector[MessagePosition]): Messages = {
+    import PostgresFrozenTransferBatch.{Admission, Charge}
+    import PostgresTransferFrozenBudget.{add, multiply, preflight, reserve}
+    if (native.isEmpty) return Messages(Vector.empty, Charge(0,0,0))
+    def singleton(): Messages = {
+      val first = native.head
+      val (row, fields, charged) = prove(c, prepared.messageCandidate(c, first), first.provedRow)
+      Messages(Vector(row -> fields), Charge(charged,0,0))
+    }
+    // No containing snapshot participates in a row-value batch. A custom one-datum renderer also stays on the seam.
+    val points = native.takeWhile(_.provedRow)
+    if (points.isEmpty || renderer != PostgresTransferDatumRenderer) return singleton()
+    val stored = messageStored(c, points)
+    val expansion = takeProbe(stored, MaxNativeWalk, s => s.expansionCost)
+    if (expansion.isEmpty) return singleton()
+    val expanded = messageExpanded(c, expansion)
+    val walk = takeProbe(expanded, MaxNativeWalk, r => r.walkCost)
+    if (walk.isEmpty) return singleton()
+    val charged = messageCharges(c, walk)
+    val admission = admitMessages(c, charged)
+    admission match {
+      case Admission.Singleton(_) => singleton()
+      case Admission.Prefix(rows) =>
+        val text = messageText(c, rows.map(_.position))
+        // Bound the text retrieved by JDBC first, then charge parse/sort and retained framing output before rendering.
+        val initial = rows.foldLeft(0L)((n, r) => add(c.kind, n, r.charge.scratch))
+        var retained = initial
+        var accepted = 0
+        var stopped = false
+        val result = Vector.newBuilder[(Record, Vector[PreparedField])]
+        while (accepted < rows.size && !stopped) {
+          val pos = rows(accepted).position
+          val in = text(accepted)
+          try {
+            val lexical = preflight(c.kind, in, window = false)
+            // Lexical heap includes the render allocations. Retain the output as well as a validating frame;
+            // the manifest encoder builds a byte vector (plus array/builder copies) for an inline datum.
+            val frame = multiply(c.kind, add(c.kind, multiply(c.kind, lexical.output, 2L), TupleBytes), FrameFactor)
+            if (accepted > 0) reserve(c.kind, add(c.kind, retained, add(c.kind, lexical.heap, frame)))
+            val proof = PostgresTransferDatumRenderer.proof(c.kind, in)
+            val candidate = prepared.messageCandidate(c, pos)
+            val field = Option.when(proof.ref.length > BlockBytes) {
+              PreparedField(Entry(pos.key, ValueField.Message, ValueForm.SemanticJson, proof.ref, candidate.datums.head._2), Grid.Datum)
+            }
+            val value = field.fold[Value](Value.SemanticJson(proof.json))(_ => Value.Blocked(ValueForm.SemanticJson, proof.ref))
+            val r = candidate.materialize(Vector(value -> proof.json))
+            c.need(key(r) == pos.key)
+            result += r -> field.toVector
+            retained = add(c.kind, retained, add(c.kind, lexical.heap-LexicalSetup, frame))
+            accepted += 1
+          } catch {
+            // A legal row that does not fit aggregate charge is next, not lost. First row gets the old admission.
+            case TransferFailure(Refusal.Limit, _, _) => stopped = true
+          }
+        }
+        if (accepted == 0) singleton()
+        else Messages(result.result(), rows.map(_.charge).foldLeft(Charge(0,0,0))(plusCharge(c, _, _)))
+    }
+  }
+
+  private def framedPage[A](c: UnitRead, native: PostgresFrozenTransferBatch.NativePrefix[A],
+    ready: Vector[(Record, Vector[PreparedField])], after: Option[Cursor], snapshot: Digest, bounds: Bounds,
+    charge: PostgresFrozenTransferBatch.Charge, singletonSnapshot: Boolean = false): ParentPage = {
+    import PostgresFrozenTransferBatch.{Outcome, Suffix}
+    var framed = 0L
+    val prefix = ready.takeWhile { (row, _) =>
+      val n = encode(row).size.toLong
+      val fits = n <= bounds.bytes - framed
+      if (fits) framed += n
+      fits
+    }
+    c.need(prefix.nonEmpty || (native.positions.isEmpty && native.suffix == Suffix.Exhausted), Refusal.Limit)
+    val exhausted = prefix.size == native.positions.size && native.suffix == Suffix.Exhausted
+    val more = !exhausted || prefix.size == bounds.records || singletonSnapshot
+    val next = Option.when(more)(Cursor(c.kind, snapshot, CursorPosition.Keyset(key(prefix.last._1))))
+    val outcome = Outcome(native.positions.size + (if (native.suffix == Suffix.Exhausted) 0 else 1), charge,
+      prefix.size, native.positions.lift(prefix.size-1), exhausted, next, prefix.flatMap(_._2))
+    val page = Page(prefix.map(_._1), outcome.emitted)
+    page.check(c.kind, after, snapshot, bounds)
+    ParentPage(ReadPage(page, outcome.examined, outcome.charged.native, framed), outcome.fields)
   }
 
   private def legacyRow(c: UnitRead, parent: Key, origins: => Partition): Boolean = (parent.kind, parent.parts) match {
@@ -310,6 +399,170 @@ private[chronicle] object PostgresFrozenTransferArchive {
     }
   }
 
+  final case class MessagePosition(origin: ArchiveOrigin, position: Int, cut: Option[RevisionId], provedRow: Boolean) {
+    def key: Key = Key(Kind.Message, Vector(Part.Archive(origin), Part.Num(position)))
+  }
+  def messagePoint(c: UnitRead, pos: MessagePosition): Query = pos.origin match {
+    case ArchiveOrigin.Epoch(e) => Query(s"""SELECT epoch,position FROM ONLY ${c.table(EpochMessages)}
+      WHERE epoch=? AND position=?""", Seq(e, pos.position))
+    case ArchiveOrigin.Legacy(id) => Query(s"""SELECT session_id,revision,position FROM ONLY ${c.table(LegacyPositions)}
+      WHERE $RevisionWhere AND position=?""", revArgs(id) :+ pos.position)
+  }
+  def matchesMessage(c: UnitRead, p: MessagePosition, r: ResultSet, column: Int): Boolean = p.origin match {
+    case ArchiveOrigin.Epoch(e) => c.optId(r, column).contains(e) && r.getInt(column+1) == p.position && !r.wasNull()
+    case ArchiveOrigin.Legacy(id) => c.optId(r, column).contains(id.session) && r.getInt(column+1) == id.revision &&
+      r.getInt(column+2) == p.position && !r.wasNull()
+  }
+
+  // Same caps and reserves as the singleton's SQL admission. The batch additionally caps the SUM of the
+  // inputs, server temporaries and framing charges. An aggregate cut NEVER makes a single datum illegal.
+  private val NativeCap = PostgresTransferDatumRenderer.NativeCap
+  private val Header = java.lang.Integer.BYTES.toLong
+  private val MaxJsonb = (1L << 28) + 3L // jsonb.h JENTRY_OFFLENMASK and varlena header
+  private val MaxToastExpansion = 256L // pglz/lz4 match-length bound; also used by the frozen scalar reader
+  private val DetoastCopies = 3L // renderer's measured maximum address space for scalar empty-path rebuilding
+  private val NativeWalkFactor = 256L
+  private val MaxNativeWalk = 512L * BlockBytes
+  private val NativeTextCap = 16L * BlockBytes
+  private val NativeIntegerDigits = 131072L
+  private val SmallIntegerDigits = 128L
+  private val NativeTextFixed = 32L
+  private val TupleBytes = 256L
+  private val FrameFactor = 16L // frame arrays and boxed-reference Vectors, as for the renderer's windows
+  private val LexicalSetup = BlockBytes.toLong
+  private val EmptyPath = "OPERATOR(pg_catalog.#>) '{}'::pg_catalog.text[]"
+  private def keyCharge(size: Int): PostgresFrozenTransferBatch.Charge = PostgresFrozenTransferBatch.Charge(size * TupleBytes,0,0)
+
+  private final case class Stored(position: MessagePosition, size: Long, compression: Option[String]) {
+    def recognized: Boolean = compression.forall(c => c == "pglz" || c == "lz4")
+    def eligible: Boolean = recognized && size > 0 && size <= NativeCap
+    def expansionCost: Long = if (!eligible) Long.MaxValue else {
+      val maximum = if (compression.nonEmpty) ((size+Header)*MaxToastExpansion).min(MaxJsonb) else size+Header
+      maximum * DetoastCopies
+    }
+  }
+  private final case class Expanded(position: MessagePosition, size: Long) {
+    def walkCost: Long = if (size > 0 && size <= NativeCap) size * NativeWalkFactor else Long.MaxValue
+  }
+  private def takeProbe[A](rows: Vector[A], cap: Long, bytes: A => Long): Vector[A] = {
+    var room = cap - rows.size * TupleBytes
+    rows.takeWhile { a =>
+      val n = bytes(a)
+      val fits = n >= 0 && n <= room
+      if (fits) room -= n
+      fits
+    }
+  }
+  private def plusCharge(c: UnitRead, a: PostgresFrozenTransferBatch.Charge, b: PostgresFrozenTransferBatch.Charge):
+      PostgresFrozenTransferBatch.Charge = {
+    import PostgresTransferFrozenBudget.add
+    PostgresFrozenTransferBatch.Charge(add(c.kind, a.native, b.native), add(c.kind, a.backend, b.backend), add(c.kind, a.scratch, b.scratch))
+  }
+
+  /** A point lookup per selected position, using the checked unique native index. No containing snapshot
+    * and no join/rejection in the native prefix. LEFT retains the missing obligation; LIMIT 2 exposes a duplicate.
+    * The projection never stages detoasted values other than the admitted text sent to JDBC. */
+  private def messageQuery(c: UnitRead, rows: Vector[MessagePosition], projection: String): Query = {
+    val tables = rows.zipWithIndex.groupBy(_._1.origin.isInstanceOf[ArchiveOrigin.Epoch])
+    val arms = tables.toVector.sortBy(_._1).map { (epoch, points) =>
+      val keys = if (epoch) "k(slot,origin,pos)" else "k(slot,origin,rev,pos)"
+      val values = points.map { (_, slot) => if (epoch) s"($slot,?::uuid,?::integer)" else s"($slot,?::uuid,?::integer,?::integer)" }.mkString(",")
+      val table = c.table(if (epoch) EpochMessages else LegacyPositions)
+      val parent = if (epoch) "epoch=k.origin" else "session_id=k.origin AND revision=k.rev"
+      val identity = if (epoch) "epoch AS origin,NULL::integer AS rev,position" else "session_id AS origin,revision AS rev,position"
+      val sql = s"""SELECT k.slot,m.origin,m.rev,m.position,$projection
+        FROM (VALUES $values) $keys LEFT JOIN LATERAL (SELECT $identity,value FROM ONLY $table
+          WHERE $parent AND position=k.pos LIMIT 2) m ON true"""
+      val args = points.flatMap { (p, _) => p.origin match {
+        case ArchiveOrigin.Epoch(e) => Vector[Sql.Param](e,p.position)
+        case ArchiveOrigin.Legacy(id) => revArgs(id) :+ p.position
+      }}
+      Query(sql,args)
+    }
+    Query(arms.map(_.sql).mkString(" UNION ALL "), arms.flatMap(_.args))
+  }
+
+  private def messageRows[A](c: UnitRead, rows: Vector[MessagePosition], projection: String)(read: ResultSet => A): Vector[A] = {
+    import PostgresFrozenTransferBatch.{Matches, Obligation}
+    val q = messageQuery(c, rows, projection)
+    val hits = Sql.rows(c.s.connection, q.sql, q.args*) { r =>
+      val slot = r.getInt(1)
+      c.need(slot >= 0 && slot < rows.size, Refusal.ManifestMismatch)
+      val hit = c.optId(r, 2).map { id =>
+        val rev = r.getInt(3)
+        val origin: ArchiveOrigin = if (r.wasNull()) ArchiveOrigin.Epoch(id) else ArchiveOrigin.Legacy(RevisionId(id,rev))
+        val n = r.getInt(4)
+        c.need(!r.wasNull(), Refusal.ManifestMismatch)
+        (origin -> n) -> read(r)
+      }
+      slot -> hit
+    }.groupMap(_._1)(_._2)
+    rows.indices.map { i =>
+      val found = hits.getOrElse(i, Nil).flatten
+      val expected = rows(i).origin -> rows(i).position
+      val obligation = Obligation(expected, true, found match {
+        case Nil => Matches.Zero
+        case (actual,_) :: Nil => Matches.One(actual)
+        case _ => Matches.Multiple
+      })
+      obligation.found match {
+        case Matches.Zero => c.fail(Refusal.MissingLink)
+        case Matches.Multiple => c.fail(Refusal.Duplicate)
+        case Matches.One(actual) => c.need(actual == obligation.expected, Refusal.ManifestMismatch)
+      }
+      found.head._2
+    }.toVector
+  }
+
+  private def messageStored(c: UnitRead, rows: Vector[MessagePosition]): Vector[Stored] =
+    messageRows(c, rows, "pg_catalog.pg_column_size(m.value)::bigint,pg_catalog.pg_column_compression(m.value)")(r =>
+      r.getLong(5) -> Option(r.getString(6))).zip(rows).map { case ((n,compression), p) => Stored(p,n,compression) }
+
+  private def messageExpanded(c: UnitRead, stored: Vector[Stored]): Vector[Expanded] = {
+    val values = messageRows(c, stored.map(_.position), s"""CASE
+      WHEN m.rev IS NOT NULL AND pg_catalog.pg_column_size(m.value)<= $NativeCap
+        THEN pg_catalog.pg_column_size(m.value $EmptyPath)::bigint + $Header
+      WHEN pg_catalog.pg_column_compression(m.value) IS NULL
+        THEN pg_catalog.pg_column_size(m.value)::bigint + $Header
+      WHEN pg_catalog.pg_column_size(m.value)<= $NativeCap
+        AND pg_catalog.pg_column_compression(m.value) IN ('lz4','pglz')
+        THEN pg_catalog.pg_column_size(m.value $EmptyPath)::bigint END""")(_.getLong(5))
+    stored.zip(values).map((s, size) => Expanded(s.position,size))
+  }
+
+  private def messageCharges(c: UnitRead, rows: Vector[Expanded]): Vector[PostgresFrozenTransferBatch.Candidate[MessagePosition, Key]] = {
+    import PostgresFrozenTransferBatch.{Candidate as BatchCandidate, Charge}
+    import PostgresTransferFrozenBudget.{MaxDepth, MaxEscape, InputFactor, add, multiply}
+    val deeper = s"strict $$.**{${MaxDepth+1}}"
+    val numbers = s"strict $$.**{0 to $MaxDepth} ? (@.type() == \"number\")"
+    val decimal = messageRows(c, rows.map(_.position), s"""CASE WHEN pg_catalog.jsonb_path_exists(m.value,'$deeper') THEN NULL ELSE
+      (SELECT coalesce(sum(CASE WHEN pg_catalog.abs(n::numeric) < '1e$SmallIntegerDigits'::numeric
+        THEN $SmallIntegerDigits ELSE $NativeIntegerDigits END + pg_catalog.scale(n::numeric) + 2),0)::bigint
+      FROM pg_catalog.jsonb_path_query(m.value,'$numbers') AS matched(n)) END""") { r =>
+      val n = r.getLong(5)
+      Option.unless(r.wasNull())(n)
+    }
+    rows.zip(decimal).map { (row, n) =>
+      val upper = n.fold(Long.MaxValue)(d => add(c.kind, add(c.kind, multiply(c.kind, row.size, MaxEscape), d), NativeTextFixed))
+      val charge = if (upper <= NativeTextCap) Charge(add(c.kind, upper, TupleBytes), row.walkCost, multiply(c.kind, upper, InputFactor))
+        else Charge(Long.MaxValue,row.walkCost,Long.MaxValue)
+      BatchCandidate(row.position, charge, Vector.empty)
+    }
+  }
+  private def admitMessages(c: UnitRead, rows: Vector[PostgresFrozenTransferBatch.Candidate[MessagePosition,Key]]):
+      PostgresFrozenTransferBatch.Admission[MessagePosition, Key] = {
+    import PostgresFrozenTransferBatch.Admission
+    import PostgresTransferFrozenBudget.{add, reserve}
+    var scratch = rows.size * TupleBytes
+    val prefix = takeProbe(rows, NativeBytes, _.charge.native).takeWhile { a =>
+      val next = add(c.kind, scratch, a.charge.scratch)
+      try { reserve(c.kind, next); scratch = next; true }
+      catch { case TransferFailure(Refusal.Limit, _, _) => false }
+    }
+    if (prefix.isEmpty) Admission.Singleton(rows.head) else Admission.Prefix(prefix)
+  }
+  private def messageText(c: UnitRead, rows: Vector[MessagePosition]): Vector[String] = messageRows(c, rows, "m.value::text")(c.text(_,5))
+
   // Keep the loaded metadata separate from each datum and never retain a proof beyond the framed prefix.
   final case class Candidate(key: Key, charge: Long, datums: Vector[(ValueField, Locator)])
     (val materialize: Vector[(Value, io.circe.Json)] => Record)
@@ -336,20 +589,23 @@ private[chronicle] object PostgresFrozenTransferArchive {
   }
   final case class RevisionMeta(id: RevisionId, binding: UUID, origin: ArchiveOrigin, prefix: Option[Prefix],
     messages: Int, files: Int, external: Boolean)
+  private val CutColumns = "binding_id,epoch,message_count,record_count,raw_bytes,message_bytes,fragment_count," +
+    "raw_state,message_chain,message_time,files_binding,files_count"
+  private type CutMeta = (UUID, Option[UUID], Boolean, Option[Prefix], Int)
+  private def cutMeta(c: UnitRead, r: ResultSet, shift: Int): CutMeta = {
+    val b = c.uuid(r, shift+1); val e = c.optId(r, shift+2); val external = c.bound(r.getBytes(shift+11))
+    val p = e.map { _ =>
+      val n = r.getLong(shift+5)
+      Prefix(c.count(r.getInt(shift+3)), c.count(r.getInt(shift+4)), n, c.add(0, r.getLong(shift+6)),
+        c.add(0, r.getLong(shift+7)), c.rawState(r.getBytes(shift+8), n, external), c.digest(r, shift+9),
+        c.parsedTime(r, shift+10))
+    }
+    (b, e, external, p, r.getInt(shift+12))
+  }
   def revision(c: UnitRead, id: RevisionId): RevisionMeta = revision(c, id, None)
   def revision(c: UnitRead, id: RevisionId, provedLength: Option[Int]): RevisionMeta = {
-    val q = Query(s"""SELECT binding_id,epoch,message_count,record_count,raw_bytes,message_bytes,fragment_count,
-      raw_state,message_chain,message_time,files_binding,files_count FROM ONLY ${c.table(Revisions)} WHERE $RevisionWhere""", revArgs(id))
-    val result = c.must(q) { r =>
-      val b = c.uuid(r, 1); val e = c.optId(r, 2); val external = c.bound(r.getBytes(11))
-      val p = e.map { _ =>
-        val n = r.getLong(5)
-        Prefix(c.count(r.getInt(3)), c.count(r.getInt(4)), n, c.add(0, r.getLong(6)), c.add(0, r.getLong(7)),
-          c.rawState(r.getBytes(8), n, external), c.digest(r, 9), c.parsedTime(r, 10))
-      }
-      (b, e, external, p, r.getInt(12))
-    }
-    val (b, epoch, external, prefix, filesCount) = result
+    val q = Query(s"SELECT $CutColumns FROM ONLY ${c.table(Revisions)} WHERE $RevisionWhere", revArgs(id))
+    val (b, epoch, external, prefix, filesCount) = c.must(q)(cutMeta(c, _, 0))
     def length(files: Boolean): Int = c.must(PostgresFrozenTransferArchiveLegacy.count(c.s, id, files)) { r =>
       val n = r.getInt(1); c.need(!r.wasNull()); c.count(n)
     }
@@ -357,6 +613,29 @@ private[chronicle] object PostgresFrozenTransferArchive {
     val files = if (external) filesCount else if (epoch.nonEmpty) 1 else length(true)
     c.need(files >= 0 && (epoch.isEmpty || files == 1) && (!external || files > 0))
     RevisionMeta(id, b, epoch.fold[ArchiveOrigin](ArchiveOrigin.Legacy(id))(ArchiveOrigin.Epoch.apply), prefix, messages, files, external)
+  }
+
+  // These are point obligations from bounded prepared ranges, never a join down from the whole revisions table.
+  def epochCuts(c: UnitRead, ids: Vector[RevisionId]): Vector[RevisionMeta] = {
+    if (ids.isEmpty) return Vector.empty
+    val points = ids.indices.map(i => s"($i,?::uuid,?::integer)").mkString(",")
+    val q = Query(s"""SELECT w.slot,r.session_id,r.revision,$CutColumns FROM (VALUES $points) w(slot,sid,rev)
+      LEFT JOIN LATERAL (SELECT session_id,revision,$CutColumns FROM ONLY ${c.table(Revisions)}
+        WHERE session_id=w.sid AND revision=w.rev LIMIT 2) r ON true""", ids.flatMap(revArgs))
+    val hits = Sql.rows(c.s.connection, q.sql, q.args*) { r =>
+      val slot = r.getInt(1)
+      c.need(slot >= 0 && slot < ids.size, Refusal.ManifestMismatch)
+      val id = RevisionId(c.optId(r, 2).getOrElse(c.fail(Refusal.MissingLink)), r.getInt(3))
+      c.need(id == ids(slot), Refusal.ManifestMismatch)
+      val (b, epoch, external, prefix, files) = cutMeta(c, r, 3)
+      c.need(epoch.nonEmpty && (!external || files == 1), Refusal.ManifestMismatch)
+      slot -> RevisionMeta(id, b, ArchiveOrigin.Epoch(epoch.get), prefix, prefix.get.messageCount, 1, external)
+    }.groupMap(_._1)(_._2)
+    ids.indices.map(i => hits.getOrElse(i, Nil) match {
+      case r :: Nil => r
+      case Nil => c.fail(Refusal.MissingLink)
+      case _ => c.fail(Refusal.Duplicate)
+    }).toVector
   }
 
   def locator(c: UnitRead, k: Key): Locator = Locator(k.parts.flatMap {
