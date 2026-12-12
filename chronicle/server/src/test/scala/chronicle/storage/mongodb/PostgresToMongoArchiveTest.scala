@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.std.Hotswap
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{ArchiveDeclaration, Database, DomainError, IndexProfileCatalog, PostgresAccountUnits, PostgresArchive, PostgresFrozenTransferArchive, PostgresFrozenTransferArchiveFiles, PostgresFrozenTransferRegistry, PostgresLifecycle, PostgresMaintenance, PostgresOwnerMutations, PostgresTransferDatumRenderer, PostgresTransferFence, PostgresUploads, UploadFixtures, UploadPolicy}
+import chronicle.{ArchiveDeclaration, Database, DomainError, IndexProfileCatalog, PostgresAccountUnits, PostgresArchive, PostgresFrozenTransferArchive, PostgresFrozenTransferArchiveFiles, PostgresFrozenTransferRegistry, PostgresLifecycle, PostgresMaintenance, PostgresOwnerMutations, PostgresTransferDatumRenderer, PostgresTransferFence, PostgresUploads, UploadFixtures, UploadPolicy, Uploads, Wire}
 import chronicle.api.{ContentView, IngestReceipt, IngestRequest, UploadOpen, UploadState}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
@@ -53,6 +53,52 @@ final class PostgresToMongoArchiveTest extends ServerSuite {
       _ <- IO(manifest.requireSame(captured))
     } yield Slice(source, manifest, Reservation(frozen, manifest.root), narrow)
   }
+
+  private def reseal(fence: PostgresTransferFence, clean: Slice, change: PartialFunction[Record, Record]): IO[Slice] = {
+    val frozen = clean.reservation.frozen
+    val at = ExportWitness.Source(frozen)
+    val changed = clean.rows.collect { case (kind, rows) if rows.exists(change.isDefinedAt) =>
+      kind -> rows.map(change.applyOrElse(_, identity[Record])).sortBy(key)(using keyOrder)
+    }
+    val all = clean.rows ++ changed
+    def read(kind: Kind, after: Option[Cursor], bounds: Bounds): IO[Page] = changed.get(kind) match {
+      case None => clean.source.exporting(bounds)(_.page(kind, after))
+      case Some(rows) => fence.readFrozen(frozen) { _ =>
+        val remaining = after.fold(rows) { cursor =>
+          cursor.check(kind, at.snapshot)
+          val last = cursor.position.asInstanceOf[CursorPosition.Keyset].last
+          rows.dropWhile(row => keyOrder.lteq(key(row), last))
+        }
+        val page = remaining.take(bounds.records)
+        val next = Option.when(page.size < remaining.size)(Cursor(kind, at.snapshot, CursorPosition.Keyset(key(page.last))))
+        Page(page, next)
+      }
+    }
+    val source = F.frozenSlice(frozen, all, read, fence.readFrozen(frozen)(_ => ()))
+    for {
+      single <- source.exporting(Single)(ExportView.scan(_, Single))
+      wide <- source.exporting(Wide)(ExportView.scan(_, Wide))
+      _ <- IO(single.requireSame(wide))
+    } yield Slice(source, wide, Reservation(frozen, wide.root), all)
+  }
+
+  private def refuseRebound(fence: PostgresTransferFence, target: MongoTransfer, clean: Slice, request: UUID)(
+    change: PartialFunction[Record, Record]): IO[Unit] = for {
+    bad <- reseal(fence, clean, change)
+    focus = bad.rows(Kind.IngestReceipt).collectFirst { case row: Record.IngestReceipt if row.request == request => key(row) }.get
+    before <- pristine(target)
+    error <- MongoTransferRegistryImportFixtures.refused(
+      bad.source.exporting(Wide)(target.preflight(bad.reservation, bad.manifest, _)), Refusal.MissingLink)
+    after <- pristine(target)
+    _ <- IO {
+      assertNotEquals(bad.manifest.root, clean.manifest.root)
+      assertEquals(error, TransferFailure(Refusal.MissingLink, Some(focus.kind), Some(rangeOf(focus))))
+      assertEquals(after, before)
+    }
+  } yield ()
+
+  private final case class LiveRequests(a: IngestReceipt, b: IngestReceipt, requestB: IngestRequest,
+    upload: UploadOpen, uploaded: IngestReceipt)
 
   private final case class Retained(direct: IngestRequest, result: IngestReceipt, abandoned: UploadOpen, aborted: UploadState,
     accepted: UploadOpen, committed: UploadState)
@@ -114,10 +160,11 @@ final class PostgresToMongoArchiveTest extends ServerSuite {
         val first = UploadFixtures.header(1) ++ UploadFixtures.pi("first", "s", "user", "base α", 1)
         val second = first ++ UploadFixtures.pi("second", "first", "assistant", "extension β", 2)
         val third = second ++ UploadFixtures.pi("third", "second", "user", "later γ", 3)
-        val (session, info, history, retained) = started(config) { db =>
+        val (session, info, history, retained, live) = started(config) { db =>
           val pg = new PostgresArchive(db, config)
           val a = pg.ingest("a", UploadFixtures.request(identity, 0, first))
-          val b = pg.ingest("a", UploadFixtures.request(identity, 1, second))
+          val requestB = UploadFixtures.request(identity, 1, second)
+          val b = pg.ingest("a", requestB)
           assertEquals(a.sessionId, b.sessionId)
           val cuts = Vector(a, b).map { r =>
             val revision = r.revision
@@ -130,7 +177,11 @@ final class PostgresToMongoArchiveTest extends ServerSuite {
           UploadFixtures.send(uploads, "a", abandoned, UploadFixtures.part(0, delta))
           uploads.abort("a", abandoned)
           val replay = writeReceipts(db, pg, uploads, second, delta)
-          (b.sessionId, pg.session("a", b.sessionId), cuts, replay)
+          val declaration = UploadFixtures.declaration(UploadFixtures.source(), 0, first, None)
+          val upload = uploads.open("a", declaration).uploadId
+          UploadFixtures.send(uploads, "a", upload, UploadFixtures.part(0, first))
+          val live = LiveRequests(a, b, requestB, declaration, uploads.commit("a", upload))
+          (b.sessionId, pg.session("a", b.sessionId), cuts, replay, live)
         }
         val disabled = config.copy(users = config.users.map(_.copy(enabled = false)))
         started(disabled) { db =>
@@ -152,6 +203,20 @@ final class PostgresToMongoArchiveTest extends ServerSuite {
               empty <- pristine(initial)
               witness <- fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store))
               slice <- captureArchive(fence, witness)
+              _ <- refuseRebound(fence, initial, slice, live.b.requestId) {
+                case row: Record.IngestReceipt if row.request == live.b.requestId =>
+                  row.copy(result = Value.SemanticJson(Wire.encode(IngestReceipt.codecJson, live.a.copy(requestId = row.request))))
+              }
+              substituted = Uploads.stored(live.upload.copy(requestId = UUID.randomUUID()))
+              digest = Uploads.declarationDigest(substituted)
+              result = Value.SemanticJson(Wire.encode(IngestReceipt.codecJson, live.uploaded.copy(requestId = substituted.requestId)))
+              _ <- refuseRebound(fence, initial, slice, substituted.requestId) {
+                case row: Record.IngestReceipt if row.request == live.uploaded.requestId =>
+                  row.copy(request = substituted.requestId, digest = digest, result = result)
+                case row: Record.TerminalUpload if row.request == live.uploaded.requestId =>
+                  row.copy(request = substituted.requestId, declarationDigest = digest,
+                    declaration = Value.SemanticJson(Wire.encode(UploadOpen.codecJson, substituted)), receipt = Some(result))
+              }
               r = slice.reservation
               staged <- copy(initial, slice, Wide)
               uploaded = retained.committed.receipt.get
@@ -220,6 +285,7 @@ final class PostgresToMongoArchiveTest extends ServerSuite {
           UploadRows.attempts, UploadRows.parts, UploadRows.bytes.collection, UploadRows.messageIds)
         def stored() = protectedCollections.map(c => mongo.rows(c.name))
         val untouched = stored()
+        assertEquals(ordinary.ingest("a", live.requestB), live.b)
         assertEquals(ordinary.ingest("a", retained.direct), retained.result)
         assertEquals(intercept[DomainError](ordinary.ingest("a", retained.direct.copy(expectedRevision = 1))).code, "conflict")
         assertEquals(intercept[DomainError](uploads.open("a", retained.abandoned)).code, "conflict")

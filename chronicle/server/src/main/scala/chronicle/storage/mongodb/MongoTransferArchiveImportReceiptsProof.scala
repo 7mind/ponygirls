@@ -30,7 +30,13 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
   private def stored(archive: Archive, row: Record.IngestReceipt, json: io.circe.Json): StoredReceipt = {
     val result = Admission.decode(IngestReceipt.codecJson, json, meter(row))._1
     val source = archive.sources.getOrElse(result.sessionId, refuse(key(row), Refusal.MissingLink))
-    Admission.receipt(row, json, source, None)
+    val receipt = Admission.receipt(row, json, source, None)
+    // A matching terminal and receipt are not independent evidence: both must agree with the retained envelope.
+    if (!source.tombstone) {
+      val revision = RevisionId(result.sessionId, result.revision)
+      need(archive.cuts.get(revision).exists(_.requestId == result.requestId), row, Refusal.MissingLink)
+    }
+    receipt
   }
 
   final class Plan private[MongoTransferArchiveImportReceiptsProof] (archive: Archive, bounds: Bounds,
