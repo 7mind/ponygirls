@@ -40,10 +40,15 @@ private[chronicle] object PostgresFrozenTransferArchiveLegacy {
     // Equal JSONB trees print identically except for numeric display scales. Walk matching numeric slots
     // in native JSONB order without formatting them: rendering their text here could allocate precisely
     // the giant decimal representations the renderer refuses. Deeper values also keep the old path.
-    val sameText = s"""NOT pg_catalog.jsonb_path_exists(e.value,'$beyondRenderer') AND NOT EXISTS (
+    // An element the renderer refuses on size is never walked, here or below: its revision keeps the snapshot
+    // path, where the renderer's own admission ends the transfer. The guard reads the expanded size that the
+    // equality test already measures, with the renderer's own bound and its four-byte header charge.
+    // CASE orders the guard before the walks; the planner may reorder the operands of AND.
+    val sameText = s"""CASE WHEN pg_catalog.pg_column_size(e.value $emptyPath) + ${java.lang.Integer.BYTES} <= ${PostgresTransferDatumRenderer.NativeCap}
+      THEN NOT pg_catalog.jsonb_path_exists(e.value,'$beyondRenderer') AND NOT EXISTS (
       SELECT FROM ROWS FROM (pg_catalog.jsonb_path_query(e.value,'$numbers'),
         pg_catalog.jsonb_path_query(m.value,'$numbers')) AS pair(snapshot_number,row_number)
-      WHERE pg_catalog.scale(pair.snapshot_number::numeric) IS DISTINCT FROM pg_catalog.scale(pair.row_number::numeric))"""
+      WHERE pg_catalog.scale(pair.snapshot_number::numeric) IS DISTINCT FROM pg_catalog.scale(pair.row_number::numeric)) ELSE false END"""
     Query(s"""WITH legacy_array(messages) AS MATERIALIZED (${source.sql})
       SELECT ($length) AS expected, compared.present, compared.equivalent,
         (SELECT count(*) FROM (SELECT p.position FROM (${projected.sql}) p ORDER BY p.position

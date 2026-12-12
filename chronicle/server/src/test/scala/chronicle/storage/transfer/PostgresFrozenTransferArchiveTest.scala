@@ -451,6 +451,42 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
     }
   }
 
+  test("oversized legacy messages keep snapshot admission without bypassing the position census") {
+    import PostgresFrozenTransferArchive.UnitRead
+    import PostgresFrozenTransferArchiveLegacy.{Projection, census, projection}
+    import PostgresFrozenTransferRead.Query
+    owned { f =>
+      f.db.initialize()
+      val initial = PgFixtures.config()
+      Using.resource(java.sql.DriverManager.getConnection(initial.jdbcUrl, initial.databaseUser, PgFixtures.databasePassword)) { admin =>
+        val login = quote(f.config.databaseUser)
+        Sql.exec(admin, s"GRANT SET ON PARAMETER temp_file_limit TO $login")
+        try {
+          val fence = current(f.db); val witness = read(fence.freeze(PostgresTransferFenceFixture.request()))
+          val s = new Session(fence, witness, None)
+          val oversized = s"""{"id":"a","retained":[${"0," * 239999}0]}"""
+          val source = Query("SELECT ?::jsonb", Seq(s"[$oversized]"))
+          val exact = Query("SELECT 0 AS position,'a'::text AS message_id,?::jsonb AS value", Seq(oversized))
+          val empty = exact.copy(sql = exact.sql + " WHERE false")
+          val extra = exact.copy(sql = exact.sql + " UNION ALL SELECT 1,'b'::text,'{\"id\":\"b\"}'::jsonb")
+          def compare(rows: Query): Projection = s.checked { c =>
+            // One expanded message fits this tuplestore; hundreds of thousands of scale slots do not.
+            Sql.exec(c.connection, "SET LOCAL work_mem='4MB'")
+            Sql.exec(c.connection, "SET LOCAL temp_file_limit=0")
+            projection(new UnitRead(c, Kind.Origin, Placement.Store), census(source, rows))
+          }
+          check(Refusal.Limit)(s.checked { c =>
+            val snapshot = Query("SELECT (?::jsonb) #> '{0}'::text[]", source.args)
+            PostgresTransferDatumRenderer.admit(c, Kind.Message, snapshot).prove()
+          })
+          assertEquals(compare(exact), Projection(1, false))
+          check(Refusal.InvalidDensity)(compare(empty))
+          check(Refusal.InvalidDensity)(compare(extra))
+        } finally Sql.exec(admin, s"REVOKE SET ON PARAMETER temp_file_limit FROM $login")
+      }
+    }
+  }
+
   test("external windows read the bound disk, keep revision continuations, and reject equal-length substitution") {
     owned { f =>
       f.db.initialize()
