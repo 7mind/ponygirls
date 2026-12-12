@@ -94,21 +94,34 @@ private[clickhouse] object ClickHouseTransferRegistryBlocks {
   }
 
   /** A rejected value never calls the canonical materializer. Charge even a rendered value whose frame won't fit
-    * on the page. One instance belongs to one page or point read, not to the captured export view. */
+    * on the page. One instance belongs to one page or point read, not to the captured export view.
+    *
+    * `framed` is for a record that goes onto a checked page: an inline descriptor (at most one block) is rendered
+    * twice more on the way, by the reader's frame size and by the contract's page check, so both are charged
+    * with the first one and a record whose renderings do not fit beside the admitted ones yields `None` (before
+    * the later renderings happen). A blocked descriptor is framed by its reference alone and is rendered once. */
   final class Materialization(limit: Long) {
     private var used = 0L
     def written: Long = used
-    def canonical(json: Json, k: Key): Option[Bytes] = {
+    def canonical(json: Json, k: Key, framed: Boolean = false): Option[Bytes] = {
       val charge = canonicalCharge(json, k)
-      if (charge > limit - used) None
+      val later = if (framed) FrameRenderings else 0L
+      // The estimate bounds the rendering, so a descriptor whose estimate is inline is inline.
+      val certain = if (charge <= BlockBytes) later else 0L
+      if (charge + certain * charge > limit - used) None
       else {
         val bytes = canonicalJson(json)
         check(bytes.size <= charge, k, Refusal.Limit)
         used += bytes.size
-        Some(bytes)
+        val extra = if (bytes.size <= BlockBytes) later * bytes.size else 0L
+        if (extra > limit - used) None
+        else { used += extra; Some(bytes) }
       }
     }
   }
+  /** The renderings of an inline descriptor after the first on the way to a checked page: `encode` of the record for
+    * its frame size, and `Page.check`'s own `encode` of every record. */
+  val FrameRenderings = 2L
   def canonical(json: Json, k: Key): Bytes =
     new Materialization(ValueBytes).canonical(json, k).getOrElse(throw TransferFailure(Refusal.Limit, Some(k.kind), Some(rangeOf(k))))
 

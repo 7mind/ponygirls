@@ -307,6 +307,35 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
     }
   }
 
+  test("a page charges every rendering of an inline descriptor and cuts before the record that would exceed its work budget") {
+    ClickHouseFixture { f =>
+      val e = f.recorded()._1
+      val count = 2000
+      // Each descriptor stays inline: count * (1 + 250 digits) + (count - 1) commas + 2 brackets bytes, rendered three
+      // times on the way to a checked page (the reader's own, its frame, the contract's page check).
+      val size = count.toLong * 251L + (count - 1).toLong + 2L
+      val renderings = 3L
+      val budget = 4L * BlockBytes
+      assert(size < BlockBytes && 2L * renderings * size <= budget && 3L * renderings * size > budget)
+      val packed = io.circe.parser.parse(Vector.fill(count)("1e250").mkString("[", ",", "]")).toOption.get
+      assertEquals(canonicalJson(packed).size.toLong, size)
+      val profiles = Vector("a", "b", "c").map(id => base.copy(profile = id, descriptor = packed))
+      val expected = profiles.map(record)
+      run(e.write(v => profiles.foreach(p => v.put(ProfileRow.row(p)))))
+      val at = witness(f)
+      val first = run(e.read(RegistryRead.readPage(_, at, Logical.Profile, None, Bounds.Production)))
+      assertEquals(first.page.records.map(encode), expected.take(2).map(encode))
+      assertEquals(first.expandedBytes, 2L * renderings * size)
+      assert(first.expandedBytes <= budget)
+      assertEquals(first.page.next.map(_.position), Some(CursorPosition.Keyset(key(expected(1)))))
+      val second = run(e.read(RegistryRead.readPage(_, at, Logical.Profile, first.page.next, Bounds.Production)))
+      assertEquals(second.page.records.map(encode), expected.drop(2).map(encode))
+      assertEquals(second.expandedBytes, renderings * size)
+      assertEquals(second.page.next, None)
+      assertEquals((first.page.records ++ second.page.records).map(encode), expected.map(encode))
+    }
+  }
+
   test("preflight and readback agree about a narrow locator answer, including an empty kind") {
     ClickHouseFixture { f =>
       val (e, _) = f.configured(_.copy(maxAnswerBytes = BlockBytes.toLong))

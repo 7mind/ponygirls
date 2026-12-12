@@ -264,7 +264,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
   }
 
   private final case class Product(record: Record, descriptorBytes: Option[Bytes])
-  private def product(view: ReadView, l: Locator, work: Blocks.Materialization): Option[Product] = {
+  private def product(view: ReadView, l: Locator, work: Blocks.Materialization, framed: Boolean): Option[Product] = {
     val k = l.logical
     val answer = ReadLimits.of(view.maxAnswerBytes).answerBytes
     requireKey(l.weight <= answer && l.weight <= PageNativeBytes && l.bodyBytes <= Blocks.BodyBytes, Refusal.Limit, k)
@@ -281,13 +281,13 @@ private[clickhouse] object ClickHouseTransferRegistry {
     try k.kind match {
       case Logical.Space =>
         val json = io.circe.parser.parse(row.body).getOrElse(rangeError(Refusal.InvalidRecord, k))
-        work.canonical(json, k).map { bytes =>
+        work.canonical(json, k, framed).map { bytes =>
           val space = SpaceRow.checked(row)
           Product(Record.Space(space.id, space.dimensions, Blocks.value(json, bytes)), Some(bytes))
         }
       case Logical.Profile =>
         val profile = ProfileRow.checked(row)
-        work.canonical(profile.descriptor, k).map(bytes =>
+        work.canonical(profile.descriptor, k, framed).map(bytes =>
           Product(Record.Profile(profile.profile, profile.space, profile.policy, Blocks.value(profile.descriptor, bytes)), Some(bytes)))
       case Logical.OwnerTarget =>
         val (owner, target) = TargetRow.checked(row)
@@ -337,7 +337,8 @@ private[clickhouse] object ClickHouseTransferRegistry {
   def page(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): Page =
     readPage(view, at, kind, after, bounds).page
 
-  /** Canonical descriptor work, including any rendered candidate not emitted because of the wire-frame bound. */
+  /** Canonical descriptor work: every rendering of an inline descriptor on the way to the checked page (the first,
+    * the frame size's and the contract page check's), including a rendered candidate not emitted. */
   final case class PageRead(page: Page, expandedBytes: Long)
   def readPage(view: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): PageRead = {
     atHead(view, at)
@@ -360,7 +361,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
         fits
       }
       if (admitted.isEmpty) afterLast.headOption.foreach(l => rangeError(Refusal.Limit, l.logical))
-      (admitted.iterator.map(l => l.logical -> (() => product(view, l, work))), admitted.size, admitted.size < afterLast.size)
+      (admitted.iterator.map(l => l.logical -> (() => product(view, l, work, framed = true))), admitted.size, admitted.size < afterLast.size)
     }
     val (candidates, total, more) = selected
     val records = Vector.newBuilder[Record]
@@ -395,7 +396,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
       o.field == ValueField.Descriptor && o.form == ValueForm.SemanticJson && o.ref.length > BlockBytes &&
       offset >= 0 && offset < o.ref.length && offset % BlockBytes == 0, Refusal.InvalidBytes, k)
     requireKey(o.ref.length <= Blocks.ValueBytes, Refusal.Limit, k)
-    val item = product(view, lookup(view, k), new Blocks.Materialization(Blocks.ValueBytes))
+    val item = product(view, lookup(view, k), new Blocks.Materialization(Blocks.ValueBytes), framed = false)
       .getOrElse(rangeError(Refusal.Limit, k))
     requireKey(key(item.record) == k, Refusal.InvalidBytes, k)
     Blocks.window(o, offset, item.descriptorBytes.getOrElse(rangeError(Refusal.InvalidBytes, k)))
