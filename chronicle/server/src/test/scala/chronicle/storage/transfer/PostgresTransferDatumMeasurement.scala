@@ -96,9 +96,7 @@ object PostgresTransferDatumMeasurement {
     println(s"renderer lexicalWindowCap=$low firstRefused=$high")
     sample("window-cap",low)
     val above = value(high)
-    timed("above-window-cap","proof")(PostgresTransferDatumRenderer.proof(kind,above)).foreach { r =>
-      timed("above-window-cap","early")(PostgresTransferDatumRenderer.window(kind,above,r.ref,0))
-    }
+    timed("above-window-cap","proof")(PostgresTransferDatumRenderer.proof(kind,above))
     timed("wide","proof")(PostgresTransferDatumRenderer.proof(kind,"[" + "0,"*100000 + "0]"))
     timed("deep","proof")(PostgresTransferDatumRenderer.proof(kind,"["*100 + "0" + "]"*100))
     timed("expansive","proof")(PostgresTransferDatumRenderer.proof(kind,"1e-20000000"))

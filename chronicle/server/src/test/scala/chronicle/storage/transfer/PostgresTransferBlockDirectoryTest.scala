@@ -29,8 +29,7 @@ private object BlockDirectoryFixture {
   def base[A](use: Path => A): A = {
     val dir = Files.createTempDirectory("chronicle-block-directory")
     try use(dir) finally {
-      Using.resource(Files.newDirectoryStream(dir))(_.iterator().asScala.foreach(Files.delete))
-      Files.delete(dir)
+      Using.resource(Files.walk(dir))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
     }
   }
   def open(base: Path): Directory = PostgresTransferBlockDirectory.open(base,frozen,kinds)
@@ -227,5 +226,87 @@ final class PostgresTransferBlockDirectoryTest extends munit.FunSuite {
         dir.cleanup(active,disable)
       }
     }}
+  }
+  test("a published live handle refuses a truncated coverage file even at block EOF") {
+    base { path => Using.resource(open(path)) { dir =>
+      publish(dir,Vector(inlineProfile("inline")),Vector.empty)
+      assertEquals(dir.seek(None),None)
+      Using.resource(FileChannel.open(path.resolve("coverage"),StandardOpenOption.WRITE))(_.truncate(0))
+      refuses(Refusal.JournalDivergence)(dir.seek(None))
+    }}
+  }
+
+  test("a foreign file at the name of an unused published log survives recovery and cleanup") {
+    def sentinel(path: Path)(step: => Unit): Unit = {
+      val held = path.resolve(s"${Kind.Profile.id}-fields")
+      val bytes = Array[Byte](1,3,7)
+      privateFile(held,bytes)
+      try refuses(Refusal.SourceLayout)(step)
+      finally assert(Files.readAllBytes(held).sameElements(bytes),"recovery or cleanup touched foreign bytes")
+    }
+    base { path =>
+      Using.resource(open(path))(d => publish(d,Vector(inlineProfile("inline")),Vector.empty))
+      sentinel(path)(Using.resource(open(path))(d => { prepare(d); () }))
+    }
+    base { path => Using.resource(open(path)) { d =>
+      publish(d,Vector(inlineProfile("inline")),Vector.empty)
+      sentinel(path)(matchingCleanup(d))
+    }}
+  }
+
+  private def matchingCleanup(dir: Directory): Unit =
+    dir.cleanup(SourceStanding.Active(frozen.header.archive),TargetStanding.Disabled(Disabled(frozen.request.id,frozen.request.successor,Fixtures.id(70))))
+
+  test("terminal residue refuses preparation and permits matching cleanup") {
+    base { path =>
+      val (dir,storage) = PostgresTransferBlockDirectory.openTogether(path,frozen,kinds)
+      val foreign = path.resolve("prepared-order").resolve("foreign")
+      val sentinel = Array[Byte](1,3,7)
+      Using.resource(dir) { d =>
+        storage()
+        publish(d,Vector(inlineProfile("inline")),Vector.empty)
+        privateFile(foreign,sentinel)
+        // The terminal frontier commits; cleanup stops instead of deleting the unowned leaf.
+        refuses(Refusal.SourceLayout)(matchingCleanup(d))
+        assert(Files.readAllBytes(foreign).sameElements(sentinel))
+      }
+      Files.delete(foreign)
+      Using.resource(open(path)) { dir =>
+        refuses(Refusal.NotReady)(dir.prepareStep())
+        matchingCleanup(dir)
+      }
+      Using.resource(open(path))(d => assertEquals(d.recorded(Kind.Profile),Coverage.Start))
+    }
+  }
+
+  private def privateFile(path: Path, bytes: Array[Byte]): Unit = {
+    Files.createFile(path,java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")))
+    Files.write(path,bytes)
+  }
+
+  test("the prepared-order namespace shares recovery and terminal cleanup without sharing block contents") {
+    base { path =>
+      val name = "partition"
+      val sentinel = Array[Byte](4,7,9)
+      val leaf = path.resolve("prepared-order").resolve(name)
+      val (d,storage) = PostgresTransferBlockDirectory.openTogether(path,frozen,kinds)
+      val saved = Using.resource(d) { dir =>
+        val fs = storage()
+        fs.replace(name,"pending")(()) { file => file.write(java.nio.ByteBuffer.wrap(sentinel)); () }
+        publish(dir,Vector(inlineProfile("inline")),Vector.empty)
+        Files.readAllBytes(leaf)
+      }
+      val foreign = path.resolve("foreign")
+      privateFile(foreign,sentinel)
+      refuses(Refusal.SourceLayout)(open(path))
+      assert(Files.readAllBytes(foreign).sameElements(sentinel))
+      Files.delete(foreign)
+      Using.resource(open(path)) { dir =>
+        assertEquals(prepare(dir),DirectoryState.Published)
+        assert(Files.readAllBytes(leaf).sameElements(saved),"block recovery altered the other namespace")
+        matchingCleanup(dir)
+        assert(!Files.exists(leaf.getParent),"terminal cleanup kept the other namespace")
+      }
+    }
   }
 }

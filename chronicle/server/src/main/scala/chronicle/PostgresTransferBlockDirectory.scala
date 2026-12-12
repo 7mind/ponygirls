@@ -44,6 +44,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   private val Tag = "chronicle-postgres-block-directory"
   private val StateFile = "coverage"
   private val LockFile = "lock"
+  private val OrderSpace = "prepared-order"
   private val DigestBytes = 32
   private val SlotBytes = java.lang.Long.BYTES + java.lang.Integer.BYTES + DigestBytes
   private val MaxFrame = Bounds.Production.bytes.toInt
@@ -57,6 +58,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   private val FilePermissions = PosixFilePermissions.fromString("rw-------")
   private val DirPermissions = PosixFilePermissions.fromString("rwx------")
   private val PrivateFile = PosixFilePermissions.asFileAttribute(FilePermissions)
+  private val PrivateDir = PosixFilePermissions.asFileAttribute(DirPermissions)
   private val Self = Path.of(".")
   private type Dir = SecureDirectoryStream[Path]
   private val FileMode = Integer.parseInt("600",8)
@@ -190,8 +192,10 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   private val EmptyTail = Tail(0,0,sha(Tag.getBytes(UTF_8)))
   private case class Span(recorded: Coverage, compared: Coverage, matched: Long, fields: Tail, pages: Tail)
   private val Start = Span(Coverage.Start,Coverage.Start,0,EmptyTail,EmptyTail)
-  private case class State(spans: Map[Kind,Span], published: Boolean, terminal: Boolean, pending: UUID)
-  private def fresh(kinds: Vector[Kind]): State = State(kinds.map(_ -> Start).toMap,false,false,UUID.randomUUID())
+  private case class State(spans: Map[Kind,Span], published: Boolean, terminal: Boolean, pending: UUID,
+    identity: UUID, order: Option[Physical])
+  private def fresh(kinds: Vector[Kind]): State =
+    State(kinds.map(_ -> Start).toMap,false,false,UUID.randomUUID(),UUID.randomUUID(),None)
   private def tail(out: DataOutputStream,t: Tail): Unit = { out.writeLong(t.count); out.writeLong(t.size); digest(out,t.root) }
   private def tail(in: DataInputStream): Tail = {
     val got = Tail(in.readLong(),in.readLong(),digest(in))
@@ -201,7 +205,15 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   }
   private def pendingName(nonce: UUID): String = "pending-" + nonce.toString
 
-  def open(base: Path, frozen: Frozen, kinds: Set[Kind]): Directory = disk {
+  def open(base: Path, frozen: Frozen, kinds: Set[Kind]): Directory = acquire(base,frozen,kinds)
+
+  /** Composition uses a single handle. The namespace accessor takes no second lock and must not outlive it. */
+  def openTogether(base: Path, frozen: Frozen, kinds: Set[Kind]): (Directory,() => Storage) = {
+    val handle = acquire(base,frozen,kinds)
+    (handle,() => handle.orderStorage())
+  }
+
+  private def acquire(base: Path, frozen: Frozen, kinds: Set[Kind]): Owned = disk {
     val at = base.toAbsolutePath
     check(at.normalize() == at && at != at.getRoot && kinds.nonEmpty && kinds.forall(k => k != Kind.ValueBlock && k.accountKind.isEmpty),Refusal.SourceLayout)
     // Walk by directory descriptors without following links and without testing ownership of ancestors.
@@ -241,36 +253,86 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     }
   }
 
+  private def stamp(identity: UUID,space: String,name: String): Array[Byte] =
+    sha((identity.toString+":"+space+":"+name).getBytes(UTF_8)).bytes.toArray
+
+  /** Shared stamped-file and atomic frontier primitives. A stamp binds the namespace incarnation and
+    * final leaf; a pending replacement is stamped as its destination before the rename. */
+  final class Storage private[PostgresTransferBlockDirectory] (
+    base: Path, uid: Long, openDir: () => Dir, identity: () => UUID, space: String, guard: () => Unit, monitor: AnyRef
+  ) {
+    val headerBytes: Int = DigestBytes
+    private def leaf(name: String): Path = {
+      val p = Path.of(name)
+      check(!p.isAbsolute && p.getNameCount == 1 && p.toString == name && name.nonEmpty && name != "." && name != "..",Refusal.SourceLayout)
+      p
+    }
+    private def in[A](work: Dir => A): A = monitor.synchronized { disk { guard(); Using.resource(openDir())(work) } }
+    private def checked(dir: Dir,name: String): Unit = {
+      val attrs = dir.getFileAttributeView(leaf(name),classOf[PosixFileAttributeView],NoFollow).readAttributes()
+      val owner = dir.getFileAttributeView(classOf[PosixFileAttributeView]).readAttributes().owner()
+      check(attrs.isRegularFile && attrs.owner() == owner && attrs.permissions() == FilePermissions,Refusal.SourceLayout)
+      regular(base.resolve(name),uid)
+      check(attrs.fileKey() == fileKey(base.resolve(name)),Refusal.SourceLayout)
+    }
+    private def requireStamp(file: FileChannel,name: String): Unit = {
+      check(file.size() >= headerBytes && java.util.Arrays.equals(get(file,0,headerBytes,headerBytes),stamp(identity(),space,name)),Refusal.SourceLayout)
+    }
+    private[PostgresTransferBlockDirectory] def checkedFile[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = in { dir =>
+      checked(dir,name); Using.resource(channel(dir,leaf(name),flags*))(use)
+    }
+    def exists(name: String): Boolean = in { dir => present(checked(dir,name)).isDefined }
+    def openStamped[A](name: String, expected: String, flags: OpenOption*)(use: FileChannel => A): A =
+      checkedFile(name,flags*) { file => requireStamp(file,expected); use(file) }
+    def createStamped[A](name: String, expected: String)(use: FileChannel => A): A = in { dir =>
+      Using.resource(channel(dir,leaf(name),Read,Write,New)) { file =>
+        put(file,0,stamp(identity(),space,expected)); file.position(headerBytes.toLong)
+        use(file)
+      }
+    }
+    def removeStamped(name: String,expected: String): Unit = in { dir =>
+      checked(dir,name)
+      Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,expected))
+      dir.deleteFile(leaf(name)); sync(dir)
+    }
+    def replace(name: String,pending: String)(forceEntries: => Unit)(writeFrontier: FileChannel => Unit): Unit = in { dir =>
+      check(leaf(name) != leaf(pending),Refusal.SourceLayout)
+      if (present(checked(dir,name)).isDefined)
+        Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,name))
+      forceEntries
+      createStamped(pending,name) { c => writeFrontier(c); c.force(true) }
+      dir.move(leaf(pending),dir,leaf(name)); sync(dir)
+    }
+  }
+
+  /** At most one bounded prefix check; no progress is committed by this helper. */
+  def recoverPrefix[A](start: A, end: Long)(position: A => (Long,Long))(next: A => A): A = {
+    var result = start; var frames = 0
+    val (_,bytes) = position(start)
+    while (position(result)._1 < end && frames < CheckFrames && (frames == 0 || position(result)._2-bytes < CheckBytes)) {
+      result = next(result); frames += 1
+    }
+    result
+  }
+
   private final class Owned(base: Path, anchor: Dir, uid: Long, physical: Physical, lock: FileChannel, val frozen: Frozen,
     kinds: Vector[Kind]) extends Directory {
     private val snapshot = ExportWitness.Source(frozen).snapshot
     private var closed = false
     private var failed = false
-    private val directoryOwner = anchor.getFileAttributeView(classOf[PosixFileAttributeView]).readAttributes().owner()
     private val lockIdentity = fileKey(base.resolve(LockFile))
-    private def ownedFile(name: String): Unit = {
-      val view = anchor.getFileAttributeView(Path.of(name),classOf[PosixFileAttributeView],NoFollow)
-      val attrs = view.readAttributes()
-      check(attrs.isRegularFile && attrs.owner() == directoryOwner && attrs.permissions() == FilePermissions,Refusal.SourceLayout)
-      regular(base.resolve(name),uid)
-      check(attrs.fileKey() == fileKey(base.resolve(name)),Refusal.SourceLayout)
-    }
-    private def exists(name: String): Boolean = present(ownedFile(name)).isDefined
-    private def opened[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = {
-      ownedFile(name)
-      Using.resource(channel(anchor,Path.of(name),flags*))(use)
-    }
+    private val files = new Storage(base,uid,() => anchor.newDirectoryStream(Self,NoFollow),() => state.identity,"blocks",() => (),this)
+    private def exists(name: String): Boolean = files.exists(name)
+    private def opened[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = files.checkedFile(name,flags*)(use)
     private def create(name: String)(use: FileChannel => Unit): Unit = Using.resource(channel(anchor,Path.of(name),Read,Write,New))(use)
-    private def remove(name: String): Unit = { ownedFile(name); anchor.deleteFile(Path.of(name)) }
     private def names(): Set[String] = Using.resource(anchor.newDirectoryStream(Self,NoFollow)) { stream =>
-      val items = stream.iterator().asScala.take(4*kinds.size+4).map(_.getFileName.toString).toSet
-      check(items.size <= 4*kinds.size+3,Refusal.SourceLayout)
+      val items = stream.iterator().asScala.take(4*kinds.size+5).map(_.getFileName.toString).toSet
+      check(items.size <= 4*kinds.size+4,Refusal.SourceLayout)
       items
     }
     private def active(): Unit = {
       check(!closed && !failed && baseIdentity(base,uid) == physical,Refusal.SourceLayout)
-      ownedFile(LockFile)
-      check(fileKey(base.resolve(LockFile)) == lockIdentity,Refusal.SourceLayout)
+      check(exists(LockFile) && fileKey(base.resolve(LockFile)) == lockIdentity,Refusal.SourceLayout)
     }
     private def stateBytes(held: State): Array[Byte] = write(MaxState) { out =>
       text(out,Tag); digest(out,snapshot); out.writeBoolean(held.published); out.writeBoolean(held.terminal); uuid(out,held.pending)
@@ -279,12 +341,19 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         val s = held.spans(k)
         out.writeInt(k.id); kindState(out,s.recorded); kindState(out,s.compared); out.writeLong(s.matched); tail(out,s.fields); tail(out,s.pages)
       }
+      uuid(out,held.identity)
+      out.writeBoolean(held.order.nonEmpty); held.order.foreach { (dev,ino) => out.writeLong(dev); out.writeLong(ino) }
     }
-    private def stateRead(): State = opened(StateFile,Read) { file =>
-      val size = file.size()
+    private def stateContent(file: FileChannel,offset: Long): (Array[Byte],Digest) = {
+      val size = file.size()-offset
       check(size >= DigestBytes && size - DigestBytes <= MaxState,Refusal.JournalDivergence)
-      val data = get(file,0,(size-DigestBytes).toInt,MaxState)
-      check(sha(data) == Digest(get(file,size-DigestBytes,DigestBytes,DigestBytes).toVector),Refusal.JournalDivergence)
+      val data = get(file,offset,(size-DigestBytes).toInt,MaxState)
+      val seal = sha(data)
+      check(seal == Digest(get(file,offset+size-DigestBytes,DigestBytes,DigestBytes).toVector),Refusal.JournalDivergence)
+      (data,seal)
+    }
+    private def stateRead(): (State,Digest) = opened(StateFile,Read) { file =>
+      val (data,seal) = stateContent(file,DigestBytes)
       val (binding,out) = parse(data) { in =>
         check(text(in) == Tag,Refusal.SourceLayout)
         val id = digest(in)
@@ -296,9 +365,12 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
           check(got.matched >= 0 && got.matched <= got.fields.count,Refusal.JournalDivergence)
           k -> got
         }.toMap
-        id -> State(spans,complete,terminal,nonce)
+        val identity = uuid(in)
+        val order = Option.when(in.readBoolean())(in.readLong() -> in.readLong())
+        id -> State(spans,complete,terminal,nonce,identity,order)
       }
       check(binding == snapshot,Refusal.SourceChanged)
+      check(java.util.Arrays.equals(get(file,0,DigestBytes,DigestBytes),stamp(out.identity,"blocks",StateFile)),Refusal.JournalDivergence)
       out.spans.foreach { (k,s) =>
         Seq(s.recorded,s.compared).foreach {
           case Coverage.After(c) => c.check(k,snapshot)
@@ -306,58 +378,85 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         }
         check((s.pages.count == 0) == (s.recorded == Coverage.Start) && (!out.published || complete(s)),Refusal.JournalDivergence)
       }
-      out
+      (out,seal)
     }
-    private def initial(): State = {
+    private def initial(): (State,Digest) = {
       if (exists(StateFile)) stateRead()
       else {
         check(names() == Set(LockFile),Refusal.SourceLayout)
         val got = fresh(kinds)
-        create(StateFile)(writeState(_,got))
+        val bytes = stateBytes(got); val seal = sha(bytes)
+        create(StateFile) { c => put(c,0,stamp(got.identity,"blocks",StateFile)); writeState(c,bytes,seal) }
         sync(anchor)
-        got
+        (got,seal)
       }
     }
-    private def writeState(c: FileChannel,s: State): Unit = {
-      val bytes = stateBytes(s)
-      put(c,0,bytes); put(c,bytes.length.toLong,sha(bytes).bytes.toArray); c.force(true)
+    private def writeState(c: FileChannel,bytes: Array[Byte],seal: Digest): Unit = {
+      put(c,DigestBytes,bytes); put(c,DigestBytes+bytes.length.toLong,seal.bytes.toArray); c.force(true)
     }
-    private var state = initial()
+    private val boot = initial()
+    private var state = boot._1
+    private var committed = boot._2
+    private def checkCoverage(): Unit = {
+      check(exists(StateFile),Refusal.NotReady)
+      opened(StateFile,Read) { c =>
+        check(stateContent(c,DigestBytes)._2 == committed &&
+          java.util.Arrays.equals(get(c,0,DigestBytes,DigestBytes),stamp(state.identity,"blocks",StateFile)),Refusal.JournalDivergence)
+      }
+    }
+    private def pendingStamp: String = pendingName(state.pending)
+    private def checkPending(): Unit = if (exists(pendingStamp)) files.openStamped(pendingStamp,StateFile,Read)(_ => ())
+    private def tidyPending(): Unit = if (exists(pendingStamp)) files.removeStamped(pendingStamp,StateFile)
     private def commit(next: State)(payload: => Unit): Unit = {
-      val pending = pendingName(state.pending)
       try {
-        payload
-        create(pending)(writeState(_,next))
-        anchor.move(Path.of(pending),anchor,Path.of(StateFile))
-        sync(anchor)
-        state = next
+        checkCoverage()
+        val data = stateBytes(next); val seal = sha(data)
+        files.replace(StateFile,pendingStamp)(payload)(c => writeState(c,data,seal))
+        state = next; committed = seal
       } catch { case NonFatal(e) => failed = true; throw e }
     }
-    private def change(spans: Map[Kind,Span], published: Boolean, terminal: Boolean): State = State(spans,published,terminal,UUID.randomUUID())
+    private def change(spans: Map[Kind,Span], published: Boolean, terminal: Boolean): State =
+      state.copy(spans=spans,published=published,terminal=terminal,pending=UUID.randomUUID())
     private def complete(span: Span): Boolean = span.recorded == Coverage.End && span.compared == Coverage.End && span.matched == span.fields.count
 
     private final class Log(k: Kind, label: String) {
       val data = s"${k.id}-$label"
       val slots = s"$data-index"
       def names: Set[String] = Set(data,slots)
-      def verifySize(t: Tail): Unit = {
-        def size(name: String): Long = if (exists(name)) opened(name,Read)(_.size()) else 0L
-        check(size(data) >= t.size && size(slots) >= t.count*SlotBytes,Refusal.JournalGap)
+      private def openedLog[A](name: String,flags: OpenOption*)(use: FileChannel => A): A = files.openStamped(name,name,flags*)(use)
+      private def logicalSize(file: FileChannel): Long = file.size()-files.headerBytes
+      private def checkFiles(t: Tail, published: Boolean, terminal: Boolean): Unit = {
+        def size(name: String,expected: Long): Unit = if (exists(name)) openedLog(name,Read) { file =>
+          check(!published || t.count != 0,Refusal.SourceLayout)
+          check(logicalSize(file) >= expected,Refusal.JournalGap)
+          if (published) check(logicalSize(file) == expected,Refusal.JournalDivergence)
+        } else check(terminal || expected == 0,Refusal.JournalGap)
+        size(data,t.size); size(slots,t.count*SlotBytes)
+      }
+      def verifySize(t: Tail): Unit = checkFiles(t,state.published,state.terminal)
+      def removeFiles(t: Tail): Unit = names.foreach { name =>
+        if (exists(name)) {
+          check(!state.published || t.count != 0,Refusal.SourceLayout)
+          files.removeStamped(name,name)
+        }
       }
       def tidy(t: Tail): Unit = {
-        def cut(name: String, size: Long): Unit = if (exists(name)) opened(name,Write) { file =>
-          if (file.size() != size) { file.truncate(size); file.force(true) }
+        if (t.count == 0) removeFiles(t)
+        else if (!state.published) {
+          def cut(name: String, size: Long): Unit = openedLog(name,Write,Read) { file =>
+            if (logicalSize(file) != size) { file.truncate(size+files.headerBytes); file.force(true) }
+          }
+          cut(data,t.size); cut(slots,t.count*SlotBytes)
         }
-        cut(data,t.size); cut(slots,t.count*SlotBytes)
       }
       private def withAppend[A](name: String)(use: FileChannel => A): A =
-        if (exists(name)) opened(name,Read,Write)(use) else Using.resource(channel(anchor,Path.of(name),Read,Write,New))(use)
+        if (exists(name)) openedLog(name,Read,Write)(use) else files.createStamped(name,name)(use)
       def read(t: Tail, index: Long): (Long,Array[Byte],Digest) = {
         check(index >= 0 && index < t.count,Refusal.JournalGap)
-        val slot = opened(slots,Read)(c => ByteBuffer.wrap(get(c,index*SlotBytes,SlotBytes,SlotBytes)))
+        val slot = openedLog(slots,Read)(c => ByteBuffer.wrap(get(c,Math.addExact(files.headerBytes.toLong,index*SlotBytes),SlotBytes,SlotBytes)))
         val at = slot.getLong(); val length = slot.getInt(); val hash = new Array[Byte](DigestBytes); slot.get(hash)
         check(at >= 0 && length > 0 && length <= t.size-at,Refusal.JournalGap)
-        val bytes = opened(data,Read)(c => get(c,at,length,MaxFrame))
+        val bytes = openedLog(data,Read)(c => get(c,Math.addExact(files.headerBytes.toLong,at),length,MaxFrame))
         val held = Digest(hash.toVector)
         check(sha(bytes) == held,Refusal.JournalDivergence)
         (at,bytes,held)
@@ -369,11 +468,11 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       }
       def append(t: Tail, frames: Vector[Array[Byte]]): Unit = if (frames.nonEmpty) withAppend(data) { values =>
         withAppend(slots) { index =>
-          check(values.size() == t.size && index.size() == t.count*SlotBytes,Refusal.JournalGap)
+          check(logicalSize(values) == t.size && logicalSize(index) == t.count*SlotBytes,Refusal.JournalGap)
           var at = t.size; var row = t.count
           frames.foreach { b =>
             val slot = ByteBuffer.allocate(SlotBytes).putLong(at).putInt(b.length).put(sha(b).bytes.toArray)
-            put(values,at,b); put(index,row*SlotBytes,slot.array()); at += b.length; row += 1
+            put(values,Math.addExact(files.headerBytes.toLong,at),b); put(index,Math.addExact(files.headerBytes.toLong,row*SlotBytes),slot.array()); at += b.length; row += 1
           }
           values.force(true); index.force(true); sync(anchor)
         }
@@ -383,24 +482,49 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private def pages(k: Kind): Log = new Log(k,"pages")
     private val logs = kinds.flatMap(k => Vector(fields(k) -> state.spans(k).fields,pages(k) -> state.spans(k).pages))
     private val dataNames = logs.iterator.flatMap(_._1.names).toSet
-    private val allowed = dataNames ++ Set(StateFile,LockFile,pendingName(state.pending))
-    check(names().subsetOf(allowed),Refusal.SourceLayout)
-    names().foreach(exists)
+    private val orderPath = base.resolve(OrderSpace)
+    private def orderDir(): Dir = {
+      val identity = state.order.getOrElse(throw TransferFailure(Refusal.SourceLayout))
+      val dir = anchor.newDirectoryStream(Path.of(OrderSpace),NoFollow)
+      try {
+        val a = dir.getFileAttributeView(classOf[PosixFileAttributeView]).readAttributes()
+        check(baseIdentity(orderPath,uid) == identity && a.permissions() == DirPermissions && a.fileKey() == fileKey(orderPath),Refusal.SourceLayout)
+        dir
+      } catch { case e: Throwable => dir.close(); throw e }
+    }
+    private def orderFiles(guard: () => Unit): Storage = new Storage(orderPath,uid,() => orderDir(),() => state.identity,OrderSpace,guard,this)
+    def orderStorage(): Storage = synchronized { disk {
+      needReady()
+      if (state.order.isEmpty) {
+        Files.createDirectory(orderPath,PrivateDir)
+        sync(anchor)
+        commit(change(state.spans,state.published,false).copy(order=Some(baseIdentity(orderPath,uid))))(())
+      }
+      orderFiles(() => { active(); check(!state.terminal,Refusal.NotReady); checkCoverage() })
+    }}
+    private def validateNames(): Set[String] = {
+      val found = names()
+      val allowed = dataNames ++ Set(StateFile,LockFile,pendingStamp) ++ state.order.map(_ => OrderSpace)
+      check(found.subsetOf(allowed),Refusal.SourceLayout)
+      found.filterNot(_ == OrderSpace).foreach(exists)
+      if (found(OrderSpace)) Using.resource(orderDir())(_ => ())
+      else check(state.order.isEmpty || state.terminal,Refusal.JournalGap)
+      checkPending()
+      found
+    }
+    private val heldNames = validateNames()
     private var todo = 0
     private var validated = EmptyTail
-    private var ready = logs.forall(_._2.count == 0) && !exists(pendingName(state.pending)) && names().intersect(dataNames).isEmpty
+    private var ready = logs.forall(_._2.count == 0) && !heldNames(pendingStamp) && heldNames.intersect(dataNames).isEmpty
     def prepareStep(): DirectoryState = synchronized { disk {
-      active()
-      if (!ready && !state.terminal && todo < logs.size) {
+      active(); check(!state.terminal,Refusal.NotReady); checkCoverage()
+      if (!ready && todo < logs.size) {
         val (log,t) = logs(todo)
         log.verifySize(t)
-        var count = 0
-        val start = validated.size
-        while (validated.count < t.count && count < CheckFrames && (count == 0 || validated.size-start < CheckBytes)) {
-          val (at,b,h) = log.read(t,validated.count)
-          check(at == validated.size,Refusal.JournalGap)
-          validated = Tail(validated.count+1,validated.size+b.length,chain(validated.root,h))
-          count += 1
+        validated = recoverPrefix(validated,t.count)(x => (x.count,x.size)) { at =>
+          val (offset,b,h) = log.read(t,at.count)
+          check(offset == at.size,Refusal.JournalGap)
+          Tail(at.count+1,at.size+b.length,chain(at.root,h))
         }
         if (validated.count == t.count) {
           check(validated == t,Refusal.JournalDivergence)
@@ -408,14 +532,10 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
           todo += 1; validated = EmptyTail
         }
       }
-      if (!ready && !state.terminal && todo == logs.size) {
-        val pending = pendingName(state.pending)
-        if (exists(pending)) { remove(pending); sync(anchor) }
-        ready = true
-      }
-      if (state.terminal || !ready) DirectoryState.Checking else if (state.published) DirectoryState.Published else DirectoryState.Building
+      if (!ready && todo == logs.size) { tidyPending(); ready = true }
+      if (!ready) DirectoryState.Checking else if (state.published) DirectoryState.Published else DirectoryState.Building
     }}
-    private def needReady(): Unit = { active(); check(ready && !state.terminal && exists(StateFile),Refusal.NotReady) }
+    private def needReady(): Unit = { active(); check(ready && !state.terminal,Refusal.NotReady); checkCoverage() }
     private def span(k: Kind): Span = state.spans.getOrElse(k,throw TransferFailure(Refusal.InvalidRecord,Some(k)))
     def recorded(k: Kind): Coverage = synchronized { disk { needReady(); span(k).recorded } }
     def compared(k: Kind): Coverage = synchronized { disk { needReady(); span(k).compared } }
@@ -599,12 +719,21 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         needReady()
         commit(change(state.spans,state.published,true))(())
       }
-      val outstanding = names()
-      check(outstanding.subsetOf(dataNames ++ Set(StateFile,LockFile,pendingName(state.pending))),Refusal.SourceLayout)
-      outstanding.foreach(exists)
-      outstanding.diff(Set(StateFile,LockFile)).foreach(remove)
-      sync(anchor)
-      if (exists(StateFile)) { remove(StateFile); sync(anchor) }
+      if (exists(StateFile)) {
+        checkCoverage()
+        val outstanding = validateNames()
+        kinds.foreach { k => fields(k).verifySize(span(k).fields); pages(k).verifySize(span(k).pages) }
+        if (outstanding(OrderSpace)) {
+          val fs = orderFiles(() => ())
+          Using.resource(orderDir()) { dir =>
+            dir.iterator().asScala.foreach { p => val name = p.getFileName.toString; fs.removeStamped(name,name) }
+          }
+          anchor.deleteDirectory(Path.of(OrderSpace)); sync(anchor)
+        }
+        kinds.foreach { k => fields(k).removeFiles(span(k).fields); pages(k).removeFiles(span(k).pages) }
+        tidyPending()
+        files.removeStamped(StateFile,StateFile)
+      } else check(names() == Set(LockFile),Refusal.SourceLayout)
     }}
     def close(): Unit = synchronized {
       if (!closed) {

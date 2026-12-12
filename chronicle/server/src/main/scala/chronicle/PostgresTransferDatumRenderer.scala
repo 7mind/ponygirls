@@ -93,7 +93,7 @@ private[chronicle] object PostgresTransferDatumRenderer extends Renderer {
     require(text != null,Refusal.InvalidRecord,kind)
     val proof = preflight(kind,text,requested.nonEmpty)
     val json = io.circe.parser.parse(text).fold(_ => throw TransferFailure(Refusal.InvalidRecord,Some(kind)),identity)
-    val emitted = new Sink(kind,proof,requested)
+    val emitted = new Sink(kind,proof.output,requested)
     def string(s: String): Unit = {
       val bytes = try UTF_8.newEncoder().encode(CharBuffer.wrap(Quoted.print(Json.fromString(s))))
       catch { case NonFatal(_) => throw TransferFailure(Refusal.InvalidRecord,Some(kind)) }
@@ -125,6 +125,7 @@ private[chronicle] object PostgresTransferDatumRenderer extends Renderer {
       })
     loop(json)
     val ref = emitted.finish()
+    if (requested.isEmpty && ref.length > BlockBytes) reserveWindow(kind,proof.heap)
     Proof(json,ref) -> emitted.result
   }
 
@@ -190,19 +191,26 @@ private[chronicle] object PostgresTransferFrozenBudget {
   def multiply(kind: Kind,a: Long,b: Long): Long = try Math.multiplyExact(a,b) catch { case _: ArithmeticException => throw TransferFailure(Refusal.Limit,Some(kind)) }
   def reserve(kind: Kind,n: Long): Unit = require(n >= 0 && n <= math.min(HeapCap,Runtime.getRuntime.maxMemory()/4),Refusal.Limit,kind)
 
+  final case class LexicalCharge(output: Long, heap: Long)
+  def reserveWindow(kind: Kind,heap: Long): Unit = reserve(kind,add(kind,heap,WindowFactor*BlockBytes))
+
   /** An allocation-free lexical pass. Circe remains the grammar/parser after it has a charge. */
-  def preflight(kind: Kind,text: String,window: Boolean): Long = {
+  def preflight(kind: Kind,text: String,window: Boolean): LexicalCharge = {
     val input = multiply(kind,text.length.toLong,InputFactor)
     val spaceVerify = if (kind == Kind.Space) multiply(kind,text.length.toLong,SpaceVerifyFactor) else 0L
-    val fixed = add(kind,add(kind,add(kind,input,spaceVerify),Setup),if (window) WindowFactor*BlockBytes else 0L)
-    reserve(kind,fixed)
+    val fixed = add(kind,add(kind,input,spaceVerify),Setup)
+    def admit(heap: Long): Unit = if (window) reserveWindow(kind,heap) else reserve(kind,heap)
+    admit(fixed)
     var i = 0; var tokens = 0L; var depth = 0; var output = 0L; var decimal = 0L
     def digit(c: Char): Boolean = c >= '0' && c <= '9'
+    def heap: Long = {
+      val growing = add(kind,multiply(kind,tokens,StructuralFactor),multiply(kind,output,OutputFactor))
+      add(kind,fixed,add(kind,growing,decimal))
+    }
     def room(n: Long): Unit = {
       output = add(kind,output,n)
       require(output <= OutputCap,Refusal.Limit,kind)
-      val growing = add(kind,multiply(kind,tokens,StructuralFactor),multiply(kind,output,OutputFactor))
-      reserve(kind,add(kind,fixed,add(kind,growing,decimal)))
+      admit(heap)
     }
     def byteCost(c: Char): Long = if (c >= ' ' && c < 127 && c != '"' && c != '\\' && c != '/') 1L else MaxEscape
     def string(): Unit = {
@@ -282,6 +290,6 @@ private[chronicle] object PostgresTransferFrozenBudget {
       }
     }
     require(depth == 0 && tokens > 0,Refusal.InvalidRecord,kind)
-    output
+    LexicalCharge(output,heap)
   }
 }
