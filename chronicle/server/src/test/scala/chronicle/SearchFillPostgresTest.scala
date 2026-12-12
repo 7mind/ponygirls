@@ -840,7 +840,7 @@ private[chronicle] object SearchFillFixture {
         Sql.one(c,s"SELECT count(*) FROM pony_retrieval_mf_$suffix")(_.getLong(1)).get)
     }
     val legacy=new PostgresArchive(db,config) {
-      override protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane = PiecesFillFixture.noPreparation(lane)
+      override protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = PiecesFillFixture.noPreparation(lane)
       override protected def installPreparedPieces(work: => Unit): Unit = ()
     }
     def key(id: UUID): PiecesPreparationJournal.Key = PiecesPreparationJournal.Key(id,db.transaction(c =>

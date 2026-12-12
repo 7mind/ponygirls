@@ -99,6 +99,13 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       }
     }
 
+  private[memory] def readCandidate[A](work: (PublicationPieces,RetrievalReads,
+    PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = archive.committed {
+    scopedRows { (joint,scope) =>
+      work(archive.publicationPieces,scope.reads(joint.view(pieces)),new MemoryPiecesPreparation(joint,state.preparation).latest)
+    }
+  }
+
   private[memory] def readForVerify[A](work: (RetrievalReads,RetrievalReads,
     PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A = scopedRows { (joint,scope) =>
     val journal=new MemoryPiecesPreparation(joint,state.preparation)

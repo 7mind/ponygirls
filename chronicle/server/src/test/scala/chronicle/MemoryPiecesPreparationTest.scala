@@ -54,7 +54,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       carryTrace=Some(trace)
       try work finally carryTrace=None
     }
-    override protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane =
+    override protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane =
       if(omitPreparation) PiecesFillFixture.noPreparation(lane) else carryTrace.fold(lane)(_.lane(lane))
     private var countLimit=RetrievalUnit.MaxManifestPieces
     override protected def piecesCountLimit: Int = countLimit

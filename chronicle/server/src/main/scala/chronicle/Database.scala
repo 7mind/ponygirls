@@ -787,9 +787,17 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   }
   protected def beforePiecesRewrite(): Unit = ()
   protected def installPreparedPieces(work: => Unit): Unit = work
-  protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane = lane
+  protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = lane
   protected def piecesCountLimit: Int = ponygirls.retrieval.RetrievalUnit.MaxManifestPieces
-  private def preparePieces(claim: Claim,generation: UUID): Option[PiecesPreparationJournal.Attempt] = PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.Lane {
+  private def preparePieces(claim: Claim,generation: UUID): Option[PiecesPreparationJournal.Attempt] = PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.CandidateLane {
+    private def revisionBound(c: Connection): Boolean = claim.revisionBinding.matches(claim) &&
+      Sql.one(c,"SELECT 1 FROM ch_revisions WHERE session_id=? AND revision=? AND binding_id=?",claim.sessionId,claim.revision,claim.revisionBinding.id)(_ => true).contains(true)
+    def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = db.searchUnits.readCandidate { (c,reader,pieces,latest) =>
+      def authorized(): Boolean = revisionBound(c) && Sql.one(c,"""SELECT 1 FROM ch_users u JOIN ch_owner_targets t ON t.owner=u.id
+        WHERE u.id=? AND u.enabled AND t.profile=? AND t.epoch=?""",claim.owner,claim.profile,claim.targetEpoch)(_ => true).contains(true) &&
+        ChronicleIndexing.read(c,db.indexingDefaultEnabled,claim.owner).admits(claim)
+      work(PiecesPreparation.CandidateRead(reader,pieces,db.searchUnits.publicationProfile,db.profiles,latest,() => authorized()))
+    }
     def unit[A](work: PiecesPreparation.Scope => A): A = db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>
       lockStagingJob(c,claim)
       val reader=new PostgresPublicationPieces(c)
@@ -797,8 +805,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       val target=PostgresPiecesPreparation.target(c,claim.owner)
       PostgresArchive.this.requireStaging(c,claim,generation,StagedLock.Write)
       // Owner, target and preference are held. Neither the immutable revision nor the source and job need a row lock.
-      val authorized=target.contains(OwnerTarget(claim.profile,claim.targetEpoch)) && claim.revisionBinding.matches(claim) &&
-        Sql.one(c,"SELECT 1 FROM ch_revisions WHERE session_id=? AND revision=? AND binding_id=?",claim.sessionId,claim.revision,claim.revisionBinding.id)(_ => true).contains(true)
+      val authorized=target.contains(OwnerTarget(claim.profile,claim.targetEpoch)) && revisionBound(c)
       work(PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,db.profiles,new PostgresPiecesPreparation(c),() => authorized))
     }
     def requireStaging(): Unit = staging(claim,generation,StagedLock.Share)(_ => ())

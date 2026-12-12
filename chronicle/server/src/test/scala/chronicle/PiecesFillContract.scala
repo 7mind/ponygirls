@@ -11,7 +11,8 @@ import scala.concurrent.duration.*
 
 private[chronicle] object PiecesFillFixture {
   // Recreate a publication from before either index preparation or its switch receipt existed.
-  def noPreparation(real: PiecesPreparation.Lane): PiecesPreparation.Lane = new PiecesPreparation.Lane {
+  def noPreparation(real: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = new PiecesPreparation.CandidateLane {
+    def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = PublicationPieces.stale()
     def unit[A](work: PiecesPreparation.Scope => A): A = PublicationPieces.stale()
     def requireStaging(): Unit = real.requireStaging()
   }
