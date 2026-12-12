@@ -2709,6 +2709,56 @@ spans of a publication, which no member of a port reads.
   read's one state while a write lands between its statements (the runtime has no seam between the statements of a
   unit; the sentence is the runtime's, which `MongoStoreSuite` holds).
 
+**MongoDB Activity and hint read limits (12 December 2026).** The following supersedes the older Activity sizing
+and hint timing notes. On an owned MongoDB (base `3394ebcb`, before changing hint timing), `MongoActivityMeasurement`
+planted 24,000 sessions of one owner and 32 of another; one session in four had a history revision, giving the
+main owner 30,000 jobs, with 9,600 claimable, 24 collector reports and 12,000 published scopes with eight generated
+tags each (one additional late match). Metadata lengths and values varied; no pieces, production traffic or data.
+Run `chronicleServer/Test/runMain chronicle.storage.mongodb.MongoActivityMeasurement 24000` through
+`nix/tests/with-owned-mongodb.py` and `scripts/backend-sbt.sh` in the Chronicle shell.
+
+| Read | Statements + getMore (each) | Documents / keys examined (each) | Reply bytes (each) | Elapsed ms, first / middle / last if paged | 1-minute load range |
+|---|---:|---:|---:|---|---|
+| Collector summary pages | 40 + 32 | 84,029 / 84,059 | 52,622,240 | 9,016 / 9,540 / 7,261 | 78.18–85.02 |
+| Ordinary job pages | 40 + 32 | 84,029 / 84,059 | 52,622,240 | 1,022 / 1,225 / 737 | 78.18 |
+| Claim summary, SourceId | 48 + 33 | 96,067 / 96,106 | 58,830,936 | 9,658 | 75.95–78.18 |
+| Claim job pages, SourceId | 48 + 33 | 96,067 / 96,106 | 58,830,936 | 6,624 / 6,459 / 6,152 | 73.13–75.95 |
+| Claim summary, Waiting | 48 + 33 | 96,067 / 96,106 | 58,830,936 | 12,039 | 72.15–74.96 |
+| Claim job pages, Waiting | 48 + 33 | 96,067 / 96,106 | 58,830,936 | 8,425 / 8,473 / 8,564 | 72.15–87.68 |
+| Hint with no field / fixed hint | 2 + 0 | 1 / 1 | 745 | 35 / 15 (two requests) | 87.68 |
+| Archive project hint | 27 + 25 | 48,001 / 71,240 | 31,092,861 | 663 | 87.68 |
+| Archive tag hint | 31 + 25 | 60,003 / 83,242 | 31,094,387 | 867 | 87.68 |
+| Activity collector hint | 37 + 32 | 84,026 / 84,056 | 52,620,875 | 871 | 87.68 |
+| Activity job hint | 37 + 32 | 84,026 / 84,056 | 52,620,875 | 1,326 | 87.68 |
+
+These are one profiled call per page or hint; bytes are profiler response lengths, not retained heap. The
+examined work grows with the input relations, not the page size: in this shape ordinary Activity read one
+document/key per source, one per job and one description per job (one additional revision index key per batch
+of 1,000). Claim reads additionally read one document/key per unfinished job, even when it belongs to the viewer,
+and one document per distinct other owner's unfinished source, plus the account/target directory. Archive's
+metadata pass read one source and one head document per visible session (about 1.97 revision keys per head with
+older revisions interspersed); tags added one document/key per eligible published scope and processed its tags.
+These are linear **document-pass** factors, not a linear elapsed-time guarantee: collector aggregation and queue
+blocker checks in Scala can take superlinear time.
+
+All measured reads answered exactly. There is no 25,000-document or 100,000-key cutoff for reads: those numbers
+bound writes. Activity keeps the runtime's 20 s server statement and 45 s snapshot-unit limits; an expired
+statement or unit fails the whole read as `DeadlineExceeded`, not as a short page or a partial summary. The
+limits do not preempt Scala evaluation or bound retained bytes. No size beyond the measured shape is promised;
+indexed filters and sort keys, or maintained collector/queue projections, could avoid these whole-corpus passes
+but are not built here.
+
+Hints use one cooperative 5 s budget at `MongoExpressionHints.read` (including both indexing epoch reads for
+generated tags). A new step checks the remaining time, statements take no more than the remaining whole
+milliseconds at their step's start, and an expired hint fails whole as `DeadlineExceeded`. A step that would
+need a statement when less than 1 ms remains also refuses. Runtime admission can still wait up to 30 s; a
+single statement can still use the driver's 5 s answer margin; a shared helper can reuse its initial bound for
+multiple statements. From the last checkpoint, the database-side excess is at most the larger of an admission
+wait (30 s) and the residual snapshot-unit allowance plus answer margin (at most 45 + 5 = 50 s for a helper).
+Those waits are not additive after expiry: the next checkpoint refuses rather than starting another step.
+This is not a hard wall-clock limit: JVM scheduling, decoding and local work within a step cannot be preempted,
+and parsing and response assembly outside the store are not covered.
+
 **The search index and the hints of an expression** (unit C5 of the build; `SearchEntry.scala`,
 `SearchStatements.scala`, `SearchPorts.scala`, `MongoExpressionHints.scala`). Of `SearchIndex`, `search` in its
 three modes, `facets` and `tags` are built, each under a `SessionScope`, and `ExpressionHintStore`

@@ -5,7 +5,7 @@ import chronicle.api.*
 import java.time.{Clock, Instant, ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import ponygirls.mongodb.{ServerSuite, WriteUnit}
+import ponygirls.mongodb.{MongoLimits, ReadUnit, ServerSuite, WriteUnit}
 import scala.concurrent.duration.*
 
 /** Sources with their revisions and jobs as an ingest and the units of a job leave them, planted through the writers
@@ -64,6 +64,7 @@ final class MongoActivityTest extends munit.FunSuite {
   private def claimed(limit: Int): ActivityClaimOrderJobsQuery = ActivityClaimOrderJobsQuery(jobs(limit, None), None)
   private val collectors = ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 100)
   private def code(body: => Any): String = intercept[DomainError](body).code
+  private def hintDeadline(): MongoHintDeadline = new MongoHintDeadline(ContentLimits.production.admittedStatement, () => System.nanoTime())
   private def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
   private def report(collector: String): CollectorProgressUpdate =
     CollectorProgressUpdate(collector, 1, UUID.randomUUID(), CollectorPhase.Uploading, at.toString, CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None)
@@ -133,11 +134,103 @@ final class MongoActivityTest extends munit.FunSuite {
       assert(!refused.exists(_.collection == "ch_epochs"), "a page that failed materialization did not reach its epoch check")
       // What the hints of an expression read: no profile is asked, and every statement of the read travels under its
       // bound, the reads of the viewer by its id among them.
-      val hinted = log.during(assertEquals(index.read("a", at, 5.seconds).jobs.size, 5))
+      var elapsed = 0L
+      val hintClock = () => { elapsed += 1.milli.toNanos; elapsed }
+      val deadline = new MongoHintDeadline(ContentLimits.production.admittedStatement, hintClock)
+      val hinted = log.during(assertEquals(index.read("a", at, deadline).jobs.size, 5))
       assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ List(Preference) ++ Owned ++ List(Described))
       val store = ServerSuite.Limits.statement.toMillis
-      assertEquals(hinted.map(_.bound).toList, List.fill(8)(Some(5000L)))
+      val bounds = hinted.map(_.bound.getOrElse(fail("missing hint statement limit")))
+      assert(bounds.forall(_ <= ContentLimits.production.admittedStatement.toMillis))
+      assert(bounds.sliding(2).forall { pair => pair.head >= pair.last }, bounds.toString)
+      assert(bounds.head > bounds.last, bounds.toString)
       assertEquals(log.during { index.jobs("a", jobs(50, None)); () }.map(_.bound).toList, List.fill(11)(Some(store)), "Activity's own reads have the store's bound of a statement")
+    } finally log.close()
+  }}
+
+  test("production Activity snapshots and the cooperative hint deadline use the deployment's normal timings") {
+    assertEquals(MongoLimits.production.unit, 45.seconds)
+    assertEquals(MongoLimits.production.statement, 20.seconds)
+    assertEquals(ContentLimits.production.admittedStatement, 5.seconds)
+  }
+
+  test("a list, a collector summary and a hint exceeding a short read unit all fail whole as DeadlineExceeded") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val planted = ActivityPlanting.plant(storage, "a", config.profile, 110, 10, 20, at.minusSeconds(60))
+    val full = activity(storage)
+    val hint = ExpressionHintQuery(ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), "collector:", "collector:".length, 20)
+    val view = ActivityClaimOrderView.of(config)
+    val clock = Clock.fixed(at, ZoneOffset.UTC)
+    assertEquals(full.jobs("a", jobs(50, None)).total, planted.size.toLong)
+    assertEquals(full.summary(user, collectors).archiveHeads, 110L)
+    assertEquals(storage.hints(view, clock).hints("a", hint).hints.size, 7)
+
+    val unit = 5.millis
+    val short = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = unit)), config, Limits.production, UnitSeam.none)
+    val bounded = activity(short)
+    val boundedHints = short.hints(view, clock)
+    val log = new StatementLog(fixture)
+    try {
+      val reads = List[(String, () => Any)]("list" -> (() => bounded.jobs("a", jobs(50, None))),
+        "summary" -> (() => bounded.summary(user, collectors)), "hint" -> (() => boundedHints.hints("a", hint)))
+      for ((name, read) <- reads) {
+        val statements = log.during {
+          val entered = System.nanoTime()
+          assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.DeadlineExceeded, name)
+          // The runtime retires a unit once it has less than one whole server millisecond left.
+          assert(System.nanoTime() - entered >= (unit - 1.milli).toNanos, name)
+        }
+        assert(!statements.exists(_.collection == "ch_epochs"), s"$name must not reach its final fence")
+      }
+    } finally log.close()
+  }}
+
+  test("the generated-tag hint shares one deadline with its final epoch fence, and cannot start that fence or return an answer after expiry") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val snapshot = Fixtures.snapshot()
+    val source = UUID.randomUUID()
+    storage.writing { unit =>
+      MongoSearchCorpus.source(unit, "a", source, snapshot)
+      MongoSearchCorpus.switched(unit, "a", source, UUID.randomUUID(), 1, config.profile, snapshot, None, 0, List("generated"))
+      ()
+    }
+    val clock = Clock.fixed(at, ZoneOffset.UTC)
+    val short = Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 500.millis))
+    val budget = short.content.admittedStatement.toNanos
+    val log = new StatementLog(fixture)
+    try {
+      // Advance the hint's monotonic clock at the second snapshot boundary; MongoDB still executes the real reads.
+      def atFence(elapsed: Long, before: Boolean, expectExpiry: Boolean): Vector[Statement] = {
+        var ticks = 0L
+        val timed = new StorageUnits {
+          private var reads = 0
+          override protected def deployment: Config = config
+          override protected def executable: IndexProfileCatalog = IndexProfileCatalog.current(config)
+          private[mongodb] def limits: Limits = short
+          export storage.{ownerIndexing, prepareAccounts, writing, unit, within, direct, refusing}
+          private[mongodb] def reading[A](work: ReadUnit => A): A = {
+            reads += 1
+            storage.reading { unit =>
+              if (reads == 2 && before) ticks = elapsed
+              val result = work(unit)
+              if (reads == 2 && !before) ticks = elapsed
+              result
+            }
+          }
+        }
+        val hints = new MongoExpressionHints(timed, activity(storage), clock, () => ticks)
+        def read(): HintValues = hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "gen", 20)
+        log.during {
+          if (expectExpiry) {
+            assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.DeadlineExceeded)
+            assert(ticks >= budget)
+          } else assertEquals(read().values, List("generated"))
+        }
+      }
+      def fences(statements: Vector[Statement]): Int = statements.count(_.collection == "ch_epochs")
+      assertEquals(fences(atFence(budget - 1L, before = false, expectExpiry = false)), 2)
+      assertEquals(fences(atFence(budget, before = true, expectExpiry = true)), 1)
+      assertEquals(fences(atFence(budget, before = false, expectExpiry = true)), 2)
     } finally log.close()
   }}
 
@@ -209,7 +302,7 @@ final class MongoActivityTest extends munit.FunSuite {
     assertEquals((queue.fresh.queued, queue.fresh.claimable, queue.awaitingLarge), (2L, 0L, 0L))
     assertEquals(code(index.jobs("a", jobs(50, None))), "unavailable", "the job list of a deployment that does not execute the owner's target")
     assertEquals(code(index.summary(user, collectors)), "unavailable")
-    assertEquals(index.read("a", at, 5.seconds).jobs.map(_.job.id).toSet, planted, "what the hints read asks no profile")
+    assertEquals(index.read("a", at, hintDeadline()).jobs.map(_.job.id).toSet, planted, "what the hints read asks no profile")
     // The deployment whose start registered the profile reads all four.
     val own = activity(storage)
     assertEquals((own.jobs("a", jobs(50, None)).total, own.summary(user, collectors).current.total, own.claimOrderSummary(user).queue.fresh.claimable), (2L, 2L, 2L))
@@ -225,7 +318,7 @@ final class MongoActivityTest extends munit.FunSuite {
     List("c", "nobody").foreach { owner =>
       val unknown = UserInfo(owner, owner, List(Scope.Read))
       List[() => Any](() => own.claimOrderSummary(unknown), () => own.claimOrderJobs(owner, claimed(50)), () => own.jobs(owner, jobs(50, None)), () => own.summary(unknown, collectors),
-        () => own.read(owner, at, 5.seconds)).foreach(read => assertEquals(code(read()), "unauthorized", owner))
+        () => own.read(owner, at, hintDeadline())).foreach(read => assertEquals(code(read()), "unauthorized", owner))
     }
   }}
 
