@@ -72,31 +72,34 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
     RevisionId(saved.sessionId, saved.revision)
   }
 
-  /** Replace the seed's snapshot and message positions only. The large fixture measures reads of the
-    * selected revision, not ingest/search projections. Entropy is concentrated in the file to get
-    * comparable TOAST size while keeping the message generation deterministic and inexpensive. */
   private def backendPid(c: java.sql.Connection): Int = c.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID
 
-  private def plantLarge(db: Database, id: RevisionId, bytes: Array[Byte], hash: Digest): Unit = {
+  /** A new immutable revision and its message rows only: this measures reads, not ingest/search projections.
+    * Entropy is concentrated in the file to get comparable TOAST size with deterministic message text. */
+  private def plantLarge(db: Database, archive: PostgresArchive, initial: chronicle.api.IngestRequest,
+    bytes: Array[Byte], hash: Digest): RevisionId = {
+    val id = RevisionId(java.util.UUID.randomUUID(), 1)
     val backend = new AtomicInteger(0)
     observe("plant-large-database", backend) { db.transaction { c =>
       backend.set(backendPid(c))
       Sql.exec(c, "SET LOCAL default_toast_compression = lz4")
-      val args = Seq[Sql.Param](id.session, id.revision)
-      Sql.exec(c, "DELETE FROM ch_messages WHERE session_id=? AND revision=?", args*)
+      Sql.exec(c, "INSERT INTO ch_sources(id,owner,source_key,revision) VALUES(?,'a',?,?)", id.session, archive.sourceKey(initial), id.revision)
       val text = LargeMessageBytes - LastMessageBytes
+      val inserted = Sql.exec(c, """INSERT INTO ch_revisions(session_id,revision,snapshot)
+        SELECT ?,?,?::jsonb || jsonb_build_object('files',jsonb_build_array(jsonb_build_object('path',?::text,'sha256',?::text,'content',?::text)),
+          'messages',jsonb_agg(jsonb_build_object('id','synthetic-'||i,'role','user','recordIndex',i,
+            'text',repeat('x',CASE WHEN i=? THEN ? ELSE ?+CASE WHEN i<? THEN 1 ELSE 0 END END)) ORDER BY i))
+        FROM generate_series(0,?) AS g(i)""", id.session, id.revision, EpochWriter.envelope(initial.copy(digest = hash.hex)),
+        PathName, hash.hex, new String(bytes, UTF_8), LargeMessages-1, LastMessageBytes, text / (LargeMessages-1),
+        text % (LargeMessages-1), LargeMessages-1)
+      require(inserted == 1)
       val planted = Sql.exec(c, """INSERT INTO ch_messages(session_id,revision,position,message_id,value)
-        SELECT ?,?,i,'synthetic-'||i,jsonb_build_object('id','synthetic-'||i,'role','user','recordIndex',i,
-          'text',repeat('x',CASE WHEN i=? THEN ? ELSE ?+CASE WHEN i<? THEN 1 ELSE 0 END END))
-        FROM generate_series(0,?) AS g(i)""", id.session, id.revision, LargeMessages-1, LastMessageBytes,
-        text / (LargeMessages-1), text % (LargeMessages-1), LargeMessages-1)
+        SELECT r.session_id,r.revision,(m.n-1)::integer,m.value->>'id',m.value FROM ONLY ch_revisions r
+        CROSS JOIN LATERAL jsonb_array_elements(r.snapshot->'messages') WITH ORDINALITY AS m(value,n)
+        WHERE r.session_id=? AND r.revision=?""", id.session, id.revision)
       require(planted == LargeMessages)
-      val changed = Sql.exec(c, """UPDATE ONLY ch_revisions SET snapshot=(snapshot - ARRAY['files','messages','digest']) ||
-        jsonb_build_object('digest',?::text,'files',jsonb_build_array(jsonb_build_object('path',?::text,'sha256',?::text,'content',?::text)),
-          'messages',(SELECT jsonb_agg(value ORDER BY position) FROM ONLY ch_messages WHERE session_id=? AND revision=?))
-        WHERE session_id=? AND revision=? AND epoch IS NULL""", (Seq[Sql.Param](hash.hex, PathName, hash.hex, new String(bytes, UTF_8)) ++ args ++ args)*)
-      require(changed == 1)
     } }
+    id
   }
 
   private def observe[A](label: String, pid: AtomicInteger)(run: => A): A = {
@@ -250,13 +253,10 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
       require(!largest || shapeLoad < 80, s"largest shape not planted: load=$shapeLoad")
       val bytes = if (largest) raw(LargestFileBytes, ReportedStoredBytes) else raw(ControlBytes, BlockBytes)
       val sha = digest(bytes)
-      val id = if (largest) {
-        val seedRaw = "{}"
-        val id = seed(archive, initial, seedRaw, digest(seedRaw.getBytes(UTF_8)).hex)
-        plantLarge(db, id, bytes, sha)
-        id
-      } else seed(archive, initial, new String(bytes, UTF_8), sha.hex)
-      println(s"plant ms=${elapsed(before)} file-bytes=${bytes.length} messages=${if (largest) LargeMessages else initial.messages.size} load-before=$shapeLoad load-after=$load")
+      val id = if (largest) plantLarge(db, archive, initial, bytes, sha) else seed(archive, initial, new String(bytes, UTF_8), sha.hex)
+      val messages = if (largest) LargeMessages else initial.messages.size
+      val textBytes = if (largest) LargeMessageBytes else initial.messages.map(_.text.getBytes(UTF_8).length).sum
+      println(s"plant ms=${elapsed(before)} file-bytes=${bytes.length} messages=$messages message-text-bytes=$textBytes load-before=$shapeLoad load-after=$load")
       val fence = PostgresTransferFenceFixture.current(db)
       val frozen = fence.freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
       measured(config, db, root, frozen, id, bytes, sha, largest)
