@@ -30,7 +30,7 @@ private[mongodb] object MongoTransferArchiveImportProof {
     }
   }
 
-  final class Rows(source: => ExportView, kind: Kind, bounds: Bounds) {
+  final class Rows(source: ExportView, kind: Kind, bounds: Bounds) {
     private var after = Option.empty[Cursor]
     private var rows = Iterator.empty[Record]
     private var exhausted = false

@@ -1,64 +1,133 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
-import chronicle.{Uploads, Wire}
+import cats.syntax.all.*
 import chronicle.api.{IngestReceipt, UploadOpen}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
-import java.lang.ref.WeakReference
 import org.bson.BsonDocument
-import ponygirls.mongodb.MongoStore
 import scala.collection.mutable
 
-/** Cost walks 27, 28, 29 in manifest order. The only alternate order retained is the bounded directory
-  * of intent coordinates. Merge markers against their checked parent before discarding that parent. */
+/** Prove both joins from the frozen source, in short ordered reads. Only intent coordinates and measured
+  * costs survive the proof; declarations and marker payloads are not retained in the preflight directory. */
 private[mongodb] object MongoTransferArchiveImportReceiptsProof {
   import MongoTransferArchiveImportReceipts.*
   import MongoTransferArchiveImportProof.{Plan as Archive, Rows}
-  import MongoTransferArchiveImportValues.{located, need}
+  import MongoTransferArchiveImportValues.{canonical, located, need, offsets, reference}
   import MongoTransferArchiveNative.refuse
   import MongoTransferArchiveReceiptsAdmission as Admission
   import MongoTransferKindSeam.Cost
 
   private val IntentSlotBytes = 512L
   private final case class Slot(id: Key, intent: Admission.Intent, readBytes: Long)
-  private final case class Commit(readBytes: Long, var binding: Option[Admission.Binding])
+  private final case class TerminalCost(frame: Digest, cost: Cost)
 
-  final class Plan private[MongoTransferArchiveImportReceiptsProof] (archive: Archive, input: ExportView, bounds: Bounds,
-    stageBytes: Record => Long, windows: Record => Long, commits: Map[Key, Commit], owners: Map[String, Long]) {
-    private val hold = new WeakReference(input)
-    private val parts = new Rows(hold.get(), Kind.UploadPart, bounds)
+  private def room(bounds: Bounds, row: Record, bytes: Long): Unit = need(bytes <= bounds.bytes, row, Refusal.Limit)
+  private def product(row: Record, collection: Collection, doc: BsonDocument): Cost = {
+    val made = Admission.cost(row, collection, doc, UnitBounds.production, ContentLimits.production)
+    Cost(made.documents, made.indexEntries, made.bsonBytes, made.largestDocument)
+  }
+  private def stored(archive: Archive, row: Record.IngestReceipt, json: io.circe.Json): StoredReceipt = {
+    val result = Admission.decode(IngestReceipt.codecJson, json, meter(row))._1
+    val source = archive.sources.getOrElse(result.sessionId, refuse(key(row), Refusal.MissingLink))
+    Admission.receipt(row, json, source, None)
+  }
+
+  final class Plan private[MongoTransferArchiveImportReceiptsProof] (archive: Archive, bounds: Bounds,
+    stageBytes: Record => Long, windows: Record => Long, commits: Map[Key, Long], terminals: Map[Key, TerminalCost], markerPeak: Cost) {
+    def cost(row: Record, resolve: Resolve[IO]): IO[Cost] = IO(Admission.charge(row)) *> IO.defer {
+      row match {
+        case r: Record.IngestReceipt =>
+          val scratch = stageBytes(r) + windows(r)
+          val commit = commits.get(key(r))
+          room(bounds, r, scratch + math.max(archive.owners.getOrElse(r.owner, 0L), commit.getOrElse(0L)))
+          resolve(r, ValueField.Result, r.result).map { json => located(r) {
+            val bare = stored(archive, r, json)
+            // The frozen join has already proved that this intent's committed result is this very receipt.
+            val native = if (commit.nonEmpty) bare.copy(digest = MongoUploads.receiptDigest(bare.digest)) else bare
+            product(r, Receipts.collection, Receipts.document(native))
+          }}
+        case r: Record.TerminalUpload => IO {
+          val done = terminals.getOrElse(key(r), refuse(key(r), Refusal.MissingLink))
+          need(done.frame == Digest.hash(encode(r)), r, Refusal.ManifestMismatch)
+          done.cost
+        }
+        // The separate, complete marker walk used the actual checked builder for every marker. Pricing
+        // the largest product here avoids retaining one locator per marker; control charges each scratch row itself.
+        case _: Record.UploadPart => IO.pure(markerPeak)
+        case _ => IO(refuse(key(row), Refusal.InvalidRecord))
+      }
+    }
+  }
+
+  private final class Scan(archive: Archive, input: ExportView, bounds: Bounds, stageBytes: Record => Long, windows: Record => Long) {
+    private val slots = mutable.ArrayBuffer.empty[Slot]
+    private val owners = mutable.Map.empty[String, Long]
+    private val binds = mutable.Map.empty[Key, Admission.Binding]
+    private val terminals = mutable.Map.empty[Key, TerminalCost]
+    private val blocks = new Rows(input, Kind.ValueBlock, bounds)
+    private val parts = new Rows(input, Kind.UploadPart, bounds)
     private var nextPart = Option.empty[Record.UploadPart]
-    private var lastProven = Option.empty[Key]
     private var partsEnded = false
     private var markerPeak = Cost(0, 0, 0, 0)
-    private var receiptPlanBytes = 0L
-    private var receiptSource = Option.empty[(String, String)]
 
-    private def room(row: Record, bytes: Long): Unit = need(bytes <= bounds.bytes, row, Refusal.Limit)
-    private def product(row: Record, collection: Collection, doc: BsonDocument): Cost = {
-      val made = Admission.cost(row, collection, doc, UnitBounds.production, ContentLimits.production)
-      Cost(made.documents, made.indexEntries, made.bsonBytes, made.largestDocument)
+    private def attemptOrder: IO[Map[Key, Long]] = {
+      var bytes = 0L
+      new Rows(input, Kind.TerminalUpload, bounds).foreach { row => IO(located(row) {
+        val r = row.asInstanceOf[Record.TerminalUpload]
+        Admission.charge(r)
+        val size = IntentSlotBytes + 2L * (r.owner.length.toLong + r.sourceKey.length)
+        need(size <= Admission.PlanBytes - bytes, r, Refusal.Limit)
+        bytes += size
+        val intent = Admission.intent(r)
+        val promotionRead = if (intent.committed) stageBytes(r) + windows(r) else 0L
+        slots += Slot(key(r), intent, promotionRead)
+        owners.getOrElseUpdate(r.owner, 0L)
+      }) } *> IO {
+        def group(s: Slot) = intentKey(s.intent.owner, s.intent.key, s.intent.request)
+        var previous = Option.empty[Slot]
+        val commits = Map.newBuilder[Key, Long]
+        slots.sortInPlaceBy(s => (group(s), s.intent.serial))(using Ordering.Tuple2(using keyOrder, Ordering.Int))
+        slots.foreach { s =>
+          previous.filter(p => group(p) == group(s)).foreach(p => Admission.intentOrder(p.intent, s.intent, s.id))
+          if (s.intent.committed) commits += group(s) -> s.readBytes
+          previous = Some(s)
+        }
+        slots.clear()
+        commits.result()
+      }
     }
-    private def receipt(r: Record.IngestReceipt, resolve: Resolve[IO]): IO[Cost] = resolve(r, ValueField.Result, r.result).map { json => located(r) {
-      val result = Admission.decode(IngestReceipt.codecJson, json, meter(r))._1
-      val source = archive.sources.getOrElse(result.sessionId, refuse(key(r), Refusal.MissingLink))
-      val stored = Admission.receipt(r, json, source, None)
-      val commit = commits.get(key(r))
-      val scratch = stageBytes(r) + windows(r)
-      room(r, scratch + math.max(archive.owners(source.owner), commit.fold(0L)(_.readBytes)))
-      val name = r.owner -> r.sourceKey
-      if (!receiptSource.contains(name)) {
-        receiptPlanBytes = Admission.chargeSource(key(r), r.owner, r.sourceKey, receiptPlanBytes, Admission.PlanBytes)
-        receiptSource = Some(name)
+
+    private def resolve(row: Record, field: ValueField, value: Value): IO[io.circe.Json] = IO.defer {
+      def next(offset: Long): IO[Record.ValueBlock] = blocks.next.flatMap {
+        case Some(b: Record.ValueBlock) if keyOrder.lt(b.parent, key(row)) => next(offset)
+        case Some(b: Record.ValueBlock) if b.parent == key(row) && b.field == field && b.offset == offset => IO.pure(b)
+        case _ => IO(refuse(key(row), Refusal.InvalidBytes))
       }
-      // A prefix is priced here, but the terminal's later cost must prove the exact binding before reservation.
-      val native = commit.fold(stored) { c =>
-        c.binding = Some(Admission.binding(r.owner, r.sourceKey, stored))
-        stored.copy(digest = MongoUploads.receiptDigest(stored.digest))
+      reference(value, row).fold(IO(canonical(row, field, value)(Iterator.empty))) { ref =>
+        offsets(ref).toVector.traverse(next).map(found => canonical(row, field, value)(found.iterator))
+      }.map(json(row))
+    }
+
+    private def receipts(commits: Map[Key, Long]): IO[Unit] = {
+      var charged = 0L
+      var previous = Option.empty[(String, String)]
+      new Rows(input, Kind.IngestReceipt, bounds).foreach { row =>
+        val r = row.asInstanceOf[Record.IngestReceipt]
+        IO {
+          Admission.charge(r)
+          val name = r.owner -> r.sourceKey
+          if (!previous.contains(name)) {
+            charged = Admission.chargeSource(key(r), r.owner, r.sourceKey, charged, Admission.PlanBytes)
+            previous = Some(name)
+          }
+        } *> commits.get(key(r)).traverse_ { peer =>
+          IO(room(bounds, r, stageBytes(r) + windows(r) + peer)) *> resolve(r, ValueField.Result, r.result).map { result =>
+            binds.put(key(r), Admission.binding(r.owner, r.sourceKey, stored(archive, r, result)))
+          }.void
+        }
       }
-      product(r, Receipts.collection, Receipts.document(native))
-    }}
+    }
 
     private def cut(r: Record.TerminalUpload, number: Int, compareState: Boolean): Option[Admission.Cut] =
       archive.sources.get(r.session).filterNot(_.tombstone).map { source =>
@@ -71,8 +140,8 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
         }
         val file = candidate.files.headOption.getOrElse(refuse(at, Refusal.MissingLink))
         val prefix = candidate.prefix.getOrElse(refuse(at, Refusal.MissingLink))
-        // Archive proof retains only the hash of each validated midstate. Supply the actual bytes only
-        // after checking that hash, and only for the committed or unchanged-base comparison.
+        // Archive proof retains only a hash of the midstate. Supply the actual bytes after checking
+        // that hash when the builder compares the committed or unchanged-base raw frontier.
         val verified = if (compareState) {
           need(Digest.hash(r.end.rawState).bytes == prefix.rawState, r, Refusal.InvalidBytes)
           prefix.copy(rawState = r.end.rawState)
@@ -80,24 +149,29 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
         Admission.Cut(source.owner, source.key, id, epoch, file.path, file.prefix.sha256.hex, verified)
       }
 
-    private def terminal(r: Record.TerminalUpload, resolve: Resolve[IO]): IO[Cost] = for {
+    private def terminal(r: Record.TerminalUpload): IO[Unit] = for {
+      scratch <- IO(located(r) {
+        Admission.charge(r)
+        val size = stageBytes(r)
+        room(bounds, r, size + owners.getOrElse(r.owner, refuse(key(r), Refusal.MissingLink)) + windows(r))
+        size
+      })
       supplied <- resolved(r, resolve)
-      checked <- IO(located(r) {
+      a <- IO(located(r) {
         val open = Admission.decode(UploadOpen.codecJson, supplied.declaration, meter(r))._1
-        val binding = commits.get(intentKey(r.owner, r.sourceKey, r.request)).flatMap(_.binding)
+        val binding = binds.get(intentKey(r.owner, r.sourceKey, r.request))
         val base = Option.when(r.append)(cut(r, open.expectedRevision, r.base.rawBytes == r.end.rawBytes)).flatten
         val committed = Option.when(r.terminal == Terminal.Committed) {
           need(open.expectedRevision < Int.MaxValue && archive.sources.contains(r.session), r, Refusal.MissingLink)
           cut(r, open.expectedRevision + 1, true)
         }.flatten
-        val a = Admission.terminal(r, supplied, Admission.Related(base, committed, binding))
-        val scratch = stageBytes(r)
-        room(r, scratch + owners.getOrElse(r.owner, refuse(key(r), Refusal.MissingLink)) + windows(r))
-        (a, scratch, product(r, UploadRows.attempts, UploadRows.terminalDocument(a)))
+        val checked = Admission.terminal(r, supplied, Admission.Related(base, committed, binding))
+        val cost = product(r, UploadRows.attempts, UploadRows.terminalDocument(checked))
+        terminals.put(key(r), TerminalCost(Digest.hash(encode(r)), cost))
+        checked
       })
-      (a, scratch, cost) = checked
       _ <- markers(r, a, scratch)
-    } yield cost
+    } yield ()
 
     private def peek: IO[Option[Record.UploadPart]] = IO.defer {
       if (nextPart.nonEmpty || partsEnded) IO.pure(nextPart)
@@ -115,14 +189,13 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
         case Some(p) if p.upload == r.upload => IO(located(p) {
           count += 1
           need(count <= Admission.MaxMarkers, p, Refusal.Limit)
-          room(p, stageBytes(p) + parentBytes)
+          room(bounds, p, stageBytes(p) + parentBytes)
           val part = Admission.marker(a, p)
           need(previous.forall(old => old.ordinal < part.ordinal && old.end.precedes(part.end)), p, Refusal.InvalidRecord)
           val cost = product(p, UploadRows.parts, UploadRows.terminalPartDocument(a, part))
           if (cost.bsonBytes > markerPeak.bsonBytes) markerPeak = cost
           nextPart = None
           previous = Some(part)
-          lastProven = Some(key(p))
         }) *> IO.defer(step)
         case Some(p) if keyOrder.lt(Key(Kind.TerminalUpload, Vector(Part.Id(p.upload))), parent) => IO(refuse(key(p), Refusal.MissingLink))
         case _ => IO.unit
@@ -130,53 +203,20 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
       step
     }
 
-    def cost(row: Record, resolve: Resolve[IO]): IO[Cost] = IO(Admission.charge(row)) *> IO.defer {
-      row match {
-        case r: Record.IngestReceipt => receipt(r, resolve)
-        case r: Record.TerminalUpload => terminal(r, resolve)
-        case r: Record.UploadPart => IO {
-          // All markers up to this frontier were checked by the ordered join; a trailing orphan has no parent.
-          need(lastProven.exists(keyOrder.gteq(_, key(r))), r, Refusal.MissingLink)
-          markerPeak
-        }
-        case _ => IO(refuse(key(row), Refusal.InvalidRecord))
-      }
-    }
+    def prove: IO[Plan] = for {
+      commits <- attemptOrder
+      _ <- new Rows(input, Kind.User, bounds).foreach { row => IO {
+        val user = row.asInstanceOf[Record.User]
+        if (owners.contains(user.id)) owners.update(user.id, stageBytes(user))
+      }}
+      _ <- receipts(commits)
+      _ <- new Rows(input, Kind.TerminalUpload, bounds).foreach(row => terminal(row.asInstanceOf[Record.TerminalUpload]))
+      extra <- peek
+      _ <- IO(extra.foreach(row => refuse(key(row), Refusal.MissingLink)))
+    } yield new Plan(archive, bounds, stageBytes, windows, commits, terminals.toMap, markerPeak)
   }
 
   def prepare(archive: Archive, input: ExportView, bounds: Bounds, stageBytes: Record => Long, windows: Record => Long): IO[Plan] = IO.defer {
-    val slots = mutable.ArrayBuffer.empty[Slot]
-    val attempts = new Rows(input, Kind.TerminalUpload, bounds)
-    val owners = mutable.Map.empty[String, Long]
-    var bytes = 0L
-    attempts.foreach { row => IO(located(row) {
-      val r = row.asInstanceOf[Record.TerminalUpload]
-      Admission.charge(r)
-      val at = key(r)
-      val size = IntentSlotBytes + 2L * (r.owner.length.toLong + r.sourceKey.length)
-      need(size <= Admission.PlanBytes - bytes, r, Refusal.Limit)
-      bytes += size
-      val intent = Admission.intent(r)
-      val promotionRead = if (intent.committed) stageBytes(r) + windows(r) else 0L
-      slots += Slot(at, intent, promotionRead)
-      owners.getOrElseUpdate(r.owner, 0L)
-    }) } *> IO {
-      def group(s: Slot) = intentKey(s.intent.owner, s.intent.key, s.intent.request)
-      var previous = Option.empty[Slot]
-      val commits = Map.newBuilder[Key, Commit]
-      slots.sortInPlaceBy(s => (group(s), s.intent.serial))(using Ordering.Tuple2(keyOrder, Ordering.Int))
-      slots.foreach { s =>
-        previous.filter(p => group(p) == group(s)).foreach(p => Admission.intentOrder(p.intent, s.intent, s.id))
-        if (s.intent.committed) commits += group(s) -> Commit(s.readBytes, None)
-        previous = Some(s)
-      }
-      slots.clear()
-      commits.result()
-    }.flatMap { commits =>
-      new Rows(input, Kind.User, bounds).foreach { row => IO {
-        val user = row.asInstanceOf[Record.User]
-        if (owners.contains(user.id)) owners.update(user.id, stageBytes(user))
-      }}.map(_ => new Plan(archive, input, bounds, stageBytes, windows, commits, owners.iterator.filter(_._2 != 0L).toMap))
-    }
+    new Scan(archive, input, bounds, stageBytes, windows).prove
   }
 }

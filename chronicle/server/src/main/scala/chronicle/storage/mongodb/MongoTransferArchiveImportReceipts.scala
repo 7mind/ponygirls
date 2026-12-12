@@ -39,7 +39,7 @@ private[mongodb] object MongoTransferArchiveImportReceipts {
     def text(s: String): String = hex.formatHex(utf8(s).toArray)
     val alias = s"native:${Kind.TerminalUpload.id}:${text(CommitAlias)}:${text(MongoTransferStage.id(key(row)))}"
     val prefix = MongoTransferStage.id(Key(Kind.TerminalUpload, Vector.empty)) + "!"
-    collection.in(unit).first(Query(Filters.eq("unique", alias)).projected(ContentRows.keyAlone)).map { doc =>
+    collection.in(unit).first(Query(Filters.eq("unique", alias)).hinted(collection.indexes.head.keys).projected(ContentRows.keyAlone)).map { doc =>
       val address = Stored(collection.name, doc).id
       need(address.startsWith(prefix), row, Refusal.MissingLink)
       val upload = ContentRows.uuid(collection, "_id", address.substring(prefix.length))
