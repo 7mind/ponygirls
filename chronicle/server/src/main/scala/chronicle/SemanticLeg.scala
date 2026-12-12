@@ -13,10 +13,10 @@ import ponygirls.runtime.ServerTimeout
   * where the set is counted first, and in the place of the second pass where a walk came back short.
   * `gatePieces`, `gatedScanChunks`: the count that precedes a walk is sent by every request under a filter, so
   * where the pieces that the publications of the filter's sessions recorded under the served embedding space sum
-  * to more than `gatePieces` it stops at `gatedScanChunks`+1, and a set within `gatedScanChunks` is ranked
-  * exactly. `completedScanChunks`: the pieces up to which a leg that is still short after its second pass is
-  * ranked exactly ([[SemanticLeg.complete]]); a budget in which it is no more than the exact bound completes
-  * nothing. */
+  * to more than `gatePieces` it stops at one above the larger of `gatedScanChunks` and a window
+  * ([[SemanticLeg.visibleCap]]), and a set within `gatedScanChunks` is ranked exactly. `completedScanChunks`:
+  * the pieces up to which a leg that is still short after its second pass is ranked exactly
+  * ([[SemanticLeg.complete]]); a budget in which it is no more than the exact bound completes nothing. */
 final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,secondScanTuples: Int,secondScanMemoryMultiplier: Int,secondPassMillis: Int,gatePieces: Int,gatedScanChunks: Int,completedScanChunks: Int) {
   Check(firstScanTuples>=1 && exactScanChunks>=0 && secondScanTuples>=firstScanTuples && secondScanMemoryMultiplier>=1 && secondPassMillis>=1 && gatePieces>=0 && gatedScanChunks>=0 && completedScanChunks>=0,
     "config","invalid semantic leg budget")

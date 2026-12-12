@@ -4139,8 +4139,8 @@ run" or "a run" without one of the two names is of an earlier run.
     and the page with both operands ranked exactly 3.4 to 3.5 s by meaning and 4.1 to 4.6 s in the default mode.
     Under `user:` with the reader's own name, which admits nearly everything, the first pass took 0.64 to 0.83 s
     and a count to 125,001 took 0.17 to 0.19 s, which is why the count takes the gate: a count to 20,001 took
-    0.075 to 0.083 s there. The count as built, behind the gate, was measured there the same day (a diagnostic
-    of the same kind, medians of five rounds, by meaning and in the default mode): 92 and 83 ms under that field,
+    0.075 to 0.083 s there. The count as built, behind the gate, was measured there the same day (read-only, one
+    reader, warm; medians of five rounds, by meaning and in the default mode): 92 and 83 ms under that field,
     where it stopped at 20,001; 519 and 529 ms under the project of 100,596 pieces, which it counted whole; 144
     and 136 ms under a project of 155,617 pieces in 101 sessions, where it stopped at 20,001. Against that
     release's count with the same limit the gate's own reads took 0.5 to 17.4 ms; they went by the primary keys
