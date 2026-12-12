@@ -11,7 +11,7 @@ final class PostgresFrozenTransferPublicationBatchTest extends munit.FunSuite {
   private def checkDamaged(kind: Kind,expected: Refusal)(damage: (Database,Control) => Unit): Unit = owned { f =>
     f.db.initialize()
     val root = control(f.db,f.config,"a")
-    plant(f.db,root,8,2,0)
+    plant(f.db,root,8,2,0,25)
     damage(f.db,root)
     val fence = current(f.db)
     val frozen = fence.freeze(request()).unsafeRunSync()
@@ -50,7 +50,7 @@ final class PostgresFrozenTransferPublicationBatchTest extends munit.FunSuite {
       import java.nio.ByteBuffer
       f.db.initialize()
       val root = control(f.db,f.config,"a")
-      plant(f.db,root,8,2,0)
+      plant(f.db,root,8,2,0,25)
       val expected = f.db.transaction(c => Sql.rows(c,s"""SELECT ch.id,ch.ordinal,ch.value::text,halfvec_send(v.embedding),l.id,l.ordinal
         FROM ch_chunks ch JOIN ${root.space.pieces} refs ON refs.chunk=ch.id
         JOIN ${root.space.vectors} v USING(owner,text_key) LEFT JOIN ch_search_chunks l ON l.id=ch.id
@@ -89,6 +89,127 @@ final class PostgresFrozenTransferPublicationBatchTest extends munit.FunSuite {
     }
   }
 
+  test("a current flat stage contributes linked pieces and signed deltas, not its unlinked chunk") {
+    owned { f =>
+      import java.util.UUID
+      f.db.initialize()
+      val root = control(f.db,f.config,"a")
+      val archive = new PostgresArchive(f.db,f.config)
+      val queued = archive.ingest("b",chronicle.Fixtures.snapshot())
+      val claim = archive.claim(IndexProfileCatalog.current(f.config).knownProfiles,ClaimScope.Owner("b"),60,LargeJobs.Admitted).get
+      assertEquals(claim.jobId,queued.jobId)
+      val stageId = uuid()
+      val ids = Vector.fill(3)(uuid())
+      f.db.transaction { c =>
+        Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) VALUES(?,?,?,?,?,0,?)",
+          stageId,claim.sessionId,claim.revision,claim.profile,chronicle.api.PassageFormat.ContextAwareProblems.toString,claim.runId)
+        Sql.exec(c,"INSERT INTO ch_staged_generations(generation,job_id,run_id,phase,resume) VALUES(?,?,?,'Pieces',jsonb_build_object('step',2))",
+          stageId,claim.jobId,claim.runId)
+        Sql.exec(c,"""INSERT INTO ch_problem_passages(generation,id,ordinal,initial_summary,value,span_count)
+          SELECT ?,id,ordinal,initial_summary,value,span_count FROM ch_problem_passages WHERE generation=?""",stageId,root.origin)
+        for ((id,i) <- ids.zipWithIndex) {
+          Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,ordinal)
+            SELECT ?,?,jsonb_set(jsonb_set(value,'{id}',to_jsonb(?::uuid)),'{sessionId}',to_jsonb(?::uuid)),document,?
+            FROM ch_chunks WHERE id=?""",id,stageId,id,claim.sessionId,i,root.chunk.id)
+        }
+        val refs = root.space.pieces; val v = root.space.vectors
+        assertEquals(Sql.exec(c,s"INSERT INTO $v SELECT 'b',v.text_key,v.embedding FROM $v v JOIN $refs r USING(owner,text_key) WHERE r.chunk=?",root.chunk.id),1)
+        for (i <- Vector(0,2)) {
+          Sql.exec(c,s"INSERT INTO $refs(chunk,owner,text_key) SELECT ?,'b',text_key FROM $refs WHERE chunk=?",ids(i),root.chunk.id)
+          Sql.exec(c,"INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal) VALUES(?,?,0,?)",stageId,ids(i),i)
+        }
+        Sql.exec(c,"INSERT INTO ch_lineage_tag_deltas(generation,tag,delta) VALUES (?,'a',-3),(?,'é',4)",stageId,stageId)
+      }
+      archive.fail(claim,"worker-fault")
+      val fence = current(f.db)
+      val frozen = fence.freeze(request()).unsafeRunSync()
+      val kinds = Vector(Kind.Piece,Kind.PieceLink,Kind.TagDelta)
+      withVolume(frozen,kinds) { h =>
+        val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,h.order)
+        prepare(fence,frozen,reader,kinds)
+        def read(kind: Kind): Vector[Record] = fence.readFrozen(frozen)(s => reader.parents(s,frozen,kind,None,Bounds.Production)).unsafeRunSync().read.page.records
+        assertEquals(read(Kind.Piece).collect { case p: Record.Piece if p.id.origin==stageId => p.id.id },Vector(ids(0),ids(2)))
+        assertEquals(read(Kind.PieceLink).collect { case p: Record.PieceLink if p.origin==stageId => p.id }.toSet,Set(ids(0),ids(2)))
+        assertEquals(read(Kind.TagDelta),Vector(Record.TagDelta(stageId,"a",-3),Record.TagDelta(stageId,"é",4)))
+      }
+    }
+  }
+
+  test("a vector reference to another owner's equal text is not an optional missing reference") {
+    checkDamaged(Kind.Piece,Refusal.MissingLink) { (db,root) => db.transaction { c =>
+      val pieces = root.space.pieces; val vectors = root.space.vectors
+      assertEquals(Sql.exec(c,s"""INSERT INTO $vectors(owner,text_key,embedding)
+        SELECT 'b',r.text_key,v.embedding FROM $pieces r JOIN $vectors v USING(owner,text_key)
+        JOIN ch_chunks ch ON ch.id=r.chunk WHERE ch.generation=? AND ch.ordinal=2""",root.origin),1)
+      assertEquals(Sql.exec(c,s"""UPDATE $pieces r SET owner='b' FROM ch_chunks ch
+        WHERE r.chunk=ch.id AND ch.generation=? AND ch.ordinal=2""",root.origin),1)
+    }}
+  }
+
+  test("a clipped blocked candidate owns no descriptor until its record is consumed") {
+    owned { f =>
+      import java.util.UUID
+      import PostgresTransferBlockSeam.Window
+      f.db.initialize()
+      val root = control(f.db,f.config,"a")
+      plant(f.db,root,8,2,0,25)
+      val kind = Kind.Piece
+      val (firstId,firstJson,firstBits,blockedId,canonical) = f.db.transaction { c =>
+        val first = Sql.one(c,s"""SELECT ch.id,ch.value::text,halfvec_send(v.embedding)
+          FROM ch_chunks ch JOIN ${root.space.pieces} refs ON refs.chunk=ch.id JOIN ${root.space.vectors} v USING(owner,text_key)
+          WHERE ch.generation=? AND ch.ordinal=1""",root.origin) { r =>
+          val b = java.nio.ByteBuffer.wrap(r.getBytes(3))
+          val width = b.getShort().toInt; b.getShort()
+          (r.getObject(1,classOf[UUID]),chronicle.Wire.parse(r.getString(2)),
+            VectorBits.Present(width,Vector.fill(width)(java.lang.Float.floatToRawIntBits(java.lang.Float.float16ToFloat(b.getShort())))))
+        }.get
+        val second = Sql.one(c,"SELECT id,value::text FROM ch_chunks WHERE generation=? AND ordinal=2",root.origin)(r =>
+          r.getObject(1,classOf[UUID]) -> chronicle.Wire.parse(r.getString(2))).get
+        val large = "x"*(BlockBytes+91)
+        val expected = canonicalJson(second._2.mapObject(_.add("extra",io.circe.Json.fromString(large))))
+        assertEquals(Sql.exec(c,"UPDATE ch_chunks SET value=value || jsonb_build_object('extra',?::text) WHERE id=?",large,second._1),1)
+        // A later datum is larger than the existing renderer's binary cap, although its TOAST
+        // representation is tiny. It must neither erase a good earlier row nor be read as EOF.
+        assertEquals(Sql.exec(c,"UPDATE ch_chunks SET value=value || jsonb_build_object('extra',repeat('x',?)) WHERE generation=? AND ordinal=7",
+          3*BlockBytes,root.origin),1)
+        (first._1,first._2,first._3,second._1,expected)
+      }
+      val fence = current(f.db)
+      val frozen = fence.freeze(request()).unsafeRunSync()
+      withVolume(frozen,Vector(kind)) { h =>
+        val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,h.order)
+        prepare(fence,frozen,reader,Vector(kind))
+        val preceding = Key(kind,Vector(Part.Id(root.origin),Part.Num(0),Part.Id(root.chunk.id)))
+        val after = Cursor(kind,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(preceding))
+        val first = Record.Piece(PieceId(root.origin,1,firstId),Value.SemanticJson(firstJson),firstBits,None)
+        val cut = fence.readFrozen(frozen)(s => reader.parents(s,frozen,kind,Some(after),Bounds(4,encode(first).size.toLong))).unsafeRunSync()
+        assertEquals(cut.read.page.records,Vector(first))
+        assertEquals(cut.fields,Vector.empty)
+        f.reopened { checked =>
+          val rest = checked.readFrozen(frozen)(s => reader.parents(s,frozen,kind,cut.read.page.next,Bounds.Production)).unsafeRunSync()
+          val entry = rest.fields.head.entry
+          assertEquals(entry.parent,Key(kind,Vector(Part.Id(root.origin),Part.Num(2),Part.Id(blockedId))))
+          assertEquals(entry.ref,ValueRef(canonical.length.toLong,Digest.hash(canonical)))
+          for (offset <- Vector(0,BlockBytes)) {
+            val window = checked.readFrozen(frozen)(s => reader.block(s,entry,Window.Datum(offset.toLong))).unsafeRunSync()
+            assertEquals(window,canonical.slice(offset,offset+BlockBytes))
+          }
+          assertEquals(rest.read.page.records.collect { case r: Record.Piece => r.id.ordinal },(2 to 6).toVector)
+          assert(rest.read.page.next.nonEmpty)
+          assertEquals(intercept[TransferFailure](checked.readFrozen(frozen)(s =>
+            reader.parents(s,frozen,kind,rest.read.page.next,Bounds(2,Bounds.Production.bytes))).unsafeRunSync()).code,Refusal.Limit)
+        }
+      }
+    }
+  }
+
+  test("two open cuts covering the same piece refuse before payload admission") {
+    checkDamaged(Kind.Piece,Refusal.InvalidInterval) { (db,root) => db.transaction { c =>
+      assertEquals(Sql.exec(c,"""INSERT INTO ch_lineage_segments(lineage,origin,kind,since,lo_major,lo,hi_major,hi)
+        SELECT lineage,origin,kind,since,0,1,0,4 FROM ch_lineage_segments WHERE origin=? AND kind='piece' AND until IS NULL""",root.origin),1)
+    }}
+  }
+
   test("registered width must match the bits in storage for an admitted vector") {
     checkDamaged(Kind.Piece,Refusal.InvalidRecord) { (db,root) => db.transaction { c =>
       assertEquals(Sql.exec(c,"UPDATE ch_embedding_spaces SET descriptor=jsonb_set(descriptor,'{3}',to_jsonb(?::int)) WHERE id=?",
@@ -102,7 +223,7 @@ final class PostgresFrozenTransferPublicationBatchTest extends munit.FunSuite {
       import PostgresFrozenTransferPublicationOrder.{ids,parentEntry}
       f.db.initialize()
       val root = control(f.db,f.config,"a")
-      plant(f.db,root,8,2,0)
+      plant(f.db,root,8,2,0,25)
       // A deliberately torn index/heap fixture: isolate the reader's lookahead from the earlier order walk,
       // which quite properly refuses to prepare a real directory for this source.
       val duplicate = uuid()
@@ -131,7 +252,7 @@ final class PostgresFrozenTransferPublicationBatchTest extends munit.FunSuite {
     owned { f =>
       f.db.initialize()
       val root = control(f.db,f.config,"a")
-      plant(f.db,root,8,2,0)
+      plant(f.db,root,8,2,0,25)
       val expected = f.db.transaction(c => Sql.rows(c,"""SELECT generation,passage_id,ordinal,message_id,message_position,start_byte,end_byte
         FROM ch_problem_spans ORDER BY generation,passage_id,ordinal""")(r =>
         Record.Span(r.getObject(1,classOf[java.util.UUID]),r.getObject(2,classOf[java.util.UUID]),r.getLong(3),SpanBytes(r.getString(4),r.getInt(5),r.getInt(6),r.getInt(7)))).toVector)

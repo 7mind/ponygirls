@@ -166,58 +166,86 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
     case Uniform(value: Boolean)
     case Open(lineage: UUID, version: Int)
   }
-  private case class PieceRoot(g: Generation, owner: String, hold: Hold, text: Option[StoredVector.Text], width: Int, send: String)
+  private case class PieceScope(id: UUID,session: UUID,revision: Int,profile: String)
+  private case class PieceRoot(g: PieceScope, owner: String, hold: Hold, text: Option[StoredVector.Text], width: Int, send: String)
   private case class PieceProbe(id: PieceId, expanded: Long, textLimit: Long, native: Long, scratch: Long,
     inline: Boolean, rank: Option[Option[Int]], reference: Option[String])
 
-  private def pieceRoot(s: ReadSession,origin: UUID,budget: Budget): PieceRoot = {
+  private def pieceRoot(s: ReadSession,origin: UUID,budget: Budget,scratch: PieceScratch): PieceRoot = {
     val kind = Kind.Piece
-    val g = generation(s,origin,kind,budget.charge)
+    val gens = s.table(generations)
+    val stagesTable = s.table(stages)
     val sources = s.table("ch_sources")
-    budget.charge(found(s,Query(s"SELECT ${charge(accountFieldBytes("owner"))} FROM ONLY $sources WHERE id=?",Seq(g.session)),kind)(_.getLong(1)))
-    val (owner,published) = found(s,Query(s"SELECT owner,published FROM ONLY $sources WHERE id=?",Seq(g.session)),kind)(r => r.getString(1) -> Option(uuid(r,2)))
-    requireRead(owner != null,Refusal.MissingLink,kind)
-    val hold = if (flatStage(s,origin)) Hold.Uniform(true) else published match {
-      case None => Hold.Uniform(false)
-      case Some(id) =>
-        val (lineage,version,valid) = found(s,Query(s"""SELECT lineage,lineage_version,session_id=? AND NOT retired
-          FROM ONLY ${s.table(generations)} WHERE id=?""",Seq(g.session,id)),kind)(r => (Option(uuid(r,1)),int(r,2),r.getBoolean(3)))
-        requireRead(valid,Refusal.MissingLink,kind)
-        version match {
-          case None => Hold.Uniform(id==origin)
-          case Some(v) =>
-            val root = lineage.getOrElse(throw TransferFailure(Refusal.InvalidInterval,Some(kind)))
-            requireRead(one(s,latestVersionQuery(s,root))(_.getInt(1)).contains(v),Refusal.InvalidInterval,kind)
-            Hold.Open(root,v)
-        }
-    }
-    val registered = s"""FROM ONLY ${s.table("ch_index_profiles")} p
-      LEFT JOIN LATERAL (SELECT id,vector_form,descriptor FROM ONLY ${s.table("ch_embedding_spaces")} WHERE id=p.embedding_space LIMIT 1) e ON true
-      WHERE p.profile=?"""
+    val profiles = s.table("ch_index_profiles")
+    val spaces = s.table("ch_embedding_spaces")
+    val points = s"""FROM (SELECT id,session_id,revision,profile,passage_format,lineage
+      FROM ONLY $gens WHERE id=? LIMIT 2) g
+      LEFT JOIN LATERAL (SELECT id,owner,published FROM ONLY $sources WHERE id=g.session_id LIMIT 2) src ON true
+      LEFT JOIN LATERAL (SELECT generation FROM ONLY $stagesTable WHERE generation=g.id LIMIT 2) st ON true
+      LEFT JOIN LATERAL (SELECT id,session_id,retired,lineage,lineage_version FROM ONLY $gens WHERE id=src.published LIMIT 2) current ON true
+      LEFT JOIN LATERAL (SELECT lineage_version FROM ONLY $gens WHERE lineage=current.lineage AND lineage_version IS NOT NULL
+        ORDER BY lineage_version DESC LIMIT 1) last ON true
+      LEFT JOIN LATERAL (SELECT embedding_space FROM ONLY $profiles WHERE profile=g.profile LIMIT 2) p ON true
+      LEFT JOIN LATERAL (SELECT id,vector_form,descriptor FROM ONLY $spaces WHERE id=p.embedding_space LIMIT 2) e ON true"""
+    val genBytes = charge(accountFieldBytes("g.profile"),accountFieldBytes("g.passage_format"))
     val registryBytes = charge(packedBytes("e.descriptor"),accountFieldBytes("e.id"),accountFieldBytes("e.vector_form"))
-    budget.charge(found(s,Query(s"SELECT $registryBytes $registered",Seq(g.profile)),kind)(_.getLong(1)))
-    val (space,form,width) = found(s,Query(s"SELECT e.id,e.vector_form,(e.descriptor->>3)::integer $registered",Seq(g.profile)),kind) { r =>
-      (r.getString(1),r.getString(2),r.getInt(3))
+    val ownerBytes = charge(accountFieldBytes("src.owner"))
+    def exactly[A](q: Query)(read: java.sql.ResultSet => A): A = {
+      val result = rows(s,q)(read)
+      requireRead(result.size==1,Refusal.MissingLink,kind)
+      result.head
     }
-    requireRead(space != null,Refusal.MissingLink,kind)
-    requireRead(width >= 1 && width <= ponygirls.retrieval.Vectors.maxDimensions,Refusal.InvalidRecord,kind)
+    val q = Query(s"""SELECT meta.bytes,g.session_id,g.revision,CASE WHEN admitted.ok THEN g.profile END,
+      CASE WHEN admitted.ok THEN src.owner END,CASE WHEN admitted.ok THEN e.id END,CASE WHEN admitted.ok THEN e.vector_form END,
+      CASE WHEN admitted.ok THEN (e.descriptor->>3)::integer END,
+      g.lineage IS NULL AND st.generation IS NOT NULL,src.published,current.id,current.session_id=g.session_id AND NOT current.retired,
+      current.lineage,current.lineage_version,last.lineage_version,
+      (SELECT n.nspname FROM pg_catalog.pg_extension x JOIN pg_catalog.pg_namespace n ON n.oid=x.extnamespace WHERE x.extname='vector')
+      $points CROSS JOIN LATERAL (SELECT $genBytes+$ownerBytes+$registryBytes AS bytes OFFSET 0) meta
+      CROSS JOIN LATERAL (SELECT meta.bytes<=? AS ok OFFSET 0) admitted""",Seq(origin,budget.remaining))
+    val (g,owner,space,form,width,hold,send) = exactly(q) { r =>
+      budget.charge(r.getLong(1))
+      val g = PieceScope(origin,uuid(r,2),r.getInt(3),r.getString(4))
+      val owner = r.getString(5); val space = r.getString(6); val width = r.getInt(8)
+      requireRead(owner != null && space != null,Refusal.MissingLink,kind)
+      requireRead(width >= 1 && width <= ponygirls.retrieval.Vectors.maxDimensions,Refusal.InvalidRecord,kind)
+      val hold = if(r.getBoolean(9)) Hold.Uniform(true) else Option(uuid(r,10)) match {
+        case None => Hold.Uniform(false)
+        case Some(id) =>
+          requireRead(uuid(r,11)==id && r.getBoolean(12),Refusal.MissingLink,kind)
+          int(r,14) match {
+            case None => Hold.Uniform(id==origin)
+            case Some(version) =>
+              val root = Option(uuid(r,13)).getOrElse(throw TransferFailure(Refusal.InvalidInterval,Some(kind)))
+              requireRead(int(r,15).contains(version),Refusal.InvalidInterval,kind)
+              Hold.Open(root,version)
+          }
+      }
+      val namespace = r.getString(16)
+      requireRead(namespace!=null,Refusal.SourceLayout,kind)
+      (g,owner,space,r.getString(7),width,hold,identifier(namespace))
+    }
     val text = form match {
       case StoredVector.Piece.form => None
       case StoredVector.Text.form =>
         val t = try StoredVector.Text(space,width) catch { case NonFatal(_) => throw TransferFailure(Refusal.InvalidRecord,Some(kind)) }
-        requireOrders(s,Vector(Ordered(t.pieces,Vector("chunk")),Ordered(t.vectors,Vector("owner","text_key"))))
+        scratch.checkText(s,t)
         Some(t)
       case _ => throw TransferFailure(Refusal.SourceLayout,Some(kind))
     }
-    PieceRoot(g,owner,hold,text,width,vectorFunctions(s,kind))
+    PieceRoot(g,owner,hold,text,width,send)
   }
 
-  private def pieceKeys(ids: Vector[PieceId]): (String,Seq[Sql.Param]) = (
-    ids.map(_ => "(?::int,?::uuid,?::int)").mkString(","),
-    ids.zipWithIndex.flatMap { (id,i) => Vector[Sql.Param](i,id.id,id.ordinal) }
-  )
+  // Only numbers, UUIDs and proved lowercase hex are serialized into the array parameters.
+  private def pgArray(values: Vector[String]): String = values.mkString("{",",","}")
+  private def pieceKeys(ids: Vector[PieceId]): Seq[Sql.Param] = Vector(
+    pgArray(ids.map(_.id.toString)),pgArray(ids.map(_.ordinal.toString)))
+  private val pieceScan = "ROWS FROM (pg_catalog.unnest(?::uuid[]),pg_catalog.unnest(?::int[])) WITH ORDINALITY AS x(id,ordinal,i)"
 
   private val nativeDatum = 2L * BlockBytes
+  // The renderer's true-size probe bounds a detoasted container by JENTRY_OFFLENMASK
+  // plus its header; a raw scalar can be rebuilt once. Account its 3x address-space proof.
+  private val detoastProbeBytes = 3L * ((1L << 28) + 3L)
   private val nativeText = 16L * BlockBytes
   private val textHeader = 32L
   private val smallIntegerDigits = 128L
@@ -230,7 +258,7 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
   private def pieceProbe(s: ReadSession,root: PieceRoot,ids: Vector[PieceId]): Vector[PieceProbe] = {
     import PostgresTransferFrozenBudget.{add,multiply,MaxDepth,MaxEscape,InputFactor}
     val kind = Kind.Piece
-    val (want,args) = pieceKeys(ids)
+    val args = pieceKeys(ids)
     val t = s.table(chunks); val old = s.table("ch_search_chunks"); val words = s.table("ch_search_words")
     val g = root.g
     val (holdColumns,holdJoin,holdArgs) = root.hold match {
@@ -268,23 +296,22 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
       (SELECT coalesce(sum(CASE WHEN pg_catalog.abs(n::numeric) < '1e$smallIntegerDigits'::numeric
         THEN $smallIntegerDigits ELSE $nativeIntegerDigits END + pg_catalog.scale(n::numeric) + 2),0)::bigint
       FROM pg_catalog.jsonb_path_query(c.value,'$numbers') AS matched(n)) END"""
-    val q = Query(s"""WITH want(i,id,ordinal) AS (VALUES $want)
-      SELECT x.i,c.id,c.generation,c.ordinal,b.expanded,$decimal,
+    val q = Query(s"""SELECT x.i,c.id,c.generation,c.ordinal,b.expanded,$decimal,
         c.embedding IS NOT NULL,${packedBytes("c.embedding")},
         l.id,l.generation=? AND l.session_id=? AND l.revision=? AND l.profile=?,l.ordinal,
         l.embedding IS NOT NULL,${packedBytes("l.embedding")},
         w.id,w.generation=? AND w.session_id=? AND w.revision=? AND w.profile=? AND w.ordinal=x.ordinal,
         ${packedWordsBytes("w.words")},$refColumns,$holdColumns
-      FROM want x
+      FROM $pieceScan
       LEFT JOIN LATERAL (SELECT id,generation,ordinal,value,embedding FROM ONLY $t WHERE id=x.id LIMIT 2) c ON true
       CROSS JOIN LATERAL (SELECT $expansion AS expanded OFFSET 0) b
       LEFT JOIN LATERAL (SELECT id,generation,session_id,revision,profile,ordinal,embedding FROM ONLY $old WHERE id=x.id LIMIT 2) l ON true
       LEFT JOIN LATERAL (SELECT id,generation,session_id,revision,profile,ordinal,words FROM ONLY $words WHERE id=x.id AND l.id IS NOT NULL LIMIT 2) w ON true
       $refJoin $holdJoin ORDER BY x.i""",
-      args ++ Seq[Sql.Param](g.id,g.session,g.revision,g.profile,g.id,g.session,g.revision,g.profile) ++
-        root.text.toVector.map(_ => root.owner) ++ refArgs ++ holdArgs)
+      Seq[Sql.Param](g.id,g.session,g.revision,g.profile,g.id,g.session,g.revision,g.profile) ++
+        root.text.toVector.map(_ => root.owner) ++ args ++ refArgs ++ holdArgs)
     val probes = rows(s,q) { r =>
-      val i = r.getInt(1)
+      val i = r.getInt(1)-1
       requireRead(i>=0 && i<ids.size,Refusal.SourceChanged,kind)
       val id = ids(i)
       requireRead(uuid(r,2)==id.id && uuid(r,3)==id.origin && r.getInt(4)==id.ordinal,Refusal.MissingLink,kind)
@@ -322,25 +349,32 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
     nativeInput: Long): Vector[(Record,Vector[PreparedField])] = {
     import PostgresTransferFrozenBudget.{add,multiply,preflight,reserve,reserveWindow}
     val kind = Kind.Piece
-    val (want,args) = pieceKeys(admitted.map(_.id))
-    val t = s.table(chunks); val old = s.table("ch_search_chunks"); val words = s.table("ch_search_words")
-    val (embedding,legacyEmbedding,refJoin,refArgs) = root.text match {
+    val args = pieceKeys(admitted.map(_.id)) ++ Vector(
+      pgArray(admitted.map(_.reference.getOrElse("NULL"))),pgArray(admitted.map(_.rank.nonEmpty.toString)))
+    val fetch = "ROWS FROM (pg_catalog.unnest(?::uuid[]),pg_catalog.unnest(?::int[]),pg_catalog.unnest(?::text[])," +
+      "pg_catalog.unnest(?::boolean[])) WITH ORDINALITY AS x(id,ordinal,text_key,legacy,i)"
+    val t = s.table(chunks); val words = s.table("ch_search_words")
+    val (embedding, legacyColumns, vectorJoin, vectorArgs) = root.text match {
       case Some(text) =>
-        val ref = s"""LEFT JOIN LATERAL (SELECT chunk,text_key FROM ONLY ${s.table(text.pieces)} WHERE chunk=x.id LIMIT 2) r ON true
-          LEFT JOIN LATERAL (SELECT embedding FROM ONLY ${s.table(text.vectors)} WHERE owner=? AND text_key=r.text_key LIMIT 2) v ON true"""
-        (s"${root.send}.halfvec_send(v.embedding)","NULL::bytea",ref,Seq[Sql.Param](root.owner))
-      case None => (s"${root.send}.vector_send(c.embedding)",s"${root.send}.vector_send(l.embedding)","",Seq.empty)
+        // The reference was already proved against this piece and owner. Use exactly its admitted
+        // key; reach neither another owner's equal text nor any other vector of this owner.
+        val vector = s"""LEFT JOIN LATERAL (SELECT embedding FROM ONLY ${s.table(text.vectors)}
+          WHERE owner=? AND text_key=pg_catalog.decode(x.text_key,'hex') LIMIT 2) v ON true"""
+        (s"${root.send}.halfvec_send(v.embedding)","NULL::uuid,NULL::int,NULL::bytea",vector,Seq[Sql.Param](root.owner))
+      case None =>
+        val old = s.table("ch_search_chunks")
+        val join = s"""LEFT JOIN LATERAL (SELECT id,ordinal,embedding FROM ONLY $old WHERE x.legacy AND id=x.id LIMIT 2) l ON true"""
+        (s"${root.send}.vector_send(c.embedding)",s"l.id,l.ordinal,${root.send}.vector_send(l.embedding)",join,Seq.empty)
     }
     val wordFunction = s"${identifier(s.schema)}.ch_passage_words"
-    val query = Query(s"""WITH want(i,id,ordinal) AS (VALUES $want)
-      SELECT x.i,c.id,c.generation,c.ordinal,c.value::text,$embedding,l.id,l.ordinal,$legacyEmbedding,
-        CASE WHEN l.id IS NOT NULL THEN w.words=$wordFunction(c.value) END
-      FROM want x LEFT JOIN LATERAL (SELECT id,generation,ordinal,value,embedding FROM ONLY $t WHERE id=x.id LIMIT 2) c ON true
-      LEFT JOIN LATERAL (SELECT id,ordinal,embedding FROM ONLY $old WHERE id=x.id LIMIT 2) l ON true
-      LEFT JOIN LATERAL (SELECT words FROM ONLY $words WHERE id=x.id AND l.id IS NOT NULL LIMIT 2) w ON true
-      $refJoin ORDER BY x.i""",args++refArgs)
+    val query = Query(s"""SELECT x.i,c.id,c.generation,c.ordinal,c.value::text,$embedding,$legacyColumns,
+        CASE WHEN x.legacy THEN w.words=$wordFunction(c.value) END
+      FROM $fetch
+      LEFT JOIN LATERAL (SELECT id,generation,ordinal,value,embedding FROM ONLY $t WHERE id=x.id LIMIT 2) c ON true
+      LEFT JOIN LATERAL (SELECT words FROM ONLY $words WHERE x.legacy AND id=x.id LIMIT 2) w ON true
+      $vectorJoin ORDER BY x.i""",args++vectorArgs)
     val loaded = rows(s,query) { r =>
-      val i = r.getInt(1)
+      val i = r.getInt(1)-1
       requireRead(i>=0 && i<admitted.size,Refusal.SourceChanged,kind)
       val probe = admitted(i); val id = probe.id
       requireRead(uuid(r,2)==id.id && uuid(r,3)==id.origin && r.getInt(4)==id.ordinal,Refusal.SourceChanged,kind)
@@ -351,18 +385,28 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
       val words = if(probe.rank.nonEmpty) multiply(kind,probe.expanded,wordScratchFactor) else 0L
       val peak = add(kind,scratch.retained,add(kind,nativeInput,add(kind,lexical.heap,words)))
       if(lexical.output>BlockBytes) reserveWindow(kind,peak) else reserve(kind,peak)
-      val proof = PostgresTransferDatumRenderer.proof(kind,input)
+      val (json,value,fields) = if(lexical.output<=BlockBytes) {
+        // This is a dense record, not a directory skip. Renderer preflight proved the inline bound
+        // of this exact text; the validating v1 frame still produces its canonical bytes below.
+        val parsed = io.circe.parser.parse(input).fold(_ => throw TransferFailure(Refusal.InvalidRecord,Some(kind)),identity)
+        (parsed,Value.SemanticJson(parsed),Vector.empty[PreparedField])
+      } else {
+        val proof = PostgresTransferDatumRenderer.proof(kind,input)
+        val (ref,blocks) = referenced(k,ValueField.Payload,ValueForm.SemanticJson,proof.ref,Grid.Datum)(Value.SemanticJson(proof.json))
+        (proof.json,ref,blocks)
+      }
       // The fixed setup allowance belongs to this serial render. The lexical/output allowance
-      // stays charged for every inline Json retained by the page; vector copies stay charged too.
+      // stays charged for the retained Json; vector copies stay charged too.
       scratch.keep(lexical.heap-BlockBytes,probe.scratch)
-      val (value,fields) = referenced(k,ValueField.Payload,ValueForm.SemanticJson,proof.ref,Grid.Datum)(Value.SemanticJson(proof.json))
-      val chunk = try Wire.decode(api.Chunk.codecJson,proof.json) catch { case NonFatal(_) => throw TransferFailure(Refusal.InvalidRecord,Some(kind)) }
+      val chunk = try Wire.decode(api.Chunk.codecJson,json) catch { case NonFatal(_) => throw TransferFailure(Refusal.InvalidRecord,Some(kind)) }
       requireRead(chunk.id == id.id && chunk.sessionId==root.g.session,Refusal.InvalidRecord,kind)
       probe.reference.foreach(k => requireRead(k == StoredVector.key(chunk.text),Refusal.MissingLink,kind))
       val have = probe.inline || probe.reference.nonEmpty
       val vector = if(have) batchVector(r.getBytes(6),root.width,root.text.nonEmpty) else VectorBits.Absent
-      val actualOld = Option(uuid(r,7)).map(u => u -> int(r,8))
-      requireRead(actualOld==probe.rank.map(id.id -> _),Refusal.InvalidPosting,kind)
+      if(root.text.isEmpty) {
+        val actualOld = Option(uuid(r,7)).map(u => u -> int(r,8))
+        requireRead(actualOld==probe.rank.map(id.id -> _),Refusal.InvalidPosting,kind)
+      }
       val evidence = probe.rank.map { rank =>
         requireRead(r.getBoolean(10),Refusal.InvalidPosting,kind)
         val bits = if(root.text.nonEmpty) vector else batchVector(r.getBytes(9),root.width,half=false)
@@ -396,7 +440,8 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
   def batchPieceGroup(s: ReadSession,ids: Vector[PieceId],budget: Budget,scratch: PieceScratch): Vector[(Record,Vector[PreparedField])] = {
     import PostgresTransferFrozenBudget.{add,multiply,reserve}
     val kind = Kind.Piece
-    val root = pieceRoot(s,ids.head.origin,budget)
+    val root = pieceRoot(s,ids.head.origin,budget,scratch)
+    budget.book(detoastProbeBytes,scratch.retained)
     val probes = pieceProbe(s,root,ids)
     var scratches = 0L
     var postingPeak = 0L
@@ -410,7 +455,11 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
       if(fits) { budget.charge(p.native); scratches = next; postingPeak = peak }
       fits
     }
-    if(admitted.isEmpty) Vector.empty else loadPieceBatch(s,root,admitted,scratch,scratches)
+    if(admitted.isEmpty) Vector.empty
+    else {
+      budget.book(add(kind,scratches,postingPeak),add(kind,scratch.retained,add(kind,scratches,postingPeak)))
+      loadPieceBatch(s,root,admitted,scratch,scratches)
+    }
   }
 
 }
@@ -419,6 +468,13 @@ private[chronicle] object PostgresFrozenTransferPublicationValues {
   final case class Material(value: Value, fields: Vector[PreparedField], json: Option[Json], charge: Long)
   final class PieceScratch {
     private var live = 0L
+    private val checkedSpaces = scala.collection.mutable.Set.empty[StoredVector.Text]
+    def checkText(s: ReadSession,text: StoredVector.Text): Unit = {
+      if(!checkedSpaces(text)) {
+        requireBatchIndexes(s,Kind.Piece,Vector(Ordered(text.pieces,Vector("chunk")),Ordered(text.vectors,Vector("owner","text_key"))),tune=false)
+        checkedSpaces += text
+      }
+    }
     def retained: Long = live
     def keep(lexical: Long,copies: Long): Unit = {
       import PostgresTransferFrozenBudget.{add,reserve}

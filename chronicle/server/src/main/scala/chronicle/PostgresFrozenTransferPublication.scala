@@ -100,7 +100,54 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     requireBatchOrders(s,kind)
     val budget = new Budget(kind,NativeBytes)
     val limit = bounds.records+1
-    budget.charge(BatchTupleBytes*(limit+parentGroup))
+    val probeBytes = PostgresTransferFrozenBudget.multiply(kind,BatchTupleBytes,(limit+parentGroup).toLong)
+    PostgresTransferFrozenBudget.reserve(kind,probeBytes)
+    budget.charge(probeBytes)
+    budget.book(probeBytes,probeBytes)
+    val short = kind==Kind.Span || kind==Kind.Context
+    if(kind==Kind.PieceLink) budget.charge(BatchTupleBytes*bounds.records)
+    val positions = if (short) shortPrefix(s,kind,cut,limit,partition,budget)
+      else nativePrefix(s,kind,cut,limit,partition)
+    val examined = positions.size
+    val prefix = NativePrefix(positions.take(bounds.records),positions.drop(bounds.records).headOption.fold[Suffix[NativeChild]](Suffix.Exhausted)(Suffix.Lookahead(_)))
+    val pending = if (kind == Kind.Piece) {
+      // A real singleton keeps the independently admitted datum and vector routes.
+      if (prefix.positions.size <= 1) prefix.positions.map { child =>
+        val k = child.pieceKey
+        Pending(k,b => b.singleton { one => one.charge(BatchTupleBytes); piece(s,k,one) })
+      } else batchPieces(s,prefix.positions,budget)
+    } else if (short || kind==Kind.PieceLink) batchFixed(s,kind,prefix.positions,budget)
+    else batchScalars(s,kind,prefix.positions,budget)
+
+    val records = Vector.newBuilder[Record]
+    val fields = Vector.newBuilder[PreparedField]
+    var framed = 0L; var consumed = 0; var stop = false
+    val ready = pending.iterator
+    while (!stop && ready.hasNext) {
+      val p = ready.next()
+      val loaded = try {
+        val row = p.load(budget)
+        check(key(row.record) == p.key,kind,Refusal.ManifestMismatch)
+        Some(row -> encode(row.record).size.toLong)
+      } catch { case e: TransferFailure if e.code == Refusal.Limit && consumed > 0 => None }
+      loaded match {
+        case Some((row,frame)) if frame <= bounds.bytes-framed =>
+          records += row.record; fields ++= row.fields; framed += frame; consumed += 1
+        case _ => check(consumed > 0,kind,Refusal.Limit); stop = true
+      }
+    }
+    val result = records.result()
+    val exhausted = prefix.suffix == Suffix.Exhausted && consumed == prefix.positions.size
+    val next = Option.when(!exhausted)(Cursor(kind,snapshot,CursorPosition.Keyset(key(result.last))))
+    val outcome = Outcome(examined,budget.booked,consumed,
+      prefix.positions.take(consumed).lastOption,exhausted,next,fields.result())
+    val page = Page(result,outcome.emitted)
+    page.check(kind,after,snapshot,bounds)
+    ParentPage(ReadPage(page,outcome.examined,outcome.charged.native,framed),outcome.fields)
+  }
+
+  private def nativePrefix(s: ReadSession,kind: Kind,cut: Option[Key],limit: Int,
+    partition: PostgresTransferOrderSeam.Partition): Vector[NativeChild] = {
     val selected = Vector.newBuilder[NativeChild]
     var examined = 0
     var anchor = cut
@@ -134,41 +181,63 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
         anchor = Some(parent)
       }
     }
-    val positions = selected.result()
-    val prefix = NativePrefix(positions.take(bounds.records),positions.drop(bounds.records).headOption.fold[Suffix[NativeChild]](Suffix.Exhausted)(Suffix.Lookahead(_)))
-    val pending = if (kind == Kind.Piece) {
-      // A real singleton keeps the independently admitted datum and vector routes.
-      if (prefix.positions.size <= 1) prefix.positions.map { child =>
-        val k = child.pieceKey
-        Pending(k,b => b.singleton { one => one.charge(BatchTupleBytes); piece(s,k,one) })
-      } else batchPieces(s,prefix.positions,budget)
-    } else batchScalars(s,kind,prefix.positions,budget)
+    selected.result()
+  }
 
-    val records = Vector.newBuilder[Record]
-    val fields = Vector.newBuilder[PreparedField]
-    var framed = 0L; var consumed = 0; var stop = false
-    val ready = pending.iterator
-    while (!stop && ready.hasNext) {
-      val p = ready.next()
-      val loaded = try {
-        val row = p.load(budget)
-        check(key(row.record) == p.key,kind,Refusal.ManifestMismatch)
-        Some(row -> encode(row.record).size.toLong)
-      } catch { case e: TransferFailure if e.code == Refusal.Limit && consumed > 0 => None }
-      loaded match {
-        case Some((row,frame)) if frame <= bounds.bytes-framed =>
-          records += row.record; fields ++= row.fields; framed += frame; consumed += 1
-        case _ => check(consumed > 0,kind,Refusal.Limit); stop = true
-      }
+  private def shortPrefix(s: ReadSession,kind: Kind,cut: Option[Key],limit: Int,
+    partition: PostgresTransferOrderSeam.Partition,budget: Budget): Vector[NativeChild] = {
+    val selected = Vector.newBuilder[NativeChild]
+    var resumed = cut
+    val parentOfCut = cut.map(k => Key(kind,k.parts.dropRight(1)))
+    // UUID ordering is unsigned and discrete. Seek just before the expected parent, then prove
+    // exact cover and take its successors in the same authenticated lookup. This is only an order
+    // lookup key; it is neither an emitted cursor nor a durable native frontier.
+    var anchor = parentOfCut.flatMap { parent =>
+      val id = asId(parent.parts.last)
+      val hi = id.getMostSignificantBits; val lo = id.getLeastSignificantBits
+      val before = if(lo!=0) parent.parts.init :+ Part.Id(new UUID(hi,lo-1))
+        else if(hi!=0) parent.parts.init :+ Part.Id(new UUID(hi-1,-1L))
+        else parent.parts.init
+      Option.when(before.nonEmpty)(Key(kind,before))
     }
-    val result = records.result()
-    val exhausted = prefix.suffix == Suffix.Exhausted && consumed == prefix.positions.size
-    val next = Option.when(!exhausted)(Cursor(kind,snapshot,CursorPosition.Keyset(key(result.last))))
-    val outcome = Outcome(examined,PostgresFrozenTransferBatch.Charge(budget.total,0L,0L),consumed,
-      prefix.positions.take(consumed).lastOption,exhausted,next,fields.result())
-    val page = Page(result,outcome.emitted)
-    page.check(kind,after,snapshot,bounds)
-    ParentPage(ReadPage(page,outcome.examined,outcome.charged.native,framed),outcome.fields)
+    var examined = 0
+    var more = true
+    while (examined<limit && more) {
+      val ask = math.min(parentGroup,limit-examined)
+      val group = partition.seek(anchor,ask).map(e => start(e,kind))
+      if(resumed.nonEmpty) check(group.headOption==parentOfCut,kind,Refusal.InvalidCursor)
+      val parents = group.zipWithIndex.map { (parent,i) => parent -> (if(i==0) resumed else None) }
+      more = group.size==ask
+      if(parents.nonEmpty) {
+        // The statement admits by this exact allowance before it can return a variable field.
+        budget.book(budget.remaining,PostgresTransferFrozenBudget.multiply(kind,budget.remaining,4L))
+        val ranges = batchShortChildren(s,kind,parents,limit-examined,budget.remaining)
+        ranges.foreach { (i,range) =>
+          check(range.nonEmpty || parents(i)._2.nonEmpty,kind,Refusal.ManifestMismatch)
+          range.foreach { p =>
+            if(p.ready.nonEmpty) budget.charge(p.bytes)
+            else more = false // including the sentinel; the native suffix stays next
+          }
+          selected ++= range
+          examined += range.size
+        }
+        check(ranges.size==parents.size || examined==limit,kind,Refusal.SourceChanged)
+        anchor = Some(parents.last._1)
+      }
+      resumed = None
+    }
+    selected.result()
+  }
+
+  private def batchFixed(s: ReadSession,kind: Kind,positions: Vector[NativeChild],budget: Budget): Vector[Pending] = {
+    val prefix = positions.takeWhile(_.ready.nonEmpty)
+    if(kind==Kind.PieceLink) check(prefix.size==positions.size,kind,Refusal.SourceChanged)
+    val records = if(prefix.isEmpty && positions.nonEmpty) budget.singleton { one =>
+      val p = positions.head
+      one.charge(p.bytes); one.charge(java.lang.Long.BYTES.toLong)
+      loadBatchScalars(s,kind,Vector(p))
+    } else prefix.map(_.ready.get)
+    records.map(r => Pending(key(r),_ => Candidate(r,Vector.empty)))
   }
 
   private def batchScalars(s: ReadSession,kind: Kind,positions: Vector[NativeChild],budget: Budget): Vector[Pending] = {
@@ -182,6 +251,7 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     } else {
       val (admitted,charged) = admit(kind,positions.map(p => p -> p.bytes).toList,budget.remaining)
       budget.charge(charged)
+      budget.book(charged,PostgresTransferFrozenBudget.multiply(kind,charged,4L))
       if(admitted.isEmpty) Vector.empty else loadBatchScalars(s,kind,admitted.toVector)
     }
     data.map(r => Pending(key(r),_ => Candidate(r,Vector.empty)))
