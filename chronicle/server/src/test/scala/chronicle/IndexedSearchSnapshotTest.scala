@@ -91,7 +91,10 @@ abstract class IndexedSearchSnapshotCases(form: SpaceForm) extends munit.FunSuit
     try {
       form match {
         case SpaceForm.Piece => db.transaction(c => Sql.exec(c,s"DROP INDEX ch_search_hnsw_d$dimensions")); insert(1,initialChunks); db.initialize()
-        case SpaceForm.Text => insert(1,initialChunks)
+        // The form `text` writes every vector through the index of the space's own table, one insertion each. One statement
+        // for the whole initial corpus took 21 s on an idle server (host load about 90) against the 30 s statement bound and
+        // passed it in loaded runs; in batches of the added batch's size a statement does a quarter of that work.
+        case SpaceForm.Text => (1 to initialChunks by addedChunks).foreach(first => insert(first,first+addedChunks-1))
       }
       db.transaction(c => Sql.exec(c,"ANALYZE"))
       val archive=new PostgresArchive(db,config); val index=new PostgresSearch(db,archive,config)
