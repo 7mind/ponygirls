@@ -56,6 +56,8 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   /** A publication's staging transaction: a publication gate permit (waiting at most the publication timeout), then the
     * background admission, its statements under the publication timeout. */
   def publication[A](f: Connection => A): A = PostgresFailures.boundary(gate.run(publicationTimeout)(runtime.background.extendedTransaction(publicationTimeout)(f)))
+  private[chronicle] def readPublication[A](f: Connection => A): A =
+    PostgresFailures.boundary(gate.run(publicationTimeout)(runtime.background.extendedReadOnlyTransaction(publicationTimeout)(f)))
   /** Lease renewals (restart-robustness spec §4, D3; §5 deviation A): the renewal permit, which no other work takes, so
     * they never wait behind publication statements, failure records or any other transaction for a connection (one
     * connection: the one admission). */
@@ -795,7 +797,10 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
     def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = db.searchUnits.readCandidate { (c,reader,pieces,latest) =>
       def authorized(): Boolean = revisionBound(c) && Sql.one(c,"""SELECT 1 FROM ch_users u JOIN ch_owner_targets t ON t.owner=u.id
         WHERE u.id=? AND u.enabled AND t.profile=? AND t.epoch=?""",claim.owner,claim.profile,claim.targetEpoch)(_ => true).contains(true) &&
-        ChronicleIndexing.read(c,db.indexingDefaultEnabled,claim.owner).admits(claim)
+        ChronicleIndexing.read(c,db.indexingDefaultEnabled,claim.owner).admits(claim) &&
+        Sql.one(c,s"""SELECT 1 FROM ch_jobs j WHERE $validJob AND EXISTS (
+          SELECT 1 FROM ch_staged_generations st WHERE st.generation=? AND st.job_id=j.id AND st.run_id=j.run_id)""",
+          (jobArgs(claim) :+ generation)*)(_ => true).contains(true)
       work(PiecesPreparation.CandidateRead(reader,pieces,db.searchUnits.publicationProfile,db.profiles,latest,() => authorized()))
     }
     def unit[A](work: PiecesPreparation.Scope => A): A = db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>

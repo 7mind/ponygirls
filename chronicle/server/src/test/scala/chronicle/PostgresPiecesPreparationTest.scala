@@ -67,6 +67,9 @@ final class PostgresPiecesCarryTest extends PiecesCarryContract(PostgresPiecesPr
   test("a different finite stored origin vector cannot be carried into a new version") {
     PostgresPiecesPreparationFixture.corruptOriginVector()
   }
+  test("parent sample capacity with a failed rollback does not fall back to whole staging") {
+    PostgresPiecesPreparationFixture.uncleanParentSample()
+  }
 }
 
 final class PostgresPiecesPreparationTest extends PiecesPreparationContract(PostgresPiecesPreparationFixture) {
@@ -78,6 +81,12 @@ final class PostgresPiecesPreparationTest extends PiecesPreparationContract(Post
   }
   test("preparation preflight reads do not exclude a staged writer") {
     PostgresPiecesPreparationFixture.pageDoesNotHoldWriteLock()
+  }
+  test("candidate table prelude keeps the publication timeout rather than the ordinary statement bound") {
+    PostgresPiecesPreparationFixture.candidateTimeout()
+  }
+  test("singleton capacity with a failed rollback does not journal an omission") {
+    PostgresPiecesPreparationFixture.uncleanCapacity()
   }
   test("preparation does not wait on a rebuild while start waits for the chunks table") {
     PostgresPiecesPreparationFixture.lockOrder()
@@ -243,6 +252,90 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       try assert(f.archive.publishProblems(claim,rows(claim,1,List(1.0,0.0,0.0))))
       finally probe.statement=_ => ()
       assertEquals(otherWriter,Some(Right(true)))
+    }
+  }
+
+  def candidateTimeout(): Unit = {
+    import PiecesPreparationContract.{claim as take,request,rows}
+    import munit.Assertions.*
+    val base=Fixtures.config()
+    val config=base.copy(databaseLimits=base.databaseLimits.copy(statementTimeout=1.second,lockTimeout=4.seconds),
+      indexing=base.indexing.copy(publicationStatementTimeout=Some(5.seconds)))
+    instrumented(config,SpaceForm.Piece) { (f,store,probe) =>
+      f.archive.ingest(Owner,request(2,None,0))
+      val claim=take(f,config)
+      val holder=Executors.newSingleThreadExecutor()
+      val held=new CountDownLatch(1)
+      val waiting=new CountDownLatch(1)
+      val trace=new PiecesCarryFixture.Trace(PiecesCarry.WorkingSlots)
+      var contender=Option.empty[java.util.concurrent.Future[Unit]]
+      trace.beforeRead=() => if(contender.isEmpty) {
+        contender=Some(holder.submit(new Callable[Unit] {
+          def call(): Unit = store.db.publication { c =>
+            Sql.exec(c,"LOCK TABLE ch_chunks IN ACCESS EXCLUSIVE MODE")
+            held.countDown()
+            assert(waiting.await(10,TimeUnit.SECONDS))
+            Sql.one(c,"SELECT pg_sleep(2)")(_ => ()); ()
+          }
+        }))
+        assert(held.await(10,TimeUnit.SECONDS))
+      }
+      probe.attempting=sql => if(contender.nonEmpty && sql=="LOCK TABLE ch_chunks,ch_search_chunks,ch_sources IN ACCESS SHARE MODE") waiting.countDown()
+      try {
+        val installed=f.traceCarry(trace)(f.archive.publishProblems(claim,rows(claim,1,List(1.0,0.0,0.0))))
+        contender.get.get(10,TimeUnit.SECONDS)
+        assert(installed)
+      } finally { probe.attempting=_ => (); waiting.countDown(); holder.shutdown(); holder.awaitTermination(10,TimeUnit.SECONDS) }
+    }
+  }
+
+  def uncleanCapacity(): Unit = {
+    import PiecesPreparationContract.{claim as take,request,rows}
+    import munit.Assertions.*
+    val config=Fixtures.config()
+    instrumented(config,SpaceForm.Piece) { (f,_,probe) =>
+      val id=f.archive.ingest(Owner,request(1,None,0)).sessionId
+      val claim=take(f,config)
+      probe.statement=sql => if(sql.contains("INSERT INTO pony_retrieval_mf_parts")) {
+        probe.failRollback=true
+        throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+      }
+      val failure=try intercept[StorageFailure](f.archive.publishProblems(claim,rows(claim,1,List(1.0,0.0,0.0))))
+        finally probe.statement=_ => ()
+      assertUncleanCapacity(failure)
+      val key=PiecesPreparationJournal.Key(id,f.staged(claim))
+      assertEquals(f.joined((j,_) => j.latest(key)),None)
+      assertEquals(f.archive.session(Owner,id).view.generationId,None)
+    }
+  }
+
+  private def assertUncleanCapacity(failure: StorageFailure): Unit = {
+    import munit.Assertions.*
+    assertEquals(failure.failureClass,StorageFailureClass.Fault)
+    val refusal=StorageFailure.reported(failure)
+    assertEquals(refusal.getCause.asInstanceOf[RetrievalError].reason,Some(UnavailableReason.CapacityExceeded))
+    assert(refusal.getSuppressed.exists { case e: ponygirls.runtime.JdbcFailure => e.code=="database-rollback-failed"; case _ => false })
+  }
+
+  def uncleanParentSample(): Unit = {
+    import munit.Assertions.*
+    import PiecesCarryFixture.{Line,Trace,OrdinaryVector,config}
+    instrumented(config,SpaceForm.Piece) { (f,_,probe) =>
+      val line=new Line(f,config,OrdinaryVector,Vector(200,206),true)
+      val parent=line.next(1)
+      assert(f.archive.publishProblems(parent,line.root(parent,200,Vector(193))))
+      val held=line.head
+      val child=line.next(2)
+      val trace=new Trace(PiecesCarry.WorkingSlots)
+      trace.sample=(_,_,_) => {
+        probe.failRollback=true
+        throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+      }
+      val failure=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,line.child(child,206,Vector.empty,Vector.empty))))
+      assertUncleanCapacity(failure)
+      assertEquals(line.history(PiecesPreparationJournal.Key(line.session,f.staged(child))),Vector.empty)
+      assertEquals(line.head,held)
+      assertEquals(line.view.revision,1)
     }
   }
 
@@ -1288,6 +1381,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       try run finally beforeCommit=() => ()
     }
     var rolledBack: () => Unit = () => ()
+    var failRollback=false
     var stagedCommit: () => Unit = () => ()
     var rewriteCommitted: () => Unit = () => ()
     var written: () => Unit = () => ()
@@ -1310,6 +1404,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       val physical=JdbcConnectionFactory.driverManager.open(url,properties)
       var preparation=false
       var snapshot=false
+      var readOnly=false
       var switching=false
       var switchKind="root"
       var stagingHeld=0L
@@ -1337,6 +1432,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
         method.getName match {
           case "setAutoCommit" if args(0)==java.lang.Boolean.FALSE => started=System.nanoTime(); sent=0; pieceRows=0; snapshot=false; switchKind="root"; result
           case "setTransactionIsolation" => snapshot=args(0)==Integer.valueOf(Connection.TRANSACTION_REPEATABLE_READ); result
+          case "setReadOnly" => readOnly=args(0)==java.lang.Boolean.TRUE; result
           case "commit" =>
             allUnits+=1L; allStatements+=sent
             val notify=preparation
@@ -1365,10 +1461,11 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
             stagedWrite=false
             switching=false
             if(notify) rolledBack()
+            if(failRollback) { failRollback=false; throw new java.sql.SQLException("rollback reply lost", "08006") }
             result
           case "prepareStatement" =>
             val sql=args(0).toString
-            if(!switching && !snapshot && sql.startsWith("SELECT * FROM ch_pieces_preparation WHERE")) preparation=true
+            if(!switching && !snapshot && !readOnly && sql.startsWith("SELECT * FROM ch_pieces_preparation WHERE")) preparation=true
             if(sql.startsWith("SELECT (st.resume->>'pieces')::int,")) switching=true
             if(sql=="LOCK TABLE ch_chunks IN ACCESS SHARE MODE") switchKind="incremental"
             if(switching && sql.startsWith("INSERT INTO ch_generation_retirements(generation,payload)")) switchKind="replacement"

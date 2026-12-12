@@ -161,9 +161,7 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
     }
 
   private[chronicle] def readCandidate[A](work: (Connection,PublicationPieces,RetrievalReads,
-    PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = db.maintenance.transaction { c =>
-    c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-    c.setReadOnly(true)
+    PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = db.readPublication { c =>
     Sql.exec(c,"LOCK TABLE ch_jobs IN ACCESS SHARE MODE")
     val reader=new PostgresPublicationPieces(c)
     reader.lockTables()

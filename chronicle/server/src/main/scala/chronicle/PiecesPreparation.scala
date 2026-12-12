@@ -95,8 +95,12 @@ private[chronicle] object PiecesPreparation {
       val (initial,pinned)=candidatePreflight(claim,subject,lane,countLimit)
       Some(prepare(subject,lane,initial,Some(pinned)).attempt)
     } catch {
-      case error: DomainError if error.code=="stale-publication" => lane.requireStaging(); None
-      case error: RetrievalError => throw storageFailure(error)
+      case error: DomainError if error.code=="stale-publication" =>
+        requireClean(error)
+        try { lane.requireStaging(); None } catch {
+          case scala.util.control.NonFatal(check) if !clean(check) => throw unclean(check)
+        }
+      case error: RetrievalError => requireClean(error); throw storageFailure(error)
     }
   }
 
@@ -140,17 +144,20 @@ private[chronicle] object PiecesPreparation {
         // A joint refusal dooms that entire unit. Never retry a page in the failed scope.
         case failed: WriteRefusal =>
           // Only an observed movement explains a CAS refusal; conflict at the unchanged point is a fault.
-          val changed=candidate.get.lane.readCandidate { scope =>
-            if(!scope.authorized()) PublicationPieces.stale()
-            scope.reader.recheck(failed.plan.read)
-            val source=subject.key.session.toString
-            val indexed=failed.plan.binding.indexed.get
-            val at=PiecesSwitch.point(scope.index,source)
-            at.head!=indexed.expected || (at.life!=indexed.incarnation && at.life!=failed.before)
+          val changed=observeRefusal(failed) {
+            candidate.get.lane.readCandidate { scope =>
+              if(!scope.authorized()) PublicationPieces.stale()
+              scope.reader.recheck(failed.plan.read)
+              val source=subject.key.session.toString
+              val indexed=failed.plan.binding.indexed.get
+              val at=PiecesSwitch.point(scope.index,source)
+              at.head!=indexed.expected || (at.life!=indexed.incarnation && at.life!=failed.before)
+            }
           }
           if(changed) throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,failed.error)
           throw failed.error
-        case Capacity(binding,page,rows,error) =>
+        case failed @ Capacity(binding,page,rows,error) =>
+          requireClean(failed)
           (page,rows) match {
             case (Page.Carry,1) => throw error
             case (Page.Carry,n) => carryLimit=n/2
@@ -161,6 +168,23 @@ private[chronicle] object PiecesPreparation {
       }
     }
     current.get.terminal.get
+  }
+
+  // A port can attach cleanup failure to the inner refusal or the unit can attach it to our wrapper.
+  @scala.annotation.tailrec
+  private def clean(error: Throwable): Boolean =
+    if(error.getSuppressed.nonEmpty) false else {
+      val cause=error.getCause
+      if(cause==null || (cause eq error)) true else clean(cause)
+    }
+  private def unclean(error: Throwable): StorageFailure = StorageFailure(StorageFailureClass.Fault,None,error)
+  private def requireClean(error: Throwable): Unit = if(!clean(error)) throw unclean(error)
+  private def observeRefusal[A](refusal: Throwable)(read: => A): A = {
+    requireClean(refusal)
+    try read catch { case scala.util.control.NonFatal(failure) if !clean(failure) =>
+      if(failure ne refusal) failure.addSuppressed(refusal)
+      throw unclean(failure)
+    }
   }
 
   private[chronicle] def storageFailure(error: RetrievalError): StorageFailure = {
@@ -392,9 +416,11 @@ private[chronicle] object PiecesPreparation {
     } catch {
       case e: PiecesCarry.ProofRefusal =>
         // Classify a refused status against a fresh snapshot after the refused scope has closed.
-        val changed=lane.readCandidate { scope =>
-          if(!scope.authorized()) PublicationPieces.stale()
-          scope.index.incarnation(e.source)!=e.life || !scope.index.manifestHead(e.source).exists(_.pin==e.pin)
+        val changed=observeRefusal(e) {
+          lane.readCandidate { scope =>
+            if(!scope.authorized()) PublicationPieces.stale()
+            scope.index.incarnation(e.source)!=e.life || !scope.index.manifestHead(e.source).exists(_.pin==e.pin)
+          }
         }
         if(changed) PublicationPieces.stale()
         throw e.error
@@ -451,9 +477,11 @@ private[chronicle] object PiecesPreparation {
         }
       } catch {
         // Reduce only after the refused snapshot has left; retain every prior digest and all witnesses.
-        case _: SampleCapacity if slots>1 => readLimit=slots/2
-        case _: SampleCapacity if !entrance.heldCarry => throw new Whole
-        case failed: SampleCapacity => throw failed.error
+        case failed: SampleCapacity =>
+          requireClean(failed)
+          if(slots>1) readLimit=slots/2
+          else if(!entrance.heldCarry) throw new Whole
+          else throw failed.error
       }
     }
     var invalid=false
@@ -677,7 +705,7 @@ private[chronicle] object PiecesPreparation {
               }
             }
           } catch {
-            case error: RetrievalError if error.code=="stale-claim" && lost => PublicationPieces.stale()
+            case error: RetrievalError if error.code=="stale-claim" && lost => requireClean(error); PublicationPieces.stale()
             case error: RetrievalError if !subject.fill && Set("conflict","stale-claim")(error.code) =>
               throw WriteRefusal(plan,incarnation,error)
           }

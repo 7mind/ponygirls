@@ -1121,7 +1121,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   /** Staged in memory part by part and switched (MemoryPublications.publish): resumable by the job's run, a root or
     * the next version of the parent's lineage. */
-  def publishProblems(c: Claim,rows: ProblemRows): Boolean = locked(valid(c) && publications.publish(c,rows,attemptOf(c)))
+  def publishProblems(c: Claim,rows: ProblemRows): Boolean = publications.publish(c,rows,attemptOf(c))
   /** What the switches left for retirement. Queued (`ch_generation_retirements`): the generation a root's switch
     * replaced, and the generations an explicit rebuild's publication retired (their rows, search entries and own tags
     * went at that switch). Not queued: the search entries that a switch left without a published generation to hold
@@ -1162,6 +1162,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** Opens a read-only publication view. The caller holds this archive's lock. */
   private[chronicle] def publicationPieces: PublicationPieces = publications.publicationPieces
   protected lazy val publications=makePublications(new MemoryPublications.Archive {
+    def staging[A](claim: Claim)(work: => Option[A]): Option[A] = locked {
+      if(valid(claim)) work else None
+    }
     def unit[A](work: => A): A = atomic(work)
     def current(claim: Claim): Boolean = valid(claim)
     def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Option[PiecesPreparationJournal.Attempt] = {

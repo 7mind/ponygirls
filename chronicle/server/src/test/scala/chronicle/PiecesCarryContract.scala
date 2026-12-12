@@ -26,6 +26,7 @@ private[chronicle] object PiecesCarryFixture {
     var beforeDescription: () => Unit = () => ()
     var refused: () => Unit = () => ()
     var committed: () => Unit = () => ()
+    var beforeRead: () => Unit = () => ()
     var readCommitted: () => Unit = () => ()
     var readRefused: () => Unit = () => ()
     var seals=0
@@ -49,6 +50,7 @@ private[chronicle] object PiecesCarryFixture {
 
     def lane(real: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = new PiecesPreparation.CandidateLane {
       def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = {
+        beforeRead()
         val answer=try real.readCandidate { scope =>
           val index=proxy(classOf[RetrievalReads],scope.index) { (name,args,run) => name match {
             case "stageStatus" => status(args(0).asInstanceOf[StageToken],() => run().asInstanceOf[StageStatus])
@@ -535,6 +537,20 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       assertEquals(StorageFailure.classOf(error),Some(if(change=="replaced") StorageFailureClass.ConflictWithWriter else StorageFailureClass.Fault))
       assertEquals(line.view.revision,1)
       assert(trace.begins.isEmpty)
+    }}
+  }
+
+  test("a parent status refusal followed by claim loss does not report a fault at the unchanged pin") {
+    fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+      val trace=new Trace(Working)
+      val token=line.history(line.key).last.stage.get
+      var expired=false
+      trace.status=(stage,read) => if(stage==token) throw RetrievalError("stale-claim","interrupted parent status") else read()
+      trace.readRefused=() => if(!expired) { expired=true; f.expire(child) }
+      assert(!f.traceCarry(trace)(f.archive.publishProblems(child,rows)))
+      assert(expired)
+      assertEquals(line.history(Key(line.session,f.staged(child))),Vector.empty)
+      assertEquals(line.head.map(_.pin),Some(old))
     }}
   }
 
