@@ -67,7 +67,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assertEquals(index.manifestHead(id.toString),None)
   }
   private def sealedCheckpoint(f: PublicationFixture,end: Outcome.Prepared,progress: StageProgress,count: Int): Unit = {
-    assertEquals(progress.next,count)
+    assertEquals(end.row.appended.next,count)
     assert(end.row.verification.exists(_.sealedVersion))
     if(backend.pieceCountSealCursor) assertEquals(end.row.verification,Some(SealProgress(count,true)))
     assertEquals(f.readIndex((i,_) => i.stageStatus(end.token.stage)),StageStatus(progress,end.row.verification,None))
