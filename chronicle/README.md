@@ -3995,6 +3995,8 @@ both cases the transfer does not go on and the source stays frozen until an oper
 
 #### Family control (supersedes the authority slice's blocked-result restriction above)
 
+Before the first release, a target reserved by an earlier build of the importer is not continued by a later build.
+
 `MongoTransferKindSeam` is the plug-in surface. Only authority is installed by default; a nonempty
 kind without its family still refuses preflight. This is not a filesystem importer or a complete native
 contract leg. In particular no enabled account or membership bypasses the deferred admission projections.
@@ -4002,6 +4004,10 @@ The family's `stage`/`restore` are reversible scratch codecs, not its product en
 frozen records, including the actual native account documents; a codec can read a field's first block using
 the previous real field's last grid key, not an invented cursor. It declares its worst indivisible product
 cost and any bounded primary-prefix group. The control charges the focus and its cleanup separately.
+The integration caller must pass the runner's same `Bounds` to `MongoTransfer.open`. A reservation records
+those row and byte ceilings; another configuration cannot resume its writes. Preflight packs possible pages
+under those ceilings, including block checkpoint BSON, the control replacement, and room for both cursor
+positions, the runtime fence and the measured receipt. Copy enforces the actual byte total before commit.
 
 Each reference has its own reservation-bound progress row; a full non-final grid window checkpoints SHA-256
 at a compression boundary in the same commit as the block. The final window compares the whole hash and
@@ -4020,9 +4026,9 @@ profile descriptor), in documents / index entries / BSON bytes:
 |---|---:|
 | Profile stage row alone (largest in 256-profile fixture) | 1 / 3 / 1,297 |
 | Full grid piece alone | 1 / 2 / 1,049,780 |
-| Copy that piece, including SHA progress and receipt | 5 / 6 / 1,053,300 |
-| One copy page of 256 profiles (the row ceiling) | 260 / 772 / 334,884 |
-| One validation step / first authority promotion | 4 / 4 / 2,921 and 5 / 8 / 3,204 |
+| Copy that piece, including SHA progress and receipt | 5 / 6 / 1,053,325 |
+| One copy page of 256 profiles (the row ceiling) | 260 / 772 / 334,909 |
+| One validation step / first authority promotion | 4 / 4 / 2,946 and 5 / 8 / 3,229 |
 
 At the last copy commit, the 2-profile and 256-profile runs had 19 and 273 stage rows respectively, plus
 one block progress document each: 1,062,946 and 1,392,278 BSON bytes; 57 and 819 index entries. This is
@@ -4031,9 +4037,11 @@ A prepared copy page commits whole or not at all. Maintenance counts the resulti
 inputs, the fence and the receipt, before allowing the transaction to commit.
 
 When primary order does not suffice *within* a group, validation may sort that group, not a whole lineage.
-A bounded prefix selection measures native BSON and count before fetching. On the measured visible-interval
-shape, 844 bytes a row, **9,938** rows fit after reading the focus (8,387,672 group BSON bytes, **282 ms** for
-the measured validation unit); the next row did not fit. The limit is bytes remaining in the validation unit,
+For a declared group, the control first journals the completed point probes. Family validation then reads
+the focus in a fresh bounded unit and measures the primary-prefix BSON and count before fetching the group. On the measured visible-interval
+shape, 844 bytes a row, **9,938** rows fit after reading the focus (8,387,672 group BSON bytes, **173 ms** for
+the journaled validation call, 4 documents / 4 entries / 4,553 BSON bytes written). This was a real
+import with the interval generation links closed; one additional row was refused in frozen preflight. The limit is bytes remaining in the validation unit,
 not a promise of 9,938 for other shapes. Preflight counts both rows and bytes by primary prefix and refuses
 an oversized group with `Limit`, kind and range, before reservation. Production's largest measured
 (lineage, segment kind) group was 1,595 (99th percentile 25); its largest lineage had 5,554 across kinds.
