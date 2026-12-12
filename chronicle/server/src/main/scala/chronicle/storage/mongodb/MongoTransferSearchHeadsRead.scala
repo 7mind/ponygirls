@@ -69,6 +69,7 @@ private[mongodb] final class MongoTransferSearchHeadsRead {
         finish(pair.toVector.flatMap { (head, first) =>
           val (r, p) = installed(unit, reads, head)
           val at = slotKey(r.id, first, first.toString)
+          // Dense payload and analysis, not the serving lookup's chunk-ID address map.
           val samples = located(at, Refusal.InvalidPosting) {
             reads.manifestPieces(head.source, head.head.pin, first, math.min(bounds.records, r.pieceCount - first))
           }

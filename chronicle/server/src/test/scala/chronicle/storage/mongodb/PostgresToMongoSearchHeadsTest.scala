@@ -15,6 +15,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import org.bson.BsonDocument
 import ponygirls.mongodb.{ServerSuite, TestDatabase}
+import ponygirls.retrieval.{EpochSeconds, RetrievalMode, RetrievalQuery, SourceAdmission, SourceIds}
 import ponygirls.retrieval.mongodb.MongoRetrieval
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -171,6 +172,14 @@ final class PostgresToMongoSearchHeadsTest extends ServerSuite {
             }
           }
           _ <- Pair.fill(fresh, slice.reservation, Wide, receipt.next)
+          _ <- IO.blocking {
+            val id = installed.sessionId.toString
+            val query = RetrievalQuery(SourceAdmission.Reader(owner), draft.metadata.title, RetrievalMode.Lexical, Vector.empty,
+              false, 0, 10, EpochSeconds.fromInstant(F.now), None, Some(SourceIds.of(Set(id))))
+            val hits = mongo.store().read(u => MongoTransferSearchHeads.retrieval.reads(u).search(query, None).hits)
+            assertEquals(hits.map(h => (h.id, h.generation, h.chunk.segments)),
+              List((id, once.get.pin.id, Vector(draft.metadata.title))))
+          }
           _ <- readback(fresh, slice, Wide)
           _ <- changePosting(mongo) {
             refused(fresh.exporting(Single)(ReadbackWitness.scan(manifest, _, Single)), Refusal.InvalidPosting)
