@@ -151,6 +151,92 @@ object PostgresAdapter extends StoreAdapter {
     Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.searchFillSchema._2)
     ()
   }
+  private[chronicle] final class FileIntegration(val config: Config,val schema: String,val db: Database) {
+    import storage.files.*
+    val bytes=ObservedImmutableBytes.memory()
+    val root=RootBinding(FileLayout.Version,UUID.randomUUID(),UUID.randomUUID(),11,12)
+    val selection=new PostgresFileWrites.External(root,bytes)
+    def archive(at: Database=db,setting: Config=config,selected: PostgresFileWrites.External=selection): PostgresArchive =
+      selected.archive(at,setting,RevisionLayoutPolicy.Epochs,RawStream.Policy.production,logstage.IzLogger())
+    def uploads(at: Database=db,selected: PostgresFileWrites.External=selection): PostgresUploads =
+      selected.uploads(at,config,UploadPolicy.production)
+    def peer[A](run: Database => A): A = scala.util.Using.resource(placementPeer(config,schema,db.profiles))(run)
+    def controlled[A](run: (Database,FileConnectionStops) => A): A = {
+      val url=s"${config.jdbcUrl}?currentSchema=$schema,public"
+      admit(own,url)
+      val stops=new FileConnectionStops
+      scala.util.Using.resource(Database.withFactory(config,db.profiles,new ponygirls.runtime.JdbcConnectionFactory {
+        def open(ignored: String,properties: java.util.Properties): java.sql.Connection =
+          stops.wrap(java.sql.DriverManager.getConnection(url,properties))
+      }))(run(_,stops))
+    }
+    def purge(at: Database,id: UUID): Boolean = new PostgresOwnerMutations(new PostgresAccountUnits(at)).mutate("a")(_.purge(id))
+    def draft(id: UUID): Option[PostgresFileRows.Tail] = db.transaction { c =>
+      Sql.one(c,"SELECT session_id FROM ch_uploads WHERE id=?",id)(_.getObject(1,classOf[UUID])).flatMap(source =>
+        PostgresFileRows.privateTail(c,ExtentOwner(OwnerIdentity(source,OwnerScope.Attempt,id),0)))
+    }
+    def attempt(id: UUID): (Boolean,Int,java.time.OffsetDateTime,Int,Option[UUID]) = db.transaction { c =>
+      Sql.one(c,"""SELECT u.cleaned,u.parts,u.expires_at,octet_length(u.raw_state),e.tail_upload
+        FROM ch_uploads u JOIN ch_epochs e ON e.id=u.epoch WHERE u.id=?""",id) { r =>
+        (r.getBoolean(1),r.getInt(2),r.getObject(3,classOf[java.time.OffsetDateTime]),r.getInt(4),Option(r.getObject(5,classOf[UUID])))
+      }.get
+    }
+    def named: Set[ObjectId] = db.transaction(c => Sql.rows(c,"SELECT object_id FROM ch_file_objects WHERE NOT erased")(
+      r => ObjectId.fromBytes(r.getBytes(1))).toSet)
+    def committed(receipt: IngestReceipt): (Int,Int,Boolean) = {
+      val sql=db.transaction { c =>
+        val refs=Sql.one(c,"""SELECT revision,(SELECT count(*) FROM ch_jobs j WHERE j.session_id=s.id AND j.id=? AND j.revision=s.revision),
+          (SELECT count(*) FROM ch_ingest_receipts r WHERE r.owner=s.owner AND r.source_key=s.source_key AND r.request_id=?)
+          FROM ch_sources s WHERE s.id=?""",receipt.jobId,receipt.requestId,receipt.sessionId)(r => (r.getInt(1),r.getInt(2),r.getInt(3))).get
+        assert(refs._3==1)
+        (refs._1,refs._2)
+      }
+      (sql._1,sql._2,db.searchUnits.read((_,_,heads) => heads.manifestHead(receipt.sessionId.toString).nonEmpty))
+    }
+    def hidden(identity: SourceIdentity): Boolean = db.transaction(c => Sql.one(c,
+      "SELECT NOT EXISTS(SELECT 1 FROM ch_sources WHERE owner='a' AND source_key=?)",Uploads.sourceKey(identity))(_.getBoolean(1)).get)
+    def notPublished(id: UUID): Boolean = db.searchUnits.read { (_,_,heads) =>
+      heads.manifestHead(id.toString).isEmpty
+    }
+    def blockedBy(pid: Int): Boolean = sweepBlocks(db,pid)
+    def blockedSql(prefix: String): Boolean = db.transaction(c => Sql.one(c,
+      "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE ?)",
+      prefix+"%")(r => r.getBoolean(1)).get)
+    def nativeSweep(id: UUID): Boolean = db.transaction(c => PostgresUploads.sweep(c,id))
+  }
+  private[chronicle] final class FileConnectionStops {
+    import java.sql.{Connection,SQLException}
+    private val nextCommit=new java.util.concurrent.atomic.AtomicReference[Connection => Unit]()
+    private val beforeRenew=new java.util.concurrent.atomic.AtomicReference[Connection => Unit]()
+    def onCommit(f: Connection => Unit): Unit = assert(nextCommit.compareAndSet(null,f))
+    def loseReply(commits: Boolean): Unit = onCommit { c =>
+      if(commits) c.commit() else c.rollback()
+      throw new SQLException("lost fixture reply","08006")
+    }
+    def rollback(): Unit = onCommit { c => c.rollback(); throw new SQLException("fixture rejected commit","23514") }
+    def expireAtRenewal(id: UUID): Unit = assert(beforeRenew.compareAndSet(null,c => {
+      Sql.exec(c,"UPDATE ch_uploads SET expires_at=clock_timestamp() WHERE id=?",id); ()
+    }))
+    def wrap(actual: Connection): Connection = java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,
+      Array[Class[?]](classOf[Connection]),new java.lang.reflect.InvocationHandler {
+        def invoke(self: AnyRef,method: java.lang.reflect.Method,args: Array[AnyRef]): AnyRef = {
+          if(method.getName=="commit") Option(nextCommit.getAndSet(null)).foreach(_(actual))
+          if(method.getName=="prepareStatement" && args(0).toString.startsWith("UPDATE ch_uploads SET parts=parts+1"))
+            Option(beforeRenew.getAndSet(null)).foreach(_(actual))
+          try method.invoke(actual,Option(args).getOrElse(Array.empty[AnyRef])*)
+          catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+        }
+      }).asInstanceOf[Connection]
+  }
+  private[chronicle] def fileIntegration(run: FileIntegration => Unit): Unit = {
+    required()
+    val config=Fixtures.config()
+    Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,db) =>
+      db.initialize()
+      run(new FileIntegration(config,schema,db))
+    }
+  }
+
   // Pieces-sweep race and cost probes, only on the owned preparation fixture's database.
   private[chronicle] def sweepBlocks(db: Database,pid: Int): Boolean = db.transaction(c =>
     Sql.one(c,"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))",pid)(_.getBoolean(1)).get)

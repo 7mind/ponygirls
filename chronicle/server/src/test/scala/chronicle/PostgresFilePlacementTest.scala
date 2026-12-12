@@ -96,8 +96,8 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     val legacy=new PostgresArchive(f.db,f.config,RevisionLayoutPolicy.Legacy)
     val a=legacy.ingest("a",request)
     val b=f.archive.ingest("a",Fixtures.snapshot())
-    f.db.transaction(placementEraseSchema)
     val before=(legacy.raw("a",a.sessionId,None),f.archive.raw("a",b.sessionId,None))
+    f.db.transaction(placementEraseSchema)
     f.db.initialize(); f.db.initialize()
     assertEquals((legacy.raw("a",a.sessionId,None),f.archive.raw("a",b.sessionId,None)),before)
     f.db.transaction { c =>
