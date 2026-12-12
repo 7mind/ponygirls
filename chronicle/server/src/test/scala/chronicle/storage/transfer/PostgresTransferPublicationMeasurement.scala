@@ -22,6 +22,9 @@ object PostgresTransferPublicationMeasurement {
   private val Width = 256
   private val PlantUnit = 128
   private val OriginPieces = 2048
+  private val LinksPerPassage = 233
+  private val SpansPerPassageForLargePlant = 50
+  private val ScalePopulation = 100000
   private val VectorModulus = 509
   private[transfer] case class Control(owner: String,session: UUID,origin: UUID,chunk: Chunk,profile: String,revision: Int,space: StoredVector.Text)
 
@@ -44,6 +47,7 @@ object PostgresTransferPublicationMeasurement {
 
   /** The control remains readable via the product. The adjacent rows measure the exporter, not product ingest. */
   private[transfer] def plant(db: Database,root: Control,n: Int,passages: Int,seed: Int,postingPercent: Int): Unit = {
+    val linkedPassages = math.min(passages,math.max(1,(n+LinksPerPassage-1)/LinksPerPassage))
     val passageIds = Vector.tabulate(passages)(i => UUID.nameUUIDFromBytes(s"${root.origin}/passage/$i".getBytes(java.nio.charset.StandardCharsets.UTF_8)))
     db.transaction { c =>
       passageIds.zipWithIndex.foreach { (passage,i) =>
@@ -77,7 +81,7 @@ object PostgresTransferPublicationMeasurement {
         INSERT INTO ${root.space.pieces}(chunk,owner,text_key) SELECT id,?,k FROM keys""",root.origin,lo,hi,root.owner,root.owner)
       Sql.exec(c,s"""WITH keys AS (SELECT $id AS id,i FROM generate_series(?,?) i)
         INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal)
-        SELECT ?,id,1+((i-1)/233)%?,i FROM keys""",root.origin,lo,hi,root.origin,passages)
+        SELECT ?,id,1+((i-1)/$LinksPerPassage)%?,i FROM keys""",root.origin,lo,hi,root.origin,linkedPassages)
       if(postingPercent>0) Sql.exec(c,s"""WITH keys AS (SELECT $id AS id,i FROM generate_series(?,?) i)
         INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,ordinal)
         SELECT id,?,?,?,?,'' AS document,CASE WHEN i%8=0 THEN NULL ELSE 100000+i END FROM keys WHERE ?=100 OR i%4=0""",root.origin,lo,hi,root.origin,root.session,root.revision,root.profile,postingPercent)
@@ -96,14 +100,20 @@ object PostgresTransferPublicationMeasurement {
       println(f"order kind=$kind comparison=$comparison checkedUnits=$units seconds=${elapsed(start)}%.3f")
     }
 
-  private[transfer] def withVolume[A](frozen: Frozen,selected: Vector[Kind])(use: PostgresTransferOrderSeam.CombinedDirectory => A): A = {
+  private[transfer] def withVolume[A](frozen: Frozen,selected: Vector[Kind])(use: PostgresTransferOrderSeam.CombinedDirectory => A): A =
+    withPath(path => openAt(path,frozen,selected)(use))
+
+  private def withPath[A](use: Path => A): A = {
     val path = Files.createTempDirectory(Path.of(".").toAbsolutePath.normalize(),"publication-order-")
-    try Using.resource(PostgresTransferOrderDirectory.open(path,frozen,Set(Kind.Piece),selected.toSet)) { h =>
+    try use(path)
+    finally Using.resource(Files.walk(path))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
+  }
+
+  private def openAt[A](path: Path,frozen: Frozen,selected: Vector[Kind])(use: PostgresTransferOrderSeam.CombinedDirectory => A): A =
+    Using.resource(PostgresTransferOrderDirectory.open(path,frozen,Set(Kind.Piece),selected.toSet)) { h =>
       while (h.prepareStep() == PostgresTransferBlockSeam.DirectoryState.Checking) ()
       use(h)
     }
-    finally Using.resource(Files.walk(path))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
-  }
 
   private def elapsed(start: Long): Double = (System.nanoTime()-start)/1e9
   private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
@@ -166,7 +176,12 @@ object PostgresTransferPublicationMeasurement {
     }
   }
 
-  def main(args: Array[String]): Unit = owned { f =>
+  def main(args: Array[String]): Unit = {
+    if (args.headOption.contains("--cold-child")) coldRead(args.drop(1))
+    else plantAndMeasure(args)
+  }
+
+  private def plantAndMeasure(args: Array[String]): Unit = owned { f =>
     val n = args.headOption.fold(10000)(_.toInt)
     val postingPercent = args.lift(1).fold(25)(_.toInt)
     require(Set(0,25,100)(postingPercent))
@@ -180,7 +195,10 @@ object PostgresTransferPublicationMeasurement {
       var seed = 0
       roots.zipWithIndex.foreach { (root,i) =>
         val share = n/controlCount + (if(i<n%controlCount) 1 else 0)
-        plant(db,root,share,math.max(1,(share+232)/233),seed,postingPercent)
+        // The large lane also supplies at least 100k spans at normal passage widths. Extra short
+        // passages carry spans but no links, rather than inflating the span count of every passage.
+        val width = if(n>=ScalePopulation) SpansPerPassageForLargePlant else LinksPerPassage
+        plant(db,root,share,math.max(1,(share+width-1)/width),seed,postingPercent)
         seed += share
       }
       if(postingPercent==0) db.transaction(c => Sql.exec(c,"DELETE FROM ch_search_chunks"))
@@ -200,7 +218,8 @@ object PostgresTransferPublicationMeasurement {
       val fence = current(db)
       val frozen = fence.freeze(request()).unsafeRunSync()
       println(s"population pieces=${n+controlCount} origins=$controlCount owners=2 actualPostings=$postings postingPercent=$postingPercent plantedWidths=$Width halfvec storage=EXTERNAL seed=ordinal/$VectorModulus (product ids randomized) initialLoad=$load")
-      withVolume(frozen,kinds) { h =>
+      withPath { path =>
+        openAt(path,frozen,kinds) { h =>
         val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,h.order)
         prepare(fence,frozen,reader,kinds)
         // Lower bounds on a real serial page: neither arm enumerates or emits a row.
@@ -336,6 +355,62 @@ object PostgresTransferPublicationMeasurement {
               }
             }
           }
+        }
+        }
+        if(args.contains("cold")) runCold(path,config,frozen,population)
+      }
+    }
+  }
+
+  private def runCold(path: Path,config: Config,frozen: Frozen,population: Map[Kind,Long]): Unit = {
+    // Resolve the cluster through the marker-validated base URL, then confirm that the marker
+    // belongs to the directory PostgreSQL actually serves. Do not restart by port or process name.
+    val base = PgFixtures.config()
+    require(config.jdbcUrl.startsWith(base.jdbcUrl.take(base.jdbcUrl.lastIndexOf('/')+1)))
+    val data = Using.resource(DriverManager.getConnection(base.jdbcUrl,base.databaseUser,PgFixtures.databasePassword)) { c =>
+      Path.of(Sql.one(c,"SHOW data_directory")(_.getString(1)).get).toRealPath()
+    }
+    val marker = data.getParent.resolve(".owned-test-only")
+    require(Files.readString(marker).trim.endsWith(" "+base.jdbcUrl),"cold run needs the owned cluster's marker")
+    require(load.toDouble<90,"host too busy for the owned cold restart")
+    val restarting = new ProcessBuilder("pg_ctl","-D",data.toString,"-l",data.getParent.resolve("server.log").toString,"-w","restart").inheritIO().start()
+    require(restarting.waitFor(30,java.util.concurrent.TimeUnit.SECONDS) && restarting.exitValue()==0,"owned PostgreSQL restart failed")
+    val command = Vector(Path.of(System.getProperty("java.home"),"bin","java").toString,"-cp",System.getProperty("java.class.path"),
+      "chronicle.storage.transfer.PostgresTransferPublicationMeasurement","--cold-child",path.toString,config.jdbcUrl,config.databaseUser,
+      frozen.request.id.value.toString) ++ kinds.map(k => population(k).toString)
+    val child = new ProcessBuilder(command*).inheritIO().start()
+    try require(child.waitFor(25,java.util.concurrent.TimeUnit.MINUTES) && child.exitValue()==0,"cold sweep did not complete")
+    finally if(child.isAlive) { child.destroyForcibly(); child.waitFor() }
+  }
+
+  private def coldRead(args: Array[String]): Unit = {
+    val base = PgFixtures.config()
+    val prefix = base.jdbcUrl.take(base.jdbcUrl.lastIndexOf('/')+1)
+    require(args.length==4+kinds.size && args(1).startsWith(prefix) && args(1).drop(prefix.length).matches("fence_db_[0-9a-f]{32}")
+      && args(2).matches("fence_[0-9a-f]{32}"),"cold child must use the marker-validated publication fixture")
+    val config = base.copy(jdbcUrl=args(1),databaseUser=args(2),embedding=base.embedding.copy(dimensions=Width))
+    val expected = UUID.fromString(args(3))
+    val counts = kinds.zip(args.drop(4).map(_.toLong)).toMap
+    Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
+      val fence = current(db)
+      val frozen = fence.standing.unsafeRunSync() match {
+        case SourceStanding.Frozen(witness) if witness.request.id.value==expected => witness
+        case _ => throw TransferFailure(Refusal.SourceChanged)
+      }
+      openAt(Path.of(args(0)),frozen,kinds) { h =>
+        val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,h.order)
+        for (kind <- kinds) {
+          var after = Option.empty[Cursor]; var done = false; var n = 0L; var bytes = 0L; var units = 0L
+          val before = load; val started = System.nanoTime()
+          while (!done) {
+            val p = fence.readFrozen(frozen)(s => reader.parents(s,frozen,kind,after,Bounds.Production)).unsafeRunSync().read
+            n += p.page.records.size; bytes += p.frameBytes; units += 1
+            after = p.page.next; done = after.isEmpty
+            require(n<=counts(kind) && units<=counts(kind)+1,"cold fixture walk exceeded its population")
+          }
+          require(n==counts(kind),"short cold fixture walk")
+          val seconds = elapsed(started)
+          println(f"cold kind=$kind rows=$n seconds=$seconds%.3f rows/s=${n/seconds}%.1f frameMB/s=${bytes/1e6/seconds}%.2f units=$units load=$before->$load")
         }
       }
     }
