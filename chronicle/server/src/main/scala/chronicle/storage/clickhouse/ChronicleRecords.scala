@@ -34,7 +34,7 @@ private[clickhouse] object Records {
             consecutive = 0, completed = if (queued) 0 else job.completed, total = if (queued) None else job.total))
       }
     }
-  private def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
+  private def instant(us: Long): Instant = ClickHouseJobTimes.instant(us)
   def holdTransient(view: WriteView, standing: Standing, stage: Option[IndexingStage], progressed: => Boolean): TransientOutcome = standing.current match {
     // A record of this attempt that committed although its caller did not learn so: the job still stands under the
     // claim's fence and run, so it is answered, not written again.
@@ -51,7 +51,7 @@ private[clickhouse] object Records {
           JobRows.put(view, recorded(consecutive).copy(state = JobState.Failed, until = None))
           TransientOutcome.Exhausted(consecutive)
         case FailureRecord.Transient.Held(consecutive, delay) =>
-          val end = Math.addExact(view.stamp, delay.toMillis)
+          val end = ClickHouseJobTimes.fromMillis(Math.addExact(view.stamp, delay.toMillis))
           JobRows.put(view, recorded(consecutive).copy(state = JobState.Queued, until = Some(end), completed = 0, total = None))
           TransientOutcome.Held(consecutive, instant(end))
       }
@@ -72,7 +72,7 @@ private[clickhouse] object Records {
             ProviderOutcome.Failed(consecutive, Some(limit))
           case FailureRecord.Provider.Superseded => Partials.superseded(view, Seq(job)); ProviderOutcome.Ended
           case FailureRecord.Provider.Held(consecutive, delay, refund) =>
-            val end = Math.addExact(view.stamp, delay.toMillis)
+            val end = ClickHouseJobTimes.fromMillis(Math.addExact(view.stamp, delay.toMillis))
             JobRows.put(view, recorded(consecutive, refund).copy(state = JobState.Queued, until = Some(end), completed = 0, total = None))
             ProviderOutcome.Held(consecutive, instant(end))
         }

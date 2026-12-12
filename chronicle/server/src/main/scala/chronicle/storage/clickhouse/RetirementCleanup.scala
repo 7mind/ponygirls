@@ -39,7 +39,7 @@ private[clickhouse] object RetirementCleanup {
   // references can only disappear. Another prepare may reuse the root, never the ticket.
   private def held(view: ReadView, root: StoredGeneration): Boolean = !root.published && {
     val got = Reads.all(view, Vector(Job.name -> Job.key(root.job), SGen.name -> SGenRow.key(root.job, root.run))).rows
-    got(0).map(row => JobRows.value(Job, row.body)).exists(job => job.state == JobState.Running && job.run == root.run && job.source == root.source && job.until.exists(_ > view.stamp)) &&
+    got(0).map(row => JobRows.value(Job, row.body)).exists(job => job.state == JobState.Running && job.run == root.run && job.source == root.source && job.until.exists(_ > ClickHouseJobTimes.fromMillis(view.stamp))) &&
       got(1).map(SGenRow.value).exists(staging => staging.generation == root.id && !staging.abandoned && !staging.invalid)
   }
 

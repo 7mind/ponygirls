@@ -51,7 +51,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
       val storage = started(fixture, engine)
       val now = store(storage).now.toEpochMilli
       val jobs = (1 to count).toVector.map { i =>
-        ClaimPopulation.job(i, i, if (i % 2 == 1 && !concentrated || i < count && concentrated) "a" else "b", config.profile, now - 1000L).copy(until = Some(now + 3600000L))
+        ClaimPopulation.job(i, i, if (i % 2 == 1 && !concentrated || i < count && concentrated) "a" else "b", config.profile, ClickHouseJobTimes.fromMillis(now - 1000L)).copy(until = Some(ClickHouseJobTimes.fromMillis(now + 3600000L)))
       }
       ClaimPopulation.plant(storage, Fixtures.snapshot().copy(messages = Nil, files = Nil), jobs)
       val winner = jobs.head

@@ -283,24 +283,24 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val first = storage.ingest("a", request); val id = first.sessionId
     val queued = jobOf(storage, first.jobId)
     // The first job waits since long ago, as bulk work.
-    storage.writing(JobRows.queued(_, queued.copy(waitingSince = Some(1000L), bulk = Some(true))))
+    storage.writing(JobRows.queued(_, queued.copy(waitingSince = Some(1000000L), bulk = Some(true))))
     val second = storage.ingest("a", again(request, 1))
     val superseded = jobOf(storage, first.jobId)
-    assertEquals(superseded, queued.copy(waitingSince = Some(1000L), bulk = Some(true), state = JobState.Failed, error = Some(Jobs.supersededRevision), fence = queued.fence + 1))
+    assertEquals(superseded, queued.copy(waitingSince = Some(1000000L), bulk = Some(true), state = JobState.Failed, error = Some(Jobs.supersededRevision), fence = queued.fence + 1))
     assert(deleted(fixture)("ch.jobq" -> first.jobId.toString) && state(fixture).contains("ch.jobq" -> second.jobId.toString))
     assertEquals(List("ch.job" -> first.jobId.toString, "ch.jobby" -> s"a/${first.jobId}", "ch.jobsrc" -> s"$id/${first.jobId}").map(state(fixture)(_)._1).distinct, List(JobRows.body(superseded)))
     val next = jobOf(storage, second.jobId)
-    assertEquals((next.revision, next.state, next.waitingSince, next.bulk, next.fence), (2, JobState.Queued, Some(1000L), Some(true), 0L))
+    assertEquals((next.revision, next.state, next.waitingSince, next.bulk, next.fence), (2, JobState.Queued, Some(1000000L), Some(true), 0L))
     // Running under a lease that has not ended, as a claim leaves a job (slice A2): kept; its successor waits from now, as fresh work.
     val now = storage.reading(_.stamp)
-    val leased = next.copy(state = JobState.Running, fence = 1L, attempts = 1, until = Some(now + 300000L))
+    val leased = next.copy(state = JobState.Running, fence = 1L, attempts = 1, until = Some(ClickHouseJobTimes.fromMillis(now + 300000L)))
     storage.writing { view => JobRows.rows(leased).foreach(view.put); view.put(JobRows.queue(leased)) }
     val third = storage.ingest("a", again(request, 2))
     assertEquals(jobOf(storage, second.jobId), leased)
     val fresh = jobOf(storage, third.jobId)
-    assert(fresh.waitingSince.exists(_ >= now) && fresh.bulk.contains(false), fresh.toString)
+    assert(fresh.waitingSince.exists(_ >= ClickHouseJobTimes.fromMillis(now)) && fresh.bulk.contains(false), fresh.toString)
     // The lease ended: superseded by the next head; and the Queued third with it, whose place in the order the fourth takes.
-    storage.writing { view => val ended = leased.copy(until = Some(now - 1L)); JobRows.rows(ended).foreach(view.put); view.put(JobRows.queue(ended)) }
+    storage.writing { view => val ended = leased.copy(until = Some(ClickHouseJobTimes.fromMillis(now - 1L))); JobRows.rows(ended).foreach(view.put); view.put(JobRows.queue(ended)) }
     val untouched = (jobOf(storage, first.jobId), state(fixture)("ch.job" -> first.jobId.toString)._2)
     val fourth = storage.ingest("a", again(request, 3))
     assertEquals(List(second, third).map(receipt => { val job = jobOf(storage, receipt.jobId); (job.state, job.error, job.until) }), List.fill(2)((JobState.Failed, Some(Jobs.supersededRevision), Option.empty[Long])))
@@ -672,7 +672,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val queued = jobOf(storage, first.jobId)
     // Seventy finished jobs of the source, as seventy earlier revisions leave them, and one that a claim still holds.
     val finished = (1 to 70).map(number => queued.copy(id = UUID.randomUUID(), state = if (number % 2 == 0) JobState.Complete else JobState.Failed, error = Option.when(number % 2 != 0)("model-http")))
-    val leased = queued.copy(id = UUID.randomUUID(), state = JobState.Running, fence = 3L, attempts = 1, until = Some(storage.reading(_.stamp) + 300000L))
+    val leased = queued.copy(id = UUID.randomUUID(), state = JobState.Running, fence = 3L, attempts = 1, until = Some(ClickHouseJobTimes.fromMillis(storage.reading(_.stamp) + 300000L)))
     storage.writing { view => finished.foreach(job => JobRows.rows(job).foreach(view.put)); JobRows.rows(leased).foreach(view.put); view.put(JobRows.queue(leased)) }
     assert(finished.size + 2 > Ingest.JobPage)
     val before = slots(fixture)

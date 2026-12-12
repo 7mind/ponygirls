@@ -30,7 +30,7 @@ private[clickhouse] final case class Standing(claim: Claim, job: Option[StoredJo
   /** The job while it is Running under the claim's fence and run, whatever its lease. */
   def held: Option[StoredJob] = standing.filter(_.state == JobState.Running)
   /** The job while the claim's lease has not ended, by the store's clock of this unit. */
-  def leased: Option[StoredJob] = held.filter(_.until.exists(_ > stamp))
+  def leased: Option[StoredJob] = held.filter(_.until.exists(_ > ClickHouseJobTimes.fromMillis(stamp)))
   /** The claim is current and its owner's indexing admits it (`SessionArchive`, ''Claims and the store's clock''):
     * its job, and the head revision of its source. */
   def current: Option[(StoredJob, Int)] = if (!(targeted && admitted && claim.revisionBinding.matches(claim))) None else for { head <- head; job <- leased } yield (job, head)
@@ -60,7 +60,7 @@ private[clickhouse] object Authority {
       OwnerAccess.indexing(Option.when(own.size > 2)(found.rows(4)).flatten, policy), executed(claim.profile), view.stamp), found.rows.drop(own.size), found.ranges)
   }
   /** The unit relies on the lease of `job`, a job whose lease the unit found valid. */
-  def rely(view: WriteView, job: StoredJob): Unit = view.relyOnLease(job.until.getOrElse(throw DomainError("internal", "a leased job has a lease")))
+  def rely(view: WriteView, job: StoredJob): Unit = view.relyOnLease(ClickHouseJobTimes.leaseMillis(job.until.getOrElse(throw DomainError("internal", "a leased job has a lease"))))
 }
 
 /** What the operations of a claim ask of the storage beside its units: the claim's authority at a unit's view, and
@@ -90,7 +90,7 @@ private[clickhouse] object Fenced {
     case None => false
     case Some((job, _)) =>
       Authority.rely(view, job)
-      JobRows.put(view, job.copy(until = Some(seconds(view.stamp, leaseSeconds.toLong)), consecutive = if (progressed) 0 else job.consecutive))
+      JobRows.put(view, job.copy(until = Some(ClickHouseJobTimes.fromMillis(seconds(view.stamp, leaseSeconds.toLong))), consecutive = if (progressed) 0 else job.consecutive))
       true
   }
   def progress(view: WriteView, standing: Standing, completed: Int, total: Int): Boolean = standing.current.exists { (job, _) =>

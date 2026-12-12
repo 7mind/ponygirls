@@ -135,7 +135,7 @@ final class ClickHouseProfileSwitchTest extends munit.FunSuite {
       oldStore.writing { view =>
         view.put(ProfileRow.row(thirdProfile))
         view.put(marker)
-        JobRows.put(view, inherited.copy(until = Some(view.stamp + lease * 1000L), failureStage = Some(IndexingStage.Annotation.toString)))
+        JobRows.put(view, inherited.copy(until = Some(ClickHouseJobTimes.fromMillis(view.stamp + lease * 1000L)), failureStage = Some(IndexingStage.Annotation.toString)))
         JobRows.queued(view, destination)
         JobRows.queued(view, obsolete)
         view.put(CohortRequestRow.row(cohort))

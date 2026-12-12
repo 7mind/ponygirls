@@ -333,7 +333,7 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     val leased = jobOf(storage, second.jobId)
     val entered = new AtomicBoolean(false)
     // The unit has read: the lease was valid at its stamp. It goes on once the store's clock has passed the lease's end.
-    gate.inside = name => if (name == Units.WindowDecision && entered.compareAndSet(false, true)) while (!view.now.isAfter(java.time.Instant.ofEpochMilli(leased.until.get))) Thread.sleep(50)
+    gate.inside = name => if (name == Units.WindowDecision && entered.compareAndSet(false, true)) while (!view.now.isAfter(ClickHouseJobTimes.instant(leased.until.get))) Thread.sleep(50)
     val blocks = slots(fixture)
     var answer = ""
     val statements = sent(wire) { answer = try storage.windowDecision(next, decision(next, 0), true).toString catch { case refused: DomainError => refused.code } finally gate.inside = _ => () }

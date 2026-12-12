@@ -163,7 +163,7 @@ private[clickhouse] object Ingest {
       previous.files.head.path == snapshot.files.head.path && previous.files.head.sha256 == snapshot.files.head.sha256 && previous.messages == snapshot.messages.size &&
       RevRow.rawEncoding(previous.rawState)._2.nonEmpty && Content.hex(chronicle.MessageChain.extend(chronicle.MessageChain.initial, snapshot.messages)) == previous.chain)
     val jobs = if (unchanged || snapshot.files.forall(_.content.isEmpty)) Vector.empty else admission.source.toVector.flatMap(known => unfinished(view, known.id))
-    val ended = jobs.filter(job => job.revision < next && !(job.state == JobState.Running && job.until.exists(_ > view.stamp)))
+    val ended = jobs.filter(job => job.revision < next && !(job.state == JobState.Running && job.until.exists(_ > ClickHouseJobTimes.fromMillis(view.stamp))))
     val partials = ended.filter(_.kept).flatMap { job =>
       val kind = PartialRow.kind
       val table = SnapshotTable("partials", kind.name, kind.prefix(job.id))
@@ -177,7 +177,7 @@ private[clickhouse] object Ingest {
       val stage = RawFiles.StageWidthPlaceholder
       val identity = source // only the width of the UUID matters
       val job = StoredJob(source, source, owner, next, admission.target.profile, JobState.Queued, 0L, source, 0, None, None, None, 0, None, 0L, admission.target.epoch,
-        Some(Long.MaxValue), Some(false), 0)
+        Some(Long.MinValue), Some(false), 0)
       val first = Option.when(admission.source.isEmpty)(List(SourceRow.row(owner, key, source), ProducerRow.row(owner, source, request.source))).toList.flatten
       val stored = List(RevRow.row(RevRow.largest(snapshot)), SrcRow.row(StoredSource(source, owner, key, next, identity, admission.source.flatMap(_.published), tombstone = false)),
         SrcByRow.row(HeadDescription(owner, source, next, snapshot.messages.size, Some(java.time.Instant.MAX.toString), stage)),
@@ -247,14 +247,14 @@ private[clickhouse] object Ingest {
     view.put(SrcByRow.row(HeadDescription(owner, id, next, revision.messages, last, metadata())))
     // The jobs (Jobs.switched): the unfinished ones of older revisions end superseded, but a Running one whose lease
     // has not ended; the new head's job waits since, and in the class of, the predecessor that Jobs.successorOrder names.
-    val (kept, ended) = jobs.filter(job => job.unfinished && job.revision < next).partition(job => job.state == JobState.Running && job.until.exists(_ > view.stamp))
+    val (kept, ended) = jobs.filter(job => job.unfinished && job.revision < next).partition(job => job.state == JobState.Running && job.until.exists(_ > ClickHouseJobTimes.fromMillis(view.stamp)))
     Partials.superseded(view, ended)
     def predecessors(of: Vector[StoredJob]): List[Jobs.Predecessor] =
       of.toList.map(job => Jobs.Predecessor(job.id, job.revision, job.state == JobState.Queued, ClaimRule.invalidated(job.state, job.indexingEpoch, indexing.epoch)))
     val inherited = Jobs.successorOrder(predecessors(ended), predecessors(kept)).flatMap(id => jobs.find(_.id == id))
     // A predecessor without a time or a class (a case planted it so) gives none: the new job waits from now, as fresh work.
     val job = StoredJob(UUID.randomUUID(), id, owner, next, target.profile, JobState.Queued, 0L, UUID.randomUUID(), 0, None, None, None, 0, None, 0L, target.epoch,
-      Some(inherited.flatMap(_.waitingSince).getOrElse(view.stamp)), Some(inherited.flatMap(_.bulk).getOrElse(false)), 0)
+      Some(inherited.flatMap(_.waitingSince).getOrElse(ClickHouseJobTimes.fromMillis(view.stamp))), Some(inherited.flatMap(_.bulk).getOrElse(false)), 0)
     JobRows.queued(view, job)
     val receipt = IngestReceipt(snapshot.requestId, id, next, job.id)
     view.put(ReceiptRow.row(digest, receipt))
