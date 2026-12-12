@@ -353,10 +353,22 @@ private[mongodb] object Receipts {
   def key(source: UUID, request: UUID): String = Keys.of(Keys.id(source), Keys.id(request))
   def document(stored: StoredReceipt): BsonDocument = Doc("_id" -> Doc.text(key(stored.receipt.sessionId, stored.receipt.requestId)), "digest" -> Doc.text(stored.digest),
     "revision" -> Doc.int(stored.receipt.revision), "job" -> Doc.text(stored.receipt.jobId.toString))
+  def address(id: String): (UUID, UUID) = {
+    val parts = ContentRows.parts(collection, id, 2)
+    ContentRows.uuid(collection, "_id", parts(0)) -> ContentRows.uuid(collection, "_id", parts(1))
+  }
+  def receipt(document: BsonDocument): StoredReceipt = {
+    val stored = Stored(collection.name, document)
+    val (source, request) = address(stored.id)
+    val revision = stored.int("revision")
+    if (revision <= 0) ContentRows.broken(collection, "revision")
+    StoredReceipt(stored.text("digest"), IngestReceipt(request, source, revision, ContentRows.uuid(collection, "job", stored.text("job"))))
+  }
   /** The receipt that `source` holds under the request id `request`, in the unit's state. */
   def get(unit: ReadUnit, source: UUID, request: UUID): Option[StoredReceipt] = collection.in(unit).get(key(source, request)).map { document =>
-    val stored = Stored(collection.name, document)
-    StoredReceipt(stored.text("digest"), IngestReceipt(request, source, stored.int("revision"), ContentRows.uuid(collection, "job", stored.text("job"))))
+    val found = receipt(document)
+    if (found.receipt.sessionId != source || found.receipt.requestId != request) ContentRows.broken(collection, "_id")
+    found
   }
   /** A receipt, with the unit that stores its revision. The unit has read that the request id is not bound. */
   def insert(unit: WriteUnit, stored: StoredReceipt): Unit = collection.in(unit).insert(document(stored))

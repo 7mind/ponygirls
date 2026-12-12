@@ -4456,3 +4456,40 @@ BSON bytes to promote, excluding control and staging. Its final semantic block t
 The legacy census's sampled process heap peaked at 669,473,968 bytes. These are sample sizes and times, not an
 archive capacity or outage claim; actual locator volume depends on revision counts, file counts and
 sparse-key distribution, so the complete frozen source still needs its own preflight.
+
+#### MongoDB retained archive receipts readback (internal)
+
+The unregistered store-placement view reads retained ingest receipts, terminal upload attempts and their surviving
+part markers. It checks each short majority read against the same witnessed head, including cursor resumption and
+EOF. Ingest receipts use the source's exact owner/key and tombstone; only an exact committed attempt authorizes
+conversion of the `upload:` digest prefix. Jobs and revision payload need not survive. The receipt plan keeps one
+address per emitting source and uses the existing receipt primary-key prefix within it. Upload and marker pages
+seek canonical UUID and padded ordinal primary keys directly. The independent physical audit does not use a join
+that could omit an orphan. Value blocks come from the exact product field at their typed parent and fixed grid.
+
+An installed terminal attempt retains its real epoch UUID, the sub-millisecond expiry remainder, the store SHA
+midstate for nonempty raw content, and measures that its declaration and counters do not give back after purge.
+The midstate is private; product status does not return it. Terminal markers keep only absolute coordinates that
+cannot be derived from the attempt's frontiers. Restored status point-reads the surviving last marker. Purge leaves
+these markers; bounded retirement drains only that old noncommitted attempt's markers before removing its header.
+Ordinary uploads still scrub SHA and use their cached last part after staged payload is swept.
+
+Preflight charges at most 64 MiB of receipt locator state and 10,240 surviving markers per validated group.
+Semantic JSON and individual product BSON each admit at most 8 MiB, with numeric spellings capped at 4,096 characters
+before decimal conversion. The usual write-unit document, index-entry and byte budgets still apply. The actual
+builders determine promotion cost; control and staging are additional. Over-budget or inconsistent records are
+refused whole, by kind and range. Resolve the reported source binding, or keep the source on PostgreSQL if the
+shape cannot be represented; do not omit records. No importer, layout, index or selectable transfer was added.
+
+An owned sample of 120,638 receipts, 77,204 attempts and 76,641 markers (up to 45 on an attempt) used respectively
+27,677,580 / 207,358,276 / 11,114,925 BSON bytes and 120,638 / 386,020 / 76,641 index entries. The receipt census
+returned 169,650 rows / 18,458,064 BSON bytes in 8.9 s, excluding the sort; 24,506 locators charged 9,459,316 bytes.
+Sampled JVM heap grew by about 144 MiB during the scan; about 5 MiB remained after collection with the finished plan.
+The 1,024 sources with no receipts required no probes. Early pages of 256 emitted records returned respectively
+581,912 / 827,845 / 762,692 BSON bytes in 724 / 703 / 520 ms. Late pages returned 5 / 4 / 4 records and
+13,577 / 10,012 / 11,028 BSON bytes in 15 / 7 / 11 ms; EOF returned no rows. Separate indexed late address probes
+examined 5 receipt keys and 4 marker keys for those results, and the upload EOF probe examined none. The byte and
+row counters are client-returned BSON, not a count of all server accesses. An 8,388,608-byte terminal BSON document
+was admitted and paged (one byte more refused); at this limit its canonical declaration was 8,387,891 bytes and
+its page took 255 ms. Retirement of 10,240 markers (1,945,555 actual marker BSON bytes) took three write units
+and 157 ms. These are sample sizes, not an outage estimate or proof that the frozen production dataset fits.
