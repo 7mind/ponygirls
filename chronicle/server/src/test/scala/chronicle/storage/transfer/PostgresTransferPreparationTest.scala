@@ -48,6 +48,29 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
 
   private final class Cut extends RuntimeException
 
+  test("the assembly receives the checked batch evidence for a product publication") {
+    import PostgresTransferPreparation.ConsumedFrontier
+    owned { f =>
+      f.db.initialize()
+      val root = PostgresTransferPublicationMeasurement.control(f.db,f.config,"a")
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      val kind = Kind.Piece
+      val expected = Key(kind,Vector(Part.Id(root.origin),Part.Num(0),Part.Id(root.chunk.id)))
+      val at = Cursor(kind,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(expected))
+      withBase { base =>
+        run(opened(f.db,f.config,fence,frozen,base).use { p => p.prepareOrder *> IO {
+          val got = run(p.recordParentsStepWithEvidence(kind,Bounds(2,wide.bytes))).get
+          assertEquals(got.page.records.map(key),Vector(expected))
+          assertEquals(got.evidence.through,ConsumedFrontier.Through(at))
+          assert(got.evidence.exhausted && got.evidence.emitted.isEmpty)
+          assert(got.evidence.backendBytes.exists(_ > 0) && got.evidence.scratchBytes.exists(_ > 0),
+            "the successful batch lost its split charges at the assembly caller")
+        }})
+      }
+    }
+  }
+
   test("the checked archive reply distinguishes lookahead, a charged byte cut, and a terminal consumed key") {
     import PostgresTransferPreparation.{BlockWindow, ConsumedFrontier, PageRead}
     import PostgresTransferBlockSeam.Window
