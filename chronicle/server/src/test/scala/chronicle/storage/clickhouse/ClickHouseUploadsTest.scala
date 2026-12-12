@@ -451,7 +451,7 @@ final class ClickHouseUploadsTest extends munit.FunSuite with ClickHouseContentF
     val storage = fixture.storage(engine, config, limits)
     val uploads = storage.uploadStore(policy)
     val request = declaration(identity(), 0, question, None)
-    val text = "x" * 4096
+    val text = "?" * 4096
     val open = request.copy(metadata = request.metadata.copy(title = text, producer = text, project = Some(text), gitRemote = Some(text),
       gitBranch = Some(text), gitCommit = Some(text), model = Some(text)))
     val first = uploads.open(owner, open).uploadId

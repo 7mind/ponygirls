@@ -29,8 +29,10 @@ private[clickhouse] object ClickHouseUploadMaintenance {
   def eraseSource(view: WriteView, owner: String, source: UUID): Boolean = {
     val marker = view.get(PurgeQ.name, PurgeQ.key(source)).getOrElse(Stored.broken(PurgeQ))
     val key = marker.columns.s1
-    if (marker.body != owner || key.isEmpty) Stored.broken(PurgeQ)
-    view.range(UploadPurge.page(owner, key)(None, 1)).headOption.exists { cursor =>
+    if (marker.body != owner) Stored.broken(PurgeQ)
+    // Older purge markers predate private upload work.
+    if (key.isEmpty) false
+    else view.range(UploadPurge.page(owner, key)(None, 1)).headOption.exists { cursor =>
       val attempt = required(view, Stored.id(UploadPurge, Stored.parts(UploadPurge, cursor.key)(2)))
       if (attempt.owner != owner || attempt.key != key || attempt.cleaned) Stored.broken(UploadPurge)
       settled(view, attempt, forget = false)

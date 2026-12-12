@@ -4,7 +4,7 @@ import chronicle.{EpochWriter, UploadAttempt, Uploads, Wire}
 import chronicle.api.{IngestReceipt, UploadOpen, UploadPhase}
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.{Base64, UUID}
+import java.util.{HexFormat, UUID}
 import ponygirls.clickhouse.{AnswerTooLarge, Columns, Parameter, ReadLimits, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
 
 /** An attempt's private frontier is independent of the public revision and of any other attempt at its source. */
@@ -113,13 +113,14 @@ private[clickhouse] object ClickHouseUploadRows {
     }.headOption.getOrElse(broken(Upload))
     val bytes = new Array[Byte](size)
     val framing = 512L
-    val batch = math.min(EpochWriter.segmentBytes.toLong, (view.maxAnswerBytes - framing) / 4L * 3L).toInt
+    // Hex takes two JSON characters per byte, even when the server escapes forward slashes.
+    val batch = math.min(EpochWriter.segmentBytes.toLong, (view.maxAnswerBytes - framing) / 2L).toInt
     var offset = 0
     while (offset < size) {
       val length = math.min(size - offset, batch)
-      val encoded = view.select(SnapshotQuery(s"SELECT base64Encode(substring(body, {start:UInt64}, {bytes:UInt64})) AS slice $where", tables,
+      val encoded = view.select(SnapshotQuery(s"SELECT hex(substring(body, {start:UInt64}, {bytes:UInt64})) AS slice $where", tables,
         fields ++ List("start" -> Parameter.Whole(offset.toLong + 1L), "bytes" -> Parameter.Whole(length.toLong))))(_.text("slice")).headOption.getOrElse(broken(Upload))
-      val slice = try Base64.getDecoder.decode(encoded) catch { case _: IllegalArgumentException => broken(Upload) }
+      val slice = try HexFormat.of().parseHex(encoded) catch { case _: IllegalArgumentException => broken(Upload) }
       if (slice.length != length) broken(Upload)
       System.arraycopy(slice, 0, bytes, offset, length)
       offset += length
