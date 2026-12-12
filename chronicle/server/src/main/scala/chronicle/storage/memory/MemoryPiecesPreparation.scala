@@ -64,13 +64,15 @@ private[memory] final class MemoryPiecesPreparation(joint: Joint,cell: Cell[Memo
   }
   def open(p: Position): Option[Attempt] = joint.get(cell).open.get(p)
 
-  def prune(key: PruneKey): PruneResult = {
+  def prune(key: PruneKey,after: Option[Position]): PruneResult = {
     val s=joint.get(cell)
     val lower=Position(Key(key.session,key.candidate.getOrElse(MemoryPiecesPreparation.firstCandidate)),0)
     def matches(p: Position): Boolean = p.key.session==key.session && key.candidate.forall(_==p.key.candidate)
-    s.prunable.iteratorFrom(lower).nextOption().filter(matches) match {
+    val remaining=after.fold(s.prunable.iteratorFrom(lower))(p => s.prunable.iteratorFrom(p).dropWhile(_==p))
+    remaining.nextOption().filter(matches) match {
       case None =>
-        if(s.open.iteratorFrom(lower).nextOption().exists((p,_) => matches(p))) PruneResult.Deferred else PruneResult.Unchanged
+        val earlier=after.nonEmpty && s.prunable.iteratorFrom(lower).nextOption().exists(matches)
+        if(earlier || s.open.iteratorFrom(lower).nextOption().exists((p,_) => matches(p))) PruneResult.Deferred else PruneResult.Unchanged
       case Some(p) =>
         val kept=held(p.key).prune(p.number)
         val candidates=if(kept.latest.isEmpty) s.candidates-p.key else s.candidates.updated(p.key,kept)

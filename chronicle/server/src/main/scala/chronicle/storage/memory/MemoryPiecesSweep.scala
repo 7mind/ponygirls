@@ -15,14 +15,14 @@ private[memory] final class MemoryPiecesSweep(archive: MemoryArchive) extends Pi
   def seekPrunes(after: Option[PruneKey],through: Option[PruneKey],limit: Int): Option[Vector[PruneKey]] =
     archive.trySweep(archive.seekPiecesPrunes(after,through,limit))
 
-  def prune(key: PruneKey): PruneResult = archive.trySweep {
+  def prune(key: PruneKey,after: Option[Position]): PruneResult = archive.trySweep {
     if(!archive.canPrunePieces(key)) PruneResult.Unchanged
     else {
-      val result=archive.publicationSearchUnits.sweepJoined((_,journal) => journal.prune(key))
+      val result=archive.publicationSearchUnits.sweepJoined((_,journal) => journal.prune(key,after))
       if(result==PruneResult.Unchanged) archive.acknowledgePiecesPrune(key)
       result
     }
-  }.getOrElse(PruneResult.Busy)
+  }.getOrElse(PruneResult.Busy(None))
 
   def examine(selected: Selected): Result = archive.trySweep {
     archive.withPruneNoticeUndo {

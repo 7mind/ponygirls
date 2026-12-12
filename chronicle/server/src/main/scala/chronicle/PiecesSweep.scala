@@ -22,7 +22,11 @@ private[chronicle] object PiecesSweep {
   object PruneKey {
     given Ordering[PruneKey]=Ordering.by(k => (k.session.toString,k.candidate.fold("")(_.toString)))
   }
-  enum PruneResult { case Removed, Deferred, Unchanged, Busy }
+  enum PruneResult {
+    case Removed, Deferred, Unchanged
+    /** A busy row has a position; contention before selection applies to the whole notice. */
+    case Busy(row: Option[Position])
+  }
   enum Result {
     case Unchanged, Busy
     case Settled(removed: Boolean)
@@ -33,7 +37,7 @@ private[chronicle] object PiecesSweep {
     def examine(selected: Selected): Result
     def seedPrunes(limit: Int): Boolean
     def seekPrunes(after: Option[PruneKey],through: Option[PruneKey],limit: Int): Option[Vector[PruneKey]]
-    def prune(key: PruneKey): PruneResult
+    def prune(key: PruneKey,after: Option[Position]): PruneResult
   }
   final class PortRefused(val session: UUID,val error: Throwable) extends RuntimeException(error)
 
@@ -75,11 +79,12 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
   private val running=new AtomicBoolean
   private var cursor=Option.empty[Position]
   private var pruneCursor=Option.empty[PruneKey]
+  private var pruneResume=Option.empty[(PruneKey,Position)]
 
   def run(logger: logstage.IzLogger): IO[Unit] = IO.blocking(pass(logger))
 
-  /** Seed and prune before retiring open attempts; collect only afterwards. A marker created by retirement
-    * is eligible for pruning in a later pass, even if its prior notice was already acknowledged. */
+  /** Seed and prune before retiring open attempts; collect only afterwards. An obsolete marker this sweep
+    * creates is eligible in a later pass, even if its prior notice was already acknowledged. */
   private[chronicle] def pass(logger: logstage.IzLogger): Unit = {
     val acquired=running.compareAndSet(false,true)
     val start=if(acquired) cursor else None
@@ -93,22 +98,30 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
     var pruneBusy=0
     var seedBusy=false
     var refused=Option.empty[UUID]
-    def scanPrunes(after: Option[PruneKey],through: Option[PruneKey]): Boolean = {
+    @annotation.tailrec
+    def tryNotice(key: PruneKey,after: Option[Position]): Unit = if(pruneExamined<budget) {
+      pruneCursor=Some(key)
+      pruneResume=None
+      pruneExamined+=1
+      lane.prune(key,after) match {
+        case PruneResult.Removed => pruned+=1
+        case PruneResult.Deferred => deferred+=1
+        case PruneResult.Busy(None) => pruneBusy+=1
+        case PruneResult.Busy(Some(row)) =>
+          pruneBusy+=1
+          // A row tried and rolled back takes one place. Keep only the unfinished notice's frontier.
+          pruneResume=Some((key,row))
+          tryNotice(key,Some(row))
+        case PruneResult.Unchanged => ()
+      }
+    }
+    def scanPrunes(after: Option[PruneKey],through: Option[PruneKey],omit: Option[PruneKey]): Boolean = {
       val remaining=budget-pruneExamined
       if(remaining==0) false
       else lane.seekPrunes(after,through,remaining) match {
         case None => pruneBusy+=1; false
         case Some(page) =>
-          page.foreach { key =>
-            pruneCursor=Some(key)
-            pruneExamined+=1
-            lane.prune(key) match {
-              case PruneResult.Removed => pruned+=1
-              case PruneResult.Deferred => deferred+=1
-              case PruneResult.Busy => pruneBusy+=1
-              case PruneResult.Unchanged => ()
-            }
-          }
+          page.iterator.filterNot(omit.contains).takeWhile(_ => pruneExamined<budget).foreach(tryNotice(_,None))
           page.size<remaining
       }
     }
@@ -147,7 +160,9 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
         phase { seedBusy = !lane.seedPrunes(budget) }
         phase {
           val from=pruneCursor
-          if(scanPrunes(from,None) && from.nonEmpty) scanPrunes(None,from)
+          val resume=pruneResume
+          resume.foreach((key,row) => tryNotice(key,Some(row)))
+          if(scanPrunes(from,None,None) && from.nonEmpty) scanPrunes(None,from,resume.map(_._1))
         }
         // A notice deferred on open work is visited again after retirement has committed, never acknowledged early.
         phase { if(scan(start,None) && start.nonEmpty) scan(None,start); () }

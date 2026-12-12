@@ -28,6 +28,27 @@ object PostgresAdapter extends StoreAdapter {
   private[chronicle] def hasPiecesPrune(db: Database,session: java.util.UUID): Boolean = db.transaction(c =>
     Sql.one(c,"SELECT 1 FROM ch_pieces_prune WHERE session_id=? LIMIT 1",session)(_ => true).nonEmpty)
 
+  private[chronicle] def withPruneReceiptLock[A](db: Database,key: PiecesPreparationJournal.Key,number: Int)(work: => A): A =
+    db.transaction { c =>
+      admit(own,c.getMetaData.getURL)
+      Check(Sql.one(c,"SELECT 1 FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=? FOR UPDATE",
+        key.session,key.candidate,number)(_ => true).nonEmpty,"internal","missing receipt to lock")
+      work
+    }
+
+  private[chronicle] def baseSettlePurgedFill(db: Database,key: PiecesPreparationJournal.Key): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.one(c,"SELECT tombstone FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",key.session)(_.getBoolean(1)).contains(true) &&
+      PostgresPiecesFill.tryCheckpoint(c,key),"internal","missing base sweep authority")
+    val journal=new PostgresPiecesPreparation(c)
+    val last=journal.latest(key).get
+    val open=journal.lockOpen(PiecesSweep.Position.of(last)).get
+    Check(open.binding.origin==PiecesPreparationJournal.Origin.PublishedFill && open.description.isEmpty && open.stage.isEmpty,
+      "internal","expected an open tokenless fill checkpoint")
+    // The base sweeper's settle statement is unchanged; it makes this marker without the new lane's requeue.
+    journal.settle(open,true,false)
+  }
+
   private[chronicle] def removePruneSchema(db: Database): Unit = db.transaction { c =>
     admit(own,c.getMetaData.getURL)
     Sql.exec(c,"DROP TRIGGER ch_pieces_prune_notice ON ch_sources")

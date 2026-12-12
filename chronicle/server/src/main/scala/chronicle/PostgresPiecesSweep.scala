@@ -36,33 +36,40 @@ private[chronicle] final class PostgresPiecesSweep(db: Database,units: PostgresS
     }
   } catch { case error if busy(error) => None }
 
-  def prune(key: PruneKey): PruneResult = try units.writePrune(lockWait) { c =>
-    Sql.exec(c,"LOCK TABLE ch_pieces_prune,ch_pieces_preparation IN ROW EXCLUSIVE MODE NOWAIT")
-    Sql.exec(c,"LOCK TABLE ch_sources IN ROW SHARE MODE NOWAIT")
-    Sql.exec(c,"LOCK TABLE ch_staged_generations IN ACCESS SHARE MODE NOWAIT")
-    // Both receipt writers (switch and fill.finish) hold this source row. Open fill checkpoints do not;
-    // if one commits after acknowledgement, its guarded retirement will requeue any new marker.
-    val source=Sql.one(c,"SELECT tombstone,published FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",key.session)(
-      r => (r.getBoolean(1),PostgresPublicationPieces.uuid(r,2)))
-    val args=notice(key)
-    val matchNotice="WHERE session_id=? AND specific=? AND candidate=?"
-    def acknowledge(): Unit = { Sql.exec(c,s"DELETE FROM ch_pieces_prune $matchNotice",args*); () }
-    if(Sql.one(c,s"SELECT 1 FROM ch_pieces_prune $matchNotice FOR UPDATE NOWAIT",args*)(_ => true).isEmpty) PruneResult.Unchanged
-    else source match {
-      case None => acknowledge(); PruneResult.Unchanged // The journal itself has the source FK.
-      case Some((tombstone,published)) =>
-        val obsolete=tombstone || key.candidate.exists { old =>
-          // Notices prove former publication. The stage-to-pointer commit consumes that stage permanently.
-          !published.contains(old) && Sql.one(c,"SELECT 1 FROM ch_staged_generations WHERE generation=?",old)(_ => true).isEmpty
-        }
-        if(!obsolete) PruneResult.Deferred
-        else {
-          val result=new PostgresPiecesPreparation(c).prune(key)
-          if(result==PruneResult.Unchanged) acknowledge()
-          result
-        }
-    }
-  }.getOrElse(PruneResult.Busy) catch { case error if busy(error) => PruneResult.Busy }
+  def prune(key: PruneKey,after: Option[Position]): PruneResult = {
+    var selected=Option.empty[Position]
+    try units.writePrune(lockWait) { c =>
+      Sql.exec(c,"LOCK TABLE ch_pieces_prune,ch_pieces_preparation IN ROW EXCLUSIVE MODE NOWAIT")
+      Sql.exec(c,"LOCK TABLE ch_sources IN ROW SHARE MODE NOWAIT")
+      Sql.exec(c,"LOCK TABLE ch_staged_generations IN ACCESS SHARE MODE NOWAIT")
+      // Both receipt writers (switch and fill.finish) hold this source row. Open fill checkpoints do not;
+      // if one commits after acknowledgement, its guarded retirement will requeue any new marker.
+      val source=Sql.one(c,"SELECT tombstone,published FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",key.session)(
+        r => (r.getBoolean(1),PostgresPublicationPieces.uuid(r,2)))
+      val args=notice(key)
+      val matchNotice="WHERE session_id=? AND specific=? AND candidate=?"
+      def acknowledge(): Unit = { Sql.exec(c,s"DELETE FROM ch_pieces_prune $matchNotice",args*); () }
+      if(Sql.one(c,s"SELECT 1 FROM ch_pieces_prune $matchNotice FOR UPDATE NOWAIT",args*)(_ => true).isEmpty) PruneResult.Unchanged
+      else source match {
+        case None => acknowledge(); PruneResult.Unchanged // The journal itself has the source FK.
+        case Some((tombstone,published)) =>
+          val obsolete=tombstone || key.candidate.exists { old =>
+            // Notices prove former publication. The stage-to-pointer commit consumes that stage permanently.
+            !published.contains(old) && Sql.one(c,"SELECT 1 FROM ch_staged_generations WHERE generation=?",old)(_ => true).isEmpty
+          }
+          if(!obsolete) PruneResult.Deferred
+          else {
+            val journal=new PostgresPiecesPreparation(c)
+            selected=journal.nextPrunable(key,after)
+            selected match {
+              case Some(row) => if(journal.removePrunable(row)) PruneResult.Removed else PruneResult.Deferred
+              case None if (after.nonEmpty && journal.nextPrunable(key,None).nonEmpty) || journal.hasOpenForPrune(key) => PruneResult.Deferred
+              case None => acknowledge(); PruneResult.Unchanged
+            }
+          }
+      }
+    }.getOrElse(PruneResult.Busy(None)) catch { case error if busy(error) => PruneResult.Busy(selected) }
+  }
 
   def examine(selected: Selected): Result = try units.writeSweepJoined(lockWait) { (c,index) =>
     val Position(key,_)=selected.position

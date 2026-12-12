@@ -3137,12 +3137,17 @@ checkpoint: the pending switch must be able to report the race, and an omission 
 does not retire a dead worker's attempt: its job must be reclaimed or otherwise lose authority. A newer ingest
 or a change to head metadata is not enough. An interrupted fill of a still-published generation can still resume.
 
-Each pass first examines up to 32 prune notices, then up to 32 open rows, in key order with wrap at the end.
+Each pass first tries up to 32 prune units, then up to 32 open rows, in key order with wrap at the end.
+A busy journal row uses one prune unit and advances the seek within its notice; later passes revisit it.
 A pointer switch or tombstone queues a notice in its own commit; PostgreSQL upgrades also seed past changes in
 bounded, resumable pages. Under the source guard a notice prunes one installed or omission receipt, or one
 tokenless retired ordinal, of a superseded publication or a tombstoned source. It changes no index data. A later
 retirement that leaves such a marker queues it again, including if a fill checkpoint committed after the notice
 was acknowledged. The current publication's receipts stay, including when indexing is held or its pin has changed.
+
+At the upgrade that introduces pruning, stop all earlier processes before the new release runs its first maintenance
+pass. If an earlier sweeper retires a late checkpoint after the new sweep acknowledged its notice, there is no new
+notice: a tokenless marker stays in the journal. It has no content, takes no open-attempt slot, and has no other effect.
 
 The sweep tries Chronicle's publication permit and locks without waiting. Each open retirement commits the journal
 change with abandonment of the stage or draft through the index port. Detached work is already queued for collection,

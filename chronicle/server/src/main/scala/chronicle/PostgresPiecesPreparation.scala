@@ -7,7 +7,7 @@ import ponygirls.retrieval.*
 private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends PiecesPreparationJournal.Journal {
   import PiecesPreparationJournal.*
   import PostgresPiecesPreparation.{Open,origin}
-  import PiecesSweep.{Position,PruneKey,PruneResult,Selected}
+  import PiecesSweep.{Position,PruneKey,Selected}
 
   private def state(value: String): State = value match {
     case "preparing" => State.Preparing
@@ -80,22 +80,25 @@ private[chronicle] final class PostgresPiecesPreparation(c: Connection) extends 
       (a++b:+limit)*)(r => Selected(Position(Key(r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID])),r.getInt(3)),origin(r))).toVector
   }
 
-  def prune(key: PruneKey): PruneResult = {
-    val membership=if(key.candidate.isDefined) "session_id=? AND candidate=?" else "session_id=?"
-    val ids=List(key.session)++key.candidate
-    val row=Sql.one(c,s"""SELECT candidate,attempt FROM ch_pieces_preparation WHERE $membership AND ${PostgresPiecesPreparation.Prunable}
-      ORDER BY candidate,attempt LIMIT 1 FOR UPDATE NOWAIT""",ids*)(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
-    row match {
-      case Some((candidate,number)) =>
-        Check(Sql.exec(c,"DELETE FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=?",
-          key.session,candidate,number)==1,"internal","pruned pieces checkpoint disappeared")
-        PruneResult.Removed
-      case None =>
-        if(Sql.one(c,s"SELECT 1 FROM ch_pieces_preparation WHERE $membership AND $Open LIMIT 1",ids*)(_ => true).nonEmpty)
-          PruneResult.Deferred
-        else PruneResult.Unchanged
-    }
+  private def pruneMembership(key: PruneKey): String =
+    if(key.candidate.isDefined) "session_id=? AND candidate=?" else "session_id=?"
+
+  def nextPrunable(key: PruneKey,after: Option[Position]): Option[Position] = {
+    val lower=if(after.nonEmpty) "AND (candidate,attempt)>(?,?)" else ""
+    val ids: List[Sql.Param]=(List(key.session)++key.candidate)++after.toList.flatMap(p => List(p.key.candidate,p.number))
+    Sql.one(c,s"""SELECT candidate,attempt FROM ch_pieces_preparation WHERE ${pruneMembership(key)} AND ${PostgresPiecesPreparation.Prunable}
+      $lower ORDER BY candidate,attempt LIMIT 1""",ids*)(r => Position(Key(key.session,r.getObject(1,classOf[UUID])),r.getInt(2)))
   }
+
+  def removePrunable(p: Position): Boolean = Sql.exec(c,s"""WITH locked AS MATERIALIZED (
+    SELECT session_id,candidate,attempt FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=?
+    AND ${PostgresPiecesPreparation.Prunable} FOR UPDATE NOWAIT)
+    DELETE FROM ch_pieces_preparation j USING locked l
+    WHERE (j.session_id,j.candidate,j.attempt)=(l.session_id,l.candidate,l.attempt)""",p.key.session,p.key.candidate,p.number)==1
+
+  def hasOpenForPrune(key: PruneKey): Boolean = Sql.one(c,
+    s"SELECT 1 FROM ch_pieces_preparation WHERE ${pruneMembership(key)} AND $Open LIMIT 1",
+    (List(key.session)++key.candidate)*)(_ => true).nonEmpty
 
   def lockOpen(p: Position): Option[Attempt] = Sql.one(c,s"""SELECT * FROM ch_pieces_preparation
     WHERE session_id=? AND candidate=? AND attempt=? AND $Open FOR UPDATE NOWAIT""",
