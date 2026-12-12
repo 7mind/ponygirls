@@ -338,6 +338,41 @@ private[chronicle] object Fixtures {
 
   def memory(seed: Seed, options: Options): Resource[IO, Pair] = Resource.eval(accounts.map(a => new InMemory(seed, options, a)))
 
+  /** A test slice of a live frozen reader, not a certificate of closure for the rest of the archive. */
+  def frozenSlice(frozen: Frozen, captured: Map[Kind, Vector[Record]],
+    read: (Kind, Option[Cursor], Bounds) => IO[Page], unchanged: IO[Unit]): StoreExport = new StoreExport {
+    def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = for {
+      _ <- unchanged
+      result <- work(new ExportView {
+        val witness: ExportWitness = ExportWitness.Source(frozen)
+        def requireUnchanged: IO[Unit] = unchanged
+        def validateClosure: IO[Unit] = unchanged *> IO {
+          val rows = captured.valuesIterator.flatten.toVector
+          val keys = rows.iterator.map(key).toSet
+          demand(keys.size == rows.size, Refusal.Duplicate)
+          val logins = rows.collect { case u: Record.User => u.login }
+          demand(logins.distinct.size == logins.size, Refusal.Duplicate, Some(Kind.User))
+          rows.foreach { row =>
+            demand(links(row).forall {
+              case Link.Exact(required) => keys(required)
+              case _ => false
+            }, Refusal.MissingLink, Some(row.kind))
+            demand(!values(row).exists { case (_, _: Value.Blocked) => true; case _ => false }, Refusal.InvalidBytes, Some(row.kind))
+          }
+        }
+        def page(kind: Kind, after: Option[Cursor]): IO[Page] = {
+          val page = if (captured.contains(kind)) read(kind, after, bounds) else unchanged *> IO {
+            demand(after.isEmpty, Refusal.InvalidCursor, Some(kind))
+            Page(Vector.empty, None)
+          }
+          page.flatTap(p => IO(p.check(kind, after, witness.snapshot, bounds)))
+        }
+        def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO.raiseError(TransferFailure(Refusal.InvalidBytes))
+      })
+      _ <- unchanged
+    } yield result
+  }
+
   private val Extent = 2.toByte
   private val namespaces = Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace)
   private def admissionRows(row: Record): Vector[Record] = row match {
