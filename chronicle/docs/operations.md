@@ -4151,8 +4151,8 @@ run" or "a run" without one of the two names is of an earlier run.
     the exact page grows with the number of operands (one: 1.9 to 2.2 s; two: 3.4 to 4.6 s, at 100,596 pieces). A
     statement of the list is ended by the service's statement timeout (`databaseLimits.statementTimeoutMs`, 30 s in
     the NixOS module unless set), and a statement of a search by the shorter of that timeout and 30 s; the wider
-    pass of either is ended after 5 s, and the request goes on to the count that follows it. The browser waits
-    20 s for the list and 60 s for a search.
+    pass of either is ended after 5 s, or sooner where the statement timeout in force is shorter, and the request
+    goes on to the count that follows it. The browser waits 20 s for the list and 60 s for a search.
     In the default mode a page statement has, for each operand with a word, a relation of the sessions whose
     published pieces hold it, grouped by session, over all the sessions that the reader may see whose owner's
     indexing is on, whatever the expression's fields; this is so of a first pass's statement and of an exact
@@ -4256,10 +4256,17 @@ run" or "a run" without one of the two names is of an earlier run.
     and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal that did. The release before
     this one builds the count and the exact pass of a `piece` space over the same join (read in its code; it answered
     no search in the rehearsal). The hybrid mode has the same count and exact pass (read in the code; not asked). The
-    archive search (the dashboard's list and its search with evidence) has a count and an exact pass of its own for an
-    operand whose first pass comes back short and, under a required field in a mode that is not Lexical, a count
-    of its operands' set before any pass, with the exact pass in the place of every pass where that count is
-    within the bound of its limit ("A filter that leaves too few pieces for a first pass" above). Its restrictions are conditions on the session rows of the statement's
+    archive search (the dashboard's list, and its search with evidence where that is not answered by clauses) has a
+    count of its own for an operand whose first pass comes back with fewer than a window's 1,000 pieces, unless a
+    count to 125,001 went before that pass (below), and sends nothing more where the pass holds every piece
+    counted. Where pieces are missing and the count is within the bound of 125,000 pieces, it has an exact pass of
+    its own. Above the bound it sends a wider pass through the index, which is the answer where it fills the
+    window; where that pass stays short or is ended, a second count follows, and an exact pass where that count is
+    within the completion's bound of 500,000 pieces. The request is refused where an exact pass returns fewer
+    pieces than min(1,000, the count), and where the second count is above the completion's bound. Under a
+    required field in a mode that is not Lexical it has a count of its operands' set before any pass, to 125,001
+    or to 20,001, with the exact pass in the place of every pass where that count is within the bound of its limit
+    ("A filter that leaves too few pieces for a first pass" above). Its restrictions are conditions on the session rows of the statement's
     corpus and name no search row, so the lookup of metadata for each search row, which the rehearsal showed for
     `search_sessions`, is not in its statements; how often a restriction was evaluated, and which search rows its count
     and its exact pass read, was PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
