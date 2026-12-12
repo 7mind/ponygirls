@@ -15,6 +15,16 @@ final class MemoryHeldPiecesProofTest extends HeldPiecesProofContract(MemoryPiec
       }
       assertEquals(finish(p,h.id,1),HeldPiecesProof.Outcome.Omitted(h.id,h.generation,HeldPiecesProof.Reason.Vector))
     }}
+  test("a posting pointing at a different source's real origin is not provenance") {
+    MemoryPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
+      val h=plant(f,2); val other=plant(f,2); val a=f.startTransitionProfile(next)._1.asInstanceOf[MemoryArchive]
+      a.locked {
+        val stored=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(a).asInstanceOf[MemoryPublications]
+        stored.entries(h.chunks.last.id)=other.generation
+      }
+      assertEquals(finish(new HeldPiecesProducer(store(a)),h.id,1),HeldPiecesProof.Outcome.Omitted(h.id,h.generation,HeldPiecesProof.Reason.Lineage))
+    }
+  }
   test("a repeated realized ID across two memory pages cannot seal even with its link present") {
     scenario(3,SpaceForm.Piece) { (_,h,a,p) =>
       val archive=a.asInstanceOf[MemoryArchive]; archive.locked {

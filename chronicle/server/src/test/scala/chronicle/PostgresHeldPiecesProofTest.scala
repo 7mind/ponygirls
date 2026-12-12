@@ -62,11 +62,13 @@ final class PostgresHeldPiecesProofTest extends HeldPiecesProofContract(Postgres
     val failure=intercept[StorageFailure](db(a).transaction(c => Sql.exec(c,"UPDATE ch_chunks SET embedding='[NaN,0,1]'::vector WHERE id=?",h.chunks.head.id)))
     assertEquals(StorageFailure.state(failure),Some("22000"))
   }}
-  for((damage,why) <- List("wrong-source" -> Reason.Posting,"hole" -> Reason.Coverage,"duplicate-slot" -> Reason.Coverage,
+  for((damage,why) <- List("wrong-source" -> Reason.Posting,"wrong-posting-profile" -> Reason.Posting,"hole" -> Reason.Coverage,"duplicate-slot" -> Reason.Coverage,
     "duplicate-id" -> Reason.Identity,"future-closed" -> Reason.Lineage,"future-open" -> Reason.Lineage,"overlap" -> Reason.Coverage,"oversized-singleton" -> Reason.Piece,"wrong-width" -> Reason.Vector,"zero" -> Reason.Vector))
     test(s"damaged PostgreSQL evidence: $damage") { scenario(3,SpaceForm.Piece) { (_,h,a,p) =>
+      val foreign=Option.when(damage=="wrong-source")(a.ingest(PiecesPreparationContract.Owner,PiecesPreparationContract.request(1,None,0)).sessionId)
       db(a).transaction { c => damage match {
-        case "wrong-source" => Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",next.profile,h.chunks.last.id)
+        case "wrong-source" => Sql.exec(c,"UPDATE ch_search_chunks SET session_id=? WHERE id=?",foreign.get,h.chunks.last.id)
+        case "wrong-posting-profile" => Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",next.profile,h.chunks.last.id)
         case "hole" => Sql.exec(c,"DELETE FROM ch_chunks WHERE id=?",h.chunks.last.id)
         case "duplicate-slot" => Sql.exec(c,"UPDATE ch_chunks SET ordinal=0 WHERE id=?",h.chunks.last.id)
         case "duplicate-id" => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{id}',to_jsonb(?::text)) WHERE id=?",h.chunks.head.id.toString,h.chunks.last.id)
