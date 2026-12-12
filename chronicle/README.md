@@ -245,8 +245,8 @@ the published-piece index, and folded substring matching in the Archive's Lexica
 
 The `config` refusals for the unfinished stores list the remaining work:
 
-- **ClickHouse:** accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement, second-space rules and stored vector forms; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
-- **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement, second-space rules and stored vector forms; bounded Activity and hints; serving wiring.
+- **ClickHouse:** accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
+- **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement and second-space rules; bounded Activity and hints; serving wiring.
 
 The dashboard's Search that is answered by clauses
 ([contract](CONTRACT.md#search-by-clauses-current-19-no-change-of-the-model); `ArchiveIndex.searchRanking`, and the
@@ -260,6 +260,43 @@ is built, and its contract suite, `ArchiveClauseSearchContract`, has no leg on e
 Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts
 that are already built and the limits that remain.
 
+**One vector a piece on MongoDB and ClickHouse** (the owner's decision of 11 December 2026). On PostgreSQL and in the
+in-memory store an embedding space has a stored form: `piece`, a vector for each piece, or `text`, one vector for each
+distinct text of an owner with a reference from each piece. The storages on MongoDB and ClickHouse keep a vector for
+each piece and have no form `text`; it is not remaining work there. What a search, a reuse of an embedding or a purge
+answers is the same under either; the form decides how much is stored (in production 6,973,572 pieces refer to
+5,370,611 distinct texts of their owners, about 23% fewer vectors under `text`). The contract cases of the form `text`
+(`StorePart.StoredForm`) are cases of PostgreSQL and the in-memory store.
+
+## Chronicle immutable byte placement
+
+The internal `chronicle.storage.files` seam places immutable raw and upload bytes; it does not yet change the
+server's storage selection. The archive owns admission, receipts and the logical extent map. It keeps a shared
+staging guard through the naming decision and takes an exclusive shard guard before committing an erase claim.
+The guard and candidate pages are not delete authority. A failed prepare or ambiguous archive commit does not
+unlink bytes. A committed erase claim can be retried, including forcing the parent after an already-completed unlink.
+
+The disk adapter opens an explicitly adopted, private root. Its marker binds the archive UUID and reserved nonce
+to the root's device and inode. Only an empty or matching prefix of the reserved binding can resume interrupted
+adoption. Serving and writable standby can share a root across processes; handoff requires exclusive admission,
+and only one process can hold maintenance leadership. Reads recheck the binding and open only the requested
+window's object, without holding shard locks. A handle that detects a binding failure must reopen. Installation
+forces an exclusive temporary inode, hard-links its final name without replacement, unlinks the temporary name,
+and forces the shard and its ancestors. The two byte-contract legs and disk fault tests run in `scripts/test-fast.sh`.
+Reopening after an injected failure checks operation ordering, not survival of power loss.
+
+Use a local Linux filesystem that honors file and directory forcing, atomic hard links and interprocess file locks.
+The mount-type check refuses common network and user-space filesystems; accepting a type is not proof of those
+guarantees. The adapter uses descriptor-relative no-follow opens and unlinks, private 0700 directories and 0600
+regular files. Directory creation, hard links and directory forcing use checked paths with fixed or generated names.
+In production the root must be service-owned (checked against Linux procfs), and any ancestor up to the
+filesystem root owned by neither the service nor the superuser causes refusal, including ancestors with
+unmapped owners in rootless containers or the Nix build sandbox. Deployments cannot set a different starting
+point for this check. Group- or other-writable ancestors must be sticky, as `/tmp` normally is, so another UID
+cannot replace a checked path component. This does not defend against another process of the same UID rewriting
+directories or entries, including a swap between the file-type check and opening, or hostile hard links. NFS and
+multi-host use are unsupported.
+
 ## Chronicle in-memory storage
 
 `chronicle.storage.memory.MemoryStorage` assembles the existing in-memory implementations without a database. It
@@ -267,6 +304,12 @@ receives the configuration's storage limits, profile catalog, clock, upload poli
 The server runs `lifecycle.start` before serving. Requests and the worker share the same archive. No data survives
 a restart. `Database` itself is a PostgreSQL resource, not a port. The serving graph reaches the memory store
 through the surfaces below.
+
+The in-memory archive defaults to keeping raw files and accepted part bytes as strings. A constructor-selected,
+not yet deployment-selectable placement instead keeps ordered manifests, extents and upload validation facts in
+memory and places the raw bytes in a supplied immutable byte store. It removes known private tails and purged
+objects only after claiming them; failed writes can leave unnamed bytes for later orphan recovery, not an inline
+unlink. The byte root belongs to that archive instance and must not be reused to recover its lost metadata.
 
 Snapshot ingest and upload commit on memory and PostgreSQL install the new revision's metadata in `chronicle-heads`
 in the same unit as the legacy revision, job and receipt. The head stores metadata values and folded head tags,
@@ -3097,7 +3140,29 @@ word rule and scores apply; vectors are the components stored at the switch. Pub
 indexable count for neither hits, facets nor tags. Rank and admitted value reads use a caller-supplied whole-index
 call deadline. The search contract exercises ranked expiry only on PostgreSQL: memory's deadline lives inside
 its in-process `rank`, which the test cannot hold. A session purge detaches the session from both
-namespaces in the tombstone's own commit. Finding and abandoning the drafts and stages of ended attempts is separate work.
+namespaces in the tombstone's own commit without scanning the preparation journal.
+
+### Ended preparation attempts
+
+Under either `search.index` setting, PostgreSQL and memory sweep the pieces preparation journal before collecting
+index work. An older checkpoint without a receipt cannot resume after a newer row is recorded. For the last row,
+the sweep requires permanent loss of authority: a missing, ended or refenced job, a missing or rewritten staged
+write, or (for a fill) a different published generation. A changed index incarnation does not end the latest
+checkpoint: the pending switch must be able to report the race, and an omission can still finish. Lease expiry
+does not retire a dead worker's attempt: its job must be reclaimed or otherwise lose authority. A newer ingest
+or a change to head metadata is not enough. An interrupted fill of a still-published generation can still resume.
+
+Each pass examines up to 32 open rows in key order and wraps at the end. It tries Chronicle's publication permit
+and locks without waiting. Each retirement commits the journal change with abandonment of the stage or draft through the index port.
+Detached work is already queued for collection, so no abandonment call is made for it. Collection still runs if
+retirement fails. The `pieces sweep:` line reports examined, retired, removed and busy counts if work was done or
+passed over; a port refusal logs the session ID, never its content.
+
+Only open attempts count against the 16-place history limit. The sweep retains the latest request ordinal and one
+inert replacement token per version staged in the live incarnation, including after index collection: a retry of
+the same content needs that token. Installed and omission receipts (including superseded publications) and inert
+anchors whose life later detaches are left for later journal pruning. Empty live incarnations stay open for the
+next preparation.
 
 ### Shared-index collection
 
@@ -3194,15 +3259,6 @@ MCP catalog follows the selected reader. The dashboard's Archive uses its own `A
   and counts them under the hold for the embedding space. Neither door's search reaches them; the difference is
   that the legacy door's facet counts and tag lists count every published session, and the shared door's do not
   count these. Their fill is due with the Archive door.
-
-And under either value of `search.index`:
-
-- **Stages of ended indexing attempts are not removed.** Every publication prepares its pieces in the shared index.
-  An attempt that fails or is superseded after it staged pieces leaves its stage and its row in the preparation
-  journal behind; nothing removes them yet. No data is lost, storage grows with failed attempts, and a candidate
-  that has 16 recorded attempts is refused a further preparation (`publication preparation history is full`). The
-  sweep is due before this release is deployed anywhere.
-
 
 Bounded PostgreSQL worker lanes claim `FOR UPDATE SKIP LOCKED`, increment a fencing token, renew300s leases every30s and perform bounded requests. Under the default claim order (`indexing.claimOrder` `source-id`: owners by id, then sources by id) a claim that finds a job and cannot take it, because another lane claimed it first or another transaction holds its row, passes it and asks the same owner for its next job; it tries at most eight jobs of one owner (`ClaimOrder.maxProbes`) before it goes on to the next owner. Short of that bound a lane neither idles nor serves a later owner while an earlier owner has work that this lane's claim may take and that stays free for the whole claim. Five automatic job claims maximum for infrastructure recovery; expired last-attempt leases become visible Failed. Annotation validation has its own durable, per-window limit of five rejected responses, rather than spending one job claim for each rejection at a different window. Raw/status reads do not depend on the index. New archive heads fence unfinished older jobs with `superseded-revision`, except a job Running with a valid lease, which finishes and publishes its own revision; the head job of that source and profile waits for it, and the next claim supersedes an older job whose lease ended. A job of an older revision is never queued again (a retryable failure or large-job deferral ends it superseded), and a publication never replaces a newer revision's published generation. A server start supersedes every unfinished older job, as their leases belong to the previous process. Failed retry preserves its run UUID, accepted work and historical error/stage, advances the annotation retry epoch, and retains prior reservation rows for audit; deliberate Complete recompute and confirmed force-all owner rebuild rotate runs. Every checkpoint read/write and final publication rechecks live owner, target/profile/epoch, immutable source binding, job/run/fence and lease. Accepted annotation decisions and exact-source vector batches survive reclaim/restart; response-before-commit crashes can still repeat an uncommitted provider call. Publication, search replacement and one-shot retirement are atomic and roll back together on lease loss. Ordinary future publications preserve current-policy history; explicit accepted rebuilds may retire obsolete derived pins, never raw revisions/receipts/job IDs.
 

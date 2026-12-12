@@ -365,8 +365,19 @@ enum StorePart {
   case Publications
   /** The account plane and the owner's mutations: sharing, an owner's indexing choice, sessions and tokens, purge,
     * retry, rebuild and the profile switch (A5). The owner's mass retry is a part of its own
+    * (as are [[BulkRetry]], [[OwnerRebuild]] and [[OwnerProfileSwitch]]; `Accounts` alone covers the owner's
+    * single-job retry, not an owner-wide retry). The part of the mass retry is named below
     * ([[UnchangedEpochCohort]]). */
   case Accounts
+  /** The owner's retry of its failed jobs in bulk: the plan (`OwnerMutations.retryFailedPlan`) and its apply
+    * (`OwnerUnit.retryFailed`, also exercised through `ContractStore.retryFailed`). */
+  case BulkRetry
+  /** The owner's rebuild: `OwnerMutations.reindexPlan`, `OwnerUnit.reindex`, the cohort's status
+    * (`OwnerMutations.reindexStatus`), and the direct port `OwnerReindex` (preview, apply, completion and status). */
+  case OwnerRebuild
+  /** The owner's switch of target profile without a rebuild: `OwnerMutations.profileSwitchPlan` and
+    * `OwnerUnit.profileSwitch`. */
+  case OwnerProfileSwitch
   /** Part uploads: the uploads' port with its hooks (ContractStore.uploads, uploadRecord, stagedMessages, held) and
     * the maintenance's sweep of ended attempts (A6). */
   case Uploads
@@ -617,6 +628,11 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
 }
 object MemoryStore {
+  def withPlacement(config: Config,form: SpaceForm,placement: chronicle.storage.memory.MemoryFilePlacement.Selection): (MemoryStore,DummyArchive) = {
+    val clock=new StoreClock(start)
+    val archive=new DummyArchive(config,IndexProfileCatalog.current(config),clock,form,placement)
+    (new MemoryStore(config,clock,archive),archive)
+  }
   /** Where an in-memory store's clock starts: an instant of its own, so that no case reads it as this process's time, and
     * one after every time the suites plant as a past one (since when a job waits), as PostgreSQL's clock is. */
   val start: Instant = Instant.parse("2030-01-01T00:00:00Z")

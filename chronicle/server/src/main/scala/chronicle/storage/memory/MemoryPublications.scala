@@ -233,6 +233,15 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     }
     revisions((session,revision))=(epoch,request.messages.size)
   }
+  /** Message and layout checks for an external continuation. The placement checks the file's path and raw prefix. */
+  def continuing(session: UUID,revision: Int,previous: Option[IngestRequest],request: IngestRequest): Option[UUID] = {
+    def chain(messages: Iterator[Message]): Seq[Byte] = MessageChain.extend(MessageChain.initial,messages).toSeq
+    for {
+      head <- previous; (epoch,count) <- revisions.get((session,revision)); headEpoch <- epoch
+      if request.messages.size>=count && chain(request.messages.iterator.take(count))==chain(head.messages.iterator)
+    } yield headEpoch
+  }
+  def storedLayout(session: UUID,revision: Int,epoch: Option[UUID],messages: Int): Unit = revisions((session,revision))=(epoch,messages)
   /** A revision that an upload committed (PostgresUploads.commit): stored in the epoch its attempt wrote, the head's for
     * an append and one of its own for a replacement, whatever its content. */
   def stored(session: UUID,revision: Int,epoch: UUID,messages: Int): Unit = revisions((session,revision))=(Some(epoch),messages)

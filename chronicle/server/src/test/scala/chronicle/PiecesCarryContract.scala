@@ -67,7 +67,11 @@ private[chronicle] object PiecesCarryFixture {
             def facts(p: Plan): Facts = original.facts(p)
           }
           val j=proxy(classOf[Journal],scope.journal) { (name,_,run) =>
-            if(name=="history") run().asInstanceOf[Vector[Attempt]].map(journal) else run()
+            name match {
+              case "history" => run().asInstanceOf[Vector[Attempt]].map(journal)
+              case "latest" => run().asInstanceOf[Option[Attempt]].map(journal)
+              case _ => run()
+            }
           }
           work(scope.copy(reader=read,index=index,journal=j))
         }

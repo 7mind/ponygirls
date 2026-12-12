@@ -63,14 +63,19 @@ import scala.concurrent.duration.FiniteDuration
   * and, at its first application alone, `ch_embedding_spaces`; the start that registers a space its two tables), so a
   * unit's order of tables crosses no order of a start's. */
 final class PostgresMaintenance private[chronicle] (db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
-    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int,indexCollection: PiecesCollection) extends StorageMaintenance {
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int,indexCollection: PiecesCollection,indexSweep: PiecesSweep) extends StorageMaintenance {
   /** The production bounds of the marking of superseded revisions. */
-  private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection) =
-    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,PostgresMaintenance.rowsPerStatement,PostgresMaintenance.markStatementsPerPass,indexCollection)
-  /** The bounds of the marking as given, and the production collection of the search index. */
+  private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection,indexSweep: PiecesSweep) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,PostgresMaintenance.rowsPerStatement,PostgresMaintenance.markStatementsPerPass,indexCollection,indexSweep)
+  private[chronicle] def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,
+    vectorsPerStatement: Int,vectorLockWait: FiniteDuration,indexCollection: PiecesCollection) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,indexCollection,
+      PostgresMaintenance.sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass))
+  /** The bounds of the marking as given, and the production collection and sweep of the search index. */
   def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int) =
     this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,marksPerStatement,markStatementsPerPass,
-      PostgresMaintenance.collection(db.searchUnits,PiecesCollection.stepsPerNamespace,Clock.systemUTC()))
+      PostgresMaintenance.collection(db.searchUnits,PiecesCollection.stepsPerNamespace,Clock.systemUTC()),
+      PostgresMaintenance.sweep(db,db.searchUnits,PiecesSweep.attemptsPerPass))
   private[chronicle] def this(db: Database,logger: logstage.IzLogger,stepsPerNamespace: Int,clock: Clock) =
     this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,
       TextVectorErasure.vectorLockWait,PostgresMaintenance.collection(db.searchUnits,stepsPerNamespace,clock))
@@ -173,7 +178,7 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
       transaction(PassageStorage.retiringRanges(_,None)).flatMap(_.traverse_((origin,lo) => IO.blocking(PassageStorage.retireRange(db,origin,lo)).flatMap(warn))) *>
       eraseVectors *>
       removeEndedParts
-  def collectIndex: IO[Unit] = indexCollection.run(logger)
+  def collectIndex: IO[Unit] = PiecesSweep.beforeCollection(indexSweep.run(logger),indexCollection.run(logger))
 
   private def warn(kept: Option[PassageStorage.Kept]): IO[Unit] = kept.traverse_(value => IO(PassageStorage.warn(logger,value,None)))
   /** The vectors of the spaces of the form `text` to which no reference is left
@@ -263,6 +268,9 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
   }
 }
 object PostgresMaintenance {
+  private[chronicle] def sweep(db: Database,units: PostgresSearchUnits,budget: Int): PiecesSweep =
+    new PiecesSweep(new PostgresPiecesSweep(db,units),budget)
+
   private[chronicle] def collection(seam: PostgresSearchUnits,steps: Int,clock: Clock): PiecesCollection =
     new PiecesCollection(steps,clock,ns => IO.blocking(seam.collectIndexStep(ns)),ns => IO.blocking(seam.collectionBacklog(ns)))
   /** Rows per statement: 10,000 fragment candidates take ≈ 114 ms and 45 MB of WAL on the archive copy. */

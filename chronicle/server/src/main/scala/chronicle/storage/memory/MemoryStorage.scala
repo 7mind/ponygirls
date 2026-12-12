@@ -11,6 +11,9 @@ final class MemoryStorage private[chronicle] (state: MemoryArchive,config: Confi
   def this(config: Config,catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget) =
     this(new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text),config,catalog,clock,uploadPolicy,rawWindowBytes,jobs)
 
+  private[chronicle] def this(config: Config,catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget,placement: MemoryFilePlacement.Selection) =
+    this(new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text,placement),config,catalog,clock,uploadPolicy,rawWindowBytes,jobs)
+
   val collectors: CollectorProgressStore = state.collectors
   def archive: SessionArchive & SessionReads = state
   def sessionReads: SessionReads = state

@@ -112,6 +112,57 @@ test("configured maxRunnable admits N concurrent runs and queues run N+1", async
   assert.equal(sup.capacity().runnable, 6);
 });
 
+test("changing live capacity starts parked work on growth and does not revoke leases on shrink", async (t) => {
+  const initial = { maxRunnable: 1, maxResidentWorkers: 3, maxOpenAgents: 4 };
+  const { sup, byAgent } = mkSup({ limits: initial });
+  t.after(() => sup.shutdown());
+  const spawn = (name: string) => sup.spawn("governor", { taskName: name, message: "work", profile: "reader" }, name);
+  const [first, second, third] = [await spawn("first"), await spawn("second"), await spawn("third")];
+  const workers = () => [first, second, third].map(({ agentId }) => byAgent(agentId).length);
+  await tick();
+  assert.deepEqual(workers(), [1, 0, 0]);
+
+  sup.setSchedulerLimits({ ...initial, maxRunnable: 2 });
+  await tick();
+  assert.deepEqual(workers(), [1, 1, 0], "the next parked startup runs without another task settling");
+
+  const smaller = { maxRunnable: 1, maxResidentWorkers: 1, maxOpenAgents: 1 };
+  sup.setSchedulerLimits(smaller);
+  assert.equal(sup.capacity().runnable, 2);
+  assert.equal(sup.capacity().open, 3);
+  await assert.rejects(() => spawn("fourth"), (error: unknown) => error instanceof SubagentsError && error.code === "CAPACITY_EXCEEDED");
+  byAgent(first.agentId)[0]!.settle();
+  await tick();
+  assert.equal(workers()[2], 0, "at the reduced cap, no new runnable lease is granted");
+  byAgent(second.agentId)[0]!.settle();
+  await tick();
+  assert.equal(workers()[2], 1, "the remaining parked startup runs when the lower cap allows it");
+  assert.equal(sup.capacity().open, 3);
+});
+
+test("a reduced resident cap can admit a new worker by evicting enough idle workers", async (t) => {
+  const initial = { maxRunnable: 3, maxResidentWorkers: 3, maxOpenAgents: 8 };
+  const { sup, byAgent } = mkSup({ limits: initial });
+  t.after(() => sup.shutdown());
+  const spawn = (name: string) => sup.spawn("governor", { taskName: name, message: "work", profile: "reader" }, name);
+  const existing = [await spawn("a"), await spawn("b"), await spawn("c")];
+  await tick();
+  byAgent(existing[0]!.agentId)[0]!.settle();
+  await tick();
+  sup.setSchedulerLimits({ ...initial, maxRunnable: 1, maxResidentWorkers: 1 });
+  await assert.rejects(() => spawn("cannot-fit"), (error: unknown) => error instanceof SubagentsError && error.code === "CAPACITY_EXCEEDED");
+  assert.equal(sup.capacity().resident, 3, "keep idle workers if evicting them would still not admit the new worker");
+
+  for (const { agentId } of existing.slice(1)) byAgent(agentId)[0]!.settle();
+  await tick();
+  assert.equal(sup.capacity().runnable, 0);
+  const next = await spawn("next");
+  await tick();
+  assert.ok(byAgent(next.agentId)[0]);
+  assert.equal(sup.capacity().resident, 1);
+  assert.equal(sup.capacity().open, 4, "eviction only affects workers, not agent identities");
+});
+
 test("configured maxRunnable below the default restricts admission", async (t) => {
   const limits = limitsFrom(t, { maxRunnable: 2 });
   const { sup, byAgent } = mkSup({ limits });

@@ -302,7 +302,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
     }
   }
 
-  test("confirmed same-version replacements free room beyond the bounded history") {
+  test("confirmed same-version replacements free open slots without a sweep") {
     val config=Fixtures.config()
     backend.use(config,SpaceForm.Piece) { f =>
       f.archive.ingest(Owner,request(PiecesPreparation.WorkingRows+23,None,0))
@@ -329,6 +329,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       }
       assert(f.archive.publishProblems(current,supplied))
       assertEquals(history(f,previous.get.key).last.state,State.Sealed)
+      assertEquals(f.joined((j,_) => j.openCount(previous.get.key)),0)
     }
   }
 

@@ -50,6 +50,9 @@ chronicle.JobHoldsDummyTest
 chronicle.JsonUtf8SizeTest
 chronicle.McpTestWireTest
 chronicle.MemoryEmbeddingStandingTest
+chronicle.MemoryImmutableBytesTest
+chronicle.DiskImmutableBytesTest
+chronicle.DiskImmutableBytesFaultTest
 chronicle.MemorySearchRulesTest
 chronicle.MemoryHeadDualWriteTest
 chronicle.MemoryAccountAdmissionTest
@@ -82,6 +85,7 @@ chronicle.MemoryPiecesJobTransitionsTest
 chronicle.MemoryPiecesPreparationTest
 chronicle.MemoryPiecesCarryTest
 chronicle.MemoryPiecesCollectionTest
+chronicle.MemoryPiecesSweepTest
 chronicle.MemoryPiecesFillTest
 chronicle.MemorySearchVerifyTest
 chronicle.MemoryPiecesPurgeTest
@@ -111,3 +115,8 @@ chronicle.UploadRulesTest
 chronicle.UploadStoreDummyTest
 chronicle.WindowReuseDummyTest
 chronicle.WordRuleTest
+chronicle.MemoryFilePlacementTest
+chronicle.RawStoreMemoryBytesTest
+chronicle.UploadStoreMemoryBytesTest
+chronicle.StorageMaintenanceMemoryBytesTest
+chronicle.StorageMaintenanceMemoryBytesPieceTest

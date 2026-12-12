@@ -279,6 +279,12 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       (this,transitionAuthFor(declared))
     }
 
+    // Index sweep fixture hooks.
+    var sweeping=Option.empty[PiecesSweep]
+    override protected def indexSweep: PiecesSweep = sweeping.getOrElse(super.indexSweep)
+    def restartSweep(budget: Int): Unit = sweeping=Some(newIndexSweep(budget))
+    def sweepOnly: Unit = indexSweep.pass(collectionLog.logger)
+
     // Index collection fixture hooks.
     var collectionBudget=PiecesCollection.stepsPerNamespace
     val collectionLog=new WorkerLog
@@ -290,6 +296,24 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
       try work finally mutation=_ => ()
     }
   }
+
+  def sweep(config: Config,budget: Int)(work: PiecesSweepContract.Store => Unit): Unit =
+    use(config,SpaceForm.Piece) { fixture =>
+      val root=fixture.asInstanceOf[Archive]
+      root.restartSweep(budget)
+      work(new PiecesSweepContract.Store {
+        val preparation=fixture
+        val maintenance=root
+        def sweepOnly: Unit = root.sweepOnly
+        def logs: List[String] = root.collectionLog.lines
+        def purge(id: UUID): Unit = root.purge(id)
+        def storedRows: Option[(Int,Int)] = None
+        def backlog(namespace: PiecesCollection.Namespace): CollectionBacklog = root.publicationSearchUnits.collectionBacklog(namespace)
+        def restartSweep(): Unit = root.restartSweep(budget)
+        def observeSweep[A](observe: String => Unit)(run: => A): A =
+          root.observeTransitionWrites((ns,op) => if(ns==SessionProjection.piecesNamespace) observe(op))(run)
+      })
+    }
 
   // Index collection fixture composition.
   def collection(config: Config,budget: Int)(work: PiecesCollectionContract.Store => Unit): Unit =

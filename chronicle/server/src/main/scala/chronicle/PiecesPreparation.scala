@@ -406,8 +406,7 @@ private[chronicle] object PiecesPreparation {
   private def step(scope: Scope,subject: Subject,current: Option[Continued],pairLimit: Int,leafLimit: Int,carryLimit: Int,readRetry: Option[ReadCapacity],writeRetry: Option[Binding],refused: Option[Binding],countLimit: Int,initial: Option[(Plan,Cursor)]): Continued = {
     val key=subject.key
     val metadata=attributes(subject)
-    val history=scope.journal.history(key)
-    val previous=history.lastOption
+    val previous=scope.journal.latest(key)
     def authorized(): Unit = if(!scope.authorized()) PublicationPieces.stale()
     authorized()
     if(previous.exists(a => (a.binding.origin==Origin.PublishedFill)!=subject.fill || (subject.fill && a.receipt.nonEmpty)))
@@ -437,7 +436,7 @@ private[chronicle] object PiecesPreparation {
       subject.fill && p.state==State.Preparing && refusal.nonEmpty && p.description.nonEmpty
     }
     var attempt=resume.getOrElse {
-      if(history.size>=AttemptsPerCandidate) throw StorageFailure(StorageFailureClass.UnitTooLarge,None,
+      if(scope.journal.openCount(key)>=AttemptsPerCandidate) throw StorageFailure(StorageFailureClass.UnitTooLarge,None,
         DomainError("internal","publication preparation history is full"))
       if(subject.fill) scope.journal.beforeNewFill(key)
       pending(key,previous.fold(1)(a => Math.addExact(a.number,1)),plan.binding)
@@ -506,7 +505,7 @@ private[chronicle] object PiecesPreparation {
             }
             if(attempt.pairs==indexed.pairCount) {
               if(attempt.stage.isEmpty) {
-                val replaces=history.reverseIterator.find(a => (a.binding.origin==Origin.PublishedFill)==subject.fill && a.version==Some(version) && a.stage.exists(_.incarnation==indexed.incarnation))
+                val replaces=scope.journal.replacement(key,subject.fill,version,indexed.incarnation)
                 val spec=StageSpec(source,indexed.incarnation,version,indexed.expected,attempt.authority,LexicalRule.id,
                   ManifestMode.Vectors(scope.profile,indexed.form),expected.next,attempt.description.get,Set(subject.owner),Some(subject.owner),indexed.carryParent,expected.digest,replaces.flatMap(_.stage))
                 attempt=attempt.copy(stage=Some(scope.index.beginStage(spec)(probe)))

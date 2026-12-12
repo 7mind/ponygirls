@@ -148,7 +148,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(claim(s,"a").jobId,head.jobId)
   }}
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("a start gives every unfinished job the claim-order values it lacks, from one time: bulk for a current rebuild's member and for a retried job, fresh otherwise") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.OwnerRebuild)("a start gives every unfinished job the claim-order values it lacks, from one time: bulk for a current rebuild's member and for a retried job, fresh otherwise") { store { s =>
     val plain=queued(s,"a")
     val retried=queued(s,"a"); s.retry(retried.jobId)
     val member=rebuilt(s,"b",queued(s,"b").sessionId)
@@ -170,7 +170,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(started(s,s.config),filled(0))
     assertEquals(lacking.map(order(s,_)._1),times)
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("reseedClaimOrder renews every unfinished job's values from one time, files them as a start does, leaves the finished ones, and converges") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.OwnerRebuild)("reseedClaimOrder renews every unfinished job's values from one time, files them as a start does, leaves the finished ones, and converges") { store { s =>
     val plain=queued(s,"a"); s.plant(plain.jobId)(_.copy(bulk=Some(true)))
     val retried=queued(s,"a"); s.retry(retried.jobId); s.plant(retried.jobId)(_.copy(bulk=Some(false)))
     val member=rebuilt(s,"b",queued(s,"b").sessionId)

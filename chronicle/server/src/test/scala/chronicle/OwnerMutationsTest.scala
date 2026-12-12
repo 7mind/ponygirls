@@ -252,7 +252,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(refusal(auth.mutate(auth.bearer(token.secret.get),asked(Operation.Logout()))),Some(DomainError("forbidden","browser session required")))
     assertEquals((auth.browser(second),auth.browser(other),s.receipts("a"),s.receipts("b")),(kept,another,after._2+1,after._3))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a profile switch binds the owner target epoch and commits the target, supersession and receipt without backfill") { store { seed =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.OwnerProfileSwitch)("a profile switch binds the owner target epoch and commits the target, supersession and receipt without backfill") { store { seed =>
     val running=ingested(seed,"a")
     val claim=seed.archive.claim(seed.catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     assertEquals(claim.jobId,running.jobId)
@@ -298,7 +298,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(intercept[DomainError](apply(request(plan))).code,"conflict")
     assertEquals(state,committed)
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("nine operations judge no browser's session in their unit: for a session that was signed out after its request was resolved each of them is executed, or refused by its own rule; a mint, a revocation, a rebuild, a mass retry, a sign-out and the profile switch judge the session in their unit, and are refused") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.BulkRetry)("nine operations judge no browser's session in their unit: for a session that was signed out after its request was resolved each of them is executed, or refused by its own rule; a mint, a revocation, a rebuild, a mass retry, a sign-out and the profile switch judge the session in their unit, and are refused") { store { s =>
     val auth=s.auth(s.config)
     val (cookie,gone)=session(auth,"a"); val (_,live)=session(auth,"a"); val (_,b)=session(auth,"b")
     val own=made(auth,live,Operation.CreateGroup("a's"))
@@ -357,7 +357,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     // The refused attempts were not charged: the budget's one retry was the one that operated.
     intercept[JobLimitReached](auth.mutate(authenticated,asked(Operation.RetryJob(job))))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("every fresh attempt of a token's job mutation is charged to its owner's budget of the operation, whatever its outcome: one that is refused by the operation's rule, and one whose refusal is recorded; a repeat that is answered its stored result, by the token or by another of the owner's, and a request id bound to another operation are not charged; a budget that is spent refuses before any effect; a browser's mutation is never charged") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.BulkRetry)("every fresh attempt of a token's job mutation is charged to its owner's budget of the operation, whatever its outcome: one that is refused by the operation's rule, and one whose refusal is recorded; a repeat that is answered its stored result, by the token or by another of the owner's, and a request id bound to another operation are not charged; a budget that is spent refuses before any effect; a browser's mutation is never charged") { store { s =>
     val auth=s.auth(s.config,new JobBudget(jobLimits,Clock.systemUTC()))
     val (_,a)=session(auth,"a")
     val (first,firstToken)=operator(auth,a); val (second,_)=operator(auth,a)
@@ -405,7 +405,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals((s.queue.owners("a").enabled,s.queueRow(job).state,s.receipts("a")),(false,JobState.Queued,1))
     assertEquals(refusal(auth.mutate(operating,asked(Operation.RetryJob(job)))),bearerRefused)
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("the retry of an owner's failed jobs applies the plan it was previewed with, once: the failed jobs of the owner's current revisions are queued again and no other; its repeat is answered the stored result; an apply by a plan that is no longer the selection is refused, the refusal is recorded as the request's result and answered again; one without the confirmation is refused and records nothing") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.BulkRetry)("the retry of an owner's failed jobs applies the plan it was previewed with, once: the failed jobs of the owner's current revisions are queued again and no other; its repeat is answered the stored result; an apply by a plan that is no longer the selection is refused, the refusal is recorded as the request's result and answered again; one without the confirmation is refused and records nothing") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val failed=List(failedJob(s,"a"),failedJob(s,"a")); val (waiting,foreign)=(ingested(s,"a").jobId,failedJob(s,"b"))
@@ -434,7 +434,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals((auth.mutate(a,stale),auth.mutate(a,stale),auth.receipt(a,stale.requestId),s.receipts("a")),(retryRefused,retryRefused,retryRefused,2))
     assertEquals(failed.map(s.queueRow(_).fence),fences.map(_+1))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("an owner's rebuild applies the plan it was previewed with, once, and its status is read under the request's id; its repeat is answered the stored result; an apply by a plan that is no longer the selection is refused and the refusal recorded; the plan, the apply and the status judge the browser's session in their unit") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.OwnerRebuild)("an owner's rebuild applies the plan it was previewed with, once, and its status is read under the request's id; its repeat is answered the stored result; an apply by a plan that is no longer the selection is refused and the refusal recorded; the plan, the apply and the status judge the browser's session in their unit") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val head=ingested(s,"a")
@@ -455,7 +455,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     List[() => Any](() => auth.previewOwnerReindex(a),() => auth.reindexStatus(a,apply.requestId),() => auth.mutate(a,asked(Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))))
       .foreach(read => assertEquals(refusal(read()),sessionRefused))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("an owner's rebuild that is applied without the confirmation, or with a text that is no hash, is refused invalid with the one text of every store: nothing is rebuilt and no receipt is kept, and the request's id is free for the same plan with the confirmation") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.OwnerRebuild)("an owner's rebuild that is applied without the confirmation, or with a text that is no hash, is refused invalid with the one text of every store: nothing is rebuilt and no receipt is kept, and the request's id is free for the same plan with the confirmation") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val head=ingested(s,"a")
@@ -468,7 +468,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     val confirmed=unconfirmed.copy(operation=Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))
     assertEquals((auth.mutate(a,confirmed),s.receipts("a")),(Result.OwnerReindexed(OwnerReindexResult(confirmed.requestId,plan.targetProfile,1L,1L,0L,0L)),1))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a refused first ingest cannot change rebuild selection or jobs") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.OwnerRebuild)("a refused first ingest cannot change rebuild selection or jobs") { store { s =>
     val owner="a"
     val before=s.reindex.preview(owner)
     val request=Fixtures.snapshot().copy(expectedRevision=1)
@@ -479,7 +479,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(s.queue.rows,queue.rows)
   }}
 
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a request id that began a rebuild answers that rebuild's outcome again and changes nothing, whatever the owner's indexing is by then: asked again in a unit of its own while the indexing is off it is answered as at first, and for another selection it is refused conflict; a request under an id that began none is refused forbidden then, and so is a plan; an owner that is not enabled is refused unauthorized before its request id is looked up, the repeat and a plan") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.OwnerRebuild)("a request id that began a rebuild answers that rebuild's outcome again and changes nothing, whatever the owner's indexing is by then: asked again in a unit of its own while the indexing is off it is answered as at first, and for another selection it is refused conflict; a request under an id that began none is refused forbidden then, and so is a plan; an owner that is not enabled is refused unauthorized before its request id is looked up, the repeat and a plan") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val head=ingested(s,"a")
@@ -505,7 +505,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     s.enable("a")
     assertEquals(rebuilt(request,plan.selectionHash),outcome,"enabled again, the owner's repeat is answered as before")
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("the plan of a rebuild is bound to the owner's indexing epoch: the apply of a plan that was made before the owner's indexing was turned off and on again is refused, the refusal recorded and answered again, and the owner's target and jobs are as they were; the plan made afterwards names another selection, and is applied") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.OwnerRebuild)("the plan of a rebuild is bound to the owner's indexing epoch: the apply of a plan that was made before the owner's indexing was turned off and on again is refused, the refusal recorded and answered again, and the owner's target and jobs are as they were; the plan made afterwards names another selection, and is applied") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val head=ingested(s,"a")
@@ -693,7 +693,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
   private def queuedAgain(was: QueueRow,renewed: Boolean): QueueRow =
     was.copy(state=JobState.Queued,attempts=0,fence=was.fence+1,until=None,waitingSince=None,bulk=Some(true),total=None,completed=0,error=if(renewed) None else was.error,consecutive=0)
 
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort)("K10, MR.R1, MR.R3, MR.R11 to MR.R13 (A3.5): the mass retry of an owner's failed jobs applies the plan it was previewed with, once: the plan counts the selected jobs by their treatment, the windows that the renewed ones recorded and the renewed ones that recorded none, with the populations of Retry failed, and writes nothing; the apply answers the plan's counts, queues every selected job again under a new fence as bulk work that waits from one time, gives each renewed job another run and no recorded failure and leaves each re-queued job its run and its failure, makes the renewed jobs the request's cohort, and writes no other job; its repeat is answered the stored result and queues nothing; an apply by a plan that is no longer the selection is refused, the refusal recorded and answered again, and begins no cohort; one without the confirmation is refused and records nothing; another payload under the request's id is refused") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort,StorePart.BulkRetry,StorePart.OwnerRebuild)("K10, MR.R1, MR.R3, MR.R11 to MR.R13 (A3.5): the mass retry of an owner's failed jobs applies the plan it was previewed with, once: the plan counts the selected jobs by their treatment, the windows that the renewed ones recorded and the renewed ones that recorded none, with the populations of Retry failed, and writes nothing; the apply answers the plan's counts, queues every selected job again under a new fence as bulk work that waits from one time, gives each renewed job another run and no recorded failure and leaves each re-queued job its run and its failure, makes the renewed jobs the request's cohort, and writes no other job; its repeat is answered the stored result and queues nothing; an apply by a plan that is no longer the selection is refused, the refusal recorded and answered again, and begins no cohort; one without the confirmation is refused and records nothing; another payload under the request's id is refused") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val renewed=List(unmatchedJob(s,"a",Some(3)),unmatchedJob(s,"a",Some(5)),unmatchedJob(s,"a",None))
@@ -737,7 +737,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(refusal(auth.mutate(a,apply.copy(operation=Operation.ApplyMassRetry(plan.targetProfile,"0"*64,true)))),boundElsewhere)
     assertEquals((rows,s.receipts("a")),(written,2))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort)("MR.R3, MR.R11 (A3.5): a mass retry whose renewed jobs recorded no window count answers 0 windows and counts each of them; one that renews no job re-queues its selection and begins no cohort: the status under its request's id is not-found") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("MR.R3, MR.R11 (A3.5): a mass retry whose renewed jobs recorded no window count answers 0 windows and counts each of them; one that renews no job re-queues its selection and begins no cohort: the status under its request's id is not-found") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a"); val (_,b)=session(auth,"b")
     val unknown=List(unmatchedJob(s,"a",None),unmatchedJob(s,"a",None))
@@ -794,7 +794,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(kept,before,"every job outside the selection is as it was")
     assertEquals((s.queue.rows.exists(_.job.source==gone.sessionId),reads(s,"a",gone.sessionId)),(false,false),"the purged source stays purged")
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort)("K9 (A3.8): a request id is its owner's: two owners that apply a mass retry under one id each read their own receipt and the status of their own cohort; a plan of another owner is the selection of nobody else: applied by a third owner with its profile and hash it is refused, the refusal recorded, and nobody's job is written; a session that was signed out is refused the plan, the apply and the status, and nothing is written or recorded") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("K9 (A3.8): a request id is its owner's: two owners that apply a mass retry under one id each read their own receipt and the status of their own cohort; a plan of another owner is the selection of nobody else: applied by a third owner with its profile and hash it is refused, the refusal recorded, and nobody's job is written; a session that was signed out is refused the plan, the apply and the status, and nothing is written or recorded") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a"); val (_,b)=session(auth,"b"); val (_,c)=session(auth,"c")
     s.share("a","b")
@@ -860,8 +860,8 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assert(ArchiveStateFixtures.switched(s,held),"the held claim publishes")
     assertEquals((s.queueRow(worked.jobId).state,s.archive.session("a",worked.sessionId).indexedRevision),(JobState.Complete,Some(1)))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort)("MR.R11, MR.R12: the hash of a mass retry's plan binds the selection, each selected job's fence and treatment, the owner's target epoch and its indexing epoch: after one more failed job, the owner's retry of a selected job, a selected job under another fence, a selected job that was retried and claimed, a selected job whose recorded failure became the renewed kind, a move of the owner's target epoch, or the owner's indexing turned off and on, the apply of the plan made before is refused conflict, the refusal recorded and answered again, and no job is written; the plan made afterwards has another hash") {
-    val changes=List[(String,(ContractStore,UUID,UUID) => Unit)](
+  // One case a change: each needs a store of its own, and the seven in one case ran close to the time limit of a case.
+  private val massRetryPlanChanges=List[(String,(ContractStore,UUID,UUID) => Unit)](
       "one more failed job" -> ((s,_,_) => { failedJob(s,"a"); () }),
       "the owner's retry of a selected job" -> ((s,first,_) => s.retry(first)),
       "a selected job under another fence" -> ((s,first,_) => s.plant(first)(was => was.copy(fence=was.fence+1))),
@@ -869,7 +869,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
       "a selected job whose recorded failure became the renewed kind" -> ((s,_,second) => s.plant(second)(_.copy(error=Some(unmatched)))),
       "the owner's target at another epoch" -> ((s,_,_) => s.targetEpoch("a",s.queue.owners("a").targetEpoch+1)),
       "the owner's indexing turned off and on" -> ((s,_,_) => { s.chooseIndexing("a",false); s.chooseIndexing("a",true) }))
-    changes.foreach { (name,change) => store { s =>
+  massRetryPlanChanges.foreach { (name,change) => on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)(s"MR.R11, MR.R12: the hash of a mass retry's plan binds the selection, each selected job's fence and treatment, the owner's target epoch and its indexing epoch: after $name, the apply of the plan made before is refused conflict, the refusal recorded and answered again, and no job is written; the plan made afterwards has another hash") { store { s =>
       val auth=s.auth(s.config)
       val (_,a)=session(auth,"a")
       val (first,second)=(unmatchedJob(s,"a",Some(2)),failedJob(s,"a"))
@@ -886,7 +886,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
       assertEquals(auth.mutate(a,apply),Result.MassRetried(MassRetryResult(apply.requestId,current.targetProfile,current.counts)),name)
     }}
   }
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.SecondSpace,StorePart.UnchangedEpochCohort)("MR.R12 (A4.4): the refusals of a mass retry below the credential, in the order of the retry of failed jobs: an owner that is not enabled is refused unauthorized, whatever else holds; then an owner whose target profile the deployment does not execute, unavailable; then a request without the confirmation, with a text that is no hash or with a target that is no text, invalid; then an owner whose indexing is off, forbidden; and only then a plan that is no longer the selection, conflict; the plan is refused for the first, the second and the fourth; no refusal writes a job, moves an epoch or begins a cohort") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.SecondSpace,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("MR.R12 (A4.4): the refusals of a mass retry below the credential, in the order of the retry of failed jobs: an owner that is not enabled is refused unauthorized, whatever else holds; then an owner whose target profile the deployment does not execute, unavailable; then a request without the confirmation, with a text that is no hash or with a target that is no text, invalid; then an owner whose indexing is off, forbidden; and only then a plan that is no longer the selection, conflict; the plan is refused for the first, the second and the fourth; no refusal writes a job, moves an epoch or begins a cohort") { store { s =>
     val first=s.config; val other=EmbeddingSpaceCases.annotated(first,"another-annotation-model")
     s.register(other)
     val job=unmatchedJob(s,"a",Some(2))
@@ -926,7 +926,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     s.chooseIndexing("a",true)
     assertEquals((auth.mutate(a,request),auth.receipt(a,request.requestId),row(s,job),s.receipts("a")),(massRefused,massRefused,before,1))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.SecondSpace,StorePart.UnchangedEpochCohort)("MR.R12, MR.R16 (A3.4, A3.5): after a start under another embedding space moved the owner's target, the apply of a plan that was made before, through the process that started, is refused conflict, the refusal recorded and answered again; the failure that the start carried under the new profile, annotation-decision-unmatched with no recorded window count, is the new plan's one renewed job, and that plan is applied") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.SecondSpace,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("MR.R12, MR.R16 (A3.4, A3.5): after a start under another embedding space moved the owner's target, the apply of a plan that was made before, through the process that started, is refused conflict, the refusal recorded and answered again; the failure that the start carried under the new profile, annotation-decision-unmatched with no recorded window count, is the new plan's one renewed job, and that plan is applied") { store { s =>
     val first=s.config; val next=EmbeddingSpaceCases.space(first,"space-2")
     val earlier=s.auth(first)
     val job=unmatchedJob(s,"a",Some(2))
@@ -946,7 +946,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(auth.mutate(a,apply),Result.MassRetried(MassRetryResult(apply.requestId,next.profile,current.counts)))
     assertEquals((changed.queueRow(carried).state,changed.queueRow(job).state,auth.reindexStatus(a,apply.requestId).total),(JobState.Queued,JobState.Failed,1L))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort)("MR.R16: an owner's rebuild after a mass retry ends the renewed jobs and makes every head a member of its own cohort: the mass retry's request counts its members superseded, and the rebuild's counts them pending; a mass retry under the request id of a cohort that stands is the store's failure, and nothing of it is kept") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.UnchangedEpochCohort,StorePart.OwnerRebuild)("MR.R16: an owner's rebuild after a mass retry ends the renewed jobs and makes every head a member of its own cohort: the mass retry's request counts its members superseded, and the rebuild's counts them pending; a mass retry under the request id of a cohort that stands is the store's failure, and nothing of it is kept") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val renewed=List(unmatchedJob(s,"a",Some(2)),unmatchedJob(s,"a",None))
