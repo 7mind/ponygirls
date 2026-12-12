@@ -106,12 +106,16 @@ private[clickhouse] object RetirementCleanup {
     if (!generation.retired || generation.retiredBy.isEmpty) {
       // publishedBy is deliberately preserved, even when this root is another ticket's last activation witness.
       put(view, GenRow.row(generation.copy(retired = true, retiredBy = Some(mark.witness.ticket), cut = None, pieces = 0, passages = 0)))
+    } else if (generation.flat) {
+      val page = bound.min(view.unitLimits.rows - 1)
+      Points.kinds.exists(lane => remove(view, Batch, keys(view, Batch, BatchRow.of(generation.id, lane, generation.id), page))) ||
+        remove(view, PinRetirement, PinRetirement.key(mark.source, mark.prior))
     } else {
       val lineage = generation.lineage
       val version = generation.version.getOrElse(Stored.broken(Gen))
       val versionKey = LVer.key(lineage, version)
       val page = bound.min(view.unitLimits.rows - 1)
-      def deadLineage: Boolean = !head.published.exists(_.lineage == lineage) && view.range(LVerRow.latest(lineage)).isEmpty
+      def deadLineage: Boolean = !head.published.exists { case p: PublishedGeneration.Lineage => p.lineage == lineage; case _: PublishedGeneration.Flat => false } && view.range(LVerRow.latest(lineage)).isEmpty
       val versionRow = view.get(LVer.name, versionKey).map(LVerRow.value)
       if (versionRow.exists(_.generation != generation.id)) Stored.broken(LVer)
       if (versionRow.nonEmpty) remove(view, LVer, versionKey)

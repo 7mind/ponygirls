@@ -279,6 +279,9 @@ private[clickhouse] object Publication {
     }).getOrElse(Preparation.Refused)
   }
 
+  def priorKeys(source: UUID, id: UUID): Vector[(String, String)] =
+    Vector(Gen.name -> GenRow.key(source, id), PinRetirement.name -> PinRetirement.key(source, id))
+
   /** The switch: what `PublicationRules.switch` says of the claim's authority, the source's published generation and
     * the publication's parent, all read at the unit's head. `staged`: the run's staged generation at the unit's
     * head; `call`: the row of it that the call holds; `described`: the row of its generation. The staged generation
@@ -289,12 +292,26 @@ private[clickhouse] object Publication {
     * its parent's, the source's published generation, the job Complete, and deletes the staged generation; a root
     * that replaces a published generation of another lineage leaves that lineage's retirement. */
   def switch(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], call: StoredStaging, parent: Option[PublicationParent],
-    run: Option[Row], hasTarget: Boolean, preparation: Preparation, segments: Int, counts: => Vector[(String, String, Long)]): Boolean = {
+    run: Option[Row], hasTarget: Boolean, preparation: Preparation, segments: Int, counts: => Vector[(String, String, Long)],
+    parentRows: Vector[Option[Row]]): Boolean = {
     val claim = standing.claim
     val current = standing.current
     val published = standing.source.flatMap(_.published)
     val generation = call.generation
     val own = staged.filter(staging => !staging.abandoned && SGenRow.same(staging, call))
+    // A prior pointer confers authority over its batch namespace, so bind it at THIS head.
+    // Retirement ends pin/parent authority, not the source's ability to replace that exact pin
+    // with a root. Only a proposed parent needs its conditional retirement marker checked.
+    if (current.nonEmpty) published.foreach { p =>
+      val source = claim.sessionId
+      val continuing = parent.filter(_.generation == p.generation)
+      val previous = if (continuing.nonEmpty) parentRows(0) else view.get(Gen.name, GenRow.key(source, p.generation))
+      val gen = previous.map(GenRow.value).filter(g => g.published && g.source == source && g.pointer == p).getOrElse(Stored.broken(Gen))
+      continuing.foreach { expected =>
+        if (!gen.current || gen.retired || !gen.version.contains(expected.version) || gen.lineage != expected.lineage) Stored.broken(Gen)
+        if (parentRows(1).map(PinRetirementRow.value).exists(mark => CohortRetirement.active(view, source, mark.witness))) Stored.broken(Gen)
+      }
+    }
     PublicationRules.switch(current.nonEmpty, current.nonEmpty && published.exists(_.revision > claim.revision), published.map(_.generation), parent) match {
       case PublicationRules.Switch.Refused => false
       case PublicationRules.Switch.Superseded =>
@@ -321,6 +338,12 @@ private[clickhouse] object Publication {
           parent match {
             case None =>
               Points.kinds.foreach(kind => view.put(LSegRow.row(Segment(generation, kind, 0, (0, 0L), Points.Open, generation, Segment.Open))))
+              // The existing vector-name retirement works on a private flat namespace too. Content
+              // batches stay named and the replaced flat therefore remains pinnable.
+              source.published.collect { case f: PublishedGeneration.Flat => f }.foreach { flat =>
+                view.put(RetireRow.row(Retirement(source.id, RetireRow.Lineage, flat.generation, flat.generation)))
+              }
+              val published = source.published.collect { case p: PublishedGeneration.Lineage => p }
               published.filter(_.lineage != generation).foreach(previous => view.put(RetireRow.row(Retirement(source.id, RetireRow.Lineage, previous.lineage, previous.lineage))))
             case Some(value) => incremental(view, staging, value, version, segments)
           }
@@ -379,9 +402,10 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
           Publication.prepare(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, read.lift(2).flatten, ranges.exists(_.nonEmpty))
         })
         leased(false)(unit(Units.PublishSwitch) { view =>
-          val (found, read, ranges) = standing(view, claim, selected, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
-          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.lift(2).flatten,
-            ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)))
+          val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
+          val (found, read, ranges) = standing(view, claim, selected ++ prior, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
+          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
+            ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size))
         })
     }
   } catch { case _: Publication.Stale => false }
@@ -537,8 +561,10 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
       published <- source.published
       if !CohortRetirement.requiresRoot(view, claim, read.rows.lift(1).flatten, read.ranges.exists(_.nonEmpty))
       generation <- view.get(Gen.name, GenRow.key(source.id, published.generation)).map(GenRow.value)
+      if generation.published && generation.pointer == published
       cut <- generation.cut
       version <- generation.version
+      if !CohortRetirement.retired(view, generation)
       if generation.published && generation.profile == claim.profile && !generation.retired && generation.current && generation.revision <= claim.revision
       extents = Reads.extents(view, source.id, List(generation.revision, claim.revision).distinct)
       of <- extents.get(generation.revision)

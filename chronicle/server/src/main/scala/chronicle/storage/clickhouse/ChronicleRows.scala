@@ -236,6 +236,7 @@ private[clickhouse] object SrcRow extends RowCodec[StoredSource] {
   private def published(value: PublishedGeneration): Json = value match {
     case PublishedGeneration.Lineage(id, revision, lineage, version) => Json.obj("generation" -> Json.fromString(id.toString), "revision" -> Json.fromInt(revision),
       "lineage" -> Json.fromString(lineage.toString), "version" -> Json.fromInt(version))
+    case PublishedGeneration.Flat(id, revision) if id != null && revision > 0 => Json.obj("generation" -> Json.fromString(id.toString), "revision" -> Json.fromInt(revision), "flat" -> Json.True)
     case _ => broken(kind)
   }
   def row(source: StoredSource): Row = Row(kind.name, kind.key(source.id), Json.obj("owner" -> Json.fromString(source.owner), "key" -> Json.fromString(source.key),
@@ -244,6 +245,9 @@ private[clickhouse] object SrcRow extends RowCodec[StoredSource] {
   def value(row: Row): StoredSource = {
     val body = fields(kind, row.body)
     val published = body("published").filterNot(_.isNull).map(_.asObject.getOrElse(broken(kind))).map {
+      case of if of.contains("flat") =>
+        if (!of.flag(kind, "flat") || of.contains("lineage") || of.contains("version") || of.number(kind, "revision") <= 0) broken(kind)
+        PublishedGeneration.Flat(of.id(kind, "generation"), of.number(kind, "revision"))
       case of => PublishedGeneration.Lineage(of.id(kind, "generation"), of.number(kind, "revision"), of.id(kind, "lineage"), of.number(kind, "version"))
     }
     StoredSource(id(kind, row.key), body.text(kind, "owner"), body.text(kind, "key"), body.number(kind, "head"), body.id(kind, "epoch"), published, body.flag(kind, "tombstone"))

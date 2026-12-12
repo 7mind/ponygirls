@@ -32,12 +32,15 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
   private def gen(id: UUID): Option[StoredGeneration] = view.get(Gen.name, GenRow.key(claim.sessionId, id)).map(GenRow.value)
   private def published(generation: StoredGeneration): Boolean = generation.published && !generation.retired
 
-  private final case class Governing(version: Int, start: Int, generation: StoredGeneration, binding: (UUID, String))
+  private final case class Governing(version: Int, start: Int, generation: StoredGeneration, job: UUID, run: UUID, binding: (UUID, String))
 
   private final class Current(pointer: PublishedGeneration, val end: StoredGeneration) {
     // The pointer and compatible profile identify an expected window even when the generation cannot supply work.
-    private val validEnd = published(end) && end.revision == pointer.revision && end.lineage == pointer.lineage &&
-      end.version.fold(pointer.version == 0 && end.parent.isEmpty)(_ == pointer.version)
+    private def work(g: StoredGeneration): Option[(UUID,UUID)] = GenRow.publishingWork(view,claim.owner,g)
+    private val validEnd = published(end) && !CohortRetirement.retired(view,end) && end.revision == pointer.revision && (pointer match {
+      case p: PublishedGeneration.Lineage => end.lineage == p.lineage && end.version.contains(p.version)
+      case _: PublishedGeneration.Flat => end.flat
+    })
     private def versionRows = OwnerOperationRows.rows(view, LVer, LVer.prefix(pointer.lineage)).map(LVerRow.value).takeWhile(_.version <= pointer.version)
     private lazy val versions = if (!validEnd || end.version.isEmpty) Vector.empty else versionRows.toVector
     private def generation(id: UUID): Option[StoredGeneration] = if (id == end.id) Some(end) else gen(id)
@@ -48,24 +51,23 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
     // LVer locates generations, not job/run priority. Above zero its rows go only after retirement or during
     // lineage purge; a missing row for a live published generation above the root is corruption.
     private lazy val runs: Set[(UUID, UUID)] = if (!validEnd) Set.empty else
-      versions.iterator.flatMap(versionOf).map(generation => generation.job -> generation.run).toSet + (end.job -> end.run)
+      (versions.iterator.flatMap(versionOf) ++ Iterator(end)).flatMap(work).toSet
     private lazy val root = if (!validEnd) None else if (end.version.isEmpty) Some(end)
       else generation(pointer.lineage).filter(generation => versioned(generation, 0) && generation.parent.isEmpty)
+    private lazy val rootCoordinates = root.flatMap(work)
     private lazy val referred: Set[String] = root.iterator.flatMap { generation =>
-      val (job, run) = (generation.job, generation.run)
-      OwnerOperationRows.rows(view, CkRef, CkRef.prefix(job, run, annotation.toString)).map(CkRefRow.value)
-        .filter(row => row.sourceStage == annotation && row.sourcePart == 0).map(_.named)
+      work(generation).iterator.flatMap { (job, run) => OwnerOperationRows.rows(view, CkRef, CkRef.prefix(job, run, annotation.toString)).map(CkRefRow.value)
+        .filter(row => row.sourceStage == annotation && row.sourcePart == 0).map(_.named) }
     }.toSet
 
     // Use the root already read for reference priority even if its own LVer entry is missing.
     def preferred(row: StoredContent): Boolean = runs(row.job -> row.run) ||
-      referred(CkptRow.key(row.job, row.run, annotation, row.window, 0)) || root.exists(generation => generation.job == row.job && generation.run == row.run)
+      referred(CkptRow.key(row.job, row.run, annotation, row.window, 0)) || rootCoordinates.contains(row.job -> row.run)
 
-    private def bound(generation: StoredGeneration): Option[(UUID, String)] = for {
-      of <- job(generation.job) if of.profile == generation.profile && of.revision == generation.revision
-      key <- view.get(JobKey.name, JobKey.key(claim.sessionId, of.revision, of.profile)) if key.body == Job.key(of.id)
-      binding <- revision(of.revision)
-    } yield binding
+    private def bound(generation: StoredGeneration, version: Int, start: Int): Option[Governing] = for {
+      (id,run) <- work(generation)
+      binding <- revision(generation.revision)
+    } yield Governing(version,start,generation,id,run,binding)
 
     private def cut(prior: Governing): Option[Int] = prior.generation.cut.flatMap { json =>
       try Some(ProblemRows.Cut.decode(json, claim.sessionId, prior.generation.run).window).filter(_ >= prior.start)
@@ -75,10 +77,10 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
     def governs(window: Int): Option[Governing] = {
       if (!validEnd) return None
       def at(generation: StoredGeneration, version: Int, start: Int): Option[Governing] =
-        bound(generation).map(Governing(version, start, generation, _))
+        bound(generation,version,start)
       end.version match {
         case None =>
-          if (view.range(LVer.page(pointer.lineage)(None, 1)).nonEmpty) None else at(end, 0, 0)
+          if (view.range(LVer.page(end.id)(None, 1)).nonEmpty) None else at(end, 0, 0)
         case Some(last) =>
           if (versions.lastOption.forall(_.generation != end.id) || versions.size.toLong != last.toLong + 1L) None
           else {
@@ -88,7 +90,7 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
             while (steps.hasNext) {
               val (row, index) = steps.next()
               val step = for {
-                generation <- versionOf(row) if row.version == index && generation.run == row.run && generation.job == row.job &&
+                generation <- versionOf(row) if row.version == index && generation.publishingRun == row.publishingRun && generation.publishingJob == row.publishingJob &&
                   generation.parent == parent.map(_.generation.id)
                 start <- parent match {
                   case None => Some(0)
@@ -113,12 +115,11 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
     governing match {
       case None => miss(Held.Nothing, Matched.Nothing, false)
       case Some(of) =>
-        val generation = of.generation
-        def input(stored: String): Boolean = matches(of.binding, generation.profile, generation.run, key.window, stored, key.input)
-        own(generation.job, generation.run, key.window) match {
+        def input(stored: String): Boolean = matches(of.binding, of.generation.profile, of.run, key.window, stored, key.input)
+        own(of.job, of.run, key.window) match {
           case Some(checkpoint) if input(checkpoint.input) => Right(checkpoint)
           case Some(checkpoint) => miss(Held.Own, Matched.Nothing, checkpoint.content.nonEmpty)
-          case None => view.get(CkRef.name, CkRefRow.key(generation.job, generation.run, annotation, key.window, 0)).map(CkRefRow.value) match {
+          case None => view.get(CkRef.name, CkRefRow.key(of.job, of.run, annotation, key.window, 0)).map(CkRefRow.value) match {
             case None => miss(Held.Nothing, Matched.Nothing, false)
             case Some(reference) =>
               val named = view.get(Ckpt.name, reference.named).map(CkptRow.value)

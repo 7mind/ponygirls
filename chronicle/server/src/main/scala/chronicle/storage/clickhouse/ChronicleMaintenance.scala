@@ -75,7 +75,10 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, byte
           ranges.map(_.size).sum > rows.size || ranges.exists(_.size == bound)
         case _ =>
           // The vector names disappear only while the live pointer is off their lineage, in the same snapshot.
-          val published = found.rows(1).map(SrcRow.value).flatMap(_.published).exists(_.lineage == entry.id)
+          val published = found.rows(1).map(SrcRow.value).flatMap(_.published).exists {
+            case p: PublishedGeneration.Lineage => p.lineage == entry.id
+            case p: PublishedGeneration.Flat => p.generation == entry.id
+          }
           val named = if (published) Vector.empty else vectors(view, entry.id)
           named.foreach(batch => view.put(BatchRow.row(batch.copy(second = ""))))
           val counted = if (published) Vector.empty else found.ranges(0)
