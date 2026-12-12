@@ -293,14 +293,22 @@ must not proceed with that archive as-is. The exporter neither truncates nor con
 On an owned PostgreSQL 18.7 fixture, a file at the boundary, with 38,403 generated messages (92,000,000 text
 bytes), occupied a 104,754,363-byte LZ4 snapshot that expanded to 241,642,566 bytes. This models, but is not a
 read of, the reported production shape (102,400,538 stored bytes with the same file length). At one-minute
-loads of 77–86, complete first/last FileBlock pages took 2.85/2.10 s and independent first/last windows took
-2.25/2.14 s under the unchanged 10 s transaction bound. The metadata payload probe took 0.83 s; even it detoasts
-and extracts the file to compute the scalar, but does not convert it to a byte window. The checked page/window
-peak backend RSS was 1.01 GB (decimal), with no temporary spill in those reads.
+loads of 77–86, the diagnostic timed `PostgresFrozenTransferArchive.parents` for the first/last `FileBlock`
+pages at 2.85/2.10 s and `PostgresFrozenTransferArchive.storeFileWindow` for the first/last windows at
+2.25/2.14 s. Each ran inside `PostgresTransferFence.readFrozen` with the unchanged 10 s transaction bound.
+The timings exclude `PostgresTransferPreparation`'s publication and physical-order checks: those run in the
+same transaction as the assembled page and in separate checked reads before and after the assembled window.
+Neither the full assembled page transaction nor end-to-end window latency was measured.
 
-Each grid pass takes `ceil(file bytes / 1 MiB)` windows (140 for that file). An ordinary window still performs
-two revision counts, two metadata-size expressions, three metadata payload expressions and one raw extraction.
-That is 1,120 logical snapshot accesses for this pass, not 1,120 physical disk reads. The short tail still incurs
+The metadata payload probe took 0.83 s; it detoasts and extracts the file to compute the scalar, but does not
+convert it to a byte window. The timed page/window backend RSS peaked at 1.01 GB (decimal), with no temporary
+spill in those reads. The JVM high-water mark was 1.91 GB for the entire diagnostic, including setup and
+planting; peak JVM RSS specific to the reads was not isolated.
+
+Each grid pass takes `ceil(file bytes / 1 MiB)` data windows (140 for that file). An ordinary window still
+performs two revision counts, two metadata-size expressions, three metadata payload expressions and one raw
+extraction. The 140 data windows account for 1,120 logical snapshot accesses, not 1,120 physical disk reads.
+A `FileBlock` page walk also rechecks the cut at EOF without reading raw bytes. The short tail still incurs
 whole selected-file extraction. These fixture times do not guarantee that slower storage, differently shaped
 snapshots or an entire transfer meet a wall-time target.
 
