@@ -6,7 +6,7 @@ import chronicle.api.{Message, RawFile}
 import chronicle.storage.transfer.Manifest.*
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.nio.file.{Files, Path}
-import java.sql.{Connection, DriverManager}
+import java.sql.{Connection, DriverManager, PreparedStatement}
 import java.util.{Properties, UUID}
 import java.util.concurrent.atomic.AtomicLong
 import ponygirls.runtime.JdbcConnectionFactory
@@ -53,12 +53,28 @@ private[transfer] object PostgresFrozenTransferArchiveBatchFixture {
     Cut(revision, origin, rows, keys)
   }
 
-  /** Counts the statements prepared and the commits made on every pooled connection of its Database. */
+  /** Counts the statements prepared and the commits made on every pooled connection of its Database, and the
+    * time spent inside the statements by the family their text belongs to. */
   final class Counting extends JdbcConnectionFactory {
     val statements = new AtomicLong; val commits = new AtomicLong
+    @volatile var profiling = false
+    private val spent = new java.util.concurrent.ConcurrentHashMap[String, AtomicLong]
+    private def family(sql: String): String =
+      if (sql.contains("jsonb_path_exists")) "decimal-walk"
+      else if (sql.contains("value::text")) "payload"
+      else if (sql.contains("OPERATOR(pg_catalog.#>)")) "expansion"
+      else if (sql.contains("pg_column_size")) "stored-size"
+      else "order-fence-lookups"
     private def invoke(target: AnyRef, m: Method, args: Array[AnyRef]): AnyRef =
       try m.invoke(target, Option(args).getOrElse(Array.empty[AnyRef])*)
       catch { case e: InvocationTargetException => throw e.getCause }
+    private def timed(sql: String, statement: PreparedStatement): PreparedStatement =
+      classOf[PreparedStatement].cast(Proxy.newProxyInstance(classOf[PreparedStatement].getClassLoader, Array(classOf[PreparedStatement]), (_, m, a) => {
+        val start = System.nanoTime()
+        try invoke(statement, m, a)
+        finally if (m.getName.startsWith("execute"))
+          spent.computeIfAbsent(family(sql), _ => new AtomicLong).addAndGet(System.nanoTime() - start)
+      }))
     def open(url: String, properties: Properties): Connection = {
       val c = DriverManager.getConnection(url, properties)
       classOf[Connection].cast(Proxy.newProxyInstance(classOf[Connection].getClassLoader, Array(classOf[Connection]), (_, m, a) => {
@@ -67,9 +83,11 @@ private[transfer] object PostgresFrozenTransferArchiveBatchFixture {
           case "commit" => commits.incrementAndGet()
           case _ => ()
         }
-        invoke(c, m, a)
+        val result = invoke(c, m, a)
+        if (profiling && m.getName == "prepareStatement") timed(a(0).asInstanceOf[String], result.asInstanceOf[PreparedStatement]) else result
       }))
     }
+    def nanos: Map[String, Long] = spent.asScala.view.mapValues(_.get).toMap
     def around[A](run: => A): (A, Long, Long) = {
       val s = statements.get; val c = commits.get
       val result = run
