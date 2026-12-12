@@ -42,15 +42,35 @@ private[chronicle] object PostgresFilePlacement {
     }
     private def held[A](c: Connection,shard: Shard,unlock: String)(work: => A): A =
       Using.resource(new AutoCloseable {
-        def close(): Unit = lockStatement(c) {
+        def close(): Unit = if(!c.isClosed) lockStatement(c) {
           PostgresFileRows.requireMeta(Sql.one(c,unlock,lockClass,shard.value)(_.getBoolean(1)).contains(true),
             "raw shard gate was not held")
         }
       })(_ => work)
 
-    def staging[A](shard: Shard)(work: => A): A = sessions.transaction { c => session(c) {
-      lockStatement(c)(Sql.exec(c,"SELECT pg_advisory_lock_shared(?,?)",lockClass,shard.value))
-      held(c,shard,"SELECT pg_advisory_unlock_shared(?,?)")(work)
+    private[PostgresFilePlacement] def staging[A](root: RootBinding,token: WriterToken)
+        (work: ((ExtentOwner,ObjectId) => Unit) => A): A = sessions.transaction { c => session(c) {
+      val shard=token.shard
+      // Advisory acquisition and reservations are separate autocommit statements. A session setting covers
+      // each reservation; the next pool borrow DISCARDs ALL before handing the session back out.
+      lockStatement(c)(Sql.exec(c,"SELECT pg_advisory_lock_shared(?,?),pg_catalog.set_config('synchronous_commit','on',false)",
+        lockClass,shard.value))
+      held(c,shard,"SELECT pg_advisory_unlock_shared(?,?)") {
+        work { (owner,id) =>
+          PostgresFileRows.requireMeta(c.getAutoCommit && owner.identity==token.owner && id.shard==shard,
+            "raw reservation does not match the staging scope")
+          val inserted=try PostgresFileRows.reserveObject(c,root,owner,token,id) catch {
+            case error: Throwable =>
+              // A missing acknowledgement grants no right to create either name. Close the physical session
+              // before returning its pool handle; neither its GUC state nor its possibly held lock is reusable.
+              try c.abort(_.run()) catch { case NonFatal(abort) => error.addSuppressed(abort) }
+              try c.close() catch { case NonFatal(close) => error.addSuppressed(close) }
+              throw error
+          }
+          if(inserted==0) throw ByteFailure.Collision(id)
+          PostgresFileRows.requireMeta(inserted==1,"raw reservation insert was not confirmed")
+        }
+      }
     }}
     def tryReclaim[A](shard: Shard)(work: => A): Option[A] = sessions.tryPlacementGateSession { c => session(c) {
       val locked=lockStatement(c)(Sql.one(c,"SELECT pg_try_advisory_lock(?,?)",lockClass,shard.value)(_.getBoolean(1)).get)
@@ -77,22 +97,24 @@ private[chronicle] object PostgresFilePlacement {
   * Guard order: acquire the PostgreSQL shard gate (shared wait for a staging writer, exclusive try for a reclaimer),
   * then take the physical shard scope and keep it through the naming outcome or through erase and acknowledgement.
   * Release the physical scope first. Take archive locks before the placement source row; all placement mutations for a source serialize
-  * on that row. A claim takes no archive lock; it rereads the inventory after taking the placement lock in READ
-  * COMMITTED. No SQL unit waits for a physical guard. Takeover changes a generation, not already accepted bytes.
+  * on that row except the source-independent object reservation. A named claim takes no archive lock; it rereads
+  * the inventory after taking the placement lock in READ COMMITTED. No SQL unit waits for a physical guard. Takeover changes a generation, not already accepted bytes.
   *
   * Readers take neither lock. Each authorized snapshot yields exact verified bytes or failure. A repeatable-read
   * reader predating purge can resolve the old manifest and still get Missing/Short from the byte store. No bytes
   * escape a failed window, and erasure does not wait for readers. Retirement is monotone and is not an unlink. */
-private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes: ImmutableBytes)
+private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes: ReservedObjectBytes)
     extends ExtentPlacement[Connection,Connection] with EraseClaims[Connection] {
   import PostgresFilePlacement.*
   import PostgresFileRows.*
 
   type Extent = View
+  /** The frozen placement seam can defer consumption. This is a one-shot input, never a prepared ID:
+    * the only installed ID exists inside name's transaction and cannot escape it. */
   final class Prepared private[PostgresFilePlacement] (private[PostgresFilePlacement] val staging: Staging,
-      private[PostgresFilePlacement] val result: FilePreparation,private[PostgresFilePlacement] val proof: Array[Byte])
+      private[PostgresFilePlacement] var input: Option[BoundedBlocks])
   private sealed trait Scope
-  private final class Staging(val token: WriterToken) extends Scope
+  private final class Staging(val token: WriterToken,val reserve: (ExtentOwner,ObjectId) => Unit) extends Scope
   private final class Reclaim(val id: ObjectId) extends Scope { var erased=Option.empty[EraseClaim.Ticket] }
   private val scope=new ThreadLocal[Scope]()
   private def inScope[A](held: Scope)(work: => A): A = {
@@ -100,15 +122,11 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
     scope.set(held)
     try work finally scope.remove()
   }
-  def staging[A](token: WriterToken)(work: => A): A = inScope(new Staging(token)) { bytes.withStaging(token)(work) }
+  def staging[A](token: WriterToken,gate: Gate)(work: => A): A = gate.staging(binding,token) { reserve =>
+    inScope(new Staging(token,reserve)) { bytes.withStaging(token)(work) }
+  }
   def prepare(token: WriterToken,blocks: BoundedBlocks): Prepared = scope.get() match {
-    case held: Staging if held.token==token =>
-      val proof=new ObjectProof(blocks.length)
-      val result=bytes.put(token,blocks.copy(blocks=blocks.blocks.map(proof.accept)))
-      val (digest,hashes)=proof.finish()
-      requireMeta(result.id.shard==token.shard && result.length==blocks.length && result.sha256==digest &&
-        blocks.expectedSha256.forall(_==digest),"raw preparation does not match the admitted object")
-      new Prepared(held,FilePreparation(token,result),hashes)
+    case held: Staging if held.token==token => new Prepared(held,Some(blocks))
     case _ => throw ByteFailure.Busy("no matching PostgreSQL staging scope")
   }
 
@@ -122,8 +140,10 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
   }
   private def live(c: Connection,id: UUID,lock: Boolean=false): Unit = {
     if(lock) writer(c)
-    if(sourceState(c,id,lock)) throw DomainError("not-found","raw content has been purged")
+    liveSource(c,id,lock)
   }
+  private def liveSource(c: Connection,id: UUID,lock: Boolean): Unit =
+    if(sourceState(c,id,lock)) throw DomainError("not-found","raw content has been purged")
   private def changed(n: Int): Unit = requireMeta(n==1,"raw placement write did not affect one row")
   private def knownEpoch(c: Connection,k: Key): Epoch = epoch(c,k).getOrElse(invalid("raw extent epoch is absent"))
   private def knownTail(c: Connection,id: UUID): Tail = tail(c,id).getOrElse(invalid("raw extent tail is absent"))
@@ -169,18 +189,30 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
   }
   def name(w: Connection,owner: ExtentOwner,logicalOffset: Long,prepared: Prepared): Unit = {
     if(scope.get() ne prepared.staging) throw ByteFailure.Busy("raw preparation escaped its staging scope")
-    val FilePreparation(token,made)=prepared.result
-    live(w,owner.identity.source,lock=true)
+    writer(w)
+    val token=prepared.staging.token
+    requireMeta(owner.identity==token.owner && owner.fileIndex>=0,"wrong raw writer identity")
+    val blocks=prepared.input.getOrElse(throw ByteFailure.Busy("raw preparation was already consumed"))
+    prepared.input=None
+    val proof=new ObjectProof(blocks.length)
+    var locked=Option.empty[ObjectId]
+    val made=bytes.putReserved(binding,token,blocks.copy(blocks=blocks.blocks.map(proof.accept))) { id =>
+      requireMeta(locked.isEmpty,"raw preparation requested more than one object")
+      prepared.staging.reserve(owner,id)
+      if(!lockReservation(w,binding,owner,token,id)) throw ByteFailure.Busy("raw reservation cannot be named")
+      locked=Some(id)
+    }
+    val (digest,hashes)=proof.finish()
+    requireMeta(locked.contains(made.id) && made.length==blocks.length && made.sha256==digest &&
+      blocks.expectedSha256.forall(_==digest),"raw preparation does not match the admitted object")
+    liveSource(w,owner.identity.source,lock=true)
     val held=active(w,owner,token)
     atBase(w,held)
     requireMeta(logicalOffset==held.end,"raw extent does not join the private tail")
     val next=end(logicalOffset,made.length)
-    val proof=prepared.proof
-    val stamped=seal(binding,held,made.id,token.generation,logicalOffset,made.length,made.sha256,proof)
-    val inserted=Sql.exec(w,"""INSERT INTO ch_file_objects(object_id,tail,generation,start_offset,length,sha256,proof,seal)
-      VALUES(decode(?,'hex'),?,?,?,?,decode(?,'hex'),decode(?,'hex'),decode(?,'hex')) ON CONFLICT(object_id) DO NOTHING""",
-      made.id.hex,held.id,token.generation.value,logicalOffset,made.length,made.sha256.hex,hex(proof),hex(stamped))
-    if(inserted!=1) throw ByteFailure.Collision(made.id)
+    val stamped=seal(binding,held,made.id,token.generation,logicalOffset,made.length,made.sha256,hashes)
+    if(nameReservation(w,binding,owner,held,made,logicalOffset,hashes,stamped)!=1)
+      throw ByteFailure.Busy("raw reservation changed before naming")
     changed(Sql.exec(w,"UPDATE ch_file_tails SET frontier=? WHERE tail=?",next,held.id))
   }
   def publish(w: Connection,owner: ExtentOwner,token: WriterToken,expectedEnd: Long): LogicalView = {

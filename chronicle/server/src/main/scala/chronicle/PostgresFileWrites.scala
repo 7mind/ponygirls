@@ -21,10 +21,10 @@ private[chronicle] object PostgresFileWrites {
 
   final class Staging(val selected: External,val gate: Gate) {
     def apply[A](token: WriterToken)(work: => A): A =
-      writerBoundary(gate.staging(token.shard)(selected.placement.staging(token)(work)))
+      writerBoundary(selected.placement.staging(token,gate)(work))
   }
 
-  final class External(val binding: RootBinding,bytes: ImmutableBytes) {
+  final class External(val binding: RootBinding,bytes: ReservedObjectBytes) {
     val placement=new PostgresFilePlacement(binding,bytes)
     val tag=hex(binding.encode)
 

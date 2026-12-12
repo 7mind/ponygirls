@@ -410,6 +410,28 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
     })
     request(source(),0,Content(Nil,Nil)).copy(files=files,digest=Wire.hash(files.map(_.content).mkString))
   }
+  test("a duplicate generated ID in a real multifile ingest cannot publish the revision") { fileIntegration { f =>
+    val input=legacy(2)
+    var used=Option.empty[ObjectId]
+    f.bytes.chooseId=shard => {
+      val fixed=ObjectId(shard.value.toLong << 56,19L)
+      used=Some(fixed)
+      Some(fixed)
+    }
+    val selecting=f.selection.archive(f.db,f.config,RevisionLayoutPolicy.Legacy,RawStream.Policy.production,logstage.IzLogger(),f.gate)
+    val failed=intercept[StorageFailure](selecting.ingest("a",input))
+    assertEquals(failed.failureClass,StorageFailureClass.Fault)
+    assertEquals(failed.getCause.asInstanceOf[ByteFailure.Collision].id,used.get)
+    assertEquals(f.reserved,Set(used.get))
+    assertEquals(f.names(used.get),(true,false))
+    f.bytes.chooseId=_ => None
+    val receipt=selecting.ingest("a",input)
+    assertJoined(f,receipt)
+    assertEquals(selecting.raw("a",receipt.sessionId,Some(receipt.revision)).files,input.files)
+    assertEquals(f.reserved,Set(used.get))
+    assert(!f.named(used.get))
+  }}
+
   test("a legacy window's metadata work does not grow with siblings; only its own frontier must still match") { fileIntegration { f =>
     f.controlled { (at,stop) =>
       val archive=f.archive(at)
@@ -581,19 +603,29 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
     f.controlled { (at,stop) =>
       val archive=f.archive(at); val uploads=f.uploads(at)
       val identity=source(); val snapshot=request(identity,0,first)
-      f.bytes.afterPrepare=_ => stop.rollback()
+      var prepared = Option.empty[storage.files.Prepared]
+      f.bytes.afterPrepare=p => { prepared=Some(p); stop.rollback() }
       val failure=intercept[StorageFailure](archive.ingest("a",snapshot))
       assertEquals(failure.state,Some("23514"))
+      val orphan=prepared.get
+      assertEquals(f.bytes.read(orphan.id,0L,orphan.length.toInt).toVector,utf8(first.raw))
+      assertEquals(f.names(orphan.id),(true,false))
+      assertEquals(f.reserved,Set(orphan.id))
       assertEquals(f.named,Set.empty[ObjectId]); assert(f.hidden(identity))
       assert(f.notPublished(puts(f).last.token.owner.source))
       val upload=uploads.open("a",declaration(identity,0,first,None)).uploadId
       val rejected=intercept[StorageFailure](send(uploads,"a",upload,part(0,first)))
       assertEquals(rejected.state,Some("23514"))
       assertEquals(uploads.status("a",upload).receivedParts,0)
+      val partOrphan=prepared.get.id
+      assertNotEquals(partOrphan,orphan.id)
+      assertEquals(f.names(partOrphan),(true,false))
+      assertEquals(f.reserved,Set(orphan.id,partOrphan))
       assertEquals(f.draft(upload),None); assertEquals(f.named,Set.empty[ObjectId]); assert(f.hidden(identity))
       assertEquals(puts(f).size,2)
       f.bytes.afterPrepare=_ => ()
       send(uploads,"a",upload,part(0,first))
+      assertEquals(f.reserved,Set(orphan.id,partOrphan))
       val named=f.named
       stop.loseReply(commits=false)
       intercept[StorageFailure](uploads.commit("a",upload))
@@ -644,8 +676,12 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
       val uploads=f.uploads(at)
       val id=uploads.open("a",declaration(source(),0,first++second,None)).uploadId
       send(uploads,"a",id,part(0,first)); val before=f.named; val tail=f.draft(id)
+      var installed=Option.empty[ObjectId]
+      f.bytes.afterPrepare=p => installed=Some(p.id)
       stop.expireAtRenewal(id)
       assertEquals(code(send(uploads,"a",id,part(1,second))),"upload-expired")
+      assertEquals(f.reserved,Set(installed.get))
+      assertEquals(f.names(installed.get),(true,false))
       assertEquals(puts(f).size,2); assertEquals(f.named,before); assertEquals(f.draft(id),tail)
       assertEquals(uploads.status("a",id).receivedParts,1)
     }

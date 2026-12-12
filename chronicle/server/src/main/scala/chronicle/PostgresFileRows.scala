@@ -86,7 +86,34 @@ private[chronicle] object PostgresFileRows {
       r.getBytes("seal"),Option(uuid(r,"ticket")),r.getBoolean("erased"))
   }
   def objectById(c: Connection,id: ObjectId): Option[(UUID,Obj)] =
-    Sql.one(c,"SELECT * FROM ch_file_objects WHERE object_id=decode(?,'hex')",id.hex)(r => (uuid(r,"tail"),readObject(r)))
+    Sql.one(c,"SELECT * FROM ch_file_objects WHERE object_id=decode(?,'hex') AND tail IS NOT NULL",id.hex)(r => (uuid(r,"tail"),readObject(r)))
+  // The WHERE snapshot excludes even an ID locked by this caller's *other* connection (e.g. two files
+  // in one ingest). A concurrently inserted ID is still fenced by the global PK. The gate session's
+  // existing JDBC/SQL bounds cover uncommitted-key waits, which are not a server-side deadlock cycle.
+  def reserveObject(c: Connection,root: RootBinding,owner: ExtentOwner,token: WriterToken,id: ObjectId): Int =
+    Sql.exec(c,"""INSERT INTO ch_file_objects(object_id,generation,reservation_binding,reservation_source,
+      reservation_scope,reservation_owner,reservation_file)
+      SELECT decode(?,'hex'),?::uuid,decode(?,'hex'),?::uuid,?::text,?::uuid,?::integer
+      WHERE NOT EXISTS(SELECT 1 FROM ch_file_objects WHERE object_id=decode(?,'hex'))
+      ON CONFLICT(object_id) DO NOTHING""",
+      (Seq(id.hex,token.generation.value,hex(root.encode)) ++ ownerParams(owner) :+ id.hex)*)
+
+  private val nameable="""object_id=decode(?,'hex') AND generation=? AND reservation_binding=decode(?,'hex') AND
+    reservation_source=? AND reservation_scope=? AND reservation_owner=? AND reservation_file=? AND
+    tail IS NULL AND first_observed_at IS NULL AND ticket IS NULL AND NOT erased"""
+  private def reservationParams(root: RootBinding,owner: ExtentOwner,token: WriterToken,id: ObjectId): Seq[Sql.Param] =
+    Seq(id.hex,token.generation.value,hex(root.encode)) ++ ownerParams(owner)
+
+  def lockReservation(c: Connection,root: RootBinding,owner: ExtentOwner,token: WriterToken,id: ObjectId): Boolean =
+    Sql.one(c,s"SELECT 1 FROM ch_file_objects WHERE $nameable FOR UPDATE",reservationParams(root,owner,token,id)*)(_ => true).nonEmpty
+
+  def nameReservation(c: Connection,root: RootBinding,owner: ExtentOwner,tail: Tail,made: Prepared,offset: Long,
+      proof: Array[Byte],stamp: Array[Byte]): Int =
+    Sql.exec(c,s"""UPDATE ch_file_objects SET tail=?,start_offset=?,length=?,sha256=decode(?,'hex'),proof=decode(?,'hex'),
+      seal=decode(?,'hex'),reservation_binding=NULL,reservation_source=NULL,reservation_scope=NULL,reservation_owner=NULL,
+      reservation_file=NULL WHERE $nameable""",
+      (Seq(tail.id,offset,made.length,made.sha256.hex,hex(proof),hex(stamp)) ++ reservationParams(root,owner,tail.token,made.id))*)
+
   val anchorQuery="""SELECT * FROM ch_file_objects WHERE tail=? AND start_offset<=?
     ORDER BY start_offset DESC LIMIT 2"""
   def anchors(c: Connection,tail: Tail,at: Long): List[Obj] = Sql.rows(c,anchorQuery,tail.id,at)(readObject)

@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
-import chronicle.PostgresTransferFence
+import chronicle.PostgresLifecycle
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -108,7 +108,9 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
 
   private def bindings(r: Reservation): Unit = {
     val h = r.frozen.header
-    check(h.sourceLayout == PostgresTransferFence.Marker, Refusal.SourceLayout)
+    // The layout a frozen source carries is the last migration a completed start leaves, which the fence reads
+    // from the same place; the fence's own marker was that migration only until a later one was added.
+    check(h.sourceLayout == PostgresLifecycle.searchFillSchema._2, Refusal.SourceLayout)
     check(r.placement == placement, Refusal.Placement)
     check(h.accountKeyIdentity == accountKey, Refusal.AccountKey)
     check(h.deployment == deployment.identity && h.adoption == adoption && h.policy == policy, Refusal.Deployment)

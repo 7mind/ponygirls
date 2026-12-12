@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import chronicle.{ArchiveDeclaration, ConfiguredToken, DeclaredUser, IndexProfileCatalog, PostgresTransferFence}
+import chronicle.{ArchiveDeclaration, ConfiguredToken, DeclaredUser, IndexProfileCatalog, PostgresLifecycle}
 import chronicle.api.{MutationReceipt, Result}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
@@ -59,7 +59,7 @@ final class ClickHouseTransferTest extends munit.FunSuite {
     * pages and changed target page boundaries are exercised independently of ClickHouse's cursor encoding. */
   private final class FrozenMemory(target: TargetId, records: Vector[Record]) extends ExportView {
     val freeze = FreezeId(UUID.randomUUID())
-    val frozen = Frozen(FreezeRequest(freeze, target, Placement.Store), Header(PostgresTransferFence.Marker,
+    val frozen = Frozen(FreezeRequest(freeze, target, Placement.Store), Header(PostgresLifecycle.searchFillSchema._2,
       archive, freeze.value, SourceFixture.now, Placement.Store, binding.identity, digest, digest, digest))
     val witness = ExportWitness.Source(frozen)
     val issuer = UUID.randomUUID()
