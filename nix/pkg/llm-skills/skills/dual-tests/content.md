@@ -128,9 +128,10 @@ implementation of the interface backed by plain in-memory data.
 - An `HttpClient` dummy → a routing table from `(method, path)` to a handler
   the test configures.
 
-Dummies are allowed (and expected) to be *strict*: panic on operations the
-real system would forbid (e.g., inserting a duplicate primary key). Strictness
-is what keeps them behaviorally close to production.
+Dummies are allowed (and expected) to be *strict*: refuse operations the
+real system would forbid (e.g., inserting a duplicate primary key), in the
+way the interface declares: the declared error where there is one, a failure
+otherwise. Strictness is what keeps them behaviorally close to production.
 
 A dummy is product code. It lives in the main sources beside the production
 adapter, not in the test tree: the application itself can then be started on

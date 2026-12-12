@@ -2,8 +2,11 @@
 
 A way to shape an application so that its logic is written and tested before
 any external system is touched, every integration stays replaceable, and the
-whole product can run in one process with nothing installed. Use it by
-default for applications and services in any language.
+application can run with nothing installed. Use it by default for
+applications and services in any language: programs that have logic of
+their own and integration points. A one-off script and a pure library need
+none of it; a small tool needs it only where an integration point would
+otherwise make its tests slow or impossible.
 
 The dual tests are the forcing function; the result is a design. The test
 pattern itself is in `dual-tests`, the grading of tests in
@@ -50,8 +53,8 @@ pattern itself is in `dual-tests`, the grading of tests in
    concern, shaped by what the logic needs and not by what the vendor
    offers. Its implementations translate, call and translate back; they
    decide nothing.
-4. **Every integration point has at least two implementations**: a dummy
-   and a real one. Business logic usually has one.
+4. **An integration point has, as a rule, at least two implementations**:
+   a dummy and a real one. Business logic usually has one.
 5. **Dummies are product code.** They live in the main sources beside the
    real implementations, not in the test tree: the application itself can
    be started on them, and other modules' tests reuse them.
@@ -63,12 +66,9 @@ pattern itself is in `dual-tests`, the grading of tests in
    domain errors, not the exceptions of one implementation. What only one
    implementation can suffer (a lost connection) is wrapped into a
    declared outcome when the logic reacts to it, and is a defect otherwise.
-8. **Tests go through interfaces**, are written once as abstract suites,
-   and run in two environments: all dummies, and all real implementations.
-9. **Entrypoints are roles of one launcher** wherever the stack makes that
-   cheap (distage, its ports, or the small launcher of the section *By
-   hand*), so that any subset of them, and all of them, can run in one
-   process.
+8. **Tests go through interfaces** wherever that is possible, are written
+   once as abstract suites, and run in two environments: all dummies, and
+   all real implementations.
 
 ## The order of work
 
@@ -88,11 +88,12 @@ pattern itself is in `dual-tests`, the grading of tests in
    team) can use it from this point.
 5. **Write the real implementations**, one integration point at a time.
    Run its contract suite on it, then the logic suites with everything
-   real. Corrections are expected here and are the purpose of the step:
-   the suite turns out to pin something only the dummy does, or to miss
-   something only the real system does; the dummy differs where it matters;
-   the interface leaks. Fix the suite, the dummy or the interface. Never
-   fork the suite by implementation and never delete the failing leg.
+   real. Failures are expected here and finding their cause is the purpose
+   of the step. The real implementation is wrong: fix it. The suite pins
+   something only the dummy does, or misses something only the real system
+   does: correct the suite. The dummy differs where it matters: fix the
+   dummy. The interface leaks: change the interface. Never fork the suite
+   by implementation and never delete the failing leg.
 6. **Make the real leg unattended**: an integration check for each external
    system, and a managed scene (containers started by the test run) where
    one is possible.
@@ -120,16 +121,20 @@ dummy written afterwards only imitates them.
   safe under concurrent use, because tests run in parallel and the
   simulation serves real requests.
 - **Self-contained.** Its state belongs to the instance and is created by
-  the wiring. No static state, no canned responses configured per test:
-  a test sets state through the interface.
+  the wiring; no static state. A test sets state through the interface.
 - **Possibly controllable.** A dummy may offer controls the real thing
-  cannot (advance the clock, drop the next message). A test that uses them
-  runs on the dummy only and says so.
+  cannot: advance the clock, drop the next message, say what the remote
+  side will answer, show what was sent. A test that uses them runs on the
+  dummy only and says so.
+- **A sink still has a contract.** For a write-only integration point (a
+  notifier, an audit log) the contract suite checks its declared outcomes;
+  what was sent is read through a control of the dummy.
 - **Never the real thing in disguise.** Do not bring a broker or a database
   engine into the process and call it a dummy; heavy dependencies run
   outside (containers) and belong to the real leg.
-- **Never an automatic mock.** Mock frameworks assert calls, break
-  encapsulation and do not survive refactoring; see `dual-tests`.
+- **Not an automatic mock.** Mock frameworks assert calls, break
+  encapsulation and do not survive refactoring; `dual-tests` names the one
+  narrow use that is left for them.
 
 For an evil integration point the dummy is the only leg that runs
 unattended. Keep the real leg in a quarantined suite that is run on demand.
@@ -156,9 +161,12 @@ What the design fixes:
 
 - **Two environments, not a product.** Every suite runs all-dummy and
   all-real. Mixed combinations are not tested unless one is deployed.
-- **The contract suite keeps the dummy honest.** When the dummy leg passes
-  and the real leg fails, the contract is incomplete: add the clause, then
-  fix whichever side breaks it.
+- **The contract suite keeps the dummy honest.** A contract test that
+  passes on the dummy and fails on the real implementation means that one
+  of the two breaks the contract: find which, and fix it. A logic suite
+  that passes on dummies and fails on real implementations, while both
+  pass their contract suites, means that the contract is incomplete: add
+  the clause, then fix whichever side breaks it.
 - **The real leg is skipped explicitly** when its integration check fails,
   and the run that must exercise it (CI) verifies that nothing was skipped.
   A skipped leg usually still exits with success.
@@ -168,7 +176,12 @@ What the design fixes:
 - **The dummy leg is the inner loop**; the real leg runs before a change is
   called done, and always in CI.
 
-## Roles, the micro-monolith and the product simulation
+## Bonus: roles, the micro-monolith and the product simulation
+
+This part needs a role launcher: distage, one of its ports (table below),
+or a launcher the project already has. Where there is one, use it. Where
+there is none, propose it; do not build a launcher framework unasked.
+Services written in different languages do not share a process.
 
 Give the application one launcher and make every entrypoint a role: each
 service that would otherwise be a separate program, and each maintenance
@@ -213,12 +226,18 @@ launcher from them; what the roles must share is the wiring framework.
 
 These are ports of distage: modules of bindings, axes and activations,
 verification that every activation gives a plan, lifecycles, and a role
-launcher with `-u axis:choice :role`. Read the README of the one in use
-before writing against it. Prefer what the project already has.
+launcher with `-u axis:choice :role`. The ports are young: each README
+gives its status and the language version it needs, and none has the
+integration checks, the configuration binding or the testkit of the Scala
+original, so those parts are done as in *By hand*. Read the README of the
+one in use before writing against it. Keep the wiring tool a project
+already has; adding a port to a project is a dependency decision to
+propose, not to take.
 
 ### By hand
 
-The design needs four things from the stack, and each is small:
+The design needs three things from the stack, and a fourth for the bonus;
+each is small:
 
 ```
 src/links/links.ts            interface Links { put(slug, url); get(slug) }
@@ -226,7 +245,7 @@ src/links/links.memory.ts     class MemoryLinks implements Links          // mai
 src/links/links.postgres.ts   class PostgresLinks implements Links
 src/shortener.ts              class ShortenerImpl implements Shortener { constructor(links: Links, clock: Clock) }
 src/wiring.ts                 function wire(choices, config): App        // the only place that says `new`
-src/main.ts                   roles named on the command line -> wire(...) -> start them
+src/main.ts                   choices from the command line -> wire(choices, config) -> start
 test/links.contract.ts        function linksContract(make: () => Promise<Links>)
 test/links.memory.test.ts     linksContract(async () => new MemoryLinks())
 test/links.postgres.test.ts   describe.skipIf(!postgresReachable)(...)  linksContract(...)
@@ -240,22 +259,31 @@ test/shortener.suite.ts       function shortenerSuite(env: () => Promise<App>)  
    takes a factory of the implementation or of the wired application.
 3. **A skip that is visible**: the test framework's own conditional skip,
    driven by the integration check.
-4. **A role launcher**: a map from role name to a function that takes the
-   wired graph and starts something; `:all-roles` starts every service.
+4. **A role launcher**, only when the application has several entrypoints
+   and its owner wants them in one program: a map from role name to a
+   function that takes the wired graph and starts something; `:all-roles`
+   starts every service.
 
 ## In an existing codebase
 
-- Follow the project's established architecture. This design applies in
-  full to new projects and new components; it is not a licence to
-  restructure what was not asked for.
+- A change inside existing components follows the project's established
+  architecture, stack and test conventions. This design applies in full to
+  what is new: a new application, a new service of the repository, a new
+  component. It is not a licence to restructure what was not asked for.
 - A new integration point gets an interface, a dummy in the main sources
   and a contract suite even when the surrounding code has none.
 - New logic depends on interfaces even when old logic does not.
+- A test of existing code follows that code's test conventions, its mocks
+  included. When such a test needs a seam that is not there, propose the
+  seam and write the test the project's way meanwhile.
 - Where the existing structure prevents this (logic fused with a client
   library, tests that need the network), say so and propose the smallest
   step that introduces the seam. Do not convert unasked.
 
 ## Done means
+
+For a new application or service; in existing code, for the components you
+added.
 
 - [ ] No component constructs or imports an implementation of another.
 - [ ] Every integration point has an interface, a dummy in the main
@@ -264,10 +292,11 @@ test/shortener.suite.ts       function shortenerSuite(env: () => Promise<App>)  
 - [ ] Logic suites run all-dummy and all-real from the same test bodies.
 - [ ] The dummy leg needs nothing external and was run; the real leg was
       run, or is reported as skipped with the reason.
-- [ ] The application starts on dummies with nothing external.
-- [ ] With more than one service: they are roles of one launcher, and all
-      of them start in one process on dummies.
-- [ ] No automatic mocks. No `if (test)` in a component. No static state.
+- [ ] A new application starts on dummies with nothing external.
+- [ ] Where there is a role launcher: every service is a role, and all of
+      them start in one process on dummies.
+- [ ] No automatic mock in place of a dummy. No `if (test)` in a component.
+      No static state.
 - [ ] The wiring is checked for every supported combination of choices.
 
 ## What goes wrong
@@ -289,5 +318,5 @@ test/shortener.suite.ts       function shortenerSuite(env: () => Promise<App>)  
 - **The cross product of configurations.** Test all-dummy and all-real.
 - **A green run that skipped the real leg.** Check the count of skipped
   tests where the leg is required.
-- **A role that talks to another role only through the network client.**
-  The product can no longer run in one process.
+- **With roles: a role that talks to another role only through the network
+  client.** The product can no longer run in one process.
