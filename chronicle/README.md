@@ -3992,3 +3992,48 @@ The identity of a transfer target is the native identity of the runtime's head c
 was dropped and created again is therefore another target: it is reported by what it holds (Occupied, and a journal
 read for the old reservation answers a wrong reservation), also when records of the old reservation survive in it. In
 both cases the transfer does not go on and the source stays frozen until an operator has looked.
+
+#### Family control (supersedes the authority slice's blocked-result restriction above)
+
+`MongoTransferKindSeam` is the plug-in surface. Only authority is installed by default; a nonempty
+kind without its family still refuses preflight. This is not a filesystem importer or a complete native
+contract leg. In particular no enabled account or membership bypasses the deferred admission projections.
+The family's `stage`/`restore` are reversible scratch codecs, not its product encoder. Preflight walks the
+frozen records, including the actual native account documents; a codec can read a field's first block using
+the previous real field's last grid key, not an invented cursor. It declares its worst indivisible product
+cost and any bounded primary-prefix group. The control charges the focus and its cleanup separately.
+
+Each reference has its own reservation-bound progress row; a full non-final grid window checkpoints SHA-256
+at a compression boundary in the same commit as the block. The final window compares the whole hash and
+persists no SHA tail. Validation checks the commitment of every stage row and its strong link targets, the
+completion of the obligations and the canonical encoding of semantic streams. Registered families then check
+reverse coverage, including empty families. Only a committed end of that sweep enables promotion. A partial
+promotion resumes at its committed focus and family position; ordinary start and writes remain fenced.
+Blocked mutation results go through the native receipt codec under a whole-datum charge (canonical length
+at most a third of the production page-byte budget). Opaque fields need no JSON conversion. Readback's
+sparse block directory contains bounded, charged parent/field locators from **products**, never copied bytes.
+
+Measurements on an owned replica, using the test family's product-written space and profiles (one blocked
+profile descriptor), in documents / index entries / BSON bytes:
+
+| Operation | Measured charge |
+|---|---:|
+| Profile stage row alone (largest in 256-profile fixture) | 1 / 3 / 1,297 |
+| Full grid piece alone | 1 / 2 / 1,049,780 |
+| Copy that piece, including SHA progress and receipt | 5 / 6 / 1,053,300 |
+| One copy page of 256 profiles (the row ceiling) | 260 / 772 / 334,884 |
+| One validation step / first authority promotion | 4 / 4 / 2,921 and 5 / 8 / 3,204 |
+
+At the last copy commit, the 2-profile and 256-profile runs had 19 and 273 stage rows respectively, plus
+one block progress document each: 1,062,946 and 1,392,278 BSON bytes; 57 and 819 index entries. This is
+logical scratch, not filesystem allocation, journal size or a prediction of the production disk high-water mark.
+A prepared copy page commits whole or not at all. Maintenance counts the resulting BSON, including deleted
+inputs, the fence and the receipt, before allowing the transaction to commit.
+
+When primary order does not suffice *within* a group, validation may sort that group, not a whole lineage.
+A bounded prefix selection measures native BSON and count before fetching. On the measured visible-interval
+shape, 844 bytes a row, **9,938** rows fit after reading the focus (8,387,672 group BSON bytes, **282 ms** for
+the measured validation unit); the next row did not fit. The limit is bytes remaining in the validation unit,
+not a promise of 9,938 for other shapes. Preflight counts both rows and bytes by primary prefix and refuses
+an oversized group with `Limit`, kind and range, before reservation. Production's largest measured
+(lineage, segment kind) group was 1,595 (99th percentile 25); its largest lineage had 5,554 across kinds.
