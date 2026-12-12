@@ -3074,6 +3074,18 @@ no fragments. Control prices the reservation, intents, receipt and other journal
 costs, not an outage estimate or end-to-end admission: the already measured kind-27 archive ceiling (319 receipts)
 is unchanged. No index, layout or protocol is added to raise any ceiling.
 
+### ClickHouse publication core readback (transfer kinds 41 and 42, unwired)
+
+The publication verification reader is offline and unregistered; published flat pins own their batches but have
+no wire lineage or parent rights. Replaced pins remain pinnable until explicit retirement. Verification admits
+complete groups only under its measured native row, byte and working-set limits; Files placement and flat
+stages or an open resume are refused before reservation. Production-shape comparison is not migration readiness.
+
+Measured once on an owned store: 10,000 intervals of one group fit at 7,147,807 native bytes and 10,001 refuse
+(production's largest measured group has 1,595); a canonical cut of 1,051,429 bytes needs 1,053,597 combined
+bytes. A pointed retired pin refuses the frozen preflight as `ManifestMismatch` at kind 41: finish the
+replacement before freezing. A hardening review of the importers is required before any production transfer.
+
 ## Storage on MongoDB
 
 `chronicle.storage.mongodb` (main sources of the server) is Chronicle's storage in one database of a MongoDB replica
@@ -5434,3 +5446,38 @@ In the owned-store import, a 1,048,707-byte opaque original summary returned in 
 its passage occupied 1,049,114 BSON bytes. A 1,145,220-byte numeric cut exceeded the shared lexical
 parse budget and refused before reservation. The native tag group measurement was 12,000 rows /
 1,800,862 BSON bytes; a group of 12,001 refused whole.
+
+#### MongoDB import of receipts, uploads and part markers (kinds 27 to 29; offline)
+
+MongoDB imports ingest receipts, terminal upload attempts, and surviving part markers (kinds 27–29), including
+receipts for purged sources. Where a revision is retained, preflight checks the receipt against its original
+request ID. A recovered receipt promotion charged 5 documents, 6 index entries, and 4,879 BSON bytes. A
+4,195,026-byte blocked declaration was refused whole before reservation with `Limit(TerminalUpload, range)`
+because product and scratch cleanup exceeded the 8 MiB unit. Kind 26 and filesystem handoff remain unsupported.
+A hardening review is required before any production transfer.
+
+#### MongoDB import of rebuild and mass-renewal cohorts (kinds 32 and 33; offline)
+
+MongoDB's dark importer copies immutable rebuild and mass-renewal cohorts (kinds 32–33); it does not rerun
+rebuilds. The frozen census retains the 16 KiB receipt, 24/16 KiB request/member BSON, 8 KiB locator, and
+10,240-locator and 24 MiB charged-order ceilings per kind. Oversized receipts return `Limit`; repeated native
+job/run identities return `Duplicate`. Both identify the kind and range before reservation.
+
+One measured member step took 25.4 ms: 17,579 B of staged focus and parent, a 16,343 B native parent lookup, and
+5 documents, 9 index entries and 4,515 BSON B committed. This is not a production estimate. Production stays on
+PostgreSQL; an importer hardening review is required before any production transfer.
+
+#### MongoDB import of metadata heads (kinds 51 to 53; offline)
+
+Dark MongoDB transfer carries metadata heads, including expected-but-uninstalled revisions, alongside admission
+facts. One 34-slot promotion used 96 documents, 96 index entries, and 32,173 BSON bytes in 81 ms; a 70-document
+budget refused it before reservation. Blocked metadata shapes, unattainable lifetimes, publication search
+pieces, and omissions are unsupported. Sweep one verification view at a time. Serving activation is outside this
+unit; production transfer requires an importer hardening review.
+
+Readback limits, stated and not corrected here (each needs a write past the product's writers):
+
+- an incarnation row for an id absent from the archive is not seen when no head is installed;
+- a root range starting at or beyond its declared slot count is not seen (PostgreSQL checks that tail);
+- a raw swap of the `slot` fields of two chunk-id addresses of one root leaves the dense samples unchanged while
+  hydration returns the other chunk.
