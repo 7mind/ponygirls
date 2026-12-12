@@ -19,7 +19,11 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
   import ClickHouseUploads.*
 
   val limits: UploadLimits = UploadPolicy.limits(config)
-  private def state(a: StoredUpload): UploadState = Uploads.state(a, limits)
+  private def state(view: ReadView, a: StoredUpload): UploadState = {
+    val last = if (a.phase == UploadPhase.Open) a.lastPart
+    else Option.when(a.parts > 0)(Part.key(a.id, a.parts - 1)).flatMap(view.get(Part.name, _)).map(part(_).digest)
+    Uploads.state(a, limits).copy(lastPartSha256 = last)
+  }
   private def enabled(view: ReadView, owner: String): Unit =
     Check(Keys.fits(owner) && Users.get(view, owner).exists(_.enabled), "unauthorized", "owner disabled")
   private def owned(view: ReadView, owner: String, id: UUID): StoredUpload = {
@@ -87,9 +91,11 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
       mappedSource.flatMap(id => view.get(Receipt.name, ReceiptRow.key(id, open.requestId))).map(ReceiptRow.value) match {
         case Some((bound, receipt)) =>
           Uploads.committedAs(bound, receiptDigest(digest))
-          val a = binding.map(b => required(view, b.upload)).getOrElse(throw Uploads.committedElsewhere)
-          if (!a.receipt.contains(receipt)) Stored.broken(Intent)
-          state(a)
+          val b = binding.getOrElse(throw Uploads.committedElsewhere)
+          val a = required(view, b.upload)
+          if (a.phase != UploadPhase.Committed || a.owner != owner || a.key != key || a.requestId != open.requestId ||
+            !mappedSource.contains(a.source) || b != intended(a) || b.digest != digest || !a.receipt.contains(receipt)) Stored.broken(Intent)
+          state(view, a)
         case None =>
           binding.foreach(b => Uploads.boundTo(b.digest, digest))
           val previous = active(view, owner, key)
@@ -98,7 +104,7 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
               val a = openPointer(view, owner, key, p)
               if (a.requestId != open.requestId) throw Uploads.sourceBusy
               if (!binding.exists(_.upload == a.id)) Stored.broken(Intent)
-              state(a)
+              state(view, a)
             case None =>
               target(view, owner)
               val known = source(view, owner, key, mappedSource)
@@ -118,20 +124,20 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
                 Some(base.flatMap(_.rawState).getOrElse(Content.hex(ResumableSha256().state))), base.fold(Content.hex(MessageChain.initial))(_.chain), -1, None,
                 base.flatMap(_.messageTime), Set.empty)
               val a = StoredUpload(UUID.randomUUID(), owner, key, id, base.fold(UUID.randomUUID())(_.epoch), binding.fold(1)(b => Math.incrementExact(b.serial)),
-                open, UploadPhase.Open, initial, lease(view), None, cleaned = false, None, None, view.stamp)
+                open, UploadPhase.Open, initial, lease(view), None, cleaned = false, None, None, view.stamp, None)
               previous.foreach(p => end(view, openPointer(view, owner, key, p), UploadPhase.Expired, None, None))
               begin(view, a, digest)
               decided(OpenUnit)
-              state(a)
+              state(view, a)
           }
       }
     }
   }
 
-  def status(owner: String, id: UUID): UploadState = storage.unit(StatusUnit)(view => state(current(view, owner, id)))
+  def status(owner: String, id: UUID): UploadState = storage.unit(StatusUnit)(view => state(view, current(view, owner, id)))
   def abort(owner: String, id: UUID): UploadState = storage.unit(AbortUnit) { view =>
     val a = current(view, owner, id)
-    state(if (a.phase == UploadPhase.Open) end(view, a, UploadPhase.Aborted, None, None) else a)
+    state(view, if (a.phase == UploadPhase.Open) end(view, a, UploadPhase.Aborted, None, None) else a)
   }
 
   def appendPart(owner: String, id: UUID, sent: UploadPart, bodyBytes: Long): UploadState = {
@@ -143,7 +149,7 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
         if (sent.ordinal < a.parts) {
           val replay = view.get(Part.name, Part.key(id, sent.ordinal)).map(part).getOrElse(Stored.broken(Part))
           Uploads.replayed(replay.digest, sent)
-          state(a)
+          state(view, a)
         } else {
           Uploads.admitted(config, a, sent, received)
           if (a.parts >= MaxParts) oversized("upload-parts", s"the upload cannot keep more than $MaxParts parts in one promotion and sweep")
@@ -158,14 +164,15 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
             Some(Content.hex(rawState.state)), Content.hex(MessageChain.extend(a.chain, received.messages)), math.max(a.maxRecordIndex, received.maxRecordIndex.getOrElse(-1)),
             Some(sent.sha256), (f.messageTime.map(Instant.parse).toList ++ received.messageTime).maxOption.map(_.toString), pending)
           val updated = a.copy(frontier = advanced, lease = lease(view))
-          val prepared = StoredUploadPart(id, sent.ordinal, sent.sha256, layout.segment, layout.raw.toVector.flatMap(_.plan.lengths))
+          val prepared = StoredUploadPart(id, sent.ordinal, sent.sha256, layout.segment, layout.raw.toVector.flatMap(_.plan.lengths),
+            Some(ClickHouseTransferUploadsChecks.ends(updated)))
           preflight(view, storage.limits, updated, prepared)
           val named = layout.stage(view, a)
           view.relyOnLease(a.lease)
           putOpen(view, updated)
           view.put(partRow(prepared.copy(segment = named)))
           decided(PartUnit)
-          state(updated)
+          state(view, updated)
         }
       }
     } catch { case refused: ClickHouseFailure if refused.kind == ClickHouseFailure.Kind.LeaseEnded => throw Uploads.expired }

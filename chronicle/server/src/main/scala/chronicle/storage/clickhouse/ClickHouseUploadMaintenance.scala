@@ -14,11 +14,14 @@ private[clickhouse] object ClickHouseUploadMaintenance {
     if (a.phase == UploadPhase.Open || a.phase == UploadPhase.Committed) Stored.broken(Upload)
     val parts = partsOf(view, a)
     if (forget) {
+      if (a.history.nonEmpty && (!view.get(Intent.name, intentKey(a)).exists(row => binding(row) == intended(a)) ||
+        parts.exists(_.segment.nonEmpty))) Stored.broken(Upload)
       parts.foreach(p => view.delete(Part.name, Part.key(a.id, p.ordinal)))
-      view.delete(Intent.name, Intent.key(a.owner, a.key, a.requestId, a.serial))
+      view.delete(Intent.name, intentKey(a))
       view.delete(Upload.name, Upload.key(a.id))
     } else {
-      parts.filter(_.segment.nonEmpty).foreach(p => view.put(partRow(p.released)))
+      parts.filter(p => p.segment.nonEmpty || (a.parts == 1 && p.ends.nonEmpty))
+        .foreach(p => view.put(partRow(p.released(keepEnds = a.parts > 1))))
       view.put(attemptRow(a.copy(frontier = a.frontier.copy(pending = Set.empty), cleaned = true)))
     }
     if (!a.cleaned) dropPurgeCursor(view, a)
@@ -46,13 +49,13 @@ private[clickhouse] object ClickHouseUploadMaintenance {
     end(view, attempt, UploadPhase.Aborted, Some(Uploads.purged), None)
   }
 
-  private def step(view: WriteView): Boolean = {
-    val stop = view.stamp - Uploads.retention.toMillis
+  private[clickhouse] def step(view: WriteView): Boolean = {
+    val stop = micros(Math.subtractExact(view.stamp, Uploads.retention.toMillis))
     val open = phase(UploadPhase.Open)
     val committed = phase(UploadPhase.Committed)
     val candidate = view.select(SnapshotQuery(s"SELECT key FROM attempts WHERE (n1 = $open AND t1 <= {now:Int64}) OR " +
       s"(n1 NOT IN ($open, $committed) AND (n2 = 0 OR t1 < {retain:Int64})) ORDER BY key ASC LIMIT 1",
-      List(SnapshotTable("attempts", Upload.name, "")), List("now" -> Parameter.Whole(micros(view.stamp)), "retain" -> Parameter.Whole(micros(stop))))) {
+      List(SnapshotTable("attempts", Upload.name, "")), List("now" -> Parameter.Whole(micros(view.stamp)), "retain" -> Parameter.Whole(stop)))) {
       row => Stored.id(Upload, row.text("key"))
     }.headOption
     candidate.exists { id =>
@@ -61,7 +64,7 @@ private[clickhouse] object ClickHouseUploadMaintenance {
         if (before.lease > view.stamp) Stored.broken(Upload)
         end(view, before, UploadPhase.Expired, None, None)
       } else before
-      val forget = current.terminal.exists(_ < stop)
+      val forget = current.endedMicros.exists(_ < stop)
       if (current.cleaned && !forget) Stored.broken(Upload)
       settled(view, current, forget)
       true
