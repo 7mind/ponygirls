@@ -950,6 +950,45 @@ parents, admission and copy ran at 1.62 records/s; validation and promotion ran 
 largest of the active-part samples at the interrupted promotion and at Ready was 117,414 bytes of scratch
 and products. These are small offline fixture measurements, not production throughput or peak estimates.
 
+**Publication payload extension.** The default dark entrance also dispatches kinds 43–45. These are one part
+of Publication: nonempty transfers still need the source/revision, generation and interval parents installed.
+Kind 40 (flat staging or an open resume) is not admitted. Closed passage rows keep their original opening bytes
+separately from the final description. Old rows still serve their final description, but the independent inverse
+will not fabricate an opening for them. Span and Context use their existing product layouts. Each origin's added
+rows are copied once, ordered by the wire keys (a passage UUID and within-passage position for spans). The proof
+then resolves each version independently, checking both passage aliases, spans against closed extents and counts,
+and the carried ranges of the separate Context lane. Context is not inferred from messages.
+
+The original bytes are authoritative for imported rows: if PostgreSQL accepts opening A and a later close supplies
+B, transfer still re-emits A and serves the final closed payload. In a native ClickHouse publication the closed row
+uses the closing notification's opening field. Where opening and close are in the same part and agree, this is
+exact. If a part accepts A and, after resume, a later part's closing notification supplies B instead, the native
+inverse gives B. The current product resume row (`StoredStaging` / `SGenRow`) retains the open id and ordinal but
+not those original bytes. Retaining them durably at this fence is owed to the hardening review.
+
+This part admits at most **128 authored payload rows across all origins and three lanes**, also bounding the
+whole generation and interval directories to 128 entries each. The combined retained census is capped at 4 MiB
+or the configured smaller allowance. A whole opening or description is bounded at 2 MiB and must also fit the
+actual encoded native row, acknowledgement read and joint control limits. Smaller result pages do not raise these
+limits; an over-cap source refuses `Limit` with kind and range before reservation. Product reads bound the whole
+Batch catalogue, its `(lineage, lane, origin)` prefixes, and the rows and bytes of the actual `(owner, source, stage)`
+tuples, including rows below a batch's added range. Physical guards are 65,536 rows, 32 MiB read and 64 MiB query
+memory per statement (including surrounding granules), not guarantees that `LIMIT` makes a scan cheaper.
+Catalogue response framing is charged on the rows found, not on the unused slots in the census ceiling.
+A Context-only publication promoted and verified on an owned target with a 120 KiB engine answer limit.
+
+Each promotion prices one product row/INSERT and one `ch.batch` collector name, including actual frame bytes,
+control-row encoding and the installing reread. It consumes only its focus and that focus's own control-priced
+windows. Scratch and products coexist on disk until collection after Complete. At the 128-row cap, an owned
+PostgreSQL/ClickHouse pair carried a 1,048,583-byte opening in two windows, recovered a lost physical INSERT reply,
+verified a fresh Ready handle and served both pins after Complete. It took 299.24 s at start load 65.08: copy,
+validation and promotion averaged 4.11, 1.43 and 0.98 payload rows/s including their parent/control work;
+readback took 24.13 s and cutover 0.36 s. The sampled active-parts peak was 317,995 bytes. Readback's largest
+reported control inventory scan was 2,804 rows / 750,705 bytes, and the named physical query reported maxima
+of 3,020 rows / 1,800,515 bytes. The separately bounded 14-row functional pair took 129.36 s at start load 52.87;
+one row beyond the cap refused with the target still pristine. These are fixture measurements, not an outage
+estimate. PostgreSQL remains the production store; a hardening review is owed before any production transfer.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer

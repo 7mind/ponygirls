@@ -877,6 +877,7 @@ private[chronicle] object ClickHouseTransfer {
     new ClickHouseTransferRegistryImport(declaration, config, bounds),
     new ClickHouseTransferArchiveImport(native, config, bounds),
     new ClickHouseTransferPublicationTags(config, bounds),
+    new ClickHouseTransferPublicationPayload(config, bounds),
   ))
 
   /** Open the engine and its offline reader at one configured endpoint. */
