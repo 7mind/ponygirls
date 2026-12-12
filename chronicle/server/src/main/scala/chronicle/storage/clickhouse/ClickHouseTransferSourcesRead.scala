@@ -49,7 +49,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     val now = native.current().fold(NativeHead(id, 0L, utf8(id.instance.toString)))(c => NativeHead(id, c.sequence, utf8(c.id)))
     check(family, at.reservation.target == id && at.head == now && view.head == now.generation, Refusal.TargetChanged)
   }
-  private def select[A](view: ReadView, key: Key, physical: Physical, sql: String,
+  private[clickhouse] def select[A](view: ReadView, key: Key, physical: Physical, sql: String,
     tables: List[SnapshotTable], args: List[(String, Parameter)])(read: ponygirls.clickhouse.Record => A): Vector[A] = {
     val settings = s" SETTINGS max_threads=1, max_rows_to_read=${physical.rows}, max_bytes_to_read=${physical.bytes}, " +
       s"max_memory_usage=$ScanMemory, read_overflow_mode='throw', short_circuit_function_evaluation='force_enable'"
