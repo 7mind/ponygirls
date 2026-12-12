@@ -76,7 +76,7 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
     document
   }
 
-  def preflight(row: Record, limits: ponygirls.mongodb.MongoLimits): Unit = {
+  def preflight(row: Record, limits: ponygirls.mongodb.MongoLimits): (Long, Long) = {
     val staged = stageRow(row)
     val stageKeys = 1L + staged.getArray("unique").size()
     val (documents, keys) = row match {
@@ -87,7 +87,9 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
       case _ => 1L -> collectionsByKind(row.kind).entries.toLong
     }
     // One staged row must fit on both copy and link: control, journal and runtime fence each have only `_id`.
-    requireThat(documents + 4L <= limits.unitDocuments && keys + stageKeys + 3L <= limits.unitIndexEntries, Refusal.Limit, row.kind)
+    val required = (documents + 4L, keys + stageKeys + 3L)
+    requireThat(required._1 <= limits.unitDocuments && required._2 <= limits.unitIndexEntries, Refusal.Limit, row.kind)
+    required
   }
 
   def staged(document: BsonDocument): Record = {

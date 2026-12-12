@@ -3434,3 +3434,15 @@ An ordinary handle stops reading the transfer control row in its writing units o
 has received majority acknowledgement and observed or installed the serving layout in that transaction.
 That proof is local to the handle: a laid-out database is no longer a pristine reservation target. An
 unconfirmed commit does not grant the proof. Do not replace or restore the database under a running handle.
+
+First copy records the native UUIDs and schemas of the transfer's own and checked collections, including
+control. Read-back, verification and the first completion reject missing, replaced or changed collections;
+first completion does not re-admit unrelated empty namespaces after retirement. The reservation keeps a
+separate durable anchor so that loss of control is not mistaken for an ordinary target. A start cannot lay
+out a database over orphaned, unlaid transfer data.
+
+Nobody but the transfer touches the target database from reservation until Complete. MongoDB does not fence
+another principal's destructive DDL against the import's data or control namespaces after the last inspection
+that precedes a decision. A catalogue change visible before the inspection is refused, not repaired silently.
+Reopened importers must match the admitted deployment and account key before new work, and their native limits
+must fit every admitted singleton link before promotion. Receipt recovery does not require the deployment to match.

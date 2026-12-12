@@ -13,16 +13,18 @@ import scala.jdk.CollectionConverters.*
 private[mongodb] object MongoTransferJournal {
   val control: Collection = Collection("ch_transfer_control", Vector.empty)
   val journal: Collection = Collection("ch_transfer_journal", Vector.empty)
+  val anchor: Collection = Collection("ch_transfer_anchor", Vector.empty)
   private val StateId = "target"
   private val ValidationId = "validation"
 
   enum Mode { case Reserved, Verified, Disabled, Complete }
   final case class State(reservation: Reservation, progress: Progress, head: NativeHead, mode: Mode,
-    certificate: Map[Kind, Certificate], inspected: Option[NativeHead] = None, verifiedAt: Option[NativeHead] = None,
-    transition: Option[UUID] = None) {
+    certificate: Map[Kind, Certificate], admitted: Admitted, catalogue: Option[Digest] = None,
+    inspected: Option[NativeHead] = None, verifiedAt: Option[NativeHead] = None, transition: Option[UUID] = None) {
     def verified: Verified = Verified(reservation, inspected.get, verifiedAt.get)
     def completed: Complete = Complete(verified, Retirement(reservation, verified, transition.get), head, None)
   }
+  final case class Admitted(declaration: Digest, accountKey: Digest, linkDocuments: Long, linkKeys: Long)
   final case class Certificate(count: Long, bytes: Long, sum: Digest) {
     def add(row: Record): Certificate = {
       val wire = encode(row)
@@ -96,14 +98,32 @@ private[mongodb] object MongoTransferJournal {
     val in = Stored(control.name, document)
     val reservation = Reservation(frozen(in.nested("source")), digest(in, "root"))
     def witness(field: String): Option[NativeHead] = optional(in, field)(value => native(Stored(control.name, value.asDocument()), reservation.target))
+    val admitted = in.nested("admitted")
     State(reservation, progress(in.nested("progress")), native(in.nested("head"), reservation.target), Mode.valueOf(in.text("mode")),
-      certificates(in), witness("inspected"), witness("verified"), in.textOption("transition").map(UUID.fromString))
+      certificates(in), Admitted(digest(admitted, "declaration"), digest(admitted, "accountKey"), admitted.long("documents"), admitted.long("keys")),
+      optional(in, "catalogue")(v => Digest(v.asBinary().getData.toVector)), witness("inspected"), witness("verified"), in.textOption("transition").map(UUID.fromString))
   }
   def put(unit: WriteUnit, state: State): Unit = control.in(unit).put(Doc(
     "_id" -> Doc.text(StateId), "source" -> frozen(state.reservation.frozen), "root" -> digest(state.reservation.root),
     "progress" -> progress(state.progress), "head" -> native(state.head), "mode" -> Doc.text(state.mode.toString),
-    "certificate" -> certificates(state.certificate), "inspected" -> Doc.optional(state.inspected)(native),
-    "verified" -> Doc.optional(state.verifiedAt)(native), "transition" -> Doc.optional(state.transition)(uuid)))
+    "certificate" -> certificates(state.certificate), "catalogue" -> Doc.optional(state.catalogue)(digest),
+    "admitted" -> Doc("declaration" -> digest(state.admitted.declaration), "accountKey" -> digest(state.admitted.accountKey),
+      "documents" -> Doc.long(state.admitted.linkDocuments), "keys" -> Doc.long(state.admitted.linkKeys)),
+    "inspected" -> Doc.optional(state.inspected)(native), "verified" -> Doc.optional(state.verifiedAt)(native),
+    "transition" -> Doc.optional(state.transition)(uuid)))
+
+  def anchorReservation(unit: WriteUnit, r: Reservation): Unit =
+    anchor.in(unit).insert(Doc("_id" -> Doc.text(StateId), "binding" -> digest(r.binding)))
+  def anchored(unit: ReadUnit): Boolean = anchor.in(unit).first(Query.id(StateId)).nonEmpty
+  def checkAnchor(unit: ReadUnit, r: Reservation): Unit = {
+    if (!anchor.in(unit).get(StateId).exists(doc => digest(Stored(anchor.name, doc), "binding") == r.binding))
+      throw TransferFailure(Refusal.TargetChanged)
+  }
+  def checkInitialControl(unit: ReadUnit, r: Reservation): Unit = {
+    checkAnchor(unit, r)
+    def extra(c: Collection): Boolean = c.in(unit).first(Query(com.mongodb.client.model.Filters.ne("_id", StateId))).nonEmpty
+    if (extra(control) || extra(anchor)) throw TransferFailure(Refusal.TargetOccupied)
+  }
 
   def validation(unit: ReadUnit): Map[Kind, Certificate] = control.in(unit).get(ValidationId)
     .fold(Map.empty[Kind, Certificate])(doc => certificates(Stored(control.name, doc)))
@@ -139,7 +159,10 @@ private[mongodb] object MongoTransferJournal {
     }
 
   def guard(unit: ReadUnit): Unit = {
-    if (control.in(unit).first(Query.id(StateId)).exists(doc => Stored(control.name, doc).text("mode") != Mode.Complete.toString))
-      throw DomainError("transfer-reserved", "this MongoDB store is reserved for transfer")
+    val refused = control.in(unit).first(Query.id(StateId)) match {
+      case Some(doc) => Stored(control.name, doc).text("mode") != Mode.Complete.toString
+      case None => anchored(unit) || (Layout.held(unit).isEmpty && MongoTransferInventory.unlaidData(unit))
+    }
+    if (refused) throw DomainError("transfer-reserved", "this MongoDB store is reserved for transfer or has lost its serving layout")
   }
 }

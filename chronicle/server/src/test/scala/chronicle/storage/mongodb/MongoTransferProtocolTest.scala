@@ -87,6 +87,52 @@ final class MongoTransferProtocolTest extends ServerSuite {
     } yield () }.unsafeRunSync()
   }
 
+  for (lost <- Vector(false, true)) database.test(s"a populated product namespace renamed across reservation cannot start copy (lost reply=$lost)") { db =>
+    Resource.fromAutoCloseable(IO.blocking(new TestDatabase(db.server))).use { sibling =>
+      val group = Doc("_id" -> Doc.text(TransferFixtures.id(70).toString), "name" -> Doc.text("foreign"), "owner" -> Doc.text("outside"))
+      val race = new MongoTransfer.Seam {
+        override def after(step: Step): Unit = step match {
+          case Step.AdmissionInventory =>
+            Using.resource(MongoClients.create(db.server.uri)) { client =>
+              client.getDatabase(sibling.name).getCollection(Sharing.groups.name).renameCollection(new com.mongodb.MongoNamespace(db.name, Sharing.groups.name))
+            }
+          case Step.Reserve if lost => throw TransferFailure(Refusal.Interrupted)
+          case _ => ()
+        }
+      }
+      IO.blocking(sibling.store().write(_.in(Sharing.groups.name).insert(group))) *> fixture(db, fault = race) { (source, target, admission, _) =>
+        val r = admission.reservation
+        for {
+          _ <- expect(target.reserve(admission), if (lost) Refusal.Interrupted else Refusal.TargetOccupied)
+          _ <- open(db).use { reopened => for {
+            _ <- expect(reopened.reserve(admission), Refusal.TargetOccupied)
+            first <- nextCopy(source, r, Progress.Initial)
+            _ <- expect(reopened.commit(first), Refusal.TargetOccupied)
+            state <- reopened.standing()
+            _ <- IO(assertEquals(state, TargetStanding.Reserved(r, Progress.Initial)))
+            cancelling <- source.beginCancel(r.id)
+            _ <- reopened.disable(cancelling)
+          } yield () }
+          _ <- IO(assertEquals(db.rows(MongoTransferAuthority.stage.name), Vector.empty))
+        } yield ()
+      }
+    }.unsafeRunSync()
+  }
+
+  database.test("standing cannot mislabel another handle's intervening reserve as Occupied") { db =>
+    fixture(db) { (_, writer, admission, _) =>
+      val recorded = new AtomicReference[Option[TargetStanding]](None)
+      val between = new MongoTransfer.Seam {
+        override def after(step: Step): Unit = if (step == Step.Standing)
+          recorded.set(Some(writer.reserve(admission).unsafeRunSync()))
+      }
+      open(db, seam = between).use(_.standing()).map { standing =>
+        assertEquals(standing, TargetStanding.Reserved(admission.reservation, Progress.Initial))
+        assertEquals(Some(standing), recorded.get())
+      }
+    }.unsafeRunSync()
+  }
+
   database.test("a prepared genesis of the same count and generation but with extra fields is occupied") { db =>
     fixture(db) { (_, target, admission, _) => for {
       _ <- native(db)(_.getCollection("ponygirls_store").updateOne(Filters.eq("_id", "head"), Updates.set("unexpected", true)))
@@ -189,6 +235,56 @@ final class MongoTransferProtocolTest extends ServerSuite {
     }.unsafeRunSync()
   }
 
+  database.test("reopened deployment and key changes refuse new writes but recover the recorded unit") { db =>
+    fixture(db) { (source, target, admission, _) =>
+      val r = admission.reservation
+      val deployed = deployment(authoritySeed)
+      val alternatives = Vector(
+        deployed.copy(users = deployed.users.map(u => u.copy(admin = !u.admin))) -> Refusal.Deployment,
+        deployed.copy(accounts = Digest.hash(utf8("different account epoch"))) -> Refusal.AccountKey,
+        deployed.copy(accountKeyId = Some("different-key")) -> Refusal.AccountKey)
+      for {
+        _ <- target.reserve(admission)
+        first <- nextCopy(source, r, Progress.Initial)
+        committed <- target.commit(first)
+        next <- nextCopy(source, r, committed.next)
+        head <- IO.blocking(db.store().read(_.head))
+        _ <- alternatives.traverse_ { (different, refusal) =>
+          MongoTransfer.open(db.endpoint, ServerSuite.Limits, different).use { reopened => for {
+            stored <- reopened.committed(r, first.expected.sequence)
+            replay <- reopened.commit(first)
+            _ <- IO { assertEquals(stored, Some(committed)); assertEquals(replay, committed) }
+            _ <- expect(reopened.commit(next), refusal)
+            held <- reopened.journal(r)
+            _ <- IO(assertEquals(held, committed.next))
+          } yield () }
+        }
+        _ <- IO(assertEquals(db.store().read(_.head), head))
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  database.test("a resumed link one key short of the enrollment singleton cannot promote a prefix") { db =>
+    fixture(db) { (source, target, admission, _) =>
+      val r = admission.reservation
+      for {
+        _ <- target.reserve(admission)
+        link <- copyAll(source, target, r, Progress.Initial)
+        head <- IO.blocking(db.store().read(_.head))
+        _ <- open(db, limits = ServerSuite.Limits.copy(unitIndexEntries = 11)).use { reopened => for {
+          _ <- expect(reopened.fill(r, link, Single), Refusal.Limit)
+          held <- reopened.journal(r)
+          _ <- IO(assertEquals(held, link))
+        } yield () }
+        _ <- IO {
+          assertEquals(db.store().read(_.head), head)
+          MongoTransferAuthority.collections.foreach(c => assertEquals(db.rows(c.name), Vector.empty))
+          MongoAccountTransferData.catalogue.keys.foreach(c => assertEquals(db.rows(c), Vector.empty))
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
   database.test("closure detects changed staged authority while product rows are still absent") { db =>
     fixture(db) { (source, target, admission, _) =>
       val r = admission.reservation
@@ -273,6 +369,83 @@ final class MongoTransferProtocolTest extends ServerSuite {
         _ <- native(db)(_.getCollection("late_ddl").drop())
         _ <- IO.blocking(db.store().write(_.in("moving").insert(Doc("_id" -> Doc.text("moved")))))
         _ <- expect(target.verifyAt(r, witness), Refusal.TargetChanged)
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  database.test("a replaced owned collection with the same indexes cannot reuse a readback witness") { db =>
+    fixture(db) { (source, target, admission, manifest) =>
+      val r = admission.reservation
+      for {
+        _ <- target.reserve(admission)
+        _ <- copyAndFill(source, target, r)
+        witness <- target.exporting(Single)(ReadbackWitness.scan(manifest, _, Single))
+        _ <- native(db)(_.getCollection(Users.collection.name).drop())
+        _ <- IO.blocking(db.store().direct.ensure(Users.collection.name, Users.collection.indexes))
+        _ <- open(db).use(reopened => expect(reopened.verifyAt(r, witness), Refusal.TargetChanged))
+        held <- target.standing()
+        _ <- IO { assert(held.isInstanceOf[TargetStanding.Reserved]); assertEquals(db.store().read(_.head), witness.readHead.generation) }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  database.test("an unrelated empty namespace after retirement does not veto first Complete") { db =>
+    fixture(db) { (source, target, admission, manifest) =>
+      val r = admission.reservation
+      for {
+        _ <- target.reserve(admission)
+        _ <- copyAndFill(source, target, r)
+        witness <- target.exporting(Single)(ReadbackWitness.scan(manifest, _, Single))
+        verified <- target.verifyAt(r, witness)
+        retirement <- source.retire(r, verified)
+        _ <- native(db)(_.createCollection("external_empty_after_retirement"))
+        complete <- open(db).use(_.complete(verified, retirement, None))
+        _ <- IO(assertEquals(complete.head.generation, verified.verifiedHead.generation + 1L))
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  database.test("destructive DDL of the verified catalogue refuses first Complete") { db =>
+    fixture(db) { (source, target, admission, manifest) =>
+      val r = admission.reservation
+      for {
+        _ <- target.reserve(admission)
+        _ <- copyAndFill(source, target, r)
+        witness <- target.exporting(Single)(ReadbackWitness.scan(manifest, _, Single))
+        verified <- target.verifyAt(r, witness)
+        retirement <- source.retire(r, verified)
+        _ <- native(db)(_.getCollection(Users.collection.name).drop())
+        _ <- open(db).use { reopened =>
+          expect(reopened.verifyAt(r, witness), Refusal.TargetChanged) *> expect(reopened.complete(verified, retirement, None), Refusal.TargetChanged)
+        }
+        held <- target.standing()
+        _ <- IO(assertEquals(held, TargetStanding.Verified(verified)))
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  database.test("losing the control collection cannot pass standing or start with unlaid imported product data") { db =>
+    fixture(db) { (source, target, admission, manifest) =>
+      val r = admission.reservation
+      for {
+        _ <- target.reserve(admission)
+        _ <- copyAndFill(source, target, r)
+        witness <- target.exporting(Single)(ReadbackWitness.scan(manifest, _, Single))
+        _ <- native(db)(_.getCollection(MongoTransferJournal.control.name).drop())
+        _ <- open(db).use { reopened => for {
+          _ <- expect(reopened.standing(Some(r.id)), Refusal.TargetChanged)
+          _ <- expect(reopened.standing(), Refusal.TargetChanged)
+          _ <- expect(reopened.verifyAt(r, witness), Refusal.TargetChanged)
+        } yield () }
+        _ <- IO.blocking {
+          val config = chronicle.Fixtures.config()
+          val catalog = chronicle.IndexProfileCatalog.current(config)
+          val storage = new MongoStorage(db.store(), config, catalog, Limits.production, UnitSeam.none)
+          assertEquals(intercept[chronicle.DomainError](storage.start(chronicle.ArchiveDeclaration.of(config, catalog), _ => ())).code,
+            "transfer-reserved")
+          assertEquals(db.rows(Layout.collection.name), Vector.empty)
+          assertEquals(db.rows(Users.collection.name).size, 1)
+        }
       } yield ()
     }.unsafeRunSync()
   }

@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import chronicle.DeclaredUser
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
+import io.circe.Json
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
@@ -26,8 +27,9 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private val authority = new MongoTransferAuthority(config.users.map(u => u.id -> u).toMap, config.accountKeyId)
   // Admission itself is not a durable write. A crash before reserve can redo preflight; after it, the certificate
   // and binding are durable and do not depend on the process that took preflight.
-  private val pending = new AtomicReference[Option[(Admission, Map[Kind, Certificate])]](None)
-  private val prepared = new AtomicReference[Option[Reservation]](None)
+  private final case class Pending(admission: Admission, certificate: Map[Kind, Certificate], admitted: Admitted)
+  private val pending = new AtomicReference[Option[Pending]](None)
+  private val prepared = new AtomicReference[Option[(Reservation, Digest)]](None)
   private lazy val identity = inventory.identity(inventory.inspect())
   def targetId: IO[TargetId] = backend()(identity)
 
@@ -45,7 +47,10 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   }
   private def matching(unit: ReadUnit, r: Reservation): State = {
     check(r.target == identity, Refusal.WrongReservation)
-    val state = current(unit).getOrElse(throw TransferFailure(Refusal.WrongReservation))
+    val state = current(unit).getOrElse {
+      val code = if (anchored(unit)) Refusal.TargetChanged else Refusal.WrongReservation
+      throw TransferFailure(code)
+    }
     check(state.reservation == r, Refusal.WrongReservation)
     state
   }
@@ -65,18 +70,36 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     case Mode.Verified => TargetStanding.Verified(state.verified)
     case Mode.Complete => TargetStanding.Complete(state.completed)
   }
-  def standing(freeze: Option[FreezeId]): IO[TargetStanding] = backend() {
-    store.read { unit =>
-      freeze.flatMap(negative(unit, _)).map(n => TargetStanding.Disabled(n._2)).orElse(current(unit).map { state =>
+  private def standingIn(unit: ReadUnit, freeze: Option[FreezeId]): Option[TargetStanding] =
+    freeze.flatMap(negative(unit, _)).map(n => TargetStanding.Disabled(n._2)).orElse {
+      val found = current(unit)
+      if (found.isEmpty) check(!anchored(unit), Refusal.TargetChanged)
+      found.map { state =>
         check(state.reservation.target == identity, Refusal.TargetChanged)
         viewOf(unit, state)
-      })
-    }.getOrElse {
-      try {
-        val empty = inventory.empty(inventory.inspect())
-        empty.requireEmpty()
-        TargetStanding.Empty(empty)
-      } catch { case TransferFailure(Refusal.TargetOccupied, _, _) => TargetStanding.Occupied }
+      }
+    }
+
+  def standing(freeze: Option[FreezeId]): IO[TargetStanding] = backend() {
+    store.read(standingIn(_, freeze)).getOrElse {
+      seam.after(Step.Standing)
+      val observed = inventory.inspect()
+      // Do not turn another handle's intervening reservation into an Occupied answer about its inventory.
+      store.read { unit =>
+        standingIn(unit, freeze).getOrElse {
+          observed.generation.foreach { generation =>
+            val head = try unit.head catch {
+              case error: MongoFailure if error.kind == MongoFailure.Kind.Layout => throw TransferFailure(Refusal.TargetChanged)
+            }
+            check(head == generation, Refusal.TargetChanged)
+          }
+          try {
+            val empty = inventory.empty(observed)
+            empty.requireEmpty()
+            TargetStanding.Empty(empty)
+          } catch { case TransferFailure(Refusal.TargetOccupied, _, _) => TargetStanding.Occupied }
+        }
+      }
     }
   }
 
@@ -86,6 +109,19 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     check(header.accountKeyIdentity == config.accounts, Refusal.AccountKey)
     check(header.deployment == config.declaration && header.adoption == config.adoption && header.policy == config.policy, Refusal.Deployment)
   }
+  private lazy val declarationIdentity = Digest.hash(canonicalJson(Json.fromValues(config.users.sortBy(_.id)(using textOrder).map { user =>
+    Json.arr(Json.fromString(user.id), Json.fromString(user.login), Json.fromBoolean(user.enabled), Json.fromBoolean(user.admin),
+      Json.fromString(Digest.hash(utf8(user.credential)).hex))
+  })))
+  private lazy val accountIdentity = Digest.hash(canonicalJson(config.accountKeyId.fold(Json.Null)(Json.fromString)))
+  private def checkDeployment(state: State): Unit = {
+    checkDeployment(state.reservation.frozen.header)
+    check(state.admitted.declaration == declarationIdentity, Refusal.Deployment)
+    check(state.admitted.accountKey == accountIdentity, Refusal.AccountKey)
+  }
+  private def checkLinkLimits(state: State): Unit =
+    check(state.admitted.linkDocuments <= store.limits.unitDocuments && state.admitted.linkKeys <= store.limits.unitIndexEntries, Refusal.Limit)
+
   def preflight(r: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] = for {
     admission <- backend() {
       r.matches(manifest)
@@ -100,6 +136,8 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }
     recorded <- IO {
       val certificates = scala.collection.mutable.Map.empty[Kind, Certificate]
+      var minDocuments = 0L
+      var minKeys = 0L
       val checking = new ExportView {
         def witness: ExportWitness = source.witness
         def requireUnchanged: IO[Unit] = source.requireUnchanged
@@ -108,15 +146,17 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         def page(kind: Kind, after: Option[Cursor]): IO[Page] = source.page(kind, after).flatTap { page => IO {
           page.records.foreach { row =>
             // Apply the very same codec and native singleton checks that copy will apply again.
-            authority.preflight(row, store.limits)
+            val (docs, keys) = authority.preflight(row, store.limits)
+            minDocuments = minDocuments.max(docs)
+            minKeys = minKeys.max(keys)
             certificates.update(kind, certificates.getOrElse(kind, EmptyCertificate).add(row))
           }
         } }
       }
-      checking -> certificates
+      checking -> (() => Pending(admission, certificates.toMap, Admitted(declarationIdentity, accountIdentity, minDocuments, minKeys)))
     }
     observed <- ExportView.scan(recorded._1, Bounds.Production)
-    _ <- IO { manifest.requireSame(observed); pending.set(Some(admission -> recorded._2.toMap)) }
+    _ <- IO { manifest.requireSame(observed); pending.set(Some(recorded._2())) }
   } yield admission
 
   def reserve(admission: Admission): IO[TargetStanding] = backend() {
@@ -124,46 +164,74 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     check(r.target == identity, Refusal.WrongReservation)
     val found = store.read { unit =>
       check(negative(unit, r.id).isEmpty, Refusal.Disabled)
-      current(unit).map { state => check(state.reservation == r, Refusal.WrongReservation); state }
+      val state = current(unit)
+      if (state.isEmpty) check(!anchored(unit), Refusal.TargetChanged)
+      state.map { state => check(state.reservation == r, Refusal.WrongReservation); state }
     }
     val state = found.getOrElse {
       val observed = inventory.empty(inventory.inspect())
       observed.requireEmpty()
       admission.inventory.requireEmpty()
       check(observed.head == admission.inventory.head, Refusal.TargetChanged)
+      seam.after(Step.AdmissionInventory)
       store.write { unit =>
         check(negative(unit, r.id).isEmpty, Refusal.Disabled)
         current(unit) match {
           case Some(state) => check(state.reservation == r, Refusal.WrongReservation); state
           case None =>
             check(unit.head == observed.head.generation, Refusal.TargetChanged)
-            val certificate = pending.get().collect { case (`admission`, c) => c }.getOrElse(throw TransferFailure(Refusal.NotReady))
-            val state = State(r, Progress.Initial, newHead(unit), Mode.Reserved, certificate)
-            unit.admit(2, 2)
+            check(!anchored(unit), Refusal.TargetChanged)
+            val admitted = pending.get().filter(_.admission == admission).getOrElse(throw TransferFailure(Refusal.NotReady))
+            val state = State(r, Progress.Initial, newHead(unit), Mode.Reserved, admitted.certificate, admitted.admitted)
+            unit.admit(3, 3)
             put(unit, state)
+            anchorReservation(unit, r)
             seam.before(Step.Reserve)
             state
         }
       }
     }
     if (found.isEmpty) seam.after(Step.Reserve)
-    if (state.mode == Mode.Reserved) {
-      inventory.requireReserved(inventory.inspect(), r.target, state.head.generation)
-      ensurePrepared(r)
-    }
+    if (state.mode == Mode.Reserved) inspectReserved(state)
     store.read(unit => viewOf(unit, matching(unit, r)))
   }
 
-  private def ensurePrepared(r: Reservation): Unit = if (!prepared.get().contains(r)) {
-    val seen = store.read(unit => writable(unit, r))
-    inventory.requireReserved(inventory.inspect(), r.target, seen.head.generation)
-    inventory.prepareReserved()
-    prepared.set(Some(r))
+  private def inspectReserved(state: State): ponygirls.mongodb.MongoInventory.Database = {
+    val r = state.reservation
+    val initial = state.progress == Progress.Initial
+    val observed = inventory.inspect()
+    state.catalogue.foreach(digest => check(inventory.catalogue(observed) == digest, Refusal.TargetChanged))
+    inventory.requireReserved(observed, r.target, state.head.generation, initial = initial)
+    if (initial) store.read { unit =>
+      val current = writable(unit, r)
+      check(current == state, Refusal.TargetChanged)
+      checkInitialControl(unit, r)
+    }
+    observed
+  }
+
+  private def ensurePrepared(r: Reservation): Digest = prepared.get().collect { case (`r`, digest) => digest }.getOrElse {
+    val seen = store.read { unit =>
+      val state = writable(unit, r)
+      checkDeployment(state)
+      state
+    }
+    val observed = inspectReserved(seen)
+    val catalogue = seen.catalogue.getOrElse {
+      check(seen.progress == Progress.Initial, Refusal.TargetChanged)
+      inventory.prepareReserved()
+      inventory.catalogue(inspectReserved(seen))
+    }
+    // Re-inspect every attempt until its first copy committed with the catalogue identity.
+    if (seen.catalogue.nonEmpty) prepared.set(Some(r -> catalogue))
+    catalogue
   }
 
   def journal(r: Reservation): IO[Progress] = backend()(store.read(unit => matching(unit, r).progress))
+  private def previousEntry(unit: ReadUnit, state: State, sequence: Sequence): Option[JournalEntry] =
+    if (sequence.value < state.progress.sequence.value) entry(unit, state.reservation, sequence) else None
   def committed(r: Reservation, sequence: Sequence): IO[Option[JournalEntry]] = backend() {
-    store.read { unit => matching(unit, r); entry(unit, r, sequence) }
+    store.read(unit => previousEntry(unit, matching(unit, r), sequence))
   }
 
   private def advance(unit: WriteUnit, held: State, expected: Progress, next: Progress, digest: Digest, step: Step): MeasuredWrite.Record[(Progress, Digest, NativeHead)] = {
@@ -175,10 +243,25 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
 
   private def runUnit(r: Reservation, expected: Progress, step: Step, kind: Option[Kind])(
     replay: JournalEntry => Unit)(run: (WriteUnit, State) => MeasuredWrite.Record[(Progress, Digest, NativeHead)]): IO[JournalEntry] = backend(kind) {
-    ensurePrepared(r)
+    // A cold handle can recover a committed unit without preparing schema or applying its deployment.
+    val prior = if (prepared.get().exists(_._1 == r)) None else store.read { unit =>
+      previousEntry(unit, writable(unit, r), expected.sequence)
+    }
+    prior match {
+      case Some(found) =>
+        check(found.expected == expected, Refusal.JournalDivergence)
+        replay(found)
+        found
+      case None => executeUnit(r, expected, step)(replay)(run)
+    }
+  }
+
+  private def executeUnit(r: Reservation, expected: Progress, step: Step)(replay: JournalEntry => Unit)(
+    run: (WriteUnit, State) => MeasuredWrite.Record[(Progress, Digest, NativeHead)]): JournalEntry = {
+    val catalogue = ensurePrepared(r)
     val result = store.writeMeasured[Either[JournalEntry, (Progress, Digest, NativeHead)]] { unit =>
       val held = writable(unit, r)
-      entry(unit, r, expected.sequence) match {
+      previousEntry(unit, held, expected.sequence) match {
         case Some(found) =>
           check(found.expected == expected, Refusal.JournalDivergence)
           replay(found)
@@ -186,13 +269,17 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         case None =>
           check(held.progress.sequence == expected.sequence, Refusal.JournalGap)
           check(held.progress == expected, Refusal.JournalDivergence)
-          val record = run(unit, held)
+          checkDeployment(held)
+          if (step != Step.Copy) checkLinkLimits(held)
+          check(held.catalogue.forall(_ == catalogue), Refusal.TargetChanged)
+          val record = run(unit, held.copy(catalogue = Some(catalogue)))
           MeasuredWrite.Record(record.collection, record.marker, Right(record.answer))
       }
     }
     result match {
       case MeasuredResult.Observed(Left(found)) => found
       case MeasuredResult.Recorded(Right((next, sum, head)), charge) =>
+        prepared.set(Some(r -> catalogue))
         seam.after(step)
         JournalEntry(r, expected, next, sum, evidence(head, charge))
       case _ => throw new IllegalStateException("invalid measured import result")
@@ -297,6 +384,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         case Some((before, disabled)) => check(before == cancelling, Refusal.WrongReservation); disabled -> false
         case None =>
           val state = current(unit)
+          if (state.isEmpty) check(!anchored(unit), Refusal.TargetChanged)
           check(state.forall(s => s.reservation.frozen == f && s.mode != Mode.Complete), Refusal.WrongReservation)
           val disabled = Disabled(f.request.id, identity, UUID.randomUUID())
           val documents = 2L + state.size
@@ -311,14 +399,20 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     result._1
   }
 
-  def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = backend[ExportWitness.Target]() {
-    store.read { unit =>
-      val state = current(unit).getOrElse(throw TransferFailure(Refusal.NotImporting))
+  private def checkCatalogue(state: State, observed: ponygirls.mongodb.MongoInventory.Database): Unit =
+    check(state.catalogue.contains(inventory.catalogue(observed)), Refusal.TargetChanged)
+
+  def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = backend() {
+    val (at, state) = store.read { unit =>
+      val state = current(unit).getOrElse(throw TransferFailure(if (anchored(unit)) Refusal.TargetChanged else Refusal.NotImporting))
       check(state.reservation.target == identity, Refusal.TargetChanged)
       check(state.mode != Mode.Disabled && state.progress.phase == Phase.Ready, Refusal.NotReady)
-      ExportWitness.Target(state.reservation, observedHead(unit, state))
+      checkDeployment(state)
+      ExportWitness.Target(state.reservation, observedHead(unit, state)) -> state
     }
-  }.flatMap { at =>
+    checkCatalogue(state, inventory.inspect())
+    at -> state
+  }.flatMap { (at, captured) =>
     def held[A](f: ReadUnit => A): IO[A] = backend() {
       store.read { unit =>
         val state = matching(unit, at.reservation)
@@ -328,7 +422,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     }
     work(new ExportView {
       def witness: ExportWitness = at
-      def requireUnchanged: IO[Unit] = held(_ => ())
+      def requireUnchanged: IO[Unit] = held(_ => ()) *> backend()(checkCatalogue(captured, inventory.inspect()))
       def validateClosure: IO[Unit] = {
         def receipts(after: Option[String]): IO[Unit] = held(authority.validateMutationIds(_, after))
           .flatMap(_.fold(IO.unit)(id => IO.defer(receipts(Some(id)))))
@@ -349,7 +443,15 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   def verifyAt(r: Reservation, witness: ReadbackWitness): IO[Verified] = backend() {
     check(witness.reservation == r, Refusal.WrongReservation)
     val found = store.read { unit => matching(unit, r) }
-    if (found.mode == Mode.Reserved) inventory.requireReserved(inventory.inspect(), r.target, witness.readHead.generation)
+    if (found.mode == Mode.Reserved) {
+      checkDeployment(found)
+      val observed = inventory.inspect()
+      checkCatalogue(found, observed)
+      inventory.requireReserved(observed, r.target, witness.readHead.generation)
+    } else if (found.mode == Mode.Verified) {
+      // A lost Verified reply is read-only recovery, but cannot bless a catalogue lost before its recovery.
+      checkCatalogue(found, inventory.inspect())
+    }
     val (answer, wrote) = store.write { unit =>
       val held = matching(unit, r)
       check(held.mode != Mode.Disabled, Refusal.Disabled)
@@ -358,6 +460,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         held.verified -> false
       } else {
         check(held.mode == Mode.Reserved && held.progress.phase == Phase.Ready, Refusal.NotReady)
+        checkDeployment(held)
         val observed = observedHead(unit, held)
         check(observed == witness.readHead, Refusal.TargetChanged)
         val result = held.copy(mode = Mode.Verified, inspected = Some(observed), verifiedAt = Some(newHead(unit)))
@@ -376,8 +479,12 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     check(root.isEmpty, Refusal.RootAuthority)
     check(retirement.verified == v && retirement.reservation == v.reservation, Refusal.WrongRetirement)
     val found = store.read(unit => matching(unit, v.reservation))
-    if (found.mode == Mode.Verified && found.verified == v)
-      inventory.requireReserved(inventory.inspect(), v.reservation.target, v.verifiedHead.generation)
+    if (found.mode == Mode.Verified && found.verified == v) {
+      checkDeployment(found)
+      val observed = inventory.inspect()
+      checkCatalogue(found, observed)
+      inventory.requireReserved(observed, v.reservation.target, v.verifiedHead.generation, afterRetirement = true)
+    }
     val (answer, wrote) = store.write { unit =>
       val held = matching(unit, v.reservation)
       check(held.mode != Mode.Disabled, Refusal.Disabled)
@@ -386,6 +493,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         held.completed -> false
       } else {
         check(held.mode == Mode.Verified && held.verified == v && held.head == v.verifiedHead, Refusal.WrongRetirement)
+        checkDeployment(held)
         boundHead(unit, held)
         val next = held.copy(mode = Mode.Complete, head = newHead(unit), transition = Some(retirement.transition))
         unit.admit(3, 3)
@@ -403,7 +511,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
 private[mongodb] object MongoTransfer {
   final case class Deployment(sourceLayouts: Set[Int], declaration: Digest, accounts: Digest, adoption: Digest, policy: Digest,
     users: List[DeclaredUser], accountKeyId: Option[String])
-  enum Step { case Reserve, Copy, Validate, Link, Fill, Disable, Verify, Complete }
+  enum Step { case Standing, AdmissionInventory, Reserve, Copy, Validate, Link, Fill, Disable, Verify, Complete }
   trait Seam {
     def before(step: Step): Unit = ()
     def after(step: Step): Unit = ()
