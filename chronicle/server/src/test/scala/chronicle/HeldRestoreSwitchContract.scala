@@ -55,7 +55,10 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   })
   private def lost(p: Plant,committed: Boolean,failure: Throwable,between: () => Unit): Lane=new Forward(p.l) {
     override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = {
-      real.write(id) { (s,x) => val result=work(s,x); if(!committed) throw failure; result }; between(); throw failure
+      val rollback=new IllegalStateException("roll back this switch")
+      try real.write(id) { (s,x) => val result=work(s,x); if(!committed) throw rollback; result }
+      catch { case e: IllegalStateException if e eq rollback => () }
+      between(); throw failure
     }
   }
   private def unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
@@ -148,7 +151,16 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     for(bad <- List(new Outcome.Prepared(h.row,RestoreToken(h.token.stage.copy(id=UUID.randomUUID.toString))),new Outcome.Prepared(h.row.copy(appended=StageProgress.Empty),h.token),
       new Outcome.Prepared(h.row.copy(effective=h.row.effective.copy(checkpoint="substituted")),h.token))) assertEquals(intercept[DomainError](p.switch.install(bad)).code,"conflict")
     p.f.indexing(false); p.f.indexing(true); assertEquals(intercept[DomainError](p.switch.install(h)).code,"stale-publication"); assertEquals(p.head,None)
-    val fresh=seal(p.l,p.id); assertNotEquals(fresh.token,h.token); assertEquals(intercept[DomainError](p.switch.install(h)).code,"stale-publication")
+    val p2=new HeldRestoreWriter(p.l.preparation); var step=p2.open(p.id); var i=0
+    def partial=p.read(_.journal.current.filter(r => r.stage.nonEmpty && r.phase==HeldRestoreJournal.Phase.Append && r.cursor.attempt!=h.row.cursor.attempt))
+    while(partial.isEmpty && step.isInstanceOf[Outcome.More] && i<1000) { step=p2.advance(step.asInstanceOf[Outcome.More].cursor,8); i+=1 }
+    val unfinished=partial.get
+    assertEquals(intercept[DomainError](p.switch.install(new Outcome.Prepared(unfinished,unfinished.stage.get))).code,"conflict")
+    assertEquals(p.row,unfinished); assertEquals(p.head,None)
+    val fresh=seal(p.l,p.id); assertNotEquals(fresh.token,h.token)
+    assertEquals(fresh.token.stage.version,h.token.stage.version)
+    val swapped=new Outcome.Prepared(fresh.row.copy(stage=Some(h.token)),h.token)
+    assertEquals(intercept[DomainError](p.switch.install(swapped)).code,"conflict"); assertEquals(intercept[DomainError](p.switch.install(h)).code,"stale-publication")
     assertEquals(p.switch.install(fresh).at,fresh.row.cursor)
     assertEquals(intercept[DomainError](p.switch.install(h)).code,"stale-publication")
   }}
