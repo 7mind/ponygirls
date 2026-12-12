@@ -3,13 +3,15 @@ package chronicle
 import chronicle.api.*
 import java.sql.{Connection,DriverManager,SQLException}
 import java.util.UUID
+import java.util.concurrent.{CompletableFuture,TimeUnit,TimeoutException}
 import scala.concurrent.duration.*
 import scala.util.Using
 
 /** Migration 045 (unit FR, the filter's relation): the flag of a superseded revision on `ch_revision_info` and the
   * index of the rows that are not marked, as a start makes them: on an empty archive and on one that the release
   * before left, at a second start, above the bound of the index's build with the operator's commands, beside an
-  * invalid index, and for a row that a statement inserts without naming the flag. And that the index takes every
+  * invalid index, and for a row that a statement inserts without naming the flag. That the operator's command for
+  * the column gives up where another transaction holds the table, and does not queue behind it. And that the index takes every
   * row that an ingest may store: its first key is the first characters of a row's project
   * (Database.projectKeyCharacters), so a project that is longer than a B-tree entry may be stops neither the
   * migration nor an insert.
@@ -25,7 +27,8 @@ import scala.util.Using
   * statement names its columns and not the flag.
   *
   * Not held here: who marks a row and when (SupersededRevisionsTest), and the order of a start's locks beside a
-  * marking (StartLockOrderTest). */
+  * marking (StartLockOrderTest). Nor the time after which the column's command gives up, which is a value of the
+  * notice's text: the case holds that it gives up, within a bound of the case's own. */
 final class SupersededRevisionsMigrationTest extends munit.FunSuite {
   import OwnedDatabase.{connected,service}
   import VectorRetentionFixtures.{request,steady}
@@ -241,6 +244,37 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     earlier(config)
     start(config,db,count(config,"SELECT pg_table_size('ch_revision_info')"))
     assertEquals((flag(config),index(config),ledger(config),rows(config)),(made,built,1L,(14L,0L)))
+  }}
+
+  /** How long the case of the held table lets the column's command wait before it says that the command queues: the
+    * case's own bound, of no value of the product's. */
+  private val givesUp=1.minute
+
+  test("FR (h): the column's command of the refusal gives up beside a transaction that holds the revisions' table and does not queue behind it: the printed commands, run as far as that command by the operator's session while another connection holds a lock of the table, end with a lock timeout, SQLSTATE 55P03, within the case's bound of a minute; no column is made, and the transaction that held the table reads on") { started { (config,db,_) =>
+    earlier(config)
+    ingested(config,db,1,2)
+    val refused=intercept[DomainError](start(config,db,count(config,"SELECT pg_table_size('ch_revision_info')")-1L))
+    assertEquals(refused.code,"migration-required")
+    // The commands as printed, as far as the one that adds the column.
+    val commands=printed(refused.detail)
+    val toTheColumn=commands.take(commands.indexOf(Database.supersededColumn)+1)
+    assertEquals(toTheColumn.lastOption,Some(Database.supersededColumn),s"the refusal prints the column's command: $commands")
+    connected(config) { holder =>
+      holder.setAutoCommit(false)
+      // A transaction of the serving release that has read the table: it holds the table's ACCESS SHARE lock, and
+      // the column's command asks for the ACCESS EXCLUSIVE one.
+      def read(): Option[Long] = Sql.one(holder,"SELECT count(*) FROM ch_revision_info")(_.getLong(1))
+      assertEquals(read(),Some(2L))
+      val session=CompletableFuture.supplyAsync[Option[String]](() => try { operator(config,toTheColumn*); None } catch { case refusal: SQLException => Some(refusal.getSQLState) })
+      val ended=try Right(session.get(givesUp.toSeconds,TimeUnit.SECONDS)) catch { case _: TimeoutException => Left(s"the column's command still waits for the table after $givesUp") }
+      // The transaction reads on, and ends. Its end lets a command through that still waited, so that the
+      // operator's session ends with the case.
+      val still=read()
+      holder.rollback()
+      session.get(givesUp.toSeconds,TimeUnit.SECONDS)
+      assertEquals((ended,still),(Right(Some("55P03")),Some(2L)))
+    }
+    assertEquals(flag(config),None,"the command that gave up made no column")
   }}
 
   test("FR (h): an invalid index, which an interrupted concurrent build leaves, refuses the start at any size with the drop and the build; the refused start leaves it as it was, and the commands as printed let the next start pass") { started { (config,db,built) =>
