@@ -27,6 +27,13 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       work(archive,scope.reads(joint.view(selected.pieces)),journal.history)
     }
 
+  private[memory] def readArchiveJoined[A](beforeFence: () => Unit)(work: (MemoryArchive,RetrievalReads,RetrievalReads,
+      PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]) => A): A =
+    readJoinedUsing(archive.publicationSearchUnits,beforeFence) { (selected,_,joint,scope) =>
+      val journal=new MemoryPiecesPreparation(joint,state.preparation)
+      work(archive,scope.reads(joint.view(selected.pieces)),scope.reads(joint.view(selected.heads)),journal.history)
+    }
+
   private def readJoinedUsing[A](selected: => MemorySearchUnits,beforeFence: () => Unit)
       (work: (MemorySearchUnits,AccountReading,Joint,SearchUnitsViews.Scope) => A): A = {
     val (answer,observed)=archive.committed {
