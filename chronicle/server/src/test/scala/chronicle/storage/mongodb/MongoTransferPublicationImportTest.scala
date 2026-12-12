@@ -71,8 +71,8 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
         Record.Context(root, 0L, window), Record.Context(child, 1L, suffix), piece, Record.PieceLink(root, chunk.id, 0, 0)) ++
       summaryBlocks ++ chunk.tags.flatMap(tag => Vector(Record.PublicationTag(root, tag), Record.LineageTag(root, tag, 1L))))
   }
-  private def open(db: TestDatabase, seed: F.Seed) = MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), Wide,
-    Vector(new MongoTransferRegistryImport(Wide), new MongoTransferPublicationImportFixture, new MongoTransferPublicationImport(Wide)))
+  private def open(db: TestDatabase, seed: F.Seed, bounds: Bounds = Wide) = MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), bounds,
+    Vector(new MongoTransferRegistryImport(bounds), new MongoTransferPublicationImportFixture, new MongoTransferPublicationImport(bounds)))
 
   database.test("publication membership and payload reappear from products across a stopped import") { db =>
     val seed = fixture(liveFlat = false, blockedSummary = true)
@@ -106,6 +106,19 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
           assertEquals(intercept[DomainError](storage.start(ArchiveDeclaration.of(config, catalog), _ => ())).code, "transfer-reserved")
         }
         _ <- open(db, seed).use(t => at(t, r, partial)(_.phase == Phase.Ready)).void
+        one = Bounds(1, Wide.bytes)
+        _ <- Vector(Kind.Generation, Kind.Interval).traverse_ { kind =>
+          val expected = frames(seed.records.filter(_.kind == kind))
+          for {
+            first <- open(db, seed).use(_.exporting(one)(_.page(kind, None)))
+            _ <- IO(assertEquals(first.records.map(encode), expected.take(1)))
+            next <- open(db, seed).use(_.exporting(one)(_.page(kind, Some(first.next.get))))
+            _ <- IO(assertEquals(next.records.map(encode), expected.slice(1, 2)))
+          } yield ()
+        }
+        _ <- open(db, seed).use(_.exporting(Wide)(pages(_, Kind.PublicationTag))).map { rows =>
+          assertEquals(frames(rows), frames(seed.records.filter(_.kind == Kind.PublicationTag)))
+        }
         complete <- open(db, seed).use(t => run(pair.source, t, seed, Wide, _ => IO.unit))
         _ <- IO(assert(complete.isInstanceOf[StoreMigration.Result.Finished]))
         _ <- open(db, seed).use(_.exporting(Wide) { view => for {
@@ -156,6 +169,20 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
         }
       } yield ()
     }.unsafeRunSync()
+  }
+
+  database.test("two large inline link parents fit the staged validation budget without a duplicate piece read") { db =>
+    val base = fixture(liveFlat = false)
+    val summary = "s" * (48 * 1024)
+    val bounds = Bounds(256, 128 * 1024)
+    val seed = base.copy(records = base.records.map {
+      case r: Record.Passage => r.copy(payload = Value.SemanticJson(Wire.encode(PassageInfo.codecJson, passage.copy(summary = summary))))
+      case r: Record.Piece => r.copy(payload = Value.SemanticJson(Wire.encode(Chunk.codecJson, chunk.copy(summary = summary))), legacySearch = None)
+      case r => r
+    })
+    F.memory(seed, F.Options()).use { pair => open(db, seed, bounds).use { t =>
+      run(pair.source, t, seed, bounds, _ => IO.unit).map(result => assert(result.isInstanceOf[StoreMigration.Result.Finished]))
+    } }.unsafeRunSync()
   }
 
   database.test("a versioned pin whose frozen tags disagree with its closed payload refuses before reserve") { db =>

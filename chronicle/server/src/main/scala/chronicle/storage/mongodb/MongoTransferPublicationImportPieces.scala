@@ -14,6 +14,7 @@ private[mongodb] object MongoTransferPublicationImportPieces {
 
   private final case class Revision(origin: ArchiveOrigin, messages: Int)
   private final case class Links(before: Option[Key], count: Long, firstOrdinal: Int)
+  private final case class LinkJoin(rows: Map[UUID, Record.PieceLink], passageBytes: Map[Int, Long])
   private final case class PiecesBefore(count: Long, beforeFirstLink: Long, firstPiece: PieceId)
   private final case class Pin(gen: StoredGeneration, owner: String, width: Int, bindingBytes: Long, registryBytes: Long)
   private final case class Profile(space: String, nativeBytes: Long)
@@ -44,16 +45,22 @@ private[mongodb] object MongoTransferPublicationImportPieces {
 
   final class Frozen private[MongoTransferPublicationImportPieces] (pins: Map[UUID, Pin], links: Map[UUID, Links],
     revisions: Map[RevisionId, Revision], messages: Map[ArchiveOrigin, Option[Key]],
-    sources: Map[UUID, Long], transitions: Map[UUID, ReadCost]) {
+    sources: Map[UUID, Long], transitions: Map[UUID, ReadCost], passages: Map[UUID, Option[Key]], stageBytes: Record => Long) {
     // The parent walk asks pieces in (origin, ordinal, id) order, their links in (origin, id) order.
     // Retain at most the single origin whose locator census the actual reader has admitted.
-    private var current = Option.empty[(UUID, Map[UUID, Record.PieceLink])]
+    private var current = Option.empty[(UUID, LinkJoin)]
     private def joined(view: ExportView, piece: Record.Piece, bounds: Bounds): IO[Option[Record.PieceLink]] = {
       val origin = piece.id.origin
+      def admit(lookup: LinkJoin): Option[Record.PieceLink] = lookup.rows.get(piece.id.id).map { link =>
+        val passage = lookup.passageBytes.getOrElse(link.passageOrdinal, fail(link, Refusal.MissingLink))
+        // Both common closure probes and the focus are charged to the same staged-read budget.
+        need(stageBytes(link) + stageBytes(piece) + passage <= bounds.bytes, link, Refusal.Limit)
+        link
+      }
       links.get(origin) match {
         case None => IO.pure(None)
         case Some(group) => synchronized(current.filter(_._1 == origin)).map(_._2) match {
-          case Some(lookup) => IO.pure(lookup.get(piece.id.id))
+          case Some(lookup) => IO(admit(lookup))
           case None => IO.defer {
             val lookup = mutable.HashMap.empty[UUID, Record.PieceLink]
             seek(view, Kind.PieceLink, Vector(Part.Id(origin)), group.before, bounds) {
@@ -61,10 +68,21 @@ private[mongodb] object MongoTransferPublicationImportPieces {
                 need(lookup.size.toLong < group.count && lookup.put(link.id, link).isEmpty, link, Refusal.Duplicate)
                 None
               case other => fail(other, Refusal.InvalidRecord)
-            }.map { _ =>
+            }.flatMap { _ =>
               need(lookup.size.toLong == group.count, piece, Refusal.InvalidDensity)
-              synchronized { current = Some(origin -> lookup.toMap) }
-              lookup.get(piece.id.id)
+              val wanted = mutable.HashSet.from(lookup.valuesIterator.map(_.passageOrdinal))
+              val sizes = mutable.HashMap.empty[Int, Long]
+              val predecessor = passages.getOrElse(origin, fail(piece, Refusal.MissingLink))
+              seek(view, Kind.Passage, Vector(Part.Id(origin)), predecessor, bounds) {
+                case pass: Record.Passage =>
+                  if (wanted.remove(pass.position)) sizes(pass.position) = stageBytes(pass)
+                  Option.when(wanted.isEmpty)(())
+                case other => fail(other, Refusal.InvalidRecord)
+              }.map { _ =>
+                val result = LinkJoin(lookup.toMap, sizes.toMap)
+                synchronized { current = Some(origin -> result) }
+                admit(result)
+              }
             }
           }
         }
@@ -93,7 +111,7 @@ private[mongodb] object MongoTransferPublicationImportPieces {
     }
   }
 
-  def census(source: ExportView, bounds: Bounds, core: Intervals): IO[Frozen] = IO.defer {
+  def census(source: ExportView, bounds: Bounds, core: Intervals, stageBytes: Record => Long): IO[Frozen] = IO.defer {
     val links = mutable.HashMap.empty[UUID, Links]
     val sizes = mutable.LinkedHashMap.empty[UUID, PiecesBefore]
     val revisions = mutable.HashMap.empty[RevisionId, Revision]
@@ -104,6 +122,8 @@ private[mongodb] object MongoTransferPublicationImportPieces {
     val sources = mutable.HashMap.empty[UUID, Long]
     val pins = mutable.HashMap.empty[UUID, Pin]
     val messages = mutable.HashMap.empty[ArchiveOrigin, Option[Key]]
+    val passages = mutable.HashMap.empty[UUID, Option[Key]]
+    var priorPassage = Option.empty[Key]
     var priorLink = Option.empty[Key]
     var priorMessage = Option.empty[Key]
     var charged = 0L
@@ -129,7 +149,7 @@ private[mongodb] object MongoTransferPublicationImportPieces {
         sizes(origin) = prev.copy(count = prev.count + 1L, beforeFirstLink = prev.beforeFirstLink + (if (before) 1L else 0L))
       case other => fail(other, Refusal.InvalidRecord)
     } *> IO.defer {
-      if (sizes.isEmpty && links.isEmpty) IO.pure(new Frozen(Map.empty, Map.empty, Map.empty, Map.empty, Map.empty, Map.empty))
+      if (sizes.isEmpty && links.isEmpty) IO.pure(new Frozen(Map.empty, Map.empty, Map.empty, Map.empty, Map.empty, Map.empty, Map.empty, stageBytes))
       else {
         def generationBindings: IO[Unit] = walk(source, Kind.Generation, bounds) {
           case r: Record.Generation if sizes.contains(r.id.id) =>
@@ -191,6 +211,16 @@ private[mongodb] object MongoTransferPublicationImportPieces {
               priorMessage = Some(key(r))
             case other => fail(other, Refusal.InvalidRecord)
           }
+        } *> IO.defer {
+          if (links.isEmpty) IO.unit else walk(source, Kind.Passage, bounds) {
+            case pass: Record.Passage =>
+              if (links.contains(pass.origin) && !passages.contains(pass.origin)) {
+                allocate(pass, 48L + priorPassage.iterator.map(encodeKey(_).size).sum)
+                passages(pass.origin) = priorPassage
+              }
+              priorPassage = Some(key(pass))
+            case other => fail(other, Refusal.InvalidRecord)
+          }
         } *> IO {
           links.keysIterator.filterNot(sizes.contains).foreach { id =>
             MongoTransferPublicationCore.refuse(Refusal.MissingLink, Kind.PieceLink, Some(Key(Kind.PieceLink, Vector(Part.Id(id)))))
@@ -207,7 +237,7 @@ private[mongodb] object MongoTransferPublicationImportPieces {
               MongoTransferPublicationCore.refuse(Refusal.MissingLink, Kind.Piece, Some(Key(Kind.Piece, Vector(Part.Id(id))))))
             row
           }.toMap
-          new Frozen(pins.toMap, links.toMap, revisions.toMap, messages.toMap, sources.toMap, readCost)
+          new Frozen(pins.toMap, links.toMap, revisions.toMap, messages.toMap, sources.toMap, readCost, passages.toMap, stageBytes)
         }
       }
     }
@@ -220,9 +250,5 @@ private[mongodb] object MongoTransferPublicationImportPieces {
   }
   def link(view: StageView, r: Record.Piece): Option[Record.PieceLink] = view.get(Link.Exact(Key(Kind.PieceLink, Vector(Part.Id(r.id.origin), Part.Id(r.id.id))))).collect {
     case l: Record.PieceLink => l
-  }
-  def validateLink(view: StageView, r: Record.PieceLink): Unit = {
-    val found = view.get(Link.PieceId(r.origin, r.id)).collect { case p: Record.Piece => p }
-    need(r.position >= 0 && r.passageOrdinal >= 0 && found.exists(_.id.ordinal == r.position), r, Refusal.MissingLink)
   }
 }

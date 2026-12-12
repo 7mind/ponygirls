@@ -50,7 +50,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
       case None => (for {
         core <- MongoTransferPublicationImportFrozen.intervals(source, bounds, stageBytes)
         tags <- Tags.census(source, bounds, stageBytes, core.materialize(source, _, bounds))
-        pieces <- PiecesImport.census(source, bounds, core)
+        pieces <- PiecesImport.census(source, bounds, core, stageBytes)
       } yield Frozen(core, tags, pieces)).flatTap { data => IO {
         synchronized { frozen = Some(new java.lang.ref.WeakReference(source) -> data) }
       } }
@@ -149,8 +149,8 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
           // Frozen cost verified the native codec with the bound registered space. The stage must
           // independently close its physical origin and positional link, not guess either from payload.
           own(view, r, r.id.origin, chronicle.GenerationRows.Kind.Piece, (0, r.id.ordinal.toLong))
-          PiecesImport.link(view, r).foreach(l => need(l.position == r.id.ordinal, r, Refusal.MissingLink))
-        case r: Record.PieceLink => PiecesImport.validateLink(view, r)
+          PiecesImport.link(view, r).foreach(l => need(l.position == r.id.ordinal, l, Refusal.MissingLink))
+        case _: Record.PieceLink => () // Control closes both aliases; the piece's reverse lookup checked its ordinal.
         case r: Record.PublicationTag =>
           need(TagCounts.valid(r.tag), r, Refusal.InvalidRecord)
           val gen = view.get(Link.Generation(r.generation)).collect { case g: Record.Generation => g }
@@ -207,8 +207,43 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
     Promotion(None, Vector.empty)
   }
 
-  // `validateClosure` precedes a scan; prepare the existing witnessed product order in its successive
-  // short snapshots. The order contains only locators and is never persisted in the target or in a receipt.
+  // Only completed locator directories survive the reads that prepared them. An export at a different
+  // native head never uses either directory, and direct generation and passage seeks need no directory.
+  private val nativeCore = new MongoTransferPublicationCore()
+  private var coreOrder = Option.empty[(ExportWitness.Target, MongoTransferPublicationCore)]
+  private var tagOrder = Option.empty[(ExportWitness.Target, MongoTransferPublicationTags)]
+  private def orderedCore(at: ExportWitness.Target): Option[MongoTransferPublicationCore] =
+    synchronized(coreOrder.collect { case (`at`, reader) => reader })
+  private def orderedTags(at: ExportWitness.Target): Option[MongoTransferPublicationTags] =
+    synchronized(tagOrder.collect { case (`at`, reader) => reader })
+  private def rememberCore(at: ExportWitness.Target, order: MongoTransferPublicationCoreOrder): MongoTransferPublicationCore = synchronized {
+    val ready = new MongoTransferPublicationCore(Some(order.result()))
+    coreOrder = Some(at -> ready)
+    ready
+  }
+  private def rememberTags(at: ExportWitness.Target, order: MongoTransferPublicationTagsOrder): MongoTransferPublicationTags = synchronized {
+    val ready = new MongoTransferPublicationTags(order.result())
+    tagOrder = Some(at -> ready)
+    ready
+  }
+
+  override def preparePage(at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds)(
+    held: (ReadUnit => Boolean) => IO[Boolean]): IO[Unit] = IO.defer {
+    after.foreach(_.check(kind, at.snapshot))
+    def finish(step: ReadUnit => Boolean)(ready: => Unit): IO[Unit] =
+      held(step).flatMap(done => if (done) IO(ready) else IO.defer(finish(step)(ready)))
+    kind match {
+      case Kind.Interval | Kind.Span | Kind.Context if orderedCore(at).isEmpty =>
+        val order = new MongoTransferPublicationCoreOrder(at)
+        finish(order.step(_, at, limits)) { rememberCore(at, order); () }
+      case Kind.PublicationTag | Kind.LineageTag if orderedTags(at).isEmpty =>
+        val order = new MongoTransferPublicationTagsOrder(at, MongoTransferPublicationTagsOrder.DirectoryBytes)
+        finish(order.step(_, at, limits)) { rememberTags(at, order); () }
+      case _ => IO.unit
+    }
+  }
+
+  // The independent closure sweep still inventories the whole product at the witnessed head.
   private var product = Option.empty[ProductSweep]
   private enum ReadPhase { case CoreOrder, CoreCoverage, TagsOrder, TagsCoverage, PiecesCoverage, Done }
   private final class ProductSweep(val at: ExportWitness.Target) {
@@ -219,8 +254,6 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
     var phase = ReadPhase.CoreOrder
     var step = 0L
   }
-  private def reader(at: ExportWitness.Target, kind: Kind): MongoTransferPublicationCore =
-    synchronized(product.filter(_.at == at).flatMap(_.reader)).getOrElse(MongoTransferPublicationCore.refuse(Refusal.NotReady, kind))
   private def ticket(step: Long): Bytes = ByteBuffer.allocate(8).putLong(step).array().toVector
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], limits: Bounds): Option[Bytes] = synchronized {
     val sweep = if (after.isEmpty) {
@@ -234,7 +267,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
     sweep.phase match {
       case CoreOrder =>
         if (sweep.order.step(unit, at, limits)) {
-          sweep.reader = Some(new MongoTransferPublicationCore(Some(sweep.order.result())))
+          sweep.reader = Some(rememberCore(at, sweep.order))
           sweep.phase = CoreCoverage
         }
         continue()
@@ -244,7 +277,7 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
       }
       case TagsOrder =>
         if (sweep.tagOrder.step(unit, at, limits)) {
-          sweep.tags = Some(new MongoTransferPublicationTags(sweep.tagOrder.result()))
+          sweep.tags = Some(rememberTags(at, sweep.tagOrder))
           sweep.phase = TagsCoverage
         }
         continue()
@@ -261,12 +294,13 @@ private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) exte
   }
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page = kind match {
     case Kind.PublicationTag | Kind.LineageTag =>
-      val tags = synchronized(product.filter(_.at == at).flatMap(_.tags)).getOrElse(MongoTransferPublicationCore.refuse(Refusal.NotReady, kind))
-      tags.page(unit, at, kind, after, limits)
+      orderedTags(at).getOrElse(MongoTransferPublicationCore.refuse(Refusal.NotReady, kind)).page(unit, at, kind, after, limits)
     case Kind.Piece | Kind.PieceLink => MongoTransferPublicationPieces.page(unit, at, kind, after, limits)
-    case _ => reader(at, kind).page(unit, at, kind, after, limits)
+    case Kind.Interval | Kind.Span | Kind.Context =>
+      orderedCore(at).getOrElse(MongoTransferPublicationCore.refuse(Refusal.NotReady, kind)).page(unit, at, kind, after, limits)
+    case _ => nativeCore.page(unit, at, kind, after, limits)
   }
   def productBlock(unit: ReadUnit, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes =
     if (obligation.parent.kind == Kind.Piece) MongoTransferPublicationPieces.productBlock(unit, at, obligation, offset)
-    else reader(at, obligation.parent.kind).block(unit, at, obligation.parent, obligation.field, offset).bytes
+    else nativeCore.block(unit, at, obligation.parent, obligation.field, offset).bytes
 }
