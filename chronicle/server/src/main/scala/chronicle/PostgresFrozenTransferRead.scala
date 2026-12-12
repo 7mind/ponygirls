@@ -95,10 +95,28 @@ private[chronicle] object PostgresFrozenTransferRead {
 
   def textBytes(column: String): String = s"coalesce(pg_catalog.octet_length($column)::bigint,0)"
   def accountFieldBytes(column: String): String = s"${textBytes(column)}*$MaxStringEscape"
-  def packedBytes(column: String): String = s"""coalesce(CASE pg_catalog.pg_column_compression($column)
-    WHEN 'pglz' THEN (pg_catalog.pg_column_size($column)::bigint+4)*$MaxToastExpansion
-    WHEN 'lz4' THEN (pg_catalog.pg_column_size($column)::bigint+4)*$MaxToastExpansion
-    ELSE pg_catalog.pg_column_size($column)::bigint END,0)*$MaxStringEscape"""
+  // A value stored compressed is charged by its true expanded size when its STORED size is within
+  // PackedProbeStoredCap: the size comes from a function applied to the column, so the server
+  // detoasts it (at most (cap+4)*256 bytes) and no byte crosses to the JVM. Above the cap, and for a column
+  // whose type has no such probe, the worst case stays: (stored+4)*256. The CASE guards the detoasting
+  // expression itself (a CASE branch is evaluated only when taken). Every charge keeps the string allowance.
+  private val PackedProbeStoredCap = 64L * 1024
+  private def packed(column: String, expanded: Option[String]): String = {
+    val stored = s"pg_catalog.pg_column_size($column)::bigint"
+    val worst = s"($stored+4)*$MaxToastExpansion"
+    val compressed = expanded.fold(worst)(exact => s"CASE WHEN $stored <= $PackedProbeStoredCap THEN $exact ELSE $worst END")
+    s"""coalesce(CASE pg_catalog.pg_column_compression($column)
+      WHEN 'pglz' THEN $compressed
+      WHEN 'lz4' THEN $compressed
+      ELSE $stored END,0)*$MaxStringEscape"""
+  }
+  def packedBytes(column: String): String = packed(column, None)
+  // jsonb: an empty path returns the detoasted datum (a container as it is, a scalar rebuilt once).
+  def packedJsonbBytes(column: String): String =
+    packed(column, Some(s"pg_catalog.pg_column_size($column OPERATOR(pg_catalog.#>) '{}'::pg_catalog.text[])::bigint"))
+  // tsvector: setweight with no lexeme selected copies the detoasted value unchanged.
+  def packedWordsBytes(column: String): String =
+    packed(column, Some(s"pg_catalog.pg_column_size(pg_catalog.setweight($column,'D'::pg_catalog.\"char\",'{}'::pg_catalog.text[]))::bigint"))
   def charge(cols: String*): String = (TupleCharge.toString +: cols).mkString("+")
 
   /** Native size probes return small scalars (and optionally the already-indexed account key), not decrypted or

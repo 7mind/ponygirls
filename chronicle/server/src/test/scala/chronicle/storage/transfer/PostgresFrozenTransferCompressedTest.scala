@@ -2,12 +2,20 @@ package chronicle.storage.transfer
 
 import cats.effect.unsafe.implicits.global
 import chronicle.{Wire as ProductWire, *}
-import chronicle.api.Message
+import chronicle.api.{Chunk, Message, Span}
+import java.util.UUID
 import Manifest.*
 import PostgresTransferFenceFixture.{current, owned}
 import UploadFixtures.{header, pi, request, source}
 
 final class PostgresFrozenTransferCompressedTest extends munit.FunSuite {
+  private def finish(step: => Boolean): Unit = {
+    var remaining = 16
+    var done = step
+    while (!done && remaining > 0) { remaining -= 1; done = step }
+    assert(done)
+  }
+
   private def checkMessage(text: String): Unit = owned { f =>
     f.db.initialize()
     val archive = new PostgresArchive(f.db, f.config)
@@ -28,14 +36,8 @@ final class PostgresFrozenTransferCompressedTest extends munit.FunSuite {
       new PostgresFrozenTransferArchiveFiles.Reads(None))
     def checked[A](run: PostgresTransferFence.ReadSession => A): A = fence.readFrozen(frozen)(run).unsafeRunSync()
     val reader = reopen()
-    def index(run: PostgresTransferFence.ReadSession => Boolean): Unit = {
-      var remaining = 16
-      var done = checked(run)
-      while (!done && remaining > 0) { remaining -= 1; done = checked(run) }
-      assert(done)
-    }
-    index(s => reader.prepareStep(s, frozen, Kind.Message))
-    index(s => reader.compareStep(s, frozen, Kind.Message))
+    finish(checked(s => reader.prepareStep(s, frozen, Kind.Message)))
+    finish(checked(s => reader.compareStep(s, frozen, Kind.Message)))
     val page = try checked(s => reader.parents(s, frozen, Kind.Message, None, Bounds.Production)) catch {
       case e: TransferFailure =>
         println(s"compressed archive refusal: ${e.code} ${e.kind}")
@@ -109,6 +111,93 @@ final class PostgresFrozenTransferCompressedTest extends munit.FunSuite {
       val witness = current(f.db).freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
       refuse(f, witness, "below", expectExpansion = true)
       refuse(f, witness, "above", expectExpansion = false)
+    }
+  }
+
+  test("the packed charge is the true expanded size within the probe cap and the worst case above it") {
+    owned { f =>
+      f.db.initialize()
+      val within = plant(f.db, "within", "lz4", 0, 600000)
+      val above = plant(f.db, "above", "lz4", 100000, 3000000)
+      val plain = plant(f.db, "plain", "external", 0, 1000)
+      assert(within.compression.nonEmpty && above.compression.nonEmpty && plain.compression.isEmpty)
+      assert(within.stored <= 64 * 1024 && above.stored > 64 * 1024, s"$within / $above")
+      def charged(id: String): Long = f.db.transaction(c => Sql.one(c,
+        s"SELECT ${PostgresFrozenTransferRead.packedJsonbBytes("value")} FROM zz_transfer_datum_fixture WHERE id=?", id)(_.getLong(1))).get
+      assertEquals(charged("within"), within.expanded * 6)
+      assertEquals(charged("above"), (above.stored + 4) * 256 * 6)
+      assertEquals(charged("plain"), plain.stored * 6)
+
+      f.db.transaction { c =>
+        Sql.exec(c, "CREATE TABLE zz_words(id int PRIMARY KEY, words tsvector NOT NULL)")
+        Sql.exec(c, "ALTER TABLE zz_words ALTER COLUMN words SET COMPRESSION lz4")
+        Sql.exec(c, "INSERT INTO zz_words SELECT 1, to_tsvector('simple', (SELECT string_agg('word' || lpad(i::text, 6, '0'), ' ') FROM generate_series(1, 3000) i))")
+      }
+      val (stored, compression, size, charge) = f.db.transaction(c => Sql.one(c,
+        s"SELECT pg_column_size(words), pg_column_compression(words), pg_column_size(words || ''::tsvector), ${PostgresFrozenTransferRead.packedWordsBytes("words")} FROM zz_words")(r =>
+        (r.getLong(1), Option(r.getString(2)), r.getLong(3), r.getLong(4))).get)
+      assert(compression.contains("lz4") && size > stored, s"$stored/$compression/$size")
+      assertEquals(charge, size * 6)
+    }
+  }
+
+  test("a product publication with compressed word evidence matches the uncharged oracle's canonical Piece") {
+    owned { f =>
+      f.db.initialize()
+      f.db.transaction(c => Sql.exec(c, "ALTER TABLE ch_search_words ALTER COLUMN words SET COMPRESSION lz4"))
+      val alphabet = ('a' to 'z') ++ ('0' to '9')
+      val tokens = new scala.util.Random(53081).shuffle(for (a <- alphabet; b <- alphabet) yield s"$a$b")
+      val text = tokens.take(682).mkString(" ")
+      // One long repeated lexeme supplies a compressible run; the other distinct terms
+      // keep the physical vector above the old threshold even after compression.
+      val summary = ("x" * 500) + " " + tokens.slice(682, 848).mkString(" ")
+      val tags = tokens.drop(1015).grouped(21).map(_.mkString(" ")).toList
+      val m = PublicationFixtures.message("body", 0, text)
+      val archive = new PostgresArchive(f.db, f.config)
+      val revision = archive.ingest("a", PublicationFixtures.request(List(m)))
+      val claim = archive.claim(Set(f.config.profile), ClaimScope.Owner("a"), Worker.Leases.production.lease.toSeconds.toInt).get
+      val piece = Chunk(UUID.randomUUID(), revision.sessionId, text, summary, tags, List(Span(m.id, 0, text.length)), 0.0)
+      assert(archive.publish(claim, List(IndexedChunk(piece, List(1.0, 0.0, 0.0)))))
+      val (stored, compression) = f.db.transaction(c => Sql.one(c,
+        "SELECT pg_column_size(words),pg_column_compression(words) FROM ch_search_words WHERE id=?", piece.id)(r =>
+        r.getLong(1) -> Option(r.getString(2))).get)
+      assert(compression.nonEmpty && stored > 5457, s"word fixture did not exercise the refusal: $stored/$compression")
+      println(s"compressed words fixture: stored=$stored compression=$compression oldCharge=${(stored+4)*256*6}")
+
+      val kind = Kind.Piece
+      val fence = current(f.db)
+      val witness = fence.freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
+      val volume = new PostgresTransferOrderMemory
+      val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer, volume.open(witness, Set(kind)))
+      finish(fence.readFrozen(witness)(s => reader.prepareOrder(s, witness, kind)).unsafeRunSync())
+      finish(fence.readFrozen(witness)(s => reader.compareOrder(s, witness, kind)).unsafeRunSync())
+      def read(s: PostgresTransferFence.ReadSession): Record.Piece =
+        reader.parents(s, witness, kind, None, Bounds.Production).read.page.records match {
+          case Vector(row: Record.Piece) => row
+          case _ => fail("expected the published Piece")
+        }
+      // Independent oracle path: bypass only the charge for this one frozen words row. All
+      // evidence reads, validity checks and canonical encoding still run on the product row.
+      val probes = new java.util.concurrent.atomic.AtomicInteger
+      val oracle = new StatementProbe(oracleSql = sql => {
+        val from = sql.lastIndexOf(" FROM ONLY ")
+        if (from >= 0 && sql.substring(from).contains(".\"ch_search_words\" WHERE id=?") &&
+          sql.take(from).contains("pg_column_compression(words)")) {
+          probes.incrementAndGet()
+          "SELECT 0::bigint" + sql.substring(from)
+        } else sql
+      })
+      val expected = checked(f, witness, oracle)(read)
+      assertEquals(probes.get(), 1)
+      assertEquals(expected.id.id, piece.id)
+      assertEquals(expected.payload, Value.SemanticJson(ProductWire.encode(Chunk.codecJson, piece)))
+      assert(expected.legacySearch.nonEmpty)
+      val actual = try fence.readFrozen(witness)(read).unsafeRunSync() catch {
+        case e: TransferFailure =>
+          println(s"compressed words refusal: ${e.code} ${e.kind}")
+          throw e
+      }
+      assertEquals(encode(actual), encode(expected))
     }
   }
 

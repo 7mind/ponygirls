@@ -123,7 +123,7 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
       } else vector
       val nativeWords = s.table("ch_search_words")
       val chunkTable = s.table(chunks)
-      val packed = found(s,Query(s"SELECT ${packedBytes("words")} FROM ONLY $nativeWords WHERE id=?",Seq(id.id)),kind,Refusal.InvalidPosting)(_.getLong(1))
+      val packed = found(s,Query(s"SELECT ${packedWordsBytes("words")} FROM ONLY $nativeWords WHERE id=?",Seq(id.id)),kind,Refusal.InvalidPosting)(_.getLong(1))
       budget.charge(packed)
       val passageWords = s"${identifier(s.schema)}.ch_passage_words"
       // Bound the text before either English tsvector production or portable folding/splitting.

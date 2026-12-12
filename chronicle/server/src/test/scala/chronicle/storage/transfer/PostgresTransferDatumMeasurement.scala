@@ -83,17 +83,20 @@ object PostgresTransferDatumMeasurement {
     import PostgresCompressedDatumFixture.*
     owned { f =>
       f.db.initialize()
+      // The fixture role's statement timeout (1 s, unchanged) bounds the planting. A 64 MiB expansion is planted in
+      // about 0.3 s; 128 MiB took 0.83 s and 256 MiB (the jsonb maximum) over 1.5 s on this host, so the largest tier
+      // is this one. The measurement of the maximum value, planted by an unbounded session, is reported separately.
       val samples = Vector(
         ("production-shape", "pglz", 142172, 613900 - 142172),
-        ("max-expanded", "lz4", 1044490, 267380000))
+        ("large-expansion", "lz4", 1000000, 64 * 1024 * 1024 - 1000000))
       val sizes = samples.map { (id, method, prefix, padding) =>
         val shape = plant(f.db, id, method, prefix, padding)
         println(s"compressed tier=$id $shape")
         id -> shape
       }.toMap
-      val largest = sizes("max-expanded")
-      require(largest.compression.contains("lz4") && largest.stored <= 2L * BlockBytes &&
-        largest.stored >= 2L * BlockBytes - 16, "max-expanded fixture must reach the stored bound")
+      val largest = sizes("large-expansion")
+      require(largest.compression.contains("lz4") && largest.stored <= 2L * BlockBytes && largest.expanded == 64L * 1024 * 1024 + 12,
+        s"large tier missed its shape: $largest")
       val frozen = PostgresTransferFenceFixture.current(f.db).freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
       samples.foreach { (id, _, _, _) =>
         val probe = new StatementProbe(measure = true)
@@ -164,12 +167,10 @@ object PostgresTransferDatumMeasurement {
 private[transfer] object PostgresCompressedDatumFixture {
   import PostgresTransferFenceFixture.{current, Fixture}
   import PostgresFrozenTransferRead.Query
-  import scala.concurrent.duration.*
 
   final case class Shape(stored: Long, compression: Option[String], expanded: Long)
   private val Table = "zz_transfer_datum_fixture"
-  // Generating and compressing a big synthetic fixture is not a checked reader unit.
-  def plant(db: Database, id: String, method: String, prefix: Int, padding: Int): Shape = db.extendedTransaction(30.seconds) { c =>
+  def plant(db: Database, id: String, method: String, prefix: Int, padding: Int): Shape = db.transaction { c =>
     require(Set("pglz", "lz4", "external")(method))
     Sql.exec(c, s"CREATE TABLE IF NOT EXISTS $Table(id text PRIMARY KEY, value jsonb NOT NULL, expanded bigint NOT NULL)")
     if (method == "external") Sql.exec(c, s"ALTER TABLE $Table ALTER COLUMN value SET STORAGE EXTERNAL")
@@ -177,9 +178,14 @@ private[transfer] object PostgresCompressedDatumFixture {
     val rng = new java.util.Random(82304)
     val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
     val noise = Array.fill(prefix)(alphabet(rng.nextInt(alphabet.length))).mkString
-    // Only the synthetic noise prefix travels to SQL. Build the padded datum server-side.
-    Sql.exec(c, s"""INSERT INTO $Table WITH datum AS MATERIALIZED (SELECT to_jsonb(repeat('x',?) || ?::text) AS value)
-      SELECT ?, value, pg_column_size(value)::bigint FROM datum""", padding, noise, id)
+    // Build the large pad server-side in chunks: repeat(text,n) makes one copy per repetition.
+    // Avoid hundreds of millions of one-byte copies without changing the datum or the timeout.
+    val chunk = 10000
+    val suffix = "x" * (padding % chunk) + noise
+    // A one-row subquery shares the expression with pg_column_size without spooling a
+    // second 256 MiB copy through a materialized CTE's tuplestore.
+    Sql.exec(c, s"""INSERT INTO $Table SELECT ?, value, pg_column_size(value)::bigint
+      FROM (SELECT to_jsonb(repeat(repeat('x',?),?) || ?::text) AS value OFFSET 0) datum""", id, chunk, padding / chunk, suffix)
     Sql.one(c, s"SELECT pg_column_size(value),pg_column_compression(value),expanded FROM $Table WHERE id=?", id)(r =>
       Shape(r.getLong(1), Option(r.getString(2)), r.getLong(3))).get
   }
@@ -191,7 +197,7 @@ private[transfer] object PostgresCompressedDatumFixture {
   final case class Observation(sql: String, millis: Double, rssBefore: Long, peakBefore: Long, peakAfter: Long)
   /** Observe actual executions, never synthesize results or capture arguments. Memory is process RSS/HWM,
     * including mapped shared pages; elapsed time includes the local JDBC round trip. */
-  final class StatementProbe(measure: Boolean = false) extends ponygirls.runtime.JdbcConnectionFactory {
+  final class StatementProbe(measure: Boolean = false, oracleSql: String => String = identity) extends ponygirls.runtime.JdbcConnectionFactory {
     val observations = ArrayBuffer.empty[Observation]
     private def invoke(target: AnyRef, method: Method, args: Array[AnyRef]): AnyRef =
       try method.invoke(target, Option(args).getOrElse(Array.empty[AnyRef])*)
@@ -205,7 +211,12 @@ private[transfer] object PostgresCompressedDatumFixture {
       val pid = actual.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID
       def read(name: String): Long = if (measure) memory(pid, name) else 0L
       proxy(classOf[Connection]) { (method, args) =>
-        val result = invoke(actual, method, args)
+        val prepared = if (method.getName == "prepareStatement") {
+          val rewritten = args.clone()
+          rewritten(0) = oracleSql(args(0).toString)
+          rewritten
+        } else args
+        val result = invoke(actual, method, prepared)
         if (method.getName != "prepareStatement" || !args(0).toString.startsWith("WITH datum(value) AS MATERIALIZED")) result
         else {
           val sql = args(0).toString

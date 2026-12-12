@@ -50,6 +50,10 @@ private[chronicle] object PostgresTransferDatumRenderer extends Renderer {
         // The frozen row cannot change between statements. The CTE still holds the original datum;
         // an empty path detoasts it inside the size probe, without formatting it or copying the
         // expanded value into a tuplestore. This size already includes the full varlena header.
+        // PostgreSQL 18 serializes a jsonb value only through convertToJsonb, which refuses any
+        // container (a nested one is part of its root) above 2^28-1 bytes (JENTRY_OFFLENMASK): no jsonb
+        // datum, so no expansion here, exceeds 2^28+3 bytes. The empty path returns the detoasted container
+        // as it is, and rebuilds a raw scalar once (measured at the maximum: 2x resident, 3x address space).
         one("SELECT pg_catalog.pg_column_size(value OPERATOR(pg_catalog.#>) '{}'::pg_catalog.text[])::bigint FROM datum")(_.getLong(1))
       case _ => throw TransferFailure(Refusal.Limit,Some(kind))
     }

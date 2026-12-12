@@ -278,7 +278,7 @@ private[chronicle] object PostgresFrozenTransferSearchNative {
     def archiveEvidence(id: UUID): (UUID,UUID,String,List[String],ValueRef) = {
       orders(Chunks -> Vector("id"))
       val tail = s"FROM ONLY ${t(Chunks)} WHERE id=?"
-      val charged = need(one(s"SELECT ${PostgresFrozenTransferRead.packedBytes("value")} $tail",id)(_.getLong(1)))
+      val charged = need(one(s"SELECT ${PostgresFrozenTransferRead.packedJsonbBytes("value")} $tail",id)(_.getLong(1)))
       budget.allocate(Math.multiplyExact(charged,2))
       val ref = need(one(s"""WITH chosen(raw) AS MATERIALIZED(SELECT pg_catalog.convert_to(value->>'text','UTF8') $tail)
         SELECT octet_length(raw)::bigint,pg_catalog.sha256(raw) FROM chosen WHERE raw IS NOT NULL""",id) { r =>
