@@ -724,6 +724,9 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     answers them under the C collation: the rows are put in that order in the process, because the order of their
     keys is another one for an id that holds a `/` or a `%` or is empty (a key writes those escaped; the port's
     caller admits none of them in an id).
+  The following Activity and hint implementation notes are historical; see **Measured Activity and hint reads
+  (H10a.1)** below for the current plan and limits.
+
   - **`ActivityIndex`** (`ClickHouseActivity`). Activity keeps no rows of its own on this store: a read is one unit
     that only reads, of one state, over rows that the units of what it shows write already. An owner's collectors
     (`ch.collector`: the unit of a newer report); its sources with their heads (`ch.srcby`: the ingest that makes a
@@ -1153,6 +1156,107 @@ is answered in 1,057 bytes by ten statements, three of which read the message (3
 the read, the engine's and the storage's (`floor` apart, which reads the floor's row alone), the store of a case
 being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
 read rows that an ingest writes already (`ch_messages` with its `fold`).
+
+**Measured Activity and hint reads (H10a.1).** This section supersedes the descriptions of the A4a/A4b-1
+implementation and the older `ActivityMeasurement` timings below. No row writer, layout, literal Find or
+serving selector changed. Ordinary and claim-order pages do exact selection in one snapshot: count before
+seeking, use stable typed positions (NULL last, job UUID or collector id ascending on ties), and fetch only
+the selected jobs' bodies in that snapshot. The report-to-head join assigns the longest literal collector
+prefix. The queue projects older-revision blockers and exact prefix ranks over all eligible candidates
+before the viewer's page is cut; no other owner's identity travels in the answer. The queue count and the
+collector summary likewise aggregate on the server. The indexing epoch is checked before an indexed
+answer leaves the store. A later page takes a new snapshot, just as on PostgreSQL; an unchanged snapshot
+and observation instant have stable ties. Title cursors verify the original revision's sort-key anchor.
+
+The account/target/preference directory for claim order and the reports directory of a read that uses
+reports are preflighted as numeric row and byte counts in that same snapshot. The inclusive cap is
+6,144 rows and 4 MiB (or less on an engine with a smaller `StorageLimits.rowBytes`), measured as stored UTF-8
+rows with the engine's row overhead. A claim-order list charges the directories together. A directory over
+either cap gives `DomainError("read-budget", …)` before any directory bodies are returned or the page is
+selected (REST 400, no Retry-After); no partial ranks or collector assignment. Inferred collectors from
+heads are archive data, not part of this cap. Archive sharing is a relation over all group memberships
+and enabled owners, not a bounded list of readable owners.
+
+Hints use distinct `(whole-value fold, value)` ordering and a size-omission marker, even when a late value
+is oversized. The server sends only fitting values (at most the request’s 20 available positions per projection and one
+lookahead) and omission evidence, never revision envelopes. Published tags still come from the authorized
+legacy `ch.pubtag` generation, with the stale-format check and final indexing-epoch fence; only tag hints
+use that fence. The tag and head projections merge their first fitting values without dropping a later
+value that could precede them. A monotonic five-second cooperative budget starts at entry; each hint-owned
+statement gets the lesser of its configured allowance and the remaining whole milliseconds. Expiry at a
+checkpoint or in one of those statements is `StorageFailureClass.DeadlineExceeded` (as with PostgreSQL's statement timeout, REST 500 `unavailable`).
+The engine's opening, verification, point/range and floor/final-epoch reads still use the engine's own
+bounds and can overrun a checkpoint; this is not HTTP cancellation or a hard wall-clock cap. No hint
+supersedes a concurrent hint, and no detached reader was added. Activity retains the existing 20-second
+statement and 60-second snapshot limits; it does not have a new whole-call timeout.
+
+`ActivityReadBoundsMeasurement` on a suite-owned server (base `2c6d0f628`, then the H10a.1 selection),
+one observation per cell on each tree. The fixture uses the store's row writers: 24,000 heads (23,900 of
+one user), 30,114 viewer jobs with varied history and unfinished work, 151 collector names, 4,800
+published scopes with variable tag fan-out, and a growing synthetic directory. **No pieces were built**;
+these reads don't read pieces. Pages request 50 rows. A cell is **statements; examined rows / bytes;
+returned JSON rows / bytes; ms @ one-minute load**. Engine overhead and reads of physical granules and
+versions count, not just matching logical rows.
+
+| Read | Before | H10a.1 |
+|---|---|---|
+| jobs first | 230; 7,745,976 / 2,445,532,658; 54,237 / 60,967,347; 21,030 @ 85.86 | 10; 436,857 / 140,590,185; 60 / 116,298; 1,715 @ 81.98 |
+| jobs middle | 230; 5,811,451 / 2,348,766,520; 54,237 / 60,967,347; 15,101 @ 96.07 | 10; 408,618 / 127,458,499; 60 / 116,300; 948 @ 82.86 |
+| jobs last | 230; 5,811,451 / 2,348,766,520; 54,237 / 60,967,347; 14,011 @ 84.43 | 10; 408,636 / 128,019,241; 60 / 45,659; 632 @ 82.86 |
+| claim jobs first | 237; 5,996,224 / 2,388,042,627; 70,242 / 62,094,547; 24,131 @ 93.73 | 10; 589,429 / 180,599,927; 60 / 116,466; 1,377 @ 81.98 |
+| claim jobs middle | 237; 5,960,960 / 2,386,567,374; 70,242 / 62,094,547; 20,666 @ 88.10 | 10; 573,476 / 167,822,418; 60 / 116,462; 1,178 @ 82.86 |
+| claim jobs last | 237; 5,960,960 / 2,386,567,374; 70,242 / 62,094,547; 21,476 @ 77.26 | 10; 562,330 / 167,730,030; 60 / 45,821; 991 @ 82.86 |
+| summary first | 230; 5,811,451 / 2,348,834,187; 54,237 / 60,967,347; 30,196 @ 76.42 | 9; 300,582 / 99,860,826; 59 / 19,420; 987 @ 82.86 |
+| summary middle | 230; 5,811,451 / 2,348,766,520; 54,237 / 60,967,347; 30,247 @ 98.01 | 9; 292,390 / 99,777,234; 59 / 19,432; 582 @ 82.87 |
+| summary last | 230; 5,811,451 / 2,348,766,520; 54,237 / 60,967,347; 25,638 @ 98.99 | 9; 292,390 / 99,835,037; 59 / 19,420; 578 @ 82.87 |
+| claim summary initial directory | 237; 5,960,960 / 2,386,567,374; 70,242 / 62,094,547; 24,079 @ 92.70 | 8; 260,909 / 45,160,482; 8 / 1,362; 624 @ 82.87 |
+| claim summary with 64 additional accounts and targets | 237; 7,926,133 / 2,484,797,217; 70,242 / 62,116,588; 23,019 @ 91.19 | 8; 277,166 / 46,209,529; 8 / 1,365; 686 @ 82.87 |
+| claim summary with 512 additional accounts and targets | 237; 7,930,261 / 2,485,002,616; 70,242 / 62,272,799; 26,255 @ 93.95 | 8; 283,988 / 46,896,545; 8 / 1,369; 682 @ 82.87 |
+| claim summary with 2048 additional accounts and targets | 241; 8,421,053 / 2,571,033,486; 72,344 / 62,895,034; 52,407 @ 92.86 | 8; 323,939 / 53,983,705; 8 / 1,370; 740 @ 81.12 |
+| archive fixed | 2; 32,625 / 891,339; 2 / 291; 33 @ 100.71 | 2; 21,083 / 627,068; 2 / 292; 59 @ 81.12 |
+| archive project common | 102; 2,398,948 / 589,598,514; 23,999 / 29,033,318; 7,108 @ 100.71 | 4; 173,050 / 54,043,661; 24 / 1,036; 356 @ 81.12 |
+| archive project absent | 102; 887,391 / 513,490,637; 23,999 / 29,033,318; 6,753 @ 97.88 | 4; 140,563 / 52,566,672; 3 / 388; 281 @ 81.12 |
+| archive project last | 102; 887,391 / 513,490,637; 23,999 / 29,033,318; 6,343 @ 95.57 | 4; 140,563 / 52,566,672; 4 / 418; 271 @ 81.12 |
+| archive oversized branch | 102; 887,391 / 513,490,637; 23,999 / 29,033,318; 6,494 @ 95.44 | 4; 140,563 / 52,566,672; 4 / 411; 265 @ 81.12 |
+| archive generated tags | 105; 1,024,796 / 544,954,214; 24,002 / 29,033,733; 6,624 @ 92.69 | 7; 267,811 / 84,276,711; 27 / 1,690; 509 @ 81.12 |
+| archive dates | — | 4; 140,563 / 52,566,672; 4 / 431; 906 @ 79.75 |
+| job hints | 228; 6,210,041 / 2,423,123,134; 54,235 / 60,966,821; 16,267 @ 95.92 | 7; 316,810 / 117,988,152; 7 / 1,302; 509 @ 79.75 |
+| job hints last | 228; 6,195,048 / 2,422,533,511; 54,235 / 60,966,821; 15,639 @ 92.64 | 7; 300,426 / 117,550,543; 7 / 1,290; 512 @ 79.75 |
+| job date hints | — | 7; 300,426 / 117,642,127; 7 / 1,303; 1,686 @ 79.75 |
+| collector hints | 228; 6,195,048 / 2,422,533,511; 54,235 / 60,966,821; 15,786 @ 90.25 | 7; 156,950 / 61,733,357; 27 / 2,157; 437 @ 79.75 |
+| collector report times | 228; 6,195,048 / 2,422,533,511; 54,235 / 60,966,821; 15,515 @ 92.11 | 5; 32,923 / 10,124,527; 5 / 1,249; 83 @ 79.75 |
+
+The generated-tag statement alone examined 122,042 rows / 31,468,764 bytes, returned 22 rows / 1,256 bytes,
+and took 141 ms at load 81.12. At 12,000 heads (same shape) the middle ordinary and claim lists examined
+261,537 and 403,242 rows, versus 408,618 and 573,476 at 24,000. Counts and ranks are not estimates, and no
+cap shortens an archive scan. An engine statement or snapshot refusal remains whole; no greater size or
+worst-case server-memory frontier was established by these timings.
+
+**Claim-order purge guard — archive-size limit.** Each evaluation of `LiveSources`'s `JobQ` purge guard
+passes over the archive's live heads, including other owners' completed sessions, not just unfinished
+candidates. The query refers to the guard more than once, and joins the queue to source heads separately.
+Examined work therefore grows with the archive's live heads even when the unfinished queue is fixed.
+The owned-server isolation case kept one unfinished job, its viewer and the directory fixed, then added
+12,000 and 24,000 unrelated live heads with completed jobs and no queue entries. Both complete answers
+stayed equal. Projection statements only (one each; rows / read bytes / ms):
+
+| Added live heads | Claim summary | Claim page |
+|---|---|---|
+| 0 | 206 / 37,209 / 210 | 373 / 72,670 / 273 |
+| 12,000 | 136,213 / 31,623,067 / 288 | 130,985 / 32,440,685 / 361 |
+| 24,000 | 155,313 / 37,295,437 / 355 | 253,617 / 49,671,036 / 425 |
+
+Relative to zero added heads those are 6.46–11.33 examined rows and 6.04–6.50 µs per head for the
+summary, 10.55–10.88 rows and 6.33–7.33 µs per head for the page (load 50.97 when the probe ended).
+Physical granules account for variation; these are observations, not timing guarantees. There is no
+new live-head admission ceiling or layout change. A narrower purge guard belongs to a separate unit.
+
+The claim summary served a directory of 6,142 rows / 4,003,329 bytes, and then one at the 6,144-row cap /
+4,004,634 bytes (650 ms, load 81.12); 6,146 actual rows refused `read-budget` after 5 statements, 89,852
+examined rows / 7,802,900 bytes in 117 ms at that load. The native threshold case independently crosses
+the data-byte limit by one byte and verifies that the page selection never runs on refusal.
+
+*Historical figures from before H10a.1 follow.*
 
 **An Activity page by the jobs of its owner** (`ActivityMeasurement`, run by hand on the suites' owned server: an
 owner whose sources have ten revisions each and a job for every one; one run each, with the host's 1-minute load).
