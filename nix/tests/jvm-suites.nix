@@ -77,14 +77,14 @@ in {
     source = sources.chroniclePostgresMongodbJvmTests;
     nativeBuildInputs = [ pkgs.util-linux ];
     runner = "env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-postgres-mongodb.sh";
-    reports = [ "chronicle/target/test-reports-postgres-mongodb" ];
+    reports = [ "chronicle/target/test-reports" ];
   };
   chronicle-postgres-clickhouse-jvm = suite {
     name = "chronicle-postgres-clickhouse-jvm";
     source = sources.chroniclePostgresClickhouseJvmTests;
     nativeBuildInputs = [ pkgs.util-linux ];
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-postgres-clickhouse.sh";
-    reports = [ "chronicle/target/test-reports-postgres-clickhouse" ];
+    reports = [ "chronicle/target/test-reports" ];
   };
   haystack-jvm = suite {
     name = "haystack-jvm";

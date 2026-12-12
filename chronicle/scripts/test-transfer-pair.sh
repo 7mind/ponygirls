@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Chronicle transfer suites, with two databases this run owns. Run under nix develop .#chronicle.
+# The lock excludes another pair run, not the other Chronicle lanes that write the same JUnit directory.
 set -euo pipefail
 dir=$(dirname -- "$0")
 cd "$dir/../.."
@@ -44,7 +45,7 @@ exec 9>chronicle/target/transfer-pair.lock
 flock -n 9 || refuse 'a transfer pair runner already holds this checkout'
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 report=$(mktemp -d "$PWD/chronicle/target/validation-runs/postgres-$lane.$stamp.XXXXXX")
-xml="chronicle/target/test-reports-postgres-$lane"
+xml=chronicle/target/test-reports
 if [[ -d "$xml" ]]; then mv "$xml" "$report/previous-test-reports"; fi
 printf 'Chronicle PostgreSQL and %s test report: %s\n' "$lane" "$report"
 base=''
@@ -52,7 +53,7 @@ wrapper=''
 interrupted=0
 cleanup() {
   local status=$?
-  trap '' INT TERM
+  trap '' HUP INT QUIT TERM
   if [[ -n "$wrapper" ]]; then
     # Only the owned wrapper is a background job. It drains its own workload and stops its server.
     kill -TERM %% 2>/dev/null || true
@@ -70,7 +71,9 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+trap 'interrupted=129' HUP
 trap 'interrupted=130' INT
+trap 'interrupted=131' QUIT
 trap 'interrupted=143' TERM
 check_signal() { if (( interrupted != 0 )); then exit "$interrupted"; fi; }
 base=$(mktemp -d "${TMPDIR:-/tmp}/chronicle-pair-pg.XXXXXX")
@@ -91,7 +94,7 @@ export CHRONICLE_TEST_JDBC="jdbc:postgresql://127.0.0.1:$port/postgres"
 export PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT="$base" CHRONICLE_REQUIRE_POSTGRES=1
 printf 'ponygirls-owned-chronicle-postgres-test-v1 %s\n' "$CHRONICLE_TEST_JDBC" > "$base/.owned-test-only"
 status=0
-python3 "nix/tests/with-owned-$lane.py" bash scripts/backend-sbt.sh "$task" 9>&- >"$report/run.log" 2>&1 &
+python3 "nix/tests/with-owned-$lane.py" bash scripts/backend-sbt.sh "$task" >"$report/run.log" 2>&1 &
 wrapper=$!
 check_signal
 wait "$wrapper" || status=$?

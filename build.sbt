@@ -325,13 +325,12 @@ def onChroniclePair(suite: String): Boolean = onChroniclePostgresMongo(suite) ||
 def onChronicleTest(suite: String): Boolean = !onChroniclePair(suite) && !onClickHouse(suite) && !onMongo(suite)
 def onChronicleClickHouse(suite: String): Boolean = !onChroniclePair(suite) && onClickHouse(suite)
 def onChronicleMongo(suite: String): Boolean = !onChroniclePair(suite) && onMongo(suite)
-def chroniclePairSettings(lane: Configuration, accepts: String => Boolean, reports: String): Seq[Setting[?]] =
+def chroniclePairSettings(lane: Configuration, accepts: String => Boolean): Seq[Setting[?]] =
   inConfig(lane)(Defaults.testTasks) ++ Seq(
     lane / testOptions := Seq(Tests.Filter(accepts)),
     lane / fork := true,
     lane / parallelExecution := false,
-    lane / testForkedParallel := false,
-    lane / testReportsDirectory := baseDirectory.value / "target" / reports
+    lane / testForkedParallel := false
   )
 // Set by chronicle/scripts/test-postgres.sh: CHRONICLE_TEST_GROUP_JDBC lists one JDBC URL per group.
 // Unset (plain sbt test/testOnly): sbt's single forked group against CHRONICLE_TEST_JDBC.
@@ -408,8 +407,8 @@ lazy val chronicleMongoGroupingSettings: Seq[Setting[?]] = chronicleMongoGroupSe
 // (chronicle/scripts/test-clickhouse.sh: chronicleServer/ClickHouseSuites/testFull), in groups as the suites of Test do on PostgreSQL: one forked JVM and one
 // owned server a group, the groups side by side (chronicleClickHouseGroupingSettings). Every other suite runs in Test, as before (test-postgres.sh, test-fast.sh).
 lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, retrievalClickhouse, clickhouseRuntime % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, serviceAuthClickhouse).configs(ClickHouseSuites, MongoSuites, PostgresMongoSuites, PostgresClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)
-  ++ chroniclePairSettings(PostgresMongoSuites, onChroniclePostgresMongo, "test-reports-postgres-mongodb")
-  ++ chroniclePairSettings(PostgresClickHouseSuites, onChroniclePostgresClickHouse, "test-reports-postgres-clickhouse")).settings(
+  ++ chroniclePairSettings(PostgresMongoSuites, onChroniclePostgresMongo)
+  ++ chroniclePairSettings(PostgresClickHouseSuites, onChroniclePostgresClickHouse)).settings(
   Test / unmanagedSources += (LocalRootProject / baseDirectory).value / "shared/retrieval-postgres/src/test/scala/ponygirls/retrieval/postgres/ManifestAnnFixture.scala",
   Test / testOptions += Tests.Filter(onChronicleTest),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onChronicleClickHouse)),
