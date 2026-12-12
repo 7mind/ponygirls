@@ -376,11 +376,15 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     def checkRule(): Unit = read.binding()
     private def rankHeaders(scanOrder: SourceOrder, restriction: Option[RankRestriction]): Iterator[Stored] = restriction match {
       case None => headers(scope, scanOrder, read)
-      case Some(ids) if measureSeekRestriction => headers(scope, scanOrder, read).filter(r => ids.values(r.text("source")))
       case Some(ids) =>
-        RankingScan.restrictedIds(scope, ids, read.time).map(keys.head).grouped(RetrievalViews.ScopeKeysPerRead).flatMap { batch =>
-          val stages = Vector(RetrievalScopePlan.matching(queries.keyed(batch)))
-          read.aggregate(Staged, stages, restricted = true).iterator.map(Stored(Staged, _))
+        RankingScan.restrictedIds(scope, ids, read.time).grouped(RetrievalViews.ScopeKeysPerRead).flatMap { batch =>
+          val byKey = batch.iterator.map(id => keys.head(id) -> id).toMap
+          val stages = Vector(RetrievalScopePlan.matching(queries.keyed(byKey.keys)))
+          read.aggregate(Staged, stages, restricted = true).iterator.map { raw =>
+            val current = Stored(Staged, raw)
+            if (!byKey.get(current.id).contains(current.text("source"))) incomplete()
+            current
+          }
         }
     }
     def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey], order: SourceOrder,

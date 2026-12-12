@@ -20,7 +20,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
   def ranked(request: RankRequest, vector: Option[List[Double]], time: ReadDeadline.Running,
     open: (RetrievalScope, ReadDeadline.Running) => RankingInput, validate: Boolean): Ranked = {
     val limit = RankRequest.rankingLimit(request.mode, index.candidatesPerLeg)
-    if (validate) request.check(limit)
+    if (validate) request.checkWithRestriction(limit)
     val scan = open(request.scope, time)
     if (request.mode == Lexical) {
       scan.checkRule()

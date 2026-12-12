@@ -181,7 +181,7 @@ object MongoRankRestrictionMeasurement {
       val ids = Vector.tabulate(Heads)(source(_, width))
       println(f"$layout heads=$Heads idBytes=$width denseHeads=${if (dense) VectorHeads else 0} piecesPerDenseHead=$PiecesPerHead seededSeconds=${(System.nanoTime() - build) / 1e9}%.3f")
 
-      def measure(label: String, supplied: Vector[String], sought: Boolean, ranking: Boolean,
+      def measure(label: String, supplied: Vector[String], ranking: Boolean,
         refusal: Option[UnavailableReason] = None, absent: Boolean = false): Meter = {
         val m = new Meter
         val restriction = Option.unless(absent)(RankRestriction.of(supplied))
@@ -192,11 +192,11 @@ object MongoRankRestrictionMeasurement {
           store.read { unit =>
             val view = layout match {
               case RetrievalLayout.Direct => new RetrievalViews(index, unit) {
-                override def measureSeekRestriction: Boolean = sought
+                override def rankingInput(scope: RetrievalScope, time: ReadDeadline.Running) = m.input(super.rankingInput(scope, time))
                 override def rankAggregate(from: Reads, rows: Seq[BsonDocument], within: Option[FiniteDuration]) = m.sent(from, rows, within)
               }
               case RetrievalLayout.Manifest => new StagedView(index, unit) {
-                override def measureSeekRestriction: Boolean = sought
+                override def rankingInput(scope: RetrievalScope, time: ReadDeadline.Running) = m.input(super.rankingInput(scope, time))
                 override def rankAggregate(from: Reads, rows: Seq[BsonDocument], within: Option[FiniteDuration]) = m.sent(from, rows, within)
               }
             }
@@ -204,9 +204,7 @@ object MongoRankRestrictionMeasurement {
               val request = RankRequest(scope, RetrievalMode.Hybrid, Some(LexicalRule.compileWeb(Word)), Vector.empty,
                 HybridReach.Embedded, WordCandidates.AllMatches, SemanticWindow.Chunks, RankRequest.SemanticScan.Completed,
                 SourceOrder.Utf8, 1, RankPage.Page(0, 1), ReadDeadline.StoreDefault, restriction)
-              request.checkWithRestriction(RankRequest.rankingLimit(request.mode, Leg))
-              val answer = time.run(new RetrievalRanking(index, view).ranked(request, Wanted, time,
-                (s, t) => m.input(view.rankingInput(s, t)), validate = false))
+              val answer = view.rank(request, Wanted)
               val matching = if (dense) supplied.distinct.intersect(ids.take(VectorHeads)).sorted else Vector.empty
               require(answer.legRows.contains(math.min(matching.size * PiecesPerHead, Leg).toLong) &&
                 answer.total == math.min(matching.size, (Leg + PiecesPerHead - 1) / PiecesPerHead) &&
@@ -214,7 +212,7 @@ object MongoRankRestrictionMeasurement {
                 s"incorrect rank: $answer")
               s"answered=${answer.total} legRows=${answer.legRows.get}"
             } else {
-              val scan = m.input(view.rankingInput(scope, time))
+              val scan = view.rankingInput(scope, time)
               scan.checkRule()
               val seen = scan.selected(true, Some(Profile), Set.empty, SourceOrder.Encoded, SourceOrder.Encoded, restriction).map(_._2.id).toSet
               require(seen == supplied.toSet, s"incorrect selection: ${seen.size} != ${supplied.distinct.size}")
@@ -247,13 +245,11 @@ object MongoRankRestrictionMeasurement {
       }
 
       val sparse = ids.takeRight(Sparse)
-      measure("keyed-sparse-selection", sparse :+ sparse.head, sought = false, ranking = false)
-      measure("seek-sparse-selection", sparse, sought = true, ranking = false,
-        refusal = Option.when(width == WideIdBytes)(UnavailableReason.CapacityExceeded))
+      measure("keyed-sparse-selection", sparse :+ sparse.head, ranking = false)
       // A single small call also records complete BSON as received by MongoDB, including session fields.
       if (dense) {
         database.runCommand(Doc("profile" -> Doc.int(2)))
-        val packet = try measure("keyed-wire-sample", ids.take(PageSize), sought = false, ranking = false)
+        val packet = try measure("keyed-wire-sample", ids.take(PageSize), ranking = false)
         finally database.runCommand(Doc("profile" -> Doc.int(0)))
         val commands = database.getCollection("system.profile", classOf[BsonDocument]).find(Doc("command.aggregate" -> Doc("$exists" -> Doc.flag(true))))
           .iterator()
@@ -261,21 +257,20 @@ object MongoRankRestrictionMeasurement {
         val guarded = packet.phases.valuesIterator.map(_.maxPacket).max
         require(wire.nonEmpty && wire.max <= guarded)
         println(s"$layout encoded profiler command max=${wire.max}, framed maximum=$guarded")
-        measure("keyed-all-selection", ids, sought = false, ranking = false)
-        measure("seek-all-selection", ids, sought = true, ranking = false)
-        measure("absent-among-hybrid", ids.take(Sparse), sought = false, ranking = true, absent = true)
-        measure("keyed-selective-hybrid", ids.take(Sparse), sought = false, ranking = true)
-        val probe = measure("keyed-hybrid-probe", ids.take(PageSize), sought = false, ranking = true)
+        measure("keyed-all-selection", ids, ranking = false)
+        measure("absent-among-hybrid", ids.take(Sparse), ranking = true, absent = true)
+        measure("keyed-selective-hybrid", ids.take(Sparse), ranking = true)
+        val probe = measure("keyed-hybrid-probe", ids.take(PageSize), ranking = true)
         val n = boundary(probe, VectorHeads)
-        measure("keyed-hybrid-last-pass", ids.take(n), sought = false, ranking = true)
-        measure("keyed-hybrid-first-refused", ids.take(n + 1), sought = false, ranking = true, Some(UnavailableReason.CapacityExceeded))
-        measure("keyed-all-hybrid", ids, sought = false, ranking = true, Some(UnavailableReason.CapacityExceeded))
+        measure("keyed-hybrid-last-pass", ids.take(n), ranking = true)
+        measure("keyed-hybrid-first-refused", ids.take(n + 1), ranking = true, Some(UnavailableReason.CapacityExceeded))
+        measure("keyed-all-hybrid", ids, ranking = true, Some(UnavailableReason.CapacityExceeded))
       } else {
-        val probe = measure("keyed-wide-probe", ids.take(PageSize), sought = false, ranking = false)
+        val probe = measure("keyed-wide-probe", ids.take(PageSize), ranking = false)
         val n = boundary(probe, Heads)
-        measure("keyed-wide-last-pass", ids.take(n), sought = false, ranking = true)
-        measure("keyed-wide-first-refused", ids.take(n + 1), sought = false, ranking = true, Some(UnavailableReason.CapacityExceeded))
-        measure("keyed-all-wide", ids, sought = false, ranking = true, Some(UnavailableReason.CapacityExceeded))
+        measure("keyed-wide-last-pass", ids.take(n), ranking = true)
+        measure("keyed-wide-first-refused", ids.take(n + 1), ranking = true, Some(UnavailableReason.CapacityExceeded))
+        measure("keyed-all-wide", ids, ranking = true, Some(UnavailableReason.CapacityExceeded))
       }
     }
   }

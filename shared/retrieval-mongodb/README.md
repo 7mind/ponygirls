@@ -426,6 +426,9 @@ See [What this store cannot serve](#what-this-store-cannot-serve) for both layou
 
 ## Ranking and membership
 
+The seek path and its command counts below describe calls without an internal rank restriction; see
+[Internal source restrictions on `rank`](#internal-source-restrictions-on-rank) for keyed restricted rank.
+
 `rank` and `members` use the caller's transaction, including its earlier writes. They check the layout and the
 namespace rule (two point checks, or a third to confirm an unbound namespace is empty), and use the T2 scope
 planner plus, for reader scope, one enabled-account point check and the indexed admission joins. Each point check
@@ -1018,3 +1021,68 @@ own.
 No service publishes through the staged layout yet. No store of the models' readings
 (`ModelReadings`) on MongoDB. No index of words, no approximate vector index and no use of a query's id prefixes.
 No tool that moves an index between stores, and no step for a later layout.
+
+### Internal source restrictions on `rank`
+
+A present `RankRestriction` is intersected with `among` before encoding source keys. Direct adds those
+keys to its scoped identity match, then checks current metadata and owner consent before loading pieces.
+Manifest matches installed-header keys, then checks current scope, attributes, word reach and consent.
+Both reuse the same snapshot, deadline and cumulative 64 MiB projected-BSON meter from binding through
+postings and vectors. The batches feed one rank: they do not have separate counts, cuts, word probes or
+fusion. An empty restriction still validates the request. An absent restriction, `among` on its own,
+ordinary search and membership keep their earlier paths and command counts.
+
+**Placement measurement (owned MongoDB, 24,506 heads per layout and ID width).** The compact fixture used
+36-byte ASCII IDs; 1,024 heads had 24 pieces each, with one `cobalt` posting and a 768-dimensional Float32
+vector per piece. The other heads had no pieces. The wide fixture used legal 8,192-byte ASCII IDs and no
+pieces. All heads were eligible and audience-admitted; these are synthetic read-facing rows, not a
+production corpus. Selection-only calls used compatible publication metadata without scanning pieces.
+
+| Layout, supplied IDs | Keyed: admitted, batches, charged BSON, seconds | Local intersection after the existing seek |
+|---|---|---|
+| Direct, 18 compact (17 distinct) | 17, 1, 10,436 B, 0.091 s | 17, 193 probes, 1,949,842 B, 15.137 s |
+| Manifest, 18 compact (17 distinct) | 17, 1, 15,832 B, 0.034 s | 17, 193 probes, 22,403,553 B, 12.122 s |
+| Direct, all 24,506 compact | 24,506, 192, 14,647,087 B, 1.789 s | same IDs and bytes, 193 probes, 14.762 s |
+| Manifest, all 24,506 compact | 24,506, 192, 22,403,553 B, 1.736 s | same IDs and bytes, 193 probes, 11.756 s |
+| Direct, 18 wide (17 distinct) | 17, 1, 380,186 B, 0.024 s | refused at 48 probes, 65,900,701 B, 21.050 s |
+| Manifest, 18 wide (17 distinct) | 17, 1, 616,663 B, 0.049 s | refused at 15 probes, 64,973,188 B, 11.193 s |
+
+The local alternative supplied the 17 distinct IDs in each sparse call, but charged outsider identities
+(Direct) or whole outsider headers (Manifest). The keyed route uses at most 128 names in a batch and checks
+both encoded aggregate forms, including the scope pipeline, the measuring group in its command, and a
+1,024-byte reserve for driver metadata. Peak framed commands for compact/wide were 11,150/1,403,150 B
+(Direct) and 13,924/2,101,860 B (Manifest), below the 16 MiB command envelope. The profiler's largest complete
+compact command documents were 10,382 B and 13,156 B respectively.
+
+**Stated limits (Q599).** ID selection alone admits the full compact set: Direct charged 1,940,774 B for
+identities, 12,706,076 B for metadata and 237 B for binding; Manifest charged 22,403,284 B for headers and
+269 B for binding. That does not buy room for every piece. A selective Hybrid rank over 17 populated heads
+read 408 postings and vectors: Direct 1,302,623 B in 0.150 s, Manifest 1,387,902 B in 0.122 s. The observed
+boundaries under the same 67,108,864-byte meter were:
+
+| Layout and shape | Last full answer: supplied/admitted IDs, batches, charged BSON, seconds | First whole refusal: supplied/admitted before refusal, batches attempted, charged BSON, seconds |
+|---|---|---|
+| Direct, wide IDs, zero pieces | 3,002/3,002, 24, 67,087,131 B, 2.288 s | 3,003/2,944, 24, 66,437,291 B, 1.984 s |
+| Manifest, wide IDs, zero pieces | 1,850/1,850, 15, 67,076,094 B, 1.239 s | 1,851/1,792, 15, 64,973,188 B, 1.033 s |
+| Direct, compact populated heads, Hybrid | 875/875 (21,000 pieces), 7, 67,032,587 B, 2.327 s | 876/876 (21,024 planned pieces), 7, 67,107,651 B, 1.516 s |
+| Manifest, compact populated heads, Hybrid | 822/822 (19,728 pieces), 7, 67,095,372 B, 3.828 s | 823/823 (19,752 planned pieces), 7, 67,096,633 B, 2.957 s |
+
+Hybrid at the last pass charged 65,130,625 B for vectors and 1,372,875 B for postings on Direct, and
+62,873,958 B for vectors, 2,940,294 B for postings and 529,368 B for range/part reads on Manifest. The broad
+Hybrid request for all 24,506 compact IDs (24,576 pieces) refused at 67,106,623 B / 2.702 s on Direct and
+67,060,708 B / 3.698 s on Manifest. All 24,506 wide IDs also refused (65,790,980 B / 2.152 s and
+64,973,188 B / 1.455 s). All these refusals were `unavailable/capacity-exceeded`: the meter charged the
+measurement, but rejected the payload that would cross the bound, before fetching it. No prefix is returned.
+These are shape-specific measurements, not fixed cardinality caps or projections of latency at production's
+piece count. No index, layout or protocol was added to raise the limits.
+
+To reproduce, use the owned fixture in the pinned shell. Commit `02be107cd` runs the keyed and local
+placements side by side before public opt-in; the final runner exercises the retained keyed path and public
+rank. It reports per-phase measurement/command counts, charged and proposed BSON, and the maximum framed
+command. Times exclude fixture setup and constructing the caller's restriction.
+
+```bash
+nix develop .#chronicle --command python3 nix/tests/with-owned-mongodb.py \
+  --child-timeout-seconds=14400 bash scripts/backend-sbt.sh \
+  'retrievalMongodb/Test/runMain ponygirls.retrieval.mongodb.MongoRankRestrictionMeasurement'
+```

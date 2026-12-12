@@ -63,8 +63,7 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
       projection.append("attributes", Doc("$filter" -> Doc("input" -> Doc.text("$attributes"),
         "cond" -> op("$in", Doc.text("$$this.k"), Doc.texts(attributes.map(_.value))))))
     }
-    val keyed = restriction.filterNot(_ => views.measureSeekRestriction)
-    val pages = keyed match {
+    val pages: Iterator[Vector[String]] = restriction match {
       case Some(ids) =>
         restrictedIds(scope, ids, time).map(Keys.source(index.ns, _)).grouped(RetrievalViews.ScopeKeysPerRead).map { batch =>
           val rows = plan.pipeline(fixed :+ queries.keyed(batch)) :+ keep("_id")
@@ -81,13 +80,12 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
             val rows = identityPage(fixed ++ run, after, scanOrder)
             val keys = fetch(sources, rows).map(Stored(Sources, _).id)
             keys.lastOption.map { last => keys -> Some(last) }
-          }.map(keys => restriction.fold(keys)(r => keys.filter(key => r.values(Keys.id(index.ns, key)))))
-            .filter(_.nonEmpty)
+          }
         }
     }
     pages.flatMap { keys =>
       val rows = fetch(sources, Vector(matching(queries.keyed(keys))) ++ preferences :+ Doc("$project" -> projection),
-        restricted = keyed.nonEmpty).map(Stored(Sources, _)).map(row => row.id -> row).toMap
+        restricted = restriction.nonEmpty).map(Stored(Sources, _)).map(row => row.id -> row).toMap
       keys.map(key => rows.getOrElse(key, throw MongoFailure.stored(Sources, "_id"))).iterator
     }.flatMap { row =>
       time.check()

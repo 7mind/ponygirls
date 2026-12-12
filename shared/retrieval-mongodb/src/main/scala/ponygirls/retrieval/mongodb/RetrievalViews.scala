@@ -63,7 +63,6 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   // The runner observes the same snapshot commands and replies as a serving read.
   private[mongodb] def rankAggregate(from: Reads, rows: Seq[BsonDocument], within: Option[FiniteDuration]): Vector[BsonDocument] =
     from.aggregate(rows, within)
-  private[mongodb] def measureSeekRestriction: Boolean = false
 
   private[mongodb] def rankingInput(scope: RetrievalScope, time: ReadDeadline.Running): RankingInput = new RankingScan(index, unit, this, scope, time)
   def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = new RetrievalRanking(index, this).rank(request, vector)
