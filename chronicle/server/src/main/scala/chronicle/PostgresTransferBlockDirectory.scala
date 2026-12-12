@@ -257,11 +257,13 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     sha((identity.toString+":"+space+":"+name).getBytes(UTF_8)).bytes.toArray
 
   /** Shared stamped-file and atomic frontier primitives. A stamp binds the namespace incarnation and
-    * final leaf; a pending replacement is stamped as its destination before the rename. */
+    * final leaf. Order replacements also bind the pending leaf for terminal cleanup. */
   final class Storage private[PostgresTransferBlockDirectory] (
     base: Path, uid: Long, openDir: () => Dir, identity: () => UUID, space: String, guard: () => Unit, monitor: AnyRef
   ) {
-    val headerBytes: Int = DigestBytes
+    private val isOrder = space == OrderSpace
+    private val stampDomain = if (isOrder) s"$space/file" else space
+    val headerBytes: Int = if (isOrder) 2*DigestBytes else DigestBytes
     private def leaf(name: String): Path = {
       val p = Path.of(name)
       check(!p.isAbsolute && p.getNameCount == 1 && p.toString == name && name.nonEmpty && name != "." && name != "..",Refusal.SourceLayout)
@@ -275,32 +277,45 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       regular(base.resolve(name),uid)
       check(attrs.fileKey() == fileKey(base.resolve(name)),Refusal.SourceLayout)
     }
-    private def requireStamp(file: FileChannel,name: String): Unit = {
-      check(file.size() >= headerBytes && java.util.Arrays.equals(get(file,0,headerBytes,headerBytes),stamp(identity(),space,name)),Refusal.SourceLayout)
+    private def pendingStamp(leaf: String,targetStamp: Array[Byte]): Array[Byte] =
+      sha(stamp(identity(),s"$space/pending",leaf) ++ targetStamp).bytes.toArray
+    private def requireStamp(file: FileChannel,name: String,allowPending: Boolean): Unit = {
+      check(file.size() >= headerBytes,Refusal.SourceLayout)
+      val target = get(file,0,DigestBytes,DigestBytes)
+      val direct = java.util.Arrays.equals(target,stamp(identity(),stampDomain,name))
+      check(direct || (isOrder && allowPending &&
+        java.util.Arrays.equals(get(file,DigestBytes,DigestBytes,DigestBytes),pendingStamp(name,target))),Refusal.SourceLayout)
     }
     private[PostgresTransferBlockDirectory] def checkedFile[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = in { dir =>
       checked(dir,name); Using.resource(channel(dir,leaf(name),flags*))(use)
     }
     def exists(name: String): Boolean = in { dir => present(checked(dir,name)).isDefined }
     def openStamped[A](name: String, expected: String, flags: OpenOption*)(use: FileChannel => A): A =
-      checkedFile(name,flags*) { file => requireStamp(file,expected); use(file) }
-    def createStamped[A](name: String, expected: String)(use: FileChannel => A): A = in { dir =>
+      checkedFile(name,flags*) { file => requireStamp(file,expected,false); use(file) }
+    def createStamped[A](name: String, expected: String)(use: FileChannel => A): A =
+      createFile(name,expected,replacement=false)(use)
+    private def createFile[A](name: String,expected: String,replacement: Boolean)(use: FileChannel => A): A = in { dir =>
       Using.resource(channel(dir,leaf(name),Read,Write,New)) { file =>
-        put(file,0,stamp(identity(),space,expected)); file.position(headerBytes.toLong)
+        val target = stamp(identity(),stampDomain,expected)
+        put(file,0,target)
+        if (isOrder) put(file,DigestBytes,if (replacement) pendingStamp(name,target) else new Array[Byte](DigestBytes))
+        file.position(headerBytes.toLong)
         use(file)
       }
     }
-    def removeStamped(name: String,expected: String): Unit = in { dir =>
+    def removeStamped(name: String,expected: String): Unit = removeFile(name,expected,false)
+    private[PostgresTransferBlockDirectory] def removeOrderArtifact(name: String): Unit = removeFile(name,name,true)
+    private def removeFile(name: String,expected: String,allowPending: Boolean): Unit = in { dir =>
       checked(dir,name)
-      Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,expected))
+      Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,expected,allowPending))
       dir.deleteFile(leaf(name)); sync(dir)
     }
     def replace(name: String,pending: String)(forceEntries: => Unit)(writeFrontier: FileChannel => Unit): Unit = in { dir =>
       check(leaf(name) != leaf(pending),Refusal.SourceLayout)
       if (present(checked(dir,name)).isDefined)
-        Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,name))
+        Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,name,false))
       forceEntries
-      createStamped(pending,name) { c => writeFrontier(c); c.force(true) }
+      createFile(pending,name,replacement=true) { c => writeFrontier(c); c.force(true) }
       dir.move(leaf(pending),dir,leaf(name)); sync(dir)
     }
   }
@@ -483,28 +498,33 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private val logs = kinds.flatMap(k => Vector(fields(k) -> state.spans(k).fields,pages(k) -> state.spans(k).pages))
     private val dataNames = logs.iterator.flatMap(_._1.names).toSet
     private val orderPath = base.resolve(OrderSpace)
-    private def orderDir(): Dir = {
-      val identity = state.order.getOrElse(throw TransferFailure(Refusal.SourceLayout))
+    private def orderDirectory(): (Dir,Physical) = {
       val dir = anchor.newDirectoryStream(Path.of(OrderSpace),NoFollow)
       try {
         val a = dir.getFileAttributeView(classOf[PosixFileAttributeView]).readAttributes()
-        check(baseIdentity(orderPath,uid) == identity && a.permissions() == DirPermissions && a.fileKey() == fileKey(orderPath),Refusal.SourceLayout)
-        dir
+        val identity = baseIdentity(orderPath,uid)
+        check(a.permissions() == DirPermissions && a.fileKey() == fileKey(orderPath),Refusal.SourceLayout)
+        // A crash before committing the new identity can leave only an empty private directory.
+        val accepted = state.order.fold(Using.resource(dir.newDirectoryStream(Self,NoFollow))(!_.iterator().hasNext))(_ == identity)
+        check(accepted,Refusal.SourceLayout)
+        (dir,identity)
       } catch { case e: Throwable => dir.close(); throw e }
     }
+    private def orderDir(): Dir = orderDirectory()._1
     private def orderFiles(guard: () => Unit): Storage = new Storage(orderPath,uid,() => orderDir(),() => state.identity,OrderSpace,guard,this)
     def orderStorage(): Storage = synchronized { disk {
       needReady()
       if (state.order.isEmpty) {
-        Files.createDirectory(orderPath,PrivateDir)
-        sync(anchor)
-        commit(change(state.spans,state.published,false).copy(order=Some(baseIdentity(orderPath,uid))))(())
+        try Files.createDirectory(orderPath,PrivateDir) catch { case _: FileAlreadyExistsException => () }
+        val (dir,identity) = orderDirectory()
+        Using.resource(dir)(_ => sync(anchor))
+        commit(change(state.spans,state.published,false).copy(order=Some(identity)))(())
       }
       orderFiles(() => { active(); check(!state.terminal,Refusal.NotReady); checkCoverage() })
     }}
     private def validateNames(): Set[String] = {
       val found = names()
-      val allowed = dataNames ++ Set(StateFile,LockFile,pendingStamp) ++ state.order.map(_ => OrderSpace)
+      val allowed = dataNames ++ Set(StateFile,LockFile,pendingStamp,OrderSpace)
       check(found.subsetOf(allowed),Refusal.SourceLayout)
       found.filterNot(_ == OrderSpace).foreach(exists)
       if (found(OrderSpace)) Using.resource(orderDir())(_ => ())
@@ -726,7 +746,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         if (outstanding(OrderSpace)) {
           val fs = orderFiles(() => ())
           Using.resource(orderDir()) { dir =>
-            dir.iterator().asScala.foreach { p => val name = p.getFileName.toString; fs.removeStamped(name,name) }
+            dir.iterator().asScala.foreach(p => fs.removeOrderArtifact(p.getFileName.toString))
           }
           anchor.deleteDirectory(Path.of(OrderSpace)); sync(anchor)
         }

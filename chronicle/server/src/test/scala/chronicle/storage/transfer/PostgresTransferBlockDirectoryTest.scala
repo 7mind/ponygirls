@@ -309,4 +309,79 @@ final class PostgresTransferBlockDirectoryTest extends munit.FunSuite {
       }
     }
   }
+
+  for (reopen <- Vector(false,true)) test(if (reopen) "reopened terminal cleanup removes a forced pending order replacement"
+    else "terminal cleanup removes a forced pending order replacement on the existing handle") {
+    base { path =>
+      val (dir,storage) = PostgresTransferBlockDirectory.openTogether(path,frozen,kinds)
+      val order = path.resolve("prepared-order")
+      val pending = order.resolve("pending")
+      val stopped = new IllegalStateException("fixture stops after forcing the replacement")
+      Using.resource(dir) { d =>
+        val fs = storage()
+        publish(d,Vector(inlineProfile("inline")),Vector.empty)
+        val error = intercept[IllegalStateException] {
+          fs.replace("partition","pending")(()) { file =>
+            file.write(java.nio.ByteBuffer.wrap(Array[Byte](4,7,9)))
+            file.force(true)
+            throw stopped
+          }
+        }
+        assert(error eq stopped)
+        assert(Files.exists(pending) && !Files.exists(order.resolve("partition")))
+        if (reopen) {
+          // Commit terminal coverage but stop before removing any leaf of the order namespace.
+          val foreign = path.resolve("foreign")
+          val bytes = Array[Byte](1,3,7)
+          privateFile(foreign,bytes)
+          refuses(Refusal.SourceLayout)(matchingCleanup(d))
+          assert(Files.readAllBytes(foreign).sameElements(bytes))
+          Files.delete(foreign)
+        } else matchingCleanup(d)
+      }
+      if (reopen) Using.resource(open(path)) { d =>
+        refuses(Refusal.NotReady)(d.prepareStep())
+        assert(Files.exists(pending))
+        matchingCleanup(d)
+      }
+      assert(!Files.exists(order))
+    }
+  }
+
+  test("reopening recognizes an empty protected order directory created before coverage committed its identity") {
+    for (attach <- Vector(false,true)) base { path =>
+      Using.resource(open(path))(_ => ())
+      val order = path.resolve("prepared-order")
+      import java.nio.file.attribute.PosixFilePermissions.*
+      Files.createDirectory(order,asFileAttribute(fromString("rwx------")))
+      // Coverage still records no order identity, as if the creator stopped after syncing the directory.
+      val (dir,storage) = PostgresTransferBlockDirectory.openTogether(path,frozen,kinds)
+      Using.resource(dir) { d =>
+        assertEquals(prepare(d),DirectoryState.Building)
+        if (attach) {
+          storage().replace("partition","pending")(())(c => { c.write(java.nio.ByteBuffer.wrap(Array[Byte](4))); () })
+          assert(Files.exists(order.resolve("partition")))
+        }
+        matchingCleanup(d)
+      }
+      assert(!Files.exists(order))
+    }
+  }
+
+
+  test("an unclaimed order directory with foreign contents or permissions is not adopted") {
+    import java.nio.file.attribute.PosixFilePermissions.*
+    for (nonempty <- Vector(false,true)) base { path =>
+      Using.resource(open(path))(_ => ())
+      val order = path.resolve("prepared-order")
+      Files.createDirectory(order,asFileAttribute(fromString(if (nonempty) "rwx------" else "rwxr-x---")))
+      val sentinel = order.resolve("sentinel")
+      val bytes = Array[Byte](5,8,13)
+      if (nonempty) privateFile(sentinel,bytes)
+      refuses(Refusal.SourceLayout)(open(path))
+      if (nonempty) assert(Files.readAllBytes(sentinel).sameElements(bytes))
+      else assert(Files.isDirectory(order))
+    }
+  }
+
 }
