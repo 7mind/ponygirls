@@ -84,7 +84,8 @@ private[retrieval] trait RankingContract extends BackendSuite {
     val pins=publishRanked(index,List(projection("outside-1","p"->"quiet") -> List(vector),
       projection("outside-2","p"->"quiet") -> List(vector),projection("a","first"->"quiet","second"->"quiet") -> List(orthogonal,orthogonal),
       projection("b","only"->"quiet") -> List(opposite)))
-    val r=requested(Semantic,"").copy(sourceOrder=SourceOrder.Utf8)
+    val base=requested(Semantic,"")
+    val r=base.copy(sourceOrder=SourceOrder.Utf8,scope=base.scope.copy(among=Some(SourceIds.of(pins.keySet))))
     assertEquals(rankAt(index,r).refs.map(_.source),List("outside-1","outside-2"))
     val selected=restricted(r,"a","b")
     val a=RankedRef("a","version-1",Some(pins("a")),0,"first",false,0L,Some(1.0),0.0,1)
@@ -149,10 +150,10 @@ private[retrieval] trait RankingContract extends BackendSuite {
     val index=fixture(Some(profile),3).index
     val inputs=List(projection("a","first"->"alpha alpha alpha","second"->"quiet") -> List(orthogonal,orthogonal),
       projection("b","word"->"alpha alpha") -> List(opposite),projection("v","nearest"->"veto") -> List(vector),
-      projection("w","winner"->"alpha alpha alpha alpha veto") -> List(opposite),projection("backup","backup"->"alpha") -> List(opposite),
+      projection("w","winner"->"alpha alpha alpha alpha veto") -> List(opposite),projection("backup","backup"->"alpha") -> List(orthogonal),
       projection("outside","o"->"alpha alpha alpha alpha alpha") -> List(vector))
     val pins=publishRanked(index,inputs)
-    def inside(r: RankRequest) = restricted(r,"a","b","v","w","backup")
+    def inside(r: RankRequest) = restricted(r.copy(scope=r.scope.copy(among=Some(SourceIds.of(pins.keySet)))),"a","b","v","w","backup")
     val r=inside(requested(Hybrid,"alpha").copy(excluded=Vector(term("veto")),sourceOrder=SourceOrder.Utf8))
     val a=RankedRef("a","version-1",Some(pins("a")),0,"first",true,3L,Some(1.0),2d/61,1)
     val second=RankedRef("a","version-1",Some(pins("a")),1,"second",false,0L,Some(1.0),1d/62,2)
