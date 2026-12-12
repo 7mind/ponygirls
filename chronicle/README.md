@@ -1839,14 +1839,16 @@ before unlink. Promotion charges both release and ordinary proof rows as well as
 unit and answer bounds still apply. A 24 KiB answer could open, replay, accept and reclaim the wide declaration
 above, but the revision row was too large to promote.
 
-On an owned server, the first 128 MiB part used a 12-statement, 1,238-byte reservation block (two versions),
-four forces in a 380 ms install, and a 13-statement acceptance with 2,054 versions (908,301 encoded control
-bytes), one structured staged row (213 bytes), and no native raw rows. The part took 3,923 ms including validation.
-Two such parts reached the 4,096-proof boundary and promoted in 544 ms: 36 statements, 8,218 versions,
-3,758,284 encoded control bytes, and only the head's metadata newly staged. One more raw byte at the object
-bound, or another proof at the attempt bound, was refused without a new object. A late 63-byte pin read one
-65,536-byte disk slice in eight statements. Scaled one-part acceptance and promotion used seven and 22 versions
-respectively and refused one fewer without accepting a part or changing the head.
+On an owned server (one-minute load about 80), the first 128 MiB part used a 12-statement, 1,238-byte reservation
+block (two versions) and four forces, 700 ms from the confirmed reservation to the durable install, and a
+13-statement acceptance with 2,054 versions (908,301 encoded control bytes), one structured staged row (213 bytes)
+and no native raw rows; the call took 4,942 ms with validation. Two such parts reached the 4,096-proof boundary and
+promoted in 1,231 ms: 36 statements, 8,218 versions, 3,758,284 encoded control bytes, and only the head's metadata
+newly staged. Sweeping two such abandoned parts (268,435,456 bytes, two forces) took 1,665 ms in 72 statements and
+4,111 versions. One more raw byte at the object bound, or another proof at the attempt bound, was refused without a
+new object. A late 63-byte pin read one 65,536-byte disk slice in eight statements; resuming the hash for a 63-byte
+tail read one 65,535-byte slice. Scaled one-part acceptance, promotion and erase acknowledgement used seven, 22 and
+four versions and refused one fewer without accepting a part or changing the head.
 
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one

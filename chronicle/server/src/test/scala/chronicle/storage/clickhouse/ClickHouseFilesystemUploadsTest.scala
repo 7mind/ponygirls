@@ -24,7 +24,8 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
   import UploadFixtures.{Content as Data, declaration, part, pi, request, send}
   import Disposition.*
 
-  // First owned timings: SHA-tail append 12.546 s, large promotion 12.058 s, interrupted cleanup 9.842 s.
+  // First timings on the takeover tree at a one-minute load of about 80: the two-object promotion 28.3 s, the SHA tail across the
+  // base and several objects 25.4 s, interrupted sweep and purge 16.8 s.
   override val munitTimeout = 45.seconds
 
   test("a native attempt accepted before binding cannot promote an unborn source into a filesystem archive") { withDisk { (fixture, root) =>
@@ -545,5 +546,50 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
       assert(!Files.exists(file))
       assertEquals(room.status(owner, id).receivedParts, 1)
     }
+  }}
+
+  test("a promotion whose reply was lost cannot publish over the file that the sweep of its aborted attempt erased") { withDisk { (fixture, root) =>
+    val saved = new AtomicReference[WireRequest]()
+    val duration = 5.seconds
+    val units = Engines.Units.copy(duration = duration)
+    val window = 3
+    val real = fixture.db.wire()
+    val lost = new ChWire {
+      def send(r: WireRequest): WireAnswer = {
+        val block = ClickHouseFixture.named(r) == "block"
+        val body = if (block) new String(r.body, UTF_8) else ""
+        if (block && body.contains(s"\"kind\":\"${ChronicleKinds.Rev.name}\"")) {
+          saved.compareAndSet(null, r)
+          throw WireLost(WireLost.Reason.Connection)
+        }
+        if (saved.get() != null && block && body.contains("\"void\":1")) throw WireLost(WireLost.Reason.Connection)
+        real.send(r)
+      }
+    }
+    val data = lineOnly("\"late promotion must not lose me\"")
+    val (upload, reserved) = Engines.narrow(fixture.db, units, lost, window).use { engine => IO.blocking {
+      Using.resource(diskSelection(root)) { selection =>
+        val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
+        val id = accept(storage, identity(), data)
+        val e = objectOf(storage, id)
+        val refusal = failure(storage.uploadStore(policy).commit(owner, id))
+        assertEquals(refusal._1, Some(StorageFailureClass.OutcomeUnknown))
+        (id, e.id)
+      }
+    }}.unsafeRunSync()
+    Engines.narrow(fixture.db, units, fixture.db.wire(), window).use { engine => IO.blocking {
+      Using.resource(diskSelection(root)) { selection =>
+        val storage = open(engine, fixture.limits, config, selection, UnitSeam.none)
+        storage.uploadStore(policy).abort(owner, upload)
+        storage.maintenance.sweepUploads.unsafeRunSync()
+        assert(!Files.exists(DiskByteFixture.finalPath(root.path, reserved)))
+        // The server's own checks refuse the block that the first engine lost: the head has moved past its `prev`.
+        val held = saved.get()
+        assert(held != null)
+        assertNotEquals(fixture.db.wire().send(held).status, 200)
+        assertEquals(storage.uploadStore(policy).status(owner, upload).phase, UploadPhase.Aborted)
+        assertEquals(storage.statuses(owner, 0, 100).total, 0)
+      }
+    }}.unsafeRunSync()
   }}
 }
