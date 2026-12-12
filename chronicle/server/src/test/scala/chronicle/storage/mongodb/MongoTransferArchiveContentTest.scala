@@ -445,7 +445,7 @@ final class MongoTransferArchiveContentTest extends munit.FunSuite with MongoPub
     refusal(bogus, Refusal.InvalidRecord)(prepare(storage, witness(storage, fixture.db.name)))
   }}
 
-  test("a late revision-file seek selects only its ordinal interval and EOF selects no manifest") { MongoFixture { fixture =>
+  test("an early and a late revision-file page are each charged the stored revision document, and EOF reads none") { MongoFixture { fixture =>
     val count = 128
     val storage = started(fixture, of = config.copy(maxFiles = count))
     val path = "directory/" + "x" * 96
@@ -465,12 +465,48 @@ final class MongoTransferArchiveContentTest extends munit.FunSuite with MongoPub
     assertEquals(first.records, Vector(expected.head))
     assertEquals(last.records, Vector(expected.last))
     assertEquals((earlyWork.rows, lateWork.rows), (1L, 1L))
-    val manifestBson = fixture.db.rows(Revisions.collection.name).head.getArray("files").getValues
-    assertEquals(lateWork.bsonBytes, earlyWork.bsonBytes)
-    assert(lateWork.bsonBytes < manifestBson.size().toLong * 4L)
+    // The server reads the whole revision document for every page; the charge is that document's size, taken from the raw row.
+    val stored = bson(fixture.db.rows(Revisions.collection.name).head).size.toLong
+    assertEquals((earlyWork.bsonBytes, lateWork.bsonBytes), (stored, stored))
     val (end, endWork) = storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, last.next, one))
     assertEquals(end, Page(Vector.empty, None))
     assertEquals((endWork.rows, endWork.bsonBytes), (0L, 0L))
+  }}
+
+  test("a revision document at the admission bound is admitted and its files paged to the end; one byte over it is refused by type") { MongoFixture { fixture =>
+    val count = 40
+    val storage = started(fixture, of = config.copy(maxFiles = count))
+    val path = "directory/" + "x" * 96
+    val inputs = (0 until count).map(i => RawFile(f"$path/$i%03d.jsonl", Wire.hash(""), "")).toList
+    val input = Fixtures.snapshot().copy(digest = Wire.hash(""), messages = Nil, files = inputs)
+    val made = storage.ingest("a", input)
+    val at = witness(storage, fixture.db.name)
+    val id = RevisionId(made.sessionId, made.revision)
+    // The bound is the stored revision document's size, taken from the raw row and not from the code under test.
+    val bound = bson(fixture.db.rows(Revisions.collection.name).head).size.toLong
+    val full = prepare(storage, at)
+    val records = readArchive(storage, at, full, Kind.RevisionFile, one)
+    assertEquals(records.size, count)
+
+    val limits = MongoTransferArchiveNative.production.copy(valueBytes = bound.toInt)
+    val admitted = prepare(storage, at, limits)
+    assertEquals(readArchive(storage, at, admitted, Kind.RevisionFile, one).map(encode), records.map(encode))
+    assertEquals(readArchive(storage, at, admitted, Kind.RevisionFile).map(encode), records.map(encode))
+    val over = MongoTransferArchiveNative.production.copy(valueBytes = bound.toInt - 1)
+    val refused = intercept[TransferFailure](prepare(storage, witness(storage, fixture.db.name), over))
+    // The census reaches the head revision through its source, so the refusal names the source it was reading.
+    val source = readArchive(storage, at, full, Kind.Source).head
+    assertEquals((refused.code, refused.kind, refused.range), (Refusal.Limit, Some(Kind.Source), Some(rangeOf(key(source)))))
+
+    // Admission applies the same bound to the document it would write.
+    val revision = readArchive(storage, at, full, Kind.Revision).head.asInstanceOf[Record.Revision]
+    val origin = readArchive(storage, at, full, Kind.Origin).head.asInstanceOf[Record.Origin]
+    val canonical = canonicalJson(revision.envelope.asInstanceOf[Value.SemanticJson].json)
+    val evidence = MongoTransferArchiveAdmission.CutEvidence(Digest(MessageChain.initial.toVector), None, None)
+    def admit(limits: MongoTransferArchiveNative.Limits) =
+      MongoTransferArchiveAdmission.revision(revision, canonical, origin, id.revision, records.map(_.asInstanceOf[Record.RevisionFile]), evidence, limits)
+    assertEquals(ContentRows.size(Revisions.document(admit(limits))), bound)
+    refusal(revision, Refusal.Limit)(admit(over))
   }}
 
   test("invalid revision and file coordinates refuse at the admission entry points") {

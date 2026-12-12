@@ -2,6 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{Fixtures, IndexProfileCatalog, MessageChain, ReadBudget, UploadFixtures, Wire}
 import chronicle.api.{Message, RawFile}
+import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
@@ -149,6 +150,45 @@ private[mongodb] object MongoTransferArchiveContentMeasurements {
     }
     require(block.bytes == canonical.drop(offset.toInt))
   }
+  /** One revision's whole manifest read by pages of `records`, each page charged what the product charges it. */
+  private def pagedTotals(storage: MongoStorage, archive: MongoTransferArchiveContent, at: ExportWitness.Target, kind: Kind, records: Int, seconds: Long): String = {
+    val bounds = Bounds(records, Bounds.Production.bytes)
+    val deadline = System.nanoTime() + seconds * 1000000000L
+    val started = System.nanoTime()
+    var after = Option.empty[Cursor]
+    var pages = 0L
+    var charged = 0L
+    var rows = 0L
+    var found = 0L
+    var more = true
+    while (more && System.nanoTime() < deadline) {
+      val (page, work) = storage.reading(archive.pageMeasured(_, at, kind, after, bounds))
+      pages += 1
+      charged += work.bsonBytes
+      rows += work.rows
+      found += page.records.size
+      after = page.next
+      more = after.nonEmpty
+    }
+    s"$kind page-records=$records pages=$pages records=$found charged-bson-bytes=$charged rows=$rows elapsed-ms=${(System.nanoTime() - started) / 1000000L} " +
+      s"complete=${!more}"
+  }
+  private def manifest(label: String, storage: MongoStorage, database: String, id: RevisionId, count: Int, hash: String, path: Int => String, expectedDocument: Long): Unit = {
+    val at = witness(storage, database)
+    val archive = prepare(storage, at)
+    val bounds = Bounds(1, Bounds.Production.bytes)
+    def prior(ordinal: Int) = Some(Cursor(Kind.RevisionFile, at.snapshot, CursorPosition.Keyset(Key(Kind.RevisionFile, Vector(Part.Id(id.session), Part.Num(id.revision), Part.Num(ordinal))))))
+    val (early, earlyWork) = timed(s"$label early revision-file page")(storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, None, bounds)))
+    val (late, lateWork) = timed(s"$label late revision-file page")(storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, prior(count - 2), bounds)))
+    require(early.records.head == Record.RevisionFile(id, 0, FileId(ArchiveOrigin.Legacy(id), 0), path(0), ValueRef(0, Digest.parse(hash))))
+    require(late.records == Vector(Record.RevisionFile(id, count - 1, FileId(ArchiveOrigin.Legacy(id), count - 1), path(count - 1), ValueRef(0, Digest.parse(hash)))))
+    val (eof, end) = storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, late.next, bounds))
+    require(eof == Page(Vector.empty, None))
+    println(s"$label manifest entries=$count stored-document-bytes=$expectedDocument early=$earlyWork late=$lateWork eof=$end")
+    println(s"$label totals ${pagedTotals(storage, archive, at, Kind.RevisionFile, Bounds.Production.records, 600)}")
+    println(s"$label totals ${pagedTotals(storage, archive, at, Kind.RevisionFile, 1, 240)}")
+    println(s"$label totals ${pagedTotals(storage, archive, at, Kind.File, Bounds.Production.records, 240)}")
+  }
   private def lateFile(): Unit = MongoFixture { fixture =>
     val count = 128
     val config = Fixtures.config().copy(maxFiles = count)
@@ -159,23 +199,90 @@ private[mongodb] object MongoTransferArchiveContentMeasurements {
     val files = (0 until count).map(i => RawFile(f"$dir/$i%03d.jsonl", hash, "")).toList
     val made = storage.ingest("a", Fixtures.snapshot().copy(digest = hash, messages = Nil, files = files))
     val id = RevisionId(made.sessionId, made.revision)
-    val at = witness(storage, fixture.db.name)
-    val archive = prepare(storage, at)
-    val bounds = Bounds(1, Bounds.Production.bytes)
-    val prior = Key(Kind.RevisionFile, Vector(Part.Id(id.session), Part.Num(id.revision), Part.Num(count - 2)))
-    val cursor = Some(Cursor(Kind.RevisionFile, at.snapshot, CursorPosition.Keyset(prior)))
-    val (last, work) = timed("late revision-file ordinal") {
-      storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, cursor, bounds))
-    }
-    require(last.records == Vector(Record.RevisionFile(id, count - 1, FileId(ArchiveOrigin.Legacy(id), count - 1), files.last.path,
-      ValueRef(0, Digest.parse(hash)))))
-    val (eof, end) = timed("revision-file EOF")(storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, last.next, bounds)))
-    require(eof == Page(Vector.empty, None))
-    println(s"revision-file manifest entries=$count late=$work eof=$end")
+    val stored = fixture.db.rows(Revisions.collection.name).map(row => new org.bson.RawBsonDocument(row, new org.bson.codecs.BsonDocumentCodec()).getByteBuffer.remaining().toLong).head
+    manifest("128-file", storage, fixture.db.name, id, count, hash, i => f"$dir/$i%03d.jsonl", stored)
   }
+  private val hash0 = Wire.hash("")
+  private val dir0 = "directory/" + "x" * 96
+  private def path0(i: Int) = f"$dir0/$i%06d.jsonl"
+  /** A source and a revision of empty files, written directly: only the revision's own document varies with the count. */
+  private def written(storage: MongoStorage, count: Int): (RevisionId, Long) = {
+    val base = Fixtures.snapshot()
+    val session = UUID.randomUUID()
+    val id = RevisionId(session, base.expectedRevision + 1)
+    val request = base.copy(digest = hash0, messages = Nil, files = Nil)
+    val revision = StoredRevision(session, id.revision, UUID.randomUUID(), id.revision, 0,
+      (0 until count).map(i => StoredFile(path0(i), hash0, 0L)).toList, MessageChain.initial.toVector, false, None,
+      Revisions.described(request), Revisions.envelope(request))
+    val source = StoredSource(session, "a", chronicle.Uploads.sourceKey(request.source), id.revision, false, request.source.producerSessionId, request.source.subagentId, None)
+    storage.writing { unit =>
+      Sources.insert(unit, source)
+      Revisions.insert(unit, revision)
+    }
+    id -> ContentRows.size(Revisions.document(revision)).toLong
+  }
+  private def sizeOf(count: Int): Long = {
+    val request = Fixtures.snapshot().copy(digest = hash0, messages = Nil, files = Nil)
+    ContentRows.size(Revisions.document(StoredRevision(UUID.randomUUID(), 1, UUID.randomUUID(), 1, 0,
+      (0 until count).map(i => StoredFile(path0(i), hash0, 0L)).toList, MessageChain.initial.toVector, false, None,
+      Revisions.described(request), Revisions.envelope(request)))).toLong
+  }
+  /** The largest manifest that admission lets in: a revision document of at most the limits' value bytes. The pages are
+    * read by `files` itself, as the archive's pages call it; the census is not run here (see `census`). */
+  private def largestManifest(): Unit = MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(chronicle.ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val bound = math.min(MongoTransferArchiveNative.production.valueBytes, ponygirls.mongodb.MongoStore.DocumentBytes).toLong
+    val per = sizeOf(2000) - sizeOf(1999)
+    var count = ((bound - sizeOf(0)) / per).toInt + 2
+    while (sizeOf(count) > bound) count -= 1
+    require(sizeOf(count + 1) > bound)
+    val (id, document) = written(storage, count)
+    val stored = fixture.db.rows(Revisions.collection.name).map(row => new org.bson.RawBsonDocument(row, new org.bson.codecs.BsonDocumentCodec()).getByteBuffer.remaining().toLong).head
+    require(stored == document)
+    println(s"largest manifest: admission bound=$bound entries=$count document-bytes=$stored (one more entry would be ${sizeOf(count + 1)})")
+    def page(start: Int, records: Int): Long = {
+      val meter = new MongoTransferArchiveNative.Meter(Key(Kind.RevisionFile, Vector(Part.Id(id.session), Part.Num(id.revision))), MongoTransferArchiveNative.production)
+      val got = storage.reading(MongoTransferArchiveNative.files(_, id, start, records, Some(count), None, meter))
+      require(got.size == records && got.head.path == path0(start))
+      meter.nativeBytes
+    }
+    val early = timed("largest early page")(page(0, 1))
+    val late = timed("largest late page")(page(count - 1, 1))
+    println(s"largest early charged=$early late charged=$late")
+    for (records <- Seq(Bounds.Production.records, 1)) {
+      val deadline = System.nanoTime() + 240L * 1000000000L
+      val started = System.nanoTime()
+      var next = 0
+      var pages = 0L
+      var charged = 0L
+      while (next < count && System.nanoTime() < deadline) {
+        val take = math.min(records, count - next)
+        charged += page(next, take)
+        next += take
+        pages += 1
+      }
+      println(s"largest whole revision page-records=$records pages=$pages files-read=$next of $count charged-bson-bytes=$charged elapsed-ms=${(System.nanoTime() - started) / 1000000L} complete=${next == count}")
+    }
+  }
+  /** The census of a revision reads the revision's document once for each file it holds. */
+  private def census(): Unit = for (count <- Seq(128, 512, 2048)) MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(chronicle.ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val (_, document) = written(storage, count)
+    val at = witness(storage, fixture.db.name)
+    val plan = timed(s"census of $count files")(prepare(storage, at))
+    println(s"census entries=$count document-bytes=$document ${plan.prepared.examined}")
+  }
+  /** With no argument every measurement runs; otherwise only those named: legacy, edge, lateFile, largestManifest, census. */
   def main(args: Array[String]): Unit = {
-    legacy()
-    edge()
-    lateFile()
+    def wanted(name: String) = args.isEmpty || args.contains(name)
+    if (wanted("legacy")) legacy()
+    if (wanted("edge")) edge()
+    if (wanted("lateFile")) lateFile()
+    if (wanted("largestManifest")) largestManifest()
+    if (wanted("census")) census()
   }
 }

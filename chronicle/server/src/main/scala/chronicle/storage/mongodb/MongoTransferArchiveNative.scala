@@ -81,19 +81,28 @@ private[mongodb] object MongoTransferArchiveNative {
     row
   }
 
-  /** Read just the ordinal interval, never the whole embedded manifest or its preceding file entries.
-    * The server still fetches the one revision document by its primary key. */
+  /** One page of a revision's files. The manifest is embedded in the revision's document and has no ordinal index:
+    * the server fetches that document by its primary key and walks `files` to the slice, whatever the position, so
+    * every page costs one read of the whole stored document. The reply is only the slice, the count and the base, but
+    * the charge is the document's BSON size (`$bsonSize` of `$$ROOT`, projected beside the slice and taken from the
+    * same read), not the reply's. Paging all N files of a revision in pages of P reads the document ceil(N/P)
+    * times, after the census's own read of it; a file's own read (`Kind.File`, one file a read) reads it once for
+    * each file. With one-record pages over a large manifest that is quadratic work, which the transfer does not use.
+    * The stated limit of one manifest is the bound that admission applies to the revision's document: at most the
+    * smaller of the limits' value bytes and the store's document bound ([[MongoTransferArchiveAdmission.revision]]);
+    * the census refuses a larger document as `Limit` before this read. */
   def files(unit: ReadUnit, id: RevisionId, start: Int, count: Int, expectedCount: Option[Int], expectedBase: Option[Int], meter: Meter): Vector[StoredFile] =
     checked(meter, Refusal.InvalidRecord) {
       meter.require(id.revision > 0 && start >= 0 && count > 0, Refusal.InvalidRecord)
       val query = Seq(
         Doc("$match" -> Doc("_id" -> Doc.text(Revisions.key(id.session, id.revision)))),
         Doc("$project" -> Doc("_id" -> Doc.int(0), "base" -> Doc.int(1), "count" -> Doc("$size" -> Doc.text("$files")),
+          "document" -> Doc("$bsonSize" -> Doc.text("$$ROOT")),
           "files" -> Doc("$slice" -> Doc.array(List(Doc.text("$files"), Doc.int(start), Doc.int(count)))))))
       val rows = Revisions.collection.in(unit).aggregate(query, None)
       val row = rows.headOption.getOrElse(meter.fail(Refusal.MissingLink))
-      meter.read(ContentRows.size(row))
       val stored = Stored(Revisions.collection.name, row)
+      meter.read(stored.int("document").toLong)
       meter.require(expectedCount.forall(_ == stored.int("count")) && expectedBase.forall(_ == stored.int("base")), Refusal.TargetChanged)
       val selected = Revisions.files(stored).toVector
       meter.require(selected.size == count, Refusal.MissingLink)

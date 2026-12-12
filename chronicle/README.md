@@ -4017,12 +4017,21 @@ ranges seek only windows with keys (up to 64 KiB or 128 keys per range, except f
 Canonical JSON bytes, the product's framed message reconstruction charge, and revision BSON each have
 an independent 8 MiB ceiling. Raw lines admit up to 4 MiB including their terminator, and the census
 admits up to 128 MiB of charged locator state. These ceilings do not increase native write limits. Files
-are read in exact byte windows; a containing legacy file is not subject to an 8 MiB datum limit. File
-metadata pages project only the requested ordinal interval from one revision document.
+are read in exact byte windows; a containing legacy file is not subject to an 8 MiB datum limit. A revision's
+file manifest is embedded in the revision's document and has no ordinal index. A page of its files returns only the
+requested ordinal interval, but the server fetches the whole document and walks the array to the interval, whatever
+its position, so the page is charged the stored document's BSON size, not the size of its reply. The stated limit of
+one manifest is the bound that admission applies to a revision's document: at most the smaller of the limits' value
+bytes (8 MiB) and the store's document bound. A larger document is refused `Limit` before reservation, and one at
+the bound is admitted and paged to its end. Within one revision the position is reached by reading the manifest
+again: paging N files in pages of P reads the document ceil(N/P) times after the census's read, and a file's own
+read (`File`) reads it once for each file. With one-record pages over a large manifest that is quadratic work and
+not a shape the transfer uses; so is the census, which reads the document once for each file it holds.
 
 Read counters measure archive query results returned to the client, not server index entries examined,
 empty replies or runtime control reads. They include discovery rows, `$bsonSize` replies, product size
-projections, and whole raw predecessors even when most of a stride lies outside the logical window.
+projections, whole raw predecessors even when most of a stride lies outside the logical window, and the
+stored size of a revision's document for every page of its files.
 Oversized or unprovable shapes need a source-side correction or an explicit limit decision before
 reservation, not omission during copy.
 
@@ -4030,8 +4039,16 @@ An owned-replica sample with 38,403 messages and a 146,057,486-byte legacy file 
 rows, 153,764 index entries and 356,701,577 BSON bytes in bounded units. Its census took 6.13 s over
 753 units, returning 192,601 rows and 265,515,157 BSON bytes. A late four-message page returned
 20 rows / 554,868 BSON bytes in 61 ms; EOF returned no content rows. A 4,096-byte late file window
-read one 305,527-byte stride in 10 ms. On a 128-file revision, a late one-file page returned one
-265-byte projection in 20 ms, and EOF read no manifest. At the single-line ceiling an epoch key seek
+read one 305,527-byte stride in 10 ms. The revision-file measurements (load 53 to 64, generated
+empty files with 96-byte directories): on a 128-file revision the document is 30,019 bytes; a one-file page is charged
+30,019 bytes early (31 ms, first call) and late (10 ms), EOF reads none, the whole revision in one production page
+(256 records) is one read of 30,019 bytes in 15 ms, and in one-record pages 128 reads of 3,842,432 bytes in 240 ms.
+At the largest manifest admission lets in (8,388,435-byte document, 35,892 files; one more would be 8,388,669, over
+the 8,388,608-byte bound) a one-file page is charged 8,388,435 bytes early (42 ms) and late (24 ms); the whole revision
+in production pages is 141 reads, 1,182,769,335 bytes, 1.4 s, and in one-record pages 35,892 reads,
+301,077,709,020 bytes, 227 s. The census of generated revisions of 128, 512 and 2,048 files charged 3,985,221,
+61,546,437 and 978,136,589 bytes in 0.3, 0.8 and 4.7 s; at 35,892 files it is not measured (an attempt had not ended
+after eight minutes and was stopped). At the single-line ceiling an epoch key seek
 read four strides / 4,194,724 BSON bytes in 50 ms. The 8,388,586-byte canonical message sample used
 an 8,388,608-byte product reconstruction charge and cost 2 product documents, 4 keys and 8,388,960
 BSON bytes to promote, excluding control and staging. Its final semantic block took 131 ms to reread.
