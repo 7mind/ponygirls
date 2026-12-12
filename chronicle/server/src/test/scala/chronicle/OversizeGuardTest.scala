@@ -44,7 +44,8 @@ final class OversizeGuardTest extends munit.FunSuite {
         Sql.exec(c,s"CREATE ROLE $role LOGIN PASSWORD '${Fixtures.databasePassword}'")
         Sql.exec(c,s"GRANT USAGE ON SCHEMA public TO $role")
         Sql.exec(c,s"GRANT SELECT ON ch_sources,ch_users,ch_members TO $role")
-        Sql.exec(c,s"GRANT SELECT(session_id,revision,epoch,message_count,raw_bytes) ON ch_revisions TO $role")
+        // Raw dispatch checks the revision identity and placement before the size cap, without fetching payload.
+        Sql.exec(c,s"GRANT SELECT(session_id,revision,epoch,message_count,raw_bytes,binding_id,files_binding) ON ch_revisions TO $role")
       }
       try {
         val config=Fixtures.config().copy(maxRawReadBytes=1024,databaseUser=role)

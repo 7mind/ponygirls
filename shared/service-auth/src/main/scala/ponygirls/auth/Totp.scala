@@ -59,7 +59,7 @@ object Totp {
     val hash = mac.doFinal(ByteBuffer.allocate(java.lang.Long.BYTES).putLong(step).array())
     val offset = hash(hash.length - 1) & TruncationOffsetMask
     val truncated = ByteBuffer.wrap(hash, offset, Integer.BYTES).getInt & TruncationValueMask
-    s"%0${Digits}d".format(truncated % Modulus)
+    s"%0${Digits}d".formatLocal(java.util.Locale.ROOT, truncated % Modulus)
   }
 
   /** Accepts a code for a step in {T-1, T, T+1} that is greater than `lastStep`. All three candidates are compared

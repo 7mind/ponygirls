@@ -1255,6 +1255,11 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     var statement: String => Unit = _ => ()
     var attempting: String => Unit = _ => ()
     var committed: () => Unit = () => ()
+    private var beforeCommit: () => Unit = () => ()
+    def beforePreparationCommit[A](stop: () => Unit)(run: => A): A = {
+      beforeCommit=stop
+      try run finally beforeCommit=() => ()
+    }
     var rolledBack: () => Unit = () => ()
     var stagedCommit: () => Unit = () => ()
     var rewriteCommitted: () => Unit = () => ()
@@ -1298,6 +1303,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
               FROM generate_series(1,${PiecesPreparation.WorkingRows}) n) tags ORDER BY tag LIMIT ?""")
           Array[AnyRef](statement)++args.drop(1)
         }
+        if(method.getName=="commit" && preparation) beforeCommit()
         val result=call(physical,method,actual)
         method.getName match {
           case "setAutoCommit" if args(0)==java.lang.Boolean.FALSE => started=System.nanoTime(); sent=0; pieceRows=0; snapshot=false; switchKind="root"; result
@@ -1436,6 +1442,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     }
 
   final class SweepProbe private[PostgresPiecesPreparationFixture] (probe: Probe) {
+    def beforePreparationCommit[A](stop: () => Unit)(run: => A): A = probe.beforePreparationCommit(stop)(run)
     def statements: Long = probe.allStatements
     def backendPid: Int = probe.backendPid
     def trying[A](at: String => Unit)(run: => A): A = {

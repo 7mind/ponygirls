@@ -120,3 +120,4 @@ chronicle.RawStoreMemoryBytesTest
 chronicle.UploadStoreMemoryBytesTest
 chronicle.StorageMaintenanceMemoryBytesTest
 chronicle.StorageMaintenanceMemoryBytesPieceTest
+chronicle.StoreTransferRunnerTest

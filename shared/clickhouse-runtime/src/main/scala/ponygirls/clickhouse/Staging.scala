@@ -104,11 +104,11 @@ object Stage {
     * bytes as their clocks do. */
   private[clickhouse] def id(opened: Long, unique: String): String = {
     require(opened >= 0 && opened <= Rows.Forever, "a stage is opened at a supported instant")
-    f"$opened%013d-$unique"
+    "%013d".formatLocal(java.util.Locale.ROOT, opened) + "-" + unique
   }
   /** The text that every id of a stage whose stamp is before `instant`, and no id of one stamped at it or later, is
     * below. */
-  private[clickhouse] def before(instant: Long): String = f"${instant.max(0L).min(Rows.Forever)}%013d-"
+  private[clickhouse] def before(instant: Long): String = "%013d-".formatLocal(java.util.Locale.ROOT, instant.max(0L).min(Rows.Forever))
   /** Where the first `-` of an id with a clock is: an id an engine made before stages had clocks (a UUID) has it
     * elsewhere, and a pass leaves the rows of such a stage alone. */
   private[clickhouse] val ClockDash = 14

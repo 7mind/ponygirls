@@ -261,7 +261,7 @@ private[clickhouse] object Keys {
   def session(key: String): Boolean = part(key) && key != Person
   private def digits(value: Long, width: Int): String = {
     if (value < 0) refuse("a number below zero in a key")
-    String.format("%0" + width + "d", java.lang.Long.valueOf(value))
+    String.format(java.util.Locale.ROOT, "%0" + width + "d", java.lang.Long.valueOf(value))
   }
   private def digest(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)).map(byte => f"${byte & 255}%02x").mkString
 

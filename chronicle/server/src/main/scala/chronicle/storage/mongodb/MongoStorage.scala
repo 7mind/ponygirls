@@ -23,9 +23,8 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * storage does not have ([[UnbuiltPorts]]). Account units and owner mutations are [[MongoAccountUnits]] and
   * [[MongoOwnerMutations]], and run authorization judges
   * the credential and reads the security epoch in one snapshot. [[MongoUploads]] and [[MongoRawStore]] serve the
-  * file ports. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]
-  * (`UnbuiltPorts.scala`), and `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
-  * annotation identity is registered ([[CheckpointPorts]]). No configuration selects this storage.
+  * file ports. [[LifecyclePorts]] installs a second embedding space and [[CheckpointPorts]] reads a continued
+  * annotation decision. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]. No configuration selects this storage.
   *
   * '''One state.''' Every operation of a port is made of units of `store`. A unit that only reads reads one state,
   * whatever commits meanwhile, and waits for no unit that writes, of this process or another. A unit that may write
@@ -56,9 +55,9 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * @param limits the bounds that the storage's units keep; [[Limits.production]] in a process that serves. What a unit
   *   may write by them is no more than a unit of `store` may write by its own limits: other limits are refused here,
   *   `IllegalArgumentException` ([[Limits]])
-  * @param seam a case's place around the named units ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
+  * @param seam a case's place around the units it exercises ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
 final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam) extends StorageUnits
-  with LifecyclePorts with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
+  with LifecyclePorts(seam) with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
   require(limits.unit.documents <= store.limits.unitDocuments, s"a unit of this storage may write ${limits.unit.documents} documents, and a unit of its store ${store.limits.unitDocuments}")
   require(limits.unit.indexEntries <= store.limits.unitIndexEntries,
     s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")

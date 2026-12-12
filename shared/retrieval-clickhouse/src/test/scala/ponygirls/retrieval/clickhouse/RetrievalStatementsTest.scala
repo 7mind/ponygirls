@@ -7,6 +7,18 @@ final class RetrievalStatementsTest extends munit.FunSuite {
   private val statements = new RetrievalStatements(Names.base64("statements"), Some("profile"), Some(Names.vectors(3)), 1000, None)
   private val scope = Scope.checked(RetrievalScope(Principals.one("reader"), Vector.empty, includeArchived = false, EpochSeconds(BigDecimal(0)), None))
   private val listing = LexicalRule.compileWeb("")
+
+  test("numbers in manifest keys use ASCII digits whatever the process's format locale") {
+    import java.util.Locale
+    val original = Locale.getDefault(Locale.Category.FORMAT)
+    try {
+      Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"))
+      assertEquals(String.format("%d", Integer.valueOf(7)), "\u0667")
+      assertEquals(ManifestWire.digit(7), "0000000007")
+      assertEquals(ManifestWire.number(7L), "0000000000000000007")
+    } finally Locale.setDefault(Locale.Category.FORMAT, original)
+  }
+
   test("web disjunction narrows by each clause's necessary keys; a negative-only branch needs no keys") {
     val plan = LexicalRule.compileWeb("red fox or blue -bird")
     val query = statements.lexical(scope, plan, 0, 10)._1

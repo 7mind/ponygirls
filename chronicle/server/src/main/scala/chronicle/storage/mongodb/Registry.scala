@@ -36,6 +36,16 @@ private[mongodb] object Registry {
   /** The same under the statement's own time bound (`within`; None: the store's bound of a statement). */
   def get(unit: ReadUnit, name: String, within: Option[scala.concurrent.duration.FiniteDuration]): Option[StoredProfile] =
     profiles.in(unit).first(within.fold(Query.id(name))(Query.id(name).within)).map(profile)
+  /** Profiles identify one annotation policy regardless of their embedding space or width. */
+  def identifies(one: StoredProfile, other: StoredProfile): Boolean = one.policy == other.policy && one.descriptor == other.descriptor
+
+  /** A register-only writer. It admits the whole registry delta, without changing targets, jobs or epochs. */
+  def register(storage: StorageUnits, declared: List[IndexProfile]): Unit = storage.writing { unit =>
+    val planned = registering(unit, declared)
+    storage.limits.unit.admit(planned.size, planned.iterator.map(_._1.entries.toLong).sum)
+    planned.groupMap(_._1)(_._2).foreach((collection, documents) => collection.in(unit).insertAll(documents))
+  }
+
   /** What registering `declared` writes, decided of the unit's state and before anything is written: the documents of
     * the profiles and of their spaces that the store does not hold, each with its collection. One that the store
     * holds, or that an earlier profile of `declared` brings, must be described the same: otherwise the registration

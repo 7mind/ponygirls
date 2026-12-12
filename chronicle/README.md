@@ -245,8 +245,8 @@ the published-piece index, and folded substring matching in the Archive's Lexica
 
 The `config` refusals for the unfinished stores list the remaining work:
 
-- **ClickHouse:** accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
-- **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement and second-space rules; bounded Activity and hints; serving wiring.
+- **ClickHouse:** accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; a scalable Find index; serving wiring.
+- **MongoDB:** the archive index and embedding progress; second-space rules; serving wiring.
 
 The dashboard's Search that is answered by clauses
 ([contract](CONTRACT.md#search-by-clauses-current-19-no-change-of-the-model); `ArchiveIndex.searchRanking`, and the
@@ -267,6 +267,29 @@ each piece and have no form `text`; it is not remaining work there. What a searc
 answers is the same under either; the form decides how much is stored (in production 6,973,572 pieces refer to
 5,370,611 distinct texts of their owners, about 23% fewer vectors under `text`). The contract cases of the form `text`
 (`StorePart.StoredForm`) are cases of PostgreSQL and the in-memory store.
+
+Transfer verification compares the stored vector bits and actual posting words, counts and ownership. Sampled
+lexical and known-vector searches are only smoke checks: different query-vector conversions can order exact ties
+when comparing stores, even when the stored vectors agree.
+
+### PostgreSQL transfer source fence (internal)
+
+This is the source decision only: there is no transfer command, exporter, or supported cutover yet. Before a
+future transfer, stop both serving modes, all automatic restarts, and other writers. The freeze waits a bounded
+time for existing transactions to leave the owned base tables in Chronicle's schema, then commits the write
+guards and the freeze marker together. A process left running is not stopped by the fence; its later writes fail.
+Cancellation leaves the source fenced until a matching durable target disable and, for files, a matching root
+reclaim. Retirement leaves the fence in place; recovery is forward-only. The fence does not defend against a
+superuser, a restore, or uncoordinated DDL (including modifying or disabling the guards by hand).
+
+Before a real transfer, the owner repeats the previous-release rehearsal with the **deployed** revision and
+native executable, on an owned test cluster only. With the owned JDBC fixture environment of
+`scripts/test-postgres.sh`, set `PREVIOUS_REV` and `PREVIOUS_SERVER` and run from the repository root:
+
+```shell
+nix develop .#chronicle --command bash scripts/backend-sbt.sh \
+  'chronicleServer/Test/runMain chronicle.storage.transfer.PostgresTransferPreviousRelease'
+```
 
 ## Chronicle immutable byte placement
 
@@ -710,6 +733,9 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     answers them under the C collation: the rows are put in that order in the process, because the order of their
     keys is another one for an id that holds a `/` or a `%` or is empty (a key writes those escaped; the port's
     caller admits none of them in an id).
+  The following Activity and hint implementation notes are historical; see **Measured Activity and hint reads
+  (H10a.1)** below for the current plan and limits.
+
   - **`ActivityIndex`** (`ClickHouseActivity`). Activity keeps no rows of its own on this store: a read is one unit
     that only reads, of one state, over rows that the units of what it shows write already. An owner's collectors
     (`ch.collector`: the unit of a newer report); its sources with their heads (`ch.srcby`: the ingest that makes a
@@ -1140,6 +1166,107 @@ the read, the engine's and the storage's (`floor` apart, which reads the floor's
 being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
 read rows that an ingest writes already (`ch_messages` with its `fold`).
 
+**Measured Activity and hint reads (H10a.1).** This section supersedes the descriptions of the A4a/A4b-1
+implementation and the older `ActivityMeasurement` timings below. No row writer, layout, literal Find or
+serving selector changed. Ordinary and claim-order pages do exact selection in one snapshot: count before
+seeking, use stable typed positions (NULL last, job UUID or collector id ascending on ties), and fetch only
+the selected jobs' bodies in that snapshot. The report-to-head join assigns the longest literal collector
+prefix. The queue projects older-revision blockers and exact prefix ranks over all eligible candidates
+before the viewer's page is cut; no other owner's identity travels in the answer. The queue count and the
+collector summary likewise aggregate on the server. The indexing epoch is checked before an indexed
+answer leaves the store. A later page takes a new snapshot, just as on PostgreSQL; an unchanged snapshot
+and observation instant have stable ties. Title cursors verify the original revision's sort-key anchor.
+
+The account/target/preference directory for claim order and the reports directory of a read that uses
+reports are preflighted as numeric row and byte counts in that same snapshot. The inclusive cap is
+6,144 rows and 4 MiB (or less on an engine with a smaller `StorageLimits.rowBytes`), measured as stored UTF-8
+rows with the engine's row overhead. A claim-order list charges the directories together. A directory over
+either cap gives `DomainError("read-budget", …)` before any directory bodies are returned or the page is
+selected (REST 400, no Retry-After); no partial ranks or collector assignment. Inferred collectors from
+heads are archive data, not part of this cap. Archive sharing is a relation over all group memberships
+and enabled owners, not a bounded list of readable owners.
+
+Hints use distinct `(whole-value fold, value)` ordering and a size-omission marker, even when a late value
+is oversized. The server sends only fitting values (at most the request’s 20 available positions per projection and one
+lookahead) and omission evidence, never revision envelopes. Published tags still come from the authorized
+legacy `ch.pubtag` generation, with the stale-format check and final indexing-epoch fence; only tag hints
+use that fence. The tag and head projections merge their first fitting values without dropping a later
+value that could precede them. A monotonic five-second cooperative budget starts at entry; each hint-owned
+statement gets the lesser of its configured allowance and the remaining whole milliseconds. Expiry at a
+checkpoint or in one of those statements is `StorageFailureClass.DeadlineExceeded` (as with PostgreSQL's statement timeout, REST 500 `unavailable`).
+The engine's opening, verification, point/range and floor/final-epoch reads still use the engine's own
+bounds and can overrun a checkpoint; this is not HTTP cancellation or a hard wall-clock cap. No hint
+supersedes a concurrent hint, and no detached reader was added. Activity retains the existing 20-second
+statement and 60-second snapshot limits; it does not have a new whole-call timeout.
+
+`ActivityReadBoundsMeasurement` on a suite-owned server (base `2c6d0f628`, then the H10a.1 selection),
+one observation per cell on each tree. The fixture uses the store's row writers: 24,000 heads (23,900 of
+one user), 30,114 viewer jobs with varied history and unfinished work, 151 collector names, 4,800
+published scopes with variable tag fan-out, and a growing synthetic directory. **No pieces were built**;
+these reads don't read pieces. Pages request 50 rows. A cell is **statements; examined rows / bytes;
+returned JSON rows / bytes; ms @ one-minute load**. Engine overhead and reads of physical granules and
+versions count, not just matching logical rows.
+
+| Read | Before | H10a.1 |
+|---|---|---|
+| jobs first | 230; 7,745,976 / 2,445,532,658; 54,237 / 60,967,347; 21,030 @ 85.86 | 10; 436,857 / 140,590,185; 60 / 116,298; 1,715 @ 81.98 |
+| jobs middle | 230; 5,811,451 / 2,348,766,520; 54,237 / 60,967,347; 15,101 @ 96.07 | 10; 408,618 / 127,458,499; 60 / 116,300; 948 @ 82.86 |
+| jobs last | 230; 5,811,451 / 2,348,766,520; 54,237 / 60,967,347; 14,011 @ 84.43 | 10; 408,636 / 128,019,241; 60 / 45,659; 632 @ 82.86 |
+| claim jobs first | 237; 5,996,224 / 2,388,042,627; 70,242 / 62,094,547; 24,131 @ 93.73 | 10; 589,429 / 180,599,927; 60 / 116,466; 1,377 @ 81.98 |
+| claim jobs middle | 237; 5,960,960 / 2,386,567,374; 70,242 / 62,094,547; 20,666 @ 88.10 | 10; 573,476 / 167,822,418; 60 / 116,462; 1,178 @ 82.86 |
+| claim jobs last | 237; 5,960,960 / 2,386,567,374; 70,242 / 62,094,547; 21,476 @ 77.26 | 10; 562,330 / 167,730,030; 60 / 45,821; 991 @ 82.86 |
+| summary first | 230; 5,811,451 / 2,348,834,187; 54,237 / 60,967,347; 30,196 @ 76.42 | 9; 300,582 / 99,860,826; 59 / 19,420; 987 @ 82.86 |
+| summary middle | 230; 5,811,451 / 2,348,766,520; 54,237 / 60,967,347; 30,247 @ 98.01 | 9; 292,390 / 99,777,234; 59 / 19,432; 582 @ 82.87 |
+| summary last | 230; 5,811,451 / 2,348,766,520; 54,237 / 60,967,347; 25,638 @ 98.99 | 9; 292,390 / 99,835,037; 59 / 19,420; 578 @ 82.87 |
+| claim summary initial directory | 237; 5,960,960 / 2,386,567,374; 70,242 / 62,094,547; 24,079 @ 92.70 | 8; 260,909 / 45,160,482; 8 / 1,362; 624 @ 82.87 |
+| claim summary with 64 additional accounts and targets | 237; 7,926,133 / 2,484,797,217; 70,242 / 62,116,588; 23,019 @ 91.19 | 8; 277,166 / 46,209,529; 8 / 1,365; 686 @ 82.87 |
+| claim summary with 512 additional accounts and targets | 237; 7,930,261 / 2,485,002,616; 70,242 / 62,272,799; 26,255 @ 93.95 | 8; 283,988 / 46,896,545; 8 / 1,369; 682 @ 82.87 |
+| claim summary with 2048 additional accounts and targets | 241; 8,421,053 / 2,571,033,486; 72,344 / 62,895,034; 52,407 @ 92.86 | 8; 323,939 / 53,983,705; 8 / 1,370; 740 @ 81.12 |
+| archive fixed | 2; 32,625 / 891,339; 2 / 291; 33 @ 100.71 | 2; 21,083 / 627,068; 2 / 292; 59 @ 81.12 |
+| archive project common | 102; 2,398,948 / 589,598,514; 23,999 / 29,033,318; 7,108 @ 100.71 | 4; 173,050 / 54,043,661; 24 / 1,036; 356 @ 81.12 |
+| archive project absent | 102; 887,391 / 513,490,637; 23,999 / 29,033,318; 6,753 @ 97.88 | 4; 140,563 / 52,566,672; 3 / 388; 281 @ 81.12 |
+| archive project last | 102; 887,391 / 513,490,637; 23,999 / 29,033,318; 6,343 @ 95.57 | 4; 140,563 / 52,566,672; 4 / 418; 271 @ 81.12 |
+| archive oversized branch | 102; 887,391 / 513,490,637; 23,999 / 29,033,318; 6,494 @ 95.44 | 4; 140,563 / 52,566,672; 4 / 411; 265 @ 81.12 |
+| archive generated tags | 105; 1,024,796 / 544,954,214; 24,002 / 29,033,733; 6,624 @ 92.69 | 7; 267,811 / 84,276,711; 27 / 1,690; 509 @ 81.12 |
+| archive dates | — | 4; 140,563 / 52,566,672; 4 / 431; 906 @ 79.75 |
+| job hints | 228; 6,210,041 / 2,423,123,134; 54,235 / 60,966,821; 16,267 @ 95.92 | 7; 316,810 / 117,988,152; 7 / 1,302; 509 @ 79.75 |
+| job hints last | 228; 6,195,048 / 2,422,533,511; 54,235 / 60,966,821; 15,639 @ 92.64 | 7; 300,426 / 117,550,543; 7 / 1,290; 512 @ 79.75 |
+| job date hints | — | 7; 300,426 / 117,642,127; 7 / 1,303; 1,686 @ 79.75 |
+| collector hints | 228; 6,195,048 / 2,422,533,511; 54,235 / 60,966,821; 15,786 @ 90.25 | 7; 156,950 / 61,733,357; 27 / 2,157; 437 @ 79.75 |
+| collector report times | 228; 6,195,048 / 2,422,533,511; 54,235 / 60,966,821; 15,515 @ 92.11 | 5; 32,923 / 10,124,527; 5 / 1,249; 83 @ 79.75 |
+
+The generated-tag statement alone examined 122,042 rows / 31,468,764 bytes, returned 22 rows / 1,256 bytes,
+and took 141 ms at load 81.12. At 12,000 heads (same shape) the middle ordinary and claim lists examined
+261,537 and 403,242 rows, versus 408,618 and 573,476 at 24,000. Counts and ranks are not estimates, and no
+cap shortens an archive scan. An engine statement or snapshot refusal remains whole; no greater size or
+worst-case server-memory frontier was established by these timings.
+
+**Claim-order purge guard — archive-size limit.** Each evaluation of `LiveSources`'s `JobQ` purge guard
+passes over the archive's live heads, including other owners' completed sessions, not just unfinished
+candidates. The query refers to the guard more than once, and joins the queue to source heads separately.
+Examined work therefore grows with the archive's live heads even when the unfinished queue is fixed.
+The owned-server isolation case kept one unfinished job, its viewer and the directory fixed, then added
+12,000 and 24,000 unrelated live heads with completed jobs and no queue entries. Both complete answers
+stayed equal. Projection statements only (one each; rows / read bytes / ms):
+
+| Added live heads | Claim summary | Claim page |
+|---|---|---|
+| 0 | 206 / 37,209 / 210 | 373 / 72,670 / 273 |
+| 12,000 | 136,213 / 31,623,067 / 288 | 130,985 / 32,440,685 / 361 |
+| 24,000 | 155,313 / 37,295,437 / 355 | 253,617 / 49,671,036 / 425 |
+
+Relative to zero added heads those are 6.46–11.33 examined rows and 6.04–6.50 µs per head for the
+summary, 10.55–10.88 rows and 6.33–7.33 µs per head for the page (load 50.97 when the probe ended).
+Physical granules account for variation; these are observations, not timing guarantees. There is no
+new live-head admission ceiling or layout change. A narrower purge guard belongs to a separate unit.
+
+The claim summary served a directory of 6,142 rows / 4,003,329 bytes, and then one at the 6,144-row cap /
+4,004,634 bytes (650 ms, load 81.12); 6,146 actual rows refused `read-budget` after 5 statements, 89,852
+examined rows / 7,802,900 bytes in 117 ms at that load. The native threshold case independently crosses
+the data-byte limit by one byte and verifies that the page selection never runs on refusal.
+
+*Historical figures from before H10a.1 follow.*
+
 **An Activity page by the jobs of its owner** (`ActivityMeasurement`, run by hand on the suites' owned server: an
 owner whose sources have ten revisions each and a job for every one; one run each, with the host's 1-minute load).
 Every read reads all of the owner's rows, so the statements, the bytes and the time grow with them:
@@ -1276,6 +1403,35 @@ now in 640 to 1 252 bytes, whoever asks; `ClickHouseSessionReadsTest`).
 **Bounds.** A revision's messages, raw files and fragments are staged rows; the block of an ingest holds the
 revision's row, with the envelope (the request without messages and files) and the files' paths, and a dozen small
 rows. The storage keeps no row that a read of its engine could not return (`StorageLimits`).
+
+**Native raw files (dark).** The whole ingest takes at most 128 MiB of UTF-8 raw files combined, including
+an append's retained prefix. This ceiling binds only a deployment that raises `maxBodyBytes` above it
+(default 8 MiB, maximum 512 MiB); `maxFileBytes`, HTTP encoding, and the per-row and block limits still apply.
+Predictable excess is `UnitTooLarge` before any staged write. Raw payload in `ch_raw` is cut at UTF-8 scalar
+boundaries into rows of at most 1 MiB, independently of JSONL records, and inserted in batches of at most 16 MiB
+of encoded JSONEachRow. A row is measured with its columns, including JSON escaping; the row cap itself is
+in UTF-8 bytes, not escaped bytes. `ch.rawspan` keeps one offset reference per intersected 64 KiB logical
+bucket. With `F` nonempty deltas, `R` new raw bytes and `P` physical payload rows, the reference count is at most
+`floor(R/64 KiB) + F + P`: small files contribute separately and each row cut inside a bucket adds a reference.
+The preflight charges the actual references, control JSON row bounds and the head switch including the header,
+revision and jobs known beforehand; the engine still judges the block at publication.
+
+On an owned 26.10.4.207 server, a 128 MiB ingest took 5.0 s: 134,241,994 encoded payload bytes in nine statements
+(at most 15,731,510 bytes each), and 2,048 offset versions measuring 1,427,456 bytes, in a 1,014,509-byte encoded
+commit including the head switch. On a scaled engine a 128 KiB ingest fit a 15-version block exactly; one byte
+more needed another reference and was refused, with no stages or control changes. Fetching 61 bytes late in a
+40 MiB merged stage read one of three payload primary-key granules (10 rows / 10,486,870 bytes in the separate
+payload measurement; 222 encoded answer bytes with the naming check). A window costs up to a granule of
+payload for each granule its rows touch, whatever the window's size. At a 1 MiB row size the selected granule
+here held 10 rows (about 10 MiB). The naming relation separately read 673 control rows / 148,157 bytes; the
+bucket lookup read 673 rows / 148,894 bytes, answering 260 bytes. These are MergeTree scan costs, not the
+number of bytes returned by byte-oriented SQL `substring`. With 67 real appends and scaled 16-row control
+marks, the index seek selected one control granule versus five for the full offset history (17 rows / 5,118
+bytes read, 257 bytes answered); the payload check above did not scale its granularity. Windows are at most
+1 MiB and scale down with the wire bound, without lowering `maxRawReadBytes`. Missing offsets or a mismatch
+between a revision's typed and bound extents fail `internal`, not by scanning payload. Raw ingest reads
+bounded pages of unfinished jobs only after admission; a replay does not query job history. Logical purge
+removes offsets before segment names; collection reclaims their old control versions and eligible unnamed payload.
 
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one
@@ -1429,6 +1585,47 @@ engine's slot-token invariant (see “What remains believed” in `shared/clickh
 below the floor is refused rather than answered with a partial read. The engine's restart behavior is not a
 power-loss durability guarantee for mutations.
 
+**ClickHouse bulk retry (A5 handoff).** This supersedes the bulk-retry deferral immediately below, not the deferrals
+of mass retry, rebuild or profile switch. The preview joins owned job-index rows to the owner's live heads before
+counting; it streams the selected IDs and fences in key order into the owner/profile/indexing-epoch hash. Counts
+for the other populations are not hashed. Apply repeats the selection inside the joined owner mutation, checks
+the canonical jobs in bounded groups, and reuses the established digest-bound receipt: the account fence, jobs
+and receipt commit together. The global writer head fences a commit that would otherwise use a superseded snapshot.
+The WebSocket's existing retry of a definitively refused browser writer conflict is unchanged; neither the bearer
+path nor this operation automatically repeats an execution of uncertain outcome.
+
+For *N* jobs, a normal receipted apply has `4N + 3` row versions: job by ID, owner, and source, and its queue row,
+plus the account fence, receipt, and header. The measured size is 512 bytes for the header plus `Measure.of`
+for each of the other versions (512 bytes and UTF-8 field bytes per version, with 16 extra bytes per array item).
+The engine measures the final block, including the actual receipt returned by the callback, and enforces the block
+and per-row JSON limits before sending it. The request digest identifies the payload, not the receipt size.
+The 1,048,448-version cap would allow 262,111 jobs alone, but even the fixed
+row overhead would exceed the 268,402,943-byte cap there. On owned engines a three-job bearer apply with a
+multibyte failure code used 15 versions, 14,524 measured bytes and 11,615 HTTP body bytes, in 440–643 ms end to end
+(not including preview). On scaled engines the same work fit at 15 versions or 14,524 measured bytes and was
+refused whole with one fewer version or byte, respectively. A shorter receipt with the same apply digest fit at the
+smaller byte capacity. An owned, paged browser apply of 257 jobs took 380 ms
+and 16 statements, with 1,031 versions, 1,064,276 measured bytes and 865,068 HTTP body bytes. These samples are
+not a throughput guarantee.
+
+Production allows 30 s to enter the engine queue, a 60 s unit window from the opening snapshot, and individual
+statement caps of 20 s on the server and 25 s on the client. A preview returns a single counts row and pages of
+up to 256 compact selections; apply also fetches up to 256 canonical jobs at a time, keeping each read within
+the engine's answer budget. Those pages share a snapshot, but the join scans the owner's jobs, including history,
+so reads or work can hit the deadline well before the byte cap. A read or deadline failure is not a partial plan
+or a stale-selection receipt. See `CONTRACT.md` for the whole-refusal result.
+
+Owner decision Q600 (12 December 2026) sets the `ClaimOrderReplayClickHouseTest` leg's bound to 40 minutes;
+newly registered ClickHouse cases get a bound based on their first reported measurements. The 892-job T10 shape
+ran for 969 s unprofiled at a host load of 56 to 103, exceeding the former 300 s bound. The separately profiled
+T10 body (1,288 s, load 78.11 at launch and above 100 later) spent 306 s in 489 product claims: 13 statements, about
+430,000 server rows read and 625 ms per call on average. These are physical reads, not distinct jobs. At
+893–909 total logical jobs the median was 342,000 rows per claim; it reached 519,000 at 936–968 and fell to
+337,000 at 969–997, so the scan cost did not grow monotonically with the live queue. The fixture spent 25 s
+advancing leases, 94 s reading queue snapshots and 119 s planting job states. The bulk apply itself took
+0.7 s for the 892 jobs, leaving about 744 s outside those measured operations. With the declared bound and
+unchanged leases, T10 passed in 1,093 s (launch load 81; sampled range 69–156).
+
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
 `NotBuilt` (A5), and the one contract case that reaches them in a contract with a leg here, `ClaimRuleContract`'s,
@@ -1502,7 +1699,7 @@ so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that
 took 27 minutes in the same hours (1,603 s at 21 to 102). With the three suites of the search index (slice A4b-1:
 49 suites and 496 cases then, 498 since the first review) the lane took 31 minutes on a busy host (1,863 s at a load of 32 to 137: the five groups side
 by side 813 s, then that suite alone 1,048 s). Every run of the fixture lasts as long
-as the lane, so the fixture's bound of an hour on a command bounds the lane, as it did the serial one. Every server
+as the lane, so the bound on a command that the lane gives the fixture (two hours; the fixture's own default is one) bounds the lane. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
 script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. A signal that the script inherited as ignored ends
 nothing: a shell without job control starts a background command with SIGINT and SIGQUIT ignored, and a caller that
@@ -1514,6 +1711,10 @@ docker command is a deadline for that. With `--docker`, a docker command of the 
 its time can leave a container, also one whose creation the fixture recorded. A second
 run of the lane in the same worktree is refused while an earlier one can still write the reports (the script's head
 says how, and what it cannot guarantee).
+
+#### Historical registration census (before H1)
+
+The following tables and totals describe an earlier tree, not the H1 base or candidate.
 
 The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
@@ -1598,6 +1799,68 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 The ClickHouse lane: 53 suites, 526 cases: 34 legs of 32 contracts with 350 cases, and 19 suites of the storage alone with 176.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, UnchangedEpochCohort 1, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveClauseSearchContract`, `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+
+#### Built account contracts (H1)
+
+The ClickHouse test adapter now declares `Accounts`, not `BulkRetry`, `OwnerRebuild`, `OwnerProfileSwitch` or
+`UnchangedEpochCohort`. The existing account-dependent legs use real permissions, preferences, epochs and mutations.
+The six new legs cover Credentials (13 cases), OwnerMutations (12), RunAuthorization (9), IndexingReadPolicy (the
+historical-pin and raw-read case), OwnerProfile (forged claims), and OwnerOperationBound (3). The standalone refusal
+to capture authority for an expiring session is unchanged. This tests the built storage; it does not enable serving.
+
+**Expected registrations (not lane results).** The H1 base (`8ab9a3f50`) registers 54 suites and 546 cases:
+34 contract legs with 356 cases and 20 standalone suites with 190. H1 adds **39 cases in the six new legs**
+listed above and **105 cases in 25 existing legs**, with no change to the standalone suites. The candidate should
+register **60 suites and 690 cases**: 40 contract legs with 500 cases and 20 standalone suites with 190.
+
+| Existing ClickHouse leg | Added cases | Expected cases |
+|---|---:|---:|
+| `AccessEpochsClickHouseTest` | 14 | 17 |
+| `ActivityClaimOrderClickHouseTest` | 4 | 18 |
+| `AnnotationContinuationClickHouseTest` | 2 | 15 |
+| `ArchiveLifecycleClickHouseTest` | 9 | 17 |
+| `ClaimOrderAnnotationContinuationClickHouseTest` | 2 | 15 |
+| `ClaimOrderClickHouseTest` | 2 | 7 |
+| `ClaimOrderColumnsClickHouseTest` | 4 | 6 |
+| `ClaimOrderColumnsWaitingClickHouseTest` | 4 | 6 |
+| `ClaimOrderLaneClickHouseTest` | 1 | 4 |
+| `ClaimOrderRerunClickHouseTest` | 2 | 5 |
+| `ClaimRuleClickHouseTest` | 2 | 6 |
+| `ClickHouseAnnotationAttemptsTest` | 1 | 6 |
+| `ClickHouseIndexCheckpointsTest` | 1 | 8 |
+| `ExpressionHintsClickHouseTest` | 3 | 12 |
+| `JobHoldsClickHouseTest` | 3 | 34 |
+| `MessageContextClickHouseTest` | 2 | 15 |
+| `ProviderHoldClickHouseTest` (both back-off settings at line 366) | 5 | 51 |
+| `PublicationClickHouseTest` (both metadata horizons at line 316) | 3 | 8 |
+| `SearchIndexClickHouseTest` (seven unplaced start variants at line 278) | 17 | 43 |
+| `SessionMessageSearchClickHouseTest` | 3 | 15 |
+| `SessionReadsClickHouseTest` | 9 | 32 |
+| `StorageMaintenanceClickHouseTest` | 5 | 8 |
+| `StoreFailureClickHouseTest` | 5 | 26 |
+| `TransientRecordClickHouseTest` | 1 | 25 |
+| `WindowReuseClickHouseTest` | 1 | 3 |
+
+The bound contract uses an 18-row ClickHouse unit (including its commit header) over the normally seeded database.
+The tested neighbors were 5 vs. 6 sessions revoked together, 2 vs. 3 remaining group members for the contract's
+invitation history, and 11 vs. 12 kept windows on a single retry. The larger inputs refused as `UnitTooLarge`
+without any partial effect; the smaller inputs committed. These are fixture measurements, not arbitrary-input or
+production ceilings. The runtime production block limits are 1,048,448 rows and 268,402,943 bytes.
+
+Remaining account-related registrations, by owner (line numbers in `chronicle/server/src/test/scala/chronicle/`,
+including every variant of a listed registration):
+
+| Unit | Registrations still waiting |
+|---|---|
+| H2 — bulk retry | `ClaimOrderColumnsTest:162`, `ClaimOrderReplayTest:48,136,141`, `ProviderHoldTest:451`, `OwnerMutationsTest:301,360,408`, `OwnerOperationBoundTest:84`. |
+| H3 — rebuild/retirement | `ArchiveLifecycleTest:151,173`, `ClaimOrderColumnsTest:171`, `JobHoldsTest:228`, `OwnerMutationsTest:437,458,471,482,508`, `OwnerProfilesTest:18,34,61,75`, `OwnerOperationBoundTest:43,215`, `PublicationTest:346,394,431`, `SessionReadsTest:498,663`, `WindowReuseTest:108,149`, `RebuildRetirementTest:17` and `SearchMaintenanceTest:161`. Publication at 394 also needs a last phase; search maintenance also needs Archive. |
+| H4 — profile switch and mass retry | `ClaimRuleContract:179`, `OwnerMutationsTest:255,696,740,758,797,825,838,872,889,916,929,949`, `OwnerOperationBoundTest:62,109,266`, `RebuildRetirementTest:34,93,124`. The change at 872 is seven cases; 758, 889 and 929 still need `SecondSpace` (H7a/H7b). Cohort/status cases retain the H2/H3 guards they name. |
+| H5 — raw windows | `RawStoreTest:78,111,134,173,193,224,244,262,282,298,320,372,416,437`. The historical-pin case uses the prior fixture read, not the RawStore port. |
+| H6 — uploads | `OwnerMutationsTest:541`, the atomic compound write with an open upload. |
+| H10b — Archive | `IndexingReadPolicyTest:50`, `SearchIndexTest:901`, `SearchMaintenanceTest:114,161,189,216`. The first and third search maintenance registrations also need a last phase. |
+| Q596 — no `StoredForm` on ClickHouse | `SearchIndexTest:1015`, `StorageMaintenanceTest:438,465,482`; 482 also needs Archive. |
+
+The partial handoff below records the state before H1.
 
 #### Partial Accounts handoff
 
@@ -1783,7 +2046,7 @@ set, on the shared store of units of work (`shared/mongodb-runtime`; owner decis
 of a message, jobs, publications, the search index, Activity, expression hints, collectors, publication upkeep,
 account units, run authorization, owner mutations with the rebuild and the mass retry of failed jobs, part uploads and raw files. Not yet built on MongoDB: the archive
 index, `SearchIndex.embeddingProgress`, the rule of a second registered
-embedding space, the removal of the embedding parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
+embedding space, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
 `storage: mongodb` is refused; see [Selecting a store](#selecting-a-store).
 
@@ -1815,9 +2078,7 @@ has a part of its own below):
 - **What answers `NotBuilt`.** `archiveIndex` and `SearchIndex.embeddingProgress`. (The uploads and the raw files'
   port, the owner's mutations, its mass retry of failed jobs among them, and the rebuild are built.) And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
-  rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
-  a port is theirs alone: automatic retargeting on a second embedding space and removal of the embedding parts of
-  ended runs by `retire` and the maintenance.
+  rule of that state is not built.
 - The units (`StorageUnits`): `reading`, `writing`, `unit(name)`, `within(deadline, name)`, and `direct`, the calls
   outside any unit, which are for the layout alone: nothing of the archive is written outside a unit, and the
   runtime's `Direct` has no call that writes a document beside the store's own head. A unit that only reads reads one
@@ -1961,7 +2222,11 @@ sessions. The unit charges:
 - **Documents**: `L + F + P + U + E + T + R + 2S`.
 - **Index entries**: `L + F + 2P + U + E + 3(T + R) + 4S`.
 
-There is no term for groups, memberships, sources, revisions, jobs or publications in this unit. When fingerprints
+There is no term for groups, memberships, sources, revisions or publications in this unit, and none for jobs unless
+the start retargets owners to another embedding space: then the retarget's target, job, continuation, change-record
+and cleanup writes are charged to this same unit ("Atomic second-space start (MongoDB)" below gives their cost). Two
+index entries are charged beyond the formula: one for each changed login, and one for each configured token replaced
+under the same id with another digest (the removed key). When fingerprints
 change, `F` is the union of declared and retained declarative identities, including unchanged ones; otherwise it is
 zero. The authorization projection and epoch must commit with this change so a stale serving process cannot grant
 access using the previous projection. A new enabled owner gets its target in that same commit. `S` counts all sessions
@@ -2409,12 +2674,36 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   work; cases requiring a second embedding space or the removal of embedding parts are not registered. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
   space.
 
+**Second-space decision reads (MongoDB).** Registering only a profile and its embedding space does not retarget
+owners or change jobs, epochs or publications. It inserts only new registry rows, atomically: zero to two documents
+and as many `_id` entries per declaration, cumulatively at most 25,000 documents and 100,000 index entries in a
+unit. Equivalent JSON descriptors replay without writes; a conflicting declaration or a unit that does not fit
+leaves no registry prefix. The persisted registry selects the rule even for a process still using its original space.
+With a matching annotation identity on another space, `windowDecision` checks exact own work first, isolates exact
+rebuild and renewed mass-retry runs on a miss, then verifies the governing decision of the current other-space
+publication. An expected miss reports `Unmatched`; otherwise lookup by content can page past the first batch of
+candidates. A successful reuse writes one direct reference, not a second value. Only `IndexCheckpointsMongoTest`
+advertises the register-only capability; `PublishedDecisionContract` and the owner retarget cases still wait for
+start to retarget owners. This work does not add predecessor lookup, embedding-part retirement, or search.
+
+**Atomic second-space start (MongoDB).** The installation now retargets matching owners in one snapshot and
+commit, with a record and links to the pre-switch runs. A governing other-space publication has precedence even
+when the caller says the window is not published. Only a nonpublished window can take a continued run's verified
+decision, nearest first and never across sources or annotation identities. The whole `PublishedDecisionMongoTest` leg and the three second-space owner-mutation cases run on
+MongoDB. This does not add archive search, embedding standing or embedding-part retirement. MongoDB keeps one
+single-precision vector per piece (including pieces with equal text), not the `text` stored form.
+
+The install shares one 25,000-document, 100,000-index-entry, 45-second unit with the account and registry writes;
+see `CONTRACT.md`, “A change of the embedding space”. On an owned server, 640 queued heads changed 1,924
+application documents and committed in 371 ms; 8,324 index entries is the calculated cost, not a measured
+admission boundary. The scaled two-owner test fits at 36 entries with a managed-token insert and at 37 with
+its same-ID rotation, each refusing one entry below. No partial retarget is visible if the installation does not fit.
+
 **Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
 `PublicationDocs.scala`, `Generations.scala`, `Published.scala`, `Publication.scala`, `PublicationPorts.scala`,
 `Retiring.scala`). Of `SessionArchive`, `publishProblems`, `publicationParent` and `retire` are built; of
 `SessionReads`, `passages` and `passageSpans`, and what `pageChunks` reads of a generation
-(`PublicationPorts.forView`, `chunkPage`); and `StorageMaintenance` (`MongoStorage.maintenance`). Not built: the
-removal of the embedding parts of ended runs by `retire` or by the maintenance, and the Context
+(`PublicationPorts.forView`, `chunkPage`); and `StorageMaintenance` (`MongoStorage.maintenance`). Not built: the Context
 spans of a publication, which no member of a port reads.
 
 - **Collections.** `ch_staged`, a run's staged generation under `<job>/<run>`: the generation, its source, lineage
@@ -2498,6 +2787,37 @@ spans of a publication, which no member of a port reads.
   Owner-mutation receipts also remain replayable and can retain source or job IDs. Group deletion removes
   sharing and makes invitations unusable in its unit; `deletePurged` removes the invitation history afterwards.
   `pruneCandidates` and `tune` have no work on this store and succeed; `sweepUploads` expires and cleans uploads.
+- **Ended-run embedding parts (MongoDB G2a).** After the publication switch the worker retires only its claim's
+  run, separately from the source's lineage upkeep. Maintenance visits all runs, up to eight units per pass
+  and 256 candidates per unit, resuming from a durable wrapping keyset cursor. Exact legacy references from
+  live or unprovably ended holders pin the named part. A deletion group is the checkpoint, its `c` chunks
+  and its `r` inbound embedding references: `1+c+r` documents and `4(1+r)+c` index entries, plus a cursor
+  mutation if needed. The unit counts those against 25,000 documents and 100,000 index entries, and bounds
+  measured BSON preimages to 64 MiB without returning chunk texts. The runtime's 45-second bound still applies.
+  A group that cannot fit stays whole and reports `UnitTooLarge` (`unit-bounds`); only background bookkeeping
+  can advance past it. Groups beyond one unit are reported and retained whole; MongoDB never splits them.
+  **G2b result.** The MongoDB leg runs all 24 shared cases, including all three real other-space starts.
+  On an owned replica set under production limits, `MongoPartRetirementMeasurement` measured these boundaries
+  for legacy references from one earlier run of the same completed job. The one-chunk payload was a small vector;
+  the sixteen-chunk payload filled the production chunk sizes with three-byte UTF-8 scalars and JSON quotes.
+
+  | Chunks | Inbound references | Documents / index entries | BSON preimage bytes | Claim retirement (1-minute host load) |
+  | ---: | ---: | ---: | ---: | --- |
+  | 1 | 24,998 | 25,000 / 99,997 | 14,724,453 | committed in 986 ms (118.14) |
+  | 1 | 24,999 | 25,001 / 100,001 | 14,725,042 | refused by both counts in 243 ms (114.61) |
+  | 16 | 24,983 | 25,000 / 99,952 | 65,049,460 | committed in 657 ms (110.18) |
+  | 16 | 24,984 | 25,001 / 99,956 | 65,050,049 | refused by document count in 119 ms (111.05) |
+
+  The lane started at load 89.78; the table gives the load during each call, including its commit when it wrote.
+  The committed rows are the measured upper limits for those shapes, not a guarantee of transaction time or of
+  fitting other payloads or holder distributions. Neither the 64 MiB preimage meter nor the 45-second unit
+  deadline bound those commits; a deadline failure is not a size refusal.
+  Direct retirement refuses an indivisible oversized group with `UnitTooLarge` (`unit-bounds`); it does not undo
+  completion or any earlier committed group. Background retirement also refuses the group, but advances its cursor
+  in a separate bookkeeping unit even on the last candidate step. The epoch-maintenance warning names the part's
+  job/run/stage/window/part and the exceeded meters; the observed numbers are lower bounds, not a census of its
+  links. The next pass resumes after the refusal, so fitting work and later maintenance steps can run. The group
+  stays whole; there is no split deletion or larger-group mechanism.
 - **Other than on ClickHouse.** There are no stage tables: a part's rows and its record are one unit, so no rows
   exist that nothing names, and a retirement deletes documents where ClickHouse renames stages. The lease at the
   switch is judged by the statement that completes the job (there: the server refuses the unit's block). A switch
@@ -2639,6 +2959,59 @@ spans of a publication, which no member of a port reads.
   whose ids order one way by UTF-16 units and the other way by UTF-8 bytes. Not held by a case of this store: a
   read's one state while a write lands between its statements (the runtime has no seam between the statements of a
   unit; the sentence is the runtime's, which `MongoStoreSuite` holds).
+
+**MongoDB Activity and hint read limits (12 December 2026).** The following supersedes the older Activity sizing
+and hint timing notes. On an owned MongoDB (base `3394ebcb`, before changing hint timing), `MongoActivityMeasurement`
+planted 24,000 sessions of one owner and 32 of another; one session in four had a history revision, giving the
+main owner 30,000 jobs, with 9,600 claimable, 24 collector reports and 12,000 published scopes with eight generated
+tags each (one additional late match). Metadata lengths and values varied; no pieces, production traffic or data.
+Run `chronicleServer/Test/runMain chronicle.storage.mongodb.MongoActivityMeasurement 24000` through
+`nix/tests/with-owned-mongodb.py` and `scripts/backend-sbt.sh` in the Chronicle shell.
+
+| Read | Statements + getMore (each) | Documents / keys examined (each) | Reply bytes (each) | Elapsed ms, first / middle / last if paged | 1-minute load range |
+|---|---:|---:|---:|---|---|
+| Collector summary pages | 40 + 32 | 84,029 / 84,059 | 52,622,240 | 9,016 / 9,540 / 7,261 | 78.18–85.02 |
+| Ordinary job pages | 40 + 32 | 84,029 / 84,059 | 52,622,240 | 1,022 / 1,225 / 737 | 78.18 |
+| Claim summary, SourceId | 48 + 33 | 96,067 / 96,106 | 58,830,936 | 9,658 | 75.95–78.18 |
+| Claim job pages, SourceId | 48 + 33 | 96,067 / 96,106 | 58,830,936 | 6,624 / 6,459 / 6,152 | 73.13–75.95 |
+| Claim summary, Waiting | 48 + 33 | 96,067 / 96,106 | 58,830,936 | 12,039 | 72.15–74.96 |
+| Claim job pages, Waiting | 48 + 33 | 96,067 / 96,106 | 58,830,936 | 8,425 / 8,473 / 8,564 | 72.15–87.68 |
+| Hint with no field / fixed hint | 2 + 0 | 1 / 1 | 745 | 35 / 15 (two requests) | 87.68 |
+| Archive project hint | 27 + 25 | 48,001 / 71,240 | 31,092,861 | 663 | 87.68 |
+| Archive tag hint | 31 + 25 | 60,003 / 83,242 | 31,094,387 | 867 | 87.68 |
+| Activity collector hint | 37 + 32 | 84,026 / 84,056 | 52,620,875 | 871 | 87.68 |
+| Activity job hint | 37 + 32 | 84,026 / 84,056 | 52,620,875 | 1,326 | 87.68 |
+
+These are one profiled call per page or hint; bytes are profiler response lengths, not retained heap. All job
+pages sort by ascending `JobId`, including the two claim modes. Dynamic hints use the narrow prefixes
+`unique-late` (archive project and tag, Activity job project) or `collector-23` (collector id). The fixture
+checks page IDs, selected totals and claim entries' IDs, and the presence of the expected hints. The contract
+suites, not these measurements, cover rank and full hint semantics. The examined work grows with the input relations, not the page size: in this shape ordinary Activity read one
+document/key per source, one per job and one description per job (one additional revision index key per batch
+of 1,000). Claim reads additionally read one document/key per unfinished job, even when it belongs to the viewer,
+and one document per distinct other owner's unfinished source, plus the account/target directory. Archive's
+metadata pass read one source and one head document per visible session (about 1.97 revision keys per head with
+older revisions interspersed); tags added one document/key per eligible published scope and processed its tags.
+These are linear **document-pass** factors, not a linear elapsed-time guarantee: collector aggregation and queue
+blocker checks in Scala can take superlinear time.
+
+All measured reads completed and passed those checks. There is no 25,000-document or 100,000-key cutoff: those numbers
+bound writes. Activity keeps the runtime's 20 s server statement and 45 s snapshot-unit limits; an expired
+statement or unit fails the whole read as `DeadlineExceeded`, not as a short page or a partial summary. The
+limits do not preempt Scala evaluation or bound retained bytes. No size beyond the measured shape is promised;
+indexed filters and sort keys, or maintained collector/queue projections, could avoid these whole-corpus passes
+but are not built here.
+
+Hints use one cooperative 5 s budget at `MongoExpressionHints.read` (including both indexing epoch reads for
+generated tags). A new step checks the remaining time, statements take no more than the remaining whole
+milliseconds at their step's start, and an expired hint fails whole as `DeadlineExceeded`. A step that would
+need a statement when less than 1 ms remains also refuses. Runtime admission can still wait up to 30 s; a
+single statement can still use the driver's 5 s answer margin; a shared helper can reuse its initial bound for
+multiple statements. From the last checkpoint, the database-side excess is at most the larger of an admission
+wait (30 s) and the residual snapshot-unit allowance plus answer margin (at most 45 + 5 = 50 s for a helper).
+Those waits are not additive after expiry: the next checkpoint refuses rather than starting another step.
+This is not a hard wall-clock limit: JVM scheduling, decoding and local work within a step cannot be preempted,
+and parsing and response assembly outside the store are not covered.
 
 **The search index and the hints of an expression** (unit C5 of the build; `SearchEntry.scala`,
 `SearchStatements.scala`, `SearchPorts.scala`, `MongoExpressionHints.scala`). Of `SearchIndex`, `search` in its
@@ -2819,8 +3192,7 @@ are those that the concerns state, each in the file of its hooks: Content, Find 
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
 (`MongoSearchHooks.parts`), Uploads and Raw (`MongoFileHooks.parts`), Accounts, and a cohort at its owner's
 unchanged target epoch, which is the owner's mass retry (`UnchangedEpochCohort`). The legs use the same assertions as the other stores. Remaining parts
-include the archive index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
-(`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
+include the archive index or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
 last phase is no case of this store, which has none
 (`MongoAdapter.lastPhase`), as on ClickHouse. No leg states a bound, a lease or a wait of its own.
 
@@ -3152,17 +3524,28 @@ checkpoint: the pending switch must be able to report the race, and an omission 
 does not retire a dead worker's attempt: its job must be reclaimed or otherwise lose authority. A newer ingest
 or a change to head metadata is not enough. An interrupted fill of a still-published generation can still resume.
 
-Each pass examines up to 32 open rows in key order and wraps at the end. It tries Chronicle's publication permit
-and locks without waiting. Each retirement commits the journal change with abandonment of the stage or draft through the index port.
-Detached work is already queued for collection, so no abandonment call is made for it. Collection still runs if
-retirement fails. The `pieces sweep:` line reports examined, retired, removed and busy counts if work was done or
-passed over; a port refusal logs the session ID, never its content.
+Each pass first tries up to 32 prune units, then up to 32 open rows, in key order with wrap at the end.
+A busy journal row uses one prune unit and advances the seek within its notice; later passes revisit it.
+A pointer switch or tombstone queues a notice in its own commit; PostgreSQL upgrades also seed past changes in
+bounded, resumable pages. Under the source guard a notice prunes one installed or omission receipt, or one
+tokenless retired ordinal, of a superseded publication or a tombstoned source. It changes no index data. A later
+retirement that leaves such a marker queues it again, including if a fill checkpoint committed after the notice
+was acknowledged. The current publication's receipts stay, including when indexing is held or its pin has changed.
 
-Only open attempts count against the 16-place history limit. The sweep retains the latest request ordinal and one
-inert replacement token per version staged in the live incarnation, including after index collection: a retry of
-the same content needs that token. Installed and omission receipts (including superseded publications) and inert
-anchors whose life later detaches are left for later journal pruning. Empty live incarnations stay open for the
-next preparation.
+At the upgrade that introduces pruning, stop all earlier processes before the new release runs its first maintenance
+pass. If an earlier sweeper retires a late checkpoint after the new sweep acknowledged its notice, there is no new
+notice: a tokenless marker stays in the journal. It has no content, takes no open-attempt slot, and has no other effect.
+
+The sweep tries Chronicle's publication permit and locks without waiting. Each open retirement commits the journal
+change with abandonment of the stage or draft through the index port. Detached work is already queued for collection,
+so no abandonment call is made for it. Collection still runs if either sweep phase fails. The `pieces sweep:` line
+reports pruning separately from open retirement and busy work; a port refusal logs the session ID, never its content.
+
+Only open attempts count against the 16-place history limit. The sweep retains the working candidate's latest
+request ordinal and one inert replacement token per version staged in the live incarnation, including after index
+collection: a retry of the same content needs that token. Inert stage anchors (including those whose life later
+detaches) and ordinal markers of never-published, non-purged candidates still await pruning. Empty live incarnations
+stay open for the next preparation.
 
 ### Shared-index collection
 

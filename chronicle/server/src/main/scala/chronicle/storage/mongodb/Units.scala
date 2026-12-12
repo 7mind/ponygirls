@@ -75,6 +75,8 @@ private[mongodb] object Units {
   val PublishSwitch = "publishSwitch"
   /** A unit of a retirement, and of the sweep of the staged generations. */
   val Retire = "retire"
+  val RetireParts = "retireParts"
+  val PassOversizedPart = "passOversizedPart"
   val SweepStaged = "sweepStaged"
 }
 
@@ -97,6 +99,10 @@ trait UnitSeam {
   def left(name: String): Unit
   def part(part: StagedPart): Unit
   def uploadPartChecked(): Unit = ()
+  /** The ordinary (unnamed) startup writer, with fault injection only when a case supplies it. */
+  def archiveInstallation[A](work: WriteUnit => A): WriteUnit => A = work
+  /** The installation committed; the start has not yet answered. */
+  def archiveInstalled(): Unit = ()
 }
 object UnitSeam {
   val none: UnitSeam = new UnitSeam {

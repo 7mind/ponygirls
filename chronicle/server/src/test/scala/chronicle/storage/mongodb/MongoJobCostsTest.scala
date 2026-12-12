@@ -83,10 +83,10 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       val judging = oneOwner ++ List(jobs, sources, jobs)
       assertEquals(superseding.map(_.named).toList, judging ++ judging ++ written ++ List(revisions) ++ oneOwner ++ poll ++ List(sources) ++ written)
       assertEquals((claim.jobId, jobOf(storage, queued.job).error), (next.job, Some(Jobs.supersededRevision)))
-      // The layout, the count that is admitted, the jobs read whole, their owners' targets, for each job of its
+      // The layout, the count that is admitted, the jobs read whole, their sources with publication pointers, their owners' targets, for each job of its
       // owner's target profile whether it is a cohort member there, by the members' index of job and run, the two updates.
-      val reseeded = cost("reseedClaimOrder", List("ch_layout query", marker, "ch_jobs aggregate", jobs, targets, member, "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
-      assertEquals((reseeded(5).plan, reseeded(5).keys, reseeded(5).answered), (Some("IXSCAN { job: 1, run: 1 }"), 0L, 0L))
+      val reseeded = cost("reseedClaimOrder", List("ch_layout query", marker, "ch_jobs aggregate", jobs, sources, targets, member, "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
+      assertEquals((reseeded(6).plan, reseeded(6).keys, reseeded(6).answered), (Some("IXSCAN { job: 1, run: 1 }"), 0L, 0L))
     } finally log.close()
   }}
 

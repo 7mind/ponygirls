@@ -1,5 +1,6 @@
 package chronicle
 
+import chronicle.api.IngestRequest
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicInteger}
 import ponygirls.retrieval.RetrievalUnit
@@ -60,6 +61,171 @@ final class PostgresPiecesSweepTest extends PiecesSweepContract(PostgresPiecesSw
       assert(UploadHooks.outcome(preparation))
       assert(checkpoint(f,a.key).receipt.exists(_.isInstanceOf[Receipt.Installed]))
       assertEquals(f.archive.session(Owner,id).view.generationId,Some(a.key.candidate))
+    }
+  }
+
+  test("an upgrade seeds superseded and tombstoned work in bounded pages alongside new notices") {
+    PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,_) =>
+      val f=store.preparation
+      PostgresAdapter.removePruneSchema(db.db)
+      def initial(): (IngestRequest,Key) = {
+        val original=request(2,None,0)
+        val id=f.archive.ingest(Owner,original).sessionId
+        val c=claim(f,settings)
+        assert(f.archive.publishProblems(c,rows(c,1,vector)))
+        (original,Key(id,f.archive.session(Owner,id).view.generationId.get))
+      }
+      def replace(original: IngestRequest): Unit = {
+        f.archive.ingest(Owner,request(2,Some(original.source),1))
+        val next=claim(f,settings)
+        assert(f.archive.publishProblems(next,rows(next,1,vector)))
+      }
+      val (original,old)=initial()
+      val (_,purged)=initial()
+      val (later,live)=initial()
+      replace(original)
+      store.purge(purged.session)
+      db.db.initialize()
+      store.sweepOnly
+      assert(checkpoint(f,live).receipt.nonEmpty)
+      assert(Vector(old,purged).count(k => f.joined((j,_) => j.latest(k)).nonEmpty)>=1)
+      replace(later)
+      // Restart while the persisted upgrade page still has work, and after the trigger took a new handoff.
+      store.restartSweep()
+      (1 to 8).foreach(_ => store.sweepOnly)
+      Vector(old,purged,live).foreach(k => assertEquals(f.joined((j,_) => j.latest(k)),None))
+      val current=Key(live.session,f.archive.session(Owner,live.session).view.generationId.get)
+      assert(checkpoint(f,current).receipt.nonEmpty)
+    }
+  }
+
+  test("a busy prune source uses its budget without preventing the next notice") {
+    PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,_) =>
+      val f=store.preparation
+      val dead=Vector.fill(2) {
+        val original=request(2,None,0)
+        val id=f.archive.ingest(Owner,original).sessionId
+        val c=claim(f,settings)
+        assert(f.archive.publishProblems(c,rows(c,1,vector)))
+        val prior=Key(id,f.archive.session(Owner,id).view.generationId.get)
+        f.archive.ingest(Owner,request(2,Some(original.source),1))
+        val next=claim(f,settings)
+        assert(f.archive.publishProblems(next,rows(next,1,vector)))
+        prior
+      }.sortBy(_.session.toString)
+      db.db.transaction { c =>
+        Sql.one(c,"SELECT 1 FROM ch_sources WHERE id=? FOR NO KEY UPDATE",dead.head.session)(_ => true)
+        store.sweepOnly
+        assert(checkpoint(f,dead.head).receipt.nonEmpty)
+        assert(checkpoint(f,dead.last).receipt.nonEmpty)
+        store.sweepOnly
+        assertEquals(f.joined((j,_) => j.latest(dead.last)),None)
+      }
+      store.sweepOnly
+      assertEquals(f.joined((j,_) => j.latest(dead.head)),None)
+    }
+  }
+
+  for(budget <- List(1,2)) test(s"a busy receipt is passed over within a tombstone notice and revisited with budget $budget") {
+    PostgresPiecesPreparationFixture.sweep(settings,budget) { (store,db,_) =>
+      val f=store.preparation
+      PostgresAdapter.removePruneSchema(db.db)
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      def publish(): Key = {
+        val c=claim(f,settings)
+        assert(f.archive.publishProblems(c,rows(c,1,vector)))
+        Key(id,f.archive.session(Owner,id).view.generationId.get)
+      }
+      val old=publish()
+      f.archive.ingest(Owner,request(2,Some(original.source),1))
+      val ordered=Vector(old,publish()).sortBy(_.candidate.toString)
+      store.purge(id)
+      db.db.initialize()
+      // Both receipts predate pruning. The seed discovers them under one tombstone notice, not one per key.
+      assert(new PostgresPiecesSweep(db.db,db.db.searchUnits).seedPrunes(ordered.size))
+      val first=ordered.head
+      val other=ordered.last
+      val receipt=checkpoint(f,first)
+      PostgresAdapter.withPruneReceiptLock(db.db,first,receipt.number) {
+        store.sweepOnly
+        assertEquals(checkpoint(f,first),receipt)
+        if(budget==1) {
+          assert(checkpoint(f,other).receipt.nonEmpty)
+          store.sweepOnly
+        }
+        assertEquals(f.joined((j,_) => j.latest(other)),None)
+        assertEquals(checkpoint(f,first),receipt)
+        // A seek from the held row now reaches the tail, but the notice must not be acknowledged.
+        store.sweepOnly
+        if(budget==1) store.sweepOnly
+        assert(PostgresAdapter.hasPiecesPrune(db.db,id))
+      }
+      store.sweepOnly
+      assertEquals(f.joined((j,_) => j.latest(first)),None)
+      store.sweepOnly
+      assert(!PostgresAdapter.hasPiecesPrune(db.db,id))
+    }
+  }
+
+  for((purge,base) <- List((false,false),(true,false),(true,true)))
+    test(s"retiring a fill checkpoint that committed after notice acknowledgement (purge=$purge, base=$base)") {
+    PostgresPiecesPreparationFixture.sweep(settings,2) { (store,db,probe) =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      val c=claim(f,settings)
+      assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,1,vector))))
+      val key=Key(id,f.archive.session(Owner,id).view.generationId.get)
+      val successor=Option.unless(purge) {
+        f.archive.ingest(Owner,request(2,Some(original.source),1))
+        claim(f,settings)
+      }
+      val gate=new Gate
+      val first=new AtomicBoolean(true)
+      val worker="old omitted fill before commit"
+      probe.beforePreparationCommit(() => if(Thread.currentThread().getName==worker && first.getAndSet(false)) gate.stop()) {
+        val (_,filling)=UploadHooks.started(worker)(f.fill(id,0))
+        try {
+          gate.await()
+          if(purge) store.purge(id)
+          else {
+            // A second replica has its own local publication permit; only PostgreSQL guards meet the paused fill.
+            val replica=new PostgresArchive(db.db,settings) { override protected def piecesCountLimit: Int = 0 }
+            successor.foreach(next => assert(replica.publishProblems(next,rows(next,1,vector))))
+          }
+          store.sweepOnly
+          assertEquals(f.joined((j,_) => j.latest(key)),None)
+          // Observe the actual handoff loss: the notice was acknowledged while the first row was invisible.
+          assert(!PostgresAdapter.hasPiecesPrune(db.db,id))
+        } finally gate.open()
+        assertEquals(UploadHooks.outcome(filling),PiecesFill.Outcome.Stale)
+      }
+      val omitted=checkpoint(f,key)
+      assertEquals(omitted.state,State.NotIndexable)
+      assertEquals(omitted.receipt,None)
+      if(base) {
+        PostgresAdapter.baseSettlePurgedFill(db.db,key)
+        val live=f.archive.ingest(Owner,request(2,None,0)).sessionId
+        val running=claim(f,settings)
+        val offered=rows(running,1,vector)
+        val seal=hold(f,running,offered,Stop.Seal)
+        assertEquals(seal.key.session,live)
+        store.restartSweep()
+        store.sweepOnly
+        val (marker,deadCount,liveCount)=f.joined((j,_) => (j.latest(key),j.openCount(key),j.openCount(seal.key)))
+        assertEquals(marker,Some(omitted.retired(false)))
+        assertEquals(deadCount,0)
+        assertEquals(liveCount,1)
+        assertEquals(checkpoint(f,seal.key),seal)
+        assert(f.archive.publishProblems(running,offered))
+        assert(checkpoint(f,seal.key).receipt.exists(_.isInstanceOf[Receipt.Installed]))
+      } else {
+        store.sweepOnly
+        assertEquals(checkpoint(f,key).state,State.Abandoned)
+        store.sweepOnly
+        assertEquals(f.joined((j,_) => j.latest(key)),None)
+      }
     }
   }
 
@@ -173,6 +339,8 @@ final class PostgresPiecesSweepTest extends PiecesSweepContract(PostgresPiecesSw
         store.sweepOnly
         assertEquals(checkpoint(f,a.key).state,State.Abandoned)
         assert(f.readIndex((i,_) => !i.incarnation(id.toString).live))
+        store.sweepOnly
+        assertEquals(f.joined((j,_) => j.latest(a.key)),None)
       } else {
         val installed=checkpoint(f,a.key)
         assertEquals(installed.stage,a.stage)
@@ -269,6 +437,91 @@ object PostgresPiecesSweepMeasurement {
       println(s"PIECES SWEEP: sealed-2643-pass statements=${probe.statements-before} wallMs=${(System.nanoTime()-started)/1000000.0} work_mem=$workMem")
       require(f.joined((j,_) => j.latest(key)).exists(_.state==State.Abandoned))
       require(ports.storedRows.exists(_._1==0))
+    }
+  }
+}
+
+/** Owned-cluster measurements of the production prune seeks and sweep, without collection time. */
+object PostgresPiecesPruneMeasurement {
+  import PiecesPreparationContract.{Owner,claim,request,rows}
+  import PiecesPreparationJournal.{Key,State}
+  import PiecesSweep.PruneKey
+
+  def main(args: Array[String]): Unit = {
+    val budget=32
+    val retained=20000
+    val settings=Fixtures.config()
+    val vector=List(1.0,0.0,0.0)
+    PostgresPiecesPreparationFixture.sweep(settings,budget) { (store,db,probe) =>
+      val f=store.preparation
+      val instrumented=f.archive.asInstanceOf[PostgresArchive].db
+      val lane=new PostgresPiecesSweep(instrumented,instrumented.searchUnits)
+      val workMem=db.db.transaction(c => Sql.one(c,"SHOW work_mem")(_.getString(1)).get)
+      def timed[A](label: String)(run: => A): A = {
+        val statements=probe.statements
+        val start=System.nanoTime()
+        val result=run
+        println(s"PIECES PRUNE: $label statements=${probe.statements-statements} wallMs=${(System.nanoTime()-start)/1000000.0} work_mem=$workMem")
+        result
+      }
+      def obsolete(): (Key,Key) = {
+        val original=request(2,None,0)
+        val id=f.archive.ingest(Owner,original).sessionId
+        def omit(): Key = {
+          val c=claim(f,settings)
+          require(f.limitCount(0)(f.archive.publishProblems(c,rows(c,1,vector))))
+          Key(id,f.archive.session(Owner,id).view.generationId.get)
+        }
+        val first=omit()
+        f.archive.ingest(Owner,request(2,Some(original.source),1))
+        (first,omit())
+      }
+      val (dead,current)=obsolete()
+      val tail=PruneKey(dead.session,Some(dead.candidate))
+      def plan(label: String,stmt: String,params: Seq[Sql.Param]): Unit = {
+        val actual=instrumented.transaction(c => Sql.rows(c,"EXPLAIN (ANALYZE, BUFFERS) "+stmt,params*)(_.getString(1)))
+        println(s"PIECES PRUNE PLAN $label:\n${actual.mkString("\n")}")
+      }
+      def seeks(label: String): Unit = {
+        for(late <- List(false,true)) {
+          val shape=s"$label notice late=$late"
+          var query=Option.empty[String]
+          probe.observing(sql => if(sql.startsWith("SELECT session_id,specific,candidate FROM ch_pieces_prune")) query=Some(sql)) {
+            require(timed(shape)(lane.seekPrunes(Option.when(late)(tail),None,budget)).contains(if(late) Vector.empty else Vector(tail)))
+          }
+          plan(shape,query.get,if(late) List(dead.session,true,dead.candidate,budget) else List(budget))
+        }
+        var rowSeek=Option.empty[String]
+        probe.observing(sql => if(sql.startsWith("SELECT candidate,attempt FROM ch_pieces_preparation")) rowSeek=Some(sql)) {
+          require(instrumented.transaction(c => new PostgresPiecesPreparation(c).nextPrunable(tail,None)).nonEmpty)
+        }
+        for(empty <- List(false,true)) {
+          val shape=s"$label row empty=$empty"
+          val params=List(dead.session,if(empty) new java.util.UUID(0,0) else dead.candidate)
+          require(timed(shape)(instrumented.transaction(c => Sql.rows(c,rowSeek.get,params*)(_.getInt(2)))).size==(if(empty) 0 else 1))
+          plan(shape,rowSeek.get,params)
+        }
+      }
+      seeks("0 retained copies")
+      PostgresAdapter.seedRetainedPruneReceipts(db.db,current,retained)
+      seeks(s"$retained retained copies")
+      val mixed=8
+      val additional=Vector.fill(mixed-1)(obsolete()._1)
+      val open=Vector.fill(mixed) {
+        f.archive.ingest(Owner,request(2,None,0))
+        val c=claim(f,settings)
+        val stopped=new RuntimeException("stop at measured seal")
+        var key=Option.empty[Key]
+        try f.afterCommit(() => {
+          val selected=Key(c.sessionId,f.staged(c))
+          if(f.joined((j,_) => j.latest(selected)).exists(_.state==State.Sealed)) { key=Some(selected); throw stopped }
+        })(f.archive.publishProblems(c,rows(c,1,vector))) catch { case same: RuntimeException if same eq stopped => () }
+        (c,key.get)
+      }
+      open.foreach((c,_) => f.archive.fail(c,"model-timeout",IndexingStage.Publication))
+      timed("mixed sweep (8 open seals, 8 obsolete receipts), excluding collector")(store.sweepOnly)
+      require((dead+:additional).forall(key => f.joined((j,_) => j.latest(key)).isEmpty))
+      require(open.forall((_,key) => f.joined((j,_) => j.latest(key)).exists(_.state==State.Abandoned)))
     }
   }
 }

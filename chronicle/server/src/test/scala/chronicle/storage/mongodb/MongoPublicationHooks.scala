@@ -82,9 +82,10 @@ trait MongoPublicationHooks {
 object MongoPublicationHooks {
   /** The part of the archive that this concern has built (`MongoAdapter.parts`): the publication of a claim's
     * revision with its parent, the passages of a view's generation, the retirement and the upkeep of what
-    * publications leave. The removal of the embedding parts of ended runs is a part of its own
-    * (`StorePart.PartRetirement`), which is not built on MongoDB. */
+    * publications leave, and the removal of the embedding parts of ended runs, a part of its own
+    * (`StorePart.PartRetirement`). */
   val parts: Set[StorePart] = Set(StorePart.Publications)
+    + StorePart.PartRetirement
   /** The entries that one statement of a hook reads. */
   private val Page = 1000
 }

@@ -33,7 +33,7 @@ private[storage] object Documents {
     hash(Json.arr(Json.fromString(user), Json.fromString(token), Json.fromString(request)).noSpaces)
   def identityKey(name: String): String = hash(name)
   def folded(name: String): String = name.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c)
-  def revisionKey(item: String, number: Long): String = f"$item/$number%010d"
+  def revisionKey(item: String, number: Long): String = item + "/" + "%010d".formatLocal(java.util.Locale.ROOT, number)
 
   private def metadata(value: ItemMetadata): BsonDocument = Doc(
     "createdAt" -> text(value.createdAt.toString), "createdBy" -> text(value.createdBy),

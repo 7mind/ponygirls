@@ -73,7 +73,7 @@ private[clickhouse] object Rows {
 
   def slotKey(slot: Long): String = {
     require(slot >= 0, "invalid slot")
-    f"$slot%020d"
+    "%020d".formatLocal(java.util.Locale.ROOT, slot)
   }
   def token(slot: Long): String = s"slot-$slot"
   def voidId(commitId: String): String = commitId + "/void"
@@ -84,7 +84,7 @@ private[clickhouse] object Rows {
   def instant(value: Long, perSecond: Long): String = {
     require(value >= 0 && value / perSecond <= MaxSeconds, "instant is outside the supported range")
     val fraction = perSecond.toString.length - 1
-    String.format("%010d.%0" + fraction + "d", java.lang.Long.valueOf(value / perSecond), java.lang.Long.valueOf(value % perSecond))
+    String.format(java.util.Locale.ROOT, "%010d.%0" + fraction + "d", java.lang.Long.valueOf(value / perSecond), java.lang.Long.valueOf(value % perSecond))
   }
 
   private def utf8(text: String): Long = text.getBytes(StandardCharsets.UTF_8).length.toLong

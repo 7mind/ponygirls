@@ -106,12 +106,20 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assert(hints.read(reader, ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 10).values.nonEmpty)
     val cursor = storage.searchSessionMessages(reader, id, published, "copper", None, 1, budget).nextCursor
     assert(cursor.nonEmpty)
+    val raws = storage.rawStore(64)
+    val judged: AccountReading => Unit = _ => ()
+    val pinned = raws.pin(reader, judged, id, receipt.revision, 0)
     val security = storage.security()
     assert(purge(storage, id))
     assertEquals(storage.security(), security + 1)
     val purged = state(fixture)
     assert(purged.contains(ChronicleKinds.Job.name -> ChronicleKinds.Job.key(running.jobId)), "no erasure has run")
     val inventory: List[(Class[?], List[(Signature, () => Any)])] = List(
+      classOf[RawStore] -> List(
+        sig("raw", stringType, uuidType, optionType) -> (() => fails("not-found")(raws.raw(reader, id, None))),
+        sig("manifest", stringType, classOf[Function1[?, ?]], uuidType, optionType) -> (() => fails("not-found")(raws.manifest(reader, judged, id, None))),
+        sig("pin", stringType, classOf[Function1[?, ?]], uuidType, intType, intType) -> (() => fails("not-found")(raws.pin(reader, judged, id, receipt.revision, 0))),
+        sig("window", stringType, classOf[Function1[?, ?]], classOf[RawStore.Pin], java.lang.Long.TYPE, java.lang.Long.TYPE) -> (() => fails("not-found")(raws.window(reader, judged, pinned, 0L, 1L)))),
       classOf[SessionReads] -> List(
         sig("session", stringType, uuidType) -> (() => fails("not-found")(storage.session(reader, id))),
         sig("readSession", stringType, uuidType, optionType, classOf[ReadBudget]) -> (() => fails("not-found")(storage.readSession(reader, id, Some(published), budget))),
@@ -151,8 +159,14 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         sig("start", classOf[ArchiveDeclaration], classOf[Function1[?, ?]]) -> (() => storage.start(declared(), _ => ())),
         sig("reseedClaimOrder") -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0)))),
       classOf[ClaimedMessages] -> List(sig("reader", classOf[MessageFetch]) -> (() => fails("stale-claim")(running.messages.decoded))),
+      classOf[OwnerMutations] -> List(sig("retryFailedPlan", stringType) -> (() =>
+        assertEquals(storage.mutations.retryFailedPlan(owner).counts, RetryFailedCounts(0L, 0L, 0L, 0L, 0L, 0L, 0L)))),
       classOf[OwnerUnit] -> List(
         sig("retryJob", uuidType) -> (() => fails("not-found")(storage.mutations.mutate(owner)(_.retryJob(running.jobId)))),
+        sig("retryFailed", uuidType, stringType, stringType, classOf[Boolean]) -> (() => {
+          val plan = storage.mutations.retryFailedPlan(owner)
+          assertEquals(storage.mutations.mutate(owner)(_.retryFailed(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)).retried, 0L)
+        }),
         sig("purge", uuidType) -> (() => assert(purge(storage, id)))),
       classOf[SessionArchive] -> List(
         sig("ingest", stringType, classOf[IngestRequest]) -> (() => fails("gone")(storage.ingest(owner, again(request, 2)))),
@@ -197,10 +211,13 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       classOf[SessionArchive] -> Set(sig("knownProfiles")),
       classOf[ClaimedMessages] -> Set(sig("count")), // A count on a previously obtained handle, not a store read.
       classOf[ArchiveLifecycle] -> Set(sig("activeImperativeAccounts"), sig("imperativeAccountsSealedByAnotherKey", stringType), sig("requireApproximateSearch")),
+      classOf[OwnerMutations] -> Set(sig("mutate", stringType, classOf[Function1[?, ?]]), sig("groups", stringType), sig("receipt", stringType, uuidType),
+        sig("massRetryPlan", stringType, classOf[Function1[?, ?]]), sig("reindexPlan", stringType, classOf[Function1[?, ?]]),
+        sig("profileSwitchPlan", stringType, classOf[Function1[?, ?]]), sig("reindexStatus", stringType, uuidType, classOf[Function1[?, ?]])),
       classOf[OwnerUnit] -> Set(sig("receipted", uuidType, stringType, optionType, classOf[Function0[?]]), sig("attempt", classOf[Function0[?]], classOf[PartialFunction[?, ?]]),
         sig("memberships", stringType), sig("created", uuidType, stringType), sig("held", uuidType), sig("owns", uuidType), sig("members", uuidType), sig("invitations", uuidType),
         sig("invited", uuidType, uuidType, stringType), sig("invitation", uuidType), sig("accepted", uuidType, uuidType), sig("removed", uuidType, stringType), sig("deleted", uuidType),
-        sig("retryFailed", uuidType, stringType, stringType, classOf[Boolean]), sig("massRetry", uuidType, stringType, stringType, classOf[Boolean]), sig("reindex", uuidType, stringType, stringType, classOf[Boolean]), sig("profileSwitch", classOf[OwnerProfileSwitch.Apply])))
+        sig("massRetry", uuidType, stringType, stringType, classOf[Boolean]), sig("reindex", uuidType, stringType, stringType, classOf[Boolean]), sig("profileSwitch", classOf[OwnerProfileSwitch.Apply])))
     inventory.foreach { (port, members) =>
       val declared = port.getDeclaredMethods.iterator.filter(method => Modifier.isPublic(method.getModifiers) && !Modifier.isStatic(method.getModifiers) && !method.isSynthetic)
         .map(method => Signature(method.getName, method.getParameterTypes.toList)).toSet

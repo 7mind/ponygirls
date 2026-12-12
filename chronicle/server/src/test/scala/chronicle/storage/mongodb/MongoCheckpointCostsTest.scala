@@ -84,13 +84,13 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
       val miss = cost("windowWork, a content hash that nothing was accepted for", authority ++ List(read(work), read(members), read(work)))(assertEquals(storage.windowWork(next, decision(next, 7)), None))
       assertEquals((miss.last.plan, miss.last.documents, miss.last.answered), (Some(candidates), 0L, 0L))
       assertEquals((miss(authority.size + 1).plan, miss(authority.size + 1).keys, miss(authority.size + 1).answered), (Some(memberRun), 0L, 0L), "the run is no member's: asked by the members' index of job and run")
-      val reuse = cost("windowWork, another run's decision taken", authority ++ List(read(work), read(members), read(work), read(values)) ++ authority ++ List(read(work), read(members), read(work), insert(work), head))(
+      val reuse = cost("windowWork, another run's decision taken", authority ++ List(read(work), read(members), read(work)) ++ authority ++ List(read(work), read(members), read(work), read(values), insert(work), read(jobs), head))(
         assertEquals(storage.windowWork(next, decision(next, 0)), Some(WindowWork.Reused(value("decision 0")))))
-      List(reuse(authority.size + 2), reuse(2 * authority.size + 6)).foreach(found => assertEquals((found.plan, found.keys, found.documents, found.answered), (Some(candidates), 1L, 1L, 1L), found.toString))
+      List(reuse(authority.size + 2), reuse(2 * authority.size + 5)).foreach(found => assertEquals((found.plan, found.keys, found.documents, found.answered), (Some(candidates), 1L, 1L, 1L), found.toString))
       cost("windowWork, the run's reference read", authority ++ List(read(work), read(work), read(values)))(assertEquals(storage.windowWork(next, decision(next, 0)), Some(WindowWork.Accepted(value("decision 0")))))
       cost("checkpoint, the run's reference read", authority ++ List(read(work), read(work), read(values)))(assertEquals(storage.checkpoint(next, decision(next, 0)), Some(value("decision 0"))))
       cost("windowDecision, nothing to take", authority ++ List(read(registry), read(work), read(members), read(work)))(assertEquals(storage.windowDecision(next, decision(next, 7), true), WindowDecision.Undecided))
-      cost("windowDecision, another run's decision taken", authority ++ List(read(registry), read(work), read(members), read(work), read(values)) ++ authority ++ List(read(registry), read(work), read(members), read(work), insert(work), head))(
+      cost("windowDecision, another run's decision taken", authority ++ List(read(registry), read(work), read(members), read(work)) ++ authority ++ List(read(registry), read(work), read(members), read(work), read(values), insert(work), read(jobs), head))(
         assertEquals(storage.windowDecision(next, decision(next, 1), false), WindowDecision.Reused(value("decision 1"))))
       cost("discardCheckpoints, a decision's reference", authority ++ List(read(work)) ++ authority ++ List(read(work), remove(work), head))(
         assertEquals(storage.discardCheckpoints(next, IndexingStage.Annotation, 1), 1))

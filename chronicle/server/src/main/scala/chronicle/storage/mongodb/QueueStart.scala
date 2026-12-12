@@ -38,13 +38,14 @@ private[mongodb] object QueueStart {
     val sources = Sources.all(unit, jobs.map(_.source).distinct)
     val (older, current) = jobs.partition(job => sources.get(job.source).exists(_.head > job.revision))
     val missing = current.filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
-    val cohort = rebuilds(unit, missing.filter(_.bulk.isEmpty))
+    val unclassified = missing.filter(_.bulk.isEmpty)
+    val bulk = rebuilds(unit, unclassified) ++ EmbeddingSpaceRetarget.matchingPublication(unit, unclassified, sources)
     val changed = older.size + missing.size
     val cleanup = math.min(bounds.documents - changed - 1, bounds.indexEntries - changed * entries - WindowLeftovers.collection.entries)
     val ended = JobDocs.superseding(unit, older, math.max(0, math.min(limits.jobs.checkpoints.superseded, cleanup)))
     bounds.admit(ended.documents + missing.size, ended.indexEntries + missing.size.toLong * entries)
     ended.write(unit)
-    missing.foreach(job => JobDocs.put(unit, job.copy(waitingSince = job.waitingSince.orElse(Some(at)), bulk = job.bulk.orElse(Some(job.retryEpoch > 0L || cohort(job.id))))))
+    missing.foreach(job => JobDocs.put(unit, job.copy(waitingSince = job.waitingSince.orElse(Some(at)), bulk = job.bulk.orElse(Some(job.retryEpoch > 0L || bulk(job.id))))))
     (last, missing.size)
   }
   /** `reseedClaimOrder`, one unit: every unfinished job waits from the unit's reading of the store's clock and is
@@ -60,7 +61,10 @@ private[mongodb] object QueueStart {
     val jobs = view.count(JobDocs.Unfinished)
     bounds.admit(jobs, jobs * JobDocs.collection.entries)
     val selected = view.read(JobDocs.Unfinished)
-    val (written, bulk) = JobDocs.reseed(unit, unit.now, selected, rebuilds(unit, selected))
+    val previousSpace = selected.grouped(Page).flatMap { page =>
+      EmbeddingSpaceRetarget.matchingPublication(unit, page, Sources.all(unit, page.map(_.source)))
+    }.toSet
+    val (written, bulk) = JobDocs.reseed(unit, unit.now, selected, rebuilds(unit, selected) ++ previousSpace)
     ClaimOrderReseed(Math.toIntExact(written), Math.toIntExact(bulk))
   }
 }

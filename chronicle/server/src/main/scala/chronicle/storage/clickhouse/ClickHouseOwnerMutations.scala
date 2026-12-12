@@ -17,7 +17,7 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
   def groups(user: String): GroupsResult = storage.reading(Sharing.list(_, user))
   def receipt(owner: String, request: UUID): Result = storage.reading(view =>
     MutationRow.get(view, owner, request).map(_.result).getOrElse(throw OwnerMutations.noReceipt))
-  def retryFailedPlan(owner: String): RetryFailedPlan = throw new NotBuilt("OwnerMutations.retryFailedPlan", "A5")
+  def retryFailedPlan(owner: String): RetryFailedPlan = storage.reading(OwnerRetries.plan(_, owner, catalog, storage.indexingPolicy))
   def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = throw new NotBuilt("OwnerMutations.massRetryPlan", "A5")
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = throw new NotBuilt("OwnerMutations.reindexPlan", "A5")
   def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = throw new NotBuilt("OwnerMutations.profileSwitchPlan", "A5")
@@ -58,7 +58,7 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
     def deleted(group: UUID): Unit = Sharing.delete(view, group)
     def retryJob(job: UUID): Unit = OwnerRetries.one(view, owner, job, catalog, storage.indexingPolicy)
     def retryFailed(request: UUID, profile: String, selectionHash: String, confirm: Boolean): RetryFailedResult =
-      throw new NotBuilt("OwnerUnit.retryFailed", "A5")
+      OwnerRetries.bulk(view, owner, request, profile, selectionHash, confirm, catalog, storage.indexingPolicy)
     def massRetry(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): MassRetryResult = throw new NotBuilt("OwnerUnit.massRetry", "A5")
     def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = throw new NotBuilt("OwnerUnit.reindex", "A5")
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = throw new NotBuilt("OwnerUnit.profileSwitch", "A5")

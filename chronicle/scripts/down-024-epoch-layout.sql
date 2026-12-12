@@ -119,6 +119,15 @@ WHERE to_regclass(format('%I.%I', 'public', t)) IS NULL \gset
 \echo DOWN024.result|refused-missing-objects
 DO $$ BEGIN RAISE EXCEPTION 'down-024 refused: expected tables do not resolve in schema public: wrong database, schema or role'; END $$;
 \endif
+-- A native down from this release is exact only when there is no external placement work or reference.
+SELECT to_regprocedure('public.ch_has_external_file_placement()') IS NOT NULL AS d_check_file_placement \gset
+\if :d_check_file_placement
+SELECT public.ch_has_external_file_placement() AS d_external_files \gset
+\if :d_external_files
+\echo DOWN024.result|refused-external-file-placement
+DO $$ BEGIN RAISE EXCEPTION 'native downgrade cannot carry externally placed file bytes' USING ERRCODE='CH0FP'; END $$;
+\endif
+\endif
 SELECT to_regclass('public.ch_epochs') IS NOT NULL AS d_layout,
   EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid = 'public.ch_revisions'::regclass AND attname = 'epoch' AND NOT attisdropped) AS d_layout_columns \gset
 \if :d_layout
@@ -386,6 +395,8 @@ DROP INDEX ch_revisions_epoch;
 ALTER TABLE ch_revisions DROP COLUMN epoch, DROP COLUMN envelope, DROP COLUMN message_count, DROP COLUMN record_count,
   DROP COLUMN raw_bytes, DROP COLUMN message_bytes, DROP COLUMN fragment_count, DROP COLUMN raw_state,
   DROP COLUMN message_chain, DROP COLUMN message_time;
+DROP TRIGGER IF EXISTS ch_immutable_files ON ch_revisions;
+ALTER TABLE ch_revisions DROP COLUMN IF EXISTS files_binding, DROP COLUMN IF EXISTS files_count;
 ALTER TABLE ch_revisions ALTER COLUMN snapshot SET NOT NULL;
 DROP TABLE ch_epoch_fragments, ch_epoch_records, ch_epoch_raw, ch_epoch_messages, ch_epochs;
 -- S1's index of the HEAD switch (migration 017 creates it at every start of S1; a start cut before 017 leaves none).

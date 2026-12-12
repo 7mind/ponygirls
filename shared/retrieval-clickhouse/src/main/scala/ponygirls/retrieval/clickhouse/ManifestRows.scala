@@ -83,8 +83,8 @@ private[clickhouse] object ManifestWire {
     requireRoom(bytes(s) <= IdentityBytes)
     Names.base64(s)
   }
-  def digit(n: Int): String = f"$n%010d"
-  def number(n: Long): String = f"$n%019d"
+  def digit(n: Int): String = "%010d".formatLocal(java.util.Locale.ROOT, n)
+  def number(n: Long): String = "%019d".formatLocal(java.util.Locale.ROOT, n)
   def pin(p: ManifestPin): Unit = { identity(p.version); identity(p.id) }
   def head(h: ManifestHead): Unit = { pin(h.pin); identity(h.metadataRevision) }
   def description(value: ManifestDescription): ManifestDescription = {
