@@ -2440,6 +2440,43 @@ embedding space, and the models' readings. Nor is the stored form of an embeddin
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
 `storage: mongodb` is refused; see [Selecting a store](#selecting-a-store).
 
+### MongoDB embedding standing (not selected for serving)
+
+The native `EmbeddingStanding` reads the archive's authoritative users, memberships, preferences, targets, sources,
+registered profiles, generations and jobs in one majority snapshot. Visible follows direct sharing edges and
+fences delivery against a fresh indexing epoch. Archive counts the named generation's logical pieces (including
+carried pieces for a lineage pin and only its own pieces for a flat pin). Rebuilding stops at a valid pending
+witness; `false` needs exhaustion. Point status first establishes visibility, then reads the exact head/target job
+and reports a parked Running job as Queued without changing it. None of these reads use a search projection, pull
+publication membership arrays or alter serving selection.
+
+Each fold admits up to 16,384 work credits (visited range rows, range seeks, and exact probes even for missing
+keys) and 8 MiB of projected BSON. Source seeks use `(owner,key)` and count tombstones; job batches seek exact
+`(source,revision,profile)` keys independent of older jobs. Archive and rebuilding use the Models five-second
+budgets, tightened by the runtime. Capacity refuses the whole answer as `UnitTooLarge` (`standing-keys` or
+`standing-bson`); expiry is distinct (`DeadlineExceeded`). There is no separate readable-owner cap.
+
+On an owned replica with one dominant owner, overlapping groups, tombstones, historical jobs and mixed standing,
+all broad reads answered at 500 and 1,500 heads. At 1,500, absent/late rebuilding took 86/100 ms versus 16 ms for
+an early witness. At **2,048 scaled work credits**, the same read paths measured the following fit/first refusal
+(heads here count source rows, including tombstones; timings are under the profiler, with one-minute load 80–82):
+
+| Read | Heads fit / refuse | Projected BSON fit / refuse | Time fit / refuse |
+|---|---:|---:|---:|
+| Dominant owner's visible | 860 / 861 | 503,138 / 503,916 B | 59 / 66 ms |
+| Shared reader, overlapping groups | 788 / 789 | 473,984 / 474,762 B | 79 / 55 ms |
+| Archive | 952 / 953 | 547,744 / 547,940 B | 75 / 78 ms |
+| Rebuilding without a pending witness | 952 / 953 | 539,164 / 539,360 B | 36 / 57 ms |
+
+At the production BSON limit, 32 KiB producer identifiers in the same mix gave an archive fit at 286 heads
+(8,357,304 B, 41 ms) and first refusal at 287 (8,388,660 B, 29 ms). A point denial with 102 planted memberships
+completed at 208 scaled credits (11,664 B, 4 ms); 207 refused whole. Physical index-key counts include seek
+work beyond the returned rows; `MongoStandingMeasurement` prints keys, documents, calls, getMore and load.
+These are fixture bounds, not a head limit or capacity promise. For an archive of 24,506 heads with about 23,700
+under one eligible owner, even the source rows alone exceed the production work cap. Broad visible/archive and
+an exhaustion scan for rebuilding therefore refuse whole, not with partial counts; point status, a smaller admitted
+corpus, or rebuilding with an early witness can still answer.
+
 ```scala
 // One store for a process and a database.
 val store = MongoStore.open(MongoEndpoint(uri, database, login), MongoLimits.production, "chronicle")
