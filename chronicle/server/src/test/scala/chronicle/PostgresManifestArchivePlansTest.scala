@@ -147,7 +147,7 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
   }
 
   test("authoritative statements use actual full-size bindings and count before an early or deep seek") {
-    PostgresAdapter.database(Fixtures.config()) { store =>
+    PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
       store.share("b",reader)
       store.db.transaction(c => seeded(c,store))
       browseTraffic(store)
