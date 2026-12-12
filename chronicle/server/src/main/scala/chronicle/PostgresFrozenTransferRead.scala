@@ -145,7 +145,8 @@ private[chronicle] object PostgresFrozenTransferRead {
     * EVERY input (including missing obligations). `load` may only access its supplied identities;
     * it must retain the family's own retention, layout, representation and dependency checks.
     * Charges include temporaries, true expansion, the retained row, validating frame and copies.
-    * Probe workspace includes the key sentinel and guarded backend scalar evaluations. */
+    * Probe workspace includes the key sentinel and guarded backend scalar evaluations. Queries
+    * must not retain probe buffers; each candidate carries only its own scalar evidence. */
   trait BatchQueries[P,I] {
     def layout(s: ReadSession): Unit
     def positionKey(p: P): Key
@@ -242,23 +243,30 @@ private[chronicle] object PostgresFrozenTransferRead {
       }
       queries.resolve(s,cut).filter(p => queries.positionKey(p) == cut).getOrElse(throw TransferFailure(Refusal.InvalidCursor,Some(kind)))
     }
-    val prefix = nativePrefix(s,kind,ask)((session,n) => queries.seek(session,prior,n),queries.tied)
-    val tail = prefix.suffix match {
-      case Suffix.Exhausted => Iterator.empty
-      case Suffix.Lookahead(p) => Iterator.single(p)
+    // Finish the wide probe here. For a singleton only its first candidate, counts and EOF
+    // escape; neither the remaining positions/obligations nor the tie sentinel stay live.
+    def select() = {
+      val prefix = nativePrefix(s,kind,ask)((session,n) => queries.seek(session,prior,n),queries.tied)
+      val tail = prefix.suffix match {
+        case Suffix.Exhausted => Iterator.empty
+        case Suffix.Lookahead(p) => Iterator.single(p)
+      }
+      (prior.iterator ++ prefix.positions.iterator ++ tail).map(queries.positionKey).sliding(2).withPartial(false).foreach { pair =>
+        requireRead(keyOrder.lt(pair.head,pair.last),Refusal.Duplicate,kind)
+      }
+      val result = if (prefix.positions.isEmpty) Vector.empty else queries.sizes(s,prefix.positions)
+      (admission(kind,prefix.positions,result,work,cap),prefix.positions.size,prefix.suffix == Suffix.Exhausted)
     }
-    (prior.iterator ++ prefix.positions.iterator ++ tail).map(queries.positionKey).sliding(2).withPartial(false).foreach { pair =>
-      requireRead(keyOrder.lt(pair.head,pair.last),Refusal.Duplicate,kind)
-    }
-    val result = if (prefix.positions.isEmpty) Vector.empty else queries.sizes(s,prefix.positions)
-    val (choice,batchCharge) = admission(kind,prefix.positions,result,work,cap)
+    val ((choice,batchCharge),selected,nativeEnd) = select()
     val (positions,charged) = choice match {
       case Admission.Prefix(rows) => rows.map(_.position) -> batchCharge
       case Admission.Singleton(first) =>
-        val cost = queries.singleton(s,first,work)
-        requireRead(validCharge(cost) && fits(zero,work,cost),Refusal.Limit,kind)
+        val singleWork = if (ask == 1) work else probeWidth(1)._2
+        val cost = queries.singleton(s,first,singleWork)
+        requireRead(validCharge(cost) && fits(zero,singleWork,cost),Refusal.Limit,kind)
         reserveHeap(kind,cost)
-        Vector(first.position) -> cost
+        // Report both phases' high-water charges, without reserving them simultaneously.
+        Vector(first.position) -> Charge(work.native.max(cost.native),work.backend.max(cost.backend),work.scratch.max(cost.scratch))
     }
     val loaded = if (positions.isEmpty) Vector.empty else queries.load(s,choice)
     requireRead(loaded.map(_._1) == positions,Refusal.ManifestMismatch,kind)
@@ -274,12 +282,12 @@ private[chronicle] object PostgresFrozenTransferRead {
       fits
     }
     requireRead(consumed.nonEmpty || positions.isEmpty,Refusal.Limit,kind)
-    val eof = prefix.suffix == Suffix.Exhausted && consumed.size == prefix.positions.size
+    val eof = nativeEnd && consumed.size == selected
     val emitted = Option.unless(eof)(Cursor(kind,snapshot,CursorPosition.Keyset(key(consumed.last._2))))
     val page = Page(consumed.map(_._2),emitted)
     page.check(kind,after,snapshot,bounds)
     val fields = consumed.flatMap(_._3)
-    val examined = prefix.positions.size + (if (prefix.suffix == Suffix.Exhausted) 0 else 1)
+    val examined = selected + (if (nativeEnd) 0 else 1)
     ParentPage(ReadPage(page,examined,charged.native,bytes),fields) ->
       Outcome(examined,charged,consumed.size,consumed.lastOption.map(_._1),eof,emitted,fields)
   }

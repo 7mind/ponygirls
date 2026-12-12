@@ -164,6 +164,21 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
       }
     }
   }
+  test("widening the native probe cannot spend the legal first passage's singleton allowance") {
+    val p = rows.head
+    val length = 4*BlockBytes-512
+    val ref = ValueRef(length.toLong,Digest.hash(utf8("q"*length)))
+    val expectedRow = Record.Passage(p.parent,p.ordinal,p.id,Value.Blocked(ValueForm.Opaque,ref),Value.SemanticJson(Json.Null),1)
+    val field = PreparedField(Entry(key(expectedRow),ValueField.Summary,ValueForm.Opaque,ref,Locator(Vector(Coordinate.Id(p.parent),Coordinate.Id(p.id)))),Grid.Raw)
+    fixture((f,_) => f.db.transaction(c => { Sql.exec(c,"UPDATE ch_problem_passages SET initial_summary=repeat('q',?::int) WHERE generation=? AND id=?",length,p.parent,p.id); () })) { (f,w) =>
+      for (bounds <- Vector(Bounds(1,Bounds.Production.bytes),Bounds.Production)) {
+        val q = new Queries(false)
+        val (got,progress) = read(current(f.db),w,q,capacity,bounds,None)
+        assertEquals(got.read.page.records,Vector(expectedRow)); assertEquals(got.fields,Vector(field))
+        assertEquals(q.fetched,Vector(p)); assertEquals(progress.through,Some(p)); assert(!progress.exhausted)
+      }
+    }
+  }
   test("a singleton outside independent raw admission refuses before fetching its payload") {
     fixture((f,_) => f.db.transaction(c => { Sql.exec(c,"UPDATE ch_problem_passages SET initial_summary=repeat('x',?::int) WHERE id=?",NativeBytes.toInt+1,rows.head.id); () })) { (f,w) =>
       val q = new Queries(false)
@@ -176,6 +191,11 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
       val earlier = new UUID(0,0)
       Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format) SELECT ?,session_id,revision,profile,passage_format FROM ch_generations WHERE id=?",earlier,first)
       Sql.exec(c,"INSERT INTO ch_chunks(id,generation,ordinal,value) SELECT gen_random_uuid(),?,i,'null' FROM generate_series(1,?::int) i",earlier,n)
+      // The late chunk has no optional link, but its own generation has many. A scan by
+      // generation alone must now reject those rows to prove absence.
+      val late = rows.last
+      Sql.exec(c,"INSERT INTO ch_chunks(id,generation,ordinal,value) SELECT gen_random_uuid(),?,?::int+i,'null' FROM generate_series(1,?::int) i",late.parent,late.ordinal,n)
+      Sql.exec(c,"INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal) SELECT generation,id,?,ordinal FROM ch_chunks WHERE generation=? AND ordinal>?",late.ordinal,late.parent,late.ordinal)
       ()
     }) { (f,w) =>
       val q = new Queries(true)
