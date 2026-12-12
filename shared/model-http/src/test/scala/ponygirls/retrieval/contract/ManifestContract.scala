@@ -120,6 +120,45 @@ private[retrieval] trait ManifestContract extends BackendSuite {
     step.next
   }
 
+  test("D3 restricted Manifest word reach includes WordsOnly only on Every, never a sealed draft") {
+    val f=pair(3)
+    val active=projection("v1","base","a")
+    val words=projection("w1","lantern","w")
+    val draft=projection("next","lantern lantern","draft")
+    val outsider=projection("x1","lantern lantern lantern","outside")
+    val a=install(f,prepare(f,active,vectorMode,vectors))
+    val w=install(f,prepare(f,words,ManifestMode.WordsOnly,Vector(None,None)))
+    prepare(f,draft,vectorMode,vectors)
+    install(f,prepare(f,outsider,vectorMode,vectors))
+    val r=requested(Hybrid,HybridReach.Every).copy(plan=Some(LexicalRule.compileWeb("lantern")),sourceOrder=SourceOrder.Utf8,
+      restriction=Some(RankRestriction.of(List(active.id,words.id,draft.id))))
+    val near=RankedRef("a","v1",Some(a.id),1,"two",false,0L,Some(0.0),1d/61,1)
+    val far=RankedRef("a","v1",Some(a.id),0,"one",false,0L,Some(2.0),1d/62,2)
+    val first=RankedRef("w","w1",Some(w.id),0,"one",true,1L,None,1d/61,1)
+    val second=first.copy(ordinal=1,chunkId="two",score=1d/62,placeInSource=2)
+    f.unit { (l,_,_) =>
+      assertEquals(l.rank(r,Some(vector)),Ranked(List(near,far,first,second),2L,CountScope.CandidateWindow,Some(6L),Some(2L)))
+      assertEquals(l.rank(r.copy(reach=HybridReach.Embedded),Some(vector)),
+        Ranked(List(near,far),1L,CountScope.CandidateWindow,Some(6L),Some(2L)))
+    }
+  }
+
+  test("D3 Completed counts only the restricted installs and still refuses a missing required vector") {
+    val f=pair(4)
+    val intact=projection("ok-1","intact","ok")
+    val corrupt=projection("bad-1","missing","bad")
+    val pin=install(f,prepare(f,intact,vectorMode,vectors))
+    install(f,prepare(f,corrupt,vectorMode,vectors))
+    f.omitPiece(corrupt.id,1,wholePart=false)
+    def read(ids: String*) = f.unit((l,_,_) => l.rank(requested(Semantic,HybridReach.Embedded).copy(
+      restriction=Some(RankRestriction.of(ids))),Some(vector)))
+    val near=RankedRef("ok","ok-1",Some(pin.id),1,"two",false,0L,Some(0.0),1.0,1)
+    val far=RankedRef("ok","ok-1",Some(pin.id),0,"one",false,0L,Some(2.0),-1.0,2)
+    assertEquals(read("ok"),Ranked(List(near,far),1L,CountScope.CandidateWindow,Some(4L),Some(2L)))
+    val e=intercept[RetrievalError](read("ok","bad"))
+    assertEquals((e.code,e.reason),("unavailable",Some(UnavailableReason.Incomplete)))
+  }
+
   private val idleBacklog=CollectionBacklog(0L,None,None)
   private def backlog(f: ManifestFixture): CollectionBacklog = f.unit((l,_,_) => l.collectionBacklog)
   private def bracketed(f: ManifestFixture)(write: => Unit)(origin: => Option[Instant]): Instant = {

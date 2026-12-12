@@ -25,6 +25,7 @@ enum ReadDeadline {
   case StoreDefault
   case Within(duration: FiniteDuration)
 
+  private var nanoTime: () => Long = () => System.nanoTime()
   private[retrieval] def start(): ReadDeadline.Running = {
     val within=this match {
       case StoreDefault => None
@@ -32,10 +33,16 @@ enum ReadDeadline {
         RetrievalChecks(duration.length>0L,"invalid","invalid retrieval read deadline")
         Some(duration.toNanos)
     }
-    new ReadDeadline.Running(System.nanoTime(),within,() => System.nanoTime())
+    new ReadDeadline.Running(nanoTime(),within,nanoTime)
   }
 }
 object ReadDeadline {
+  /** Select the clock before handing this deadline to a reader; never rebind a running read or StoreDefault. */
+  private[retrieval] def within(duration: FiniteDuration, clock: () => Long): ReadDeadline = {
+    val deadline=Within(duration)
+    deadline.nanoTime=clock
+    deadline
+  }
   private[retrieval] final class Running(started: Long, within: Option[Long], nanoTime: () => Long) {
     def remainingNanos: Option[Long] = within.map(_-(nanoTime()-started))
     def check(): Unit = if(remainingNanos.exists(_<=0L))
