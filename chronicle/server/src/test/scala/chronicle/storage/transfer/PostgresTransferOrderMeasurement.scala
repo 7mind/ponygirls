@@ -30,9 +30,16 @@ object PostgresTransferOrderMeasurement {
     val pools=ManagementFactory.getMemoryPoolMXBeans.asScala.filter(_.getType==MemoryType.HEAP)
     val limit=20L*1000*1000*1000
     var deadline=Long.MaxValue
-    val sizes=if (args.nonEmpty) args.map(_.toInt).toVector else Vector(100000,1000000,10000000)
+    val thresholdOnly=args.toList==List("threshold")
+    val sizes=if (thresholdOnly) Vector.empty else if(args.nonEmpty) args.map(_.toInt).toVector else Vector(100000,1000000,10000000)
+    val edges=for (shape<-Vector(0,1,2); extra<-Vector(0,1)) yield {
+      val count=PostgresTransferOrderDirectory.SortBudget/PostgresTransferOrderDirectory.charge(sample(shape,0))
+      (Math.toIntExact(count)+extra,shape,true)
+    }
+    val plan=(if(args.isEmpty || thresholdOnly) edges else Vector.empty) ++
+      (for(n<-sizes; shape<-Vector(0,1,2)) yield (n,shape,false))
     final class BudgetStop extends RuntimeException
-    for (n<-sizes; shape<-0 until 3) {
+    for ((n,shape,threshold)<-plan) {
       if(n>=10000000 && deadline==Long.MaxValue) deadline=System.nanoTime()+java.util.concurrent.TimeUnit.MINUTES.toNanos(20)
       val p=Files.createTempDirectory("chronicle-order-measurement")
       var reached=0
@@ -59,7 +66,7 @@ object PostgresTransferOrderMeasurement {
           // Alternate steps below and above the counted sort bound; reversed native order within both.
           var wide=false
           while(i<n && System.nanoTime()<deadline && space + 512L*1024*1024 < limit) {
-            val next=math.min(n,i+(if(wide) 10000 else 256)); wide= !wide
+            val next=if (threshold) n else math.min(n,i+(if(wide) 10000 else 256)); wide= !wide
             val entries=Vector.tabulate(next-i)(j=>sample(shape,next-j-1)); val after=at(next)
             order.prepare(Step(before,after,entries,Vector.empty,Set.empty)); before=after; i=next; reached=i; space=disk(p)
           }
