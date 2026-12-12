@@ -1021,9 +1021,10 @@ for CHANNEL in YOLO_SESSION_VARS YOLO_SECRET_VARS; do
 done
 
 export YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$TOKEN_FILE"
-PROFILE_TOKEN_JSON="$(jq -nc --arg value "$OTHER_TOKEN" '{foo:{HAYSTACK_TOKEN:$value}}')"
+PROFILE_TOKEN_JSON="$(jq -nc --arg value "$OTHER_TOKEN" --arg file "$TOKEN_FILE" \
+  '{foo:{mounts:[],prompts:[],secretVars:{},validatedVars:["HAYSTACK_TOKEN=\($file)"],sessionVars:{HAYSTACK_TOKEN:$value}}}')"
 PROBE_PREFIX=(env SHELLOPTS=xtrace)
-YOLO_PROFILE_SESSION_VARS_JSON="$PROFILE_TOKEN_JSON" run_probe_yolo --profile foo cmd true
+YOLO_PROFILE_CONFIG_JSON="$PROFILE_TOKEN_JSON" run_probe_yolo --profile foo cmd true
 PROBE_PREFIX=()
 assert_eq "a profile cannot set a registered token variable" 3 "$STATUS"
 assert_contains "the profile's token refusal names the variable" "$OUT" "HAYSTACK_TOKEN is a registered token variable"
@@ -1666,7 +1667,7 @@ check_profile_env() {
   local expected="$1" out
   shift
   out="$(YOLO_SESSION_VARS=$'COMMON=shared\nMODE=global' \
-    YOLO_PROFILE_SESSION_VARS_JSON='{"":{"MODE":"unnamed"},"work.v2":{"MODE":" x=y $HOME\\bin ","WORK_ONLY":""},"personal":{"MODE":"personal"}}' \
+    YOLO_PROFILE_CONFIG_JSON='{"":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":"unnamed"}},"work.v2":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":" x=y $HOME\\bin ","WORK_ONLY":""}},"personal":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":[],"sessionVars":{"COMMON":"shared","MODE":"personal"}}}' \
     E2E_TOOL="$PROFILE_ENV_TOOL" run_e2e_yolo "$WORKDIR/e2e.profile" "$@")"
   assert_eq "profile environment ($*) launches" 0 "$?"
   assert_eq "profile environment ($*) reaches the child" "$expected" "$out"
@@ -1677,6 +1678,12 @@ check_profile_env '<shared>|<personal>|<unset>' --profile personal
 check_profile_env '<shared>|<global>|<unset>' --profile default
 check_profile_env '<shared>|<cli>|<>' -p work.v2 --env MODE=cli
 check_profile_env '<>|<>|<unset>' --cowboy-ride --profile work.v2
+
+OUT="$(YOLO_SESSION_VARS=$'COMMON=shared\nMODE=global' \
+  YOLO_PROFILE_CONFIG_JSON='{"work.v2":{"sessionVars":{"MODE":"incomplete"}}}' \
+  E2E_TOOL="$PROFILE_ENV_TOOL" run_e2e_yolo "$WORKDIR/e2e.profile" --profile work.v2)"
+assert_eq "an incomplete profile configuration is refused" "1" "$?"
+assert_contains "the incomplete profile refusal names the missing members" "$(cat "$WORKDIR/e2e.profile")" "lacks: mounts, prompts, secretVars, validatedVars"
 
 for _how in flag environment; do
   if [[ "$_how" == flag ]]; then
@@ -1904,6 +1911,78 @@ assert_eq "token file under /nix outside the store launches" "0" "$?"
 assert_eq "token file under /nix outside the store is bound and readable" $'literal=\nbound='"$TOKEN" "$OUT"
 unset YOLO_VALIDATED_VARS
 assert_no_leftover "token launches"
+
+# Per-profile configuration. A declared profile's entry in
+# YOLO_PROFILE_CONFIG_JSON carries its complete settings and replaces the
+# profile-wide ones; an undeclared name keeps them.
+SHARED_MOUNT_DIR="$WORKDIR/shared-mount"
+PROFILE_MOUNT_DIR="$WORKDIR/profile-mount"
+mkdir -p "$SHARED_MOUNT_DIR" "$PROFILE_MOUNT_DIR"
+SHARED_SECRET_FILE="$WORKDIR/shared-secret"
+printf 'shared-secret-value\n' > "$SHARED_SECRET_FILE"
+PROFILE_SECRET_FILE="$WORKDIR/profile-secret"
+printf 'profile-secret-value\n' > "$PROFILE_SECRET_FILE"
+SHARED_MOUNTS="$(jq -nc --arg path "$SHARED_MOUNT_DIR" '[{path:$path,access:"ro",tags:[],instruction:null}]')"
+SHARED_PROMPTS='[{"target":"*","tags":[],"prompt":"shared-only-prompt"}]'
+PROFILE_CONFIG_JSON="$(jq -nc \
+  --arg sharedMount "$SHARED_MOUNT_DIR" --arg ownMount "$PROFILE_MOUNT_DIR" \
+  --arg shared "$SHARED_SECRET_FILE" --arg own "$PROFILE_SECRET_FILE" --arg tokenFile "$TOKEN_FILE" \
+  '{ playq: {
+       mounts: [{ path: $sharedMount, access: "ro", tags: [], instruction: null },
+                { path: $ownMount, access: "rw", tags: [], instruction: null }],
+       prompts: [{ target: "*", tags: [], prompt: "shared-only-prompt" },
+                 { target: "*", tags: [], prompt: "profile-only-prompt" }],
+       secretVars: { SHARED_SECRET: $shared, PROFILE_SECRET: $own },
+       validatedVars: ["PROFILE_TOKEN_FILE=\($tokenFile)"],
+       sessionVars: { MODE: "playq" }
+     } }')"
+run_profile_config() {
+  YOLO_MOUNTS_JSON="$SHARED_MOUNTS" \
+  YOLO_PROMPT_JSON="$SHARED_PROMPTS" \
+  YOLO_SECRET_VARS="SHARED_SECRET=$SHARED_SECRET_FILE" \
+  YOLO_SESSION_VARS=$'MODE=global' \
+  YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN_FILE" \
+  YOLO_PROFILE_CONFIG_JSON="$PROFILE_CONFIG_JSON" \
+  run_yolo "$@"
+}
+
+OUT="$(run_profile_config --profile playq pi)"
+assert_eq "a declared profile launches" "0" "$?"
+assert_contains "a declared profile applies its own mount" "$OUT" "$PROFILE_MOUNT_DIR"
+assert_contains "a declared profile keeps the profile-wide mount" "$OUT" "$SHARED_MOUNT_DIR"
+assert_contains "a declared profile applies its own prompt fragment" "$OUT" "profile-only-prompt"
+assert_contains "a declared profile keeps the profile-wide prompt fragment" "$OUT" "shared-only-prompt"
+assert_contains "a declared profile composes its own secret" "$OUT" "PROFILE_SECRET=profile-secret-value"
+assert_contains "a declared profile keeps the profile-wide secret" "$OUT" "SHARED_SECRET=shared-secret-value"
+assert_contains "a declared profile sets its own session variable" "$OUT" "MODE=playq"
+assert_contains "a declared profile registers its own runtime token" "$OUT" "PROFILE_TOKEN_FILE=$TOKEN_FILE"
+assert_no_leftover "declared profile"
+
+for _launch in "without a profile|pi" "with an undeclared profile|--profile other pi"; do
+  OUT="$(run_profile_config ${_launch#*|})"
+  assert_eq "a launch ${_launch%%|*} keeps the profile-wide settings" "0" "$?"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide mount" "$OUT" "$SHARED_MOUNT_DIR"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile mount" "$OUT" "$PROFILE_MOUNT_DIR"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide prompt fragment" "$OUT" "shared-only-prompt"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile prompt fragment" "$OUT" "profile-only-prompt"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide secret" "$OUT" "SHARED_SECRET=shared-secret-value"
+  assert_not_contains "a launch ${_launch%%|*} gets no profile secret" "$OUT" "PROFILE_SECRET"
+  assert_contains "a launch ${_launch%%|*} keeps the profile-wide session variable" "$OUT" "MODE=global"
+  assert_not_contains "a launch ${_launch%%|*} does not register the profile's runtime token" "$OUT" "PROFILE_TOKEN"
+done
+
+# A runtime token only one profile registers is scrubbed from the launcher's
+# environment in every launch, and is a token in that profile's launches only.
+OWN_TOKEN_JSON='{"playq":{"mounts":[],"prompts":[],"secretVars":{},"validatedVars":["PROFILE_TOKEN="],"sessionVars":{}}}'
+export PROFILE_TOKEN="$OTHER_TOKEN"
+YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN" YOLO_PREHOOKS_JSON="$PROBE_HOOK" run_probe_yolo --profile other pi
+assert_eq "a token another profile registers launches elsewhere" "0" "$STATUS"
+assert_file_lacks "a token another profile registers reaches no host hook" "$PROBE_DIR/hook-env" "$OTHER_TOKEN"
+assert_file_lacks "a token another profile registers reaches no sandbox wrapper" "$PROBE_DIR/env" "$OTHER_TOKEN"
+YOLO_TOKEN_CAPTURE_KEYS="PROFILE_TOKEN" YOLO_PROFILE_CONFIG_JSON="$OWN_TOKEN_JSON" run_probe_yolo --profile playq pi
+assert_eq "a profile's own runtime token launches" "0" "$STATUS"
+assert_file_lacks "a profile's own runtime token is consumed, not exported" "$PROBE_DIR/env" "$OTHER_TOKEN"
+unset PROFILE_TOKEN
 
 if [[ $FAILURES -ne 0 ]]; then
   echo "$FAILURES of $TESTS_RUN tests failed"

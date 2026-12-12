@@ -31,9 +31,9 @@ is known not to work (section 10).
   own): the full shape of section 2, unless the owner named another stack.
   This holds in a repository whose other services are written differently
   too: a new service is new code, and it does not copy its neighbours'
-  style. Say at the start that it will differ from them. A request that
-  names any of "izumi", "distage", "logstage" or "BIO" means all of
-  section 2, not the one library that was named.
+  style. Say at the start and in the report that it differs from them. A
+  request that names any of "izumi", "distage", "logstage" or "BIO" means
+  all of section 2, not the one library that was named.
 - **The new service has to use shared code of the repository that is tied
   to another shape** (a common runtime written against `cats.effect.IO`,
   a house test harness): a conflict to settle before writing. Say what
@@ -942,15 +942,14 @@ the memoization roots.
 | A container or a pool per suite; slow tests | The suites' configs differ, or the component is not among the memoization roots. One base class, no overrides of memoized parts. |
 | `Test failed, unexpectedly got bad branch. Typed error of class=...` | A typed error that is not a `Throwable` left the test body. |
 | `Could not find implicit for izumi.distage.plugins.ForcedRecompilationToken[T]` at `extends PluginDef` | Scala 3.10 with izumi 1.2.25. Use Scala 3.9.0 or 3.3.7. |
-| `Expected scalaVersion to be 2.13.18 or later` | A dependency was built with a newer Scala 2.13 patch than the project's: raise `scalaVersion`. |
+| `Failed to load resource:X.conf (available: X.conf)` at start | A file in the working directory has the name of a default config resource (`<role>.conf`, `common.conf`, `application.conf`) that is not on the classpath. Name a `-c` file otherwise: `local.conf`. |
 | `Undefined macro parameter product-name` (info) | The `-Xmacro-settings` of the skeleton's `build.sbt`. The `git-*` ones come from sbt-git and can be ignored. |
 | `F[Throwable, _] takes no type parameters, expected: 1` (Scala 2); `Type argument F[Throwable, ?] does not have the same kind as its bound` (Scala 3) | The kind-projector options of the skeleton's `build.sbt` are missing. |
 
 ## 11. Where to look
 
 - https://github.com/7mind/distage-example, directory `bifunctor-tagless`:
-  the reference application. Its Scala.js half runs the same components
-  and routes on dummy repositories in a browser.
+  the reference application.
 - https://izumi.7mind.io/ : `distage/`, `bio/`, `logstage/`, and
   `guidelines.html`, the workflow this skill follows.
 - The tag `v<version>` of https://github.com/7mind/izumi when a signature
