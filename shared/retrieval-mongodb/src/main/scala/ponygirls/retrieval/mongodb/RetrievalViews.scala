@@ -54,6 +54,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   override def manifestHead(id: String): Option[ManifestHead] = requiresManifest()
   override def stageStatus(token: StageToken): StageStatus = requiresManifest()
   override def collectionCheckpoint: Long = requiresManifest()
+  override def collectionBacklog: CollectionBacklog = requiresManifest()
   override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = requiresManifest()
   override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = requiresManifest()
 
