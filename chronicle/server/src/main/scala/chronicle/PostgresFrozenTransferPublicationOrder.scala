@@ -332,9 +332,9 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     if (block >= heap.horizonBlocks) Step(before,Frontier.End,Vector.empty,Vector.empty,Set(heap))
     else {
       enableSeeks(s)
-      val candidates = rows(s,flatHeapBlock(s,block))(r => uuid(r,1) -> uuid(r,2))
+      val candidates = rows(s,flatHeapBlock(s,block))(r => (uuid(r,1),uuid(r,2),r.getBoolean(3)))
       requireRead(candidates.size <= Bounds.Production.records,Refusal.Limit,k)
-      val entries = candidates.flatMap { (id,session) =>
+      val entries = candidates.filter(_._3).flatMap { (id,session,_) =>
         val stageExists = one(s,Query(s"SELECT 1 FROM ONLY ${s.table(stages)} WHERE generation=?",Seq(id)))(_ => true).nonEmpty
         val isHead = found(s,Query(s"SELECT published=? FROM ONLY ${s.table("ch_sources")} WHERE id=?",Seq(id,session)),k,Refusal.ManifestMismatch)(_.getBoolean(1))
         Option.when(!stageExists && !isHead)(single(k,Vector(Part.Id(session),Part.Id(id)),ids(id)))
@@ -435,8 +435,12 @@ private[chronicle] object PostgresFrozenTransferPublicationOrder {
     case Span.Parent(Identity.Fixed(k,parts),_) if kind == k && e == parentEntry(kind,e.locator) => Key(k,parts)
     case _ => throw TransferFailure(Refusal.ManifestMismatch,Some(kind))
   }
-  def flatHeapBlock(s: ReadSession,b: Long): Query = Query(s"""SELECT id,session_id FROM ONLY ${s.table(generations)}
-    WHERE ctid >= ?::tid AND ctid < ?::tid AND lineage_version IS NULL LIMIT ?""",Seq(s"($b,0)",s"(${b+1},0)",Bounds.Production.records+1))
+  def flatHeapBlock(s: ReadSession,b: Long): Query = {
+    Sql.exec(s.connection,"SET LOCAL enable_tidscan=on")
+    // Do not let a discriminator predicate drive an index scan outside this block.
+    Query(s"""SELECT id,session_id,lineage_version IS NULL FROM ONLY ${s.table(generations)}
+      WHERE ctid >= ?::tid AND ctid < ?::tid LIMIT ?""",Seq(s"($b,0)",s"(${b+1},0)",Bounds.Production.records+1))
+  }
   def heapBlock(s: ReadSession,b: Long): Query = Query(s"""SELECT $intervalColumns,
     split_part(trim(both '()' FROM ctid::text),',',2)::integer FROM ONLY ${s.table(intervals)}
     WHERE ctid >= ?::tid AND ctid < ?::tid LIMIT ?""",Seq(s"($b,0)",s"(${b+1},0)",Bounds.Production.records+1))

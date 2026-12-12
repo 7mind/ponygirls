@@ -582,6 +582,67 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
     }
   }
 
+  test("a flat-history block with no unversioned generation is still a TID range scan when TID scans start disabled") {
+    owned { f =>
+      f.db.initialize()
+      val archive = new PostgresArchive(f.db,f.config)
+      val runtime = worker(f,archive,scripted(),embed((_,_) => List(1.0,0.0,0.0)))
+      for (_ <- 0 until 12) {
+        archive.ingest("a",requestFor(Vector("context for a versioned root"),PgFixtures.snapshot().source,0))
+        assert(run(runtime.once))
+      }
+      val unversioned = 192
+      val profiles = IndexProfileCatalog.current(f.config).knownProfiles
+      val source = PgFixtures.snapshot().source
+      for (revision <- 0 until unversioned) {
+        // No windows need accepted work. Replay the predecessor's P0 (964db53e4), then stop;
+        // the next ingest supersedes that queued job, leaving its stage for the sweep.
+        val job = archive.ingest("a",requestFor(Vector.empty,source,revision))
+        val claim = archive.claim(profiles,ClaimScope.Owner("a"),60,LargeJobs.Admitted).get
+        assertEquals(claim.jobId,job.jobId)
+        val id = uuid()
+        f.db.transaction { c =>
+          Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) VALUES(?,?,?,?,?,0,?)",
+            id,claim.sessionId,claim.revision,claim.profile,PassageFormat.ContextAwareProblems.toString,claim.runId)
+          Sql.exec(c,"INSERT INTO ch_staged_generations(generation,job_id,run_id,phase,resume) VALUES(?,?,?,'Passages',?::jsonb)",
+            id,claim.jobId,claim.runId,Json.obj("step" -> Json.fromInt(0)).noSpaces)
+        }
+        archive.fail(claim,"worker-fault")
+      }
+      // Pack the real versioned roots at the start of the heap, separately from the stopped stages.
+      // The fixture verifies the selected block's contents rather than assuming a tuple size.
+      f.db.transaction { c =>
+        Sql.exec(c,"ALTER TABLE ch_generations SET (fillfactor=10)")
+        Sql.exec(c,"CLUSTER ch_generations USING ch_generations_lineage_version")
+        Sql.exec(c,"ANALYZE ch_generations")
+      }
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      run(fence.readFrozen(frozen) { s =>
+        val heap = PostgresFrozenTransferPublicationSql.lockedHeap(s,Kind.Generation)
+        val table = s.table("ch_generations")
+        val block = Sql.one(s.connection,s"""SELECT block FROM (SELECT split_part(trim(both '()' FROM ctid::text),',',1)::bigint AS block,
+          lineage_version FROM ONLY $table) rows GROUP BY block HAVING bool_and(lineage_version IS NOT NULL) ORDER BY block LIMIT 1""")(_.getLong(1)).get
+        assert(block >= 0 && block < heap.horizonBlocks)
+        assertEquals(Sql.one(s.connection,s"SELECT count(*) FROM ONLY $table WHERE lineage_version IS NULL")(_.getInt(1)),Some(unversioned))
+        PostgresFrozenTransferPublicationOrder.enableSeeks(s)
+        Sql.exec(s.connection,"SET LOCAL enable_tidscan=off")
+        val q = PostgresFrozenTransferPublicationOrder.flatHeapBlock(s,block)
+        val explained = Sql.one(s.connection,"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+q.sql,q.args*)(_.getString(1)).get
+        val plan = ProductWire.parse(explained).asArray.get.head.hcursor.downField("Plan")
+        val scans = plan.get[Vector[Json]]("Plans").toOption.get.map(_.hcursor).filter(_.get[String]("Relation Name").contains("ch_generations"))
+        assertEquals(scans.size,1)
+        val scan = scans.head
+        val node = scan.get[String]("Node Type").toOption.get
+        val tid = scan.get[String]("TID Cond").toOption
+        println(s"flat-history plan: $node; TID condition=$tid; filter rejects=${scan.get[Long]("Rows Removed by Filter").getOrElse(0L)}")
+        assertEquals(node,"Tid Range Scan")
+        assertEquals(tid,Some(s"((ctid >= '($block,0)'::tid) AND (ctid < '(${block+1},0)'::tid))"))
+        assert(scan.get[String]("Filter").isLeft)
+      })
+    }
+  }
+
   private def semantic[A](value: Value,codec: baboon.runtime.shared.BaboonJsonCodec[A]): A = value match {
     case Value.SemanticJson(json) => ProductWire.decode(codec,json)
     case _ => fail("the product fixture's value did not fit inline")
