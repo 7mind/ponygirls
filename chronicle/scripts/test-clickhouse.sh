@@ -10,7 +10,7 @@
 # The suites run in groups, side by side: one owned server and one forked test JVM a group, the suites of a group one
 # after the other on its server. CHRONICLE_CLICKHOUSE_TEST_GROUPS is the number of groups (1: the serial lane); without
 # it there are as many as processors (NIX_BUILD_CORES, else nproc), at most max_groups. The number is taken only as
-# decimal digits and from 1 to 64: a group is a server and a JVM (about 1.3 GiB), the default is at most 16, and two
+# decimal digits and from 1 to 64: a group is a server and a JVM (about 1.3 GiB), the default is at most 6, and two
 # digits keep every later arithmetic on it far from an overflow. Anything else is refused (status 2) before the lane's
 # lock is taken and before the earlier reports are moved. Which suites share a group is
 # sbt's, and so is the one group that runs while no other does, before the others or after them: the group of the suite
@@ -87,7 +87,7 @@ usage='Usage: chronicle/scripts/test-clickhouse.sh [--docker]'
 owner=()
 if (( $# == 1 )) && [[ $1 == --docker ]]; then owner=(--docker); elif (( $# != 0 )); then echo "$usage" >&2; exit 2; fi
 if (( ${#owner[@]} == 0 )); then : "${CLICKHOUSE_BIN:?use the pinned shell (nix develop .#chronicle), or pass --docker}"; fi
-max_groups=16
+max_groups=6
 lane_seconds=7200
 if [[ -v CHRONICLE_CLICKHOUSE_TEST_GROUPS ]]; then
   groups=$CHRONICLE_CLICKHOUSE_TEST_GROUPS

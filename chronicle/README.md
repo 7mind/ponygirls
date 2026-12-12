@@ -1510,7 +1510,7 @@ hold `ClickHouse` (sbt configuration `ClickHouseSuites`) against ClickHouse serv
 
 The lane runs in groups, as the PostgreSQL lane does: one run of the fixture, so one server, and one forked test JVM a
 group; the suites of a group run one after the other on its server, the groups side by side
-(`CHRONICLE_CLICKHOUSE_TEST_GROUPS`: by default as many groups as processors and at most 16; `1` is the serial lane).
+(`CHRONICLE_CLICKHOUSE_TEST_GROUPS`: by default as many groups as processors and at most 6; `1` is the serial lane).
 One group runs while no other does, before the others or after them as sbt orders its tasks (after them in ten earlier
 runs, before them in one of slice H14-4): that of `ClaimOrderLargeClickHouseTest` (`chronicleClickHouseSerialSuites`
 in `build.sbt`). Measured with that suite beside the five other groups instead (slice H14-4: three lanes at
