@@ -71,6 +71,7 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     val storedJobs = JobDocs.read(unit, ContentRows.bounded(JobDocs.owned(Vector(owner)), within()))
     check()
     val jobs = storedJobs.filter(job => heads.contains(job.source))
+    check()
     val wanted = (jobs.map(job => job.source -> job.revision) ++ heads.valuesIterator.map(source => source.id -> source.head)).distinct
     val revisions = wanted.grouped(MongoActivity.IdsAStatement).flatMap(keys => Content.descriptions(unit, keys, within())).toMap
     check()

@@ -2731,8 +2731,11 @@ Run `chronicleServer/Test/runMain chronicle.storage.mongodb.MongoActivityMeasure
 | Activity collector hint | 37 + 32 | 84,026 / 84,056 | 52,620,875 | 871 | 87.68 |
 | Activity job hint | 37 + 32 | 84,026 / 84,056 | 52,620,875 | 1,326 | 87.68 |
 
-These are one profiled call per page or hint; bytes are profiler response lengths, not retained heap. The
-examined work grows with the input relations, not the page size: in this shape ordinary Activity read one
+These are one profiled call per page or hint; bytes are profiler response lengths, not retained heap. All job
+pages sort by ascending `JobId`, including the two claim modes. Dynamic hints use the narrow prefixes
+`unique-late` (archive project and tag, Activity job project) or `collector-23` (collector id). The fixture
+checks page IDs, selected totals and claim entries' IDs, and the presence of the expected hints. The contract
+suites, not these measurements, cover rank and full hint semantics. The examined work grows with the input relations, not the page size: in this shape ordinary Activity read one
 document/key per source, one per job and one description per job (one additional revision index key per batch
 of 1,000). Claim reads additionally read one document/key per unfinished job, even when it belongs to the viewer,
 and one document per distinct other owner's unfinished source, plus the account/target directory. Archive's
@@ -2741,7 +2744,7 @@ older revisions interspersed); tags added one document/key per eligible publishe
 These are linear **document-pass** factors, not a linear elapsed-time guarantee: collector aggregation and queue
 blocker checks in Scala can take superlinear time.
 
-All measured reads answered exactly. There is no 25,000-document or 100,000-key cutoff for reads: those numbers
+All measured reads completed and passed those checks. There is no 25,000-document or 100,000-key cutoff: those numbers
 bound writes. Activity keeps the runtime's 20 s server statement and 45 s snapshot-unit limits; an expired
 statement or unit fails the whole read as `DeadlineExceeded`, not as a short page or a partial summary. The
 limits do not preempt Scala evaluation or bound retained bytes. No size beyond the measured shape is promised;

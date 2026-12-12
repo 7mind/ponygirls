@@ -5,6 +5,8 @@ import chronicle.api.*
 import java.time.{Clock, Instant, ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
+import java.util.concurrent.{CompletableFuture, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
+import java.util.concurrent.locks.LockSupport
 import ponygirls.mongodb.{MongoLimits, ReadUnit, ServerSuite, WriteUnit}
 import scala.concurrent.duration.*
 
@@ -154,43 +156,107 @@ final class MongoActivityTest extends munit.FunSuite {
     assertEquals(ContentLimits.production.admittedStatement, 5.seconds)
   }
 
+  private abstract class ObservedReads(storage: MongoStorage, private[mongodb] val limits: Limits) extends StorageUnits {
+    override protected def deployment: Config = config
+    override protected def executable: IndexProfileCatalog = IndexProfileCatalog.current(config)
+    export storage.{ownerIndexing, prepareAccounts, writing, unit, within, direct, refusing}
+  }
+
   test("a list, a collector summary and a hint exceeding a short read unit all fail whole as DeadlineExceeded") { MongoFixture { fixture =>
     val storage = started(fixture)
     val planted = ActivityPlanting.plant(storage, "a", config.profile, 110, 10, 20, at.minusSeconds(60))
-    val full = activity(storage)
     val hint = ExpressionHintQuery(ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), "collector:", "collector:".length, 20)
     val view = ActivityClaimOrderView.of(config)
     val clock = Clock.fixed(at, ZoneOffset.UTC)
-    assertEquals(full.jobs("a", jobs(50, None)).total, planted.size.toLong)
-    assertEquals(full.summary(user, collectors).archiveHeads, 110L)
-    assertEquals(storage.hints(view, clock).hints("a", hint).hints.size, 7)
-
-    val unitLimit = 5.millis
-    val short = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = unitLimit)), config, Limits.production, UnitSeam.none)
     val catalog = IndexProfileCatalog.current(config)
-    val gated = new StorageUnits {
-      override protected def deployment: Config = config
-      override protected def executable: IndexProfileCatalog = catalog
-      export short.{limits, ownerIndexing, prepareAccounts, writing, unit, within, direct, refusing}
-      private[mongodb] def reading[A](work: ReadUnit => A): A = short.reading { admitted =>
-        // The runtime has opened its unit. Hold it here until the unit's limit has passed, rather than
-        // assuming one of its server statements always uses the entire remaining time.
-        val until = unitLimit.fromNow
-        while (until.hasTimeLeft()) java.util.concurrent.locks.LockSupport.parkNanos(until.timeLeft.toNanos)
-        work(admitted)
-      }
-    }
-    val bounded = new MongoActivity(gated, catalog, view, clock)
-    val boundedHints = new CorpusExpressionHintIndex(new MongoExpressionHints(gated, bounded, clock))
+    val unitLimit = 2.seconds
+    val short = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = unitLimit)), config, Limits.production, UnitSeam.none)
+    val barrierLimit = 10.seconds
+    def index(units: StorageUnits): MongoActivity = new MongoActivity(units, catalog, view, clock)
     val log = new StatementLog(fixture)
     try {
-      val reads = List[(String, () => Any)]("list" -> (() => bounded.jobs("a", jobs(50, None))),
-        "summary" -> (() => bounded.summary(user, collectors)), "hint" -> (() => boundedHints.hints("a", hint)))
-      for ((name, read) <- reads) {
-        val statements = log.during {
-          assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.DeadlineExceeded, name)
+      def acrossExpiry[A](name: String)(read: StorageUnits => A)(verify: A => Unit): Unit = {
+        verify(read(short))
+        val materialized = new CompletableFuture[Deadline]()
+        val release = new CountDownLatch(1)
+        val held = new ObservedReads(short, short.limits) {
+          private[mongodb] def reading[B](work: ReadUnit => B): B = short.reading { admitted =>
+            // This clock starts inside the admitted unit, so its deadline cannot precede the runtime's.
+            val until = unitLimit.fromNow
+            val answer = work(admitted)
+            if (materialized.complete(until)) assert(release.await(barrierLimit.toNanos, TimeUnit.NANOSECONDS), name)
+            answer
+          }
         }
-        assertEquals(statements, Vector.empty[Statement], s"$name must send nothing after its unit has expired")
+        var commandsAtBarrier = 0
+        val statements = log.during {
+          val result = new FutureTask[A](() => read(held))
+          val worker = new Thread(result, "mongo-activity-expiry")
+          worker.setDaemon(true)
+          worker.start()
+          try {
+            val until = materialized.get(barrierLimit.toNanos, TimeUnit.NANOSECONDS)
+            val commands = fixture.db.rows("system.profile").filter { row =>
+              StatementLog.archiveCollection(row.getString("ns").getValue.stripPrefix(fixture.db.name + "."))
+            }
+            commandsAtBarrier = commands.size
+            def returned(collection: String): Long = commands.iterator.filter(_.getString("ns").getValue == s"${fixture.db.name}.$collection")
+              .flatMap(row => Option(row.get("nreturned"))).map(_.asNumber.longValue).sum
+            assertEquals(returned("ch_sources"), 110L, name)
+            assertEquals(returned("ch_jobs"), planted.size.toLong, name)
+            assertEquals(returned("ch_revisions"), planted.size.toLong, name)
+            assert(!result.isDone, s"$name must not return the materialized answer before the unit accepts it")
+            while (until.hasTimeLeft()) LockSupport.parkNanos(until.timeLeft.toNanos)
+            release.countDown()
+            val failure = intercept[ExecutionException](result.get(barrierLimit.toNanos, TimeUnit.NANOSECONDS)).getCause
+            assertEquals(StorageFailure.classOf(failure), Some(StorageFailureClass.DeadlineExceeded), name)
+          } finally {
+            release.countDown()
+            worker.join(barrierLimit.toMillis)
+          }
+        }
+        assertEquals(statements.size, commandsAtBarrier, s"$name must send nothing after the expired unit is released")
+      }
+      acrossExpiry("list")(units => index(units).jobs("a", jobs(50, None))) { page =>
+        assertEquals((page.jobs.size, page.total), (50, planted.size.toLong))
+      }
+      acrossExpiry("summary")(units => index(units).summary(user, collectors)) { summary =>
+        assertEquals((summary.archiveHeads, summary.current.total, summary.historical.total), (110L, 110L, 990L))
+      }
+      acrossExpiry("hint")(units => new CorpusExpressionHintIndex(new MongoExpressionHints(units, index(units), clock)).hints("a", hint)) { answer =>
+        assertEquals(answer.hints.map(_.label), (0 until 7).map(n => s"collector-$n/host").toList)
+      }
+    } finally log.close()
+  }}
+
+  test("an Activity hint expires during local evaluation after the corpus has been read") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    ActivityPlanting.plant(storage, "a", config.profile, 2, 1, 2, at.minusSeconds(60))
+    val clock = Clock.fixed(at, ZoneOffset.UTC)
+    val budget = storage.limits.content.admittedStatement.toNanos
+    val log = new StatementLog(fixture)
+    try {
+      for (expire <- List(false, true)) {
+        var corpusRead = false
+        val observed = new ObservedReads(storage, storage.limits) {
+          private[mongodb] def reading[A](work: ReadUnit => A): A = {
+            val result = storage.reading(work)
+            corpusRead = true
+            result
+          }
+        }
+        // Leave time for the return from the snapshot and the first job's evaluation. The next job sees expiry.
+        val localTimes = Iterator(budget - 1L, budget - 1L) ++ Iterator.continually(budget)
+        val nanos = () => if (!corpusRead) 0L else if (expire) localTimes.next() else budget - 1L
+        val hints = new MongoExpressionHints(observed, new MongoActivity(observed, IndexProfileCatalog.current(config), ActivityClaimOrderView.of(config), clock), clock, nanos)
+        val target = ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None)
+        def read(): HintValues = hints.read("a", target, Some(HintField.Collector), "collector-", 20)
+        val statements = log.during {
+          if (expire) assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.DeadlineExceeded)
+          else assertEquals(read().values, List("collector-0/host", "collector-1/host"))
+        }
+        assertEquals(statements.last.collection, "ch_revisions")
+        assertEquals(statements.last.answered, 2L)
       }
     } finally log.close()
   }}
@@ -212,12 +278,8 @@ final class MongoActivityTest extends munit.FunSuite {
       // Advance the hint's monotonic clock at the second snapshot boundary; MongoDB still executes the real reads.
       def atFence(elapsed: Long, before: Boolean, expectExpiry: Boolean): Vector[Statement] = {
         var ticks = 0L
-        val timed = new StorageUnits {
+        val timed = new ObservedReads(storage, short) {
           private var reads = 0
-          override protected def deployment: Config = config
-          override protected def executable: IndexProfileCatalog = IndexProfileCatalog.current(config)
-          private[mongodb] def limits: Limits = short
-          export storage.{ownerIndexing, prepareAccounts, writing, unit, within, direct, refusing}
           private[mongodb] def reading[A](work: ReadUnit => A): A = {
             reads += 1
             storage.reading { unit =>
