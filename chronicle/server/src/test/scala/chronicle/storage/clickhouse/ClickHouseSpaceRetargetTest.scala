@@ -177,5 +177,37 @@ final class ClickHouseSpaceRetargetTest extends munit.FunSuite with ClickHouseCo
     assertEquals(List(made, published).map(now.queueRow(_).bulk), List(Some(false), Some(true)))
   }}
 
+  test("queue fill and reseed distinguish compatible earlier-space publications from same-space and foreign publications") { ClickHouseFixture { fixture =>
+    import ArchiveStateFixtures.claim
+    val base = started(fixture)
+    val initial = store(base)
+    def publish(of: ClickHouseStore, owner: String): Claim = {
+      of.archive.ingest(owner, Fixtures.snapshot())
+      val taken = claim(of, owner)
+      of.storePublication(taken, Nil)
+      taken
+    }
+    publish(initial, "a")
+    val moved = started(fixture, fixture.engine(), preferred)
+    val deployed = new ClickHouseStore(preferred, moved, () => moved)
+    val same = publish(deployed, "b")
+    val other = EmbeddingSpaceCases.annotated(preferred, "unrelated annotator")
+    val different = started(fixture, fixture.engine(), other)
+    val foreign = new ClickHouseStore(other, different, () => different)
+    foreign.retarget("c", other.profile)
+    val unrelated = publish(foreign, "c")
+    deployed.retarget("c", preferred.profile)
+
+    def append(before: Claim) = moved.ingest(before.owner, Fixtures.snapshot().copy(source = before.snapshot.source, expectedRevision = before.revision)).jobId
+    val earlier = claim(deployed, "a")
+    val jobs = List(earlier.jobId, append(same), append(unrelated))
+    jobs.foreach(job => deployed.plant(job)(_.copy(bulk = None)))
+    def classes = jobs.map(deployed.queueRow(_).bulk)
+    moved.start(declared(preferred), _ => ())
+    assertEquals(classes, List(Some(true), Some(false), Some(false)))
+    assertEquals(moved.reseedClaimOrder(), ClaimOrderReseed(jobs.size, 1))
+    assertEquals(classes, List(Some(true), Some(false), Some(false)))
+  }}
+
   private def failureClass(work: => Unit): Option[StorageFailureClass] = StorageFailure.classOf(raised(work))
 }
