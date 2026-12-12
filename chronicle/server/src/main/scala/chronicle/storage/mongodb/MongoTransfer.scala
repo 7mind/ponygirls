@@ -28,6 +28,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private val authority = new MongoTransferAuthority(config.users.map(u => u.id -> u).toMap, config.accountKeyId)
   private val families = (authority +: extra).sortBy(_.family.ordinal)
   private val byKind = families.flatMap(f => f.kinds.map(_ -> f)).toMap
+  private val firstCopy = families.flatMap(_.firstCopy)
   require(families.map(_.family).distinct == families.map(_.family))
   require(byKind.size == families.map(_.kinds.size).sum && families.forall(f => f.kinds.forall(k => ImportClosure.family(k).contains(f.family))))
   private def supported(k: Kind) = (byKind.contains(k) && k != Kind.FileExtent) || k == Kind.ValueBlock
@@ -147,7 +148,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       visible.requireEmpty()
       Admission(r, visible)
     }
-    walk = new MongoTransferPreflight(r, source, owner, store.limits, runBounds)
+    walk = new MongoTransferPreflight(r, source, owner, store.limits, runBounds, firstCopy)
     observed <- ExportView.scan(walk.view, runBounds)
     _ <- IO {
       manifest.requireSame(observed)
@@ -297,6 +298,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       check(old.digest == copy.digest && old.next == copy.next, Refusal.JournalDivergence)
     } { (unit, held) =>
       val staging = new MongoTransferStage(held.reservation.binding, owner)
+      if (copy.expected == Progress.Initial) firstCopy.foreach(_.initialize(unit))
       copy.page.records.foreach { row =>
         val staged = staging.document(row)
         row match {

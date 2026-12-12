@@ -9,7 +9,7 @@ import ponygirls.mongodb.{MongoLimits, MongoStore}
 
 /** A bounded parent walk plus the actual block walk. Pack for a later source page with DIFFERENT cuts:
   * ordered rows use a sliding wire window; unordered account streams conservatively keep the top costs. */
-private[mongodb] final class MongoTransferPreflight(r: Reservation, input: ExportView, family: Kind => MongoTransferKindSeam, limits: MongoLimits, bounds: Bounds) {
+private[mongodb] final class MongoTransferPreflight(r: Reservation, input: ExportView, family: Kind => MongoTransferKindSeam, limits: MongoLimits, bounds: Bounds, first: Vector[MongoTransferKindSeam.FirstCopy] = Vector.empty) {
   import MongoTransferStage.*
   import MongoTransferJournal.*
   private val binding = r.binding
@@ -45,6 +45,8 @@ private[mongodb] final class MongoTransferPreflight(r: Reservation, input: Expor
     // BSON null and an empty string have different sizes (length + terminator). Charge each occurrence.
     val copying = Progress(Sequence(0), Phase.Copy(Kind.User,None))
     val copyOverhead = size(document(state.copy(progress = copying))) + size(marker(r,copying,copying,binding,nativeHead)) + 1024L + 3 * (copyCursorBytes + 5)
+    if (first.nonEmpty && !certificates.contains(Kind.User)) limited(copyOverhead + first.iterator.map(_.bsonBytes).sum <= bounds.bytes &&
+      3 + first.iterator.map(_.documents).sum <= limits.unitDocuments && 3 + first.iterator.map(_.indexEntries).sum <= limits.unitIndexEntries,Key(Kind.User, Vector.empty))
     copyPeak.foreach((n,k) => limited(n + copyOverhead <= bounds.bytes,k))
     if (announced.nonEmpty) throw TransferFailure(Refusal.InvalidBytes,Some(Kind.ValueBlock))
     (certificates.toMap, maxDocs, maxKeys)
@@ -94,7 +96,9 @@ private[mongodb] final class MongoTransferPreflight(r: Reservation, input: Expor
           MongoTransferBlocks.advancedBytes(ob,end)
         case _ => obs.map(MongoTransferBlocks.progressBytes).sum
       }
-      val copy = Charge(encode(row).size.toLong, 1 + extra, stageKeys + extra, stageBytes + progressBytes)
+      val initial = if (Progress.Initial.phase == Phase.Copy(kind,None) && !certificates.contains(kind)) first else Vector.empty
+      val copy = Charge(encode(row).size.toLong, 1 + extra + initial.iterator.map(_.documents).sum,
+        stageKeys + extra + initial.iterator.map(_.indexEntries).sum, stageBytes + progressBytes + initial.iterator.map(_.bsonBytes).sum)
       if (kind.accountKind.isEmpty) observeCursor(Cursor(kind,input.witness.snapshot,CursorPosition.Keyset(k)))
       val cleanup = obs.map { o =>
         val n = if (cost.streamed(o.field)) 1L else (o.ref.length - 1) / BlockBytes + 1

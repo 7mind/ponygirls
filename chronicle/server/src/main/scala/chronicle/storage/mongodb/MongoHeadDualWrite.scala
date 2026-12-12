@@ -36,7 +36,7 @@ private[mongodb] object MongoHeadDualWrite {
 
     }
 
-  private def install(heads: RetrievalUnit, head: SourceProjection, request: String): Unit = {
+  private[mongodb] def install(heads: RetrievalUnit, head: SourceProjection, request: String): Unit = {
     val held = heads.incarnation(head.id)
     val life = if (held.live) held else heads.createIncarnation(head.id, held)(true)
     val expected = heads.manifestHead(head.id)

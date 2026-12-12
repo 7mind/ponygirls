@@ -182,10 +182,10 @@ final class MongoTransferProtocolTest extends ServerSuite {
             assertEquals(replay, old)
             assertEquals(db.store().read(_.head), old.evidence match { case CommitEvidence.Mongo(head, _) => head.generation; case _ => fail("not Mongo") })
             val rows = db.rows(MongoTransferAuthority.stage.name) ++ db.rows(MongoTransferJournal.control.name) ++
-              db.rows(MongoTransferJournal.journal.name) ++ db.rows("ponygirls_store")
+              db.rows(MongoTransferJournal.journal.name) ++ db.rows("ponygirls_store") ++ db.rows(ponygirls.retrieval.mongodb.MongoRetrieval.Layouts)
             val bytes = rows.map(MongoTransferAuthority.size).sum
             old.evidence match {
-              case CommitEvidence.Mongo(_, cost) => assertEquals(cost, NativeCost.Mongo(4, 6, bytes))
+              case CommitEvidence.Mongo(_, cost) => assertEquals(cost, NativeCost.Mongo(5, 7, bytes))
               case _ => fail("not Mongo")
             }
           }
@@ -207,10 +207,10 @@ final class MongoTransferProtocolTest extends ServerSuite {
       for {
         _ <- target.reserve(admission)
         first <- nextCopy(source, r, Progress.Initial)
-        _ <- open(db, limits = ServerSuite.Limits.copy(unitDocuments = 3, unitIndexEntries = 6)).use { tight =>
+        _ <- open(db, limits = ServerSuite.Limits.copy(unitDocuments = 4, unitIndexEntries = 7)).use { tight =>
           expect(tight.commit(first), Refusal.Limit).flatMap(error => IO(assertEquals(error.kind, Some(Kind.User))))
         }
-        _ <- open(db, limits = ServerSuite.Limits.copy(unitDocuments = 4, unitIndexEntries = 5)).use { tight =>
+        _ <- open(db, limits = ServerSuite.Limits.copy(unitDocuments = 5, unitIndexEntries = 6)).use { tight =>
           expect(tight.commit(first), Refusal.Limit).flatMap(error => IO(assertEquals(error.kind, Some(Kind.User))))
         }
         held <- target.journal(r)
@@ -219,7 +219,7 @@ final class MongoTransferProtocolTest extends ServerSuite {
           assertEquals(db.rows(MongoTransferAuthority.stage.name), Vector.empty)
           assertEquals(db.rows(MongoTransferJournal.journal.name), Vector.empty)
         }
-        fits <- open(db, limits = ServerSuite.Limits.copy(unitDocuments = 4, unitIndexEntries = 6)).use(_.commit(first))
+        fits <- open(db, limits = ServerSuite.Limits.copy(unitDocuments = 5, unitIndexEntries = 7)).use(_.commit(first))
         _ <- IO(assertEquals(fits.next, first.next))
       } yield ()
     }.unsafeRunSync()
