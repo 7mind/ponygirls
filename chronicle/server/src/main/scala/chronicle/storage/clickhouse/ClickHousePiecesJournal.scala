@@ -103,7 +103,10 @@ private[clickhouse] object ClickHousePiecesJournal {
     def switched(a: Attempt, receipt: Receipt): Unit = view.required {
       val matches = receipt match {
         case Receipt.Installed(pin) => a.state == State.Sealed && a.stage.exists(t => pin == ManifestPin(t.version, t.id))
-        case Receipt.NotIndexed(_, _) => a.state == State.NotIndexable
+        case Receipt.NotIndexed(detached, remaining) =>
+          a.state == State.NotIndexable && remaining.epoch >= 0L && detached.forall { old =>
+            old.incarnation.live && old.incarnation.epoch >= 0L && !remaining.live && old.incarnation.epoch == remaining.epoch - 1L
+          }
       }
       Check(matches && a.open && latest(a.key).contains(a), "internal", "pieces switch receipt does not match the current checkpoint")
       update(a.copy(receipt = Some(receipt)), Some(a), Vector.empty)

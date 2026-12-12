@@ -147,6 +147,16 @@ final class ClickHousePiecesJournalTest extends munit.FunSuite {
     val unchanged = Receipt.NotIndexed(None, life)
     val omitted = successor.notIndexable(Reason.Piece)
     val fill = pending(key, 4, b.copy(origin = Origin.PublishedFill, indexed = None)).notIndexable(Reason.Count)
+    val source = key.session.toString
+    internal(write(units) { (_, journal, index) =>
+      index.createIncarnation(source, index.incarnation(source))(true)
+      journal.record(omitted, Some(anchor))
+      internal(journal.switched(omitted, Receipt.NotIndexed(Some(Detached(life, None)), life)))
+    })
+    read(other) { (journal, index) =>
+      assertEquals(journal.history(key), Vector(marker))
+      assertEquals(index.incarnation(source), Incarnation.Initial)
+    }
     val firstOpen = fill.number + 1
     val lastOpen = firstOpen + AttemptsPerCandidate - 1
     write(units) { (_, journal, _) =>

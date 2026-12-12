@@ -135,6 +135,25 @@ final class ClickHouseHeadDualWriteTest extends HeadDualWriteContract {
     }
   }
 
+  test("escaped metadata fields fit together without truncating the revision or its index head") { fixture { (f, _) =>
+    import UploadFixtures.*
+    val initial = request(source(), 0, header(3) ++ pi("u1", "s", "user", "base", 1))
+    val quotes = "\"" * 8192
+    val metadata = initial.metadata.copy(producer = quotes, project = Some(quotes), gitBranch = Some(quotes), model = Some(quotes))
+    val receipt = f.archive.ingest(owner, initial.copy(metadata = metadata))
+    assertEquals(f.archive.session(owner, receipt.sessionId).metadata, metadata)
+    f.read { (revision, _, heads) =>
+      val source = receipt.sessionId.toString
+      val held = heads.manifestRecords(None, 1).head
+      assertEquals((held.source, revision(receipt.sessionId), held.head.pin.version), (source, receipt.revision, receipt.revision.toString))
+      assertEquals(heads.manifestHead(source), Some(held.head))
+      val fields = List(SessionProjection.Keys.producer, SessionProjection.Keys.project, SessionProjection.Keys.branch, SessionProjection.Keys.model)
+      val expected = fields.map(_.pair(quotes)).toSet
+      val keys = fields.map(_.key).toSet
+      assertEquals(held.description.attributes.filter(p => keys(p.key)).toSet, expected)
+    }
+  }}
+
   private def oneMinuteLoad: String = Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.takeWhile(_ != ' '))
   private def timed[A](work: => A): (A, Long) = { val start = System.nanoTime(); val result = work; (result, (System.nanoTime() - start) / 1000000L) }
 
