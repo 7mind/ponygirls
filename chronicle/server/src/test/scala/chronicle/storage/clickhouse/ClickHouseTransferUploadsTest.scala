@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.unsafe.implicits.global
-import chronicle.{EpochWriter, MessageChain, PostgresTransferFence, ResumableSha256, UploadFixtures, UploadPolicy, Uploads, Wire}
+import chronicle.{EpochWriter, MessageChain, PostgresLifecycle, ResumableSha256, UploadFixtures, UploadPolicy, Uploads, Wire}
 import chronicle.api.{IngestReceipt, Message, UploadOpen, UploadPhase, UploadState}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as Logical, Part as Component, Prefix as LogicalPrefix, *}
@@ -29,7 +29,7 @@ final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouse
     val target = TargetId(inventory.identity(), fixture.db.name, Backend.ClickHouse)
     val freeze = FreezeId(UUID.randomUUID())
     val request = FreezeRequest(freeze, target, Placement.Store)
-    val frozen = Frozen(request, Header(PostgresTransferFence.Marker, UUID.randomUUID(), freeze.value, time, Placement.Store,
+    val frozen = Frozen(request, Header(PostgresLifecycle.searchFillSchema._2, UUID.randomUUID(), freeze.value, time, Placement.Store,
       certificate, certificate, certificate, certificate))
     val commit = inventory.current().get
     assertEquals(storage.reading(_.head), commit.sequence)
