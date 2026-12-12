@@ -139,7 +139,8 @@ final class ClickHouseMassRetryTest extends munit.FunSuite {
       val accepted = applyDirect(store, mass, alice, id, preview)
       assertEquals(accepted.counts, preview.counts)
       val after = jobs(store, ids)
-      assertEquals(after.flatMap(_.waitingSince).distinct.size, 1)
+      val stamps = after.map(_.waitingSince).distinct
+      assert(stamps.size == 1 && stamps.head.nonEmpty, s"every retried job gets the one waiting stamp of the apply: $stamps")
       before.zip(after).zipWithIndex.foreach { case ((was, now), i) =>
         val run = if (i == 0) was.run else { assertNotEquals(now.run, was.run); now.run }
         assertEquals(now, was.copy(state = JobState.Queued, attempts = 0, until = None, consecutive = 0, completed = 0, total = None,
@@ -335,7 +336,8 @@ final class ClickHouseMassRetryTest extends munit.FunSuite {
           view.getAll(batch.map(id => Job.name -> Job.key(id)), Nil).rows.map(row => JobRows.value(Job, row.get.body))
         }.toVector }
         assert(after.forall(j => j.state == JobState.Queued && j.bulk.contains(true)))
-        assertEquals(after.flatMap(_.waitingSince).distinct.size, 1)
+        val stamps = after.map(_.waitingSince).distinct
+        assert(stamps.size == 1 && stamps.head.nonEmpty, s"every retried job gets the one waiting stamp of the apply: $stamps")
         assertEquals(store.reading(CohortRows.request(_, alice, e.requestId)).map(_.acceptedTotal), Option.when(renewed != 0)(renewed.toLong))
       }
     }
