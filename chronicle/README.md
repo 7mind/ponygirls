@@ -784,6 +784,17 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     unit, outside the writers' queue: it never changes. A job whose lease ends between a claim's units is found by
     the claim's last unit only, which ends it superseded in its own block, with the take, as the port allows; a
     claim that then fails has ended nothing of it, and a later claim does.
+    **Current ClickHouse selection (supersedes the candidate counts above):** At each snapshot, the server
+    joins unfinished jobs to the asked owner/profile pairs and live head revisions. After excluding held jobs,
+    spent attempts and heads with a remaining Running predecessor, it returns at most one ordered minimum per
+    group plus repair presence. This includes reclaimable Running heads; there is no 4,096-Running answer limit.
+    `ClaimRule` merges the minima and computes the charge and the pre-take facts from the canonical job. A
+    writer reads only actual repair keys in bounded key-order pages at its own head and stamp, and validates
+    the job and source before applying them. Supersession found initially has its own block; exhaustion and
+    the take share a block. In today's order exhaustion stops at the winning owner, whereas the waiting order
+    exhausts all asked owners. An oversized block is refused whole, not partially applied as pages.
+    This bounds the returned rows, **not** the rows the server examines: job queue keys are by job UUID,
+    not by owner or claim order, and the general live-source guard still reads the global live-head relation.
   - **The claim's authority** (`Authority`, `Standing`): every operation of a claim reads, in one statement with
     whatever else it compares, the four rows the claim's standing is judged by, the job, its source, the owner's user
     row and the owner's target, and judges them by the unit's stamp: the claim is *current* while the owner is
@@ -1075,6 +1086,41 @@ this one, with the rows the server read for them at two sizes of an owner.
 | `pageChunks`, a page of the published generation; admitted | 2, reading | 8: the opening read, the source, the generation's key, then the extent of the view's revision and the chunks, each followed by `floor`, and the last step; 10 (the costs first, and `floor` after them) | 148 ms; 192 ms (load 27) |
 | `passages`; `passageSpans` | 2, reading | 8 (the passages in the chunks' place); 10 (the passage by its id, then its spans, `floor` after each) | 165 ms; 164 ms (load 27) |
 | `readSession` of the default view, a generation published | 2, reading | 7: the opening read, the source, the generation's key, the revision's key, the chunks and `floor` after them, the last step | 116 ms (load 27) |
+
+**Current ClickHouse claim costs.** A simple idle poll is still four statements with no block; a simple take is
+13 with one four-version block, fetching just the winner and its source in each of the read and writer. The
+21-statement supersession example above now splits 6 + 8 + 7: the preliminary read can prefetch the winner's
+revision, the supersession unit pages repairs (and reads the older job's kept windows), and the take reuses the
+revision if it still matches. Exhaustion of one head with no take costs 13 statements and one four-version block.
+An idle poll that repairs nothing is different from a call that returns no claim but commits repairs.
+
+`ClickHouseJobCostsTest` measures a one-owner claim at 892 and 8,920 queued heads, all held for idle and exactly
+one due for take. Heads were split equally between asked and unasked owners, then concentrated all but one in
+the asked owner; planting and the oracle are not timed. Entries are base `2c6d0f628` → ordered selection, with
+split / concentrated where values differ. Candidate rows sum server `read_rows` for candidate selection only
+(one statement on idle, two on take); total rows include the other statements. Bytes are HTTP answer bodies.
+Wall times are single observations (split / concentrated) at one-minute load 61.49–64.74 before and 88.71–90.59
+after, not throughput estimates.
+
+| Heads | Order, result | Statements | Candidate rows | Total rows | Answer bytes | Wall ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 892 | today, idle | 4 | 64,393 → 24,149 | 83,915 → 43,671 | 537 → 538 | 194 / 133 → 229 / 139 |
+| 892 | today, take | 13 | 128,694 → 48,285 | 186,294 → 105,885 | 4,509 → 4,619 | 455 / 327 → 528 / 398 |
+| 892 | waiting, idle | 4 | 96,769 → 24,194 | 112,905 → 48,389 / 40,330 | 537 → 538 | 152 / 131 → 232 / 177 |
+| 892 | waiting, take | 13 | 193,628 → 48,413 | 266,273 → 121,058 | 4,509 → 4,619 | 449 / 425 → 474 / 514 |
+| 8,920 | today, idle | 4 | 150,877 → 52,502 | 166,003 → 67,628 | 538 → 539 | 193 / 271 → 193 / 191 |
+| 8,920 | today, take | 13 | 301,814 → 105,029 | 415,145 → 218,360 | 4,511 → 4,621 | 452 / 542 → 533 / 533 |
+| 8,920 | waiting, idle | 4 | 226,495 → 52,547 | 239,711 → 65,763 | 538 → 539 | 206 / 240 → 162 / 171 |
+| 8,920 | waiting, take | 13 | 453,110 → 105,124 | 586,238 → 238,252 | 4,511 → 4,621 | 539 / 520 → 481 / 537 |
+
+At these sizes the selection examines roughly 2.2 times as many rows at 10 times the queue size, despite its
+bounded answer. Prefixing the explicit `SrcBy` join to the asked owner saved **zero** candidate `read_rows`
+relative to that same query with all `SrcBy` keys, in either population at either size. The measured key ranges
+can narrow the explicit head relation, but not the global live-head guard or the UUID-keyed unfinished-job scan.
+One scoped head join replacing the separate guard would require preserving live-source admission at every
+snapshot (including marks before physical purge), and would eliminate a live-head traversal, not the queue scan.
+A physical claim-order seek would require its own ordered entries and atomic maintenance by job writers, including
+eligibility changes, ordered owner/source and waiting-step keys, predecessor blockers and purge; none is built here.
 
 **The reads of the search index at two sizes of an owner** (`ClickHouseSearchCostsTest`, which pins the statements
 of each read in a case of its own and prints these: an owner of 100 published sessions of 20 pieces each, 2 000
