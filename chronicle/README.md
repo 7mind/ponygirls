@@ -760,6 +760,13 @@ profiles, including profiles of non-executable policies, and disabled users' tar
 bootstrap or a profile switch. Blocked descriptors are rebuilt from checked windows; readback derives those
 windows from the installed registrations, not from scratch. Registry installs no physical product stages.
 
+An import family may be built from independently registered parts. Each part declares disjoint logical
+kinds, the original staged tables and group limits, and bounded admission, validation and native-readback
+sweeps, including for empty streams. At most one part supplies file windows. The control sweeps parts in
+lowest-kind order and prices their tagged continuations. Splitting a single part changes the family's run
+identity: an import already in flight under the single part cannot reopen under the split configuration.
+Nothing becomes selectable; a hardening review is required before any production transfer.
+
 The frozen-pass census allows at most 512 rows each of Adoption, Space, Profile, OwnerTarget and User,
 8 MiB of charged native rows per kind and at most 1 MiB of native locator keys (less under the configured
 answer budget). It refuses the whole transfer before reserving at an excess or on a missing user, target,
