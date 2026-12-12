@@ -325,6 +325,11 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
 
   final class Prepared private[ClickHouseTransferSourcesRead] (native: RuntimeInventory, witness: ExportWitness.Target,
     directory: SortedMap[Key, Locator], limits: Limits, answerBytes: Long, val locatorBytes: Long) {
+    def addresses: Iterator[ClickHouseTransferArchiveOrder.SourceAddress] = directory.valuesIterator.map { locator =>
+      val a = locator.address
+      ClickHouseTransferArchiveOrder.SourceAddress(a.owner, a.digest, a.session)
+    }
+
     private def bind(view: ReadView, at: ExportWitness.Target): Unit = {
       check(family, at == witness, Refusal.TargetChanged)
       check(family, view.maxAnswerBytes == answerBytes, Refusal.Limit)
