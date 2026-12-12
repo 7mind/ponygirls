@@ -19,12 +19,13 @@ import scala.util.Using
 
 final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHouseContentFixtures {
   import ClickHouseFilesystemAdapter.*
-  import ClickHouseFileRows.{Entry, RootKey, Disposition, entry, get, keyId, observation, observed}
-  import ChronicleKinds.{FileObject, FileRoot, Part, Upload, UploadFileProof}
+  import ClickHouseFileRows.{Entry, RootKey, Disposition, entry, observation}
+  import ChronicleKinds.{FileObject, FileRoot, Upload, UploadFileProof}
   import UploadFixtures.{Content as Data, declaration, part, pi, request, send}
   import Disposition.*
 
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // First owned timings: SHA-tail append 12.546 s, large promotion 12.058 s, interrupted cleanup 9.842 s.
+  override val munitTimeout = 45.seconds
 
   test("a native attempt accepted before binding cannot promote an unborn source into a filesystem archive") { withDisk { (fixture, root) =>
     Using.resource(diskSelection(root)) { selection =>
@@ -80,8 +81,8 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
 
   test("empty and raw-only promotion, and the SHA tail crossing the old revision and several new objects") { withDisk { (fixture, root) =>
     val id = identity()
-    val base = lineOnly("0")
-    val delta = List(lineOnly("1"), lineOnly("2"), lineOnly("3"), empty)
+    val base = lineOnly("\"first\"")
+    val delta = List(lineOnly("\"second\""), lineOnly("\"third\""), lineOnly("\"fourth\""), empty)
     val whole = delta.foldLeft(base)(_ ++ _)
     val (first, upload, files) = Using.resource(diskSelection(root)) { selection =>
       val storage = setup(fixture, selection)
@@ -103,6 +104,11 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
       assertEquals(objects.count(_.disposition == UploadNamed), 3)
       assertEquals(objects.count(_.disposition == Named), 1)
       assertEquals(storage.rawStore(64).raw(owner, first.sessionId, None).files.head.content, base.raw)
+      val saved = storage.reading(view => ClickHouseUploadRows.required(view, opening).rawState)
+      // A native attempt can resume this short stream from its row alone; this row has no partial block.
+      assertEquals(code(ResumableSha256.resume(saved))._1, "internal")
+      val control = state(fixture)(Upload.name -> Upload.key(opening))._1
+      assert(!control.contains(Content.hex(whole.raw.getBytes(UTF_8))))
       val paths = objects.map(e => DiskByteFixture.finalPath(root.path, e.id))
       (first, opening, paths.map(path => path -> Files.getAttribute(path, "unix:ino")).toMap)
     }
@@ -468,17 +474,19 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
         val hashReads = observed.operations.drop(beforeHash).collect { case ObservedImmutableBytes.Operation.Read(_, _, bytes) => bytes }
         println(s"filesystem upload SHA resume: ${hashReads.sum} disk bytes for ${hashTail.length % 64} pending bytes")
 
-        val tiny = lineOnly("0")
-        val ended = accept(storage, identity(), tiny)
-        val tail = objectOf(storage, ended)
-        val path = DiskByteFixture.finalPath(root.path, tail.id)
-        val bytes = Files.size(path)
+        val ended = uploads.open(owner, changed.copy(source = identity(), requestId = UUID.randomUUID())).uploadId
+        sendRaw(uploads, ended, 0, raw)
+        sendRaw(uploads, ended, 1, raw)
+        val pending = entries(storage).filter(_.upload.exists(_.id == ended)).map(e => DiskByteFixture.finalPath(root.path, e.id))
+        val bytes = pending.map(Files.size).sum
+        assertEquals((pending.size, bytes), (2, total))
         uploads.abort(owner, ended)
         val beforeSweep = meter.calls.size
         val beforeSweepForces = steps.size
         val (_, sweepMs) = timed(storage.maintenance.sweepUploads.unsafeRunSync())
-        report(s"sweep ($bytes erased bytes, ${steps.drop(beforeSweepForces).count(s => forces(s._1))} forces)", sweepMs, meter.calls.drop(beforeSweep))
-        assert(!Files.exists(path))
+        report(s"sweep (${pending.size} objects, $bytes erased bytes, ${steps.drop(beforeSweepForces).count(s => forces(s._1))} forces)", sweepMs, meter.calls.drop(beforeSweep))
+        assert(pending.forall(p => !Files.exists(p)))
+        assertEquals(new String(port.window(owner, _ => (), pin, total - 63L, total), UTF_8), raw.takeRight(63))
       }
     }
   }}
