@@ -1290,6 +1290,76 @@ the read, the engine's and the storage's (`floor` apart, which reads the floor's
 being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
 read rows that an ingest writes already (`ch_messages` with its `fold`).
 
+**Measured Find (H10a.2).** This supersedes the older extrapolation below of a 2.5–10 GiB cutoff and an
+8 GiB scan time. There is no measured text-size cutoff. Find answers exactly from one admitted revision or
+refuses the whole read: `read-budget` for a caller's byte excess or the 64 KiB locator ceiling (lookahead
+included), and `deadline` when a statement expires. In the scale fixture a two-hit page with a lookahead and
+a published head needed 195 charged bytes; 194 returned `read-budget` without sending the ID statement. The extent,
+match and ID statements keep the existing 5 s bound. The engine's opening, key and floor reads and the
+indexed-view release check still use the engine's bounds; 5 s is not a whole-call deadline.
+
+The owned fixture reached **24,000 live heads** (23,699 under one owner), **2,778,304 messages** and
+**9,820,325,026 UTF-8 text bytes**, with the same three-segment, 54,416-message, 150,657,426-byte target at
+each checkpoint. It used the real content stager and grouped naming writes, a normal ingest cross-check and a
+real publication of the target without pieces. Other publications, pieces/vectors, raw payloads and provenance,
+and job history were not populated at archive scale. The serial loader reached 14,368 heads and 1,685,770
+messages/5,941,460,148 text bytes in about 40 minutes; four staging workers reached all 24,000 in 28 minutes
+13 seconds (21.9 GB on disk at that checkpoint). The largest session answered exactly on source and published
+pins: no hit, final hit, short/dense and sparse first and continuation pages. At 24,000 heads the calls took
+144–260 ms (host one-minute load 77–79); match statements took 42–153 ms, ID statements 21–33 ms.
+
+For the same four-hit published page spanning the target, cells are **reported `read_rows` / reported
+`read_bytes` in decimal MB / response bytes / transport ms**. The first two figures come from ClickHouse's
+HTTP summary. `read_bytes` is neither the volume of text searched nor the bytes read from disk. The two
+loaders used the same product read; part placement and merges differ. The first call after each planting
+step and its immediate repeat were observed without flushing caches.
+
+| Statement | 12,000 serial | 14,368 serial | 12,000 four workers | 24,000 four workers |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 15,375 / 0.94 / 35 / 11 | 5,296 / 0.25 / 35 / 7 | 15,375 / 0.84 / 35 / 10 | 13,895 / 0.71 / 35 / 8 |
+| Source / authority | 21,419 / 2.07 / 741 / 29 | 19,477 / 1.96 / 741 / 28 | 23,451 / 3.76 / 742 / 26 | 23,327 / 3.76 / 742 / 37 |
+| Generation key | 16,385 / 0.11 / 588 / 16 | 16,385 / 0.11 / 588 / 12 | 16,385 / 0.11 / 588 / 12 | 16,385 / 0.11 / 588 / 14 |
+| Extent | 8,193 / 2.41 / 81 / 16 | 8,193 / 3.98 / 81 / 16 | 8,193 / 3.37 / 81 / 13 | 8,193 / 3.39 / 81 / 15 |
+| Match | 71,244 / 6.44 / 108 / 68 | 71,244 / 2.28 / 108 / 61 | 70,705 / 3.54 / 108 / 64 | 70,708 / 3.47 / 108 / 77 |
+| IDs | 29,813 / 6.10 / 152 / 29 | 29,813 / 1.94 / 152 / 18 | 29,276 / 3.24 / 152 / 22 | 70,708 / 3.33 / 152 / 22 |
+| Floor, three checks | 3 / <0.001 / 33 / 44 | 3 / <0.001 / 33 / 21 | 3 / <0.001 / 33 / 30 | 3 / <0.001 / 33 / 27 |
+| Final epoch opening | 15,375 / 0.94 / 35 / 10 | 5,296 / 0.25 / 35 / 7 | 15,375 / 0.84 / 35 / 7 | 13,895 / 0.71 / 35 / 10 |
+| Whole call, ms (host load) | 232 (36.79) | 178 (34.37) | 194 (56.97) | 219 (76.98) |
+
+At full scale the source-pin no-hit search starts from the first ordinal and searches all 54,416 target folds:
+about 150.66 MB of message text in this fixture. On the repeat, the match statement reported `read_rows` of
+63,770 and `read_bytes` of 3.24 MB; no ID statement was sent. The first short/dense page reported 65,573
+`read_rows` and 25.08 MB of `read_bytes` for matching and returned 100 locators. The wide page's reported
+match `read_rows` barely changed when adding 1.36 million messages from 12,000 to 24,000 heads. The ID
+statement's `read_rows` grew by 41,432 but already counted 70,708 at the 14,368-head checkpoint of that
+same run. Part/granule effects are not a linear archive-size slope.
+
+The cost is not the size of the reply. A charged
+sparse page may read granules in the gap between its first and last hit. In a separate settled-parts native
+fixture, adding 96 heads (all of one other owner) and 49,152 matching messages changed neither a two-locator
+page nor its one-locator continuation. Per added head, opening gained 12.13 `read_rows` and 498 `read_bytes`;
+the other metadata statements gained 6.06 and 1,780–2,169, respectively. Match and IDs each gained 0.012
+`read_rows` and 4.24 `read_bytes` per added message, including the segment subquery. Advancing the cursor
+reduced `read_rows` by about one for matching and two-thirds for IDs per skipped position; the last segment's
+granule still cost work.
+
+A numeric `ordinal IN` did not reduce the ID statement's `read_rows` of 49,286/49,868 at the two archive
+sizes. A pinned `(namespace, source, stage, ordinal)` tuple set reduced those to 32,902/33,484 for the
+two-locator page, but raised `read_bytes` from 1.09/1.30 MB to 1.81/2.01 MB. Neither counter changed on the
+one-locator continuation (`read_rows` of 16,518/17,100). Replies were identical. Neither candidate was kept. There is no new Find index,
+layout, runtime protocol, or readable-owner ceiling.
+
+To reproduce, use a short temp parent for the owned ClickHouse runner's Unix socket and keep the fork's
+temp files inside the private directory the runner creates. Run `ClickHouseFindMeasurement` with the desired
+checkpoints (`--serial` uses one staging worker):
+
+```bash
+TMPDIR=/tmp nix develop .#chronicle --command python3 nix/tests/with-owned-clickhouse.py bash -c '
+  opt="-Djava.io.tmpdir=$PONYGIRLS_OWNED_CLICKHOUSE_ROOT"
+  exec bash scripts/backend-sbt.sh "set chronicleServer / Test / javaOptions += \"$opt\"" "$@"
+' -- 'chronicleServer/Test/runMain chronicle.storage.clickhouse.ClickHouseFindMeasurement 202 12000 14368 24000'
+```
+
 **Measured Activity and hint reads (H10a.1).** This section supersedes the descriptions of the A4a/A4b-1
 implementation and the older `ActivityMeasurement` timings below. No row writer, layout, literal Find or
 serving selector changed. Ordinary and claim-order pages do exact selection in one snapshot: count before

@@ -8,25 +8,32 @@ import ponygirls.clickhouse.{Wire, WireAnswer, WireRequest}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
-/** A wire that tells of every statement what the server answered and read for it, and that can answer one statement
+/** A wire that records each answer and its summary counters, and that can answer one statement
   * as the server answers a statement it ended at its time bound. */
 private[clickhouse] final class MeasuredWire(inner: Wire) extends Wire {
-  /** A statement: its name, the bytes of its answer, the bytes the server read for it (its summary), and the time
-    * bound it travelled with, in seconds. */
-  final case class Sent(name: String, answered: Long, read: Long, bound: BigDecimal)
+  /** Transport time includes the server's work. `readRows` and `readBytes` are the HTTP summary's `read_rows`
+    * and `read_bytes`, not a measure of how much text was searched. */
+  final case class Sent(name: String, answered: Long, readBytes: Long, readRows: Long, bound: BigDecimal, nanos: Long, status: Int, code: Option[String])
   private val record = new java.util.concurrent.CopyOnWriteArrayList[Sent]
+  @volatile var capturing = true
+  def clear(): Unit = record.clear()
   /** The name of the statement that the server is to have ended at its bound, once. */
   @volatile var ending: Option[String] = None
   def sent: List[Sent] = record.asScala.toList
   def send(request: WireRequest): WireAnswer = {
+    if (!capturing) return inner.send(request)
     val name = ClickHouseFixture.named(request)
-    if (ending.contains(name)) { ending = None; WireAnswer(500, Some("159"), None, request.query.toMap.get("query_id"), "Code: 159. DB::Exception: Timeout exceeded: elapsed 5.0 seconds, maximum: 5. (TIMEOUT_EXCEEDED)".getBytes(UTF_8)) }
-    else {
-      val answer = inner.send(request)
-      val read = answer.summary.flatMap(text => io.circe.parser.parse(text).toOption).flatMap(_.hcursor.get[String]("read_bytes").toOption).flatMap(_.toLongOption).getOrElse(0L)
-      record.add(Sent(name, answer.body.length.toLong, read, request.query.toMap.get("max_execution_time").fold(BigDecimal(0))(BigDecimal(_))))
-      answer
-    }
+    val at = System.nanoTime()
+    val answer = if (ending.contains(name)) {
+      ending = None
+      WireAnswer(500, Some("159"), None, request.query.toMap.get("query_id"), "Code: 159. DB::Exception: Timeout exceeded: elapsed 5.0 seconds, maximum: 5. (TIMEOUT_EXCEEDED)".getBytes(UTF_8))
+    } else inner.send(request)
+    val nanos = System.nanoTime() - at
+    val summary = answer.summary.flatMap(text => io.circe.parser.parse(text).toOption).map(_.hcursor)
+    def counter(key: String): Long = summary.flatMap(_.get[String](key).toOption).flatMap(_.toLongOption).getOrElse(0L)
+    record.add(Sent(name, answer.body.length.toLong, counter("read_bytes"), counter("read_rows"),
+      request.query.toMap.get("max_execution_time").fold(BigDecimal(0))(BigDecimal(_)), nanos, answer.status, answer.exceptionCode))
+    answer
   }
 }
 
@@ -34,8 +41,7 @@ private[clickhouse] final class MeasuredWire(inner: Wire) extends Wire {
   * what the contracts cannot arrange on this store. Find and the context across the segments of an epoch; a message
   * of megabytes and ids and roles of kilobytes, read in answers that do not grow with them; a read's unit that answers
   * of one state while a revision lands; what the reads cost, the time bound their statements travel with and what a
-  * statement that the server ended is answered as. A message is one stored value on this store, as on PostgreSQL: no
-  * match straddles two of them, so there is no such case. What every store has of the two reads is
+  * statement that the server ended is answered as. A Find hit cannot straddle two messages. What every store has of the two reads is
   * SessionMessageSearchContract's and MessageContextContract's, whose ClickHouse legs run the cases this storage has
   * the parts for. */
 final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures with ClickHouseContentFixtures {
@@ -128,8 +134,8 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals(found.statements, List(List("opening read", "several reads"), List("statement: extent of a revision", floor, "statement: find", floor), List("statement: ids of a page", floor)))
     val sent = wire.sent.takeRight(8)
     val scan = sent.find(_.name == "statement: find").get
-    assert(scan.read >= 2L * half && scan.answered < 1024, s"the statement of Find read ${scan.read} bytes and answered ${scan.answered}")
-    println(s"chronicle-clickhouse find: a message of ${bytes(giant)} bytes among four: the statement read ${scan.read} bytes and answered ${scan.answered}; the read's ${sent.size} statements answered ${sent.map(_.answered).sum} bytes")
+    assert(scan.readBytes >= 2L * half && scan.answered < 1024, s"the statement of Find reported read_bytes=${scan.readBytes} and answered ${scan.answered} bytes")
+    println(s"chronicle-clickhouse find: a message of ${bytes(giant)} bytes among four: the statement reported read_bytes=${scan.readBytes} and answered ${scan.answered} bytes; the read's ${sent.size} statements answered ${sent.map(_.answered).sum} bytes")
     // A page of one and its lookahead: both are charged, one id is fetched.
     val paged = new Marked(wire)
     val one = storage.searchSessionMessages("a", id, view(1), "needle", None, 1, paged.budget)
@@ -147,7 +153,7 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals((around.charges.head, around.charges.last, around.charges.size), (viewCharge(1, None), excerpts(excerpt), 3))
     val cut = wire.sent.takeRight(10)
     assert(cut.map(_.answered).sum < 2048, s"the context of a giant message was answered in ${cut.map(_.answered).sum} bytes")
-    println(s"chronicle-clickhouse context: 64 bytes a side in a message of ${bytes(giant)} bytes: ${cut.size} statements answered ${cut.map(_.answered).sum} bytes and read ${cut.map(_.read).sum}")
+    println(s"chronicle-clickhouse context: 64 bytes a side in a message of ${bytes(giant)} bytes: ${cut.size} statements answered ${cut.map(_.answered).sum} bytes and reported total read_bytes=${cut.map(_.readBytes).sum}")
     val refused = statements(wire)(assertEquals(intercept[DomainError](storage.readMessageContext("a", id, view(1), Span("big", start, start + 6), 64, 64, limited(around.charges.sum - 1))).code, "read-budget"))
     assertEquals(refused.map(_.name).takeRight(2), List("statement: costs of excerpts", floor))
     // An anchor at the giant message's end goes on in the next messages: an id and a text that the measure escapes.
@@ -215,8 +221,8 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
       val at = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
       val (of, ofLarge) = (statements(wire)(read(id)), statements(wire)(read(large)))
       val started = System.nanoTime(); read(id); val millis = (System.nanoTime() - started) / 1000000
-      def each(sent: List[MeasuredWire#Sent]): String = sent.map(statement => s"${statement.name} ${statement.answered}/${statement.read}").mkString(", ")
-      println(s"chronicle-clickhouse cost: $what: ${of.size} statements, bytes answered/read: ${each(of)}; with a title of $titleBytes bytes: ${each(ofLarge)}; $millis ms (one run; load $at)")
+      def each(sent: List[MeasuredWire#Sent]): String = sent.map(statement => s"${statement.name} ${statement.answered}/${statement.readBytes}").mkString(", ")
+      println(s"chronicle-clickhouse cost: $what: ${of.size} statements, response bytes/reported read_bytes: ${each(of)}; with a title of $titleBytes bytes: ${each(ofLarge)}; $millis ms (one run; load $at)")
       assertEquals(of.map(_.name), expected, what)
       assertEquals(of.map(_.bound), bounds, s"$what: the time bounds")
       assertEquals(ofLarge.map(_.name), expected, s"$what, under a larger legal envelope")
@@ -259,6 +265,206 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     refused("a", UUID.randomUUID())
     store(storage).disable("a")
     refused("a", id)
+  }}
+
+  test("unrelated owners' matching messages do not drive Find's message work, and a continuation skips earlier target segments") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture)
+    val template = Fixtures.snapshot()
+    val limits = fixture.limits
+    val target = new UUID(0L, 0L)
+    val count = 48 * 1024
+    val otherMessages = 512
+    val unit = 16
+    val (smallHeads, largeHeads) = (16, 112)
+    val literal = "É!?"
+    val locations = List(8, count - 2, count - 1)
+    val text = "a transcript with enough body to see the server's folded-byte work\n" * 4
+    val messages = List.tabulate(count)(i => FindPlanting.message(i, text + (if (locations.contains(i)) literal else "")))
+    wire.capturing = false
+    val planted = List(count / 3, 2 * count / 3, count).foldLeft(Option.empty[StoredRevision]) { (base, end) =>
+      val next = FindPlanting.request(template, target, messages.take(end), base, true)
+      Some(FindPlanting.install(storage, limits, Vector(FindPlanting.Input("a", target, next, base)), None).head)
+    }.get
+    val pin = view(planted.revision)
+    def plant(from: Int, to: Int): Unit = {
+      (from until to).grouped(unit).foreach { group =>
+        val inputs = group.toVector.map { i =>
+          val id = new UUID(0L, i.toLong + 1L)
+          val messages = List.tabulate(otherMessages)(p => FindPlanting.message(p, text + literal))
+          FindPlanting.Input("b", id, FindPlanting.request(template, id, messages, None, false), None)
+        }
+        FindPlanting.install(storage, limits, inputs, None)
+      }
+      // Compare two settled part layouts rather than race a background merge between the reads.
+      fixture.db.command(s"OPTIMIZE TABLE ${ChronicleTables.Messages.name} FINAL")
+      fixture.db.command("OPTIMIZE TABLE control FINAL")
+    }
+    def observed(archive: Int): (List[MeasuredWire#Sent], List[MeasuredWire#Sent]) = {
+      wire.capturing = true
+      val firstHits = locations.take(2).map(i => MessageSearchHit(messages(i).id, i))
+      var cursor = Option.empty[String]
+      val first = statements(wire) {
+        val page = storage.searchSessionMessages("a", target, pin, literal, None, 2)
+        assertEquals((page.view, page.hits), (pin, firstHits))
+        cursor = page.nextCursor
+        assert(cursor.nonEmpty)
+      }
+      val tail = statements(wire) {
+        val page = storage.searchSessionMessages("a", target, pin, literal, cursor, 2)
+        assertEquals((page.view, page.hits, page.nextCursor), (pin, List(MessageSearchHit(messages.last.id, count - 1)), None))
+      }
+      val denied = statements(wire) {
+        assertEquals(intercept[DomainError](storage.searchSessionMessages("b", target, pin, literal, cursor, 2)).code, "not-found")
+      }
+      assert(!denied.exists(s => s.name == "statement: find" || s.name == "statement: ids of a page"))
+      wire.capturing = false
+      for ((label, sample) <- List("page" -> first, "tail" -> tail))
+        println(s"chronicle-clickhouse find test: $archive other heads of $otherMessages messages, $label at load $load (read_rows/read_bytes/response bytes/time): " +
+          sample.map(s => s"${s.name} ${s.readRows}/${s.readBytes}/${s.answered}/${s.nanos.nanos.toMillis}ms").mkString(", "))
+      first -> tail
+    }
+    plant(0, smallHeads)
+    val (small, smallTail) = observed(smallHeads)
+    plant(smallHeads, largeHeads)
+    val (large, largeTail) = observed(largeHeads)
+    def locatorsOnly(sent: List[MeasuredWire#Sent]): List[Long] = sent.filter(s => s.name == "statement: find" || s.name == "statement: ids of a page").map(_.answered)
+    assertEquals(locatorsOnly(large), locatorsOnly(small))
+    assertEquals(locatorsOnly(largeTail), locatorsOnly(smallTail))
+
+    val addedHeads = largeHeads - smallHeads
+    val addedMessages = addedHeads * otherMessages
+    val skipped = locations(1) + 1
+    def work(sent: List[MeasuredWire#Sent], name: String): (Long, Long) = {
+      val statements = sent.filter(_.name == name)
+      assert(statements.nonEmpty, name)
+      (statements.map(_.readRows).sum, statements.map(_.readBytes).sum)
+    }
+    def delta(more: List[MeasuredWire#Sent], less: List[MeasuredWire#Sent], name: String, units: Int): (Double, Double) = {
+      val (moreRows, moreBytes) = work(more, name)
+      val (lessRows, lessBytes) = work(less, name)
+      ((moreRows - lessRows).toDouble / units, (moreBytes - lessBytes).toDouble / units)
+    }
+    val matchRows = "statement: find"
+    val pageIds = "statement: ids of a page"
+    // The settled native parts reported 12.13 read_rows / 498 read_bytes per head for opening and 6.06 / 1,780–2,169
+    // for the metadata reads. Match and IDs grew by 0.012 / 4.24 per added message, including their segment subquery.
+    // Allow room for granule boundaries, not a scan of the additions.
+    val growth = List(("opening read", addedHeads, 18.0, 1000.0), ("several reads", addedHeads, 10.0, 3500.0),
+      ("statement: extent of a revision", addedHeads, 10.0, 3000.0), (floor, addedHeads, 1.0, 10.0),
+      (matchRows, addedMessages, 0.04, 12.0), (pageIds, addedMessages, 0.04, 12.0))
+    for ((before, after) <- List(small -> large, smallTail -> largeTail); (name, units, rowLimit, byteLimit) <- growth) {
+      val (rows, readBytes) = delta(after, before, name, units)
+      assert(math.abs(rows) <= rowLimit && math.abs(readBytes) <= byteLimit, s"$name reported a delta of read_rows=$rows and read_bytes=$readBytes per addition")
+    }
+    // Contrast unrelated growth with the change in the summary counters after the cursor advances past the
+    // first page, including the granules at the last segment's boundary.
+    for ((first, tail) <- List(small -> smallTail, large -> largeTail)) {
+      val (rows, readBytes) = delta(first, tail, matchRows, skipped)
+      assert(rows >= 0.75 && rows <= 1.25 && readBytes >= 2.5 && readBytes <= 10.0, s"match read_rows dropped by $rows and read_bytes by $readBytes per skipped position")
+      val (idsRows, idsBytes) = delta(first, tail, pageIds, skipped)
+      assert(idsRows >= 0.45 && idsRows <= 0.85 && idsBytes >= 0.75 && idsBytes <= 4.0, s"ids read_rows dropped by $idsRows and read_bytes by $idsBytes per skipped position")
+    }
+  }}
+
+  test("native expiry before locator selection or during the charged ID fetch refuses the whole page") { ClickHouseFixture { fixture =>
+    val bound = 1.second
+    val fast = 50.millis
+    val slow = 1500.millis
+    val matching = "statement: find"
+    val ids = "statement: ids of a page"
+    var wire: MeasuredWire = null
+    @volatile var stall: Option[(String, FiniteDuration)] = None
+    val engine = fixture.over { inner =>
+      wire = new MeasuredWire(new Wire {
+        def send(request: WireRequest): WireAnswer = stall.filter(_._1 == ClickHouseFixture.named(request)) match {
+          case None => inner.send(request)
+          case Some((_, delay)) =>
+            // Hold a returned block on the owned server, not the caller's thread. The statement travels with
+            // Find's unchanged max_execution_time and the server actually decides whether to end it.
+            val sql = ClickHouseFixture.text(request)
+            val format = " FORMAT JSONEachRow"
+            require(sql.endsWith(format) && !request.query.exists(_._1 == "query"), "not a Find SELECT")
+            val seconds = BigDecimal(delay.toMillis, 3).bigDecimal.toPlainString
+            val held = s"SELECT *, sleep($seconds) AS fixture_pause FROM (${sql.stripSuffix(format)})$format"
+            inner.send(request.copy(body = held.getBytes(UTF_8), query = ("timeout_before_checking_execution_speed" -> "0") :: request.query))
+        }
+      })
+      wire
+    }
+    val storage = fixture.storage(engine, config, fixture.limits.copy(admittedStatement = bound))
+    storage.start(declared(), _ => ())
+    val id = storage.ingest("a", revision(identity(), 0, List("m0" -> "needle", "m1\"\\" -> "needle", "m2" -> "needle"))).sessionId
+    val pin = view(1)
+    val first = MessageSearchHit("m0", 0)
+    val extra = MessageSearchHit("m1\"\\", 1)
+    val meta = viewCharge(1, None)
+    val charge = locators(List(first, extra))
+    def page(budget: ReadBudget): SessionMessageSearchResult = storage.searchSessionMessages("a", id, pin, "needle", None, 1, budget)
+    val baseline = page(limited(meta + charge))
+    assertEquals(baseline.hits, List(first)); assert(baseline.nextCursor.nonEmpty)
+    val short = statements(wire)(assertEquals(intercept[DomainError](page(limited(meta + charge - 1))).code, "read-budget"))
+    assert(!short.exists(_.name == ids), "a budget that cannot include the escaped lookahead fetched ids")
+    for (statement <- List(matching, ids)) {
+      stall = Some(statement -> fast)
+      assertEquals(page(limited(meta + charge)), baseline)
+      stall = Some(statement -> slow)
+      val budget = new Marked(wire)
+      val sent = statements(wire)(assertEquals(intercept[DomainError](page(budget.budget)).code, "deadline"))
+      assertEquals(budget.charges, if (statement == matching) List(meta) else List(meta, charge))
+      val ended = sent.filter(_.name == statement)
+      assertEquals(ended.map(_.code), List(Some("159")), "one native timeout, no retry")
+      assert(ended.head.nanos >= bound.toNanos, s"server expired after ${ended.head.nanos.nanos}, below the fixture's $bound")
+      assertEquals(sent.lastOption.map(_.name), Some(statement), "no statement followed expiry, including a floor check or ID fetch")
+      println(s"chronicle-clickhouse find test: $statement expired in ${ended.head.nanos.nanos.toMillis} ms, load $load")
+    }
+    stall = Some(matching -> slow)
+    val held = Content.Held("a", revisionOf(storage, id, pin.revision))
+    assertEquals(failure(storage.reading(view => Find.matches(view, held, "needle", -1, 2, Some(bound))))._1, Some(StorageFailureClass.DeadlineExceeded))
+  }}
+
+  test("a folded punctuation hit at the end of a segmented revision survives a fresh reader, but a cross-message literal and a cursor from its previous reader do not") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val of = identity()
+    val messages = List("m0" -> "É!? before", "m1" -> "ends with left", "m2" -> "right starts the message", "m3" -> "another message", "m4\"\\" -> "ends with É!?")
+    val id = storage.ingest("a", revision(of, 0, messages.take(2))).sessionId
+    storage.ingest("a", revision(of, 1, messages.take(4)))
+    val last = storage.ingest("a", revision(of, 2, messages))
+    val pin = view(last.revision)
+    val first = storage.searchSessionMessages("a", id, pin, "é!?", None, 1)
+    assertEquals(first.hits, List(MessageSearchHit("m0", 0)))
+    assert(first.nextCursor.nonEmpty)
+    val finalHit = storage.searchSessionMessages("a", id, pin, "é!?", first.nextCursor, 1)
+    assertEquals((finalHit.hits, finalHit.nextCursor), (List(MessageSearchHit(messages.last._1, messages.size - 1)), None))
+    assertEquals(storage.searchSessionMessages("a", id, pin, "leftright", None, 100).hits, Nil)
+    val restarted = started(fixture)
+    assertEquals(intercept[DomainError](restarted.searchSessionMessages("a", id, pin, "é!?", first.nextCursor, 1)).code, "invalid")
+    val fresh = restarted.searchSessionMessages("a", id, pin, "é!?", None, 1)
+    assertEquals(fresh.hits, first.hits)
+    assertEquals(restarted.searchSessionMessages("a", id, pin, "é!?", fresh.nextCursor, 1), finalHit)
+  }}
+
+  test("a generation pin does not release a page when its indexing authority changes after locator selection") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture)
+    val ports = new ClickHouseStore(config, storage, () => started(fixture))
+    val id = storage.ingest("a", revision(identity(), 0, List("m0" -> "needle", "m1" -> "needle again"))).sessionId
+    val claim = storage.claim(storage.knownProfiles, ClaimScope.Owner("a"), 300, LargeJobs.Admitted).get
+    assert(ports.archive.publish(claim, Nil))
+    val pin = storage.session("a", id).view
+    val first = storage.searchSessionMessages("a", id, pin, "needle", None, 1)
+    assert(first.nextCursor.nonEmpty)
+    var charges = 0
+    val admitted = ReadBudget.admitted(new ReadAdmission {
+      def consume(bytes: Long): Unit = {
+        charges += 1
+        if (charges == 2) ports.chooseIndexing("a", on = false)
+      }
+    })
+    val read = statements(wire) {
+      assertEquals(intercept[DomainError](storage.searchSessionMessages("a", id, pin, "needle", first.nextCursor, 1, admitted)).code, "unavailable")
+    }
+    assert(read.exists(_.name == "statement: ids of a page"), "the old snapshot reached its last read")
+    assertEquals(intercept[DomainError](storage.searchSessionMessages("a", id, pin, "needle", first.nextCursor, 1)).code, "indexed-view-disabled")
+    assertEquals(storage.searchSessionMessages("a", id, view(1), "needle", None, 100).hits, List(MessageSearchHit("m0", 0), MessageSearchHit("m1", 1)))
   }}
 
   test("Find matches the text of a message and nothing else of it: a literal that its role, its id or the stored value's own words hold and no text holds finds nothing, and the fold is the archive's, the same for the text and for the literal") { ClickHouseFixture { fixture =>
