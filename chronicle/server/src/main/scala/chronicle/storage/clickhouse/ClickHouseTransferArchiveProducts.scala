@@ -8,7 +8,7 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
-import ponygirls.clickhouse.{Parameter, ReadView, Row, SnapshotQuery, SnapshotTable, StagedRow, StagedValue}
+import ponygirls.clickhouse.{Parameter, ReadView, Row, SnapshotTable, StageNames, StagedRow, StagedValue}
 
 private[clickhouse] object ClickHouseTransferArchiveProducts {
   import ClickHouseTransferArchiveValues.*
@@ -100,21 +100,18 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
   final case class ProductCharge(versions: Long, bytes: Long, largestRow: Long, inserts: Vector[ClickHouseTransferKindSeam.InsertCost]) {
     def stagedRows: Long = inserts.iterator.map(_.rows.toLong).sum
     def statementBytes: Long = inserts.iterator.map(_.encodedBytes).sum
-    def seam(continuationBytes: Int, streamed: Set[ValueField]): ClickHouseTransferKindSeam.Cost =
+    def seam(continuationBytes: Int, streamed: Set[ValueField], additionalConsumed: Int): ClickHouseTransferKindSeam.Cost =
       ClickHouseTransferKindSeam.Cost(versions - 1L, bytes - Measure.HeaderBytes, largestRow, stagedRows,
-        inserts.iterator.map(_.characters).sum, inserts, continuationBytes, streamed,
-        // No import family promotes these records yet: the unit that adds one declares what its promotion
-        // consumes beside the focus; control refuses an under-declared promotion before any product INSERT.
-        additionalConsumed = 0)
+        inserts.iterator.map(_.characters).sum, inserts, continuationBytes, streamed, additionalConsumed)
   }
   def charge(key: Key, control: Iterable[Row], inserts: Iterable[ClickHouseTransferKindSeam.ProductInsert],
     limits: StorageLimits, maxInsertBytes: Long): ProductCharge = {
     control.iterator.filter(_.kind == ChronicleKinds.Rev.name).foreach(revisionReadBytes(key, _, limits))
     val versions = 1L + control.size
     val bytes = Measure.HeaderBytes + control.iterator.map(Measure.of).sum
-    val largest = control.iterator.map(Measure.of).maxOption.getOrElse(0L)
-    check(key, versions <= limits.unitRows && bytes <= limits.unitBytes && largest <= limits.rowBytes &&
-      control.forall(RawFiles.maxControlLine(_) <= limits.rawUnitRowJson), Refusal.Limit)
+    val largest = control.iterator.map(RawFiles.maxControlLine).maxOption.getOrElse(0L)
+    check(key, versions <= limits.unitRows && bytes <= limits.unitBytes && largest <= limits.rawUnitRowJson &&
+      control.forall(Measure.of(_) <= limits.rowBytes), Refusal.Limit)
     val costs = inserts.iterator.map { insert =>
       val fields = List("namespace", "source", "stage", "ordinal") ++ insert.table.columns.map(_.name)
       val framing = fields.iterator.map(_.length.toLong + 3L).sum + fields.size + 2L
@@ -133,8 +130,16 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
         encoded += rowBytes
         largestFrame = largestFrame.max(rowBytes)
       }
+      val references = control.iterator.filter { row =>
+        val segment = row.kind == ChronicleKinds.Seg.name && insert.table.named.contains(StageNames.a1(row.kind)) &&
+          ChronicleTables.SegmentTables.indexOf(insert.table) >= 0 &&
+          row.columns.a1.lift(ChronicleTables.SegmentTables.indexOf(insert.table)).exists(_.nonEmpty)
+        val metadata = row.kind == ChronicleKinds.SrcBy.name && insert.table.named.contains(StageNames.s1(row.kind)) && row.columns.s1.nonEmpty
+        segment || metadata
+      }.map(row => utf8(row.kind + ":" + row.key).size).toVector
+      check(key, references.size == 1, Refusal.MissingLink)
       ClickHouseTransferKindSeam.InsertCost(insert.table, insert.namespace, insert.source, insert.rows.size, characters,
-        encoded, largestFrame, RawFiles.StageWidthPlaceholder.length)
+        encoded, largestFrame, references.head)
     }.toVector
     ProductCharge(versions, bytes, largest, costs)
   }
@@ -308,11 +313,26 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
   def boundIntent(view: ReadView, key: Key, owner: String, sourceKey: String, request: UUID): Option[ClickHouseUploadRows.Binding] = {
     val intent = ChronicleKinds.Intent
     val prefix = intent.prefix(owner, sourceKey, request)
-    view.select(SnapshotQuery("SELECT key, length(body) AS idBytes, length(s1) AS digestBytes, " +
-      "if(idBytes=36,body,'') AS id, if(digestBytes=64,s1,'') AS digest FROM intents ORDER BY key DESC LIMIT 1",
-      List(SnapshotTable("intents", intent.name, prefix)), Nil)) { row =>
-      check(key, row.whole("idBytes") == 36 && row.whole("digestBytes") == 64)
-      ClickHouseUploadRows.Binding(Stored.number(intent, Stored.parts(intent, row.text("key"))(3), 10), row.text("digest"), Stored.id(intent, row.text("id")))
+    val KeyPart.Number(_, digits) = intent.parts.last: @unchecked
+    val prefixBytes = utf8(prefix).size
+    // Sort by the actual address. Filtering malformed keys before LIMIT would silently pick an older attempt.
+    val query = "SELECT length(key) = {prefixBytes:UInt64} + {digits:UInt64} AS address, " +
+      "if(address,substring(key,{prefixBytes:UInt64}+1,{digits:UInt64}),'') AS serial, " +
+      "if(length(body)=36,body,'') AS id, if(length(s1)=64,s1,'') AS digest " +
+      "FROM intents ORDER BY key DESC LIMIT 1"
+    import ClickHouseTransferSourcesRead.{physicalGuard, select}
+    select(view, key, physicalGuard(prefix), query, List(SnapshotTable("intents", intent.name, prefix)),
+      List("prefixBytes" -> Parameter.Whole(prefixBytes.toLong), "digits" -> Parameter.Whole(digits.toLong))) { row =>
+      checked(key, Refusal.InvalidRecord) {
+        check(key, row.whole("address") == 1L)
+        val suffix = row.text("serial")
+        val serial = Stored.number(intent, suffix, digits)
+        val id = Stored.id(intent, row.text("id"))
+        val hash = row.text("digest")
+        check(key, intent.key(owner, sourceKey, request, serial) == prefix + suffix &&
+          id.toString == row.text("id") && digest(key, hash).hex == hash)
+        ClickHouseUploadRows.Binding(serial, hash, id)
+      }
     }.headOption
   }
 

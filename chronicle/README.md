@@ -846,6 +846,35 @@ Registry charges both complete scratch frames for each descriptor window, includ
 read: installation reconstructs the descriptor, then reads the same windows again to consume them. At a
 2,820,000-byte run bound, a blocked profile with a 4,096-byte ID refuses before reservation, not during install.
 
+**Store-placement Archive extension.** In addition to the authority-only control described above, the dark
+import resource installs the Archive family (18–25 and 27). It has a bounded frozen census
+and a separate product readback. A live source uses its first revision's producer and its assigned head epoch;
+a tombstone keeps only the mapping and tombstone, and its head is proved by the greatest permanent receipt
+revision for that exact identity. Historical cuts independently prove message density, sparse raw-record keys
+and every file prefix. Wire file blocks can split a UTF-8 scalar; native raw rows cannot. Each revision installs
+only its delta; later scratch foci release the shared wire data after the last revision uses it. No siblings or their
+windows are erased by a revision step. The final block names products with their actual collector references,
+not with a journal-only stage name. The readback audits native keys outside the UUID seek prefixes and hashes
+named product content, never unnamed scratch. Legacy cuts have private collision-checked coordinates and no
+append state. Files placement, uploads (28–29) and a published pointer whose kind 41 is not installed refuse
+before reserve; a receipt is never reclassified as an upload without a proved committed attempt.
+
+The Archive receives at most five raw records per origin within the current checked envelope. Other ceilings
+include a message whose value and companions exceed an eighth of the engine's answer budget (refused `Limit` at that
+message before reservation, not at readback), the source reader's locator and receipt limits, the archive view's per-kind/per-origin limits, and a
+joint frozen proof no larger than the configured transfer byte allowance. These are admission ceilings, not
+production throughput or size claims. The importer remains dark, PostgreSQL stays in production, and a
+hardening review and production-sized rehearsal are owed before any production transfer.
+
+An owned PostgreSQL → ClickHouse slice through the dark default resource, without the Registry kinds, carried 28
+Archive records, including a five-record raw origin, a split scalar, an empty file and out-of-order permanent
+receipts. With authority and empty-kind work included, copy took 41.66 s (0.67 Archive records/s), validation plus
+promotion 69.46 s (0.40/s) and readback 30.20 s (0.93/s). One-minute load was 49.00 at suite start and 53.65 at the
+Ready sample. The Ready active parts held 160,311 bytes of control, scratch and products together. A one-origin
+lost-INSERT/replay fixture reached 91,311 active bytes, including abandoned scratch. Neither observation bounds merge
+space or rehearses the complete manifest. The pair test in its registry-joined form (real owner target, then the
+ordinary append that consumes a raw-only record key) has not been run: it needs the Registry family beside this one.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer

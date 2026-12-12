@@ -855,7 +855,8 @@ private[chronicle] object ClickHouseTransfer {
 
   private def installed(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, native: Physical,
     bounds: Bounds): Vector[ClickHouseTransferKindSeam] = Vector(
-    new ClickHouseTransferRegistryImport(declaration, config, bounds)
+    new ClickHouseTransferRegistryImport(declaration, config, bounds),
+    new ClickHouseTransferArchiveImport(native, config, bounds),
   )
 
   /** Open the engine and its offline reader at one configured endpoint. */
