@@ -43,6 +43,17 @@ final class MongoManifestLedger(val namespace: String) {
   /** The `_id`s of the namespace: those that begin with its key and `/`, which the character after `/` ends. */
   private val range: BsonDocument = Doc("_id" -> Doc("$gte" -> Doc.text(prefix), "$lt" -> Doc.text(ns + AfterSlash)))
 
+  // The forward read uses exactly the writer's namespace range, key and checked decoder.
+  private[mongodb] def historyRange(after: Option[Long]): BsonDocument = after.fold(range) { ordinal =>
+    Doc("_id" -> Doc("$gt" -> Doc.text(prefix + place(ordinal)), "$lt" -> Doc.text(ns + AfterSlash)))
+  }
+  private[mongodb] def historyRow(document: BsonDocument): (Long, AdoptedManifest, String) = {
+    val stored = Stored(MongoRetrieval.Manifests, document)
+    if (!stored.id.startsWith(prefix)) throw MongoFailure.stored(MongoRetrieval.Manifests, "_id")
+    val (ordinal, adoption) = read(prefix, stored)
+    (ordinal, adoption, stored.text("document"))
+  }
+
   /** The adoptions from the last one on, at most `limit`, each with its place in the order: one statement. */
   private def last(unit: ReadUnit, limit: Int): Vector[(Long, AdoptedManifest)] =
     unit.in(MongoRetrieval.Manifests).all(Query(range).sorted(Doc("_id" -> Doc.int(-1))).limited(limit)).map(found => read(prefix, Stored(MongoRetrieval.Manifests, found)))
