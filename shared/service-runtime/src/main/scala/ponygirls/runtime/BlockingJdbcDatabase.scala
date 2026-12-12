@@ -114,24 +114,22 @@ private final class BlockingAdmission(policy: AdmissionConfig, engine: JdbcTrans
     if (closed && admitted == 0) notifyAll()
   }
   def transaction[A](f: Connection => A): A = admitted(policy.queueTimeout)(engine.transaction(f))
-  private def reserveTry(): Boolean = try { reserve(); true } catch {
-    case RuntimeFailure("admission-full") => false
-  }
-  def tryAdmitted[A](f: Connection => A): Option[A] = if (!reserveTry()) None else {
-    var acquired = false
-    try {
-      // A zero-time timed try, unlike the bare tryAcquire, obeys the semaphore's FIFO queue.
-      try acquired = permits.tryAcquire(0L, TimeUnit.NANOSECONDS)
+  private def tryActive(): Boolean = synchronized {
+    if (closed) throw RuntimeFailure("runtime-closed")
+    if (admitted >= policy.maxActive + policy.maxQueued) false
+    else {
+      // A zero-time timed try obeys FIFO. Count a grant under the same monitor that close and drain use,
+      // but never reserve space in the queue while deciding whether the permit is available.
+      val acquired = try permits.tryAcquire(0L, TimeUnit.NANOSECONDS)
       catch { case _: InterruptedException => Thread.currentThread().interrupt(); throw RuntimeFailure("admission-interrupted") }
-      if (!acquired) None
-      else {
-        synchronized { if (closed) throw RuntimeFailure("runtime-closed") }
-        Some(engine.transaction(f))
-      }
-    } finally {
-      if (acquired) permits.release()
-      release()
+      if (acquired) admitted += 1
+      acquired
     }
+  }
+  def tryAdmitted[A](f: Connection => A): Option[A] = {
+    trace.beforeImmediateAdmission()
+    if (!tryActive()) None
+    else try Some(engine.transaction(f)) finally { permits.release(); release() }
   }
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = admitted(policy.queueTimeout)(engine.extendedTransaction(timeout)(f))
   def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = {

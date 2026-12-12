@@ -515,6 +515,49 @@ final class PoolSuite extends FunSuite {
     }
   }}
 
+  test("a try paused before its work-slot decision leaves room for an arriving writer to queue") { configured { base =>
+    val config=base.copy(limits=base.limits.copy(maxConnections=1,maxQueued=1))
+    val held=new CountDownLatch(1); val releaseHolder=new CountDownLatch(1)
+    val deciding=new CountDownLatch(1); val releaseTry=new CountDownLatch(1)
+    val writerThread=new AtomicReference[Thread]()
+    val trace=new JdbcTransactionEngine.Trace {
+      override def beforeImmediateAdmission(): Unit = {
+        deciding.countDown()
+        if(!releaseTry.await(10,TimeUnit.SECONDS)) throw new IllegalStateException("test did not release the admission try")
+      }
+      def admission(left: FiniteDuration): Unit = ()
+      def borrow(remaining: FiniteDuration): Unit = ()
+    }
+    val executor=Executors.newFixedThreadPool(3)
+    Using.resource(BlockingJdbcDatabase.traced(config,JdbcConnectionFactory.driverManager,JdbcPoolSizing.compatible(config.limits),0,trace)) { db =>
+      try {
+        val first=executor.submit(new Callable[Int] {
+          def call(): Int = db.transaction { c => held.countDown(); releaseHolder.await(); pid(c) }
+        })
+        assert(held.await(10,TimeUnit.SECONDS))
+        val trying=executor.submit(new Callable[Option[Int]] {
+          def call(): Option[Int] = db.tryTransaction(_ => fail("the only work slot is still held"))
+        })
+        assert(deciding.await(10,TimeUnit.SECONDS))
+        val writer=executor.submit(new Callable[Either[RuntimeFailure,Int]] {
+          def call(): Either[RuntimeFailure,Int] = {
+            writerThread.set(Thread.currentThread())
+            try Right(db.transaction(c => integer(c,"SELECT 42"))) catch { case refused: RuntimeFailure => Left(refused) }
+          }
+        })
+        eventually("the writer is queued or refused while the try is paused") {
+          writer.isDone || Option(writerThread.get()).exists(t => t.getState==Thread.State.TIMED_WAITING &&
+            t.getStackTrace.exists(_.getClassName=="ponygirls.runtime.BlockingAdmission"))
+        }
+        releaseTry.countDown()
+        assertEquals(trying.get(10,TimeUnit.SECONDS),None)
+        releaseHolder.countDown()
+        val _=first.get(10,TimeUnit.SECONDS)
+        assertEquals(writer.get(10,TimeUnit.SECONDS),Right(42))
+      } finally { releaseTry.countDown(); releaseHolder.countDown(); executor.shutdownNow() }
+    }
+  }}
+
   test("a try commits or rolls back as a configured transaction and returns the work slot after every outcome") { configured { base =>
     val config=base.copy(limits=base.limits.copy(maxConnections=1,maxQueued=0))
     val failRollback=new java.util.concurrent.atomic.AtomicBoolean()
