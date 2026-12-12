@@ -8,7 +8,7 @@ import HeldRestorePreparation.Outcome.Prepared
 import HeldPiecesWork.Subject
 
 private[chronicle] object HeldRestoreSwitch {
-  final case class Read(index: RetrievalReads,source: HeldPiecesWork.View,journal: HeldRestoreJournal.Journal,
+  final case class Read(index: RetrievalReads,source: HeldPiecesWork.View,journal: HeldRestoreJournal.Reader,
     ordinary: PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt],sameSpaceIdentity: HeldPiecesProof.Binding => Boolean)
   trait Lane {
     def preparation: HeldRestoreWork.Lane
@@ -35,7 +35,7 @@ private[chronicle] object HeldRestoreSwitch {
       copy(subject=next,row=row.map(_.copy(receipt=Some(receipt))),head=Some(receipt.head),status=status.copy(installed=Some(receipt.head.pin)))
     }
   }
-  private def inspect(index: RetrievalReads,source: HeldPiecesWork.View,journal: HeldRestoreJournal.Journal,
+  private def inspect(index: RetrievalReads,source: HeldPiecesWork.View,journal: HeldRestoreJournal.Reader,
     ordinary: PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt],h: Prepared): Witness = {
     val t=h.token.stage; val b=h.row.seal.binding
     Witness(source.subject(),source.checkpoint(),journal.current,journal.anchor(t.incarnation,t.version),

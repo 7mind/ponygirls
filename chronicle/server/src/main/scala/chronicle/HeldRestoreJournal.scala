@@ -21,9 +21,11 @@ private[chronicle] object HeldRestoreJournal {
     stage: Option[RestoreToken],appended: StageProgress,verification: Option[SealProgress],receipt: Option[Receipt]) {
     def installed(life: Incarnation,head: ManifestHead): Receipt = Receipt(cursor,stage.get,seal.binding,appended,life,head)
   }
-  trait Journal {
+  trait Reader {
     def current: Option[Row]
     def anchor(life: Incarnation,version: String): Option[StageToken]
+  }
+  trait Journal extends Reader {
     def save(row: Row): Unit
   }
 }

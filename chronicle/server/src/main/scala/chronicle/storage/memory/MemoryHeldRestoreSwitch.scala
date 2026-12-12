@@ -9,7 +9,7 @@ private[chronicle] final class MemoryHeldRestoreSwitch(archive: MemoryArchive) e
   def read[A](id: UUID,ended: Option[String])(work: HeldRestoreSwitch.Read => A): A = archive.admitHeldProof {
     archive.publicationSearchUnits.observeHeldRestore(id) { (pieces,history,held,restore) =>
       new MemoryHeldPiecesProof(archive).joinedRestoreView(id,pieces,held,false) { source =>
-        work(HeldRestoreSwitch.Read(pieces,source,restore,history.history,current))
+        work(HeldRestoreSwitch.Read(pieces,source,restore,k => { pieces.layout; history.history(k) },b => { pieces.layout; current(b) }))
       }
     }
   }

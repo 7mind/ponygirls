@@ -4,9 +4,9 @@ import java.util.UUID
 import java.sql.Connection
 
 private[chronicle] final class PostgresHeldRestoreSwitch(db: Database) extends HeldRestoreSwitch.Lane {
-  val preparation=new PostgresHeldRestorePreparation(db)
+  val preparation: PostgresHeldRestorePreparation=new PostgresHeldRestorePreparation(db)
   def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A = db.searchUnits.writeJoined { (c,_,pieces,_) =>
-    preparation.joined(c,id,pieces,false)(s => work(s,Sql.one(c,"SELECT pg_current_xact_id()::text")(_.getString(1))))
+    preparation.joined(c,id,pieces,false)(s => work(s,Some(Sql.one(c,"SELECT pg_current_xact_id()::text")(_.getString(1)).get)))
   }
   def read[A](id: UUID,ended: Option[String])(work: HeldRestoreSwitch.Read => A): A = db.searchUnits.readForFill { (c,pieces,_) =>
     new PostgresPublicationPieces(c).lockTables()
@@ -16,7 +16,7 @@ private[chronicle] final class PostgresHeldRestoreSwitch(db: Database) extends H
       "unavailable","held switch transaction is not resolved in this snapshot"))
     val journal=new PostgresHeldRestoreJournal(c,id,() => { pieces.layout; () }); val history=new PostgresPiecesPreparation(c)
     new PostgresHeldPiecesProof(db).joinedRestoreView(c,id,pieces,new PostgresHeldPiecesJournal(c,id),false) { source =>
-      work(HeldRestoreSwitch.Read(pieces,source,journal,history.history,b => current(c,b)))
+      work(HeldRestoreSwitch.Read(pieces,source,journal,k => { pieces.layout; history.history(k) },b => { pieces.layout; current(c,b) }))
     }
   }
   /** A compatible deployment is not eligible for preparation (subject = SameSpace). Replay is
