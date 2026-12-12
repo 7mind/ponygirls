@@ -47,6 +47,15 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   private def state(f: PublicationFixture,h: Plant)=f.readTransition((j,i,heads,drafts) =>
     (j.history(PiecesPreparationJournal.Key(h.id,h.generation)),PiecesSwitch.point(i,h.id.toString),PiecesSwitch.point(heads,h.id.toString),
      i.admissionAccounts(None,16),i.admissionMemberships(None,16),heads.admissionAccounts(None,16),heads.admissionMemberships(None,16),drafts))
+  /** Stop after the first actual content commit, not just after opening. */
+  private def prefix(p: HeldPiecesProof,real: HeldPiecesWork.Store,id: UUID): HeldPiecesJournal.Cursor = {
+    var result=p.open(id); var left=64
+    while(result.isInstanceOf[More] && result.asInstanceOf[More].cursor.phase!=HeldPiecesJournal.Phase.Content && left>0) {
+      result=p.advance(result.asInstanceOf[More].cursor,1); left-=1
+    }
+    assert(left>0); val after=p.advance(result.asInstanceOf[More].cursor,1).asInstanceOf[More].cursor
+    assertEquals(real.unit(id,false)(_.checkpoint().map(_.content.next)),Some(1)); after
+  }
   private def expected(chunk: Chunk,ordinal: Option[Int],values: List[Double]): RestorePiece = RestorePiece(
     InputChunk.withSegments(chunk.id.toString,chunk.text,ChunkProvenance("piece",None,None,None),Vector(chunk.text,chunk.summary,chunk.tags.mkString(" "))),HeldOrdinal.Legacy(ordinal),Some(values))
 
@@ -126,8 +135,8 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
     }
   }
   test("policy cycles and target epochs fence a prefix and a sealed request") {
-    scenario(2,SpaceForm.Piece) { (f,h,_,p) =>
-      val c=p.open(h.id).asInstanceOf[More].cursor
+    scenario(2,SpaceForm.Piece) { (f,h,a,p) =>
+      val c=prefix(p,store(a),h.id)
       f.indexing(false); f.indexing(true); assertEquals(p.advance(c,1),Stale)
       val s=proof(p,h.id,1); val target=s.binding.fence.target.get; f.retarget(target.profile,target.epoch+1)
       stale(p.withSeal(s)(_ => ())); assertNotEquals(proof(p,h.id,1).attempt,s.attempt)
@@ -224,7 +233,7 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   test("changing only installed metadata fences both an outstanding cursor and an exact old seal") {
     backend.use(config,SpaceForm.Piece) { f =>
       val h=plant(f,2); assertEquals(f.fill(h.id,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Installed)
-      val p=new HeldPiecesProducer(store(f.startTransitionProfile(next)._1)); val c=p.open(h.id).asInstanceOf[More].cursor
+      val real=store(f.startTransitionProfile(next)._1); val p=new HeldPiecesProducer(real); val c=prefix(p,real,h.id)
       def describe(marker: String): Unit = f.verifyWrite { (i,_) =>
         val record=i.manifestRecords(None,8).find(_.source==h.id.toString).get
         i.describeManifest(h.id.toString,record.head,record.description.copy(attributes=Vector(SessionProjection.Keys.publishedTag.pair(marker))))
@@ -233,6 +242,24 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
       val s=proof(p,h.id,1); describe("after seal"); val current=state(f,h)._2.head
       assertEquals(current.map(_.pin),s.binding.fence.expected.map(_.pin)); assertNotEquals(current,s.binding.fence.expected)
       stale(p.withSeal(s)(_ => ()))
+    }
+  }
+  for(movement <- List("publication","tombstone","incarnation","target epoch")) test(s"$movement invalidates a committed content prefix") {
+    scenario(3,SpaceForm.Piece) { (f,h,a,p) =>
+      if(movement=="incarnation") create(f,h.id)
+      val real=store(a); val mark=prefix(p,real,h.id); val before=real.unit(h.id,false)(_.checkpoint())
+      movement match {
+        case "publication" => val c=a.claim(Set(next.profile),ClaimScope.Owner(Owner),300).get; assert(a.publishProblems(c,rows(c,2,offered)))
+        case "tombstone" => f.purgeFilled(h.id)
+        case "incarnation" => f.verifyWrite((i,_) => i.purgeManifest(h.id.toString,i.incarnation(h.id.toString))); create(f,h.id)
+        case _ => f.retarget(next.profile,12345L)
+      }
+      assertEquals(p.advance(mark,1),Stale); assertEquals(real.unit(h.id,false)(_.checkpoint()),before)
+      movement match {
+        case "publication" => assertEquals(p.open(h.id),SameSpace); assertEquals(real.unit(h.id,false)(_.checkpoint()),None)
+        case "tombstone" => assertEquals(p.open(h.id),Absent); assertEquals(real.unit(h.id,false)(_.checkpoint()),None)
+        case _ => assertNotEquals(proof(p,h.id,1).attempt,mark.attempt)
+      }
     }
   }
   test("a fitting successor supersedes the exact published witness; a newer head alone did not") {
