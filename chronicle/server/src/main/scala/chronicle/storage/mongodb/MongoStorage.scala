@@ -57,14 +57,20 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   *   `IllegalArgumentException` ([[Limits]])
   * @param seam a case's place around the units it exercises ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
 final class MongoStorage private[mongodb] (store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam,
-    override private[mongodb] val files: MongoFilePlacement) extends StorageUnits
+    override private[mongodb] val files: MongoFilePlacement, searchHooks: Option[MongoSearchUnits.Hooks]) extends StorageUnits
   with LifecyclePorts(seam) with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
+  private[mongodb] def this(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam, files: MongoFilePlacement) =
+    this(store, config, catalog, limits, seam, files, None)
+
   def this(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam) =
     this(store, config, catalog, limits, seam, MongoFilePlacement.Native)
 
   require(limits.unit.documents <= store.limits.unitDocuments, s"a unit of this storage may write ${limits.unit.documents} documents, and a unit of its store ${store.limits.unitDocuments}")
   require(limits.unit.indexEntries <= store.limits.unitIndexEntries,
     s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")
+  // Manifest writes debit the native unit directly, so a separate smaller Chronicle bound is not enforceable.
+  if (searchHooks.nonEmpty) require(limits.unit == UnitBounds(store.limits.unitDocuments, store.limits.unitIndexEntries),
+    "joined search requires matching Chronicle and MongoDB runtime unit bounds")
   private def classified[A](work: => A): A = try work catch { case NonFatal(error) => throw Failures.ofStore(error) }
   private[mongodb] def reading[A](work: ReadUnit => A): A = classified(store.read(work))
   @volatile private var provedServingLayout = false
@@ -124,6 +130,9 @@ final class MongoStorage private[mongodb] (store: MongoStore, config: Config, ca
   private lazy val credentials = new Credentials(accountUnits, config, accountClock)
 
   private val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
+  private[mongodb] lazy val searchUnits: Option[MongoSearchUnits] = searchHooks.map(hooks =>
+    new MongoSearchUnits(this, accountUnits, chronicle.SearchUnits.profile(catalog.preferred), preferences, hooks))
+  override private[mongodb] def searchAdmission: Option[MongoSearchAdmission] = searchUnits.map(_.admission)
   private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing =
     IndexingDocuments.read(unit, preferences, owner, within)
   def capture(identity: Identity): IO[RunAuthority] = IO.blocking {
@@ -152,6 +161,11 @@ final class MongoStorage private[mongodb] (store: MongoStore, config: Config, ca
   def knownProfiles: Set[String] = catalog.knownProfiles
 }
 object MongoStorage {
+  /** Dark assembly on an already prepared runtime and retrieval layout. Opens no units and installs nothing. */
+  private[mongodb] def withSearchUnits(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam,
+      hooks: MongoSearchUnits.Hooks, files: MongoFilePlacement): MongoStorage =
+    new MongoStorage(store, config, catalog, limits, seam, files, Some(hooks))
+
   /** The state of a storage failure that the deadline of a try raised ([[StorageUnits.within]]). */
   val DeadlineState = "deadline"
   /** The name of the thread that the unit of a try with a deadline runs on. */

@@ -6,6 +6,7 @@ import java.time.temporal.ChronoUnit
 import java.util.UUID
 import com.mongodb.client.model.{Aggregates, Filters}
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
+import ponygirls.retrieval.AdmissionEdge
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 
@@ -52,6 +53,15 @@ private[mongodb] object Sharing {
     if (group(unit, id).isEmpty) 0 else Math.toIntExact(invites.in(unit).count(Filters.and(ofGroup(id), open(unit)), None))
   def isMember(unit: ReadUnit, group: UUID, user: String): Boolean = members.in(unit).get(memberKey(group, user)).nonEmpty
   def memberIds(unit: ReadUnit, group: UUID, limit: Int): Vector[String] = members.in(unit).all(Query(ofGroup(group)).projected(ContentRows.only("_id")).limited(limit)).map(Stored(members.name, _).id)
+  def membershipIdentities(unit: ReadUnit, group: Option[UUID], limit: Option[Int]): Vector[(String, AdmissionEdge)] = {
+    val selected = group.fold(Query.all)(id => Query(ofGroup(id))).projected(ContentRows.only("_id", "user", "group"))
+    val query = limit.fold(selected)(selected.limited)
+    members.in(unit).all(query).map { doc =>
+      val row = Stored(members.name, doc)
+      val group = StoredKeys.id(members, "group", row.text("group"))
+      row.id -> AdmissionEdge(row.text("user"), group.toString)
+    }
+  }
   private def inviteIds(unit: ReadUnit, group: UUID, limit: Int): Vector[String] = invites.in(unit).all(Query(ofGroup(group)).projected(ContentRows.only("_id")).limited(limit)).map(Stored(invites.name, _).id)
 
   def create(unit: WriteUnit, group: UUID, owner: String, name: String): Unit = {

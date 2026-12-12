@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingSpaceChange, OwnerTarget,
+import chronicle.{AccessEpochs, AccountAdmission, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingSpaceChange, OwnerTarget,
   PostgresLifecycle, StorageFailure, StorageFailureClass}
 import java.time.{Clock, Instant}
 import ponygirls.auth.{AccountFailure, ManagedToken}
@@ -28,7 +28,12 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
     reading(unit => Layout.held(unit).foreach(Layout.admit))
     direct(Catalogue.ensure)
     prepareAccounts()
-    val (at, changed) = writing(installation.archiveInstallation(install(_, declaration)))
+    val (at, changed) = searchAdmission match {
+      case None => writing(installation.archiveInstallation(install(_, declaration)))
+      case Some(admission) => AccountAdmission.boundary {
+        writing(installation.archiveInstallation(unit => admission.installing(unit)(install(unit, declaration))))
+      }
+    }
     installation.archiveInstalled()
     report(ArchiveLifecycle.startFillLine(startJobs(at)))
     changed.foreach(record => report(record.line))
