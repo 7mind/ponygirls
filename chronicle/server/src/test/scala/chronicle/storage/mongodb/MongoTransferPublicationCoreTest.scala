@@ -497,10 +497,10 @@ final class MongoTransferPublicationCoreTest extends munit.FunSuite with MongoPu
     def spanAt(n: Int): Json = Json.obj("messageId" -> Json.fromString(msg(n)), "messagePosition" -> Json.fromInt(n),
       "start" -> Json.fromInt(0), "end" -> Json.fromInt(1))
     def point(n: Int, byte: Int): Json = Json.obj("messageId" -> Json.fromString(msg(n)), "messagePosition" -> Json.fromInt(n), "byteOffset" -> Json.fromInt(byte))
-    val first = ProblemPassages.Source((0 until perWindow).map(n => chronicle.PublicationFixtures.message(msg(n), n, "x")).toList)
+    val firstWindow = ProblemPassages.Source((0 until perWindow).map(n => chronicle.PublicationFixtures.message(msg(n), n, "x")).toList)
       .next(ProblemPassages.SourceCursor.start).get
-    val opened = ProblemPassages.accept(ProblemPassages.State.start(made.session, claim.runId), first,
-      ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), first.terminal, false, "long task", Nil))))
+    val opened = ProblemPassages.accept(ProblemPassages.State.start(made.session, claim.runId), firstWindow,
+      ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), firstWindow.terminal, false, "long task", Nil))))
     val passageId = opened.state.open.get.passage.id
     val lastSpan = ProblemPassages.SourceSpan(msg(end), end, 0, 1)
     val held = Json.obj("id" -> Json.fromString(passageId.toString), "ordinal" -> Json.fromInt(0), "initialSummary" -> Json.fromString("long task"),
