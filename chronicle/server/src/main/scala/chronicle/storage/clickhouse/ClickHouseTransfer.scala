@@ -649,7 +649,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
           check(seal == unpack[StagedSeal](committed.body),Refusal.ManifestMismatch)
           Transition(Some(Continue(false,None,0).bytes),Digest.hash(r.root.bytes ++ access.work().bytes),None)
         } else {
-          val more = families(i).coverage(access,p); check(more.isEmpty || p != more,Refusal.InvalidCursor)
+          val more = ClickHouseTransferParts.coverage(families(i),access,new ClickHouseTransfer.CheckedCoverage(p))
+          check(more.isEmpty || p != more,Refusal.InvalidCursor)
           if (more.nonEmpty) {
             val limit = unpack[Map[String,Peak]](lookup(view,State,Capacity).body).valuesIterator.map(_.position).max +
               ClickHouseTransferParts.tagBytes(families(i))
@@ -855,6 +856,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
 private[chronicle] object ClickHouseTransfer {
   /** The source's deployment binding must name the same declaration used for the target's role projection. */
   def deploymentWitness(declaration: chronicle.ArchiveDeclaration): Digest = ClickHouseTransferAuthority.deployment(declaration).identity
+
+  private[clickhouse] final class CheckedCoverage private[ClickHouseTransfer](val position: Option[Bytes])
 
   private[clickhouse] trait FrozenAdmission extends ClickHouseTransferKindSeam {
     def admitFrozen(source: ExportView, manifest: SealedManifest): IO[FrozenPlan]

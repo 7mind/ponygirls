@@ -227,6 +227,11 @@ final class ClickHouseTransferPartsTest extends ClickHouseTransferFixture {
     assertEquals(split.validate(view, first, Some(cursor)), None)
     assertEquals(calls.toVector, Vector(Kind.Space -> None, Kind.Space -> Some(tail)))
     val sweep = split.coverage(view, None).get
+    val partition = Digest.hash(utf8(s"${FamilyOrder.Registry}:${Kind.Space.id}/${Kind.Profile.id}")).bytes
+    val context = Digest.hash(utf8("chronicle-transfer-parts/coverage/") ++ view.binding.bytes ++ partition).bytes
+    val payload = java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(-Kind.Profile.id).array().toVector
+    val fabricated = Digest.hash(context ++ payload).bytes ++ payload
+    refused(Refusal.InvalidCursor)(split.coverage(view, Some(fabricated)))
     refused(Refusal.InvalidCursor)(split.coverage(view, Some(sweep.updated(0, (sweep.head ^ 1).toByte))))
     refused(Refusal.InvalidCursor)(split.coverage(stage(Digest.hash(digest.bytes)), Some(sweep)))
     split.coverage(view, Some(sweep))

@@ -7,10 +7,13 @@ import chronicle.storage.transfer.ImportClosure.BlockObligation
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
 import java.nio.ByteBuffer
+import java.security.{MessageDigest, SecureRandom}
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import ponygirls.clickhouse.ReadView
 
 private[clickhouse] object ClickHouseTransferParts {
-  import ClickHouseTransfer.{FrozenAdmission, FrozenPlan}
+  import ClickHouseTransfer.{CheckedCoverage, FrozenAdmission, FrozenPlan}
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferRows.check
 
@@ -42,7 +45,13 @@ private[clickhouse] object ClickHouseTransferParts {
     case _ => Vector(plan)
   }
 
-  private val CheckBytes = Digest.hash(Vector.empty).bytes.size
+  def coverage(seam: ClickHouseTransferKindSeam, stage: StageView, checked: CheckedCoverage): Option[Bytes] = seam match {
+    case c: Composite => c.journalCoverage(stage, checked)
+    case _ => seam.coverage(stage, checked.position)
+  }
+
+  private def checksum(bytes: Bytes): Bytes = Digest.hash(bytes).bytes
+  private val CheckBytes = checksum(Vector.empty).size
   private val TagBytes = Integer.BYTES + CheckBytes
   def tagBytes(seam: ClickHouseTransferKindSeam): Int = if (seam.isInstanceOf[Composite]) TagBytes else 0
 
@@ -74,23 +83,31 @@ private[clickhouse] object ClickHouseTransferParts {
     def productBlock(unit: ReadView, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes =
       owner(obligation.parent.kind).productBlock(unit, at, obligation, offset)
 
-    // Positions are specific to the partition, phase and witness (and to the focus for record work).
-    // The control still authenticates journal progress; this check prevents a stale or damaged routing tag
-    // from exposing its opaque tail to a different part. Negative IDs designate a part's unstarted sweep.
-    private class Positions(binding: Digest, operation: String, focus: Bytes) {
+    private val Algorithm = "HmacSHA256"
+    private lazy val sweepKey = new SecretKeySpec(new SecureRandom().generateSeed(CheckBytes), Algorithm)
+    private def authenticate(bytes: Bytes): Bytes = {
+      val mac = Mac.getInstance(Algorithm)
+      mac.init(sweepKey)
+      mac.doFinal(bytes.toArray).toVector
+    }
+
+    // Negative IDs designate a part's unstarted sweep. An ordinary seam caller must present a tag issued
+    // by this composite; a public checksum alone cannot prove that the preceding part ended.
+    private class Positions(binding: Digest, operation: String, focus: Bytes, stamp: Bytes => Bytes) {
       private val context = Digest.hash(utf8(s"chronicle-transfer-parts/$operation/") ++ binding.bytes ++ partition ++ focus).bytes
       def save(i: Int, tail: Option[Bytes]): Bytes = {
         val id = kindIds(i).head
         val header = ByteBuffer.allocate(Integer.BYTES).putInt(if (tail.isDefined) id else -id).array().toVector
         val payload = tail.fold(header)(header ++ _)
-        Digest.hash(context ++ payload).bytes ++ payload
+        stamp(context ++ payload) ++ payload
       }
       def read(bytes: Bytes): (Int, Option[Bytes]) = {
         check(bytes.size >= TagBytes, Refusal.InvalidCursor)
-        val (stamp, payload) = bytes.splitAt(CheckBytes)
+        val (received, payload) = bytes.splitAt(CheckBytes)
         val id = ByteBuffer.wrap(payload.take(Integer.BYTES).toArray).getInt()
         val i = partIds.getOrElse(math.abs(id), throw TransferFailure(Refusal.InvalidCursor))
-        check(stamp == Digest.hash(context ++ payload).bytes && (id > 0 || bytes.size == TagBytes), Refusal.InvalidCursor)
+        check(MessageDigest.isEqual(received.toArray, stamp(context ++ payload).toArray) &&
+          (id > 0 || bytes.size == TagBytes), Refusal.InvalidCursor)
         i -> Option.when(id > 0)(payload.drop(Integer.BYTES))
       }
       def forPart(position: Option[Bytes], i: Int): Option[Bytes] = position.map { bytes =>
@@ -111,19 +128,23 @@ private[clickhouse] object ClickHouseTransferParts {
 
     def validate(stage: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = {
       val i = index(row.kind)
-      val positions = new Positions(stage.binding, "validate", encodeKey(key(row)))
+      val positions = new Positions(stage.binding, "validate", encodeKey(key(row)), checksum)
       parts(i).validate(stage, row, positions.forPart(position, i)).map(p => positions.save(i, Some(p)))
     }
     def promote(unit: ReadView, stage: StageView, row: Record, position: Option[Bytes]): Promotion = {
       val i = index(row.kind)
-      val positions = new Positions(stage.binding, "promote", encodeKey(key(row)))
+      val positions = new Positions(stage.binding, "promote", encodeKey(key(row)), checksum)
       val plan = parts(i).promote(unit, stage, row, positions.forPart(position, i))
       plan.copy(more = plan.more.map(p => positions.save(i, Some(p))))
     }
     def coverage(stage: StageView, position: Option[Bytes]): Option[Bytes] =
-      new Positions(stage.binding, "coverage", Vector.empty).sweep(position)(_.coverage(stage, _))
+      new Positions(stage.binding, "coverage", Vector.empty, authenticate).sweep(position)(_.coverage(stage, _))
+    // Only the control can construct CheckedCoverage, after checking the exact position against its
+    // native progress and preceding receipt. No process-local key is needed to reopen that checkpoint.
+    def journalCoverage(stage: StageView, checked: CheckedCoverage): Option[Bytes] =
+      new Positions(stage.binding, "coverage", Vector.empty, checksum).sweep(checked.position)(_.coverage(stage, _))
     def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] =
-      new Positions(at.snapshot, "products", Vector.empty).sweep(after)(_.checkProducts(unit, at, _, bounds))
+      new Positions(at.snapshot, "products", Vector.empty, authenticate).sweep(after)(_.checkProducts(unit, at, _, bounds))
   }
 
   private trait Admits extends FrozenAdmission { self: Composite =>
