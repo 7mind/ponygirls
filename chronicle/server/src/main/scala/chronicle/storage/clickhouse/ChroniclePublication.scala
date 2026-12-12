@@ -279,6 +279,15 @@ private[clickhouse] object Publication {
     }).getOrElse(Preparation.Refused)
   }
 
+  /** What an accepted Complete hands to an entry that takes up an index change in the same unit
+    * ([[ClickHousePiecesSwitch]]), all read at the unit's head: the claim, the staged generation and its generation's
+    * row as the switch holds them, the source's published generation, the parent, and whether the claim's standing at
+    * that head still holds. */
+  final case class Landing(claim: Claim, staging: StoredStaging, described: StoredGeneration, pointer: Option[UUID], parent: Option[PublicationParent], live: () => Boolean)
+  /** What an accepted Complete does before it writes: the ordinary publication does nothing. */
+  type Consume = (WriteView, Landing) => Unit
+  val Ordinary: Consume = (_, _) => ()
+
   def priorKeys(source: UUID, id: UUID): Vector[(String, String)] =
     Vector(Gen.name -> GenRow.key(source, id), PinRetirement.name -> PinRetirement.key(source, id))
 
@@ -293,7 +302,7 @@ private[clickhouse] object Publication {
     * that replaces a published generation of another lineage leaves that lineage's retirement. */
   def switch(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], call: StoredStaging, parent: Option[PublicationParent],
     run: Option[Row], hasTarget: Boolean, preparation: Preparation, segments: Int, counts: => Vector[(String, String, Long)],
-    parentRows: Vector[Option[Row]]): Boolean = {
+    parentRows: Vector[Option[Row]], consume: Consume): Boolean = {
     val claim = standing.claim
     val current = standing.current
     val published = standing.source.flatMap(_.published)
@@ -333,6 +342,8 @@ private[clickhouse] object Publication {
           case _ => None
         }
         accepted.foreach { publishingTicket =>
+          // Before any legacy write: an index change that this unit takes up observes the state the switch decided from.
+          consume(view, Landing(claim, staging, row, published.map(_.generation), parent, () => standing.current.exists((held, _) => held == job)))
           if (publishingTicket.isEmpty) retirement.inline(view, generation)
           val version = parent.fold(0)(_.version + 1)
           parent match {
@@ -379,7 +390,10 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part staged before its unit ([[Publication]]). This store has no last phase:
     * a piece is found by a search when a published generation holds it, and its resume hint names nothing. */
-  def publishProblems(claim: Claim, rows: ProblemRows): Boolean = try {
+  def publishProblems(claim: Claim, rows: ProblemRows): Boolean = publishWith(claim, rows, Publication.Ordinary)
+
+  /** `publishProblems` whose accepted Complete also runs `consume` in the switch's unit, before the legacy writes. */
+  private[clickhouse] def publishWith(claim: Claim, rows: ProblemRows, consume: Publication.Consume): Boolean = try {
     start(claim, rows.parent) match {
       case None => false
       case Some((staging, deleted, needsPrepare)) =>
@@ -405,7 +419,7 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
           val prior = rows.parent.toVector.flatMap(p => Publication.priorKeys(claim.sessionId, p.generation))
           val (found, read, ranges) = standing(view, claim, selected ++ prior, Vector(TagCounts.page(GCount, whole.generation)) ++ target)
           Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, read.take(selected.size).lift(2).flatten,
-            ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size))
+            ranges.drop(1).exists(_.nonEmpty), preparation, storageLimits.lineageSegments, TagCounts.rest(view, GCount, whole.generation, ranges(0)), read.drop(selected.size), consume)
         })
     }
   } catch { case _: Publication.Stale => false }

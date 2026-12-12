@@ -66,6 +66,10 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
   def writeHeadsOn[A](raw: WriteView)(work: RetrievalUnit => A): A =
     writeOn(raw, pagedHeads = true)((_, _, _, heads) => work(heads))
 
+  /** A borrow inside the caller's naming unit of the journal's view and the pieces index, never a second engine writer. */
+  def writeJoinedOn[A](raw: WriteView)(work: (ArchiveWrite, RetrievalUnit) => A): A =
+    writeOn(raw, pagedHeads = false)((archive, _, pieces, _) => work(archive, pieces))
+
   private def writeOn[A](raw: WriteView, pagedHeads: Boolean)(work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = {
     ClickHouseRetrieval.joint(raw) { joint =>
       SearchUnitsViews.scoped { scope =>
