@@ -791,11 +791,13 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val window=SearchPolicy.candidatesPerLeg
     /** A session of reader a in the project `rare`, published with `count` pieces, each with a text of its own and
       * farther from the vector `east` than the piece before it: the second component of the piece `index` is
-      * `from` and `index` steps. No piece and no head holds an operand's word. */
+      * `from` and `index` steps. No piece and no head holds an operand's word. Each piece is at the place of the
+      * session's one message, which a search shows as the piece's evidence. */
     def published(label: String,count: Int,from: Double,step: Double): UUID = {
       val request=source(List(s"$label head"))
       val session=s.archive.ingest("a",request.copy(metadata=request.metadata.copy(project=Some("rare")))).sessionId
-      s.storePublication(claim(s,"a"),List.tabulate(count)(index => IndexedChunk(Chunk(UUID.randomUUID(),session,s"$label piece $index","synthetic",Nil,Nil,0.0),List(1.0,from+step*index,0.0))))
+      val place=Fragments.split(request.messages).head.spans
+      s.storePublication(claim(s,"a"),List.tabulate(count)(index => IndexedChunk(Chunk(UUID.randomUUID(),session,s"$label piece $index","synthetic",Nil,place,0.0),List(1.0,from+step*index,0.0))))
       session
     }
     // Seven tenths of a window in each of two sessions, the second's pieces all farther than the first's; and ten

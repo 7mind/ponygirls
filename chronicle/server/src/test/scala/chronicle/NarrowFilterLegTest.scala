@@ -708,19 +708,32 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       for(search <- List(false,true)) {
         val route=if(search) "a search in a column's order" else "the list"
         val request=Request("a","mode:semantic project:rare needle",east,search)
-        /** Under `budget`: the request's answer (the sessions of its rows in their order, and its total), what it
-          * sent of its leg, the row of its first count, and the number of each count after it. */
-        def under(budget: SemanticLegBudget): ((List[UUID],Long),List[String],(Long,Boolean),List[Long]) = door(s,budget) { d =>
-          val (answer,sent)=d.executed(request.send(d.index))
+        /** What a read of the request answered: the sessions of its rows in their order, and its total. Of a search
+          * none: this fixture's pieces are planted by SQL and have no place in a message, and a search reads the
+          * place of a row's piece as the row's evidence once its page is selected (ArchiveSearchWitnesses.read),
+          * so here a search sends every statement of its legs and then fails at that read. A search's answers on
+          * this route are held on the fixture of the states, whose sessions were published. Any other failure, and
+          * every failure of the list, fails the case. */
+        def answerOf(read: Try[ArchiveResult]): Option[(List[UUID],Long)] = read.toEither match {
+          case Right(page) => Some((page.rows.map(_.head.id),page.total))
+          case Left(refused: DomainError) if search && refused.code=="projection" => None
+          case Left(other) => throw other
+        }
+        /** Under `budget`: the request's answer, what it sent of its leg, the row of its first count, and the number
+          * of each count after it. */
+        def under(budget: SemanticLegBudget): (Option[(List[UUID],Long)],List[String],(Long,Boolean),List[Long]) = door(s,budget) { d =>
+          val (read,sent)=d.executed(Try(request.send(d.index)))
+          val answer=answerOf(read)
           val counts=sentBy(sent)._1
           assert(counts.nonEmpty,s"$route: the request sent no count")
-          ((answer.rows.map(_.head.id),answer.total),sequence(sent),gatedRow(s,counts.head),counts.tail.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get)))
+          (answer,sequence(sent),gatedRow(s,counts.head),counts.tail.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get)))
         }
         // The recorded pieces are the gate's pieces: the count goes past the product's exact bound, finds the set,
         // and the set is ranked exactly.
         val (expected,ranked,within,after)=under(starved.copy(gatePieces=pieces,gatedScanChunks=gatedBound))
         assertEquals((ranked,within,after),(countedFirst(search,locked=false),(pieces.toLong,true),Nil),s"$route: recorded pieces within the gate")
-        assert(expected._1.nonEmpty && expected._1.forall(made.rare.contains) && expected._2>=expected._1.size,s"$route: the exact ranking's page is of sessions of rare: $expected")
+        assertEquals(expected.isEmpty,search,s"$route: the list's answer is taken, a search's is not: $expected")
+        expected.foreach((sessions,total) => assert(sessions.nonEmpty && sessions.forall(made.rare.contains) && total>=sessions.size,s"$route: the exact ranking's page is of sessions of rare: $expected"))
         // One piece less in the gate: the count stops one piece above the bound of its limit, and the set is walked.
         assertEquals(under(starved.copy(gatePieces=pieces-1,gatedScanChunks=gatedBound)),(expected,countedAndWalked(search),(gatedBound+1L,false),List(pieces.toLong)),s"$route: recorded pieces above the gate")
         // Above the gate and within the bound of that limit: ranked exactly, by that bound.
@@ -733,10 +746,11 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         // Whatever that walk returns and whatever follows it, the rows are sessions that the field admits, and at
         // least one: a window is complete, of a thousand of the project's pieces, or the read fails.
         door(s,SemanticLegBudget.production.copy(exactScanChunks=pieces-1,gatePieces=pieces,gatedScanChunks=gatedBound)) { d =>
-          val (walked,sent)=d.executed(request.send(d.index))
+          val (read,sent)=d.executed(Try(request.send(d.index)))
+          val walked=answerOf(read)
           val first=List.fill(5)("set")++List("gated count")++sentPage(search,exact=false)
           assertEquals(sequence(sent).take(first.size),first,s"$route: an exact bound one piece below the set, the product's scan")
-          assert(walked.rows.nonEmpty && walked.rows.forall(row => made.rare.contains(row.head.id)),s"$route: an exact bound one piece below the set, the product's scan: the rows are sessions of the project: ${walked.rows.map(_.head.id)}")
+          walked.foreach((sessions,_) => assert(sessions.nonEmpty && sessions.forall(made.rare.contains),s"$route: an exact bound one piece below the set, the product's scan: the rows are sessions of the project: $sessions"))
         }
         // The gate and the exact bound one number, as the product has them, one piece below the set. With the
         // numbers as recorded they are above the gate. With one session's number gone they say less than the
@@ -972,7 +986,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           // bound, and the page once more with the legs exact. Its legs rank every piece that reader a may read:
           // in the form text the one that has lost its reference is counted and not ranked, and refuses the read.
           val every=Set(f.plain,f.rare,f.again,f.grown,f.rewritten,f.branched,f.tagged,f.lost,f.shared,f.sharedRare)
-          val (answer,walked)=d.executed(Try(Request("a","mode:semantic (project:rare AND needle) OR thread",east,search).send(d.index)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other })
+          val (answer,walked)=d.executed(Try(Request("a","mode:semantic ((project:rare AND needle) OR thread)",east,search).send(d.index)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other })
           assertEquals((answer.map(page => (page.rows.map(_.head.id).toSet,page.total)),sequence(walked)),
             (form match { case _: StoredVector.Text => Left(("unavailable",SemanticLeg.incompleteDetail)); case StoredVector.Piece => Right((every,every.size.toLong)) },shortLeg(search,again=true)),s"$route: a field under OR")
         }
