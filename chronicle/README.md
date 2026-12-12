@@ -617,6 +617,16 @@ header and any draft are not portable restore authority. Before connecting any p
 an installation receipt atomic with the switch, reconciliation of ordinary omissions, and discovery and
 bounded cleanup of interrupted work even if nobody revisits that session. Neither selector changes here.
 
+**Held switch (internal; not wired).** PostgreSQL and memory can install one sealed earlier-space publication
+without embedding or granting consent. Its restore checkpoint binds the attempt and token, source birth,
+owner, published revision and generation, lineage, original descriptor and form, count/digest, and installed
+Manifest life and head. A changed publication refuses; a substituted mapping conflicts. After a lost reply,
+a fresh view confirms the exact installation, reports a clean writer conflict for the unchanged preparation,
+or leaves the outcome uncertain. On a durable three-piece × 256 Float32 PostgreSQL plant (load 76.30),
+receipt lookup, joined write and recovery observation used 3/56/13 JDBC executions, 3,827/92,904/21,789
+socket bytes and 1.89/54.48/7.58 ms from the publication-table lock reply through commit, respectively.
+These are one run's costs, not bounds. The receipt is maintenance evidence, not reader authorization.
+
 Both passes page by `ch_sources.id`. For heads, a read-only snapshot compares the current revision with the installed head's
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
