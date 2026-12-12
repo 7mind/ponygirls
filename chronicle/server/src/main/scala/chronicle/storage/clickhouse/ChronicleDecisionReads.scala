@@ -30,18 +30,29 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
   private def own(job: UUID, run: UUID, window: Int): Option[StoredCheckpoint] =
     view.get(Ckpt.name, CkptRow.key(job, run, annotation, window, 0)).map(CkptRow.value)
   private def gen(id: UUID): Option[StoredGeneration] = view.get(Gen.name, GenRow.key(claim.sessionId, id)).map(GenRow.value)
-    .filter(generation => generation.published && !generation.retired)
+  private def published(generation: StoredGeneration): Boolean = generation.published && !generation.retired
 
   private final case class Governing(version: Int, start: Int, generation: StoredGeneration, binding: (UUID, String))
 
   private final class Current(pointer: PublishedGeneration, val end: StoredGeneration) {
-    private val pointed = end.revision == pointer.revision && end.lineage == pointer.lineage
+    // The pointer and compatible profile identify an expected window even when the generation cannot supply work.
+    private val validEnd = published(end) && end.revision == pointer.revision && end.lineage == pointer.lineage &&
+      end.version.fold(pointer.version == 0 && end.parent.isEmpty)(_ == pointer.version)
     private def versionRows = OwnerOperationRows.rows(view, LVer, LVer.prefix(pointer.lineage)).map(LVerRow.value).takeWhile(_.version <= pointer.version)
-    private lazy val versions = if (!pointed || end.version.isEmpty) Vector.empty else versionRows.toVector
-    lazy val runs: Set[(UUID, UUID)] = versions.iterator.map(row => row.job -> row.run).toSet + (end.job -> end.run)
+    private lazy val versions = if (!validEnd || end.version.isEmpty) Vector.empty else versionRows.toVector
+    private def generation(id: UUID): Option[StoredGeneration] = if (id == end.id) Some(end) else gen(id)
+    private def versioned(generation: StoredGeneration, version: Int): Boolean =
+      published(generation) && generation.lineage == pointer.lineage && generation.profile == end.profile && generation.version.contains(version)
+    private def versionOf(row: StoredVersion): Option[StoredGeneration] = generation(row.generation).filter(versioned(_, row.version))
+
+    // LVer locates generations; its redundant job/run fields are not evidence of publication priority.
+    lazy val runs: Set[(UUID, UUID)] = if (!validEnd) Set.empty else
+      versions.iterator.flatMap(versionOf).map(generation => generation.job -> generation.run).toSet + (end.job -> end.run)
     lazy val referred: Set[String] = {
-      val root = if (end.version.isEmpty) Some(end.job -> end.run) else versions.headOption.filter(_.version == 0).map(row => row.job -> row.run)
-      root.iterator.flatMap { (job, run) =>
+      val root = if (!validEnd) None else if (end.version.isEmpty) Some(end)
+        else generation(pointer.lineage).filter(generation => versioned(generation, 0) && generation.parent.isEmpty)
+      root.iterator.flatMap { generation =>
+        val (job, run) = (generation.job, generation.run)
         OwnerOperationRows.rows(view, CkRef, CkRef.prefix(job, run, annotation.toString)).map(CkRefRow.value)
           .filter(row => row.sourceStage == annotation && row.sourcePart == 0).map(_.named)
       }.toSet
@@ -59,14 +70,14 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
     }
 
     def governs(window: Int): Option[Governing] = {
-      if (!pointed) return None
+      if (!validEnd) return None
       def at(generation: StoredGeneration, version: Int, start: Int): Option[Governing] =
         bound(generation).map(Governing(version, start, generation, _))
       end.version match {
         case None =>
-          if (pointer.version != 0 || end.parent.nonEmpty || view.range(LVer.page(pointer.lineage)(None, 1)).nonEmpty) None else at(end, 0, 0)
+          if (view.range(LVer.page(pointer.lineage)(None, 1)).nonEmpty) None else at(end, 0, 0)
         case Some(last) =>
-          if (last != pointer.version || versions.lastOption.forall(_.generation != end.id) || versions.size.toLong != last.toLong + 1L) None
+          if (versions.lastOption.forall(_.generation != end.id) || versions.size.toLong != last.toLong + 1L) None
           else {
             var parent = Option.empty[Governing]
             var chosen = Option.empty[Governing]
@@ -74,9 +85,8 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
             while (steps.hasNext) {
               val (row, index) = steps.next()
               val step = for {
-                generation <- if (row.generation == end.id) Some(end) else gen(row.generation)
-                if row.version == index && generation.version.contains(index) && generation.lineage == pointer.lineage &&
-                  generation.run == row.run && generation.job == row.job && generation.profile == end.profile && generation.parent == parent.map(_.generation.id)
+                generation <- versionOf(row) if row.version == index && generation.run == row.run && generation.job == row.job &&
+                  generation.parent == parent.map(_.generation.id)
                 start <- parent match {
                   case None => Some(0)
                   case Some(prior) => cut(prior)

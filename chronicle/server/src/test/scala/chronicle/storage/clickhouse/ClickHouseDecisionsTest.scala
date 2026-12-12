@@ -295,8 +295,34 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     val again = claimed(other, "b")
     assertEquals(again.runId, foreign.next.runId)
     register(storage, annotated.copy(embedding = annotated.embedding.copy(revision = "another-space")))
+    assertEquals(storage.windowDecision(own.next, decision(own.next, 7), true), WindowDecision.Undecided)
     assertEquals(storage.windowDecision(own.next, decision(own.next, 0), false), WindowDecision.Reused(value("earlier 0")))
+    assertEquals(references(storage, own.next.jobId), Vector(own.reference(0).copy(sourcePart = 1)))
     assertEquals(other.windowDecision(again, decision(again, 0), true), WindowDecision.Reused(value("decision part")))
+  }}
+
+  test("an unnameable claim profile is stale with or without a content hash") { ClickHouseFixture { fixture =>
+    val scene = new Scene(started(fixture)); import scene.{storage, next}
+    val forged = next.copy(profile = "x" * 200000)
+    val key = decision(next, 0)
+    def refused(key: CheckpointKey): List[String] = List(
+      code(storage.windowWork(forged, key))._1, code(storage.windowDecision(forged, key, true))._1)
+    assertEquals(refused(key.copy(contentHash = None)), List("stale-claim", "stale-claim"))
+    assertEquals(refused(key), List("stale-claim", "stale-claim"))
+    assertEquals(references(storage, next.jobId), Vector.empty)
+  }}
+
+  test("an exact reference checks its holder input before refusing an invalid named coordinate") { ClickHouseFixture { fixture =>
+    val scene = new Scene(started(fixture)); import scene.{storage, next, reference}
+    storage.writing(_.put(CkRefRow.row(reference(0).copy(sourceWindow = -1))))
+    val key = decision(next, 0)
+    val other = decision(next, 7).copy(window = key.window)
+    intercept[CheckpointInputMismatch](storage.checkpoint(next, other))
+    val before = slots(fixture)
+    assertEquals(code(storage.checkpoint(next, key))._1, "internal")
+    assertEquals(code(storage.windowWork(next, key))._1, "internal")
+    assertEquals(code(storage.windowDecision(next, key, true))._1, "internal")
+    assertEquals(slots(fixture), before)
   }}
 
   test("the lease of a claim is judged by the server at the commit of the unit that records a decision's reference: a claim whose lease ends inside that unit is answered as one that is no longer current, its one block is sent and refused, and no reference exists; the same call afterwards is refused at its read and sends no block") { ClickHouseFixture { fixture =>
@@ -417,6 +443,60 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     assertEquals((state(fixture), slots(fixture)), before)
     assertEquals(ask(1, false), WindowDecision.Reused(value("donor 1")))
     assertEquals(ask(7, false), WindowDecision.Reused(value("tempting same-profile hash")))
+  }}
+
+  test("the pointed retired other-space generation still makes a window expected even with a matching hash candidate") { ClickHouseFixture { fixture =>
+    val old = started(fixture)
+    val first = old.ingest("a", request(messages(0, 3)))
+    val donor = claimed(old)
+    old.checkpoint(donor, decision(donor, 0), value("older matching hash"))
+    store(old).advance((lease + 1).seconds)
+    append(old, first.sessionId, 1, 4)
+    val root = claimed(old)
+    store(old).storePublication(root, Nil)
+    val id = source(old, first.sessionId).published.get.generation
+    val generation = generationOf(old, first.sessionId, id)
+    old.writing(_.put(GenRow.row(generation.copy(retired = true))))
+    val (storage, _) = changed(fixture, old, root, 5)
+    val next = claimed(storage)
+    assertEquals(storage.publishedContent(next), Some(PublishedContent(id, root.revision, 4)))
+    val before = slots(fixture)
+    assertEquals(storage.windowDecision(next, decision(next, 0), true),
+      unmatched(id, None, UnmatchedDecision.Held.Nothing, UnmatchedDecision.Matched.Nothing, false))
+    assertEquals((slots(fixture), references(storage, next.jobId)), (before, Vector.empty))
+    assertEquals(storage.windowDecision(next, decision(next, 0), false), WindowDecision.Reused(value("older matching hash")))
+  }}
+
+  test("a mismatched lineage version cannot grant priority to its job or that job's references") { ClickHouseFixture { fixture =>
+    val old = started(fixture)
+    val first = old.ingest("a", request(messages(0, 3)))
+    val root = claimed(old)
+    store(old).storePublication(root, Nil)
+    val id = source(old, first.sessionId).published.get.generation
+    def donor(expected: Int, label: String): Claim = {
+      append(old, first.sessionId, expected, expected + 3)
+      val next = claimed(old)
+      (0 to 1).foreach(window => old.checkpoint(next, decision(next, window), value(label)))
+      next
+    }
+    val older = donor(1, "older")
+    store(old).advance((lease + 1).seconds)
+    val newer = donor(2, "newer")
+    val (storage, _) = changed(fixture, old, newer, 6)
+    val next = claimed(storage)
+    old.writing(_.put(LVerRow.row(StoredVersion(id, 0, id, older.runId, older.jobId))))
+    val byRun = storage.windowDecision(next, decision(next, 0), false)
+    // Next point the version index at a run with no hash posting but with a reference to the older work.
+    val bogus = UUID.randomUUID()
+    old.writing { view =>
+      view.put(LVerRow.row(StoredVersion(id, 0, id, bogus, older.jobId)))
+      val key = decision(older, 1)
+      view.put(CkRefRow.row(StoredReference(older.jobId, bogus, key.stage, 1, 0, key.inputHash, older.jobId, older.runId,
+        key.stage, 1, 0, IndexCheckpoints.hash(value("older")))))
+    }
+    val byReference = storage.windowDecision(next, decision(next, 1), false)
+    assertEquals(List(byRun, byReference), List.fill(2)(WindowDecision.Reused(value("newer"))))
+    assertEquals(references(storage, next.jobId).map(ref => ref.sourceJob -> ref.sourceRun), Vector.fill(2)(newer.jobId -> newer.runId))
   }}
 
   test("a root's exact referenced coordinates outrank an earlier page of hash postings") { ClickHouseFixture { fixture =>

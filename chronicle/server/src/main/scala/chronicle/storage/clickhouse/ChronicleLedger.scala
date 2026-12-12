@@ -316,6 +316,7 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     Checkpoints.own(own, key) match {
       case Some(stored) => Some(Checkpoints.verified(view, claim.owner, claim.sessionId, stored))
       case None => Checkpoints.reference(reference, key).map { stored =>
+        Check(stored.sourceStage == key.stage && stored.sourceWindow >= 0 && stored.sourcePart >= 0, "internal", "invalid named checkpoint coordinates")
         val checkpoint = view.get(ChronicleKinds.Ckpt.name, stored.named).map(Checkpoints.decode).getOrElse(throw DomainError("internal", "checkpoint reference names no checkpoint"))
         lazy val registered = registry
         Check(stored.stage == checkpoint.stage && stored.output == checkpoint.output &&
@@ -349,7 +350,8 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     def choose(view: ReadView): (StoredJob, Either[WindowDecision, StoredCheckpoint]) = {
       val profilePage = if (asDecision) Vector(Registry.page) else Vector.empty
       // Keep the batched legacy page for the one-space rule. The two-space chooser never consumes it.
-      val candidates = key.contentHash.filter(_ => key.stage != IndexingStage.Embedding).map(content => Checkpoints.candidates(claim, key.stage, content)).toVector
+      val candidates = key.contentHash.filter(_ => key.stage != IndexingStage.Embedding && knownProfiles(claim.profile) && Keys.fits(claim.profile))
+        .map(content => Checkpoints.candidates(claim, key.stage, content)).toVector
       val coordinatesAtKey = coordinates(claim, key)
       val (found, rows, ranges) = standing(view, claim, coordinatesAtKey ++ CohortRetirement.runKeys(claim), profilePage ++ candidates)
       val job = authorized(found, prefix = false)
