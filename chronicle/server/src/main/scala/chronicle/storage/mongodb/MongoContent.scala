@@ -238,26 +238,50 @@ private[mongodb] object Content {
     * their octets and not their folds. `projection` when the store does not hold exactly these heads, or the pieces
     * of a message do not hold exactly the bytes that its head states; `stored-row` when those bytes are no UTF-8
     * ([[decoded]]). */
-  def values(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration]): Vector[Message] = if (messages.isEmpty) Vector.empty else {
+  def values(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration]): Vector[Message] =
+    readValues(unit, extent, messages, within, None)
+
+  /** A transfer admits the aggregate sizes before reconstructing and checks the independent head identity. */
+  def archiveValues(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], inspect: Long => Unit): Vector[Message] =
+    readValues(unit, extent, messages, None, Some(inspect))
+
+  private def readValues(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration],
+    inspect: Option[Long => Unit]): Vector[Message] = if (messages.isEmpty) Vector.empty else {
     val (from, until) = (messages.head.position, messages.last.position + 1)
     require(messages.map(_.position) == (from until until).toVector && until <= extent.messages, "the messages of one fetch are consecutive positions of the revision")
-    val rests = Heads.collection.in(unit).all(ContentRows.bounded(Query(Heads.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("rest", UploadCommit.RestBytes)), within)).map { document =>
+    val fields = if (inspect.isEmpty) ContentRows.only("rest", UploadCommit.RestBytes) else ContentRows.only("rest", UploadCommit.RestBytes, "id", "role")
+    val rests = Heads.collection.in(unit).all(ContentRows.bounded(Query(Heads.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(fields), within)).map { document =>
+      inspect.foreach(_(ContentRows.size(document)))
       val stored = Stored(Heads.collection.name, document)
+      val position = Heads.position(stored.id)
       val split = Option.when(document.containsKey(UploadCommit.RestBytes))(stored.int(UploadCommit.RestBytes))
-      (Heads.position(stored.id), stored.text("rest"), split)
+      val identity = inspect.map { _ =>
+        if (position < from || position >= until || split.exists(size => size <= 0 || size > messages(position - from).cost)) missing
+        stored.text("id") -> stored.text("role")
+      }
+      (position, stored.text("rest"), split, identity)
     }
     if (rests.map(_._1) != messages.map(_.position)) missing
     val texts = messages.map(message => new java.io.ByteArrayOutputStream(Math.toIntExact(message.size)))
     val extras = rests.map(_._3.map(size => new java.io.ByteArrayOutputStream(size)))
     var last = (from - 1, -1)
     Pieces.collection.in(unit).foreach(ContentRows.bounded(Query(Pieces.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("octets", UploadCommit.RestPiece)), within)) { document =>
+      inspect.foreach(_(ContentRows.size(document)))
       val stored = Stored(Pieces.collection.name, document)
       val (position, number) = Pieces.named(stored.id)
       // The pieces of a message are numbered from 0 without a gap, and the server answers them in the keys' order.
       if (position < from || position >= until || number != (if (position == last._1) last._2 + 1 else 0)) missing
       last = (position, number)
-      texts(position - from).write(octets(stored))
-      if (document.containsKey(UploadCommit.RestPiece)) extras(position - from).getOrElse(missing).write(stored.bytes(UploadCommit.RestPiece))
+      val index = position - from
+      val text = octets(stored)
+      if (inspect.nonEmpty && text.length > messages(index).size - texts(index).size()) missing
+      texts(index).write(text)
+      if (document.containsKey(UploadCommit.RestPiece)) {
+        val extra = extras(index).getOrElse(missing)
+        val bytes = stored.bytes(UploadCommit.RestPiece)
+        if (inspect.nonEmpty && bytes.length > rests(index)._3.getOrElse(missing) - extra.size()) missing
+        extra.write(bytes)
+      }
     }
     messages.lazyZip(rests).lazyZip(texts).lazyZip(extras).map { (message, rest, text, extra) =>
       if (text.size.toLong != message.size) missing
@@ -265,7 +289,9 @@ private[mongodb] object Content {
         if (!rest._3.contains(buffer.size())) missing
         decoded(buffer.toByteArray)
       }
-      stored(fields).copy(text = decoded(text.toByteArray))
+      val decodedMessage = stored(fields).copy(text = decoded(text.toByteArray))
+      if (rest._4.exists(_ != (decodedMessage.id -> decodedMessage.role))) missing
+      decodedMessage
     }
   }
   /** The text whose UTF-8 form the stored octets `bytes` are: a whole text, or the part of one between two points at

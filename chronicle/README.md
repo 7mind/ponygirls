@@ -4001,3 +4001,22 @@ The identity of a transfer target is the native identity of the runtime's head c
 was dropped and created again is therefore another target: it is reported by what it holds (Occupied, and a journal
 read for the old reservation answers a wrong reservation), also when records of the old reservation survive in it. In
 both cases the transfer does not go on and the source stays frozen until an operator has looked.
+
+#### MongoDB committed archive content readback (internal)
+
+The private store-placement view covers sources, revision bindings and cuts, origins, committed messages and
+record keys, revision files, files and file blocks. It does not import, expose the view to the server or
+change placement admission. The logical epoch UUID is stored once on an imported epoch's base revision;
+MongoDB's local source/revision coordinate is not that UUID. A legacy cut is not extendable, even if its raw
+file happens to end on a line boundary. Only committed cuts govern the byte views; unnamed data owned by a
+writer and payload awaiting purge are not part of the archive.
+
+Before paging, a bounded census checks the product cuts in both directions. Its witness-bound locators
+hold keys, ranges, byte lengths and proof digests, not archived text or raw SHA tails. Sparse record-key
+ranges seek only windows with keys (up to 64 KiB or 128 keys per range, except for one indivisible line).
+The first readback admits individually measured values and revision BSON up to 8 MiB, raw lines up to
+4 MiB including their terminator, and up to 128 MiB of charged locator state. The bounds do not increase
+any native write limit. Files are read in exact byte windows; a containing legacy file is not subject to
+an 8 MiB datum limit. Each native selection charges examined rows and BSON including a raw predecessor
+even when most of that stride lies outside the logical window. Oversized or unprovable shapes need a
+source-side correction or an explicit limit decision before reservation, not omission during copy.
