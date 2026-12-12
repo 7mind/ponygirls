@@ -815,6 +815,8 @@ limits; an over-cap source refuses `Limit` with kind and range before reservatio
 Batch catalogue, its `(lineage, lane, origin)` prefixes, and the rows and bytes of the actual `(owner, source, stage)`
 tuples, including rows below a batch's added range. Physical guards are 65,536 rows, 32 MiB read and 64 MiB query
 memory per statement (including surrounding granules), not guarantees that `LIMIT` makes a scan cheaper.
+Catalogue response framing is charged on the rows found, not on the unused slots in the census ceiling.
+A Context-only publication promoted and verified on an owned target with a 120 KiB engine answer limit.
 
 Each promotion prices one product row/INSERT and one `ch.batch` collector name, including actual frame bytes,
 control-row encoding and the installing reread. It consumes only its focus and that focus's own control-priced

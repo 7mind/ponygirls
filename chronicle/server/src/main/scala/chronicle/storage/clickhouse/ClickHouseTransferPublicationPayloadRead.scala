@@ -19,8 +19,9 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadRead {
   private def select[A](view: ReadView, k: Key, sql: String, tables: List[SnapshotTable], args: List[(String, Parameter)])(read: ponygirls.clickhouse.Record => A): Vector[A] =
     try view.select(SnapshotQuery(sql + Settings, tables, args))(read)
     catch { case e: ClickHouseFailure if e.exception.exists(ReadLimitCodes) => refuse(k, Refusal.Limit) }
+  private val AnswerRowRoom = 160L
   def room(answerBytes: Long, limit: Long, rows: Int): Long =
-    limit.min(RetainedBytes).min(ReadLimits.of(answerBytes).answerBytes - rows * 160L).max(0L)
+    limit.min(RetainedBytes).min(ReadLimits.of(answerBytes).answerBytes - rows * AnswerRowRoom).max(0L)
   def weight(r: StagedRow): Long = r.values.iterator.map {
     case StagedValue.Text(s) => utf8(s).size.toLong
     case _ => throw new IllegalArgumentException("publication payload columns must be text")
@@ -31,10 +32,13 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadRead {
   private def controls(view: ReadView, k: Key, native: Kind, prefix: String, limit: Long, filter: String): Vector[Row] = {
     val query = s"SELECT if(ok,key,'') AS pkey, if(ok,body,'') AS pbody, if(ok,s1,'') AS ps1, if(ok,s2,'') AS ps2, " +
       "n1,n2,if(ok,a1,[]) AS pa1,if(ok,a2,[]) AS pa2,ok FROM " +
-      s"(SELECT *,toUInt8(count() OVER () <= $CensusRows AND sum(weight) OVER () <= {budget:UInt64}) AS ok FROM " +
+      s"(SELECT *,toUInt8(count() OVER () <= $CensusRows AND sum(weight) OVER () <= {budget:UInt64} " +
+      s"AND sum(weight) OVER () + count() OVER () * $AnswerRowRoom <= {answer:UInt64}) AS ok FROM " +
       s"(SELECT *, length(key)+length(body)+length(s1)+length(s2)+arraySum(arrayMap(x -> length(x)+8,a1))+arraySum(arrayMap(x -> length(x)+8,a2)) AS weight " +
       s"FROM catalogue $filter ORDER BY key LIMIT ${CensusRows + 1}))"
-    select(view, k, query, List(SnapshotTable("catalogue", native.name, prefix)), List("budget" -> Parameter.Whole(room(view.maxAnswerBytes, limit, CensusRows)))) { r =>
+    // As in the frozen census, charge each observed row, not every slot in the admitted directory.
+    val args = List("budget" -> Parameter.Whole(limit.min(RetainedBytes)), "answer" -> Parameter.Whole(ReadLimits.of(view.maxAnswerBytes).answerBytes))
+    select(view, k, query, List(SnapshotTable("catalogue", native.name, prefix)), args) { r =>
       check(k, r.whole("ok") == 1, Refusal.Limit)
       Row(native.name, r.text("pkey"), r.text("pbody"), Columns.empty.copy(s1 = r.text("ps1"), s2 = r.text("ps2"), n1 = r.whole("n1"), n2 = r.whole("n2"),
         a1 = r.texts("pa1"), a2 = r.texts("pa2")))

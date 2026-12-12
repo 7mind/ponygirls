@@ -22,6 +22,10 @@ final class PostgresToClickHousePublicationPayloadTest extends munit.FunSuite {
   test("an owned product-written slice keeps historical passages, Context and opening windows across native recovery") {
     ClickHouseTransferPublicationPayloadPair.run(ClickHouseTransferPublicationPayloadPair.Small)
   }
+
+  test("a Context-only publication reaches Ready with a small native answer budget") {
+    ClickHouseTransferPublicationPayloadPair.smallAnswer()
+  }
 }
 
 private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends munit.Assertions {
@@ -48,14 +52,14 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
     }
     loop(None, Vector.empty, 256)
   }
-  private def slice(read: PostgresTransferPreparation): StoreExport = new StoreExport {
+  private def slice(read: PostgresTransferPreparation, included: Vector[Logical]): StoreExport = new StoreExport {
     def exporting[A](bounds: Bounds)(work: ExportView => IO[A]): IO[A] = read.requireUnchanged *> work(new ExportView {
       val witness = ExportWitness.Source(read.frozen)
       def requireUnchanged: IO[Unit] = read.requireUnchanged
       def validateClosure: IO[Unit] = read.requireUnchanged
       def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = read.fileWindow(file, offset, length)
       def page(kind: Logical, after: Option[Cursor]): IO[Page] =
-        if (kinds.contains(kind)) read.page(kind, after, bounds) else IO.pure(Page(Vector.empty, None))
+        if (included.contains(kind)) read.page(kind, after, bounds) else IO.pure(Page(Vector.empty, None))
     })
   }
   private def elapsed(from: Long): Double = (System.nanoTime() - from) / 1e9
@@ -96,13 +100,19 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
           override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = pg.publishProblems(claim, new ProblemRows {
             def parent: Option[PublicationParent] = rows.parent
             private var replaced = Option.empty[UUID]
+            private var sentOpening = false
             def passages(from: Int)(write: (Int, ProblemRows.Passages) => Unit): ProblemRows.Replayed = rows.passages(from) { (step, batch) =>
-              def changed(p: ProblemPassages.Passage) = if (p.ordinal == 0) {
+              def changed(p: ProblemPassages.Passage, initial: String) = if (p.ordinal == 0) {
                 replaced = Some(p.id)
-                p.copy(id = firstPassage, initialSummary = original)
+                p.copy(id = firstPassage, initialSummary = initial)
               } else p
-              val opened = batch.opened.map(changed)
-              val closed = batch.closed.map(changed)
+              // The worker can omit a separate opening when a passage opens and closes in one step.
+              // Supply both notifications to the actual PG writer so its insert keeps A before updating to B.
+              val opening = if (sentOpening || batch.opened.exists(_.ordinal == 0)) batch.opened
+                else batch.opened ++ batch.closed.filter(_.ordinal == 0)
+              val opened = opening.map(changed(_, original))
+              sentOpening ||= opened.exists(_.ordinal == 0)
+              val closed = batch.closed.map(p => changed(p, p.summary))
               val spans = batch.spans.map(s => if (replaced.contains(s.passageId)) s.copy(passageId = firstPassage) else s)
               write(step, batch.copy(opened = opened, closed = closed, spans = spans))
             }
@@ -147,7 +157,7 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
           } yield read
           fixture.use { read => for {
             _ <- read.prepareForSeal(Wide, Single)
-            view = slice(read)
+            view = slice(read, kinds)
             rows <- view.exporting(Single)(v => kinds.traverse(k => drain(v, k, Single).map(k -> _)).map(_.toMap))
             payload = payloadKinds.flatMap(rows)
             blocks = rows(Logical.ValueBlock).map(_.asInstanceOf[Record.ValueBlock])
@@ -257,4 +267,46 @@ private[clickhouse] object ClickHouseTransferPublicationPayloadPair extends muni
     }
     println(f"payload pair completed: ${elapsed(startedAt)}%.2f s, load $load")
   }
+
+  def smallAnswer(): Unit = postgres { config =>
+    started(config) { db =>
+      val pg = new PostgresArchive(db, config)
+      val receipt = pg.ingest("a", request(List(context(0))))
+      assert(ModelFixtures.worker(pg, new Scripted, new Vectors, config, new WorkerLog().logger).once.unsafeRunSync())
+      val source = inputs(config, db)
+      val binding = source.binding
+      val fence = new PostgresTransferFence(db, binding)
+      val included = Authority ++ Vector(Logical.Source, Logical.Revision, Logical.Origin, Logical.Generation, Logical.Interval,
+        Logical.Passage, Logical.Span, Logical.Context)
+      ClickHouseFixture { f =>
+        val cfg = Engines.config(f.db, Engines.Units).copy(maxAnswerBytes = 120L * 1024L)
+        val native = new Physical(f.db.direct, f.db.name, Engines.Units)
+        val jobs = Map(RevisionId(receipt.sessionId, 1) -> receipt.jobId)
+        val fixture = for {
+          engine <- ponygirls.clickhouse.ClickHouseEngine.resource(cfg)
+          target = new ClickHouseTransfer(engine, native, cfg, source.declaration, binding.placement, binding.accountKeyIdentity,
+            binding.adoption, binding.policy, Wide, ClickHouseTransferPublicationPayloadParents(cfg, Wide, jobs))
+          tmp <- directory
+          empty <- Resource.eval(pristine(target))
+          frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
+          read <- PostgresTransferPreparation.open(fence, frozen, tmp, db.profiles, config.indexingPolicy.defaultEnabled, None)
+        } yield (target, read)
+        fixture.use { (target, read) => for {
+          _ <- read.prepareForSeal(Wide, Single)
+          view = slice(read, included)
+          rows <- view.exporting(Single)(v => included.traverse(k => drain(v, k, Single).map(k -> _)).map(_.toMap))
+          _ <- IO {
+            assertEquals(rows(Logical.Passage), Vector.empty)
+            assertEquals(rows(Logical.Context).size, 1)
+          }
+          manifest <- view.exporting(Wide)(ExportView.scan(_, Wide))
+          captured = Slice(view, manifest, Reservation(read.frozen, manifest.root), rows)
+          copied <- copy(target, captured, Wide)
+          _ <- fill(target, captured.reservation, Wide, copied)
+          _ <- verify(target, captured, Single)
+        } yield () }.unsafeRunSync()
+      }
+    }
+  }
+
 }
