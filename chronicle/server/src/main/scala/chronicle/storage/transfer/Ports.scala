@@ -268,9 +268,8 @@ private[chronicle] object TheJournal {
     case _ => throw TransferFailure(Refusal.NotImporting)
   }
   def copyDigest(reservation: Reservation, expected: Progress, page: Page): Digest = expected.phase match {
-    case Phase.Copy(kind, after) => frameDigest("chronicle-transfer-copy-unit-v1",
-      (Vector(reservation.binding.bytes, longBytes(expected.sequence.value), longBytes(kind.id), cursor(after), cursor(page.next)) ++
-        page.records.map(encode))* )
+    case Phase.Copy(kind, after) => recordFieldsDigest("chronicle-transfer-copy-unit-v1",
+      Vector(reservation.binding.bytes, longBytes(expected.sequence.value), longBytes(kind.id), cursor(after), cursor(page.next)), page.records)
     case _ => throw TransferFailure(Refusal.NotImporting)
   }
   /** `work` hashes the actual logical link/fill plan and its content, not attempt-specific native stage IDs. */
