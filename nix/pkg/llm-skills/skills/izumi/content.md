@@ -129,7 +129,7 @@ and `plugins` in packages of their own.
 // build.sbt (with project/build.properties: sbt.version=1.12.11)
 val izumi = "1.2.25" // the latest stable release; 1.3.0-Mx are milestones
 
-scalaVersion := "3.3.7" // verified on JDK 21 with 3.3.7, 3.9.0 and 2.13.18; 3.10.0 does not compile PluginDef (section 10)
+scalaVersion := "3.3.7" // izumi 1.2.25 was verified with 3.3.7, 3.9.0 and 2.13.18 on JDK 21; with 3.10.0 a PluginDef does not compile
 name         := "shortener"
 organization := "example"
 version      := "0.1.0"
@@ -647,7 +647,8 @@ Capabilities taken as constructor parameters: `Clock2[F]`, `Entropy2[F]`,
   chosen runtime. For ZIO that is every row above, the capabilities, and,
   with `zio-interop-cats` on the classpath, cats-effect's `Async`.
 - **State**: `F.mkRef` inside a `Lifecycle.LiftF` (needs `Applicative2` or
-  stronger), bound with `.fromResource[...]`, as `Links.Dummy`.
+  stronger), bound with `.fromResource[...]`, as `Links.Dummy`. On the
+  ref: `get`, `modify(f)`, `update_(f)` (`update` returns the new value).
 - **Errors**: one closed error type per component; the method's `E` is the
   narrowest that is true. A consumer handles a dependency's error or maps
   it into its own type. Do not encode what nobody can handle (out of
@@ -738,7 +739,10 @@ makeSubcontext[H](submodule).localDependency[RequestId] // consumer: `Subcontext
 - `RoleService[F[Throwable, _]]`: `start` returns a
   `Lifecycle[F[Throwable, _], Unit]`. Its acquire must finish; what runs
   for the life of the service is a resource in the graph (a server) or a
-  fiber: `Lifecycle.fork_((work *> F.sleep(10.seconds)).forever)`. The
+  fiber: `Lifecycle.fork_((work *> F.sleep(10.seconds)).forever)`, with
+  `Monad2: Fork2: Temporal2`. What else `start` has to do goes into the
+  forked effect (`fork_(log.info("started") *> loop)`), not into a
+  `flatMap` of lifecycles, which needs more evidence than a role has. The
   launcher then waits for a signal and releases everything in order.
   `RoleTask[F[Throwable, _]]`: `start` returns `F[Throwable, Unit]`. Tasks
   run first; a launch of tasks only ends after the last one.
@@ -906,8 +910,7 @@ ElasticMQ and Zookeeper. By default a matching container is reused and
 stays up after the run. `docker ps -a -f 'label=distage.type'` lists what
 distage started on this docker daemon, for any project: remove by id the
 ones that are yours. Put a component that depends on the container among
-the memoization roots. Never run a database or a broker inside the JVM as
-a "dummy".
+the memoization roots.
 
 ## 9. logstage
 
@@ -946,14 +949,9 @@ a "dummy".
 ## 11. Where to look
 
 - https://github.com/7mind/distage-example, directory `bifunctor-tagless`:
-  the reference application (roles in `jvm/.../LeaderboardRole.scala`,
-  plugins in `.../plugins/`, repositories and dummies in
-  `shared/.../repo/`, tests in `jvm/src/test/.../tests.scala`). Its
-  Scala.js half runs the same components and routes on dummy repositories
-  in a browser.
-- https://izumi.7mind.io/ : `distage/basics`, `distage/distage-framework`,
-  `distage/distage-testkit`, `distage/distage-framework-docker`, `bio/`,
-  `logstage/`, and `guidelines.html`, the workflow this skill follows.
-- The sources of the pinned version, when a signature is in doubt: the
-  tag `v<version>` of https://github.com/7mind/izumi. Check a signature
-  before guessing it.
+  the reference application. Its Scala.js half runs the same components
+  and routes on dummy repositories in a browser.
+- https://izumi.7mind.io/ : `distage/`, `bio/`, `logstage/`, and
+  `guidelines.html`, the workflow this skill follows.
+- The tag `v<version>` of https://github.com/7mind/izumi when a signature
+  is in doubt. Check a signature before guessing it.
