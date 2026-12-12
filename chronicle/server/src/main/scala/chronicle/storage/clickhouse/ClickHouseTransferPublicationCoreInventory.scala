@@ -17,19 +17,35 @@ private[clickhouse] object ClickHouseTransferPublicationCoreInventory {
   private def refuse(reason: Refusal, range: Int): Nothing = throw TransferFailure(reason, Some(M.Kind.Interval), Some(range))
   private def checked[A](r: Int)(work: => A): A = try work catch {
     case e: StorageFailure if e.state.contains("stored-row") => refuse(Refusal.InvalidRecord, r)
-    case ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(158 | 241 | 307)) => refuse(Refusal.Limit, r)
+    case e: ClickHouseFailure if e.exception.exists(Set(158, 241, 307)) => refuse(Refusal.Limit, r)
     case _: ponygirls.clickhouse.AnswerTooLarge => refuse(Refusal.Limit, r)
   }
   private def bucket(id: UUID): Int = (id.getMostSignificantBits >>> 56).toInt
   // SQL projection of the native Measure.of charge; all observed columns travel only after this check.
   private val weight = s"${Measure.HeaderBytes + LSeg.name.length} + length(key) + length(body) + length(s1) + length(s2) + arraySum(arrayMap(x -> length(x) + 16, arrayConcat(a1,a2)))"
 
+  private val prefixAlphabet = "0123456789abcdef"
+  val prefixes: Vector[String] = prefixAlphabet.toVector.map(_.toString)
+  private val outsidePrefixes = "empty(key) OR position({alphabet:String}, substring(key, 1, 1)) = 0"
+
+  /** A keys-only scalar, once per native kind at the caller's checked snapshot. No content/locator
+    * crosses the wire. The audit covers exactly the complement of the prefix partitions; the
+    * inventory codecs check the rest of each address. Bad first bytes, including an empty key,
+    * have no logical UUID, so there is no truthful manifest range. */
+  def audit(view: ReadView, kind: Kind, logical: M.Kind, limits: Limits): Unit = {
+    val n = try view.select(SnapshotQuery(s"SELECT countIf($outsidePrefixes) AS malformed FROM pub_key_audit${limits.settings}",
+      List(SnapshotTable("pub_key_audit", kind.name, "")), List("alphabet" -> Parameter.Text(prefixAlphabet))))(_.whole("malformed")).head
+    catch { case e: ClickHouseFailure if e.exception.exists(Set(158, 241, 307)) => throw TransferFailure(Refusal.Limit, Some(logical)) }
+    if (n != 0L) throw TransferFailure(Refusal.InvalidRecord, Some(logical))
+  }
+
   /** Fixed leading UUID-hex prefixes. Native result limits are not physical scan limits. */
   def groups(view: ReadView, limits: Limits): Vector[Group] = {
+    audit(view, LSeg, M.Kind.Interval, limits)
     val out = Vector.newBuilder[Group]
     var room = limits.groups
-    for (r <- 0 until 256 by 16) checked(r) {
-      val prefix = Integer.toHexString(r >>> 4)
+    for ((prefix, nibble) <- prefixes.zipWithIndex) checked(nibble << 4) {
+      val r = nibble << 4
       val table = List(SnapshotTable("interval_keys", LSeg.name, prefix))
       val found = view.select(SnapshotQuery(s"SELECT substringIndex(key, '/', 2) AS address, count() AS n " +
         s"FROM interval_keys GROUP BY address ORDER BY address LIMIT {take:UInt64}${limits.settings}", table, List("take" -> Parameter.Whole(room.toLong + 1)))) { row =>
