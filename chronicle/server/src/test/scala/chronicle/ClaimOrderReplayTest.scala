@@ -175,4 +175,12 @@ abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.Fun
 final class ClaimOrderReplayDummyTest extends ClaimOrderReplayContract(MemoryAdapter)
 /** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract. */
 final class ClaimOrderReplayTest extends ClaimOrderReplayContract(PostgresAdapter) with ClaimOrderRequiresPostgres
-final class ClaimOrderReplayClickHouseTest extends ClaimOrderReplayContract(chronicle.storage.clickhouse.ClickHouseAdapter)
+final class ClaimOrderReplayClickHouseTest extends ClaimOrderReplayContract(chronicle.storage.clickhouse.ClickHouseAdapter) {
+  /** Owner decision Q600 (12 December 2026): 40 minutes on this leg; newly registered ClickHouse cases get a
+    * bound based on their first reported measurements. The 892-job replay took 969 s unprofiled at a host
+    * load of 56 to 103, against the leg's former five minutes. In the 1,288 s profiled replay, claims took 306 s
+    * (489 calls, 13 statements and about 430,000 server rows per call); the fixture took 25 s advancing leases,
+    * 94 s reading queue snapshots and 119 s planting jobs. The bulk apply took 0.7 s, leaving about 744 s
+    * outside those measured operations. The other legs keep the contract's bound. */
+  override val munitTimeout: Duration = chronicle.storage.clickhouse.ClickHouseAdapter.caseBound(40.minutes)
+}
