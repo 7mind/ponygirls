@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.unsafe.implicits.global
 import chronicle.{AccountFixtures, Auth}
 import chronicle.api.{ClientEnvelope, Operation, Result, Scope}
-import chronicle.storage.transfer.Manifest.*
+import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
 import chronicle.storage.transfer.TransferPairSupport.*
 import io.circe.Json
 import java.util.UUID
@@ -46,7 +46,7 @@ final class PostgresToClickHouseAuthorityTest extends munit.FunSuite {
           ClickHouseTransfer.resource(engine, source.declaration, binding.placement, binding.accountKeyIdentity, binding.adoption, binding.policy, Wide)
             .use { target => for {
               empty <- pristine(target)
-              slice <- capture(db, binding, empty.head.target, Authority)
+              slice <- capture(db, binding, empty.head.target, Authority ++ Vector(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget))
               _ <- cats.effect.IO(Authority.foreach(k => assert(slice.rows(k).nonEmpty, s"empty source $k")))
               staged <- copy(target, slice, Wide)
               _ <- fill(target, slice.reservation, Wide, staged)

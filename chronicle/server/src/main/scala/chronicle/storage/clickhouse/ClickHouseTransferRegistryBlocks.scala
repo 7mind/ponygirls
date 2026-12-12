@@ -129,40 +129,65 @@ private[clickhouse] object ClickHouseTransferRegistryBlocks {
     if (bytes.size <= BlockBytes) Value.SemanticJson(json)
     else Value.Blocked(ValueForm.SemanticJson, ValueRef(bytes.size.toLong, Digest.hash(bytes)))
 
+  private final class Assembly(k: Key, ref: ValueRef, limit: Long) {
+    check(ref.length > BlockBytes, k, Refusal.InvalidBytes)
+    check(ref.length <= ValueBytes && ref.length <= limit, k, Refusal.Limit)
+    private val hash = new ByteCheck(ref)
+    private val buffer = new Array[Byte](ref.length.toInt)
+    def offset: Long = hash.offset
+    def done: Boolean = offset == ref.length
+    def add(piece: Record.ValueBlock): Unit = {
+      val at = offset
+      check(piece.parent == k && piece.field == ValueField.Descriptor && piece.offset == at, k, Refusal.InvalidBytes)
+      located(k)(hash.block(at, piece.bytes))
+      piece.bytes.copyToArray(buffer, at.toInt)
+    }
+    def result(): (Json, Bytes) = {
+      located(k)(hash.finish())
+      val bytes = buffer.toVector
+      val raw = text(bytes, k)
+      syntax(raw, k)
+      val j = io.circe.parser.parse(raw).getOrElse(throw TransferFailure(Refusal.InvalidBytes, Some(k.kind), Some(rangeOf(k))))
+      val encoded = canonical(j, k)
+      check(encoded == bytes, k, Refusal.InvalidBytes)
+      j -> encoded
+    }
+  }
+  private def located[A](k: Key)(work: => A): A = try work catch {
+    case e: TransferFailure if e.range.isEmpty => throw e.copy(kind = e.kind.orElse(Some(k.kind)), range = Some(rangeOf(k)))
+  }
+  private def inlineDescriptor(j: Json, k: Key): (Json, Bytes) = {
+    val bytes = canonical(j, k)
+    check(bytes.size <= BlockBytes, k, Refusal.InvalidBytes)
+    j -> bytes
+  }
   def descriptor(row: Record, source: ClickHouseTransferKindSeam.FrozenRecord, materializationLimit: Long): IO[(Json, Bytes)] = IO.defer {
     val k = key(row)
     val field = ValueField.Descriptor
     values(row) match {
-      case Vector((`field`, Value.SemanticJson(j))) => IO {
-        val bytes = canonical(j, k)
-        check(bytes.size <= BlockBytes, k, Refusal.InvalidBytes)
-        j -> bytes
-      }
+      case Vector((`field`, Value.SemanticJson(j))) => IO(inlineDescriptor(j, k))
       case Vector((`field`, Value.Blocked(ValueForm.SemanticJson, ref))) =>
-        check(ref.length > BlockBytes, k, Refusal.InvalidBytes)
-        check(ref.length <= ValueBytes && ref.length <= materializationLimit, k, Refusal.Limit)
-        val hash = new ByteCheck(ref)
-        val buffer = new Array[Byte](ref.length.toInt)
-        def read(): IO[(Json, Bytes)] = if (hash.offset == ref.length) IO {
-          hash.finish()
-          val bytes = buffer.toVector
-          val raw = text(bytes, k)
-          syntax(raw, k)
-          val j = io.circe.parser.parse(raw).getOrElse(throw TransferFailure(Refusal.InvalidBytes, Some(k.kind), Some(rangeOf(k))))
-          val encoded = canonical(j, k)
-          check(encoded == bytes, k, Refusal.InvalidBytes)
-          j -> encoded
-        } else {
-          val offset = hash.offset
-          source.block(field, offset).flatMap { piece => IO {
-            check(piece.parent == k && piece.field == field && piece.offset == offset, k, Refusal.InvalidBytes)
-            hash.block(offset, piece.bytes)
-            piece.bytes.copyToArray(buffer, offset.toInt)
-          } *> IO.defer(read()) }
-        }
-        read().adaptError { case e: TransferFailure if e.range.isEmpty => TransferFailure(e.code, Some(k.kind), Some(rangeOf(k))) }
+        val assemble = new Assembly(k, ref, materializationLimit)
+        def read(): IO[(Json, Bytes)] = if (assemble.done) IO(assemble.result())
+        else source.block(field, assemble.offset).flatMap(piece => IO(assemble.add(piece))) *> IO.defer(read())
+        read().adaptError { case e: TransferFailure if e.range.isEmpty => e.copy(kind = e.kind.orElse(Some(k.kind)), range = Some(rangeOf(k))) }
       case _ => IO.raiseError(TransferFailure(Refusal.InvalidRecord, Some(k.kind), Some(rangeOf(k))))
     }
+  }
+  def stagedDescriptor(row: Record, stage: ClickHouseTransferKindSeam.StageView): Json = {
+    val k = key(row)
+    val field = ValueField.Descriptor
+    val (json, bytes) = values(row) match {
+      case Vector((`field`, Value.SemanticJson(j))) => inlineDescriptor(j, k)
+      case Vector((`field`, Value.Blocked(ValueForm.SemanticJson, ref))) =>
+        val assemble = new Assembly(k, ref, stage.bounds.bytes)
+        while (!assemble.done) assemble.add(located(k)(stage.block(k, field, assemble.offset)))
+        assemble.result()
+      case _ => throw TransferFailure(Refusal.InvalidRecord, Some(k.kind), Some(rangeOf(k)))
+    }
+    // Space identity is defined over the compact form of the canonical descriptor, not a JSON number lexeme.
+    if (row.kind == Kind.Space) io.circe.parser.parse(text(bytes, k))
+      .getOrElse(throw TransferFailure(Refusal.InvalidRecord, Some(k.kind), Some(rangeOf(k)))) else json
   }
 
   def window(o: BlockObligation, offset: Long, bytes: Bytes): Bytes = {
