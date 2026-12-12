@@ -545,6 +545,7 @@ private[mongodb] object MongoTransfer {
   private val installed: Vector[Bounds => MongoTransferKindSeam] = Vector(
     bounds => new MongoTransferRegistryImport(bounds),
     bounds => new MongoTransferWorkImport(bounds),
+    bounds => new MongoTransferSearchAdmission(bounds),
   )
   private[mongodb] lazy val installedKinds: Set[Kind] = installed.flatMap(_(Bounds.Production).kinds).toSet - Kind.FileExtent
 
