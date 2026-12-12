@@ -12,6 +12,9 @@ import ManifestArchiveInterfaces.*
 private[chronicle] object ManifestArchiveListDummy {
   final case class Head(row: ArchiveRow,readers: Set[String],consent: Boolean,generatedTags: List[String],parked: Boolean) {
     def fields: ArchiveRow = row.copy(
+      head=if(consent) row.head else row.head.copy(indexedRevision=None),
+      publishedView=row.publishedView.filter(_ => consent),
+      publishedFormat=row.publishedFormat.filter(_ => consent),
       tags=ArchiveRows.tags(row.head.metadata.tags++generatedTags.filter(_ => consent)),
       headJob=row.headJob.map { job =>
         if(job.state==JobState.Running && (parked || !consent))
@@ -19,7 +22,7 @@ private[chronicle] object ManifestArchiveListDummy {
         else job
       })
   }
-  final case class Posting(address: Address,segments: Vector[String],vector: Option[List[Double]]) {
+  final case class Posting(address: Address,segments: Vector[String],vector: Option[List[Double]],tieOrdinal: Option[Int]) {
     val doc=LexicalRule.analyze(segments)
   }
   final case class Data(heads: Vector[Head],postings: Vector[Posting],authority: Map[(ValueCorpus,UUID,Int),Authority],
@@ -95,9 +98,10 @@ private[chronicle] final class ManifestArchiveListDummy(data: ManifestArchiveLis
     }
     def address(corpus: ValueCorpus,source: String,version: String,publication: Option[String],slot: Int,id: String): Address = {
       val session=UUID.fromString(source)
-      val lifetime=data.postings.find(p => p.address.corpus==corpus && p.address.session==session)
-        .getOrElse(throw DomainError("projection","missing fixture installation")).address.incarnation
-      Address(corpus,session,version,publication,lifetime,slot,id)
+      data.postings.iterator.map(_.address).find { a =>
+        a.incarnation.live && a.corpus==corpus && a.session==session && a.version==version &&
+          a.publication==publication && a.slot==slot && a.id==id
+      }.getOrElse(throw DomainError("projection","missing fixture installation"))
     }
     val hydrationRead=new Hydration {
       def bind(selected: Address): Bound = {
@@ -229,7 +233,7 @@ private[chronicle] final class ManifestArchiveListDummy(data: ManifestArchiveLis
         val restriction=ids.map(_.toSet)
         val nearest=indexed(request.scope,ValueCorpus.Publications).filter(p => restriction.forall(_(p.address.session.toString)))
           .flatMap(p => p.vector.map(v => p -> Vectors.cosineDistance(v,vector)))
-          .sortBy((p,distance) => (distance,request.sourceOrder.key(p.address.session.toString),p.address.slot,p.address.id))
+          .sortBy((p,distance) => (distance,request.sourceOrder.key(p.address.session.toString),p.tieOrdinal.isEmpty,p.tieOrdinal,p.address.id))
           .take(CandidatePolicy.candidatesPerLeg)
         val visible=nearest.filterNot((p,_) => request.excluded.exists(LexicalRule.matches(_,p.doc)))
         val groups=visible.groupBy(_._1.address.session).toList.sortBy { (session,pieces) =>

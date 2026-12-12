@@ -28,13 +28,13 @@ final class ManifestArchiveListTest extends munit.FunSuite {
     val view=Option.when(publication)(ContentView(2,Some(uuid(10000+id))))
     val session=SessionInfo(ContentView(3,None),uuid(id),owner,3,view.map(_.revision),metadata,source,Completion.Quiescent,false)
     val job=Option.when(parked)(JobInfo(uuid(20000+id),uuid(id),3,JobState.Running,2,None,1,Some(3),None))
-    Head(ArchiveRow(session,view,None,at,1,Nil,job,None),readers,consent,generated,parked)
+    Head(ArchiveRow(session,view,None,at,1,Nil,job,view.map(_ => PassageFormat.ContextAwareProblems)),readers,consent,generated,parked)
   }
   private def value(id: Int,slot: Int,body: String): Posting =
-    Posting(Address(ValueCorpus.Heads,uuid(id),"3",None,Incarnation(2,true),slot,slot.toString),Vector(body),None)
+    Posting(Address(ValueCorpus.Heads,uuid(id),"3",None,Incarnation(2,true),slot,slot.toString),Vector(body),None,None)
   private def piece(id: Int,slot: Int,body: String,vector: Option[List[Double]]=None,summary: String="",tag: String=""): Posting =
     Posting(Address(ValueCorpus.Publications,uuid(id),s"${uuid(10000+id)}.version",Some(s"install-$id"),Incarnation(4,true),
-      slot,new UUID(id.toLong,slot.toLong).toString),Vector(body,summary,tag),vector)
+      slot,new UUID(id.toLong,slot.toLong).toString),Vector(body,summary,tag),vector,Some(slot+10))
   private def data(heads: Vector[Head],postings: Vector[Posting]=Vector.empty): Data = {
     val byId=heads.map(h => h.row.head.id -> h.row).toMap
     val authority=postings.map { p =>
@@ -42,7 +42,7 @@ final class ManifestArchiveListTest extends munit.FunSuite {
       val row=byId(a.session)
       val view=if(a.corpus==ValueCorpus.Heads) row.head.view else row.publishedView.get
       val pin=a.publication.map(ManifestPin(a.version,_))
-      (a.corpus,a.session,a.slot) -> Authority(a,view,pin,pin,Option.when(pin.nonEmpty)(a.slot+10),true)
+      (a.corpus,a.session,a.slot) -> Authority(a,view,pin,pin,p.tieOrdinal,true)
     }.toMap
     Data(heads,postings,authority,Map.empty,StoredVector.Piece -> 3,Set.empty,Set.empty,Map.empty)
   }
@@ -99,14 +99,15 @@ final class ManifestArchiveListTest extends munit.FunSuite {
   }
 
   test("field-only browse returns readable raw heads without charging or consulting the index") {
-    val d=new ManifestArchiveListDummy(data(Vector(head(1),head(2,consent=false),head(3,readers=Set("other")),head(4,publication=true)))
+    val d=new ManifestArchiveListDummy(data(Vector(head(1),head(2,publication=true,consent=false),head(3,readers=Set("other")),head(4,publication=true)))
       .copy(unknownOwners=Set(alice)))
     val admission=new ReadAdmission { def consume(bytes: Long): Unit = fail(s"table charged $bytes bytes") }
     val budget=ReadBudget.admitted(admission)
     val result=run(d,query("project:wanted",relevance=true),budget=budget)(_ => fail("field-only embedding"))
     assertEquals((ids(result),result.total,result.textScope,result.annChunkLimitPerOperand,result.relevanceOrdered),
       (List(uuid(1),uuid(2),uuid(4)),3L,ArchiveTextScope.ExactLexical,None,false))
-    assertEquals(result.rows.map(_.publishedView.map(_.revision)),List(None,None,Some(2)))
+    assertEquals(result.rows.map(row => (row.head.indexedRevision,row.publishedView,row.publishedFormat)),
+      List((None,None,None),(None,None,None),(Some(2),Some(ContentView(2,Some(uuid(10004)))),Some(PassageFormat.ContextAwareProblems))))
     assertEquals(result.rows.map(_.matchedView),List(None,None,None))
     assert(d.events.head match { case Enter(`alice`,p,`budget`) => p.parsed.terms.isEmpty; case _ => false })
     assertEquals(d.events.tail,List(Time(readTime),OpenFields,Browse,Built(result),Exit,Epoch(0L)))
@@ -382,6 +383,36 @@ final class ManifestArchiveListTest extends munit.FunSuite {
       val refused=new ManifestArchiveListDummy(bad)
       assertEquals(intercept[DomainError](noEmbedding(refused,next)).code,"conflict")
       assert(!refused.events.exists(_.isInstanceOf[Built]))
+    }
+  }
+
+  test("a carried publication cuts semantic ties by historical ordinal, then piece ID, while returning logical slots") {
+    val row=head(1,publication=true)
+    val cases=List(Vector(Some(2),Some(1),Some(0)) -> Vector(2,1),Vector(None,Some(1),Some(1)) -> Vector(1,2))
+    for((ties,expected) <- cases) {
+      val pieces=ties.zipWithIndex.map { (tie,slot) => piece(1,slot,"piece",Some(east)).copy(tieOrdinal=tie) }
+      val d=new ManifestArchiveListDummy(data(Vector(row),pieces))
+      val result=run(d,query("mode:semantic copper"))(_ => east)
+      assertEquals((ids(result),result.rows.head.matchedView),(List(uuid(1)),Some(ContentView(2,Some(uuid(10001))))))
+      assertEquals(facts(d).candidates.map { c =>
+        val r=c.ref
+        (r.ordinal,r.chunkId,r.placeInSource)
+      },expected.zipWithIndex.map((slot,i) => (slot,pieces(slot).address.id,i+1)))
+      assertEquals(d.events.collect { case Bind(a) => a },expected.map(slot => pieces(slot).address).toList)
+      assertUncharged(d)
+    }
+  }
+
+  test("word and semantic selection bind the live incarnation after a dead predecessor") {
+    val live=piece(1,0,"copper",Some(east))
+    val dead=live.copy(address=live.address.copy(version=s"${uuid(10000)}.retired",publication=Some("retired"),
+      incarnation=Incarnation(3,false),id=uuid(20000).toString))
+    val corpus=data(Vector(head(1,publication=true)),Vector(live)).copy(postings=Vector(dead,live))
+    for(mode <- List("lexical","semantic")) {
+      val d=new ManifestArchiveListDummy(corpus)
+      val result=run(d,query(s"mode:$mode copper"))(_ => east)
+      assertEquals((ids(result),result.rows.head.matchedView),(List(uuid(1)),Some(ContentView(2,Some(uuid(10001))))))
+      assertEquals(d.events.collect { case Bind(a) => a },List(live.address))
     }
   }
 
