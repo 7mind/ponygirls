@@ -7,8 +7,7 @@ import io.circe.parser.parse
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
-import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, ReadLimits, RecordingWire, Row, UnitLimits, Wire, WireAnswer, WireLost, WireRequest, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, Fault, FaultProxy, ReadLimits, RecordingWire, Row, UnitLimits, Wire, WireAnswer, WireRequest, WriteView}
 import scala.jdk.CollectionConverters.*
 
 final class ClickHouseProfileSwitchTest extends munit.FunSuite {
@@ -237,6 +236,23 @@ final class ClickHouseProfileSwitchTest extends munit.FunSuite {
     }
   }
 
+  test("a switch with no jobs fits on an engine with narrow read answers and normal write limits") {
+    ClickHouseFixture { fixture =>
+      val observer = seed(fixture, fixture.engine())
+      val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 4096L))
+      val narrow = fixture.storage(engine, next, limits)
+      val before = head(observer)
+      val chosen = request(narrow, switch, owner)
+      assertEquals(head(observer), before)
+      direct(narrow, switch, owner, chosen)
+      val changed = head(observer)
+      assertEquals(changed, before + 1L)
+      assertEquals(slot(fixture, changed).filterNot(_._1 == "commit"), Set((Target.name, Target.key(owner), 0L)))
+      assertEquals(target(observer, owner), OwnerTarget(next.profile, 1L))
+      assertEquals(receipt(observer, owner, chosen), None)
+    }
+  }
+
   private def id(n: Long): UUID = new UUID(0L, n)
   private def plant(store: ClickHouseStorage, who: String, from: Int, count: Int): Vector[StoredJob] = {
     val jobs = Vector.tabulate(count) { index =>
@@ -407,27 +423,17 @@ final class ClickHouseProfileSwitchTest extends munit.FunSuite {
     ClickHouseFixture { fixture =>
       val observer = seed(fixture, fixture.engine())
       val before = plant(observer, owner, 1, 1).head
-      val armed = new AtomicBoolean(false)
-      val accepted = new AtomicBoolean(false)
-      val engine = fixture.over(inner => new Wire {
-        def send(request: WireRequest): WireAnswer = {
-          if (armed.get() && accepted.get()) throw WireLost(WireLost.Reason.Connection)
-          val reply = inner.send(request)
-          if (armed.get() && ClickHouseFixture.named(request) == "block" && reply.status == 200 && reply.exceptionCode.isEmpty) {
-            accepted.set(true)
-            throw WireLost(WireLost.Reason.Connection)
-          }
-          reply
-        }
-      })
+      val (engine, proxy) = fixture.proxied()
       val caller = fixture.storage(engine, next)
       val chosen = request(caller, switch, owner)
-      armed.set(true)
-      try {
-        refusal(StorageFailureClass.OutcomeUnknown)(joined(caller, switch, owner, chosen)(_ => ()))
-        assert(accepted.get())
-        assertEquals(receipt(observer, owner, chosen).map(_.result), Some(success(chosen)))
-      } finally armed.set(false)
+      val opened = head(observer)
+      // Cut the client's connection after the owned server answers, and keep the server down until the writer
+      // reports uncertainty so it cannot settle this loss by reading the slot back within its deadline.
+      proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => fixture.db.server.kill()))
+      refusal(StorageFailureClass.OutcomeUnknown)(joined(caller, switch, owner, chosen)(_ => ()))
+      fixture.db.server.start()
+      assertEquals(head(observer), opened + 1L)
+      assertEquals(receipt(observer, owner, chosen).map(_.result), Some(success(chosen)))
       assertEquals(job(observer, before.id), ended(before))
       assertEquals(receipt(observer, foreign, chosen), None)
       domain("conflict")(joined(observer, switch, foreign, chosen)(_ => ()))

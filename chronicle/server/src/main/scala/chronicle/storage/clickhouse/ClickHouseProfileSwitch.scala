@@ -28,12 +28,16 @@ private[clickhouse] final class ClickHouseProfileSwitch(catalog: IndexProfileCat
     val preferred = catalog.preferred
     val profiles = Vector(current.profile, preferred.profile).distinct
     Check(profiles.forall(Keys.fits), "unavailable", "index profile has no verified descriptor")
-    val registered = profiles.zip(view.getAll(profiles.map(profile => Profile.name -> Profile.key(profile)), Nil).rows)
-      .map((profile, row) => profile -> ProfileRow.value(row.getOrElse(throw unavailable)).space).toMap
+    // A few descriptors that fit separately need not fit the stricter aggregate getAll answer limit.
+    val registered = profiles.map { profile =>
+      val row = view.get(Profile.name, Profile.key(profile)).getOrElse(throw unavailable)
+      profile -> ProfileRow.value(row).space
+    }.toMap
     val spaces = registered.valuesIterator.toVector.distinct
     Check(spaces.forall(Keys.fits), "unavailable", "index profile has no verified descriptor")
-    spaces.zip(view.getAll(spaces.map(space => Space.name -> Space.key(space)), Nil).rows).foreach { (space, row) =>
-      val descriptor = io.circe.parser.parse(row.getOrElse(throw unavailable).body).getOrElse(throw unavailable)
+    spaces.foreach { space =>
+      val row = view.get(Space.name, Space.key(space)).getOrElse(throw unavailable)
+      val descriptor = io.circe.parser.parse(row.body).getOrElse(throw unavailable)
       IndexProfiles.verifiedSpace(space, descriptor)
     }
     val space = registered(preferred.profile)
