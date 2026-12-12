@@ -141,7 +141,7 @@ private[memory] final class ManifestArchiveFields(archive: MemoryArchive,reader:
     val recent=ArchiveRows.ordering(ArchiveSort.LastTimestamp,SortDirection.Desc)
     val sessions=heads.map { (_,_,h) =>
       val scores=scored.getOrElse(h.id,Vector.empty).iterator.map(_._3)++h.flat.iterator
-      ArchiveClauseSession(h.id,h.lastTimestamp,scores.reduceOption(_.max(_)).getOrElse(mismatch()),Nil)
+      ArchiveClauseSession(h.id,scores.reduceOption(_.max(_)).getOrElse(mismatch()),h.lastTimestamp,Nil)
     }.sortWith { (a,b) =>
       val order=a.score.compareTo(b.score)
       order>0 || (order==0 && recent.lt(pins(a.id)._1.row,pins(b.id)._1.row))
