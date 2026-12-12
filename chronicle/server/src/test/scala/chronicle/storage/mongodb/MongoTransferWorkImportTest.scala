@@ -167,6 +167,24 @@ final class MongoTransferWorkImportTest extends ServerSuite {
     val bad = report.copy(sequence = report.sequence + 1L)
     rejects(db, f.replace(bad), bad, Refusal.InvalidRecord)
   }
+  database.test("a later window-gap refusal identifies the obstructing range before reservation") { db =>
+    val f = work
+    // Keep an earlier valid pair in range 0. The obstructing pair follows a run of 512 marker-only windows
+    // in the next UUID range, so a first-row diagnostic would send the operator to the wrong range.
+    val job: Record.Job = f.second.copy(job = new UUID(1L << 56, f.second.job.getLeastSignificantBits))
+    val later = Run(job.job, job.run)
+    val pair: Record.Partial = f.partial.copy(window = AttemptWindow(later, job.retryEpoch, 512))
+    val prefix = Vector.tabulate(512)(n => Record.ActiveChain(AttemptWindow(later, job.retryEpoch, n), None))
+    val retained = f.seed.records.filter {
+      case r: Record.Job => r.job != f.second.job
+      case r: Record.ActiveChain => r.chain.nonEmpty
+      case r: Record.Checkpoint => r.id.stage == Stage.Annotation
+      case r => r.kind != Kind.ValueBlock
+    }
+    val seed = f.seed.copy(records = retained ++ prefix ++ Vector(job, pair, Record.ActiveChain(pair.window, Some(pair.chain))))
+    rejects(db, seed, pair, Refusal.Limit)
+  }
+
   database.test("the default entrance does not accept a cohort request") { db =>
     val base = MongoTransferRegistryImportFixtures.basic(MongoTransferRegistryImportFixtures.config)
     val owner = base.records.collectFirst { case u: Record.User => u.id }.get
