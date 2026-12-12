@@ -5,6 +5,7 @@ import chronicle.storage.files.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.Connection
 import java.util.UUID
+import ponygirls.runtime.JdbcFailure
 import scala.util.control.{NoStackTrace,NonFatal}
 
 /** Fixture-only placement selection. Staging guards precede SQL and span its outcome. Inside SQL the order is
@@ -28,7 +29,7 @@ private[chronicle] object PostgresFileWrites {
     def token(source: UUID,scope: OwnerScope,id: UUID): WriterToken =
       WriterToken(OwnerIdentity(source,scope,id),WriterGeneration(UUID.randomUUID()),Shard(source.hashCode() & 255))
 
-    def staging[A](token: WriterToken)(work: => A): A = placement.staging(token)(work)
+    def staging[A](token: WriterToken)(work: => A): A = writerBoundary(placement.staging(token)(work))
 
     def draft(c: Connection,source: UUID,id: UUID,epoch: UUID,base: Long,end: Long): Option[PostgresFileRows.Tail] = {
       val owner=ExtentOwner(OwnerIdentity(source,OwnerScope.Attempt,id),0)
@@ -126,6 +127,12 @@ private[chronicle] object PostgresFileWrites {
     }
   }
 
+  /** Apply only on external writes: a raw reader still gets the seam's typed Missing/Short outcomes. */
+  def writerBoundary[A](work: => A): A = try work catch {
+    case busy: ByteFailure.Busy => throw StorageFailure(StorageFailureClass.Unavailable,None,busy)
+    case fault: ByteFailure => throw StorageFailure(StorageFailureClass.Fault,None,fault)
+  }
+
   /** A callback reached its result, but the reply to its commit may have been lost. Only a fresh authorized
     * readback can settle it; never issue another write and never unlink on failure. */
   def confirmed[A,B](write: (B => Unit) => A)(readback: B => Option[A]): A = {
@@ -139,5 +146,18 @@ private[chronicle] object PostgresFileWrites {
         found.getOrElse(throw error)
     }
   }
-  final case class Rescope(source: UUID) extends RuntimeException with NoStackTrace
+  final case class Rescope(source: UUID) extends RuntimeException with NoStackTrace {
+    /** The transaction engine suppresses rollback/close failures onto the callback error. A signal with
+      * failed cleanup is not proof of abandonment, even though no byte preparation took place. */
+    def abandonedSource: UUID = getSuppressed.toList match {
+      case Nil => source
+      case first :: rest =>
+        val failure=first match {
+          case jdbc: JdbcFailure => PostgresFailures.failure(jdbc)
+          case other => StorageFailure(StorageFailureClass.Fault,None,other)
+        }
+        rest.foreach(failure.addSuppressed)
+        throw failure
+    }
+  }
 }

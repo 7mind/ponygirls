@@ -183,7 +183,7 @@ object PostgresAdapter extends StoreAdapter {
     }
     def named: Set[ObjectId] = db.transaction(c => Sql.rows(c,"SELECT object_id FROM ch_file_objects WHERE NOT erased")(
       r => ObjectId.fromBytes(r.getBytes(1))).toSet)
-    def committed(receipt: IngestReceipt): (Int,Int,Boolean) = {
+    def committed(receipt: IngestReceipt): (Int,Int,Option[String]) = {
       val sql=db.transaction { c =>
         val refs=Sql.one(c,"""SELECT revision,(SELECT count(*) FROM ch_jobs j WHERE j.session_id=s.id AND j.id=? AND j.revision=s.revision),
           (SELECT count(*) FROM ch_ingest_receipts r WHERE r.owner=s.owner AND r.source_key=s.source_key AND r.request_id=?)
@@ -191,7 +191,7 @@ object PostgresAdapter extends StoreAdapter {
         assert(refs._3==1)
         (refs._1,refs._2)
       }
-      (sql._1,sql._2,db.searchUnits.read((_,_,heads) => heads.manifestHead(receipt.sessionId.toString).nonEmpty))
+      (sql._1,sql._2,db.searchUnits.read((_,_,heads) => heads.manifestHead(receipt.sessionId.toString).map(_.pin.version)))
     }
     def hidden(identity: SourceIdentity): Boolean = db.transaction(c => Sql.one(c,
       "SELECT NOT EXISTS(SELECT 1 FROM ch_sources WHERE owner='a' AND source_key=?)",Uploads.sourceKey(identity))(_.getBoolean(1)).get)
@@ -207,6 +207,7 @@ object PostgresAdapter extends StoreAdapter {
   private[chronicle] final class FileConnectionStops {
     import java.sql.{Connection,SQLException}
     private val nextCommit=new java.util.concurrent.atomic.AtomicReference[Connection => Unit]()
+    private val nextRollback=new java.util.concurrent.atomic.AtomicReference[Connection => Unit]()
     private val beforeRenew=new java.util.concurrent.atomic.AtomicReference[Connection => Unit]()
     def onCommit(f: Connection => Unit): Unit = assert(nextCommit.compareAndSet(null,f))
     def loseReply(commits: Boolean): Unit = onCommit { c =>
@@ -214,6 +215,10 @@ object PostgresAdapter extends StoreAdapter {
       throw new SQLException("lost fixture reply","08006")
     }
     def rollback(): Unit = onCommit { c => c.rollback(); throw new SQLException("fixture rejected commit","23514") }
+    def loseRollback(): Unit = assert(nextRollback.compareAndSet(null,c => {
+      c.close()
+      throw new SQLException("lost fixture rollback connection","08006")
+    }))
     def expireAtRenewal(id: UUID): Unit = assert(beforeRenew.compareAndSet(null,c => {
       Sql.exec(c,"UPDATE ch_uploads SET expires_at=clock_timestamp() WHERE id=?",id); ()
     }))
@@ -221,6 +226,7 @@ object PostgresAdapter extends StoreAdapter {
       Array[Class[?]](classOf[Connection]),new java.lang.reflect.InvocationHandler {
         def invoke(self: AnyRef,method: java.lang.reflect.Method,args: Array[AnyRef]): AnyRef = {
           if(method.getName=="commit") Option(nextCommit.getAndSet(null)).foreach(_(actual))
+          if(method.getName=="rollback" && (args==null || args.isEmpty)) Option(nextRollback.getAndSet(null)).foreach(_(actual))
           if(method.getName=="prepareStatement" && args(0).toString.startsWith("UPDATE ch_uploads SET parts=parts+1"))
             Option(beforeRenew.getAndSet(null)).foreach(_(actual))
           try method.invoke(actual,Option(args).getOrElse(Array.empty[AnyRef])*)

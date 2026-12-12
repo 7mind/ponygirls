@@ -19,7 +19,7 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
   private def utf8(s: String): Vector[Byte] = s.getBytes(UTF_8).toVector
   private def puts(f: FileIntegration): Vector[Operation.Put] = f.bytes.operations.collect { case p: Operation.Put => p }
   private def raw(a: PostgresArchive,r: IngestReceipt): String = a.raw("a",r.sessionId,Some(r.revision)).files.map(_.content).mkString
-  private def assertJoined(f: FileIntegration,r: IngestReceipt): Unit = assertEquals(f.committed(r),(r.revision,1,true))
+  private def assertJoined(f: FileIntegration,r: IngestReceipt): Unit = assertEquals(f.committed(r),(r.revision,1,Some(r.revision.toString)))
   private def waitFor(check: => Boolean): Unit = {
     val deadline=System.nanoTime()+UploadHooks.patience.toNanos
     var seen=check
@@ -101,6 +101,63 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
     assertEquals(f.bytes.operations,before)
     assertEquals(archive.raw("a",id,None).files,legacy)
     assertEquals(f.db.transaction(c => placementInline(c,id,1)),(false,0L,None))
+  }}
+
+  test("a foreign head is an invariant failure before CAS; a same-placement stale head still conflicts") { fileIntegration { f =>
+    val native=new PostgresArchive(f.db,f.config)
+    val nativeUploads=new PostgresUploads(f.db,f.config,UploadPolicy.production)
+    val archive=f.archive(); val uploads=f.uploads()
+    val externalSource=source(); val nativeSource=source()
+    val externalHead=archive.ingest("a",request(externalSource,0,first))
+    val nativeHead=native.ingest("a",request(nativeSource,0,first))
+    val bytes=f.bytes.operations
+    internal(native.ingest("a",request(externalSource,0,second.copy(messages=Nil))))
+    internal(nativeUploads.open("a",declaration(externalSource,0,first,None)))
+    internal(archive.ingest("a",request(nativeSource,0,first)))
+    internal(uploads.open("a",declaration(nativeSource,0,first,None)))
+    val otherRoot=new PostgresFileWrites.External(f.root.copy(nonce=uuid()),f.bytes)
+    internal(f.archive(selected=otherRoot).ingest("a",request(externalSource,0,first)))
+    internal(f.uploads(selected=otherRoot).open("a",declaration(externalSource,0,first,None)))
+    assertEquals(code(archive.ingest("a",request(externalSource,0,first))),"conflict")
+    assertEquals(code(uploads.open("a",declaration(externalSource,0,first,None))),"conflict")
+    assertEquals(code(native.ingest("a",request(nativeSource,0,first))),"conflict")
+    assertEquals(code(nativeUploads.open("a",declaration(nativeSource,0,first,None))),"conflict")
+    assertEquals(f.bytes.operations,bytes)
+    assertJoined(f,externalHead); assertJoined(f,nativeHead)
+  }}
+
+  test("a part refused by an exclusive shard guard reports unavailable and leaves its attempt unchanged") { fileIntegration { f =>
+    val identity=source(); val base=f.archive().ingest("a",request(identity,0,first))
+    val uploads=f.uploads(); val id=uploads.open("a",declaration(identity,1,first++second,Some(first))).uploadId
+    val shard=f.selection.token(base.sessionId,OwnerScope.Attempt,id).shard
+    val held=new CountDownLatch(1); val release=new CountDownLatch(1)
+    val (_,reclaim)=UploadHooks.started("hold exclusive shard") {
+      f.bytes.tryReclaim(shard) { held.countDown(); release.await() }
+    }
+    val before=f.bytes.operations
+    try {
+      latch(held)
+      val failed=intercept[StorageFailure](send(uploads,"a",id,part(0,second)))
+      assertEquals(failed.failureClass,StorageFailureClass.Unavailable)
+    } finally { release.countDown(); assertEquals(UploadHooks.outcome(reclaim),Some(())) }
+    assertEquals(f.bytes.operations,before)
+    assertEquals(uploads.status("a",id).receivedParts,0)
+    assertEquals(f.draft(id),None)
+  }}
+
+  test("a failed physical put reports a store fault and rolls back the part's companions") { fileIntegration { f =>
+    val uploads=f.uploads(); val id=uploads.open("a",declaration(source(),0,first,None)).uploadId
+    val original=f.attempt(id)
+    f.bytes.afterPrepare=_ => throw ByteFailure.Io("fixture put",new java.io.IOException())
+    val failed=intercept[StorageFailure](send(uploads,"a",id,part(0,first)))
+    assertEquals(failed.failureClass,StorageFailureClass.Fault)
+    assertEquals(f.attempt(id),original)
+    assertEquals(f.draft(id),None)
+    assertEquals(f.named,Set.empty[ObjectId])
+    // The failed put left no companion message id or ordinal to conflict with the next submission.
+    f.bytes.afterPrepare=_ => ()
+    assertEquals(send(uploads,"a",id,part(0,first)).receivedParts,1)
+    assertJoined(f,uploads.commit("a",id))
   }}
 
   test("missing later extent fails the entire window; a replaced legacy manifest cannot satisfy a pin") { fileIntegration { f =>
@@ -241,6 +298,22 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
       assertEquals(raw(f.archive(),result),(first++second).raw)
       assertEquals(puts(f).map(p => (p.token.owner.source,p.length)),Vector((result.sessionId,utf8(first.raw).length.toLong),
         (result.sessionId,utf8(second.raw).length.toLong)))
+    }}
+  }}
+
+  test("first whole writer does not re-enter after losing the rollback of its prospective source") { fileIntegration { f =>
+    f.controlled { (at,stop) => f.peer { peer =>
+      val identity=source()
+      var actual=Option.empty[IngestReceipt]
+      stop.onCommit { _ =>
+        actual=Some(f.archive(peer).ingest("a",request(identity,0,first)))
+        stop.loseRollback()
+      }
+      val failed=intercept[StorageFailure](f.archive(at).ingest("a",request(identity,1,first++second)))
+      assertEquals((failed.failureClass,failed.state),(StorageFailureClass.Unavailable,Some("08006")))
+      assertJoined(f,actual.get)
+      assertEquals(puts(f).map(_.length),Vector(utf8(first.raw).length.toLong))
+      assertEquals(f.archive().raw("a",actual.get.sessionId,None).revision,1)
     }}
   }}
 

@@ -385,12 +385,19 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
             val target=db.headIngestTarget(c,owner)
             Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?) ON CONFLICT(owner,source_key) DO NOTHING",
               staging.fold(UUID.randomUUID())(_._2.owner.source),owner,key)
-            def source(lock: String): (UUID,Int) = Sql.one(c,s"SELECT id,revision,tombstone FROM ch_sources WHERE owner=? AND source_key=?$lock",owner,key) { x =>
-              Check(!x.getBoolean("tombstone"),"gone","source purged; use a new collector namespace to restore")
-              val revision=x.getInt("revision")
-              Check(revision == r.expectedRevision,"conflict",s"expected revision mismatch; current=$revision")
-              (x.getObject("id",classOf[UUID]),revision)
-            }.get
+            def source(lock: String): (UUID,Int) = {
+              // Resolve the live head's placement in the same statement as its revision. The later switch
+              // recheck retains its original source-only lock; the ingest advisory prevents a head change.
+              val placement=if(lock.isEmpty) ",(SELECT r.files_binding FROM ch_revisions r WHERE r.session_id=ch_sources.id AND r.revision=ch_sources.revision)" else ""
+              Sql.one(c,s"SELECT id,revision,tombstone$placement FROM ch_sources WHERE owner=? AND source_key=?$lock",owner,key) { x =>
+                Check(!x.getBoolean("tombstone"),"gone","source purged; use a new collector namespace to restore")
+                val revision=x.getInt("revision")
+                if(lock.isEmpty && revision>0)
+                  PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(x.getBytes(4)),PostgresFileWrites.binding(files))
+                Check(revision == r.expectedRevision,"conflict",s"expected revision mismatch; current=$revision")
+                (x.getObject("id",classOf[UUID]),revision)
+              }.get
+            }
             // Native keeps its late switch lock, so large projections don't block indexing or a purge. The
             // external path likewise takes no placement lock during projection, or while acquiring SQL locks.
             val (id,head) = source("")
@@ -433,9 +440,12 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
             }
           }
         }
-        try staged(prospective) catch { case PostgresFileWrites.Rescope(id) =>
+        try staged(prospective) catch { case change: PostgresFileWrites.Rescope =>
           // Only a positively abandoned entry, with no byte preparation, may re-enter. Never retry SQL failures.
-          try staged(id) catch { case _: PostgresFileWrites.Rescope => throw DomainError("conflict","source changed") }
+          try staged(change.abandonedSource) catch { case again: PostgresFileWrites.Rescope =>
+            val _ = again.abandonedSource
+            throw DomainError("conflict","source changed")
+          }
         }
     }
   }

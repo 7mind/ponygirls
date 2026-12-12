@@ -121,8 +121,10 @@ sealed class PostgresUploads(db: Database,config: Config,policy: UploadPolicy) e
     }.fold(error => throw error,identity)
     files match {
       case None => joined(_ => ())
-      case Some(_) => PostgresFileWrites.confirmed[IngestReceipt,IngestReceipt](joined) { expected =>
-        db.transaction(c => readAttempt(c,owner,id).flatMap(_.receipt).filter(_==expected))
+      case Some(_) => PostgresFileWrites.writerBoundary {
+        PostgresFileWrites.confirmed[IngestReceipt,IngestReceipt](joined) { expected =>
+          db.transaction(c => readAttempt(c,owner,id).flatMap(_.receipt).filter(_==expected))
+        }
       }
     }
   }
@@ -162,6 +164,7 @@ sealed class PostgresUploads(db: Database,config: Config,policy: UploadPolicy) e
     def unpurged(): Unit = Uploads.unpurged(Sql.one(c,"SELECT tombstone FROM ch_sources WHERE owner=? AND source_key=?",owner,key)(_.getBoolean(1)).contains(true))
     unpurged()
     val revision=source.fold(0)(_._2)
+    source.filter(_._2>0).foreach(head => PostgresFileRows.requireBinding(head._4,PostgresFileWrites.binding(files)))
     Uploads.startable(revision,open)
     val session=source.fold(UUID.randomUUID())(_._1)
     val id=UUID.randomUUID()
@@ -170,9 +173,6 @@ sealed class PostgresUploads(db: Database,config: Config,policy: UploadPolicy) e
         .getOrElse(throw Uploads.baseMismatch)
       releaseTail(c,head.epoch,files)
       head
-    }
-    if(open.base.isEmpty) source.filter(_._2>0).foreach { head =>
-      PostgresFileRows.requireBinding(head._4,PostgresFileWrites.binding(files))
     }
     // The owner's live attempts are counted and the new one is added under the owner's upload lock. Only opens take it,
     // always after their source's lock, so opens of the owner's other sources cannot both take the last slot.
