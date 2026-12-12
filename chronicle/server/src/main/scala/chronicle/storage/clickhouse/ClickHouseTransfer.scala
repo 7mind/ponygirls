@@ -10,7 +10,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import ponygirls.auth.clickhouse.ClickHouseAccounts
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseEngine, ClickHouseFailure, CollectionNotPermitted, Columns, EngineConfig, HttpWire, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable,
-  RuntimeInventory as Physical, Stage as NativeStage, StageTooOld, StagedRow, StagedValue, WriteView}
+  RuntimeInventory as Physical, Stage as NativeStage, StageTooOld, StagedColumn, StagedRow, StagedValue, WriteView}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** Dark import-only handle. Callers must give the engine and the physical reader the same endpoint. This handle
@@ -25,7 +25,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
 
 
   private val deployment = ClickHouseTransferAuthority.deployment(declaration)
-  private val ordinaryTables = ChronicleTables.all(deployment.dimensions)
+  private val declaredWidths = deployment.dimensions.toVector.distinct.sorted
+  private def ordinaryTables(retained: Vector[Int]) = ChronicleTables.all(declaredWidths ++ retained)
   private val authority = new ClickHouseTransferAuthority(deployment,config,runBounds)
   private val families = (authority +: extensions).sortBy(_.family.ordinal)
   private val registered = families.flatMap(f => f.kinds.map(_ -> f)).toMap
@@ -36,13 +37,26 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   require(families.forall(f => f.groups.forall { (k,g) => f.kinds(k) && g.prefixParts > 0 && g.bytes > 0 && g.rows > 0 }),"invalid family group declaration")
   require(!registered.contains(LogicalKind.FileExtent),"filesystem handoff is not an implemented import family")
   private val importTables = List(AuthorityTable,FamilyTable)
-  private val tables = (ordinaryTables ++ families.flatMap(_.tables) ++ importTables).distinct
-  require(tables.map(_.name).distinct == tables.map(_.name), "ambiguous import table")
+  private val registryInstalled = families.exists(_.isInstanceOf[ClickHouseTransferRegistryImport])
+  private def tables(retained: Vector[Int]) = (ordinaryTables(retained) ++ families.flatMap(_.tables) ++ importTables).distinct
+  require(tables(Vector.empty).map(_.name).distinct == tables(Vector.empty).map(_.name), "ambiguous import table")
   private val runIdentity = Digest.hash(utf8(s"${runBounds.records}:${runBounds.bytes}:" + families.map(f =>
     s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}").mkString("/"))).hex
-  private def runBinding(view: ReadView): Unit = check(view.get(State,RunKey).exists(_.body == runIdentity),Refusal.Deployment)
+  private def runRow(r: Reservation, retained: Vector[Int]): Row = {
+    val widths = retained.map(_.toString)
+    val binding = Digest.hash(utf8(r.binding.hex + ":" + widths.mkString(","))).hex
+    Row(State, RunKey, runIdentity, if (registryInstalled) Columns.empty.copy(s1 = binding, a1 = widths) else Columns.empty)
+  }
+  private def runBinding(view: ReadView, r: Reservation): Vector[Int] = {
+    val row = view.get(State, RunKey).getOrElse(refuse(Refusal.Deployment))
+    check(row.body == runIdentity, Refusal.Deployment)
+    val widths = row.columns.a1.map(_.toIntOption.getOrElse(refuse(Refusal.Deployment)))
+    check(widths.size <= ClickHouseTransferRegistry.CensusRows && widths == widths.distinct.sorted &&
+      widths.forall(d => d > 0 && d <= ponygirls.retrieval.Vectors.maxDimensions && !declaredWidths.contains(d)) &&
+      row == runRow(r, widths), Refusal.Deployment)
+    widths
+  }
   private def scratchTable(k: LogicalKind) = if (authority.kinds(k)) AuthorityTable else FamilyTable
-  private val byName = tables.map(table => table.name -> table).toMap
   private val issued = new AtomicReference[Option[CertifiedAdmission]](None)
   require(config.endpoint.database == native.database, "import engine and physical inventory name different databases")
 
@@ -69,16 +83,18 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     observed
   }
   private def witness(r: Reservation, row: Row, head: Long): NativeHead = exact(r.target, native.event(row.kind, row.key, head))
-  private def catalog: IO[PhysicalCatalog] = physical(native.catalog(tables)).map(c => PhysicalCatalog(target(c.identity), c.names, c.unexpected))
+  private def catalog(retained: Vector[Int]): IO[PhysicalCatalog] =
+    physical(native.catalog(tables(retained))).map(c => PhysicalCatalog(target(c.identity), c.names, c.unexpected))
   private def pins(r: Reservation, id: TargetId): Unit = check(r.target == id, Refusal.WrongReservation)
   private def readyTables(c: PhysicalCatalog): Boolean = c.names.contains("control") && c.names.contains("incarnation")
 
-  private def pristine(c: PhysicalCatalog): IO[RuntimeInventory] = physical {
+  private def pristine(c: PhysicalCatalog, retained: Vector[Int]): IO[RuntimeInventory] = physical {
     native.requireUnfilteredControl()
-    check(!c.unexpected && !tables.filterNot(ordinaryTables.contains).exists(t => c.names.contains(t.name)) && target(native.identity()) == c.target, Refusal.TargetOccupied)
+    val ordinary = ordinaryTables(retained)
+    check(!c.unexpected && !tables(retained).filterNot(ordinary.contains).exists(t => c.names.contains(t.name)) && target(native.identity()) == c.target, Refusal.TargetOccupied)
     if (c.names.contains("control")) check(!native.occupied("control"), Refusal.TargetOccupied)
     if (c.names.contains("incarnation")) check(!native.invalidRegistrations(), Refusal.TargetOccupied)
-    val stages = c.names.filter(byName.contains)
+    val stages = c.names.filter(ordinary.iterator.map(_.name).toSet)
     check(stages.forall(name => !native.occupied(name)), Refusal.TargetOccupied)
     val empty = genesis(c.target)
     // Missing runtime tables have an implicit zero head. Prepare creates them only after the final empty inspection.
@@ -95,7 +111,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
         check(d.receipt.target == id, Refusal.WrongReservation)
         Some(TargetStanding.Disabled(d.receipt))
       case None => saved.map { r =>
-        runBinding(view)
+        runBinding(view, r)
         val verified = verifiedAt(view, r)
         view.get(CompleteEvent, Archive) match {
           case Some(event) =>
@@ -117,11 +133,12 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     Verified(r, readbackHead(row), witness(r, row, view.head))
   }
 
-  def standing(freeze: Option[FreezeId]): IO[TargetStanding] = (for {
+  def standing(freeze: Option[FreezeId]): IO[TargetStanding] = standingFor(freeze, Vector.empty)
+  private def standingFor(freeze: Option[FreezeId], retained: Vector[Int]): IO[TargetStanding] = (for {
     id <- physicalTarget
     laid <- boundary(engine.laidOut, None)
     saved <- if (laid.control && laid.incarnation) read(readStanding(_, id, freeze)) else IO.pure(None)
-    result <- saved.fold(catalog.flatMap(pristine).map[TargetStanding](TargetStanding.Empty.apply))(IO.pure)
+    result <- saved.fold(catalog(retained).flatMap(pristine(_, retained)).map[TargetStanding](TargetStanding.Empty.apply))(IO.pure)
   } yield result).recover { case e: TransferFailure if e.code == Refusal.TargetOccupied => TargetStanding.Occupied }
 
   private def bindings(r: Reservation): Unit = {
@@ -143,21 +160,29 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     }
     plans <- families.collect { case f: ClickHouseTransfer.FrozenAdmission => f }
       .traverse(f => f.admitFrozen(source, manifest).map(f.family -> _)).map(_.toMap)
-    c <- catalog
-    _ <- IO(pins(r, c.target))
-    empty <- pristine(c)
+    emptyBefore <- if (registryInstalled) physicalTarget.flatMap(id => IO(pins(r, id))).as(None)
+      else catalog(Vector.empty).flatMap(c => IO(pins(r, c.target)) *> pristine(c, Vector.empty)).map(Some(_))
     // The verified frozen stream certifies a digest-only seal, without checkpointing a raw SHA-256 tail.
-    certified <- IO.defer {
+    proof <- IO.defer {
       val scoped = registered.map { (k, f) => k -> plans.get(f.family).fold(f)(new ClickHouseTransfer.ScopedCost(f, _)) }
       val census = new ClickHouseTransferPreflight(r,source,runBounds,config,k => scoped.getOrElse(k,owner(k)),priceCopy)
       ExportView.scan(census.view,runBounds).flatMap { verified =>
         IO { manifest.requireSame(verified); census.finish() } *>
           families.traverse_(f => plans.get(f.family).fold(IO.unit)(_.finish)) *> IO {
-          priceCutover(r,census.evidence,census.capacity)
-          CertifiedAdmission(Admission(r,empty), census.evidence,census.capacity)
+          val retained = plans.get(ImportClosure.FamilyOrder.Registry).collect {
+            case p: ClickHouseTransferRegistryImport.Plan => p.ordinaryTables.flatMap(_.columns.collect {
+              case StagedColumn.Vector(_, dimensions) if !declaredWidths.contains(dimensions) => dimensions
+            }).toVector
+          }.getOrElse(Vector.empty)
+          val allowed = tables(retained)
+          check(allowed.map(_.name).distinct.size == allowed.size, Refusal.Deployment, Some(LogicalKind.Space))
+          priceCutover(r,census.evidence,census.capacity,retained)
+          (census.evidence,census.capacity,retained)
         }
       }
     }
+    empty <- emptyBefore.fold(catalog(proof._3).flatMap(c => IO(pins(r, c.target)) *> pristine(c, proof._3)))(IO.pure)
+    certified = CertifiedAdmission(Admission(r,empty), proof._1, proof._2, proof._3)
     _ <- IO(issued.set(Some(certified)))
   } yield certified.admission).adaptError {
     // Empty advancing opaque pages have no focus key; identify the manifest range at which that
@@ -170,7 +195,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     def approved: IO[TargetStanding] = approve(r) *> read { view =>
       readStanding(view, r.target, Some(r.id)).getOrElse(refuse(Refusal.JournalDivergence))
     }
-    standing(Some(r.id)).flatMap {
+    IO(issued.get().filter(_.admission == admission).fold(Vector.empty[Int])(_.retained)).flatMap(standingFor(Some(r.id), _)).flatMap {
       case TargetStanding.Disabled(_) => IO.raiseError(TransferFailure(Refusal.Disabled))
       case found @ TargetStanding.Verified(saved) => IO { check(saved.reservation == r, Refusal.WrongReservation); bindings(r); found }
       case found @ TargetStanding.Complete(saved) => IO { check(saved.verified.reservation == r, Refusal.WrongReservation); bindings(r); found }
@@ -180,16 +205,17 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
           bindings(r); admission.inventory.requireEmpty()
           issued.get().filter(_.admission == admission).getOrElse(refuse(Refusal.WrongReservation))
         }
-        c <- catalog
+        c <- catalog(certified.retained)
         _ <- IO(pins(r, c.target))
-        before <- pristine(c)
+        before <- pristine(c, certified.retained)
         _ <- IO(check(before.head == admission.inventory.head, Refusal.TargetChanged))
-        _ <- boundary(engine.createTables(ordinaryTables), None)
+        // Create the source's retained dimensions only after their allowlist is durable.
+        _ <- boundary(engine.createTables(ordinaryTables(Vector.empty)), None)
         _ <- physical(native.requireUnfilteredControl())
         _ <- write({ view =>
           check(negative(view, r.id).isEmpty, Refusal.Disabled)
           check(view.head == before.head.generation && view.get(State, Archive).isEmpty, Refusal.TargetOccupied)
-          view.put(data(State,Capacity,certified.capacity)); view.put(state(r, serving = false)); view.put(Row(State,RunKey,runIdentity,Columns.empty)); setProgress(view, Progress.Initial)
+          view.put(data(State,Capacity,certified.capacity)); view.put(state(r, serving = false)); view.put(runRow(r,certified.retained)); setProgress(view, Progress.Initial)
           view.put(data(State, SourceSeal, certified.evidence, Columns.empty.copy(s1 = r.binding.hex)))
         }, None)
         _ <- IO { issued.updateAndGet(_.filterNot(_ == certified)); () }
@@ -202,7 +228,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private def matching(view: ReadView, r: Reservation): Unit = {
     check(negative(view, r.id).isEmpty, Refusal.Disabled)
     check(view.get(State, Archive).exists(row => reservation(row) == r), Refusal.WrongReservation)
-    bindings(r); runBinding(view)
+    bindings(r); runBinding(view, r); ()
   }
   private def importing(view: ReadView, r: Reservation): Unit = {
     matching(view, r)
@@ -212,10 +238,11 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
 
   private def approve(r: Reservation): IO[Unit] = read { view =>
     importing(view, r)
-    if (accepted(view, r)) None else Some(at(r.target, view))
+    if (accepted(view, r)) None else Some(at(r.target, view) -> runBinding(view, r))
   }.flatMap {
     case None => IO.unit
-    case Some(before) => boundary(engine.createTables(tables.filterNot(ordinaryTables.contains)), None) *> inspectReserved(r, before) *> write({ view =>
+    case Some((before, retained)) => boundary(engine.createTables(tables(retained).filterNot(ordinaryTables(Vector.empty).contains)), None) *>
+      inspectReserved(r, before) *> write({ view =>
       importing(view, r)
       if (!accepted(view, r)) {
         check(at(r.target, view) == before && progress(view) == Progress.Initial, Refusal.TargetChanged)
@@ -224,12 +251,30 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     }, None)
   }
 
+  /** A pending approval may still need DDL after a process was lost. An approved reservation must already have
+    * every table. Complete is an ordinary store; a later deployment is free to register more widths there. */
+  private def inspectReopen: IO[Unit] = if (!registryInstalled) IO.unit else boundary(engine.laidOut, None).flatMap { laid =>
+    if (!laid.control) IO.unit
+    else if (!laid.incarnation) physical(check(!native.occupied("control"), Refusal.TargetOccupied))
+    else read { view =>
+      view.get(State, Archive).map(reservation).filter(r => negative(view, r.id).isEmpty && view.get(CompleteEvent, Archive).isEmpty)
+        .map(r => (at(r.target, view), runBinding(view, r), accepted(view, r)))
+    }.flatMap(_.fold(IO.unit) { (head, retained, approved) =>
+      catalog(retained).flatMap(c => physical {
+        check(c.target == head.target && native.current().exists(exact(c.target, _) == head), Refusal.TargetChanged)
+        check(!c.unexpected && readyTables(c) && (!approved || tables(retained).forall(t => c.names.contains(t.name))), Refusal.TargetOccupied)
+      })
+    })
+  }
+
   private def inspectReserved(r: Reservation, head: NativeHead): IO[Unit] = for {
-    _ <- read { view => importing(view, r); check(at(r.target, view) == head, Refusal.TargetChanged) }
-    c <- catalog
+    retained <- read { view => importing(view, r); check(at(r.target, view) == head, Refusal.TargetChanged); runBinding(view, r) }
+    allowed = tables(retained)
+    byName = allowed.iterator.map(table => table.name -> table).toMap
+    c <- catalog(retained)
     _ <- IO {
       check(c.target == r.target, Refusal.TargetChanged)
-      check(!c.unexpected && readyTables(c) && tables.forall(table => c.names.contains(table.name)), Refusal.TargetOccupied)
+      check(!c.unexpected && readyTables(c) && allowed.forall(table => c.names.contains(table.name)), Refusal.TargetOccupied)
     }
     _ <- physical {
       native.requireUnfilteredControl()
@@ -282,8 +327,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     check(rows.size+1L <= config.units.rows && bytes <= config.units.bytes.min(max) && rows.forall(RawFiles.maxControlLine(_) <= config.units.rowJson),Refusal.Limit,kind)
     rows.size+1L -> bytes
   }
-  private def priceCutover(r: Reservation,seal: StagedSeal,capacity: Map[String,Peak]): Unit = {
-    fitsBlock(Vector(data(State,Capacity,capacity),state(r,false),Row(State,RunKey,runIdentity,Columns.empty),data(State,ProgressKey,Progress.Initial),
+  private def priceCutover(r: Reservation,seal: StagedSeal,capacity: Map[String,Peak],retained: Vector[Int]): Unit = {
+    fitsBlock(Vector(data(State,Capacity,capacity),state(r,false),runRow(r,retained),data(State,ProgressKey,Progress.Initial),
       data(State,SourceSeal,seal,Columns.empty.copy(s1 = r.binding.hex))),config.units.bytes,None)
     fitsBlock(Vector(Row(State,Approved,r.binding.hex,Columns.empty)),config.units.bytes,None)
     fitsBlock(Vector(verifiedRow(NativeHead(r.target,Long.MaxValue,utf8(new UUID(0,0).toString)))),config.units.bytes,None)
@@ -665,7 +710,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     freeze = cancelling.frozen.request.id
     prior <- standing(Some(freeze))
     _ <- prior match {
-      case TargetStanding.Empty(_) => boundary(engine.createTables(ordinaryTables), None)
+      case TargetStanding.Empty(_) => boundary(engine.createTables(ordinaryTables(Vector.empty)), None)
       case TargetStanding.Occupied => IO.raiseError(TransferFailure(Refusal.TargetOccupied))
       case _ => IO.unit
     }
@@ -810,6 +855,7 @@ private[chronicle] object ClickHouseTransfer {
 
   private def installed(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, native: Physical,
     bounds: Bounds): Vector[ClickHouseTransferKindSeam] = Vector(
+    new ClickHouseTransferRegistryImport(declaration, config, bounds)
   )
 
   /** Open the engine and its offline reader at one configured endpoint. */
@@ -819,8 +865,10 @@ private[chronicle] object ClickHouseTransfer {
     wire <- Resource.fromAutoCloseable(IO(HttpWire(config.endpoint, config.connectTimeout, config.maxAnswerBytes)))
     client = new ponygirls.clickhouse.ClickHouseClient(wire, config.endpoint.database, config.statements, () => UUID.randomUUID().toString)
     native = new Physical(client, config.endpoint.database, config.units)
-  } yield new ClickHouseTransfer(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds,
-    installed(declaration, config, native, bounds))
+    transfer = new ClickHouseTransfer(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds,
+      installed(declaration, config, native, bounds))
+    _ <- Resource.eval(transfer.inspectReopen)
+  } yield transfer
 
   private object CompleteRows {
     import ClickHouseTransferRows.{given, *}
@@ -834,7 +882,8 @@ private[chronicle] object ClickHouseTransfer {
         rows.forall(RawFiles.maxControlLine(_) <= view.unitLimits.rowJson)
     }
   }
-  private final case class CertifiedAdmission(admission: Admission, evidence: ClickHouseTransferRows.StagedSeal,capacity: Map[String,ClickHouseTransferRows.Peak])
+  private final case class CertifiedAdmission(admission: Admission, evidence: ClickHouseTransferRows.StagedSeal,
+    capacity: Map[String,ClickHouseTransferRows.Peak], retained: Vector[Int])
   final case class PhysicalCatalog(target: TargetId, names: Vector[String], unexpected: Boolean)
   final case class Transition(after: Option[Bytes], digest: Digest, kind: Option[LogicalKind],focus: Int = 1)
   val EnrollmentRows = Bounds.Production.records

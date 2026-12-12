@@ -14,7 +14,7 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestHistory, ClickHouseMani
   * head (including its commit token); this file never opens a unit, promotes a row or installs an index. */
 private[clickhouse] object ClickHouseTransferRegistry {
   import ClickHouseTransferRegistryBlocks as Blocks
-  import ClickHouseTransferKindSeam.{Cost, FrozenRecord}
+  import ClickHouseTransferKindSeam.{Cost, FrozenRecord, NativeIdentity}
 
   private val adoptionNamespace = EmbeddingLedger.namespace
   val kinds: Set[Logical] = Set(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget)
@@ -33,9 +33,9 @@ private[clickhouse] object ClickHouseTransferRegistry {
 
   private def check(ok: Boolean, code: Refusal, kind: Logical, k: Option[Key]): Unit =
     if (!ok) throw TransferFailure(code, Some(kind), k.map(rangeOf))
-  private def requireKey(ok: Boolean, code: Refusal, k: Key): Unit = check(ok, code, k.kind, Some(k))
+  def requireKey(ok: Boolean, code: Refusal, k: Key): Unit = check(ok, code, k.kind, Some(k))
   private def textKey(kind: Logical, id: String): Key = Key(kind, Vector(Part.Text(id)))
-  private def rangeError(code: Refusal, k: Key): Nothing = throw TransferFailure(code, Some(k.kind), Some(rangeOf(k)))
+  def rangeError(code: Refusal, k: Key): Nothing = throw TransferFailure(code, Some(k.kind), Some(rangeOf(k)))
   private def native(kind: Logical): Kind = kind match {
     case Logical.Space => SpaceRow.kind
     case Logical.Profile => ProfileRow.kind
@@ -47,6 +47,10 @@ private[clickhouse] object ClickHouseTransferRegistry {
     case Vector(Part.Text(id)) if Keys.fits(id) && !id.contains('\u0000') => utf8(id); id
     case _ => rangeError(code, k)
   }
+  def address(k: Key): NativeIdentity = if (k.kind == Logical.Adoption) {
+    NativeIdentity(ClickHouseManifestLedger.Kind, ClickHouseManifestHistory.nativeKey(adoptionNamespace, place(k)))
+  } else NativeIdentity(native(k.kind).name, native(k.kind).key(name(k, Refusal.Limit)))
+
   private def atHead(view: ReadView, at: ExportWitness.Target): Unit = {
     // This is a cheap extra check, not a substitute for the control's native witness check.
     if (view.head != at.head.generation) throw TransferFailure(Refusal.TargetChanged)
@@ -87,9 +91,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
     * cannot admit a complete locator census. */
   final case class Census private[ClickHouseTransferRegistry] (kind: Logical, keyBudget: Long, rows: Int, keyBytes: Long, nativeBytes: Long) {
     def add(k: Key, weight: Long): Census = {
-      val address = if (k.kind == Logical.Adoption) ClickHouseManifestHistory.nativeKey(adoptionNamespace, place(k))
-        else native(k.kind).key(name(k, Refusal.Limit))
-      val bytes = utf8(address).size
+      val bytes = utf8(address(k).key).size
       requireKey(k.kind == kind, Refusal.InvalidRecord, k)
       requireKey(rows < CensusRows && bytes <= keyBudget - keyBytes && weight > 0L && weight <= CensusNativeBytes - nativeBytes, Refusal.Limit, k)
       copy(rows = rows + 1, keyBytes = keyBytes + bytes, nativeBytes = nativeBytes + weight)
@@ -161,7 +163,11 @@ private[clickhouse] object ClickHouseTransferRegistry {
   /** One product version. The control adds its own header, deletions, progress and receipt and tests the combined
     * unit. This prices the actual read/row and canonical materialization before admitting it, including a blocked
     * descriptor (which must be assembled whole for the product codec). No stages are created by these four kinds. */
-  def cost(r: Record, frozen: FrozenRecord, declared: Seq[IndexProfile], units: UnitLimits, answerBytes: Long): IO[Cost] = IO.defer {
+  def cost(r: Record, frozen: FrozenRecord, declared: Seq[IndexProfile], units: UnitLimits, answerBytes: Long): IO[Cost] =
+    measure(r, frozen, declared, units, answerBytes).map(_._1)
+
+  def measure(r: Record, frozen: FrozenRecord, declared: Seq[IndexProfile], units: UnitLimits,
+    answerBytes: Long): IO[(Cost, Option[EmbeddingSpaceDescriptor])] = IO.defer {
     val k = key(r)
     val census = startCensus(r.kind, answerBytes, Some(k))
     val answer = ReadLimits.of(answerBytes).answerBytes
@@ -188,8 +194,6 @@ private[clickhouse] object ClickHouseTransferRegistry {
         measure <= answer && line <= units.rowJson &&
         units.rows >= 2 && measure <= units.bytes - Measure.HeaderBytes, Refusal.Limit, k)
       census.add(k, measure)
-      // No import family promotes these records yet: the unit that adds one declares what its promotion
-      // consumes beside the focus; control refuses an under-declared promotion before any product INSERT.
       Cost(1L, measure, line, 0L, 0L, Vector.empty, 0, Set.empty, additionalConsumed = 0)
     }
     r match {
@@ -199,19 +203,19 @@ private[clickhouse] object ClickHouseTransferRegistry {
         val micros = java.time.temporal.ChronoUnit.MICROS.between(java.time.Instant.EPOCH, input.at)
         val row = Row(ClickHouseManifestLedger.Kind, ClickHouseManifestHistory.nativeKey(a.namespace, a.position), input.manifest.json.noSpaces,
           Columns.empty.copy(s1 = a.id, s2 = if (a.reported) "reported" else "declared", t1 = micros))
-        priced(row, 0L)
+        priced(row, 0L) -> None
       }
       case s: Record.Space => descriptor(Row(SpaceRow.kind.name, SpaceRow.kind.key(name(k, Refusal.Limit)), "", Columns.empty), 0L).map { (descriptor, bytes) =>
         val canonical = io.circe.parser.parse(Blocks.text(bytes, k)).getOrElse(rangeError(Refusal.InvalidRecord, k))
         val value = space(s, canonical)
         checkDeclaration(s, descriptor, declared)
-        priced(SpaceRow.row(value), bytes.size.toLong)
+        priced(SpaceRow.row(value), bytes.size.toLong) -> Some(value)
       }
       case p: Record.Profile => descriptor(ProfileRow.row(profile(p, Json.Null)), Json.Null.noSpaces.length.toLong).map { (descriptor, bytes) =>
         checkDeclaration(p, descriptor, declared)
-        priced(ProfileRow.row(profile(p, descriptor)), bytes.size.toLong)
+        priced(ProfileRow.row(profile(p, descriptor)), bytes.size.toLong) -> None
       }
-      case t: Record.OwnerTarget => IO(priced(TargetRow.row(ownerTarget(t)), 0L))
+      case t: Record.OwnerTarget => IO(priced(TargetRow.row(ownerTarget(t)), 0L) -> None)
       case _ => IO.raiseError(TransferFailure(Refusal.InvalidRecord, Some(r.kind)))
     }
   }
@@ -220,7 +224,8 @@ private[clickhouse] object ClickHouseTransferRegistry {
   private def bounded[A](view: ReadView, kind: Logical, sql: String, prefix: String, params: List[(String, Parameter)], at: Option[Key])
     (decode: ponygirls.clickhouse.Record => A): Vector[A] = {
     val settings = s" SETTINGS max_threads=1, max_rows_to_read=$PhysicalRows, max_bytes_to_read=$PhysicalBytes, max_memory_usage=$MemoryBytes, read_overflow_mode='throw'"
-    try view.select(SnapshotQuery(sql + settings, List(SnapshotTable("registry", native(kind).name, prefix)), params))(decode)
+    val name = if (kind == Logical.Adoption) ClickHouseManifestLedger.Kind else native(kind).name
+    try view.select(SnapshotQuery(sql + settings, List(SnapshotTable("registry", name, prefix)), params))(decode)
     catch { case e: ClickHouseFailure if e.exception.exists(ReadLimitCodes.contains) =>
       throw TransferFailure(Refusal.Limit, Some(kind), at.map(rangeOf))
     }
@@ -309,7 +314,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
     case Vector(Part.Text(ns), Part.Num(n)) if ns == adoptionNamespace && n > 0L => n
     case _ => rangeError(Refusal.InvalidCursor, k)
   }
-  private def readAdoption[A](work: => A): A =
+  def readAdoption[A](work: => A): A =
     try work
     catch {
       case _: ClickHouseManifestHistory.Limit => throw TransferFailure(Refusal.Limit, Some(Logical.Adoption), Some(rangeOf(textKey(Logical.Adoption, adoptionNamespace))))
@@ -404,6 +409,24 @@ private[clickhouse] object ClickHouseTransferRegistry {
     Blocks.window(o, offset, item.descriptorBytes.getOrElse(rangeError(Refusal.InvalidBytes, k)))
   }
 
+  /** The normal seek has only the ledger namespace prefix; this census has the whole kind as its prefix.
+    * It reads just keys, never documents. Beyond the admitted count or physical scan bound, refuse rather than
+    * sampling the expected namespace. The namespace seek validates each key and the full rows independently. */
+  private def auditLedger(view: ReadView): Unit = {
+    val key = Key(Logical.Adoption, Vector(Part.Text(adoptionNamespace), Part.Num(1L)))
+    val first = address(key).key
+    val prefix = first.take(first.lastIndexOf('/') + 1)
+    val sql = "SELECT count() AS total, countIf(NOT startsWith(key, {ns:String})) AS outside " +
+      s"FROM (SELECT key FROM registry LIMIT ${CensusRows + 1})"
+    bounded(view, Logical.Adoption, sql, "", List("ns" -> Parameter.Text(prefix)), Some(key))(r =>
+      (r.whole("total"), r.whole("outside"))) match {
+      case Vector((total, outside)) =>
+        requireKey(total <= CensusRows, Refusal.Limit, key)
+        requireKey(outside == 0L, Refusal.InvalidRecord, key)
+      case _ => rangeError(Refusal.InvalidRecord, key)
+    }
+  }
+
   /** Continuation is the last checked canonical key bound to this witness. Reverse directory coverage is checked
     * even on an empty target family (an ordinary start otherwise invents missing targets). Extra registry values
     * get enumerated, not filtered by deployment, and are caught by the control's seal comparison. */
@@ -423,6 +446,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
           cursor.kind -> Some(cursor)
         }
     }
+    if (after.isEmpty) auditLedger(view)
     val p = page(view, at, kind, previous, bounds)
     def membership(k: Logical): Set[Key] = census(view, k).iterator.map(_.logical).toSet
     val required = if (kind == Logical.Profile && p.records.nonEmpty) membership(Logical.Space)

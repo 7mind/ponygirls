@@ -712,6 +712,40 @@ results are assembled under a charge and re-emitted in 1 MiB windows from the na
 product table. Nonempty kinds 13–56 and filesystem placement (even without extents) are refused before reserve,
 not dropped. Registry, archive/files, work, publications and search have no registered import family.
 
+**Registry extension.** The default dark `ClickHouseTransfer.resource` also admits 13–16 (adoptions, spaces,
+profiles and owner targets). This supersedes the authority-only kind list above for that entrance; explicit
+family vectors are replacements. Kind 17 (retarget history) is still refused before reservation. Adoptions keep
+place, compact bytes, provenance and microseconds, including a return to a formerly adopted manifest. Retained
+profiles, including profiles of non-executable policies, and disabled users' targets are copied without running
+bootstrap or a profile switch. Blocked descriptors are rebuilt from checked windows; readback derives those
+windows from the installed registrations, not from scratch. Registry installs no physical product stages.
+
+The frozen-pass census allows at most 512 rows each of Adoption, Space, Profile, OwnerTarget and User,
+8 MiB of charged native rows per kind and at most 1 MiB of native locator keys (less under the configured
+answer budget). It refuses the whole transfer before reserving at an excess or on a missing user, target,
+profile or space. A blocked registry descriptor is at most 2 MiB of canonical JSON and must also fit the native
+row, line, read and joint control bounds. Space/Profile/OwnerTarget and reverse User inventory use whole-kind
+locator reads; the ledger seek uses its namespace, point lookups the complete key. A separate bounded
+keys-only whole-ledger audit refuses foreign namespaces even with no expected adoptions. A small SQL `LIMIT`
+bounds output, not the remaining prefix or surrounding granules: these snapshot queries throw past their
+physical scan guards (65,536 rows / 32 MiB / 96 MiB of query memory). These are execution guards, not a
+production-size rehearsal.
+
+Checked retained dimensions and the declaration give the exact vector table definitions. The retained widths
+are bound to the reservation before their DDL is created and rechecked on reopen; a foreign table is not
+admitted by name. Do not mix importer builds on one reservation. For a typed limit refusal keep PostgreSQL;
+for contradictory product state after reservation disable and discard the successor before retrying from the
+frozen source. PostgreSQL remains the production store; a hardening review and production-sized rehearsal
+are owed before any production transfer.
+
+On the owned ClickHouse fixture, 513 small, individually admissible profiles reached the census refusal in
+0.452 s. A mixed authority/Registry slice with seven Registry products and two descriptor windows took
+31.101 s to copy, 22.837 s to validate/install, and 10.247 s to read back (0.23 / 0.31 / 0.68 Registry
+products/s including the other work in each phase). The Registry/window copy receipts charged 45 versions
+and 33,650 bytes across final control blocks, excluding the earlier intent blocks and physical stage inserts.
+Validation/install across all kinds charged 249 versions and 1,215,618 bytes. Both control totals include
+block headers. These small closed slices measure the protocol, not production throughput.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer
