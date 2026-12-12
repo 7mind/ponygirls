@@ -2668,6 +2668,28 @@ spans of a publication, which no member of a port reads.
   A group that cannot fit stays whole and reports `UnitTooLarge` (`unit-bounds`); only background bookkeeping
   can advance past it. G2b must handle fan-in beyond one unit before MongoDB can serve. The full
   `EmbeddingPartRetirementContract` leg waits for G1b: its three other-space start cases are unconditional.
+  **G2b result.** The MongoDB leg runs all 24 shared cases, including all three real other-space starts.
+  On an owned replica set under production limits, `MongoPartRetirementMeasurement` measured these boundaries
+  for legacy references from one earlier run of the same completed job. The one-chunk payload was a small vector;
+  the sixteen-chunk payload filled the production chunk sizes with three-byte UTF-8 scalars and JSON quotes.
+
+  | Chunks | Inbound references | Documents / index entries | BSON preimage bytes | Claim retirement (1-minute host load) |
+  | ---: | ---: | ---: | ---: | --- |
+  | 1 | 24,998 | 25,000 / 99,997 | 14,724,453 | committed in 986 ms (118.14) |
+  | 1 | 24,999 | 25,001 / 100,001 | 14,725,042 | refused by both counts in 243 ms (114.61) |
+  | 16 | 24,983 | 25,000 / 99,952 | 65,049,460 | committed in 657 ms (110.18) |
+  | 16 | 24,984 | 25,001 / 99,956 | 65,050,049 | refused by document count in 119 ms (111.05) |
+
+  The lane started at load 89.78; the table gives the load during each call, including its commit when it wrote.
+  The committed rows are the measured upper limits for those shapes, not a guarantee of transaction time or of
+  fitting other payloads or holder distributions. Neither the 64 MiB preimage meter nor the 45-second unit
+  deadline bound those commits; a deadline failure is not a size refusal.
+  Direct retirement refuses an indivisible oversized group with `UnitTooLarge` (`unit-bounds`); it does not undo
+  completion or any earlier committed group. Background retirement also refuses the group, but advances its cursor
+  in a separate bookkeeping unit even on the last candidate step. The epoch-maintenance warning names the part's
+  job/run/stage/window/part and the exceeded meters; the observed numbers are lower bounds, not a census of its
+  links. The next pass resumes after the refusal, so fitting work and later maintenance steps can run. The group
+  stays whole; there is no split deletion or larger-group mechanism.
 - **Other than on ClickHouse.** There are no stage tables: a part's rows and its record are one unit, so no rows
   exist that nothing names, and a retirement deletes documents where ClickHouse renames stages. The lease at the
   switch is judged by the statement that completes the job (there: the server refuses the unit's block). A switch

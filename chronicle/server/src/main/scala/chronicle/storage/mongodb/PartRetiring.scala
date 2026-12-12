@@ -39,9 +39,9 @@ private[mongodb] final class PartRetiring(storage: StorageUnits) {
         case More(_) => ()
         case Done => more = false
         case Blocked(prior, key, error) =>
-          // Only bookkeeping may pass an indivisible refusal. Never retry its deletion in this pass or
-          // overwrite a cursor another pass advanced. Wrapping makes it eligible for a subsequent visit.
-          if (steps + 1 < StepsPerPass) storage.unit(Units.PassOversizedPart) { unit =>
+          // Only bookkeeping may pass an indivisible refusal. Even on the final step, its deletion took no
+          // write budget: advance separately so the next pass does not stop at the very same group.
+          storage.unit(Units.PassOversizedPart) { unit =>
             if (cursor(unit) == prior) {
               bounds.admit(1, cursorRows.entries)
               cursorRows.in(unit).put(cursorDoc(key))
@@ -94,7 +94,7 @@ private[mongodb] final class PartRetiring(storage: StorageUnits) {
             val metadata = withoutEdges + Cost(references.size.toLong, references.size.toLong * Work.collection.entries, references.iterator.map(ContentRows.size).sum)
             val cost = if (fits(metadata)) metadata + Cost(0, 0, chunkBytes(unit, own)) else metadata
             if (!fits(cost) && position == 0) {
-              answer = Some(Blocked(after, own.at.key, refusal(cost)))
+              answer = Some(Blocked(after, own.at.key, refusal(own.at, cost)))
             } else if (!fits(total + cost)) {
               answer = Some(More(last))
             } else {
@@ -135,9 +135,13 @@ private[mongodb] final class PartRetiring(storage: StorageUnits) {
     if (cost.bytes > UnitBytes)
       throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(UnitBounds.State), new IllegalStateException(s"part removal would take ${cost.bytes} BSON bytes, beyond $UnitBytes"))
   }
-  private def refusal(cost: Cost): StorageFailure = {
-    try admit(cost) catch { case error: StorageFailure => return error }
-    throw new IllegalStateException("a fitting removal is not a refusal")
+  private def refusal(at: Coordinates, cost: Cost): StorageFailure = {
+    // The reverse probe may have stopped at a sentinel; chunk bytes may not have been read.
+    val exceeded = Vector(("documents", cost.documents, bounds.documents.toLong),
+      ("index entries", cost.entries, bounds.indexEntries.toLong), ("BSON preimage bytes", cost.bytes, UnitBytes))
+      .collect { case (meter, observed, limit) if observed > limit => s"$meter >= $observed (limit $limit)" }
+    StorageFailure(StorageFailureClass.UnitTooLarge, Some(UnitBounds.State),
+      new IllegalStateException(s"embedding part ${at.key} exceeds ${UnitBounds.State}: ${exceeded.mkString(", ")}"))
   }
 }
 
