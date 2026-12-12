@@ -420,7 +420,8 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // EmbeddingLedger.record). It states the level it needs before its first statement, whatever the default of the
     // database or the role is; the runtime's reset at the next borrow gives the connection its default back.
     c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
-    Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
+    Sql.exec(c,PostgresTransferFence.StartLock)
+    val transferLayout=PostgresTransferFence.requireActive(c)
     requireKnownVectorForms(c)
     requireCandidateIndex(c,startupCandidateIndexBytes)
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
@@ -462,7 +463,11 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"061_pieces_switch.sql")
     migrate(c,"062_pieces_carry.sql")
     migrate(c,PostgresLifecycle.piecesFillMigration)
-    migrate(c,PostgresLifecycle.searchFillSchema._1)
+    migrate(c,PostgresLifecycle.piecesSweepMigration)
+    if(!transferLayout) {
+      migrate(c,PostgresTransferFence.Migration)
+      PostgresTransferFence.register(c)
+    }
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
@@ -547,7 +552,8 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     db.transaction { c =>
       // As the first phase: the level this phase needs, whatever the default of the database or the role is.
       c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
-      Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
+      Sql.exec(c,PostgresTransferFence.StartLock)
+      PostgresTransferFence.requireActive(c)
       // Again: the backfill since the first check can have grown the table.
       requireCandidateIndex(c,startupCandidateIndexBytes)
       // And again under the lock migration 017 takes first on the table: what this ask finds, the build finds.
@@ -561,19 +567,26 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     changed.foreach(record => told(record.line))
     handed.set(bound)
   }
-  /** Under the start lock (ClaimOrderSeed.reseed takes it first). */
-  def reseedClaimOrder(): ClaimOrderReseed = db.transaction(ClaimOrderSeed.reseed)
+  /** Check standing under the same start lock that protects ClaimOrderSeed.reseed. */
+  def reseedClaimOrder(): ClaimOrderReseed = db.transaction { c =>
+    c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
+    Sql.exec(c,PostgresTransferFence.StartLock)
+    PostgresTransferFence.requireActive(c)
+    ClaimOrderSeed.reseed(c)
+  }
   def activeImperativeAccounts(): Int = db.transaction(Database.activeImperativeAccounts)
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = db.transaction(Database.imperativeAccountsSealedByAnotherKey(_,keyId))
 }
 object PostgresLifecycle {
   private val piecesFillMigration="063_pieces_fill.sql"
+  private val piecesSweepMigration="064_pieces_sweep.sql"
   // The final registered migration and all markers a completed start leaves, including those from
   // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
   private[chronicle] val searchFillSchema = {
-    val latest="064_pieces_sweep.sql"
-    val version=latest.takeWhile(_!='_').toInt
-    (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 44) ++ (60 to version))
+    val sweepVersion=piecesSweepMigration.takeWhile(_!='_').toInt
+    val version=PostgresTransferFence.Marker
+    val previous=Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 44) ++ (60 to sweepVersion)
+    (PostgresTransferFence.Migration,version,previous + version)
   }
   /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
     * library refused, or whose account tables are of a schema this release does not know. The library refuses with

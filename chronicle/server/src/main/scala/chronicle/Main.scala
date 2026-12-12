@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.{Host,Port}
 import distage.*
-import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent,RetrievalError}
+import ponygirls.retrieval.{AdoptedManifest,EmbeddingManifest,ManifestEvent,RetrievalError}
 import ponygirls.runtime.StartFailure
 import ponygirls.runtime.StartFailure.{stage,unstage}
 import ponygirls.storage.Store
@@ -129,11 +129,15 @@ object Main extends IOApp {
         new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)))
       })))
       case reported: EmbeddingBlock.Reported =>
-        EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>
-          stage("identity",EmbeddingIdentity.resolve(file,store.waited.use(read => IO.blocking(read())),service)).map { resolved =>
-            new Identified(resolved.config,resolved.resolution,told => EmbeddingIdentity.bound(resolved,service,told).adaptError(StartFailure.staged("identity")))
+        val read=store.waited.use(read => IO.blocking(read()))
+        def withProvider(saved: IO[Option[AdoptedManifest]]): Resource[IO,Identified] =
+          EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>
+            stage("identity",EmbeddingIdentity.resolve(file,saved,service)).map { resolved =>
+              new Identified(resolved.config,resolved.resolution,told => EmbeddingIdentity.bound(resolved,service,told).adaptError(StartFailure.staged("identity")))
+            }
           }
-        }
+        if(file.storage==Store.Postgres) Resource.eval(stage("identity",read)).flatMap(saved => withProvider(IO.pure(saved)))
+        else withProvider(read)
     }
   }
   private[chronicle] def servingActivation(file: ConfigFile): Activation =
