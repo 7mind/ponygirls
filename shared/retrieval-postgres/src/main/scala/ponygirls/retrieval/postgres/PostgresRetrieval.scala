@@ -703,17 +703,18 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(values,p.space.dimensions))
         val ann=guardedPage(sql.approximate(request,p,wanted))
         RankingRead.checkInputs(ann)
-        def stream(plan: RetrievalPlan)(read: ResultSet => Unit): Unit = RankingRead.stream(c,plan,"",time) { r =>
-          requireRule(r.getBoolean("rule_ok")); read(r)
-        }
+        def stream(plan: RetrievalPlan,observer: Option[RankingRead.Observe])(read: ResultSet => Unit): Unit =
+          RankingRead.stream(c,plan,"",time,observer) { r =>
+            requireRule(r.getBoolean("rule_ok")); read(r)
+          }
         def count(cap: Long): Long = {
           var n=0L
-          stream(guardedPage(sql.countSlots(request,p,cap)))(r => n=r.getLong("slots"))
+          stream(guardedPage(sql.countSlots(request,p,cap)),None)(r => n=r.getLong("slots"))
           n
         }
-        def approximate(): Vector[RankCompletion.Pick] = {
+        def approximate(observer: Option[RankingRead.Observe]): Vector[RankCompletion.Pick] = {
           val picks=Vector.newBuilder[RankCompletion.Pick]
-          stream(ann) { r =>
+          stream(ann,observer) { r =>
             Option(r.getString("publication")).foreach(pin => picks+=RankCompletion.Pick(pin,r.getInt("ordinal")))
           }
           picks.result()

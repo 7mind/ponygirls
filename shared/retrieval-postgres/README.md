@@ -652,10 +652,13 @@ compatible logical slots in the same restricted and admitted population used by 
 `1 + max(legSize, exactRescueSlots)`.
 Through the inclusive selective threshold it ranks exactly without checking the index. Above it a ready
 index is required. A complete first or wider cut is rescored normally, even above the rescue threshold.
-After a short wider cut or a wider statement cancellation successfully rolled back to its savepoint, the
+After a short wider cut or a wider DECLARE/FETCH cancelled after spending its armed statement timeout, the
 adapter discards both pick sets and runs the full exact rank only through the inclusive rescue threshold.
-It restores both scan scopes first and spends only the original read deadline's remaining time. No rescue
-runs after a failed rewind or settings restoration. A short exact result or missing required vector is a
+It restores both scan scopes first and spends only the original read deadline's remaining time. An earlier
+operator cancellation propagates after rewind; cursor cleanup or failed recovery never starts rescue.
+PostgreSQL uses SQLSTATE `57014` for both timers and operator cancellation. If a cancel arrives after the
+armed interval has elapsed on the client clock but before the server timer fires, it is indistinguishable and
+is treated as a timeout. No diagnostic text is matched. A short exact result or missing required vector is a
 whole `unavailable/incomplete` refusal, not a smaller page. The caller still supplies the request deadline.
 
 To measure this intersection, run `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestRankRestrictionMeasurement`

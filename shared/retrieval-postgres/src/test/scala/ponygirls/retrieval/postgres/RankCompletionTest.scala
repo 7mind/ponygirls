@@ -130,6 +130,10 @@ class RankCompletionTest extends munit.FunSuite {
   private val archive=ManifestCompletionBudget(selectiveExactSlots=125000,exactRescueSlots=500000)
   private def budgeted(c: Connection,time: ReadDeadline.Running)(count: Long => Long,exact: () => Ranked,
     scan: () => Vector[Pick],finish: Vector[Pick] => Ranked): Ranked =
+    budgetedObserved(c,time)(count,exact,_ => scan(),finish)
+
+  private def budgetedObserved(c: Connection,time: ReadDeadline.Running)(count: Long => Long,exact: () => Ranked,
+    scan: Option[RankingRead.Observe] => Vector[Pick],finish: Vector[Pick] => Ranked): Ranked =
     RankCompletion.rank(c,window,time,Some(archive))(count,exact,() => (),scan,finish)
 
   test("D6 counts once across the inclusive selective and rescue boundaries") {
@@ -153,7 +157,7 @@ class RankCompletionTest extends munit.FunSuite {
       val max=RankCompletion.rank(c,Int.MaxValue,ReadDeadline.StoreDefault.start(),Some(archive))(cap => {
         assertEquals(cap,Int.MaxValue.toLong+1L)
         499999L
-      },() => result(499999L),() => (),() => picks(1),_ => never())
+      },() => result(499999L),() => (),_ => picks(1),_ => never())
       assertEquals(max.legRows,Some(499999L))
     }
   }
@@ -207,19 +211,19 @@ class RankCompletionTest extends munit.FunSuite {
       val snapshot=one(c,"SELECT pg_current_snapshot()::text")(_.getString(1)).get
       var scans=0
       val time=ReadDeadline.StoreDefault.start()
-      val out=budgeted(c,time)(_ => 500000L,() => {
+      val out=budgetedObserved(c,time)(_ => 500000L,() => {
         assertEquals(readSettings(c),caller.updated(4,"100ms"))
         assertEquals(one(c,"SELECT pg_current_snapshot()::text")(_.getString(1)),Some(snapshot))
         assertEquals(rows(c,s"SELECT n FROM $source ORDER BY n")(_.getInt(1)),List(7))
         assertEquals(rows(c,"SELECT n FROM rescue_writes ORDER BY n")(_.getInt(1)),List(1))
         assertEquals(exec(c,"INSERT INTO rescue_writes VALUES (3)"),1)
         result(window.toLong)
-      },() => {
+      },observer => {
         scans+=1
         if(scans==2) {
           assertEquals(readSettings(c).last,"100ms")
           exec(c,"INSERT INTO rescue_writes VALUES (2)")
-          RankingRead.stream(c,RetrievalPlan("SELECT pg_sleep(30)",Nil),"",time)(_ => fail("cursor must time out"))
+          RankingRead.stream(c,RetrievalPlan("SELECT pg_sleep(30)",Nil),"",time,observer)(_ => fail("cursor must time out"))
         } else PostgresBackend.tx(other => exec(other,s"INSERT INTO $source VALUES (8)"))
         picks(1)
       },_ => never())
@@ -228,6 +232,93 @@ class RankCompletionTest extends munit.FunSuite {
       assertEquals(rows(c,"SELECT n FROM rescue_writes ORDER BY n")(_.getInt(1)),List(1,3))
       assertEquals(PostgresBackend.tx(other => rows(other,s"SELECT n FROM $source ORDER BY n")(_.getInt(1))),List(7,8))
     } finally PostgresBackend.tx(c => exec(c,s"DROP TABLE $source"))
+  }
+
+  test("D6 an operator cancelling an active wider FETCH does not start exact") {
+    fixture { c =>
+      exec(c,"CREATE TEMP TABLE rescue_cancel (n int)")
+      exec(c,"INSERT INTO rescue_cancel VALUES (1)")
+      val armed=4.seconds
+      exec(c,s"SET LOCAL statement_timeout=${armed.toMillis}")
+      val pid=one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
+      val inspector=java.sql.DriverManager.getConnection(PostgresBackend.url,"postgres","")
+      scala.util.Using.resource(inspector) { other =>
+        val worker=java.util.concurrent.Executors.newSingleThreadExecutor()
+        var scans=0
+        var exacts=0
+        var cancellation: java.util.concurrent.Future[Boolean]=null
+        val time=ReadDeadline.StoreDefault.start()
+        val traced=RankCompletionTrace.connection(c) { sql =>
+          if(sql.startsWith("DECLARE ") && sql.contains("exact_probe")) exacts+=1
+        }
+        try {
+          val refused=intercept[java.sql.SQLException](budgetedObserved(c,time)(_ => 125001L,() => {
+            RankingRead.stream(traced,RetrievalPlan("SELECT 1 /* exact_probe */",Nil),"",time)(_ => ())
+            result(window.toLong)
+          },observer => {
+            scans+=1
+            if(scans==2) {
+              exec(c,"INSERT INTO rescue_cancel VALUES (2)")
+              cancellation=worker.submit(new java.util.concurrent.Callable[Boolean] {
+                def call(): Boolean = {
+                  val until=System.nanoTime()+(armed/2).toNanos
+                  def fetching(): Boolean = one(other,"""SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=?
+                    AND wait_event='PgSleep' AND query LIKE 'FETCH FORWARD 1 FROM pony_rank_%')""",pid)(_.getBoolean(1)).get
+                  var active=fetching()
+                  while(!active && System.nanoTime()<until) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(2.millis.toNanos)
+                    active=fetching()
+                  }
+                  active && one(other,"SELECT pg_cancel_backend(?)",pid)(_.getBoolean(1)).contains(true)
+                }
+              })
+              RankingRead.stream(traced,RetrievalPlan("SELECT pg_sleep(30)",Nil),"",time,observer)(_ => fail("cancelled cursor returned a row"))
+            }
+            picks(1)
+          },_ => never()))
+          assert(cancellation.get(armed.toMillis,java.util.concurrent.TimeUnit.MILLISECONDS))
+          assertEquals(refused.getSQLState,"57014")
+          assertEquals(scans,2)
+          assertEquals(exacts,0)
+          assertEquals(readSettings(c),caller.updated(4,"4s"))
+          assertEquals(rows(c,"SELECT n FROM rescue_cancel")(_.getInt(1)),List(1))
+          assertEquals(exec(c,"INSERT INTO rescue_cancel VALUES (3)"),1)
+        } finally {
+          worker.shutdownNow()
+          assert(worker.awaitTermination(armed.toMillis,java.util.concurrent.TimeUnit.MILLISECONDS))
+        }
+      }
+    }
+  }
+
+  test("D6 a timeout closing the wider cursor after its final FETCH does not start exact") {
+    fixture { c =>
+      exec(c,"SET LOCAL statement_timeout='100ms'")
+      val time=ReadDeadline.StoreDefault.start()
+      var phases=Vector.empty[String]
+      var scans=0
+      var exacts=0
+      val traced=RankCompletionTrace.connection(c) { sql =>
+        if(sql.startsWith("FETCH ")) phases :+= "fetch"
+        if(sql.startsWith("CLOSE ")) {
+          phases :+= "close"
+          exec(c,"SELECT pg_sleep(30)")
+        }
+      }
+      val refused=intercept[java.sql.SQLException](budgetedObserved(c,time)(_ => 125001L,() => {
+        exacts+=1
+        result(window.toLong)
+      },observer => {
+        scans+=1
+        if(scans==2) RankingRead.stream(traced,RetrievalPlan("SELECT 1",Nil),"",time,observer)(_ => ())
+        picks(1)
+      },_ => never()))
+      assertEquals(refused.getSQLState,"57014")
+      assertEquals(phases,Vector("fetch","fetch","close"))
+      assertEquals(scans,2)
+      assertEquals(exacts,0)
+      assertEquals(readSettings(c),caller.updated(4,"100ms"))
+    }
   }
 
   test("D6 a failed rewind or settings restoration abandons the caller, never entering exact") {

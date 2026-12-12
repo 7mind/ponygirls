@@ -349,11 +349,7 @@ class ManifestVectorIndexTest extends munit.FunSuite {
           if(sql.startsWith("DECLARE ")) {
             val phase=RankCompletionTrace.phase(sql)
             phases :+= phase
-            if(phase=="ann") {
-              scans+=1
-              // Only the injected timeout's portal is tightened. The rescue must not inherit it.
-              if(scans==2 && cancelWider) exec(c,"SET LOCAL statement_timeout='100ms'")
-            }
+            if(phase=="ann") scans+=1
             if(phase=="exact") assertEquals(one(c,"SHOW statement_timeout")(_.getString(1)),Some("0"))
           }
         }
