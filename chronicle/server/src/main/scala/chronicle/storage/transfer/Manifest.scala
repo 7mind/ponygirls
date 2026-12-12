@@ -268,6 +268,9 @@ private[chronicle] object Manifest {
     case IndexOmission(namespace: String, session: UUID, candidate: UUID, attempt: Int, binding: OmissionBinding,
       reason: Omission, receipt: OmissionReceipt) extends Record(Kind.IndexOmission)
     case ValueBlock(parent: Key, field: ValueField, offset: Long, bytes: Bytes) extends Record(Kind.ValueBlock)
+    // Derived only by validating this exact record. Not a product field or serialized state.
+    // Account fingerprints are mutable: their encoding must never use this cache.
+    @transient private[Manifest] final lazy val immutableFrame: Bytes = encode(this)
     final override def toString: String = s"Record($kind,<redacted>)"
   }
 
