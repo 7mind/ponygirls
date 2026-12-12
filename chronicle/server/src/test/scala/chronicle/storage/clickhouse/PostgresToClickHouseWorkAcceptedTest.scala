@@ -28,6 +28,8 @@ final class PostgresToClickHouseWorkAcceptedTest extends munit.FunSuite {
       def requireUnchanged: IO[Unit] = read.requireUnchanged
       def validateClosure: IO[Unit] = read.requireUnchanged *> IO {
         import ImportClosure.*
+        def demand(ok: Boolean, code: Refusal, kind: Option[Logical] = None): Unit =
+          if (!ok) throw TransferFailure(code, kind)
         val all = captured.valuesIterator.flatten.toVector
         val keys = all.map(key).toSet
         demand(keys.size == all.size, Refusal.Duplicate)
