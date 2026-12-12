@@ -107,17 +107,21 @@ abstract class SearchUnitsContract extends munit.FunSuite {
   }
 
   private final class RestoreHookRefusal extends RuntimeException
+  private enum RestoreWrite(val operation: String) {
+    case Begin extends RestoreWrite("beginRestore")
+    case Part extends RestoreWrite("restorePart")
+    case Seal extends RestoreWrite("sealRestore")
+    case Switch extends RestoreWrite("restore")
+  }
 
-  private def restoreRollsBack[E <: Throwable : scala.reflect.ClassTag](f: JointStore)
-      (attempt: (RetrievalUnit,HeldCopy,RestoreToken) => E): E = {
-    val copy=heldCopy(f)
-    val token=f.write((_,_,pieces,_) => prepareRestore(pieces,copy))
+  private def heldWriteRollsBack[E <: Throwable : scala.reflect.ClassTag](f: JointStore,copy: HeldCopy,token: Option[RestoreToken])
+      (attempt: RetrievalUnit => E): E = {
     val target=copy.binding.target.source
-    val snapshot: Reader[(State,Option[ManifestHead],StageStatus)] = (rows,account,pieces,heads) =>
-      (inspect(f)(rows,account,pieces,heads),pieces.manifestHead(target),pieces.stageStatus(token.stage))
+    val snapshot: Reader[(State,Option[ManifestHead],Option[StageStatus])] = (rows,account,pieces,heads) =>
+      (inspect(f)(rows,account,pieces,heads),pieces.manifestHead(target),token.map(t => pieces.stageStatus(t.stage)))
     val before=f.read(snapshot)
     assertEquals(before._2,None)
-    assertEquals(before._3.installed,None)
+    assertEquals(before._3.flatMap(_.installed),None)
     var caught=Option.empty[E]
     val refused=intercept[E] {
       f.write { (rows,account,pieces,_) =>
@@ -125,7 +129,7 @@ abstract class SearchUnitsContract extends munit.FunSuite {
         assertEquals(rows.revision,f.session.previous)
         assert(account.updated(disabled,account.credential(disabled).get,false))
         assert(!account.enabled(disabled))
-        caught=Some(attempt(pieces,copy,token))
+        caught=Some(attempt(pieces))
       }
     }
     assert(caught.exists(_ eq refused))
@@ -202,28 +206,61 @@ abstract class SearchUnitsContract extends munit.FunSuite {
     }}
 
     test("caught false held proof rolls back the joined unit") { fixture { f =>
-      val refused=restoreRollsBack(f) { (pieces,_,token) =>
+      val copy=heldCopy(f)
+      val token=f.write((_,_,pieces,_) => prepareRestore(pieces,copy))
+      val refused=heldWriteRollsBack(f,copy,Some(token)) { pieces =>
         intercept[RetrievalError](pieces.restore(token)(Some(authority),_ => false))
       }
       assertEquals(refused.code,"stale-claim")
     }}
 
-    test("caught post-restore hook refusal rolls back the joined unit") {
-      var afterRestore: () => Unit = () => ()
-      withHook((namespace,operation) => {
-        if(namespace==SessionProjection.piecesNamespace && operation=="restore") afterRestore()
-      }, f => {
-        restoreRollsBack(f) { (pieces,copy,token) =>
-          val target=copy.binding.target
-          val pin=ManifestPin(target.version,token.stage.id)
-          afterRestore=() => {
-            assertEquals(pieces.manifestHead(target.source).map(_.pin),Some(pin))
-            assertEquals(pieces.stageStatus(token.stage).installed,Some(pin))
-            throw new RestoreHookRefusal
+    import RestoreWrite.*
+    RestoreWrite.values.foreach { selected =>
+      test(s"caught post-${selected.operation} hook refusal rolls back the joined unit") {
+        var afterWrite: () => Unit = () => ()
+        withHook((namespace,operation) => {
+          if(namespace==SessionProjection.piecesNamespace && operation==selected.operation) afterWrite()
+        }, f => {
+          val copy=heldCopy(f)
+          val token=Option.when(selected!=Begin)(f.write { (_,_,pieces,_) =>
+            val token=pieces.beginRestore(copy.binding)(Some(authority),copy.proof)
+            if(selected==Seal || selected==Switch) pieces.restorePart(token,copy.part)(Some(authority),copy.proof)
+            if(selected==Switch) pieces.sealRestore(token,copy.progress,0)(Some(authority),copy.proof)
+            token
+          })
+          heldWriteRollsBack(f,copy,token) { pieces =>
+            afterWrite=() => {
+              selected match {
+                case Begin => ()
+                case Part => assertEquals(pieces.stageStatus(token.get.stage).appended,copy.progress)
+                case Seal => assertEquals(pieces.stageStatus(token.get.stage).verification,Some(SealProgress(copy.progress.next,true)))
+                case Switch =>
+                  val target=copy.binding.target
+                  val pin=ManifestPin(target.version,token.get.stage.id)
+                  assertEquals(pieces.manifestHead(target.source).map(_.pin),Some(pin))
+                  assertEquals(pieces.stageStatus(token.get.stage).installed,Some(pin))
+              }
+              throw new RestoreHookRefusal
+            }
+            intercept[RestoreHookRefusal] {
+              selected match {
+                case Begin => pieces.beginRestore(copy.binding)(Some(authority),copy.proof)
+                case Part => pieces.restorePart(token.get,copy.part)(Some(authority),copy.proof)
+                case Seal => pieces.sealRestore(token.get,copy.progress,0)(Some(authority),copy.proof)
+                case Switch => pieces.restore(token.get)(Some(authority),copy.proof)
+              }
+            }
           }
-          intercept[RestoreHookRefusal](pieces.restore(token)(Some(authority),copy.proof))
-        }
-      })
+          // A leaked begin would reserve this version and draft; another checkpoint cannot replay it.
+          if(selected==Begin) {
+            afterWrite=() => ()
+            val different=copy.copy(binding=copy.binding.copy(checkpoint="another-fixture-export"))
+            val begun=f.write((_,_,pieces,_) => pieces.beginRestore(different.binding)(Some(authority),different.proof))
+            val status=f.read((_,_,pieces,_) => pieces.stageStatus(begun.stage))
+            assertEquals(status,StageStatus(StageProgress.Empty,None,None))
+          }
+        })
+      }
     }
   }
 
