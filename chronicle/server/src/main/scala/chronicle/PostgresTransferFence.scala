@@ -219,6 +219,11 @@ private[chronicle] object PostgresTransferFence {
   }
 
   private final case class Table(oid: Long, name: String)
+  /** One member of the owning schema's complete heap/partition/foreign-table inventory. Keep
+    * ineligible and unguarded members visible: guard coverage is not the table inventory. This
+    * observation belongs to just the transaction that holds the shared transfer lock.
+    */
+  private final case class ReadMember(table: Table, kind: String, owned: Boolean, guarded: Boolean)
   private final case class Cancellation(cancelling: Cancelling, disabled: Disabled, root: Option[RootReclaim])
   private final case class State(standing: SourceStanding, tables: List[Table]) {
     def archive: UUID = standing match {
