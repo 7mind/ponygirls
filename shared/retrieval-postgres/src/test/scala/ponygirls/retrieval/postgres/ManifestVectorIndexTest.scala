@@ -208,6 +208,29 @@ class ManifestVectorIndexTest extends munit.FunSuite {
       assertEquals(fused.legRows,Some(2L))
       assertEquals(fused.refs.map(ref => (ref.source,ref.matched,ref.distance)),List(("word",true,Some(1d))))
 
+      def restricted(base: RankRequest,ids: String*): Ranked = {
+        phases=Vector.empty
+        approx.rank(observed,base.copy(restriction=Some(RankRestriction.of(ids))),Some(vector))
+      }
+      val onlyOther=restricted(r,"b")
+      assertEquals(onlyOther.refs.map(ref => (ref.source,ref.publication,ref.ordinal)),List(("b",Some(other.id),0)))
+      assertEquals(onlyOther.legRows,Some(1L))
+      assertEquals(phases,Vector("count","exact"))
+      val aliasAndPad=restricted(r,"b","padding")
+      assertEquals(aliasAndPad.refs.map(_.source),List("b","padding"))
+      assertEquals(aliasAndPad.refs.head.publication,Some(other.id))
+      assertEquals(phases,Vector("count","ann","finish"))
+      // Neither nearer current alias is allowed to spend a vector slot. The independent word hit
+      // survives with the same restriction, and disappears when only padding qualifies.
+      val wordAndPad=restricted(hybrid,"word","padding")
+      assertEquals(wordAndPad.refs.map(_.source).distinct.toSet,Set("word","padding"))
+      assertEquals(wordAndPad.legRows,Some(2L))
+      assertEquals(phases,Vector("count","ann","finish"))
+      val pad=restricted(hybrid,"padding")
+      assertEquals(pad.refs.map(_.source).distinct,List("padding"))
+      assertEquals(pad.legRows,Some(2L))
+      assertEquals(phases,Vector("count","ann","finish"))
+
       // The farther word's vector is outside the selected window: ANN cannot certify its payload, while exact must.
       assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET embedding=NULL WHERE namespace=? AND chunk_id=?",
         key(exact.namespace),key("word")),1)

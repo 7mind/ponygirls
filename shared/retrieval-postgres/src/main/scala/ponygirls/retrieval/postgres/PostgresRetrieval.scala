@@ -692,7 +692,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       transaction(c)
       val lexical=request.mode==RetrievalMode.Lexical
       val limit=RankRequest.rankingLimit(request.mode,candidatesPerLeg)
-      request.check(limit)
+      request.checkWithRestriction(limit)
       val sql=new RankingSql(ns,candidatesPerLeg,controlsIndexing,allowed,isManifest)
       def exact(): Ranked = readRank(c,sql.rank(request,profile,vector),lexical,limit,time)
       if(!isManifest || lexical || request.scan!=RankRequest.SemanticScan.Completed || request.scope.among.nonEmpty ||
