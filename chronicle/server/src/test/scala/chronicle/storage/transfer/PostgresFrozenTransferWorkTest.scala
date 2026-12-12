@@ -16,6 +16,7 @@ import java.sql.{Connection, DriverManager, ResultSet}
 import java.time.Instant
 import java.util.{Properties, UUID}
 import java.util.concurrent.{ConcurrentLinkedQueue, FutureTask, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 import org.postgresql.PGConnection
 import ponygirls.runtime.JdbcConnectionFactory
 import scala.concurrent.duration.*
@@ -216,8 +217,12 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
         db.initialize()
         val archive = new PostgresArchive(db,config)
         val ann = new WindowReuseFixtures.Annotator("work transfer")
+        val beforeFailure = new AtomicInteger(-1)
         val embedder = new Embedder {
-          def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1e-10,-0.0,1.25)))
+          def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO {
+            if (beforeFailure.getAndDecrement() == 0) throw DomainError("model-timeout","fixture interrupted a later batch")
+            text.map(_ => List(1e-10,-0.0,1.25))
+          }
           def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
         }
         val worker = ModelFixtures.worker(archive,ann,embedder,config,new WorkerLog().logger)
@@ -226,9 +231,6 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
         assert(run(worker.once))
         val first = checkpoints(db)
         assert(first.exists(r => r.id.stage == Stage.Annotation && r.contentHash.nonEmpty))
-        val embedded = first.filter(_.id.stage == Stage.Embedding)
-        assert(embedded.nonEmpty && embedded.forall(_.contentHash.isEmpty))
-        assert(embedded.exists(r => opaque(r).contains("-0.0") && opaque(r).toLowerCase.contains("e-10")))
         val extended = WindowReuseFixtures.messages(0,72)
         val appended = archive.ingest("a",WindowReuseFixtures.request(extended,Some(archive.headSnapshot("a",initial.sessionId).source),1))
         assert(run(worker.once))
@@ -239,7 +241,15 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
         assert(run(worker.once))
         assertEquals(ann.calls.get(),annotations)
         assert(archive.session("a",initial.sessionId).view.generationId.exists(_ != lastPublished))
+        // A successful publication retires the run's embedding parts. A later model call failing during phase W
+        // leaves its accepted first part in the current queued run, with no manufactured storage rows.
+        beforeFailure.set(1)
+        val stopped = archive.ingest("b",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,config.indexing.embeddingBatchSize+1)))
+        assert(run(worker.once))
         val expected = checkpoints(db)
+        val embedded = expected.filter(r => r.id.run.job == stopped.jobId && r.id.stage == Stage.Embedding)
+        assert(embedded.nonEmpty && embedded.forall(_.contentHash.isEmpty))
+        assert(embedded.exists(r => opaque(r).contains("-0.0") && opaque(r).toLowerCase.contains("e-10")))
         val referenced = refs(db)
         val source = prior.map(r => r.id -> r).toMap
         val ended = prior.filter(_.id.run.job == appended.jobId).map(_.id.run.run).toSet
@@ -428,14 +438,19 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
       val archive = new PostgresArchive(db,config)
       val ann = new WindowReuseFixtures.Annotator("wide vectors")
       val vectors = List(1e-10,-0.0) ::: List.fill(width-2)(number)
+      val calls = new AtomicInteger(0)
       val embedder = new Embedder {
-        def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => vectors))
+        def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO {
+          if (calls.getAndIncrement() != 0) throw DomainError("model-timeout","fixture interrupted a later batch")
+          text.map(_ => vectors)
+        }
         def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
       }
       val worker = ModelFixtures.worker(archive,ann,embedder,config,new WorkerLog().logger)
       val batch = config.indexing.embeddingBatchSize
-      val receipt = archive.ingest("a",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,batch)))
+      val receipt = archive.ingest("a",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,batch+1)))
       assert(run(worker.once))
+      assertEquals(calls.get(),2,"the fixture stopped after committing the first embedding part")
       val rows = checkpoints(db).filter(_.id.run.job == receipt.jobId)
       val annotation = rows.find(_.id.stage == Stage.Annotation).get
       val embedding = rows.find(_.id.stage == Stage.Embedding).get
