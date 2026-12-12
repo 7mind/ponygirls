@@ -154,20 +154,25 @@ private object PostgresOwnerMutations {
     def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome =
       OwnerReindex(c,owner,request,targetProfile,selectionHash,confirm,db.profiles,db.indexingDefaultEnabled)
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = OwnerProfileSwitch(c,owner,request,db.profiles)
-    def purge(source: UUID): Boolean = Sql.one(c,"""SELECT s.tombstone,s.revision,r.binding_id,r.files_binding,f.binding
-      FROM ch_sources s LEFT JOIN ch_revisions r ON r.session_id=s.id AND r.revision=s.revision
-      LEFT JOIN ch_file_sources f ON f.source=s.id WHERE s.id=? AND s.owner=?""",source,owner) { r =>
-      val inventory=PostgresFileRows.decodeBinding(r.getBytes(5))
-      if(!r.getBoolean(1) && r.getInt(2)>0) {
-        PostgresFileRows.requireMeta(r.getObject(3)!=null,"purge head revision is absent")
-        PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(4)),inventory)
-      }
-      PostgresFileRows.requireBinding(inventory,PostgresFileWrites.binding(files))
-    }.nonEmpty && {
-      // First the source's live upload, in the writers' lock order (attempt row, then source row): it waits for a part
-      // or commit in flight, which then ends; a later part or commit finds the attempt aborted (gone).
-      Sql.exec(c,"UPDATE ch_uploads SET phase='Aborted',failure=?,terminal_at=clock_timestamp() WHERE owner=? AND source_key=(SELECT source_key FROM ch_sources WHERE id=? AND owner=?) AND phase='Open'",Uploads.purged,owner,source,owner)
-      Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND owner=?",source,owner)==1 && {
+    def purge(source: UUID): Boolean = {
+      val selected=PostgresFileWrites.binding(files)
+      val rootArg=files.map(_.tag).toList
+      def matches(column: String): String = files.fold(s"$column IS NULL")(_ => s"$column IS NOT DISTINCT FROM decode(?,'hex')")
+      // Keep the first locks in the original order: attempt (wait for any part or commit), then source.
+      // The independent inventory binds a published source even after its revisions are deleted. The abort
+      // itself selects only the authorized source and attempt of that binding; no prior revision lock is needed.
+      Sql.exec(c,s"""UPDATE ch_uploads SET phase='Aborted',failure=?,terminal_at=clock_timestamp() WHERE owner=? AND source_key=(
+        SELECT s.source_key FROM ch_sources s LEFT JOIN ch_file_sources f ON f.source=s.id
+        WHERE s.id=? AND s.owner=? AND ${matches("f.binding")}) AND phase='Open' AND ${matches("files_binding")}""",
+        (Seq[Sql.Param](Uploads.purged,owner,source,owner) ++ rootArg ++ rootArg)*)
+      val authorized=Sql.one(c,"""SELECT f.binding,u.id,u.files_binding FROM ch_sources s
+        LEFT JOIN ch_file_sources f ON f.source=s.id
+        LEFT JOIN ch_uploads u ON u.owner=s.owner AND u.source_key=s.source_key AND u.phase='Open'
+        WHERE s.id=? AND s.owner=?""",source,owner) { r =>
+        PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(1)),selected)
+        if(r.getObject(2)!=null) PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(3)),selected)
+      }.nonEmpty
+      authorized && Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND owner=?",source,owner)==1 && {
         Sql.exec(c,"DELETE FROM ch_chunks WHERE generation IN(SELECT id FROM ch_generations WHERE session_id=?)",source); Sql.exec(c,"DELETE FROM ch_generations WHERE session_id=?",source); Sql.exec(c,"DELETE FROM ch_jobs WHERE session_id=?",source); Sql.exec(c,"DELETE FROM ch_revisions WHERE session_id=?",source)
         pending.purge(source)
         true

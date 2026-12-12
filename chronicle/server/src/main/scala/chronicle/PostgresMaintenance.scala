@@ -183,19 +183,19 @@ final class PostgresMaintenance private[chronicle] (db: Database,logger: logstag
   def deletePurged: IO[Unit] = eraseVectors.attempt.flatMap(erased =>
     fileCleanup.fold(deleteNativePurged)(_.deletePurged(deleteEpoch)) *> IO.fromEither(erased))
   private def deleteNativePurged: IO[Unit] = transaction { c =>
-    PostgresFileRows.requireMeta(Sql.one(c,"""SELECT NOT EXISTS(SELECT 1 FROM ch_file_sources f
-      JOIN ch_sources s ON s.id=f.source WHERE s.tombstone)""")(_.getBoolean(1)).contains(true),"raw file root mismatch")
-    Sql.rows(c,"SELECT e.id,s.owner,s.source_key FROM ch_epochs e JOIN ch_sources s ON s.id=e.session_id WHERE s.tombstone ORDER BY e.id")(
-      r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3)))
+    // Keep epoch-first relation admission while refusing even a bound legacy tombstone with no epoch.
+    Sql.rows(c,"""SELECT e.id,s.owner,s.source_key,f.binding FROM ch_epochs e RIGHT JOIN ch_sources s ON s.id=e.session_id
+      LEFT JOIN ch_file_sources f ON f.source=s.id WHERE s.tombstone AND (e.id IS NOT NULL OR f.source IS NOT NULL)
+      ORDER BY e.id""") { r =>
+      PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(4)),None)
+      Option(r.getObject(1,classOf[UUID])).map((_,r.getString(2),r.getString(3)))
+    }.flatten
   }.flatMap(_.traverse_(deleteEpoch))
   /** Purge deleted the source's revisions, so the delete guard allows every row. Each statement runs under the source's
     * ingest lock, and the epoch is skipped for this pass while an ingest holds it (one that started before the purge and
     * still writes into the epoch fails at its switch). */
   private def deleteEpoch(epoch: UUID,owner: String,key: String): IO[Unit] = repeatWhile(transaction { c =>
     PostgresMaintenance.ingestLock(c,owner,key) && {
-      Sql.one(c,"SELECT f.binding FROM ch_epochs e LEFT JOIN ch_file_sources f ON f.source=e.session_id WHERE e.id=?",epoch) { r =>
-        PostgresFileRows.requireBinding(PostgresFileRows.decodeBinding(r.getBytes(1)),files.map(_.selected.binding))
-      }
       val deleted=PostgresMaintenance.deleteRows(c,epoch,PostgresMaintenance.Floors.all)
       if(!deleted) Sql.exec(c,"DELETE FROM ch_epochs WHERE id=?",epoch)
       deleted
