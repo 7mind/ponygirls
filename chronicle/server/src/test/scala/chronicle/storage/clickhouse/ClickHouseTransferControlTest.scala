@@ -135,18 +135,20 @@ final class ClickHouseTransferControlTest extends ClickHouseTransferFixture {
   test("opaque account admission prices a permutation not seen in any source page") { ClickHouseFixture { f =>
     import ponygirls.auth.*
     import chronicle.storage.transfer.{Fixtures as F}
-    def fingerprint(id: String): Record = {
+    // Directory ids are bounded by the real account writer. Vary a supported configured token
+    // name instead; both the primary and the owner lookup contain it in their product rows.
+    def managed(n: Int,name: String): Record = {
       val source = new MemoryAccountStorage(F.clock)
-      val user = AccountUser(id,"human",id,Some(id),Some(F.testCredential),true,AccountOrigin.Declarative)
-      run(source.transaction(_.installDeclared(DeclaredDirectory(Vector(user),Set.empty),Vector(user))))
-      Record.Account(F.accountRows(source).find(_.kind == AccountRecord.Fingerprints).get)
+      val user = AccountUser("owner","human","owner",Some("owner"),Some(F.testCredential),true,AccountOrigin.Declarative)
+      val token = ManagedToken(s"token-$n","owner",Digest.hash(utf8(n.toString)).hex,name,Vector("api"))
+      run(source.transaction(_.install(true,DeclaredDirectory(Vector(user),Set.empty),Vector(user),Some(Vector(token)))))
+      Record.Account(F.accountRows(source).find(_.kind == AccountRecord.Tokens).get)
     }
-    val a = fingerprint("x" * 8000); val b = fingerprint("y" * 8000)
-    val rows = Vector(a,fingerprint("short-one"),fingerprint("short-two"),b,Record.Epochs(0,0))
+    val rows = Vector(managed(1,"x" * 8000),managed(2,"short"),managed(3,"short"),managed(4,"y" * 8000),Record.Epochs(0,0))
     val one = Bounds(1,30000); val two = Bounds(2,one.bytes)
     val small = new Target(f,f.engine(),Engines.Units,one); new FrozenMemory(small.id,rows,one).admit(small.importer)
     val packed = new Target(f,f.engine(),Engines.Units,two); val source = new FrozenMemory(packed.id,rows,two)
-    val err = refused(Refusal.Limit,Some(Logical.Fingerprint))(source.admit(packed.importer))
+    val err = refused(Refusal.Limit,Some(Logical.Token))(source.admit(packed.importer))
     assert(err.range.nonEmpty); assert(run(packed.importer.standing()).isInstanceOf[TargetStanding.Empty])
   }}
   test("authority pages independently invert a serving declaration, group creation, invitation acceptance and operation replay") { ClickHouseFixture { f =>
@@ -158,13 +160,14 @@ final class ClickHouseTransferControlTest extends ClickHouseTransferFixture {
     store.mutations.mutate("owner") { u => u.created(group,"native friends"); u.invited(invite,group,"reserved"); u.receipted(request,digest.hex,None)(response) }
     val until = java.time.Instant.parse(store.mutations.groups("reserved").invitations.find(_.id == invite).get.expiresAt)
     store.mutations.mutate("reserved")(_.accepted(invite,group))
-    val t = target(f); val source = new FrozenMemory(t.id,authority); val h = t.physical.current().get
-    val fixed: ExportWitness.Target = ExportWitness.Target(source.reservation,NativeHead(t.id,h.sequence,utf8(h.id)))
-    val reader = new ClickHouseTransferAuthority(ClickHouseTransferAuthority.deployment(declared),Engines.config(f.db,Engines.Units),batches)
     val expected = declared.users.map(u => Record.User(u.id,u.login,u.enabled,u.credential)).toVector ++ Vector(Record.Group(group,"owner","native friends"),
       Record.Member(group,"owner"),Record.Member(group,"reserved"),Record.Invite(invite,group,"reserved",until,true),
       Record.Mutation("owner",request,digest.hex,Value.SemanticJson(chronicle.Wire.encode(chronicle.api.Result.codecJson,response)),None),
       Record.Epochs(store.security(),store.indexing()))
+    val t = target(f); val auth = ClickHouseTransferAuthority.deployment(declared)
+    val source = new FrozenMemory(t.id,expected,declarationHash = auth.identity); val h = t.physical.current().get
+    val fixed: ExportWitness.Target = ExportWitness.Target(source.reservation,NativeHead(t.id,h.sequence,utf8(h.id)))
+    val reader = new ClickHouseTransferAuthority(auth,Engines.config(f.db,Engines.Units),batches)
     for (k <- expected.map(_.kind).distinct) {
       val page = run(engine.read(v => reader.page(v,fixed,k,None,batches)))
       assertEquals(page.records,expected.filter(_.kind == k).sortBy(key)(using keyOrder))

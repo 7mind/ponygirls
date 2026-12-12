@@ -57,10 +57,10 @@ private[clickhouse] trait ClickHouseTransferFixtureData extends munit.Assertions
 
   /** Memory rows are the source, not a filtered executable leg of the frozen contract. Non-final empty opaque
     * pages and changed target page boundaries are exercised independently of ClickHouse's cursor encoding. */
-  protected final class FrozenMemory(target: TargetId, records: Vector[Record], limits: Bounds = batches, placement: Placement = Placement.Store, opaquePrefix: String = "") extends ExportView {
+  protected final class FrozenMemory(target: TargetId, records: Vector[Record], limits: Bounds = batches, placement: Placement = Placement.Store, opaquePrefix: String = "", declarationHash: Digest = binding.identity) extends ExportView {
     val freeze = FreezeId(UUID.randomUUID())
     val frozen = Frozen(FreezeRequest(freeze, target, placement), Header(PostgresLifecycle.searchFillSchema._2,
-      archive, freeze.value, SourceFixture.now, placement, binding.identity, digest, digest, digest))
+      archive, freeze.value, SourceFixture.now, placement, declarationHash, digest, digest, digest))
     val witness = ExportWitness.Source(frozen)
     val issuer = UUID.randomUUID()
     def requireUnchanged: IO[Unit] = IO.unit
