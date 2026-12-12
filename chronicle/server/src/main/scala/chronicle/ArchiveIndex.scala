@@ -563,6 +563,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * retrieval of pieces ([[PieceRetrieval.gated]], one text for both): up to [[SemanticLeg.visibleCap]] of the
     * budget's `exactScanChunks` where the pieces that the publications of the admitted sessions recorded sum to at
     * most its `gatePieces`, and of its `gatedScanChunks` where they sum to more ([[SemanticLegBudget]] has why).
+    * The cap of a bound is one piece above the larger of the bound and a window, as for every count that is read
+    * against a bound: 125,001 and 20,001 with the product's bounds, and 1,001 for a bound below a window, which
+    * the check of a leg after a walk needs (a leg is short below min(window, the pieces counted)).
     * The gate's sessions are the count's: the rows of `corpus` whose owner's indexing is on and that pass the
     * required fields, each with its published generation, in the order in which `corpus` gives them; `corpus` is
     * made once, as far as the gate and the count ask for rows. The gate reads the published generation's row, the
