@@ -254,30 +254,49 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds) extends 
     }
   }
 
-  // The head is checked by the controller on every call; the census takes one short read at a time.
-  private var building = Option.empty[(Digest, Bytes, MongoTransferArchiveCensus.Builder)]
-  private var built = Option.empty[MongoTransferArchiveContent]
+  // Views of the same checked head share one bounded census. A lagging view can catch up to the
+  // shared frontier without restarting the walk or stepping a builder that has already finished.
+  private final case class Building(snapshot: Digest, position: Long, builder: MongoTransferArchiveCensus.Builder)
+  private final case class Built(position: Long, reader: MongoTransferArchiveContent)
+  private var building = Option.empty[Building]
+  private var built = Option.empty[Built]
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], limits: Bounds): Option[Bytes] = synchronized {
-    guard(unit, at, at.snapshot)
-    val (position, builder) = after match {
-      case None => 0L -> new MongoTransferArchiveCensus.Builder(at)
-      case Some(last) =>
-        val found = building.collect { case (snapshot, `last`, builder) if snapshot == at.snapshot => builder }
-          .getOrElse(throw TransferFailure(Refusal.InvalidCursor))
-        ByteBuffer.wrap(last.toArray).getLong -> found
+    val snapshot = at.snapshot
+    guard(unit, at, snapshot)
+    val stamp = snapshot.bytes
+    def invalid(): Nothing = throw TransferFailure(Refusal.InvalidCursor)
+    def cursor(position: Long): Bytes = stamp ++ ByteBuffer.allocate(java.lang.Long.BYTES).putLong(position).array().toVector
+    val position = after.fold(0L) { raw =>
+      if (raw.size != stamp.size + java.lang.Long.BYTES || !raw.startsWith(stamp)) invalid()
+      val n = ByteBuffer.wrap(raw.drop(stamp.size).toArray).getLong
+      if (n <= 0L) invalid()
+      n
     }
-    if (builder.step(unit, at)) {
-      val next = ByteBuffer.allocate(java.lang.Long.BYTES).putLong(Math.incrementExact(position)).array().toVector
-      building = Some((at.snapshot, next, builder))
-      Some(next)
-    } else {
-      built = Some(new MongoTransferArchiveContent(builder.finish()))
-      building = None
-      None
+    built.filter(_.reader.prepared.snapshot == snapshot) match {
+      case Some(done) =>
+        if (position > done.position) invalid()
+        None
+      case None =>
+        val pending = building.filter(_.snapshot == snapshot)
+        val frontier = pending.fold(0L)(_.position)
+        if (position > frontier) invalid()
+        if (position < frontier) Some(cursor(frontier))
+        else {
+          val builder = pending.fold(new MongoTransferArchiveCensus.Builder(at))(_.builder)
+          building = None // An unsuccessful step cannot leave a partially advanced builder behind.
+          if (builder.step(unit, at)) {
+            val next = Math.incrementExact(frontier)
+            building = Some(Building(snapshot, next, builder))
+            Some(cursor(next))
+          } else {
+            built = Some(Built(frontier, new MongoTransferArchiveContent(builder.finish())))
+            None
+          }
+        }
     }
   }
   private def reader(at: ExportWitness.Target): MongoTransferArchiveContent = synchronized {
-    built.filter(_.prepared.snapshot == at.snapshot).getOrElse(throw TransferFailure(Refusal.NotReady))
+    built.map(_.reader).filter(_.prepared.snapshot == at.snapshot).getOrElse(throw TransferFailure(Refusal.NotReady))
   }
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page =
     reader(at).page(unit, at, kind, after, limits)

@@ -93,6 +93,9 @@ final class MongoTransferArchiveImportTest extends ServerSuite {
       F.memory(seed, F.Options()).use { pair =>
         val source = pair.source
         def reopen = open(db, seed, bounds = Wide)
+        val archive = new MongoTransferArchiveImport(Wide)
+        val families = Vector(new MongoTransferRegistryImport(Wide), archive)
+        def reopenAtReady = MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), Wide, families)
         def stopInProducts(t: MongoTransfer, r: Reservation, at: Progress): IO[JournalEntry] = t.fill(r, at, Wide).flatMap { receipt =>
           IO.blocking(db.rows(Heads.collection.name).nonEmpty).flatMap {
             case true => IO.pure(receipt)
@@ -147,10 +150,25 @@ final class MongoTransferArchiveImportTest extends ServerSuite {
             }
             done <- until(t, source, r, Wide, found)(_ => false)
           } yield done }
-          _ <- reopen.use { t => for {
+          _ <- reopenAtReady.use { t => for {
             held <- t.journal(r)
             _ <- IO { assertEquals(held, ready); assertEquals(held.phase, Phase.Ready) }
             readback <- t.exporting(Wide) { view => for {
+              _ <- IO.blocking {
+                val at = view.witness.asInstanceOf[ExportWitness.Target]
+                val store = db.store()
+                def step(after: Option[Bytes]): Option[Bytes] = store.read(archive.checkProducts(_, at, after, Wide))
+                val first = step(None)
+                val second = step(None)
+                assert(first.nonEmpty && second.nonEmpty)
+                var left = first
+                var right = second
+                while (left.nonEmpty || right.nonEmpty) {
+                  if (left.nonEmpty) left = step(left)
+                  if (right.nonEmpty) right = step(right)
+                }
+              }
+              _ <- view.requireUnchanged
               witness <- ReadbackWitness.scan(manifest, view, Wide)
               rows <- (MongoTransferArchiveImport.kinds + Kind.ValueBlock).toVector.traverse(pages(view, _)).map(_.flatten)
               _ <- IO(assertEquals(frames(rows), frames(expected)))
