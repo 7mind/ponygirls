@@ -642,12 +642,34 @@ leaves earlier caller writes intact. Failure to restore abandons the caller tran
 `min(legSize, admitted logical pieces)` **before** exclusions, fusion, grouping and paging, not ANN recall.
 Neither exclusions nor words refill the vector leg.
 
+The four-argument Manifest factory still defaults to exact. To opt into selective exact and exact rescue,
+construct a separate handle, for example
+`PostgresRetrieval.manifest(namespace, profile, legSize, indexing, ManifestCompletionBudget(125000, 500000))`.
+This changes only the opted-in handle's Completed Manifest rank; ordinary search and the scan-enum factory
+retain their existing behaviour. The selective threshold cannot be below the existing counted-exact threshold,
+and the rescue threshold must be at least as large as the selective threshold. The budget counts declared
+compatible logical slots in the same restricted and admitted population used by both cuts, once up to
+`1 + max(legSize, exactRescueSlots)`.
+Through the inclusive selective threshold it ranks exactly without checking the index. Above it a ready
+index is required. A complete first or wider cut is rescored normally, even above the rescue threshold.
+After a short wider cut or a wider statement cancellation successfully rolled back to its savepoint, the
+adapter discards both pick sets and runs the full exact rank only through the inclusive rescue threshold.
+It restores both scan scopes first and spends only the original read deadline's remaining time. No rescue
+runs after a failed rewind or settings restoration. A short exact result or missing required vector is a
+whole `unavailable/incomplete` refusal, not a smaller page. The caller still supplies the request deadline.
+
 To measure this intersection, run `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestRankRestrictionMeasurement`
 on a fresh local `chronicle` test database with the Chronicle ownership marker (`CHRONICLE_TEST_JDBC` and
 `PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT`).
 The runner pairs both handles on one synthetic corpus. The one-head sample includes a 20,001-slot install;
 `small` instead selects one singleton. `plans=true` records the actual bound cursor plans in the server log
 with `auto_explain`; `plans=false` reports elapsed times without that instrumentation.
+
+On the same kind of fresh owned database, `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestCompletionMeasurement`
+compares the default, old Approximate and budgeted handles over 256 half-rounded stored components. An optional
+piece count (20,000, 125,000 or 500,000) selects that row of the matrix. It logs unforced cursor estimates,
+executed plans and buffers (`server.log`), phase times, refusals and synthetic witness overlap. It removes
+each plant after its cell. Neither the timing nor the synthetic overlap establishes production ANN recall.
 
 ### Operating the Manifest vector index
 
