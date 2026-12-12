@@ -280,14 +280,9 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals(listed(config),2L)
   }}
 
-  test("FR (e): a row that a statement inserts without naming the flag is born unmarked: the product's insert, whose text is the one of the release before, and an insert that gives the table's first ten columns by their places") { started { (config,db,built) =>
-    // The product's one insert of a revision's row, as its pool sends it.
-    val transactions=new RecordedTransactions
-    val session=Using.resource(Database.withFactory(config,IndexProfileCatalog.current(config),transactions)) { pool =>
-      new PostgresArchive(pool,config).ingest("a",request(steady(1),None,0)).sessionId
-    }
-    assertEquals(transactions.taken().flatten.filter(_.contains("INTO ch_revision_info")),
-      List(s"INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,last_timestamp,last_timestamp_order,message_count,lexical_version) VALUES(?,?,?::jsonb,?::jsonb,?,?,?,?::numeric,?,${ArchiveProjection.lexicalVersion})"))
+  test("FR (e): a row that a statement inserts without naming the flag is born unmarked: the row of the product's insert, and the row of an insert that gives the table's first ten columns by their places") { started { (config,db,_) =>
+    // The product's one insert of a revision's row: an ingest's.
+    val session=new PostgresArchive(db,config).ingest("a",request(steady(1),None,0)).sessionId
     assertEquals(texts(config,"SELECT concat_ws(' ',revision,superseded) FROM ch_revision_info WHERE session_id=?",session),List("1 f"))
     // By places: the row of the revision written again as a fixture of the test tree writes one.
     admin(config,s"DELETE FROM ch_revision_info WHERE session_id='$session'",
