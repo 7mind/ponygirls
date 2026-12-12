@@ -9,19 +9,39 @@ import scala.concurrent.duration.*
 import ManifestArchiveInterfaces.*
 
 private[chronicle] object ManifestArchiveStoreContract {
-  /** A fixture without D3 can stop a restricted cut at its instrumented rank boundary AFTER recording the request. */
-  case object RestrictionObserved extends RuntimeException(null,null,false,false)
+  /** Wrap the read view the adapter actually received, downstream of dispatch. */
+  final class RankProbe(afterRank: () => Unit) {
+    private var calls=0
+    def count: Int=calls
+    def rank(reads: RetrievalReads,request: RankRequest,ids: Option[QualifyingIds],vector: List[Double]): Ranked =
+      ManifestArchiveRanks.rank(new RetrievalReads {
+        def rank(r: RankRequest,v: Option[List[Double]]): Ranked = {
+          calls+=1; val result=reads.rank(r,v); afterRank(); result
+        }
+        def accepted(claim: WorkClaim,first: Int,size: Int): Option[List[List[Double]]]=reads.accepted(claim,first,size)
+        def requireCurrent(claim: WorkClaim): Unit=reads.requireCurrent(claim)
+        def search(q: RetrievalQuery,v: Option[List[Double]]): RetrievalPage=reads.search(q,v)
+        def members[A](r: MembersRequest,initial: A)(append: (A,MemberRef) => A): A=reads.members(r,initial)(append)
+        def visible(q: RetrievalQuery,id: String): Boolean=reads.visible(q,id)
+        def visible(q: RetrievalQuery,hit: RetrievalHit): Boolean=reads.visible(q,hit)
+        def outstanding(sources: Seq[SourceProjection]): Outstanding=reads.outstanding(sources)
+        def values(q: ValuesQuery): List[ValueCount]=reads.values(q)
+        def facets(q: FacetsQuery): List[FacetValueCount]=reads.facets(q)
+      },request,ids,vector)
+  }
   /** All session, publication, ACL and preference writes go through the store used by the joined reader.
     * The probe is downstream of request construction; neither it nor the fixture evaluates a field or grants access. */
   trait Fixture {
     def store: ContractStore
     def restart(config: Config): Fixture
     def joined: Joined
+    def reader(settings: SearchDoor.SharedIndex): Joined
     def installed(corpus: ValueCorpus,id: UUID): (Incarnation,ManifestPin)
     /** Install a new pin directly in the pieces namespace, with the original slot identities, without changing
       * Chronicle's receipt. Models a broken cross-store installation, NOT a mock receipt verifier. */
     def replaceInstallWithoutReceipt(id: UUID): Unit
     def observations: Vector[(RetrievalScope,ReadDeadline,Option[QualifyingIds])]
+    def libraryRanks: Int
     def advanceReadClock(by: FiniteDuration): Unit
     def fetchedPieces: Vector[UUID]
   }
@@ -56,14 +76,23 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     def cand(term: Int,slot: Int,d: Double,score: Double,matched: Boolean=false)=Candidate(term,RankedRef(id.toString,pin.version,Some(pin.id),slot,chunks(slot).id.toString,matched,if(matched) 1L else 0L,Some(d),score,1))
     def word(term: Int,slot: Int)=Word(term,ValueCorpus.Publications,id.toString,pin.version,Some(pin.id),MemberMatch(term,slot,chunks(slot).id.toString))
   }
-  private def publish(f: DoorFixture,r: IngestRequest,owner: String="a",generated: List[String]=Nil,summary: Int => String=_ => "summary"): Pub = {
-    val s=f.store; val receipt=s.archive.ingest(owner,r); val job=claim(s,owner); assertEquals(job.jobId,receipt.jobId)
+  private def publish(f: DoorFixture,r: IngestRequest,owner: String="a",generated: List[String]=Nil,summary: Int => String=_ => "summary",
+      vector: List[Double]=east): Pub = {
+    val receipt=f.store.archive.ingest(owner,r)
+    publishClaim(f,r,owner,receipt,generated,summary,vector)
+  }
+  private def publishClaim(f: DoorFixture,r: IngestRequest,owner: String,receipt: IngestReceipt,generated: List[String],
+      summary: Int => String,vector: List[Double]): Pub = {
+    val s=f.store; val job=claim(s,owner); assertEquals(job.jobId,receipt.jobId)
     val pieces=r.messages.zipWithIndex.map { (m,i) => Chunk(UUID.randomUUID(),receipt.sessionId,m.text,summary(i),generated,List(Span(m.id,0,m.text.getBytes(UTF_8).length)),0d) }
-    assert(s.archive.publish(job,pieces.map(IndexedChunk(_,east))))
+    assert(s.archive.publish(job,pieces.map(IndexedChunk(_,vector))))
     val view=s.archive.session(owner,receipt.sessionId).view
     val (life,pin)=f.installed(ValueCorpus.Publications,receipt.sessionId)
     Pub(receipt.sessionId,view,pieces,life,pin)
   }
+  private def identity(ref: RankedRef)=(ref.source,ref.version,ref.publication,ref.ordinal,ref.chunkId)
+  private def identity(pub: Pub,slot: Int): (String,String,Option[String],Int,String) =
+    (pub.id.toString,pub.pin.version,Some(pub.pin.id),slot,pub.chunks(slot).id.toString)
   private def head(id: UUID,index: Int,revision: Int=1)=Word(index,ValueCorpus.Heads,id.toString,revision.toString,None,MemberMatch(index,0,"0"))
   private def refused(code: String)(work: => Any): Unit=assertEquals(intercept[DomainError](work).code,code)
   private def budget(f: Long => Unit)=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit=f(bytes) })
@@ -132,12 +161,16 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     val until=Deadline.now+munitTimeout.toNanos.nanos
     check { f =>
       val s=f.store; val workers=java.util.concurrent.Executors.newFixedThreadPool(8,Thread.ofPlatform().daemon(true).factory())
-      val all=try {
+      val winningRequest=request("bulk winner","oak elm yew")
+      val writes=List("c"->winningRequest)++List.fill(1000)("a"->request("bulk","bulk"))
+      val receipts=try {
         import scala.jdk.CollectionConverters.*
-        val writes=List.fill(1001)(request("bulk","bulk")).map[java.util.concurrent.Callable[String]](r =>
-          () => s.archive.ingest("a",r).sessionId.toString)
-        workers.invokeAll(writes.asJava,until.timeLeft.toNanos.max(0L),java.util.concurrent.TimeUnit.NANOSECONDS).asScala.iterator.map(_.get()).toSet
+        val tasks=writes.map[java.util.concurrent.Callable[IngestReceipt]]((owner,r) => () => s.archive.ingest(owner,r))
+        workers.invokeAll(tasks.asJava,until.timeLeft.toNanos.max(0L),java.util.concurrent.TimeUnit.NANOSECONDS).asScala.toList.map(_.get())
       } finally workers.shutdownNow()
+      val winner=publishClaim(f,winningRequest,"c",receipts.head,Nil,_ => "summary",east); share(s,"c","a")
+      val winnerId=winner.id.toString
+      val all=receipts.map(_.sessionId.toString).toSet
       s.archive.ingest("b",request("hidden","bulk"))
       val lone=s.archive.ingest("a",request("lone","lone").copy(metadata=Fixtures.snapshot().metadata.copy(project=Some("rare")))).sessionId
       val q=query("(project:project AND oak) OR (project:project AND elm) OR (project:rare AND ash) OR (project:none AND fir) OR yew").copy(preferRelevance=true)
@@ -146,8 +179,14 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
         val ids=ManifestArchiveRules.restrictions(calls)(snap.fields.qualifyingIds)
         assertEquals(f.observations,Vector.empty)
         calls.windows.foreach { w =>
-          try { snap.windows.get.rank(w,ids.get(w.fields),east); () }
-          catch { case ManifestArchiveStoreContract.RestrictionObserved => () }
+          // Put the only installed qualifier after the first thousand inputs, independent of UUID ordering.
+          val ordered=ids.get(w.fields).map(values => values.filterNot(_==winnerId)++values.filter(_==winnerId))
+          val before=f.libraryRanks
+          val ranked=snap.windows.get.rank(w,ordered,east)
+          assertEquals(f.libraryRanks-before,1,w.text)
+          val found=Set("oak","elm","yew")(w.text)
+          assertEquals(ranked.refs.map(identity),if(found) List(identity(winner,0)) else Nil, w.text)
+          assertEquals((ranked.total,ranked.legRows),if(found) (1L,Some(1L)) else (0L,Some(0L)), w.text)
         }
         ids
       }
@@ -157,6 +196,40 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
       assertEquals(f.observations.map(_._3.map(_.toSet)),calls.windows.map(w=>expected(w.text)).toVector)
     }
   }
+  test("disjoint clause fields cut before nearer outsiders and the winning pin, slot and page follow live admission") { check { f =>
+    def source(project: String,texts: List[String]): IngestRequest = {
+      val r=request(project,texts*); r.copy(metadata=r.metadata.copy(project=Some(project)))
+    }
+    val windowSize=SearchPolicy.candidatesPerLeg
+    val x=publish(f,source("x",List.fill(windowSize+1)("near")),vector=List(1d,1d,0d))
+    val y=publish(f,source("y",List("far")),"b",vector=List(0d,1d,0d))
+    publish(f,source("y",List("hidden")),"c")
+    val revoke=share(f.store,"b","a")
+    val q=query("mode:semantic ((project:x AND near) OR (project:y AND far))").copy(preferRelevance=true)
+    val page=ManifestArchiveRules.page(Surface.Cards,"a",q); val calls=ManifestArchiveRules.calls(page)
+    def read(shared: Boolean): Unit = {
+      val before=f.observations.size
+      f.joined.joined("a",page,ReadBudget.unrestricted) { snap =>
+        val restrictions=ManifestArchiveRules.restrictions(calls)(snap.fields.qualifyingIds)
+        val facts=calls.windows.flatMap { w =>
+          val libraryBefore=f.libraryRanks
+          val ranked=snap.windows.get.rank(w,restrictions.get(w.fields),east)
+          assertEquals(f.libraryRanks-libraryBefore,1,w.text)
+          val near=w.text=="near"
+          val expected=if(near) List(identity(x,0),identity(x,1)) else if(shared) List(identity(y,0)) else Nil
+          assertEquals(ranked.refs.map(identity),expected)
+          assertEquals((ranked.total,ranked.legRows),
+            if(near) (1L,Some(windowSize.toLong)) else if(shared) (1L,Some(1L)) else (0L,Some(0L)))
+          ranked.refs.map(Candidate(w.index,_))
+        }
+        val result=snap.fields.finishClauses(Facts(Vector.empty,facts.toVector))
+        assertEquals(ids(result.page),if(shared) List(x.id,y.id) else List(x.id))
+        if(shared) assertEquals(result.places(y.id).map(_.ref),List(Bound(y.addr(0),y.view,Some(0))))
+      }
+      assertEquals(f.observations.size-before,2)
+    }
+    read(true); revoke(); read(false)
+  }}
   test("list evaluates the full tree against readable heads, including negative-only and off heads, without re-search") { check { f =>
     val s=f.store; val p=publish(f,request("a","é Copper door")); val h=s.archive.ingest("a",request("b","not in the index")).sessionId
     val off=s.archive.ingest("b",request("c","copper brass")).sessionId; share(s,"b","a"); s.chooseIndexing("b",false)
@@ -320,6 +393,48 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     revoke()
     for((reader,id,title)<-List(("a",a.id,ah),("b",b.id,bh))) assertEquals(seen(reader),(Set(title.toString),Set(id.toString),Set(id.toString)))
   }}
+  test("a shared configured page allowance is spent once, even across consecutive cuts") { check { f =>
+    val pub=publish(f,request("source","body"))
+    val within=3.seconds
+    val joined=f.reader(SearchDoor.SharedIndex(within,SearchDoor.Scan.Exact))
+    val page=ManifestArchiveRules.page(Surface.Table,"a",query("mode:semantic (copper OR zinc)"))
+    val cuts=ManifestArchiveRules.calls(page).windows
+    val before=f.observations.size
+    refused("deadline") { joined.joined("a",page,ReadBudget.unrestricted) { snap =>
+      val windows=snap.windows.get
+      assertEquals(windows.rank(cuts.head,None,east).refs.map(identity),List(identity(pub,0)))
+      f.advanceReadClock(1.second)
+      assertEquals(windows.rank(cuts.last,None,east).refs.map(identity),List(identity(pub,0)))
+      f.advanceReadClock(within)
+      windows.rank(cuts.head,None,east)
+    }}
+    val calls=f.observations.drop(before)
+    assertEquals(calls.size,2)
+    (calls.head._2,calls.last._2) match {
+      case (ReadDeadline.Within(first),ReadDeadline.Within(second)) =>
+        assert(first<=within && second>Duration.Zero && first-second>=1.second)
+      case _ => fail("unbounded cut")
+    }
+  }}
+  test("caller admission spends the same page deadline after leaving the snapshot") { check { f =>
+    val pub=publish(f,request("source","body"))
+    val joined=f.reader(SearchDoor.SharedIndex(3.seconds,SearchDoor.Scan.Exact))
+    val page=ManifestArchiveRules.page(Surface.Cards,"a",query("mode:semantic copper").copy(preferRelevance=true))
+    var escaped=Option.empty[() => Fields]
+    var admitted=false
+    val caller=budget { _ =>
+      intercept[IllegalStateException](escaped.get.apply())
+      admitted=true
+      f.advanceReadClock(4.seconds)
+    }
+    refused("deadline") { joined.joined("a",page,caller) { snap =>
+      escaped=Some(() => snap.fields)
+      val rank=snap.windows.get.rank(ManifestArchiveRules.calls(page).windows.head,None,east)
+      assertEquals(rank.refs.map(identity),List(identity(pub,0)))
+      rank
+    }}
+    assert(admitted)
+  }}
   test("semantic standing precedes contradicted empty clauses and ignores the filter's restriction") { check { f =>
     val s=f.store; publish(f,request("pending","body"),"b"); share(s,"b","a")
     val changed=EmbeddingSpaceCases.space(s.config,"archive-door-second-space")
@@ -327,7 +442,13 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     val restarted=f.restart(changed); val live=restarted.store; live.archive.ingest("c",request("unknown","body")); val revoke=share(live,"c","a"); live.retarget("c","no-such-profile")
     val q=query("copper AND NOT copper AND project:absent").copy(preferRelevance=true)
     def attempt(reader: String)=use(restarted,q,Surface.Cards,reader)(_=>fail("callback ran without standing"))
-    refused("unavailable")(attempt("a")); revoke(); refused("embedding-change")(attempt("a")); disable(live,"a"); refused("unauthorized")(attempt("a"))
+    val emptyPage=ManifestArchiveRules.page(Surface.Cards,"a",query("project:absent AND copper").copy(preferRelevance=true))
+    def emptyCut()=restarted.joined.joined("a",emptyPage,ReadBudget.unrestricted) { snap =>
+      snap.windows.get.rank(ManifestArchiveRules.calls(emptyPage).windows.head,Some(Vector.empty),east)
+    }
+    refused("unavailable")(attempt("a")); refused("unavailable")(emptyCut()); revoke()
+    refused("embedding-change")(attempt("a")); refused("embedding-change")(emptyCut()); disable(live,"a")
+    refused("unauthorized")(attempt("a")); refused("unauthorized")(emptyCut())
   }}
   test("foreign-thread, nested and escaped operational reads never execute") { check { f =>
     val p=publish(f,request("copper","body")); val q=query("copper"); val page=ManifestArchiveRules.page(Surface.Table,"a",q); val calls=ManifestArchiveRules.calls(page)

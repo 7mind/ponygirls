@@ -6,6 +6,7 @@ import java.util.concurrent.{FutureTask,TimeUnit}
 import java.time.Clock
 import scala.concurrent.duration.*
 import ponygirls.retrieval.*
+import ponygirls.retrieval.postgres.{ManifestAnnFixture,ManifestAnnIndex,PostgresCandidatePolicy}
 import ManifestArchiveInterfaces.*
 
 final class PostgresManifestArchiveFieldsTest extends ManifestArchiveStoreContract {
@@ -79,17 +80,92 @@ final class PostgresManifestArchiveFieldsTest extends ManifestArchiveStoreContra
     }
   }
 
+  test("approximate Archive completes a selective window exactly but needs ANN for a wide unfiltered window") {
+    PostgresAdapter.database(Fixtures.config()) { store =>
+      val fixture=new Fixture(store)
+      val deployed=store.config.embedding
+      val east=List(1d,0d,0d); val north=List(0d,1d,0d)
+      val medium=PostgresCandidatePolicy.exactScanChunks+1
+      val broad=SemanticLegBudget.exactPieces+1
+      val load=java.lang.management.ManagementFactory.getOperatingSystemMXBean
+      val before=load.getSystemLoadAverage
+      val started=System.nanoTime()
+      def plant(project: String,vector: List[Double],count: Int): (UUID,ManifestPin,UUID) = {
+        import ManifestSearchAdapter.Piece
+        val request=Fixtures.snapshot()
+        val id=ManifestSearchAdapter.Postgres.publish(store,"a",request.copy(metadata=request.metadata.copy(project=Some(project))),
+          List(Piece(s"seed $project",Nil,vector))).sessionId
+        val (_,pin)=fixture.installed(ValueCorpus.Publications,id)
+        // Same raw vector fixture pattern as SearchSelectionPostgresTest: pad a real installed seed, with unique
+        // logical slots/ids and the shared helper's real ANN links. No hydration of padded slots is exercised.
+        val ns=java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(SessionProjection.piecesNamespace.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        def pieceId(slot: Int)=UUID.nameUUIDFromBytes(s"$id/$slot".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        val ids=(1 until count).map(slot => pieceId(slot).toString).mkString(",")
+        store.db.transaction { c =>
+          val part=Sql.one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=?",ns,pin.id)(_.getString(1)).get
+          assertEquals(Sql.exec(c,s"""INSERT INTO pony_retrieval_mf_pieces(${ManifestAnnFixture.pieceColumns})
+            SELECT namespace,part,i,rtrim(encode(convert_to(padded.id,'UTF8'),'base64'),'='),body,provenance,
+              embedding,offered,segments,terms,frequencies,lex_keys,plain_starts,plain_places,parts_starts,parts_places
+            FROM pony_retrieval_mf_pieces CROSS JOIN unnest(string_to_array(?,',')) WITH ORDINALITY AS padded(id,i)
+            WHERE namespace=? AND part=? AND slot=0""",ids,ns,part),count-1)
+          ManifestAnnFixture.link(c,ns,pin.id,part,1,count-1,repeated=true)
+          assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_parts SET count=? WHERE namespace=? AND part=?",count,ns,part),1)
+          assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_ranges SET count=? WHERE namespace=? AND token=?",count,ns,pin.id),1)
+          assertEquals(Sql.exec(c,"UPDATE pony_retrieval_mf_heads SET chunk_count=? WHERE namespace=? AND token=?",count,ns,pin.id),1)
+        }
+        (id,pin,pieceId(1))
+      }
+      val (admitted,pin,second)=plant("medium",north,medium)
+      val seed=store.chunks("a",admitted,store.archive.session("a",admitted).view).chunks.head.id
+      val outside=(broad-medium)/2
+      plant("outside-one",east,outside); plant("outside-two",east,broad-medium-outside)
+      store.db.transaction { c =>
+        Sql.exec(c,ManifestAnnIndex.analyzeSql)
+        assertEquals(ManifestAnnIndex.state(c,deployed.dimensions),ManifestAnnIndex.State.Absent)
+      }
+      println(s"Archive D6 plant: $medium of $broad compatible slots in ${(System.nanoTime()-started).nanos.toMillis} ms; load $before to ${load.getSystemLoadAverage}")
+      def page(text: String)=ManifestArchiveRules.page(Surface.Table,"a",ArchiveQuery(text,ArchiveSort.Title,SortDirection.Asc,None,10,false))
+      val selective=page("mode:semantic project:medium AND copper")
+      val wide=page("mode:semantic copper")
+      def rank(reader: Joined,p: Page): Ranked = reader.joined("a",p,ReadBudget.unrestricted) { snap =>
+        val calls=ManifestArchiveRules.calls(p)
+        val window=calls.windows.head
+        val ids=ManifestArchiveRules.restrictions(calls)(snap.fields.qualifyingIds)
+        snap.windows.get.rank(window,ids.get(window.fields),east)
+      }
+      val within=ArchiveSearchPolicy.statementDeadlineMillis.millis
+      def product(scan: SearchDoor.Scan): Joined = ManifestArchiveRanks.postgres(store.postgres,store.config.indexingPolicy,
+        SearchDoor.SharedIndex(within,scan),Clock.systemUTC())
+      val exact=rank(product(SearchDoor.Scan.Exact),selective)
+      assertEquals(exact.refs.map(r => (r.source,r.version,r.publication,r.ordinal,r.chunkId)),
+        List(seed,second).zipWithIndex.map((chunk,slot) => (admitted.toString,pin.version,Some(pin.id),slot,chunk.toString)))
+      assertEquals((exact.total,exact.legRows),(1L,Some(SearchPolicy.candidatesPerLeg.toLong)))
+      val unbudgeted=intercept[RetrievalError] {
+        store.db.searchUnits.readSearchJoined(SearchDoor.Scan.Approximate) { (_,_,reads,_) =>
+          val scope=ManifestArchiveRules.scope("a",EpochSeconds.fromInstant(Clock.systemUTC().instant()))
+          val request=ManifestArchiveRules.rank(ManifestArchiveRules.calls(selective).windows.head,scope,ReadDeadline.Within(within))
+          reads.rank(request.copy(restriction=Some(RankRestriction.of(Vector(admitted.toString)))),Some(east))
+        }
+      }
+      assertEquals(unbudgeted.getCause,ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent))
+      val approximate=product(SearchDoor.Scan.Approximate)
+      assertEquals(rank(approximate,selective),exact)
+      val refused=intercept[DomainError](rank(approximate,wide))
+      assertEquals(refused.code,"unavailable")
+      assertEquals(refused.getCause,ManifestAnnIndex.NotReady(ManifestAnnIndex.State.Absent))
+    }
+  }
+
   private final class Fixture(val store: PostgresStore) extends ManifestArchiveStoreContract.Fixture {
     def restart(config: Config): Fixture = new Fixture(store.under(config))
     private val observed=scala.collection.mutable.ArrayBuffer.empty[(RetrievalScope,ReadDeadline,Option[QualifyingIds])]
     private val fetchedIds=scala.collection.mutable.ArrayBuffer.empty[UUID]
     private var elapsed=0L
-    val joined: Joined = new PostgresManifestArchiveRead(store.postgres,store.config.indexingPolicy,
-      SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact),Clock.systemUTC(),
-      (reads,request,ids,vector) => {
-        if(ids.nonEmpty) throw ManifestArchiveStoreContract.RestrictionObserved
-        reads.rank(request,Some(vector))
-      },() => System.nanoTime()+elapsed,new PostgresManifestArchiveRead.Observer {
+    private val probe=new ManifestArchiveStoreContract.RankProbe(() => ())
+    def libraryRanks: Int=probe.count
+    val joined: Joined=reader(SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact))
+    def reader(settings: SearchDoor.SharedIndex): Joined = new PostgresManifestArchiveRead(store.postgres,store.config.indexingPolicy,
+      settings,Clock.systemUTC(),probe.rank,() => System.nanoTime()+elapsed,new PostgresManifestArchiveRead.Observer {
         override def retrieval(scope: RetrievalScope,deadline: ReadDeadline,ids: Option[QualifyingIds]): Unit = observed+=((scope,deadline,ids))
         override def fetched(id: UUID): Unit = fetchedIds+=id
       })
