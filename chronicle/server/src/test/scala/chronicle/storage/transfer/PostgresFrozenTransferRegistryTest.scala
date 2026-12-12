@@ -11,8 +11,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection, DriverManager}
 import java.time.Instant
 import java.util.{Base64, Properties, UUID}
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, FutureTask, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{ConcurrentLinkedQueue, FutureTask, TimeUnit}
 import org.postgresql.PGConnection
 import ponygirls.auth.{AccountExportSql, AccountRecord, IndexingChoice, IndexingPreferenceSql, IndexingService}
 import ponygirls.retrieval.{Adoption, EmbeddingManifest, ManifestDetails, ManifestSource}
@@ -366,7 +365,6 @@ final class PostgresFrozenTransferRegistryTest extends munit.FunSuite {
     Thread.ofPlatform().daemon().start(task)
     task
   }
-  private def await(gate: CountDownLatch): Unit = assert(gate.await(waitForSession.toSeconds,TimeUnit.SECONDS),"peer did not reach its stop")
   private def result[A](task: FutureTask[A]): A = task.get(waitForSession.toSeconds,TimeUnit.SECONDS)
   private final class Sessions(beforeCommit: Int => Unit) extends JdbcConnectionFactory {
     private val opened = new ConcurrentLinkedQueue[Integer]()
@@ -427,31 +425,21 @@ final class PostgresFrozenTransferRegistryTest extends munit.FunSuite {
   test("the fence cannot change standing while a checked unit is still consuming rows") {
     owned { f =>
       f.db.initialize()
-      val expected = f.config.users.size
       val (fence,witness) = frozen(f.db)
-      val consuming = new CountDownLatch(1)
-      val release = new CountDownLatch(1)
-      val holder = new AtomicInteger(0)
-      val reader = beside(run(fence.readFrozen(witness) { s =>
-        holder.set(Sql.one(s.connection,"SELECT pg_catalog.pg_backend_pid()")(_.getInt(1)).get)
-        consuming.countDown()
-        await(release)
-        Sql.one(s.connection,s"SELECT count(*) FROM ${s.table("ch_users")}")(_.getInt(1)).get
-      }))
-      try {
-        await(consuming)
-        val transitionSessions = new Sessions(_ => ())
-        Using.resource(Database.withFactory(f.config,f.db.profiles,transitionSessions)) { db =>
-          db.transaction(c => Sql.exec(c,"SELECT 1"))
-          Using.resource(f.connection()) { observe =>
-            val peer = beside(run(current(db).beginCancel(witness.request.id)))
-            try awaitWait(observe,transitionSessions,holder.get(),"ExclusiveLock",peer) finally release.countDown()
-            assertEquals(result(reader),expected)
-            val gt = result(peer)
-            assert(run(fence.standing)==SourceStanding.Cancelling(gt),"the waiting cancellation did not commit")
-          }
-        }
-      } finally release.countDown()
+      val reader = new PostgresFrozenTransferRegistry(fence,witness)
+      val expected = run(reader.page(Kind.Epochs,None,one)).page
+      f.reopened { other =>
+        val checked = run(fence.readFrozen(witness) { s =>
+          assertEquals(refusal(other.beginCancel(witness.request.id)),Refusal.SourceBusy)
+          val epochs = Sql.rows(s.connection,s"SELECT revision,indexing_revision FROM ${s.table("ch_security_epoch")}") { r =>
+            Record.Epochs(r.getLong(1),r.getLong(2))
+          }.toVector
+          Page(epochs,None)
+        })
+        assertEquals(checked,expected)
+        val gt = run(other.beginCancel(witness.request.id))
+        assert(run(fence.standing)==SourceStanding.Cancelling(gt),"the cancellation did not commit after the read")
+      }
     }
   }
 
