@@ -36,12 +36,12 @@ private[memory] final class ManifestArchiveHydration(archive: MemoryArchive,read
       case ValueCorpus.Publications =>
         val p=s.serving.filter(_.currentFormat).getOrElse(mismatch()); val g=p.view.generationId.getOrElse(mismatch())
         val key=Key(a.session,g)
-        val receipt=history(key).collectFirst { case attempt if attempt.key==key && attempt.binding.owner==s.owner &&
+        val receipt=history(key).find { attempt => attempt.key==key && attempt.binding.owner==s.owner &&
           attempt.binding.profile==p.profile && attempt.binding.revision==p.view.revision && attempt.binding.revisionBinding==p.binding && attempt.binding.indexed.exists(_.incarnation==life) &&
-          attempt.version.contains(current.version) && attempt.receipt.contains(Receipt.Installed(current)) => current }
-        if(!a.publication.contains(current.id) || receipt.isEmpty) mismatch()
+          attempt.version.contains(current.version) && attempt.receipt.contains(Receipt.Installed(current)) }.getOrElse(mismatch())
+        if(!a.publication.contains(current.id) || a.slot>=receipt.binding.count) mismatch()
         val member=p.member(a.slot).getOrElse(mismatch())
-        Authority(Address(ValueCorpus.Publications,a.session,current.version,Some(current.id),life,a.slot,member.id.toString),p.view,Some(current),receipt,member.tieOrdinal,true)
+        Authority(Address(ValueCorpus.Publications,a.session,current.version,Some(current.id),life,a.slot,member.id.toString),p.view,Some(current),Some(current),member.tieOrdinal,true)
     }
     ManifestArchiveRules.bind(a,stored)
   }
