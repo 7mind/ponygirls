@@ -219,6 +219,8 @@ private[transfer] object PostgresTransferThroughputBaseline {
   }
   private def walk(label: String,f: Fixture,w: Frozen,m: Traffic,path: Path,profile: Boolean,historicalLimit: Boolean): Unit = {
     val r = new Reporter(label,f,m,path,profile); val factory = new Open; val fence = current(f.db)
+    def bounds(k: Kind, width: Int): Bounds =
+      if (label.startsWith("product-") && (k == Kind.Message || k == Kind.RecordKey)) Bounds(width,wide.bytes) else wide
     def open() = PostgresTransferPreparation.openWith(fence,w,path,f.db.profiles,f.config.indexingPolicy.defaultEnabled,None,factory).allocated.unsafeRunSync()
     def pages(k: Kind,stats: Counts)(read: Option[Cursor] => Page): Unit = {
       val sample = historicalLimit && (k == Kind.Message || k == Kind.AdmissionAccount)
@@ -248,15 +250,20 @@ private[transfer] object PostgresTransferThroughputBaseline {
       for (compare <- Vector(false,true); k <- factory.blocks.toVector.sortBy(_.id)) r.phase(if (compare) "compare" else "record",Some(k)) { st =>
         var more = true
         while (more) {
-          val got = (if (compare) p.compareParentsStep(k,wide) else p.recordParentsStep(k,wide)).unsafeRunSync()
-          got.foreach(st.page); more=got.exists(_.next.nonEmpty)
+          val got = (if (compare) p.compareParentsStepWithEvidence(k,bounds(k,3))
+            else p.recordParentsStepWithEvidence(k,bounds(k,2))).unsafeRunSync()
+          got.foreach(st.read); more=got.exists(_.page.next.nonEmpty)
         }
       }
       r.phase("publish",None)(_ => p.publishBlocks.unsafeRunSync())
-      for (k <- Kind.values) r.phase("assembly-page",Some(k))(st => pages(k,st)(after => { val page=p.page(k,after,wide).unsafeRunSync(); st.page(page); page }))
+      for (k <- Kind.values) r.phase("assembly-page",Some(k)) { st =>
+        pages(k,st) { after => val read = p.pageWithEvidence(k,after,bounds(k,2)).unsafeRunSync(); st.read(read); read.page }
+      }
     } finally close.unsafeRunSync()
     val (fresh,finish) = r.phase("reopen-recover",None)(_ => open())
-    try for (k <- Kind.values) r.phase("reopened-page",Some(k))(st => pages(k,st)(after => { val page=fresh.page(k,after,wide).unsafeRunSync(); st.page(page); page }))
+    try for (k <- Kind.values) r.phase("reopened-page",Some(k)) { st =>
+      pages(k,st) { after => val read = fresh.pageWithEvidence(k,after,bounds(k,3)).unsafeRunSync(); st.read(read); read.page }
+    }
     finally finish.unsafeRunSync()
   }
 

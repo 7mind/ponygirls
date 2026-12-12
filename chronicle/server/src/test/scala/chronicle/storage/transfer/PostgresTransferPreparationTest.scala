@@ -48,6 +48,165 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
 
   private final class Cut extends RuntimeException
 
+  test("the checked archive reply distinguishes lookahead, a charged byte cut, and a terminal consumed key") {
+    import PostgresTransferPreparation.{BlockWindow, ConsumedFrontier, PageRead}
+    import PostgresTransferBlockSeam.Window
+    owned { f =>
+      f.db.initialize()
+      val messages = Vector.tabulate(5)(i => chronicle.api.Message(s"evidence-$i",None,"user",
+        if (i == 1) "x" * (BlockBytes + 73) else s"message $i",None,i))
+      val written = PostgresFrozenTransferArchiveBatchFixture.plant(f,messages,legacy = false)
+      val expected = written.records
+      val payload = canonicalJson(ProductWire.encode(chronicle.api.Message.codecJson,messages(1)))
+      val windows = payload.grouped(BlockBytes).zipWithIndex.map { (bytes,i) =>
+        Record.ValueBlock(key(expected(1)),ValueField.Message,i.toLong * BlockBytes,bytes)
+      }.toVector
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      val snapshot = ExportWitness.Source(frozen).snapshot
+      def at(r: Record): Cursor = Cursor(r.kind,snapshot,CursorPosition.Keyset(key(r)))
+      def verify(read: PageRead, rows: Vector[Record], examined: Int, next: Option[Cursor], exhausted: Boolean): Unit = {
+        assert(read.page.records.map(encode) == rows.map(encode),"wrong independently encoded page")
+        assertEquals(read.page.next,next)
+        assertEquals(read.evidence.emitted,next)
+        assertEquals(read.evidence.examined,examined)
+        assertEquals(read.evidence.consumed,rows.size)
+        assertEquals(read.evidence.through,rows.lastOption.fold[ConsumedFrontier](ConsumedFrontier.Unmoved)(r => ConsumedFrontier.Through(at(r))))
+        assertEquals(read.evidence.exhausted,exhausted)
+        assertEquals(read.evidence.frameBytes,rows.iterator.map(encode(_).size.toLong).sum)
+      }
+      val firstFrame = encode(expected.head).size.toLong
+      val cut = Bounds(3,firstFrame)
+      withBase { base =>
+        val open = opened(f.db,f.config,fence,frozen,base)
+        val first = run(open.use { p => p.prepareOrder *> IO {
+          refuse(Refusal.Limit)(p.recordParentsStepWithEvidence(Kind.Message,Bounds(cut.records,firstFrame-1)))
+          val got = run(p.recordParentsStepWithEvidence(Kind.Message,cut)).get
+          verify(got,expected.take(1),4,Some(at(expected.head)),false)
+          // The withheld blocked datum was already charged, not simply counted as a lookahead key.
+          assert(got.evidence.nativeBytes.exists(_ >= payload.size))
+          assert(got.evidence.backendBytes.exists(_ >= payload.size))
+          assert(got.evidence.scratchBytes.exists(_ >= payload.size))
+          got
+        }})
+        run(open.use { p => IO {
+          val rest = run(p.recordParentsStepWithEvidence(Kind.Message,wide)).get
+          verify(rest,expected.drop(1),4,None,true)
+          assertEquals(run(p.recordParentsStepWithEvidence(Kind.Message,one)),None)
+          val compared = run(p.compareParentsStepWithEvidence(Kind.Message,Bounds(2,wide.bytes))).get
+          verify(compared,expected.take(2),3,Some(at(expected(1))),false)
+          val compareEnd = run(p.compareParentsStepWithEvidence(Kind.Message,wide)).get
+          verify(compareEnd,expected.drop(2),3,None,true)
+          assertEquals(run(p.compareParentsStepWithEvidence(Kind.Message,one)),None)
+          run(p.prepareForSeal(wide,one))
+          val clipped = run(p.pageWithEvidence(Kind.Message,None,cut))
+          verify(clipped,expected.take(1),4,Some(at(expected.head)),false)
+          val singleton = run(p.pageWithEvidence(Kind.Message,None,one))
+          verify(singleton,expected.take(1),2,Some(at(expected.head)),false)
+          assert(clipped.evidence.nativeBytes.get > singleton.evidence.nativeBytes.get)
+          assert(clipped.evidence.backendBytes.get > singleton.evidence.backendBytes.get)
+          assert(clipped.evidence.scratchBytes.get > singleton.evidence.scratchBytes.get)
+          assertEquals(clipped.evidence,first.evidence)
+          refuse(Refusal.Limit)(p.pageWithEvidence(Kind.ValueBlock,None,Bounds(1,encode(windows.head).size.toLong-1)))
+          val block = run(p.pageWithEvidence(Kind.ValueBlock,None,one))
+          verify(block,windows.take(1),1,Some(at(windows.head)),false)
+          assertEquals(block.evidence.blockWindow,Some(BlockWindow(Window.Datum(0L),BlockBytes.toLong)))
+          assertEquals(block.evidence.nativeBytes,None)
+        }})
+        run(open.use { p => IO {
+          val rest = run(p.pageWithEvidence(Kind.Message,first.page.next,wide))
+          verify(rest,expected.drop(1),4,None,true)
+          val exactWidth = run(p.pageWithEvidence(Kind.Message,Some(at(expected(2))),Bounds(2,wide.bytes)))
+          verify(exactWidth,expected.drop(3),2,Some(at(expected.last)),true)
+          val eof = run(p.pageWithEvidence(Kind.Message,Some(at(expected.last)),wide))
+          verify(eof,Vector.empty,0,None,true)
+          assertEquals(eof.evidence.nativeBytes,Some(0L))
+          val keys = written.keys.sortBy(key)(using keyOrder)
+          val headKeys = run(p.pageWithEvidence(Kind.RecordKey,None,Bounds(2,wide.bytes)))
+          verify(headKeys,keys.take(2),3,Some(at(keys(1))),false)
+          verify(run(p.pageWithEvidence(Kind.RecordKey,headKeys.page.next,wide)),keys.drop(2),keys.size-2,None,true)
+          // The selected blocked datum and its exact bytes survive a different page width and a reopen.
+          val block = run(p.pageWithEvidence(Kind.ValueBlock,Some(at(windows.head)),wide))
+          verify(block,windows.drop(1),1,None,true)
+          assertEquals(block.evidence.blockWindow,Some(BlockWindow(Window.Datum(BlockBytes.toLong),payload.size.toLong-BlockBytes)))
+          verify(run(p.pageWithEvidence(Kind.ValueBlock,Some(at(windows.last)),wide)),Vector.empty,0,None,true)
+          Using.resource(f.connection())(c => Sql.exec(c,"VACUUM FULL pony_retrieval_enabled_accounts"))
+          refuse(Refusal.SourceChanged)(p.pageWithEvidence(Kind.Message,Some(at(expected.last)),wide))
+          refuse(Refusal.NotReady)(p.pageWithEvidence(Kind.ValueBlock,Some(at(windows.last)),wide))
+        }})
+      }
+    }
+  }
+
+  test("a full resumed record-key page does not certify EOF across a singleton epoch boundary") {
+    import PostgresTransferPreparation.ConsumedFrontier
+    owned { f =>
+      f.db.initialize()
+      val ordered = Vector.tabulate(3) { i =>
+        val message = PublicationFixtures.message(s"singleton-key-$i",0,"one message in this epoch")
+        val input = PublicationFixtures.request(List(message),Some(UploadFixtures.source()))
+        val (_,epoch) = PostgresFrozenTransferArchiveBatchFixture.writeProduct(f,input)
+        Record.RecordKey(ArchiveOrigin.Epoch(epoch.get),0,Digest.hash(utf8(message.id)))
+      }.sortBy(key)(using keyOrder)
+      val Vector(a,b,c) = ordered: @unchecked
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      def at(r: Record): Cursor = Cursor(Kind.RecordKey,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(key(r)))
+      withBase { base =>
+        run(opened(f.db,f.config,fence,frozen,base).use { p => p.prepareForSeal(wide,one) *> IO {
+          val middle = run(p.pageWithEvidence(Kind.RecordKey,Some(at(a)),one))
+          assertEquals(middle.page,Page(Vector(b),Some(at(b))))
+          val following = run(p.pageWithEvidence(Kind.RecordKey,middle.page.next,one))
+          assertEquals(following.page.records,Vector(c))
+          assertEquals((middle.evidence.examined,middle.evidence.consumed),(1,1))
+          assertEquals(middle.evidence.through,ConsumedFrontier.Through(at(b)))
+          assert(!middle.evidence.exhausted,"the resumed seek returned a successor without proving the end of the stream")
+          val terminal = run(p.pageWithEvidence(Kind.RecordKey,Some(at(b)),Bounds(2,wide.bytes)))
+          assertEquals(terminal.page,Page(Vector(c),None))
+          assert(terminal.evidence.exhausted)
+        }})
+      }
+    }
+  }
+
+  test("an opaque session continuation is checked by its issuer even when the resumed native read is empty") {
+    import PostgresTransferPreparation.ConsumedFrontier
+    owned { f =>
+      f.db.initialize()
+      val (_,actor) = AccountFixtures.session(new Auth(f.db,f.config),"a")
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      withBase { base =>
+        val open = opened(f.db,f.config,fence,frozen,base)
+        val terminal = run(open.use { p => p.prepareForSeal(wide,one) *> IO {
+          val start = run(p.pageWithEvidence(Kind.BrowserSession,None,one))
+          assertEquals(start.evidence.consumed,1)
+          val cursor = decodeCursor(encodeCursor(start.page.next.get))
+          val CursorPosition.Account(_,position) = cursor.position: @unchecked
+          val index = ponygirls.auth.AccountRecord.Kinds.indexOf(ponygirls.auth.AccountRecord.Sessions)
+          assert(position == utf8(s"$index:${actor.credentialHash}"),"wrong native account position")
+          assert(start.evidence.through == ConsumedFrontier.Through(cursor))
+          val terminal = run(p.pageWithEvidence(Kind.BrowserSession,None,wide))
+          assertEquals(terminal.page.records,start.page.records)
+          assertEquals(terminal.evidence.consumed,1)
+          assert(terminal.evidence.exhausted && terminal.evidence.emitted.isEmpty)
+          assertEquals(terminal.evidence.through,ConsumedFrontier.Unsupported)
+          cursor
+        }})
+        run(open.use { p => IO {
+          val CursorPosition.Account(_,position) = terminal.position: @unchecked
+          val wrong = terminal.copy(position=CursorPosition.Account(uuid(),position))
+          refuse(Refusal.InvalidCursor)(p.pageWithEvidence(Kind.BrowserSession,Some(wrong),wide))
+          val end = run(p.pageWithEvidence(Kind.BrowserSession,Some(terminal),wide))
+          assertEquals(end.page,Page(Vector.empty,None))
+          assertEquals((end.evidence.consumed,end.evidence.examined,end.evidence.nativeBytes),(0,0,Some(0L)))
+          assertEquals(end.evidence.through,ConsumedFrontier.Unsupported)
+          assert(end.evidence.exhausted)
+        }})
+      }
+    }
+  }
+
   test("separate walks survive controlled stops and a different frame bound; semantic and raw windows use their owning reader") {
     owned { fixture =>
       fixture.db.initialize()
@@ -215,6 +374,12 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
           p.orderStep(Kind.Origin,false).start.flatMap { first =>
             (IO.blocking(assert(entered.await(5,TimeUnit.SECONDS),"writer did not reach its commit")) *>
               p.orderStep(Kind.Message,false).attempt.timeout(2.seconds))
+              .flatMap { got =>
+                p.pageWithEvidence(Kind.Message,None,wide).attempt.timeout(2.seconds).map { contending =>
+                  assertEquals(contending.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.SourceBusy))
+                  got
+                }
+              }
               .guarantee(IO(release.countDown())).flatMap { got =>
                 first.joinWithNever.map { _ =>
                   assertEquals(got.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.SourceBusy))
@@ -222,6 +387,50 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
               }
           }
         })
+      }
+    }
+  }
+
+  test("no evidence escapes a PostgreSQL transaction lost after directory replacement") {
+    import PostgresTransferPreparation.ConsumedFrontier
+    owned { f =>
+      f.db.initialize()
+      val messages = Vector.tabulate(2)(i => chronicle.api.Message(s"replacement-$i",None,"user",s"read $i",None,i))
+      val rows = PostgresFrozenTransferArchiveBatchFixture.plant(f,messages,legacy = false).records
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      def at(r: Record): Cursor = Cursor(r.kind,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(key(r)))
+      var armed = false
+      val factory = PostgresTransferOrderDirectory.configured(PostgresTransferOrderDirectory.SortBudget,cut =>
+        if (armed && cut == "renamed") {
+          armed = false
+          Using.resource(f.connection()) { c =>
+            // In this fixture's owned database and role, only the one checked call holds an advisory share lock.
+            val pids = Sql.rows(c,"""SELECT l.pid FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a USING(pid)
+              WHERE l.locktype='advisory' AND l.mode='ShareLock' AND l.granted AND a.datname=pg_catalog.current_database()
+              AND a.usename=current_user AND l.pid<>pg_catalog.pg_backend_pid()""")(_.getInt(1))
+            assertEquals(pids.size,1)
+            assert(Sql.one(c,"SELECT pg_catalog.pg_terminate_backend(?,?)",pids.head,1000)(_.getBoolean(1)).contains(true))
+          }
+        })
+      withBase { base =>
+        val cut = PostgresTransferPreparation.openWith(fence,frozen,base,f.db.profiles,f.config.indexingPolicy.defaultEnabled,None,factory)
+        intercept[StorageFailure](run(cut.use(p => p.prepareOrder *> IO { armed = true } *>
+          p.recordParentsStepWithEvidence(Kind.Message,one))))
+        assert(!armed,"the transaction was not lost at the replacement")
+        run(opened(f.db,f.config,fence,frozen,base).use { p => IO {
+          val resumed = run(p.recordParentsStepWithEvidence(Kind.Message,wide)).get
+          assertEquals(resumed.page.records.map(encode),rows.drop(1).map(encode))
+          assertEquals(resumed.evidence.through,ConsumedFrontier.Through(at(rows.last)))
+          assert(resumed.evidence.exhausted && resumed.evidence.emitted.isEmpty)
+          val compared = run(p.compareParentsStepWithEvidence(Kind.Message,wide)).get
+          assertEquals(compared.page.records.map(encode),rows.map(encode))
+          assertEquals(run(p.recordParentsStepWithEvidence(Kind.Message,wide)),None)
+        }})
+        val cancel = run(fence.beginCancel(frozen.request.id))
+        run(fence.thaw(cancel,negative(cancel),None))
+        val fresh = run(fence.freeze(request()))
+        refuse(Refusal.SourceChanged)(opened(f.db,f.config,fence,fresh,base).use(_.recordParentsStepWithEvidence(Kind.Message,one)))
       }
     }
   }

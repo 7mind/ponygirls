@@ -70,7 +70,7 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
     if (kind == Kind.RecordKey) {
       val native = prepared.recordKeyPrefix(ctx, frozen, at, bounds.records)
       return framedPage(ctx, native, native.positions.map(r => (r, Vector.empty)), after, snap, bounds,
-        keyCharge(native.positions.size))
+        keyCharge(native.positions.size),splitCharge = false)(key)
     }
     val next: Option[Key] => Option[Candidate] = kind match {
       case Kind.Source | Kind.Revision | Kind.IngestReceipt | Kind.TerminalUpload | Kind.UploadPart =>
@@ -119,19 +119,20 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
   private def messagePage(c: UnitRead, f: Frozen, after: Option[Cursor], at: Option[Key], snap: Digest, bounds: Bounds): ParentPage = {
     val native = prepared.messagePrefix(c, f, at, bounds.records)
     val assembled = messageBatch(c, native.positions)
-    framedPage(c, native, assembled.rows, after, snap, bounds, assembled.charge,
-      singletonSnapshot = native.positions.headOption.exists(p => !p.provedRow))
+    framedPage(c, native, assembled.rows, after, snap, bounds, assembled.charge, assembled.splitCharge,
+      singletonSnapshot = native.positions.headOption.exists(p => !p.provedRow))(_.key)
   }
 
-  private final case class Messages(rows: Vector[(Record, Vector[PreparedField])], charge: PostgresFrozenTransferBatch.Charge)
+  private final case class Messages(rows: Vector[(Record, Vector[PreparedField])], charge: PostgresFrozenTransferBatch.Charge,
+    splitCharge: Boolean)
   private def messageBatch(c: UnitRead, native: Vector[MessagePosition]): Messages = {
     import PostgresFrozenTransferBatch.{Admission, Charge}
     import PostgresTransferFrozenBudget.{add, multiply, preflight, reserve}
-    if (native.isEmpty) return Messages(Vector.empty, Charge(0,0,0))
+    if (native.isEmpty) return Messages(Vector.empty, Charge(0,0,0), splitCharge = true)
     def singleton(): Messages = {
       val first = native.head
       val (row, fields, charged) = prove(c, prepared.messageCandidate(c, first), first.provedRow)
-      Messages(Vector(row -> fields), Charge(charged,0,0))
+      Messages(Vector(row -> fields), Charge(charged,0,0), splitCharge = false)
     }
     // No containing snapshot participates in a row-value batch. A custom one-datum renderer also stays on the seam.
     val points = native.takeWhile(_.provedRow)
@@ -180,13 +181,14 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
           }
         }
         if (accepted == 0) singleton()
-        else Messages(result.result(), rows.map(_.charge).foldLeft(Charge(0,0,0))(plusCharge(c, _, _)))
+        else Messages(result.result(), rows.map(_.charge).foldLeft(Charge(0,0,0))(plusCharge(c, _, _)), splitCharge = true)
     }
   }
 
   private def framedPage[A](c: UnitRead, native: PostgresFrozenTransferBatch.NativePrefix[A],
     ready: Vector[(Record, Vector[PreparedField])], after: Option[Cursor], snapshot: Digest, bounds: Bounds,
-    charge: PostgresFrozenTransferBatch.Charge, singletonSnapshot: Boolean = false): ParentPage = {
+    charge: PostgresFrozenTransferBatch.Charge, splitCharge: Boolean, singletonSnapshot: Boolean = false)
+    (positionKey: A => Key): ParentPage = {
     import PostgresFrozenTransferBatch.{Outcome, Suffix}
     var framed = 0L
     val prefix = ready.takeWhile { (row, _) =>
@@ -196,14 +198,19 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
       fits
     }
     c.need(prefix.nonEmpty || (native.positions.isEmpty && native.suffix == Suffix.Exhausted), Refusal.Limit)
-    val exhausted = prefix.size == native.positions.size && native.suffix == Suffix.Exhausted
-    val more = !exhausted || prefix.size == bounds.records || singletonSnapshot
+    val selectedEnd = prefix.size == native.positions.size && native.suffix == Suffix.Exhausted
+    val more = !selectedEnd || prefix.size == bounds.records || singletonSnapshot
     val next = Option.when(more)(Cursor(c.kind, snapshot, CursorPosition.Keyset(key(prefix.last._1))))
+    // The resumed RecordKey seek spends one range slot on the predecessor, which can yield no keys.
+    // A full page without a key sentinel does not then prove there is no further range.
+    val exhausted = selectedEnd && !(c.kind == Kind.RecordKey && after.nonEmpty && prefix.size == bounds.records)
     val outcome = Outcome(native.positions.size + (if (native.suffix == Suffix.Exhausted) 0 else 1), charge,
       prefix.size, native.positions.lift(prefix.size-1), exhausted, next, prefix.flatMap(_._2))
     val page = Page(prefix.map(_._1), outcome.emitted)
     page.check(c.kind, after, snapshot, bounds)
-    ParentPage(ReadPage(page, outcome.examined, outcome.charged.native, framed), outcome.fields)
+    val observed = ReadPrefix(outcome.consumed, outcome.through.map(positionKey), outcome.exhausted,
+      Option.when(splitCharge)(outcome.charged.backend), Option.when(splitCharge)(outcome.charged.scratch))
+    ParentPage(ReadPage(page, outcome.examined, outcome.charged.native, framed, Some(observed)), outcome.fields)
   }
 
   private def legacyRow(c: UnitRead, parent: Key, origins: => Partition): Boolean = (parent.kind, parent.parts) match {
