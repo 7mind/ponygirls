@@ -13,6 +13,11 @@ private[chronicle] final class PiecesCollection(stepsPerNamespace: Int,clock: Cl
 
   private final case class End(counts: Counts,advanced: Boolean,failure: Option[Throwable])
 
+  /** A step that loses admission to a writer must leave its checkpoint unchanged and report contention;
+    * the pass yields that namespace and still tries the other. Resolve an unknown commit by durable
+    * readback before reporting progress; do not count a replay twice. Other failures surface.
+    * Where collection runs alongside writers, admission must give writers priority across independent
+    * handles before snapshots are opened, not just serialize calls on one handle. */
   private def collect(namespace: Namespace): IO[End] = {
     def loop(advanced: Int,reclaimed: Int): IO[End] = IO.defer(step(namespace)).attempt.flatMap {
       case Right(result) if !result.progressed => IO.pure(End(Counts(advanced+1,reclaimed,Ending.Idle),advanced>0,None))

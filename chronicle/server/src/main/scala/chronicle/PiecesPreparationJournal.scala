@@ -3,6 +3,22 @@ package chronicle
 import java.util.UUID
 import ponygirls.retrieval.*
 
+/** Logical record, not a shared storage codec. Encode ordered `(session,candidate,number)` keys and
+  * the complete binding: owner, revision and immutable revision id, target and preference epochs, profile,
+  * predecessor and count, and either the claimed job/run/fence and exact staged identity or jobless fill.
+  * Keep the indexed incarnation, complete expected head (pin and metadata revision), vector form, content
+  * and pair digests, pair count and optional carry pin. The pair digest frames each key and value separately
+  * by its four-byte big-endian UTF-8 length. Use the record's authority, version and request derivations;
+  * reconstruction must not merge distinct attempts or stage identities.
+  *
+  * Persist description and stage tokens, pair count appended so far, piece append progress (count and
+  * digest), seal checkpoint, state and reason with the corresponding index changes. An Installed receipt
+  * names the exact pin. NotIndexed distinguishes no detach from detaching a headless life, and preserves
+  * the resulting incarnation including whether it remains live. A receipt belongs to the switch unit.
+  *
+  * Cap open attempts only. Keep the latest ordinal visible even when its row is an inert marker.
+  * Replace only the named stage for the same origin kind, version and incarnation, in the unit that names
+  * its successor. Collection and pruning must not remove evidence still needed by a live publication. */
 private[chronicle] object PiecesPreparationJournal {
   // Receipts and retired replacement anchors do not take a place in the open history.
   val AttemptsPerCandidate=16
