@@ -28,7 +28,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private val declaredWidths = deployment.dimensions.toVector.distinct.sorted
   private def ordinaryTables(retained: Vector[Int]) = ChronicleTables.all(declaredWidths ++ retained)
   private val authority = new ClickHouseTransferAuthority(deployment,config,runBounds)
-  private val families = (authority +: extensions).sortBy(_.family.ordinal)
+  private val families = ClickHouseTransferParts.compose(authority +: extensions)
   private val registered = families.flatMap(f => f.kinds.map(_ -> f)).toMap
   require(families.map(_.family).distinct == families.map(_.family) && families.forall(f => f.kinds.forall(k => ImportClosure.family(k).contains(f.family))), "ambiguous import family")
   private def owner(k: LogicalKind): ClickHouseTransferKindSeam = registered.getOrElse(k,throw TransferFailure(Refusal.InvalidRecord,Some(k)))
@@ -37,15 +37,18 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   require(families.forall(f => f.groups.forall { (k,g) => f.kinds(k) && g.prefixParts > 0 && g.bytes > 0 && g.rows > 0 }),"invalid family group declaration")
   require(!registered.contains(LogicalKind.FileExtent),"filesystem handoff is not an implemented import family")
   private val importTables = List(AuthorityTable,FamilyTable)
-  private val registryInstalled = families.exists(_.isInstanceOf[ClickHouseTransferRegistryImport])
+  private val registryInstalled = families.flatMap(ClickHouseTransferParts.partsOf).exists(_.isInstanceOf[ClickHouseTransferRegistryImport])
   private def tables(retained: Vector[Int]) = (ordinaryTables(retained) ++ families.flatMap(_.tables) ++ importTables).distinct
   require(tables(Vector.empty).map(_.name).distinct == tables(Vector.empty).map(_.name), "ambiguous import table")
-  private val runIdentity = Digest.hash(utf8(s"${runBounds.records}:${runBounds.bytes}:" + families.map(f =>
-    s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}").mkString("/"))).hex
+  // Splitting a family changes its cursor format and hence its identity; never reopen an in-flight singleton as parts.
+  private val runIdentity = Digest.hash(utf8(s"${runBounds.records}:${runBounds.bytes}:" + families.map { f =>
+    val format = if (ClickHouseTransferParts.tagBytes(f) == 0) "" else ":parts"
+    s"${f.family}:${f.kinds.toList.sortBy(_.id)}:${f.groups.toList.sortBy(_._1.id)}:${f.tables}$format"
+  }.mkString("/"))).hex
   private def runRow(r: Reservation, retained: Vector[Int]): Row = {
     val widths = retained.map(_.toString)
     val binding = Digest.hash(utf8(r.binding.hex + ":" + widths.mkString(","))).hex
-    Row(State, RunKey, runIdentity, if (registryInstalled) Columns.empty.copy(s1 = binding, a1 = widths) else Columns.empty)
+    Row(State, RunKey, runIdentity, if (registryInstalled || widths.nonEmpty) Columns.empty.copy(s1 = binding, a1 = widths) else Columns.empty)
   }
   private def runBinding(view: ReadView, r: Reservation): Vector[Int] = {
     val row = view.get(State, RunKey).getOrElse(refuse(Refusal.Deployment))
@@ -169,11 +172,11 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       ExportView.scan(census.view,runBounds).flatMap { verified =>
         IO { manifest.requireSame(verified); census.finish() } *>
           families.traverse_(f => plans.get(f.family).fold(IO.unit)(_.finish)) *> IO {
-          val retained = plans.get(ImportClosure.FamilyOrder.Registry).collect {
+          val retained = plans.get(ImportClosure.FamilyOrder.Registry).toVector.flatMap(ClickHouseTransferParts.plansOf).collect {
             case p: ClickHouseTransferRegistryImport.Plan => p.ordinaryTables.flatMap(_.columns.collect {
               case StagedColumn.Vector(_, dimensions) if !declaredWidths.contains(dimensions) => dimensions
-            }).toVector
-          }.getOrElse(Vector.empty)
+            })
+          }.flatten.distinct.sorted
           val allowed = tables(retained)
           check(allowed.map(_.name).distinct.size == allowed.size, Refusal.Deployment, Some(LogicalKind.Space))
           priceCutover(r,census.evidence,census.capacity,retained)
@@ -339,6 +342,17 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     ClickHouseAccounts.initialize(scratch)
     val fill = Progress(Sequence(Long.MaxValue-1),Phase.Fill(None)); val ready = Progress(fill.sequence.next,Phase.Ready)
     fitsBlock(scratch.values ++ Vector(data(State,ProgressKey,ready),data(Journal,slot(fill.sequence),Receipt(fill,ready,r.root,Vector.empty,0,0))),runBounds.bytes,None)
+    val padding = families.iterator.map(ClickHouseTransferParts.tagBytes).max
+    if (padding != 0) {
+      // An empty part's actual cursor is not known before staging. Certify the full shared envelope and recheck each actual cursor.
+      val max = capacity.valuesIterator.map(_.position).max + padding
+      check(max <= runBounds.bytes / 3,Refusal.Limit)
+      val at = fill.sequence
+      val cursor = Continue(true,Some(slot(at) + "/" + slot(at)),runBounds.records-1,Some(Vector.fill(max)(0.toByte)),families.size,true).bytes
+      val before = Progress(at,Phase.Link(Some(cursor))); val after = Progress(at.next,Phase.Link(Some(cursor)))
+      fitsBlock(Vector(data(State,ProgressKey,after),data(State,RunningSeal,SealProgress(after.sequence,seal)),
+        data(Journal,slot(at),Receipt(before,after,r.root,Vector.empty,0,0))),runBounds.bytes,None)
+    }
   }
   /** Same grouping, proof, name, cursor and receipt encoders as the committing path, before its first intent.
     * Only attempt-specific fields are substituted: fixed-width stage IDs and a digest of the same width. */
@@ -635,9 +649,11 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
           check(seal == unpack[StagedSeal](committed.body),Refusal.ManifestMismatch)
           Transition(Some(Continue(false,None,0).bytes),Digest.hash(r.root.bytes ++ access.work().bytes),None)
         } else {
-          val more = families(i).coverage(access,p); check(more.isEmpty || p != more,Refusal.InvalidCursor)
+          val more = ClickHouseTransferParts.coverage(families(i),access,new ClickHouseTransfer.CheckedCoverage(p))
+          check(more.isEmpty || p != more,Refusal.InvalidCursor)
           if (more.nonEmpty) {
-            val limit = unpack[Map[String,Peak]](lookup(view,State,Capacity).body).valuesIterator.map(_.position).max
+            val limit = unpack[Map[String,Peak]](lookup(view,State,Capacity).body).valuesIterator.map(_.position).max +
+              ClickHouseTransferParts.tagBytes(families(i))
             check(more.get.size <= limit && more.get.size <= bounds.bytes,Refusal.Limit)
           }
           if (more.isEmpty && i+1 == families.size) coverage(i+1,None,seal)
@@ -841,6 +857,8 @@ private[chronicle] object ClickHouseTransfer {
   /** The source's deployment binding must name the same declaration used for the target's role projection. */
   def deploymentWitness(declaration: chronicle.ArchiveDeclaration): Digest = ClickHouseTransferAuthority.deployment(declaration).identity
 
+  private[clickhouse] final class CheckedCoverage private[ClickHouseTransfer](val position: Option[Bytes])
+
   private[clickhouse] trait FrozenAdmission extends ClickHouseTransferKindSeam {
     def admitFrozen(source: ExportView, manifest: SealedManifest): IO[FrozenPlan]
   }
@@ -854,12 +872,12 @@ private[chronicle] object ClickHouseTransfer {
   }
 
   private def installed(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, native: Physical,
-    bounds: Bounds): Vector[ClickHouseTransferKindSeam] = Vector(
+    bounds: Bounds): Vector[ClickHouseTransferKindSeam] = ClickHouseTransferParts.compose(Vector(
     new ClickHouseTransferWorkAccepted(config, bounds),
     new ClickHouseTransferRegistryImport(declaration, config, bounds),
     new ClickHouseTransferArchiveImport(native, config, bounds),
     new ClickHouseTransferPublicationTags(config, bounds),
-  )
+  ))
 
   /** Open the engine and its offline reader at one configured endpoint. */
   def resource(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest,
