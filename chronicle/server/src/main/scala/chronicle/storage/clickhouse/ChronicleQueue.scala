@@ -50,10 +50,32 @@ private[clickhouse] object Statuses {
 /** What a start and the operator's renewal of the claim order do to the queue (`ArchiveLifecycle`). */
 private[clickhouse] object QueueStart {
   import ChronicleKinds.*
-  /** A job is bulk work when it was retried (`ClaimOrderSeed.bulkSql`). A member of its owner's current rebuild is bulk
-    * work too: rebuilds come with the owner's mutations (slice A5), and until then no job is one. So is a job whose
-    * source has an earlier publication: this store has no publications, and no job has one. */
-  def bulkWork(job: StoredJob): Boolean = job.retryEpoch > 0
+  /** Retried jobs need no cohort lookup. Otherwise resolve the owner-qualified exact run, including at epoch zero,
+    * then judge the member's source, revision and target. An exact run alone isolates reuse, not claim order. */
+  private def bulkWork(view: ReadView, jobs: Vector[StoredJob]): Set[java.util.UUID] = {
+    val (retried, ordinary) = jobs.partition(_.retryEpoch > 0L)
+    val linked = ordinary.grouped(ReadLimits.MaxKeys).flatMap { group =>
+      val keys = group.map(job => CohortRun.name -> CohortRun.key(job.owner, job.id, job.run))
+      group.zip(Reads.all(view, keys).rows).flatMap { (job, row) => row.map { held =>
+        val link = RunMemberLinkRow.value(held)
+        if (link.ref.owner != job.owner || link.job != job.id || link.run != job.run) Stored.broken(CohortRun)
+        job -> link.ref
+      }}
+    }.toVector
+    val members = linked.grouped(ReadLimits.MaxKeys).flatMap { group =>
+      val keys = group.map((_, ref) => CohortMember.name -> CohortMemberRow.key(ref))
+      group.zip(Reads.all(view, keys).rows).flatMap { case ((job, ref), row) =>
+        val member = row.map(CohortMemberRow.value).getOrElse(Stored.broken(CohortRun))
+        if (member.ref != ref || member.job != job.id || member.run != job.run) Stored.broken(CohortRun)
+        Option.when(member.ref.source == job.source && member.revision == job.revision && member.profile == job.profile)(member)
+      }
+    }.toVector
+    val targets = members.map(_.ref.owner).distinct.grouped(ReadLimits.MaxKeys).flatMap { owners =>
+      Reads.all(view, owners.map(owner => Target.name -> Target.key(owner))).rows.flatten.map(TargetRow.value)
+    }.toMap
+    retried.iterator.map(_.id).toSet ++ members.iterator.filter(member =>
+      targets.get(member.ref.owner).contains(chronicle.OwnerTarget(member.profile, member.targetEpoch))).map(_.job)
+  }
   /** Page the admitted queue, not the underlying index (which may still hold jobs of purged sources). */
   def unfinished(view: ReadView, bytes: Long): Vector[(StoredJob, Option[Int])] = {
     val ids = Paged.all(view, SnapshotTable("queue", JobQ.name, ""), "n1", bytes, None)(row => Stored.id(JobQ, row.text("key")))
@@ -74,13 +96,15 @@ private[clickhouse] object QueueStart {
     val (older, heads) = jobs.partition((job, head) => head.exists(_ > job.revision))
     Partials.superseded(view, older.map(_._1))
     val missing = heads.map(_._1).filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
-    missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(view.stamp)), bulk = job.bulk.orElse(Some(bulkWork(job))))))
+    val bulk = bulkWork(view, missing.filter(_.bulk.isEmpty))
+    missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(view.stamp)), bulk = job.bulk.orElse(Some(bulk(job.id))))))
     missing.size
   }
   /** `reseedClaimOrder`: every unfinished job waits from the unit's one time and is filed by `bulkWork`. */
   def reseed(view: WriteView, bytes: Long): chronicle.ClaimOrderReseed = {
     val jobs = unfinished(view, bytes).map(_._1)
-    jobs.foreach(job => JobRows.put(view, job.copy(waitingSince = Some(view.stamp), bulk = Some(bulkWork(job)))))
-    chronicle.ClaimOrderReseed(jobs.size, jobs.count(bulkWork))
+    val bulk = bulkWork(view, jobs)
+    jobs.foreach(job => JobRows.put(view, job.copy(waitingSince = Some(view.stamp), bulk = Some(bulk(job.id)))))
+    chronicle.ClaimOrderReseed(jobs.size, bulk.size)
   }
 }
