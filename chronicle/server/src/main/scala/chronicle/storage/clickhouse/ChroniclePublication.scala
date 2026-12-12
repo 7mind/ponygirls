@@ -299,19 +299,17 @@ private[clickhouse] object Publication {
     val published = standing.source.flatMap(_.published)
     val generation = call.generation
     val own = staged.filter(staging => !staging.abandoned && SGenRow.same(staging, call))
-    // A prior pointer confers authority over its batch namespace. Resolve it at THIS head, not at
-    // publicationParent/start. A known parent's probes travelled with standing; a root did not know
-    // the two keys until standing read the source. A conditional retirement alone is not effective.
+    // A prior pointer confers authority over its batch namespace, so bind it at THIS head.
+    // Retirement ends pin/parent authority, not the source's ability to replace that exact pin
+    // with a root. Only a proposed parent needs its conditional retirement marker checked.
     if (current.nonEmpty) published.foreach { p =>
       val source = claim.sessionId
-      val got = if (parent.exists(_.generation == p.generation)) parentRows else Reads.all(view, priorKeys(source, p.generation)).rows
-      val gen = got(0).map(GenRow.value).filter(g => g.published && !g.retired && g.source == source && g.pointer == p).getOrElse(Stored.broken(Gen))
-      if (got(1).map(PinRetirementRow.value).exists { marker =>
-        if (described.exists(_.id == marker.witness.root)) described.exists(_.activates(marker.witness))
-        else CohortRetirement.active(view, source, marker.witness)
-      }) Stored.broken(Gen)
-      parent.filter(_.generation == gen.id).foreach { expected =>
-        if (!gen.version.contains(expected.version) || gen.lineage != expected.lineage) Stored.broken(Gen)
+      val continuing = parent.filter(_.generation == p.generation)
+      val previous = if (continuing.nonEmpty) parentRows(0) else view.get(Gen.name, GenRow.key(source, p.generation))
+      val gen = previous.map(GenRow.value).filter(g => g.published && g.source == source && g.pointer == p).getOrElse(Stored.broken(Gen))
+      continuing.foreach { expected =>
+        if (gen.retired || !gen.version.contains(expected.version) || gen.lineage != expected.lineage) Stored.broken(Gen)
+        if (parentRows(1).map(PinRetirementRow.value).exists(mark => CohortRetirement.active(view, source, mark.witness))) Stored.broken(Gen)
       }
     }
     PublicationRules.switch(current.nonEmpty, current.nonEmpty && published.exists(_.revision > claim.revision), published.map(_.generation), parent) match {

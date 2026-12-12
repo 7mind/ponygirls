@@ -50,7 +50,25 @@ final class ClickHouseTransferPublicationCorePinsTest extends munit.FunSuite wit
     assertEquals(code(h.db.pageChunks("a",h.s.id,0,10,Some(pinned)))._1,"indexed-view-retired")
     val k = ClickHouseTransferPublicationCoreValues.generationKey(h.s.id,h.g.id)
     val failure = intercept[TransferFailure](h.snap(h.witness))
-    assertEquals((failure.code,failure.kind,failure.range),(Refusal.ManifestMismatch,Some(Logical.Generation),Some(rangeOf(k))))
+    val expected = (Refusal.ManifestMismatch,Some(Logical.Generation),Some(rangeOf(k)))
+    assertEquals((failure.code,failure.kind,failure.range),expected)
+    val src: Record.Source = Record.Source(h.s.id,h.s.owner,h.s.key,h.s.head,Some(h.g.id),false)
+    val retired: Record.Generation = Record.Generation(GenerationId(h.s.id,h.g.id),h.g.revision,h.g.profile,h.g.formatLabel,h.g.passages,true,
+      h.g.publishingRun,Some(Lineage(h.g.lineage,h.g.version.get,None,None,None,h.g.pieces)))
+    val frozen = new ClickHouseTransferKindSeam.FrozenRecord {
+      val source = new chronicle.storage.transfer.ExportView {
+        val witness: ExportWitness = ExportWitness.Source(h.r.frozen)
+        def validateClosure: IO[Unit] = IO.unit
+        def requireUnchanged: IO[Unit] = IO.unit
+        def page(kind: Logical, after: Option[Cursor]): IO[Page] = IO.raiseError(new AssertionError)
+        def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO.raiseError(new AssertionError)
+      }
+      def block(field: ValueField, offset: Long): IO[Record.ValueBlock] = IO.raiseError(new AssertionError)
+    }
+    val admitted = Core.admitGeneration(retired,frozen,None,None,Engines.Units,16L*BlockBytes,Bounds.Production).unsafeRunSync()
+    val census = Core.frozenCensus(Placement.Store,h.limits); census.source(src)
+    val errors = Vector(intercept[TransferFailure](Core.publishedPointer(src,Some(admitted))),intercept[TransferFailure](census.generation(admitted)))
+    errors.foreach(e => assertEquals((e.code,e.kind,e.range),expected))
   }}
   for ((bad,reason) <- Vector("foreign duplicate id"->Refusal.Duplicate,"missing identity"->Refusal.MissingLink,"missing version"->Refusal.MissingLink,
     "missing lane"->Refusal.MissingLink,"extra version"->Refusal.MissingLink,"orphan lane"->Refusal.MissingLink,"pointed stage"->Refusal.MissingLink))

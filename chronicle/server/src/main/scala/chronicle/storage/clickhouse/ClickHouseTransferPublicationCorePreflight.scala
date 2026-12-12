@@ -44,14 +44,16 @@ private[clickhouse] final class ClickHouseTransferPublicationCorePreflight(place
     hold(k,a.rows.size); pins(g.id)=p
     a.rows.foreach { r => val t=if (r.kind == GenRow.kind.name) GenRow.kind else LVerRow.kind; count(t,k,1); physical(t,k,Measure.of(r)) }
     need(pointers.get(g.source).exists { (head,ptr,tombstone) =>
-      !tombstone && g.revision <= head && !(ptr.contains(g.id) && g.retired)
+      !tombstone && g.revision <= head
     },k,Refusal.MissingLink)
+    if (pointers(g.source)._2.contains(g.id)) frozenHead(p.id,g.retired)
   }
   def closeIdentities(): Unit = {
     val all = Intervals.Pins(pins.valuesIterator.toVector)
     all.byId.valuesIterator.foreach(p => need(pointers.get(p.id.session).exists(!_._3),p.key,Refusal.MissingLink))
     pointers.foreach { case (source,(_,id,_)) => id.foreach { gen =>
-      need(all.byId.get(gen).exists(p => p.id.session == source && !p.retired),Key(Logical.Source,Vector(Part.Id(source))),Refusal.MissingLink)
+      need(all.byId.get(gen).exists(_.id.session == source),Key(Logical.Source,Vector(Part.Id(source))),Refusal.MissingLink)
+      val p=all.byId(gen); frozenHead(p.id,p.retired)
     }}; closed=Some(all)
   }
   def intervals(line: UUID,lane: SegmentKind,input: Iterator[Record.Interval]): Intervals.Group = {

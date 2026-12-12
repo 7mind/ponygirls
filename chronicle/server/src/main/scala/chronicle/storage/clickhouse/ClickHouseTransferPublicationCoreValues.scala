@@ -104,9 +104,16 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
     need(n == count, k, Refusal.InvalidDensity); FlatPieces(r.id, n)
   }
   final class Admitted private[ClickHouseTransferPublicationCoreValues] (val generation: StoredGeneration, val rows: Vector[Row], val charge: Charge)
+  /** PostgreSQL's 18 carries the pointer, but the independent Heads arm of 41's
+    * PostgresFrozenTransferPublicationOrder.generationCensus refuses a retired target.
+    * The live root-switch contract is deliberately different from frozen admission. */
+  def frozenHead(id: GenerationId, retired: Boolean): Unit =
+    need(!retired, generationKey(id.session,id.id), Refusal.ManifestMismatch)
+
   def publishedPointer(source: Record.Source, selected: Option[Admitted]): Option[PublishedGeneration] = {
     val k = key(source); need(source.published == selected.map(_.generation.id), k, Refusal.MissingLink)
-    selected.map(_.generation).map { g => need(g.source == source.session && !source.tombstone && !g.retired && g.revision <= source.revision, k, Refusal.InvalidRecord); g.pointer }
+    selected.map(_.generation).map { g => need(g.source == source.session && !source.tombstone && g.revision <= source.revision, k, Refusal.InvalidRecord)
+      frozenHead(GenerationId(g.source,g.id),g.retired); g.pointer }
   }
 
   /** A blocked value's length does not price the escaping in its native row. Count escapes while

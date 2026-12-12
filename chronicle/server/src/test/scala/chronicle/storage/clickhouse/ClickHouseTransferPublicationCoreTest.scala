@@ -113,7 +113,7 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
     assertEquals(jobOf(storage, job.id), job)
   }}
 
-  for (what <- Vector("missing", "staged", "retired", "wrong revision", "wrong lineage", "wrong version", "wrong form"))
+  for (what <- Vector("missing", "staged", "wrong revision", "wrong lineage", "wrong version", "wrong form"))
     test(s"a replacement cannot commit over a $what pointer target") { ClickHouseFixture { f =>
       val storage = started(f); val (src,gen) = root(storage,"a"); val job = jobOf(storage,gen.job)
       storage.writing(JobRows.put(_,job.copy(state=JobState.Queued,run=UUID.randomUUID(),fence=job.fence+1)))
@@ -131,7 +131,6 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
         storage.writing { v => what match {
           case "missing" => v.delete(Gen.name,GenRow.key(src.id,gen.id))
           case "staged" => v.put(GenRow.row(gen.copy(published=false,version=None)))
-          case "retired" => v.put(GenRow.row(gen.copy(retired=true)))
           case _ => v.put(SrcRow.row(src.copy(published=Some(bad))))
         }}; before = slots(f)
       }
@@ -140,7 +139,7 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
       assertEquals(source(storage,src.id).published,Some(bad)); assert(storage.reading(_.range(Retire.page(src.id)(None,1))).isEmpty)
     }}
 
-  test("an incremental switch rejects an absent parent generation even when its latest-version row and pointer survive") { ClickHouseFixture { fixture =>
+  for (retired <- Vector(false,true)) test(s"an incremental switch rejects its ${if (retired) "retired" else "absent"} parent even when its latest-version row and pointer survive") { ClickHouseFixture { fixture =>
     import PublicationFixtures.*
     val storage = started(fixture)
     def once(archive: SessionArchive) = ModelFixtures.worker(archive, new Scripted, new Vectors, config, new WorkerLog().logger).once.unsafeRunSync()
@@ -155,7 +154,10 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
     var head = -1L
     gate.before = name => if (name == Units.PublishSwitch) {
       from = wire.requests.size
-      storage.writing(_.delete(Gen.name, GenRow.key(receipt.sessionId, prior.generation)))
+      val key = GenRow.key(receipt.sessionId, prior.generation)
+      storage.writing { v =>
+        if (retired) v.put(GenRow.row(GenRow.value(v.get(Gen.name,key).get).copy(retired=true))) else v.delete(Gen.name,key)
+      }
       head = slots(fixture)
     }
     var observed = Option.empty[(Option[UUID], Either[(StorageFailureClass, Option[String]), Boolean], Long, JobState)]

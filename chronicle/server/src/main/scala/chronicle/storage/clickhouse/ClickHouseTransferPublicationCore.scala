@@ -155,8 +155,9 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
       prices = gens.flatten.iterator.map((p,c) => p.id -> c).toMap
       sources <- serial(all(Src))(raw => read { v =>
         val k = kindKey(Logical.Source,raw); val id = k.parts.head.asInstanceOf[Part.Id].value; val s = source(v,id,limits)
-        s.published.foreach { p => val g = must(k,pins.byId.get(p.generation)); need(!s.tombstone && !g.retired && g.id.session == id,k,Refusal.MissingLink)
-          val gen = generation(v,id,p.generation,limits); need(gen.pointer == p && p.revision <= s.head,k,Refusal.MissingLink) }; id })
+        s.published.foreach { p => val g = must(k,pins.byId.get(p.generation)); need(!s.tombstone && g.id.session == id,k,Refusal.MissingLink)
+          val gen = generation(v,id,p.generation,limits); need(gen.pointer == p && p.revision <= s.head,k,Refusal.MissingLink)
+          frozenHead(g.id,g.retired) }; id })
       _ = { val actual = sources.toSet; pins.byId.valuesIterator.foreach(p => need(actual(p.id.session),p.key,Refusal.MissingLink)) }
       _ <- serial(all(LVer))(raw => read { v =>
         val k = localNative(LVer,raw,Logical.Generation); val row = must(k,point(v,LVer,raw,k,limits)); val version = local(k)(LVerRow.value(row));
