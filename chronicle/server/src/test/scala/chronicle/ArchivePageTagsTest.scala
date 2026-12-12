@@ -91,8 +91,7 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
   }
   private def recorded(run: (PostgresStore,Recorded) => Unit): Unit = database { s => val r=new Recorded(s); try run(s,r) finally r.db.close() }
 
-  // The parts of a statement's text by which a case tells its form. Nothing else of a text is asserted here but the
-  // digests of the statements that the unit left as they were (`today`).
+  // The parts of a statement's text by which a case tells its form. Nothing else of a text is asserted here.
   private val corpusRelation="corpus AS MATERIALIZED("
   private val corpusSource="FROM ch_sources s JOIN ch_revision_info i"
   private val pageRelation="matched AS MATERIALIZED(SELECT "
