@@ -265,7 +265,7 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     val sameScore=0.1
     val facts=Facts(Vector.empty,Vector(p.cand(1,0,0.2,sameScore),p.cand(1,2,0.2,0.2),
       p.cand(0,1,0.2,sameScore),p.cand(0,0,0.2,sameScore),p.cand(0,0,0.2,sameScore)))
-    use(f,query("copper OR zinc"),Surface.Cards) { snap =>
+    use(f,query("copper OR zinc").copy(preferRelevance=true),Surface.Cards) { snap =>
       val places=snap.fields.finishClauses(facts).places(p.id)
       assertEquals(places.map(x => (x.operand,x.ref.address)),List("zinc"->p.addr(2),"copper"->p.addr(0)))
       assertEquals(places.map(x=>snap.hydration.piece(x.ref)),List(PieceRead.Available(p.chunks(2)),PieceRead.Available(p.chunks.head)))
@@ -278,7 +278,7 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     val facts=Facts(Vector.empty,Vector(p.cand(0,0,0.1,0.3),p.cand(0,1,0.2,0.2),good,bad))
     for(surface<-List(Surface.Table,Surface.Cards)) {
       val before=f.fetchedPieces
-      use(f,query("copper"),surface) { snap =>
+      use(f,query("copper").copy(preferRelevance=surface==Surface.Cards),surface) { snap =>
         refused("projection")(if(surface==Surface.Table) snap.fields.finishList(facts) else snap.fields.finishClauses(facts))
       }
       assertEquals(f.fetchedPieces,before)

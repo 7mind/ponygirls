@@ -14,7 +14,7 @@ final class PostgresManifestArchiveOrdinalTest extends munit.FunSuite {
     val joined=new PostgresManifestArchiveRead(store.postgres,store.config.indexingPolicy,
       SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact),Clock.systemUTC(),
       (_,_,_,_) => fail("the field finish was supplied its rank facts"))
-    val query=ArchiveQuery("copper",ArchiveSort.Title,SortDirection.Asc,None,10,false)
+    val query=ArchiveQuery("copper",ArchiveSort.Title,SortDirection.Asc,None,10,surface==Surface.Cards)
     joined.joined(owner,ManifestArchiveRules.page(surface,owner,query),ReadBudget.unrestricted)(work)
   }
   private def published(store: PostgresStore,count: Int): (List[Chunk],List[Address]) = {
