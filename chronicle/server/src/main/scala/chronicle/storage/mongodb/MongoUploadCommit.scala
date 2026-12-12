@@ -154,10 +154,13 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, start: MongoUpl
       val receipt = writing(MongoUploads.CommitUnit) { (unit, a, found) =>
         val named = plan(unit, selected, found)
         bounds.admit(named.documents + 2L, named.indexEntries + attempts.entries + Ingests.collection.entries)
-        named.write(unit)
-        Ingests.delete(unit, owner, key)
-        put(unit, a.end(unit.now, UploadPhase.Committed, None).copy(receipt = Some(named.receipt), cleaned = false, writer = None, partWriter = None))
-        named.receipt
+        MongoHeadDualWrite.naming(storage, unit, selected.revision, owner)(
+          (named.documents + 2L, named.indexEntries + EndedWrite + Ingests.collection.entries)) {
+          named.write(unit)
+          Ingests.delete(unit, owner, key)
+          put(unit, a.end(unit.now, UploadPhase.Committed, None).copy(receipt = Some(named.receipt), cleaned = false, writer = None, partWriter = None))
+          named.receipt
+        }
       }.fold(identity, identity)
       // Once, and no more: what a failure of the clearing leaves is the sweep's, and the receipt is the caller's.
       try new UploadSweep(storage).settle(id) catch { case failed: Throwable if StorageFailure.classOf(failed).nonEmpty => () }

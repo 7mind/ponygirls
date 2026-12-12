@@ -2573,6 +2573,25 @@ embedding space, and the models' readings. Nor is the stored form of an embeddin
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
 `storage: mongodb` is refused; see [Selecting a store](#selecting-a-store).
 
+### MongoDB metadata heads and preparation evidence (not selected for serving)
+
+The joined assembly installs a words-only metadata head in the writer that names a native or filesystem
+revision, not while staging data or replaying a receipt. The install uses the index incarnation and its
+complete prior head, independently of the archive revision. Native and extent writes and the single head
+switch share the runtime document and index-entry budget; the existing BSON and deadline bounds still apply.
+
+On an owned replica with a 64-document / 256-entry unit budget, one filesystem append through upload committed
+in 175 ms end-to-end. Its 35 changed surviving BSON images occupied 14,799 bytes (not cumulative write BSON).
+An ingest of the next revision with 26 additional tags exceeded the combined budget and returned `UnitTooLarge`;
+the old head, revision, receipt inventory and named extents stayed put. One prepared object on disk remained
+unnamed. This is a fixture envelope, not a production capacity claim.
+
+The pieces preparation journal records evidence, not piece payloads, with the corresponding retrieval mutation.
+Each candidate admits 16 open attempts; a seventeenth refuses as `UnitTooLarge` even when prior receipts are
+retained. A history read above one BSON document's worth of data refuses instead of returning a prefix.
+This unit does not enable serving or install the journal collection at startup. The transfer importers need a
+hardening review before any production transfer.
+
 ### MongoDB embedding standing (not selected for serving)
 
 The native `EmbeddingStanding` reads the archive's authoritative users, memberships, preferences, targets, sources,

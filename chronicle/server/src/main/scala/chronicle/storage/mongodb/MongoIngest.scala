@@ -287,6 +287,9 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
     }
   }
 
+  private def expiryEntries(expiring: Option[MongoUpload]): Long =
+    expiring.size * (UploadRows.EndedWrite - UploadRows.attempts.entries)
+
   /** What an attempt's first unit left to do. */
   private enum Begun {
     /** The ingest has its answer: its one unit took effect, or a repeat's receipt was found. */
@@ -315,9 +318,12 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
               val whole = !content.hasNext && first.size + naming.documents <= bounds.documents && Ingest.entries(first) + naming.indexEntries <= bounds.indexEntries &&
                 (first.isEmpty || Ingest.bytes(first) + naming.bytes <= limits.unitBytes)
               if (whole) {
-                Ingest.insert(unit, first, limits)
-                naming.write(unit)
-                Begun.Answered(naming.receipt)
+                MongoHeadDualWrite.naming(storage, unit, cut.revision, owner)(
+                  (first.size + naming.documents, Ingest.entries(first) + naming.indexEntries + expiryEntries(expiring))) {
+                  Ingest.insert(unit, first, limits)
+                  naming.write(unit)
+                  Begun.Answered(naming.receipt)
+                }
               } else {
                 admitted(naming)
                 bounds.admit(first.size + 1L, Ingest.entries(first) + Ingests.collection.entries)
@@ -369,9 +375,12 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
         }
         owning(Ingest.NamingUnit) { (unit, target, source, expiring, _) =>
           val naming = admitted(named(unit, target, source, expiring))
-          naming.write(unit)
-          Ingests.delete(unit, owner, key)
-          naming.receipt
+          MongoHeadDualWrite.naming(storage, unit, cut.revision, owner)(
+            (naming.documents + 1L, naming.indexEntries + Ingests.collection.entries + expiryEntries(expiring))) {
+            naming.write(unit)
+            Ingests.delete(unit, owner, key)
+            naming.receipt
+          }
         }.foreach(receipt => answer = Some(receipt))
         answer.getOrElse(throw DomainError("internal", "an ingest ended without an answer"))
     }

@@ -281,11 +281,17 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
             else {
               val plan = naming(w, cut, found)
               val held = selected(w, a)
-              placement.joined(w, cost(a, plan, now)) { placement.extent.publish(w, extentOwner(a), token(held), a.rawEnd) }
-              plan.write(w)
-              Ingests.delete(w, owner, key)
-              put(w, after(a, plan, now))
-              Right(plan.receipt)
+              val base = cost(a, plan, now)
+              MongoHeadDualWrite.naming(storage, w, cut.revision, owner) {
+                val joined = base + placement.plannedPublish(w, held)
+                (joined.documents, joined.entries)
+              } {
+                placement.joined(w, base) { placement.extent.publish(w, extentOwner(a), token(held), a.rawEnd) }
+                plan.write(w)
+                Ingests.delete(w, owner, key)
+                put(w, after(a, plan, now))
+                Right(plan.receipt)
+              }
             }
           }.orElse(replay.map(Right(_))).getOrElse(invalid("upload commit ended without its receipt")).fold(error => throw error, identity)
         } catch {
