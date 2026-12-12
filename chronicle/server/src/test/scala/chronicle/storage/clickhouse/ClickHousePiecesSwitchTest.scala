@@ -6,7 +6,7 @@ import chronicle.PiecesPreparationJournal.*
 import chronicle.api.JobState
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, RecordingWire}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, UnitLimits}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.retrieval.lexical.LexicalRule
@@ -23,15 +23,15 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
   private val owner = "a"
 
   /** A storage that names metadata heads, with its dark entry, over `engine`, and a handle of another engine for reading. */
-  private final class World(fixture: ClickHouseFixture, engine: ClickHouseEngine, limits: StorageLimits) {
+  private final class World(fixture: ClickHouseFixture, engine: ClickHouseEngine, limits: StorageLimits, units: UnitLimits) {
     val gate = new UnitGate
     val storage: ClickHouseStorage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, limits, gate, None, () => ())
     storage.start(declared(), _ => ())
-    val units: ClickHouseSearchUnits = storage.searchUnits.get
-    engine.createTables(units.tables).unsafeRunSync()
-    storage.writing(units.initialize)
-    val switching = new ClickHousePiecesSwitch(storage, units)
-    val other: ClickHouseSearchUnits = new ClickHouseSearchUnits(fixture.storage(fixture.engine(), config), catalog.preferred)
+    val searching: ClickHouseSearchUnits = storage.searchUnits.get
+    engine.createTables(searching.tables).unsafeRunSync()
+    storage.writing(searching.initialize)
+    val switching = new ClickHousePiecesSwitch(storage, searching)
+    val other: ClickHouseSearchUnits = new ClickHouseSearchUnits(fixture.storage(fixture.engine(units), config), catalog.preferred)
     private val source = identity()
     private var revisions = List.empty[(String, String)]
     /** The next revision of the world's one source, claimed: its job is Running under the claim. */
@@ -51,7 +51,12 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     def staging(claim: Claim): StoredStaging = storage.reading(view => SGenRow.value(view.get(SGen.name, SGenRow.key(claim.jobId, claim.runId)).get))
     def pointer(claim: Claim): Option[UUID] = storage.reading(view => SrcRow.value(view.get(Src.name, Src.key(claim.sessionId)).get).published.map(_.generation))
   }
-  private def world(fixture: ClickHouseFixture): World = new World(fixture, fixture.engine(), fixture.limits)
+  private def world(fixture: ClickHouseFixture): World = new World(fixture, fixture.engine(), fixture.limits, Engines.Units)
+  /** The units of every engine of a case that waits out a unit's deadline: two seconds. The table's `not_stale` bound is
+    * the first engine's unit duration (or production's, under shorter units), so a case that relies on a block being
+    * refused after the deadline makes its first engine, the world's, of this duration. */
+  private val Short = Engines.Units.copy(duration = 2.seconds)
+  private def bounded(fixture: ClickHouseFixture): World = new World(fixture, fixture.engine(Short), fixture.limits, Short)
 
   /** What a reader of another handle finds of a publication: the job's state, the source's pointer, whether the
     * generation is still staged, the journal's receipt, the pieces index's life and pin, the metadata heads. */
@@ -78,7 +83,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     val chunks = Vector.tabulate(count)(i => InputChunk(s"p$i", s"pineapple $i", ChunkProvenance("text", None, None, None)))
     val done = chunks.foldLeft(StageProgress.Empty)((progress, chunk) => StageProgress.append(progress, chunk, None))
     val basis = PublicationPieces.Basis(w.pointer(claim), Some(Wire.hash(SGenRow.row(staging).body)))
-    val first = w.units.writeJoined { (view, _, index, _) =>
+    val first = w.searching.writeJoined { (view, _, index, _) =>
       val journal = ClickHousePiecesJournal.write(view)
       val now = index.incarnation(source)
       val life = if (now.live) now else index.createIncarnation(source, now)(true)
@@ -96,7 +101,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
         checkpoint
       }
     }
-    if (omit) first else w.units.writeJoined { (view, _, index, _) =>
+    if (omit) first else w.searching.writeJoined { (view, _, index, _) =>
       val journal = ClickHousePiecesJournal.write(view)
       val token = first.stage.get
       val authority = Some(first.authority)
@@ -117,7 +122,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
 
   test("an installed replacement: the generation's pointer, the job Complete, the staged generation's removal, the pieces index's install and the journal's receipt are one block, the metadata head untouched") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
-    val w = new World(fixture, engine, fixture.limits)
+    val w = new World(fixture, engine, fixture.limits, Engines.Units)
     val claim = w.claimed()
     val rows = w.staged(claim)
     val attempt = prepared(w, claim, 1, omit = false)
@@ -168,10 +173,145 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
     val attempt = prepared(w, claim, 1, omit = false)
     val generation = attempt.key.candidate
     val life = attempt.binding.indexed.get.incarnation
-    w.units.writeJoined((_, _, index, _) => index.purgeManifest(claim.sessionId.toString, life))
+    w.searching.writeJoined((_, _, index, _) => index.purgeManifest(claim.sessionId.toString, life))
     val before = seen(w.other, claim, generation)
     assertEquals(tried(w.switching.complete(claim, rows, attempt)), Left(StorageFailureClass.ConflictWithWriter))
     assertEquals(seen(w.other, claim, generation), before)
     assertEquals((before.job, before.pointer, before.receipt, before.pin, before.staged), (JobState.Running, None, None, None, true))
+  }}
+
+  test("a genuine omission replaces an installed generation in one block: the legacy completion, the receipt of the exact detached pin and the withdrawal of the pieces incarnation, the metadata head kept; a later fitting publication installs") { ClickHouseFixture { fixture =>
+    val w = world(fixture)
+    val first = w.claimed()
+    val installed = prepared(w, { w.staged(first); first }, 1, omit = false)
+    assert(w.switching.complete(first, new SyntheticRows(first, 1, 1, 3), installed))
+    val pin = seen(w.other, first, installed.key.candidate).pin.getOrElse(fail("the first generation is installed"))
+    val life = installed.binding.indexed.get.incarnation
+    val second = w.claimed()
+    val rows = w.staged(second)
+    val omitted = prepared(w, second, 1, omit = true)
+    val before = seen(w.other, second, omitted.key.candidate)
+    assertEquals((before.job, before.pin, before.life), (JobState.Running, Some(pin), life))
+    assert(w.switching.complete(second, rows, omitted))
+    val after = seen(w.other, second, omitted.key.candidate)
+    assertEquals((after.job, after.pointer, after.staged, after.pin, after.heads), (JobState.Complete, Some(omitted.key.candidate), false, None, before.heads))
+    assertEquals(after.receipt, Some(PiecesPreparationJournal.Receipt.NotIndexed(Some(Detached(life, Some(pin))), Incarnation(life.epoch + 1L, false))))
+    assertEquals(after.life, Incarnation(life.epoch + 1L, false))
+    val third = w.claimed()
+    val fitting = { w.staged(third); prepared(w, third, 1, omit = false) }
+    assert(w.switching.complete(third, new SyntheticRows(third, 1, 1, 3), fitting))
+    val last = seen(w.other, third, fitting.key.candidate)
+    assertEquals((last.job, last.pointer, last.receipt.isEmpty, last.pin.map(_.version)), (JobState.Complete, Some(fitting.key.candidate), false, fitting.version))
+  }}
+
+  /** A storage over an engine whose units last two seconds and whose statements pass through a proxy, with the dark
+    * entry over it: another process than `w`'s, whose block the case can hold or lose. */
+  private def troubled(fixture: ClickHouseFixture): (ClickHousePiecesSwitch, UnitGate, FaultProxy, ClickHouseStorage) = {
+    val (engine, proxy) = fixture.proxied(Short)
+    val gate = new UnitGate
+    val storage = fixture.storage(engine, config, fixture.limits, gate)
+    (new ClickHousePiecesSwitch(storage, new ClickHouseSearchUnits(storage, catalog.preferred)), gate, proxy, storage)
+  }
+  private def arming(gate: UnitGate)(arm: => Unit): Unit = gate.before = name => if (name == Units.PublishSwitch) arm
+
+  test("a switch whose block landed while its answer and its repeat were lost: the caller's unknown outcome is resolved by a fresh readback of the exact committed tuple as success, with no second block") { ClickHouseFixture { fixture =>
+    val w = world(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val (entry, gate, proxy, _) = troubled(fixture)
+    val (landed, parked, open) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+    arming(gate) { proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown())); proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)) }
+    val (_, pending) = UploadHooks.started("lost-acknowledgement")(tried(entry.complete(claim, rows, attempt)))
+    try {
+      Engines.await(landed)
+      val slotsAtLanding = slots(fixture)
+      val (answer, elapsed) = timed(pending.get(60, TimeUnit.SECONDS))
+      val after = seen(w.other, claim, attempt.key.candidate)
+      assertEquals((answer, slots(fixture), after.job, after.pointer, after.receipt.nonEmpty, after.pin.nonEmpty), (Right(true), slotsAtLanding, JobState.Complete, Some(attempt.key.candidate), true, true))
+      println(s"chronicle-clickhouse time: a lost acknowledgement of the dark completion resolved by readback: told at the unit's 2 s deadline, answered $elapsed ms after the block landed (load $load)")
+    } finally open.countDown()
+    assertEquals(proxy.unused, 0)
+  }}
+
+  test("a switch whose block never reached the server, its caller told an unknown outcome at the deadline: the unchanged Running tuple is ConflictWithWriter, and the delayed block, let through after the deadline, is refused: nothing of the attempt appears") { ClickHouseFixture { fixture =>
+    val w = bounded(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val before = seen(w.other, claim, attempt.key.candidate)
+    val (entry, gate, proxy, _) = troubled(fixture)
+    val (parked, open) = (new CountDownLatch(1), new CountDownLatch(1))
+    arming(gate)(proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)))
+    val (_, pending) = UploadHooks.started("block-in-flight")(tried(entry.complete(claim, rows, attempt)))
+    try {
+      Engines.await(parked)
+      assertEquals(pending.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.ConflictWithWriter))
+      assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+      val slotsHeld = slots(fixture)
+      open.countDown()
+      UploadHooks.await(slots(fixture) != slotsHeld)
+      assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+    } finally open.countDown()
+  }}
+
+  test("a switch whose block never reached the server, while the job ended Failed beside it: mixed evidence is neither success nor conflict, the unknown outcome stands, and nothing of the attempt appears") { ClickHouseFixture { fixture =>
+    val w = bounded(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val (entry, gate, proxy, _) = troubled(fixture)
+    val (parked, open) = (new CountDownLatch(1), new CountDownLatch(1))
+    arming(gate)(proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)))
+    val (_, pending) = UploadHooks.started("block-in-flight")(tried(entry.complete(claim, rows, attempt)))
+    try {
+      Engines.await(parked)
+      val job = jobOf(w.storage, claim.jobId)
+      w.storage.writing(view => JobRows.put(view, job.copy(state = JobState.Failed, until = None)))
+      assertEquals(pending.get(60, TimeUnit.SECONDS), Left(StorageFailureClass.OutcomeUnknown))
+    } finally open.countDown()
+    val after = seen(w.other, claim, attempt.key.candidate)
+    assertEquals((after.job, after.pointer, after.receipt, after.pin), (JobState.Failed, None, None, None))
+  }}
+
+  test("a lease that ends after the switch's unit opened leaves nothing of the attempt: the entry answers false, and a fresh handle sees a Running job, no pointer, no receipt and no head") { ClickHouseFixture { fixture =>
+    val w = world(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val job = jobOf(w.storage, claim.jobId)
+    val lease = 6000L
+    w.storage.writing(view => JobRows.put(view, job.copy(until = Some(view.stamp + lease))))
+    val before = seen(w.other, claim, attempt.key.candidate)
+    val reached = new java.util.concurrent.atomic.AtomicBoolean(false)
+    w.gate.inside = name => if (name == Units.PublishSwitch) { reached.set(true); Thread.sleep(lease + 1000L) }
+    assertEquals(tried(w.switching.complete(claim, rows, attempt)), Right(false))
+    assert(reached.get, "the switch's unit was opened with the lease valid")
+    assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+  }}
+
+  test("the combined block of the legacy switch and the index's install over the row bound of a unit is refused whole, UnitTooLarge, with no committed prefix, where the legacy switch alone fits the same bound") { ClickHouseFixture { fixture =>
+    val versions = {
+      val measured = world(fixture)
+      val claim = measured.claimed()
+      val rows = measured.staged(claim)
+      assert(measured.switching.complete(claim, rows, prepared(measured, claim, 1, omit = false)))
+      blockOf(fixture, claim)._2.values.map(_.size).sum + 1
+    }
+    val bound = versions - 1
+    println(s"chronicle-clickhouse cost: the combined switch block of one piece is $versions row versions with its header; refused whole at a unit bound of $bound rows")
+    val w = world(fixture)
+    val claim = w.claimed()
+    val rows = w.staged(claim)
+    val attempt = prepared(w, claim, 1, omit = false)
+    val before = seen(w.other, claim, attempt.key.candidate)
+    // Another process whose units hold one row version fewer than the combined switch needs.
+    val (engine, limits) = fixture.configured(config => config.copy(units = config.units.copy(rows = bound)))
+    val scaled = fixture.storage(engine, config, limits)
+    val entry = new ClickHousePiecesSwitch(scaled, new ClickHouseSearchUnits(scaled, catalog.preferred))
+    assertEquals(tried(entry.complete(claim, rows, attempt)), Left(StorageFailureClass.UnitTooLarge))
+    assertEquals(seen(w.other, claim, attempt.key.candidate), before)
+    assert(scaled.publishProblems(claim, rows), s"the legacy switch alone fits $bound rows")
+    assertEquals(seen(w.other, claim, attempt.key.candidate).job, JobState.Complete)
   }}
 }
