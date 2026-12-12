@@ -827,6 +827,7 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
         def call(): A = {
           val out=use(new Loan(token))
           if(ready) s.fresh(union(blocks.ranges.dependencies(blocks.rangeRoot),s.consumed))
+          else { blocks.authenticateRanges(); if(seal.nonEmpty) checkHead() }
           out
         }
         if(ready) readLive { tree=>s.tree=Some(tree); try call() finally s.tree=None } else call()

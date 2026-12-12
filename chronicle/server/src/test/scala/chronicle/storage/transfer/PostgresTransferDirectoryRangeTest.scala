@@ -307,12 +307,26 @@ final class PostgresTransferDirectoryRangeTest extends munit.FunSuite {
       val n=3200; def field(i: Int) = { val epoch=Fixtures.id(i); val key=Key(k,Vector(Part.Archive(ArchiveOrigin.Epoch(epoch)),Part.Num(0)))
         B.PreparedField(B.Entry(key,ValueField.Message,ValueForm.SemanticJson,value,B.Locator(Vector(B.Coordinate.Id(epoch),B.Coordinate.Number(0)))),B.Grid.Datum) }
       val ordered=Vector.tabulate(n)(field).sortBy(_.entry.parent)(using keyOrder); var spills=0
+      def sequence(fields: Vector[B.PreparedField]): Digest = { val sha=java.security.MessageDigest.getInstance("SHA-256")
+        fields.foreach(f=>sha.update(encodeKey(f.entry.parent).toArray)); Digest(sha.digest().toVector) }
       val v=new Volume(fix,f,path,Set.empty,label=>if(label=="spill") spills+=1)
-      v.reopened { (_,b)=>b.record(step(b,start,end,"reverse epoch order"),ordered.reverse) }; assert(spills>0)
-      val split=n/3; v.reopened { (_,b)=>b.compare(step(b,start,pos(split),"even prefix"),ordered.take(split).map(reference)) }
-      v.reopened { (d,b)=>b.compare(step(b,pos(split),end,"remaining epochs"),ordered.drop(split).map(reference)); d.publish() }
+      v.reopened { (_,b)=>b.record(step(b,start,end,"record").copy(ordered=sequence(ordered.reverse)),ordered.reverse) }; assert(spills>0)
+      val split=n/3; v.reopened { (_,b)=>b.compare(step(b,start,pos(split),"compare").copy(ordered=sequence(ordered.take(split))),ordered.take(split).map(reference)) }
+      v.reopened { (d,b)=>b.compare(step(b,pos(split),end,"compare").copy(ordered=sequence(ordered.drop(split))),ordered.drop(split).map(reference)); d.publish() }
       v.reopened { (d,_)=>assertEquals(d.seek(None).map(_.entry),Some(ordered.head.entry)); val before=ordered(n-2).entry
         assertEquals(d.seek(Some(cursor(f,before.parent,before.field,BlockBytes))).map(_.entry),Some(ordered.last.entry)) }
+    }}
+  }
+  test("real dense partial frontiers reopen as dense for each pass and cannot be continued as native ranges") {
+    withFrozen { (fix,f)=>base { path=>val v=new Volume(fix,f,path,Set.empty,_=>()); val snap=ExportWitness.Source(f).snapshot
+      def row(n: Int)=Record.Message(origin,n,s"m$n",Value.SemanticJson(io.circe.Json.fromString(s"v$n")))
+      val next=Cursor(k,snap,CursorPosition.Keyset(key(row(1)))); val first=Page(Vector(row(1)),Some(next)); val last=Page(Vector(row(3)),None)
+      def parent(p: Page)=B.ParentPage(PostgresFrozenTransferRead.ReadPage(p,p.records.size,0,p.records.map(encode(_).size.toLong).sum),Vector.empty)
+      v.open { d=>v.recover(d); d.record(k,None,Bounds.Production,parent(first)) }
+      v.reopened { (d,b)=>assertEquals(b.position(k,N.Pass.Recording),Some(N.Position.Dense(B.Coverage.After(next))))
+        refuse(Refusal.JournalGap)(b.record(step(b,start,end,"1,3"),Vector.empty)); d.record(k,Some(next),Bounds.Production,parent(last)); d.compare(k,None,Bounds.Production,first) }
+      v.reopened { (d,b)=>assertEquals(b.position(k,N.Pass.Comparison),Some(N.Position.Dense(B.Coverage.After(next))))
+        refuse(Refusal.JournalGap)(b.compare(step(b,start,end,"1,3"),Vector.empty)); d.compare(k,Some(next),Bounds.Production,last); d.publish(); assertEquals(d.seek(None),None) }
     }}
   }
 }

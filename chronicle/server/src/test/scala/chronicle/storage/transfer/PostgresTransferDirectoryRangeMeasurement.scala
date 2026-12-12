@@ -21,6 +21,8 @@ object PostgresTransferDirectoryRangeMeasurement {
   private val K=Kind.Message
   private val Max=Bounds.Production.bytes
   private val Width=8192 // metadata candidates, including the reserved lookahead; not a manifest page size
+  // Reserve live keys, driver rows, position objects, cut/group maps and typed array parameters before querying.
+  private def metadata(n: Int): Long = { val bytes=Math.multiplyExact(n.toLong,768L); check(n>=0 && bytes<=Max,Refusal.Limit); bytes }
   private val keyOrderSpec=PostgresFrozenTransferRead.Ordered("ch_epoch_messages",Vector("epoch","position"))
   private val orders=Vector(keyOrderSpec,PostgresFrozenTransferRead.Ordered("ch_epochs",Vector("id")),
     PostgresFrozenTransferRead.Ordered("ch_sources",Vector("id")),PostgresFrozenTransferRead.Ordered("ch_revisions",Vector("session_id","revision")))
@@ -68,7 +70,7 @@ object PostgresTransferDirectoryRangeMeasurement {
     }
   }
   private case class Counts(var examined: Long=0,var consumed: Long=0,var returned: Long=0,var fields: Long=0,var bytes: Long=0,
-    var units: Int=0,var charge: Long=0,var recoveries: Int=0,var recoveryNs: Long=0,var recoveredBytes: Long=0,var slow: Int=0,var sourceNs: Long=0,var commitNs: Long=0,var proofNs: Long=0,var probeNs: Long=0,var rendererInput: Long=0,var rendererTextBound: Long=0,var batchScratch: Long=0) {
+    var units: Int=0,var charge: Long=0,var recoveries: Int=0,var recoveryNs: Long=0,var recoveredBytes: Long=0,var slow: Int=0,var sourceNs: Long=0,var commitNs: Long=0,var proofNs: Long=0,var probeNs: Long=0,var backendBound: Long=0,var parents: Long=0,var rendererInput: Long=0,var rendererTextBound: Long=0,var batchScratch: Long=0) {
     def committing[A](use: => A): A = { val t=System.nanoTime(); try use finally commitNs+=System.nanoTime()-t }
   }
   private class Cost {
@@ -85,9 +87,9 @@ object PostgresTransferDirectoryRangeMeasurement {
     val used=ManagementFactory.getMemoryMXBean; val heap=new AtomicLong(used.getHeapMemoryUsage.getUsed)
     val sampler=new Thread(()=>try { while(!Thread.interrupted()) { heap.accumulateAndGet(used.getHeapMemoryUsage.getUsed,java.lang.Math.max); Thread.sleep(10) } } catch { case _: InterruptedException=>() })
     sampler.start(); val l=load; val stats=Counts(); val at=System.nanoTime(); try fn(stats) finally { sampler.interrupt(); sampler.join() }
-    val elapsed=(System.nanoTime()-at)/1e9; val forces=recording.map { r=>val p=Files.createTempFile("range-forces",".jfr"); try {
-      r.stop(); r.dump(p); jdk.jfr.consumer.RecordingFile.readAllEvents(p).asScala.count(_.getEventType.getName=="jdk.FileForce") } finally {r.close(); Files.delete(p)} }
-    println(f"$label seconds=$elapsed%.4f native/s=${stats.consumed/elapsed}%.1f frameMB/s=${stats.bytes/elapsed/1e6}%.2f framed=${stats.bytes} examined=${stats.examined} consumed=${stats.consumed} returned=${stats.returned} hits=${stats.fields} slow=${stats.slow} peakProbeAndBatch=${stats.charge} singletonExpanded=${stats.rendererInput} singletonTextBound=${stats.rendererTextBound} batchScratchBound=${stats.batchScratch} ranges=${stats.units} checked=${m.commits.get-cm} executes=${m.sql.get-s} commits=${m.commits.get-cm} jdbcMs=${(m.ns.get-ns)/1e6}%.1f roots=${c.roots-rp} forces=$forces spillRuns=${c.spills-sp} spillArenaBytes=${c.spillBytes-spb} diskDelta=${size(path)-previous} frames=${c.frames-fr} recoveredBytes=${stats.recoveredBytes} recoverySteps=${stats.recoveries} recoveryMs=${stats.recoveryNs/1e6}%.2f inCallbackMs=${stats.sourceNs/1e6}%.1f directoryAdvanceMs=${stats.commitNs/1e6}%.1f fieldProofMs=${stats.proofNs/1e6}%.1f scalarProbeMs=${stats.probeNs/1e6}%.1f cpuMs=${(os.getProcessCpuTime-cpu)/1e6}%.1f sampledHeap=${heap.get} backendHwm=${m.backendPeak} tempBytes=${m.temp-beforeTemp} load=$l->$load")
+    val elapsed=(System.nanoTime()-at)/1e9; val trace=recording.map { r=>val p=Files.createTempFile("range-forces",".jfr"); try {
+      r.stop(); r.dump(p); val events=jdk.jfr.consumer.RecordingFile.readAllEvents(p).asScala.filter(_.getEventType.getName=="jdk.FileForce"); events.size->(events.iterator.map(_.getDuration.toNanos).sum/1e6) } finally {r.close(); Files.delete(p)} }
+    println(f"$label seconds=$elapsed%.4f native/s=${stats.consumed/elapsed}%.1f frameMB/s=${stats.bytes/elapsed/1e6}%.2f framed=${stats.bytes} examined=${stats.examined} consumed=${stats.consumed} retained=${stats.parents} returned=${stats.returned} hits=${stats.fields} slow=${stats.slow} peakProbeAndBatch=${stats.charge} backendBound=${stats.backendBound} singletonExpanded=${stats.rendererInput} singletonTextBound=${stats.rendererTextBound} batchScratchBound=${stats.batchScratch} ranges=${stats.units} checked=${m.commits.get-cm} executes=${m.sql.get-s} commits=${m.commits.get-cm} jdbcMs=${(m.ns.get-ns)/1e6}%.1f roots=${c.roots-rp} forces=${trace.map(_._1)} forceWaitMs=${trace.map(_._2)} spillRuns=${c.spills-sp} spillArenaBytes=${c.spillBytes-spb} diskDelta=${size(path)-previous} frames=${c.frames-fr} recoveredBytes=${stats.recoveredBytes} recoverySteps=${stats.recoveries} recoveryMs=${stats.recoveryNs/1e6}%.2f inCallbackMs=${stats.sourceNs/1e6}%.1f directoryAdvanceMs=${stats.commitNs/1e6}%.1f fieldProofMs=${stats.proofNs/1e6}%.1f scalarProbeMs=${stats.probeNs/1e6}%.1f cpuMs=${(os.getProcessCpuTime-cpu)/1e6}%.1f sampledHeap=${heap.get} backendHwm=${m.backendPeak} tempBytes=${m.temp-beforeTemp} load=$l->$load")
     elapsed->stats
   }
   private def showPlan(s: S,label: String,sql: String,args: Seq[Sql.Param]): Unit = {
@@ -123,7 +125,7 @@ object PostgresTransferDirectoryRangeMeasurement {
     println(s"population=$n+$j rejects+product control, planted origins=$j (15 short:1 long); seed deterministic, scratch row/epoch, mixed=$mixed; not a closed archive")
   }
   private def authoritative(s: S,after: Option[UUID],limit: Int,reverse: Boolean,inclusive: Boolean=false,plan: Option[String]=None): Vector[Cut] = {
-    val a=if(reverse) "session_id" else "id"; val source=if(reverse) s.table("ch_revisions") else s.table("ch_epochs")
+    metadata(limit); val a=if(reverse) "session_id" else "id"; val source=if(reverse) s.table("ch_revisions") else s.table("ch_epochs")
     val cond=after.fold("")(_=>s" WHERE $a${if(inclusive) ">=" else ">"}?"); val args=after.toVector.map(x=>x:Sql.Param):+(limit:Sql.Param)
     val sql=if(reverse) s"""WITH c AS MATERIALIZED(SELECT session_id,revision,epoch,message_count FROM ONLY $source $cond ORDER BY session_id,revision LIMIT ?)
       SELECT c.epoch,c.session_id,c.revision,c.message_count,t.revision,e.session_id FROM c LEFT JOIN LATERAL (SELECT revision FROM ONLY ${s.table("ch_sources")} WHERE id=c.session_id LIMIT 1) t ON true
@@ -147,16 +149,17 @@ object PostgresTransferDirectoryRangeMeasurement {
     val c=new PostgresFrozenTransferArchive.UnitRead(s,K,Placement.Store)
     val q=PostgresFrozenTransferArchive.datum(c,w.p.key,ValueField.Message,PostgresFrozenTransferArchive.epochLocator(c,w.p.key,RevisionId(w.cut.session,w.cut.rev)),false)
     val admitted=PostgresTransferDatumRenderer.admit(s,K,q); val charged=admitted.nativeCharge
+    stats.backendBound=math.max(stats.backendBound,Math.addExact(stats.charge,256L*charged.expandedBytes))
     stats.rendererInput=math.max(stats.rendererInput,charged.expandedBytes); stats.rendererTextBound=math.max(stats.rendererTextBound,charged.textBytes)
     material(w,admitted.prove())
   }
   private def wants(s: S,after: Option[Pos],ask: Int,reverse: Boolean): Vector[Want] = {
-    val cuts=authoritative(s,after.map(_.epoch),ask+2,reverse,inclusive=true)
+    metadata(ask+2); val cuts=authoritative(s,after.map(_.epoch),ask+2,reverse,inclusive=true)
     cuts.iterator.flatMap { c=>val id=if(reverse) c.session else c.epoch; val first=after.filter(_.epoch==id).fold(0)(_.n+1)
       (first until c.count).iterator.map(i=>Want(Pos(c.epoch,i),c)) }.take(ask+1).toVector
   }
   private def requested[A](s: S,ws: Vector[Want],column: String,plan: Option[String]=None)(read: java.sql.ResultSet=>A): Vector[A] = {
-    require(ws.nonEmpty)
+    require(ws.nonEmpty); metadata(ws.size)
     val sql=s"""WITH want AS MATERIALIZED(SELECT * FROM unnest(?::uuid[],?::integer[]) WITH ORDINALITY AS u(e,n,ord))
       SELECT m.epoch,m.position,$column FROM want LEFT JOIN LATERAL(SELECT epoch,position,value FROM ONLY ${s.table("ch_epoch_messages")}
       WHERE epoch=want.e AND position=want.n LIMIT 1) m ON true ORDER BY want.ord"""
@@ -168,17 +171,18 @@ object PostgresTransferDirectoryRangeMeasurement {
   // or decimal expansion. The owning renderer still parses and hashes every admitted datum, small or large.
   private def encodePrefix[A](s: S,ws: Vector[Want],stats: Counts,keepParents: Boolean)(consume: Material=>A): Vector[A] = {
     if(ws.isEmpty) return Vector.empty
-    val rt=System.nanoTime(); val sizes=requested(s,ws,"""CASE WHEN pg_column_compression(value) IS NULL AND pg_column_size(value)::bigint+4<=8192 THEN
+    var used=metadata(ws.size+2); val rt=System.nanoTime(); val sizes=requested(s,ws,"""CASE WHEN pg_column_compression(value) IS NULL AND pg_column_size(value)::bigint+4<=8192 THEN
       CASE WHEN jsonb_typeof(value->'id')='string' AND jsonb_typeof(value->'text')='string' THEN CASE WHEN
       value=jsonb_build_object('id',value->'id','text',value->'text') THEN octet_length(value::text)::bigint END END END""") { r=>
       val n=r.getLong(3); Option.unless(r.wasNull())(n) }; stats.probeNs+=System.nanoTime()-rt
-    var used=512L*(ws.size+2); var i=0
+    var i=0
     // Dense callers retain the parent tree. Comparison retains only keys/references, plus the charged
     // JDBC and backend batch; there is one live renderer, whose scratch is debited before fetching text.
     def cost(n: Long) = if(keepParents) Math.addExact(Math.multiplyExact(n,48L),2048L) else Math.addExact(Math.multiplyExact(n,12L),512L)
     while(i<sizes.size && sizes(i).exists(n=>cost(n)<=Max-used)) { used=Math.addExact(used,cost(sizes(i).get)); i+=1 }
     val scratch=if(i==0) 0L else BlockBytes.toLong+32768L+128L*sizes.take(i).flatten.max
-    PostgresTransferFrozenBudget.reserve(K,Math.addExact(used,scratch)); stats.batchScratch=math.max(stats.batchScratch,scratch)
+    PostgresTransferFrozenBudget.reserve(K,Math.addExact(used,scratch)); stats.backendBound=math.max(stats.backendBound,used+8192L*32)
+    stats.batchScratch=math.max(stats.batchScratch,scratch)
     stats.charge=math.max(stats.charge,used)
     val renderAt=System.nanoTime(); try if(i==0) {stats.slow+=1; Vector(consume(singleton(s,ws.head,stats)))} else {
       var j=0; requested(s,ws.take(i),"value::text") { r=>val w=ws(j); j+=1; consume(material(w,PostgresTransferDatumRenderer.proof(K,r.getString(3)))) }
@@ -186,9 +190,13 @@ object PostgresTransferDirectoryRangeMeasurement {
   }
   private def forwardRows(s: S,after: Option[Pos],plan: Option[String]): Vector[(Pos,Boolean)] = {
       val args=after.toVector.flatMap(p=>Vector[Sql.Param](p.epoch,p.n)):+(Width+1:Sql.Param)
-      val maxDepth=PostgresTransferFrozenBudget.MaxDepth
+      metadata(Width+1); val maxDepth=PostgresTransferFrozenBudget.MaxDepth
+      val numbers=s"strict $$.**{0 to $maxDepth} ? (@.type() == \"number\")"
       val sql=s"""SELECT epoch,position,CASE WHEN pg_column_compression(value) IS NULL AND 32+6*(pg_column_size(value)::bigint+4)<=? THEN
-        NOT pg_catalog.jsonb_path_exists(value,'strict $$.**{${maxDepth+1}}') AND NOT pg_catalog.jsonb_path_exists(value,'strict $$.**{0 to $maxDepth} ? (@.type() == "number")') ELSE false END
+        CASE WHEN pg_catalog.jsonb_path_exists(value,'strict $$.**{${maxDepth+1}}') THEN false
+        WHEN NOT pg_catalog.jsonb_path_exists(value,'$numbers') THEN true ELSE
+        (SELECT coalesce(sum(CASE WHEN abs(x::numeric)<1e8 AND scale(x::numeric)<=16 THEN 26::bigint ELSE $BlockBytes::bigint+1 END),0)
+         FROM pg_catalog.jsonb_path_query(value,'$numbers') n(x))<= $BlockBytes-32-6*(pg_column_size(value)::bigint+4) END ELSE false END
         FROM (SELECT epoch,position,value FROM ONLY ${s.table("ch_epoch_messages")} ${after.fold("")(_=>"WHERE (epoch,position)>(?,?)")} ORDER BY epoch,position LIMIT ?) q ORDER BY epoch,position"""
       val bound=(BlockBytes:Sql.Param)+:args; plan.foreach(showPlan(s,_,sql,bound)); Sql.rows(s.connection,sql,bound*) { r=>Pos(r.getObject(1,classOf[UUID]),r.getInt(2))->r.getBoolean(3) }.toVector
   }
@@ -248,6 +256,7 @@ object PostgresTransferDirectoryRangeMeasurement {
       }
     }
     def forward(s: S,b: N.Borrowed,from: O.Frontier,hs: Set[O.Heap],stats: Counts): Boolean = {
+      stats.charge=math.max(stats.charge,metadata(Width+1)); stats.backendBound=math.max(stats.backendBound,metadata(Width+1)+256L*((BlockBytes-32)/6))
       val probeAt=System.nanoTime(); val rows=forwardRows(s,position(from),None)
       val bounded=rows.take(Width); val ids=bounded.iterator.map(_._1.epoch).toSet
       val cuts=cutMap(s,ids,None); stats.probeNs+=System.nanoTime()-probeAt
@@ -257,9 +266,9 @@ object PostgresTransferDirectoryRangeMeasurement {
         val p=chosen.head._1; val c=cuts(p.epoch); val entry=b.order.partition(f,K,_=>None).covering(p.key)
         check(entry.contains(span(c)),Refusal.ManifestMismatch); stats.slow+=1; val time=System.nanoTime(); try singleton(s,Want(p,c),stats).field finally stats.proofNs+=System.nanoTime()-time
       }
-      val emitted=chosen.map(_._1); val through=if(rows.size==emitted.size) O.Frontier.End else emitted.last.frontier
-      stats.committing(b.record(N.Advance(b.binding(K),N.Position.Native(from),N.Position.Native(through),digestOf(emitted),b.dependencies(Set(K),hs)),fields))
-      stats.examined+=rows.size; stats.consumed+=emitted.size; stats.fields+=fields.size; stats.charge=math.max(stats.charge,512L*(Width+1)); through==O.Frontier.End
+      val consumed=chosen.map(_._1); val through=if(rows.size==consumed.size) O.Frontier.End else consumed.last.frontier
+      stats.committing(b.record(N.Advance(b.binding(K),N.Position.Native(from),N.Position.Native(through),digestOf(consumed),b.dependencies(Set(K),hs)),fields))
+      stats.examined+=rows.size; stats.consumed+=consumed.size; stats.parents+=consumed.count(p=>p.n<cuts(p.epoch).count); stats.fields+=fields.size; through==O.Frontier.End
     }
     try {
       timed(mode+"/open",meter,cost,path,profile)(recover)
@@ -279,7 +288,7 @@ object PostgresTransferDirectoryRangeMeasurement {
               check(held.nonEmpty || wanted.isEmpty,Refusal.Limit); val records=held.map(_.row)
               val page=Page(records,Option.when(held.size<wanted.size)(Cursor(K,snap,CursorPosition.Keyset(key(records.last)))))
               stats.committing(if(compare) d.compare(K,after,Bounds.Production,page) else d.record(K,after,Bounds.Production,B.ParentPage(PostgresFrozenTransferRead.ReadPage(page,wanted.size,stats.charge,bytes),held.flatMap(_.field))))
-              stats.bytes+=bytes; stats.returned+=records.size; stats.consumed+=records.size; stats.fields+=held.map(_.field.size).sum; stats.examined+=wanted.size; page.next.isEmpty
+              stats.bytes+=bytes; stats.returned+=records.size; stats.consumed+=records.size; stats.parents+=records.size; stats.fields+=held.map(_.field.size).sum; stats.examined+=wanted.size; page.next.isEmpty
             } else {
               val before=b.position(K,if(compare) N.Pass.Comparison else N.Pass.Recording).fold[O.Frontier](O.Frontier.Start) {
                 case N.Position.Native(v)=>v; case _=>throw TransferFailure(Refusal.JournalGap) }
@@ -288,7 +297,7 @@ object PostgresTransferDirectoryRangeMeasurement {
                 val refs=got.flatMap(_._2); val through=if(got.size==wanted.size) O.Frontier.End else {
                   val last=wanted(got.size-1); Pos(last.cut.session,last.p.n).frontier }
                 stats.committing(b.compare(N.Advance(b.binding(K),N.Position.Native(before),N.Position.Native(through),digestOf(got.map(_._1)),b.dependencies(Set.empty,hs)),refs))
-                stats.examined+=wanted.size; stats.consumed+=got.size; stats.fields+=refs.size; through==O.Frontier.End
+                stats.examined+=wanted.size; stats.consumed+=got.size; stats.parents+=got.size; stats.fields+=refs.size; through==O.Frontier.End
               }
             }
           } finally stats.sourceNs+=System.nanoTime()-callback }; stats.units+=1
@@ -296,7 +305,7 @@ object PostgresTransferDirectoryRangeMeasurement {
         }
       }}
       val hits=if(mixed && n>17) 1L+(n-18)/9973 else 0L
-      check(rates.last._2.consumed==n+1L && rates.forall(_._2.fields==hits),Refusal.ManifestMismatch)
+      check(rates.forall(x=>x._2.parents==n+1L && x._2.fields==hits),Refusal.ManifestMismatch)
       println(f"$mode inclusiveWithOrderBuild/s=${rates.head._2.consumed/(rates.head._1+orderCost.head)}%.1f inclusiveWithCensus/s=${rates.last._2.consumed/(rates.last._1+orderCost.last)}%.1f reverseIncludingBothOrderPhases/s=${rates.last._2.consumed/(rates.last._1+orderCost.sum)}%.1f")
       unit((_,_,_)=>d.publish()); timed(mode+"/reopen-published",meter,cost,path,profile)(reopen)
       var after=Option.empty[Cursor]; var finalCut=Option.empty[Cursor]; var eof=false
@@ -309,10 +318,13 @@ object PostgresTransferDirectoryRangeMeasurement {
     } finally d.close()
   }
   def main(arguments: Array[String]): Unit = {
-    val args=if(arguments.isEmpty) Array("100000","mixed","wall") else arguments
+    if(arguments.isEmpty) { run(Array("100000","inline","wall","native-first")); run(Array("100000","mixed","wall","native-first")) }
+    else run(arguments)
+  }
+  private def run(args: Array[String]): Unit = {
     require(args.length==3 || args.length==4,"population inline|mixed wall|forces [native-first]"); val n=args(0).toInt; val mixed=args(1)=="mixed"; val profile=args(2)=="forces"
     def git(args: String*): String = { val p=new ProcessBuilder(("git"+:args)*).start(); val text=new String(p.getInputStream.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8); require(p.waitFor()==0); text.trim }
-    println(s"source=${git("rev-parse","HEAD")} dirty=${git("status","--porcelain").nonEmpty}; first phase: new owned cluster/JVM; schema, product seed and native plant warm database and OS caches; no host cache drop")
+    println(s"source=${git("rev-parse","HEAD")} dirty=${git("status","--porcelain").nonEmpty}; first workload in an invocation: new owned cluster/JVM; schema, product seed and native plant warm database and OS caches; no host cache drop")
     owned { fix=>fix.db.initialize(); plant(fix,n,mixed); val m=new Meter(fix)
       Using.resource(Database.withFactory(fix.config,fix.db.profiles,m)) { db=>
         val fence=current(db); val f=fence.freeze(request()).unsafeRunSync()
