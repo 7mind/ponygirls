@@ -9,8 +9,10 @@ import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.nio.file.{Files, Path}
 import java.sql.{Connection, DriverManager, PreparedStatement, ResultSet}
 import java.util.{Base64, Properties, Random}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import ponygirls.retrieval.ProjectionAttribute
 import ponygirls.runtime.JdbcConnectionFactory
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import Manifest.*
@@ -58,6 +60,12 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
         val configured = db.profiles.preferred
         val semantic = canonicalJson(configured.descriptor)
         assert(semantic.size > BlockBytes)
+        val original = fixture.db.profiles.preferred
+        val oracle = Vector(
+          Record.Profile(original.profile,original.embedding.id,original.policy.toString,Value.SemanticJson(original.descriptor)),
+          Record.Profile(configured.profile,configured.embedding.id,configured.policy.toString,
+            Value.Blocked(ValueForm.SemanticJson,ValueRef(semantic.size,Digest.hash(semantic))))
+        ).sortBy(key)(using keyOrder)
         val auth = new Auth(db,config)
         val (_, actor) = AccountFixtures.session(auth,"a")
         val operation = ClientEnvelope(uuid(),Operation.CreateGroup("prepared source"))
@@ -96,9 +104,8 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
           }))
           val first = run(opened(db,config,fence,frozen,base).use { p =>
             p.prepareOrder *> IO {
-              val oracle = scan(p,Kind.Profile,wide)
-              assert(oracle.size == 2)
               val shortened = Bounds(wide.records,oracle.map(encode(_).size.toLong).max)
+              refuse(Refusal.NotReady)(p.page(Kind.Profile,None,wide))
               refuse(Refusal.NotReady)(p.page(Kind.ValueBlock,None,wide))
               val prefix = run(p.recordParentsStep(Kind.Profile,shortened)).get
               assert(prefix.records == oracle.take(1) && prefix.next.nonEmpty)
@@ -109,7 +116,7 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
             val rest = run(p.recordParentsStep(Kind.Profile,wide)).get
             assert(rest.next.isEmpty)
             val profiles = first.records ++ rest.records
-            assert(profiles == scan(p,Kind.Profile,one))
+            assert(profiles == oracle)
             profiles
           }})
           val eof = run(opened(db,config,fence,frozen,base).use { p => IO {
@@ -119,6 +126,7 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
             assert(recorded.records == profiles)
             refuse(Refusal.NotReady)(p.page(Kind.ValueBlock,None,wide))
             run(p.prepareForSeal(one,wide))
+            assert(scan(p,Kind.Profile,one) == oracle)
             assert(scan(p,Kind.Space,one).contains(Record.Space(configured.embedding.id,configured.embedding.dimensions,Value.SemanticJson(configured.embedding.json))))
             assert(scan(p,Kind.Mutation,one).exists {
               case row: Record.Mutation => row.request == operation.requestId && row.result == mutation
@@ -160,15 +168,22 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
   }
 
   test("the expected and independently installed attribute streams materialize the product pairs on the value grid") {
+    val started = System.nanoTime()
     owned { f =>
       import ProblemPassages.{Decision, Part, Point}
       f.db.initialize()
       val archive = new PostgresArchive(f.db,f.config)
-      val count = 192
-      val input = PiecesPreparationContract.request(count,None,0)
+      // Each scalar expands to six canonical bytes; use distinct tags near the product's tag bound
+      // rather than paying for extra pieces. The parent comparison doesn't need singleton framing.
+      val count = 166
+      val input = PublicationFixtures.request(List.tabulate(count)(i => PublicationFixtures.message(s"m$i",i,"x")))
       val session = archive.ingest("a",input).sessionId
       val claim = archive.claim(Set(f.config.profile),ClaimScope.Owner("a"),300).get
-      def tags(position: Int): List[String] = List.tabulate(16)(j => f"$position%03d-$j%02d" + "\u0001"*56 + "😀")
+      def tags(position: Int): List[String] = List.tabulate(ProblemPassages.maximumTags) { j =>
+        val number = position*ProblemPassages.maximumTags+j
+        val digits = Iterator.iterate(number)(_ / 7).take(5).map(n => (1 + n % 7).toChar).mkString
+        digits + "\u0001"*(ProblemPassages.tagScalars-digits.length)
+      }
       val rows = ProblemPublicationFixtures.build(claim,(window,_) => Decision(window.fragments.zipWithIndex.map { (part,i) =>
         Part(Point(i,0),Point(i+1,0),false,"recorded observation",tags(part.messagePosition))
       }))
@@ -180,16 +195,32 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
       assert(expected.size > BlockBytes)
       val fence = current(f.db)
       val frozen = run(fence.freeze(request()))
+      val planted = System.nanoTime()
       withBase { base =>
-        run(opened(f.db,f.config,fence,frozen,base).use(_.prepareForSeal(wide,one)))
-        run(opened(f.db,f.config,fence,frozen,base).use { p => IO {
-          val parents = Vector(Kind.IndexExpectation,Kind.IndexInstallation).flatMap { kind =>
-            scan(p,kind,one).filter(r => Manifest.values(r).exists(_._2 == Value.Blocked(ValueForm.SemanticJson,ValueRef(expected.size,Digest.hash(expected)))))
+        val kinds = Vector(Kind.IndexExpectation,Kind.IndexInstallation)
+        val reference = Value.Blocked(ValueForm.SemanticJson,ValueRef(expected.size,Digest.hash(expected)))
+        val use = opened(f.db,f.config,fence,frozen,base)
+        val parents = run(use.use { p =>
+          def record(k: Kind): IO[Vector[Record]] = p.recordParentsStep(k,wide).flatMap {
+            case Some(page) if page.next.nonEmpty => record(k).map(page.records ++ _)
+            case Some(page) => IO.pure(page.records)
+            case None => IO.pure(Vector.empty)
           }
-          assertEquals(parents.map(_.kind),Vector(Kind.IndexExpectation,Kind.IndexInstallation))
+          p.prepareOrder *> record(kinds.head).flatMap { expectedRows =>
+            record(kinds.last).flatMap { installedRows =>
+              p.prepareForSeal(wide,wide).as((expectedRows ++ installedRows).filter { row =>
+                values(row).contains(ValueField.Attributes -> reference)
+              })
+            }
+          }
+        })
+        assertEquals(parents.map(_.kind),kinds)
+        val prepared = System.nanoTime()
+        run(use.use { p => IO {
           val blocks = scan(p,Kind.ValueBlock,wide)
           parents.foreach(r => assert(blockBytes(blocks,key(r),ValueField.Attributes) == expected))
         }})
+        println(s"streamed transfer fixture ms: plant=${(planted-started)/1000000L} prepare=${(prepared-planted)/1000000L} reopen and blocks=${(System.nanoTime()-prepared)/1000000L}")
       }
     }
   }
@@ -206,16 +237,50 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
         rewrite()
         refuse(Refusal.SourceChanged)(use.use(_.orderStep(Kind.AdmissionAccount,false)))
       }
+      Vector(Kind.ValueBlock,Kind.User).foreach { first =>
+        withBase { base =>
+          val use = opened(f.db,f.config,fence,frozen,base)
+          run(use.use(_.prepareForSeal(wide,one)))
+          run(use.use { p => IO {
+            assert(run(p.page(Kind.ValueBlock,None,one)) == Page(Vector.empty,None))
+            rewrite()
+            refuse(Refusal.SourceChanged)(p.page(first,None,one))
+            refuse(Refusal.NotReady)(p.page(Kind.User,None,one))
+            refuse(Refusal.NotReady)(p.page(Kind.ValueBlock,None,one))
+          }})
+          refuse(Refusal.NotReady)(use.use(_.page(Kind.User,None,one)))
+          refuse(Refusal.NotReady)(use.use(_.page(Kind.ValueBlock,None,one)))
+          refuse(Refusal.SourceChanged)(use.use(_.prepareForSeal(wide,one)))
+        }
+      }
+    }
+  }
+
+  test("contention refuses before a second operation can enter the checked read") {
+    owned { f =>
+      f.db.initialize()
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val stop = PostgresTransferOrderDirectory.configured(PostgresTransferOrderDirectory.SortBudget,cut =>
+        if (cut == "runs-forced") {
+          entered.countDown()
+          assert(release.await(10,TimeUnit.SECONDS),"fixture did not release its writer")
+        })
       withBase { base =>
-        val use = opened(f.db,f.config,fence,frozen,base)
-        run(use.use(_.prepareForSeal(wide,one)))
-        run(use.use { p => IO {
-          assert(run(p.page(Kind.ValueBlock,None,one)) == Page(Vector.empty,None))
-          rewrite()
-          refuse(Refusal.SourceChanged)(p.page(Kind.ValueBlock,None,one))
-        }})
-        refuse(Refusal.NotReady)(use.use(_.page(Kind.ValueBlock,None,one)))
-        refuse(Refusal.SourceChanged)(use.use(_.prepareForSeal(wide,one)))
+        run(PostgresTransferPreparation.openWith(fence,frozen,base,f.db.profiles,
+          f.config.indexingPolicy.defaultEnabled,None,stop).use { p =>
+          p.orderStep(Kind.Origin,false).start.flatMap { first =>
+            (IO.blocking(assert(entered.await(5,TimeUnit.SECONDS),"writer did not reach its commit")) *>
+              p.orderStep(Kind.Message,false).attempt.timeout(2.seconds))
+              .guarantee(IO(release.countDown())).flatMap { got =>
+                first.joinWithNever.map { _ =>
+                  assertEquals(got.left.toOption.collect { case e: TransferFailure => e.code },Some(Refusal.SourceBusy))
+                }
+              }
+          }
+        })
       }
     }
   }

@@ -10,6 +10,7 @@ import PostgresTransferBlockSeam.*
 import PostgresTransferFence.ReadSession
 import PostgresTransferOrderSeam.{CombinedDirectory, Factory, Frontier, HeapFile, Index, Partition}
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 
 /** Private lifetime for the two indexes and the bounded reads they support. No seal or export port. */
@@ -22,13 +23,18 @@ private[chronicle] final class PostgresTransferPreparation private (
   private val snapshot = ExportWitness.Source(frozen).snapshot
   private val ordered = readers.orders.keys.toVector.sortBy(_.id)
   private val blocked = readers.blockKinds.toVector.sortBy(_.id)
-  // Accessed only under the volume monitor. Physical stores only kind names, never a borrowed
-  // partition, callback, or heap observation. Order steps reset it before touching any partition.
+  // Only an admitted operation accesses the volume. Cache kind names, never a borrowed partition,
+  // callback or heap observation. Order steps that can change dependencies reset the cache.
+  private val busy = new AtomicBoolean(false)
   private var hasParentPrefix = false
   private var physical = Option.empty[Vector[Kind]]
 
-  private def checked[A](use: ReadSession => A): IO[A] =
-    checkRoot *> fence.readFrozen(frozen)(s => volume.synchronized(use(s)))
+  private def admitted[A](use: IO[A]): IO[A] = Resource.make(IO {
+    if (!busy.compareAndSet(false,true)) throw TransferFailure(Refusal.SourceBusy)
+  })(_ => IO(busy.set(false))).use(_ => use)
+
+  private def readUnit[A](use: ReadSession => A): IO[A] = checkRoot *> fence.readFrozen(frozen)(use)
+  private def checked[A](use: ReadSession => A): IO[A] = admitted(readUnit(use))
 
   private def recover: IO[Unit] = checked { _ =>
     val ready = volume.prepareStep() != DirectoryState.Checking
@@ -51,14 +57,14 @@ private[chronicle] final class PostgresTransferPreparation private (
   }
   private def requireCompared(s: ReadSession, kinds: Vector[Kind], code: Refusal): Unit = checkOrders(s,kinds,code)((_,_) => ())
 
-  private def checkParentOrder(s: ReadSession, kind: Kind): Unit = physical match {
+  private def checkPhysicalOrder(s: ReadSession, parent: Option[Kind]): Unit = physical match {
     case None =>
       val dependencies = Vector.newBuilder[Kind]
       checkOrders(s,ordered,Refusal.NotReady) { (k,p) => if (p.dependencies.nonEmpty) dependencies += k }
       physical = Some(dependencies.result())
     case Some(kinds) =>
-      val needed = if (readers.orders.contains(kind) && !kinds.contains(kind)) kinds :+ kind else kinds
-      requireCompared(s,needed,Refusal.NotReady)
+      val extra = parent.filter(k => readers.orders.contains(k) && !kinds.contains(k))
+      requireCompared(s,kinds ++ extra,Refusal.NotReady)
   }
 
   def orderStep(kind: Kind, comparison: Boolean): IO[Boolean] = checked { s =>
@@ -90,7 +96,9 @@ private[chronicle] final class PostgresTransferPreparation private (
 
   private def walkParent(kind: Kind, bounds: Bounds, comparison: Boolean): IO[Option[Page]] = checked { s =>
     val reader = readers.blockReader(kind)
-    checkParentOrder(s,kind)
+    // Check all of order before this walk (also after reopening) and again before publication.
+    // Parent readers borrow their own prepared partitions under the same checked session as the commit.
+    if (physical.isEmpty) checkPhysicalOrder(s,Some(kind))
     val frontier = if (comparison) volume.compared(kind) else volume.recorded(kind)
     def walk(after: Option[Cursor]): Page = {
       val p = reader.parents(s,frozen,kind,after,bounds)
@@ -104,7 +112,9 @@ private[chronicle] final class PostgresTransferPreparation private (
     frontier match {
       case Coverage.Start => Some(walk(None))
       case Coverage.After(cursor) => Some(walk(Some(cursor)))
-      case Coverage.End => None
+      case Coverage.End =>
+        if (physical.exists(_.contains(kind))) requireCompared(s,Vector(kind),Refusal.NotReady)
+        None
     }
   }
 
@@ -126,12 +136,22 @@ private[chronicle] final class PostgresTransferPreparation private (
       blocked.traverse_(walk(compareParentsStep,_,compareBounds)) *> publishBlocks
   }
 
+  private def requirePublished(s: ReadSession, parent: Option[Kind]): Unit = {
+    if (volume.prepareStep() != DirectoryState.Published) throw TransferFailure(Refusal.NotReady)
+    checkPhysicalOrder(s,parent)
+  }
+
   def page(kind: Kind, after: Option[Cursor], bounds: Bounds): IO[Page] = IO.defer {
     after.foreach(_.check(kind,snapshot))
     readers.route(kind) match {
-      case Route.Registry => (checkRoot *> readers.registry.page(kind,after,bounds)).map(_.page)
+      case Route.Registry => admitted {
+        // The registry opens its own checked unit, including its native account cursors. No JDBC
+        // connection spans that call; recheck the published dependencies before releasing its result.
+        readUnit(s => requirePublished(s,None)) *> (checkRoot *> readers.registry.page(kind,after,bounds))
+          .flatMap(p => readUnit(s => requirePublished(s,None)).as(p.page))
+      }
       case Route.Parent(reader, mayBlock) => checked { s =>
-        if (readers.orders.contains(kind)) requireCompared(s,Vector(kind),Refusal.NotReady)
+        requirePublished(s,Some(kind))
         val p = reader.parents(s,frozen,kind,after,bounds)
         requireRead(mayBlock || p.fields.isEmpty && !p.read.page.records.exists(r => values(r).exists(_._2 match {
           case Value.Blocked(_,_) => true
@@ -140,7 +160,7 @@ private[chronicle] final class PostgresTransferPreparation private (
         p.read.page
       }
       case Route.Block => checked { s =>
-        requireCompared(s,ordered,Refusal.NotReady)
+        checkPhysicalOrder(s,None)
         val p = volume.seek(after).fold(Page(Vector.empty,None)) { selected =>
           val entry = selected.entry
           val offset = selected.window match {
@@ -150,6 +170,8 @@ private[chronicle] final class PostgresTransferPreparation private (
           }
           requireRead(offset >= 0 && offset % BlockBytes == 0 && offset < entry.ref.length,Refusal.InvalidBytes,kind)
           val expected = math.min(BlockBytes.toLong,entry.ref.length-offset).toInt
+          val overhead = encode(Record.ValueBlock(entry.parent,entry.field,offset,Vector(0.toByte))).size.toLong - 1L
+          requireRead(expected <= bounds.bytes-overhead,Refusal.Limit,kind)
           val bytes = readers.blockReader(entry.parent.kind).block(s,entry,selected.window)
           requireRead(bytes.size == expected,Refusal.InvalidBytes,kind)
           val row = Record.ValueBlock(entry.parent,entry.field,offset,bytes)
@@ -161,11 +183,12 @@ private[chronicle] final class PostgresTransferPreparation private (
     }
   }
 
-  def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] =
-    checked(s => requireCompared(s,Vector(Kind.File),Refusal.NotReady)) *>
-      readers.archive.fileWindow(fence,frozen,file,offset,length,checkRoot)
+  def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = admitted {
+    readUnit(s => requirePublished(s,Some(Kind.File))) *> readers.archive.fileWindow(fence,frozen,file,offset,length,checkRoot)
+      .flatMap(bytes => readUnit(s => requirePublished(s,Some(Kind.File))).as(bytes))
+  }
 
-  def requireUnchanged: IO[Unit] = checked(s => requireCompared(s,ordered,Refusal.NotReady))
+  def requireUnchanged: IO[Unit] = checked(s => requirePublished(s,None))
 }
 
 private[chronicle] object PostgresTransferPreparation {
