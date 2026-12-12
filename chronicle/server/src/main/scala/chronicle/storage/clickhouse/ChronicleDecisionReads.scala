@@ -45,18 +45,21 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
       published(generation) && generation.lineage == pointer.lineage && generation.profile == end.profile && generation.version.contains(version)
     private def versionOf(row: StoredVersion): Option[StoredGeneration] = generation(row.generation).filter(versioned(_, row.version))
 
-    // LVer locates generations; its redundant job/run fields are not evidence of publication priority.
-    lazy val runs: Set[(UUID, UUID)] = if (!validEnd) Set.empty else
+    // LVer locates generations, not job/run priority. Above zero its rows go only after retirement or during
+    // lineage purge; a missing row for a live published generation above the root is corruption.
+    private lazy val runs: Set[(UUID, UUID)] = if (!validEnd) Set.empty else
       versions.iterator.flatMap(versionOf).map(generation => generation.job -> generation.run).toSet + (end.job -> end.run)
-    lazy val referred: Set[String] = {
-      val root = if (!validEnd) None else if (end.version.isEmpty) Some(end)
-        else generation(pointer.lineage).filter(generation => versioned(generation, 0) && generation.parent.isEmpty)
-      root.iterator.flatMap { generation =>
-        val (job, run) = (generation.job, generation.run)
-        OwnerOperationRows.rows(view, CkRef, CkRef.prefix(job, run, annotation.toString)).map(CkRefRow.value)
-          .filter(row => row.sourceStage == annotation && row.sourcePart == 0).map(_.named)
-      }.toSet
-    }
+    private lazy val root = if (!validEnd) None else if (end.version.isEmpty) Some(end)
+      else generation(pointer.lineage).filter(generation => versioned(generation, 0) && generation.parent.isEmpty)
+    private lazy val referred: Set[String] = root.iterator.flatMap { generation =>
+      val (job, run) = (generation.job, generation.run)
+      OwnerOperationRows.rows(view, CkRef, CkRef.prefix(job, run, annotation.toString)).map(CkRefRow.value)
+        .filter(row => row.sourceStage == annotation && row.sourcePart == 0).map(_.named)
+    }.toSet
+
+    // Use the root already read for reference priority even if its own LVer entry is missing.
+    def preferred(row: StoredContent): Boolean = runs(row.job -> row.run) ||
+      referred(CkptRow.key(row.job, row.run, annotation, row.window, 0)) || root.exists(generation => generation.job == row.job && generation.run == row.run)
 
     private def bound(generation: StoredGeneration): Option[(UUID, String)] = for {
       of <- job(generation.job) if of.profile == generation.profile && of.revision == generation.revision
@@ -135,7 +138,7 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
     }
     type Rank = (Boolean, Int, String, String, Int, Int)
     def rank(row: StoredContent): Rank = {
-      val prior = current.exists(of => of.runs(row.job -> row.run) || of.referred(CkptRow.key(row.job, row.run, annotation, row.window, 0)))
+      val prior = current.exists(_.preferred(row))
       (!prior, -row.revision, row.job.toString, row.run.toString, row.window, row.part)
     }
     val order = summon[Ordering[Rank]]

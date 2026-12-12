@@ -1772,6 +1772,8 @@ measured case, not a row-count guarantee. The second-page registry discriminator
 block to exclude Annotation/1, which the same lookup took under the one-space rule. An expected miss never borrows
 a decision from replaced work. Retargeting at start, predecessors and ended embedding-part retirement remain
 unbuilt, and the store remains unselectable. The older inventory below predates these decision reads.
+`LVer` locates versions above zero: rows are removed only after generation retirement or during lineage purge,
+so a missing row for a live published generation above the root is corruption outside this guarantee.
 
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer

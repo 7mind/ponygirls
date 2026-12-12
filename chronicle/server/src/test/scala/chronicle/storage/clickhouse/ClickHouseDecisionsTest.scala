@@ -499,6 +499,36 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     assertEquals(references(storage, next.jobId).map(ref => ref.sourceJob -> ref.sourceRun), Vector.fill(2)(newer.jobId -> newer.runId))
   }}
 
+  test("the published root's own work keeps priority when its version-index row is missing") { ClickHouseFixture { fixture =>
+    val old = started(fixture)
+    val worker = ModelFixtures.worker(old, new WindowReuseFixtures.Annotator("goal"), new WindowReuseFixtures.Vectors, config, new WorkerLog().logger)
+    val original = messages(0, 128)
+    val first = old.ingest("a", request(original))
+    assert(worker.once.unsafeRunSync())
+    val root = source(old, first.sessionId).published.get
+    val publishedRoot = generationOf(old, first.sessionId, root.generation)
+    append(old, first.sessionId, first.revision, 138)
+    assert(worker.once.unsafeRunSync())
+    val child = source(old, first.sessionId).published.get
+    assertEquals(generationOf(old, first.sessionId, child.generation).parent, Some(root.generation))
+
+    append(old, first.sessionId, child.revision, 139)
+    val newer = claimed(old)
+    val (window, actual) = PublishedDecisionCases.inputs(original, "goal").head
+    old.checkpoint(newer, IndexCheckpoints.annotation(newer, 0, actual), value("newer unpublished decision"))
+    val (storage, _) = changed(fixture, old, newer, 140)
+    val next = claimed(storage)
+    val key = IndexCheckpoints.annotation(next, 0, actual)
+    old.writing(_.delete(ChronicleKinds.LVer.name, ChronicleKinds.LVer.key(root.lineage, root.version)))
+    assertEquals(storage.windowDecision(next, key, true),
+      unmatched(child.generation, None, UnmatchedDecision.Held.Nothing, UnmatchedDecision.Matched.Nothing, false))
+    val reused = storage.windowDecision(next, key, false)
+    val observer = fixture.storage(fixture.engine(), spaced)
+    assertEquals(references(observer, next.jobId).map(ref => (ref.sourceJob, ref.sourceRun, ref.sourceWindow)),
+      Vector((publishedRoot.job, publishedRoot.run, key.window)))
+    assertEquals(reused, WindowDecision.Reused(PublishedDecisionCases.decisionOf(window, "goal")))
+  }}
+
   test("a root's exact referenced coordinates outrank an earlier page of hash postings") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val first = storage.ingest("a", request(messages(0, 3)))
