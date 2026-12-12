@@ -6,7 +6,7 @@ import chronicle.SessionProjection
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.{Fixtures as F, TransferPairSupport as Pair}
-import ponygirls.mongodb.{ServerSuite, TestDatabase}
+import ponygirls.mongodb.{MongoLimits, ServerSuite, TestDatabase}
 import ponygirls.retrieval.Incarnation
 import ponygirls.retrieval.mongodb.MongoRetrieval
 
@@ -20,10 +20,11 @@ final class MongoTransferSearchHeadsTest extends ServerSuite {
   private val expectation: Record.IndexExpectation = Record.IndexExpectation(namespace, session, life.epoch, life.live, Some(F.owner), None, None,
     IndexPolicy.Absent, None, None)
 
-  private def fixture(db: TestDatabase, search: Vector[Record])(work: (MongoTransfer, Pair.Slice) => IO[Unit]): Unit = {
+  private def fixture(db: TestDatabase, search: Vector[Record], archive: Vector[Record] = Vector(source),
+    bounds: Bounds = Wide, limits: MongoLimits = ServerSuite.Limits)(work: (MongoTransfer, Pair.Slice) => IO[Unit]): Unit = {
     val base = MongoTransferProtocolTest.defaultSeed
-    val input = base.copy(records = base.records ++ (source +: search))
-    MongoTransferProtocolTest.open(db, input, bounds = Wide).use { target => for {
+    val input = base.copy(records = base.records ++ archive ++ search)
+    MongoTransferProtocolTest.open(db, input, bounds = bounds, limits = limits).use { target => for {
       id <- target.targetId
       frozen = Frozen(FreezeRequest(FreezeId(input.header.freeze), id, Placement.Store), input.header)
       rows = input.records.groupBy(_.kind).view.mapValues(_.sortBy(key)(using keyOrder)).toMap
@@ -35,7 +36,7 @@ final class MongoTransferSearchHeadsTest extends ServerSuite {
         val taken = rest.take(bounds.records)
         Page(taken, Option.when(rest.size > taken.size)(Cursor(kind, ExportWitness.Source(frozen).snapshot, CursorPosition.Keyset(key(taken.last)))))
       }, IO.unit)
-      manifest <- read.exporting(Wide)(ExportView.scan(_, Wide))
+      manifest <- read.exporting(bounds)(ExportView.scan(_, bounds))
       _ <- work(target, Pair.Slice(read, manifest, Reservation(frozen, manifest.root), rows))
     } yield () }.unsafeRunSync()
   }
@@ -64,6 +65,19 @@ final class MongoTransferSearchHeadsTest extends ServerSuite {
         _ <- IO(assertEquals(failure.kind, Some(Kind.IndexInstallation)))
       } yield ()
     }
+  }
+
+  database.test("the first-copy layout marker does not consume room on a later full archive page") { db =>
+    val bounds = Bounds(64, Wide.bytes)
+    val limits = ServerSuite.Limits.copy(unitDocuments = 67)
+    val tombstones = Vector.tabulate(bounds.records)(i => Record.Source(F.id(1000 + i), F.owner, s"removed-$i", 1, None, true))
+    fixture(db, Vector.empty, tombstones, bounds, limits) { (target, slice) => for {
+      _ <- Pair.copy(target, slice, bounds)
+      _ <- IO.blocking {
+        val staged = db.rows(MongoTransferStage.collection.name).filter(MongoTransferStage.kindOf(_) == Kind.Source)
+        assertEquals(staged.size, tombstones.size)
+      }
+    } yield () }
   }
 
   private val pieces = expectation.copy(namespace = SessionProjection.piecesNamespace)
