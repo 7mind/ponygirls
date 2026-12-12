@@ -85,7 +85,7 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     val instance = UUID.fromString(fixture.db.rows("SELECT toString(uuid) AS id FROM system.databases WHERE name = currentDatabase()").head.text("id"))
     val target = TargetId(instance, fixture.db.name, Backend.ClickHouse)
     val proof = Digest.hash(utf8("synthetic collection fixture"))
-    val header = Manifest.Header(PostgresTransferFence.Marker, UUID.randomUUID(), id.value, java.time.Instant.EPOCH, Placement.Store, proof, proof, proof, proof)
+    val header = Manifest.Header(PostgresLifecycle.searchFillSchema._2, UUID.randomUUID(), id.value, java.time.Instant.EPOCH, Placement.Store, proof, proof, proof, proof)
     Reservation(Frozen(FreezeRequest(id, target, Placement.Store), header), proof)
   }
 
@@ -108,7 +108,7 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     val engine = fixture.engine()
     fixture.storage(engine).start(declared(), _ => ())
     val table = ClickHouseTransferRows.AuthorityTable
-    engine.createTables(List(table)).unsafeRunSync()
+    engine.createTables(List(table, ClickHouseTransferRows.FamilyTable)).unsafeRunSync()
     val stamp = clock(fixture) - (CollectionLimits.production.stagingHorizon * 3).toMillis
     val accepted = orphan(fixture, table.name, stamp, "record", "'kept'")
     orphan(fixture, table.name, stamp, "record", "'abandoned'")

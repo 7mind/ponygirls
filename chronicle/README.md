@@ -667,7 +667,8 @@ or Verified. Disable and discard that target database and transfer again; the fr
 first release, a target reserved by an earlier importer build is not continued by a later one.
 
 Native limits are 1,048,448 versions and 268,402,943 charged bytes including the header, the configured row JSON
-bound, 60 s/unit, 20 s server / 25 s client per statement and 64 MiB per answer in production. The importer
+bound (536,870,848 bytes in production), 60 s/unit, 20 s server / 25 s client per statement and 64 MiB per
+answer in production. The importer
 also limits each staged statement to 20,000 rows and 4 Mi value characters, checking bytes separately. The wire
 allows at most 256 records / 8 MiB per page. The three-user copy fixture charged 15 versions and 10,158 bytes
 for its final block (three stage rows, 1,759 value characters), plus two versions / 1,344 bytes for its intent.
@@ -685,6 +686,38 @@ scratch name does not remove its data: uncollected attempts, consumed stages and
 indefinitely if safe post-Complete collection never runs. Journal/intent keys are historical control records, not
 a constant-size log. At 256 records/page the three largest PostgreSQL streams alone imply about 289,000 pages and
 of the order of a million control commits. This is scale arithmetic, not promised downtime or space.
+
+**Owned-server measurements, not a production rehearsal.** A warmed serving handle committed 64 control blocks
+in 4.50 s (14.23/s, load 62.30). For native groups, each row below measures a whole importer page; versions and
+charged bytes total **all** control blocks of that step, including the preceding successful copy intent. SQL counts
+include native inventory/head observations. The intentionally abandoned copy is outside the timed step.
+
+| Groups | Step | Records/s | Control versions | Charged bytes | Statements | 1-minute load |
+|---:|:---|---:|---:|---:|---:|---:|
+| 32 | stage | 33.11 | 72 | 51,265 | 45 | 69.95 |
+| 32 | validate | 44.99 | 36 | 26,626 | 42 | 69.02 |
+| 32 | promote | 20.83 | 133 | 78,677 | 101 | 69.02 |
+| 256 | stage | 280.35 | 520 | 370,917 | 46 | 62.92 |
+| 256 | validate | 289.48 | 260 | 192,835 | 44 | 66.99 |
+| 256 | promote | 31.31 | 1,029 | 606,802 | 549 | 66.99 |
+
+Observed active-part peaks at 32 / 256 groups were 70,777 / 178,342 bytes. At Ready, with **both scratch and
+products** still on disk and one abandoned stage, the totals were 58,701 / 152,078 bytes (66 / 514 physical
+scratch rows; loads 69.02 / 62.07). These samples do not bound background merge space, retries, or a full archive.
+At the reported production count of 86 mutation receipts, a one-record early / late product seek read
+1,545 / 923 server rows and 199,569 / 116,683 bytes in 281 / 127 ms (load 64.63); the early call also discovers
+prefixes. At the 8 MiB admission edge of this fixture (10,255 native receipts, 8,388,590 charged bytes), the
+same early / late calls read 104,969 / 23,092 rows and 20,193,751 / 1,328,772 bytes in 332 / 133 ms (load
+81.48). Small returned pages alone do not prove cheap native reads.
+
+One closed-link primary group of **16,466** fixture ingest receipts validated in 7.26 s (460 statements, load
+88.82): the unit including its two seek probes read 4,724,009 server rows / 1,045,356,909 bytes. Its frames
+were 8,205,428 bytes, with a 182,528-byte locator batch and room for the focus; the next
+receipt was refused before reserve. The early / late stage probes in that unit took 15 / 14 statements,
+275 / 215 ms and read 20,766,922 / 16,542,001 server bytes (load 84.83). The largest measured production
+interval group has 1,595 rows; another family's frame sizes and checks must be measured, not inferred from
+these receipts. Future families supply their product's collector declarations, not a namespace wildcard.
+
 Treat a reserved, importing or disabled target as a store of account secrets until completed or dropped; do not dump
 its stages or transfer rows. A completed successor remains an ordinary account store.
 
