@@ -66,6 +66,12 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       Vector(FacetField(0,SessionProjection.Keys.publishedTag.key,5)),ValuesBudget.Unrestricted)),Nil)
     assertEquals(index.manifestHead(id.toString),None)
   }
+  private def sealedCheckpoint(f: PublicationFixture,end: Outcome.Prepared,progress: StageProgress,count: Int): Unit = {
+    assertEquals(progress.next,count)
+    assert(end.row.verification.exists(_.sealedVersion))
+    if(backend.pieceCountSealCursor) assertEquals(end.row.verification,Some(SealProgress(count,true)))
+    assertEquals(f.readIndex((i,_) => i.stageStatus(end.token.stage)),StageStatus(progress,end.row.verification,None))
+  }
   private def captured(real: HeldRestoreWork.Lane)(see: (String,Array[AnyRef]) => Unit): HeldRestoreWork.Lane = new HeldRestoreWork.Lane {
     def unit[A](id: UUID,writing: Boolean)(work: HeldRestoreWork.Scope => A): A = real.unit(id,writing) { s =>
       val forwarding=classOf[RetrievalUnit].cast(Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[RetrievalUnit]),(_,method,args) => {
@@ -122,7 +128,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       assertEquals(end.row.seal.binding.profile,IndexProfileCatalog.current(config).preferred)
       assertEquals(end.row.effective.held.contentDigest,progress.digest); assertEquals(end.row.seal.binding.source.revisionBinding,h.job.revisionBinding.id)
       assertEquals(new HeldRestoreWriter(real).open(h.id),end)
-      assertEquals(f.readIndex((i,_) => i.stageStatus(end.token.stage)),StageStatus(progress,Some(SealProgress(wanted.size,true)),None))
+      sealedCheckpoint(f,end,progress,wanted.size)
     }
   }
   for(commit <- List(false,true)) test(s"commit=$commit: every restore checkpoint recovers under a new worker including the last pair page and both seal pages") {
@@ -142,7 +148,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
         partial ||= r.exists(_.verification.exists(v => v.checked>0 && !v.sealedVersion))
         if(prev!=r && r.exists(x => x.phase==Phase.Append || x.phase==Phase.Sealed || x.phase==Phase.Pairs)) maintenance(a)
       }
-      val end=out.asInstanceOf[Outcome.Prepared]; assert(partial && sawLast); assertEquals(end.row.verification,Some(SealProgress(h.chunks.size,true)))
+      val end=out.asInstanceOf[Outcome.Prepared]; assert(partial && sawLast); sealedCheckpoint(f,end,end.row.appended,h.chunks.size)
       assertEquals(new HeldRestoreWriter(real).open(h.id),out); assertEquals(f.joined((j,_) => j.history(h.key)),Vector.empty)
     },129)
   }
@@ -231,7 +237,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       assertNotEquals(fresh.row.seal.attempt,old.seal.attempt); assertNotEquals(fresh.token.stage,token)
       assertEquals(fresh.token.stage.incarnation,token.incarnation); assertEquals(fresh.row.effective.target.replaces,Some(token))
       assertEquals(fresh.row.appended.digest,original)
-      assertEquals(f.readIndex((i,_) => i.stageStatus(fresh.token.stage)),StageStatus(fresh.row.appended,Some(SealProgress(h.chunks.size,true)),None))
+      sealedCheckpoint(f,fresh,fresh.row.appended,h.chunks.size)
     }
   }
   test("a replacement-bearing begin probe refuses another predecessor differing only in token ID") { fixture({ (f,h,_,l) =>
@@ -303,12 +309,12 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     val continued=p.advance(Cursor.Preparing(r.cursor),1); val begun=saved(l,id).get
     assertEquals(begun.phase,Phase.Begin); assertEquals(begun.description,Some(r.seal.request.target.description)); assertEquals(begun.pairs,r.seal.pairs)
     val done=drive(p,continued,1)(_ => false).asInstanceOf[Outcome.Prepared]
-    assertEquals(f.readIndex((i,_) => i.stageStatus(done.token.stage)),StageStatus(StageProgress.Empty,Some(SealProgress(0,true)),None))
+    sealedCheckpoint(f,done,StageProgress.Empty,0)
   }}
   test("zero pieces still require the sealed earlier-space header") { fixture({ (f,h,_,l) =>
     val p=new HeldRestoreWriter(l); val r=drive(p,p.open(h.id),2)(_ => false).asInstanceOf[Outcome.Prepared]
     assertEquals(r.row.appended,StageProgress.Empty); assertEquals(r.row.pairs.count,h.pairs.size)
-    assertEquals(f.readIndex((i,_) => i.stageStatus(r.token.stage)),StageStatus(StageProgress.Empty,Some(SealProgress(0,true)),None))
+    sealedCheckpoint(f,r,StageProgress.Empty,0)
   },0)}
   for(phase <- List(Phase.Pairs,Phase.Verify,Phase.Sealed)) test(s"purge at $phase fences old worker without touching a recreated life") { fixture({ (f,h,_,real) =>
     val before=at(h.id,real,phase); f.purgeFilled(h.id)

@@ -50,9 +50,9 @@ final class MemoryPiecesCarryTest extends PiecesCarryContract(MemoryPiecesPrepar
 
 final class MemoryPiecesPreparationTest extends PiecesPreparationContract(MemoryPiecesPreparationFixture)
 
-private object MemoryPiecesPreparationFixture extends MemoryPiecesPreparationBackend(identity)
+private object MemoryPiecesPreparationFixture extends MemoryPiecesPreparationBackend(identity,true)
 
-private class MemoryPiecesPreparationBackend(decorate: RetrievalUnit => RetrievalUnit) extends PiecesPreparationContract.Backend {
+private class MemoryPiecesPreparationBackend(decorate: RetrievalUnit => RetrievalUnit,val pieceCountSealCursor: Boolean) extends PiecesPreparationContract.Backend {
   import PiecesPreparationContract.{Owner,ReaderFault,Step,SwitchStop,WidePiece}
   import PiecesPreparationJournal.Journal
 

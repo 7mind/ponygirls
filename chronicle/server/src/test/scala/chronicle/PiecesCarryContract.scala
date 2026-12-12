@@ -306,7 +306,8 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       if(miss=="restored parent") assert(line.head.isDefined)
       val short=Option.when(miss=="compatible parent too short") {
         val shortVersion=s"${parentKey.candidate}.${StageProgress.Empty.digest}"
-        installAlternative(f,line,false,shortVersion)
+        val (token,pin)=installAlternative(f,line,false,shortVersion)
+        (token,pin,f.readIndex((index,_) => index.stageStatus(token).verification.get.checked))
       }
       val trace=new Trace(Working)
       trace.journal = a => if(a.key!=parentKey) a else miss match {
@@ -315,9 +316,9 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
         case "different executable profile" => a.copy(binding=a.binding.copy(profile="another profile"))
         case "different form" => a.copy(binding=a.binding.copy(indexed=a.binding.indexed.map(_.copy(form=ManifestVectorForm.Float16))))
         case "compatible parent too short" =>
-          val (token,pin)=short.get
+          val (token,pin,cursor)=short.get
           a.copy(binding=a.binding.copy(count=0,indexed=a.binding.indexed.map(_.copy(digest=StageProgress.Empty.digest))),
-            stage=Some(token),appended=StageProgress.Empty,checked=0,receipt=Some(Receipt.Installed(pin)))
+            stage=Some(token),appended=StageProgress.Empty,checked=cursor,receipt=Some(Receipt.Installed(pin)))
         case _ => a
       }
       val child=line.next(2)
