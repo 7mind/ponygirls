@@ -92,7 +92,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
       UploadHooks.started(s"worker-$worker") {
         var idle = 0
         while (idle < 2) {
-          val taken = if (worker % 2 == 0) storage.claim(profiles, ClaimScope.AllOwners, 300) else storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(worker / 2, 1)) match {
+          val taken = if (worker % 2 == 0) storage.claim(profiles, ClaimScope.AllOwners, 300) else storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(worker / 2, 1, 1)) match {
             case ClaimOutcome.Claimed(claim) => Some(claim)
             case ClaimOutcome.Idle => None
             case ClaimOutcome.Contended => throw new AssertionError("a claim of this storage was contended")
@@ -346,7 +346,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
   for (waiting <- List(false, true)) test(s"a worker reclaims more than 4,096 expired heads without a job-key ceiling (waiting=$waiting)") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val scope = ClaimScope.Owner("a")
-    val lane = ClaimLane.of(2, 1)
+    val lane = ClaimLane.of(2, 1, 1)
     val now = store(storage).now
     val count = 4097
     val jobs = (1 to count).toVector.map { i =>
@@ -384,7 +384,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     for (waiting <- List(false, true)) ClickHouseFixture { fixture =>
       val storage = started(fixture)
       val now = store(storage).now
-      val lane = ClaimLane.of(2, 1)
+      val lane = ClaimLane.of(2, 1, 1)
       val scope = ClaimScope.Owner("a")
       def job(i: Int): StoredJob = ClaimPopulation.job(i, i, "a", config.profile, now.minusSeconds(60 - i).toEpochMilli)
       def running(i: Int, attempts: Int, until: Option[Long]): StoredJob = job(i).copy(state = JobState.Running, fence = 3, attempts = attempts, until = until)
@@ -471,7 +471,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals(today.job.id, unclassified.id)
     assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300).map(c => (c.jobId, c.targetEpoch)), Some((today.job.id, today.pair.targetEpoch)))
     storage.writing(view => JobRows.put(view, unclassified))
-    val lane = ClaimLane.of(2, 1)
+    val lane = ClaimLane.of(2, 1, 1)
     val waiting = ClaimRule.waiting(queue, asking, lane, _ => true).taken.get
     assertEquals(waiting.job.id, tied.id)
     val taken = storage.claimInLane(profiles, ClaimScope.AllOwners, 300, lane)
@@ -540,7 +540,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     }
     assertEquals((slots(fixture), after), (blocks + 2, relieved.updated(winner.id, winner.copy(state = JobState.Running,
       attempts = expected.taken.get.charge, fence = taken.fence, until = after(winner.id).until))))
-    assertEquals(ready.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle)
+    assertEquals(ready.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle)
     assertEquals((slots(fixture), current), (blocks + 3, after.updated(later.id, later.copy(state = JobState.Failed,
       error = Some("lease-exhausted"), until = None, fence = later.fence + 1))))
   }}
@@ -569,12 +569,12 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     // A lane: its two steps, of which the fresh one has candidates. The job just taken is Running under a valid lease,
     // its source has no other unfinished job: no claim reads it.
     var second = Option.empty[ClaimOutcome]
-    assertEquals(rows { second = Some(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1))) }, List(1, 1))
+    assertEquals(rows { second = Some(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1))) }, List(1, 1))
     assertEquals(second.collect { case ClaimOutcome.Claimed(claim) => claim.jobId }, Some(receipts.last.jobId), "the job that waits longest, whatever its source's place")
     // Lane 0: there is no sized winner. An expired Running job competes with the Queued jobs. Its source comes
     // first in today's order, which takes it again.
     view.plant(first.get.jobId)(row => row.copy(until = Some(view.now.minusSeconds(60))))
-    assertEquals(rows(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1))), List(1, 1))
+    assertEquals(rows(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1, 1))), List(1, 1))
     var again = Option.empty[Claim]
     assertEquals(rows { again = storage.claim(profiles, ClaimScope.AllOwners, 300) }, List(1, 1))
     assertEquals(again.map(claim => (claim.jobId, claim.fence)), first.map(claim => (claim.jobId, claim.fence + 1)))
@@ -609,7 +609,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     val claims = (0 until working).toList.map { running =>
       val taken =
         if (running % 2 == 0) (running, true, read(storage.claim(profiles, ClaimScope.AllOwners, lease)))
-        else (running, false, read(Some(storage.claimInLane(profiles, ClaimScope.AllOwners, lease, ClaimLane.of(2, 1))).collect { case ClaimOutcome.Claimed(claim) => claim }))
+        else (running, false, read(Some(storage.claimInLane(profiles, ClaimScope.AllOwners, lease, ClaimLane.of(2, 1, 1))).collect { case ClaimOutcome.Claimed(claim) => claim }))
       // The source of every fourth job gets its next revision while the job is being worked on: the head's job waits
       // for the Running one, which stays as it is.
       if (running % 4 == 0) waiting += storage.ingest("a", again(requests(taken._3._1), 1)).jobId
@@ -644,13 +644,13 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     val planted = view.queueRow(head.jobId); val blocks = slots(fixture)
     assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None)
     assertEquals(storage.claim(profiles, ClaimScope.Owner("a"), 300, LargeJobs.Skipped), None)
-    assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1)), ClaimOutcome.Idle)
-    assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle)
+    assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1, 1)), ClaimOutcome.Idle)
+    assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle)
     assertEquals(slots(fixture), blocks, "a claim that takes nothing sends no block")
     assertEquals((view.queueRow(older.jobId).state, view.queueRow(head.jobId)), (JobState.Running, planted))
     // The older job's lease ends: a claim ends it superseded, in a unit of its own, and takes the head's job.
     view.plant(older.jobId)(row => row.copy(until = Some(past)))
-    val taken = storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1))
+    val taken = storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1))
     assertEquals(Some(taken).collect { case ClaimOutcome.Claimed(claim) => claim.jobId }, Some(head.jobId))
     assertEquals(slots(fixture), blocks + 3, "the plant, the unit that ends the older job, the take")
     assertEquals((view.job(older.jobId).state, view.job(older.jobId).error), (JobState.Failed, Some(Jobs.supersededRevision)))
@@ -693,7 +693,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals(row(first), (JobState.Running, 1, failed.fence, true, None), "a transient record writes nothing for a claim that is not admitted")
     off.fail(failed, "model-timeout", IndexingStage.Annotation)
     assertEquals(row(first), (JobState.Queued, 0, failed.fence + 1, false, None), "parked by fail: no failure is recorded")
-    assertEquals((owned(off), off.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1))), (None, ClaimOutcome.Idle))
+    assertEquals((owned(off), off.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1, 1))), (None, ClaimOutcome.Idle))
     val next = owned(storage).get
     // The lease ends before the record: a parking needs none.
     view.advance(301.seconds)

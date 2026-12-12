@@ -497,6 +497,61 @@ final class DummyContextWorkerRecoveryTest extends ContextWorkerRecoveryContract
     } yield ()).unsafeRunSync()
     assertEquals(f.opened().session("a",first.sessionId).indexedRevision,Some(1)); assertEquals(f.opened().session("b",second.sessionId).indexedRevision,Some(1))
   }}
+  test("large lanes under claimOrder source-id: with indexing.largeLanes 2 two large jobs stand in their first windows at once; the third is deferred without an attempt and passed by while they stand; released, all three are published") { withFixture { f =>
+    val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=3,largeLanes=2))
+    def large(owner: String): IngestRequest = request((0 to LargeJobs.windows*ProblemPassages.maximumWindowFragments).map(i => "user"->s"$owner message $i").toList)
+    val owners=List("a","b","c")
+    val receipts=owners.map(owner => owner -> f.opened().ingest(owner,large(owner))).toMap
+    def attempts: Map[String,Int] = receipts.map((owner,receipt) => owner -> f.evidence(receipt.jobId).claims)
+    (for {
+      standing <- cats.effect.Ref.of[IO,Set[String]](Set.empty)
+      deferred <- cats.effect.Ref.of[IO,Set[UUID]](Set.empty)
+      passed <- cats.effect.Ref.of[IO,Int](0)
+      release <- Deferred[IO,Unit]
+      published <- cats.effect.Ref.of[IO,Int](0)
+      all <- Deferred[IO,Unit]
+      archive=new ForwardingArchive(f.opened()) {
+        override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = {
+          val claimed=super.claim(profiles,scope,lease,large)
+          if(large==LargeJobs.Skipped && claimed.isEmpty) passed.update(_+1).unsafeRunSync()
+          claimed
+        }
+        override def defer(claim: Claim,total: Int): Boolean = { val result=super.defer(claim,total); deferred.update(_+claim.jobId).unsafeRunSync(); result }
+        override def publishProblems(c: Claim,p: ProblemRows): Boolean = {
+          val result=super.publishProblems(c,p)
+          if(published.updateAndGet(_+1).unsafeRunSync()==owners.size) all.complete(()).unsafeRunSync()
+          result
+        }
+      }
+      // Every job stops in its first window until the release.
+      model=new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+          (if(previous.isEmpty) standing.update(_+owner) *> release.get else IO.unit).as(one(window,previous))
+      }
+      embedding=new Embedder {
+        def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no query embedding"))
+        def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1.0,0.0,0.0)))
+      }
+      fiber <- worker(archive,config,model,embedding).run.start
+      // Each wait is shorter than the suite's bound of a case (30 s), so that a wait that ends by its time says what
+      // did not happen; none is the case's subject.
+      // Until two jobs stand and the remaining one was deferred, or all three stand (which the assertion below refuses).
+      settled=for { stood <- standing.get; gave <- deferred.get } yield (stood,owners.filterNot(stood).map(receipts(_).jobId).forall(gave))
+      state <- (IO.sleep(20.millis) *> settled).iterateUntil((stood,rest) => stood.size==owners.size || (stood.size==2 && rest))
+        .timeoutTo(10.seconds,settled.flatMap((stood,_) => IO.raiseError(new AssertionError(s"two large jobs did not come to stand in their first windows with the third deferred: standing $stood, attempts $attempts"))))
+      stood=state._1
+      _ <- IO(assertEquals(stood.size,2,s"no more than indexing.largeLanes large jobs run at once: $stood"))
+      // A lane without a permit claims again and passes the deferred job by.
+      seen <- passed.get
+      _ <- (IO.sleep(20.millis) *> passed.get).iterateUntil(_>seen).timeoutTo(10.seconds,IO.raiseError(new AssertionError("no lane without a permit claimed again while two large jobs stood")))
+      _ <- IO(assertEquals(owners.map(owner => (stood(owner),attempts(owner))).sorted,List((false,0),(true,1),(true,1)),"the two that stand are charged one attempt each; the third was deferred without one and is passed by"))
+      _ <- standing.get.map(now => assertEquals(now,stood,"the third has not reached a window"))
+      _ <- release.complete(())
+      _ <- all.get.timeoutTo(20.seconds,published.get.flatMap(count => IO.raiseError(new AssertionError(s"released, $count of ${owners.size} large jobs were published"))))
+      _ <- fiber.cancel
+    } yield ()).unsafeRunSync()
+    owners.foreach(owner => assertEquals(f.opened().session(owner,receipts(owner).sessionId).indexedRevision,Some(1),owner))
+  }}
 }
 final class PostgresContextWorkerRecoveryTest extends ContextWorkerRecoveryContract(PostgresAdapter) {
   test("BG/GoodCommunication regression: a corrupt accepted embedding part stays an internal fault that ends the worker run and is never discarded with its window") { CurrentIndexDatabase.withDatabase { (config,db,archive) =>

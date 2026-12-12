@@ -231,7 +231,7 @@ final class MongoPurgeTest extends munit.FunSuite {
     val cases: Map[Class[?], (Set[String], List[(String, () => Unit)])] = Map(
       classOf[JobClaims] -> (Set.empty, List(
         "claim" -> (() => assertEquals(storage.claim(storage.knownProfiles, scope, 300), None)),
-        "claimInLane" -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, scope, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle)))),
+        "claimInLane" -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, scope, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle)))),
       classOf[SessionArchive] -> (Set("knownProfiles", "session", "publicationParent", "retire"), List(
         "ingest" -> (() => refuses("gone")(storage.ingest(owner, request.copy(requestId = UUID.randomUUID(), expectedRevision = 1)))),
         "renew" -> (() => assert(!storage.renew(claim, 300))),
@@ -384,7 +384,7 @@ final class MongoPurgeTest extends munit.FunSuite {
       }
     }
     (queued.init ++ running).foreach(receipt => assert(storage.mutations.mutate("a")(_.purge(receipt.sessionId))))
-    val orders = List(Claims.Order.Today(LargeJobs.Admitted), Claims.Order.Waiting(ClaimLane.of(2, 1)))
+    val orders = List(Claims.Order.Today(LargeJobs.Admitted), Claims.Order.Waiting(ClaimLane.of(2, 1, 1)))
     orders.foreach { order =>
       val next = storage.reading(view => Claims.read(view, profiles, scope, order, storage.ownerIndexing(view, _, None), limits.jobs))
       assertEquals(next.plan.taken.map(_.job.id), Some(queued.last.jobId), order.toString)

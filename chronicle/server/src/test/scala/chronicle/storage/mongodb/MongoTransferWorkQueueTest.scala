@@ -23,7 +23,7 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
   private val instant = Instant.parse("2026-03-04T05:06:07.123456Z")
   private val digest = Digest.hash(utf8("witness fixture"))
   private val scope = ClaimScope.Owner("a")
-  private val orders = Vector(Claims.Order.Today(LargeJobs.Admitted), Claims.Order.Waiting(ClaimLane.of(1, 0)))
+  private val orders = Vector(Claims.Order.Today(LargeJobs.Admitted), Claims.Order.Waiting(ClaimLane.of(1, 1, 0)))
   private val beforeLimit = Bounds(1, Bounds.Production.bytes)
   private val lease = 300
 

@@ -72,7 +72,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
       }
       for (waiting <- List(false, true)) {
         val order = if (waiting) "waiting" else "today"
-        def claim(): Option[UUID] = if (!waiting) owned(storage).map(_.jobId) else storage.claimInLane(profiles, ClaimScope.Owner("a"), 300, ClaimLane.of(2, 1)) match {
+        def claim(): Option[UUID] = if (!waiting) owned(storage).map(_.jobId) else storage.claimInLane(profiles, ClaimScope.Owner("a"), 300, ClaimLane.of(2, 1, 1)) match {
           case ClaimOutcome.Claimed(taken) => Some(taken.jobId)
           case ClaimOutcome.Idle => None
           case ClaimOutcome.Contended => fail("the measured claim was contended")
@@ -102,7 +102,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     }
     val poll = reads ++ candidates
     cost("claim, a poll of all owners that finds no job", poll)(assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None))
-    cost("claimInLane, a lane's poll that finds no job", poll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle))
+    cost("claimInLane, a lane's poll that finds no job", poll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle))
     cost("claim, a poll of one owner that finds no job", poll)(assertEquals(owned(storage), None))
     val request = Fixtures.snapshot(); val receipt = storage.ingest("a", request)
     var claim: Claim = null

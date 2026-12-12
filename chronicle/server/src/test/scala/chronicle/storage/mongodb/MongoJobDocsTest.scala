@@ -298,7 +298,7 @@ final class MongoJobDocsTest extends munit.FunSuite {
     val jobs = generated(random, 400)
     jobs.grouped(100).foreach(group => put(storage, group*))
     val order = Ordering.by[StoredJob, ClaimRule.Job](_.ruled)(using ClaimRule.waitingOrder)
-    val steps = (0 to 3).flatMap(lane => ClaimRule.steps(ClaimLane.of(lane, 1))).distinct.toList
+    val steps = (0 to 3).flatMap(lane => ClaimRule.steps(ClaimLane.of(lane, 1, 1))).distinct.toList
     assertEquals(steps.map(step => (step.bulk, step.sized)).toSet, Set[(Option[Boolean], Option[Boolean])]((None, Some(true)), (None, None), (Some(true), Some(false)), (Some(false), Some(false))))
     var compared = 0
     for (asked <- List(List("a", "\uE000", "\uD800\uDC00"), List("", "a"), List("nobody")); step <- steps; limit <- List(1, ClaimRule.maxProbes, 500)) {

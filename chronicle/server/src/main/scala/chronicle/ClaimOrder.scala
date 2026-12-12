@@ -18,11 +18,13 @@ import scala.util.Using
   *    whose fenced UPDATE (claimHead's text) changes no row, restarts the same step on a fresh statement. A step's next
   *    step runs only when it has no candidate; `maxProbes` probes that did not claim end the claim `Contended`. */
 private[chronicle] object ClaimOrder {
-  /** The server's line of its effective claim order, logged once it serves: `claim order mode=source-id lanes=L` or
-    * `claim order mode=waiting bulkLanes=B lanes=L` (L = indexing.annotationSessions). */
+  /** The server's line of its effective claim order, logged once it serves: `claim order mode=source-id lanes=L
+    * largeLanes=N` or `claim order mode=waiting bulkLanes=B lanes=L largeLanes=N` (L = indexing.annotationSessions, N =
+    * indexing.largeLanes). The large lanes stand at the line's end: a reader of the line as it was before them finds
+    * the mode, the bulk lanes and the lanes where they were. */
   def startLine(config: Config): String = ClaimOrderMode.of(config) match {
-    case ClaimOrderMode.SourceId => s"claim order mode=${ClaimOrderSetting.SourceId.key} lanes=${config.indexing.annotationSessions}"
-    case ClaimOrderMode.Waiting(bulkLanes) => s"claim order mode=${ClaimOrderSetting.Waiting.key} bulkLanes=$bulkLanes lanes=${config.indexing.annotationSessions}"
+    case ClaimOrderMode.SourceId => s"claim order mode=${ClaimOrderSetting.SourceId.key} lanes=${config.indexing.annotationSessions} largeLanes=${config.indexing.largeLanes}"
+    case ClaimOrderMode.Waiting(largeLanes,bulkLanes) => s"claim order mode=${ClaimOrderSetting.Waiting.key} bulkLanes=$bulkLanes lanes=${config.indexing.annotationSessions} largeLanes=$largeLanes"
   }
   /** Probes of one claim that may fail before it gives up (`Contended`). */
   val maxProbes = ClaimRule.maxProbes
@@ -33,7 +35,7 @@ private[chronicle] object ClaimOrder {
   trait Race { def afterCandidate(job: UUID): Unit }
   object Race { val none: Race = new Race { def afterCandidate(job: UUID): Unit = () } }
   final case class Step(predicate: String,kind: ClaimStep)
-  /** The steps of `lane` (ClaimRule.steps: lane 0 sized jobs, then any; a class lane its class, then the other one, never a
+  /** The steps of `lane` (ClaimRule.steps: a large lane sized jobs, then any; a class lane its class, then the other one, never a
     * sized job, which it defers when it sizes one above LargeJobs.windows, as today), each as its predicate on `j`. The
     * bulk predicates are equalities so that ch_jobs_class serves them in order. */
   def steps(lane: ClaimLane): List[Step] = ClaimRule.steps(lane).map(step => Step(predicate(step),step.kind))

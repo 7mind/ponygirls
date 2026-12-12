@@ -2297,7 +2297,7 @@ their cases with another prerequisite still wait:
 | Mass retry | `OwnerMutationsTest:758,889,929` still need `SecondSpace`. |
 | H5 — raw windows | `RawStoreTest:78,111,134,173,193,224,244,262,282,298,320,372,416,437`. The historical-pin case uses the prior fixture read, not the RawStore port. |
 | H6 — uploads | `OwnerMutationsTest:541`, the atomic compound write with an open upload. |
-| H10b — Archive | `IndexingReadPolicyTest:50`, `SearchIndexTest:901`, `SearchMaintenanceTest:114,161,189,216`. The first and third search maintenance registrations also need a last phase. |
+| H10b — Archive | `IndexingReadPolicyTest:60`, `SearchIndexTest:901`, `SearchMaintenanceTest:114,161,189,216`. The first and third search maintenance registrations also need a last phase. |
 | Q596 — no `StoredForm` on ClickHouse | `SearchIndexTest:1015`, `StorageMaintenanceTest:438,465,482`; 482 also needs Archive. |
 
 The partial handoff below records the state before H1.

@@ -67,18 +67,18 @@ export function waitedSince(since: string, now: number): string {
 export function jobClass(bulk: boolean | undefined): JobClass { return bulk === undefined ? 'unclassified' : bulk ? 'bulk' : 'fresh'; }
 /** The order a job's `ahead` is counted in, by the claim order in force (unknown before the summary is read). */
 export function orderName(order: ActivityClaimOrder | undefined, row: JobRow): string {
-  if (row.waiting instanceof ActivityJobWaiting_AwaitingLargeLane) return 'large-job lane';
+  if (row.waiting instanceof ActivityJobWaiting_AwaitingLargeLane) return 'large-job lanes';
   if (order === ActivityClaimOrder.Waiting) return jobClass(row.bulk);
   return 'claim';
 }
 /** The order a job waits in, as the detail names it. */
 export function orderDescription(row: JobRow, order: ActivityClaimOrder | undefined): string {
   if (order === ActivityClaimOrder.Waiting) {
-    if (row.waiting instanceof ActivityJobWaiting_AwaitingLargeLane) return 'Large-job lane · oldest waiting since first, then source ID';
+    if (row.waiting instanceof ActivityJobWaiting_AwaitingLargeLane) return 'Large-job lanes · oldest waiting since first, then source ID';
     const cls = jobClass(row.bulk);
-    return cls === 'unclassified' ? 'Lane 0 · oldest waiting since first, then source ID' : `${cls === 'fresh' ? 'Fresh' : 'Bulk'} lanes · oldest waiting since first, then source ID`;
+    return cls === 'unclassified' ? 'A large-job lane · oldest waiting since first, then source ID' : `${cls === 'fresh' ? 'Fresh' : 'Bulk'} lanes · oldest waiting since first, then source ID`;
   }
-  if (row.waiting instanceof ActivityJobWaiting_AwaitingLargePermit) return 'The lane holding the large-job permit · owner, then source ID';
+  if (row.waiting instanceof ActivityJobWaiting_AwaitingLargePermit) return 'A lane holding a large-job permit · owner, then source ID';
   return 'Owner, then source ID';
 }
 /** "N ahead": a count of jobs of all owners claimed before this one, never who they are. */
@@ -88,7 +88,8 @@ export function ahead(row: JobRow, order: ActivityClaimOrder | undefined): Ahead
   if (row.ahead === undefined) return null;
   const n = row.ahead, large = row.waiting instanceof ActivityJobWaiting_AwaitingLargeLane, jobs = n === 1n ? 'job' : 'jobs', name = orderName(order, row);
   const text = large ? `${n.toLocaleString()} large ${jobs} ahead` : `${n.toLocaleString()} ahead`;
-  const title = large ? `${n.toLocaleString()} large ${jobs} (of all owners) will be claimed by the large-job lane before this one. ${ORDER_NOTE}`
+  // A rank at this reading, not which job is claimed first: two large lanes can claim two sized jobs in either order.
+  const title = large ? `${n.toLocaleString()} large ${jobs} (of all owners) ${n === 1n ? 'is' : 'are'} ahead of this one in the large-job lanes' order at this reading. ${ORDER_NOTE}`
     : `${n.toLocaleString()} ${jobs} (of all owners) will be claimed before this one in the ${name} order. ${ORDER_NOTE}`;
   return { count: n, text, title, suffix: large ? '' : name === 'claim' ? ' in the claim order' : ` in the ${name} queue` };
 }
@@ -114,7 +115,7 @@ export function stateLabel(row: JobRow): StateLabel {
 }
 /** The "Why not running" cell: a main line (with the position, when there is one) and a detail line. */
 export interface WhyText { readonly main: string; readonly ahead: Ahead | null; readonly after: string; readonly sub: string; readonly running: boolean }
-/** LargeJobs.windows: a job of more windows needs the large-job permit (lane). */
+/** LargeJobs.windows: a job of more windows needs a large-job permit (lane). */
 const LARGE_JOB_WINDOWS = 100;
 const PLURAL_WINDOWS = (total: number | undefined) => total === undefined ? 'an unknown number of windows' : `${total.toLocaleString()} window${total === 1 ? '' : 's'}`;
 export function why(row: JobRow, order: ActivityClaimOrder | undefined, time: (iso: string) => string): WhyText {
@@ -122,17 +123,18 @@ export function why(row: JobRow, order: ActivityClaimOrder | undefined, time: (i
   const queue = order === ActivityClaimOrder.Waiting && cls !== 'unclassified' ? `the ${cls} order` : 'the claim order';
   const at = (text: string) => position === null ? text : `${text} · `;
   if (w instanceof ActivityJobWaiting_Queued) {
-    const sub = order === ActivityClaimOrder.Waiting ? cls === 'bulk' ? 'Claimable · bulk lane first; fresh lanes borrow when idle' : cls === 'fresh' ? 'Claimable · a free fresh lane takes the oldest first' : 'Claimable · lane 0 takes it'
+    const sub = order === ActivityClaimOrder.Waiting ? cls === 'bulk' ? 'Claimable · bulk lane first; fresh lanes borrow when idle' : cls === 'fresh' ? 'Claimable · a free fresh lane takes the oldest first' : 'Claimable · a large-job lane takes it'
       : order === ActivityClaimOrder.SourceId ? 'Claimable · owner, then source order' : 'Claimable';
     return { main: at('Queued'), ahead: position, after: position === null ? '' : position.suffix, sub, running: false };
   }
-  if (w instanceof ActivityJobWaiting_AwaitingLargeLane) return { main: at('Waiting for the large-job lane'), ahead: position, after: '', sub: `Sized ${PLURAL_WINDOWS(row.job.totalWindows)} · runs only on the large-job lane`, running: false };
-  if (w instanceof ActivityJobWaiting_AwaitingLargePermit) return { main: at('Waiting for the large-job permit'), ahead: position, after: '', sub: `Sized ${PLURAL_WINDOWS(row.job.totalWindows)} · only the permit lane takes it`, running: false };
+  if (w instanceof ActivityJobWaiting_AwaitingLargeLane) return { main: at('Waiting for a large-job lane'), ahead: position, after: '', sub: `Sized ${PLURAL_WINDOWS(row.job.totalWindows)} · runs only on a large-job lane`, running: false };
+  if (w instanceof ActivityJobWaiting_AwaitingLargePermit) return { main: at('Waiting for a large-job permit'), ahead: position, after: '', sub: `Sized ${PLURAL_WINDOWS(row.job.totalWindows)} · only a permit lane takes it`, running: false };
   if (w instanceof ActivityJobWaiting_LeaseExpiredAwaitingReclaim) {
     const ended = row.leaseExpiresAt === undefined ? 'Lease ended' : `Lease ended ${time(row.leaseExpiresAt)}`;
-    // Today's order with a job over the large-job size: only the lane holding the permit takes it.
+    // Today's order with a job over the large-job size: only a lane holding a permit takes it. The page calls it "a
+    // permit lane", here and in the line above: a longer wording is cut in this column at 1440 px.
     const permit = order !== ActivityClaimOrder.Waiting && row.job.totalWindows !== undefined && row.job.totalWindows > LARGE_JOB_WINDOWS;
-    return { main: at(ended), ahead: position, after: position === null ? '' : position.suffix, sub: permit ? 'Worker stopped renewing · the permit lane may reclaim it' : 'Worker stopped renewing · any lane may reclaim it', running: false };
+    return { main: at(ended), ahead: position, after: position === null ? '' : position.suffix, sub: permit ? 'Worker stopped renewing · a permit lane may reclaim it' : 'Worker stopped renewing · any lane may reclaim it', running: false };
   }
   if (w instanceof ActivityJobWaiting_LeaseExhaustedPending) {
     const ended = row.leaseExpiresAt === undefined ? 'Lease ended' : `Lease ended ${time(row.leaseExpiresAt)}`;

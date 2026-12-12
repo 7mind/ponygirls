@@ -508,7 +508,7 @@ object MongoActivityMeasurement {
     val candidateIds = (0 until dominant).filter(candidate)
     println(s"activity fixture: $dominant+$MinoritySources sources, ${ids.size} dominant jobs, ${candidateIds.size} dominant candidates, $CollectorCount reports, put in ${(System.nanoTime() - plantedAt) / 1000000} ms; load $plantingLoad->$load")
     val sourceOrder = ActivityClaimOrderView(ClaimOrderMode.SourceId, 1)
-    val waitingOrder = ActivityClaimOrderView(ClaimOrderMode.Waiting(1), 3)
+    val waitingOrder = ActivityClaimOrderView(ClaimOrderMode.Waiting(1, 1), 3)
     val index = storage.activity(sourceOrder, clock)
     val user = UserInfo(Owner, Owner, List(Scope.Read))
     val log = new StatementLog(fixture)
