@@ -67,6 +67,16 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     intercept[IllegalArgumentException](Rev.key(source, -1))
     intercept[IllegalArgumentException](Seg.key(source, source, 10000000000L))
   }
+  test("numbers in keys use ASCII digits whatever the process's format locale") {
+    import java.util.Locale
+    val original = Locale.getDefault(Locale.Category.FORMAT)
+    try {
+      Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"))
+      assertEquals(String.format("%d", Integer.valueOf(7)), "\u0667")
+      assertEquals(Keys.number(7L, 10), "0000000007")
+      assertEquals(Keys.number(Long.MaxValue, 19), "9223372036854775807")
+    } finally Locale.setDefault(Locale.Category.FORMAT, original)
+  }
   test("cohort source keys order epochs numerically independently of the default format locale") {
     import java.util.Locale
     val original = Locale.getDefault(Locale.Category.FORMAT)

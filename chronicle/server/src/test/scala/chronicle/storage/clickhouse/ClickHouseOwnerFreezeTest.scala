@@ -3,6 +3,8 @@ package ponygirls.clickhouse {
   object OwnerFreezeEngineBlock {
     private val worst = Header(Long.MaxValue, Long.MaxValue - 1L, "\u0000" * Rows.MaxId, false, "\u0001" * Rows.MaxId, Rows.Forever, Rows.Forever)
     def width(rows: Vector[Row], most: Int): Long = lineBytes(Rows.block(worst, rows.map(Change.Put.apply), most))
+    def lines(rows: Vector[Row], most: Int): Vector[String] =
+      new String(Rows.block(worst, rows.map(Change.Put.apply), most), java.nio.charset.StandardCharsets.UTF_8).linesIterator.toVector
     def measure(rows: Vector[Row]): Long = Rows.RowOverheadBytes + rows.iterator.map(row => Rows.measure(Change.Put(row))).sum
     def lineBytes(block: Array[Byte]): Long = {
       val lines = new String(block, java.nio.charset.StandardCharsets.UTF_8).linesIterator.toVector
@@ -222,10 +224,12 @@ package chronicle.storage.clickhouse {
       try {
         Locale.setDefault(Locale.Category.FORMAT, Locale.ROOT)
         val asciiWidth = OwnerFreezeEngineBlock.width(onePinRows, UnitLimits.MaxRowJson)
+        val asciiLines = OwnerFreezeEngineBlock.lines(onePinRows, UnitLimits.MaxRowJson)
         List("ar-EG-u-nu-arab", "th-TH-u-nu-thai").foreach { tag =>
           Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(tag))
           val localizedWidth = OwnerFreezeEngineBlock.width(onePinRows, UnitLimits.MaxRowJson)
-          assert(localizedWidth > asciiWidth)
+          assertEquals(OwnerFreezeEngineBlock.lines(onePinRows, UnitLimits.MaxRowJson), asciiLines)
+          assertEquals(localizedWidth, asciiWidth)
           PrepareBudget.requireFits(onePinLimits, onePin)
           assertEquals(OwnerFreezeEngineBlock.width(onePinRows, onePinLimits.rowJson), localizedWidth)
         }

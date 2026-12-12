@@ -86,7 +86,7 @@ object HaystackKinds {
 
 private[clickhouse] object Keys {
   private def digest(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)).map(b => f"${b & 255}%02x").mkString
-  def revision(item: String, revision: Long): String = f"$item/$revision%010d"
+  def revision(item: String, revision: Long): String = item + "/" + "%010d".formatLocal(java.util.Locale.ROOT, revision)
   def revisions(item: String): String = item + "/"
   /** The identity of a write: the user and the token of its principal and its request id, as one unambiguous text (a
     * JSON array), digested. [[WriteRow]] keeps the three as they are and is compared with them when it is read. */
