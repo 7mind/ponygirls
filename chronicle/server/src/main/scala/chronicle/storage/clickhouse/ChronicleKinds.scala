@@ -207,8 +207,8 @@ object ChronicleKinds {
   /** Which checkpoints a source's runs accepted for a content hash, for the reuse of `windowWork`: one row for each
     * checkpoint that has a content hash, put and deleted with it. The design's key ended at the run; a run can accept
     * the same content at two coordinates, and a discard removes one of them, so the key names the checkpoint. */
-  val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Id("job"), Id("run"), window, Number("part", 10)),
-    "the revision of the job, the stage, the output hash", "", "the reuse of a checkpoint", "A2")
+  val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Text("stage"), Id("job"), Id("run"), window, Number("part", 10)),
+    "the revision of the job, the output hash", "", "the reuse of a checkpoint", "A2")
   val CkRef: Kind = kind("ckref", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "input hash; → ckpt of another run, with the output hash it held", "",
     "ch_index_checkpoint_refs", "A2")
   /** The ledger of a window's annotation calls and the window's kept parts, keyed as both other stores key them: by

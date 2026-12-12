@@ -195,6 +195,31 @@ final class ClickHouseDecisionsTest extends munit.FunSuite with ClickHouseConten
     assertEquals(List(decision(earlier, 0), decision(earlier, 0).copy(part = 1)).map(key => code(storage.windowDecision(earlier, key, true))._1), List("stale-claim", "stale-claim"))
   }}
 
+  test("annotation and legacy embedding work with the same hash and coordinates keep independent hash postings") { ClickHouseFixture { fixture =>
+    val storage = started(fixture); val view = store(storage)
+    val first = storage.ingest("a", request(messages(0, 3)))
+    val earlier = claimed(storage)
+    val windows = List(0, 1)
+    def embedding(of: Claim, window: Int): CheckpointKey =
+      IndexCheckpoints.key(of, IndexingStage.Embedding, window, 0, "synthetic-space", input(window)).copy(contentHash = decision(of, window).contentHash)
+    windows.foreach { window =>
+      storage.checkpoint(earlier, decision(earlier, window), value(s"annotation $window"))
+      storage.checkpoint(earlier, embedding(earlier, window), value(s"embedding $window"))
+    }
+    def postings: Set[(IndexingStage, Int)] = storage.reading(_.range(CkHashRow.kind.page(first.sessionId)(None, 10))
+      .map(CkHashRow.value).map(row => row.stage -> row.window).toSet)
+    val before = postings
+    assertEquals(storage.discardCheckpoints(earlier, IndexingStage.Embedding, 1), 1)
+    view.advance((lease + 1).seconds)
+    storage.ingest("a", request(messages(0, 5), Some(view.headSnapshot("a", first.sessionId).source), 1))
+    val next = claimed(storage)
+    windows.foreach { window =>
+      assertEquals(storage.windowDecision(next, decision(next, window), false), WindowDecision.Reused(value(s"annotation $window")))
+    }
+    assertEquals(before, windows.flatMap(window => List(IndexingStage.Annotation -> window, IndexingStage.Embedding -> window)).toSet)
+    assertEquals(postings, before - (IndexingStage.Embedding -> 1))
+  }}
+
   test("where a second embedding space of the claim's annotation identity is registered the read of a window's decision is refused as not built (slice A3-4), for a window with a decision to take and for one without, whatever the caller says of the window, and is never answered as with one space; nothing is written; a claim that is not current and a key that is no decision's are refused first, as with one space; the read of an embedding part answers as before") { ClickHouseFixture { fixture =>
     val scene = new Scene(started(fixture)); import scene.{storage, earlier, next}
     // A start under another embedding space registers its profile, and retargets nobody on this store.

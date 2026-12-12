@@ -221,7 +221,7 @@ private[clickhouse] object Checkpoints {
   /** The rows of [[ChronicleKinds.CkHash]] that a reuse reads for a content hash: the checkpoints that the source's
     * runs accepted for it, one for each run that annotated or embedded that content itself. */
   val Candidates = 256
-  def candidates(claim: Claim, content: String): KeyRange = CkHash.page(claim.sessionId, claim.profile, content)(None, Candidates)
+  def candidates(claim: Claim, stage: IndexingStage, content: String): KeyRange = CkHash.page(claim.sessionId, claim.profile, content, stage.toString)(None, Candidates)
   /** `discardCheckpoints`: the run's own checkpoints and references of one window and stage removed, with the rows of
     * [[ChronicleKinds.CkHash]] that name the checkpoints; how many parts went. Every checkpoint's value was read and
     * held to its hash first (`verified`): a corrupt part is a fault and keeps all. */
@@ -340,7 +340,7 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     * nothing, so nothing of it exists. */
   private def window(view: ReadView, claim: Claim, key: CheckpointKey, decision: Boolean): (Standing, StoredJob, Vector[Option[Row]], Option[Vector[Row]]) = {
     val registry = if (decision) Vector(Registry.page) else Vector.empty
-    val candidates = key.contentHash.map(content => Checkpoints.candidates(claim, content)).toVector
+    val candidates = key.contentHash.map(content => Checkpoints.candidates(claim, key.stage, content)).toVector
     val coordinatesAtKey = coordinates(claim, key)
     val (found, rows, ranges) = standing(view, claim, coordinatesAtKey ++ CohortRetirement.runKeys(claim), registry ++ candidates)
     val job = authorized(found, prefix = false)
