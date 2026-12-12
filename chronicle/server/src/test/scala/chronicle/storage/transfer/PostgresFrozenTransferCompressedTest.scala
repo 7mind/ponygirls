@@ -32,7 +32,7 @@ final class PostgresFrozenTransferCompressedTest extends munit.FunSuite {
     val frozen = fence.freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
     val volume = new PostgresTransferOrderMemory
     val kinds = PostgresFrozenTransferArchive.orderKinds
-    def reopen() = new PostgresFrozenTransferArchive(PostgresTransferDatumRenderer, volume.open(frozen, kinds),
+    def reopen() = new PostgresFrozenTransferArchive(frozen, PostgresTransferDatumRenderer, volume.open(frozen, kinds),
       new PostgresFrozenTransferArchiveFiles.Reads(None))
     def checked[A](run: PostgresTransferFence.ReadSession => A): A = fence.readFrozen(frozen)(run).unsafeRunSync()
     val reader = reopen()

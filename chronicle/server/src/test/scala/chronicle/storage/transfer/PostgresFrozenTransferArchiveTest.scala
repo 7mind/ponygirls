@@ -80,10 +80,13 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
 
   private final class Session(fence: PostgresTransferFence, witness: Frozen, root: Option[RootBytes]) {
     private val reopenOrder = index(witness, PostgresFrozenTransferArchive.orderKinds)
-    private def make(): PostgresFrozenTransferArchive = new PostgresFrozenTransferArchive(PostgresTransferDatumRenderer, reopenOrder(), new Reads(root))
+    private var held = reopenOrder()
+    private def make(): PostgresFrozenTransferArchive = new PostgresFrozenTransferArchive(witness, PostgresTransferDatumRenderer, held, new Reads(root))
     var reader = make()
-    def reopen(): Unit = reader = make()
+    def reopen(): Unit = { held = reopenOrder(); reader = make() }
     def checked[A](use: PostgresTransferFence.ReadSession => A): A = read(fence.readFrozen(witness)(use))
+    def partition[A](k: Kind)(use: PostgresTransferOrderSeam.Partition => A): A =
+      checked(_ => use(held.partition(witness, k, _ => None)))
     def indexArchive(): Unit = reader.orderKinds.foreach { kind =>
       def all(run: PostgresTransferFence.ReadSession => Boolean): Unit = {
         var units = 1; var complete = checked(run)
@@ -279,6 +282,208 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       assertEquals(tail, want.drop(BlockBytes))
       val bad = field.copy(ref = field.ref.copy(sha256 = Digest.hash(utf8("replacement"))))
       check(Refusal.InvalidBytes)(s.checked(s0 => s.reader.block(s0, bad, PostgresTransferBlockSeam.Window.Datum(BlockBytes.toLong))))
+    }
+  }
+
+  test("legacy projection preserves compressed messages and independently rereads both blocked windows") {
+    owned { f =>
+      f.db.initialize()
+      val archive = new PostgresArchive(f.db, f.config)
+      val random = new java.util.Random(259102L)
+      def noise(n: Int): String = new String(Array.fill(n)((33 + random.nextInt(90)).toChar))
+      val messages = List(Message("small", None, "user", "short", None, 0),
+        Message("compressed", None, "user", noise(24 * 1024) + ("x" * (64 * 1024)), None, 1),
+        Message("blocked", None, "user", noise(BlockBytes + 73), None, 2))
+      val input = request(source(), 0, Content(List("{}", "{}", "{}"), messages))
+      val empty = RawFile("empty", ProductWire.hash(""), "")
+      val receipt = archive.ingest("a", input.copy(files = input.files :+ empty))
+      val emptyInput = request(source(), 0, Content(Nil, Nil))
+      val emptyReceipt = archive.ingest("a", emptyInput.copy(files = emptyInput.files :+ empty))
+      val origin = ArchiveOrigin.Legacy(id(receipt))
+      val fence = current(f.db); val asked = PostgresTransferFenceFixture.request(); val witness = read(fence.freeze(asked))
+      val s = new Session(fence, witness, None)
+      s.indexArchive()
+      val json = messages.map(m => ProductWire.encode(Message.codecJson, m))
+      val want = canonicalJson(json.last)
+      val last = Record.Message(origin, 2, messages.last.id, Value.Blocked(ValueForm.SemanticJson, ref(want)))
+      val expected = json.take(2).zipWithIndex.map((j, i) => Record.Message(origin, i, messages(i).id, Value.SemanticJson(j))).toVector :+ last
+      val snapshot = s.checked { checked =>
+        messages.indices.map { n =>
+          PostgresTransferDatumRenderer.admit(checked, Kind.Message, PostgresFrozenTransferArchiveLegacy.message(checked, id(receipt), n)).prove().json
+        }.toVector
+      }
+      assertEquals(snapshot.map(canonicalJson), json.toVector.map(canonicalJson))
+      assertEquals(s.records(Kind.Message, Small).map(encode), expected.map(encode))
+      assertEquals(s.records(Kind.Message, Wide).map(encode), expected.map(encode))
+      assertEquals(s.page(Kind.Message, Wide).read.page.records.map(encode), expected.take(2).map(encode))
+      val shortened = s.page(Kind.Message, Bounds(2, encode(expected.head).size.toLong))
+      assertEquals(shortened.read.page.records.map(encode), Vector(encode(expected.head)))
+      val beforeBlock = s.page(Kind.Message, Small, shortened.read.page.next).read.page.next
+      assertEquals(s.page(Kind.Message, Bounds(2, encode(expected(1)).size.toLong), shortened.read.page.next).fields, Vector.empty)
+      s.reopen()
+      val page = s.page(Kind.Message, Small, beforeBlock)
+      val field = page.fields match { case Vector(one) => one.entry; case _ => fail("blocked field was not returned") }
+      assertEquals(page.read.page.records.map(encode), Vector(encode(last)))
+      Vector(0L, BlockBytes.toLong).foreach { offset =>
+        assertEquals(s.checked(c => s.reader.block(c, field, PostgresTransferBlockSeam.Window.Datum(offset))),
+          want.slice(offset.toInt, offset.toInt + BlockBytes))
+      }
+      val bad = field.copy(ref = field.ref.copy(sha256 = Digest.hash(utf8("wrong"))))
+      check(Refusal.InvalidBytes)(s.checked(c => s.reader.block(c, bad, PostgresTransferBlockSeam.Window.Datum(0L))))
+      val badLocator = field.copy(locator = PostgresTransferBlockSeam.Locator(Vector.empty))
+      check(Refusal.InvalidRecord)(s.checked(c => s.reader.block(c, badLocator, PostgresTransferBlockSeam.Window.Datum(0L))))
+      assert(s.records(Kind.Origin).contains(Record.Origin(ArchiveOrigin.Legacy(id(emptyReceipt)), emptyReceipt.sessionId, None, 0, 0)))
+      assertEquals(s.page(Kind.Message, Small, page.read.page.next).read.page.records, Vector.empty)
+      val cancelling = read(fence.beginCancel(asked.id))
+      read(fence.thaw(cancelling, negative(cancelling), None))
+      val moved = read(fence.freeze(PostgresTransferFenceFixture.request()))
+      check(Refusal.SourceChanged)(s.page(Kind.Message, Small, page.read.page.next))
+      check(Refusal.SourceChanged)(s.checked(c => s.reader.block(c, field, PostgresTransferBlockSeam.Window.Datum(0L))))
+      check(Refusal.SourceChanged)(read(fence.readFrozen(moved)(c => s.reader.parents(c, moved, Kind.Message, None, Small))))
+    }
+  }
+
+  test("an old Origin entry requires complete comparison and does not authorize row batching") {
+    import PostgresTransferBlockSeam.Coordinate
+    import PostgresTransferOrderSeam.*
+    owned { f =>
+      f.db.initialize()
+      val archive = new PostgresArchive(f.db, f.config)
+      val messages = List(Message("one", None, "user", "one", None, 0), Message("two", None, "user", "two", None, 1))
+      val input = request(source(), 0, Content(List("{}", "{}"), messages))
+      val saved = archive.ingest("a", input.copy(files = input.files :+ RawFile("empty", ProductWire.hash(""), "")))
+      val revision = id(saved); val origin = ArchiveOrigin.Legacy(revision)
+      val fence = current(f.db); val witness = read(fence.freeze(PostgresTransferFenceFixture.request()))
+      val s = new Session(fence, witness, None)
+      assert(!s.checked(c => s.reader.prepareStep(c, witness, Kind.Message)))
+      assert(s.checked(c => s.reader.prepareStep(c, witness, Kind.Message)))
+      check(Refusal.NotReady)(s.page(Kind.Message, Wide))
+      val address = Address(Vector(Coordinate.Id(revision.session), Coordinate.Number(revision.revision)), None)
+      val identity = Identity.Fixed(Kind.Origin, Vector(Part.Archive(origin)))
+      val cursor = Frontier.At(0, address, None, None)
+      val old = Step(Frontier.Start, cursor, Vector(Entry(Span.One(identity), address)), Vector.empty, Set.empty)
+      val end = Step(cursor, Frontier.End, Vector.empty, Vector.empty, Set.empty)
+      s.partition(Kind.Origin)(_.prepare(old))
+      s.reopen()
+      check(Refusal.NotReady)(s.page(Kind.Message, Wide))
+      s.partition(Kind.Origin)(_.prepare(old)) // exact consumed unit replay after reopen
+      s.partition(Kind.Origin)(_.prepare(end))
+      check(Refusal.NotReady)(s.page(Kind.Message, Wide))
+      s.partition(Kind.Origin)(_.compare(old)) // simulate recovery of an older directory's comparison
+      check(Refusal.NotReady)(s.page(Kind.Message, Wide))
+      s.partition(Kind.Origin)(_.compare(end))
+      s.reopen()
+      assertEquals(s.page(Kind.Message, Wide).read.page.records.map(key), Vector(key(Record.Message(origin, 0, "one", semantic(Message.codecJson, messages.head)))))
+      assertEquals(s.records(Kind.Message).map(encode), messages.zipWithIndex.map((m, n) => encode(Record.Message(origin, n, m.id, semantic(Message.codecJson, m)))).toVector)
+    }
+  }
+
+  test("legacy census distinguishes dense unequal values from missing or extra positions") {
+    import PostgresFrozenTransferArchive.UnitRead
+    import PostgresFrozenTransferArchiveLegacy.{Projection, census, projection}
+    import PostgresFrozenTransferRead.Query
+    owned { f =>
+      f.db.initialize()
+      val fence = current(f.db); val witness = read(fence.freeze(PostgresTransferFenceFixture.request()))
+      val s = new Session(fence, witness, None)
+      val a = """{"id":"a","retained":{"number":1}}"""
+      val b = """{"id":"b"}"""
+      val d = """{"id":"c"}"""
+      val array = s"[$a,$b,$d]"
+      val dense = Vector((0, "a", a), (1, "b", b), (2, "c", d))
+      def compare(snapshot: String, rows: Vector[(Int, String, String)]): Projection = s.checked { checked =>
+        val q = if (rows.isEmpty) Query("SELECT 0 AS position,''::text AS message_id,'null'::jsonb AS value WHERE false", Seq.empty)
+        else Query(s"SELECT * FROM (VALUES ${rows.map(_ => "(?::integer,?::text,?::jsonb)").mkString(",")}) v(position,message_id,value)",
+          rows.flatMap((position, id, json) => Vector[Sql.Param](position,id,json)))
+        val source = if (snapshot == null) Query("SELECT NULL::jsonb", Seq.empty) else Query("SELECT ?::jsonb", Seq(snapshot))
+        projection(new UnitRead(checked, Kind.Origin, Placement.Store), census(source, q))
+      }
+      assertEquals(compare("[]", Vector.empty), Projection(0, true))
+      assertEquals(compare(array, dense), Projection(3, true))
+      assertEquals(compare(array, dense.updated(0, (0, "a", """{"retained":{"number":1},"id":"a"}"""))), Projection(3, true))
+      assertEquals(compare(array, dense.updated(0, (0, "a", """{"retained":{"number":1.0},"id":"a"}"""))), Projection(3, false))
+      val mixedScales = """{"id":"a","x":1,"y":1.0}"""
+      val exchangedScales = """{"id":"a","x":1.0,"y":1}"""
+      assertEquals(compare(s"[$mixedScales]", Vector((0, "a", exchangedScales))), Projection(1, false))
+      assertEquals(compare(array, dense.updated(0, (0, "a", """{"id":"a"}"""))), Projection(3, false))
+      assertEquals(compare(array, dense.updated(0, (0, "wrong", a))), Projection(3, false))
+      assertEquals(compare(array, Vector((0, "b", b), (1, "a", a), dense.last)), Projection(3, false))
+      assertEquals(compare(s"[null,$b,$d]", dense), Projection(3, false))
+      val missingId = """{"retained":{"number":1}}"""
+      assertEquals(compare(s"[$missingId,$b,$d]", dense.updated(0, (0, "a", missingId))), Projection(3, false))
+      check(Refusal.InvalidRecord)(compare("{}", dense))
+      check(Refusal.InvalidRecord)(compare(null, dense))
+      check(Refusal.InvalidDensity)(compare("[]", dense))
+      check(Refusal.InvalidDensity)(compare(array, Vector.empty))
+      check(Refusal.InvalidDensity)(compare(array, dense.take(2)))
+      check(Refusal.InvalidDensity)(compare(array, dense.patch(1, Nil, 1)))
+      check(Refusal.InvalidDensity)(compare(array, dense :+ (3, "extra", """{"id":"extra"}""")))
+      check(Refusal.InvalidDensity)(compare(array, Vector((-1, "a", a), dense(1), dense(2))))
+    }
+  }
+
+  test("legacy certificate preserves renderer admission in both directions for equal numbers") {
+    import PostgresFrozenTransferArchive.UnitRead
+    import PostgresFrozenTransferArchiveLegacy.{Projection, census, projection}
+    import PostgresFrozenTransferRead.Query
+    owned { f =>
+      f.db.initialize()
+      val fence = current(f.db); val witness = read(fence.freeze(PostgresTransferFenceFixture.request()))
+      val s = new Session(fence, witness, None)
+      def message(number: String): String = s"""{"id":"a","retained":{"number":$number}}"""
+      val short = message("1")
+      val long = message("1." + "0" * 8200)
+      def outcome(q: Query): Either[Refusal, ValueRef] = s.checked { checked =>
+        try Right(PostgresTransferDatumRenderer.admit(checked, Kind.Message, q).prove().ref)
+        catch { case TransferFailure(code, _, _) => Left(code) }
+      }
+      val pairs = Vector(short -> long, long -> short)
+      val decisions = pairs.map { (snapshot, row) =>
+        val source = Query("SELECT ?::jsonb", Seq(s"[$snapshot]"))
+        val projected = Query("SELECT 0 AS position,'a'::text AS message_id,?::jsonb AS value", Seq(row))
+        val slow = outcome(Query("SELECT (?::jsonb) #> '{0}'::text[]", source.args))
+        val fast = outcome(Query("SELECT (?::jsonb) #> '{}'::text[]", Seq(row)))
+        (slow, fast, s.checked(c => projection(new UnitRead(c, Kind.Origin, Placement.Store), census(source, projected))))
+      }
+      val expected = Right(ref(canonicalJson(io.circe.parser.parse(short).toOption.get)))
+      assertEquals(decisions.map((slow, fast, _) => slow -> fast), Vector(expected -> Left(Refusal.Limit), Left(Refusal.Limit) -> expected))
+      assertEquals(decisions.map(_._3), Vector(Projection(1, false), Projection(1, false)))
+    }
+  }
+
+  test("oversized legacy messages keep snapshot admission without bypassing the position census") {
+    import PostgresFrozenTransferArchive.UnitRead
+    import PostgresFrozenTransferArchiveLegacy.{Projection, census, projection}
+    import PostgresFrozenTransferRead.Query
+    owned { f =>
+      f.db.initialize()
+      val initial = PgFixtures.config()
+      Using.resource(java.sql.DriverManager.getConnection(initial.jdbcUrl, initial.databaseUser, PgFixtures.databasePassword)) { admin =>
+        val login = quote(f.config.databaseUser)
+        Sql.exec(admin, s"GRANT SET ON PARAMETER temp_file_limit TO $login")
+        try {
+          val fence = current(f.db); val witness = read(fence.freeze(PostgresTransferFenceFixture.request()))
+          val s = new Session(fence, witness, None)
+          val oversized = s"""{"id":"a","retained":[${"0," * 239999}0]}"""
+          val source = Query("SELECT ?::jsonb", Seq(s"[$oversized]"))
+          val exact = Query("SELECT 0 AS position,'a'::text AS message_id,?::jsonb AS value", Seq(oversized))
+          val empty = exact.copy(sql = exact.sql + " WHERE false")
+          val extra = exact.copy(sql = exact.sql + " UNION ALL SELECT 1,'b'::text,'{\"id\":\"b\"}'::jsonb")
+          def compare(rows: Query): Projection = s.checked { c =>
+            // One expanded message fits this tuplestore; hundreds of thousands of scale slots do not.
+            Sql.exec(c.connection, "SET LOCAL work_mem='4MB'")
+            Sql.exec(c.connection, "SET LOCAL temp_file_limit=0")
+            projection(new UnitRead(c, Kind.Origin, Placement.Store), census(source, rows))
+          }
+          check(Refusal.Limit)(s.checked { c =>
+            val snapshot = Query("SELECT (?::jsonb) #> '{0}'::text[]", source.args)
+            PostgresTransferDatumRenderer.admit(c, Kind.Message, snapshot).prove()
+          })
+          assertEquals(compare(exact), Projection(1, false))
+          check(Refusal.InvalidDensity)(compare(empty))
+          check(Refusal.InvalidDensity)(compare(extra))
+        } finally Sql.exec(admin, s"REVOKE SET ON PARAMETER temp_file_limit FROM $login")
+      }
     }
   }
 

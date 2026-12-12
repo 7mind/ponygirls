@@ -14,7 +14,7 @@ import scala.util.control.NonFatal
 private[chronicle] object PostgresTransferDatumRenderer extends Renderer {
   // Binary JSONB, not a containing snapshot. Each numeric path match is bounded by the binary input;
   // the traversal does not allocate the decimal representation, and traverses at most Depth+1 levels.
-  private val NativeCap = 2L * BlockBytes
+  private[chronicle] val NativeCap = 2L * BlockBytes
   private val CompressedStoredCap = 2L * BlockBytes
   private val NativeIntegerDigits = 131072L // PostgreSQL numeric's integral display range
   private val SmallIntegerDigits = 128L

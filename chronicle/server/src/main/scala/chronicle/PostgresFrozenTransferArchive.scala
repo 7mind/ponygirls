@@ -7,7 +7,7 @@ import chronicle.storage.transfer.Manifest.*
 import PostgresFrozenTransferRead.*
 import PostgresTransferBlockSeam.*
 import PostgresTransferFence.ReadSession
-import PostgresTransferOrderSeam.Index
+import PostgresTransferOrderSeam.{Index, Partition}
 import PostgresTransferRenderSeam.Renderer
 import java.nio.ByteBuffer
 import java.sql.ResultSet
@@ -15,14 +15,20 @@ import java.time.{Instant, OffsetDateTime}
 import java.util.UUID
 
 /** Private readers. The caller owns the checked transaction and the order/block directory handles. */
-private[chronicle] final class PostgresFrozenTransferArchive(renderer: Renderer, order: Index,
+private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, renderer: Renderer, order: Index,
   fileReads: PostgresFrozenTransferArchiveFiles.Reads) extends KindReader {
   import PostgresFrozenTransferArchive.*
   private val prepared = new PostgresFrozenTransferArchiveOrder(order, fileReads)
   val kinds: Set[Kind] = directKinds ++ prepared.kinds + Kind.Revision
 
-  def prepareStep(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = prepared.prepareStep(s, frozen, kind)
-  def compareStep(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = prepared.compareStep(s, frozen, kind)
+  def prepareStep(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = {
+    requireRead(frozen == witness, Refusal.SourceChanged, kind)
+    prepared.prepareStep(s, frozen, kind)
+  }
+  def compareStep(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = {
+    requireRead(frozen == witness, Refusal.SourceChanged, kind)
+    prepared.compareStep(s, frozen, kind)
+  }
   def orderKinds: Set[Kind] = PostgresFrozenTransferArchive.orderKinds
   def storeFileWindow(s: ReadSession, frozen: Frozen, file: FileId, offset: Long, length: Int): Bytes = {
     val c = new UnitRead(s, Kind.File, frozen.header.placement)
@@ -54,6 +60,7 @@ private[chronicle] final class PostgresFrozenTransferArchive(renderer: Renderer,
 
   def parents(s: ReadSession, frozen: Frozen, kind: Kind, after: Option[Cursor], bounds: Bounds): ParentPage = {
     val ctx = new UnitRead(s, kind, frozen.header.placement)
+    ctx.need(frozen == witness, Refusal.SourceChanged)
     val snap = ExportWitness.Source(frozen).snapshot
     val at = after.map { c => c.check(kind, snap); c.position match {
       case CursorPosition.Keyset(last) => last
@@ -66,7 +73,8 @@ private[chronicle] final class PostgresFrozenTransferArchive(renderer: Renderer,
         cursor => direct(ctx, layout, cursor)
       case _ => prepared.reader(ctx, frozen)
     }
-    // Legacy selection can detoast a whole snapshot. Do not spend one such read per row of a large page.
+    val origins = Option.when(kind == Kind.Message)(prepared.legacyEvidence(ctx, frozen))
+    // Legacy snapshot selections still detoast a whole snapshot. Only proved Messages batch like epoch rows.
     val single = kind == Kind.Revision || kind == Kind.RevisionFile || kind == Kind.FileBlock ||
       kind == Kind.File || kind == Kind.Origin || kind == Kind.TerminalUpload
     val limit = if (single) 1 else math.min(bounds.records, 2)
@@ -82,7 +90,8 @@ private[chronicle] final class PostgresFrozenTransferArchive(renderer: Renderer,
         case None => ended = true
         case Some(candidate) =>
           examined += 1
-          val proven = try Some(prove(ctx, candidate)) catch {
+          val rowLookup = legacyRow(ctx, candidate.key, origins.getOrElse(ctx.fail(Refusal.NotReady)))
+          val proven = try Some(prove(ctx, candidate, rowLookup)) catch {
             case TransferFailure(Refusal.Limit, _, _) if consumed > 0 => None
           }
           proven match {
@@ -94,7 +103,7 @@ private[chronicle] final class PostgresFrozenTransferArchive(renderer: Renderer,
                 records += row; entries ++= fields; prior = Some(key(row)); consumed += 1
                 framed += frame
                 row match {
-                  case Record.Message(_: ArchiveOrigin.Legacy, _, _, _) => shortened = true
+                  case Record.Message(_: ArchiveOrigin.Legacy, _, _, _) if !rowLookup => shortened = true
                   case _ => ()
                 }
               }
@@ -108,11 +117,17 @@ private[chronicle] final class PostgresFrozenTransferArchive(renderer: Renderer,
     ParentPage(ReadPage(page, examined, native, framed), entries.result())
   }
 
-  private def prove(ctx: UnitRead, candidate: Candidate): (Record, Vector[PreparedField], Long) = {
+  private def legacyRow(c: UnitRead, parent: Key, origins: => Partition): Boolean = (parent.kind, parent.parts) match {
+    case (Kind.Message, Vector(Part.Archive(ArchiveOrigin.Legacy(id)), Part.Num(position))) =>
+      prepared.legacyRow(c, origins, id, c.count(position))
+    case _ => false
+  }
+
+  private def prove(ctx: UnitRead, candidate: Candidate, rowLookup: Boolean): (Record, Vector[PreparedField], Long) = {
     val fields = Vector.newBuilder[PreparedField]
     var charge = candidate.charge
     val values = candidate.datums.map { case (field, locator) =>
-      val admitted = renderer.admit(ctx.s, ctx.kind, datum(ctx, candidate.key, field, locator))
+      val admitted = renderer.admit(ctx.s, ctx.kind, datum(ctx, candidate.key, field, locator, rowLookup))
       val proof = admitted.prove()
       charge += admitted.nativeCharge.textBytes
       val value = if (proof.ref.length <= BlockBytes) Value.SemanticJson(proof.json) else {
@@ -134,16 +149,17 @@ private[chronicle] final class PostgresFrozenTransferArchive(renderer: Renderer,
     }
     val expectedForm = valueForm(ctx.kind, entry.field)
     ctx.need(entry.form == expectedForm)
+    val rowLookup = legacyRow(ctx, entry.parent, prepared.legacyEvidence(ctx, witness))
     val order = ctx.kind match {
       case Kind.Message => entry.parent.parts.headOption match {
         case Some(Part.Archive(ArchiveOrigin.Epoch(_))) => EpochMessages
-        case Some(Part.Archive(ArchiveOrigin.Legacy(_))) => Revisions
+        case Some(Part.Archive(ArchiveOrigin.Legacy(_))) => if (rowLookup) LegacyPositions else Revisions
         case _ => ctx.fail(Refusal.InvalidRecord)
       }
       case _ => directOrder(ctx.kind)
     }
     requireOrders(s, (if (order == EpochMessages) Vector(Revisions, order) else Vector(order)))
-    renderer.admit(s, ctx.kind, datum(ctx, entry.parent, entry.field, entry.locator)).window(entry.ref, offset)
+    renderer.admit(s, ctx.kind, datum(ctx, entry.parent, entry.field, entry.locator, rowLookup)).window(entry.ref, offset)
   }
 
   private def direct(ctx: UnitRead, order: Ordered, cursor: Option[Key]): Option[Candidate] = {
@@ -320,7 +336,8 @@ private[chronicle] object PostgresFrozenTransferArchive {
   }
   final case class RevisionMeta(id: RevisionId, binding: UUID, origin: ArchiveOrigin, prefix: Option[Prefix],
     messages: Int, files: Int, external: Boolean)
-  def revision(c: UnitRead, id: RevisionId): RevisionMeta = {
+  def revision(c: UnitRead, id: RevisionId): RevisionMeta = revision(c, id, None)
+  def revision(c: UnitRead, id: RevisionId, provedLength: Option[Int]): RevisionMeta = {
     val q = Query(s"""SELECT binding_id,epoch,message_count,record_count,raw_bytes,message_bytes,fragment_count,
       raw_state,message_chain,message_time,files_binding,files_count FROM ONLY ${c.table(Revisions)} WHERE $RevisionWhere""", revArgs(id))
     val result = c.must(q) { r =>
@@ -336,7 +353,7 @@ private[chronicle] object PostgresFrozenTransferArchive {
     def length(files: Boolean): Int = c.must(PostgresFrozenTransferArchiveLegacy.count(c.s, id, files)) { r =>
       val n = r.getInt(1); c.need(!r.wasNull()); c.count(n)
     }
-    val messages = prefix.fold(length(false))(_.messageCount)
+    val messages = prefix.fold(provedLength.getOrElse(length(false)))(_.messageCount)
     val files = if (external) filesCount else if (epoch.nonEmpty) 1 else length(true)
     c.need(files >= 0 && (epoch.isEmpty || files == 1) && (!external || files > 0))
     RevisionMeta(id, b, epoch.fold[ArchiveOrigin](ArchiveOrigin.Legacy(id))(ArchiveOrigin.Epoch.apply), prefix, messages, files, external)
@@ -353,7 +370,7 @@ private[chronicle] object PostgresFrozenTransferArchive {
   def epochLocator(c: UnitRead, k: Key, cut: RevisionId): Locator =
     Locator(locator(c, k).parts ++ Vector(Coordinate.Id(cut.session), Coordinate.Number(cut.revision)))
 
-  def datum(c: UnitRead, k: Key, f: ValueField, loc: Locator): Query = {
+  def datum(c: UnitRead, k: Key, f: ValueField, loc: Locator, rowLookup: Boolean): Query = {
     c.need(k.kind == c.kind)
     val keyParts = locator(c, k).parts
     val epochMessage = k.parts.headOption.exists {
@@ -365,7 +382,8 @@ private[chronicle] object PostgresFrozenTransferArchive {
       case (Kind.Revision, ValueField.Envelope, Vector(Part.Id(_), Part.Num(_))) =>
         PostgresFrozenTransferArchiveLegacy.envelope(c.s, revisionId(c, k))
       case (Kind.Message, ValueField.Message, Vector(Part.Archive(ArchiveOrigin.Legacy(r)), Part.Num(i))) =>
-        PostgresFrozenTransferArchiveLegacy.message(c.s, r, c.count(i))
+        if (rowLookup) PostgresFrozenTransferArchiveLegacy.messageRow(c, r, c.count(i))
+        else PostgresFrozenTransferArchiveLegacy.message(c.s, r, c.count(i))
       case (Kind.Message, ValueField.Message, Vector(Part.Archive(ArchiveOrigin.Epoch(e)), Part.Num(i))) =>
         val coords = loc.parts.drop(keyParts.size) match {
           case Vector(Coordinate.Id(session), Coordinate.Number(n)) => Vector[Sql.Param](session, c.count(n))

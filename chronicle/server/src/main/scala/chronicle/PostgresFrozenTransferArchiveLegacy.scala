@@ -19,6 +19,68 @@ private[chronicle] object PostgresFrozenTransferArchiveLegacy {
   def message(s: ReadSession, id: RevisionId, position: Int): Query =
     select(s, id, "snapshot #> ARRAY['messages', ?::text]", position)
 
+  def messageRow(c: PostgresFrozenTransferArchive.UnitRead, id: RevisionId, position: Int): Query = {
+    import PostgresFrozenTransferArchive.{LegacyPositions, RevisionWhere, revArgs}
+    // Like snapshot extraction, charge the actual expanded JSONB, not an upper bound on TOAST expansion.
+    Query(s"SELECT value #> '{}'::text[] FROM ONLY ${c.table(LegacyPositions)} WHERE $RevisionWhere AND position=?",
+      revArgs(id) :+ position)
+  }
+
+  /** The source produces one exact revision's array; projected is restricted to that revision and keyed by
+    * position. No value crosses JDBC. A point lookup per ordinal and a separately capped reverse count
+    * prove inclusion in both directions. MATERIALIZED prevents a containing-snapshot extraction per ordinal.
+    */
+  private[chronicle] def census(source: Query, projected: Query): Query = {
+    val length = "CASE WHEN pg_catalog.jsonb_typeof(a.messages)='array' THEN pg_catalog.jsonb_array_length(a.messages) END"
+    val maxDepth = PostgresTransferFrozenBudget.MaxDepth
+    val beyondRenderer = s"strict $$.**{${maxDepth + 1}}"
+    val numbers = s"strict $$.**{0 to $maxDepth} ? (@.type() == \"number\")"
+    // The function scan may pack small elements into short varlena headers. Measure both values expanded.
+    val emptyPath = "#> '{}'::text[]"
+    // Equal JSONB trees print identically except for numeric display scales. Walk matching numeric slots
+    // in native JSONB order without formatting them: rendering their text here could allocate precisely
+    // the giant decimal representations the renderer refuses. Deeper values also keep the old path.
+    // An element the renderer refuses on size is never walked, here or below: its revision keeps the snapshot
+    // path, where the renderer's own admission ends the transfer. The guard reads the expanded size that the
+    // equality test already measures, with the renderer's own bound and its four-byte header charge.
+    // CASE orders the guard before the walks; the planner may reorder the operands of AND.
+    val sameText = s"""CASE WHEN pg_catalog.pg_column_size(e.value $emptyPath) + ${java.lang.Integer.BYTES} <= ${PostgresTransferDatumRenderer.NativeCap}
+      THEN NOT pg_catalog.jsonb_path_exists(e.value,'$beyondRenderer') AND NOT EXISTS (
+      SELECT FROM ROWS FROM (pg_catalog.jsonb_path_query(e.value,'$numbers'),
+        pg_catalog.jsonb_path_query(m.value,'$numbers')) AS pair(snapshot_number,row_number)
+      WHERE pg_catalog.scale(pair.snapshot_number::numeric) IS DISTINCT FROM pg_catalog.scale(pair.row_number::numeric)) ELSE false END"""
+    Query(s"""WITH legacy_array(messages) AS MATERIALIZED (${source.sql})
+      SELECT ($length) AS expected, compared.present, compared.equivalent,
+        (SELECT count(*) FROM (SELECT p.position FROM (${projected.sql}) p ORDER BY p.position
+          LIMIT coalesce(($length)::bigint+1,0)) AS bounded) AS native
+      FROM legacy_array a CROSS JOIN LATERAL (
+        SELECT count(m.position) AS present, count(*) FILTER (WHERE CASE WHEN m.position IS NOT NULL
+          AND (e.value -> 'id') IS NOT DISTINCT FROM pg_catalog.to_jsonb(m.message_id)
+          AND m.message_id IS NOT NULL AND e.value IS NOT DISTINCT FROM m.value
+          AND pg_catalog.pg_column_size(e.value $emptyPath)=pg_catalog.pg_column_size(m.value $emptyPath)
+          THEN $sameText ELSE false END) AS equivalent
+        FROM pg_catalog.jsonb_array_elements(CASE WHEN ($length) IS NULL THEN '[]'::jsonb ELSE a.messages END)
+          WITH ORDINALITY AS e(value, ordinal)
+        LEFT JOIN LATERAL (SELECT p.position,p.message_id,p.value $emptyPath AS value FROM (${projected.sql}) p
+          WHERE p.position=(e.ordinal-1)::integer LIMIT 1) m ON true
+      ) compared""", source.args ++ projected.args ++ projected.args)
+  }
+
+  def projectionQuery(c: PostgresFrozenTransferArchive.UnitRead, id: RevisionId): Query = {
+    import PostgresFrozenTransferArchive.{LegacyPositions, Revisions, RevisionWhere, revArgs}
+    val args = revArgs(id)
+    census(Query(s"SELECT snapshot -> 'messages' FROM ONLY ${c.table(Revisions)} WHERE $RevisionWhere AND epoch IS NULL", args),
+      Query(s"SELECT position,message_id,value FROM ONLY ${c.table(LegacyPositions)} WHERE $RevisionWhere", args))
+  }
+
+  final case class Projection(end: Int, renderEquivalent: Boolean)
+  def projection(c: PostgresFrozenTransferArchive.UnitRead, q: Query): Projection = c.must(q) { r =>
+    val expected = r.getInt(1)
+    c.need(!r.wasNull() && expected >= 0)
+    c.need(r.getLong(2) == expected && r.getLong(4) == expected, Refusal.InvalidDensity)
+    Projection(expected, r.getLong(3) == expected)
+  }
+
   def envelope(s: ReadSession, id: RevisionId): Query =
     select(s, id, "CASE WHEN epoch IS NULL THEN snapshot - ARRAY['messages', 'files'] ELSE envelope END")
 

@@ -238,7 +238,7 @@ private[chronicle] object PostgresTransferPreparation {
     val registry = new PostgresFrozenTransferRegistry(fence,frozen)
     private val renderer = PostgresTransferDatumRenderer
     private val overrides = new PostgresFrozenTransferRegistryBlocks(registry,renderer)
-    val archive = new PostgresFrozenTransferArchive(renderer,index,new Reads(root))
+    val archive = new PostgresFrozenTransferArchive(frozen,renderer,index,new Reads(root))
     private val work = new PostgresFrozenTransferWork(fence,renderer)
     private val publication = new PostgresFrozenTransferPublication(renderer,index)
     private val search = new PostgresFrozenTransferSearch(frozen,renderer,index,catalog,defaultIndexing)

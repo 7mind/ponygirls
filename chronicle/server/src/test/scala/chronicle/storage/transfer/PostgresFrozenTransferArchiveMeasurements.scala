@@ -79,7 +79,8 @@ object PostgresFrozenTransferArchiveMeasurements {
   private def plan(s: PostgresTransferFence.ReadSession, label: String, query: Query): Unit = {
     val q = query.copy(sql = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + query.sql)
     val json = io.circe.parser.parse(Sql.one(s.connection, q.sql, q.args*)(_.getString(1)).get).toOption.get
-    val root = json.hcursor.downArray.downField("Plan")
+    val summary = json.hcursor.downArray
+    val root = summary.downField("Plan")
     def walk(c: io.circe.ACursor): Unit = {
       val attrs = List("Node Type", "Index Name", "Actual Rows", "Actual Loops", "Rows Removed by Filter",
         "Rows Removed by Index Recheck", "Shared Hit Blocks", "Shared Read Blocks", "Temp Read Blocks", "Temp Written Blocks")
@@ -87,6 +88,7 @@ object PostgresFrozenTransferArchiveMeasurements {
       c.get[Vector[io.circe.Json]]("Plans").getOrElse(Vector.empty).foreach(p => walk(p.hcursor))
     }
     walk(root)
+    println(s"$label execution-ms=${summary.get[Double]("Execution Time").toOption}")
   }
 
   private def rendering(s: PostgresTransferFence.ReadSession, label: String, q: Query): Unit = {
@@ -113,9 +115,255 @@ object PostgresFrozenTransferArchiveMeasurements {
     println(s"$label hwm-before=$hwm hwm-after=${peak(pid)} jvm-peak-pools=${pools.map(_.getPeakUsage.getUsed).sum}")
   }
 
+  private val WalkShape = "message-walk"
+  private val BlockShape = "blocked-windows"
+  private val WalkMessages = 2048
+  private val WalkBounds = Bounds(16, Bounds.Production.bytes)
+
+  private def walkInput(name: String): IngestRequest = {
+    val input = PgFixtures.snapshot()
+    input.copy(requestId = UUID.nameUUIDFromBytes(name.getBytes(UTF_8)), source = input.source.copy(collectorNamespace = name))
+  }
+
+  private def compressedRow(db: Database, archive: PostgresArchive): Unit = {
+    // Enough entropy to stay above the compressed-datum admission threshold, with a large
+    // compressible tail so the product writer stores the datum compressed.
+    val initial = walkInput("compressed")
+    val raw = "{}"
+    val hash = chronicle.Wire.hash(raw)
+    val message = Message("compressed", None, "user", ascii(24 * 1024) + ("x" * (64 * 1024)), None, 0)
+    val saved = archive.ingest("a", initial.copy(messages = List(message), digest = hash,
+      files = List(RawFile("compressed.jsonl", hash, raw))))
+    val id = RevisionId(saved.sessionId, saved.revision)
+    val fence = PostgresTransferFenceFixture.current(db)
+    val frozen = fence.freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
+    fence.readFrozen(frozen) { s =>
+      import PostgresFrozenTransferArchive.{LegacyPositions, Revisions, revArgs}
+      PostgresFrozenTransferRead.requireOrders(s, Vector(Revisions, LegacyPositions))
+      val p = s.table(LegacyPositions.relation)
+      val r = s.table(Revisions.relation)
+      val (equal, stored, compressed) = Sql.one(s.connection,
+        s"""SELECT r.snapshot #> ARRAY['messages','0'] IS NOT DISTINCT FROM p.value AND
+           r.snapshot #> ARRAY['messages','0','id'] IS NOT DISTINCT FROM pg_catalog.to_jsonb(p.message_id),
+           pg_catalog.pg_column_size(p.value), pg_catalog.pg_column_compression(p.value) IS NOT NULL
+           FROM ONLY $r r JOIN ONLY $p p USING(session_id, revision)
+           WHERE r.session_id=? AND r.revision=? AND r.epoch IS NULL AND p.position=0""", revArgs(id)*)(rs =>
+        (rs.getBoolean(1), rs.getInt(2), rs.getBoolean(3))).get
+      println(s"compressed row equal=$equal stored=$stored compressed=$compressed")
+    }.unsafeRunSync()
+    def lookup(label: String)(source: PostgresTransferFence.ReadSession => Query): Unit =
+      timed(label) {
+        try {
+          val proof = fence.readFrozen(frozen)(s => PostgresTransferDatumRenderer.admit(s, Kind.Message, source(s)).prove()).unsafeRunSync()
+          val origin = ArchiveOrigin.Legacy(id)
+          require(encode(Record.Message(origin, 0, message.id, Value.SemanticJson(proof.json))) ==
+            encode(Record.Message(origin, 0, message.id, Value.SemanticJson(chronicle.Wire.encode(Message.codecJson, message)))),
+            "diagnostic did not reproduce accepted message bytes")
+          println(s"$label admitted canonical-bytes=${proof.ref.length}")
+        } catch { case TransferFailure(code, _, _) => println(s"$label refusal=$code") }
+      }
+    lookup("compressed snapshot path")(s => PostgresFrozenTransferArchiveLegacy.message(s, id, 0))
+    lookup("compressed expanded point row path") { s =>
+      val c = new PostgresFrozenTransferArchive.UnitRead(s, Kind.Message, Placement.Store)
+      PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.LegacyPositions))
+      PostgresFrozenTransferArchiveLegacy.messageRow(c, id, 0)
+    }
+  }
+
+  private def observe(fence: PostgresTransferFence, frozen: Frozen, log: Path, label: String)
+    (run: ((PostgresTransferFence.ReadSession => Boolean) => Boolean) => Unit): Unit = {
+    var units = 0
+    var maxUnit = 0L
+    val logStart = Files.size(log)
+    val started = System.nanoTime()
+    run { body =>
+      val at = System.nanoTime()
+      val done = fence.readFrozen(frozen) { s =>
+        Sql.exec(s.connection, "SET LOCAL log_min_duration_statement = 0")
+        body(s)
+      }.unsafeRunSync()
+      maxUnit = math.max(maxUnit, System.nanoTime() - at)
+      units += 1
+      done
+    }
+    val elapsed = System.nanoTime() - started
+    var statements = 0; var snapshot = 0; var elements = 0; var rows = 0; var points = 0
+    // Extended protocol reports Parse/Bind as well as Execute. Only completed Execute lines count.
+    Using.resource(Files.newInputStream(log)) { stream =>
+      stream.skipNBytes(logStart)
+      Using.resource(new java.io.BufferedReader(new java.io.InputStreamReader(stream, UTF_8))) { reader =>
+        reader.lines().iterator().asScala.filter(_.contains(" ms  execute ")).foreach { line =>
+          statements += 1
+          if (line.contains("snapshot")) snapshot += 1
+          if (line.contains("snapshot #> ARRAY['messages'")) elements += 1
+          if (line.contains("\"ch_messages\"")) {
+            if (line.contains("SELECT value #> '{}'")) points += 1 else rows += 1
+          }
+        }
+      }
+    }
+    require(statements > 0, "diagnostic did not observe SQL executions")
+    println(s"$label units=$units elapsed-ms=${millis(elapsed)} max-unit-ms=${millis(maxUnit)} executions=$statements snapshot=$snapshot elements=$elements position-seeks=$rows point-values=$points")
+  }
+
+  private def messageWalk(db: Database, archive: PostgresArchive): Unit = {
+    val initial = walkInput("walk")
+    val raw = List.fill(WalkMessages)("{}").mkString("\n")
+    val hash = chronicle.Wire.hash(raw)
+    val messages = List.tabulate(WalkMessages)(i => Message(s"generated-$i", None, "user", ascii(256), None, i))
+    val saved = timed("plant walk")(archive.ingest("a", initial.copy(messages = messages, digest = hash,
+      files = List(RawFile("walk.jsonl", hash, raw)))))
+    val id = RevisionId(saved.sessionId, saved.revision)
+    val origin = ArchiveOrigin.Legacy(id)
+    val expected = messages.iterator.zipWithIndex.map { (m, n) =>
+      encode(Record.Message(origin, n, m.id, Value.SemanticJson(chronicle.Wire.encode(Message.codecJson, m))))
+    }.toVector
+    val root = Path.of(sys.env("PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT"))
+    val log = root.resolve("server.log")
+    val fence = PostgresTransferFenceFixture.current(db)
+    val asked = PostgresTransferFenceFixture.request()
+    val frozen = fence.freeze(asked).unsafeRunSync()
+    val kinds = PostgresFrozenTransferArchive.orderKinds
+    val reader = new PostgresFrozenTransferArchive(frozen, PostgresTransferDatumRenderer,
+      new PostgresTransferOrderMemory().open(frozen, kinds), new PostgresFrozenTransferArchiveFiles.Reads(None))
+    val stored = fence.readFrozen(frozen) { s =>
+      Sql.one(s.connection, s"SELECT pg_catalog.pg_column_size(snapshot) FROM ONLY ${s.table(PostgresFrozenTransferArchiveLegacy.Relation)} WHERE session_id=? AND revision=? AND epoch IS NULL",
+        id.session, id.revision)(_.getInt(1)).get
+    }.unsafeRunSync()
+    println(s"walk snapshot stored=$stored messages=$WalkMessages")
+
+    def indexWalk(label: String, kind: Kind)(step: (PostgresTransferFence.ReadSession, Frozen, Kind) => Boolean): Unit =
+      observe(fence, frozen, log, s"walk $label") { checked => while (!checked(s => step(s, frozen, kind))) () }
+    Vector(Kind.Origin, Kind.Message).foreach { kind =>
+      indexWalk(s"prepare $kind", kind)(reader.prepareStep)
+      indexWalk(s"compare $kind", kind)(reader.compareStep)
+    }
+    val dir = Files.createTempDirectory(root, "archive-walk-")
+    Using.resource(PostgresTransferBlockDirectory.open(dir, frozen, Set(Kind.Message))) { blocks =>
+      while (blocks.prepareStep() == PostgresTransferBlockSeam.DirectoryState.Checking) ()
+      def walk(label: String, bounds: Bounds)(receive: (Option[Cursor], PostgresTransferBlockSeam.ParentPage) => Unit): Unit = {
+        var after = Option.empty[Cursor]
+        var seen = 0
+        var maxPage = 0
+        observe(fence, frozen, log, s"walk $label") { checked =>
+          def step(s: PostgresTransferFence.ReadSession): Boolean = {
+            val page = reader.parents(s, frozen, Kind.Message, after, bounds)
+            receive(after, page)
+            page.read.page.records.foreach { r =>
+              require(seen < expected.size && encode(r) == expected(seen), "walk differs from accepted input")
+              seen += 1
+            }
+            maxPage = math.max(maxPage, page.read.page.records.size)
+            after = page.read.page.next
+            after.isEmpty
+          }
+          while (!checked(step)) ()
+        }
+        require(seen == expected.size, "walk did not reach all messages")
+        println(s"walk $label canonical-messages=$seen max-messages-per-unit=$maxPage")
+      }
+      walk("parent-record", WalkBounds)((after, page) => blocks.record(Kind.Message, after, WalkBounds, page))
+      walk("parent-compare", WalkBounds)((after, page) => blocks.compare(Kind.Message, after, WalkBounds, page.read.page))
+      blocks.publish()
+      walk("copy", WalkBounds)((_, _) => ())
+    }
+    fence.readFrozen(frozen) { s =>
+      import PostgresFrozenTransferArchive.{LegacyPositions, Revisions}
+      PostgresFrozenTransferRead.requireOrders(s, Vector(LegacyPositions, Revisions))
+      val t = s.table(LegacyPositions.relation)
+      def seek(label: String, where: String, params: Seq[Sql.Param]): Unit =
+        plan(s, label, Query(s"SELECT session_id,revision,position FROM ONLY $t $where ORDER BY session_id,revision,position LIMIT 1", params))
+      seek("walk first seek", "", Seq.empty)
+      seek("walk late seek", "WHERE (session_id,revision,position)>(?,?,?)", Seq(id.session, id.revision, WalkMessages - 2))
+      seek("walk eof seek", "WHERE (session_id,revision,position)>(?,?,?)", Seq(id.session, id.revision, WalkMessages - 1))
+      val c = new PostgresFrozenTransferArchive.UnitRead(s, Kind.Message, Placement.Store)
+      val source = PostgresFrozenTransferArchiveLegacy.messageRow(c, id, WalkMessages - 1)
+      plan(s, "walk late datum plan", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT value::text FROM datum"))
+    }.unsafeRunSync()
+    val cancelling = fence.beginCancel(asked.id).unsafeRunSync()
+    fence.thaw(cancelling, PostgresTransferFenceFixture.negative(cancelling), None).unsafeRunSync()
+    compressedRow(db, archive)
+  }
+
+  private def blockedWindows(db: Database, archive: PostgresArchive): Unit = {
+    import PostgresTransferBlockSeam.{Coordinate, DirectoryState, Window}
+    import PostgresTransferOrderSeam.*
+    val initial = walkInput(BlockShape)
+    val raw = "{}"
+    val hash = chronicle.Wire.hash(raw)
+    val message = Message("blocked", None, "user", ascii(BlockBytes + 73), None, 0)
+    val saved = archive.ingest("a", initial.copy(messages = List(message), digest = hash,
+      files = List(RawFile("blocked.jsonl", hash, raw))))
+    val id = RevisionId(saved.sessionId, saved.revision)
+    val want = canonicalJson(chronicle.Wire.encode(Message.codecJson, message))
+    val ref = ValueRef(want.size.toLong, Digest.hash(want))
+    require(want.size > BlockBytes && want.size <= 2 * BlockBytes)
+    val fence = PostgresTransferFenceFixture.current(db)
+    val frozen = fence.freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
+    val kinds = PostgresFrozenTransferArchive.orderKinds
+    def checked[A](use: PostgresTransferFence.ReadSession => A): A = fence.readFrozen(frozen)(use).unsafeRunSync()
+    def make(index: Index): PostgresFrozenTransferArchive =
+      new PostgresFrozenTransferArchive(frozen, PostgresTransferDatumRenderer, index, new PostgresFrozenTransferArchiveFiles.Reads(None))
+    val fast = make(new PostgresTransferOrderMemory().open(frozen, kinds))
+    Vector(Kind.Origin, Kind.Message).foreach { kind =>
+      def drain(step: (PostgresTransferFence.ReadSession, Frozen, Kind) => Boolean): Unit = {
+        var units = 0
+        var done = false
+        while (!done && units < 8) { done = checked(s => step(s, frozen, kind)); units += 1 }
+        require(done, "one legacy revision did not finish its order walk")
+      }
+      drain(fast.prepareStep)
+      drain(fast.compareStep)
+    }
+    val old = new PostgresTransferOrderMemory().open(frozen, kinds)
+    checked { _ =>
+      // A completed pre-certificate directory selects the merged snapshot path on these same rows.
+      val p = old.partition(frozen, Kind.Origin, _ => None)
+      val addr = Address(Vector(Coordinate.Id(id.session), Coordinate.Number(id.revision)), None)
+      val key = Identity.Fixed(Kind.Origin, Vector(Part.Archive(ArchiveOrigin.Legacy(id))))
+      val at = Frontier.At(0, addr, None, None)
+      val start = Step(Frontier.Start, at, Vector(Entry(Span.One(key), addr)), Vector.empty, Set.empty)
+      val end = Step(at, Frontier.End, Vector.empty, Vector.empty, Set.empty)
+      p.prepare(start); p.prepare(end); p.compare(start); p.compare(end)
+    }
+    val slow = make(old)
+    val root = Path.of(sys.env("PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT"))
+    val log = root.resolve("server.log")
+    val snap = ExportWitness.Source(frozen).snapshot
+    Using.resource(PostgresTransferBlockDirectory.open(Files.createTempDirectory(root, "archive-window-"), frozen, Set(Kind.Message))) { blocks =>
+      while (blocks.prepareStep() == DirectoryState.Checking) ()
+      def parents(s: PostgresTransferFence.ReadSession) = fast.parents(s, frozen, Kind.Message, None, WalkBounds)
+      val descriptor = checked { s =>
+        val page = parents(s)
+        blocks.record(Kind.Message, None, WalkBounds, page)
+        require(page.read.page.next.isEmpty && page.fields.size == 1 && page.fields.head.entry.ref == ref)
+        page.fields.head.entry
+      }
+      checked(s => blocks.compare(Kind.Message, None, WalkBounds, parents(s).read.page))
+      blocks.publish()
+      var after = Option.empty[Cursor]
+      Vector("first" -> 0L, "last" -> BlockBytes.toLong).foreach { (label, offset) =>
+        Vector("snapshot" -> slow, "row" -> fast).foreach { (path, reader) =>
+          observe(fence, frozen, log, s"blocked $label $path") { checked =>
+            checked { s =>
+              val selected = blocks.seek(after).get
+              require(selected.entry == descriptor && selected.window == Window.Datum(offset))
+              val bytes = reader.block(s, selected.entry, selected.window)
+              require(bytes == want.slice(offset.toInt, offset.toInt + BlockBytes), "block differs from accepted input")
+              true
+            }
+          }
+        }
+        val key = Key(Kind.ValueBlock, Vector(Part.Parent(descriptor.parent), Part.Num(descriptor.field.ordinal), Part.Num(offset)))
+        after = Some(Cursor(Kind.ValueBlock, snap, CursorPosition.Keyset(key)))
+      }
+    }
+  }
+
   def main(args: Array[String]): Unit = {
     PostgresAdapter.required()
-    require(args.isEmpty || args.toVector == Vector("compact-projection"), "unknown archive diagnostic shape")
+    val observed = args.toVector == Vector(WalkShape) || args.toVector == Vector(BlockShape)
+    require(args.isEmpty || args.toVector == Vector("compact-projection") || observed, "unknown archive diagnostic shape")
     val initial = PgFixtures.config()
     val role = "archive_measure_" + UUID.randomUUID().toString.replace("-", "")
     val config = initial.copy(databaseUser = role, maxBodyBytes = Config.maximumBodyBytes,
@@ -125,12 +373,17 @@ object PostgresFrozenTransferArchiveMeasurements {
       Sql.exec(admin, s"CREATE ROLE $role LOGIN PASSWORD '$credentials'")
       try {
         Sql.exec(admin, s"CREATE SCHEMA $role AUTHORIZATION $role")
+        if (observed) Sql.exec(admin, s"GRANT SET ON PARAMETER log_min_duration_statement TO $role")
         Sql.exec(admin, s"ALTER ROLE $role SET search_path TO $role,public")
         Sql.exec(admin, s"ALTER ROLE $role SET log_parameter_max_length TO 0")
         Sql.exec(admin, s"ALTER ROLE $role SET log_parameter_max_length_on_error TO 0")
+        Sql.exec(admin, s"ALTER ROLE $role SET log_temp_files TO 0")
         Using.resource(new Database(config, IndexProfileCatalog.current(config))) { db =>
           db.initialize()
           val archive = new PostgresArchive(db, config)
+          if (args.contains(WalkShape)) messageWalk(db, archive)
+          else if (args.contains(BlockShape)) blockedWindows(db, archive)
+          else {
           val started = System.nanoTime()
           val planted = timed("plant legacy")(archive.ingest("a", request(args.nonEmpty)))
           val id = RevisionId(planted.sessionId, planted.revision)
@@ -180,6 +433,9 @@ object PostgresFrozenTransferArchiveMeasurements {
               val source = PostgresFrozenTransferArchiveLegacy.message(s, revision, position)
               plan(s, s"$label message size", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT pg_catalog.pg_column_size(value)::bigint,pg_catalog.pg_column_compression(value),pg_catalog.current_setting('server_encoding')='UTF8' FROM datum"))
               plan(s, s"$label message render", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT value::text FROM datum"))
+              val c = new PostgresFrozenTransferArchive.UnitRead(s, Kind.Message, Placement.Store)
+              val row = PostgresFrozenTransferArchiveLegacy.messageRow(c, revision, position)
+              plan(s, s"$label message row render", row.copy(sql = s"WITH datum(value) AS MATERIALIZED (${row.sql}) SELECT value::text FROM datum"))
             }
             unit(s"late file plans $label") { s =>
               PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.Revisions))
@@ -191,6 +447,12 @@ object PostgresFrozenTransferArchiveMeasurements {
               plan(s, s"$label raw payload", PostgresFrozenTransferArchiveLegacy.raw(s, revision, 0, offset, length))
             }
           }
+          unit("largest revision proof plan") { s =>
+            import PostgresFrozenTransferArchive.{LegacyPositions, Revisions, UnitRead}
+            PostgresFrozenTransferRead.requireOrders(s, Vector(Revisions, LegacyPositions))
+            val c = new UnitRead(s, Kind.Origin, Placement.Store)
+            plan(s, "largest revision proof", PostgresFrozenTransferArchiveLegacy.projectionQuery(c, id))
+          }
           System.gc() // isolate rendering's JVM-pool high water from planting
           unit("late message") { s => rendering(s, "late legacy message", PostgresFrozenTransferArchiveLegacy.message(s, id, late)) }
           unit("late raw") { s =>
@@ -201,17 +463,19 @@ object PostgresFrozenTransferArchiveMeasurements {
           println(s"legacy snapshot stored=$stored expanded=$expanded messages=$MessageCount raw=$FileBytes")
           val rawWindows = byteAt / BlockBytes + 1
           val kinds = PostgresFrozenTransferArchive.orderKinds
-          val prepared = new PostgresFrozenTransferArchive(PostgresTransferDatumRenderer,
+          val prepared = new PostgresFrozenTransferArchive(frozen, PostgresTransferDatumRenderer,
             new PostgresTransferOrderMemory().open(frozen, kinds), new PostgresFrozenTransferArchiveFiles.Reads(None))
-          def prep(kind: Kind): Unit = {
+          def prep(kind: Kind, label: String)(step: (PostgresTransferFence.ReadSession, Frozen, Kind) => Boolean): Unit = {
             var done = false; var steps = 0
             while (!done && steps < 16) {
-              done = fence.readFrozen(frozen)(s => prepared.prepareStep(s, frozen, kind)).unsafeRunSync()
+              unit(s"order $label $kind step $steps") { s => done = step(s, frozen, kind) }
               steps += 1
             }
             require(done, "small number of revision cuts must fit preparation budget")
           }
-          Vector(Kind.Message, Kind.File, Kind.FileBlock).foreach(prep)
+          prep(Kind.Origin, "prepare")(prepared.prepareStep)
+          prep(Kind.Origin, "compare")(prepared.compareStep)
+          Vector(Kind.Message, Kind.File, Kind.FileBlock).foreach(kind => prep(kind, "prepare")(prepared.prepareStep))
           val archiveOrigin = ArchiveOrigin.Legacy(id)
           val file = FileId(archiveOrigin, 0)
           val digest = ExportWitness.Source(frozen).snapshot
@@ -220,30 +484,33 @@ object PostgresFrozenTransferArchiveMeasurements {
             Vector(Part.Archive(archiveOrigin), Part.Num(0), Part.Num(byteAt-BlockBytes)))))
           val oneRow = Bounds(1, Bounds.Production.bytes)
           unit("late message page including seek") { s =>
-            val page = prepared.parents(s, frozen, Kind.Message, Some(msgCursor), oneRow).read.page
-            require(page.records.size == 1)
+            val read = prepared.parents(s, frozen, Kind.Message, Some(msgCursor), oneRow).read
+            require(read.page.records.size == 1)
+            println(s"late message page native-charge=${read.nativeBytes} frame-bytes=${read.frameBytes}")
           }
           unit("late file block page including seek and file metadata") { s =>
             val page = prepared.parents(s, frozen, Kind.FileBlock, Some(rawCursor), oneRow).read.page
             require(page.records.size == 1)
           }
           unit("late independent file window") { s => require(prepared.storeFileWindow(s, frozen, file, byteAt, byteCount).size == byteCount) }
-          // Count only accesses to the large snapshot. A semantic proof selects it three times
-          // (size, numeric/depth probe, text); Revision also has two array counts. Each file block has
-          // two counts, two size extractions, three metadata extractions, and one raw extraction.
-          val parentWalk = 3L * MessageCount + 5
+          // Project only accesses to the large containing snapshot, not row or TOAST I/O.
+          // Proved Message pages have none. Revision has two array counts and three envelope reads.
+          // Each file block keeps two counts, two size extractions, three metadata extractions and one raw extraction.
+          val parentWalk = 5L
           // Origin reads two counts twice (row and resume); RevisionFile and File each read a seven-fetch
           // row and a two-fetch resume; FileBlock rereads seven metadata scalars when crossing its end.
           val remainingKinds = 4L + 9L + 9L + 8L * rawWindows + 7L
           val copyFetches = parentWalk + remainingKinds
-          // Each order walk reads two counts for Origin, Message, RecordKey, RevisionFile, and File.
-          // FileBlock additionally reads the seven-fetch row, then two counts on leaving its slots.
+          // Each order walk reads two counts for Message, RecordKey, RevisionFile and File.
+          // Origin reads one count and the array proof. FileBlock additionally reads the seven-fetch
+          // row, then two counts on leaving its slots.
           val largeKey = Key(Kind.Revision, Vector(Part.Id(id.session), Part.Num(id.revision)))
           val smallKey = Key(Kind.Revision, Vector(Part.Id(neighbor.session), Part.Num(neighbor.revision)))
           val prepare = 19L + (if (keyOrder.lt(largeKey, smallKey)) 2L else 0L) // the small row checks its base predecessor
           val compare = 19L
           val fileProof = 8L * rawWindows
-          val phases = Vector("order-prepare" -> prepare, "order-compare" -> compare, "parent-record" -> parentWalk,
+          val phases = Vector("order-prepare-other" -> (prepare - 1), "order-compare-other" -> (compare - 1),
+            "order-prepare-proof" -> 1L, "order-compare-proof" -> 1L, "parent-record" -> parentWalk,
             "parent-compare" -> parentWalk, "remaining-seal-kinds" -> remainingKinds, "whole-file-proof" -> fileProof,
             "revision-prefix-proof" -> fileProof)
           val sealFetches = phases.map(_._2).sum
@@ -274,10 +541,18 @@ object PostgresFrozenTransferArchiveMeasurements {
           probes.foreach { (n, r) =>
             System.gc() // isolate each diagnostic's JVM allocation from the loaded fixture
             unit(s"legacy message of $n")(s => rendering(s, s"legacy message of $n", PostgresFrozenTransferArchiveLegacy.message(s, r, 0)))
+            System.gc()
+            unit(s"legacy point row of $n") { s =>
+              PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.LegacyPositions))
+              val c = new PostgresFrozenTransferArchive.UnitRead(s, Kind.Message, Placement.Store)
+              rendering(s, s"legacy point row of $n", PostgresFrozenTransferArchiveLegacy.messageRow(c, r, 0))
+            }
+          }
           }
         }
       } finally {
         Sql.exec(admin, s"DROP SCHEMA $role CASCADE")
+        if (observed) Sql.exec(admin, s"REVOKE SET ON PARAMETER log_min_duration_statement FROM $role")
         Sql.exec(admin, s"DROP ROLE $role")
       }
     }
