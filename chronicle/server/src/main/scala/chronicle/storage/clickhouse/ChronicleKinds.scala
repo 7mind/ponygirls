@@ -174,6 +174,13 @@ object ChronicleKinds {
   val RawSpan: Kind = kind("rawspan", List(Id("source"), Id("epoch"), Number("file", 10), Number("bucket", 19), Number("start", 19)),
     "none", "s1 stage, s2 segment, n1 length, n2 stage ordinal", "byte seeks in ch_raw", "H5a")
 
+  val FileRoot: Kind = kind("fileroot", List(Fixed(List("raw"))), "root binding and adoption state", "", "raw filesystem authority", "H5b")
+  val FileObject: Kind = kind("fileobject", List(Id("object")), "root, owner, generation, length, digest and disposition", "", "point-addressed object naming and escape fences", "H5b")
+  val FileSpan: Kind = kind("filespan", List(Id("source"), Id("epoch"), Number("file", 10), Number("bucket", 19), Number("start", 19)),
+    "one logical bucket slice proof", "s1 object ID, n1 length", "filesystem byte seeks", "H5b")
+  val FileObserved: Kind = kind("fileobserved", List(Id("object")), "root binding", "t1 first observation", "orphan scan age", "H5b")
+  val FileOwned: Kind = kind("fileowned", List(Id("source"), Id("object")), "none", "", "source-owned physical cleanup", "H5b")
+
   // Uploads.
   val Upload: Kind = kind("upload", List(Id("upload")), "declaration, phase, counters, digest state, terminal time", "s1 owner, s2 source, t1 lease end", "ch_uploads", "A6")
   val UploadBy: Kind = kind("uploadby", List(Text("owner"), Id("upload")), "none", "", "the owner's count of live attempts", "A6")
@@ -306,7 +313,8 @@ object ChronicleKinds {
   val Collector: Kind = kind("collector", List(Text("owner"), Text("collector id")), "the report, received at", "n1 sequence", "ch_collector_progress", "A4a")
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
-  val All: Vector[Kind] = Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src, Tombstone, PurgeQ,
+  val All: Vector[Kind] = Vector(FileRoot, FileObject, FileSpan, FileObserved, FileOwned) ++
+    Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src, Tombstone, PurgeQ,
     SrcBy, Receipt, Rev, Seg, RawSpan, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, LVer, Pub,
     PubTag, LTag, GCount, Producer, Retire, Reindex, ReindexLatest, CohortMember, CohortRun, CohortSource, PinRetirement, RetirementGuard, RetirementTicket, Collector, Layout, AccountFence)
 

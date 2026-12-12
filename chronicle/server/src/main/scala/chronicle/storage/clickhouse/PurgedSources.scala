@@ -31,13 +31,15 @@ private[clickhouse] object PurgedSources {
 /** Erasure deletes control rows, not their versions or the staged bytes. Each step is its own unit; the rows
   * that name a job, generation or retirement stay as cursors until its children are gone. The first unfinished
   * source is rediscovered on every step, so an interruption or an unknown outcome needs no in-memory state. */
-private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (WriteView => Boolean) => Boolean) {
+private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (WriteView => Boolean) => Boolean, files: Option[() => ClickHouseFileRecovery]) {
   import ChronicleKinds.*
 
   private val bound = math.min(limits.maintenanceRows, limits.unitRows - 1)
   private val deleteBytes = limits.unitBytes - Measure.HeaderBytes
 
-  def complete(): IO[Unit] = IO.blocking(run(step)).iterateWhile(identity).void
+  def complete(): IO[Unit] = IO.blocking {
+    run(step) && files.forall(_().continuePurge())
+  }.iterateWhile(identity).void
 
   private def step(view: WriteView): Boolean = first(view, PurgeQ, "", "body" -> "body")(row => row.text("key") -> row.text("body")).exists { (marker, owner) =>
     val source = Stored.id(PurgeQ, marker)
@@ -64,7 +66,8 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
       if (producer.isEmpty) Stored.broken(Rev)
       remove(view, Producer, Producer.key(owner, producer, source), 1) || delete(view, Rev, firstRevision)
     } || remove(view, Pub, Pub.key(owner, source), 1) || remove(view, PubTag, PubTag.key(owner, source), 1) ||
-      List(Rev, RawSpan, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), if (kind == JobKey || kind == CkHash) 1 else bound))
+      List(Rev, RawSpan, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), if (kind == JobKey || kind == CkHash) 1 else bound)) ||
+      (files.nonEmpty && (remove(view, FileSpan, FileSpan.prefix(source), bound) || ClickHouseFileRecovery.waiting(view, source)))
   }
 
   private def eraseJob(view: WriteView, owner: String, job: UUID): Boolean =

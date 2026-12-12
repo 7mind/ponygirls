@@ -274,13 +274,29 @@ private[clickhouse] object RevRow extends RowCodec[StoredRevision] {
   def description(described: Long, owner: String, head: Int, indexed: Option[Int]): Long =
     described + ReadBudget.bytes(Json.obj("owner" -> Json.fromString(owner), "revision" -> Json.fromInt(head), "indexed" -> indexed.fold(Json.Null)(Json.fromInt)))
   def key(source: UUID, revision: Int): String = kind.key(source, revision)
-  def row(value: StoredRevision): Row = Row(kind.name, key(value.source, value.revision), Json.obj(
+  private val FileTag = "fs:"
+  def packedRaw(binding: chronicle.storage.files.RootBinding, state: Option[String]): Option[String] =
+    Some(FileTag + ClickHouseFileRows.rootText(binding) + ":" + state.getOrElse(""))
+  def rawEncoding(value: Option[String]): (Option[chronicle.storage.files.RootBinding], Option[String]) = value match {
+    case Some(tagged) if tagged.startsWith(FileTag) =>
+      val pieces = tagged.substring(FileTag.length).split(":", -1)
+      if (pieces.length != 2) ClickHouseFileRows.bindingFailure()
+      Some(ClickHouseFileRows.rootValue(pieces(0))) -> Option.when(pieces(1).nonEmpty)(pieces(1))
+    case native => None -> native
+  }
+  def row(value: StoredRevision): Row = {
+    val (root, state) = rawEncoding(value.rawState)
+    val body = Json.obj(
     "binding" -> Json.fromString(value.binding.toString), "epoch" -> Json.fromString(value.epoch.toString), "segments" -> Json.fromInt(value.segments),
     "messages" -> Json.fromInt(value.messages), "records" -> Json.fromInt(value.records), "messageBytes" -> Json.fromLong(value.messageBytes),
     "fragments" -> Json.fromLong(value.fragments),
     "files" -> Json.fromValues(value.files.map(file => Json.obj("path" -> Json.fromString(file.path), "sha256" -> Json.fromString(file.sha256), "bytes" -> Json.fromLong(file.bytes)))),
-    "chain" -> Json.fromString(value.chain), "rawState" -> maybe(value.rawState), "messageTime" -> maybe(value.messageTime), "described" -> Json.fromLong(value.described),
-    "envelope" -> value.envelope).noSpaces, Columns.empty.copy(s1 = value.epoch.toString, s2 = value.segments.toString, n1 = value.messages.toLong, n2 = value.described))
+      "chain" -> Json.fromString(value.chain), "rawState" -> maybe(state), "messageTime" -> maybe(value.messageTime), "described" -> Json.fromLong(value.described),
+      "envelope" -> value.envelope)
+    val placed = root.fold(body)(r => body.mapObject(_.add("rawRoot", Json.fromString(ClickHouseFileRows.rootText(r)))))
+    Row(kind.name, key(value.source, value.revision), placed.noSpaces,
+      Columns.empty.copy(s1 = value.epoch.toString, s2 = value.segments.toString, n1 = value.messages.toLong, n2 = value.described))
+  }
   /** The extent of the revision whose row is under `key`, from the row's typed columns as a statement answered them:
     * `s1` the epoch, `s2` the count of segments in digits, `n1` the count of messages, as [[row]] wrote them. A row
     * that holds anything else there is a broken row: one of the layout before this one has no count of segments. */
@@ -296,8 +312,10 @@ private[clickhouse] object RevRow extends RowCodec[StoredRevision] {
       val of = file.asObject.getOrElse(broken(kind))
       StoredFile(of.text(kind, "path"), of.text(kind, "sha256"), of.whole(kind, "bytes"))
     }
+    val state = body.maybeText(kind, "rawState")
+    val placed = body("rawRoot").fold(state)(raw => packedRaw(ClickHouseFileRows.rootValue(raw.asString.getOrElse(ClickHouseFileRows.bindingFailure())), state))
     StoredRevision(id(kind, key(0)), number(kind, key(1), 10), body.id(kind, "binding"), body.id(kind, "epoch"), body.number(kind, "segments"), body.number(kind, "messages"),
-      body.number(kind, "records"), body.whole(kind, "messageBytes"), body.whole(kind, "fragments"), files, body.text(kind, "chain"), body.maybeText(kind, "rawState"),
+      body.number(kind, "records"), body.whole(kind, "messageBytes"), body.whole(kind, "fragments"), files, body.text(kind, "chain"), placed,
       body.maybeText(kind, "messageTime"), body.whole(kind, "described"), body.json(kind, "envelope"))
   }
 }
