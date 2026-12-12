@@ -47,25 +47,16 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
       Sql.exec(c,"""SELECT pg_catalog.set_config('lock_timeout',
         least(coalesce(nullif((extract(epoch FROM pg_catalog.current_setting('lock_timeout')::interval)*1000)::bigint,0),?),?)::text,true)""",LockWaitMillis,LockWaitMillis)
       Sql.exec(c,TransferReadLock)
-      val schema = Schema.current(c)
-      val session = schema.isolatedRead(c)
-      check(schema.installed(c),Refusal.SourceLayout)
-      val state = schema.state(c)
+      val owner = Schema.isolateCurrentRead(c)
+      val schema = new Schema(owner)
+      val state = schema.readState(c)
       state.standing match {
         case SourceStanding.Frozen(actual) if actual == expected && bindings.matches(actual.header) => ()
         case _ => throw TransferFailure(Refusal.SourceChanged)
       }
-      val (_, layout, required) = PostgresLifecycle.searchFillSchema
-      val ledger = schema.table(Ledger)
-      val maximum = Sql.one(c,s"SELECT max(version) FROM ONLY $ledger") { r =>
-        Option(r.getObject(1,classOf[java.lang.Integer])).map(_.intValue())
-      }.flatten
-      val held = Sql.rows(c,s"SELECT version FROM ONLY $ledger WHERE version BETWEEN ? AND ?",required.min,layout)(_.getInt(1)).toSet
-      check(expected.header.sourceLayout == layout && maximum.contains(layout) && required.subsetOf(held),Refusal.SourceLayout)
-      val tables = schema.tables(c)
-      check(tables == state.tables,Refusal.SourceLayout)
-      schema.requireGuards(c,tables)
-      materialize(new ReadSession(c,session,tables.map(_.name).toSet))
+      schema.requireReadLedger(c,expected.header.sourceLayout)
+      val tables = schema.guardedReadTables(c,state.tables)
+      materialize(new ReadSession(c,owner,tables))
     } catch {
       case e: StorageFailure if e.state.exists(Set("55P03","57014","40P01","25P04")) => throw TransferFailure(Refusal.SourceBusy)
       case e: StorageFailure if e.state.exists(Set("42P01","42703","42804","3F000","42501")) => throw TransferFailure(Refusal.SourceLayout)
@@ -238,6 +229,11 @@ private[chronicle] object PostgresTransferFence {
   }
 
   private final case class Table(oid: Long, name: String)
+  /** One member of the owning schema's complete heap/partition/foreign-table inventory. Keep
+    * ineligible and unguarded members visible: guard coverage is not the table inventory. This
+    * observation belongs to just the transaction that holds the shared transfer lock.
+    */
+  private final case class ReadMember(table: Table, kind: String, owned: Boolean, guarded: Boolean)
   private final case class Cancellation(cancelling: Cancelling, disabled: Disabled, root: Option[RootReclaim])
   private final case class State(standing: SourceStanding, tables: List[Table]) {
     def archive: UUID = standing match {
@@ -285,12 +281,6 @@ private[chronicle] object PostgresTransferFence {
 
   private final class Schema(name: String) {
     def table(relation: String): String = s"${ident(name)}.${ident(relation)}"
-    def isolatedRead(c: Connection): String = {
-      // The account library uses unqualified relations. Check their membership separately, and do not resolve
-      // a missing relation in a later schema or in pg_temp before the owning schema.
-      Sql.exec(c,s"SET LOCAL search_path TO pg_catalog,${ident(name)},pg_temp")
-      name
-    }
     private def kind(c: Connection, relation: String): Option[String] = Sql.one(c,"""SELECT r.relkind::text
       FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=? AND r.relname=?""",name,relation)(_.getString(1))
     def installed(c: Connection): Boolean = kind(c,Ledger).exists { k =>
@@ -299,6 +289,9 @@ private[chronicle] object PostgresTransferFence {
     }
     def state(c: Connection): State = {
       check(kind(c,Control).contains("r") && kind(c,Closed).contains("r"),Refusal.SourceLayout)
+      controlRow(c)
+    }
+    private def controlRow(c: Connection): State = {
       Sql.rows(c,s"SELECT singleton,archive,phase,witness FROM ONLY ${table(Control)} LIMIT 2") { row =>
         val columns = row.getMetaData
         check(List(1,2,3,4).map(columns.getColumnTypeName) == List("bool","uuid","text","jsonb"),Refusal.SourceLayout)
@@ -329,6 +322,48 @@ private[chronicle] object PostgresTransferFence {
         case found :: Nil => found
         case _ => throw TransferFailure(Refusal.SourceLayout)
       }
+    }
+    /** The marker read can wait for DDL. Observe both control relation kinds in the next
+      * READ COMMITTED statement, not from the pre-wait snapshot used to identify the ledger.
+      */
+    def readState(c: Connection): State = {
+      check(installed(c),Refusal.SourceLayout)
+      val kinds = Sql.rows(c,"""SELECT r.relname,r.relkind::text FROM pg_catalog.pg_class r
+        JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=? AND r.relname IN (?,?)""",
+        name,Control,Closed)(r => r.getString(1) -> r.getString(2))
+      def heap(relation: String): Boolean = kinds.collect { case (`relation`,k) => k } == List("r")
+      check(heap(Control) && heap(Closed),Refusal.SourceLayout)
+      controlRow(c)
+    }
+    def requireReadLedger(c: Connection, frozenLayout: Int): Unit = {
+      val (_,layout,required) = PostgresLifecycle.searchFillSchema
+      val ledger = table(Ledger)
+      // Independent arms: max over the whole ledger (even if empty); actual held versions only
+      // in the bounded interval. A retained optional marker is valid but cannot replace a required one.
+      val versions = Sql.rows(c,s"""SELECT true,max(version) FROM ONLY $ledger
+        UNION ALL SELECT false,version FROM ONLY $ledger WHERE version BETWEEN ? AND ?""",required.min,layout) { r =>
+        if (r.getBoolean(1)) Left(Option(r.getObject(2,classOf[java.lang.Integer])).map(_.intValue()))
+        else Right(r.getInt(2))
+      }
+      val maxima = versions.collect { case Left(n) => n }
+      val held = versions.collect { case Right(n) => n }.toSet
+      check(frozenLayout == layout && maxima == List(Some(layout)) && required.subsetOf(held),Refusal.SourceLayout)
+    }
+    def guardedReadTables(c: Connection, frozenTables: List[Table]): Set[String] = {
+      // Start from ALL eligible catalog kinds, never from matching triggers, listed OIDs or
+      // owned tables only. EXISTS annotates each actual OID without multiplying or losing it.
+      val members = Sql.rows(c,"""SELECT r.oid::bigint,r.relname,r.relkind::text,pg_catalog.pg_get_userbyid(r.relowner)=current_user,
+        EXISTS(SELECT 1 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+          WHERE t.tgrelid=r.oid AND t.tgname=? AND t.tgtype=62 AND t.tgenabled='A' AND NOT t.tgisinternal
+            AND t.tgqual IS NULL AND p.pronamespace=n.oid AND p.proname=?)
+        FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace
+        WHERE n.nspname=? AND r.relkind IN ('r','p','f') ORDER BY r.relname COLLATE pg_catalog."C"""",Guard,GuardFunction,name) { r =>
+        ReadMember(Table(r.getLong(1),r.getString(2)),r.getString(3),r.getBoolean(4),r.getBoolean(5))
+      }
+      val (system,content) = members.partition(m => m.table.name == Control || m.table.name == Closed)
+      check(members.forall(m => m.owned && m.kind != "f") && system.forall(_.kind == "r") && system.map(_.table.name).toSet == Set(Control,Closed) &&
+        content.map(_.table) == frozenTables && content.forall(_.guarded),Refusal.SourceLayout)
+      content.map(_.table.name).toSet
     }
     def closed(c: Connection, id: FreezeId): Option[Cancellation] =
       Sql.one(c,s"SELECT receipt::text FROM ONLY ${table(Closed)} WHERE freeze_id=?",id.value)(r => decode[Cancellation](r.getString(1)))
@@ -379,6 +414,12 @@ private[chronicle] object PostgresTransferFence {
     }
   }
   private object Schema {
+    /** Resolve the original schema once, before changing the local path used by account SQL.
+      * A missing current schema has no row; %I quotes even a schema name containing commas or quotes.
+      */
+    def isolateCurrentRead(c: Connection): String = Sql.one(c,"""WITH owner AS MATERIALIZED (SELECT pg_catalog.current_schema() AS name)
+      SELECT name,pg_catalog.set_config('search_path',pg_catalog.format('pg_catalog,%I,pg_temp',name),true)
+      FROM owner WHERE name IS NOT NULL""")(_.getString(1)).getOrElse(throw TransferFailure(Refusal.SourceLayout))
     def current(c: Connection): Schema = new Schema(Sql.one(c,"SELECT pg_catalog.current_schema()") { r =>
       Option(r.getString(1)).getOrElse(throw TransferFailure(Refusal.SourceLayout))
     }.get)
