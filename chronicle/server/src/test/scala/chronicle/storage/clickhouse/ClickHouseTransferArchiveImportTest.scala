@@ -153,6 +153,21 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
       println(s"Archive reopen: ${records.count(r => ClickHouseTransferArchiveImport.kinds(r.kind))} rows; copy ${(stageEnd - begin) / 1e9}s; validate+promote with faults ${(promotionEnd - stageEnd) / 1e9}s; readback ${(end - promotionEnd) / 1e9}s; observed active bytes=$peak")
       val stages = fixture.db.rows(s"SELECT DISTINCT stage FROM ${ChronicleTables.Messages.name}").map(_.text("stage"))
       assertEquals(stages.size, 2)
+
+      // Out-of-protocol damage after promotion: same message bytes count and fold, different chain.
+      val altered = ask.messages.head.copy(text = ask.messages.head.text.capitalize)
+      val payload = ProductWire.encode(Message.codecJson, altered)
+      val replacement = ClickHouseTransferArchiveProducts.messageRow(new Record.Message(origin, 0, altered.id,
+        Value.SemanticJson(payload)), payload, fixture.limits.stagedRowBytes, BlockBytes).row
+      run(fixture.engine().write { view =>
+        val privateEpoch = ClickHouseTransferArchiveImportPlan.epoch(origin)
+        val key = ChronicleKinds.Seg.key(id.session, privateEpoch, 0)
+        val segment = SegRow.value(view.get(ChronicleKinds.Seg.name, key).get)
+        val edited = view.staging.open(ChronicleTables.Messages, "owner", id.session.toString)
+        edited.insert(Vector(replacement))
+        view.put(SegRow.row(segment.copy(stages = segment.stages.updated(0, view.record(edited)))))
+      })
+      refused(Refusal.InvalidBytes, Some(Kind.Revision))(run(fresh.exporting(batches)(ReadbackWitness.scan(source.manifest, _, batches))))
     }
   }
 
