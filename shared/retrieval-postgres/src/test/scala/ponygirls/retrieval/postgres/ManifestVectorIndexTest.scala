@@ -48,11 +48,11 @@ private[postgres] object ManifestVectorIndexFixture {
   import ManifestRankAdmissionFixture.*
 
   def padMixed(c: Connection,index: PostgresRetrieval,owner: String): ManifestPin =
-    fillPadding(c,index,owner,Some("ARRAY[-1::real,(1+i%43)::real/43,(i%47)::real/47]::vector"))
+    fillPadding(c,index,owner,Some(43*47 -> "ARRAY[-1::real,(1+i%43)::real/43,(i%47)::real/47]::vector"))
   def padIdentical(c: Connection,index: PostgresRetrieval,owner: String): ManifestPin =
     fillPadding(c,index,owner,None)
 
-  private def fillPadding(c: Connection,index: PostgresRetrieval,owner: String,variation: Option[String]): ManifestPin = {
+  private def fillPadding(c: Connection,index: PostgresRetrieval,owner: String,variation: Option[(Int,String)]): ManifestPin = {
     val padding=unit(c,index) { u =>
       u.setAdmissionEnabled(owner,true)
       val rows=Vector(InputChunk("seed","distant",provenance) -> Some(List(-1d,0d,0d)))
@@ -63,13 +63,17 @@ private[postgres] object ManifestVectorIndexFixture {
     val count=PostgresCandidatePolicy.exactScanChunks+1
     // Bulk-fill one distant range to cross the real threshold.
     val part=one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=?",ns,padding.id)(_.getString(1)).get
-    val embedding=variation.getOrElse("embedding")
+    // Give the unforced planner the same distinct graph keys, without rediscovering each key across the
+    // entire 20,001-piece load. The rest of the physical slots share the distant seed entry.
+    val varied=variation.fold(0)(_._1)
+    val embedding=variation.fold("embedding") { (rows,value) => s"CASE WHEN i<=$rows THEN $value ELSE embedding END" }
     require(exec(c,s"""INSERT INTO pony_retrieval_mf_pieces(${ManifestAnnFixture.pieceColumns})
       SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,$embedding,
         offered,segments,terms,frequencies,lex_keys,plain_starts,plain_places,parts_starts,parts_places
       FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i
       WHERE namespace=? AND part=? AND slot=0""",count-1,ns,part)==count-1)
-    ManifestAnnFixture.link(c,ns,padding.id,part,1,count-1,repeated=variation.isEmpty)
+    if(varied>0) ManifestAnnFixture.link(c,ns,padding.id,part,1,varied)
+    ManifestAnnFixture.link(c,ns,padding.id,part,varied+1,count-1-varied,repeated=true)
     require(exec(c,"UPDATE pony_retrieval_mf_parts SET count=? WHERE namespace=? AND part=?",count,ns,part)==1)
     require(exec(c,"UPDATE pony_retrieval_mf_ranges SET count=? WHERE namespace=? AND token=?",count,ns,padding.id)==1)
     require(exec(c,"UPDATE pony_retrieval_mf_heads SET chunk_count=? WHERE namespace=? AND token=?",count,ns,padding.id)==1)
@@ -506,6 +510,7 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         assert(registered(schema) && registered(other))
         assertEquals(state(c,dimensions),State.Ready)
         val drop=ManifestAnnIndex.dropSql(c,dimensions)
+        assertEquals(drop,s"DROP INDEX CONCURRENTLY IF EXISTS $schema.$indexName")
         exec(c,drop)
         assert(!registered(schema) && registered(other))
         assertEquals(state(c,dimensions),State.Absent)

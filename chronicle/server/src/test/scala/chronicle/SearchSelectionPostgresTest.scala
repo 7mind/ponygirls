@@ -103,7 +103,12 @@ final class SearchSelectionPostgresTest extends munit.FunSuite {
   }
 
   private def dropOld(store: PostgresStore): Unit = store.db.transaction { c =>
-    Sql.exec(c,s"DROP INDEX IF EXISTS public.${ManifestVectorIndex.name(store.config.embedding.dimensions)}")
+    val index=ManifestVectorIndex.name(store.config.embedding.dimensions)
+    Sql.one(c,"""SELECT pg_catalog.format('%I.%I',n.nspname,idx.relname) FROM pg_catalog.pg_index i
+      JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid=idx.relnamespace
+      WHERE i.indrelid=pg_catalog.to_regclass('pony_retrieval_mf_pieces') AND idx.relname=?""",index)(_.getString(1))
+      .foreach(qualified => Sql.exec(c,s"DROP INDEX IF EXISTS $qualified"))
   }
 
   private def pad(store: PostgresStore,session: UUID): Unit = {
