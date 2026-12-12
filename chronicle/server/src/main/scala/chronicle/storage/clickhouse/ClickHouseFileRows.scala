@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
 import chronicle.DomainError
-import chronicle.storage.files.{ByteFailure, ObjectId, RootBinding, Sha256, WriterGeneration}
+import chronicle.storage.files.{ByteFailure, ObjectId, RootBinding, Sha256, Shard, WriterGeneration}
 import io.circe.Json
 import java.util.{HexFormat, UUID}
 import ponygirls.clickhouse.{Columns, ReadView, Row}
@@ -96,6 +96,17 @@ private[clickhouse] object ClickHouseFileRows {
       if (row.body != rootText(binding)) bindingFailure()
       check(row.key == FileObserved.key(keyId(id)) && row.columns.t1 >= 0L && row.columns.t1 <= view.stamp)
       row.columns.t1
+    }
+
+  def orphanKey(shard: Shard): String = FileOrphan.key(shard.value)
+  def orphanRow(binding: RootBinding, id: ObjectId): Row = Row(FileOrphan.name, orphanKey(id.shard), rootText(binding),
+    Columns.empty.copy(s1 = keyId(id).toString))
+  def orphan(view: ReadView, binding: RootBinding, shard: Shard): Option[ObjectId] =
+    view.get(FileOrphan.name, orphanKey(shard)).map { row =>
+      if (row.body != rootText(binding)) bindingFailure()
+      val id = objectId(row.columns.s1)
+      check(id.shard == shard && row == orphanRow(binding, id))
+      id
     }
 
   def owned(source: UUID, id: ObjectId): Row = Row(FileOwned.name, FileOwned.key(source, keyId(id)), "", Columns.empty)

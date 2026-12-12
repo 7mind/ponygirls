@@ -26,8 +26,13 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
   private val binding = placement.binding
   private val bytes = placement.bytes
   private def claimed(id: ObjectId, key: Option[UUID]): EraseClaim.Ticket = EraseClaim.Ticket(binding, id, key.getOrElse(invalid()))
+  private def rememberOrphan(view: WriteView, id: ObjectId): Unit = orphan(view, binding, id.shard) match {
+    case Some(other) => check(other == id)
+    case None => view.put(orphanRow(binding, id))
+  }
   private def claim(view: WriteView, id: ObjectId, prior: Option[Entry], state: Disposition): EraseClaim.Ticket = {
     val key = UUID.randomUUID()
+    if (state == OrphanClaim) rememberOrphan(view, id)
     view.put(objectRow(binding, Entry(id, state, prior.flatMap(_.owner), Some(key))))
     claimed(id, Some(key))
   }
@@ -43,7 +48,9 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
           check(current.disposition == PurgeClaim && current.owner.exists(_.source == owner))
           check(view.get(Tombstone.name, Tombstone.key(owner)).nonEmpty)
           view.delete(FileOwned.name, FileOwned.key(owner, keyId(ticket.id)))
-        case None => check(current.disposition == OrphanClaim)
+        case None =>
+          check(current.disposition == OrphanClaim && orphan(view, binding, ticket.id.shard).contains(ticket.id))
+          view.delete(FileOrphan.name, orphanKey(ticket.id.shard))
       }
       if (observed(view, binding, ticket.id).nonEmpty) view.delete(FileObserved.name, FileObserved.key(keyId(ticket.id)))
       // Do not forget the fence even when a random ID comes back after deletion.
@@ -85,6 +92,15 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
   def scan(shard: Shard, after: Option[Cursor]): Option[Option[Cursor]] = {
     storage.reading(checkRoot(_, binding))
     bytes.tryReclaim(shard) {
+      // A claim must be discoverable after unlink, when the directory can no longer resume it for us.
+      val outstanding = storage.reading { view =>
+        checkRoot(view, binding)
+        orphan(view, binding, shard).map { id =>
+          val current = get(view, binding, id).filter(_.disposition == OrphanClaim).getOrElse(invalid())
+          claimed(id, current.ticket)
+        }
+      }
+      outstanding.foreach(erase(_, None))
       val page = bytes.candidates(shard, after, PageSize)
       page.entries.map(_.id).distinct.foreach { id =>
         val ticket = storage.unit(ClaimUnit) { view =>
@@ -92,7 +108,9 @@ private[clickhouse] final class ClickHouseFileRecovery(storage: ClickHouseStorag
           val current = get(view, binding, id)
           current.map(_.disposition) match {
             case Some(Named | PurgeClaim) => None
-            case Some(OrphanClaim) => Some(claimed(id, current.flatMap(_.ticket)))
+            case Some(OrphanClaim) =>
+              rememberOrphan(view, id)
+              Some(claimed(id, current.flatMap(_.ticket)))
             case other =>
               // Never update a Pending object row in the scan: if its older, in-flight name publishes late,
               // a new observation version would shadow the name at the current head even though we kept its bytes.

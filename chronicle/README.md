@@ -1450,12 +1450,20 @@ SHA resumption keeps only the chaining words and length in the revision; it veri
 persisted tail (at most 63 logical bytes). The whole-ingest raw cap is 128 MiB; windows take at most 1 MiB and
 1,024 proof rows, further limited by the engine's wire bound. Predictable block and row excess is refused before
 installation. Structured rows still use ClickHouse staging; the engine's ordinary bounds still apply.
+On the owned server, the ceiling case installed 134,217,728 disk bytes in one object in 4,585 ms end to end,
+with zero native raw rows and 2,048 proof rows. The ingest sent 18 statements, including a 1,163-byte
+reservation block and a 1,111,759-byte head-switch block. A 61-byte window near the end sent eight statements
+and received 2,243 wire bytes (control and admission); it read one 65,536-byte proof from disk plus its length
+check. On a scaled engine, 128 KiB fit a 17-version head switch; one more byte needed another proof row and
+was refused before changing either inventory. These are measurements of the owned fixture, not a deployment
+or a power-loss test.
 
 Known purge work is found through `ch.fileowned` independently of revisions. The tombstone hides the source first.
 Under shard exclusion a committed claim fences the ID; durable erase then precedes acknowledgement. A disputed
 claim is not authority to erase. An interruption after claim or unlink leaves work to resume; acknowledgement
 retains the ID fence. The separate orphan scan is unscheduled and visits pages of at most 32 entries in one shard.
-A first observation in `ch.fileobserved` dates eligibility on the archive clock: seven days is necessary, never
+A shard's outstanding orphan ticket is also discoverable via `ch.fileorphan`, even when unlink already removed
+its last directory entry; acknowledgement clears the ticket and keeps the ID fence. A first observation in `ch.fileobserved` dates eligibility on the archive clock: seven days is necessary, never
 sufficient. A never-reserved ID or an ID proven not submitted may be claimed. A `Pending` row in `ch.fileobject`
 quarantines the ID even after seven days: check its key and `owner.length` to identify the object and its bytes.
 This can retain one prepared object per unresolved file delta. The scan does not update the pending row: after an

@@ -179,6 +179,7 @@ object ChronicleKinds {
   val FileSpan: Kind = kind("filespan", List(Id("source"), Id("epoch"), Number("file", 10), Number("bucket", 19), Number("start", 19)),
     "one logical bucket slice proof", "s1 object ID, n1 length", "filesystem byte seeks", "H5b")
   val FileObserved: Kind = kind("fileobserved", List(Id("object")), "root binding", "t1 first observation", "orphan scan age", "H5b")
+  val FileOrphan: Kind = kind("fileorphan", List(Number("shard", 3)), "root binding", "s1 claimed object", "one outstanding orphan erase per shard", "H5b")
   val FileOwned: Kind = kind("fileowned", List(Id("source"), Id("object")), "none", "", "source-owned physical cleanup", "H5b")
 
   // Uploads.
@@ -313,7 +314,7 @@ object ChronicleKinds {
   val Collector: Kind = kind("collector", List(Text("owner"), Text("collector id")), "the report, received at", "n1 sequence", "ch_collector_progress", "A4a")
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
-  val All: Vector[Kind] = Vector(FileRoot, FileObject, FileSpan, FileObserved, FileOwned) ++
+  val All: Vector[Kind] = Vector(FileRoot, FileObject, FileSpan, FileObserved, FileOrphan, FileOwned) ++
     Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src, Tombstone, PurgeQ,
     SrcBy, Receipt, Rev, Seg, RawSpan, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, LVer, Pub,
     PubTag, LTag, GCount, Producer, Retire, Reindex, ReindexLatest, CohortMember, CohortRun, CohortSource, PinRetirement, RetirementGuard, RetirementTicket, Collector, Layout, AccountFence)

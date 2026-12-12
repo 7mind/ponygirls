@@ -327,6 +327,29 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
     assertEquals(ClickHouseFileRecovery.OrphanAge, 7.days)
   }
 
+  test("orphan acknowledgement resumes after reopening a shard whose bytes have already been unlinked") { withDisk { (fixture, path) =>
+    val stopped = stop
+    val id = Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      val faults = seam((name, _) => if (name == ClickHouseFileRecovery.AckUnit) throw stopped, _ => ())
+      val storage = make(fixture, selection, faults)
+      val placement = byteStore(storage)
+      val token = RawFiles.token(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID())
+      val pending = placement.bytes.withStaging(token)(placement.bytes.put(token, BoundedBlocks(1L, None, Iterator(Array(42.toByte))))).id
+      storage.writing(view => view.put(observation(placement.binding, pending, view.stamp - (ClickHouseFileRecovery.OrphanAge + 1.hour).toMillis)))
+      val collector = new ClickHouseFileRecovery(storage, placement)
+      assertEquals(intercept[IllegalStateException](collector.scan(pending.shard, None)), stopped)
+      assert(!Files.exists(bytePath(path, pending)))
+      assertEquals(entries(storage).head.disposition, Disposition.OrphanClaim)
+      pending
+    }
+    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+      val storage = make(fixture, selection)
+      assertEquals(new ClickHouseFileRecovery(storage, byteStore(storage)).scan(id.shard, None), Some(Option.empty[Cursor]))
+      assertEquals(entries(storage).head.disposition, Disposition.Erased)
+      assert(!Files.exists(bytePath(path, id)))
+    }
+  }}
+
   test("orphan continuation advances past a full shard page without removing an old named prefix") { ClickHouseFixture { fixture =>
     val bytes = ObservedImmutableBytes.memory()
     Using.resource(memory(bytes)) { selection =>
