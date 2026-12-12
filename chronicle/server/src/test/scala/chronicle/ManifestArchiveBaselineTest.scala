@@ -247,10 +247,19 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
     // either of the two retained m0 references once they have both been suppressed by the literal witness.
     c.publish("overlapping-witness","Valve record",List(Note("雪 copper valve"),Note("wooden beam",angle(0.5))))
   } { (p,d) =>
-    val result = ok(d("overlap-without-refill",Cards,ranked("mode:hybrid ((copper AND zircon) OR project:elsewhere)")))
+    val q = ranked("mode:hybrid ((copper AND zircon) OR project:elsewhere)")
+    val result = ok(d("overlap-without-refill",Cards,q))
     exact(result,List(p))
     assertEquals(row(result,p).matchedView,p.published)
-    assertEquals(places(result,p),List(literal(p.published.get,"m0",4,10,"copper")))
+    val at = p.published.get
+    val word = literal(at,"m0",4,10,"copper")
+    assertEquals(places(result,p),List(word))
+    // Put the second retained reference on the other message without changing the word witness.
+    val vectors: Vectors = text => Some(if(text=="zircon") angle(0.5) else east)
+    val mixed = ok(d("fallback-literal-before-semantic",Cards,q,vectors=vectors))
+    exact(mixed,List(p))
+    assertEquals(row(mixed,p).matchedView,p.published)
+    assertEquals(places(mixed,p),List(word,semantic(at,"m1","wooden beam","zircon")))
   }
 
   unchanged("merge: excluded text and tag pieces are removed in Hybrid and Semantic") { c =>
