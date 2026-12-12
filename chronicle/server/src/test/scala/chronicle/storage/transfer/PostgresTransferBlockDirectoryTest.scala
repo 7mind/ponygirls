@@ -384,4 +384,78 @@ final class PostgresTransferBlockDirectoryTest extends munit.FunSuite {
     }
   }
 
+  test("terminal cleanup refuses a forced order replacement moved away from its pending name") {
+    base { path =>
+      val (dir,storage) = PostgresTransferBlockDirectory.openTogether(path,frozen,kinds)
+      Using.resource(dir) { d =>
+        val order = path.resolve("prepared-order")
+        val stop = new IllegalStateException("controlled stop")
+        intercept[IllegalStateException](storage().replace("partition","pending")(()) { c => c.force(true); throw stop })
+        val moved = Files.move(order.resolve("pending"),order.resolve("unrelated"))
+        val before = Files.readAllBytes(moved)
+        refuses(Refusal.SourceLayout)(matchingCleanup(d))
+        assert(Files.readAllBytes(moved).sameElements(before))
+      }
+    }
+  }
+
+  for (terminal <- Vector(false,true)) test(s"interrupted block log creation is removed, not adopted (terminal=$terminal)") {
+    for (bytes <- Vector(Array.emptyByteArray,Array[Byte](37))) base { path =>
+      val leaf = path.resolve(s"${Kind.Profile.id}-fields")
+      val handle = if (bytes.nonEmpty) {
+        val first=open(path); privateFile(leaf,bytes)
+        if (terminal) first else { first.close(); open(path) }
+      } else {
+        val stop=new IllegalStateException("stop at log creation")
+        val (first,_)=PostgresTransferBlockDirectory.openTogether(path,frozen,kinds,s => if(s=="created:"+leaf.getFileName) throw stop)
+        Using.resource(first) { d =>
+          val (row,field)=blocked("large",BlockBytes+13L)
+          assert(intercept[IllegalStateException](record(d,None,parent(Vector(row),false,Vector(field)))) eq stop)
+        }
+        assertEquals(Files.size(leaf),0L); open(path)
+      }
+      Using.resource(handle) { dir =>
+        def resume(): Unit = if (terminal) matchingCleanup(dir) else { prepare(dir); () }
+        if (bytes.nonEmpty) {
+          refuses(Refusal.SourceLayout)(resume())
+          assert(Files.readAllBytes(leaf).sameElements(bytes))
+        } else { resume(); assert(!Files.exists(leaf)) }
+      }
+    }
+  }
+  test("only the exact interrupted bootstrap layout can surrender empty coverage") {
+    base { path =>
+      val sentinel=Array[Byte](37,91); val other=path.resolve("unrelated"); val coverage=path.resolve("coverage")
+      privateFile(path.resolve("lock"),Array.emptyByteArray); privateFile(coverage,Array.emptyByteArray); privateFile(other,sentinel)
+      refuses(Refusal.SourceLayout)(Using.resource(open(path))(_ => ()))
+      assertEquals(Files.size(coverage),0L); assert(Files.readAllBytes(other).sameElements(sentinel))
+      Files.delete(other) // now this really is the layout immediately after CREATE_NEW on coverage
+      Using.resource(open(path))(d => assertEquals(d.recorded(Kind.Profile),Coverage.Start))
+      assert(Files.size(coverage)>0)
+    }
+  }
+
+  test("nonempty bootstrap coverage too short for an ownership stamp remains foreign") {
+    base { path =>
+      privateFile(path.resolve("lock"),Array.emptyByteArray)
+      val coverage=path.resolve("coverage"); val sentinel=Array[Byte](113); privateFile(coverage,sentinel)
+      refuses(Refusal.SourceLayout)(Using.resource(open(path))(_ => ()))
+      assert(Files.readAllBytes(coverage).sameElements(sentinel))
+    }
+  }
+
+  test("a foreign Frozen refuses the combined open independently of the caller's kind registration") {
+    base { path =>
+      Using.resource(open(path))(d => publish(d,Vector(inlineProfile("retained")),Vector.empty))
+      val changed=frozen.copy(request=frozen.request.copy(successor=frozen.request.successor.copy(database="other")))
+      def contents = Using.resource(Files.list(path))(_.iterator().asScala.map(p=>p->Files.readAllBytes(p).toVector).toMap)
+      val before=contents
+      for (otherKinds<-Vector(Set(Kind.Generation),Set(Kind.Profile,Kind.Generation))) {
+        refuses(Refusal.SourceChanged)(Using.resource(chronicle.PostgresTransferOrderDirectory.open(path,changed,otherKinds,Set(Kind.Generation)))(_=>()))
+        assertEquals(contents,before)
+      }
+      Using.resource(open(path)) { d => assertEquals(prepare(d),DirectoryState.Published); matchingCleanup(d) }
+    }
+  }
+
 }
