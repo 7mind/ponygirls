@@ -132,12 +132,13 @@ final class PostgresExportRowsTest extends ContractSuite {
       own = (statements: Vector[String]) => statements.dropWhile(!_.startsWith("SET TRANSACTION"))
       _ = assertEquals(own(small).head, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
       _ = assertEquals(own(small).count(_.startsWith("SET TRANSACTION")), 1)
-      // Opening, twelve statements: the snapshot, the layout (two statements of Haystack's tables, six of the account
+      // Opening, thirteen statements: the snapshot, the layout (two statements of Haystack's tables, six of the account
       // tables': their three schemas, two versions, and the catalog's read of the columns added to the account tables
-      // without a new version; one read of the retrieval table inventory), the project, the store's name. Then two statements for each piece of revisions (the
+      // without a new version; two reads of the retrieval adapter: the relations of its inventory, then its recorded
+      // ledger, by which the layout is chosen), the project, the store's name. Then two statements for each piece of revisions (the
       // revisions with their items; the items' keys of the range), one for each piece of recorded writes and one for
       // each piece of account rows (a kind without a row is one piece; nine preferences are three).
-      opening = 12
+      opening = 13
       _ = assertEquals((few, own(small).size), ((1, 1, 6), opening + 2 * 1 + 1 + 6))
       _ = assertEquals((many, own(large).size), ((30, 30, 8), opening + 2 * 30 + 30 + 8))
       // The same texts, whatever the store holds. A kind's first piece has no position and the later ones have one;
