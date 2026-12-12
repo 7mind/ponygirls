@@ -118,17 +118,20 @@ private[postgres] object DirectAnnFixture {
     }
   }
 
-  def withPredecessor[A](f: Store => A): A = {
+  private def inSchema[A](f: Store => A): A = {
     val schema="direct_ann_"+UUID.randomUUID().toString.replace("-","")
     PostgresBackend.tx { c => exec(c,"CREATE EXTENSION IF NOT EXISTS vector"); exec(c,s"CREATE SCHEMA $schema") }
     val store=new Store(schema)
-    try {
-      store.tx { c =>
-        val before=Schema.migrations.takeWhile(_._2!=ManifestSchema.annDdl)
-        Schema.migrate(c,before :+ Schema.migrations.find(_._2==ManifestSchema.annDdl).get)
-      }
-      f(store)
-    } finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
+    try f(store) finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
+  }
+  private def predecessor(c: Connection): Unit = {
+    val before=Schema.migrations.takeWhile(_._2!=ManifestSchema.annDdl)
+    Schema.migrate(c,before :+ Schema.migrations.find(_._2==ManifestSchema.annDdl).get)
+  }
+  def withPredecessor[A](f: Store => A): A = inSchema { store => store.tx(predecessor); f(store) }
+  def withLexicalBacklog[A](f: Store => A): A = inSchema { store =>
+    store.tx { c => LegacyCutoverCorpus.layout(c); LegacyCutoverCorpus.plant(c,Mixed.namespace,Mixed.profile) }
+    store.tx(predecessor); f(store)
   }
   def withLinked[A](f: Store => A): A = withPredecessor { store =>
     store.plant(Window.publications); store.plantMixed(); store.upgrade(); f(store)

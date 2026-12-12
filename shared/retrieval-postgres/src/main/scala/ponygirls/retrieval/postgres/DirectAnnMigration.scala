@@ -10,6 +10,14 @@ private[postgres] object DirectAnnMigration {
   private val stored=RetrievalPlan("""SELECT ch.namespace,ch.id AS ref_key,ch.profile,g.space,ch.embedding
     FROM pony_retrieval_chunks ch JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation""",Nil)
 
+  // JSON strings in the JVM encoder escape ISO control characters, including DELETE and C1; PostgreSQL's
+  // to_json leaves those last two ranges literal. Each remaining codepoint has PostgreSQL's JSON escaping.
+  // Use ordinality so astral characters stay in place as one UTF-8 codepoint, not two UTF-16 units.
+  private[postgres] val policyDigestSql="""encode(sha256(convert_to('["retrieval-profile-v1","'||p.space||'","'||
+    (SELECT coalesce(string_agg(CASE WHEN ascii(ch) BETWEEN 127 AND 159 THEN chr(92)||'u'||lpad(to_hex(ascii(ch)),4,'0')
+      ELSE substring(to_json(ch)::text FROM 2 FOR length(to_json(ch)::text)-2) END,'' ORDER BY ord),'')
+      FROM string_to_table(convert_from(p.policy,'UTF8'),NULL) WITH ORDINALITY AS chars(ch,ord))||'"]','UTF8')),'hex')"""
+
   // Registry identifiers hash the stored compact UTF-8 JSON, not a PostgreSQL jsonb re-rendering. Check
   // the referenced descriptors once per binding, including the retired descriptor's extra identity field.
   val step: (Int,String) = 13 -> s"""
@@ -30,6 +38,15 @@ DO $$$$ BEGIN
     RAISE EXCEPTION 'unrecognized Direct lexical constraint' USING ERRCODE='PGD01';
   END IF;
 END $$$$;
+DO $$$$ BEGIN
+  IF EXISTS (SELECT FROM pony_retrieval_profiles p
+    WHERE (p.namespace,p.id) IN (SELECT ch.namespace,ch.profile FROM pony_retrieval_chunks ch)
+      AND p.id IS DISTINCT FROM $policyDigestSql) THEN
+    RAISE EXCEPTION 'stored Direct policy does not hash to its binding' USING ERRCODE='PGD01';
+  END IF;
+EXCEPTION WHEN character_not_in_repertoire THEN
+  RAISE EXCEPTION 'invalid stored Direct policy encoding' USING ERRCODE='PGD01';
+END $$$$;
 ALTER TABLE pony_retrieval_chunks ADD COLUMN $EntryId bigint;
 DO $$$$ BEGIN
   IF EXISTS (WITH bindings AS MATERIALIZED (
@@ -40,7 +57,6 @@ DO $$$$ BEGIN
       CASE WHEN p.doc->>0='embedding-space-v2' AND json_array_length(p.doc)=8 THEN (p.doc->>3)::int
            WHEN p.doc->>0='embedding-space-v1' AND json_array_length(p.doc)=9 THEN (p.doc->>4)::int END AS dims
     FROM bindings p WHERE p.space=encode(sha256(convert_to(p.descriptor,'UTF8')),'hex')
-      AND p.id=encode(sha256(convert_to('["retrieval-profile-v1","'||p.space||'",'||to_json(convert_from(p.policy,'UTF8'))::text||']','UTF8')),'hex')
   ) SELECT FROM pony_retrieval_chunks ch WHERE NOT EXISTS (
     SELECT FROM pony_retrieval_generations g JOIN pony_retrieval_sources s ON s.namespace=g.namespace AND s.id=g.source_id
     JOIN checked p ON p.namespace=g.namespace AND p.id=g.profile AND p.space=g.space AND p.policy=g.policy
@@ -78,14 +94,14 @@ DO $$$$ BEGIN
     RAISE EXCEPTION 'Direct physical chunk lacks a byte-verified entry' USING ERRCODE='23514';
   END IF;
 END $$$$;
-ALTER TABLE pony_retrieval_chunks ALTER COLUMN $EntryId SET NOT NULL,
-  ADD FOREIGN KEY (namespace,$EntryId) REFERENCES $Entries(namespace,id) ON DELETE RESTRICT;
+ALTER TABLE pony_retrieval_chunks ALTER COLUMN $EntryId SET NOT NULL;
+ALTER TABLE pony_retrieval_chunks ADD FOREIGN KEY (namespace,$EntryId) REFERENCES $Entries(namespace,id) ON DELETE RESTRICT;
 CREATE INDEX pony_retrieval_direct_ann_refs ON pony_retrieval_chunks(namespace,$EntryId);
 """
 
   def apply(c: Connection): Unit = {
     RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
     try Schema.migrate(c,Schema.migrations.takeWhile(_._1<step._1) :+ step)
-    catch { case e: SQLException if e.getSQLState=="PGD01" => throw RetrievalError("config","unrecognized lexical constraint on Direct chunks") }
+    catch { case e: SQLException if e.getSQLState=="PGD01" => throw RetrievalError("config","incompatible Direct schema or registry policy") }
   }
 }
