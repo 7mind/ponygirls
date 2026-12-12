@@ -123,7 +123,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     entries
   }
 
-  test("N7: the searches of a space of the form piece send the statements of the release before the unit: the legs of Search and of an Archive operand through the index and exactly, the counts, the hybrid legs, the oracle, and the settings of a scan") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
+  test("N7: the searches of a space of the form piece send the statements of the release before the unit, but for one: the legs of Search, and of an Archive operand without a restriction, through the index and exactly, the counts, the hybrid legs, the oracle, and the settings of a scan; under a restriction the Archive's list counts first since unit LC: it sends no leg through the index, its count behind the gate has no pinned text and is not compared, and its page with the operand ranked exactly is the pinned one") { PostgresAdapter.database(Fixtures.config(),SpaceForm.Piece) { store =>
     // Twice a batch of the index's scan of pieces that the reader may not read, nearest to the query: a first pass
     // that ends after one batch (SemanticLegBudgetTest's fixture) is short, so the count and the second pass follow.
     (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",CandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))

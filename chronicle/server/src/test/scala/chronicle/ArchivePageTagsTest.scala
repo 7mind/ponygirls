@@ -547,7 +547,7 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     * NarrowFilterLegTest's cases of unit LC execute the route, under `tag:` too. */
   private val countedFirst=List[(String,ArchiveSort,Boolean)](("needle tag:common",ArchiveSort.LastTimestamp,true),("mode:semantic needle tag:common",ArchiveSort.LastTimestamp,true),("needle AND NOT tag:common",ArchiveSort.Title,false))
   private def before(digests: (String,String)): String = form match { case SpaceForm.Piece => digests._1; case SpaceForm.Text => digests._2 }
-  test("specified: an expression with tag: anywhere and the order by Tags send the statements of before the unit, byte for byte, which build the tag lists in the corpus; no statement reads c.tags of a corpus without them") { recorded { (s,r) =>
+  test("specified: the nine pinned inputs, with tag: in the expression or under the order by Tags, send the statements of before the unit, byte for byte, which build the tag lists in the corpus; the three inputs with a text that is not lexical under a required field count first since unit LC and have no pinned statement: they are executed, and every statement of theirs that sends the corpus builds the tag lists there; no statement reads c.tags of a corpus without them") { recorded { (s,r) =>
     val stored=corpus(s)
     def twoPages(q: ArchiveQuery,read: List[View]): (List[List[Answer]],List[Sent]) = r.sent(read.map(view => walk(r,view,"a",q,2)))
     val digests=(today.map(_._1)++countedFirst).map { case (expression,sort,relevance) =>
@@ -626,9 +626,11 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
       } else {
         val (statements,taggedStatements)=(sent.filter(_.sql.contains(pageRelation)),taggedSent.filter(_.sql.contains(pageRelation)))
         // The expression joined to NOT tag: is under a required field. With a text that is not lexical its read
-        // counts its legs' set first and executes its page statement once, with the legs exact (unit LC of the
-        // campaign of the embedding models: the list counts first), where the read without the field executes it
-        // once more for a leg that the first execution left short. Without such a text both execute it as often.
+        // counts its legs' set first (unit LC of the campaign of the embedding models: the list counts first); on
+        // this fixture the count finds the set within the bound of its limit, and the read executes its page
+        // statement once, with the legs exact. The read without the field goes through the index first, and
+        // executes its page statement once more only where its count shows that a leg came back short of the set.
+        // Without such a text both reads execute it as often.
         val countsFirst={ val parsed=ArchiveExpression.parse(q.expression); parsed.mode!=SearchMode.Lexical && parsed.textOperands.nonEmpty }
         assert(statements.nonEmpty && taggedStatements.size==(if(countsFirst) 1 else statements.size),s"$what: ${statements.size} executions of the page statement, and ${taggedStatements.size} under the field")
         // Every execution of the page statement, the second of a leg that the first left short too.
