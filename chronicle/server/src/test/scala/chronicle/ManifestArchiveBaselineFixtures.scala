@@ -26,6 +26,7 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
   trait Backend {
     def name: String
     def config: Config
+    def readClock: java.time.Clock
     def archive: SessionArchive & SessionReads
     def accounts: AccountUnits
     def mutations: OwnerMutations
@@ -38,8 +39,12 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
 
   // One catalog/start per deployment, but the same real archive, including on an embedding-space change.
   def memory(config: Config)(run: Backend => Unit): Unit = {
+    memory(config,false)(run)
+  }
+  def memory(config: Config,observeJoined: Boolean)(run: Backend => Unit): Unit = {
     val clock = new StoreClock(Instant.parse(epoch))
     val observer = new ManifestArchiveBaselineTraffic(jdbc=false)
+    def baselineState(): MemoryArchive = {
     val state = new MemoryArchive(config,IndexProfileCatalog.current(config),clock,MemoryVectorForm.Text) {
       override protected def reading(reader: String): MemoryReading = {
         val snapshot = super.reading(reader)
@@ -47,9 +52,13 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
         snapshot
       }
     }
+    state
+    }
+    val state = if(observeJoined) new storage.memory.RehearsalMemoryArchive(config,clock,observer) else baselineState()
     def deployment(declared: Config): Backend = new Backend {
       val name = "memory"
       val config = declared
+      def readClock: java.time.Clock = clock
       val form = SpaceForm.Text
       private val catalog = IndexProfileCatalog.current(declared)
       private val storage = new MemoryStorage(state,declared,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
@@ -74,6 +83,7 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
         run(new Backend {
           val name = "postgresql"
           def config: Config = s.config
+          def readClock: java.time.Clock = java.time.Clock.systemUTC()
           val form = s.form
           def archive: SessionArchive & SessionReads = s.archive
           def accounts: AccountUnits = s.accounts
@@ -91,6 +101,8 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
   /** Fixed source roles; IDs and generation pins come back from the real writes. Never read them from an Archive page. */
   final class Corpus(val backend: Backend) {
     private val byRole = scala.collection.mutable.LinkedHashMap.empty[String,Plant]
+    private val pins = scala.collection.mutable.Map.empty[UUID,Vector[ContentView]]
+    def publications(id: UUID): Vector[ContentView] = pins.getOrElse(id,Vector.empty)
     def plant(role: String): Plant = byRole(role)
     def all: List[Plant] = byRole.values.toList
     def roles: Map[UUID,String] = all.map(p => p.id -> p.role).toMap
@@ -141,6 +153,7 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
       Check(chunks.size==notes.size && store.archive.publish(taken,chunks),"test",s"fixture publication failed: ${p.role}")
       val view = store.archive.session(p.owner,p.id).view
       Check(view.revision==p.head.revision && view.generationId.nonEmpty,"test",s"no serving pin after publication: ${p.role}")
+      pins(p.id) = publications(p.id) :+ view
       val published = p.copy(published=Some(view))
       byRole(p.role) = published
       published
@@ -169,6 +182,28 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
       val raw = ("{\"id\":\"header\",\"type\":\"session\"}" :: messages.map(Wire.encode(Message.codecJson,_).noSpaces)).mkString("","\n","\n")
       val digest = Wire.hash(raw)
       base.copy(messages=messages,files=List(RawFile("session.jsonl",digest,raw)),digest=digest)
+    }
+  }
+}
+
+package storage.memory {
+  private[chronicle] final class RehearsalMemoryArchive(config: Config,clock: StoreClock,observer: ManifestArchiveBaselineTraffic)
+      extends MemoryArchive(config,IndexProfileCatalog.current(config),clock,MemoryVectorForm.Text) {
+    override protected def reading(reader: String): MemoryReading = {
+      val snapshot = super.reading(reader)
+      observer.presented(snapshot)
+      snapshot
+    }
+    override private[memory] def archiveDoorRows(reader: String,ids: Option[Set[String]]): Iterator[ManifestArchiveFields.Entry] = {
+      observer.fieldStatement()
+      super.archiveDoorRows(reader,ids).map { entry =>
+        observer.fieldHead(entry.row.head.metadata)
+        new ManifestArchiveFields.Entry(entry.row,entry.indexing,() => {
+          val tags = entry.tagged.tags
+          observer.fieldTags(tags)
+          tags
+        })
+      }
     }
   }
 }

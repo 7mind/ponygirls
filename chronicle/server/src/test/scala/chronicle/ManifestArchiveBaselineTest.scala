@@ -14,17 +14,18 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
   override val munitTimeout = 2.minutes
   protected def backend(run: Backend => Unit): Unit
   protected def door(store: Backend): Request = legacy(store.index)
+  protected def scenarioRun(name: String)(run: (Corpus,Driver) => Unit): Unit = backend { store =>
+    val corpus = new Corpus(store)
+    val drive = new Driver(name,store,corpus,door,Door.Legacy,_ => ())
+    try run(corpus,drive) finally drive.fixture()
+  }
 
   private val both = List(Table,Cards)
   private val start = Instant.parse(epoch)
   private def dated(days: Int): Option[String] = Some(start.plusSeconds(days*86400L).toString)
   private val headOnly = ContentView(1,None)
 
-  private def scenario(name: String)(run: (Corpus,Driver) => Unit): Unit = test(name) { backend { store =>
-    val corpus = new Corpus(store)
-    val drive = new Driver(name,store,corpus,door(store))
-    try run(corpus,drive) finally drive.fixture()
-  }}
+  private def scenario(name: String)(run: (Corpus,Driver) => Unit): Unit = test(name) { scenarioRun(name)(run) }
   private def column(expression: String,sort: ArchiveSort=ArchiveSort.Title,direction: SortDirection=SortDirection.Asc,
       limit: Int=10): ArchiveQuery = ArchiveQuery(expression,sort,direction,None,limit,false)
   private def ranked(expression: String,limit: Int=10): ArchiveQuery =
@@ -287,7 +288,7 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
     c.publish("earlier-nonword","Gate",List(Note("wooden gate")))
     val config = EmbeddingSpaceCases.space(c.backend.config,"baseline-second-space")
     c.backend.under(config) { second =>
-      val request = new Driver("merge: earlier-space waiting publication keeps Hybrid word evidence, not semantic reach",second,c,door(second))
+      val request = d.under(second)
       val plants = c.all.map(p => p.id -> p).toMap
       (1 to plants.size).foreach { _ =>
         val taken = c.claim(second,"a").getOrElse(fail("missing queued second-space claim"))
@@ -322,6 +323,16 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
     val wrong = recode(decoded(next).mapObject(_.add("ranking",io.circe.Json.fromString("unrelated-ranker"))))
     val list = ok(d("legacy-list-score",Table,q.copy(limit=1)))
     assertEquals(list.page.total,12L); assertEquals(ids(list).size,1)
+    var listNext = list.page.nextCursor
+    val listTail = (2 to sessions.size).flatMap { i =>
+      assert(listNext.nonEmpty)
+      val p = ok(d(s"list-score-seek-$i",Table,q.copy(limit=1,cursor=listNext)))
+      assertEquals((p.page.total,p.page.rows.size),(12L,1))
+      listNext = p.page.nextCursor
+      ids(p)
+    }
+    assertEquals(listNext,None)
+    assertEquals((ids(list)++listTail).sorted,sessions.map(_.id).sorted)
     for((label,surface,reader,query) <- List(
         ("other-reader",Cards,"b",q2),("other-expression",Cards,"a",q2.copy(expression="mode:semantic map")),
         ("other-sort",Cards,"a",q2.copy(sort=ArchiveSort.Title)),("other-direction",Cards,"a",q2.copy(direction=SortDirection.Asc)),
@@ -339,6 +350,7 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
     val q = column("",limit=1)
     walk(d,"title",Table,q,tied:+later)
     val first = ok(d("before-purge",Table,q))
+    assertEquals((ids(first),first.page.total),(List(tied.head.id),4L))
     val replay = q.copy(cursor=Some(first.page.nextCursor.get))
     val transferred = ok(d("column-to-fallback",Cards,replay))
     assertEquals((ids(transferred),transferred.page.total),(List(tied(1).id),4L))

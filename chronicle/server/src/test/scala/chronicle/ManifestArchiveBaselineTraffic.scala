@@ -34,15 +34,21 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     var heads = 0
     var metadata = 0L
     var generatedTags = 0L
+    var fieldStatements = 0
+    var fieldHeads = 0
+    var fieldMetadata = 0L
+    var tagProjections = 0
+    var fieldTags = 0L
+    var sharedPageCursor = false
   }
   private var active: Option[Reading] = None
 
-  def measured[A](work: => A)(delivery: A => Option[Set[UUID]]): (A,Json) = {
+  def measured[A](shared: Boolean)(work: => A)(delivery: A => Option[Set[UUID]]): (A,Json) = {
     require(active.isEmpty,"nested archive baseline observation")
     val reading = new Reading
     active = Some(reading)
     val answer = try work finally active = None
-    (answer,report(reading,delivery(answer)))
+    (answer,report(reading,delivery(answer),shared))
   }
 
   def presented(snapshot: MemoryReading): Unit = active.foreach { a =>
@@ -54,9 +60,25 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     }
   }
 
-  private def report(read: Reading,delivery: Option[Set[UUID]]): Json = if(!jdbc)
-    Json.obj("jdbc" -> Json.Null,"snapshotCalls" -> number(read.snapshots),"headsPresented" -> number(read.heads),
-      "headMetadataJsonUtf8" -> number(read.metadata),"generatedTagUtf8Presented" -> number(read.generatedTags),
+  def fieldStatement(): Unit = active.foreach(_.fieldStatements += 1)
+  def fieldHead(metadata: Metadata): Unit = active.foreach { a =>
+    a.fieldHeads += 1
+    a.fieldMetadata += bytes(Wire.encode(Metadata.codecJson,metadata).noSpaces)
+  }
+  def fieldTags(tags: List[String]): Unit = active.foreach { a =>
+    a.tagProjections += 1
+    a.fieldTags += tags.map(bytes).sum
+  }
+
+  private def report(read: Reading,delivery: Option[Set[UUID]],shared: Boolean): Json = if(!jdbc)
+    Json.obj("jdbc" -> Json.Null,"legacySnapshotCalls" -> number(read.snapshots),
+      "snapshotHeadsPresented" -> number(read.heads),"snapshotHeadMetadataJsonUtf8" -> number(read.metadata),
+      "snapshotGeneratedTagUtf8Presented" -> number(read.generatedTags),"joinedSnapshots" -> Json.Null,
+      "joinedFieldStatements" -> (if(shared) number(read.fieldStatements) else Json.Null),
+      "joinedFieldHeads" -> (if(shared) number(read.fieldHeads) else Json.Null),
+      "joinedFieldMetadataJsonUtf8" -> (if(shared) number(read.fieldMetadata) else Json.Null),
+      "joinedTagProjections" -> (if(shared) number(read.tagProjections) else Json.Null),
+      "joinedMergedTagUtf8" -> (if(shared) number(read.fieldTags) else Json.Null),
       "snapshotMessageHistoryPieceBytes" -> Json.Null,"internalTouches" -> Json.Null)
   else {
     val count = read.executions.groupBy(_.phase).toList.sortBy(_._1).map { (phase,sent) =>
@@ -65,6 +87,13 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     val lastList = read.executions.findLast(e => e.phase=="list-rows" && e.rows.nonEmpty)
     val materialized = read.executions.flatMap(e => e.rows.map { row =>
       val kind = e.phase match {
+        case "shared-page-fetch" if !row.idRead => "shared-page-frame"
+        case "shared-page-fetch" if row.id.isEmpty => "shared-empty-count-frame"
+        case "shared-page-fetch" => delivery match {
+          case Some(ids) if ids(row.id.get) => "shared-page-delivered"
+          case Some(_) => "shared-page-lookahead"
+          case None => "shared-page-undelivered"
+        }
         case "list-rows" if row.idRead && row.id.isEmpty => "list-empty-count-frame"
         case "list-rows" if !lastList.contains(e) => "list-intermediate"
         case "clause-page-fetch" if !row.idRead && row.bytes.contains("framing") => "clause-page-frame"
@@ -89,8 +118,11 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
       "snapshotCalls" -> Json.Null,"serverRowsVisited" -> Json.Null,"wireBytes" -> Json.Null)
   }
 
-  // Heuristics for the legacy SQL shapes, not a plan oracle. New shapes remain visible as other.
-  private def phase(sql: String): String = {
+  // Observed statement shapes, not a plan oracle. New shapes remain visible as other.
+  private def phase(sql: String,reading: Reading): String = {
+    val sharedPage = sql.contains("positions AS (SELECT *,row_number()") && sql.contains("selected AS MATERIALIZED(SELECT p.page_no")
+    val selectedCursor = sql.startsWith("DECLARE ch_mcp_selected_sources")
+    if(selectedCursor) reading.sharedPageCursor = sharedPage
     if(sql==Fixtures.runtimeSetupSql) "pool-setup"
     else if(sql.startsWith("SELECT indexing_revision FROM ch_security_epoch")) "epoch"
     else if(sql.startsWith("SET ") || sql.startsWith("LOCK TABLE") || sql.contains("set_config(")) "settings-locks"
@@ -101,6 +133,15 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
     else if(sql.contains("counted.total,page.*") || sql.startsWith("SELECT * FROM ch_archive_search_page")) "list-rows"
     else if(sql.startsWith("FETCH FORWARD") && sql.endsWith("FROM ch_archive_search_rows")) "clause-page-fetch"
     else if(sql.startsWith("DECLARE ch_archive_search_rows") || sql.startsWith("CLOSE ch_archive_search_rows")) "clause-page-control"
+    else if(sharedPage && selectedCursor || reading.sharedPageCursor && sql.startsWith("CLOSE ch_mcp_selected_sources")) "shared-page-control"
+    else if(sharedPage || reading.sharedPageCursor && sql.startsWith("FETCH FORWARD") && sql.endsWith("FROM ch_mcp_selected_sources")) "shared-page-fetch"
+    else if(sql.contains("posting.ordinal AS tie_ordinal,w.slot")) "shared-piece-bind"
+    else if(sql.startsWith("SELECT ch.value,posting.ordinal")) "shared-witness-fetch"
+    else if(sql.contains(" AS source_bytes FROM (")) "materialization-measure"
+    else if(sql.contains("SELECT c.id FROM corpus c WHERE")) "shared-field-ids"
+    else if(sql.contains("total,result.* FROM vector_stats")) "shared-candidate-refs"
+    else if(sql.contains(" AS clause FROM (") && sql.startsWith("WITH scoped AS MATERIALIZED")) "shared-word-members"
+    else if(sql.contains("pony_retrieval_")) "shared-retrieval-control"
     else if(sql.startsWith("FETCH FORWARD") && sql.endsWith("FROM ch_mcp_selected_sources")) "witness-fetch"
     else if(sql.startsWith("DECLARE ch_mcp_selected_sources") || sql.startsWith("CLOSE ch_mcp_selected_sources")) "witness-control"
     else if(sql.contains("r.last_timestamp_order::text AS last_timestamp") || sql.startsWith("SELECT s.id,i.last_timestamp_order::text AS last_timestamp")) "clause-heads"
@@ -113,7 +154,7 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
   }
 
   private def tagShape(sql: String): Option[String] = Option.when(sql.contains("jsonb_array_elements_text") && sql.contains("generated.tag")) {
-    if(sql.contains("tag_values ORDER BY lower") && sql.contains(" AS tags")) "whole-tag-relation"
+    if(sql.contains(" AS tags") && (sql.contains("tag_values ORDER BY lower") || sql.contains("values_at_head"))) "whole-tag-relation"
     else "page-or-anchor-tag-projection"
   }
 
@@ -140,7 +181,7 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
       val name = method.getName
       if(execute(name)) last = active.map { read =>
         val sql = prepared.orElse(args.headOption.collect { case text: String => text }).getOrElse("")
-        val sent = new Execution(phase(sql),tagShape(sql)); read.executions += sent; sent
+        val sent = new Execution(phase(sql,read),tagShape(sql)); read.executions += sent; sent
       }
       val answer = try forward(s,method,args) catch {
         case scala.util.control.NonFatal(error) =>
@@ -164,6 +205,10 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
       } else if(name.startsWith("get") && args.nonEmpty) current.foreach { row =>
         val column = args(0).toString
         if(column=="id" && name=="getObject") { row.idRead = true; row.id = Option(value).collect { case id: UUID => id } }
+        if(sent.phase=="shared-page-fetch" && column=="source_value" && value.isInstanceOf[String]) {
+          row.idRead = true
+          row.id = Wire.parse(value.asInstanceOf[String]).hcursor.get[Option[String]]("id").toOption.flatten.map(UUID.fromString)
+        }
         val field = if(column=="tag_values") "tags"
           else if(column=="witnesses" || column.startsWith("literal_") || column.startsWith("word_")) "evidence-references"
           else sent.phase match {
@@ -172,6 +217,11 @@ private[chronicle] final class ManifestArchiveBaselineTraffic(jdbc: Boolean) ext
             case "clause-page-fetch" if column=="page_bytes" => "framing"
             case "clause-page-fetch" | "list-rows" if column!="total" && !column.startsWith("ann_rows") => "page-fields"
             case "witness-fetch" if column=="source_value" => "witness-fields"
+            case "shared-witness-fetch" if column=="value" => "witness-fields"
+            case "shared-page-fetch" if column=="source_value" => "page-fields-json"
+            case "shared-field-ids" => "head-ids"
+            case "shared-candidate-refs" | "shared-word-members" => "index-references"
+            case "shared-piece-bind" => "publication-posting-fields"
             case _ => "framing-or-control"
           }
         logical(value) match {
