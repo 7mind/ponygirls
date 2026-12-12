@@ -208,6 +208,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 
   private def restrictedSelectionIds(scope: Scope, among: Option[SourceIds], restriction: RankRestriction, read: RankRead): Scope = {
     val ids = among.fold(restriction.values)(explicit => explicit.values.intersect(restriction.values))
+    val batchLimit = (view.maxAnswerBytes / RetrievalStatements.HeadNameAnswerRowBytes).min(Int.MaxValue.toLong).toInt
+    if (ids.nonEmpty && batchLimit == 0) throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
     val encoded = ids.iterator.map { id => read.check(); Names.base64(id) }
     var packedBytes = -1L // no separator after the last generation
     val admitted = resolveHeads(scope, encoded, statement => {
@@ -215,7 +217,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       packedBytes += found.iterator.map(_.length.toLong + 1L).sum
       ScopeParameters.checkBytes(packedBytes, RequestLimits.server.lineBytes.toLong)
       found
-    }, targeted = false, batchLimit = Int.MaxValue)
+    }, targeted = false, batchLimit = batchLimit)
     // These are current heads admitted by the full scope in this view. The global cuts still check the
     // selected corpus's consent and compatibility, but no longer need current attribute pages for scope.
     scope.copy(filters = AttributeFilter.compile(Vector.empty), among = Some(IdScope.PackedAdmittedGenerations(admitted)))

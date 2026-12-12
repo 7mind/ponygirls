@@ -291,6 +291,31 @@ final class ClickHouseRankingTransportSuite extends ServerSuite with SentStateme
     } yield () })
   }
 
+  store.test("a redundant restriction batches its lookup answers without changing the exact page") { db =>
+    val index = new ClickHouseRetrieval("lookup-answer-envelope", None, 2, None)
+    val ids = Vector.tabulate(512)(n => new UUID(0L, n.toLong).toString)
+    val sources = ids.map { id =>
+      val pieces = if (id == ids.head) List(InputChunk("other", "alpha", provenance))
+        else if (id == ids.last) List(InputChunk("chosen", "alpha alpha", provenance)) else Nil
+      source(id, "alpha", Set("reader")).copy(chunks = pieces)
+    }
+    val rank = lexical.copy(scope = lexical.scope.copy(among = Some(SourceIds.of(ids.toSet))), page = RankPage.Page(0, 1))
+    val expected = Ranked(List(RankedRef(ids.last, sources.last.version, None, 0, "chosen", true, 2L, None, 2.0, 1)),
+      2L, CountScope.ExactMatches, None, None)
+    val config = ponygirls.clickhouse.Engines.config(db, ponygirls.clickhouse.Engines.Units).copy(maxAnswerBytes = 16L * 1024L)
+    run(ponygirls.clickhouse.ClickHouseEngine.resource(config).use { engine =>
+      val store = index.units(engine)
+      for {
+        _ <- engine.createTables(index.tables)
+        _ <- store.unit(_.putAll(sources))
+        _ <- store.read { u =>
+          assertEquals(u.rank(rank, None), expected)
+          assertEquals(u.rank(rank.copy(restriction = Some(RankRestriction.of(ids))), None), expected)
+        }
+      } yield ()
+    })
+  }
+
   store.test("restricted Manifest rank reads installed metadata, including a description changed in its own unit") { db =>
     val index = new ClickHouseRetrieval("restricted-manifest", None, 2, None, RetrievalLayout.Manifest)
     val writer = ManifestAuthority("test", None)

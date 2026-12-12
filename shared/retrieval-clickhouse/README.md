@@ -704,6 +704,11 @@ and any own-write transport. No lookup or selection is retried after sending a f
 cannot fit refuses whole with `unavailable/capacity-exceeded`; passing the lookups alone does not promise that
 later requests fit. Present-empty selects no candidates after the same validation; absence uses the old path.
 
+Restricted lookups are also batched against the engine's configured answer size before sending. Each admitted ID
+can return one 54-byte JSONEachRow record (36 UUID bytes plus field name, punctuation and newline). A 16 KiB
+answer bound thus permits at most 303 IDs per lookup even if more fit the request. This does not shrink the one
+global selection or change the default measurements below, where the request field fills first.
+
 **Measured, 12 December 2026.** On an owned server, `MeasureRankRestriction` planted 24,506 UUID heads per
 layout, with one attribute and one piece with a 256-component Float32 vector per head, one owner, and a reader
 admitted through its group. The optional overlay made one head ineligible. With 24,506 IDs offered, 24,506
