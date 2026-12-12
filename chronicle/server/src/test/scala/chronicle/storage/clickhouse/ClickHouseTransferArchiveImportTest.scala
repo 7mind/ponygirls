@@ -59,7 +59,6 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
   }
 
   test("reopening consumes a fresh staged archive segment and replays its final receipt") {
-    import cats.effect.IO
     import chronicle.{EpochWriter, Wire as ProductWire}
     import chronicle.api.{IngestReceipt, Message}
     import chronicle.storage.transfer.*
@@ -92,7 +91,6 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
         new Record.IngestReceipt("owner", sourceKey, ask.requestId, ProductWire.hash(ProductWire.canonical(ProductWire.encode(chronicle.api.IngestRequest.codecJson, ask))),
           Value.SemanticJson(ProductWire.encode(IngestReceipt.codecJson, receipt))))
       val source = new FrozenMemory(target, records)
-      val cert = run(ClickHouseTransferArchiveImport.certify(source.manifest, source, engineConfig, batches))
       val arm = new AtomicReference("initial")
       def open(): ClickHouseTransfer = {
         val engine = fixture.over(inner => new Wire {
@@ -111,7 +109,7 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
           }
         })
         new ClickHouseTransfer(engine, physical, engineConfig, deployment, Placement.Store, digest, digest, digest, batches,
-          Vector(new ClickHouseTransferArchiveImport(physical, engineConfig, batches, (r, _) => IO(cert.cost(r)))))
+          Vector(new ClickHouseTransferArchiveImport(physical, engineConfig, batches)))
       }
       val initial = open()
       // A valid longer legacy file crosses the admitted raw-record ceiling before any reservation.
@@ -126,7 +124,7 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
         case prev: Record.IngestReceipt => prev.copy(digest = ProductWire.hash(ProductWire.canonical(ProductWire.encode(chronicle.api.IngestRequest.codecJson, changed))))
         case other => other
       })
-      val rejected = refused(Refusal.Limit, Some(Kind.RevisionFile))(run(ClickHouseTransferArchiveImport.certify(beyond.manifest, beyond, engineConfig, batches)))
+      val rejected = refused(Refusal.Limit, Some(Kind.RevisionFile))(beyond.admit(initial))
       assertEquals(rejected.range, records.collectFirst { case f: Record.RevisionFile => rangeOf(key(f)) })
       assert(run(initial.standing()).isInstanceOf[TargetStanding.Empty])
       val r = source.reservation

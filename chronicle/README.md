@@ -712,7 +712,8 @@ results are assembled under a charge and re-emitted in 1 MiB windows from the na
 product table. Nonempty kinds 13–56 and filesystem placement (even without extents) are refused before reserve,
 not dropped. Registry, archive/files, work, publications and search have no registered import family.
 
-**Store-placement Archive extension.** The Archive family (18–25 and 27) has a bounded frozen census
+**Store-placement Archive extension.** In addition to the authority-only control described above, the dark
+import resource installs the Archive family (18–25 and 27). It has a bounded frozen census
 and a separate product readback. A live source uses its first revision's producer and its assigned head epoch;
 a tombstone keeps only the mapping and tombstone, and its head is proved by the greatest permanent receipt
 revision for that exact identity. Historical cuts independently prove message density, sparse raw-record keys

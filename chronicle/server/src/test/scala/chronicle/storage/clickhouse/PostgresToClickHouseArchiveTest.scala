@@ -86,7 +86,6 @@ final class PostgresToClickHouseArchiveTest extends munit.FunSuite with ClickHou
             rows <- kinds.toVector.traverse(k => collected(view, k).map(k -> _)).map(_.toMap)
             reservation = Reservation(read.frozen, manifest.root)
             _ <- IO(assert(rows(Logical.FileBlock).exists { case b: Record.FileBlock => b.offset == BlockBytes; case _ => false }))
-            // Explicit-family entrance until the coordinator forwards the common default wiring.
             wrongTombstone = new ExportView {
               def witness = view.witness
               def requireUnchanged = view.requireUnchanged
@@ -99,34 +98,33 @@ final class PostgresToClickHouseArchiveTest extends munit.FunSuite with ClickHou
                 })
               }
             }
+            open = ClickHouseTransfer.resource(engineConfig, input.declaration, Placement.Store,
+              binding.accountKeyIdentity, binding.adoption, binding.policy, wide)
             improper <- ExportView.scan(wrongTombstone, wide)
-            failure <- ClickHouseTransferArchiveImport.certify(improper, wrongTombstone, engineConfig, wide).attempt
+            failure <- open.use(_.preflight(Reservation(read.frozen, improper.root), improper, wrongTombstone)).attempt
             _ <- IO {
               val k = ClickHouseTransferSources.sourceKey(purged.sessionId)
               assertEquals(failure.left.toOption, Some(TransferFailure(Refusal.ManifestMismatch, Some(Logical.Source), Some(rangeOf(k)))))
             }
-            cert <- ClickHouseTransferArchiveImport.certify(manifest, view, engineConfig, wide)
-            open = () => new ClickHouseTransfer(fixture.engine(), physical, engineConfig, input.declaration, Placement.Store,
-              binding.accountKeyIdentity, binding.adoption, binding.policy, wide,
-              Vector(new ClickHouseTransferArchiveImport(physical, engineConfig, wide, (r, _) => IO(cert.cost(r)))))
-            t = open()
             data = Pair.Slice(source, manifest, reservation, rows)
             from <- IO(System.nanoTime())
-            copied <- Pair.copy(t, data, wide)
+            copied <- open.use(Pair.copy(_, data, wide))
             staged <- IO(System.nanoTime())
-            reopened = open()
-            _ <- Pair.fill(reopened, reservation, wide, copied)
-            installed <- IO(System.nanoTime())
-            _ <- reopened.exporting(wide) { target =>
-              val origin = rows(Logical.Revision).collectFirst { case r: Record.Revision if r.id.session == first.sessionId => r.origin }.get
-              val file = FileId(origin, 0)
-              val offset = BlockBytes.toLong - 5L
-              for {
-                expected <- view.fileWindow(file, offset, 12)
-                actual <- target.fileWindow(file, offset, 12)
-              } yield assertEquals(actual, expected)
-            }
-            verified <- Pair.verify(reopened, data, Pair.Single)
+            result <- open.use { reopened => for {
+              _ <- Pair.fill(reopened, reservation, wide, copied)
+              installed <- IO(System.nanoTime())
+              _ <- reopened.exporting(wide) { target =>
+                val origin = rows(Logical.Revision).collectFirst { case r: Record.Revision if r.id.session == first.sessionId => r.origin }.get
+                val file = FileId(origin, 0)
+                val offset = BlockBytes.toLong - 5L
+                for {
+                  expected <- view.fileWindow(file, offset, 12)
+                  actual <- target.fileWindow(file, offset, 12)
+                } yield assertEquals(actual, expected)
+              }
+              verified <- Pair.verify(reopened, data, Pair.Single)
+            } yield (installed, verified) }
+            (installed, verified) = result
             end <- IO(System.nanoTime())
             _ <- IO {
               val bytes = fixture.db.rows("SELECT sum(bytes_on_disk) AS bytes FROM system.parts WHERE active AND database = currentDatabase()").head.whole("bytes")
@@ -134,7 +132,7 @@ final class PostgresToClickHouseArchiveTest extends munit.FunSuite with ClickHou
               println(s"Archive paired: $n rows; copy ${(staged - from) / 1e9}s; validate+promote ${(installed - staged) / 1e9}s; readback ${(end - installed) / 1e9}s; Ready active parts=$bytes; load=$load")
             }
             retired <- fence.retire(reservation, verified)
-            complete <- open().complete(verified, retired, None)
+            complete <- open.use(_.complete(verified, retired, None))
             _ <- IO {
               val serving = fixture.storage(fixture.engine(), cfg)
               val raws = serving.rawStore(BlockBytes)
@@ -149,7 +147,7 @@ final class PostgresToClickHouseArchiveTest extends munit.FunSuite with ClickHou
               assertEquals(legacyCut.rawState, None)
 
             }
-            replay <- open().complete(verified, retired, None)
+            replay <- open.use(_.complete(verified, retired, None))
             _ <- IO(assertEquals(replay, complete))
           } yield () }
         }.unsafeRunSync()

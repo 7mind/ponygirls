@@ -30,8 +30,8 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
   private val FrameRoom = 256L // Binding, logical hash and framing; control separately prices its locators.
   private val ScratchRoom = 1024L
 
-  final class Certified private[ClickHouseTransferArchiveImport] (priced: Map[Key, (Digest, Cost)]) {
-    def cost(row: Record): Cost = {
+  final class Certified private[ClickHouseTransferArchiveImport] (priced: Map[Key, (Digest, Cost)]) extends ClickHouseTransfer.FrozenPlan {
+    def cost(row: Record, source: FrozenRecord): IO[Cost] = IO {
       val k = key(row)
       val (hash, cost) = priced.getOrElse(k, refuse(k, Refusal.ManifestMismatch))
       check(k, hash == Digest.hash(encode(row)), Refusal.ManifestMismatch)
@@ -156,9 +156,8 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
 
 /** Dark Archive family. Revision steps read retained wire windows; their ordinary later foci release those
   * windows, so no revision can erase a prefix that another historical cut still needs. */
-private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeInventory, config: EngineConfig, limits: Bounds,
-  frozenCost: (Record, ClickHouseTransferKindSeam.FrozenRecord) => IO[ClickHouseTransferKindSeam.Cost])
-    extends ClickHouseTransferKindSeam with ClickHouseTransferKindSeam.FileWindows {
+private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeInventory, config: EngineConfig, limits: Bounds)
+    extends ClickHouseTransfer.FrozenAdmission with ClickHouseTransferKindSeam.FileWindows {
   import ClickHouseTransferKindSeam.*
   import ClickHouseTransferArchiveImportPlan.*
   import ClickHouseTransferArchiveProducts.*
@@ -172,7 +171,9 @@ private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeI
 
   def stage(row: Record): NativeRow = ClickHouseTransferArchiveImportFrames.stage(row)
   def restore(kind: Logical, native: Json): Record = ClickHouseTransferArchiveImportFrames.restore(kind, native)
-  def cost(row: Record, in: FrozenRecord): IO[Cost] = frozenCost(row, in)
+  def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] =
+    ClickHouseTransferArchiveImport.certify(manifest, source, config, limits)
+  def cost(row: Record, in: FrozenRecord): IO[Cost] = IO(refuse(key(row), Refusal.NotReady))
 
   private final class Scratch(stage: StageView) extends Input {
     private val byKey = mutable.Map.empty[Key, Option[Record]]
