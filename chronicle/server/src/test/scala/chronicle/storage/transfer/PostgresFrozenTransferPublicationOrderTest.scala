@@ -418,6 +418,39 @@ final class PostgresFrozenTransferPublicationOrderTest extends munit.FunSuite {
     }}
   }
 
+  for (resuming <- Vector(false,true)) test(s"damaged flat ordinal refuses before ${if (resuming) "a resumed seek" else "the initial seek"}") {
+    owned { fixture => input(fixture) { (_,fence) =>
+      val stage = gen(1); val good = gen(101); val damaged = gen(102)
+      val job = new PostgresArchive(fixture.db,fixture.config).ingest("a",chronicle.Fixtures.snapshot()).jobId
+      fixture.db.transaction { c =>
+        Sql.exec(c,"""INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id)
+          SELECT ?,session_id,revision,profile,?,1,run_id FROM ch_jobs WHERE id=?""",stage,PassageFormat.ContextAwareProblems.toString,job)
+        Sql.exec(c,"""INSERT INTO ch_staged_generations(generation,job_id,run_id,phase,resume)
+          SELECT ?,id,run_id,'Pieces','{}'::jsonb FROM ch_jobs WHERE id=?""",stage,job)
+        passage(c,stage,gen(50),0)
+        if (resuming) { plantChunk(c,good,stage,0); link(c,stage,good,0,0) }
+        val ordinal = if (resuming) 1 else 0
+        plantChunk(c,damaged,stage,ordinal); link(c,stage,damaged,ordinal,0)
+        Sql.exec(c,"ALTER TABLE ch_problem_pieces ALTER COLUMN piece_ordinal DROP NOT NULL")
+        Sql.exec(c,"UPDATE ch_problem_pieces SET piece_ordinal=NULL WHERE generation=? AND chunk_id=?",stage,damaged)
+      }
+      val frozen = run(fence.freeze(request()))
+      temporary { path => withVolume(path,fence,frozen) { d =>
+        val saved = partial(stage,0,Some(good))
+        if (resuming) checked(d,fence,frozen,piece)(_.prepare(Step(Frontier.Start,saved,Vector.empty,Vector.empty,Set.empty)))
+        val before = if (resuming) State.Preparing(saved) else State.Absent
+        metered(fixture) { (checkedFence,meter) =>
+          refuse(Refusal.MissingLink)(walk(checkedFence,frozen,d.order,piece,comparison=false))
+          val probes = meter.drain().filter(q => q.sql.contains("NULLS FIRST") && q.args == Vector(stage))
+          assertEquals(probes.size,1)
+          val visits = plan(checkedFence,frozen,"damaged flat ordinal reverse edge",probes.head)
+          assertEquals(visits,Vector(Visit("ch_problem_pieces",BigDecimal(1),BigDecimal(0))))
+        }
+        assertEquals(checked(d,fence,frozen,piece)(_.state),before)
+      }}
+    }}
+  }
+
   test("actual child prefixes owe missing or substituted parents, and unmatched extras refuse at census EOF") {
     owned { fixture => input(fixture) { (published,fence) =>
       val a = gen(1); val b = gen(2); val passageA = gen(21); val passageB = gen(22); val passageC = gen(23)

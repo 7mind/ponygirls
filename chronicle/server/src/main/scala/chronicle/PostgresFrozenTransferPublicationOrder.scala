@@ -349,6 +349,7 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
       if (!keep.carriesChildren) done += 1
       else {
         val linked = keep == Retention.FlatStage
+        if (linked) requireFlatOrdinals(s,origin,budget)
         saved.foreach(p => verifyPiece(s,p,linked,budget))
         val ask = budget.slots
         val query = piecePrefixQuery(s,origin,saved.map(_.ordinal),ask,linked)
@@ -376,6 +377,14 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
       PieceOrderReport(keys.size + (if (tail.suffix == Suffix.Exhausted) 0 else 1),done,emitted.size,order,budget.peak)
   }
 
+  private def requireFlatOrdinals(s: ReadSession,origin: UUID,budget: OrderBudget): Unit = {
+    // The verified ascending (generation,piece_ordinal) index visits NULL first in reverse.
+    // Read that edge before either seek: the strict resumed range would hide a NULL key.
+    val q = Query(s"""SELECT piece_ordinal IS NULL FROM ONLY ${s.table(pieces)} WHERE generation=?
+      ORDER BY piece_ordinal DESC NULLS FIRST LIMIT 1""",Seq(origin))
+    requireRead(!budget.probe(1)(rows(s,q)(_.getBoolean(1))).contains(true),Refusal.MissingLink,Kind.Piece)
+  }
+
   private def verifyPiece(s: ReadSession, cut: PiecePosition, linked: Boolean, budget: OrderBudget): Unit = {
     val (relation,ordinal,id) = if (linked) (pieces,"piece_ordinal","chunk_id") else (chunks,"ordinal","id")
     val q = Query(s"SELECT $ordinal,$id FROM ONLY ${s.table(relation)} WHERE generation=? AND $ordinal=? LIMIT 2",Seq(cut.origin,cut.ordinal))
@@ -389,7 +398,9 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     def position(r: ResultSet): PiecePosition = {
       val id = uuid(r,2)
       requireRead(id != null,Refusal.MissingLink,kind)
-      PiecePosition(origin,r.getInt(1),id)
+      val ordinal = r.getInt(1)
+      if (linked) requireRead(!r.wasNull(),Refusal.MissingLink,kind)
+      PiecePosition(origin,ordinal,id)
     }
     if (!linked) rows(s,q)(position)
     else {
@@ -404,7 +415,7 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
         val wanted = position(r)
         val found = r.getInt(3) match {
           case 0 => Matches.Zero
-          case 1 => Matches.One(PiecePosition(uuid(r,4),r.getInt(6),uuid(r,5)))
+          case 1 => Matches.One(PiecePosition(uuid(r,4),int(r,6).getOrElse(throw TransferFailure(Refusal.MissingLink,Some(kind))),uuid(r,5)))
           case _ => Matches.Multiple
         }
         prove(Vector(Obligation(wanted,true,found)),kind)

@@ -7,13 +7,14 @@ import chronicle.api.PassageFormat
 import chronicle.storage.transfer.Manifest.*
 import chronicle.PostgresTransferOrderSeam.*
 import chronicle.PostgresFrozenTransferRead.Query
+import chronicle.PostgresTransferFence.ReadSession
 import java.lang.management.ManagementFactory
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.nio.file.{Files,Path}
 import java.sql.{Connection,DriverManager,PreparedStatement,Statement}
 import java.time.Duration
 import java.util.{Properties,UUID}
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue,TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong}
 import jdk.jfr.Recording
 import jdk.jfr.consumer.RecordingFile
@@ -27,8 +28,9 @@ object PostgresTransferPublicationOrderMeasurement {
 
   private[transfer] val kinds = Vector(Kind.Piece,Kind.PieceLink,Kind.Span)
   private[transfer] def run[A](io: IO[A]): A = io.unsafeRunSync()
-  private[transfer] def temporary[A](use: Path => A): A = {
-    val path = Files.createTempDirectory("publication-order-")
+  private[transfer] def temporary[A](use: Path => A): A = temporaryUnder(None)(use)
+  private def temporaryUnder[A](parent: Option[Path])(use: Path => A): A = {
+    val path = parent.fold(Files.createTempDirectory("publication-order-"))(Files.createTempDirectory(_,"publication-order-"))
     try use(path) finally Using.resource(Files.walk(path))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
   }
   private[transfer] def open(d: CombinedDirectory,fence: PostgresTransferFence,frozen: Frozen): Int = {
@@ -156,12 +158,13 @@ object PostgresTransferPublicationOrderMeasurement {
     }}
   }
 
-  private[transfer] class Meter(trace: Boolean = false) extends JdbcConnectionFactory {
+  private[transfer] class Meter(trace: Boolean = false, profileCommits: Boolean = false) extends JdbcConnectionFactory {
     private val observed = new ConcurrentLinkedQueue[Query]
     def drain(): Vector[Query] = Iterator.continually(observed.poll()).takeWhile(_ != null).toVector
     val executes = new AtomicLong
     val commits = new AtomicLong
     val jdbcTime = new AtomicLong
+    val commitTime = new AtomicLong
     def snapshot = Vector(executes.get(),commits.get(),jdbcTime.get())
     private def invoke(target: AnyRef,m: Method,a: Array[AnyRef]): AnyRef =
       try m.invoke(target,Option(a).getOrElse(Array.empty[AnyRef])*)
@@ -196,14 +199,73 @@ object PostgresTransferPublicationOrderMeasurement {
     def open(url: String,properties: Properties): Connection = {
       val delegate = DriverManager.getConnection(url,properties)
       proxy(classOf[Connection]) { (m,a) =>
-        val value = invoke(delegate,m,a)
-        m.getName match {
+        val op = m.getName
+        val value = if (op == "commit" && profileCommits) {
+          val started = System.nanoTime()
+          try invoke(delegate,m,a) finally commitTime.addAndGet(System.nanoTime()-started)
+        } else invoke(delegate,m,a)
+        op match {
           case "commit" => commits.incrementAndGet(); value
           case "prepareStatement" => statement(classOf[PreparedStatement],value,a(0).asInstanceOf[String])
           case "createStatement" => statement(classOf[Statement],value,"")
           case _ => value
         }
       }
+    }
+  }
+
+  /** Only the attribution run uses these probes. Directory calls still execute on the original
+    * handle inside the original session. Count the outer calls once, not their internal work. */
+  private final class UnitTiming {
+    private var gross = 0L; private var pre = 0L; private var callback = 0L; private var post = 0L
+    private var directory = 0L; private var update = 0L; private var commit = 0L
+    private var witnessJdbc = 0L; private var readerJdbc = 0L
+    private def timed[A](writing: Boolean)(call: => A): A = {
+      val begin = System.nanoTime()
+      try call finally {
+        val elapsed = System.nanoTime()-begin
+        directory += elapsed
+        if (writing) update += elapsed
+      }
+    }
+    def index(source: Index): Index = new Index {
+      def partition(f: Frozen,k: Kind,locked: Long => Option[HeapFile]): Partition = {
+        val p = timed(false)(source.partition(f,k,locked))
+        new Partition {
+          def state: State = timed(false)(p.state)
+          def dependencies: Set[Heap] = timed(false)(p.dependencies)
+          def prepare(s: Step): Unit = timed(true)(p.prepare(s))
+          def seek(after: Option[Key],limit: Int): Vector[Entry] = timed(false)(p.seek(after,limit))
+          def exact(start: Key): Option[Entry] = timed(false)(p.exact(start))
+          def covering(child: Key): Option[Entry] = timed(false)(p.covering(child))
+          def boundary(start: BlockStart): Option[Boundary] = timed(false)(p.boundary(start))
+          def compared: Frontier = timed(false)(p.compared)
+          def compare(s: Step): Unit = timed(true)(p.compare(s))
+        }
+      }
+    }
+    def unit[A](fence: PostgresTransferFence,frozen: Frozen,meter: Meter)(op: ReadSession => A): A = {
+      val commitBefore = meter.commitTime.get()
+      val jdbcBefore = meter.jdbcTime.get()
+      val started = System.nanoTime()
+      val (result,entered,left,insideJdbc) = run(fence.readFrozen(frozen) { s =>
+        val entered = System.nanoTime()
+        val before = meter.jdbcTime.get()
+        val result = op(s)
+        val left = System.nanoTime()
+        (result,entered,left,meter.jdbcTime.get()-before)
+      })
+      val returned = System.nanoTime()
+      gross += returned-started; pre += entered-started; callback += left-entered; post += returned-left
+      commit += meter.commitTime.get()-commitBefore
+      readerJdbc += insideJdbc; witnessJdbc += meter.jdbcTime.get()-jdbcBefore-insideJdbc
+      result
+    }
+    def summary(units: Int): String = {
+      def ms(ns: Long): String = f"${ns/1e6/units}%.3f"
+      s"msPerUnit checked=${ms(gross)} readBefore=${ms(pre)} readAfter=${ms(post)} commitInReadAfter=${ms(commit)} " +
+        s"orderCallback=${ms(callback)} directory=${ms(directory)} updateInDirectory=${ms(update)} readerOwn=${ms(callback-directory)} " +
+        s"jdbcInBracket=${ms(witnessJdbc)} jdbcInOrder=${ms(readerJdbc)}"
     }
   }
 
@@ -264,6 +326,41 @@ object PostgresTransferPublicationOrderMeasurement {
       }
     }
   }
+  private val ColdAdmission = Duration.ofMinutes(10)
+  private val LoadPoll = Duration.ofSeconds(8)
+  private val RestartDeadline = Duration.ofMinutes(3)
+  private val ColdJvmDeadline = Duration.ofMinutes(45)
+  private val ProcessGrace = Duration.ofSeconds(5)
+
+  private def restartLoad(limit: Double): Double = {
+    require(limit.isFinite && limit > 0,"invalid restart load limit")
+    val start = System.nanoTime()
+    var observed = load.toDouble
+    while (observed >= limit) {
+      val remaining = ColdAdmission.toNanos-(System.nanoTime()-start)
+      if (remaining <= 0) throw new IllegalStateException(s"measurement interrupted before cold restart: load $observed did not fall below $limit within $ColdAdmission")
+      TimeUnit.NANOSECONDS.sleep(math.min(remaining,LoadPoll.toNanos))
+      observed = load.toDouble
+    }
+    observed
+  }
+  private def awaitOwned(process: Process,what: String,deadline: Duration): Unit = {
+    try {
+      if (!process.waitFor(deadline.toMillis,TimeUnit.MILLISECONDS))
+        throw new IllegalStateException(s"measurement interrupted: $what exceeded $deadline")
+      require(process.exitValue() == 0,s"$what failed: exit ${process.exitValue()}")
+    } finally if (process.isAlive) {
+      process.destroy()
+      try {
+        if (!process.waitFor(ProcessGrace.toMillis,TimeUnit.MILLISECONDS)) {
+          process.destroyForcibly()
+          if (!process.waitFor(ProcessGrace.toMillis,TimeUnit.MILLISECONDS))
+            System.err.println(s"$what did not exit after forced termination")
+        }
+      } finally if (process.isAlive) process.destroyForcibly()
+    }
+  }
+
   private def report(f: Fixture,shape: Vector[Shape],label: String,profile: Boolean,cold: Boolean): Unit = {
     val (_,seedId) = seed(f)
     val plantedAt = System.nanoTime()
@@ -301,24 +398,25 @@ object PostgresTransferPublicationOrderMeasurement {
         Sql.one(c,"SELECT current_setting('data_directory')")(_.getString(1)).get
       }
       require(data.getParent == root && Path.of(served).toRealPath() == data,"not the wrapper's owned cluster")
-      val limit = sys.env("ORDER_MEASURE_START_LIMIT").toDouble
-      while (load.toDouble >= limit) Thread.sleep(8000)
-      println(s"owned cluster restart load=$load, OS page cache uncontrolled")
+      val admitted = restartLoad(sys.env("ORDER_MEASURE_START_LIMIT").toDouble)
+      println(s"owned cluster restart load=$admitted, OS page cache uncontrolled")
       val pgCtl = Path.of(sys.env("POSTGRES_HOME"),"bin","pg_ctl")
       val restart = new ProcessBuilder(pgCtl.toString,"-D",data.toString,"-m","fast","-w","-l",root.resolve("server.log").toString,"restart")
         .inheritIO().start()
-      require(restart.waitFor() == 0,"owned PostgreSQL restart failed")
+      awaitOwned(restart,"owned PostgreSQL restart",RestartDeadline)
       val java = Path.of(System.getProperty("java.home"),"bin","java").toString
       val jdbcDatabase = f.config.jdbcUrl.substring(f.config.jdbcUrl.lastIndexOf('/')+1)
       val args = Vector(java,"-cp",System.getProperty("java.class.path"),"chronicle.storage.transfer.PostgresTransferPublicationOrderMeasurement",
         "cold-walk",label,jdbcDatabase,f.config.databaseUser,profile.toString) ++ (rows ++ parents).map(_.toString)
       val child = new ProcessBuilder(args*).inheritIO().start()
-      require(child.waitFor() == 0,"cold and warm measurement JVM failed")
+      awaitOwned(child,"cold and warm measurement JVM",ColdJvmDeadline)
     } else walk(f.config,label,rows,parents,profile,firstCold=false)
   }
 
   private def walk(config: Config,label: String,rows: Vector[Long],parents: Vector[Long],profile: Boolean,firstCold: Boolean): Unit = {
-    val probe = new Meter
+    val probe = new Meter(profileCommits=profile)
+    // The wrapper removes this owned root even if the cold JVM is terminated before its finally.
+    val ownedScratch = Option.when(firstCold)(Path.of(sys.env("PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT")).toRealPath())
     val ps = ManagementFactory.getPlatformMXBean(classOf[com.sun.management.OperatingSystemMXBean])
     Using.resource(Database.withFactory(config,IndexProfileCatalog.current(config),probe)) { db =>
       val fence = current(db)
@@ -328,7 +426,7 @@ object PostgresTransferPublicationOrderMeasurement {
         r => Vector(r.getString(1),r.getString(2),r.getString(3))).get))
       require(durability == Vector("on","on","on"),s"not durable: $durability")
       val passes = Vector(if (firstCold) "cold/fresh" else "fresh","warm/reopened")
-      for (cache <- passes) temporary { base =>
+      for (cache <- passes) temporaryUnder(ownedScratch) { base =>
         val advances = new AtomicLong
         val factory = PostgresTransferOrderDirectory.configured(PostgresTransferOrderDirectory.SortBudget,event =>
           if (event == "committed") advances.incrementAndGet())
@@ -354,15 +452,20 @@ object PostgresTransferPublicationOrderMeasurement {
             var emitted = 0L; var peakReserved = 0L; var reports = 0
             var nativeBytes = 0L; var backendBytes = 0L; var scratchBytes = 0L
             var prefixRecovery = Option.empty[(Int,Double)]
+            val attributed = Option.when(profile)(new UnitTiming)
             val ((),forces,forceTime) = try withForces(profile,base) {
               var finished = false
               val begin = System.nanoTime()
-              var reader = new PostgresFrozenTransferPublicationOrder(volume.order)
+              def readerOnVolume() = new PostgresFrozenTransferPublicationOrder(attributed.fold(volume.order)(_.index(volume.order)))
+              var reader = readerOnVolume()
               while (!finished) {
-                val result = run(fence.readFrozen(frozen) { s =>
+                def operation(s: ReadSession): (Boolean,Option[PostgresFrozenTransferPublicationOrder.PieceOrderReport]) =
                   if (comparison) reader.compare(s,frozen,kind) -> None
                   else reader.prepareReported(s,frozen,kind)
-                })
+                val result = attributed match {
+                  case Some(timing) => timing.unit(fence,frozen,probe)(operation)
+                  case None => run(fence.readFrozen(frozen)(operation))
+                }
                 finished = result._1; units += 1
                 result._2.foreach { p =>
                   reports += 1
@@ -376,7 +479,7 @@ object PostgresTransferPublicationOrderMeasurement {
                   volume.close()
                   volume = factory.open(base,frozen,Set(Kind.Profile),kinds.toSet)
                   val recovered = open(volume,fence,frozen)
-                  reader = new PostgresFrozenTransferPublicationOrder(volume.order)
+                  reader = readerOnVolume()
                   prefixRecovery = Some(recovered -> ((System.nanoTime()-start)/1e9))
                 }
               }
@@ -420,6 +523,7 @@ object PostgresTransferPublicationOrderMeasurement {
                   s"prefixRecovery(units,sec)=$prefixRecovery")
               } else println(s"$label $cache native candidate and charge counters not returned by the reader")
             }
+            attributed.foreach(t => println(s"$label $cache $phase $kind attribution excluding prefix recovery and loop bookkeeping ${t.summary(units)}"))
             sampling.foreach(p => println(s"$label $cache $phase $kind ${p.summary} sampledPgBackendCpuMs=${pgCPU.get} pgDatabaseTempDeltaB=${temp.get}"))
             if (comparison) println(f"$label $cache combined $kind sec=${prep(kind)+secs}%.3f")
           }
