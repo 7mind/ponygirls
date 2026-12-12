@@ -1474,7 +1474,11 @@ pulls left was read by every read of a room's participants.
   minutes." The value is `ClickHouseAccountsWorld.RouteTableBound`; the case keeps 60 s on the other legs. **It is to
   be measured again after the slice that reads in few statements (S2-B4), and the bound brought back to the leg's
   five minutes if the case then fits.** 1 001 posts one after another with two room lists and a read mark ("unread
-  counts stop at 1000") take 116 to 141 s at loads of 53 to 140, where the design had counted 75 to 95 s. No other
+  counts stop at 1000") take 116 to 141 s at loads of 53 to 140, where the design had counted 75 to 95 s. At a host
+  load of 100 to 160 that case went beyond the five minutes in the first builds of two full verifications of
+  2026-12-12 (302.8 s and 301.6 s, each cut at the bound; both passed when the check was rebuilt on a quieter host),
+  so under the owner's decision Q604 it has a bound of its own on this leg, about three times its largest measured
+  time: 15 minutes, `ClickHouseAdapter.UnreadCapBound`; the case keeps 60 s on the other legs. No other
   case is above 91 s. The lane as a whole is 13 to 17 minutes for those 13 suites;
   `ClickHouseMainSuite`, the fourteenth, adds a minute and a half (eight cases, 98 s at loads of 46 to 68; its
   case of the record's three starts, with ten bodies of 1 MiB in and out through HTTP, 31 s of them).

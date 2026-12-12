@@ -76,7 +76,7 @@ trait RoomListContract { self: ContractBase =>
     _ = assertEquals(token.map(_.room.id), Vector("two"))
   } yield () }
 
-  checkWith("unread counts stop at 1000", limits.copy(postsPerMinute = 6000)) { world => for {
+  checkWith(RoomListContract.UnreadCap, limits.copy(postsPerMinute = 6000)) { world => for {
     _ <- world.join(AlicePerson)
     _ <- world.attach(Bob, "pi:b1", "reviewer")
     _ <- (1 to ChatService.UnreadCap + 1).toList.traverse_(n => world.post(Bob, "pi:b1", s"message $n", to = Vector("alice/human")))
@@ -86,4 +86,10 @@ trait RoomListContract { self: ContractBase =>
     below <- world.entry(AlicePerson)
     _ = assertEquals(below.reading, Some(Reading(2, ChatService.UnreadCap - 1, ChatService.UnreadCap - 1)))
   } yield () }
+}
+
+object RoomListContract {
+  /** The contract's name of its case of 1 001 posts one after another. A leg that declares a bound of its own for this
+    * case names it by this value (`StoreAdapter.bounds`). */
+  val UnreadCap = "unread counts stop at 1000"
 }
