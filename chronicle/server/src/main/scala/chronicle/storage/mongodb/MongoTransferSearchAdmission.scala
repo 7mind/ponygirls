@@ -17,9 +17,12 @@ import ponygirls.retrieval.mongodb.{MongoRetrieval, RetrievalLimits}
   * adapter's admission writes and read back through its admission reads; nothing here writes or parses the
   * adapter's documents (the BSON built below only costs them). The facts are proved against the staged directory
   * in both directions before any is promoted, and against the native directory again at readback. */
-private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extends MongoTransferKindSeam {
+private[mongodb] final class MongoTransferSearchAdmission private (bounds: Bounds, val deployment: Option[MongoTransfer.Deployment]) extends MongoTransferKindSeam {
   import MongoTransferKindSeam.*
   import MongoTransferSearchAdmission.*
+
+  def this(bounds: Bounds) = this(bounds, None)
+  def configured(config: MongoTransfer.Deployment): MongoTransferSearchAdmission = new MongoTransferSearchAdmission(bounds, Some(config))
 
   val family = FamilyOrder.Search
   private val admissionKinds = Set(Kind.AdmissionAccount, Kind.AdmissionMember)

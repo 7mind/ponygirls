@@ -58,7 +58,7 @@ final class PostgresToMongoWorkTest extends ServerSuite {
           val input = Pair.inputs(disabled, db)
           val b = input.binding
           val deployment = MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), b.deployment, b.accountKeyIdentity,
-            b.adoption, b.policy, input.declaration.users, input.keyId)
+            b.adoption, b.policy, input.declaration.users, input.keyId, disabled.indexingPolicy.defaultEnabled, input.declaration.profiles)
           val fence = new PostgresTransferFence(db, b)
           val kinds = Kind.values.toVector.filter(k => Pair.Authority.contains(k) || k.family == Family.Registry ||
             MongoTransferWorkImport.Supported(k) || MongoTransferWorkImportParents.Kinds(k))

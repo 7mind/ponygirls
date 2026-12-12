@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
-import chronicle.DeclaredUser
+import chronicle.{DeclaredUser, IndexProfileCatalog}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.ImportClosure
@@ -122,7 +122,10 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
   private lazy val declarationIdentity = Digest.hash(canonicalJson(Json.arr(Json.fromValues(families.map(f => Json.arr(Json.fromString(f.family.toString), Json.fromValues(f.kinds.toVector.sortBy(_.id).map(k => Json.fromInt(k.id)))))), Json.fromValues(config.users.sortBy(_.id)(using textOrder).map { user =>
     Json.arr(Json.fromString(user.id), Json.fromString(user.login), Json.fromBoolean(user.enabled), Json.fromBoolean(user.admin),
       Json.fromString(Digest.hash(utf8(user.credential)).hex))
-  }))))
+  }), Json.fromBoolean(config.indexingDefault), Json.fromString(config.profiles.preferred.profile),
+    Json.fromValues(config.profiles.profiles.sortBy(_.profile)(using textOrder).map { profile =>
+      Json.arr(Json.fromString(profile.profile), Json.fromString(profile.policy.toString), profile.embedding.json, profile.descriptor)
+    }))))
   private lazy val accountIdentity = Digest.hash(canonicalJson(config.accountKeyId.fold(Json.Null)(Json.fromString)))
   private def checkRun(state: State): Unit = check(state.admitted.bounds == runBounds, Refusal.Deployment)
   private def checkDeployment(state: State): Unit = {
@@ -536,7 +539,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
 
 private[mongodb] object MongoTransfer {
   final case class Deployment(sourceLayouts: Set[Int], declaration: Digest, accounts: Digest, adoption: Digest, policy: Digest,
-    users: List[DeclaredUser], accountKeyId: Option[String])
+    users: List[DeclaredUser], accountKeyId: Option[String], indexingDefault: Boolean, profiles: IndexProfileCatalog)
   enum Step { case Standing, AdmissionInventory, Reserve, Copy, Validate, Validated, Products, Link, Fill, Disable, Verify, Complete }
   trait Seam {
     def before(step: Step): Unit = ()
@@ -555,7 +558,10 @@ private[mongodb] object MongoTransfer {
   private[mongodb] lazy val installedKinds: Set[Kind] = installed.flatMap(_(Bounds.Production).kinds).toSet - Kind.FileExtent
 
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
-    open(endpoint, limits, config, bounds, seam, installed.map(_(bounds)))
+    open(endpoint, limits, config, bounds, seam, installed.map(_(bounds)).map {
+      case search: MongoTransferSearchAdmission => search.configured(config)
+      case other => other
+    })
 
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, families: Vector[MongoTransferKindSeam]): Resource[IO, MongoTransfer] =
     open(endpoint, limits, config, bounds, Seam.none, families)

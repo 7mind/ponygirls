@@ -188,7 +188,7 @@ final class PostgresToMongoArchiveTest extends ServerSuite {
           val input = inputs(disabled, db)
           val b = input.binding
           val config = MongoTransfer.Deployment(Set(PostgresLifecycle.searchFillSchema._2), b.deployment, b.accountKeyIdentity,
-            b.adoption, b.policy, input.declaration.users, input.keyId)
+            b.adoption, b.policy, input.declaration.users, input.keyId, disabled.indexingPolicy.defaultEnabled, input.declaration.profiles)
           val cut = new Cut
           def reopen = MongoTransfer.open(mongo.endpoint, ServerSuite.Limits, config, Wide, cut,
             Vector(new MongoTransferRegistryImport(Wide), new MongoTransferArchiveImport(Wide)))
