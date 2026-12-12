@@ -180,6 +180,9 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     import ChronicleKinds.*
     val storage = collecting(fixture)
     val published = storage.ingest(owner, revision(identity(), 0, List("m0" -> "copper bridge")))
+    def raw = store(storage).raw(owner, published.sessionId, published.revision)
+    val rawBefore = raw
+    assert(rawBefore.files.nonEmpty)
     publish(store(storage), take(storage).get)
     val pending = storage.ingest(owner, revision(identity(), 0, List("m0" -> "being indexed")))
     val claim = take(storage).get
@@ -239,6 +242,7 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     assertEquals(staged(fixture, ChronicleTables.Messages.name, orphan).size, 0)
     assertEquals(versions, keys.map(key => key -> 1L).toMap)
     assertEquals(answers, before)
+    assertEquals(raw, rawBefore)
     val (afterPoll, afterRows) = poll()
     assertEquals(afterPoll, beforePoll)
     assert(afterRows > 0 && afterRows < beforeRows, s"candidate scan: $beforeRows -> $afterRows rows read")
@@ -455,5 +459,62 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     assertEquals(logs.entries, List(Log.Level.Error -> "ClickHouse collection failed: class=Unavailable"))
     assertEquals(pass(storage).head, before)
     assertEquals(head(fixture), before + 1L)
+  }}
+
+  test("collection removes eligible rows from a vector table created without registering its space, not from a noncanonical lookalike") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val width = config.embedding.dimensions + 1
+    val table = ChronicleTables.vectors(width)
+    val lookalike = table.copy(name = table.name.stripSuffix(width.toString) + s"0$width")
+    fixture.db.command(table.create)
+    fixture.db.command(lookalike.create)
+    val stamp = clock(fixture) - (CollectionLimits.production.stagingHorizon * 3).toMillis
+    val vector = s"arrayWithConstant($width, toFloat32(1))"
+    val eligible = orphan(fixture, table.name, stamp, "embedding", vector)
+    val unrelated = orphan(fixture, lookalike.name, stamp, "embedding", vector)
+    def rows = staged(fixture, table.name, eligible).size
+    def unrelatedRows = staged(fixture, lookalike.name, unrelated).size
+    assertEquals((rows, unrelatedRows), (1, 1))
+
+    val collected = pass(storage)
+    assert(collected.stageFloor > stampOf(eligible))
+    assertEquals(rows, 0)
+    assertEquals(unrelatedRows, 1)
+  }}
+
+  test("a missing delete grant on an unregistered vector table refuses collection before a floor write or delete submission") { ClickHouseFixture { fixture =>
+    import ponygirls.clickhouse.{HttpWire, RecordingWire}
+    started(fixture)
+    val db = fixture.db
+    val user = "collection_test_" + UUID.randomUUID().toString.replace("-", "")
+    val width = config.embedding.dimensions + 1
+    val table = ChronicleTables.vectors(width)
+    db.command(s"CREATE USER $user IDENTIFIED WITH no_password")
+    try {
+      db.command(s"GRANT SELECT, INSERT, CREATE TABLE ON ${db.name}.*, TABLE ENGINE ON Join, TABLE ENGINE ON MergeTree TO $user")
+      val engineConfig = Engines.config(db, Engines.Units)
+      val wire = HttpWire(engineConfig.endpoint.copy(user = user, passwordFile = None), engineConfig.connectTimeout, engineConfig.maxAnswerBytes)
+      try {
+        val recorded = new RecordingWire(wire)
+        val engine = fixture.over(_ => recorded)
+        // The service's ordinary role creates and verifies the table before any collection grants are supplied.
+        engine.createTables(List(table)).unsafeRunSync()
+        val registered = ChronicleTables.all(List(config.embedding.dimensions)).map(_.name)
+        val grants = ("control" :: registered).map(name => s"ALTER DELETE ON ${db.name}.$name") :+ "SELECT ON system.mutations"
+        db.command(s"GRANT ${grants.mkString(", ")} TO $user")
+        val stamp = clock(fixture) - (CollectionLimits.production.stagingHorizon * 3).toMillis
+        val sentinel = orphan(fixture, table.name, stamp, "embedding", s"arrayWithConstant($width, toFloat32(1))")
+        def rows = staged(fixture, table.name, sentinel).size
+        assertEquals(rows, 1)
+        val before = head(fixture)
+        val sent = recorded.requests.size
+
+        val denied = intercept[CollectionNotPermitted](pass(fixture.storage(engine)))
+        assertEquals(denied.missing, List(s"ALTER DELETE ON ${db.name}.${table.name}"))
+        assertEquals(head(fixture), before)
+        assertEquals(rows, 1)
+        assert(!recorded.requests.drop(sent).exists(request => ClickHouseFixture.text(request).startsWith("ALTER TABLE ")))
+      } finally wire.close()
+    } finally db.command(s"DROP USER $user")
   }}
 }

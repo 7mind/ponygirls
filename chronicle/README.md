@@ -1544,6 +1544,12 @@ without logging the exception or its data again. An operator command at that wir
 report failure with unsuccessful exit status, and not run a separate collector beside the serving one. The engine
 serializes passes on one engine; it does not coordinate collectors in different processes.
 
+The staged inventory also includes canonical `ch_vectors_<dimension>` tables visible in the service's own
+ClickHouse database catalog. Startup can create one before registering its space. Registered widths are
+still in scope when their tables are missing; a failed catalog read stops the pass before any floor write or
+delete rather than treating the catalog as empty. A second writing process beside the serving collector is
+unsupported; the operator command must refuse while the service holds the store.
+
 A successful pass logs `Collected.line`. If the floor unit loses every attempt, the engine collects at the recorded
 floor and the line reports the conflicts. A table with an ended or unfinished mutation gets no further deletes in
 that pass; the other tables are still processed and the line is logged as incomplete. A failed statement stops the

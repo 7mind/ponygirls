@@ -359,7 +359,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       checkLayout(view.get(Layout.name, LayoutKey).getOrElse(
         throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
       val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows)))
-      ChronicleTables.all(spaces.map(SpaceRow.dimensions))
+      ChronicleCollectionTables.in(view, spaces.map(SpaceRow.dimensions))
     }
     result <- engine.collect(tables)
     _ <- IO {
