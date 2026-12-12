@@ -45,6 +45,8 @@ private[mongodb] object MongoTransferPublicationImportRows {
       "summary" -> value(r.initialSummary), "payload" -> value(r.payload), "spans" -> Doc.long(r.spanCount))
     case r: Record.Span => Doc("origin" -> id(r.origin), "passage" -> id(r.passage), "position" -> Doc.long(r.position), "span" -> span(r.bytes))
     case r: Record.Context => Doc("origin" -> id(r.origin), "position" -> Doc.long(r.position), "span" -> span(r.bytes))
+    case r: Record.PublicationTag => Doc("generation" -> id(r.generation), "tag" -> Doc.text(r.tag))
+    case r: Record.LineageTag => Doc("lineage" -> id(r.lineage), "tag" -> Doc.text(r.tag), "pieces" -> Doc.long(r.pieces))
     case other => throw TransferFailure(Refusal.UnrepresentableStaging, Some(other.kind), Some(rangeOf(key(other))))
   }
   def restore(kind: Kind, document: BsonDocument): Record = {
@@ -57,6 +59,8 @@ private[mongodb] object MongoTransferPublicationImportRows {
       case Kind.Passage => Record.Passage(id(in, "origin"), in.int("position"), id(in, "id"), value(in.nested("summary"), kind), value(in.nested("payload"), kind), in.long("spans"))
       case Kind.Span => Record.Span(id(in, "origin"), id(in, "passage"), in.long("position"), span(in.nested("span")))
       case Kind.Context => Record.Context(id(in, "origin"), in.long("position"), span(in.nested("span")))
+      case Kind.PublicationTag => Record.PublicationTag(id(in, "generation"), in.text("tag"))
+      case Kind.LineageTag => Record.LineageTag(id(in, "lineage"), in.text("tag"), in.long("pieces"))
       case _ => bad(kind)
     } catch { case _: MongoFailure | _: IllegalArgumentException => bad(kind) }
   }

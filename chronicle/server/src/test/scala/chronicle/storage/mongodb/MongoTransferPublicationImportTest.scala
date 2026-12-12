@@ -23,7 +23,7 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
   private val passId = F.id(430)
   private val transcript = List(PublicationFixtures.message("body", 0, "two bytes"), PublicationFixtures.context(1))
   private val request = PublicationFixtures.request(transcript).copy(files = Nil)
-  private val passage = PassageInfo(passId, 0, "final", Nil, PassagePoint("body", 0, 0), PassagePoint("body", 0, 2), 2L, 1L, 0L)
+  private val passage = PassageInfo(passId, 0, "final", List("final tag"), PassagePoint("body", 0, 0), PassagePoint("body", 0, 2), 2L, 1L, 0L)
   private val window = SpanBytes("body", 0, 0, 2)
   private val suffix = SpanBytes(transcript(1).id, 1, 0, 4)
   private val end = Position(chronicle.GenerationRows.openMajor, chronicle.GenerationRows.openEnd)
@@ -53,7 +53,7 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
       transcript.map(m => Record.Message(origin, m.recordIndex, m.id, Value.SemanticJson(Wire.encode(Message.codecJson, m)))) ++
       live ++ Vector(old, rebuilt) ++ intervals ++ Vector(Record.Passage(root, 0, passId, Value.Opaque(utf8("first summary λ")),
         Value.SemanticJson(Wire.encode(PassageInfo.codecJson, passage)), 1L), Record.Span(root, passId, 0L, window),
-        Record.Context(root, 0L, window), Record.Context(child, 1L, suffix)))
+        Record.Context(root, 0L, window), Record.Context(child, 1L, suffix), Record.PublicationTag(root, "final tag")))
   }
   private def open(db: TestDatabase, seed: F.Seed) = MongoTransfer.open(db.endpoint, ServerSuite.Limits, MongoTransferProtocolTest.deployment(seed), Wide,
     Vector(new MongoTransferRegistryImport(Wide), new MongoTransferPublicationImportFixture, new MongoTransferPublicationImport(Wide)))
@@ -95,8 +95,9 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
         _ <- open(db, seed).use(_.exporting(Wide) { view => for {
           observed <- ExportView.scan(view, Wide)
           _ <- IO(manifest.requireSame(observed))
-          read <- Vector(Kind.Generation, Kind.Interval, Kind.Passage, Kind.Span, Kind.Context).traverse(pages(view, _))
-          _ <- IO(assertEquals(frames(read.flatten), frames(seed.records.filter(r => read.flatten.exists(_.kind == r.kind)))))
+          kinds = Vector(Kind.Generation, Kind.Interval, Kind.Passage, Kind.Span, Kind.Context, Kind.PublicationTag, Kind.LineageTag)
+          read <- kinds.traverse(pages(view, _))
+          _ <- IO(assertEquals(frames(read.flatten), frames(seed.records.filter(r => kinds.contains(r.kind)))))
         } yield () })
         _ <- IO.blocking {
           db.store().read { unit =>
@@ -108,6 +109,19 @@ final class MongoTransferPublicationImportTest extends ServerSuite {
         }
       } yield ()
     }.unsafeRunSync()
+  }
+
+  database.test("a versioned pin whose frozen tags disagree with its closed payload refuses before reserve") { db =>
+    val base = fixture(liveFlat = false)
+    val seed = base.copy(records = base.records :+ Record.PublicationTag(root, "stale tag"))
+    F.memory(seed, F.Options()).use { pair => open(db, seed).use { t => for {
+      e <- refused(run(pair.source, t, seed, Wide, _ => IO.unit), Refusal.ManifestMismatch)
+      standing <- t.standing()
+      _ <- IO {
+        assertEquals((e.kind, e.range), (Some(Kind.PublicationTag), Some(rangeOf(Key(Kind.PublicationTag, Vector(Part.Id(root)))))))
+        assert(standing.isInstanceOf[TargetStanding.Empty])
+      }
+    } yield () } }.unsafeRunSync()
   }
 
   database.test("a live flat pin refuses without a reservation while the rebuild selector excludes it") { db =>
