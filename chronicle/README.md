@@ -492,25 +492,25 @@ nullable tie column or flat pre-lineage writer. The stores' internal proof is no
 **Held proof measurement.** One owned PostgreSQL run, 80,096 synthetic pieces in a flat *version-0
 lineage root*, one generated tag, 256 dimensions in `piece` (Float32) form. The fixture used the legacy
 publisher with index preparation disabled; it did not ingest 80,096 source messages. `work_mem=4MB`,
-fsync, synchronous commit and full-page writes on; one-minute load 93.49 at planting, 91.88–93.53
-during proof. The plant was purged and the private cluster stopped. This is not a production estimate.
+fsync, synchronous commit and full-page writes on; one-minute load 69.65 at planting, 67.98 at proof
+start and 70.46 at completion. The plant was purged and the private cluster stopped. This is not a production estimate.
 
 | Proof unit | Units | JDBC executions per unit | Median socket bytes sent / received | Raw component bytes per unit |
 | --- | ---: | ---: | ---: | ---: |
-| Open | 1 | 11 | 10,865 / 5,754 | 0 |
-| Check intervals and version | 3 | 12–13 | 8,187 / 5,424 | 0 |
-| Content | 626 | 12 | 9,425 / 326,311 | 131,072 (98,304 on the last page) |
-| Reopen the committed cursor | 1 | 7 | 5,582 / 3,642 | 0 |
-| Description pairs | 1 | 12 | 7,702 / 4,953 | 0 |
-| Chronicle seal | 1 | 11 | 7,536 / 4,913 | 0 |
+| Open | 1 | 11 | 11,443 / 5,816 | 0 |
+| Check version, intervals and reverse posting inventory | 109 | 12–13 | 8,385 / 5,046 | 0 |
+| Content | 626 | 12 | 9,871 / 326,405 | 131,072 (98,304 on the last page) |
+| Reopen at slot 40,064 | 1 | 7 | 5,903 / 3,730 | 0 |
+| Description pairs | 1 | 12 | 8,015 / 5,047 | 0 |
+| Chronicle seal | 1 | 11 | 7,849 / 5,007 | 0 |
 
-**Total:** 633 units, including the read-only reopen; 7,591 JDBC executions, 5,955,256 bytes sent and
-204,192,718 received (210,147,974 combined), versus 82,018,304 actual logical component bytes. Maximum
-13 executions and 335,736 combined socket bytes in a unit. The 632 checkpoint writes had a sum of
-215,640 bytes of tuple images (`pg_column_size`, maximum and final tuple 405 bytes); that is not WAL or
-heap growth. Reopen took 8.44 ms, without re-reading a component. Seal took 15.00 ms, 13.90 ms from the
-checkpoint lock reply through the commit reply; the longest such lock interval was 104.14 ms. Content
-pages took 26.93 ms at the median. Elapsed proof time, including the separate tuple sampler, was 20.45 s.
+**Total:** 739 units, including the read-only reopen; 8,864 JDBC executions, 7,129,772 bytes sent and
+204,787,208 received (211,916,980 combined), versus 82,018,304 actual logical component bytes. Maximum
+13 executions and 336,276 combined socket bytes in a unit. The 738 checkpoint writes had a sum of
+281,330 bytes of tuple images (`pg_column_size`, maximum and final tuple 453 bytes); that is not WAL or
+heap growth. Reopen took 7.13 ms, without re-reading a component. Seal took 9.83 ms, 9.25 ms from the
+checkpoint lock reply through the commit reply; the longest such lock interval was 88.54 ms. Content
+pages took 21.73 ms at the median. Elapsed proof time, including the separate tuple sampler, was 18.44 s.
 Statement counts are JDBC executes; socket counts include protocol framing and transaction control on the
 measured pool, not plant, sampler or purge traffic. Neither is a count of rows PostgreSQL visited. More
 origins, historical intervals, other component forms or wider annotations can change these costs.
