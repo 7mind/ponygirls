@@ -321,8 +321,36 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(view => work(LiveSources.reading(view))))
+  /** Acknowledged, committed proof of a serving layout on this handle; the boolean says whether a transfer
+    * completed here. A reservation can only win at the pristine head, so a proved serving layout cannot acquire
+    * one. Replacing the physical database under a running process is not supported. */
+  private val serving = new java.util.concurrent.atomic.AtomicReference[Option[Boolean]](None)
+  private val transferKey = ClickHouseTransferRows.State -> ClickHouseTransferRows.Archive
+  private val layoutKey = ChronicleKinds.Layout.name -> ChronicleKinds.LayoutKey
+  private def admitted(state: Option[Row]): Boolean = state.exists { row =>
+    ClickHouseTransferRows.check(row.columns.s1 == ClickHouseTransferRows.Serving, chronicle.storage.transfer.Refusal.NotReady)
+    true
+  }
+  private def guarded[A](work: WriteView => A)(await: IO[(A, Option[Boolean])] => IO[(A, Option[Boolean])]): IO[A] = {
+    val unit = engine.write { view =>
+      if (serving.get().nonEmpty) work(view) -> None
+      else {
+        val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+        val imported = admitted(found(0))
+        val checked = new TransferChanges(view)
+        val result = work(checked)
+        result -> Option.when(checked.changed && checked.servingLayout(found(1)))(imported)
+      }
+    }
+    await(unit).map { case (result, proof) =>
+      proof.foreach(_ => serving.compareAndSet(None, proof))
+      result
+    }
+  }
   /** A unit of this storage that may write. */
-  private[clickhouse] def writing[A](work: WriteView => A): A = run(engine.write(view => work(LiveSources.writing(view))))
+  private[clickhouse] def writing[A](work: WriteView => A): A = run(guarded(view => work(LiveSources.writing(view)))(identity))
+  private def preparedLayout(row: Option[Row]): Unit = checkLayout(row.getOrElse(
+    throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
   private[clickhouse] def unit[A](name: String)(work: WriteView => A): A = {
     val answer = writing(seam.unit(name, work))
     seam.left(name)
@@ -332,11 +360,20 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some("deadline"), new java.util.concurrent.TimeoutException(text))
     if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
     val entered = seam.unit(name, work)
-    val answer = run(engine.write(raw => entered(LiveSources.writing(raw))).timeoutTo(deadline.timeLeft, IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline"))))
+    val answer = run(guarded(raw => entered(LiveSources.writing(raw)))(_.timeoutTo(deadline.timeLeft,
+      IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline")))))
     seam.left(name)
     answer
   }
-  private[clickhouse] def staging[A](work: Staging => A): A = run(engine.staging(work))
+  private[clickhouse] def staging[A](work: Staging => A): A = {
+    // Out-of-unit staging cannot rely on an Empty read. Once the layout exists, a reservation has already lost.
+    if (serving.get().isEmpty) run(engine.read { view =>
+      val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+      admitted(found(0))
+      preparedLayout(found(1))
+    })
+    run(engine.staging(work))
+  }
   protected def deployment: Config = config
   protected def executable: IndexProfileCatalog = catalog
   protected def storageLimits: StorageLimits = limits
@@ -344,7 +381,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows, limits.rowBytes)
   private val purged = new PurgedSources(limits, step => {
     // Erasure is the one consumer of the hidden rows, not a read of the live projection.
-    val more = run(engine.write(seam.unit(Units.DeletePurged, step)))
+    val more = run(guarded(seam.unit(Units.DeletePurged, step))(identity))
     seam.left(Units.DeletePurged)
     more
   })
@@ -355,11 +392,18 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * at the next interval after a failure (including a writer's first rejection after a server restart). */
   def collect(logger: logstage.IzLogger): IO[Collected] = (for {
     tables <- engine.read { view =>
-      import ChronicleKinds.{Layout, LayoutKey, Space}
-      checkLayout(view.get(Layout.name, LayoutKey).getOrElse(
-        throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
+      import ChronicleKinds.Space
+      val imported = serving.get() match {
+        case Some(proof) => preparedLayout(view.get(layoutKey._1, layoutKey._2)); proof
+        case None =>
+          val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+          val imported = admitted(found(0))
+          preparedLayout(found(1))
+          imported
+      }
       val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows)))
-      ChronicleTables.all(spaces.map(SpaceRow.dimensions))
+      val ordinary = ChronicleTables.all(spaces.map(SpaceRow.dimensions))
+      if (imported) ordinary :+ ClickHouseTransferRows.AuthorityTable else ordinary
     }
     result <- engine.collect(tables)
     _ <- IO {
@@ -412,7 +456,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     admitted match {
       case Left(receipt) => receipt
       case Right((ready, source, preflight)) =>
-        val rows = run(engine.staging(Content.stage(_, owner, source, ready.head, ready.described, snapshot, limits, preflight)))
+        val rows = staging(Content.stage(_, owner, source, ready.head, ready.described, snapshot, limits, preflight))
         staged(rows)
         writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows))
     }
@@ -619,6 +663,9 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * read and its block makes it fail `conflict-with-writer`; nothing of it exists then, and the start made again
     * reads what the other wrote. `report` gets the fill's line once the unit has committed. */
   def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
+    if (serving.get().isEmpty) run(engine.laidOut.flatMap { tables =>
+      if (tables.control && tables.incarnation) engine.read(view => admitted(view.get(transferKey._1, transferKey._2))).void else IO.unit
+    })
     run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
     val filled = writing { view =>
       val profiles = declaration.profiles

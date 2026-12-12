@@ -78,6 +78,51 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     assertEquals(ServerSuite.done(fixture.db.direct.execute(check)).map(_.whole("result")), Vector(1L))
   }}
 
+  private def transferReservation(fixture: ClickHouseFixture): chronicle.storage.transfer.Reservation = {
+    import chronicle.storage.transfer.*
+    import Manifest.*
+    val id = FreezeId(UUID.randomUUID())
+    val instance = UUID.fromString(fixture.db.rows("SELECT toString(uuid) AS id FROM system.databases WHERE name = currentDatabase()").head.text("id"))
+    val target = TargetId(instance, fixture.db.name, Backend.ClickHouse)
+    val proof = Digest.hash(utf8("synthetic collection fixture"))
+    val header = Manifest.Header(PostgresTransferFence.Marker, UUID.randomUUID(), id.value, java.time.Instant.EPOCH, Placement.Store, proof, proof, proof, proof)
+    Reservation(Frozen(FreezeRequest(id, target, Placement.Store), header), proof)
+  }
+
+  test("physical collection refuses a reserved target without moving its floor or removing its unnamed data") { ClickHouseFixture { fixture =>
+    import chronicle.storage.transfer.{Refusal, TransferFailure}
+    val engine = fixture.engine()
+    val table = ClickHouseTransferRows.AuthorityTable
+    engine.createTables(List(table)).unsafeRunSync()
+    val r = transferReservation(fixture)
+    engine.write(_.put(ClickHouseTransferRows.state(r, serving = false))).unsafeRunSync()
+    val stamp = clock(fixture) - (CollectionLimits.production.stagingHorizon * 3).toMillis
+    val abandoned = orphan(fixture, table.name, stamp, "record", "'test'")
+    val before = head(fixture)
+    assertEquals(intercept[TransferFailure](pass(fixture.storage(engine))).code, Refusal.NotReady)
+    assertEquals(head(fixture), before)
+    assertEquals(fixture.db.rows(s"SELECT stage FROM ${table.name}").map(_.text("stage")), Vector(abandoned))
+  }}
+
+  test("a serving successor collects abandoned attempts but preserves the stage named by its committed transfer row") { ClickHouseFixture { fixture =>
+    val engine = fixture.engine()
+    fixture.storage(engine).start(declared(), _ => ())
+    val table = ClickHouseTransferRows.AuthorityTable
+    engine.createTables(List(table)).unsafeRunSync()
+    val stamp = clock(fixture) - (CollectionLimits.production.stagingHorizon * 3).toMillis
+    val accepted = orphan(fixture, table.name, stamp, "record", "'kept'")
+    orphan(fixture, table.name, stamp, "record", "'abandoned'")
+    val r = transferReservation(fixture)
+    engine.write { view =>
+      import ClickHouseTransferRows.*
+      view.put(ClickHouseTransferRows.state(r, serving = true))
+      view.put(ponygirls.clickhouse.Row(Named, slot(chronicle.storage.transfer.Sequence(0L)), "", ponygirls.clickhouse.Columns.empty.copy(s1 = accepted)))
+    }.unsafeRunSync()
+    val result = pass(fixture.storage())
+    assert(result.ended.isEmpty && result.unfinished.isEmpty)
+    assertEquals(fixture.db.rows(s"SELECT stage FROM ${table.name}").map(_.text("stage")), Vector(accepted))
+  }}
+
   test("a purge and its cleanup leave physical rows until eligible; collection removes every source payload but keeps the receipt and tombstone") { ClickHouseFixture { fixture =>
     import ChronicleKinds.*
     val storage = collecting(fixture)
