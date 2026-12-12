@@ -13,11 +13,11 @@ import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical}
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
-/** A Store-placement slice, not an all-family transfer. All exported rows originate at product writes. */
+/** A Store-placement slice on the joined Registry and Archive entrance, not an all-family transfer. */
 final class PostgresToClickHouseArchiveTest extends munit.FunSuite with ClickHouseContentFixtures {
   override val munitTimeout = ClickHouseAdapter.LegBound
   private val wide = Pair.Wide
-  private val kinds = (Pair.Authority ++
+  private val kinds = (Pair.Authority ++ Vector(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget) ++
     ClickHouseTransferArchiveImport.kinds ++ Vector(Logical.ValueBlock)).toSet
 
   private def folder: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-archive-pair"))) { p =>
@@ -145,7 +145,14 @@ final class PostgresToClickHouseArchiveTest extends munit.FunSuite with ClickHou
               assertEquals(code(serving.ingest(owner, greatestReceipt.copy(redacted = !greatestReceipt.redacted)))._1, "conflict")
               val legacyCut = revisionOf(serving, legacy.sessionId, legacy.revision)
               assertEquals(legacyCut.rawState, None)
-
+              val child = UploadFixtures.pi("child", "raw-parent", "assistant", "child of raw-only record", rawOnly.lines.size)
+              val ask = UploadFixtures.declaration(one.source, second.revision, rawOnly ++ child, Some(rawOnly))
+              val uploads = serving.uploadStore(UploadPolicy.production)
+              val upload = uploads.open(owner, ask).uploadId
+              UploadFixtures.send(uploads, owner, upload, UploadFixtures.part(0, child))
+              val third = uploads.commit(owner, upload)
+              assertEquals(revisionOf(serving, third.sessionId, third.revision).epoch, revisionOf(serving, second.sessionId, second.revision).epoch)
+              assertEquals(raws.raw(owner, first.sessionId, Some(first.revision)).files, one.files)
             }
             replay <- open.use(_.complete(verified, retired, None))
             _ <- IO(assertEquals(replay, complete))
