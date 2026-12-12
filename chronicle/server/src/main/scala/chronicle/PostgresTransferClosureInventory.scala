@@ -31,14 +31,16 @@ private[chronicle] object PostgresTransferClosureInventory {
       ch_file_tails ch_file_segments ch_file_objects""",
     Work -> """ch_jobs ch_index_checkpoints ch_index_checkpoint_refs ch_annotation_attempts ch_annotation_partials
       ch_annotation_active_chains ch_collector_progress ch_reindex_requests ch_reindex_members ch_run_continuations""",
-    Publication -> """ch_generations ch_chunks ch_problem_passages ch_problem_spans ch_context_spans ch_problem_pieces
-      ch_generation_tags ch_generation_lineage ch_lineage_segments ch_lineage_tags ch_lineage_tag_deltas
+    // A legacy search row's presence and nullable rank carry publication evidence even without a shared
+    // installation. The physical search projection is rebuilt; its legacy evidence is not inferred.
+    Publication -> """ch_generations ch_chunks ch_search_chunks ch_problem_passages ch_problem_spans ch_context_spans
+      ch_problem_pieces ch_generation_tags ch_generation_lineage ch_lineage_segments ch_lineage_tags ch_lineage_tag_deltas
       ch_staged_generations""",
     Search -> """ch_revision_info ch_pieces_preparation pony_retrieval_profiles pony_retrieval_sources
       pony_retrieval_mf_lives pony_retrieval_mf_versions pony_retrieval_mf_heads pony_retrieval_mf_stages
       pony_retrieval_mf_parts pony_retrieval_mf_ranges pony_retrieval_mf_pieces pony_retrieval_mf_descriptions
       pony_retrieval_mf_pair_pages pony_retrieval_mf_pairs pony_retrieval_mf_carried_appends pony_retrieval_mf_ann_entries""",
-    Projection -> """ch_archive_fragments ch_epoch_fragments ch_search_chunks ch_search_words
+    Projection -> """ch_archive_fragments ch_epoch_fragments ch_search_words
       pony_retrieval_audience pony_retrieval_attributes pony_retrieval_head_chunks pony_retrieval_parked_chunks
       pony_retrieval_extra_attributes pony_retrieval_source_admission pony_retrieval_enabled_accounts
       pony_retrieval_memberships pony_retrieval_lex_rules""",
@@ -55,11 +57,38 @@ private[chronicle] object PostgresTransferClosureInventory {
       pony_retrieval_mf_read_generations pony_retrieval_mf_read_chunks"""
   ).flatMap((use,names) => names.split("\\s+").toVector.map(_ -> use))
   private val declared = layout.toMap
+  // PostgreSQL's non-pretty deparse, with whitespace collapsed, of the serving ManifestSchema views.
+  // The checked path contains only pg_catalog and this archive (plus pg_temp); foreign dependencies
+  // therefore deparse qualified and cannot stand in for these relations. No view is executed.
+  private val manifestViews = Map(
+    "pony_retrieval_mf_read_sources" -> """SELECT h.namespace, h.source_id AS id, h.version, h.token AS head_generation,
+      h.token AS published, h.owner_keys, h.root, h.chunk_count, h.profile, h.space, false AS head_parked, d.eligible,
+      d.archived, d.expires_at, d.audience FROM (pony_retrieval_mf_heads h JOIN pony_retrieval_mf_descriptions d
+      ON (((d.namespace = h.namespace) AND (d.root = h.root))));""",
+    "pony_retrieval_mf_read_source_admission" -> """SELECT namespace, source_id, admission_owner AS account
+      FROM pony_retrieval_mf_heads WHERE (admission_owner IS NOT NULL);""",
+    "pony_retrieval_mf_read_generations" -> """SELECT namespace, source_id, token AS id, version, profile, space,
+      owner_keys FROM pony_retrieval_mf_heads;""",
+    "pony_retrieval_mf_read_chunks" -> """SELECT h.namespace, h.source_id, h.token AS generation, h.profile, h.space,
+      (r.first + (p.slot - r.part_first)) AS ordinal, ((h.token || ':'::text) || ((r.first + (p.slot - r.part_first)))::text) AS id,
+      p.chunk_id, p.body, p.provenance, p.embedding, p.segments, p.terms, p.frequencies, p.lex_keys, p.plain_starts,
+      p.plain_places, p.parts_starts, p.parts_places, p.legacy_tie, p.tie_ordinal FROM ((pony_retrieval_mf_heads h
+      JOIN pony_retrieval_mf_ranges r ON (((r.namespace = h.namespace) AND (r.token = h.token))))
+      JOIN pony_retrieval_mf_pieces p ON (((p.namespace = r.namespace) AND (p.part = r.part) AND (p.slot >= r.part_first) AND (p.slot < (r.part_first + r.count)))));"""
+  ).view.mapValues(_.replaceAll("\\s+"," ").trim).toMap
+  private val movedViews = Set("ch_sessions","ch_tokens")
+  // The shared-account compatibility stubs serve just one constant text column. Its notice is not authority.
+  private val movedView = """^SELECT \('(?:[^']|'')*'::text \|\| '(?:[^']|'')*'::text\) AS moved;$"""
   // The direct retrieval compatibility projection installs one ordinary inheritance edge.
   private val parent = "pony_retrieval_attributes"
   private val child = "pony_retrieval_extra_attributes"
   private val identities = Map("ch_embedding_space_changes" -> "id", "ch_text_erasures" -> "id",
     "pony_retrieval_mf_queue" -> "number", "pony_retrieval_mf_ann_entries" -> "id")
+  private enum Observed {
+    case TextSpace(prefix: String)
+    case Identity(owner: String)
+    case Classified
+  }
   // These heaps deliberately mix widths, including earlier-space rows. Only the text-vector heaps have a typmod.
   private val variableWidth = Set("ch_chunks", "ch_search_chunks", "pony_retrieval_accepted", "pony_retrieval_chunks",
     "pony_retrieval_mf_pieces", "pony_retrieval_mf_ann_entries")
@@ -90,9 +119,14 @@ private[chronicle] object PostgresTransferClosureInventory {
       val next = spaceNext(s,after,None)
       next.foreach { n =>
         space(s,n).foreach { text =>
-          relation(s,text.vectors,"r")
-          relation(s,text.pieces,"r")
-          width(s,text.vectors,"halfvec",text.dimensions)
+          val vector = relation(s,text.vectors,"r")
+          val piece = relation(s,text.pieces,"r")
+          Vector(vector,piece).foreach { oid =>
+            column(s,oid,"owner","pg_catalog.text")
+            column(s,oid,"text_key","pg_catalog.bytea")
+          }
+          column(s,piece,"chunk","pg_catalog.uuid")
+          width(s,vector,"halfvec",text.dimensions,required = true)
           requireOrders(s,Vector(Ordered(text.vectors,Vector("owner","text_key")),Ordered(text.pieces,Vector("chunk"))))
         }
       }
@@ -114,30 +148,32 @@ private[chronicle] object PostgresTransferClosureInventory {
       case (None,found) => IO(check(found))
     }
 
-    def actual(after: Long, high: Long): IO[Unit] = checked { s =>
+    // Keep only which of the fixed product identity slots have been witnessed. No dependent-row
+    // search from the owning column: its other dependents (e.g. ordinary indexes) are unlimited.
+    def actual(after: Long, high: Long, seen: Set[String]): IO[Unit] = checked { s =>
       val q = catalogueRange(s.schema,after,high)
       val rows = Sql.rows(s.connection,q.sql,q.args*)(r => (r.getLong(1),Option(r.getString(2))))
-      rows.lastOption.map(_._1) -> rows.flatMap(_._2)
+      rows.lastOption.map(_._1) -> rows.flatMap((oid,name) => name.map(oid -> _))
     }.flatMap { (last,local) =>
-      local.traverse_ { name =>
-        checked(s => observed(s,name)).flatMap {
-          case Some(prefix) => boundText(name,prefix,None,false)
-          case None => IO.unit
+      local.foldLeftM(seen) { case (slots,(oid,name)) =>
+        checked(s => observed(s,oid,name)).flatMap {
+          case Observed.TextSpace(prefix) => boundText(name,prefix,None,false).as(slots)
+          case Observed.Identity(owner) => IO { check(!slots(owner)); slots + owner }
+          case Observed.Classified => IO.pure(slots)
         }
-      } *> last.fold(IO.unit)(at => actual(at,high))
+      }.flatMap(slots => last.fold(IO(check(slots == identities.keySet)))(at => actual(at,high,slots)))
     }
 
     layout.grouped(CatalogBatch).toVector.traverse_ { batch =>
       checked { s =>
         batch.foreach { (name,use) =>
-          relation(s,name,if (use == Compatibility) "v" else "r")
-          if (variableWidth(name)) width(s,name,"vector",NoTypmod)
-          identities.get(name).foreach(column => sequence(s,name,column))
+          val oid = relation(s,name,if (use == Compatibility) "v" else "r")
+          if (variableWidth(name)) width(s,oid,"vector",NoTypmod,required = false)
         }
       }
     } *> registered(None) *> checked { s =>
       need(Sql.one(s.connection,"SELECT r.oid::bigint FROM pg_catalog.pg_class r ORDER BY r.oid DESC LIMIT 1")(_.getLong(1)))
-    }.flatMap(high => actual(0L,high))
+    }.flatMap(high => actual(0L,high,Set.empty))
   }
 
   private def indexedCatalog(s: ReadSession): Unit = {
@@ -153,12 +189,12 @@ private[chronicle] object PostgresTransferClosureInventory {
     Seq(quote(schema),after,high,CatalogBatch))
 
   private def local(s: ReadSession, name: String): Query = Query("""SELECT r.oid::bigint,r.relkind::text,
-    r.relowner=current_user::pg_catalog.regrole::pg_catalog.oid, r.relpersistence='p',
+    pg_catalog.pg_get_userbyid(r.relowner)=current_user, r.relpersistence='p',
     NOT r.relispartition AND NOT r.relrowsecurity AND r.relam=(SELECT oid FROM pg_catalog.pg_am WHERE amname='heap')
     FROM pg_catalog.pg_class r WHERE r.relnamespace=?::pg_catalog.regnamespace AND r.relname=?::pg_catalog.name""",
     Seq(quote(s.schema),name))
 
-  private def relation(s: ReadSession, name: String, kind: String): Unit = {
+  private def relation(s: ReadSession, name: String, kind: String): Long = {
     val q = local(s,name)
     def shape(): Long = need(Sql.one(s.connection,q.sql,q.args*) { r =>
       check(r.getString(2) == kind && r.getBoolean(3) && r.getBoolean(4) && (kind != "r" || r.getBoolean(5)))
@@ -176,57 +212,87 @@ private[chronicle] object PostgresTransferClosureInventory {
       check(links("inhparent","inhrelid") == Option.when(name == parent)(true -> child).toList)
       check(links("inhrelid","inhparent") == Option.when(name == child)(true -> parent).toList)
     }
+    if (kind == "v") view(s,name,oid)
+    oid
   }
 
-  private def width(s: ReadSession, name: String, tpe: String, mod: Int): Unit = {
-    check(Sql.one(s.connection,"""SELECT a.atttypmod=? AND t.typname=? AND EXISTS(
+  private def view(s: ReadSession, name: String, oid: Long): Unit = {
+    val definition = "pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.pg_get_viewdef(?::pg_catalog.oid,false),'[[:space:]]+',' ','g')) COLLATE pg_catalog.\"C\""
+    val proof = manifestViews.get(name) match {
+      case Some(expected) => Sql.one(s.connection,s"SELECT $definition = ?",oid,expected)(_.getBoolean(1))
+      case None if movedViews(name) => Sql.one(s.connection,s"SELECT $definition ~ ?",oid,movedView)(_.getBoolean(1))
+      case _ => throw TransferFailure(Refusal.SourceLayout)
+    }
+    check(proof.contains(true))
+  }
+
+  private def column(s: ReadSession, oid: Long, name: String, tpe: String): Unit = {
+    check(Sql.one(s.connection,"""SELECT attnotnull AND atttypid=?::pg_catalog.regtype AND atttypmod=?
+      FROM pg_catalog.pg_attribute WHERE attrelid=?::pg_catalog.oid AND attname=?::pg_catalog.name
+        AND attnum>0 AND NOT attisdropped""",tpe,NoTypmod,oid,name)(_.getBoolean(1)).contains(true))
+  }
+
+  private def width(s: ReadSession, oid: Long, tpe: String, mod: Int, required: Boolean): Unit = {
+    check(Sql.one(s.connection,"""SELECT a.atttypmod=? AND t.typname=? AND (NOT ? OR a.attnotnull) AND EXISTS(
       SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid
       WHERE d.classid='pg_catalog.pg_type'::pg_catalog.regclass AND d.objid=t.oid AND d.objsubid=0
         AND d.refclassid='pg_catalog.pg_extension'::pg_catalog.regclass AND d.deptype='e' AND e.extname='vector')
       FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
-      WHERE a.attrelid=?::pg_catalog.regclass AND a.attname='embedding' AND a.attnum>0 AND NOT a.attisdropped""",
-      mod,tpe,qualified(s,name))(_.getBoolean(1)).contains(true))
+      WHERE a.attrelid=?::pg_catalog.oid AND a.attname='embedding' AND a.attnum>0 AND NOT a.attisdropped""",
+      mod,tpe,required,oid)(_.getBoolean(1)).contains(true))
   }
 
-  private val identityDependency = """d.classid='pg_catalog.pg_class'::pg_catalog.regclass AND d.objsubid=0
-    AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype='i'"""
-  private def sequence(s: ReadSession, table: String, column: String): Unit = {
-    val names = Sql.rows(s.connection,s"""SELECT seq.relname FROM pg_catalog.pg_attribute a
-      JOIN pg_catalog.pg_depend d ON d.refobjid=a.attrelid AND d.refobjsubid=a.attnum
-      JOIN pg_catalog.pg_class seq ON seq.oid=d.objid WHERE $identityDependency
-        AND a.attrelid=?::pg_catalog.regclass AND a.attname=? AND a.attidentity='a' AND NOT a.attisdropped
-        AND seq.relkind='S' AND seq.relnamespace=?::pg_catalog.regnamespace LIMIT 2""",
-      qualified(s,table),column,quote(s.schema))(_.getString(1))
-    check(names.size == 1)
-    relation(s,names.head,"S")
+  // Read only outgoing dependencies of the admitted sequence OID. Its supported shape is the
+  // namespace and the owner column; a third dependency is evidence of a different shape.
+  private val IdentityDependencyLookahead = 3
+  private[chronicle] def sequenceDependencies(oid: Long): Query = Query("""SELECT d.deptype::text,
+    d.refclassid::bigint,d.refobjid::bigint,d.refobjsubid FROM pg_catalog.pg_depend d
+    WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass AND d.objid=?::pg_catalog.oid AND d.objsubid=0
+    LIMIT ?""",Seq(oid,IdentityDependencyLookahead))
+
+  private def sequenceOwner(s: ReadSession, oid: Long): String = {
+    val q = sequenceDependencies(oid)
+    val deps = Sql.rows(s.connection,q.sql,q.args*)(r => (r.getString(1),r.getLong(2),r.getLong(3),r.getInt(4)))
+    val namespace = deps.collect { case ("n",cls,id,0) => (cls,id) }
+    val owner = deps.collect { case ("i",cls,id,att) if att > 0 => (cls,id,att) }
+    check(deps.size == 2 && namespace.size == 1 && owner.size == 1)
+    val (nsClass,nsOid) = namespace.head
+    val (tableClass,tableOid,attnum) = owner.head
+    val (table,col) = need(Sql.one(s.connection,"""SELECT r.relname,a.attname FROM pg_catalog.pg_class r
+      JOIN pg_catalog.pg_attribute a ON a.attrelid=r.oid AND a.attnum=?
+      WHERE r.oid=?::pg_catalog.oid AND r.relkind='r' AND a.attidentity='a' AND NOT a.attisdropped
+        AND r.relnamespace=?::pg_catalog.regnamespace AND r.relnamespace=?::pg_catalog.oid
+        AND ?::pg_catalog.oid='pg_catalog.pg_namespace'::pg_catalog.regclass
+        AND ?::pg_catalog.oid='pg_catalog.pg_class'::pg_catalog.regclass""",
+      attnum,tableOid,quote(s.schema),nsOid,nsClass,tableClass)(r => r.getString(1) -> r.getString(2)))
+    check(identities.get(table).contains(col))
+    table
   }
 
-  private def observed(s: ReadSession, name: String): Option[String] = {
+  private def observed(s: ReadSession, oid: Long, name: String): Observed = {
     val q = local(s,name)
-    val kind = need(Sql.one(s.connection,q.sql,q.args*)(_.getString(2)))
+    val kind = need(Sql.one(s.connection,q.sql,q.args*) { r => check(r.getLong(1) == oid); r.getString(2) })
     declared.get(name) match {
-      case Some(use) => relation(s,name,if (use == Compatibility) "v" else "r"); None
+      case Some(use) =>
+        check(relation(s,name,if (use == Compatibility) "v" else "r") == oid)
+        Observed.Classified
       case None => kind match {
         case "r" => name match {
-          case textHeap(_,prefix) => relation(s,name,"r"); Some(prefix)
+          case textHeap(_,prefix) =>
+            check(relation(s,name,"r") == oid)
+            Observed.TextSpace(prefix)
           case _ => throw TransferFailure(Refusal.SourceLayout)
         }
         case "i" =>
-          relation(s,name,"i")
+          check(relation(s,name,"i") == oid)
           // Physical access paths carry no rows of their own. Their local heap must pass this same census.
           check(Sql.one(s.connection,"""SELECT t.relnamespace=?::pg_catalog.regnamespace AND t.relkind='r'
             FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class t ON t.oid=i.indrelid
             WHERE i.indexrelid=?::pg_catalog.regclass""",quote(s.schema),qualified(s,name))(_.getBoolean(1)).contains(true))
-          None
+          Observed.Classified
         case "S" =>
-          val owners = Sql.rows(s.connection,s"""SELECT r.relname,a.attname FROM pg_catalog.pg_depend d
-            JOIN pg_catalog.pg_class r ON r.oid=d.refobjid
-            JOIN pg_catalog.pg_attribute a ON a.attrelid=r.oid AND a.attnum=d.refobjsubid
-            WHERE $identityDependency AND d.objid=?::pg_catalog.regclass AND r.relnamespace=?::pg_catalog.regnamespace
-              AND a.attidentity='a' AND NOT a.attisdropped LIMIT 2""",qualified(s,name),quote(s.schema))(r => r.getString(1) -> r.getString(2))
-          check(owners.size == 1 && identities.get(owners.head._1).contains(owners.head._2))
-          relation(s,name,"S")
-          None
+          check(relation(s,name,"S") == oid)
+          Observed.Identity(sequenceOwner(s,oid))
         case _ => throw TransferFailure(Refusal.SourceLayout)
       }
     }

@@ -2,7 +2,7 @@ package chronicle.storage.transfer
 
 import cats.effect.unsafe.implicits.global
 import chronicle.*
-import java.sql.SQLException
+import java.sql.{DriverManager, SQLException}
 import scala.util.Using
 
 final class PostgresTransferClosureInventoryTest extends munit.FunSuite {
@@ -112,6 +112,79 @@ final class PostgresTransferClosureInventoryTest extends munit.FunSuite {
     owned { f =>
       f.db.initialize()
       f.db.transaction(c => Sql.exec(c,"ALTER TABLE pony_retrieval_extra_attributes NO INHERIT pony_retrieval_attributes"))
+      refusal(f)
+    }
+  }
+
+  test("an empty text reference heap still needs its typed text key") {
+    owned { f =>
+      f.db.initialize()
+      val second = register(f,"synthetic malformed reference heap",8,StoredVector.Text.form)
+      f.db.transaction(c => Sql.exec(c,s"ALTER TABLE ${second.pieces} RENAME COLUMN text_key TO foreign_key"))
+      refusal(f)
+    }
+  }
+
+  test("a same-signature compatibility view cannot filter out every admission") {
+    owned { f =>
+      f.db.initialize()
+      f.db.transaction(c => Sql.exec(c,"""CREATE OR REPLACE VIEW pony_retrieval_mf_read_source_admission AS
+        SELECT namespace,source_id,admission_owner AS account FROM pony_retrieval_mf_heads WHERE false"""))
+      refusal(f)
+    }
+  }
+
+  test("an archive owned by a quoted numeric login has the same supported layout") {
+    owned { f =>
+      f.db.initialize()
+      val config = chronicle.Fixtures.config()
+      val original = quote(f.config.databaseUser)
+      val numeric = "12345"
+      Using.resource(DriverManager.getConnection(f.config.jdbcUrl,config.databaseUser,chronicle.Fixtures.databasePassword)) { c =>
+        Sql.exec(c,s"ALTER ROLE $original RENAME TO ${quote(numeric)}")
+        try Using.resource(new Database(f.config.copy(databaseUser=numeric),f.db.profiles)) { db =>
+          val fence = current(db)
+          check(fence,fence.freeze(request()).unsafeRunSync())
+        } finally Sql.exec(c,s"ALTER ROLE ${quote(numeric)} RENAME TO $original")
+      }
+    }
+  }
+
+  test("identity sequence inventory does not scan the owning column's unrelated dependents") {
+    owned { f =>
+      f.db.initialize()
+      val unrelated = 24
+      f.db.transaction { c =>
+        (0 until unrelated).foreach(i => Sql.exec(c,s"CREATE INDEX inventory_extra_$i ON ch_text_erasures(id)"))
+      }
+      val fence = current(f.db)
+      val frozen = fence.freeze(request()).unsafeRunSync()
+      fence.readFrozen(frozen) { s =>
+        Sql.exec(s.connection,"SET LOCAL enable_seqscan=off")
+        Sql.exec(s.connection,"SET LOCAL enable_bitmapscan=off")
+        Sql.exec(s.connection,"SET LOCAL enable_sort=off")
+        val table = s.table("ch_text_erasures")
+        val oid = Sql.one(s.connection,"SELECT pg_catalog.pg_get_serial_sequence(?,'id')::pg_catalog.regclass::bigint",table)(_.getLong(1)).get
+        val q = sequenceDependencies(oid)
+        val json = Sql.one(s.connection,s"EXPLAIN (ANALYZE,FORMAT JSON) ${q.sql}",q.args*)(r =>
+          io.circe.parser.parse(r.getString(1)).toOption.get).get
+        val scan = json.asArray.get.head.hcursor.downField("Plan").downField("Plans").downArray
+        assert(Set("Index Scan","Index Only Scan")(scan.get[String]("Node Type").toOption.get))
+        assert(scan.get[String]("Index Cond").isRight)
+        assertEquals(scan.get[Int]("Actual Loops").toOption,Some(1))
+        assertEquals(scan.get[Int]("Rows Removed by Filter").getOrElse(0),0)
+        val visited = scan.get[Int]("Actual Rows").toOption.get
+        assert(visited > 0 && visited < unrelated)
+        println(s"identity sequence dependency scan visited $visited rows with $unrelated unrelated column dependents")
+      }.unsafeRunSync()
+      check(fence,frozen)
+    }
+  }
+
+  test("checked catalogue exhaustion still owes every identity sequence") {
+    owned { f =>
+      f.db.initialize()
+      f.db.transaction(c => Sql.exec(c,"ALTER TABLE ch_text_erasures ALTER COLUMN id DROP IDENTITY"))
       refusal(f)
     }
   }
