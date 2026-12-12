@@ -63,16 +63,20 @@ object PostgresHeldPiecesProofMeasurement {
         Using.resource(Database.withFactory(b,db.profiles,meter(b.jdbcUrl,meters))) { measured =>
           measured.transaction(c => Sql.one(c,"SELECT 1")(_.getInt(1))) // warm the measured pool
           val p=new PostgresHeldPiecesProof(measured).producer
-          var units=0; var maxSent=0L; var maxReceived=0L; var maxStatements=0L; var maxLock=0L; var maxRow=0L; var rowTotal=0L
+          var units=0; var maxSent=0L; var maxReceived=0L; var maxStatements=0L; var maxLock=0L; var maxRow=0L; var writtenTupleBytes=0L
+          var observedSlot=0; var rawBytes=0L; var maxRaw=0L
           val start=System.nanoTime(); val sent=meters.sent.get(); val received=meters.received.get(); val statements=meters.statements.get()
           def step(name: String)(run: => Outcome): Outcome = {
             val t=System.nanoTime(); val in=meters.received.get(); val out=meters.sent.get(); val sql=meters.statements.get()
             val result=run; val elapsed=System.nanoTime()-t
-            val row=db.transaction(c => Sql.one(c,"SELECT pg_column_size(r) FROM ch_held_pieces_proof r WHERE session_id=?",line.session)(_.getLong(1)).get)
+            val (row,slot)=db.transaction(c => Sql.one(c,"SELECT pg_column_size(r),slot FROM ch_held_pieces_proof r WHERE session_id=?",line.session)(r => (r.getLong(1),r.getInt(2))).get)
+            val raw=(slot-observedSlot).toLong*dimensions*java.lang.Float.BYTES
+            rawBytes+=raw; maxRaw=maxRaw.max(raw); observedSlot=slot
             val tx=meters.sent.get()-out; val rx=meters.received.get()-in; val n=meters.statements.get()-sql; val lock=meters.lockDuration
             units+=1; maxSent=maxSent.max(tx); maxReceived=maxReceived.max(rx); maxStatements=maxStatements.max(n); maxLock=maxLock.max(lock)
-            rowTotal+=row; maxRow=maxRow.max(row)
-            println(s"HELD UNIT $units phase=$name sql=$n sent=$tx received=$rx journalTuple=$row ms=${elapsed/1e6} lockReplyToCommitMs=${lock/1e6}")
+            if(name!="Reopen") writtenTupleBytes+=row
+            maxRow=maxRow.max(row)
+            println(s"HELD UNIT $units phase=$name sql=$n sent=$tx received=$rx rawComponents=$raw journalTuple=$row ms=${elapsed/1e6} lockReplyToCommitMs=${lock/1e6}")
             result
           }
           var result=step("Open")(p.open(line.session)); var resumed=false
@@ -84,10 +88,10 @@ object PostgresHeldPiecesProofMeasurement {
             result=step(cursor.phase.toString)(p.advance(cursor,width))
           }
           require(result.isInstanceOf[Outcome.Proven]); val held=result.asInstanceOf[Outcome.Proven].seal.request.held
-          require(held.chunkCount==count)
+          require(held.chunkCount==count && rawBytes==4L*dimensions*count)
           println(s"HELD TOTAL units=$units sql=${meters.statements.get()-statements} sent=${meters.sent.get()-sent} received=${meters.received.get()-received} " +
-            s"maxSql=$maxStatements maxSent=$maxSent maxReceived=$maxReceived rawComponents=${4L*dimensions*held.chunkCount} " +
-            s"sampledTupleBytes=$rowTotal maxTupleBytes=$maxRow maxLockReplyToCommitMs=${maxLock/1e6} elapsedMs=${(System.nanoTime()-start)/1e6} load=${load.getSystemLoadAverage}")
+            s"maxSql=$maxStatements maxSent=$maxSent maxReceived=$maxReceived rawComponents=$rawBytes maxRawComponents=$maxRaw " +
+            s"writtenTupleBytes=$writtenTupleBytes maxTupleBytes=$maxRow maxLockReplyToCommitMs=${maxLock/1e6} elapsedMs=${(System.nanoTime()-start)/1e6} load=${load.getSystemLoadAverage}")
         }
       } finally f.purgeFilled(line.session)
     }
