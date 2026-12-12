@@ -371,6 +371,25 @@ object PostgresAdapter extends StoreAdapter {
     ()
   }
 
+  private[chronicle] def tombstoneBeforeSearchDetach(db: Database,id: UUID): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND NOT tombstone",id)==1,
+      "internal","missing live source for tombstone repair fixture")
+  }
+
+  private[chronicle] def seedRetainedPruneAnchors(db: Database,anchor: PiecesPreparationJournal.Attempt,count: Int): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation
+      SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(a)||jsonb_build_object(
+        'attempt',a.attempt+i+1,'version',a.candidate::text||'.'||lpad(to_hex(i),64,'0'),
+        'content_digest',lpad(to_hex(i),64,'0'),'stage_token',md5(i::text)))).*
+      FROM ch_pieces_preparation a CROSS JOIN generate_series(1,?) i
+      WHERE a.session_id=? AND a.candidate=? AND a.attempt=? AND a.state='abandoned' AND a.stage_token IS NOT NULL""",
+      count,anchor.key.session,anchor.key.candidate,anchor.number)==count,"internal","retained prune measurement anchors not seeded")
+    Sql.exec(c,"ANALYZE ch_pieces_preparation")
+    ()
+  }
+
   private[chronicle] def seedSweepReceipts(db: Database,receipt: PiecesPreparationJournal.Key,count: Int): Unit = db.transaction { c =>
     Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation
       SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(a)||jsonb_build_object('candidate',gen_random_uuid()))).*

@@ -168,6 +168,94 @@ final class PostgresPiecesSweepTest extends PiecesSweepContract(PostgresPiecesSw
     }
   }
 
+  test("a busy detached replacement does not hide a later one or acknowledge the tombstone") {
+    PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,_) =>
+      val f=store.preparation
+      val id=f.archive.ingest(Owner,request(2,None,0)).sessionId
+      val c=claim(f,settings)
+      val anchors=Vector(vector,List(0.0,1.0,0.0)).map { offered =>
+        val a=hold(f,c,rows(c,1,offered),Stop.Seal)
+        f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+        store.sweepOnly
+        a
+      }.sortBy(_.stage.get.version)
+      def anchor(a: Attempt): Option[Attempt] = {
+        val token=a.stage.get
+        f.joined((j,_) => j.replacement(a.key,false,token.version,token.incarnation))
+      }
+      val first=anchors.head
+      val later=anchors.last
+      assertEquals(anchor(first),Some(first.retired(true)))
+      assertEquals(anchor(later),Some(later.retired(true)))
+      store.purge(id)
+      PostgresAdapter.withPruneReceiptLock(db.db,first.key,first.number) {
+        store.sweepOnly
+        assertEquals(anchor(later),Some(later.retired(true)))
+        store.sweepOnly
+        assertEquals(anchor(later),None)
+        store.sweepOnly
+        assertEquals(anchor(first),Some(first.retired(true)))
+        assert(PostgresAdapter.hasPiecesPrune(db.db,id))
+      }
+      store.sweepOnly
+      store.sweepOnly
+      assertEquals(anchor(first),None)
+      assert(!PostgresAdapter.hasPiecesPrune(db.db,id))
+    }
+  }
+
+  test("a failed anchor transaction rolls back its deletion and leaves the notice pending") {
+    PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,probe) =>
+      val f=store.preparation
+      val id=f.archive.ingest(Owner,request(2,None,0)).sessionId
+      val c=claim(f,settings)
+      val a=hold(f,c,rows(c,1,vector),Stop.Seal)
+      val token=a.stage.get
+      def anchor() = f.joined((j,_) => j.replacement(a.key,false,token.version,token.incarnation))
+      f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+      store.sweepOnly
+      store.purge(id)
+      val stop=new RuntimeException("stop after deleting a detached anchor")
+      val failure=intercept[RuntimeException] {
+        probe.observing(sql => if(sql.startsWith("DELETE FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=?")) throw stop) {
+          store.sweepOnly
+        }
+      }
+      assert(failure eq stop)
+      assertEquals(anchor(),Some(a.retired(true)))
+      assert(PostgresAdapter.hasPiecesPrune(db.db,id))
+      store.restartSweep()
+      store.sweepOnly
+      assertEquals(anchor(),None)
+    }
+  }
+
+  for(acknowledged <- List(false,true)) test(s"repairing a legacy tombstone revisits its detached replacement only if still noticed (acknowledged=$acknowledged)") {
+    PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,_) =>
+      val f=store.preparation
+      val id=f.archive.ingest(Owner,request(2,None,0)).sessionId
+      val c=claim(f,settings)
+      val a=hold(f,c,rows(c,1,vector),Stop.Seal)
+      val token=a.stage.get
+      f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+      store.sweepOnly
+      PostgresAdapter.tombstoneBeforeSearchDetach(db.db,id)
+      store.sweepOnly
+      if(acknowledged) store.sweepOnly
+      assertEquals(PostgresAdapter.hasPiecesPrune(db.db,id),!acknowledged)
+      assertEquals(f.readIndex((i,_) => i.incarnation(id.toString)),token.incarnation)
+      val result=new SearchFillFixture.Fixture(db).run()
+      assert(result.complete)
+      assert(f.readIndex((i,_) => i.incarnation(id.toString)).epoch>token.incarnation.epoch)
+      assertEquals(PostgresAdapter.hasPiecesPrune(db.db,id),!acknowledged)
+      if(acknowledged) store.restartSweep()
+      store.sweepOnly
+      val residual=Option.when(acknowledged)(a.retired(true))
+      assertEquals(f.joined((j,_) => j.replacement(a.key,false,token.version,token.incarnation)),residual)
+      assertEquals(f.joined((j,_) => j.history(a.key)),residual.toVector)
+    }
+  }
+
   for((purge,base) <- List((false,false),(true,false),(true,true)))
     test(s"retiring a fill checkpoint that committed after notice acknowledgement (purge=$purge, base=$base)") {
     PostgresPiecesPreparationFixture.sweep(settings,2) { (store,db,probe) =>
@@ -452,7 +540,8 @@ object PostgresPiecesPruneMeasurement {
     val retained=20000
     val settings=Fixtures.config()
     val vector=List(1.0,0.0,0.0)
-    PostgresPiecesPreparationFixture.sweep(settings,budget) { (store,db,probe) =>
+    val anchors=args.contains("anchors")
+    for(copies <- if(anchors) List(0,retained) else List(0)) PostgresPiecesPreparationFixture.sweep(settings,budget) { (store,db,probe) =>
       val f=store.preparation
       val instrumented=f.archive.asInstanceOf[PostgresArchive].db
       val lane=new PostgresPiecesSweep(instrumented,instrumented.searchUnits)
@@ -502,26 +591,76 @@ object PostgresPiecesPruneMeasurement {
           plan(shape,rowSeek.get,params)
         }
       }
-      seeks("0 retained copies")
-      PostgresAdapter.seedRetainedPruneReceipts(db.db,current,retained)
-      seeks(s"$retained retained copies")
-      val mixed=8
-      val additional=Vector.fill(mixed-1)(obsolete()._1)
-      val open=Vector.fill(mixed) {
-        f.archive.ingest(Owner,request(2,None,0))
-        val c=claim(f,settings)
-        val stopped=new RuntimeException("stop at measured seal")
-        var key=Option.empty[Key]
-        try f.afterCommit(() => {
-          val selected=Key(c.sessionId,f.staged(c))
-          if(f.joined((j,_) => j.latest(selected)).exists(_.state==State.Sealed)) { key=Some(selected); throw stopped }
-        })(f.archive.publishProblems(c,rows(c,1,vector))) catch { case same: RuntimeException if same eq stopped => () }
-        (c,key.get)
+      def mixedSweep(label: String,pending: Vector[Key]): Unit = {
+        val mixed=8
+        val obsoleteKeys=pending++Vector.fill(mixed-pending.size)(obsolete()._1)
+        val open=Vector.fill(mixed) {
+          f.archive.ingest(Owner,request(2,None,0))
+          val c=claim(f,settings)
+          val stopped=new RuntimeException("stop at measured seal")
+          var key=Option.empty[Key]
+          try f.afterCommit(() => {
+            val selected=Key(c.sessionId,f.staged(c))
+            if(f.joined((j,_) => j.latest(selected)).exists(_.state==State.Sealed)) { key=Some(selected); throw stopped }
+          })(f.archive.publishProblems(c,rows(c,1,vector))) catch { case same: RuntimeException if same eq stopped => () }
+          (c,key.get)
+        }
+        open.foreach((c,_) => f.archive.fail(c,"model-timeout",IndexingStage.Publication))
+        timed(s"$label mixed sweep (8 open seals, 8 obsolete receipts and any anchor work), excluding collector")(store.sweepOnly)
+        require(obsoleteKeys.forall(key => f.joined((j,_) => j.latest(key)).isEmpty))
+        require(open.forall((_,key) => f.joined((j,_) => j.latest(key)).exists(_.state==State.Abandoned)))
       }
-      open.foreach((c,_) => f.archive.fail(c,"model-timeout",IndexingStage.Publication))
-      timed("mixed sweep (8 open seals, 8 obsolete receipts), excluding collector")(store.sweepOnly)
-      require((dead+:additional).forall(key => f.joined((j,_) => j.latest(key)).isEmpty))
-      require(open.forall((_,key) => f.joined((j,_) => j.latest(key)).exists(_.state==State.Abandoned)))
+      if(anchors) {
+        val original=request(2,None,0)
+        f.archive.ingest(Owner,original)
+        val claimAnchor=claim(f,settings)
+        val stop=new RuntimeException("stop at measured anchor")
+        var held=Option.empty[PiecesPreparationJournal.Attempt]
+        try f.afterCommit(() => {
+          val key=Key(claimAnchor.sessionId,f.staged(claimAnchor))
+          f.joined((j,_) => j.latest(key)).filter(_.state==State.Sealed).foreach { a => held=Some(a); throw stop }
+        })(f.archive.publishProblems(claimAnchor,rows(claimAnchor,1,vector))) catch { case same: RuntimeException if same eq stop => () }
+        f.archive.discardCheckpoints(claimAnchor,IndexingStage.Embedding,0)
+        store.sweepOnly
+        val anchor=held.get
+        val token=anchor.stage.get
+        val live=f.readIndex((i,_) => i.incarnation(anchor.key.session.toString))
+        require(live==token.incarnation)
+        require(f.archive.publishProblems(claimAnchor,rows(claimAnchor,1,List(0.0,1.0,0.0))))
+        f.archive.ingest(Owner,request(2,Some(original.source),1))
+        val replacement=claim(f,settings)
+        require(f.archive.publishProblems(replacement,rows(replacement,1,vector)))
+        require(PostgresAdapter.hasPiecesPrune(db.db,anchor.key.session))
+        val prefix=List[Sql.Param](anchor.key.session,anchor.key.candidate,"claimed")
+        val select="""SELECT candidate,binding_kind,version,incarnation,attempt FROM ch_pieces_preparation
+          WHERE session_id=? AND stage_token IS NOT NULL"""
+        val order="ORDER BY candidate,binding_kind,version,incarnation,attempt DESC LIMIT ?"
+        val within=s"""$select AND candidate=? AND binding_kind=? AND version=? AND incarnation=? AND attempt<? $order"""
+        val after="AND (candidate,binding_kind,version,incarnation)>(?,?,?,?)"
+        def measure(label: String,copies: Int): Unit = {
+          val late=if(copies==0) "" else anchor.key.candidate.toString+"."+f"${copies-1}%064x"
+          val start=s"$select $order"
+          val tail=s"$select $after $order"
+          def anchorSeek(name: String,stmt: String,params: List[Sql.Param]): Unit = {
+            timed(s"$label anchor $name")(instrumented.transaction(c => Sql.rows(c,stmt,params*)(_.getInt(5))))
+            plan(s"$label anchor $name",stmt,params)
+          }
+          anchorSeek("first",start,List(anchor.key.session,1))
+          anchorSeek("same-prefix empty",within,prefix++List(token.version,live.epoch,anchor.number,1))
+          anchorSeek("late",tail,prefix++List(late,live.epoch,1))
+          anchorSeek("tail empty",tail,List(anchor.key.session,new java.util.UUID(-1L,-1L),"published-fill",token.version,live.epoch,1))
+          anchorSeek("detached filter empty",s"$select AND incarnation<? $order",List(anchor.key.session,live.epoch,1))
+          anchorSeek("mixed page",start,List(anchor.key.session,budget))
+          mixedSweep(label,Vector.empty)
+        }
+        if(copies>0) PostgresAdapter.seedRetainedPruneAnchors(db.db,anchor,copies)
+        measure(s"$copies retained copies",copies)
+      } else {
+        seeks("0 retained copies")
+        PostgresAdapter.seedRetainedPruneReceipts(db.db,current,retained)
+        seeks(s"$retained retained copies")
+        mixedSweep(s"$retained retained copies",Vector(dead))
+      }
     }
   }
 }
