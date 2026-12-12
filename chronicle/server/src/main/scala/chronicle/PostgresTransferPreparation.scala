@@ -125,6 +125,10 @@ private[chronicle] final class PostgresTransferPreparation private (
   def recordParentsStep(kind: Kind, bounds: Bounds): IO[Option[Page]] = walkParent(kind,bounds,false)
   def compareParentsStep(kind: Kind, bounds: Bounds): IO[Option[Page]] = walkParent(kind,bounds,true)
 
+  /** None means no read took place: this pass was already finished. */
+  def recordParentsStepWithEvidence(kind: Kind, bounds: Bounds): IO[Option[PageRead]] = ???
+  def compareParentsStepWithEvidence(kind: Kind, bounds: Bounds): IO[Option[PageRead]] = ???
+
   def publishBlocks: IO[Unit] = checked { s =>
     requireCompared(s,ordered,Refusal.NotReady)
     volume.publish()
@@ -186,6 +190,9 @@ private[chronicle] final class PostgresTransferPreparation private (
     }
   }
 
+  /** The same checked page entrance on new and reopened handles. */
+  def pageWithEvidence(kind: Kind, after: Option[Cursor], bounds: Bounds): IO[PageRead] = ???
+
   def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = admitted {
     readUnit(s => requirePublished(s,Some(Kind.File))) *> readers.archive.fileWindow(fence,frozen,file,offset,length,checkRoot)
       .flatMap(bytes => readUnit(s => requirePublished(s,Some(Kind.File))).as(bytes))
@@ -195,6 +202,26 @@ private[chronicle] final class PostgresTransferPreparation private (
 }
 
 private[chronicle] object PostgresTransferPreparation {
+  enum ConsumedFrontier {
+    case Unmoved, Unsupported
+    case Through(cursor: Cursor)
+  }
+
+  /** Checked window coordinates and returned payload length, not renderer allocation or I/O cost. */
+  final case class BlockWindow(window: Window, payloadBytes: Long)
+
+  /** Evidence for this invocation only. `examined` is the owning reader's candidate count (including
+    * its lookahead where counted); `through` is the last position this call consumed, not its input
+    * or necessarily its emitted continuation. A checked exhaustion can still emit a continuation
+    * for a conservative probe. An absent charge is unsupported, not zero. */
+  final case class PageEvidence(examined: Int, consumed: Int, through: ConsumedFrontier, emitted: Option[Cursor],
+    exhausted: Boolean, nativeBytes: Option[Long], frameBytes: Long, backendBytes: Option[Long],
+    scratchBytes: Option[Long], blockWindow: Option[BlockWindow])
+
+  final case class PageRead(page: Page, evidence: PageEvidence) {
+    override def toString: String = "PageRead(<redacted>)"
+  }
+
   /** Borrow only. The caller has already acquired exclusive authority and holds it through this resource. */
   final case class RootBorrow(root: RootBytes, requireUnchanged: IO[Unit])
 
