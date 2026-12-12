@@ -21,6 +21,10 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
   private val generationTags=977995
   private val lineageTags=293965
   private val reader="a"
+  private val browseInputs=List("plain" -> "project:wide OR project:rare",
+    "tag-status-not" -> "(tag:from-head AND NOT tag:missing) AND (status:complete OR status:queued)")
+  private val deepBrowseAt=sources-15
+  private val deepBrowseKey=f"session-$deepBrowseAt%05d"
   private def uuid(c: Connection,prefix: String,n: Int): UUID =
     Sql.one(c,"SELECT md5(?||?::text)::uuid",prefix,n)(_.getObject(1,classOf[UUID])).get
 
@@ -131,7 +135,7 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
               bindings.update(bind(0).asInstanceOf[java.lang.Integer].intValue,value(bind(1)))
             if(Set("execute","executeQuery","executeUpdate")(name)) calls.synchronized {
               calls+=text
-              if(isPage(text)) pages+=Query(text.stripPrefix(declarePage),bindings.values.toList)
+              if(isPage(text)) pages+=Query(text,bindings.values.toList)
             }
             invoke(result,statement,bind)
           }
@@ -157,9 +161,16 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
     else if(text.contains("statement_timeout")) "timeout"
     else "other"
   }(_ => 1)(_+_)
-  private def capturePlan(store: PostgresStore,trace: Statements,label: String): Unit = {
+  private def capturePlan(store: PostgresStore,trace: Statements,label: String,explainDeclaration: Boolean=false): Unit = {
     val page=trace.pages.toList match { case List(one) => one; case _ => fail("expected one executed page selection") }
-    store.db.transaction(c => plan(c,s"wrapped/$label",page))
+    val kind=if(page.sql.startsWith(declarePage)) "card-wrapped-select" else "table-ordered-json"
+    store.db.transaction { c =>
+      plan(c,s"wrapped/$label/$kind",page.copy(sql=page.sql.stripPrefix(declarePage)))
+      if(explainDeclaration) {
+        val json=Sql.one(c,"EXPLAIN (FORMAT JSON) "+page.sql,page.args*)(_.getString(1)).get
+        println(s"archive-cursor-plan-only $label $json")
+      }
+    }
   }
   private def traced(store: PostgresStore)(use: (Database,PostgresArchive,Statements) => Unit): Unit = {
     val trace=new Statements
@@ -170,15 +181,21 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
     val joined=new PostgresManifestArchiveRead(archive,store.config.indexingPolicy,
       SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact),Clock.systemUTC(),
       (_,_,_,_) => fail("field browse ranked"))
-    for(surface <- List(Surface.Table,Surface.Cards)) {
-      val page=ManifestArchiveRules.page(surface,reader,query("project:wide OR project:rare"))
+    val (anchorId,anchorRevision)=store.db.transaction(c => Sql.one(c,"SELECT id,revision FROM ch_sources WHERE source_key=?",
+      s"plan-$deepBrowseAt")(r => (r.getObject(1,classOf[UUID]),r.getInt(2))).get)
+    for((input,text) <- browseInputs; surface <- List(Surface.Table,Surface.Cards); deep <- List(false,true)) {
+      val q=query(text)
+      val cursor=Option.when(deep)(ArchivePaging.cursor(q,reader,Some(deepBrowseKey),anchorId,anchorRevision))
+      val page=ManifestArchiveRules.page(surface,reader,q.copy(cursor=cursor))
+      val seek=if(deep) "deep" else "early"
       var charged=0L
       val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes })
       trace.clear()
       val found=joined.joined(reader,page,budget)(_.fields.browse())
       assertEquals((found.rows.size,found.total,found.nextCursor.nonEmpty),(10,sources.toLong,true))
-      println(s"archive-traffic surface=$surface statements=${counts(trace)} charged=$charged wireResultBytes=${JsonUtf8Size(Wire.encode(ArchiveResult.codecJson,found))}")
-      capturePlan(store,trace,s"production/browse/$surface")
+      val statements=counts(trace)
+      println(s"archive-traffic browse=$input/$seek surface=$surface statements=$statements observedPageFetches=${statements.getOrElse("page-fetch",0)} charged=$charged wireResultBytes=${JsonUtf8Size(Wire.encode(ArchiveResult.codecJson,found))}")
+      capturePlan(store,trace,s"production/browse/$input/$seek",explainDeclaration=input=="tag-status-not" && deep && surface==Surface.Cards)
     }
   }
   /** Run the same row materializer as Fields on the production-size facts. These synthetic facts
@@ -258,16 +275,16 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
         val all=Sql.rows(c,"SELECT id FROM ch_sources ORDER BY substring(source_key from 6)::int")(_.getObject(1,classOf[UUID])).toVector
         assertEquals(all.size,sources)
         def deep(n: Int,last: String,score: Option[String])=Some(ArchiveCursor("","","","",Some(last),all(n-1),None,score))
-        val deepTitle=deep(sources-15,f"session-${sources-15}%05d",None)
+        val deepTitle=deep(deepBrowseAt,deepBrowseKey,None)
         val nearOldest=SearchPolicy.candidatesPerLeg*2+15
         val time=BigDecimal(1772323200)+BigDecimal(nearOldest)/BigDecimal(1000000000)
         val newest=deep(nearOldest,time.bigDecimal.toPlainString,Some("0"))
         val words=all.zipWithIndex.map { (id,i) => Word(0,ValueCorpus.Heads,id.toString,(if(i<revisionCount-sources*4) 5 else 4).toString,None,MemberMatch(0,0,"0")) }
         val pieceIds=all.take(SearchPolicy.candidatesPerLeg*2)
         val pieces=pieceIds.flatMap(id => Vector(0,1).map(leg => Candidate(leg,RankedRef(id.toString,"version",Some("pin"),0,id.toString,false,0L,Some(0.5),0.5,1))))
-        for(text <- List("project:wide OR project:rare","(tag:from-head AND NOT tag:missing) AND (status:complete OR status:queued)")) {
+        for((input,text) <- browseInputs) {
           val (page,sql)=compiler(store,query(text),Surface.Table)
-          for((label,position)<-List("first"->None,"deep"->deepTitle)) plan(c,s"browse/$text/$label",sql.browse(position))
+          for((label,position)<-List("early"->None,"deep"->deepTitle)) plan(c,s"inner/browse/$input/$label",sql.browse(position))
           val ids=sql.ids(page.parsed.expression)
           plan(c,s"ids/$text/full",ids)
           val actual=Sql.rows(c,ids.sql,ids.args*)(_.getObject(1,classOf[UUID]))
