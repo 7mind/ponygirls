@@ -20,10 +20,10 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     case SourceOrder.Encoded => "convert_to(s.id,'UTF8')"
     case SourceOrder.Utf8 => rawKey("s.id")
   }
-  private def scoped(scope: RetrievalScope,order: SourceOrder): RetrievalPlan = {
-    val sources=ScopeSql.rankedSources(ns,scope,manifest)
+  private def ordered(sources: RetrievalPlan,order: SourceOrder): RetrievalPlan =
     sources.copy(sql=s"SELECT s.*,${sourceKey(order)} AS source_key FROM (${sources.sql}) s")
-  }
+  private def scoped(request: RankRequest): RetrievalPlan = ordered(ScopeSql.rankedSources(ns,request,manifest),request.sourceOrder)
+  private def scoped(scope: RetrievalScope,order: SourceOrder): RetrievalPlan = ordered(ScopeSql.rankedSources(ns,scope,manifest),order)
   private val heads=s"SELECT s.* FROM scoped s WHERE ${allowed("s.owner_keys")}"
   private def publications(compatible: String): String = if(manifest)
     s"""SELECT g.*,g.published AS publication,g.version AS installed_version,g.profile AS installed_profile,$compatible AS compatible
@@ -108,7 +108,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
   private val compatible="g.profile=? AND g.space=?"
   private def profileArgs(profile: RetrievalProfile): List[Value] = List(profile.id,profile.space.id)
   private def completionBase(request: RankRequest,profile: RetrievalProfile): RetrievalPlan = {
-    val src=ScopeSql.rankedSources(ns,request.scope,manifest)
+    val src=ScopeSql.rankedSources(ns,request,manifest)
     RetrievalPlan(s"WITH scoped AS MATERIALIZED(${src.sql}),publications AS MATERIALIZED(${publications(s"($compatible)")})",
       src.args++profileArgs(profile))
   }
@@ -120,7 +120,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       SELECT p.chunk_count FROM publications p WHERE p.compatible AND p.chunk_count>0 LIMIT ?) bounded""",base.args++List(cap,cap))
   }
   def approximate(request: RankRequest,profile: RetrievalProfile,wanted: VectorText): RetrievalPlan = {
-    val sources=scoped(request.scope,request.sourceOrder)
+    val sources=scoped(request)
     val base=RetrievalPlan(s"""WITH scoped AS MATERIALIZED(${sources.sql})
       SELECT p.publication,p.source_key FROM (${publications(s"($compatible)")}) p WHERE p.compatible""",
       sources.args++profileArgs(profile))
@@ -243,10 +243,10 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
   }
 
   def completed(request: RankRequest,profile: RetrievalProfile,wanted: VectorText,picks: Vector[RankCompletion.Pick]): RetrievalPlan =
-    semantic(request,scoped(request.scope,request.sourceOrder),profile,wanted,Some(picks))
+    semantic(request,scoped(request),profile,wanted,Some(picks))
 
   def rank(request: RankRequest,profile: Option[RetrievalProfile],vector: Option[List[Double]]): RetrievalPlan = {
-    val sources=scoped(request.scope,request.sourceOrder)
+    val sources=scoped(request)
     if(request.mode==RetrievalMode.Lexical) lexical(request,sources)
     else {
       val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
