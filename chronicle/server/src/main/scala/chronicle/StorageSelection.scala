@@ -5,7 +5,7 @@ import ponygirls.storage.Store
 
 private[chronicle] object StorageSelection {
   private val invalid = s"storage must be one of: ${Store.words.keys.toList.sorted.mkString(", ")}"
-  private val clickhouse = "storage clickhouse is not built for serving: accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; a scalable Find index; serving wiring"
+  private val clickhouse = "storage clickhouse is not built for serving: accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; serving wiring"
   private val mongo = "storage mongodb is not built for serving: the archive index and embedding progress; second-space rules; serving wiring"
 
   val namedFailures: Set[String] = Set(invalid,clickhouse,mongo)
