@@ -25,9 +25,12 @@ private[chronicle] final class PostgresHeldRestoreSwitch(db: Database) extends H
     val s=b.source
     Sql.one(c,s"""SELECT s.owner,g.id,g.revision,birth.binding_id,r.binding_id,g.lineage,g.lineage_version,g.profile,p.policy,p.embedding_space,
       p.descriptor AS annotation,e.descriptor AS space,e.vector_form FROM ch_sources s JOIN ch_generations g ON g.id=s.published AND g.session_id=s.id
+      LEFT JOIN ch_generation_lineage gl ON gl.generation=g.id
       JOIN ch_revisions r ON r.session_id=s.id AND r.revision=g.revision JOIN ch_revisions birth ON birth.session_id=s.id AND birth.revision=1
       JOIN ch_index_profiles p ON p.profile=g.profile JOIN ch_embedding_spaces e ON e.id=p.embedding_space
-      WHERE s.id=? AND NOT s.tombstone AND NOT g.retired AND g.passage_format IN ${GenerationRows.formatsSql}""",s.session) { r =>
+      WHERE s.id=? AND NOT s.tombstone AND NOT g.retired AND g.passage_format IN ${GenerationRows.formatsSql}
+        AND CASE WHEN gl.pieces IS NOT NULL THEN gl.pieces WHEN g.lineage_version IS NULL THEN
+          coalesce((SELECT ch.ordinal::bigint+1 FROM ch_chunks ch WHERE ch.generation=g.id ORDER BY ch.ordinal DESC LIMIT 1),0) END=?""",s.session,b.count) { r =>
       val line=PostgresPublicationPieces.uuid(r,6).zip(PostgresPublicationPieces.number(r,7)).map(SessionProjection.LineagePin.apply)
       val profile=HeldPiecesWork.profile(r.getString(8),r.getString(10),Sql.json(r,"space"),r.getString(9),Sql.json(r,"annotation"))
       val form=b.form match {
