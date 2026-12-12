@@ -70,7 +70,8 @@ private[clickhouse] object Generations {
   }
   object Held {
     def version(owner: String, generation: StoredGeneration, kind: Kind): Held =
-      Held(owner, generation.source, generation.lineage, kind, Some(generation.version.getOrElse(Stored.broken(ChronicleKinds.Gen))), None)
+      if (generation.flat) Held(owner, generation.source, generation.id, kind, None, Some(generation.id))
+      else Held(owner, generation.source, generation.lineage, kind, Some(generation.version.getOrElse(Stored.broken(ChronicleKinds.Gen))), None)
     def version(owner: String, source: UUID, lineage: UUID, version: Int, kind: Kind): Held = Held(owner, source, lineage, kind, Some(version), None)
     def own(owner: String, staging: StoredStaging, kind: Kind): Held = Held(owner, staging.source, staging.lineage, kind, None, Some(staging.generation))
   }

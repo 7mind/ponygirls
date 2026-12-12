@@ -94,6 +94,15 @@ private[clickhouse] object SGenRow extends RowCodec[StoredStaging] {
   * switch on. `cut`: where its lineage's next version continues, as `ProblemRows.Cut.json` wrote it. */
 private[clickhouse] final case class StoredGeneration(source: UUID, id: UUID, revision: Int, profile: String, format: String, lineage: UUID, version: Option[Int], run: UUID, job: UUID,
   parent: Option[UUID], passages: Int, pieces: Int, cut: Option[Json], retired: Boolean, published: Boolean, publishedBy: Option[UUID] = None, retiredBy: Option[UUID] = None) {
+  /** A flat's batch namespace is its own id, not a lineage claim. A staged description also lacks a
+    * version, but is never a pin. */
+  def flat: Boolean = published && version.isEmpty && parent.isEmpty && lineage == id
+  def pointer: PublishedGeneration = version match {
+    case Some(v) if published => PublishedGeneration.Lineage(id, revision, lineage, v)
+    case None if flat => PublishedGeneration.Flat(id, revision)
+    case _ => Stored.broken(ChronicleKinds.Gen)
+  }
+
   // A retired publishing root still activates its dependent markers until they are all materialized or folded.
   def activates(witness: TicketWitness): Boolean = published && id == witness.root && version.contains(0) && lineage == id && parent.isEmpty && publishedBy.contains(witness.ticket)
 
