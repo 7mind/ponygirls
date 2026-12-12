@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
-import cats.effect.IO
+import cats.effect.{IO, Sync, SyncIO}
+import cats.syntax.all.*
 import chronicle.{IndexCheckpoints, IndexingStage, StorageFailure, StorageFailureClass}
 import chronicle.storage.transfer.{Manifest, Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
@@ -96,8 +97,14 @@ private[mongodb] object MongoTransferWorkAcceptedCodec {
     boundJob(row.id.run.job, job, k)
     demand(!ownAtSameKey, Refusal.Duplicate, k)
     boundJob(donor.id.run.job, donorJob, k)
-    val ref = StoredReference(coordinates(row.id, k), row.inputHash, row.outputHash, job.source, job.profile, job.revision, coordinates(row.source, k))
     val own = StoredCheckpoint(coordinates(donor.id, k), donor.inputHash, donor.outputHash, donorJob.source, donorJob.profile, donorJob.revision, donor.contentHash, 0)
+    prepareReference(row, job, own)
+  }
+  /** During promotion kind 35 has already been consumed; use its checked product row. */
+  def prepareReference(row: Record.CheckpointRef, job: JobBinding, own: StoredCheckpoint): Insertion = {
+    val k = key(row)
+    boundJob(row.id.run.job, job, k)
+    val ref = StoredReference(coordinates(row.id, k), row.inputHash, row.outputHash, job.source, job.profile, job.revision, coordinates(row.source, k))
     demand(names(ref, own), Refusal.MissingLink, k)
     plan(Work.document(ref), Work.inserting(ref), k)
   }
@@ -161,14 +168,18 @@ private[mongodb] object MongoTransferWorkAcceptedCodec {
   }
   /** Read an admitted value during preflight/promotion, not the whole source page. The caller supplies the
     * seam's exact (parent, field, offset) accessor. Refuse an oversized announcement before asking for a block. */
-  def assemble(row: Record, field: ValueField)(read: Long => IO[Record.ValueBlock]): IO[Bytes] = IO.defer {
+  def assemble(row: Record, field: ValueField)(read: Long => IO[Record.ValueBlock]): IO[Bytes] = assembleIn(row, field)(read)
+  def assembleStaged(row: Record, field: ValueField)(read: Long => Record.ValueBlock): Bytes =
+    assembleIn[SyncIO](row, field)(offset => SyncIO(read(offset))).unsafeRunSync()
+
+  private def assembleIn[F[_]: Sync](row: Record, field: ValueField)(read: Long => F[Record.ValueBlock]): F[Bytes] = Sync[F].defer {
     val k = key(row)
     val value = values(row).find(_._1 == field).map(_._2).getOrElse(refuse(Refusal.InvalidRecord, k))
     value match {
       case Value.Opaque(raw) =>
         demand(raw.size <= BlockBytes, Refusal.InvalidBytes, k)
-        IO.pure(raw)
-      case Value.SemanticJson(json) => IO(canonical(json, BlockBytes, k)).map { raw =>
+        Sync[F].pure(raw)
+      case Value.SemanticJson(json) => Sync[F].delay(canonical(json, BlockBytes, k)).map { raw =>
         demand(raw.size <= BlockBytes, Refusal.InvalidBytes, k)
         raw
       }
@@ -176,8 +187,8 @@ private[mongodb] object MongoTransferWorkAcceptedCodec {
         demand(ref.length > BlockBytes && form == valueForm(row.kind, field), Refusal.InvalidBytes, k)
         demand(ref.length <= ValueBytes, Refusal.Limit, k)
         val check = new ByteCheck(ref)
-        def step(out: Bytes): IO[Bytes] = IO.defer {
-          if (check.offset == ref.length) IO {
+        def step(out: Bytes): F[Bytes] = Sync[F].defer {
+          if (check.offset == ref.length) Sync[F].delay {
             try check.finish() catch { case _: TransferFailure => refuse(Refusal.InvalidBytes, k) }
             out
           }

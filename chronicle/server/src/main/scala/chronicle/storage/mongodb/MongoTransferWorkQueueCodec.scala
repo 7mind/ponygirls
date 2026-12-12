@@ -64,8 +64,13 @@ private[mongodb] object MongoTransferWorkQueueCodec {
 
   /** `source` must be the closed kind-18 link of `row.revision`, not a current claim or target lookup. */
   def prepareJob(row: Record.Job, source: Record.Source): Insertion = {
+    check(source.session == row.revision.session, Refusal.MissingLink, key(row))
+    prepareJob(row, source.owner, source.tombstone)
+  }
+  /** Promotion has already consumed the source row; project its immutable owner from the native source. */
+  def prepareJob(row: Record.Job, owner: String, tombstone: Boolean): Insertion = {
     val k = key(row)
-    check(source.session == row.revision.session && !source.tombstone, Refusal.MissingLink, k)
+    check(!tombstone, Refusal.MissingLink, k)
     check(row.transientRange.isEmpty, Refusal.UnrepresentableStaging, k)
     check(row.state == JobState.Queued || row.holdUntil.isEmpty, Refusal.InvalidRecord, k)
     row.holdUntil.foreach { at =>
@@ -75,7 +80,7 @@ private[mongodb] object MongoTransferWorkQueueCodec {
     }
     row.waitingSince.foreach(at => check(exact(at, Refusal.QueuePrecision, k) != Long.MaxValue, Refusal.QueuePrecision, k))
     check(row.error.forall(_.length <= JobDocs.ErrorChars), Refusal.Limit, k)
-    check(utf8(source.owner).size <= LocatorBytes && utf8(row.profile).size <= LocatorBytes, Refusal.Limit, k)
+    check(utf8(owner).size <= LocatorBytes && utf8(row.profile).size <= LocatorBytes, Refusal.Limit, k)
     val stage = row.failureStage.map(name => IndexingStage.values.find(_.toString == name).getOrElse(refuse(Refusal.UnrepresentableStaging, k)))
     // targetEpoch is only copied out of a fresh take (which overwrites it); a non-Running document has no claim authority.
     val state = row.state match {
@@ -83,7 +88,7 @@ private[mongodb] object MongoTransferWorkQueueCodec {
       case JobState.Failed => ProductState.Failed
       case JobState.Complete => ProductState.Complete
     }
-    val doc = JobDocs.insertionDocument(StoredJob(row.job, row.revision.session, source.owner, row.revision.revision,
+    val doc = JobDocs.insertionDocument(StoredJob(row.job, row.revision.session, owner, row.revision.revision,
       row.profile, state, row.fence, row.run, row.attempts, row.holdUntil, row.error, stage, row.completedWindows,
       row.totalWindows, row.indexingEpoch, 0L, row.waitingSince, row.bulk, row.transientFailures, row.retryEpoch))
     check(encode(job(JobDocs.job(doc))) == encode(row), Refusal.InvalidRecord, k)

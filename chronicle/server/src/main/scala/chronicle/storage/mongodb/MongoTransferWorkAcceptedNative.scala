@@ -82,11 +82,13 @@ private[mongodb] object MongoTransferWorkAcceptedNative {
   final case class ContinuationCost(rows: Int = 0, bytes: Long = 0L) {
     /** The native continuation's source-first key is three UUIDs, separated by the product delimiter. */
     def add(row: Record.Continuation, job: JobBinding): ContinuationCost = {
-      val k = key(row)
-      demand(row.run.job == job.id, Refusal.MissingLink, k)
-      val native = 3 * job.id.toString.length + 2 * Keys.Separator.length + 15
+      demand(row.run.job == job.id, Refusal.MissingLink, key(row))
+      add(row)
+    }
+    def add(row: Record.Continuation): ContinuationCost = {
+      val native = 3 * row.run.job.toString.length + 2 * Keys.Separator.length + 15
       val next = ContinuationCost(rows + 1, bytes + orderCost(native))
-      demand(next.fits, Refusal.Limit, k)
+      demand(next.fits, Refusal.Limit, key(row))
       next
     }
     def fits: Boolean = rows <= Continuations && bytes <= ContinuationRoom

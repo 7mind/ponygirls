@@ -4629,3 +4629,30 @@ the sibling's stage cleanup, in preflight. It must refuse incompatible or non-fi
 state by type, kind and range before reservation. Smaller pages do not fix an indivisible value or a complete
 census over its limit. Preserve the frozen source and use a build or target with measured room; do not trim
 history to make the transfer fit.
+
+#### MongoDB work import (offline)
+
+The WORK family is now installed beside authority and registry. It promotes jobs and collector progress
+(30–31), continuation edges, own checkpoints and references, annotation attempts, kept windows and
+active/cleared markers (34–39). It joins a partial and its marker into one native window in one unit,
+including consumption of the sibling stage row. Exact checkpoint bytes and canonical kept parts are
+read from the product's value chunks. Verification uses the native queue and accepted-work views above;
+it never consults the source, scratch or receipts for those values.
+
+Jobs require the archive family's source, revision and origin and preserve those bindings. The default
+entrance still refuses an archive with nonempty uninstalled kinds, including cohort requests and members
+(32–33). No CLI or full archive transfer is enabled by this registration. The focused rehearsals use a
+fixture-only archive seam for empty epoch parents, not a bypass of closure. The readback and admission
+limits of the views still apply: no rounding of queue times, no transient range (even zero), and no
+blocked collector report or native coordinate collision. A hold one microsecond after a millisecond tick
+would be taken early by either native claim order and is refused as `QueuePrecision`. Let the affected
+hold pass or clear it in PostgreSQL before a new freeze; let a transient attempt run, retry or end there.
+
+The collector and continuation order limits and the window-gap limit are checked before reservation, as
+are the actual product BSON and the shared-window cleanup. The measurements and ceilings of the queue
+and accepted-work views above still apply: 128 KiB canonical / 136 KiB BSON per collector report (a
+131,142-byte report fixture allocated 13,238,512 bytes cumulatively on-thread against 20,986,816
+charged); 2,048 collector locators / 4 MiB charged (2,049 locators were refused from a 54,827-byte
+response). The continuation census, window gaps and 1.5 MiB value ceiling use the measurements above.
+A capacity refusal (`Limit`) names the kind and range; preserve the frozen source rather than trimming
+history. A hardening review must precede any transfer of production.
