@@ -232,11 +232,13 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * of the lists' working memory, 16 MB, where the expression's mode reads lists (`lists`: every mode but
     * `mode:semantic`), as the product raises it before it plans; with the scan's settings; planned with its values,
     * or (`generic`) prepared and executed under `plan_cache_mode = force_generic_plan`, the plan that serves every
-    * execution of a cached statement (PieceRetrievalTest's `plan`). */
-  private def plan(s: PostgresStore,statement: SentStatements.Sent,lists: Boolean,generic: Boolean,memory: String): String = IndexedRead.transaction(s.db) { c =>
+    * execution of a cached statement (PieceRetrievalTest's `plan`). `settings`: statements of the case's own that
+    * the transaction executes before the statement is planned. */
+  private def plan(s: PostgresStore,statement: SentStatements.Sent,lists: Boolean,generic: Boolean,memory: String,settings: List[String]=Nil): String = IndexedRead.transaction(s.db) { c =>
     Sql.exec(c,s"SET LOCAL work_mem='$memory'")
     if(lists) ArchiveSearchPolicy.configureLexical(c)
     SemanticLeg.configure(c,SemanticLegBudget.production)
+    settings.foreach(Sql.exec(c,_))
     val args=bound(statement)
     if(!generic) Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+statement.sql,args*)(_.getString(1)).get else {
       val parts=statement.sql.split("\\?",-1)
@@ -473,7 +475,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   }
 
   cases("the archive of a size",planted)(
-    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone; nothing of a session is read outside corpus; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reads a passing row's reference and its vector by their keys and the count reads neither; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,made) =>
+    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone; nothing of a session is read outside corpus; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reads a passing row's reference and its vector by their keys, also in the plan that the planner makes where it is offered no nested loop, and the count reads neither; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,made) =>
       val failures=List.newBuilder[String]
       var shown=Set.empty[String]
       /** Holds `holds`, or records what the plan showed; the first plan of each statement that fails a check is
@@ -550,6 +552,18 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
                   val vectors=nodes.filter(node => str(node,"Relation Name")==text.vectors).map(node => (str(node,"Index Name"),str(node,"Index Cond").contains("text_key = "),loops(node)<=pieces))
                   check((references,vectors)==(List((s"${text.pieces}_pkey",true,true)),List((s"${text.vectors}_pkey",true,true))),"the exact leg",
                     s"the exact leg, $label: a passing row's reference and its vector by their keys, each at most once a row (index, its condition, its loops): $references $vectors",ranking)
+                  // The same two scans in the plan that the planner makes of the statement where it is offered no
+                  // nested loop (`enable_nestloop` off). The setting takes the planner's choice away, so that the
+                  // verdict is of the statement's shape and not of the fixture's size: a lookup behind a fence
+                  // that names the piece is a nested loop whatever is estimated, and two tables that are merely
+                  // joined are then hashed or merged whole (unit NF, ruling 7; StoredVector.Text.keyed). Nothing
+                  // else is asked of that plan.
+                  val unlooped=plan(s,pages.last,lists,generic,memory,List("SET LOCAL enable_nestloop = off"))
+                  val fenced=RankedSearches.placed(unlooped).collect { case ("a0",node) => node }
+                  val byKeys=(fenced.filter(node => str(node,"Relation Name")==text.pieces).map(node => (str(node,"Index Name"),str(node,"Index Cond").startsWith("(chunk = ch"),loops(node)<=pieces)),
+                    fenced.filter(node => str(node,"Relation Name")==text.vectors).map(node => (str(node,"Index Name"),str(node,"Index Cond").contains("text_key = "),loops(node)<=pieces)))
+                  check(byKeys==(List((s"${text.pieces}_pkey",true,true)),List((s"${text.vectors}_pkey",true,true))),"the exact leg, no nested loop offered",
+                    s"the exact leg, $label, planned where no nested loop is offered: a passing row's reference and its vector by their keys, each at most once a row (index, its condition, its loops): ${byKeys._1} ${byKeys._2}",unlooped)
                   check(!counts.head.sql.contains(text.pieces) && !counts.head.sql.contains(text.vectors) && !RankedSearches.nodes(counting).exists(node => Set(text.pieces,text.vectors)(str(node,"Relation Name"))),"the count",
                     s"the count, $label: it names a table of the space's vectors",counting)
                 case StoredVector.Piece => ()
