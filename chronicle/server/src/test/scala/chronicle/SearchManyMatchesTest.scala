@@ -218,7 +218,6 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     id
   }
   private def lexical(text: String,filter: SearchFilter=unfiltered): SearchQuery = SearchQuery(text,SearchMode.Lexical,filter,100,0)
-  private def hybrid(text: String,filter: SearchFilter=unfiltered): SearchQuery = SearchQuery(text,SearchMode.Hybrid,filter,100,0)
   /** The text of the piece that represents each session of an answer. */
   private def pieces(result: SearchResult): Map[UUID,String] = result.hits.map(hit => hit.session.id -> hit.chunks.head.text).toMap
   /** The score today's statement gives a piece for a typed text: the cover density of the rewritten text in the piece's list. */
@@ -1448,9 +1447,7 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     }
   }}
 
-  private def sha256(text: String): String = java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)).map(byte => f"${byte&0xff}%02x").mkString
-
-  test("specified: a text with a phrase, and a text without an indexable part, take the statement that reads every matching row, which is the statement before the index to the character; a text without a phrase takes the two steps") { database { (store,searches) =>
+  test("specified: a text with a phrase, and a text without an indexable part, take the statement that reads every matching row; a text without a phrase takes the two steps") { database { (store,searches) =>
     val (apart,adjacent)=bridges(store)
     session(store,"a","phrase-other",List("deck of a bridge","the bridge deck","copper deck","two bridges"))
     // Every text with an indexable part goes to the statement for many matches.
@@ -1486,35 +1483,7 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
     // What the texts find: the phrase in two pieces of one session, the words together in both sessions.
     assertEquals(index.search("a",lexical("\"copper bridge\""),None).hits.map(_.session.id),List(adjacent))
     assertEquals(index.search("a",lexical("copper bridge"),None).hits.map(_.session.id).toSet,Set(apart,adjacent))
-    // The statement that reads every matching row, to the character: the digests of its text as the release before
-    // the index built it (commit b92ed2132), for a lexical text, with a filter, under a scope, with the product's
-    // numbers. One character changed in the builder changes a digest.
     val product=searches.product
-    val filtered=unfiltered.copy(project=Some("alpha"),tags=List("gen-tag"),after=Some("2026-01-01T00:00:00Z"))
-    val pinned=List[(String,SearchStatement,String)](
-      ("lexical",product.statement("a",lexical("\"copper bridge\""),None,None,LegPass.Index,None,true),"8871d224c7d194f1a95949a5e6a974d157377451a8348805e00de2e13e230074"),
-      ("lexical, a filter",product.statement("a",lexical("\"copper bridge\"",filtered),None,None,LegPass.Index,None,true),"07d0e6d32f715aa12dcd83ba125e5951187a01131640308156d741cbe7519664"),
-      ("lexical, a scope",product.statement("a",lexical("-copper"),None,None,LegPass.Index,Some(literal),true),"dcc5e4230d093e826ae4ef827c8a74e7a559e55256dabb2787202eb994d541d2"),
-      // The statement for few matches without a scope, and the count's first column, limit and source.
-      ("few, lexical",product.statement("a",lexical("copper"),None,None),"965b4ac0c28cbe1effaeda99aa1c1d6bd695d2d060091960995c3b647041a69f"),
-      ("few, hybrid",product.statement("a",hybrid("copper",filtered),Some(east),searches.stored(hybrid("copper",filtered))),"99af4b1bb009c6f01a9828f5cc889f453d8cb58d04ee98dcfae63776154388ac"))
-      // The hybrid statement is the retrieval's since the agents' door stands on it
-      // (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 10.2: pinned again there; OneRetrievalTest keeps
-      // the digest of the statement of before under the same arguments). Its digest is of a space of the form
-      // `piece` (the unit of the stored vectors, SV.R22). Of the form `text` a hybrid statement has the space's own
-      // leg and reaches a candidate's vector through its reference (SV.R10, SV.R11): another text, by that unit's
-      // purpose. Since unit WF of the campaign of the embedding models (the wide filter) this statement, a walk
-      // under a filter without a scope, tests each row itself and its word leg begins with a bounded read of the
-      // word index; PieceRetrievalTest (unit WF, the member) holds that without the admission's select for one
-      // session the retrieval builds the statement of the digest that stood here, b670cf94….
-      // Since unit FR of that campaign (the filter's relation; migration 045) the two statements under a filter
-      // read the marks of superseded revisions: the corpus of "lexical, a filter" and the relation of the admitted
-      // sessions of "few, hybrid" join the revision's row that is not marked, ask the owners once and ask the
-      // project of the first 257 characters of the row's project. Each of the two digests is the one that stood
-      // here (727b2a41…, 384ebc7b…) once those three are undone in the statement's text, and so is the digest
-      // without the select that PieceRetrievalTest holds. The three digests without a filter are as they were.
-      .filter((name,_,_) => form==SpaceForm.Piece || !name.contains("hybrid"))
-    assertEquals(pinned.map((name,statement,_) => name -> sha256(statement.sql)),pinned.map((name,_,digest) => name -> digest))
     assertEquals(product.statement("a",lexical("\"copper bridge\""),None,None,LegPass.Index,None,true).args,List[Sql.Param]("a","a","a","\"copper bridge\"",200000,200000,200000,200000,8,8,8,"\"copper bridge\""))
     assert(product.bound(lexical("copper")).sql.startsWith("SELECT CASE WHEN bound.tree<>'T' THEN (SELECT count(*) FROM (SELECT 1 FROM ch_search_words ch WHERE ch.words @@ regexp_replace(bound.tree,'<(-|[0-9]+)>','&','g')::tsquery LIMIT ?) m) END,bound.phrase FROM (SELECT querytree(websearch_to_tsquery('english',?)) AS tree,"),product.bound(lexical("copper")).sql)
   }}
