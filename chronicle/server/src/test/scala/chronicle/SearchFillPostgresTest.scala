@@ -138,9 +138,11 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     assertEquals(f.history(f.key(id)).size,1)
   }}
 
-  test("a switch after the entrance snapshots the pointer queues one revisit after the walk") { fixture { f =>
+  test("a switch after the entrance snapshots the pointer queues one revisit after the paged walk") { fixture { f =>
     val requests=List(legacy(f),legacy(f)).map((request,id) => id -> request).toMap
     val List(id,other)=f.ids(): @unchecked
+    val unpublished=SearchFillWalk.PageSize
+    (0 until unpublished).foreach(n => f.ingest("b",s"unpublished session $n"))
     val former=f.key(id)
     f.store.postgres.ingest("a",PiecesPreparationContract.request(3,Some(requests(id).source),1))
     val hooks=new PiecesFillFixture.Hooks
@@ -153,7 +155,7 @@ final class SearchFillPostgresTest extends munit.FunSuite {
     val result=runPieces(f,session => calls :+= session,hooks)
     assert(switched && result.complete)
     assertEquals(calls,Vector(id,other,id))
-    checkPieces(result,"installed" -> 2L)
+    checkPieces(result,"installed" -> 2L,"absent" -> unpublished.toLong)
     assertEquals(f.history(former).last.receipt,None)
     val successor=f.key(id)
     assertNotEquals(successor,former)
