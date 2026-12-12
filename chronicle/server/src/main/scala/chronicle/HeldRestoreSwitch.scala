@@ -66,6 +66,7 @@ private[chronicle] final class HeldRestoreSwitch(lane: HeldRestoreSwitch.Lane) {
   }
   def install(h: Prepared): Receipt = {
     val r=h.row; val t=h.token.stage; val id=r.cursor.session
+    check(r.cursor.attempt==r.seal.attempt && id==r.seal.binding.source.session && t.source==id.toString)
     check(r.receipt.isEmpty && r.phase==HeldRestoreJournal.Phase.Sealed && r.stage.contains(h.token) && r.verification.exists(_.sealedVersion) &&
       r.appended==StageProgress(r.seal.binding.count,r.seal.request.held.contentDigest))
     def recorded=lane.read(id,None)(v => v.journal.current.filter(_.receipt.nonEmpty).map(replay(v,h,_)))
