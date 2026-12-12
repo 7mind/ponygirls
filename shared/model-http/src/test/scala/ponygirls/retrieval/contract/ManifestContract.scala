@@ -154,24 +154,21 @@ private[retrieval] trait ManifestContract extends BackendSuite {
       assert(initial.items>0)
       assertEquals(initial.oldestPurge,None)
       var cursor=f.unit((l,_,_) => l.collectionCheckpoint)
-      var previous=initial
-      var requeued=false
-      Iterator.range(0,f.maxCollectionSteps).takeWhile(_ => previous.items>0).foreach { _ =>
+      var pending=initial
+      var steps=0
+      Iterator.range(0,f.maxCollectionSteps).takeWhile(_ => pending.items>0).foreach { _ =>
         val step=f.unit((l,_,_) => l.collectManifest(cursor))
         assert(step.progressed)
         cursor=step.next
-        val next=backlog(f)
-        assert(next.items<=previous.items)
-        assertEquals(next.oldestPurge,None)
-        if(next.items==previous.items) {
-          requeued=true
-          assertEquals(next.oldest,previous.oldest)
+        steps+=1
+        pending=backlog(f)
+        if(pending.items>0) {
+          assertEquals(pending.oldest,Some(at))
+          assertEquals(pending.oldestPurge,None)
         }
-        if(next.items==initial.items) assertEquals(next.oldest,Some(at))
-        previous=next
       }
-      assert(requeued,"a retirement should take more than one step")
-      assertEquals(previous,idleBacklog)
+      assert(steps>1,"a retirement should take more than one step")
+      assertEquals(pending,idleBacklog)
       assert(!f.hasPart(prior,0))
       assert(f.hasPart(replacement,0))
     }

@@ -9,7 +9,6 @@ import ponygirls.retrieval.contract.ControlledFixtures.{profile,provenance,query
 import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
-import scala.util.Using
 
 final class ManifestAnnContract extends munit.FunSuite {
   import Jdbc.*
@@ -22,7 +21,7 @@ final class ManifestAnnContract extends munit.FunSuite {
   private val annVersion=PostgresRetrieval.migrationVersions.last
   private val oldVersions=PostgresRetrieval.migrationVersions.init
 
-  private final class LegacyStore(schema: String) {
+  private final class Store(val schema: String) {
     val manifest=PostgresRetrieval.manifest("manifest",None,CandidatePolicy.candidatesPerLeg,None)
     val direct=new PostgresRetrieval("direct",Some(profile),CandidatePolicy.candidatesPerLeg,SemanticScan.Exact)
     val ns=key(manifest.namespace)
@@ -39,26 +38,22 @@ final class ManifestAnnContract extends munit.FunSuite {
     def migrate(): Unit = work(PostgresRetrieval.migrate)
   }
 
-  private def legacy(run: LegacyStore => Unit): Unit = {
-    val schema="pre_ann_"+UUID.randomUUID().toString.replace("-","")
+  private def inSchema(run: Store => Unit): Unit = {
+    val schema="ann_migration_"+UUID.randomUUID().toString.replace("-","")
     tx { c =>
       exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
       exec(c,s"CREATE SCHEMA $schema")
     }
-    val store=new LegacyStore(schema)
-    try {
-      store.work { c =>
-        exec(c,s"CREATE TABLE $ledgerTable(version integer PRIMARY KEY,digest text NOT NULL)")
-        Schema.migrations.filter((v,_) => oldVersions.contains(v)).foreach { (v,ddl) =>
-          Using.resource(c.createStatement())(_.execute(ddl))
-          exec(c,s"INSERT INTO $ledgerTable VALUES(?,?)",v,RetrievalChecks.hash(ddl))
-        }
-      }
-      run(store)
-    } finally tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
+    try run(new Store(schema))
+    finally tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
   }
 
-  private def appendLegacyVector(store: LegacyStore,c: Connection): Unit = {
+  private def legacy(run: Store => Unit): Unit = inSchema { store =>
+    store.work(c => ManifestMigrationFixture.createLedger(c,oldVersions))
+    run(store)
+  }
+
+  private def appendLegacyVector(store: Store,c: Connection): Unit = {
     val part="legacy-origin"
     val digest=StageProgress.append(StageProgress.Empty,piece,Some(vector)).digest
     assertEquals(exec(c,"INSERT INTO pony_retrieval_mf_parts VALUES(?,?,1,?)",store.ns,part,digest),1)
@@ -71,7 +66,7 @@ final class ManifestAnnContract extends munit.FunSuite {
   private def vectorRefusal(e: SQLException): Unit =
     assert(e.getMessage.contains("existing Manifest piece with a vector"),e.getMessage)
 
-  private def assertApplied(store: LegacyStore,before: List[(Int,String)]): Unit = {
+  private def assertApplied(store: Store,before: List[(Int,String)]): Unit = {
     val after=store.work(store.ledger)
     assertEquals(after.dropRight(1),before)
     assertEquals(after.last._1,annVersion)
@@ -119,38 +114,48 @@ final class ManifestAnnContract extends munit.FunSuite {
       val v="words"
       val writer=ManifestAuthority("writer",None)
       val end=StageProgress.append(StageProgress.Empty,piece,None)
-      val pin=store.work(c => PostgresRetrieval.joint(c,List(store.manifest)) { j =>
-        val u=j.view(store.manifest)
-        val life=u.createIncarnation(sourceId,Incarnation.Initial)(true)
-        val desc=ManifestDescription(Vector.empty,Set.empty,true,false,None)
-        val d=u.beginDescription(DescriptionSpec(sourceId,life,DescriptionTarget.Install(v,None,Set.empty),v,desc,0))
-        val t=u.beginStage(StageSpec(sourceId,life,v,None,writer,LexicalRule.id,ManifestMode.WordsOnly,1,d,
-          Set.empty,None,None,end.digest,None))(Some(writer))
-        u.stagePart(t,StagePart.Chunks(0,Vector(piece),Vector(None)))(Some(writer))
-        assert(u.sealStage(t,end,0)(Some(writer)).sealedVersion)
-        u.installStage(t)(Some(writer))
-      })
-      def read = store.work { c =>
-        val reads=store.manifest.reads(c)
-        (reads.manifestHead(sourceId),reads.manifestPieces(sourceId,pin,0,1))
+      inSchema { donor =>
+        donor.migrate()
+        val pin=donor.work(c => PostgresRetrieval.joint(c,List(donor.manifest)) { j =>
+          val u=j.view(donor.manifest)
+          val life=u.createIncarnation(sourceId,Incarnation.Initial)(true)
+          val desc=ManifestDescription(Vector.empty,Set.empty,true,false,None)
+          val d=u.beginDescription(DescriptionSpec(sourceId,life,DescriptionTarget.Install(v,None,Set.empty),v,desc,0))
+          val t=u.beginStage(StageSpec(sourceId,life,v,None,writer,LexicalRule.id,ManifestMode.WordsOnly,1,d,
+            Set.empty,None,None,end.digest,None))(Some(writer))
+          u.stagePart(t,StagePart.Chunks(0,Vector(piece),Vector(None)))(Some(writer))
+          assert(u.sealStage(t,end,0)(Some(writer)).sealedVersion)
+          u.installStage(t)(Some(writer))
+        })
+        store.work(c => ManifestMigrationFixture.copyManifestInstall(c,donor.schema))
+        def read(from: Store) = from.work { c =>
+          val reads=from.manifest.reads(c)
+          (reads.manifestHead(sourceId),reads.manifestPieces(sourceId,pin,0,1))
+        }
+        val before=read(store)
+        assertEquals(before,read(donor))
+        assertEquals(before._1.map(_.pin),Some(pin))
+        assertEquals(before._2.map(p => (p.chunkId,p.hasVector)),Vector(piece.id -> false))
+        val prior=store.work(store.ledger)
+        store.migrate()
+        assertApplied(store,prior)
+        assertEquals(read(store),before)
       }
-      val before=read
-      assertEquals(before._1.map(_.pin),Some(pin))
-      assertEquals(before._2.map(_.chunkId),Vector(piece.id))
-      val prior=store.work(store.ledger)
-      store.migrate()
-      assertApplied(store,prior)
-      assertEquals(read,before)
     }
   }
 
   test("a repeatable-read upgrade preserves a Direct publication's rows and semantic results") {
     legacy { store =>
-      store.work { c =>
-        store.direct.put(c,source(sourceId,piece.text,Set("reader")))
-        val claim=store.direct.claim(c,RetrievalUnit.MaxLeaseSeconds,Instant.now()).get
-        store.direct.accept(c,claim,0,List(vector))
-        store.direct.publish(c,claim)
+      inSchema { donor =>
+        donor.work { c =>
+          donor.direct.initialize(c)
+          donor.direct.put(c,source(sourceId,piece.text,Set("reader")))
+          val claim=donor.direct.claim(c,RetrievalUnit.MaxLeaseSeconds,Instant.now()).get
+          donor.direct.accept(c,claim,0,List(vector))
+          donor.direct.publish(c,claim)
+        }
+        store.work(c => ManifestMigrationFixture.copyRows(c,donor.schema,List("lex_rules","profiles","sources",
+          "head_chunks","audience","attributes","extra_attributes","jobs","accepted","generations","chunks")))
       }
       def data = store.work(store.snapshot).rows.filter((table,rows) => table!=ledgerTable && rows.nonEmpty)
       def read = store.work(c => store.direct.search(c,query(RetrievalMode.Semantic),Some(vector)))
