@@ -267,10 +267,10 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
     } yield ()
   }
 
-  private def copyToLink(p: Pair, r: Reservation)(change: ImportUnit => ImportUnit): IO[Progress] = {
+  private def copyToLink(p: Pair, r: Reservation, bounds: Bounds = many)(change: ImportUnit => ImportUnit): IO[Progress] = {
     def loop(at: Progress): IO[Progress] = at.phase match {
       case _: Phase.Link => IO.pure(at)
-      case _ => copyUnit(p, r, at, many).map(change).flatMap(p.target.commit).flatMap(e => loop(e.next))
+      case _ => copyUnit(p, r, at, bounds).map(change).flatMap(p.target.commit).flatMap(e => loop(e.next))
     }
     loop(Progress.Initial)
   }
@@ -642,11 +642,22 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       _ <- p.target.complete(verified, retired, Some(handoff))
     } yield () }
   }
+  // Leave room for a native marker and continuation, but require a non-final step even when starting mid-extent.
+  private val extentPage = Bounds(1, 64L * 1024)
+  private def extentSeed: Seed = {
+    val archive = seed(Placement.Files(fileRoot), large = true)
+    val cp = archive.records.collectFirst { case c: Record.Checkpoint if c.id == checkpoint => c }.get
+    // Keep the large extent, not the unrelated MiB checkpoint block that this discovery budget could not page.
+    archive.copy(records = archive.records.filterNot {
+      case b: Record.ValueBlock => b.parent == key(cp) && b.field == ValueField.Payload
+      case _ => false
+    }).replace { case c: Record.Checkpoint if c.id == checkpoint => c.copy(payload = opaque) }
+  }
   private def atExtent(p: Pair, s: Seed): IO[(Prepared, Progress)] = {
     def advance(r: Reservation, at: Progress): IO[Progress] =
       if (p.extentCheckpoint(at).nonEmpty) IO.pure(at)
       else at.phase match {
-        case _: Phase.Link => p.target.fill(r, at, many).flatMap(entry => advance(r, entry.next))
+        case _: Phase.Link => p.target.fill(r, at, extentPage).flatMap(entry => advance(r, entry.next))
         case _ => IO(fail("filesystem validation never reached the extent"))
       }
     for {
@@ -654,35 +665,47 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       a <- admission(p, ready)
       r = ready.reservation
       _ <- p.target.reserve(a)
-      link <- copyToLink(p, r)(identity)
+      link <- copyToLink(p, r, extentPage)(identity)
       extent <- advance(r, link)
     } yield (ready, extent)
   }
 
-  exercise("a reopened extent step refuses outside root authority and resumes under the matching lease", seed(Placement.Files(fileRoot), large = true)) { (p, s) =>
+  private def stepExtent(p: Pair, s: Seed, target: StoreImport, r: Reservation, at: Progress, bounds: Bounds): IO[JournalEntry] = {
+    val length = s.records.collectFirst { case e: Record.FileExtent => e.length }.get
+    val from = p.extentCheckpoint(at).get._1
+    IO(assert(length - from > bounds.bytes, "enough extent bytes must remain for a non-final checkpoint")) *>
+      target.fill(r, at, bounds).map { entry =>
+        assertEquals(entry.expected, at)
+        val (offset, pending) = p.extentCheckpoint(entry.next).getOrElse(fail("expected a non-final extent checkpoint"))
+        assert(offset > from && offset - from <= bounds.bytes)
+        assertEquals(offset % 64, 0L)
+        assertEquals(pending, 0)
+        entry
+      }
+  }
+
+  exercise("a reopened extent step refuses outside root authority and resumes under the matching lease", extentSeed) { (p, s) =>
     val lease = request(p, s)
-    val page = Bounds(1, 64)
     for {
       before <- p.roots.exclusively(lease) { _ => atExtent(p, s).flatMap { (ready, start) =>
-        p.target.fill(ready.reservation, start, page).map(entry => ready -> entry.next)
+        stepExtent(p, s, p.target, ready.reservation, start, extentPage).map(entry => ready -> entry.next)
       }}
       (ready, at) = before
       r = ready.reservation
       reopened <- p.reopenTarget
-      _ <- check(reopened.fill(r, at, page), Refusal.RootAuthority)
+      _ <- check(reopened.fill(r, at, extentPage), Refusal.RootAuthority)
       held <- reopened.journal(r)
       absent <- reopened.committed(r, at.sequence)
       _ <- IO { assertEquals(held, at); assertEquals(absent, None) }
       _ <- p.roots.exclusively(lease) { _ => for {
-        next <- reopened.fill(r, at, page)
-        _ <- IO(assertEquals(next.expected, at))
+        _ <- stepExtent(p, s, reopened, r, at, extentPage)
         _ <- copyAndFill(p, r)
         _ <- readback(reopened, ready)
       } yield () }
     } yield ()
   }
 
-  exercise("an extent continuation cannot commit pending filesystem bytes", seed(Placement.Files(fileRoot), large = true)) { (p, s) =>
+  exercise("an extent continuation cannot commit pending filesystem bytes", extentSeed) { (p, s) =>
     p.roots.exclusively(request(p, s)) { _ => for {
       before <- atExtent(p, s)
       (ready, at) = before
@@ -691,21 +714,32 @@ private[chronicle] abstract class TransferContractSuite extends munit.FunSuite {
       held <- p.target.journal(r)
       absent <- p.target.committed(r, at.sequence)
       _ <- IO { assertEquals(held, at); assertEquals(absent, None) }
-      e <- p.target.fill(r, at, Bounds(1, 65))
+      e <- stepExtent(p, s, p.target, r, at, extentPage)
       reopened <- p.reopenTarget
       stored <- reopened.committed(r, at.sequence).map(_.get)
       resumed <- reopened.journal(r)
       _ <- IO {
         assertEquals(stored, e)
         assertEquals(resumed, stored.next)
-        val (offset, pending) = p.extentCheckpoint(stored.next).get
-        assert(offset > 0 && offset <= 65 && offset % 64 == 0)
-        assertEquals(pending, 0)
       }
       _ <- copyAndFill(p, r)
       _ <- readback(reopened, ready)
     } yield () }
   }
+
+  /** The memory ledger has no native marker overhead; these exact budgets are not native acceptance cases. */
+  protected final def memoryExtentBudgets(): Unit =
+    exercise("the memory importer checkpoints with exact 64- and 65-byte budgets", extentSeed) { (p, s) =>
+      p.roots.exclusively(request(p, s)) { _ => for {
+        before <- atExtent(p, s)
+        (ready, at) = before
+        r = ready.reservation
+        first <- stepExtent(p, s, p.target, r, at, Bounds(1, 64))
+        _ <- stepExtent(p, s, p.target, r, first.next, Bounds(1, 65))
+        _ <- copyAndFill(p, r)
+        _ <- readback(p.target, ready)
+      } yield () }
+    }
 
   exercise("missing or changed disk bytes cannot pass readback by echoing the extent metadata", seed(Placement.Files(fileRoot))) { (p, s) =>
     p.roots.exclusively(request(p, s)) { _ => for {

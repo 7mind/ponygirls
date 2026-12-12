@@ -16,6 +16,7 @@ import Manifest.*
 class TransferContractTest extends TransferContractSuite {
   protected def pair(seed: Fixtures.Seed, options: Fixtures.Options): Resource[IO, Fixtures.Pair] = Fixtures.memory(seed, options)
   precisionCases()
+  memoryExtentBudgets()
 
   private lazy val golden = parse(Files.readString(Path.of("server/src/test/fixtures/transfer-v1.json"))).fold(throw _, identity)
   private def get[A: Decoder](field: String)(j: Json): A = j.hcursor.get[A](field).fold(throw _, identity)
