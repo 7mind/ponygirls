@@ -209,10 +209,29 @@ private[clickhouse] object Checkpoints {
     * published lineage's root took by reference is not preferred here as PostgreSQL prefers it: this store keeps no
     * row by which a reference is found from the checkpoint it names. A confirmed owner rebuild's run takes no other
     * run's work once rebuilds exist (slice A5). */
-  def reusable(claim: Claim, key: CheckpointKey, rows: Vector[Row], lineage: Vector[StoredContent] => Set[UUID]): Option[StoredContent] = {
+  def reusable(view: ReadView, source: Option[StoredSource], claim: Claim, key: CheckpointKey, rows: Vector[Row]): Option[StoredContent] = {
+    source.flatMap(_.published) match {
+      case Some(p: PublishedGeneration.Flat) => return flatReusable(view, claim, key, rows, p)
+      case _ => ()
+    }
     val candidates = rows.map(CkHashRow.value).filter(candidate => candidate.stage == key.stage && (candidate.job, candidate.run) != (claim.jobId, claim.runId))
-    val accepted = lineage(candidates)
+    val accepted = published(view, source)(candidates)
     candidates.sortBy(candidate => (!accepted(candidate.run), -candidate.revision, candidate.job.toString, candidate.run.toString, candidate.window, candidate.part)).headOption
+  }
+  /** A flat is its own root. Only the exact named foreign checkpoint (not every window of
+    * that run) inherits its priority. Keep only a page of candidate and matching coordinates. */
+  private def flatReusable(view: ReadView, claim: Claim, key: CheckpointKey, first: Vector[Row], pointer: PublishedGeneration.Flat): Option[StoredContent] = {
+    if (first.isEmpty) return None
+    val gen = view.get(Gen.name, GenRow.key(claim.sessionId,pointer.generation)).map(GenRow.value)
+    val work = gen.filter(g => g.flat && g.pointer == pointer && !CohortRetirement.retired(view,g)).flatMap(GenRow.publishingWork(view,claim.owner,_))
+    def named(row: StoredContent): String = CkptRow.key(row.job,row.run,row.stage,row.window,row.part)
+    val stream = if (first.size < Candidates) first.iterator else OwnerOperationRows.rows(view,CkHash,CkHash.prefix(claim.sessionId,claim.profile,key.contentHash.get,key.stage.toString))
+    val ranked = stream.map(CkHashRow.value).filter(row => row.stage == key.stage && (row.job,row.run) != (claim.jobId,claim.runId)).grouped(Candidates).flatMap { page =>
+      val targets = page.iterator.map(named).toSet
+      val referred = work.iterator.flatMap { (j,r) => OwnerOperationRows.rows(view,CkRef,CkRef.prefix(j,r)).map(CkRefRow.value).map(_.named).filter(targets) }.toSet
+      page.iterator.map(row => ((!work.contains(row.job -> row.run) && !referred(named(row)), -row.revision,row.job.toString,row.run.toString,row.window,row.part),row))
+    }
+    ranked.minByOption(_._1).map(_._2)
   }
   /** Of the runs of `candidates`, those that published a version of the source's published lineage, up to the
     * published one, in the unit's state: one statement over the lineage's versions, and none where the source has
@@ -220,7 +239,7 @@ private[clickhouse] object Checkpoints {
   def published(view: ReadView, source: Option[StoredSource])(candidates: Vector[StoredContent]): Set[UUID] = {
     val runs = candidates.map(_.run).distinct
     source.flatMap(_.published).filter(_ => runs.size > 1).fold(Set.empty[UUID]) { of =>
-      view.select(ponygirls.clickhouse.SnapshotQuery("SELECT s1 AS run FROM vers WHERE n1 <= {version:Int64} AND position({runs:String}, s1) > 0 LIMIT {most:UInt64}",
+      view.select(ponygirls.clickhouse.SnapshotQuery("SELECT s1 AS run FROM vers WHERE s1 != '' AND n1 <= {version:Int64} AND position({runs:String}, s1) > 0 LIMIT {most:UInt64}",
         List(ponygirls.clickhouse.SnapshotTable("vers", LVer.name, LVer.prefix(of.lineage))), List("version" -> ponygirls.clickhouse.Parameter.Whole(of.version.toLong),
           "runs" -> ponygirls.clickhouse.Parameter.Text(runs.mkString(" ")), "most" -> ponygirls.clickhouse.Parameter.Whole(runs.size.toLong + 1L))))(record => Stored.id(LVer, record.text("run"))).toSet
     }
@@ -365,7 +384,7 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
           else if (asDecision && registered.secondSpace(claim.profile)) {
             val source = found.source.getOrElse(Stored.broken(ChronicleKinds.Src))
             new ChronicleDecisionReads(view, claim, registered).choose(source, key, published)
-          } else ranges.drop(profilePage.size).headOption.flatMap(Checkpoints.reusable(claim, key, _, Checkpoints.published(view, found.source)))
+          } else ranges.drop(profilePage.size).headOption.flatMap(Checkpoints.reusable(view, found.source, claim, key, _))
             .map(Checkpoints.posted(view, _)).toRight(WindowDecision.Undecided)
       }
       job -> selected

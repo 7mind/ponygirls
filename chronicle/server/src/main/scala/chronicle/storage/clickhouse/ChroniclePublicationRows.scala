@@ -124,6 +124,15 @@ private[clickhouse] object GenRow extends RowCodec[StoredGeneration] {
   val Staged = "staged"
   val Published = "published"
   def key(source: UUID, generation: UUID): String = kind.key(source, generation)
+  /** The unique job of a pin's coordinates, with its HISTORICAL publishing run. A retry of
+    * that job can have a different run today. Missing evidence is not publishing authority. */
+  def publishingWork(view: ponygirls.clickhouse.ReadView, owner: String, gen: StoredGeneration): Option[(UUID, UUID)] = for {
+    run <- gen.publishingRun
+    index <- view.get(ChronicleKinds.JobKey.name, ChronicleKinds.JobKey.key(gen.source,gen.revision,gen.profile))
+    jobId = id(ChronicleKinds.JobKey,index.body) if gen.publishingJob.forall(_ == jobId)
+    row <- view.get(JobRows.kind.name,JobRows.kind.key(jobId))
+    job = JobRows.value(JobRows.kind,row.body) if job.id == jobId && job.source == gen.source && job.owner == owner && job.revision == gen.revision && job.profile == gen.profile
+  } yield job.id -> run
   def row(value: StoredGeneration): Row = Row(kind.name, key(value.source, value.id), Json.obj("revision" -> Json.fromInt(value.revision), "profile" -> Json.fromString(value.profile),
     "format" -> maybe(value.formatLabel), "lineage" -> Json.fromString(value.lineage.toString), "version" -> value.version.fold(Json.Null)(Json.fromInt),
     "run" -> maybe(value.publishingRun.map(_.toString)), "job" -> maybe(value.publishingJob.map(_.toString)), "parent" -> maybe(value.parent.map(_.toString)),
