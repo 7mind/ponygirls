@@ -159,6 +159,48 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     assertEquals(f.bytes.read(second,0,body.length-split).toVector,body.drop(split).toVector)
   }}
 
+  test("an epoch manifest must resolve the revision's own committed frontier") { fixture { f =>
+    val p=f.placement
+    val first=utf8("one"); val delta=utf8("two")
+    val (a,ta,_)=f.reserve()
+    f.append(a,ta,0,first)
+    val (old,revision1)=f.db.transaction { c =>
+      val old=p.publish(c,a,ta,first.length)
+      (old,f.seed(c,old,first))
+    }
+    val (b,tb,_)=f.reserve(old)
+    f.append(b,tb,old.committedEnd,delta)
+    val all=first++delta
+    val current=f.db.transaction(c => p.publish(c,b,tb,all.length))
+    val (other,to,_)=f.reserve(f.base.copy(epoch=uuid()))
+    f.append(other,to,0,all)
+    val otherEpoch=f.db.transaction(c => p.publish(c,other,to,all.length))
+    val before=f.bytes.operations
+    List(old,otherEpoch).foreach { wrong =>
+      internal(f.db.transaction { c =>
+        val rev=placementRevision(c,current.source,2,f.root,1,Some((current.epoch,current.committedEnd,
+          p.storedSha(ResumableSha256().update(all)))))
+        p.installManifest(c,current.source,rev,Vector(ManifestFile(wrong,"wrong view",sha(all))))
+      })
+    }
+    val revision2=f.db.transaction(c => f.seed(c,current,all,2))
+    for (revision,content) <- List((revision1,first),(revision2,all)) do
+      val manifest=f.db.transaction(c => p.manifest(c,current.source,revision))
+      assertEquals(manifest.head.view.committedEnd,content.length.toLong)
+    assertEquals(f.bytes.operations,before)
+    val readable=f.db.transaction(c => p.manifest(c,current.source,revision1)).head.view
+    assertEquals(f.read(readable,0,old.committedEnd),first.toVector)
+    val operations=f.bytes.operations
+    List(old,otherEpoch).foreach { wrong =>
+      f.db.transaction(c => placementMoveManifest(c,revision2,wrong))
+      internal(f.db.transaction { c =>
+        val resolved=p.manifest(c,current.source,revision2).head.view
+        p.window(c,View.Committed(resolved),0,resolved.committedEnd)
+      })
+    }
+    assertEquals(f.bytes.operations,operations)
+  }}
+
   test("late seek reads a bounded indexed predecessor and only the intersected object") { fixture { f =>
     val p=f.placement
     val (o,t,tail)=f.reserve()
@@ -313,6 +355,33 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     val (newOwner,newToken,_)=f.reserve()
     f.bytes.chooseId=_ => Some(id)
     intercept[ByteFailure.Collision](f.append(newOwner,newToken,0,utf8("reuse")))
+  }}
+
+  test("a definite SQL fault on retry leaves a committed erase ticket pending") { fixture { f =>
+    val p=f.placement
+    val (o,t,tail)=f.reserve()
+    val data=utf8("pending")
+    val id=f.append(o,t,0,data)
+    f.db.transaction(c => p.retire(c,o))
+    f.bytes.before={ case Operation.Erase(`id`) => throw ByteFailure.Io("fixture erase",Stopped); case _ => () }
+    intercept[ByteFailure.Io](p.reclaim(f.units(),id,Some(t.generation)))
+    f.bytes.before=_ => ()
+    val before=f.bytes.operations
+    val failedClaim=new EraseUnits {
+      def read[A](work: Connection => A): A = f.db.transaction(work)
+      def write[A](step: EraseUnit)(work: Connection => A): A = f.db.transaction { c =>
+        val result=work(c)
+        if(step==EraseUnit.Claim) placementDefiniteClaimFailure(c)
+        result
+      }
+    }
+    val reopened=f.fresh()
+    val failure=intercept[StorageFailure](reopened.reclaim(failedClaim,id,Some(t.generation)))
+    assertEquals(failure.state,Some("22012"))
+    assertEquals(f.bytes.operations,before)
+    assertEquals(f.db.transaction(c => reopened.next(c,tail)).map(_.id),Some(id))
+    assertEquals(f.bytes.read(id,0,data.length).toVector,data.toVector)
+    assertEquals(reopened.reclaim(f.units(),id,Some(t.generation)),ReclaimResult.Erased)
   }}
 
   test("a pre-purge repeatable-read snapshot still resolves the manifest but erase never waits for it") { fixture { f =>

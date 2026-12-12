@@ -120,6 +120,13 @@ object PostgresAdapter extends StoreAdapter {
   private[chronicle] def placementInline(c: java.sql.Connection,source: UUID,revision: Int): (Boolean,Long,Option[Array[Byte]]) =
     Sql.one(c,"""SELECT coalesce(snapshot ?? 'files',false), (SELECT count(*) FROM ch_epoch_raw WHERE epoch=r.epoch),raw_state
       FROM ch_revisions r WHERE session_id=? AND revision=?""",source,revision)(r => (r.getBoolean(1),r.getLong(2),Option(r.getBytes(3)))).get
+  private[chronicle] def placementMoveManifest(c: java.sql.Connection,revision: UUID,view: storage.files.LogicalView): Unit = {
+    Sql.exec(c,"UPDATE ch_file_manifest SET epoch=?,committed_end=? WHERE revision_binding=? AND file_index=?",
+      view.epoch,view.committedEnd,revision,view.fileIndex); ()
+  }
+  private[chronicle] def placementDefiniteClaimFailure(c: java.sql.Connection): Unit = {
+    Sql.exec(c,"SELECT 1/0"); ()
+  }
   private[chronicle] def placementMoveObject(c: java.sql.Connection,id: storage.files.ObjectId,start: Long): Unit = {
     Sql.exec(c,"UPDATE ch_file_objects SET start_offset=? WHERE object_id=decode(?,'hex')",start,id.hex); ()
   }

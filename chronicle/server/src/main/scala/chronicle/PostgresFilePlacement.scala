@@ -172,34 +172,46 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
     }
   }
 
-  private def revisionCount(c: Connection,source: UUID,revisionBinding: UUID): Int = {
-    val (bound,n)=Sql.one(c,"SELECT files_binding,files_count FROM ch_revisions WHERE session_id=? AND binding_id=?",
-      source,revisionBinding)(r => (decodeBinding(r.getBytes(1)),r.getInt(2)))
-      .getOrElse(throw DomainError("not-found","raw revision is absent"))
-    requireBinding(bound,Some(binding))
-    requireMeta(n>0,"raw revision has no file count")
-    n
+  private final case class RevisionFiles(count: Int,epochView: Option[LogicalView])
+  private def revisionFiles(c: Connection,source: UUID,revisionBinding: UUID): RevisionFiles =
+    Sql.one(c,"SELECT files_binding,files_count,epoch,raw_bytes FROM ch_revisions WHERE session_id=? AND binding_id=?",
+      source,revisionBinding) { r =>
+      requireBinding(decodeBinding(r.getBytes("files_binding")),Some(binding))
+      val count=r.getInt("files_count")
+      requireMeta(count>0,"raw revision has no file count")
+      val view=Option(uuid(r,"epoch")).map { epoch =>
+        val rawBytes=r.getLong("raw_bytes")
+        requireMeta(!r.wasNull() && rawBytes>=0,"raw revision has no valid byte frontier")
+        LogicalView(source,epoch,0,rawBytes)
+      }
+      RevisionFiles(count,view)
+    }.getOrElse(throw DomainError("not-found","raw revision is absent"))
+  private def checkManifest(source: UUID,revision: RevisionFiles,files: Vector[ManifestFile]): Unit = {
+    requireMeta(files.size==revision.count && files.zipWithIndex.forall((file,index) =>
+      file.view.source==source && file.view.fileIndex==index),"raw revision has an inconsistent manifest")
+    // Being a sealed prefix of an epoch is not enough: this revision authorizes just one epoch and frontier.
+    revision.epochView.foreach { expected =>
+      requireMeta(files.size==1 && files.head.view==expected,"raw manifest differs from the revision's epoch or byte frontier")
+    }
   }
   /** The already inserted revision and all its file rows must commit in the same writer. Never used on replay. */
   def installManifest(w: Connection,source: UUID,revisionBinding: UUID,files: Vector[ManifestFile]): Unit = {
     live(w,source,lock=true)
-    requireMeta(files.size==revisionCount(w,source,revisionBinding),"raw manifest has the wrong file count")
-    files.zipWithIndex.foreach { (file,index) =>
+    checkManifest(source,revisionFiles(w,source,revisionBinding),files)
+    files.foreach { file =>
       val v=file.view
-      requireMeta(v.source==source && v.fileIndex==index,"raw manifest is not ordered within the source")
       committed(w,v)
       changed(Sql.exec(w,"""INSERT INTO ch_file_manifest(revision_binding,source,epoch,file_index,committed_end,path,sha256)
-        VALUES(?,?,?,?,?,?,decode(?,'hex'))""",revisionBinding,source,v.epoch,index,v.committedEnd,file.path,file.digest.hex))
+        VALUES(?,?,?,?,?,?,decode(?,'hex'))""",revisionBinding,source,v.epoch,v.fileIndex,v.committedEnd,file.path,file.digest.hex))
     }
   }
   def manifest(r: Connection,source: UUID,revisionBinding: UUID): Vector[ManifestFile] = {
-    val n=revisionCount(r,source,revisionBinding)
+    val revision=revisionFiles(r,source,revisionBinding)
     live(r,source)
     val files=Sql.rows(r,"SELECT * FROM ch_file_manifest WHERE revision_binding=? ORDER BY file_index",revisionBinding) { x =>
       ManifestFile(key(x).view(x.getLong("committed_end")),x.getString("path"),Sha256.fromBytes(x.getBytes("sha256")))
     }.toVector
-    requireMeta(files.size==n && files.zipWithIndex.forall((file,index) => file.view.source==source && file.view.fileIndex==index),
-      "raw revision has an inconsistent manifest")
+    checkManifest(source,revision,files)
     files
   }
 
@@ -379,6 +391,11 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
       changed(Sql.exec(w,"UPDATE ch_file_tails SET clean=? WHERE tail=?",o.end,held.id))
     }
   }
+  private def possiblyLostReply(error: StorageFailure): Boolean =
+    error.failureClass==StorageFailureClass.OutcomeUnknown ||
+      (error.failureClass==StorageFailureClass.Unavailable && error.state.exists(s =>
+        s.startsWith("08") || s=="57P01" || s=="57P02"))
+
   def reclaim(units: EraseUnits,id: ObjectId,generation: Option[WriterGeneration]): ReclaimResult = {
     val guard=new Reclaim(id)
     inScope(guard) {
@@ -388,8 +405,9 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
           val result=claimForErase(c,id,generation)
           result match { case t: EraseClaim.Ticket => issued=Some(t); case EraseClaim.Skip => () }
           result
-        // A dropped COMMIT reply can surface as an unavailable connection, not just OutcomeUnknown.
-        } catch { case error: StorageFailure if issued.nonEmpty =>
+        // A dropped COMMIT reply can surface as a disconnect. A definite fault must fail this step even
+        // if readback would find a ticket from a previous successful claim.
+        } catch { case error: StorageFailure if issued.nonEmpty && possiblyLostReply(error) =>
           issued.filter(t => units.read { r =>
             objectById(r,id).exists { (tailId,o) =>
               val held=knownTail(r,tailId)
