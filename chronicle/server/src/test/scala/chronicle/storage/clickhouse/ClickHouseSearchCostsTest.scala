@@ -71,7 +71,8 @@ final class ClickHouseSearchCostsTest extends munit.FunSuite {
     wire.get.sent.clear()
     assertEquals(hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("made", "synthetic"))
     val sent = wire.get.sent.asScala.toList.map(_._1)
-    assertEquals((sent.size, sent.take(2), sent.count(_ == floor), sent.last), (7, List("opening read", "several reads"), 2, "opening read"),
+    assertEquals((sent.size, sent.take(4), sent.count(_ == floor), sent.last),
+      (7, List("opening read", "several reads", ActivityReadWire.Published, floor), 2, "opening read"),
       "generated and head tags each use one bounded projection in the same unit, followed by the indexing fence")
   }}
 

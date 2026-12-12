@@ -1160,8 +1160,8 @@ lookahead) and omission evidence, never revision envelopes. Published tags still
 legacy `ch.pubtag` generation, with the stale-format check and final indexing-epoch fence; only tag hints
 use that fence. The tag and head projections merge their first fitting values without dropping a later
 value that could precede them. A monotonic five-second cooperative budget starts at entry; each hint-owned
-statement gets only the remaining whole milliseconds. Expiry at a checkpoint or in one of those statements
-is `StorageFailureClass.DeadlineExceeded` (as with PostgreSQL's statement timeout, REST 500 `unavailable`).
+statement gets the lesser of its configured allowance and the remaining whole milliseconds. Expiry at a
+checkpoint or in one of those statements is `StorageFailureClass.DeadlineExceeded` (as with PostgreSQL's statement timeout, REST 500 `unavailable`).
 The engine's opening, verification, point/range and floor/final-epoch reads still use the engine's own
 bounds and can overrun a checkpoint; this is not HTTP cancellation or a hard wall-clock cap. No hint
 supersedes a concurrent hint, and no detached reader was added. Activity retains the existing 20-second
@@ -1205,11 +1205,28 @@ versions count, not just matching logical rows.
 
 The generated-tag statement alone examined 122,042 rows / 31,468,764 bytes, returned 22 rows / 1,256 bytes,
 and took 141 ms at load 81.12. At 12,000 heads (same shape) the middle ordinary and claim lists examined
-261,537 and 403,242 rows, versus 408,618 and 573,476 at 24,000. The exact plan still scans the relevant
-relations, with fixed-factor re-reads for keyed joins and authority; cost grows with the rows, not the
-requested page size. Counts and ranks are not estimates, and no cap shortens an archive scan. An engine
-statement or snapshot refusal remains whole; no larger archive or worst-case server-memory frontier was
-established by these timings.
+261,537 and 403,242 rows, versus 408,618 and 573,476 at 24,000. Counts and ranks are not estimates, and no
+cap shortens an archive scan. An engine statement or snapshot refusal remains whole; no greater size or
+worst-case server-memory frontier was established by these timings.
+
+**Claim-order purge guard — archive-size limit.** Each evaluation of `LiveSources`'s `JobQ` purge guard
+passes over the archive's live heads, including other owners' completed sessions, not just unfinished
+candidates. The query refers to the guard more than once, and joins the queue to source heads separately.
+Examined work therefore grows with the archive's live heads even when the unfinished queue is fixed.
+The owned-server isolation case kept one unfinished job, its viewer and the directory fixed, then added
+12,000 and 24,000 unrelated live heads with completed jobs and no queue entries. Both complete answers
+stayed equal. Projection statements only (one each; rows / read bytes / ms):
+
+| Added live heads | Claim summary | Claim page |
+|---|---|---|
+| 0 | 206 / 37,209 / 210 | 373 / 72,670 / 273 |
+| 12,000 | 136,213 / 31,623,067 / 288 | 130,985 / 32,440,685 / 361 |
+| 24,000 | 155,313 / 37,295,437 / 355 | 253,617 / 49,671,036 / 425 |
+
+Relative to zero added heads those are 6.46–11.33 examined rows and 6.04–6.50 µs per head for the
+summary, 10.55–10.88 rows and 6.33–7.33 µs per head for the page (load 50.97 when the probe ended).
+Physical granules account for variation; these are observations, not timing guarantees. There is no
+new live-head admission ceiling or layout change. A narrower purge guard belongs to a separate unit.
 
 The claim summary served a directory of 6,142 rows / 4,003,329 bytes, and then one at the 6,144-row cap /
 4,004,634 bytes (650 ms, load 81.12); 6,146 actual rows refused `read-budget` after 5 statements, 89,852

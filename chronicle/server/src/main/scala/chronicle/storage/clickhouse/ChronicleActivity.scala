@@ -85,13 +85,15 @@ private[clickhouse] object ActivityTimeSql {
     "((y, m, d) -> (y - 1970) * 365 + prior_leaps(y) - prior_leaps(1970) + [0,31,59,90,120,151,181,212,243,273,304,334][m] + " +
     "toInt64(m > 2 AND leap_year(y)) + d - 1) AS civil_days, " +
     "((y, m) -> [31,28,31,30,31,30,31,31,30,31,30,31][m] + toInt64(m = 2 AND leap_year(y))) AS days_in_month, " +
+    // The local date can be outside Instant's UTC year range even when the offset-adjusted second is valid.
+    s"((seconds, ns) -> if(seconds BETWEEN ${Instant.MIN.getEpochSecond} AND ${Instant.MAX.getEpochSecond}, " +
+    "toDecimal128(seconds, 9) + toDecimal128(concat('0.', substring(toString(ns), 2)), 9), NULL)) AS bounded_instant, " +
     "((y, m, d, h, mi, s, ns, z, yh, zh, zm, zs) -> if(" +
-    "abs(y) <= 1000000000 AND (length(yh) = 4 OR startsWith(yh, '-') AND y < 0 OR startsWith(yh, '+') AND length(yh) > 5) " +
+    "(length(yh) = 4 OR startsWith(yh, '-') AND y < 0 OR startsWith(yh, '+') AND length(yh) > 5) " +
     "AND m BETWEEN 1 AND 12 AND d BETWEEN 1 AND days_in_month(y, m) AND mi < 60 " +
     "AND ((h < 24 AND s < 60) OR (h = 24 AND mi = 0 AND s = 0 AND ns = 1000000000) OR (h = 23 AND mi = 59 AND s = 60)) " +
     "AND ((zh < 18 AND zm < 60 AND zs < 60) OR (zh = 18 AND zm = 0 AND zs = 0)), " +
-    "toDecimal128(civil_days(y,m,d) * 86400 + h*3600 + mi*60 + least(s, 59) - if(startsWith(z,'-'), -1, 1) * (zh*3600 + zm*60 + zs), 9) " +
-    "+ toDecimal128(concat('0.', substring(toString(ns), 2)), 9), NULL)) AS parsed_instant, " +
+    "bounded_instant(civil_days(y,m,d) * 86400 + h*3600 + mi*60 + least(s, 59) - if(startsWith(z,'-'), -1, 1) * (zh*3600 + zm*60 + zs), ns), NULL)) AS parsed_instant, " +
     // The fractional substring is left-padded by its source spelling, then passed as nanoseconds to the converter.
     "(a -> if(empty(a), NULL, parsed_instant(toInt64OrZero(a[1]), toInt64OrZero(a[2]), toInt64OrZero(a[3]), toInt64OrZero(a[4]), " +
     "toInt64OrZero(a[5]), toInt64OrZero(a[6]), toInt64OrZero(concat('1', rightPad(a[7], 9, '0'))), a[8], a[1], " +

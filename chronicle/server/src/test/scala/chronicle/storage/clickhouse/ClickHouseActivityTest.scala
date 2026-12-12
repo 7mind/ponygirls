@@ -13,25 +13,29 @@ private[clickhouse] object ActivityPlanting {
   /** `sources` sources of `owner`, each with `revisions` revisions and a job of `profile` for every one of them: the
     * head's Queued, the older ones' ended superseded. In units of about `perUnit` jobs. Returns the jobs' ids. */
   def plant(storage: ClickHouseStorage, owner: String, profile: String, sources: Int, revisions: Int, perUnit: Int): Vector[UUID] = {
+    withSources(storage, owner, profile, sources, revisions, perUnit).flatMap(_._2)
+  }
+  def withSources(storage: ClickHouseStorage, owner: String, profile: String, sources: Int, revisions: Int, perUnit: Int): Vector[(UUID, Vector[UUID])] = {
     val base = Fixtures.snapshot()
-    val jobs = Vector.newBuilder[UUID]
+    val planted = Vector.newBuilder[(UUID, Vector[UUID])]
     (0 until sources).grouped(math.max(1, perUnit / revisions)).foreach(group => storage.writing { view =>
       group.foreach { number =>
         val (source, epoch) = (UUID.randomUUID(), UUID.randomUUID())
-        (1 to revisions).foreach { revision =>
+        val jobs = (1 to revisions).map { revision =>
           val request = base.copy(source = SourceIdentity(s"collector-${number % 7}/host", "native", SourceFormat.Pi, source.toString, None),
             metadata = base.metadata.copy(title = f"session $number%06d revision $revision"), messages = Nil, files = Nil)
           view.put(RevRow.row(StoredRevision(source, revision, UUID.randomUUID(), epoch, 0, 0, 0, 0L, 0L, Nil, "0" * 64, None, None, RevRow.described(request), chronicle.Wire.parse(EpochWriter.envelope(request)))))
           val (job, head) = (UUID.randomUUID(), revision == revisions)
-          jobs += job
           JobRows.put(view, StoredJob(job, source, owner, revision, profile, if (head) JobState.Queued else JobState.Failed, if (head) 1L else 2L, UUID.randomUUID(), 0, None,
             if (head) None else Some(Jobs.supersededRevision), None, 0, None, 0L, 0L, if (head) Some(view.stamp) else None, if (head) Some(false) else None, 0))
-        }
+          job
+        }.toVector
+        planted += source -> jobs
         view.put(SrcRow.row(StoredSource(source, owner, s"planted-$source", revisions, epoch, None, false)))
         view.put(SrcByRow.row(HeadDescription(owner, source, revisions, 0, None, "")))
       }
     })
-    jobs.result()
+    planted.result()
   }
 }
 
@@ -355,7 +359,11 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
 
   test("ordinary and claim-order pages keep exact totals and ranks while returning only one bounded selection over thousands of archive rows") { ClickHouseFixture { fixture =>
     val (storage, wire) = measured(fixture, fixture.limits)
-    val planted = ActivityPlanting.plant(storage, "a", config.profile, 2400, 2, 300)
+    val bySource = ActivityPlanting.withSources(storage, "a", config.profile, 2400, 2, 300)
+    val planted = bySource.flatMap(_._2)
+    // Owner a precedes b; with one lane, every queued head is ranked by its source's UUID, not its job id.
+    val inClaimOrder = bySource.sortBy(_._1.toString).map(_._2.last)
+    val ranksByJob = inClaimOrder.zipWithIndex.toMap
     ActivityPlanting.plant(storage, "b", config.profile, 10, 2, 100)
     val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), Clock.systemUTC())
     def checkCost(run: => Any): Unit = {
@@ -370,11 +378,57 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       assertEquals((page.total, page.jobs.map(_.job.id)), (planted.size.toLong, planted.sortBy(_.toString).take(10).toList))
     }
     checkCost {
-      val page = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10), None))
-      assertEquals(page.page.total, planted.size.toLong)
-      assertEquals(page.page.jobs.map(_.job.id), planted.sortBy(_.toString).take(10).toList)
-      val ranks = page.page.jobs.zip(page.jobs).collect { case (job, details) if job.job.state == JobState.Queued => details.ahead.get }
-      assert(ranks.distinct == ranks && ranks.forall(n => n >= 0L && n < 2400L))
+      val page = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10).copy(scope = ActivityJobScope.Current), None))
+      val expected = inClaimOrder.sortBy(_.toString).take(10).toList
+      assertEquals(page.page.total, inClaimOrder.size.toLong)
+      assertEquals(page.page.jobs.map(_.job.id), expected)
+      assertEquals(page.jobs.map(job => job.jobId -> job.ahead), expected.map(job => job -> Some(ranksByJob(job).toLong)))
+    }
+  }}
+
+  test("claim-order work does not grow with another owner's completed archive when live unfinished work is fixed") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture, fixture.limits)
+    val receipt = storage.ingest("a", Fixtures.snapshot())
+    val beforeClock = Clock.fixed(Instant.now(), ZoneOffset.UTC)
+    val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), beforeClock)
+    def measure(): ((ActivityReadWire.Sent, ActivityReadWire.Sent), (ActivityClaimOrderSummaryResult, ActivityClaimOrderJobsResult)) = {
+      var summary: ActivityClaimOrderSummaryResult = null
+      var page: ActivityClaimOrderJobsResult = null
+      val summaryWork = statements(wire) { summary = index.claimOrderSummary(user) }.find(_.name == QueueCounts).get
+      val pageWork = statements(wire) { page = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(10), None)) }.find(_.name == SelectedJobs).get
+      assertEquals(summary.queue.fresh.claimable, 1L)
+      assertEquals(page.page.jobs.map(_.job.id), List(receipt.jobId))
+      assertEquals(page.jobs.map(job => job.jobId -> job.ahead), List(receipt.jobId -> Some(0L)))
+      (summaryWork -> pageWork) -> (summary -> page)
+    }
+    val before = measure()
+    val base = Fixtures.snapshot()
+    def addCompleted(from: Int, through: Int): Unit = (from to through).grouped(300).foreach { batch => storage.writing { view => batch.foreach { n =>
+      val source = new UUID(6L, n.toLong)
+      val job = new UUID(7L, n.toLong)
+      val request = base.copy(source = base.source.copy(producerSessionId = source.toString), messages = Nil, files = Nil)
+      view.put(RevRow.row(StoredRevision(source, 1, new UUID(8L, n.toLong), source, 0, 0, 0, 0L, 0L, Nil,
+        "0" * 64, None, None, RevRow.described(request), chronicle.Wire.parse(EpochWriter.envelope(request)))))
+      view.put(SrcRow.row(StoredSource(source, "b", source.toString, 1, source, None, false)))
+      view.put(SrcByRow.row(HeadDescription("b", source, 1, 0, None, "")))
+      // Install an already-completed job: no queue row or obsolete queue version is planted.
+      JobRows.rows(StoredJob(job, source, "b", 1, config.profile, JobState.Complete, 1L, job,
+        1, None, None, None, 0, None, 0L, 0L, None, None, 0)).foreach(view.put)
+    }}}
+    val counts = List(12000, 24000)
+    addCompleted(1, counts.head)
+    val middle = measure()
+    addCompleted(counts.head + 1, counts.last)
+    val after = measure()
+    val load = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+    for ((heads, ((summary, page), answers)) <- counts.zip(List(middle, after))) {
+      assertEquals(answers, before._2)
+      val (smallSummary, smallPage) = before._1
+      val perHead = ((summary.examined - smallSummary.examined).toDouble / heads, (page.examined - smallPage.examined).toDouble / heads)
+      println(s"chronicle-clickhouse completed-history isolation: $heads extra completed heads, summary/page $summary / $page vs ${before._1}; incremental rows per head $perHead, load $load")
+      // The guard is linear in live heads, including across part/granule boundaries, not in just the one unfinished row.
+      def inBand(rows: Double): Boolean = rows >= 5.0 && rows <= 12.0
+      assert(inBand(perHead._1) && inBand(perHead._2), s"$heads extra live heads: examined rows per head $perHead")
     }
   }}
 }

@@ -66,7 +66,7 @@ private[clickhouse] object ActivityReadWire {
     else if (text.contains("AS `published tags`")) Published
     else ClickHouseFixture.named(request)
   }
-  final case class Sent(name: String, answers: Long, answered: Long, examined: Long, readBytes: Long, bound: BigDecimal)
+  final case class Sent(name: String, answers: Long, answered: Long, examined: Long, readBytes: Long, bound: BigDecimal, millis: Long)
 }
 private[clickhouse] final class ActivityReadWire(inner: ponygirls.clickhouse.Wire) extends ponygirls.clickhouse.Wire {
   import ActivityReadWire.*
@@ -79,6 +79,7 @@ private[clickhouse] final class ActivityReadWire(inner: ponygirls.clickhouse.Wir
   def sent: List[Sent] = record.iterator.asScala.toList
   def send(request: WireRequest): WireAnswer = {
     val name = named(request)
+    val started = System.nanoTime()
     val answer = if (ending.contains(name)) {
       ending = None
       WireAnswer(500, Some("159"), None, request.query.toMap.get("query_id"), "Code: 159. DB::Exception: Timeout exceeded. (TIMEOUT_EXCEEDED)".getBytes(UTF_8))
@@ -86,7 +87,7 @@ private[clickhouse] final class ActivityReadWire(inner: ponygirls.clickhouse.Wir
     val stats = answer.summary.flatMap(io.circe.parser.parse(_).toOption).map(_.hcursor)
     def number(key: String): Long = stats.flatMap(_.get[String](key).toOption).flatMap(_.toLongOption).getOrElse(0L)
     record.add(Sent(name, answer.body.count(_ == '\n').toLong, answer.body.length.toLong, number("read_rows"), number("read_bytes"),
-      request.query.toMap.get("max_execution_time").fold(BigDecimal(0))(BigDecimal(_))))
+      request.query.toMap.get("max_execution_time").fold(BigDecimal(0))(BigDecimal(_)), (System.nanoTime() - started) / 1000000L))
     after(name)
     answer
   }

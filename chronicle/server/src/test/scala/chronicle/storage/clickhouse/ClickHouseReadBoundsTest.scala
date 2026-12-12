@@ -231,9 +231,29 @@ final class ClickHouseReadBoundsTest extends munit.FunSuite with ClickHouseConte
     assertEquals(hints.read("b", archive, Some(HintField.Tag), "shared-", 20).values, List("shared-made", "shared-new"))
   }}
 
-  test("the production deadline for a ClickHouse hint is five seconds") { ClickHouseFixture { fixture =>
-    val (storage, _, _) = reading(fixture, () => 0L)
-    assertEquals(storage.limits.admittedStatement, 5.seconds)
+  test("a longer statement allowance does not buy a hint more than five seconds") { ClickHouseFixture { fixture =>
+    val elapsed = new java.util.concurrent.atomic.AtomicLong(0L)
+    val (insertion, _, _) = reading(fixture, () => elapsed.get())
+    insertion.ingest("a", Fixtures.snapshot())
+    var wire: ActivityReadWire = null
+    val read = fixture.storage(fixture.over(inner => { wire = new ActivityReadWire(inner); wire }), config,
+      fixture.limits.copy(admittedStatement = 10.seconds))
+    val index = new ClickHouseActivity(read, catalog, ActivityClaimOrderView.of(config), clock)
+    val hints = new ClickHouseExpressionHints(read, index, clock, () => elapsed.get())
+    wire.after = name => if (name == "several reads") elapsed.set(6.seconds.toNanos)
+    val before = wire.sent.size
+    assertEquals(intercept[StorageFailure](hints.read("a", archive, Some(HintField.Project), "", 20)).failureClass, StorageFailureClass.DeadlineExceeded)
+    assertEquals(wire.sent.drop(before).map(_.name), List("opening read", "several reads"))
+
+    var shortWire: ActivityReadWire = null
+    val shortRead = fixture.storage(fixture.over(inner => { shortWire = new ActivityReadWire(inner); shortWire }), config,
+      fixture.limits.copy(admittedStatement = 2.seconds))
+    val shortIndex = new ClickHouseActivity(shortRead, catalog, ActivityClaimOrderView.of(config), clock)
+    val shortHints = new ClickHouseExpressionHints(shortRead, shortIndex, clock, () => elapsed.get())
+    elapsed.set(0L)
+    shortWire.after = name => if (name == "several reads") elapsed.set(1.seconds.toNanos)
+    assert(shortHints.read("a", archive, Some(HintField.Project), "", 20).values.nonEmpty)
+    assertEquals(shortWire.sent.filter(_.name == Values).map(_.bound), List(BigDecimal(2)))
   }}
 
   test("directory and value statements consume one budget; an expired preflight never starts report or value fetch") { ClickHouseFixture { fixture =>
@@ -269,5 +289,21 @@ final class ClickHouseReadBoundsTest extends munit.FunSuite with ClickHouseConte
     }
     val expected = trials.map(raw => scala.util.Try(Instant.parse(raw)).toOption.map(_.toString).getOrElse(fallback)).distinct.sorted
     List(archive, jobs).foreach(target => assertEquals(hints.read("a", target, Some(HintField.After), "", 20).values, expected))
+  }}
+
+  test("offsets can move an extended local year into the range of Java Instant") { ClickHouseFixture { fixture =>
+    val (storage, hints, _) = reading(fixture, () => System.nanoTime())
+    val base = Fixtures.snapshot()
+    val raw = "+1000000001-01-01T00:00:00+01:00"
+    val expected = Instant.parse(raw).toString
+    def plant(id: String, end: String): UUID = storage.ingest("a", base.copy(source = base.source.copy(producerSessionId = id),
+      metadata = base.metadata.copy(startedAt = None, endedAt = Some(end)))).jobId
+    val boundary = plant("normalized-boundary", raw)
+    val ordinary = plant("earlier", at.toString)
+    val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView.of(config), clock)
+    val query = ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.LastTimestamp, SortDirection.Desc, None, 10)
+    assertEquals(index.jobs("a", query).jobs.map(row => row.job.id -> row.lastTimestamp), List(boundary -> Some(expected), ordinary -> Some(at.toString)))
+    assertEquals(index.jobs("a", query.copy(expression = s"after:$expected")).jobs.map(_.job.id), List(boundary))
+    List(archive, jobs).foreach(target => assertEquals(hints.read("a", target, Some(HintField.After), "+1000000000", 20).values, List(expected)))
   }}
 }

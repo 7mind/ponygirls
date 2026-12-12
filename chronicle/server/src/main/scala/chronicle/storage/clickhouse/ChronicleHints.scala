@@ -56,21 +56,24 @@ private[clickhouse] object ActivityFoldSql {
 
 /** A call-local, monotonic budget. Runtime-owned statements retain their bounds; no background reader survives
   * a refusal at a checkpoint. */
-private[clickhouse] final class HintDeadline(limit: FiniteDuration, monotonic: () => Long) {
-  private val until = monotonic() + limit.toNanos
+private[clickhouse] final class HintDeadline(statementLimit: FiniteDuration, monotonic: () => Long) {
+  private val until = monotonic() + HintDeadline.CallLimit.toNanos
   private def elapsed(): Nothing = throw StorageFailure(StorageFailureClass.DeadlineExceeded, None, new java.util.concurrent.TimeoutException("expression hint deadline exceeded"))
   def check(): Unit = if (until - monotonic() <= 0L) elapsed()
   def remaining: FiniteDuration = {
     val millis = (until - monotonic()) / 1000000L
     // A sub-millisecond remainder cannot be passed to SnapshotQuery without extending the deadline.
     if (millis < 1L) elapsed()
-    millis.millis
+    millis.millis.min(statementLimit)
   }
   def select[A](view: ReadView, query: SnapshotQuery)(decode: Record => A): Vector[A] = {
     val rows = view.select(query.copy(within = Some(remaining)))(decode)
     check()
     rows
   }
+}
+private[clickhouse] object HintDeadline {
+  val CallLimit: FiniteDuration = 5.seconds
 }
 
 /** SQL over existing snapshot relations. In particular a head's revision is its exact `(id, revision)` key,
@@ -204,9 +207,9 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
     val admitted = access.admission("key", indexed = true)
     val stale = s"a1[${PubRow.Current}] = '0' AND a1[${PubRow.Retired}] = '0'"
     val tables = List(access.table("tags", PubTag), access.table("pub", Pub)) ++ access.tables(indexed = true)
-    val universe = s"SELECT tagged.1 AS value, tagged.2 AS folded FROM (SELECT arrayJoin(arrayZip(arraySlice(a1, 1, n1), arraySlice(a2, 1, n1))) AS tagged FROM tags WHERE $admitted)"
+    val universe = s"SELECT candidate_tag.1 AS value, candidate_tag.2 AS folded FROM (SELECT arrayJoin(arrayZip(arraySlice(a1, 1, n1), arraySlice(a2, 1, n1))) AS candidate_tag FROM tags WHERE $admitted)"
     val query = SnapshotQuery(s"SELECT * FROM (WITH (SELECT countIf($stale) FROM pub WHERE $admitted) AS stale " +
-      s"SELECT toUInt8(0) AS fact, val, toUInt8(omitted) AS omitted, toUInt64(0) AS stale_count FROM (${ordered(universe)}) UNION ALL " +
+      s"SELECT toUInt8(0) AS fact, val, toUInt8(omitted) AS omitted, toUInt64(0) AS stale_count FROM (${ordered(universe)}) AS fitting_and_omissions UNION ALL " +
       "SELECT toUInt8(1), '', toUInt8(0), stale) AS `published tags`", tables, access.parameters ++ params(folded, limit), None)
     val rows = deadline.select(view, query)(r => (r.whole("fact"), r.text("val"), r.whole("omitted"), r.whole("stale_count")))
     Check(rows.count(_._1 == 1L) == 1, "projection", "hint projection missing")
