@@ -284,6 +284,36 @@ Cancellation leaves the source fenced until a matching durable target disable an
 reclaim. Retirement leaves the fence in place; recovery is forward-only. The fence does not defend against a
 superuser, a restore, or uncoordinated DDL (including modifying or disabling the guards by hand).
 
+The internal PostgreSQL reader supports legacy snapshot-only files up to **146,057,486 UTF-8 bytes per file**,
+based on the assembled page and window measurements below. This is not a limit on the containing snapshot,
+an epoch-store file, or filesystem extents. A checked file cut
+reads the exact byte length as a scalar before any byte-window conversion. If it exceeds the limit, the reader
+reports `Limit` for the file range; preparation or the seal fails before the target can be reserved. Operators
+must not proceed with that archive as-is. The exporter neither truncates nor converts it.
+
+On an owned PostgreSQL 18.7 fixture, a file at the boundary, with 38,403 generated messages (92,000,000 text
+bytes), occupied a 104,754,363-byte LZ4 snapshot that expanded to 241,642,566 bytes. This models, but is not a
+read of, the reported production shape (102,400,538 stored bytes with the same file length). After seal
+preparation and reopening, `PostgresTransferPreparation.page` took 2.176/2.114 s for the first/last `FileBlock`
+transactions, including the publication and physical-order checks. Its first/last `fileWindow` calls took
+2.147/2.175 s end to end, including the checked reads before and after the raw read. The three transactions took
+0.044 / 2.085 / 0.015 s for the first window and 0.043 / 2.115 / 0.014 s for the last. These calls ran at
+one-minute loads of 71.63–76.08. All measured transactions fit the unchanged 10 s bound.
+
+For comparison, the earlier reader-only measurements at loads of 77–86 timed
+`PostgresFrozenTransferArchive.parents` at 2.85/2.10 s and `storeFileWindow` at 2.25/2.14 s, excluding the
+assembly checks. The metadata payload probe took 0.83 s; it detoasts and extracts the file to compute the
+scalar, but does not convert it to a byte window. On that run the timed page/window backend RSS peaked at
+1.01 GB (decimal), with no temporary spill in those reads. The JVM high-water mark was 1.91 GB for the
+entire diagnostic, including setup and planting; peak JVM RSS specific to the reads was not isolated.
+
+Each grid pass takes `ceil(file bytes / 1 MiB)` data windows (140 for that file). An ordinary window still
+performs two revision counts, two metadata-size expressions, three metadata payload expressions and one raw
+extraction. The 140 data windows account for 1,120 logical snapshot accesses, not 1,120 physical disk reads.
+A `FileBlock` page walk also rechecks the cut at EOF without reading raw bytes. The short tail still incurs
+whole selected-file extraction. These fixture times do not guarantee that slower storage, differently shaped
+snapshots or an entire transfer meet a wall-time target.
+
 Before a real transfer, the owner repeats the previous-release rehearsal with the **deployed** revision and
 native executable, on an owned test cluster only. With the owned JDBC fixture environment of
 `scripts/test-postgres.sh`, set `PREVIOUS_REV` and `PREVIOUS_SERVER` and run from the repository root:
