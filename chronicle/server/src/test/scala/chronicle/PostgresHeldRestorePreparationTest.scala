@@ -34,23 +34,35 @@ final class PostgresHeldRestorePreparationTest extends HeldRestorePreparationCon
   for(commit <- List(true,false)) test(s"purge waits on the preparing backend through commit=$commit") { fixture({ (f,h,a,_) =>
     val db=a.asInstanceOf[PostgresArchive].db; val l=new PostgresHeldRestorePreparation(db)
     val p=new HeldRestoreWriter(l); val old=p.open(h.id).asInstanceOf[HeldRestorePreparation.Outcome.More].cursor
-    val rollback=new IllegalStateException("roll back lock holder"); var purging=Option.empty[java.util.concurrent.Future[Unit]]
-    def run(): Unit = db.searchUnits.writeJoined { (c,_,pieces,_) => l.joined(c,h.id,pieces,false) { _ =>
-      val pid=Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
-      val contender=new java.util.concurrent.CompletableFuture[Int]
+    val rollback=new IllegalStateException("roll back lock holder")
+    // Keep an assertion/reporting monitor out of both transaction bodies. Observe the actual two
+    // backends from the test thread, as in the purge contract; the clocks only bound fixture teardown.
+    val holder=new java.util.concurrent.CompletableFuture[Int]; val release=new java.util.concurrent.CountDownLatch(1)
+    val (_,holding)=UploadHooks.started("preparing-through-purge") { db.searchUnits.writeJoined { (c,_,pieces,_) =>
+      l.joined(c,h.id,pieces,false) { _ =>
+        holder.complete(Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get)
+        if(!release.await(UploadHooks.patience.toSeconds,java.util.concurrent.TimeUnit.SECONDS)) throw new IllegalStateException("preparer was not released")
+        if(!commit) throw rollback
+      }
+    }}
+    val contender=new java.util.concurrent.CompletableFuture[Int]; var purging=Option.empty[java.util.concurrent.Future[Boolean]]
+    try {
+      val pid=UploadHooks.outcome(holder); val purgeDb=f.archive.asInstanceOf[PostgresArchive].db
       purging=Some(UploadHooks.started("purging-through-restore") {
-        db.searchUnits.writeOwner { (connection,pending) =>
-          contender.complete(Sql.one(connection,"SELECT pg_backend_pid()")(_.getInt(1)).get)
-          val owner=PiecesPreparationContract.Owner
-          val owning=new PostgresOwnerMutations.Owning(connection,owner,db,pending)
-          owning.mutex(owner); assert(owning.purge(h.id))
+        purgeDb.searchUnits.writeOwner { (c,pending) =>
+          contender.complete(Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get)
+          val owner=PiecesPreparationContract.Owner; val owning=new PostgresOwnerMutations.Owning(c,owner,purgeDb,pending)
+          owning.mutex(owner); owning.purge(h.id)
         }
       }._2)
       val waiting=UploadHooks.outcome(contender); assertNotEquals(waiting,pid)
-      assert(UploadHooks.await(Sql.one(c,"SELECT ?=ANY(pg_blocking_pids(?))",pid,waiting)(_.getBoolean(1)).get))
-      if(!commit) throw rollback
-    }}
-    try { if(commit) run() else assert(intercept[IllegalStateException](run()) eq rollback) } finally purging.foreach(UploadHooks.outcome)
+      val blocked=UploadHooks.await(db.transaction(c => Sql.one(c,"SELECT ?=ANY(pg_blocking_pids(?))",pid,waiting)(_.getBoolean(1)).get))
+      assert(blocked,s"purge backend $waiting did not block on preparer $pid")
+    } finally {
+      release.countDown()
+      try { if(commit) UploadHooks.outcome(holding) else assert(intercept[IllegalStateException](UploadHooks.outcome(holding)) eq rollback) }
+      finally purging.foreach(task => { val purged=UploadHooks.outcome(task); assert(purged) })
+    }
     assertEquals(p.open(h.id),HeldRestorePreparation.Outcome.Absent); assertEquals(p.advance(old,1),HeldRestorePreparation.Outcome.Stale)
   })}
 }
