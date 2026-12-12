@@ -791,7 +791,9 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     `ClaimRule` merges the minima and computes the charge and the pre-take facts from the canonical job. A
     writer reads only actual repair keys in bounded key-order pages at its own head and stamp, and validates
     the job and source before applying them. Supersession found initially has its own block; exhaustion and
-    the take share a block. In today's order exhaustion stops at the winning owner, whereas the waiting order
+    the take share a block. A Running head with an ambiguous zero lease in the queue index is ordered using its
+    canonical job's lease presence, without changing the layout. Supersession pages kept window keys without
+    fetching the bodies. In today's order exhaustion stops at the winning owner, whereas the waiting order
     exhausts all asked owners. An oversized block is refused whole, not partially applied as pages.
     This bounds the returned rows, **not** the rows the server examines: job queue keys are by job UUID,
     not by owner or claim order, and the general live-source guard still reads the global live-head relation.
@@ -1089,8 +1091,8 @@ this one, with the rows the server read for them at two sizes of an owner.
 
 **Current ClickHouse claim costs.** A simple idle poll is still four statements with no block; a simple take is
 13 with one four-version block, fetching just the winner and its source in each of the read and writer. The
-21-statement supersession example above now splits 6 + 8 + 7: the preliminary read can prefetch the winner's
-revision, the supersession unit pages repairs (and reads the older job's kept windows), and the take reuses the
+supersession example above takes 22 statements (6 + 9 + 7): the preliminary read can prefetch the winner's
+revision, the supersession unit pages repairs and the older job's kept window keys, and the take reuses the
 revision if it still matches. Exhaustion of one head with no take costs 13 statements and one four-version block.
 An idle poll that repairs nothing is different from a call that returns no claim but commits repairs.
 
@@ -1099,19 +1101,19 @@ one due for take. Heads were split equally between asked and unasked owners, the
 the asked owner; planting and the oracle are not timed. Entries are base `2c6d0f628` → ordered selection, with
 split / concentrated where values differ. Candidate rows sum server `read_rows` for candidate selection only
 (one statement on idle, two on take); total rows include the other statements. Bytes are HTTP answer bodies.
-Wall times are single observations (split / concentrated) at one-minute load 61.49–64.74 before and 88.71–90.59
+Wall times are single observations (split / concentrated) at one-minute load 61.49–64.74 before and 85.54–96.43
 after, not throughput estimates.
 
 | Heads | Order, result | Statements | Candidate rows | Total rows | Answer bytes | Wall ms |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 892 | today, idle | 4 | 64,393 → 24,149 | 83,915 → 43,671 | 537 → 538 | 194 / 133 → 229 / 139 |
-| 892 | today, take | 13 | 128,694 → 48,285 | 186,294 → 105,885 | 4,509 → 4,619 | 455 / 327 → 528 / 398 |
-| 892 | waiting, idle | 4 | 96,769 → 24,194 | 112,905 → 48,389 / 40,330 | 537 → 538 | 152 / 131 → 232 / 177 |
-| 892 | waiting, take | 13 | 193,628 → 48,413 | 266,273 → 121,058 | 4,509 → 4,619 | 449 / 425 → 474 / 514 |
-| 8,920 | today, idle | 4 | 150,877 → 52,502 | 166,003 → 67,628 | 538 → 539 | 193 / 271 → 193 / 191 |
-| 8,920 | today, take | 13 | 301,814 → 105,029 | 415,145 → 218,360 | 4,511 → 4,621 | 452 / 542 → 533 / 533 |
-| 8,920 | waiting, idle | 4 | 226,495 → 52,547 | 239,711 → 65,763 | 538 → 539 | 206 / 240 → 162 / 171 |
-| 8,920 | waiting, take | 13 | 453,110 → 105,124 | 586,238 → 238,252 | 4,511 → 4,621 | 539 / 520 → 481 / 537 |
+| 892 | today, idle | 4 | 64,393 → 24,149 | 83,915 → 43,671 | 537 → 537 | 194 / 133 → 256 / 188 |
+| 892 | today, take | 13 | 128,694 → 48,285 | 186,294 → 105,885 | 4,509 → 4,617 | 455 / 327 → 525 / 553 |
+| 892 | waiting, idle | 4 | 96,769 → 24,194 | 112,905 → 40,330 | 537 → 537 | 152 / 131 → 189 / 181 |
+| 892 | waiting, take | 13 | 193,628 → 48,413 | 266,273 → 121,058 | 4,509 → 4,617 | 449 / 425 → 619 / 491 |
+| 8,920 | today, idle | 4 | 150,877 → 52,502 | 166,003 → 67,628 | 538 → 538 | 193 / 271 → 241 / 217 |
+| 8,920 | today, take | 13 | 301,814 → 105,029 | 415,145 → 218,360 | 4,511 → 4,619 | 452 / 542 → 679 / 517 |
+| 8,920 | waiting, idle | 4 | 226,495 → 52,547 | 239,711 → 65,763 | 538 → 538 | 206 / 240 → 214 / 191 |
+| 8,920 | waiting, take | 13 | 453,110 → 105,124 | 586,238 → 238,252 | 4,511 → 4,619 | 539 / 520 → 738 / 542 |
 
 At these sizes the selection examines roughly 2.2 times as many rows at 10 times the queue size, despite its
 bounded answer. Prefixing the explicit `SrcBy` join to the asked owner saved **zero** candidate `read_rows`

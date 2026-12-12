@@ -163,7 +163,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     claim = owned(storage).get
     val head = storage.ingest("a", again(request, 1))
     view.advance(301.seconds)
-    val superseding = poll ++ List("several reads", "key of ch.rev") ++ reads ++ List("statement: claim repairs", floor, "several reads", "several reads", "block", "read-back") ++ poll ++ List("several reads", "block", "read-back")
+    val superseding = poll ++ List("several reads", "key of ch.rev") ++ reads ++ List("statement: claim repairs", floor, "several reads", "statement: claim windows", floor, "block", "read-back") ++ poll ++ List("several reads", "block", "read-back")
     cost("claim, an older revision's job ended superseded and the head's job taken", superseding, blocks = 2, rows = 4) { claim = owned(storage).get }
     assertEquals((claim.jobId, jobOf(storage, receipt.jobId).error, view.chainMarkers(receipt.jobId)), (head.jobId, Some(Jobs.supersededRevision), Nil))
     // The head's run takes the first run's accepted decision of window 1 by reference: a read, and a unit that decides again.

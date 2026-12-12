@@ -66,18 +66,22 @@ private[clickhouse] object Claims {
 
   private val PairsAsked = 1200
   private val VersionsPerRepair = 4L
-  private[clickhouse] val RepairPage = ReadLimits.MaxKeys / 2
+  private[clickhouse] val RepairPage = (ReadLimits.MaxKeys / 2).min(SnapshotTable.MaxPrefixes)
   // Two canonical UUIDs, the supersession flag, three field names and JSONEachRow punctuation.
   private val RepairAnswerRowBytes = 160L
+  // A Partial key (two UUIDs, epoch, window) and its JSONEachRow field and punctuation.
+  private val WindowKeyAnswerBytes = 160L
+  private val CheckEpochLeases = "check-epoch-leases"
 
   /** Exact owner/profile pairs travel as hex so that arbitrary key text cannot change the separators. Also bound
     * the URL-encoded parameter, not just the number of pairs. For scoped heads each prefix then takes at most
     * three times the bytes of its owner's hex (escaping a slash, percent or line break takes at most six bytes
     * per input byte); all prefixes plus the pair parameter fit the request line. */
-  final case class Group(pairs: List[ClaimRule.Pair], encoded: String) {
+  final case class Group(pairs: List[ClaimRule.Pair], encoded: String, epochLeases: Boolean) {
     def tables: List[SnapshotTable] = {
       val prefixes = if (pairs.size <= SnapshotTable.MaxPrefixes) pairs.map(pair => SrcBy.prefix(pair.owner)) else List("")
-      List(SnapshotTable("q", JobQ.name, ""), SnapshotTable.under("h", SrcBy.name, prefixes))
+      List(SnapshotTable("q", JobQ.name, ""), SnapshotTable.under("h", SrcBy.name, prefixes)) ++
+        Option.when(epochLeases)(SnapshotTable("bodies", Job.name, ""))
     }
   }
   private def encoded(pair: ClaimRule.Pair): String = {
@@ -90,7 +94,7 @@ private[clickhouse] object Claims {
     val words = new StringBuilder
     var bytes = 0
     def emit(): Unit = {
-      out += Group(current.reverse, words.toString)
+      out += Group(current.reverse, words.toString, epochLeases = false)
       current = Nil; words.clear(); bytes = 0
     }
     pairs.foreach { pair =>
@@ -107,7 +111,14 @@ private[clickhouse] object Claims {
 
   /** The live revision and indexing epoch of each unfinished job of an asked pair. `LiveSources` still guards
     * JobQ; `h` adds the revision and the exact owner/source binding before any limit or aggregation. */
-  private val relation = """asked AS (
+  private def relation(epochLeases: Boolean): String = {
+    // JobQ encodes both None and Some(0) as zero. Only a Running head in its owner's epoch needs the distinction:
+    // at zero, either form means no valid lease for an older revision, and invalidated heads are taken either way.
+    val present = if (!epochLeases) "until != 0" else """(until != 0 OR job_key IN (
+      SELECT key FROM bodies WHERE key IN (SELECT key FROM q WHERE n1 = 1 AND t1 = 0)
+        AND JSONExtract(body, 'until', 'Nullable(Int64)') = 0
+    ))"""
+    s"""asked AS (
     SELECT unhex(parts[1]) AS owner, unhex(parts[2]) AS profile, toInt64(parts[3]) AS owner_epoch
     FROM (SELECT splitByChar(':', arrayJoin(splitByChar(',', {pairs:String}))) AS parts)
   ), admitted AS (
@@ -117,17 +128,18 @@ private[clickhouse] object Claims {
     FROM q ALL INNER JOIN asked AS a ON q.s1 = a.owner AND q.s2 = a.profile
     ALL INNER JOIN h ON h.key = concat(if(q.s1 = '', '%', replaceAll(replaceAll(q.s1, '%', '%25'), '/', '%2F')), '/', q.a1[1])
   ), checked AS (
-    SELECT *, running AND revision < live_head AND (until = 0 OR until <= {now:Int64} OR job_epoch < owner_epoch) AS superseded,
-      running AND revision = live_head AND job_epoch = owner_epoch AND until != 0 AND until < {now:Int64} AND attempts >= {limit:Int64} AS exhausted
+    SELECT *, $present AS has_lease, running AND revision < live_head AND (until = 0 OR until <= {now:Int64} OR job_epoch < owner_epoch) AS superseded,
+      running AND revision = live_head AND job_epoch = owner_epoch AND has_lease AND until < {now:Int64} AND attempts >= {limit:Int64} AS exhausted
     FROM admitted
   )"""
+  }
   private def parameters(view: ReadView, group: Group): List[(String, Parameter)] = List(
     "pairs" -> Parameter.Text(group.encoded), "now" -> Parameter.Whole(Math.multiplyExact(view.stamp, 1000L)), "limit" -> Parameter.Whole(Jobs.attemptLimit.toLong))
 
   /** Every expired older revision is already superseded, so exhaustion after supersession only ends heads.
     * A still-Running predecessor prevents either a Queued or Running head from winning. Rank by the first step
     * that admits the candidate; minima by that composite order compose across all groups. */
-  private def selection(order: Order): String = {
+  private def selection(order: Order, epochLeases: Boolean): String = {
     val (steps, sorted) = order match {
       case Order.Today(large) =>
         val permitted = if (large == LargeJobs.Admitted) "1" else s"NOT sized AND toInt64OrZero(total) <= ${LargeJobs.windows}"
@@ -140,12 +152,16 @@ private[clickhouse] object Claims {
         (steps, "waiting_since = '', toInt64OrZero(waiting_since), source")
     }
     val stepNo = steps.zipWithIndex.foldRight(steps.size.toString) { case ((condition, index), later) => s"if($condition, $index, $later)" }
-    s"""SELECT claim_choice.1 AS job, claim_choice.2 AS source, has_superseded, has_exhausted, first_exhausted_owner FROM (
-      WITH $relation
+    // If the quick scan cannot decide lease presence, discard its minimum and repair flags. The exceptional
+    // scan still returns only one minimum, even for arbitrarily many ambiguous JobQ rows.
+    val job = if (epochLeases) "claim_choice.1" else s"if(check_epoch_leases, '$CheckEpochLeases', claim_choice.1)"
+    val check = if (epochLeases) "" else ", max(running AND revision = live_head AND job_epoch = owner_epoch AND until = 0) AS check_epoch_leases"
+    s"""SELECT $job AS job, claim_choice.2 AS source, has_superseded, has_exhausted, first_exhausted_owner FROM (
+      WITH ${relation(epochLeases)}
       SELECT argMinIf((job_key, source), (step_no, $sorted), revision = live_head AND NOT blocked AND step_no < ${steps.size} AND
         ((running AND job_epoch != owner_epoch) OR (attempts < {limit:Int64} AND
-        if(running, until != 0 AND until < {now:Int64}, until = 0 OR until <= {now:Int64})))) AS claim_choice,
-        max(superseded) AS has_superseded, max(exhausted) AS has_exhausted, minIf(owner, exhausted) AS first_exhausted_owner
+        if(running, has_lease AND until < {now:Int64}, until = 0 OR until <= {now:Int64})))) AS claim_choice,
+        max(superseded) AS has_superseded, max(exhausted) AS has_exhausted, minIf(owner, exhausted) AS first_exhausted_owner$check
       FROM (
         SELECT *, NOT running AND total != '' AS sized, $stepNo AS step_no,
           max(running AND revision < live_head AND NOT superseded) OVER (PARTITION BY source) AS blocked
@@ -155,6 +171,10 @@ private[clickhouse] object Claims {
   }
   private final case class JobRef(id: UUID, source: UUID)
   private final case class Offered(winner: Option[JobRef], superseded: Boolean, firstExhaustedOwner: Option[String])
+  private enum Selection {
+    case EpochLeases
+    case Found(offered: Offered)
+  }
   private def canonical(view: ReadView, refs: Vector[JobRef]): (Map[UUID, StoredJob], Map[UUID, ClaimRule.Source]) = {
     val keys = refs.map(ref => Job.name -> Job.key(ref.id)) ++ refs.map(_.source).distinct.map(source => Src.name -> Src.key(source))
     val rows = keys.grouped(ReadLimits.MaxKeys).flatMap(group => group.zip(Reads.all(view, group).rows)).collect { case (key, Some(row)) => key -> row }.toList
@@ -166,15 +186,26 @@ private[clickhouse] object Claims {
   }
   def read(view: ReadView, profiles: Set[String], scope: ClaimScope, order: Order, policy: ponygirls.auth.IndexingPolicy): Reading = {
     val asking = pairs(view, profiles, scope, policy)
-    val batches = groups(asking)
-    val text = selection(order)
-    val offered = batches.flatMap { group =>
+    val quick = selection(order, epochLeases = false)
+    lazy val exact = selection(order, epochLeases = true)
+    def select(group: Group): Option[Selection] = {
+      val text = if (group.epochLeases) exact else quick
       view.select(SnapshotQuery(text, group.tables, parameters(view, group))) { record =>
         val id = record.text("job")
-        Offered(Option.when(id.nonEmpty)(JobRef(Stored.id(JobQ, id), Stored.id(JobQ, record.text("source")))),
-          record.whole("has_superseded") != 0L, Option.when(record.whole("has_exhausted") != 0L)(record.text("first_exhausted_owner")))
+        if (id == CheckEpochLeases && !group.epochLeases) Selection.EpochLeases
+        else Selection.Found(Offered(Option.when(id.nonEmpty)(JobRef(Stored.id(JobQ, id), Stored.id(JobQ, record.text("source")))),
+          record.whole("has_superseded") != 0L, Option.when(record.whole("has_exhausted") != 0L)(record.text("first_exhausted_owner"))))
+      }.headOption
+    }
+    val batches = groups(asking).map { group =>
+      select(group) match {
+        case Some(Selection.EpochLeases) =>
+          val checked = group.copy(epochLeases = true)
+          checked -> select(checked)
+        case found => group -> found
       }
     }
+    val offered = batches.flatMap(_._2).collect { case Selection.Found(found) => found }
     val refs = offered.flatMap(_.winner).toVector
     val (jobs, sources) = canonical(view, refs)
     val queue = ClaimRule.Queue(sources, refs.map(ref => jobs(ref.id).ruled).toList, Instant.ofEpochMilli(view.stamp))
@@ -185,7 +216,7 @@ private[clickhouse] object Claims {
     Check(refs.isEmpty || plan.taken.nonEmpty, "internal", "the queue's index did not offer a claimable job")
     val through = cutoff(order, plan.taken)
     val exhausted = offered.exists(_.firstExhaustedOwner.exists(owner => through.forall(textOrder.lteq(owner, _))))
-    Reading(batches, plan.taken.map(take => take -> jobs(take.job.id)), offered.exists(_.superseded), exhausted)
+    Reading(batches.map(_._1), plan.taken.map(take => take -> jobs(take.job.id)), offered.exists(_.superseded), exhausted)
   }
 
   private def cutoff(order: Order, taken: Option[ClaimRule.Take]): Option[String] = order match {
@@ -193,15 +224,36 @@ private[clickhouse] object Claims {
     case Order.Waiting(_) => None
   }
   private final case class Repair(ref: JobRef, superseded: Boolean)
+  private def tooLarge(): Nothing =
+    throw StorageFailure(StorageFailureClass.UnitTooLarge, None, new IllegalStateException("claim repairs do not fit one block"))
+
+  /** A supersession needs only the window keys, not their kept bodies. Read them in bounded pages even when many
+    * windows belong to one job, then delete them in the same writer as the superseded job. */
+  private def endSuperseded(view: WriteView, jobs: Vector[StoredJob]): Unit = {
+    val prefixes = jobs.collect { case job if job.kept => Partial.prefix(job.id) }.toList
+    if (prefixes.nonEmpty) {
+      val text = "SELECT key AS claim_window FROM w WHERE key > {after:String} ORDER BY key LIMIT {page:UInt64}"
+      val table = SnapshotTable.under("w", Partial.name, prefixes)
+      val pageSize = (view.maxAnswerBytes / WindowKeyAnswerBytes).min(ReadLimits.MaxKeys.toLong).max(1L).toInt
+      val pending = Vector.newBuilder[String]
+      var versions = 1L // A header and distinct deletes are a lower bound for this writer's block.
+      var after = ""
+      var more = true
+      while (more) {
+        val page = view.select(SnapshotQuery(text, List(table), List("after" -> Parameter.Text(after), "page" -> Parameter.Whole(pageSize.toLong))))(_.text("claim_window"))
+        versions += page.size.toLong
+        if (versions > view.unitLimits.rows || versions * Measure.HeaderBytes > view.unitLimits.bytes) tooLarge()
+        pending ++= page
+        more = page.size == pageSize
+        if (more) after = page.last
+      }
+      pending.result().foreach(key => view.delete(Partial.name, key))
+    }
+    jobs.foreach(job => JobRows.put(view, job.copy(kept = false).superseded))
+  }
   private def repair(view: WriteView, batches: List[Group], older: Boolean, spent: Boolean, cutoff: Option[String]): Unit = {
     val wanted = (if (older) List("superseded") else Nil) ++ (if (spent) List("exhausted AND (NOT {cut:UInt8} OR owner <= {owner_limit:String})") else Nil)
     if (wanted.nonEmpty) {
-      val text = s"""SELECT * FROM (
-        WITH $relation
-        SELECT job_key AS claim_repair, source, superseded FROM checked
-        WHERE job_key > {after:String} AND (${wanted.mkString(" OR ")})
-        ORDER BY job_key LIMIT {page:UInt64}
-      )"""
       val cutoffParameters = if (spent) List("cut" -> Parameter.Whole(if (cutoff.isDefined) 1L else 0L), "owner_limit" -> Parameter.Text(cutoff.getOrElse(""))) else Nil
       val pending = Vector.newBuilder[Repair]
       var versions = 1L // The engine adds one header; each distinct repaired job rewrites three bodies and deletes JobQ.
@@ -211,16 +263,22 @@ private[clickhouse] object Claims {
       // references here: the engine will still decide the real block limit, including any partials and the take.
       batches.foreach { group =>
         if (older || cutoff.forall(owner => textOrder.lteq(group.pairs.head.owner, owner))) {
+          val checking = group.copy(epochLeases = group.epochLeases && spent)
+          val text = s"""SELECT * FROM (
+            WITH ${relation(checking.epochLeases)}
+            SELECT job_key AS claim_repair, source, superseded FROM checked
+            WHERE job_key > {after:String} AND (${wanted.mkString(" OR ")})
+            ORDER BY job_key LIMIT {page:UInt64}
+          )"""
           var after = ""
           var more = true
           while (more) {
-            val page = view.select(SnapshotQuery(text, group.tables, parameters(view, group) ++ cutoffParameters ++
+            val page = view.select(SnapshotQuery(text, checking.tables, parameters(view, group) ++ cutoffParameters ++
               List("after" -> Parameter.Text(after), "page" -> Parameter.Whole(pageSize.toLong)))) { row =>
               Repair(JobRef(Stored.id(JobQ, row.text("claim_repair")), Stored.id(JobQ, row.text("source"))), row.whole("superseded") != 0L)
             }
             versions += page.size.toLong * VersionsPerRepair
-            if (versions > max.rows || versions * Measure.HeaderBytes > max.bytes)
-              throw StorageFailure(StorageFailureClass.UnitTooLarge, None, new IllegalStateException("claim repairs do not fit one block"))
+            if (versions > max.rows || versions * Measure.HeaderBytes > max.bytes) tooLarge()
             pending ++= page
             more = page.size == pageSize
             if (more) after = JobQ.key(page.last.ref.id)
@@ -242,7 +300,7 @@ private[clickhouse] object Claims {
             "internal", "the queue's index does not match the claim repair")
           job
         }
-        Partials.superseded(view, superseded.map(validated))
+        endSuperseded(view, superseded.map(validated))
         exhausted.map(validated).foreach { job =>
           JobRows.put(view, job.copy(state = JobState.Failed, error = Some("lease-exhausted"), failureStage = None, until = None, fence = job.fence + 1))
         }

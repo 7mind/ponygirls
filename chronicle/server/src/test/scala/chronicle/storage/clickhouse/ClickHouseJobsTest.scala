@@ -380,6 +380,72 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals(current, jobs.filterNot(job => changed(job.id)).map(job => job.id -> job).toMap)
   }}
 
+  test("both claim orders distinguish an epoch-zero lease from an absent lease before selecting or exhausting") {
+    for (waiting <- List(false, true)) ClickHouseFixture { fixture =>
+      val storage = started(fixture)
+      val now = store(storage).now
+      val lane = ClaimLane.of(2, 1)
+      val scope = ClaimScope.Owner("a")
+      def job(i: Int): StoredJob = ClaimPopulation.job(i, i, "a", config.profile, now.minusSeconds(60 - i).toEpochMilli)
+      def running(i: Int, attempts: Int, until: Option[Long]): StoredJob = job(i).copy(state = JobState.Running, fence = 3, attempts = attempts, until = until)
+      val missing = running(1, 1, None)
+      val epoch = running(2, 1, Some(0L))
+      val spent = running(3, Jobs.attemptLimit, Some(0L))
+      val missingSpent = running(4, Jobs.attemptLimit, None)
+      val queued = job(5)
+      val jobs = Vector(missing, epoch, spent, missingSpent, queued)
+      ClaimPopulation.plant(storage, Fixtures.snapshot().copy(messages = Nil, files = Nil), jobs)
+      val heads = jobs.map(job => job.source -> ClaimRule.Source(job.source, job.owner, job.revision, true)).toMap
+      val pairs = List(ClaimRule.Pair("a", config.profile, 0L, 0L))
+      val queue = ClaimRule.Queue(heads, jobs.map(_.ruled).toList, now)
+      val plan = if (waiting) ClaimRule.waiting(queue, pairs, lane, _ => true) else ClaimRule.today(queue, pairs, LargeJobs.Admitted, _ => true)
+      assertEquals((plan.taken.map(_.job.id), plan.exhausted.map(_.id)), (Some(epoch.id), List(spent.id)))
+      val take = if (!waiting) storage.claim(profiles, scope, 300) else storage.claimInLane(profiles, scope, 300, lane) match {
+        case ClaimOutcome.Claimed(claim) => Some(claim)
+        case other => fail(s"the epoch-zero lease was not reclaimed: $other")
+      }
+      assertEquals(take.map(c => (c.jobId, c.fence, c.facts)), plan.taken.map(t => (t.job.id, epoch.fence + 1L, t.facts)))
+      val current = jobOf(storage, epoch.id)
+      assertEquals(current, epoch.copy(attempts = epoch.attempts + plan.taken.get.charge, fence = epoch.fence + 1L, until = current.until))
+      assert(current.until.exists(_ > now.toEpochMilli))
+      assertEquals(jobOf(storage, spent.id), spent.copy(state = JobState.Failed, fence = spent.fence + 1L, until = None, error = Some("lease-exhausted")))
+      Vector(missing, missingSpent, queued).foreach(job => assertEquals(jobOf(storage, job.id), job))
+    }
+  }
+
+  test("supersession deletes a combined window answer too large to read in one batch, in one block") { ClickHouseFixture { fixture =>
+    val ready = started(fixture)
+    val now = store(ready).now.toEpochMilli
+    val jobs = (1 to 128).toVector.map { i =>
+      val owner = if (i % 2 == 0) "a" else "b"
+      ClaimPopulation.job(i, i, owner, config.profile, now).copy(state = JobState.Running, fence = 3, attempts = 1,
+        until = Some(now - 60000L), kept = true)
+    }
+    val request = Fixtures.snapshot().copy(messages = Nil, files = Nil)
+    ClaimPopulation.plant(ready, request, jobs)
+    val heads = jobs.map(job => ClaimPopulation.job(128 + job.id.getLeastSignificantBits.toInt, job.source.getLeastSignificantBits.toInt,
+      job.owner, job.profile, now).copy(revision = 2, until = Some(now + 3600000L)))
+    ClaimPopulation.plant(ready, request.copy(expectedRevision = 1), heads)
+    val windows = jobs.flatMap { job =>
+      val count = if (job.id.getLeastSignificantBits <= 64L) 3 else 1
+      (0 until count).map(i => PartialRow.row(StoredWindow(job.id, job.run, job.retryEpoch, i, None, None)))
+    }
+    ready.writing(view => windows.foreach(view.put))
+    val bytes = 512L * 1024
+    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = bytes))
+    val storage = fixture.storage(engine, config, limits)
+    val before = slots(fixture)
+    assert(windows.take(192).map(Measure.of).sum > ponygirls.clickhouse.ReadLimits.of(bytes).answerBytes)
+    assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None)
+    assertEquals(slots(fixture), before + 1L)
+    val written = block(fixture, before + 1L)
+    assertEquals(written(PartialRow.kind.name).toSet, windows.map(_.key).toSet)
+    assertEquals(written.valuesIterator.map(_.size).sum, windows.size + jobs.size * 4)
+    val current = fixture.db.rows("SELECT argMax(body, seq) AS body FROM control WHERE kind = 'ch.job' GROUP BY key")
+      .map(row => JobRows.value(JobRows.kind, row.text("body"))).map(job => job.id -> job).toMap
+    assertEquals(current, (jobs.map(_.superseded.copy(kept = false)) ++ heads).map(job => job.id -> job).toMap)
+  }}
+
   test("owner groups merge by the rule's step and unsigned source order, not by the first group's minimum") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val early = "0/%"; val late = "zz/%"
