@@ -12,7 +12,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
-import ponygirls.clickhouse.{Engines, Planted, Wire as ChWire, WireAnswer, WireLost, WireRequest, WriteView}
+import ponygirls.clickhouse.{ControlTable, Engines, Planted, Wire as ChWire, WireAnswer, WireLost, WireRequest, WriteView}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -583,10 +583,16 @@ final class ClickHouseFilesystemUploadsTest extends munit.FunSuite with ClickHou
         storage.uploadStore(policy).abort(owner, upload)
         storage.maintenance.sweepUploads.unsafeRunSync()
         assert(!Files.exists(DiskByteFixture.finalPath(root.path, reserved)))
-        // The server's own checks refuse the block that the first engine lost: the head has moved past its `prev`.
         val held = saved.get()
         assert(held != null)
-        assertNotEquals(fixture.db.wire().send(held).status, 200)
+        // With the two bounds against the clock lifted, only the server's check of the head can refuse the block that the
+        // first engine lost: the abort and the sweep moved the head past its `prev`.
+        val db = fixture.db
+        db.command(s"ALTER TABLE control DROP CONSTRAINT ${ControlTable.NotStale}, DROP CONSTRAINT ${ControlTable.Lease}")
+        val answer = try db.wire().send(held) finally db.command(s"ALTER TABLE control ADD CONSTRAINT ${ControlTable.NotStale} CHECK " +
+          s"issued_at >= now64(3) - INTERVAL ${duration.toSeconds} SECOND, ADD CONSTRAINT ${ControlTable.Lease} CHECK valid_until >= now64(3)")
+        assertEquals((answer.status, answer.exceptionCode, new String(answer.body, UTF_8).contains(s"Constraint `${ControlTable.FollowsHead}`")),
+          (500, Some("469"), true))
         assertEquals(storage.uploadStore(policy).status(owner, upload).phase, UploadPhase.Aborted)
         assertEquals(storage.statuses(owner, 0, 100).total, 0)
       }

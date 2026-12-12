@@ -4,14 +4,14 @@ import chronicle.{OwnerMutationsContract, StorageMaintenanceContract, UploadStor
 import scala.concurrent.duration.*
 
 final class FsUploadStoreClickHouseTest extends UploadStoreContract(ClickHouseFilesystemAdapter.Uploads) {
-  // First complete leg: visibility, head switch and NUL projection took 16.545, 13.407 and 12.339 s.
+  // First complete leg on the takeover tree: NUL projection, start-time rule and visibility took 23.4, 20.4 and 20.1 s.
   override val munitTimeout = 55.seconds
 }
 final class FsStorageMaintenanceClickHouseTest extends StorageMaintenanceContract(ClickHouseFilesystemAdapter.Uploads) {
-  // First owned leg: the read-preservation pass, second pass and ended-upload pass took 25.095, 23.168 and 19.767 s.
+  // First owned leg on the takeover tree: the read-preservation pass, second pass and ended-upload pass took 53.0, 49.4 and 28.2 s.
   override val munitTimeout = 2.minutes // Keep the contract's own floor.
 }
 final class FsOwnerMutationsClickHouseTest extends OwnerMutationsContract(ClickHouseFilesystemAdapter.Uploads) {
-  // First owned leg: the group limit and two longest mass retry cases took 78.950, 11.072 and 8.858 s.
+  // First owned leg on the takeover tree: the group limit and two longest cases took 139.3, 18.9 and 13.1 s.
   override val munitTimeout = 4.minutes
 }
