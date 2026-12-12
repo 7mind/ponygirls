@@ -243,6 +243,59 @@ final class PostgresFrozenTransferPublicationBatchTest extends munit.FunSuite {
     }}
   }
 
+  // A row the product wrote with a legacy posting, then changed to a wrong JSON shape in one field the server's word
+  // function reads. The multirow pages refuse it as the singleton page does, by type, kind and range.
+  private def checkWrongShape(set: String): Unit = owned { f =>
+    f.db.initialize()
+    val root = control(f.db,f.config,"a")
+    plant(f.db,root,8,2,0,25)
+    val before = f.db.transaction { c =>
+      assertEquals(Sql.exec(c,s"UPDATE ch_chunks SET value=$set WHERE generation=? AND ordinal=4",root.origin),1)
+      Sql.one(c,"SELECT id FROM ch_chunks WHERE generation=? AND ordinal=3",root.origin)(_.getObject(1,classOf[java.util.UUID])).get
+    }
+    val fence = current(f.db)
+    val frozen = fence.freeze(request()).unsafeRunSync()
+    withVolume(frozen,Vector(Kind.Piece)) { h =>
+      val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,h.order)
+      prepare(fence,frozen,reader,Vector(Kind.Piece))
+      def refusal(after: Option[Cursor],bounds: Bounds): TransferFailure =
+        intercept[TransferFailure](fence.readFrozen(frozen)(s => reader.parents(s,frozen,Kind.Piece,after,bounds)).unsafeRunSync())
+      val cut = Key(Kind.Piece,Vector(Part.Id(root.origin),Part.Num(3),Part.Id(before)))
+      val after = Cursor(Kind.Piece,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(cut))
+      val singleton = refusal(Some(after),Bounds(1,Bounds.Production.bytes))
+      assertEquals(singleton.code,Refusal.InvalidRecord)
+      // A fitting prefix is returned and the damaged row opens the next page, so the pages are read until the refusal.
+      def drain(from: Option[Cursor]): TransferFailure = {
+        val read = try Right(fence.readFrozen(frozen)(s => reader.parents(s,frozen,Kind.Piece,from,Bounds.Production)).unsafeRunSync().read.page)
+          catch { case f: TransferFailure => Left(f) }
+        read match {
+          case Left(f) => f
+          case Right(page) => drain(Some(page.next.getOrElse(fail("the damaged row was returned"))))
+        }
+      }
+      val batch = drain(None)
+      assertEquals((batch.code,batch.kind,batch.range),(singleton.code,singleton.kind,singleton.range))
+    }
+  }
+
+  private val Digits = "(SELECT string_agg(g::text,' ') FROM generate_series(100000,209999) g)"
+
+  test("a tag element that is an object whose words exceed the server's word limit refuses as InvalidRecord in a multirow page") {
+    checkWrongShape(s"jsonb_set(value,'{tags}',jsonb_build_array(jsonb_build_object('x',$Digits)))")
+  }
+
+  test("a small non-string tag element refuses as InvalidRecord in a multirow page") {
+    checkWrongShape("jsonb_set(value,'{tags}','[7]'::jsonb)")
+  }
+
+  test("a text field that is an object whose words exceed the server's word limit refuses as InvalidRecord in a multirow page") {
+    checkWrongShape(s"jsonb_set(value,'{text}',jsonb_build_object('x',$Digits))")
+  }
+
+  test("a summary field that is an object whose words exceed the server's word limit refuses as InvalidRecord in a multirow page") {
+    checkWrongShape(s"jsonb_set(value,'{summary}',jsonb_build_object('x',$Digits))")
+  }
+
   test("batch probe charges do not reduce the forwarding renderer's independent first-row allowance") {
     owned { f =>
       import PostgresTransferFence.ReadSession
