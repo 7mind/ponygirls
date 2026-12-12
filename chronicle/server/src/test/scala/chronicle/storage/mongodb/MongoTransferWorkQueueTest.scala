@@ -37,7 +37,7 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
   private def witness(mongo: MongoStore, fixture: MongoFixture): ExportWitness.Target = {
     val target = TargetId(UUID.randomUUID(), fixture.db.name, Backend.MongoDB)
     val request = FreezeRequest(FreezeId(UUID.randomUUID()), target, Placement.Store)
-    val frozen = Frozen(request, Header(PostgresTransferFence.Marker, UUID.randomUUID(), request.id.value, instant,
+    val frozen = Frozen(request, Header(PostgresLifecycle.searchFillSchema._2, UUID.randomUUID(), request.id.value, instant,
       Placement.Store, digest, digest, digest, digest))
     ExportWitness.Target(Reservation(frozen, digest), NativeHead(target, mongo.read(_.head), digest.bytes))
   }
