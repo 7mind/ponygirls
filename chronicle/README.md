@@ -3429,3 +3429,8 @@ rows took 72.93, 60.50 and 71.39 ms respectively (one measured unit at each size
 deletion, fence and marker charged 4 documents, 11 keys and 1,040 BSON bytes each; the protocol's progress
 row is additional. These are sample times, not an elapsed-time guarantee: read work grows with the number of
 existing enrollments even though the native write charge does not. No separate enrollment lookup was added.
+
+An ordinary handle stops reading the transfer control row in its writing units only after a guarded unit
+has received majority acknowledgement and observed or installed the serving layout in that transaction.
+That proof is local to the handle: a laid-out database is no longer a pristine reservation target. An
+unconfirmed commit does not grant the proof. Do not replace or restore the database under a running handle.

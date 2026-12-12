@@ -63,10 +63,27 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
     s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")
   private def classified[A](work: => A): A = try work catch { case NonFatal(error) => throw Failures.ofStore(error) }
   private[mongodb] def reading[A](work: ReadUnit => A): A = classified(store.read(work))
-  private def admitted[A](work: WriteUnit => A)(unit: WriteUnit): A = { MongoTransferJournal.guard(unit); work(unit) }
-  private[mongodb] def writing[A](work: WriteUnit => A): A = classified(store.write(admitted(work)))
+  @volatile private var provedServingLayout = false
+
+  /** A reservation requires a pristine runtime head and commits through that head. Once a guarded, majority-acknowledged
+    * unit of this handle has seen or installed the serving layout, that database can never become a reservable target.
+    * Keep the proof on this handle only; replacing or restoring a database under a running process is outside the fence. */
+  private def admitted[A](work: => WriteUnit => A): A = classified {
+    val body = work
+    if (provedServingLayout) store.write(body)
+    else {
+      val (answer, serving) = store.write { unit =>
+        MongoTransferJournal.guard(unit)
+        val answer = body(unit)
+        (answer, Layout.held(unit).contains(Layout.Number.toString))
+      }
+      if (serving) provedServingLayout = true
+      answer
+    }
+  }
+  private[mongodb] def writing[A](work: WriteUnit => A): A = admitted(work)
   private[mongodb] def unit[A](name: String)(work: WriteUnit => A): A = {
-    val answer = classified(store.write(admitted(seam.unit(name, work))))
+    val answer = admitted(seam.unit(name, work))
     seam.left(name)
     answer
   }
@@ -74,7 +91,7 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
     def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some(MongoStorage.DeadlineState), new TimeoutException(text))
     if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
     val guarded = seam.unit(name, work)
-    val task = new FutureTask[A](() => classified(store.write(admitted(guarded))))
+    val task = new FutureTask[A](() => admitted(guarded))
     val thread = new Thread(task, MongoStorage.TryThread)
     thread.setDaemon(true)
     thread.start()
