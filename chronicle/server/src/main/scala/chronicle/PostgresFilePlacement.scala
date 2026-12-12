@@ -19,20 +19,20 @@ private[chronicle] object PostgresFilePlacement {
   final case class Candidate(id: ObjectId,generation: WriterGeneration)
   enum EraseUnit { case Claim,Acknowledge }
   enum ReclaimResult { case Busy,Skipped,Erased }
-  /** Database-wide shard keys in a separate advisory key space from ingest and job locks. The gate's
-    * sessions must not borrow from the admission used for the work inside them: a parking writer must
-    * not use the last connection a reclaimer needs to acknowledge. The fixture selection owns that
-    * independent admission; it is not wired into the serving graph. */
+  /** Database-wide shard keys in a separate advisory key space from ingest and job locks. The fixture-only
+    * gate pool is separate from the archive work pool. Its two roles use distinct existing admissions:
+    * a collector cannot use a request slot a staging writer needs, nor be forced to queue behind one. */
   final class Gate(sessions: Database) {
+    Check(sessions.separateReservedAdmission,"config","file staging and reclaim need separate gate admissions")
     private val lockClass=0x43484653 // CHFS
 
     // Only the advisory lock lives on this session, not a transaction around disk I/O. In particular,
     // a dropped claim connection does not release the gate, and idle-in-transaction timeout cannot drop it.
-    private def session[A](work: Connection => A): A = sessions.transaction { c =>
+    private def session[A](c: Connection)(work: => A): A = {
       c.setAutoCommit(true)
       Using.resource(new AutoCloseable {
         def close(): Unit = if(!c.isClosed) c.setAutoCommit(false)
-      })(_ => work(c))
+      })(_ => work)
     }
     private def lockStatement[A](c: Connection)(sql: => A): A = try sql catch {
       case error: SQLException =>
@@ -48,20 +48,23 @@ private[chronicle] object PostgresFilePlacement {
         }
       })(_ => work)
 
-    def staging[A](shard: Shard)(work: => A): A = session { c =>
+    def staging[A](shard: Shard)(work: => A): A = sessions.transaction { c => session(c) {
       lockStatement(c)(Sql.exec(c,"SELECT pg_advisory_lock_shared(?,?)",lockClass,shard.value))
       held(c,shard,"SELECT pg_advisory_unlock_shared(?,?)")(work)
-    }
-    def tryReclaim[A](shard: Shard)(work: => A): Option[A] = session { c =>
+    }}
+    def tryReclaim[A](shard: Shard)(work: => A): Option[A] = sessions.tryPlacementGateSession { c => session(c) {
       val locked=lockStatement(c)(Sql.one(c,"SELECT pg_try_advisory_lock(?,?)",lockClass,shard.value)(_.getBoolean(1)).get)
       Option.when(locked)(held(c,shard,"SELECT pg_advisory_unlock(?,?)")(work))
-    }
+    }}.flatten
   }
+  /** The admission (not the SQL unit) was busy. The callback was never run. */
+  final class EraseAdmissionBusy extends RuntimeException with scala.util.control.NoStackTrace
   trait EraseUnits {
     def gate: Gate
-    /** A fresh snapshot, not the transaction that may have lost its reply. */
+    /** A fresh snapshot, not the transaction that may have lost its reply. No queueing for an admission;
+      * signal [[EraseAdmissionBusy]] instead of running the callback when no work slot is available. */
     def read[A](work: Connection => A): A
-    /** Same-thread, caller-owned SQL unit; returns only after a confirmed commit. */
+    /** Same-thread, caller-owned SQL unit; returns only after a confirmed commit. Same admission rule as `read`. */
     def write[A](step: EraseUnit)(work: Connection => A): A
   }
 }
@@ -204,14 +207,20 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
   /** Positive proof from the archive: a tombstoned source with no revisions. Purge both aborts the upload and
     * deletes the revisions in the transaction setting the tombstone; a tombstone is never reopened. */
   def retireSource(w: Connection,id: UUID): Unit = {
+    val _=retireSourceWhen(w,id)(true)
+  }
+  /** Keep source and revision relation admission before the caller's live-attempt check, as at startup. */
+  def retireSourceWhen(w: Connection,id: UUID)(ready: => Boolean): Boolean = {
     writer(w)
     val purged=Sql.one(w,"""SELECT s.tombstone AND NOT EXISTS(SELECT 1 FROM ch_revisions r WHERE r.session_id=s.id)
       FROM ch_sources s WHERE s.id=?""",id)(_.getBoolean(1)).contains(true)
     requireMeta(purged,"raw source is not irreversibly hidden")
-    source(w,id,lock=true).foreach { (root,retired) =>
+    val eligible=ready
+    if(eligible) source(w,id,lock=true).foreach { (root,retired) =>
       requireBinding(root,Some(binding))
       if(!retired) changed(Sql.exec(w,"UPDATE ch_file_sources SET retired=true WHERE source=?",id))
     }
+    eligible
   }
 
   private final case class RevisionFiles(count: Int,epochView: Option[LogicalView])
@@ -473,7 +482,7 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
       (error.failureClass==StorageFailureClass.Unavailable && error.state.exists(s =>
         s.startsWith("08") || s=="57P01" || s=="57P02"))
 
-  def reclaim(units: EraseUnits,id: ObjectId,generation: Option[WriterGeneration]): ReclaimResult = {
+  def reclaim(units: EraseUnits,id: ObjectId,generation: Option[WriterGeneration]): ReclaimResult = try {
     val guard=new Reclaim(id)
     units.gate.tryReclaim(id.shard) { inScope(guard) {
       bytes.tryReclaim(id.shard) {
@@ -504,5 +513,7 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
         }
       }.getOrElse(ReclaimResult.Busy)
     }}.getOrElse(ReclaimResult.Busy)
+  } catch {
+    case busy: EraseAdmissionBusy if busy.getSuppressed.isEmpty => ReclaimResult.Busy
   }
 }

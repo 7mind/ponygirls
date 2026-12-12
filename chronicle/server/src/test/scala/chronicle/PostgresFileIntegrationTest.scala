@@ -238,6 +238,90 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
     }
   }}
 
+  private val unqueuedGate=Fixtures.databaseLimits.copy(maxConnections=2,maxQueued=0)
+
+  test("reclaim first, one request permit and no queue: a writer reaches the shared gate and succeeds") {
+    fileIntegrationWithGate(unqueuedGate) { f => f.peer { peer =>
+      val (id,candidate)=collectablePart(f)
+      val erasing=new CountDownLatch(1); val release=new CountDownLatch(1)
+      f.bytes.before={ case Operation.Erase(candidate.id) => erasing.countDown(); release.await(); case _ => () }
+      val (_,collector)=UploadHooks.started("hold reclaim at erase")(reclaim(f,peer,candidate))
+      try {
+        latch(erasing)
+        val (_,writer)=UploadHooks.started("write with the gate's only request slot") {
+          try Right(send(f.uploads(),"a",id,part(0,second)).receivedParts)
+          catch { case refused: StorageFailure => Left((refused.failureClass,refused.origin)) }
+        }
+        try waitFor(writer.isDone || f.blockedSql("SELECT pg_advisory_lock_shared")) finally release.countDown()
+        assertEquals(UploadHooks.outcome(writer),Right(1))
+      } finally { release.countDown(); assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Erased) }
+    }}
+  }
+
+  test("writer first, one request permit and no queue: reclaim reaches its try and leaves the cursor") {
+    fileIntegrationWithGate(unqueuedGate) { f => f.peer { peer =>
+      val (id,candidate)=collectablePart(f)
+      val staged=new CountDownLatch(1); val release=new CountDownLatch(1)
+      f.bytes.afterPrepare=_ => { staged.countDown(); release.await() }
+      val (_,writer)=UploadHooks.started("hold the gate's only request slot")(send(f.uploads(),"a",id,part(0,second)))
+      try {
+        latch(staged)
+        val (_,collector)=UploadHooks.started("try reclaim from the other lane")(reclaim(f,peer,candidate))
+        assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Busy)
+      } finally { release.countDown(); assertEquals(UploadHooks.outcome(writer).receivedParts,1) }
+      assertEquals(reclaim(f,peer,candidate),PostgresFilePlacement.ReclaimResult.Erased)
+    }}
+  }
+
+  test("constructing a gate without a separate reserved lane is refused") { fileIntegration { f =>
+    val before=f.bytes.operations
+    assertEquals(intercept[DomainError](f.constructGateWith(unqueuedGate.copy(maxConnections=1))).code,"config")
+    assertEquals(f.bytes.operations,before)
+  }}
+
+  test("a publication that enters during erase leaves acknowledgement pending and a same-shard writer can proceed") { fileIntegration { f =>
+    import cats.effect.unsafe.implicits.global
+    val (id,candidate)=collectablePart(f)
+    val whenErase=new CountDownLatch(1); val admitted=new CountDownLatch(1); val release=new CountDownLatch(1)
+    val (_,publisher)=UploadHooks.started("take the publication permit after claim") {
+      whenErase.await()
+      f.db.publication { _ => admitted.countDown(); release.await() }
+    }
+    f.bytes.before={ case Operation.Erase(candidate.id) => whenErase.countDown(); latch(admitted); case _ => () }
+    val maintenance=f.maintenance(f.db)
+    try {
+      val (_,collector)=UploadHooks.started("attempt acknowledgement with publication admission held")(maintenance.sweepUploads.unsafeRunSync())
+      try {
+        latch(admitted)
+        val (_,writer)=UploadHooks.started("stage while the publication still owns its permit")(send(f.uploads(),"a",id,part(0,second)))
+        assertEquals(UploadHooks.outcome(writer).receivedParts,1)
+        assertEquals(intercept[ByteFailure.Missing](f.bytes.read(candidate.id,0,1)).id,candidate.id)
+      } finally { release.countDown(); UploadHooks.outcome(collector) }
+    } finally { whenErase.countDown(); release.countDown(); UploadHooks.outcome(publisher) }
+    f.bytes.before=_ => ()
+    assertEquals(reclaim(f,f.db,candidate),PostgresFilePlacement.ReclaimResult.Erased)
+    assertEquals(reclaim(f,f.db,candidate),PostgresFilePlacement.ReclaimResult.Skipped)
+  }}
+
+  test("external retirement and a peer start agree on archive relation order") { fileIntegration { f =>
+    import cats.effect.unsafe.implicits.global
+    val receipt=f.archive().ingest("a",legacy(2))
+    assert(f.purge(f.db,receipt.sessionId))
+    val objects=f.fileState(receipt.sessionId).map(_._1)
+    f.controlled { (at,stop) => f.peer { peer =>
+      val readAttempt=new CountDownLatch(1); val release=new CountDownLatch(1); val pid=new AtomicInteger()
+      stop.afterSql("SELECT 1 FROM ch_uploads WHERE owner=") { c => pid.set(placementPid(c)); readAttempt.countDown(); release.await() }
+      val (_,cleanup)=UploadHooks.started("pause retirement after taking its attempt relation lock")(f.maintenance(at).deletePurged.unsafeRunSync())
+      try {
+        latch(readAttempt)
+        val (_,startup)=UploadHooks.started("start peer beside external retirement")(peer.initialize())
+        try waitFor(f.blockedBy(pid.get())) finally release.countDown()
+        try UploadHooks.outcome(cleanup) finally UploadHooks.outcome(startup)
+      } finally { release.countDown() }
+    }}
+    objects.foreach(id => assertEquals(intercept[ByteFailure.Missing](f.bytes.read(id,0,1)).id,id))
+  }}
+
   test("a failed physical put reports a store fault and rolls back the part's companions") { fileIntegration { f =>
     val uploads=f.uploads(); val id=uploads.open("a",declaration(source(),0,first,None)).uploadId
     val original=f.attempt(id)

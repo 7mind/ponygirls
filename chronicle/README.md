@@ -314,7 +314,8 @@ multi-host use are unsupported.
 PostgreSQL's external placement is explicitly selected in fixtures only. A staging writer waits for a shared
 PostgreSQL shard gate before entering its physical staging scope. A reclaimer only tries the exclusive gate,
 then tries the physical scope, and releases the physical scope first. Separate gate sessions make a lost claim
-reply independent of that exclusion. Claim and acknowledgement pass over a held inventory row. Purge only
+reply independent of that exclusion. The fixture gate pool needs separate request and reserved slots within its bound; deployment sizing is not specified.
+Claim and acknowledgement pass over a held inventory row. Purge only
 hides and tombstones; upkeep retires the inventory after the committed tombstone and absence of revisions,
 once any open attempt that raced the purge has ended or expired. Upload upkeep retires only an ended attempt's private tail, even
 if the companion rows were already detached. Published prefixes and old readable revisions are not retired by

@@ -49,6 +49,12 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   private[chronicle] def trySweepTransaction[A](f: Connection => A): Option[A] = PostgresFailures.boundary {
     if(lane==Database.Lane.Gated) gate.tryRun(transactions.transaction(f)) else Some(transactions.transaction(f))
   }
+  /** Fixture-only placement: once a shard is held neither publication nor work admission may queue. */
+  private[chronicle] def tryPlacementTransaction[A](f: Connection => A): Option[A] = PostgresFailures.boundary {
+    if(lane==Database.Lane.Gated) gate.tryRun(transactions.tryTransaction(f)).flatten else transactions.tryTransaction(f)
+  }
+  private[chronicle] def separateReservedAdmission: Boolean = runtime.reserved ne runtime.background
+  private[chronicle] def tryPlacementGateSession[A](f: Connection => A): Option[A] = PostgresFailures.boundary(runtime.reserved.tryTransaction(f))
   /** The background admission's shared permits. */
   lazy val background: Database = new Database(config,profiles,runtime,Database.Lane.Background,gate)
   /** Long background work (PostgresMaintenance, retirements, abandoned generations): each transaction takes a publication gate

@@ -160,6 +160,10 @@ object PostgresAdapter extends StoreAdapter {
     def uploads(at: Database=db,selected: PostgresFileWrites.External=selection): PostgresUploads =
       selected.uploads(at,config,UploadPolicy.production,gate)
     def peer[A](run: Database => A): A = scala.util.Using.resource(placementPeer(config,schema,db.profiles))(run)
+    def constructGateWith(limits: ponygirls.runtime.JdbcLimits): Unit =
+      scala.util.Using.resource(placementPeer(config.copy(databaseLimits=limits),schema,db.profiles)) { sessions =>
+        val _=new PostgresFilePlacement.Gate(sessions)
+      }
     def controlled[A](run: (Database,FileConnectionStops) => A): A = {
       val url=s"${config.jdbcUrl}?currentSchema=$schema,public"
       admit(own,url)
@@ -228,6 +232,14 @@ object PostgresAdapter extends StoreAdapter {
     import java.lang.reflect.{InvocationTargetException,Method,Proxy}
     import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
     private val fileRows=new AtomicReference[AtomicInteger]()
+    private val afterQuery=new AtomicReference[(String,Connection => Unit)]()
+    def afterSql(prefix: String)(work: Connection => Unit): Unit = assert(afterQuery.compareAndSet(null,(prefix,work)))
+    private def afterStatement(statement: PreparedStatement,work: => Unit): PreparedStatement =
+      Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[PreparedStatement]),(_,method,args) => {
+        val result=called(statement,method,args)
+        if(method.getName=="executeQuery") work
+        result
+      }).asInstanceOf[PreparedStatement]
     private val beforePurgeSwitch=new AtomicReference[() => Unit]()
     def onPurgeSwitch(work: () => Unit): Unit = assert(beforePurgeSwitch.compareAndSet(null,work))
     def countFileRows[A](work: => A): (A,Int) = {
@@ -275,15 +287,21 @@ object PostgresAdapter extends StoreAdapter {
           if(method.getName=="prepareStatement" && args(0).toString.startsWith("UPDATE ch_sources SET tombstone=true"))
             Option(beforePurgeSwitch.getAndSet(null)).foreach(_())
           val result=called(actual,method,args)
-          val measuring=fileRows.get()
-          if(measuring!=null && method.getName=="prepareStatement" &&
-            List("FROM ch_file_manifest","FROM ch_file_epochs").exists(args(0).toString.contains(_)))
-            observed(result.asInstanceOf[PreparedStatement],measuring)
-          else result
+          if(method.getName=="prepareStatement") {
+            val sql=args(0).toString
+            val measuring=fileRows.get()
+            val armed=afterQuery.get()
+            if(armed!=null && sql.startsWith(armed._1) && afterQuery.compareAndSet(armed,null))
+              afterStatement(result.asInstanceOf[PreparedStatement],armed._2(actual))
+            else if(measuring!=null && List("FROM ch_file_manifest","FROM ch_file_epochs").exists(sql.contains(_)))
+              observed(result.asInstanceOf[PreparedStatement],measuring)
+            else result
+          } else result
         }
       }).asInstanceOf[Connection]
   }
-  private[chronicle] def fileIntegration(run: FileIntegration => Unit): Unit = {
+  private[chronicle] def fileIntegration(run: FileIntegration => Unit): Unit = fileIntegrationWithGate(Fixtures.databaseLimits)(run)
+  private[chronicle] def fileIntegrationWithGate(limits: ponygirls.runtime.JdbcLimits)(run: FileIntegration => Unit): Unit = {
     required()
     val config=Fixtures.config()
     Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,db) =>
@@ -291,7 +309,7 @@ object PostgresAdapter extends StoreAdapter {
       import storage.files.DiskByteFixture
       DiskByteFixture.bound { (disk,root) =>
         scala.util.Using.resource(disk.open(root)) { bytes =>
-          scala.util.Using.resource(placementPeer(config,schema,db.profiles)) { sessions =>
+          scala.util.Using.resource(placementPeer(config.copy(databaseLimits=limits),schema,db.profiles)) { sessions =>
             run(new FileIntegration(config,schema,db,new PostgresFilePlacement.Gate(sessions),root,DiskByteFixture.observed(bytes)))
           }
         }
@@ -683,10 +701,11 @@ object PostgresAdapter extends StoreAdapter {
     val runner=named()
     Check(runner.contains(config.jdbcUrl),"test",foreignDatabase)
     admit(own,config.jdbcUrl)
-    storage.files.DiskByteFixture.bound { (disk,root) =>
-      scala.util.Using.resource(disk.open(root)) { bytes =>
-        scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config))) { sessions =>
-          val writers=new PostgresFileWrites.Staging(new PostgresFileWrites.External(root,bytes),new PostgresFilePlacement.Gate(sessions))
+    scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config))) { sessions =>
+      val gate=new PostgresFilePlacement.Gate(sessions)
+      storage.files.DiskByteFixture.bound { (disk,root) =>
+        scala.util.Using.resource(disk.open(root)) { bytes =>
+          val writers=new PostgresFileWrites.Staging(new PostgresFileWrites.External(root,bytes),gate)
           database(config,runner,own,form,Some(FileProbe(writers,disk.path)))(run)
         }
       }

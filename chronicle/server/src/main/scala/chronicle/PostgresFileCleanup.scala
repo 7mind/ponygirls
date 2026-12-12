@@ -10,7 +10,7 @@ import chronicle.storage.files.ImmutableBytes
   * commit before any shard scope is entered; reclaim itself takes a fresh claim and acknowledgement unit.
   * A busy or stale candidate ends that tail's work for the pass, never a loop on an unchanged cursor. */
 private[chronicle] final class PostgresFileCleanup(db: Database,writers: PostgresFileWrites.Staging) {
-  import PostgresFilePlacement.{EraseUnit,EraseUnits,ReclaimResult}
+  import PostgresFilePlacement.{EraseAdmissionBusy,EraseUnit,EraseUnits,ReclaimResult}
   import PostgresUploads.FileSweep
   import PostgresFileRows.uuid
   import PostgresMaintenance.ingestLock
@@ -20,10 +20,12 @@ private[chronicle] final class PostgresFileCleanup(db: Database,writers: Postgre
   private val pageSize=ImmutableBytes.MaxPageSize
   private val units=new EraseUnits {
     def gate: PostgresFilePlacement.Gate = writers.gate
-    def read[A](work: Connection => A): A = snapshot(work)
-    def write[A](step: EraseUnit)(work: Connection => A): A = db.transaction(work)
+    def read[A](work: Connection => A): A = admitted(c => readSnapshot(c)(work))
+    def write[A](step: EraseUnit)(work: Connection => A): A = admitted(work)
   }
-  private def snapshot[A](work: Connection => A): A = db.transaction { c =>
+  private def admitted[A](work: Connection => A): A = db.tryPlacementTransaction(work).getOrElse(throw new EraseAdmissionBusy)
+  private def snapshot[A](work: Connection => A): A = db.transaction(c => readSnapshot(c)(work))
+  private def readSnapshot[A](c: Connection)(work: Connection => A): A = {
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     c.setReadOnly(true)
     work(c)
@@ -48,13 +50,14 @@ private[chronicle] final class PostgresFileCleanup(db: Database,writers: Postgre
       s"SELECT id,owner,source_key FROM ch_sources WHERE tombstone${seek("id",after)} ORDER BY id LIMIT ?",after))
     pages[Work](sources,_.id) { item =>
       withIngest(item) { c =>
-        PostgresFileRows.requireBinding(PostgresFileRows.source(c,item.id,lock=false).flatMap(_._1),Some(selected.binding))
-        // Purge does not take this ingest lock. An open (and a part) can slip between its abort and
-        // tombstone; a surviving live attempt still checks its staged digest before it notices the purge.
-        val live=Sql.one(c,"""SELECT 1 FROM ch_uploads WHERE owner=? AND source_key=? AND phase='Open'
-          AND expires_at>clock_timestamp() LIMIT 1""",item.owner,item.key)(_ => true).nonEmpty
-        if(!live) placement.retireSource(c,item.id)
-        !live
+        placement.retireSourceWhen(c,item.id) {
+          // Purge does not take this ingest lock. An open (and a part) can slip between its abort and
+          // tombstone; a surviving live attempt still checks its staged digest before it notices the purge.
+          val live=Sql.one(c,"""SELECT 1 FROM ch_uploads WHERE owner=? AND source_key=? AND phase='Open'
+            AND expires_at>clock_timestamp() LIMIT 1""",item.owner,item.key)(_ => true).nonEmpty
+          PostgresFileRows.requireBinding(PostgresFileRows.source(c,item.id,lock=false).flatMap(_._1),Some(selected.binding))
+          !live
+        }
       }.flatMap(_.filter(identity).traverse_ { _ =>
         pages[UUID](after => snapshot(c => Sql.rows(c,
           s"SELECT id FROM ch_epochs WHERE session_id=?${seek("id",after)} ORDER BY id LIMIT ?",
