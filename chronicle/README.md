@@ -3203,6 +3203,21 @@ storage.maintenance; storage.collectors; storage.activity(order, clock); storage
 storage.uploads(config, UploadPolicy.production); storage.raws(windowBytes)
 ```
 
+### MongoDB Manifest collection (not selected for serving)
+
+The dark MongoDB collector paces both Manifest queues of the shared index in the adapter's queue order, up to
+256 steps a namespace a pass, on the owning runtime's writer queue. It reports the backlog and the ages of the
+oldest work and of the oldest purge from one majority snapshot; there is no erasure deadline. Serving
+constructs exactly one collection lane per MongoDB store in one process: the lane holds a permit of its own
+through the recovery of an unknown outcome, and a second lane object over the same store, like a second
+writing process, is unsupported during collection and can report one commit twice. Upkeep composes
+`MongoSearchUnits.piecesCollection.run(logger, clock)` with the sweep; scheduling and the refusal of the
+standalone command while a service holds the store belong to the serving unit.
+
+Measured once: reclaiming an origin of 1,024 Float32 pieces charged 1,027 documents and 1,027 index entries and
+took 26.17 ms through commit; a budget of 1,026 documents returned `UnitTooLarge` with the task and the
+checkpoint unchanged. The runtime's limits are 25,000 documents, 100,000 index entries and 45 seconds a unit.
+
 **What every concern stands on** (unit S0 of the storage's build; the units after it built one concern each, and each
 has a part of its own below):
 
