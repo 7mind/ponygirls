@@ -27,10 +27,11 @@ final class MongoTransferArchiveContentTest extends munit.FunSuite with MongoPub
     val found = fixture.db.rows(Sources.collection.name).find(_.getString("_id").getValue == made.session.toString).get
     assertEquals(bson(found.getDocument("published")), bson(expected))
     val reopened = fixture.storage(config)
-    assertEquals(publishedOf(reopened, made.session), Some(PublishedGeneration(generation, revision, generation, 0)))
+    val pointer = publishedOf(reopened, made.session).get
+    assertEquals((pointer.generation, pointer.revision, pointer.lineage, pointer.version), (generation, revision, generation, 0))
   }}
 
-  test("a flat pointer retains its own revision and is refused by the lineage-only serving path") { MongoFixture { fixture =>
+  test("a flat pointer retains its own generation and revision but refuses lineage coordinates") { MongoFixture { fixture =>
     val storage = started(fixture)
     val made = source(storage)
     val next = appended(storage, made, 4)
@@ -42,6 +43,9 @@ final class MongoTransferArchiveContentTest extends munit.FunSuite with MongoPub
     val reopened = fixture.storage(config)
     val found = reopened.reading(Sources.get(_, made.session)).get
     assertEquals((found.head, found.published), (next.revision, Some(flat): Option[PublishedGeneration]))
-    assertEquals(intercept[DomainError](reopened.session("a", made.session)).code, "internal")
+    val pointer = found.published.get
+    assertEquals((pointer.generation, pointer.revision), (flat.id, made.revision))
+    assertEquals(intercept[DomainError](pointer.lineage).code, "internal")
+    assertEquals(intercept[DomainError](pointer.version).code, "internal")
   }}
 }
