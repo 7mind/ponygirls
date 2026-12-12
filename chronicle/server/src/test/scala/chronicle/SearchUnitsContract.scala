@@ -82,7 +82,7 @@ abstract class SearchUnitsContract extends munit.FunSuite {
       val spec=StageSpec(id,incarnation,version,expected,authority,LexicalRule.id,mode,1,description,owners,Some(owner),None,progress.digest,None)
       val token=unit.beginStage(spec)(Some(authority))
       assertEquals(unit.stagePart(token,StagePart.Chunks(0,Vector(chunk),Vector(vector)))(Some(authority)),progress)
-      assert(unit.sealStage(token,progress,0)(Some(authority)).sealedVersion)
+      StageSeals.finish(unit,token,progress)(Some(authority))
       token
     }
     val vector=List.tabulate(f.profile.space.dimensions)(i => if(i==0) 1d else 0d)
