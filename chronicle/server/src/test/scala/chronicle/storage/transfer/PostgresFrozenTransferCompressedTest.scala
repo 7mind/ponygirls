@@ -36,8 +36,11 @@ final class PostgresFrozenTransferCompressedTest extends munit.FunSuite {
       new PostgresFrozenTransferArchiveFiles.Reads(None))
     def checked[A](run: PostgresTransferFence.ReadSession => A): A = fence.readFrozen(frozen)(run).unsafeRunSync()
     val reader = reopen()
-    finish(checked(s => reader.prepareStep(s, frozen, Kind.Message)))
-    finish(checked(s => reader.compareStep(s, frozen, Kind.Message)))
+    // A message read takes its revision's legacy evidence from the Origin partition: complete and compare that first.
+    for (kind <- List(Kind.Origin, Kind.Message)) {
+      finish(checked(s => reader.prepareStep(s, frozen, kind)))
+      finish(checked(s => reader.compareStep(s, frozen, kind)))
+    }
     val page = try checked(s => reader.parents(s, frozen, Kind.Message, None, Bounds.Production)) catch {
       case e: TransferFailure =>
         println(s"compressed archive refusal: ${e.code} ${e.kind}")
