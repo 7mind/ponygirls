@@ -175,7 +175,7 @@ final class MongoActivityTest extends munit.FunSuite {
     def index(units: StorageUnits): MongoActivity = new MongoActivity(units, catalog, view, clock)
     val log = new StatementLog(fixture)
     try {
-      def acrossExpiry[A](name: String)(read: StorageUnits => A)(verify: A => Unit): Unit = {
+      def acrossExpiry[A](name: String, firstEpochReads: Int)(read: StorageUnits => A)(verify: A => Unit): Unit = {
         verify(read(short))
         val materialized = new CompletableFuture[Deadline]()
         val release = new CountDownLatch(1)
@@ -184,11 +184,16 @@ final class MongoActivityTest extends munit.FunSuite {
             // This clock starts inside the admitted unit, so its deadline cannot precede the runtime's.
             val until = unitLimit.fromNow
             val answer = work(admitted)
-            if (materialized.complete(until)) assert(release.await(barrierLimit.toNanos, TimeUnit.NANOSECONDS), name)
+            if (!materialized.isDone) {
+              // Mark the boundary with an indexed miss in this snapshot. Inspect the trace after release,
+              // without an observer query against the profiler while the snapshot is held.
+              Sources.get(admitted, new UUID(0L, 0L), None)
+              materialized.complete(until)
+              release.await()
+            }
             answer
           }
         }
-        var commandsAtBarrier = 0
         val statements = log.during {
           val result = new FutureTask[A](() => read(held))
           val worker = new Thread(result, "mongo-activity-expiry")
@@ -196,34 +201,33 @@ final class MongoActivityTest extends munit.FunSuite {
           worker.start()
           try {
             val until = materialized.get(barrierLimit.toNanos, TimeUnit.NANOSECONDS)
-            val commands = fixture.db.rows("system.profile").filter { row =>
-              StatementLog.archiveCollection(row.getString("ns").getValue.stripPrefix(fixture.db.name + "."))
-            }
-            commandsAtBarrier = commands.size
-            def returned(collection: String): Long = commands.iterator.filter(_.getString("ns").getValue == s"${fixture.db.name}.$collection")
-              .flatMap(row => Option(row.get("nreturned"))).map(_.asNumber.longValue).sum
-            assertEquals(returned("ch_sources"), 110L, name)
-            assertEquals(returned("ch_jobs"), planted.size.toLong, name)
-            assertEquals(returned("ch_revisions"), planted.size.toLong, name)
             assert(!result.isDone, s"$name must not return the materialized answer before the unit accepts it")
             while (until.hasTimeLeft()) LockSupport.parkNanos(until.timeLeft.toNanos)
             release.countDown()
             val failure = intercept[ExecutionException](result.get(barrierLimit.toNanos, TimeUnit.NANOSECONDS)).getCause
-            assertEquals(StorageFailure.classOf(failure), Some(StorageFailureClass.DeadlineExceeded), name)
+            val trace = new java.io.StringWriter()
+            failure.printStackTrace(new java.io.PrintWriter(trace))
+            assertEquals(StorageFailure.classOf(failure), Some(StorageFailureClass.DeadlineExceeded), s"$name\n$trace")
           } finally {
             release.countDown()
             worker.join(barrierLimit.toMillis)
           }
         }
-        assertEquals(statements.size, commandsAtBarrier, s"$name must send nothing after the expired unit is released")
+        def returned(collection: String): Long = statements.iterator.filter(_.collection == collection).map(_.answered).sum
+        assertEquals(returned("ch_sources"), 110L, name)
+        assertEquals(returned("ch_jobs"), planted.size.toLong, name)
+        assertEquals(returned("ch_revisions"), planted.size.toLong, name)
+        assertEquals(statements.count(_.collection == "ch_epochs"), firstEpochReads, name)
+        val boundary = statements.filter(statement => statement.collection == "ch_sources" && statement.answered == 0L)
+        assertEquals(boundary, statements.takeRight(1), s"$name must send nothing after the snapshot's boundary marker")
       }
-      acrossExpiry("list")(units => index(units).jobs("a", jobs(50, None))) { page =>
+      acrossExpiry("list", 1)(units => index(units).jobs("a", jobs(50, None))) { page =>
         assertEquals((page.jobs.size, page.total), (50, planted.size.toLong))
       }
-      acrossExpiry("summary")(units => index(units).summary(user, collectors)) { summary =>
+      acrossExpiry("summary", 1)(units => index(units).summary(user, collectors)) { summary =>
         assertEquals((summary.archiveHeads, summary.current.total, summary.historical.total), (110L, 110L, 990L))
       }
-      acrossExpiry("hint")(units => new CorpusExpressionHintIndex(new MongoExpressionHints(units, index(units), clock)).hints("a", hint)) { answer =>
+      acrossExpiry("hint", 0)(units => new CorpusExpressionHintIndex(new MongoExpressionHints(units, index(units), clock)).hints("a", hint)) { answer =>
         assertEquals(answer.hints.map(_.label), (0 until 7).map(n => s"collector-$n/host").toList)
       }
     } finally log.close()
