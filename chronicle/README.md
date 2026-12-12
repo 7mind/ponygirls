@@ -4629,3 +4629,63 @@ the sibling's stage cleanup, in preflight. It must refuse incompatible or non-fi
 state by type, kind and range before reservation. Smaller pages do not fix an indivisible value or a complete
 census over its limit. Preserve the frozen source and use a build or target with measured room; do not trim
 history to make the transfer fit.
+
+#### MongoDB publication piece readback (codec and view only)
+
+The transfer expands PostgreSQL's resolved text vectors to individual pieces. MongoDB does not import
+its text-vector dictionary. The piece's archive vector is separate from optional legacy search evidence.
+The latter can have a NULL rank or no vector; neither is inferred from the membership ordinal or the
+archive vector. This leaves ordinary publication documents unchanged. Imported archive bits travel with
+the piece during parent rewrites and are removed with it during payload erasure. The legacy word projection
+keeps the product's own terms and counts; readback measures that stored evidence rather than replaying an
+imported digest. A historical piece can have no passage link. Its piece ordinal and the source revision's
+message position are separate coordinates.
+
+Readback takes short snapshots at one witnessed native head. Pieces seek by origin and ordinal; links use
+unsigned chunk UUID order within each origin. A link page retains only its candidates and lookahead, and
+examines a bounded projection of native locators. A separate bounded seek covers gaps through unlinked
+origins, including trailing gaps. No directory survives the page and there is no new index. The family is
+not registered for import, and this work makes no claim about production disk usage or transfer time.
+
+On an owned replica, sample product singletons charged the following; these are combined product BSON
+bytes, not staged bytes or storage-engine allocation. Chunk payload and vector width change the charge.
+
+| Piece evidence | Documents / index entries / BSON bytes |
+|---|---:|
+| Archive and legacy vectors, two distinct legacy terms | 3 / 5 / 916 |
+| Archive vector, legacy terms but no legacy vector | 2 / 4 / 668 |
+| Archive vector only | 1 / 1 / 356 |
+| Legacy row with an empty word array and no vectors | 2 / 3 / 577 |
+
+A piece that does not fit is refused whole before reservation when this family is installed. There is no
+configuration that enables a larger native document or changes the wire block grid.
+
+The owned-replica test used 100,000 pieces per origin, 3,323 stored BSON bytes each, with reversed UUIDs.
+A one-link late page examined 100,001 piece documents (332,303,323 logical stored BSON bytes), returned
+3,600,975 charged BSON bytes including its binding, and took 523 ms. A late page of 256 links, including
+lookahead and a 136,233-byte binding, examined 109,028 piece documents (362,300,044 logical stored bytes),
+returned 3,774,754 charged BSON bytes, and took 764 ms. The latter was at load 102.84, in a suite started
+below 90. The 45-second runtime unit bound had 44.24 seconds of measured margin. On the same plant,
+kind 46 examined 6 / 4 / 1 keys and 2 / 3 / 1 documents at early / late / end cursors, including key-type
+and cursor checks. These are logical BSON and execution-work figures, not disk reads.
+
+At an origin boundary, the page rescans the previous origin to verify its anchor and exhaustion before
+ordering the next one. Two adjacent 100,000-link origins fit with the 136,233-byte binding: 200,000
+locators, 209,028 piece documents examined (694,600,044 logical stored bytes), 7,200,000 locator BSON bytes,
+7,375,549 charged BSON bytes, and 3,203 ms at load 102.84 (41.80 seconds of unit margin). A larger
+binding can make the same pair exceed the budget. The one-link successor at EOF after 100,000 links charged
+3,601,927 bytes and took 432 ms. Budget debits are actual BSON returned, as for the registry's key-only
+sweep; server examination is reported separately. Preflight uses the exact projected generation documents
+and frozen census, including both bindings, point reads and lookahead, to refuse an over-budget transition
+with `Limit` and the range of the following link. One over the per-origin cap also refuses.
+
+With 256 links per page, 100,000 links require 391 pages and about 39.10 million locator examinations;
+80,096 links require 313 pages and about 25.07 million. At the fixture's document size those are 129.93 GB
+and 83.31 GB of logical stored BSON examined, respectively, before boundary and point reads. At 764 ms
+per late 100,000-link page this models about 299 seconds; scaling the locator work for 80,096 models about
+192 seconds. These quadratic estimates are not measurements of a complete transfer or an outage.
+
+A gap of 8,771 unlinked pieces fit; one more refused. Crossing and trailing gaps examined 8,775 and 8,772
+piece keys/documents, including their cursor and lookahead work, in 68 and 76 ms. The crossing charged
+1,963 returned BSON bytes. There is no persisted locator or new index. Smaller output pages do not raise
+these limits; preserve the frozen source and select a supported archive or target rather than trimming rows.
