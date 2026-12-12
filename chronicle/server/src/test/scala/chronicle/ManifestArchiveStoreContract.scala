@@ -204,7 +204,7 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     def put(day: Option[Int]): UUID = { val r=request("catalogue","body")
       f.store.archive.ingest("a",r.copy(metadata=r.metadata.copy(startedAt=day.map(d=>f"2026-03-$d%02d"+"T00:00:00Z")))).sessionId }
     val missing=put(None); val tied=List(put(Some(2)),put(Some(2))).sortBy(_.toString); val oldest=put(Some(1)); val newest=put(Some(3))
-    val ordered=List(newest)++tied++List(oldest,missing); val facts=Facts(ordered.map(head(_,0)).toVector,Vector.empty)
+    val ordered=List(newest)++tied++List(oldest,missing); val facts=Facts(ordered.reverse.map(head(_,0)).toVector,Vector.empty)
     val q=query("mode:lexical copper",1).copy(preferRelevance=true); var token=Option.empty[String]
     for(id<-ordered) {
       val page=use(f,q.copy(cursor=token))(_.fields.finishList(facts)).page
