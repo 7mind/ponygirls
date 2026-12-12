@@ -3422,3 +3422,10 @@ six opaque shared-account kinds). Nonempty deferred kinds, including the admissi
 users or group members, and blocked mutation payloads are refused before reservation. Filesystem placement is
 not supported by this slice. Later importers must extend the staged closure, product read-back and bounded
 link/fill work for those kinds; an ordinary bootstrap is not a substitute for importing registry or admission.
+
+Enrollment linking still reads all existing native enrollments for duplicate detection in the account library.
+On an owned replica set, inserting one enrollment and consuming its stage with 10, 100 and 1,000 existing
+rows took 72.93, 60.50 and 71.39 ms respectively (one measured unit at each size). The measured writer, stage
+deletion, fence and marker charged 4 documents, 11 keys and 1,040 BSON bytes each; the protocol's progress
+row is additional. These are sample times, not an elapsed-time guarantee: read work grows with the number of
+existing enrollments even though the native write charge does not. No separate enrollment lookup was added.
