@@ -138,6 +138,9 @@ private[mongodb] object MongoTransferWorkCohorts {
   private val Size = "nativeBytes"
   private val LocatorField = "locator"
   private val LocatorSize = "keyBytes"
+  private val OwnerPrefix = "ownerPrefix"
+  // Five code points are enough for a twice-escaped initial slash or percent in a member key.
+  private val PrefixChars = "%252F".length
   private val Ascending = Doc(Id -> Doc.int(1))
   private val NativeBytes = Bounds.Production.bytes
   private val DecodeBytes = 24L * 1024 * 1024
@@ -166,6 +169,9 @@ private[mongodb] object MongoTransferWorkCohorts {
   private val sizeProjection = Aggregates.project(Doc(Id -> Doc.int(0), LocatorSize -> keyBytes))
   private val locatorProjection = Aggregates.project(Doc(Id -> Doc.int(0), LocatorField -> Doc("$cond" -> Doc.array(Vector(
     Doc("$lte" -> Doc.array(Vector(keyBytes, Doc.int(LocatorBytes)))), idExpr, BsonNull.VALUE)))))
+  private val prefixProjection = Aggregates.project(Doc(Id -> Doc.int(0), OwnerPrefix -> Doc("$cond" -> Doc.array(Vector(
+    Doc("$eq" -> Doc.array(Vector(Doc("$type" -> idExpr), Doc.text("string")))),
+    Doc("$substrCP" -> Doc.array(Vector(idExpr, Doc.int(0), Doc.int(PrefixChars)))), BsonNull.VALUE)))))
   /** Both statements seek the entire native index, not just string keys or keys from a selected owner. */
   def census(sizesOnly: Boolean): Vector[Bson] = Vector(Aggregates.sort(Ascending), Aggregates.limit(LocatorRows + 1),
     if (sizesOnly) sizeProjection else locatorProjection)
@@ -187,19 +193,28 @@ private[mongodb] object MongoTransferWorkCohorts {
     Locator(k, id)
   } catch { case f: MongoFailure if f.kind == MongoFailure.Kind.StoredRow => throw TransferFailure(Refusal.InvalidRecord, Some(kind)) }
 
+  private def prefixRange(doc: BsonDocument, kind: Kind): Option[Int] = Option(doc.get(OwnerPrefix)).collect { case text: BsonString => text.getValue }.flatMap { prefix =>
+    val request = if (kind == Kind.CohortMember) prefix.replace("%2F", "/").replace("%25", "%") else prefix
+    val first = if (request.startsWith("/")) Some("")
+    else if (request.startsWith("%2F")) Some("/")
+    else if (request.startsWith("%25")) Some("%")
+    else if (request.isEmpty || request.startsWith("%")) None
+    else Some(request.substring(0, Character.charCount(request.codePointAt(0))))
+    first.map(value => utf8(value).headOption.fold(0)(_ & 255))
+  }
+
   private def ordered(unit: ReadUnit, kind: Kind): (Vector[Locator], Long) = {
     val in = collection(kind).in(unit)
     val measured = in.aggregate(census(sizesOnly = true), None)
+    def diagnostic(n: Int, projection: Bson): BsonDocument =
+      in.aggregate(Vector(Aggregates.sort(Ascending), Aggregates.skip(n), Aggregates.limit(1), projection), None)
+        .headOption.getOrElse(throw TransferFailure(Refusal.TargetChanged, Some(kind)))
     var cost = OrderCost(0, 0L)
     measured.iterator.zipWithIndex.foreach { (row, n) =>
       val bytes = row.getInt32(LocatorSize).getValue
-      if (bytes > LocatorBytes) throw TransferFailure(Refusal.Limit, Some(kind))
+      if (bytes > LocatorBytes) throw TransferFailure(Refusal.Limit, Some(kind), prefixRange(diagnostic(n, prefixProjection), kind))
       val next = cost.sized(bytes)
-      if (!next.fits) {
-        val extra = in.aggregate(Vector(Aggregates.sort(Ascending), Aggregates.skip(n), Aggregates.limit(1), locatorProjection), None)
-          .headOption.getOrElse(throw TransferFailure(Refusal.TargetChanged, Some(kind)))
-        refuse(Refusal.Limit, locator(extra, kind).key)
-      }
+      if (!next.fits) refuse(Refusal.Limit, locator(diagnostic(n, locatorProjection), kind).key)
       cost = next
     }
     val keys = in.aggregate(census(sizesOnly = false), None).map(locator(_, kind)).sortBy(_.key)(using keyOrder)

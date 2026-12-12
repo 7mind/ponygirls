@@ -146,7 +146,8 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
         }
       }
     }
-    ReindexStatusResult(request, row.profile, row.outcome.heads, row.purgedComplete + outcomes.count(_ == "complete"),
+    val total = row.purgedComplete + row.purgedSuperseded + outcomes.size.toLong
+    ReindexStatusResult(request, row.profile, total, row.purgedComplete + outcomes.count(_ == "complete"),
       row.purgedSuperseded + outcomes.count(_ == "superseded"), outcomes.count(_ == "failed").toLong, outcomes.count(_ == "pending").toLong)
   }
 

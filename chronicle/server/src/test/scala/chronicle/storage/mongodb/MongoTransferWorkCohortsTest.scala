@@ -275,6 +275,9 @@ final class MongoTransferWorkCohortsTest extends munit.FunSuite with MongoPublic
       ("conflict", "conflict"))
     assertEquals(storage.reindex.status("a", same).targetProfile, profile)
     assertEquals(storage.reindex.status("a", same).superseded, 1L)
+    val completed = storage.reindex.status("a/", same)
+    assertEquals((completed.total, completed.complete, completed.superseded, completed.failed, completed.pending, storage.reindex.completed("a/")),
+      (1L, 1L, 0L, 0L, 0L, true))
     storage.writing(Users.enable(_, "a", enabled = false))
     assertEquals(code(storage.reindex("a", same, special.targetProfile, hash, true)), "unauthorized")
     val at = witness(storage, fixture)
@@ -607,6 +610,33 @@ final class MongoTransferWorkCohortsTest extends munit.FunSuite with MongoPublic
     readback(storage, fixture, view(storage, longer), longer, Kind.CohortMember, Vector(exactMember, member))
     println(s"WORK cohorts actual BSON ceilings: ${requestPlan.bsonBytes} request / ${child.bsonBytes} member / ${locatorBytes(exactMember)} locator")
   } } }
+
+  test("an oversized native locator names its owner range without loading the key") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val seed = request("a", UUID.randomUUID(), 1L)
+    val longOwner = "a" * 8141
+    val portableRequest: Record.CohortRequest = seed.copy(owner = longOwner)
+    val nativeRequest = prepare(seed).copy(owner = longOwner)
+    storage.writing(Rebuilds.insertingRequest(nativeRequest).write)
+    val requestRefusal = refused(Refusal.Limit, Kind.CohortRequest)(view(storage, witness(storage, fixture)))
+
+    // A slash as the first owner scalar is escaped twice in the member locator. Its parent fits.
+    val memberOwner = "/" * 1600 + "x" * 102
+    val parent: Record.CohortRequest = seed.copy(owner = memberOwner)
+    val portableMember = admittedMember(parent)
+    val binding = prepare(parent)
+    val nativeMember = MongoTransferWorkCohortsRows.Member(memberOwner, parent.request, portableMember.session, portableMember.revision,
+      portableMember.run.job, portableMember.run.run, portableMember.targetEpoch, binding.profile,
+      MongoTransferWorkCohortsRows.PublicationId.Recorded(None), MongoTransferWorkCohortsRows.PublicationId.Recorded(None),
+      MongoTransferWorkCohortsRows.PublicationId.Recorded(None))
+    storage.writing { unit =>
+      assert(Rebuilds.requests.in(unit).delete(nativeRequest.id))
+      Rebuilds.insertingRequest(binding).write(unit)
+      Rebuilds.insertingMember(nativeMember).write(unit)
+    }
+    val memberRefusal = refused(Refusal.Limit, Kind.CohortMember)(view(storage, witness(storage, fixture)))
+    assertEquals((requestRefusal.range, memberRefusal.range), (Some(rangeOf(key(portableRequest))), Some(rangeOf(key(portableMember)))))
+  } }
 
   test("a wide key census charges the retained order first and refuses the complete excess population") { measured("order byte ceiling") { MongoFixture { fixture =>
     val storage = started(fixture)
