@@ -4083,8 +4083,10 @@ run" or "a run" without one of the two names is of an earlier run.
     An operand of the archive search (the dashboard's list, and its search with evidence where that is not
     answered by clauses) without a required field is as described here: it is walked first and counted after a
     short pass.
-    Under a required field the operands of the archive search are counted first, as a filter of `search_sessions`
-    is. A required field is a top-level conjunct of the expression that holds no text (`project:x text`,
+    Under a required field, in a mode that is not Lexical, the operands of the archive search are counted first,
+    as a filter of `search_sessions` is; this is of the PostgreSQL store, the one that a deployment serves from
+    (the Lexical mode ranks nothing by meaning and sends no count).
+    A required field is a top-level conjunct of the expression that holds no text (`project:x text`,
     `NOT tag:y text`, `(project:x OR project:z) text`); a field inside a group that holds a text
     (`(project:x text) OR other`) is none, and the operands of such an expression are walked first. All operands of
     an expression have one visible set, the pieces of the sessions that the reader may see whose owner's indexing
@@ -4116,10 +4118,15 @@ run" or "a run" without one of the two names is of an earlier run.
     order in which it asked before it counted first. A request by meaning, and one whose first operand has no
     word, names the search rows first in its page statement as in its count, and sends no such statement.
     So an answer under a required field can differ from the one that the release before this one gave, which
-    walked every operand first: where the fields leave a set that is now ranked exactly and that release's first
-    pass filled an operand's window from more than 1,000 pieces, the rows, their order, their evidence and
-    `total` can change, toward the exact ranking; where that pass came back short both rank exactly and nothing
-    differs. Measured on the team's deployment on 2026-12-12 (a diagnostic: read-only, that
+    walked every operand first, and only where the fields leave a set that is now ranked exactly: a request whose
+    first count is above the bound of its limit sends, after that count, what that release sent. The comparison
+    is by operand. An operand whose window that release's first pass filled from more than 1,000 pieces was as
+    the index gave it there and is exact now: the rows, their order, their evidence and `total` can change,
+    toward the exact ranking. An operand whose pass came back short was ranked exactly by that release too, and
+    its window is the same. So a request of one operand whose pass came back short is answered as before; a
+    request of several operands can differ although a pass of it came back short, because that release ranked
+    the short operands exactly and left a full one as the index gave it, and this release ranks every operand
+    exactly. Measured on the team's deployment on 2026-12-12 (a diagnostic: read-only, that
     release's statements typed for the reader who sees most, three runs after a warm-up, not through the service
     and not under load): under a project of 324 sessions and 100,596 pieces the first pass took 2.9 to 4.4 s by
     meaning and 3.7 to 4.9 s in the default mode and returned its 1,000 pieces, where the count to 125,001 took
@@ -4132,13 +4139,19 @@ run" or "a run" without one of the two names is of an earlier run.
     and the page with both operands ranked exactly 3.4 to 3.5 s by meaning and 4.1 to 4.6 s in the default mode.
     Under `user:` with the reader's own name, which admits nearly everything, the first pass took 0.64 to 0.83 s
     and a count to 125,001 took 0.17 to 0.19 s, which is why the count takes the gate: a count to 20,001 took
-    0.075 to 0.083 s there. That figure is of the count without the gate's own reads, which were not measured;
-    and nothing was measured through the service, under load, on a cold index, or under a project of 60,000 to
-    100,000 pieces. Each operand of a set within the bound is ranked exactly in the one statement, so the time of
+    0.075 to 0.083 s there. The count as built, behind the gate, was measured there the same day (a diagnostic
+    of the same kind, medians of five rounds, by meaning and in the default mode): 92 and 83 ms under that field,
+    where it stopped at 20,001; 519 and 529 ms under the project of 100,596 pieces, which it counted whole; 144
+    and 136 ms under a project of 155,617 pieces in 101 sessions, where it stopped at 20,001. Against that
+    release's count with the same limit the gate's own reads took 0.5 to 17.4 ms; they went by the primary keys
+    of the generations and of their recorded numbers, and under that field the sum passed 125,000 after 231
+    sessions and read no more. Nothing was measured through the service, under load, on a cold index, or under a
+    project of 60,000 to 100,000 pieces. Each operand of a set within the bound is ranked exactly in the one statement, so the time of
     the exact page grows with the number of operands (one: 1.9 to 2.2 s; two: 3.4 to 4.6 s, at 100,596 pieces). A
     statement of the list is ended by the service's statement timeout (`databaseLimits.statementTimeoutMs`, 30 s in
-    the NixOS module unless set) and a statement of a search after 30 s; the browser waits 20 s for the list and
-    60 s for a search.
+    the NixOS module unless set), and a statement of a search by the shorter of that timeout and 30 s; the wider
+    pass of either is ended after 5 s, and the request goes on to the count that follows it. The browser waits
+    20 s for the list and 60 s for a search.
     In the default mode a page statement has, for each operand with a word, a relation of the sessions whose
     published pieces hold it, grouped by session, over all the sessions that the reader may see whose owner's
     indexing is on, whatever the expression's fields; this is so of a first pass's statement and of an exact
@@ -4243,8 +4256,9 @@ run" or "a run" without one of the two names is of an earlier run.
     this one builds the count and the exact pass of a `piece` space over the same join (read in its code; it answered
     no search in the rehearsal). The hybrid mode has the same count and exact pass (read in the code; not asked). The
     archive search (the dashboard's list and its search with evidence) has a count and an exact pass of its own for an
-    operand whose first pass comes back short and, under a required field, for its operands before any pass ("A
-    filter that leaves too few pieces for a first pass" above). Its restrictions are conditions on the session rows of the statement's
+    operand whose first pass comes back short and, under a required field in a mode that is not Lexical, a count
+    of its operands' set before any pass, with the exact pass in the place of every pass where that count is
+    within the bound of its limit ("A filter that leaves too few pieces for a first pass" above). Its restrictions are conditions on the session rows of the statement's
     corpus and name no search row, so the lookup of metadata for each search row, which the rehearsal showed for
     `search_sessions`, is not in its statements; how often a restriction was evaluated, and which search rows its count
     and its exact pass read, was PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
