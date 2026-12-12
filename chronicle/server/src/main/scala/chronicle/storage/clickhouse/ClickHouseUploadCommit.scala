@@ -13,7 +13,7 @@ private[clickhouse] object ClickHouseUploadCommit {
   /** A part's stage handles have already been spent by its acceptance block. Transfer the names, not the handles
     * or their contents. At the old head each stage belongs to its part; at the new head each belongs to a segment. */
   def publish(view: WriteView, limits: StorageLimits, a: StoredUpload, source: Option[StoredSource], base: Option[StoredRevision], target: OwnerTarget,
-    indexing: Ingest.Indexing): IngestReceipt = {
+    indexing: Ingest.Indexing)(nameHead: ClickHouseHeadWrite.Naming): IngestReceipt = {
     val f = a.frontier
     val parts = partsOf(view, a)
     val envelope = Uploads.envelope(a.declaration)
@@ -80,7 +80,7 @@ private[clickhouse] object ClickHouseUploadCommit {
     singleEmpty.foreach(p => view.put(partRow(p.released(keepEnds = false))))
     val receipt = Ingest.uploaded(view, limits, a.owner, a.key, envelope, receiptDigest(Uploads.declarationDigest(a.declaration)), source, target, indexing, revision,
       () => Content.insert(view.staging, ChronicleTables.Fragments, a.owner, a.source,
-        Content.metadataFragments(envelope).iterator.zipWithIndex.map((value, ordinal) => Content.fragmentRow(ordinal.toLong, value))).fold("")(view.record))
+        Content.metadataFragments(envelope).iterator.zipWithIndex.map((value, ordinal) => Content.fragmentRow(ordinal.toLong, value))).fold("")(view.record))(nameHead)
     end(view, a, UploadPhase.Committed, None, Some(receipt))
     receipt
   }

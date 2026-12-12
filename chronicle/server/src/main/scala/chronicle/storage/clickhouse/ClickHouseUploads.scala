@@ -260,7 +260,7 @@ private[clickhouse] final class ClickHouseUploads(storage: ClickHouseStorage, co
               val known = sameSource(view, a)
               val (admitted, indexing) = target(view, owner)
               decided(CommitUnit)
-              Right(ClickHouseUploadCommit.publish(view, storage.limits, a, known, base, admitted, indexing))
+              Right(ClickHouseUploadCommit.publish(view, storage.limits, a, known, base, admitted, indexing)(storage.nameHead))
           }
       }
     }(Right(_))

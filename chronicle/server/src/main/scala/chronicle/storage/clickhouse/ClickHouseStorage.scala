@@ -311,9 +311,16 @@ private[clickhouse] trait StorageUnits {
   * @param limits what the storage has to know of `engine` and of the ports' bounds: `StorageLimits.of` the configuration
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
-final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
-  seam: UnitSeam = UnitSeam.none, files: Option[ClickHouseFilePlacement.Selection] = None) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
+final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
+  seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: Option[() => Unit]) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
   with PublicationPorts with SearchPorts {
+  def this(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
+    seam: UnitSeam = UnitSeam.none, files: Option[ClickHouseFilePlacement.Selection] = None) =
+    this(engine, config, catalog, runtime, limits, seam, files, None)
+
+  private[clickhouse] lazy val searchUnits: Option[ClickHouseSearchUnits] = afterHeadWrite.map(_ => new ClickHouseSearchUnits(this, catalog.preferred))
+  private[clickhouse] def nameHead(view: WriteView, owner: String, revision: StoredRevision, last: Option[String]): Unit =
+    searchUnits.zip(afterHeadWrite).foreach { (units, installed) => ClickHouseHeadWrite.install(units, view, owner, revision, last)(installed) }
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(view => work(LiveSources.reading(view))))
@@ -509,7 +516,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
             ClickHouseFileRows.checkPlacement(ready.placement, None)
             val rows = staging(Content.stage(_, owner, source, ready.head, ready.described, snapshot, limits, preflight.native))
             staged(rows)
-            writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows))
+            writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows)(nameHead))
           case Some(placement) =>
             placement.ingest(this, catalog, owner, key, request, snapshot, digest, ready, source, preflight, staged)
         }
@@ -877,6 +884,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
 }
 
 object ClickHouseStorage {
+  /** Dark construction only. The caller must bind the real Manifest layout before ingest. */
+  private[clickhouse] def withHeadWrites(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
+    seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: () => Unit): ClickHouseStorage =
+    new ClickHouseStorage(engine, config, catalog, runtime, limits, seam, files, Some(afterHeadWrite))
+
   /** One slot horizon, or ten production epoch-maintenance intervals. Mutations can rewrite large parts, so do not
     * start a collection on each logical cleanup tick. */
   val collectionInterval: FiniteDuration = ponygirls.clickhouse.CollectionLimits.production.horizon

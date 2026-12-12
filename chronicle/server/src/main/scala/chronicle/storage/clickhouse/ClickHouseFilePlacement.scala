@@ -218,7 +218,7 @@ private[clickhouse] final class ClickHouseFilePlacement(val binding: RootBinding
       try {
         try staged(rows) catch { case NonFatal(error) => throw new Unsubmitted(error) }
         val (receipt, named) = storage.publishFiles { view =>
-          val receipt = Ingest.commit(view, catalog, storage.indexingPolicy, storage.limits, owner, key, request, snapshot, digest, rows)
+          val receipt = Ingest.commit(view, catalog, storage.indexingPolicy, storage.limits, owner, key, request, snapshot, digest, rows)(storage.nameHead)
           // A receipt replay in the naming unit puts no name. A fresh publication answers from its own writes.
           val named = extents.headOption.exists(p => get(view, binding, p.id).exists(_.disposition == Disposition.Named))
           receipt -> named

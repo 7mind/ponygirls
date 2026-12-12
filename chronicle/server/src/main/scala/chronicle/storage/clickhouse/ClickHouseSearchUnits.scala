@@ -60,7 +60,10 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
     writeJoined((_, account, pieces, heads) => work(account, pieces, heads))
 
   /** The caller makes its final authority check before returning. No refusal is caught on the way out to commit. */
-  def writeJoined[A](work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = storage.writing { raw =>
+  def writeJoined[A](work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = storage.writing(writeOn(_)(work))
+
+  /** A borrow inside the caller's naming unit, not a second engine writer. */
+  def writeOn[A](raw: WriteView)(work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = {
     ClickHouseRetrieval.joint(raw) { joint =>
       SearchUnitsViews.scoped { scope =>
         borrowed { check =>
