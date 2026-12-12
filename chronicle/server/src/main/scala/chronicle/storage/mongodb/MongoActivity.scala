@@ -23,9 +23,9 @@ import scala.concurrent.duration.FiniteDuration
   * a head is of. So every page reads all of its owner's documents. The statements are few and each goes by an index:
   * the owner's sources by the index of an owner's source keys, its jobs by the index of an owner's jobs, the revisions
   * by their keys, [[MongoActivity.IdsAStatement]] a statement, each answering its envelope and its latest time and
-  * nothing else of the revision. A read as a whole is one unit and lasts at most the store's bound of a unit, beyond
-  * which it fails `DeadlineExceeded`. '''What a read holds has no bound:''' it keeps every document it read until it
-  * answers, and what it evaluates after its unit takes the time that the evaluation takes. Statements that filter,
+  * nothing else of the revision. A read's snapshot is subject to the store's unit time limit and fails
+  * `DeadlineExceeded` if it outlives that limit. '''What a read holds has no bound:''' it keeps the corpus until it
+  * answers; MongoDB cannot interrupt evaluation in the process. Statements that filter,
   * sort and page on the server, with a bound of what one read may hold, are not built, as on ClickHouse.
   *
   * The claim-order reads also read the queue in the same unit: every user with its target, every job that is Queued
@@ -50,37 +50,47 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
   /** The viewing owner: `unauthorized` unless it is an enabled user with a target; where `registered`, `unavailable`
     * when its target is no profile that the store has registered. Two reads by the owner's id and one by the
     * profile's name, each under `within` as the read's other statements are. */
-  private def viewer(unit: ReadUnit, owner: String, registered: Boolean, within: Option[FiniteDuration]): QueueSnapshot.Owner = {
-    val target = Users.get(unit, owner, within).filter(_.enabled).flatMap(_ => Targets.get(unit, owner, within)).getOrElse(throw DomainError("unauthorized", "owner disabled"))
-    Check(!registered || Registry.get(unit, target.profile, within).nonEmpty, "unavailable", "index profile has no verified descriptor")
-    val indexing = storage.ownerIndexing(unit, owner, within)
+  private def viewer(unit: ReadUnit, owner: String, registered: Boolean, within: () => Option[FiniteDuration]): QueueSnapshot.Owner = {
+    val target = Users.get(unit, owner, within()).filter(_.enabled).flatMap(_ => Targets.get(unit, owner, within())).getOrElse(throw DomainError("unauthorized", "owner disabled"))
+    Check(!registered || Registry.get(unit, target.profile, within()).nonEmpty, "unavailable", "index profile has no verified descriptor")
+    val indexing = storage.ownerIndexing(unit, owner, within())
     QueueSnapshot.Owner(owner, true, target.profile, target.epoch, indexing.allowed, indexing.epoch)
   }
   /** What a read found of the viewer: its collectors' reports, its sources that were not removed, the jobs of those
     * sources, and the descriptions of the revisions that the jobs and the heads are of. */
   private final case class Found(viewer: QueueSnapshot.Owner, reports: List[(CollectorProgressUpdate, Instant)], heads: Map[UUID, StoredSource], jobs: Vector[StoredJob],
     revisions: Map[(UUID, Int), DescribedRevision])
-  /** `within`: the time bound of each of the read's statements, which are the viewer's ([[viewer]]), the owner's
-    * collectors ([[Collectors.of]]), its sources ([[Sources.owned]]), its jobs ([[JobDocs.owned]]) and the revisions'
-    * descriptions ([[Content.descriptions]]); None: the store's bound of a statement. */
-  private def found(unit: ReadUnit, owner: String, registered: Boolean, within: Option[FiniteDuration]): Found = {
+  /** `within` asks for the bound afresh at each read step, including each batch of revision descriptions.
+    * `check` is also called between materialization steps; Activity's own reads use the runtime's limits. */
+  private def found(unit: ReadUnit, owner: String, registered: Boolean, within: () => Option[FiniteDuration], check: () => Unit): Found = {
     val of = viewer(unit, owner, registered, within)
-    val reports = Collectors.of(unit, owner, within)
-    val heads = Sources.owned(unit, owner, within).map(source => source.id -> source).toMap
-    val jobs = JobDocs.read(unit, ContentRows.bounded(JobDocs.owned(Vector(owner)), within)).filter(job => heads.contains(job.source))
+    val reports = Collectors.of(unit, owner, within())
+    val sources = Sources.owned(unit, owner, within())
+    check()
+    val heads = sources.iterator.map(source => source.id -> source).toMap
+    val storedJobs = JobDocs.read(unit, ContentRows.bounded(JobDocs.owned(Vector(owner)), within()))
+    check()
+    val jobs = storedJobs.filter(job => heads.contains(job.source))
+    check()
     val wanted = (jobs.map(job => job.source -> job.revision) ++ heads.valuesIterator.map(source => source.id -> source.head)).distinct
-    val revisions = wanted.grouped(MongoActivity.IdsAStatement).flatMap(keys => Content.descriptions(unit, keys, within)).toMap
+    val revisions = wanted.grouped(MongoActivity.IdsAStatement).flatMap(keys => Content.descriptions(unit, keys, within())).toMap
+    check()
     Found(of, reports, heads, jobs, revisions)
   }
+  private def found(unit: ReadUnit, owner: String): Found = found(unit, owner, registered = true, () => None, () => ())
   /** `heads` and `jobs` of PostgreSQL's corpus with what its job page joins to them: the viewer's sources, each under
     * the collector of its head revision's namespace, and every job of theirs, of whatever revision and profile, with
     * its own revision's description and its read-side state (a Running attempt that its owner's indexing no longer
     * admits reads as parked, without its lease: [[StoredJob.shown]]). The latest time of a job's revision is its
     * messages' where they have one, before the end and the start of its description. */
-  private def corpus(read: Found, now: Instant): ActivityRows = {
-    val collectors = read.heads.values.flatMap(source => read.revisions.get((source.id, source.head)).map(revision => source.id -> collector(revision.request.source.collectorNamespace, read.reports))).toMap
+  private def corpus(read: Found, now: Instant, check: () => Unit): ActivityRows = {
+    val collectors = read.heads.valuesIterator.flatMap { source =>
+      check()
+      read.revisions.get((source.id, source.head)).map(revision => source.id -> collector(revision.request.source.collectorNamespace, read.reports))
+    }.toMap
     val indexing = Indexing(read.viewer.allowed, read.viewer.indexingEpoch)
-    val jobs = read.jobs.toList.flatMap { job =>
+    val jobs = read.jobs.iterator.flatMap { job =>
+      check()
       for (collectorId <- collectors.get(job.source); described <- read.revisions.get((job.source, job.revision))) yield {
         val request = described.request
         val source = read.heads(job.source)
@@ -89,13 +99,14 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
           request.source, request.completion, request.redacted)
         listed(job.shown(indexing), job.profile, job.revision == source.head, job.profile == read.viewer.profile, if (job.parkedUnder(indexing)) None else job.until, now, collectorId, session, last)
       }
-    }
+    }.toList
     ActivityRows(collectors.toList, jobs, read.reports)
   }
-  /** What the job list and the collectors' union are made of, for the hints of an expression: of an enabled owner
-    * whatever its target profile, as PostgreSQL's hints read their corpus. `within`: the time bound of each of the
-    * read's own statements ([[found]]). */
-  private[mongodb] def read(owner: String, now: Instant, within: FiniteDuration): ActivityRows = storage.reading(unit => corpus(found(unit, owner, registered = false, Some(within)), now))
+  /** What the job list and collectors' union are made of for hints: of an enabled owner whatever its target
+    * profile, as PostgreSQL's hints read their corpus. This read uses the caller's remaining allowance. */
+  private[mongodb] def read(owner: String, now: Instant, deadline: MongoHintDeadline): ActivityRows = deadline.step {
+    storage.reading(unit => corpus(found(unit, owner, registered = false, () => deadline.within, () => deadline.check()), now, () => deadline.check()))
+  }
   /** The ordinary reads: only of an owner whose target profile this deployment executes. Activity's own statements
     * have no bound of their own, as PostgreSQL's Activity gives its statements none: the store's bound of a statement
     * ends one, and its bound of a unit the read. */
@@ -104,9 +115,9 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     Reads.answered(storage, indexed = true)(unit => evaluate(ordinary(unit, owner, now)))
 
   private def ordinary(unit: ReadUnit, owner: String, now: Instant): ActivityRows = {
-    val read = found(unit, owner, registered = true, None)
+    val read = found(unit, owner)
     catalog.resolve(read.viewer.profile)
-    corpus(read, now)
+    corpus(read, now, () => ())
   }
   /** The queue as the claim-order view reads it, with the viewer's documents: every user that has a target as an
     * owner; the viewer's jobs, of whatever state; and every other job that is Queued or Running, each with its
@@ -133,7 +144,7 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
   private def claimReading[A](owner: String)(evaluate: (Found, MemoryActivityQueue, Instant) => A): A = {
     val now = clock.instant().truncatedTo(ChronoUnit.MICROS)
     Reads.answered(storage, indexed = true) { unit =>
-      val read = found(unit, owner, registered = true, None)
+      val read = found(unit, owner)
       evaluate(read, new MemoryActivityQueue(queue(unit, read, now), read.viewer, catalog.knownProfiles, order, now), now)
     }
   }
@@ -150,7 +161,7 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
         case ActivityClaimOrderSort.JobClass => (ActivityOrder("", ActivityPositionKind.Text, true), row => queue.entry(row.job.id).job.bulk.flatMap(bulk => text(if (bulk) "bulk" else "fresh")))
         case ActivityClaimOrderSort.WaitingReason => (ActivityOrder("", ActivityPositionKind.Count, true), row => queue.entry(row.job.id).waiting.flatMap(reason => number(ActivityQueueSql.reasonOrder.indexOf(reason) + 1L)))
       }
-      val page = jobPage(owner, q, expression, now, corpus(read, now).jobs, Some(query.order), ordered)
+      val page = jobPage(owner, q, expression, now, corpus(read, now, () => ()).jobs, Some(query.order), ordered)
       ActivityClaimOrderJobsResult(page, ActivityQueueSql.claimOrder(order.mode), page.jobs.map(row => queue.claimOrder(row.job.id)))
     }
   }
