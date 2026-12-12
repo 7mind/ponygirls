@@ -161,6 +161,33 @@ final class ClickHouseTransferPublicationCoreReaderTest extends munit.FunSuite w
     val replacement=reader.snapshot(fresh); refused(Refusal.InvalidBytes)(reader.read(fresh)(replacement.productBlock(_,fresh,o,0)).unsafeRunSync())
     println(s"checked blocked cut: ${bytes.size} canonical bytes, ${c.largestRow} generation bytes, ${c.largestLine} native line bound, ${exact.bytes} combined bytes, ${bound.bytes} frame bytes")
   }}
+  test("frozen census rejects a generation whose inline cut cannot render on a one-record page") { ClickHouseFixture { f =>
+    val db = started(f); db.ingest("a", request(dense(68)))
+    val p = worker(db,None); val r = p.record; val reader = new Reader(f,f.engine())
+    val before = reader.at; val src = source(db,r.id.session)
+    val admitted = Core.admitGeneration(r,boundary(r,reader.frozen,Vector.empty),Some(frozenJob(p)),None,
+      Engines.Units,16L*BlockBytes,Bounds.Production).unsafeRunSync()
+    val census = Core.frozenCensus(Placement.Store,limits.copy(renderBytes=1))
+    census.source(Record.Source(src.id,src.owner,src.key,src.head,Some(r.id.id),false))
+    val ex = refused(Refusal.Limit)(census.generation(admitted))
+    assertEquals((ex.kind,ex.range),(Some(Logical.Generation),Some(rangeOf(key(r)))))
+    assertEquals(reader.at,before)
+  }}
+
+  test("frozen admission rejects an inline cut whose encoded generation exceeds the native parser budget") { ClickHouseFixture { f =>
+    val db = started(f); db.ingest("a", request(dense(68)))
+    val p = worker(db,None); val lineage = p.record.lineage.get; val reader = new Reader(f,f.engine())
+    val raw = lineage.cut.get.asInstanceOf[Value.SemanticJson].json
+    val extra = Json.fromValues(Vector.fill(90000)(Json.obj("a" -> Json.fromInt(0))))
+    val cut = raw.mapObject(_.add("extra", extra))
+    val r = p.record.copy(lineage=Some(lineage.copy(cut=Some(Value.SemanticJson(cut)))))
+    val before = reader.at
+    val ex = refused(Refusal.Limit)(Core.admitGeneration(r,boundary(r,reader.frozen,Vector.empty),Some(frozenJob(p)),None,
+      Engines.Units,16L*BlockBytes,Bounds.Production).unsafeRunSync())
+    assertEquals((ex.kind,ex.range),(Some(Logical.Generation),Some(rangeOf(key(r)))))
+    assertEquals(reader.at,before)
+  }}
+
   private final class Meter(wire: NativeWire) extends NativeWire {
     var rows = 0L; var bytes = 0L; var statements = 0
     def send(r: WireRequest): WireAnswer = {

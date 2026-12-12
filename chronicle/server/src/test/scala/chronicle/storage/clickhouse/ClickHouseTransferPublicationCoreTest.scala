@@ -139,7 +139,7 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
       assertEquals(source(storage,src.id).published,Some(bad)); assert(storage.reading(_.range(Retire.page(src.id)(None,1))).isEmpty)
     }}
 
-  for (retired <- Vector(false,true)) test(s"an incremental switch rejects its ${if (retired) "retired" else "absent"} parent even when its latest-version row and pointer survive") { ClickHouseFixture { fixture =>
+  for (state <- Vector("absent", "retired", "unformatted", "old-format")) test(s"an incremental switch rejects its $state parent even when its latest-version row and pointer survive") { ClickHouseFixture { fixture =>
     import PublicationFixtures.*
     val storage = started(fixture)
     def once(archive: SessionArchive) = ModelFixtures.worker(archive, new Scripted, new Vectors, config, new WorkerLog().logger).once.unsafeRunSync()
@@ -156,7 +156,18 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
       from = wire.requests.size
       val key = GenRow.key(receipt.sessionId, prior.generation)
       storage.writing { v =>
-        if (retired) v.put(GenRow.row(GenRow.value(v.get(Gen.name,key).get).copy(retired=true))) else v.delete(Gen.name,key)
+        state match {
+          case "absent" => v.delete(Gen.name,key)
+          case _ =>
+            val parent = GenRow.value(v.get(Gen.name,key).get)
+            val changed = state match {
+              case "unformatted" => parent.copy(format=null)
+              case "old-format" => parent.copy(format=PassageFormat.LegacyAnnotations.toString)
+              case "retired" => parent.copy(retired=true)
+              case _ => fail("unknown parent state")
+            }
+            v.put(GenRow.row(changed))
+        }
       }
       head = slots(fixture)
     }

@@ -70,6 +70,16 @@ final class ClickHouseTransferPublicationCorePinsTest extends munit.FunSuite wit
     val errors = Vector(intercept[TransferFailure](Core.publishedPointer(src,Some(admitted))),intercept[TransferFailure](census.generation(admitted)))
     errors.foreach(e => assertEquals((e.code,e.kind,e.range),expected))
   }}
+  for (tombstone <- Vector(false,true)) test(s"native census rejects an unpointed generation outside its source authority (tombstone=$tombstone)") { ClickHouseFixture { f =>
+    val h = new Scene(f); val id = UUID.randomUUID()
+    val src = if (tombstone) h.s.copy(id=UUID.randomUUID(),published=None,tombstone=true) else h.s
+    val extra = h.g.copy(source=src.id,id=id,revision=if (tombstone) src.head else src.head+1,lineage=id,version=None,
+      parent=None,cut=None,passages=0,pieces=0,publishingJob=None,publishingRun=None)
+    h.db.writing { v => if (tombstone) v.put(SrcRow.row(src)); v.put(GenRow.row(extra)) }
+    val k = ClickHouseTransferPublicationCoreValues.generationKey(src.id,id)
+    val ex = intercept[TransferFailure](h.snap(h.witness))
+    assertEquals((ex.code,ex.kind,ex.range),(Refusal.MissingLink,Some(Logical.Generation),Some(rangeOf(k))))
+  }}
   for ((bad,reason) <- Vector("foreign duplicate id"->Refusal.Duplicate,"missing identity"->Refusal.MissingLink,"missing version"->Refusal.MissingLink,
     "missing lane"->Refusal.MissingLink,"extra version"->Refusal.MissingLink,"orphan lane"->Refusal.MissingLink,"pointed stage"->Refusal.MissingLink))
     test(s"reverse product census does not certify $bad even when there would be no record to page") { ClickHouseFixture { f =>
