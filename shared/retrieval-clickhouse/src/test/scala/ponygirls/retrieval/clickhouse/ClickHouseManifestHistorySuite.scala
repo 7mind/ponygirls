@@ -44,6 +44,8 @@ final class ClickHouseManifestHistorySuite extends ServerSuite {
       assertEquals(all.map(_.adoption), expected)
       assertEquals(all.map(_.document), expected.map(_.manifest.json.noSpaces))
       assertEquals(ledger.history(view, 8), expected.reverse.toList)
+      assertEquals(ClickHouseManifestHistory.get(view, namespace, 2L, budget), Some(all(1)))
+      assertEquals(ClickHouseManifestHistory.get(view, namespace, 4L, budget), None)
       assert(!last.more)
       assertEquals(seek(view, namespace, Some(last.rows.last.place), 1, budget).rows, Vector.empty)
     }}.unsafeRunSync()

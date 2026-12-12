@@ -42,43 +42,68 @@ object ClickHouseManifestHistory {
   }
 
   /** Seek strictly after a place. A byte cut leaves the next row for the next seek; a refused first row is never
-    * reported as exhaustion. Measure the selected native rows without bringing their bodies over the wire first. */
+    * reported as exhaustion. ClickHouse may read the remainder of the namespace prefix and its surrounding index
+    * granules, whatever the returned limit. Cap those reads as well as the response. */
   def seek(view: ReadView, namespace: String, afterPlace: Option[Long], rowLimit: Int, nativeBytes: Long): Page = {
     require(rowLimit >= 1 && rowLimit <= ManifestLedger.MaxHistory && nativeBytes > 0)
     val range = KeyRange(Kind, prefixOf(namespace), afterPlace.map(nativeKey(namespace, _)), rowLimit, reverse = false)
     val params = range.beyond.toList.map("beyond" -> Parameter.Text(_))
     val where = if (range.beyond.isDefined) " WHERE key > {beyond:String}" else ""
+    read(view, namespace, range.prefix, where, params, range.limit, nativeBytes)
+  }
+
+  /** A known place uses its entire native key as the prefix, not the rest of the history to find one row. */
+  def get(view: ReadView, namespace: String, place: Long, nativeBytes: Long): Option[Entry] = {
+    require(nativeBytes > 0)
+    val held = nativeKey(namespace, place)
+    read(view, namespace, held, " WHERE key = {held:String}", List("held" -> Parameter.Text(held)), 1, nativeBytes).rows.headOption
+  }
+
+  private def read(view: ReadView, namespace: String, prefix: String, where: String, params: List[(String, Parameter)],
+    rowLimit: Int, nativeBytes: Long): Page = {
+    val ns = prefixOf(namespace)
+    def position(key: String): Long = {
+      val digits = key.stripPrefix(ns)
+      Option.when(digits.length == PlaceDigits && digits.forall(c => c >= '0' && c <= '9'))(digits)
+        .flatMap(_.toLongOption).filter(_ > 0).filter(p => nativeKey(namespace, p) == key).getOrElse(throw new InvalidRow)
+    }
+    val keyBytes = ns.length + PlaceDigits
     val size = s"$RowOverhead + length(key) + length(body) + length(s1) + length(s2) + ${Kind.length}"
-    val candidates = bounded(view, s"SELECT length(key) AS key_bytes, $size AS weight, length(a1) + length(a2) AS arrays FROM ledger$where ORDER BY key LIMIT ${range.limit + 1}",
-      range.prefix, params)(r => (r.whole("key_bytes"), r.whole("weight"), r.whole("arrays")))
+    val candidates = bounded(view, s"SELECT if(length(key) = $keyBytes, key, '') AS address, $size AS weight, length(a1) + length(a2) AS arrays " +
+      s"FROM ledger$where ORDER BY key LIMIT ${rowLimit + 1}", prefix, params)(r => (r.text("address"), r.whole("weight"), r.whole("arrays")))
     val budget = nativeBytes.min(ReadLimits.of(view.maxAnswerBytes).answerBytes)
     var used = 0L
-    val count = candidates.take(range.limit).takeWhile { (keyBytes, weight, arrays) =>
-      if (keyBytes != range.prefix.length + PlaceDigits || arrays != 0) throw new InvalidRow
+    val admitted = candidates.take(rowLimit).takeWhile { (address, weight, arrays) =>
+      if (arrays != 0) throw new InvalidRow
+      position(address)
       val fits = weight <= budget - used
       if (fits) used += weight
       fits
-    }.size
-    if (count == 0 && candidates.nonEmpty) throw new Limit
-    val rows = if (count == 0) Vector.empty else bounded(view,
-      s"SELECT key, body, s1, s2, n1, n2, t1 FROM ledger$where ORDER BY key LIMIT $count", range.prefix, params) { r =>
-      val key = r.text("key")
-      val digits = key.stripPrefix(range.prefix)
-      val place = Option.when(digits.length == PlaceDigits && digits.forall(c => c >= '0' && c <= '9'))(digits)
-        .flatMap(_.toLongOption).filter(_ > 0).filter(p => nativeKey(namespace, p) == key).getOrElse(throw new InvalidRow)
-      val doc = r.text("body")
-      val manifest = try EmbeddingManifest.parse(doc) catch { case _: RetrievalError => throw new InvalidRow }
-      if (doc != manifest.json.noSpaces || manifest.id != r.text("s1") || r.whole("n1") != 0 || r.whole("n2") != 0) throw new InvalidRow
-      val source = r.text("s2") match {
-        case "reported" => ManifestSource.Reported
-        case "declared" => ManifestSource.Declared
-        case _ => throw new InvalidRow
+    }.map(_._1)
+    if (admitted.isEmpty && candidates.nonEmpty) throw new Limit
+    val rows = if (admitted.isEmpty) Vector.empty else {
+      val (first, last) = (admitted.head, admitted.last)
+      val narrow = first.take(first.indices.takeWhile(i => first(i) == last(i)).size)
+      val bounds = List("first" -> Parameter.Text(first), "last" -> Parameter.Text(last))
+      val read = bounded(view, "SELECT key, body, s1, s2, n1, n2, t1 FROM ledger WHERE key >= {first:String} AND key <= {last:String} " +
+        s"ORDER BY key LIMIT ${admitted.size}", narrow, bounds) { r =>
+        val key = r.text("key")
+        val place = position(key)
+        val doc = r.text("body")
+        val manifest = try EmbeddingManifest.parse(doc) catch { case _: RetrievalError => throw new InvalidRow }
+        if (doc != manifest.json.noSpaces || manifest.id != r.text("s1") || r.whole("n1") != 0 || r.whole("n2") != 0) throw new InvalidRow
+        val source = r.text("s2") match {
+          case "reported" => ManifestSource.Reported
+          case "declared" => ManifestSource.Declared
+          case _ => throw new InvalidRow
+        }
+        val micros = r.whole("t1")
+        val time = Instant.ofEpochSecond(Math.floorDiv(micros, MicrosPerSecond), Math.floorMod(micros, MicrosPerSecond) * NanosPerMicro)
+        key -> Entry(place, AdoptedManifest(manifest, source, time), doc)
       }
-      val micros = r.whole("t1")
-      val time = Instant.ofEpochSecond(Math.floorDiv(micros, MicrosPerSecond), Math.floorMod(micros, MicrosPerSecond) * NanosPerMicro)
-      Entry(place, AdoptedManifest(manifest, source, time), doc)
+      if (read.map(_._1) != admitted) throw new InvalidRow
+      read.map(_._2)
     }
-    if (rows.size != count) throw new InvalidRow
-    Page(rows, candidates.size > count, candidates.size, used)
+    Page(rows, candidates.size > admitted.size, candidates.size, used)
   }
 }

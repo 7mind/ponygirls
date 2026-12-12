@@ -161,7 +161,7 @@ private[clickhouse] object ClickHouseTransferRegistry {
       requireKey(canonicalBytes <= Blocks.ValueBytes && utf8(row.body).size <= Blocks.BodyBytes && measure <= PageNativeBytes &&
         measure <= ReadLimits.of(answerBytes).answerBytes && line <= units.rowJson &&
         units.rows >= 2 && measure <= units.bytes - Measure.HeaderBytes, Refusal.Limit, k)
-      Cost(1L, measure, line, 0L, 0L, 0, 0, Set.empty)
+      Cost(1L, measure, line, 0L, 0L, Vector.empty, 0, Set.empty)
     }
     r match {
       case a: Record.Adoption => IO {
@@ -207,8 +207,9 @@ private[clickhouse] object ClickHouseTransferRegistry {
   }
 
   /** `%` and `/` make product order differ from unsigned UTF-8 order. Work at late and empty pages is charged
-    * identically: even the top-N census must read versions before it knows which keys are live. Suppress keys
-    * server-side if their aggregate native answer would exceed its budget. No body is returned here. */
+    * identically: the narrowest complete native prefix here is the kind. The server may read that whole prefix and
+    * surrounding index granules even with a small returned limit. Suppress keys server-side if their aggregate
+    * answer would exceed the budget. No body is returned here. */
   private def census(view: ReadView, kind: Logical): Vector[Locator] = {
     val envelope = (CensusRows + 1) * Measure.HeaderBytes
     val answer = ReadLimits.of(view.maxAnswerBytes).answerBytes
@@ -280,8 +281,8 @@ private[clickhouse] object ClickHouseTransferRegistry {
     case Vector(Part.Text(ns), Part.Num(n)) if ns == adoptionNamespace && n > 0L => n
     case _ => rangeError(Refusal.InvalidCursor, k)
   }
-  private def seek(view: ReadView, after: Option[Long], records: Int): ClickHouseManifestHistory.Page =
-    try ClickHouseManifestHistory.seek(view, adoptionNamespace, after, records, PageNativeBytes)
+  private def readAdoption[A](work: => A): A =
+    try work
     catch {
       case _: ClickHouseManifestHistory.Limit => throw TransferFailure(Refusal.Limit, Some(Logical.Adoption), Some(rangeOf(textKey(Logical.Adoption, adoptionNamespace))))
       case _: ClickHouseManifestHistory.InvalidRow => throw TransferFailure(Refusal.InvalidRecord, Some(Logical.Adoption), Some(rangeOf(textKey(Logical.Adoption, adoptionNamespace))))
@@ -290,11 +291,11 @@ private[clickhouse] object ClickHouseTransferRegistry {
   private def adoptions(view: ReadView, last: Option[Key], count: Int): (Vector[Record], Boolean) = {
     val after = last.map(place)
     val before = after.map { p =>
-      val r = seek(view, Option.when(p > 1)(p - 1L), 1).rows.headOption.filter(_.place == p)
+      val r = readAdoption(ClickHouseManifestHistory.get(view, adoptionNamespace, p, PageNativeBytes))
         .getOrElse(rangeError(Refusal.InvalidCursor, last.get))
       AdoptionTail(p, r.adoption.manifest.id)
     }
-    val got = seek(view, after, count)
+    val got = readAdoption(ClickHouseManifestHistory.seek(view, adoptionNamespace, after, count, PageNativeBytes))
     var prior = before
     val rows = got.rows.map { r =>
       val record: Record.Adoption = Record.Adoption(adoptionNamespace, r.place, r.adoption.manifest.id, Value.Opaque(utf8(r.document)),
