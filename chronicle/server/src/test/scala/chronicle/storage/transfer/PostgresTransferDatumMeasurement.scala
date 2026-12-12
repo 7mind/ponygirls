@@ -37,13 +37,13 @@ object PostgresTransferDatumMeasurement {
       }
     }
   }
-  private def postgres(): Unit = {
+  private val NearNativeCap = "pg-near-native-cap" -> (2*BlockBytes-1024)
+  private def postgres(tiers: Vector[(String,Int)]): Unit = {
     import cats.effect.unsafe.implicits.global
     import chronicle.{Database,IndexProfileCatalog,PostgresFrozenTransferRead,PostgresFrozenTransferRegistry,Sql}
     import java.util.Base64
     import scala.util.Using
     import PostgresTransferFenceFixture.*
-    val tiers = Vector("pg-1MiB" -> BlockBytes,"pg-8MiB" -> (8*BlockBytes),"pg-64MiB" -> (64*BlockBytes),"pg-near-native-cap" -> (2*BlockBytes-1024))
     tiers.foreach { (label,n) => owned { f =>
       val source = new Array[Byte](n*3/4)
       new java.util.Random(837L).nextBytes(source)
@@ -74,7 +74,12 @@ object PostgresTransferDatumMeasurement {
 
   def main(args: Array[String]): Unit = {
     println(s"renderer maxHeap=${Runtime.getRuntime.maxMemory()}")
-    if (args.toVector == Vector("--registry")) postgres() else local()
+    args.toVector match {
+      case Vector("--registry") => postgres(Vector("pg-1MiB" -> BlockBytes,"pg-8MiB" -> (8*BlockBytes),"pg-64MiB" -> (64*BlockBytes),NearNativeCap))
+      case Vector("--near-native-cap") => postgres(Vector(NearNativeCap))
+      case Vector() => local()
+      case _ => throw new IllegalArgumentException("unknown measurement mode")
+    }
   }
   private def local(): Unit = {
     sample("1MiB",BlockBytes)
