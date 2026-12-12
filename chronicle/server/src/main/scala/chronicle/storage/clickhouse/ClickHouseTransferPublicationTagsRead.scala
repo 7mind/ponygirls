@@ -169,7 +169,8 @@ private[clickhouse] object ClickHouseTransferPublicationTagsRead {
           val ord = r.whole("ordinal"); val raw = r.text("value")
           work.add(k, utf8(raw).size.toLong + Measure.HeaderBytes)
           val tags = checked(k) {
-            if (lane == GenerationRows.Kind.Passage) passage(k, Wire.parse(raw), UUID.fromString(r.text("passage_id")), ord)
+            // A native closed row keeps its opening beside the description (the payload part's representation).
+            if (lane == GenerationRows.Kind.Passage) passage(k, Wire.encode(chronicle.api.PassageInfo.codecJson, Generations.closedValue(raw)._1), UUID.fromString(r.text("passage_id")), ord)
             else piece(k, Wire.parse(raw), None)
           }
           Points(g.id, ord, tags)
