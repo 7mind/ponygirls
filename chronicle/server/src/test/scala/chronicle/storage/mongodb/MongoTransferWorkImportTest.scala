@@ -185,7 +185,7 @@ final class MongoTransferWorkImportTest extends ServerSuite {
     rejects(db, seed, pair, Refusal.Limit)
   }
 
-  database.test("the default entrance does not accept a cohort request") { db =>
+  database.test("the default entrance refuses an unrepresentable cohort result") { db =>
     val base = MongoTransferRegistryImportFixtures.basic(MongoTransferRegistryImportFixtures.config)
     val owner = base.records.collectFirst { case u: Record.User => u.id }.get
     val row = Record.CohortRequest(owner, UUID.randomUUID(), "profile", F.hash.hex, Value.SemanticJson(Json.obj()), F.now)

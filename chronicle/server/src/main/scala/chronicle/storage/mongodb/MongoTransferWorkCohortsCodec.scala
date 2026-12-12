@@ -122,25 +122,27 @@ private[mongodb] object MongoTransferWorkCohortsCodec {
   final class Admission {
     private var requests = OrderCost(0, 0L)
     private var members = OrderCost(0, 0L)
-    private val bindings = scala.collection.mutable.Map.empty[Key, (Binding, Long)]
+    private val bindings = scala.collection.mutable.Map.empty[Key, (Digest, Long)]
     private val byRequest = scala.collection.mutable.Map.empty[Key, Long]
     private val bySourceEpoch = scala.collection.mutable.Map.empty[(java.util.UUID, Long), Int]
     private val keys = scala.collection.mutable.Set.empty[Key]
     private val runs = scala.collection.mutable.Set.empty[Run]
+
+    private def profileBinding(row: Request): (Digest, Long) = Digest.hash(utf8(row.profile)) -> row.outcome.heads
 
     def add(row: Request): Unit = {
       val k = requestKey(row)
       val next = requests.sized(locatorSize(row.id, k))
       check(next.fits, Refusal.Limit, k)
       check(!bindings.contains(k), Refusal.Duplicate, k)
-      bindings.update(k, row.binding -> row.outcome.heads)
+      bindings.update(k, profileBinding(row))
       requests = next
     }
     def add(row: Member, parent: Request): Unit = {
       val k = memberKey(row)
       val parentKey = requestKey(parent)
       check(row.owner == parent.owner && row.request == parent.request && row.profile == parent.profile &&
-        bindings.get(parentKey).contains(parent.binding -> parent.outcome.heads), Refusal.MissingLink, k)
+        bindings.get(parentKey).contains(profileBinding(parent)), Refusal.MissingLink, k)
       val next = members.sized(locatorSize(row.id, k))
       val group = byRequest.getOrElse(parentKey, 0L) + 1L
       val sourceEpoch = (row.source, row.epoch)

@@ -8,7 +8,7 @@ import org.bson.{BsonDocument, BsonNull, BsonString}
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit}
 
-/** Unwired view of product requests/members. The caller authenticates the catalogue and full target witness,
+/** Independent view of product requests/members. The caller authenticates the catalogue and full target witness,
   * then gives each call a new short majority snapshot. A directory contains only keys and locators, not payloads. */
 private[mongodb] final class MongoTransferWorkCohorts(order: MongoTransferWorkCohorts.Order) {
   import MongoTransferWorkCohorts.*
