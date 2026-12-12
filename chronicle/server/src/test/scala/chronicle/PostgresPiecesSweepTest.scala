@@ -244,6 +244,45 @@ final class PostgresPiecesSweepTest extends PiecesSweepContract(PostgresPiecesSw
     }
   }
 
+  test("a locked predecessor notice does not hide the next notice of the same source") {
+    PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,_) =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      def current() = Key(id,f.archive.session(Owner,id).view.generationId.get)
+      val first=claim(f,settings)
+      val retired=hold(f,first,rows(first,1,vector),Stop.Seal)
+      val token=retired.stage.get
+      def anchor() = f.joined((j,_) => j.replacement(retired.key,false,token.version,token.incarnation))
+      f.archive.discardCheckpoints(first,IndexingStage.Embedding,0)
+      store.sweepOnly
+      assert(f.archive.publishProblems(first,rows(first,1,List(0.0,1.0,0.0))))
+      val a=current()
+      f.archive.ingest(Owner,request(2,Some(original.source),1))
+      val second=claim(f,settings)
+      assert(f.archive.publishProblems(second,rows(second,1,vector)))
+      val b=current()
+      f.archive.ingest(Owner,request(2,Some(original.source),2))
+      val third=claim(f,settings)
+      assert(f.limitCount(0)(f.archive.publishProblems(third,rows(third,1,vector))))
+      val c=current()
+      val omission=checkpoint(f,c)
+      assert(omission.receipt.exists {
+        case Receipt.NotIndexed(Some(detached),_) => detached.incarnation==token.incarnation
+        case _ => false
+      })
+      assertEquals(anchor(),Some(retired.retired(true)))
+      val ordered=Vector(a,b).sortBy(_.candidate.toString)
+      PostgresAdapter.withPruneNoticeLock(db.db,ordered.head) {
+        (1 to 4).foreach(_ => store.sweepOnly)
+        assert(checkpoint(f,ordered.head).receipt.nonEmpty)
+        assert(!f.joined((j,_) => j.history(ordered.last)).exists(_.receipt.nonEmpty))
+        assertEquals(anchor(),None)
+        assertEquals(checkpoint(f,c),omission)
+      }
+    }
+  }
+
   test("a busy detached replacement does not hide a later one or acknowledge the tombstone") {
     PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,_) =>
       val f=store.preparation

@@ -195,7 +195,9 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
                 if(busy) anchorBusy+=1
               case AnchorStep.Busy =>
                 anchorBusy+=1
-                yieldSource(key,prior)
+                prior.foreach(w => parkedAnchors=parkedAnchors.updated(key,w))
+                // Leave the cursor on this notice so the next seek can reach a later notice of the same source.
+                anchorResume=None
               case AnchorStep.End => anchorResume=None
             }
         }

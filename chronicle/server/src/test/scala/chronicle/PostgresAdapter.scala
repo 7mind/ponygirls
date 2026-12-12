@@ -332,6 +332,14 @@ object PostgresAdapter extends StoreAdapter {
       work
     }
 
+  private[chronicle] def withPruneNoticeLock[A](db: Database,key: PiecesPreparationJournal.Key)(work: => A): A =
+    db.transaction { c =>
+      admit(own,c.getMetaData.getURL)
+      Check(Sql.one(c,"SELECT 1 FROM ch_pieces_prune WHERE session_id=? AND specific AND candidate=? FOR UPDATE",
+        key.session,key.candidate)(_ => true).nonEmpty,"internal","missing predecessor notice to lock")
+      work
+    }
+
   private[chronicle] def baseSettlePurgedFill(db: Database,key: PiecesPreparationJournal.Key): Unit = db.transaction { c =>
     admit(own,c.getMetaData.getURL)
     Check(Sql.one(c,"SELECT tombstone FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",key.session)(_.getBoolean(1)).contains(true) &&
