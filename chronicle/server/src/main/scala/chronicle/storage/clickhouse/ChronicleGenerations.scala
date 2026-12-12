@@ -44,7 +44,7 @@ private[clickhouse] object Generations {
       * the range its part adds and the range of the segment that holds it. */
     private val entries: String = {
       val part = "(toInt64(p.a1[1]), toInt64(p.a1[2])) < ({um:Int64}, {uo:Int64}) AND (toInt64(p.a1[3]), toInt64(p.a1[4])) > ({fm:Int64}, {fo:Int64})"
-      val range = "p.s1 AS stage, p.s2 AS second, toInt64(p.a1[1]) AS pm1, toInt64(p.a1[2]) AS po1, toInt64(p.a1[3]) AS pm2, toInt64(p.a1[4]) AS po2"
+      val range = "p.s1 AS stage, p.s2 AS second, toInt64(p.a1[1]) AS pm1, toInt64(p.a1[2]) AS po1, toInt64(p.a1[3]) AS pm2, toInt64(p.a1[4]) AS po2, p.key AS batch, p.a2[1] AS origin"
       version match {
         case None => s"SELECT $range, toInt64(0) AS sm1, toInt64(-1) AS so1, toInt64(${GenerationRows.openMajor}) AS sm2, toInt64(${GenerationRows.openEnd}) AS so2 FROM parts AS p WHERE $part"
         case Some(_) => s"SELECT $range, toInt64(s.a1[1]) AS sm1, toInt64(s.a1[2]) AS so1, toInt64(s.a1[3]) AS sm2, toInt64(s.a1[4]) AS so2 FROM segs AS s ALL INNER JOIN parts AS p ON p.a2[1] = s.s1 " +
