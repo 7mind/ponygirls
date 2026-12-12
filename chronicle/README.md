@@ -474,9 +474,13 @@ borrow rechecks the published generation's exact parent. A root with no assigned
 an older writer left the root's own lineage ID in place. It uses generation tags and cross-checks its own
 ordinal index against the stored passage piece counts: a missing last chunk is not an empty tail.
 
-The reverse check matters because legacy search also admits the published generation's own postings without
-consulting an interval. Each must address an actual own chunk in the selected membership, independently of
-its ranking tie. A short session fits one indexed header probe. If it doesn't fit, the proof walks the search
+The reverse check covers every posting legacy search admits: the published generation's own postings
+unconditionally, and an earlier origin's posting when its ranking ordinal lies in an interval of that origin.
+Every admitted ID must address a chunk in the selected storage membership. On a child the same inventory
+page can now use two indexed interval probes per posting: one at the posting's tie to decide inherited
+admission and a separate one at the chunk's storage slot to check membership. Those ordinals need not be
+equal. Own postings skip the admission probe. The root path measured below is unchanged; no additional
+page or SQL execution is needed on a child. A short session fits one indexed header probe. If it doesn't fit, the proof walks the search
 heap backwards from a captured end in bounded block ranges; the session index has no second seek column.
 A long lineage may likewise need physical segment-block probes to exclude a closed interval with a future
 end. These paths can visit unrelated sessions or lineages; physical rewrites invalidate their locators.

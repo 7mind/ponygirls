@@ -77,8 +77,10 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
           val fence=Fence(r.getBoolean(17),target,ChronicleIndexing.Eligibility(r.getBoolean(21),r.getLong(22)),deployed.profile,
             index.incarnation(id.toString),index.manifestHead(id.toString))
           val metadata=Metadata.codecJson.decode(Wire.ctx,Sql.json(r,"metadata")).fold(_ => throw new Invalid(Reason.Attributes),identity)
+          // A child checkpoint from the own-postings-only walk did not prove inherited admissions.
+          val inventory=if(version.exists(_>0)) "/inherited-postings" else ""
           Subject.Ready(Binding(source,registered,form,LexicalRule.id,count.toInt,fence),fixed(source,metadata),
-            s"${r.getString(23)}/${line.fold("")(_.toString)}/${parent.fold("")(_.toString)}")
+            s"${r.getString(23)}/${line.fold("")(_.toString)}/${parent.fold("")(_.toString)}$inventory")
         }
       } catch { case e: Invalid => Subject.Bad(generation,e.reason) }
     }.getOrElse(Subject.Absent)
@@ -90,29 +92,36 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
     // MaxManifestPieces passages). The remaining heap-block count decreases even if other sessions grow.
     private val postingsStart=1L<<60
     def intervals(b: Binding,after: Long,limit: Int): Option[Long] =
-      if(after>=postingsStart) ownPostings(b,after-postingsStart,limit)
+      if(after>=postingsStart) admittedPostings(b,after-postingsStart,limit)
       else membership(b,after,limit).orElse(Some(postingsStart))
 
-    /** GenerationRows.piece admits own search postings unconditionally. Prove the reverse direction:
-      * each such posting must have a chunk at a selected own slot. The forward walk checks its identity,
-      * uniqueness and data. A posting's legacy tie, including NULL, is not its storage slot.
+    /** Check every posting GenerationRows.piece admits against actual storage membership. The
+      * preceding membership walk proved disjoint current intervals, including the open end, and ruled
+      * out a closed interval with a future end. Thus the first open upper bound past an ordinal is
+      * the only possible governing interval, even when its origin is a grandparent.
       * ch_search_session can exhaust a short session; it has no second seek column. Otherwise inspect
       * bounded heap ranges by TID before filtering: this can visit unrelated sessions, but never sorts or
       * materializes an entire source. The layout fence includes this relation's physical identity. */
-    private def ownPostings(b: Binding,remaining: Long,limit: Int): Option[Long] = {
+    private def admittedPostings(b: Binding,remaining: Long,limit: Int): Option[Long] = {
       val g=b.source.generation
-      val (outside,lineArgs)=b.source.lineage.filter(_.version>0).fold(("",List.empty[Sql.Param])) { pin =>
-        (""" OR NOT coalesce((SELECT m.origin=? AND m.lo<=ch.ordinal FROM ch_lineage_segments m
-          WHERE m.lineage=? AND m.kind='piece' AND m.since IS NOT NULL AND m.until IS NULL
-          AND (m.hi_major,m.hi)>(0,ch.ordinal) ORDER BY m.hi_major,m.hi LIMIT 1),false)""",List[Sql.Param](g,pin.id))
+      val (rankColumn,admitted,invalid,params)=b.source.lineage.filter(_.version>0) match {
+        case None => ("","s.generation=?","ch.generation IS DISTINCT FROM ? OR ch.ordinal<0 OR ch.ordinal>=?",List[Sql.Param](g,g,b.count))
+        case Some(pin) =>
+          def selectedAt(slot: String) = s"""coalesce((SELECT m.origin=s.generation AND m.lo<=$slot FROM ch_lineage_segments m
+            WHERE m.lineage=? AND m.kind='piece' AND m.since IS NOT NULL AND m.until IS NULL
+            AND (m.hi_major,m.hi)>(0,$slot) ORDER BY m.hi_major,m.hi LIMIT 1),false)"""
+          // Search admits own postings even with a NULL tie, inherited ones by the posting's tie.
+          // Independently, the ID's *chunk* must occupy a selected slot of its own labelled origin.
+          (",ordinal",s"(CASE WHEN s.generation=? THEN true ELSE ${selectedAt("s.ordinal")} END)",
+            s"ch.generation IS DISTINCT FROM s.generation OR ch.ordinal<0 OR ch.ordinal>=? OR NOT ${selectedAt("ch.ordinal")}",
+            List[Sql.Param](g,pin.id,b.count,pin.id))
       }
       def examine(seek: String,args: List[Sql.Param]): Int = {
-        val (read,bad)=Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id,session_id,generation FROM ch_search_chunks $seek)
+        val (read,bad)=Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id,session_id,generation$rankColumn FROM ch_search_chunks $seek)
           SELECT (SELECT count(*) FROM batch),EXISTS(SELECT 1 FROM batch s LEFT JOIN LATERAL
             (SELECT generation,ordinal FROM ch_chunks WHERE id=s.id LIMIT 1) ch ON true
-            WHERE s.session_id=? AND s.generation=? AND
-            (ch.generation IS DISTINCT FROM ? OR ch.ordinal<0 OR ch.ordinal>=?$outside))""",
-          (args++List[Sql.Param](id,g,g,b.count)++lineArgs)*)(r => (r.getInt(1),r.getBoolean(2))).get
+            WHERE s.session_id=? AND $admitted AND
+            ($invalid))""",(args++List[Sql.Param](id)++params)*)(r => (r.getInt(1),r.getBoolean(2))).get
         requireFact(!bad,Reason.Posting); read
       }
       if(remaining==0L) {
