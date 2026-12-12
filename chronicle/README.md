@@ -245,7 +245,7 @@ the published-piece index, and folded substring matching in the Archive's Lexica
 
 The `config` refusals for the unfinished stores list the remaining work:
 
-- **ClickHouse:** the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence and cleanup of staged or obsolete rows; serving wiring.
+- **ClickHouse:** the archive index, embedding progress and session vector widths; second-space rules; checkpoint reuse precedence and cleanup of staged or obsolete rows; serving wiring.
 - **MongoDB:** the archive index; second-space rules; serving wiring.
 
 ClickHouse has a dark native `UploadStore` as described below; neither selection nor filesystem upload placement is enabled by it.
