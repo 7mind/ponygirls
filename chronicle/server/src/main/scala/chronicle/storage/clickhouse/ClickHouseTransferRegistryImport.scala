@@ -30,8 +30,31 @@ private[clickhouse] final class ClickHouseTransferRegistryImport(declaration: Ar
   def stage(row: Record): NativeRow = ClickHouseTransferRegistryImportRows.stage(row)
   def restore(kind: Logical, native: Json): Record = ClickHouseTransferRegistryImportRows.restore(kind, native)
 
-  private def priced(row: Record, input: FrozenRecord): IO[(Cost, Option[EmbeddingSpaceDescriptor])] = {
+  /** Installing reads the focus, then each window once to assemble and once to erase. Price both complete
+    * scratch frames using the staging encoder, including the parent cursor and the actual offset each time. */
+  private def priceInstallingReads(row: Record, snapshot: Digest): Unit = {
     val k = key(row)
+    def framed(r: Record): Long = ClickHouseTransferStage.prepare(r, snapshot, _ => this).frameBytes
+    def base64Bytes(bytes: Long): Long = ((bytes + 2L) / 3L) * 4L
+    val marker = Vector(0.toByte)
+    val readsPerWindow = 2L
+    var left = bounds.bytes - framed(row)
+    // The snapshot and reservation digests have identical encoded widths. Only the base64 data length varies
+    // between the marker and the real payload; neither alphabet needs JSON escaping in this frame.
+    ClickHouseTransferStage.obligationsAt(snapshot, row).foreach { o =>
+      requireKey(o.ref.length <= Blocks.ValueBytes, Refusal.Limit, k)
+      (0L until o.ref.length by BlockBytes.toLong).foreach { offset =>
+        val payload = (o.ref.length - offset).min(BlockBytes.toLong)
+        val frame = framed(Record.ValueBlock(k, o.field, offset, marker)) - base64Bytes(marker.size) + base64Bytes(payload)
+        requireKey(frame <= left / readsPerWindow, Refusal.Limit, k)
+        left -= frame * readsPerWindow
+      }
+    }
+  }
+
+  private def priced(row: Record, input: FrozenRecord): IO[(Cost, Option[EmbeddingSpaceDescriptor])] = IO.defer {
+    val k = key(row)
+    if (blocked(row)) priceInstallingReads(row, input.source.witness.snapshot)
     Registry.measure(row, input, declared, config.units, config.maxAnswerBytes).map { (cost, space) =>
       val next = row match {
         case _: Record.Adoption => verifyInverse.size

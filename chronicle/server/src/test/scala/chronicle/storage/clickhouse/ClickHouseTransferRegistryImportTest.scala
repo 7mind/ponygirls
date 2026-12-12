@@ -166,6 +166,24 @@ final class ClickHouseTransferRegistryImportTest extends ClickHouseTransferFixtu
     }
   }
 
+  test("a blocked descriptor must fit both installing reads, including every window's parent cursor") {
+    ClickHouseFixture { f =>
+      val bounds = Bounds(32, 2820000L)
+      val bytes = canonicalJson(Json.fromString("a" * BlockBytes))
+      val record = Record.Profile("p" * 4096, base.embedding.id, "retired policy",
+        Value.Blocked(ValueForm.SemanticJson, ValueRef(bytes.size.toLong, Digest.hash(bytes))))
+      val windows = bytes.grouped(BlockBytes).zipWithIndex.map((b, i) =>
+        Record.ValueBlock(key(record), ValueField.Descriptor, i.toLong * BlockBytes, b)).toVector
+      val source = new FrozenMemory(id(f), authority ++ registry ++ Vector(record) ++ windows, bounds)
+      run(open(f, bounds).use { t => IO.blocking {
+        val before = run(t.standing())
+        val error = refused(Refusal.Limit, Some(Logical.Profile))(source.admit(t))
+        assertEquals(error.range, Some(rangeOf(key(record))))
+        assertEquals(run(t.standing()), before)
+      }})
+    }
+  }
+
   test("whole-ledger closure refuses a foreign namespace even when the expected ledger ends empty") {
     ClickHouseFixture { f =>
       val e = f.recorded()._1

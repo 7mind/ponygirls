@@ -747,6 +747,9 @@ Validation/install across all kinds charged 249 versions and 1,215,618 bytes. Bo
 block headers. These small closed slices measure the protocol, not production throughput. The source's
 separate PostgreSQL TOAST charge still applies: a repetitive string just above 1 MiB refused `Limit:Profile`
 before export. The paired blocked fixture crosses the canonical block grid through JSON escaping instead.
+Registry charges both complete scratch frames for each descriptor window, including the parent cursor on each
+read: installation reconstructs the descriptor, then reads the same windows again to consume them. At a
+2,820,000-byte run bound, a blocked profile with a 4,096-byte ID refuses before reservation, not during install.
 
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
