@@ -64,12 +64,14 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   for((form,n) <- List(SpaceForm.Text -> 3,SpaceForm.Piece -> 3,SpaceForm.Piece -> 0)) test(s"$form/$n: switch retains the earlier bits and published metadata, without enabling or relabeling them") {
     plant(form,n,true) { p =>
       val f=p.f; val h=p.h; val b=h.row.seal.binding; val key=PiecesPreparationJournal.Key(p.id,b.source.generation)
-      def unaffected=(f.archive.session(Owner,p.id).view,f.transitionJob(p.incoming),f.transitionJob(p.job.jobId),f.readTransition { (j,pieces,heads,_) =>
+      def unaffected=(f.archive.session(Owner,p.id).view,f.archive.statuses(Owner,0,100),f.transitionJob(p.incoming),f.transitionJob(p.job.jobId),f.readTransition { (j,pieces,heads,_) =>
         (j.history(key),heads.manifestHead(p.id.toString),pieces.admissionAccounts(None,16),pieces.admissionMemberships(None,16)) })
       assertEquals(b.fence.target.map(_.profile),Some(next.profile))
       val before=unaffected; val receipt=p.switch.install(h); assertEquals(unaffected,before)
       assertEquals(p.row,h.row.copy(receipt=Some(receipt))); assertEquals(readonly(p).install(h),receipt)
       p.read { v =>
+        val actual=v.source.subject().asInstanceOf[HeldPiecesWork.Subject.Ready].binding
+        assertEquals(actual,b.copy(fence=b.fence.copy(expected=Some(receipt.head))))
         val record=v.index.manifestRecords(None,16).find(_.source==p.id.toString).get
         assertEquals(record.head,receipt.head); assertEquals(record.incarnation,receipt.life); assertEquals(record.chunkCount,n)
         val attrs=SessionProjection.publishedAttributes(SessionProjection.Publication(b.source.generation,1,b.source.lineage,p.job.snapshot.metadata,p.chunks.flatMap(_.tags).distinct.toList)).sorted(using ProjectionAttribute.ordering)
@@ -84,7 +86,12 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
         val want=p.chunks.zipWithIndex.map { (chunk,i) => PublishedVector(i,chunk.id.toString,HeldOrdinal.Legacy(p.ordinals(i)),values) }
         assertEquals(page.pieces,want)
         val parts=p.chunks.zip(want).map { (c,w) => RestorePiece(InputChunk.withSegments(c.id.toString,c.text,ChunkProvenance("piece",None,None,None),Vector(c.text,c.summary,c.tags.mkString(" "))),w.ordinal,Some(values)) }
-        assertEquals(record.digest,parts.foldLeft(StageProgress.Empty)(HeldProgress.append).digest)
+        val expected=parts.foldLeft(StageProgress.Empty)(HeldProgress.append)
+        assertEquals(record.digest,expected.digest)
+        if(n>0) {
+          val stored=v.index.manifestPieces(p.id.toString,receipt.head.pin,0,n)
+          assertEquals(stored.foldLeft(StageProgress.Empty)((at,piece) => StageProgress.combine(at,piece.digest)),expected)
+        }
         assertEquals(query(v.index,p.id,Owner,RetrievalMode.Lexical),Nil)
       }
       f.indexing(true)
