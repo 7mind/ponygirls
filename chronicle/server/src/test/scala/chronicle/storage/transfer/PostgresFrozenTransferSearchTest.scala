@@ -71,7 +71,7 @@ private[chronicle] abstract class PostgresFrozenTransferSearchContract extends m
   private def uninstalled(f: PostgresTransferFenceFixture.Fixture,stop: Option[RuntimeException] = None): PostgresArchive =
     new PostgresArchive(f.db,f.config) {
       // Same predecessor publication path as the fill contract: a real archive switch without a pieces installation.
-      override protected def piecesPreparationLane(l: PiecesPreparation.Lane): PiecesPreparation.Lane = PiecesFillFixture.noPreparation(l)
+      override protected def piecesPreparationLane(l: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = PiecesFillFixture.noPreparation(l)
       override protected def installPreparedPieces(work: => Unit): Unit = ()
       override protected def piecesFillLane(real: PiecesFill.Lane): PiecesFill.Lane = stop.fold(real) { paused =>
         new PiecesFill.Lane {
@@ -340,7 +340,7 @@ private[chronicle] abstract class PostgresFrozenTransferSearchContract extends m
       val settings = f.config.copy(indexing=f.config.indexing.copy(incrementalPublication=true,metadataHorizonWindows=PiecesCarryFixture.Horizon))
       val trace = new PiecesCarryFixture.Trace(16)
       val archive = new PostgresArchive(f.db,settings) {
-        override protected def piecesPreparationLane(l: PiecesPreparation.Lane): PiecesPreparation.Lane = trace.lane(l)
+        override protected def piecesPreparationLane(l: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = trace.lane(l)
       }
       val root = PublicationFixtures.request(PublicationFixtures.dense(24))
       val session = archive.ingest("a",root).sessionId
