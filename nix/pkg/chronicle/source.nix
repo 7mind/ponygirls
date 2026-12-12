@@ -48,6 +48,7 @@ let
   webEntries = [ "package.json" "web" "generated/typescript" "tests/archive-expression-cases.json" "tests/recorded-yolo-profile-cases.json" "tests/archive-search-word-place.json" "tests/archive-row-tags.json" "tests/archive-one-item-terms.json" ];
   # The scripts the fast gate and chronicle-backend-full run; not the inner-loop dispatcher chronicle/scripts/test.sh.
   tests = [ "chronicle/server/src/test" "chronicle/tests" "chronicle/models" "chronicle/config.example.json"
+    "shared/retrieval-postgres/src/test/scala/ponygirls/retrieval/postgres/ManifestAnnFixture.scala"
     "chronicle/scripts/test-postgres.sh" "chronicle/scripts/test-fast.sh" "chronicle/scripts/fast-suites.txt" "chronicle/scripts/sbt.sh"
     # LegacyFreeCheckTest runs the retained post-deployment check, EpochDownScriptTest the S1 down-script, UploadBoundaryTest the S2 one,
     # StagedGenerationTest the streamed publication's, WindowReuseTest the window reuse's, GenerationLineageTest the lineage's,

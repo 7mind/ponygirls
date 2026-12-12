@@ -303,7 +303,8 @@ version prefix (`generation.`) with the published generation ID. This is not a c
 cannot detect a wrong digest, missing or different pieces, wrong metadata, or a missing or inconsistent receipt
 under a matching version prefix. Every other live published session goes to the existing per-session fill
 outside the snapshot, with the ordinary writer's piece count limit. That fill judges the live publication on
-entry and can resume previously committed checkpoints. A publication reported stale is counted as stale until
+entry and can resume previously committed checkpoints. Pieces fill also tightens the transaction-local lock timeout
+before taking fill locks, including on an entry creation that waits for another writer. A publication reported stale is counted as stale until
 its single revisit after the walk settles it. A retryable lock or writer refusal in either pass is deferred after
 four retries with a 100 ms pause; the walk continues. A pieces refusal that also carries a cleanup or observation
 failure stops the command instead of being retried. A fully current corpus needs no writes.
@@ -3152,22 +3153,15 @@ selected. Its lexical rule matches Unicode words rather than substrings, applies
 and understands quoted phrases, `or`, and leading minus.
 The shared search index serves production-size corpora on PostgreSQL only; see [Corpus limits by store](../shared/retrieval-core/README.md#corpus-limits-by-store).
 
-For PostgreSQL `shared` search, fill the shared index, build the Manifest vector index for the deployment's embedding
-dimension, analyze the pieces table, select `search.indexScan: approximate`, then restart. See the [PostgreSQL
-adapter's index instructions](../shared/retrieval-postgres/README.md#operating-the-manifest-vector-index) for the
-statements and index states. `approximate` cannot start unless that index is ready; losing it at runtime makes broad
-semantic or hybrid reads above the exact threshold fail `unavailable`, not fall back to an exact scan. Approximate
-ranking can miss a near piece; lexical, named-session and small-corpus reads still rank exactly.
-
-In production, 6,973,572 pieces refer to 5,370,611 distinct texts within their owners, with 77 texts shared by
-at least 321 pieces and up to 11,394 pieces sharing one text; the shared reader's approximate scan can run out of
-admitted picks at an equal-vector group and refuse with `unavailable: retrieval candidate window is incomplete`,
-not return a short window or fall back to exact rank.
-In the adapter's fixture, 20,001 pieces of one vector gave 776 of the 1,000 picks a read needs, from the first
-scan and from the widened scan alike, and the refusal occurred in 4 of 12 fresh builds of the same rows.
-As the [PostgreSQL adapter's equal-vector measurements](../shared/retrieval-postgres/README.md#operating-the-manifest-vector-index)
-explain, approximate search is not fit for corpora with such groups until the shared index stores one vector for
-equal texts, which is not implemented.
+For PostgreSQL `shared` search, fill the shared index, build and analyze the Manifest ANN **entries** index for
+the deployment's embedding dimension, and check `Ready` and the full cursor plan before selecting
+`search.indexScan: approximate` and restarting. See the [PostgreSQL adapter’s index instructions](../shared/retrieval-postgres/README.md#operating-the-manifest-vector-index).
+Serve and standby refuse to listen with approximate shared search unless the entries index is `Ready`; the old
+pieces index is not sufficient. If the required index is lost while serving, broad semantic and hybrid reads
+above the exact threshold refuse `unavailable`, with no fallback. Lexical, named-session and small-corpus reads
+still rank exactly. Byte-identical stored vectors share an ANN entry (in the `text` form, an owner's equal texts
+supply identical stored vectors), but each piece needs its own admission. Approximate ranking can miss a near
+piece, and a window still short after the wider pass is refused, never returned as a short answer.
 
 This selects `search_sessions`, `related_sessions`, `list_facets` and `search_tags` in MCP (including the MCP test
 model's tools), and `Search`, `ScopedSearch`, `Related`, `Facets` and `ScopedFacets` on the versioned socket. The
@@ -3177,10 +3171,10 @@ MCP catalog follows the selected reader. The dashboard's Archive uses its own `A
 **What the shared index does not do yet in this release** (the owner's decisions of 11 December 2026). With
 `search.index: shared`:
 
-- **Semantic and Hybrid search are not fit for production's corpus yet.** An exact scan does not finish at that
-  size, and the approximate scan can refuse a search near a large group of equal texts (the paragraph on
-  production's counts above). The cure, one vector for equal texts in the approximate index, is not built; it is
-  due before a production deployment selects `shared`. Lexical search is not affected.
+- **Semantic and Hybrid opt-in requires real-data checks.** An exact scan does not finish at production corpus
+  size. Fixture results for the entries index do not establish production readiness; check recall, latency and
+  completion on representative real queries and scopes before selecting approximate shared search. Lexical search
+  is not affected.
 - **Sessions published under an earlier embedding space are not in the shared index.** `search-fill` holds them
   and counts them under the hold for the embedding space. Neither door's search reaches them; the difference is
   that the legacy door's facet counts and tag lists count every published session, and the shared door's do not

@@ -613,12 +613,14 @@ existing REPEATABLE READ or SERIALIZABLE transaction (including any earlier writ
 `config`, not a fallback. Explicit `among`, lexical rank and BestEffort keep
 the single-statement exact path, also under READ COMMITTED. No new transaction, connection or write is needed.
 
-Its HNSW origin scan joins ranges against current T2-scoped, consenting, profile-and-space-compatible
-installs before limiting **logical slots**. Retained install-token/ordinal pairs
-are batched with the existing input bindings, checked for unique slots within the selected installs' declared
-ranges, and ranked by the same binary64 stored-vector distances as exact rank. An unreadable selected vector
-is incomplete. The vector leg does not check payload outside that window; installation seal and
-maintenance readback verify the full stored version. Exact rank still checks all admitted pieces.
+HNSW scans entries with one row per byte-identical **stored** vector in a namespace, profile and space.
+Equal texts with different stored bytes do not share an entry. Each hit expands through the piece references
+and ranges to current T2-scoped, consenting, profile-and-space-compatible installs; an entry grants no
+admission. The cut counts **logical slots**, not entries, including translated carries and fan-out to multiple
+installs. Retained install-token/ordinal pairs are batched with the existing input bindings, checked for unique
+slots within their declared ranges, and reranked by the same binary64 distances from the inline stored vectors
+as exact rank. An unreadable selected vector is incomplete. ANN does not check payload outside its window;
+installation seal and maintenance readback verify the full stored version. Exact rank still checks all admitted pieces.
 
 Every opted-in request counts the admitted installs' declared logical slots up to `max(20,001, legSize + 1)`
 before scanning vectors, with or without attribute filters. The count sums install metadata; it neither
@@ -637,69 +639,56 @@ Neither exclusions nor words refill the vector leg.
 
 ### Operating the Manifest vector index
 
-**Equal vectors.** The shared index stores a vector per piece, so equal texts can repeat the same index key many
-times. As [measured in Haystack](../../haystack/server/README.md#the-unified-search-on-postgresql), with groups
-of roughly 321 or more equal vectors, a pgvector HNSW scan can reach the group and end without reaching other
-pieces; whether it does depends on the index build, and admission can leave still fewer picks. If both scans
-end short, a broad approximate read refuses with `unavailable` / `Incomplete` (`retrieval candidate window is
-incomplete`); it never returns a shorter candidate window or falls back to exact rank. In the Chronicle fixture,
-20,001 copies of one vector gave 776 of the required 1,000 picks on both scans in one reproduction, and the
-refusal occurred in 4 of 12 fresh builds. In production Chronicle's deployed embedding space (11 December 2026),
-6,973,572 pieces refer to 5,370,611 distinct texts within their owners: 618,874 texts are shared by at least two
-pieces (2,221,835 pieces, 32%), 18,802 by at least 11, 329 by at least 100, 77 by at least 321 (70,257 pieces),
-and 20 by at least 1,000; the largest group has 11,394 pieces. The legacy `text` form stores one vector per
-owner's distinct text and does not have these groups. The approximate path is not fit for a corpus with such
-groups until the shared index holds one vector for equal texts; that is not implemented.
+The entries graph avoids indexing a large group of byte-identical stored vectors as separate HNSW nodes. For
+example, in Chronicle's deployed `text` form, equal texts of one owner supply identical stored vectors. Distinct
+vectors can still round to the same normalized halfvec key, and graph traversal can still end short or miss near
+neighbours; the wider retry does not guarantee completion or recall.
 
-Build after loading the data, before enabling any approximate caller. The adapter does not execute this DDL
-in migrations, initialization or reads. One index serves **all Manifest namespaces of that dimension** in the
-database (in the shared Manifest schema); Direct does not use it. Use the same search path as the application,
-resolving `pony_retrieval_mf_pieces` and pgvector. `ManifestVectorIndex.name(dimensions)` gives the index name;
-`buildSql(dimensions)`, `dropSql(connection, dimensions)` and `analyzeSql` give the commands. The index is the one
-of that name **in the schema of the pieces relation** as the search path resolves it; an index of the same name in
-another schema of the path is not it (PostgreSQL creates an index in its table's schema). For 768 dimensions:
+After filling the shared index, build and analyze the entries index for the deployment dimension, then check
+`Ready` and the real cursor plan before opting in. The adapter does not execute this DDL in migrations,
+initialization or reads. One index serves **all Manifest namespaces of that dimension** in the resolved entries
+schema; Direct does not use it. Use the application's search path for pgvector and resolve the schema of
+`pony_retrieval_mf_ann_entries`. `ManifestAnnIndex.name(dimensions)`, `buildSql(dimensions)`,
+`analyzeSql` and `dropSql(connection, dimensions)` supply the names and commands. For 768 dimensions
+(substitute the resolved `<schema>`):
 
 ```sql
-CREATE INDEX CONCURRENTLY IF NOT EXISTS pony_retrieval_mf_hnsw_768
-  ON pony_retrieval_mf_pieces USING hnsw
+CREATE INDEX CONCURRENTLY IF NOT EXISTS pony_retrieval_mf_ann_hnsw_768
+  ON <schema>.pony_retrieval_mf_ann_entries USING hnsw
   ((l2_normalize(embedding)::halfvec(768)) halfvec_cosine_ops)
   WHERE vector_dims(embedding) = 768;
-ANALYZE pony_retrieval_mf_pieces;
+ANALYZE <schema>.pony_retrieval_mf_ann_entries;
 ```
 
 Run concurrent DDL outside transaction blocks. A concurrent build permits ordinary writes but can wait on
 open transactions, and its graph build needs memory and I/O. Size `maintenance_work_mem` for the index
-build, allowing for the host's other work. `ManifestVectorIndex.state(connection, dimensions)` reports
-`Absent` if the pieces relation has no relation of that name in its schema (or the pieces relation does not
-resolve), `Foreign` if that name is another relation's or has another definition, `Invalid` if the right index is
-not valid, ready and live, `Pending` if it is the right, valid index that PostgreSQL's planner leaves out for
-the calling transaction, and `Ready` otherwise. `Pending` means `pg_index.indcheckxmin` is set and the catalog
-row's `xmin` does not precede the transaction's snapshot xmin; a plain `CREATE INDEX` or `REINDEX` over broken
-HOT chains sets the flag, a concurrent build does not. The index is `Ready` for any transaction whose snapshot
-permits, so a read refused as `Pending` is retried after older transactions end; nothing is rebuilt. Known
-limit: the check compares the catalog row's raw `xmin`, where the planner treats a frozen row as older than every
-snapshot; for a flagged index whose catalog row is more than about two billion transactions old it can answer
-`Pending` where the planner would use the index. An index built by the concurrent statement above never carries
-the flag. The check
-reads the catalog in the caller's snapshot. A canceled build can leave an invalid index; `IF NOT EXISTS` does
-not repair it. After checking that it is `Invalid` and no build is still running, drop it, build again, analyze
-and check for `Ready` from a fresh session. `dropSql(connection, dimensions)` names the index schema-qualified
-from the resolved pieces relation (`<schema>` below), never by a bare name:
+build, allowing for the host's other work. `ManifestAnnIndex.state(connection, dimensions)` checks the catalog
+in the caller's snapshot. `Absent` means no index object of the expected name in the resolved entries schema
+(or no entries relation); build it. `Foreign` means that name belongs to another relation or definition; resolve
+the conflict, without dropping a foreign object. `Invalid` means the right index is not valid, ready and live;
+a canceled build can leave it this way and `IF NOT EXISTS` does not repair it. Once the build has stopped,
+drop it, rebuild, analyze and check for `Ready` from a fresh session. The drop command resolves the entries
+schema and qualifies the index name:
 
 ```sql
-DROP INDEX CONCURRENTLY IF EXISTS <schema>.pony_retrieval_mf_hnsw_768;
+DROP INDEX CONCURRENTLY IF EXISTS <schema>.pony_retrieval_mf_ann_hnsw_768;
 ```
 
-Do not drop a `Foreign` object using that command; resolve the name/definition conflict first. Disable opt-in
-and drain active approximate reads before changing an index in service. Check the actual cursor plan before
-enabling ANN: readiness checks the catalog definition, not the planner's choice. For scans, set the **database
-role's** `work_mem` to match deployment. The first-pass memory budget is 16 MB at 4 MB `work_mem` and 256 MB
-at the team deployment's 64 MB; raising the tuple limit alone does not raise the memory limit.
+`Pending` means the valid index has `pg_index.indcheckxmin` set and its catalog row's `xmin` does not precede
+the snapshot xmin. A plain `CREATE INDEX` or `REINDEX` over broken HOT chains can set this flag, not the
+concurrent build above. Wait for older transactions to end and open a fresh transaction; do not rebuild. A
+flagged catalog row more than about two billion transactions old can report `Pending` even where the planner
+uses the index (the check compares raw `xmin`, where the planner treats a frozen row as older than all snapshots).
+Disable opt-in and drain active approximate reads before changing an index in service.
+`Ready` is a catalog check, not a guarantee of planner choice; inspect the full guarded cursor. For scans, set
+the database role's `work_mem` to match deployment. Raising the tuple limit alone does not raise the memory limit.
 
-On the owned 200,704-piece clustered fixture (768 dimensions, PostgreSQL 18.7 / pgvector 0.8.7), the concurrent
-build took 24.632 s at `maintenance_work_mem=2GB` and `max_parallel_maintenance_workers=4` (1-minute host load
-32.13 → 31.64). `ANALYZE` on the pieces relation took 0.930 s (31.64 → 31.64). These are fixture observations,
-not production build estimates.
+The retired `pony_retrieval_mf_hnsw_<dimensions>` on pieces neither satisfies nor blocks this gate. After old
+readers are drained, verify the old name, schema, table and definition in the catalog before manually running
+`DROP INDEX CONCURRENTLY IF EXISTS <schema>.pony_retrieval_mf_hnsw_768` (example for 768 dimensions).
+Never drop a foreign object. The adapter does not remove either index automatically. Entry collection checks
+all physical references, including held and carried pieces, under a namespace gate. Unreferenced entries
+are reclaimed when no writer holds the gate; queued checks remain visible in the collection backlog until then.
 
 ### Measuring Manifest rank
 
@@ -714,13 +703,13 @@ SET work_mem = '64MB'`); each measurement checks `SHOW work_mem` in a fresh sess
 
 - `diagnose <existing-run-dir> <work_mem> <corpus> [session slot]` queries the unmodified fixture (default: session 1,
   slot 1).
-  It measures bare HNSW on physical origins, replays the adapter cursor with the settings observed at its
-  `DECLARE`, and compares the resulting logical picks with the reranked and grouped witnesses. Each ANN cut
-  has an exhaustive control using exactly the same halfvec cosine expression, as well as a control using the
-  adapter's ungrouped stored-vector cut. The filtered scope admits the first 103 sessions; the bare scan does
-  not know that filter. Plans are written to the run directory.
-- `diagnose-planted <existing-run-dir> <work_mem> <corpus>` reuses the loaded graph, updating 110 stored vectors in a
-  transaction that rolls back after the measurement. The query points along the first coordinate. Ten
+  It compares bare HNSW entry IDs against exhaustive halfvec entry IDs of the same namespace and binding.
+  It also replays the adapter cursor with the settings observed at its `DECLARE` and compares its admitted
+  logical slots against the exhaustive admitted halfvec cut and the inline stored-vector cut. It checks final
+  scores and grouped witnesses separately. The filtered scope admits the first 103 sessions; the bare scan
+  does not know that filter. Plans are written to the run directory.
+- `diagnose-planted <existing-run-dir> <work_mem> <corpus>` reuses the loaded graph, replacing 110 inline vectors and relinking the
+  affected pieces to their own entries in a transaction that rolls back after the measurement. The query points along the first coordinate. Ten
   neighbours have cosines 0.99–0.90, 100 more grade from 0.89 to 0.75, and the exhaustive control verifies
   that the background is at or below 0.5. Some installs change pins and rotate the origin range, so their
   planted piece's logical ordinal differs from its stored slot. At most two plants share a source, matching
@@ -729,6 +718,13 @@ SET work_mem = '64MB'`); each measurement checks `SHOW work_mem` in a fresh sess
   broad and selective reads, and records the first-pass row counts. A short pass probes the bounds independently
   outside timing. `measure-retry <existing-run-dir> <work_mem>` times a real wider pass by forcing only the
   first ANN SQL cut short in the random fixture.
+
+#### Historical observations on the retired per-piece graph
+
+These measurements predate the entries graph; they are not build-time, recall or latency evidence for it.
+On the owned 200,704-piece clustered fixture (768 dimensions, PostgreSQL 18.7 / pgvector 0.8.7), the old
+concurrent build took 24.632 s at `maintenance_work_mem=2GB` and `max_parallel_maintenance_workers=4`
+(1-minute host load 32.13 → 31.64). `ANALYZE` on the pieces relation took 0.930 s (31.64 → 31.64).
 
 **Warm timings on one 200,704-piece clustered graph.** For each scope and role setting, two warm-ups and
 five timed reads per handle. The clustered query is session 1/slot 1. Times below are medians in milliseconds;

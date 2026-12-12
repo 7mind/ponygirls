@@ -129,7 +129,7 @@ private[chronicle] class SearchFill(db: Database,resolution: EmbeddingResolution
   }
 
   private def write(walked: Source): Outcome = db.searchUnits.writeJoined { (c,_,pieces,heads) =>
-    Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Lock),RepairLockTimeout.toMillis)
+    tightenRepairLock(c)
     // Take the startup-sensitive relation locks before any row or advisory locks; do not queue behind DDL.
     Sql.exec(c,"LOCK TABLE ch_jobs IN ROW EXCLUSIVE MODE NOWAIT")
     Sql.exec(c,"LOCK TABLE ch_revision_info, ponygirls_indexing_preferences IN ACCESS SHARE MODE NOWAIT")
@@ -187,6 +187,10 @@ private[chronicle] object SearchFill {
   val Retries = 4
   val RetryPause = 100.millis
   private val RepairLockTimeout = 100.millis
+  private[chronicle] def tightenRepairLock(c: Connection): Unit = {
+    Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Lock),RepairLockTimeout.toMillis)
+    ()
+  }
   private val PageSize = 128
   private val ProgressEvery = 1000
   private val RetrievalVersions = ponygirls.retrieval.postgres.PostgresRetrieval.migrationVersions.toSet

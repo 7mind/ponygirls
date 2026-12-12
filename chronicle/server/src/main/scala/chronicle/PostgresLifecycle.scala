@@ -5,7 +5,7 @@ import java.sql.{Connection,SQLException}
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Using
 import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql,ManagedToken}
-import ponygirls.retrieval.postgres.ManifestVectorIndex
+import ponygirls.retrieval.postgres.ManifestAnnIndex
 
 /** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
@@ -392,9 +392,9 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     }
   }
   override private[chronicle] def requireApproximateSearch(): Unit = {
-    import ManifestVectorIndex.State.*
+    import ManifestAnnIndex.State.*
     val dimensions=db.profiles.preferred.embedding.dimensions
-    val found=db.transaction(c => ManifestVectorIndex.state(c,dimensions))
+    val found=db.transaction(c => ManifestAnnIndex.state(c,dimensions))
     val remedy=found match {
       case Ready => return
       case Absent => "build and analyze the index before enabling approximate search"
@@ -402,7 +402,9 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
       case Invalid => "the build is unfinished or failed; check the build before repairing the index"
       case Pending => "the index is built but not usable in this snapshot; try again after older transactions finish"
     }
-    throw DomainError("config",s"Manifest vector index ${ManifestVectorIndex.name(dimensions)} is $found; $remedy")
+    val error=DomainError("config",s"Manifest ANN index ${ManifestAnnIndex.name(dimensions)} is $found; $remedy")
+    error.initCause(ManifestAnnIndex.NotReady(found))
+    throw error
   }
 
   /** The progress lines (the claim-order start fill's count) are reported after the whole start succeeded: a start that

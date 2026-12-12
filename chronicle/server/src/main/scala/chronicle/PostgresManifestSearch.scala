@@ -5,7 +5,7 @@ import java.sql.Connection
 import java.time.Clock
 import java.util.UUID
 import ponygirls.retrieval.{ManifestPin,RetrievalError,RetrievalReads}
-import ponygirls.retrieval.postgres.ManifestVectorIndex
+import ponygirls.retrieval.postgres.ManifestAnnIndex
 
 private[chronicle] final class PostgresManifestSearch(archive: PostgresArchive,settings: SearchDoor.SharedIndex,clock: Clock)
     extends ManifestSearch(settings.within,clock) {
@@ -27,9 +27,10 @@ private[chronicle] final class PostgresManifestSearch(archive: PostgresArchive,s
       original.foreach(value => Sql.exec(c,"SELECT set_config('statement_timeout',?,true)",value))
       val result=try read(pieces) catch {
         // The adapter uses config for index readiness as well as unrelated invariants. Translate only readiness.
-        case error: RetrievalError if settings.scan==SearchDoor.Scan.Approximate && error.code=="config" &&
-          error.detail.startsWith(s"Manifest vector index ${ManifestVectorIndex.name(deployment.embedding.dimensions)} is ") =>
-          throw DomainError("unavailable","semantic vector index unavailable")
+        case error: RetrievalError if error.getCause.isInstanceOf[ManifestAnnIndex.NotReady] =>
+          val refused=DomainError("unavailable","semantic vector index unavailable")
+          refused.initCause(error.getCause)
+          throw refused
       }
       materialization.begin(c)
       result

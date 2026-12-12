@@ -1,7 +1,7 @@
 package ponygirls.retrieval.postgres
 
 import java.sql.Connection
-import ponygirls.retrieval.{RetrievalChecks,Vectors}
+import ponygirls.retrieval.{RetrievalError,Vectors}
 
 /** Provisioned separately from Manifest initialization. All namespaces of this layout share the index for a dimension.
   * The index is the one named [[name]] in the schema of the ANN entries relation as the connection's search path resolves it.
@@ -14,6 +14,8 @@ import ponygirls.retrieval.{RetrievalChecks,Vectors}
   * `Ready`. */
 object ManifestAnnIndex {
   enum State { case Absent, Invalid, Pending, Foreign, Ready }
+
+  final case class NotReady(state: State) extends RuntimeException
 
   private[postgres] val relation=ManifestAnn.Entries
   private val method="hnsw"
@@ -85,6 +87,10 @@ object ManifestAnnIndex {
     val found=state(c,dimensions)
     val remedy=if(found==State.Pending) "its catalog row is too recent for this transaction's snapshot; retry once older transactions end"
       else "build the adapter's index before opting in"
-    RetrievalChecks(found==State.Ready,"config",s"Manifest ANN index ${name(dimensions)} is $found; $remedy")
+    if(found!=State.Ready) {
+      val error=RetrievalError("config",s"Manifest ANN index ${name(dimensions)} is $found; $remedy")
+      error.initCause(NotReady(found))
+      throw error
+    }
   }
 }

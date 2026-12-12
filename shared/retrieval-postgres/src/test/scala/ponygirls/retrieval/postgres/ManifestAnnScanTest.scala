@@ -41,20 +41,6 @@ class ManifestAnnScanTest extends munit.FunSuite {
     install(u,id,"whole",owner,desc,mode,rows,
       rows.grouped(ManifestEncoding.PageRows).zipWithIndex.map((page,i) => pieces(i*ManifestEncoding.PageRows,page)).toVector,None)
 
-  // This unit does not have the append hook yet. Intern the pieces installed by the ordinary write path.
-  private def link(c: Connection,index: PostgresRetrieval): Int = {
-    val ns=key(index.namespace)
-    exec(c,s"""INSERT INTO ${ManifestAnn.Entries}(namespace,profile,space,digest,embedding)
-      SELECT ?,?,?,sha256(bits),embedding FROM (
-        SELECT DISTINCT ON (vector_send(embedding)) vector_send(embedding) AS bits,embedding
-        FROM pony_retrieval_mf_pieces WHERE namespace=? AND embedding IS NOT NULL ORDER BY bits
-      ) vectors ORDER BY bits""",ns,profile.id,profile.space.id,ns)
-    exec(c,s"""UPDATE pony_retrieval_mf_pieces p SET ${ManifestAnn.EntryId}=e.id FROM ${ManifestAnn.Entries} e
-      WHERE p.namespace=? AND e.namespace=p.namespace AND e.profile=? AND e.space=?
-        AND e.digest=sha256(vector_send(p.embedding)) AND vector_send(e.embedding)=vector_send(p.embedding)""",
-      ns,profile.id,profile.space.id)
-  }
-
   private def allowed(owners: String): String = IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,owners)
   private def scan(index: PostgresRetrieval,r: RankRequest): RetrievalPlan = {
     val ns=key(index.namespace)
@@ -127,7 +113,10 @@ class ManifestAnnScanTest extends munit.FunSuite {
         publish(u,"hidden","hidden",Vector(row("private",vector)))
         publish(u,"padding",reader,Vector.tabulate(count)(i => row(s"padding-$i",opposite)))
       }
-      assertEquals(link(c,exact),count+1)
+      assertEquals(one(c,s"""SELECT count(*) FROM pony_retrieval_mf_pieces p JOIN ${ManifestAnn.Entries} e
+        ON e.namespace=p.namespace AND e.id=p.${ManifestAnn.EntryId}
+        WHERE p.namespace=? AND e.profile=? AND e.space=? AND vector_send(e.embedding)=vector_send(p.embedding)""",
+        key(exact.namespace),profile.id,profile.space.id)(_.getLong(1)),Some(count.toLong+1))
       c.commit()
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
       val r=request(reader)
@@ -166,7 +155,6 @@ class ManifestAnnScanTest extends munit.FunSuite {
         publish(u,"hidden","stranger",Vector(row("hidden",vector)))
         publish(u,"visible",reader,Vector(row("far",orthogonal)))
       }
-      link(c,exact)
       build(c)
       graphPlan(c)
       exec(c,"SET LOCAL hnsw.ef_search=1")
@@ -214,7 +202,6 @@ class ManifestAnnScanTest extends munit.FunSuite {
       IndexingPreferenceSql.store(c,service,policy).setChoice("opt-out",IndexingChoice.Disable)
       assertEquals(exec(c,"UPDATE pony_retrieval_mf_heads SET space=? WHERE namespace=? AND source_id=?",
         "other-space",key(exact.namespace),key("04-incompatible")),1)
-      link(c,exact)
       build(c)
       val broad=request(reader)
       val r=broad.copy(scope=broad.scope.copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("active")))))
@@ -245,7 +232,6 @@ class ManifestAnnScanTest extends munit.FunSuite {
       // A held legacy ordinal can be unknown (last), or shared by two chunks distinguished by Java's ID order.
       assertEquals(exec(c,"""UPDATE pony_retrieval_mf_pieces p SET legacy_tie=true,tie_ordinal=CASE WHEN slot>=2 THEN 0 END
         FROM pony_retrieval_mf_ranges r WHERE r.token=? AND r.namespace=p.namespace AND r.part=p.part AND r.first=0 AND p.slot<4""",group.id),4)
-      link(c,exact)
       build(c)
       val r=request(reader)
       val found=picks(c,scan(exact,r))
@@ -262,7 +248,6 @@ class ManifestAnnScanTest extends munit.FunSuite {
         (publish(u,"🦄",reader,Vector(row("pos-0",vector),row("pos-1",vector))),
           publish(u,"a",reader,Vector(row("neg-0",List(1d,-0d,0d)))))
       }
-      link(c,exact)
       val order=rows(c,s"""SELECT DISTINCT r.token,p.${ManifestAnn.EntryId} FROM pony_retrieval_mf_ranges r
         JOIN pony_retrieval_mf_pieces p USING(namespace,part) WHERE r.namespace=? ORDER BY p.${ManifestAnn.EntryId}""",
         key(exact.namespace))(_.getString(1))
@@ -286,7 +271,6 @@ class ManifestAnnScanTest extends munit.FunSuite {
         (publish(u,"a",reader,Vector(row("far",List(1d,0.20001,0d)))),
           publish(u,"z",reader,Vector(row("near",List(1d,0.2,0d)))))
       }
-      link(c,exact)
       val surrogateDistances=rows(c,s"""SELECT l2_normalize(embedding)::halfvec(3) <=> ?::halfvec(3)
         FROM ${ManifestAnn.Entries} WHERE namespace=?""",wanted,key(exact.namespace))(_.getDouble(1))
       assertEquals(surrogateDistances.distinct.size,1)
@@ -309,7 +293,6 @@ class ManifestAnnScanTest extends munit.FunSuite {
         install(u,"a","child",reader,header,mode,lead++original.slice(2,3)++tail,
           Vector(pieces(0,lead),StagePart.Carried(1,1,2),pieces(2,tail)),Some(first))
       }
-      link(c,exact)
       build(c)
       val r=request(reader)
       val found=picks(c,scan(exact,r))

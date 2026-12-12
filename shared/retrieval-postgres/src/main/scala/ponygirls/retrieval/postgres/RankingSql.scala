@@ -120,22 +120,11 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       SELECT p.chunk_count FROM publications p WHERE p.compatible AND p.chunk_count>0 LIMIT ?) bounded""",base.args++List(cap,cap))
   }
   def approximate(request: RankRequest,profile: RetrievalProfile,wanted: VectorText): RetrievalPlan = {
-    val base=completionBase(request,profile)
-    val dims=profile.space.dimensions
-    import ManifestVectorIndex.*
-    // OFFSET 0 keeps the physical index scan outermost. LIMIT counts expanded, admitted logical slots,
-    // not physical index entries; this join can emit zero, one or several slots for an origin.
-    // Keep admission as an uncorrelated membership subplan, not a rescan of the compatible installs per hit.
-    RetrievalPlan(base.sql+s""" SELECT logical.publication,logical.ordinal FROM $relation ch
-      CROSS JOIN LATERAL (
-        SELECT r.token AS publication,r.first+(ch.slot-r.part_first) AS ordinal
-        FROM pony_retrieval_mf_ranges r WHERE r.namespace=ch.namespace AND r.part=ch.part
-          AND ch.slot>=r.part_first AND ch.slot<r.part_first+r.count
-          AND coalesce(r.token IN (SELECT publication FROM publications WHERE compatible),false)
-        OFFSET 0
-      ) logical
-      WHERE ch.namespace=? AND ${predicate(dims,"ch.embedding")}
-      ORDER BY ${expression(dims,"ch.embedding")} <=> ${expression(dims,"?::vector")} LIMIT $legSize""",base.args++List(ns,wanted))
+    val sources=scoped(request.scope,request.sourceOrder)
+    val base=RetrievalPlan(s"""WITH scoped AS MATERIALIZED(${sources.sql})
+      SELECT p.publication,p.source_key FROM (${publications(s"($compatible)")}) p WHERE p.compatible""",
+      sources.args++profileArgs(profile))
+    ManifestAnnScan.entryScan(ns,base,request,profile,wanted,legSize)
   }
   private def retained(picks: Vector[RankCompletion.Pick]): RetrievalPlan = {
     // Install tokens are adapter-generated UUIDs, never caller IDs; ordinal is the translated dense slot.
