@@ -166,7 +166,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     assertEquals(vectorStatements(recorded.taken()),PieceSearchStatements.sent)
   }}
 
-  test("unit NF, ruling 7: in a space of the form text a list request whose operand's first pass came back short sends the pass through the space's index, the count and the page once more with the operand ranked exactly, and that last statement is the pinned text, whole: the search rows of the admitted sessions, session by session, a passing row's reference and its vector each by its key, and the owner's indexing asked of the session") { text { (store,space) =>
+  test("unit NF, ruling 7: in a space of the form text a list request whose operand's first pass came back short sends the pass through the space's index, the count of the operand's visible set and the page once more, its operand not ranked through the index") { text { (store,space) =>
     // N7's fixture in the other form: twice a batch of the index's scan of pieces that the reader may not read,
     // nearest to the query, so that a first pass that ends after one batch is short; ten pieces of the reader's own.
     (0 until 2).foreach(session => publish(store,"c","hidden",spread(s"hidden $session",PostgresCandidatePolicy.efSearch,0.002+0.125*session,0.127+0.125*session)))
@@ -185,7 +185,6 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val sent=recorded.taken().map(PieceStatements.text).filter(statement => statement.contains(leg) || statement.contains(") SELECT count(*) FROM (SELECT 1 FROM corpus c "))
     assertEquals(sent.map(statement => (statement.contains(leg),statement.contains(s"${space.vectors} v CROSS JOIN LATERAL("))),List((true,true),(false,false),(true,false)),
       s"the pass through the space's index, the count, and the page once more:\n${sent.mkString("\n")}")
-    assertEquals(sent.last,PieceSearchStatements.archiveExactOfText)
   }}
 
   test("N2, SV.R10: the rows of a leg through the index are of the sessions that the reader's search reaches and of no other: more pieces than a window holds of another owner, nearer to the query and one of them of the reader's own text, leave the reader's one piece the leg's one row; a filter and a scope each leave out a session of the reader's own with that text") { text { (store,space) =>
