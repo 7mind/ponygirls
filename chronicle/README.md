@@ -246,7 +246,7 @@ the published-piece index, and folded substring matching in the Archive's Lexica
 The `config` refusals for the unfinished stores list the remaining work:
 
 - **ClickHouse:** accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
-- **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement and second-space rules; serving wiring.
+- **MongoDB:** the archive index and embedding progress; second-space rules; serving wiring.
 
 Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts
 that are already built and the limits that remain.
@@ -1914,7 +1914,7 @@ set, on the shared store of units of work (`shared/mongodb-runtime`; owner decis
 of a message, jobs, publications, the search index, Activity, expression hints, collectors, publication upkeep,
 account units, run authorization, owner mutations with the rebuild and the mass retry of failed jobs, part uploads and raw files. Not yet built on MongoDB: the archive
 index, `SearchIndex.embeddingProgress`, the rule of a second registered
-embedding space, the removal of the embedding parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
+embedding space, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
 `storage: mongodb` is refused; see [Selecting a store](#selecting-a-store).
 
@@ -1946,9 +1946,7 @@ has a part of its own below):
 - **What answers `NotBuilt`.** `archiveIndex` and `SearchIndex.embeddingProgress`. (The uploads and the raw files'
   port, the owner's mutations, its mass retry of failed jobs among them, and the rebuild are built.) And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
-  rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
-  a port is theirs alone: automatic retargeting on a second embedding space and removal of the embedding parts of
-  ended runs by `retire` and the maintenance.
+  rule of that state is not built.
 - The units (`StorageUnits`): `reading`, `writing`, `unit(name)`, `within(deadline, name)`, and `direct`, the calls
   outside any unit, which are for the layout alone: nothing of the archive is written outside a unit, and the
   runtime's `Direct` has no call that writes a document beside the store's own head. A unit that only reads reads one
@@ -2573,8 +2571,7 @@ its same-ID rotation, each refusing one entry below. No partial retarget is visi
 `PublicationDocs.scala`, `Generations.scala`, `Published.scala`, `Publication.scala`, `PublicationPorts.scala`,
 `Retiring.scala`). Of `SessionArchive`, `publishProblems`, `publicationParent` and `retire` are built; of
 `SessionReads`, `passages` and `passageSpans`, and what `pageChunks` reads of a generation
-(`PublicationPorts.forView`, `chunkPage`); and `StorageMaintenance` (`MongoStorage.maintenance`). Not built: the
-removal of the embedding parts of ended runs by `retire` or by the maintenance, and the Context
+(`PublicationPorts.forView`, `chunkPage`); and `StorageMaintenance` (`MongoStorage.maintenance`). Not built: the Context
 spans of a publication, which no member of a port reads.
 
 - **Collections.** `ch_staged`, a run's staged generation under `<job>/<run>`: the generation, its source, lineage
@@ -2666,8 +2663,7 @@ spans of a publication, which no member of a port reads.
   mutation if needed. The unit counts those against 25,000 documents and 100,000 index entries, and bounds
   measured BSON preimages to 64 MiB without returning chunk texts. The runtime's 45-second bound still applies.
   A group that cannot fit stays whole and reports `UnitTooLarge` (`unit-bounds`); only background bookkeeping
-  can advance past it. G2b must handle fan-in beyond one unit before MongoDB can serve. The full
-  `EmbeddingPartRetirementContract` leg waits for G1b: its three other-space start cases are unconditional.
+  can advance past it. Groups beyond one unit are reported and retained whole; MongoDB never splits them.
   **G2b result.** The MongoDB leg runs all 24 shared cases, including all three real other-space starts.
   On an owned replica set under production limits, `MongoPartRetirementMeasurement` measured these boundaries
   for legacy references from one earlier run of the same completed job. The one-chunk payload was a small vector;
@@ -3064,8 +3060,7 @@ are those that the concerns state, each in the file of its hooks: Content, Find 
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
 (`MongoSearchHooks.parts`), Uploads and Raw (`MongoFileHooks.parts`), Accounts, and a cohort at its owner's
 unchanged target epoch, which is the owner's mass retry (`UnchangedEpochCohort`). The legs use the same assertions as the other stores. Remaining parts
-include the archive index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
-(`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
+include the archive index or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
 last phase is no case of this store, which has none
 (`MongoAdapter.lastPhase`), as on ClickHouse. No leg states a bound, a lease or a wait of its own.
 

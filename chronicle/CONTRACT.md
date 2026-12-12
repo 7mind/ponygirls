@@ -160,8 +160,8 @@ On MongoDB's bounded part-retirement path, a unit removes a part together with i
 embedding references, or leaves all of them. The worker visits only its claim's run; the background part pass
 visits up to 256 candidates per unit and eight units per call, resuming from a durable cursor. The document,
 index-entry and byte bounds are described in [the MongoDB upkeep notes](README.md#storage-on-mongodb). An indivisible group
-that exceeds a unit raises `UnitTooLarge` (`unit-bounds`); already committed groups stay removed. Handling legacy
-fan-in beyond a unit is required separately before MongoDB can serve.
+that exceeds a unit raises `UnitTooLarge` (`unit-bounds`); already committed groups stay removed. For legacy
+fan-in beyond one unit, upkeep reports the intact group and advances its cursor separately.
 
 There is no exactly-once provider-call claim across response/commit crashes: only committed accepted work, and (with `indexing.annotationContinuations`) a window's committed kept parts, are reusable. Rejection diagnostics use typed stable reason tokens and bounded numeric/enum structural fields, never transcript text, summaries, tags or rejected values. Annotation call telemetry records provider usage before decoder validation; an HTTP-success response rejected by the annotation decoder counts as a failed annotation call while retaining observed usage. `JobInfo.failureStage` is required-present nullable Annotation/Embedding/Publication; unknown historical stages remain null. Failed retry retains the prior error/stage; supersession or lease exhaustion replaces it with an unknown stage, and completion clears it.
 
