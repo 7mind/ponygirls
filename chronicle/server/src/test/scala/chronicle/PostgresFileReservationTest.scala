@@ -323,6 +323,42 @@ final class PostgresFileReservationTest extends munit.FunSuite {
     }}}
   }}
 
+  test("the gate's reservation times out while a peer still owns the uncommitted key") { fileIntegration { f =>
+    f.controlledGate { (gate,stops) => f.connection { peer =>
+      val snapshot=Fixtures.snapshot()
+      val standing=new Write(f)
+      var selected=Option.empty[ObjectId]
+      var insertState=Option.empty[String]
+      f.bytes.chooseId=shard => {
+        val key=ObjectId(shard.value.toLong << 56,36L)
+        selected=Some(key)
+        Some(key)
+      }
+      peer.setAutoCommit(false)
+      try {
+        stops.aroundUpdate(reservation) { (_,execute) =>
+          val key=selected.get
+          assertEquals(PostgresFileRows.reserveObject(peer,f.root,standing.owner,standing.token.copy(shard=key.shard),key),1)
+          // This connection does not settle until after the real gate statement has returned and we have
+          // checked the archive outcome. A committed duplicate would not exercise the server timeout.
+          try execute() catch {
+            case e: SQLException => insertState=Option(e.getSQLState); throw e
+          }
+        }
+        val error=intercept[StorageFailure](f.archive(writerGate=gate).ingest("a",snapshot))
+        val key=selected.get
+        assertEquals((error.failureClass,error.state),(StorageFailureClass.DeadlineExceeded,Some("57014")))
+        assertEquals(insertState,Some("57014"))
+        assertEquals(reservationOwner(peer,key),Some((f.root,standing.owner,standing.token.generation)))
+        assertEquals(f.db.transaction(inventory(_,key)),None)
+        assertEquals(f.names(key),(false,false))
+        assert(f.hidden(snapshot.source))
+        val put=f.bytes.operations.collectFirst { case p: ObservedImmutableBytes.Operation.Put => p }.get
+        assert(f.notPublished(put.token.owner.source))
+      } finally peer.rollback()
+    }}
+  }}
+
   test("an acknowledged named ID stays fenced after both files are absent") { fileIntegration { f =>
     val key=picked(f,35)
     val w=new Write(f)
