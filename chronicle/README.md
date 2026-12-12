@@ -1158,6 +1158,71 @@ the read, the engine's and the storage's (`floor` apart, which reads the floor's
 being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
 read rows that an ingest writes already (`ch_messages` with its `fold`).
 
+**Measured Find (H10a.2).** This supersedes the older extrapolation below of a 2.5–10 GiB cutoff and an
+8 GiB scan time. There is no measured text-size cutoff. Find answers exactly from one admitted revision or
+refuses the whole read: `read-budget` for a caller's byte excess or the 64 KiB locator ceiling (lookahead
+included), and `deadline` when a statement expires. In the scale fixture a two-hit page with a lookahead and
+a published head needed 195 charged bytes; 194 returned `read-budget` without sending the ID statement. The extent,
+match and ID statements keep the existing 5 s bound. The engine's opening, key and floor reads and the
+indexed-view release check still use the engine's bounds; 5 s is not a whole-call deadline.
+
+The owned fixture reached **24,000 live heads** (23,699 under one owner), **2,778,304 messages** and
+**9,820,325,026 UTF-8 text bytes**, with the same three-segment, 54,416-message, 150,657,426-byte target at
+each checkpoint. It used the real content stager and grouped naming writes, a normal ingest cross-check and a
+real publication of the target without pieces. Other publications, pieces/vectors, raw payloads and provenance,
+and job history were not populated at archive scale. The serial loader reached 14,368 heads and 1,685,770
+messages/5,941,460,148 text bytes in about 40 minutes; four staging workers reached all 24,000 in 28 minutes
+13 seconds (21.9 GB on disk at that checkpoint). The largest session answered exactly on source and published
+pins: no hit, final hit, short/dense and sparse first and continuation pages. At 24,000 heads the calls took
+144–260 ms (host one-minute load 77–79); match statements took 42–153 ms, ID statements 21–33 ms.
+
+For the same four-hit published page spanning the target, cells are **examined rows / examined decimal MB /
+response bytes / transport ms**, from ClickHouse's HTTP summaries and the wire. The two loaders used the same
+product read; part placement/merges differ. The first call after each planting step and its immediate repeat
+were observed without flushing caches; these are not cold-cache guarantees or physical disk-read bytes.
+
+| Statement | 12,000 serial | 14,368 serial | 12,000 four workers | 24,000 four workers |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 15,375 / 0.94 / 35 / 11 | 5,296 / 0.25 / 35 / 7 | 15,375 / 0.84 / 35 / 10 | 13,895 / 0.71 / 35 / 8 |
+| Source / authority | 21,419 / 2.07 / 741 / 29 | 19,477 / 1.96 / 741 / 28 | 23,451 / 3.76 / 742 / 26 | 23,327 / 3.76 / 742 / 37 |
+| Generation key | 16,385 / 0.11 / 588 / 16 | 16,385 / 0.11 / 588 / 12 | 16,385 / 0.11 / 588 / 12 | 16,385 / 0.11 / 588 / 14 |
+| Extent | 8,193 / 2.41 / 81 / 16 | 8,193 / 3.98 / 81 / 16 | 8,193 / 3.37 / 81 / 13 | 8,193 / 3.39 / 81 / 15 |
+| Match | 71,244 / 6.44 / 108 / 68 | 71,244 / 2.28 / 108 / 61 | 70,705 / 3.54 / 108 / 64 | 70,708 / 3.47 / 108 / 77 |
+| IDs | 29,813 / 6.10 / 152 / 29 | 29,813 / 1.94 / 152 / 18 | 29,276 / 3.24 / 152 / 22 | 70,708 / 3.33 / 152 / 22 |
+| Floor, three checks | 3 / <0.001 / 33 / 44 | 3 / <0.001 / 33 / 21 | 3 / <0.001 / 33 / 30 | 3 / <0.001 / 33 / 27 |
+| Final epoch opening | 15,375 / 0.94 / 35 / 10 | 5,296 / 0.25 / 35 / 7 | 15,375 / 0.84 / 35 / 7 | 13,895 / 0.71 / 35 / 10 |
+| Whole call, ms (host load) | 232 (36.79) | 178 (34.37) | 194 (56.97) | 219 (76.98) |
+
+At full scale a source-pin no-hit repeat examined 63,770 rows/3.24 MB in the match statement and sent no IDs;
+its first short/dense page examined 65,573 rows/25.08 MB in matching and returned 100 locators. The wide
+page's match examined essentially the same number of rows when adding 1.36 million messages from 12,000 to
+24,000 heads; the ID statement gained 41,432 rows but already counted 70,708 at the 14,368-head checkpoint
+of that same run. Part/granule effects are not a linear archive-size slope.
+
+The cost is not the size of the reply. A nonmatching literal still examines the remaining folds. A charged
+sparse page may read granules in the gap between its first and last hit. In a separate settled-parts native
+fixture, adding 96 heads (all of one other owner) and 49,152 matching messages changed neither a two-locator
+page nor its one-locator continuation. Per added head, opening gained 12.13 examined
+rows/498 bytes, the other metadata statements 6.06 rows/1,780–2,169 bytes; match and IDs each gained 0.012
+rows/4.24 bytes per added message, including the segment subquery. Advancing the cursor avoided about one
+examined match row and two-thirds of an ID row per skipped position; the last segment's granule still cost work.
+
+A numeric `ordinal IN` did not reduce the 49,286/49,868 examined ID rows at the two archive sizes. A pinned
+`(namespace, source, stage, ordinal)` tuple set reduced those to 32,902/33,484 for the two-locator page, but
+raised examined bytes from 1.09/1.30 MB to 1.81/2.01 MB; the one-locator continuation's work was unchanged
+(16,518/17,100 rows). Replies were identical. Neither candidate was kept. There is no new Find index,
+layout, runtime protocol, or readable-owner ceiling.
+
+To reproduce, use the owned ClickHouse runner, keep the fork's temp files inside its private directory, and
+run `ClickHouseFindMeasurement` with the desired checkpoints (`--serial` uses one staging worker):
+
+```bash
+nix develop .#chronicle --command python3 nix/tests/with-owned-clickhouse.py bash -c '
+  opt="-Djava.io.tmpdir=$PONYGIRLS_OWNED_CLICKHOUSE_ROOT"
+  exec bash scripts/backend-sbt.sh "set chronicleServer / Test / javaOptions += \"$opt\"" "$@"
+' -- 'chronicleServer/Test/runMain chronicle.storage.clickhouse.ClickHouseFindMeasurement 202 12000 14368 24000'
+```
+
 **Measured Activity and hint reads (H10a.1).** This section supersedes the descriptions of the A4a/A4b-1
 implementation and the older `ActivityMeasurement` timings below. No row writer, layout, literal Find or
 serving selector changed. Ordinary and claim-order pages do exact selection in one snapshot: count before
