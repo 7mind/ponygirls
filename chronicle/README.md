@@ -1149,6 +1149,22 @@ reservations passed, but the engine refused that block as `unit-too-large` in 38
 readback found no archive, account or Manifest prefix. This measures the test shape, not a production-size limit;
 rollback leaves any unregistered immutable staging unreachable, not physically erased.
 
+The dark metadata producer joins the words-only Manifest head to the revision in the naming block for both
+whole-ingest and upload promotion, in either byte placement. Legacy-only handles still write only the archive.
+One filesystem append promoted in 836 ms (load 74.95): **42 versions including the header**, **40,168 measured
+bytes** and **32,186 encoded bytes**, against the engine's 1,048,448-version and 268,402,943-measured-byte
+limits. That block included the old job's queue and mirror changes, extent names, the receipt, the terminal
+attempt and Manifest writes. At a scaled 24-version limit, a joined native ingest refused `UnitTooLarge` in
+1,081 ms (load 72.15), after preparing one unnamed raw stage and without publishing any prefix. These are
+fixture shapes, not production sizing. The pieces preparation journal uses the same guarded writer for index
+progress and its exact checkpoint; only open attempts take places (16 per candidate, with the next refused
+whole), not settled receipts or abandoned anchors. No pieces switch, startup integration or serving activation
+is wired here. Production remains on PostgreSQL; importers need a hardening review before any production transfer.
+ClickHouse refuses a field whose escaped Manifest pair row exceeds 131,072 bytes as `UnitTooLarge`, naming
+neither revision nor head: one `producer` of 6,850 U+0001 characters fit at 131,067 charged bytes, while 6,851
+refused at 131,086 bytes (8,192 ordinary bytes or double quotes fit); PostgreSQL and memory accept the same upload,
+and production's largest escaped field was not measured.
+
 - `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (56: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
   PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the

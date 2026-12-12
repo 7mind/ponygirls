@@ -60,14 +60,20 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
     writeJoined((_, account, pieces, heads) => work(account, pieces, heads))
 
   /** The caller makes its final authority check before returning. No refusal is caught on the way out to commit. */
-  def writeJoined[A](work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = storage.writing { raw =>
+  def writeJoined[A](work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = storage.writing(writeOn(_, pagedHeads = false)(work))
+
+  /** A borrow inside the caller's naming unit, not a second engine writer. */
+  def writeHeadsOn[A](raw: WriteView)(work: RetrievalUnit => A): A =
+    writeOn(raw, pagedHeads = true)((_, _, _, heads) => work(heads))
+
+  private def writeOn[A](raw: WriteView, pagedHeads: Boolean)(work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = {
     ClickHouseRetrieval.joint(raw) { joint =>
       SearchUnitsViews.scoped { scope =>
         borrowed { check =>
           storage.accountUnits.joining(raw) { (archive, account) =>
             def index(backend: ClickHouseRetrieval): RetrievalUnit = {
               val unit = joint.view(backend)
-              new BoundWrites(scope.writes(unit, _ => ()), unit, check, scope, backend.namespace)
+              new BoundWrites(scope.writes(unit, _ => ()), unit, check, scope, backend.namespace, pagedHeads && backend == heads)
             }
             work(new BorrowedWrite({ check(); archive }), scope.writeAccount(account), index(pieces), index(heads))
           }
@@ -126,11 +132,14 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
   }
 
   private final class BoundWrites(guarded: RetrievalUnit, joint: RetrievalUnit, check: () => Unit, scope: SearchUnitsViews.Scope,
-      namespace: String)
+      namespace: String, pagedDescription: Boolean)
       extends BoundReads(guarded, joint, check) with RetrievalUnit {
-    export guarded.{createIncarnation, beginStage, stagePart, sealStage, installStage, describeManifest, beginDescription, appendDescription,
+    export guarded.{createIncarnation, beginStage, stagePart, sealStage, installStage, describeManifest, beginDescription,
       applyDescription, abandonDescription, abandonStage, collectManifest, purgeManifest, put, putAll, describe, setAdmissionEnabled,
       setAdmissionMembership, backfillPublishedOwners, remove, purge, purgeAll, claim, renew, accept, publish, fail}
+    def appendDescription(token: DescriptionToken, first: Int, pairs: Vector[ProjectionAttribute]): Int =
+      if (pagedDescription) scope.mutate(ClickHouseHeadWrite.appendDescription(guarded, token, first, pairs))
+      else guarded.appendDescription(token, first, pairs)
     override protected def additional[A](call: => A): A = scope.mutate(call)
     private def restoreMutation[A](operation: String)(write: => A): A = additional {
       val answer = write

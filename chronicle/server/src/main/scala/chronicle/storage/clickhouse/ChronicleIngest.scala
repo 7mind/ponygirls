@@ -200,7 +200,7 @@ private[clickhouse] object Ingest {
     * other source or head has refused the request before this is asked (`internal` otherwise). Returns the receipt:
     * the new one, or the one the request id was bound to meanwhile. */
   def commit(view: WriteView, catalog: IndexProfileCatalog, policy: ponygirls.auth.IndexingPolicy, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
-    staged: StagedRevision): IngestReceipt = read(view, catalog, policy, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false) match {
+    staged: StagedRevision)(nameHead: ClickHouseHeadWrite.Naming): IngestReceipt = read(view, catalog, policy, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false) match {
     case Replayed(receipt) => receipt
     case Admitted(target, source, _, described, indexing, placement, expired) =>
       Check(source.forall(_.id == staged.source) && source.map(_.head) == staged.base.map(_.revision), "internal", "an ingest's rows were staged for another head")
@@ -227,16 +227,16 @@ private[clickhouse] object Ingest {
       switch(view, limits, owner, key, snapshot, digest, source, target, indexing, jobs, revision, () => staged.metadata.fold("") {
         case MetadataFragments.Fresh(stage) => view.record(stage)
         case MetadataFragments.Kept(stage) => stage
-      })
+      })(nameHead)
   }
 
   /** A promoted upload has already named its segments, just as a whole ingest has here. */
   def uploaded(view: WriteView, limits: StorageLimits, owner: String, key: String, snapshot: IngestRequest, digest: String,
-    source: Option[StoredSource], target: OwnerTarget, indexing: Indexing, revision: StoredRevision, metadata: () => String): IngestReceipt =
-    switch(view, limits, owner, key, snapshot, digest, source, target, indexing, source.toVector.flatMap(known => unfinished(view, known.id)), revision, metadata)
+    source: Option[StoredSource], target: OwnerTarget, indexing: Indexing, revision: StoredRevision, metadata: () => String)(nameHead: ClickHouseHeadWrite.Naming): IngestReceipt =
+    switch(view, limits, owner, key, snapshot, digest, source, target, indexing, source.toVector.flatMap(known => unfinished(view, known.id)), revision, metadata)(nameHead)
 
   private def switch(view: WriteView, limits: StorageLimits, owner: String, key: String, snapshot: IngestRequest, digest: String,
-    source: Option[StoredSource], target: OwnerTarget, indexing: Indexing, jobs: Vector[StoredJob], revision: StoredRevision, metadata: () => String): IngestReceipt = {
+    source: Option[StoredSource], target: OwnerTarget, indexing: Indexing, jobs: Vector[StoredJob], revision: StoredRevision, metadata: () => String)(nameHead: ClickHouseHeadWrite.Naming): IngestReceipt = {
     val next = revision.revision
     val id = revision.source
     Check(Measure.of(RevRow.row(revision)) <= limits.rowBytes, "internal", "a revision's row is larger than its request was admitted for")
@@ -258,6 +258,7 @@ private[clickhouse] object Ingest {
     JobRows.queued(view, job)
     val receipt = IngestReceipt(snapshot.requestId, id, next, job.id)
     view.put(ReceiptRow.row(digest, receipt))
+    nameHead(view, owner, revision, last)
     receipt
   }
 }
