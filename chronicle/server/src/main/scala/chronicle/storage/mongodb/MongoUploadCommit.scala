@@ -11,7 +11,7 @@ import scala.collection.mutable
   * tail of ingest, one bounded transaction at a time. Nothing can read them there until the ingest naming unit,
   * which makes the revision, jobs and receipt visible and records Committed together. A repeat takes a new writer
   * token, removes only unnamed deltas, and starts the copy again. */
-private[mongodb] final class UploadCommit(storage: MongoStorage, placement: FileBytes, start: MongoUpload,
+private[mongodb] final class UploadCommit(storage: MongoStorage, start: MongoUpload,
   target: (ReadUnit, String) => OwnerTarget, source: (ReadUnit, MongoUpload) => Option[StoredSource], head: (ReadUnit, MongoUpload) => Option[HeadLayout],
   known: (ReadUnit, String, UUID) => MongoUpload, payload: (ReadUnit, UUID, Int) => UploadPart) {
   import UploadRows.*
@@ -63,7 +63,7 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
       }
       if (waiting.nonEmpty) storage.reading { unit =>
         if (check(unit).isLeft) throw Ingest.overtaken
-        MongoUploads.rawRecords(unit, base, base.files.head.bytes, placement, None) { ids =>
+        MongoUploads.rawRecords(unit, base, base.files.head.bytes, MongoFilePlacement.Native, None) { ids =>
           UploadValidation.parentKeys(ids).foreach(id => waiting.remove(Uploads.key(id)))
         }
       }
@@ -83,7 +83,7 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
       (0 until start.parts).iterator.flatMap { index =>
         val part = readPart(index)
         val rawBytes = part.raw.getBytes(UTF_8)
-        val raw = placement.writes(MongoFileBytes.raw(epoch, 0), bytes, rawBytes, limits.rawBytes)
+        val raw = MongoFilePlacement.Native.writes(epoch, 0, bytes, rawBytes, limits.rawBytes)
         val startAt = messages
         val rows = part.messages.iterator.zipWithIndex.flatMap { (message, index) =>
           UploadCommit.message(epoch, startAt + index, message, limits)

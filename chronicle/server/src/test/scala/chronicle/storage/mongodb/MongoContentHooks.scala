@@ -48,3 +48,16 @@ object MongoContentHooks {
     RawResult(files(unit, Content.revision(unit, id, revision).getOrElse(Reads.noView)), revision)
   }
 }
+
+private[mongodb] object MongoPlacedContentHooks {
+  def files(unit: ReadUnit, stored: StoredRevision, placement: MongoFilePlacement): List[RawFile] = stored.files.zipWithIndex.map { (file, index) =>
+    RawFile(file.path, file.sha256, new String(placement.window(unit, stored.extent.epoch, index, file.bytes, 0L, file.bytes), UTF_8))
+  }
+  def snapshot(unit: ReadUnit, stored: StoredRevision, placement: MongoFilePlacement): IngestRequest = {
+    val page = 1000
+    val messages = (0 until stored.messages by page).toList.flatMap { at =>
+      Content.values(unit, stored.extent, Content.sizes(unit, stored.extent, at, math.min(stored.messages, at + page), None), None)
+    }
+    stored.request.copy(messages = messages, files = files(unit, stored, placement))
+  }
+}

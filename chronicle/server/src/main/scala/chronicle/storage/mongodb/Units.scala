@@ -17,6 +17,7 @@ private[mongodb] trait StorageUnits {
   protected def executable: IndexProfileCatalog
   /** The bounds that the units keep: what any unit may write, and each concern's own. */
   private[mongodb] def limits: Limits
+  private[mongodb] def files: MongoFilePlacement = MongoFilePlacement.Native
   private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing
   private[mongodb] def prepareAccounts(): Unit
   /** A unit that only reads: one state for all it reads, and no wait for a unit that writes. */

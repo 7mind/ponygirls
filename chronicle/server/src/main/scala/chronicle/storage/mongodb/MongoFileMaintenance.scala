@@ -2,6 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{Check, StorageFailure, StorageFailureClass, Uploads}
 import chronicle.api.UploadPhase
+import chronicle.storage.files.{OwnerIdentity, OwnerScope}
 import java.util.UUID
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Query, WriteUnit}
@@ -42,7 +43,9 @@ private[mongodb] object MongoFilePurge {
     val ranges = Vector(Revisions.collection, Pieces.collection, Heads.collection, RawStrides.collection).map(_ -> MongoFileBytes.source(source)) ++
       staged.fold(Vector.empty[(Collection, Bson)])(a => UploadRows.staged(a.id))
     val (heldDocuments, heldEntries) = staged.fold((0L, 0L))(_ => (1L, UploadRows.CleanedWrite))
-    val left = Ingest.clear(unit, ranges, bounds.documents.toLong - heldDocuments, bounds.indexEntries.toLong - heldEntries, limits)
+    val left = MongoFilePlacement.Native.delete(OwnerIdentity(source, OwnerScope.Epoch, source)) {
+      Ingest.clear(unit, ranges, bounds.documents.toLong - heldDocuments, bounds.indexEntries.toLong - heldEntries, limits)
+    }
     def unfit: StorageFailure = StorageFailure(StorageFailureClass.Fault, Some(UnitBounds.State), new IllegalStateException(
       s"a unit of this store may write ${bounds.documents} documents and ${bounds.indexEntries} index entries, and cannot take one row of the files of a purged source or the mark of its attempt"))
     // Where the unit wrote nothing and ranges are left, `clear` may have stopped before it probed them: the ranges that hold no row are done.
@@ -87,7 +90,10 @@ private[mongodb] final class UploadSweep(storage: StorageUnits) {
     }
   }
   /** The steps of one attempt, until none is left. */
-  def settle(id: UUID): Unit = while (step(id)) {}
+  def settle(id: UUID): Unit = storage.files match {
+    case MongoFilePlacement.Native => while (step(id)) {}
+    case external: MongoFilePlacement.External => new MongoExternalFileCleanup(storage, external).settle(id); ()
+  }
   def run(): Unit = {
     var after = Option.empty[String]
     var page = storage.reading(sweepPage(_, after))
@@ -101,5 +107,7 @@ private[mongodb] final class UploadSweep(storage: StorageUnits) {
 private[mongodb] object UploadSweep {
   val Unit = "uploadSweep"
   def cleanParts(unit: WriteUnit, id: UUID, documents: Long, entries: Long, limits: ContentLimits): Vector[(Collection, Bson)] =
-    Ingest.clear(unit, UploadRows.staged(id), documents, entries, limits)
+    MongoFilePlacement.Native.delete(OwnerIdentity(id, OwnerScope.Attempt, id)) {
+      Ingest.clear(unit, UploadRows.staged(id), documents, entries, limits)
+    }
 }

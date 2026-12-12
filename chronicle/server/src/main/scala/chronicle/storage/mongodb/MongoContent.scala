@@ -31,6 +31,7 @@ private[mongodb] final case class Written(collection: Collection, document: Bson
   * @param position the first position that `content` writes, and `raw` the first byte of each raw file that it
   *                 writes: the head's counts when the revision extends its head, else the start of everything */
 private[mongodb] final case class CutRevision(revision: StoredRevision, epoch: ContentEpoch, position: Int, raw: List[Long], content: () => Iterator[Written])
+private[mongodb] final case class IngestCut(native: CutRevision, transcript: () => Iterator[Written], deltas: () => Iterator[Array[Byte]])
 
 /** How a revision's content is laid out and cut into the documents that hold it.
   *
@@ -123,7 +124,10 @@ private[mongodb] object Cut {
     * the head it was decided against (None: the source's first revision), with the content that it adds. Nothing is
     * read and nothing is written. A request whose revision's document, or one of whose heads, would not fit one
     * document is refused here ([[RevisionRow]], [[MessageRow]]), before anything of it is cut. */
-  def revision(source: UUID, number: Int, head: Option[HeadLayout], snapshot: IngestRequest, limits: ContentLimits): CutRevision = {
+  def revision(source: UUID, number: Int, head: Option[HeadLayout], snapshot: IngestRequest, limits: ContentLimits): CutRevision =
+    separated(source, number, head, snapshot, limits).native
+
+  def separated(source: UUID, number: Int, head: Option[HeadLayout], snapshot: IngestRequest, limits: ContentLimits): IngestCut = {
     val extension = head.flatMap(known => extendedFrom(known, snapshot).map(known -> _))
     val extended = extension.map(_._1)
     val epoch = extended.fold(ContentEpoch(source, number))(_.extent.epoch)
@@ -145,18 +149,17 @@ private[mongodb] object Cut {
       }
     }
     val raw = extension.fold(snapshot.files.map(_ => 0L))(known => List(known._1.files.head.bytes))
-    def content(): Iterator[Written] = {
-      val messages = delta.iterator.zipWithIndex.flatMap { (message, index) =>
-        val (head, pieces) = this.message(position + index, message, limits)
-        Iterator.single(written(Heads.collection, Heads.document(epoch, head))) ++ pieces.iterator.map(piece => written(Pieces.collection, Pieces.document(epoch, piece)))
-      }
-      val strides = snapshot.files.iterator.zipWithIndex.flatMap { (file, index) =>
-        val added = extension.fold(file.content)(known => file.content.substring(known._2)).getBytes(UTF_8)
-        MongoFileBytes.archive.writes(MongoFileBytes.raw(epoch, index), raw(index), added, limits.rawBytes)
-      }
-      messages ++ strides
+    def transcript(): Iterator[Written] = delta.iterator.zipWithIndex.flatMap { (message, index) =>
+      val (head, pieces) = this.message(position + index, message, limits)
+      Iterator.single(written(Heads.collection, Heads.document(epoch, head))) ++ pieces.iterator.map(piece => written(Pieces.collection, Pieces.document(epoch, piece)))
     }
-    CutRevision(stored, epoch, position, raw, () => content())
+    def deltas(): Iterator[Array[Byte]] = snapshot.files.iterator.map { file =>
+      extension.fold(file.content)(known => file.content.substring(known._2)).getBytes(UTF_8)
+    }
+    def content(): Iterator[Written] = transcript() ++ deltas().zipWithIndex.flatMap { (added, index) =>
+      MongoFilePlacement.Native.writes(epoch, index, raw(index), added, limits.rawBytes)
+    }
+    IngestCut(CutRevision(stored, epoch, position, raw, () => content()), () => transcript(), () => deltas())
   }
 }
 

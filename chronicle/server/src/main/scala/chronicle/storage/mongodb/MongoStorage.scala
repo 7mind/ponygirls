@@ -57,8 +57,12 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   *   may write by them is no more than a unit of `store` may write by its own limits: other limits are refused here,
   *   `IllegalArgumentException` ([[Limits]])
   * @param seam a case's place around the named units ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
-final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam) extends StorageUnits
+final class MongoStorage private[mongodb] (store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam,
+    override private[mongodb] val files: MongoFilePlacement) extends StorageUnits
   with LifecyclePorts with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
+  def this(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam) =
+    this(store, config, catalog, limits, seam, MongoFilePlacement.Native)
+
   require(limits.unit.documents <= store.limits.unitDocuments, s"a unit of this storage may write ${limits.unit.documents} documents, and a unit of its store ${store.limits.unitDocuments}")
   require(limits.unit.indexEntries <= store.limits.unitIndexEntries,
     s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")
@@ -126,8 +130,8 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
     target
   }
   private[mongodb] def uploadPartChecked(): Unit = seam.uploadPartChecked()
-  def uploads(config: Config, policy: UploadPolicy): UploadStore = new MongoUploads(this, config, policy, MongoFileBytes.archive)
-  def raws(windowBytes: Int): RawStore = new MongoRawStore(this, MongoFileBytes.archive, config.maxRawReadBytes, windowBytes)
+  def uploads(config: Config, policy: UploadPolicy): UploadStore = new MongoUploads(this, config, policy)
+  def raws(windowBytes: Int): RawStore = new MongoRawStore(this, files, config.maxRawReadBytes, windowBytes)
   def knownProfiles: Set[String] = catalog.knownProfiles
 }
 object MongoStorage {

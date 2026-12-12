@@ -44,8 +44,11 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     admitted match {
       case Left(receipt) => receipt
       case Right((source, head)) =>
-        val cut = Cut.revision(source, request.expectedRevision + 1, head, SnapshotProjection(request), limits.content)
-        new IngestAttempt(this, decide, owner, key, request, digest, head, cut).run()
+        val cut = Cut.separated(source, request.expectedRevision + 1, head, SnapshotProjection(request), limits.content)
+        files match {
+          case MongoFilePlacement.Native => new IngestAttempt(this, decide, owner, key, request, digest, head, cut.native).run()
+          case external: MongoFilePlacement.External => new MongoExternalIngest(this, external, decide, owner, key, request, digest, head, cut).run()
+        }
     }
   }
   /** The session as its default view shows it. After the frame of a read of a session ([[Reads.viewed]]): the

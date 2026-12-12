@@ -8,11 +8,15 @@ import java.time.Instant
 import java.util.UUID
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
 
-private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config, policy: UploadPolicy, placement: FileBytes) extends UploadStore {
+private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config, policy: UploadPolicy) extends UploadStore {
   import MongoUploads.*
   import UploadRows.{owner as enabled, *}
   private val bounds = storage.limits.unit
   private val content = storage.limits.content
+  private lazy val external = storage.files match {
+    case MongoFilePlacement.Native => None
+    case selected: MongoFilePlacement.External => Some(new MongoExternalUploads(storage, selected, config, policy, known, sameSource, head, target))
+  }
   val limits: UploadLimits = UploadPolicy.limits(config)
 
   private def state(a: MongoUpload): UploadState = Uploads.state(a, limits)
@@ -64,12 +68,13 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
                   Uploads.continues(open, declared, h.files.head.path, h.files.head.sha256, h.files.head.bytes, h.extent.messages, h.chain.toArray))
                   .getOrElse(throw Uploads.baseMismatch)
               }
+              if (external.nonEmpty) Uploads.withinOwnerBound(live(unit, owner), policy)
               val sha = ResumableSha256()
-              val records = base.fold(0L)(h => rawRecords(unit, h, h.files.head.bytes, placement, Some(sha))(_ => ()))
-              Uploads.withinOwnerBound(live(unit, owner), policy)
+              val records = base.fold(0L)(h => rawRecords(unit, h, h.files.head.bytes, storage.files, Some(sha))(_ => ()))
+              if (external.isEmpty) Uploads.withinOwnerBound(live(unit, owner), policy)
               val now = unit.now
               val a = MongoUpload(UUID.randomUUID(), owner, key, session, earlier.fold(1)(a => Math.addExact(a.attempt, 1)), open, digest,
-                UploadPhase.Open, 0, 0, 0L, records, sha.state, base.fold(MessageChain.initial)(_.chain.toArray), -1, None,
+                UploadPhase.Open, 0, 0, 0L, records, external.fold(sha.state)(_ => MongoExternalFileRows.shaHeader(sha.state)), base.fold(MessageChain.initial)(_.chain.toArray), -1, None,
                 base.flatMap(_.last).map(Instant.parse), now.plusMillis(policy.ttl.toMillis), None, None, None, cleaned = false, now, None, None)
               bounds.admit(1L + pending.size, (1L + pending.size) * attempts.entries)
               pending.foreach(expire(unit, _))
@@ -89,19 +94,24 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
 
   private def payload(unit: ReadUnit, id: UUID, ordinal: Int): UploadPart = {
     val found = part(unit, id, ordinal)
-    val data = bytes.window(unit, blob(id, ordinal, found.writer), 0L, found.bytes.toLong)
+    val data = MongoFilePlacement.Native.partWindow(unit, id, ordinal, found)
     val value = Wire.decode(UploadPart.codecJson, Wire.parse(new String(data, UTF_8)))
     Check(value.ordinal == ordinal && value.sha256 == found.digest, "internal", "upload part does not match its stored marker")
     value
   }
 
-  def appendPart(owner: String, id: UUID, sent: UploadPart, bodyBytes: Long): UploadState = {
+  def appendPart(owner: String, id: UUID, sent: UploadPart, bodyBytes: Long): UploadState = external match {
+    case Some(selected) => selected.append(owner, id, sent, bodyBytes)
+    case None => appendNative(owner, id, sent, bodyBytes)
+  }
+
+  private def appendNative(owner: String, id: UUID, sent: UploadPart, bodyBytes: Long): UploadState = {
     val received = Uploads.received(sent, bodyBytes, config)
     val raw = sent.raw.getBytes(UTF_8)
     val body = Wire.encode(UploadPart.codecJson, sent).noSpaces.getBytes(UTF_8)
     val writer = UUID.randomUUID()
     val marker = Part(writer, body.length, sent.sha256)
-    val docs = (bytes.writes(blob(id, sent.ordinal, writer), 0L, body, content.rawBytes) ++ names(id, sent.ordinal, writer, received.messages.iterator.map(_.id))).buffered
+    val docs = (MongoFilePlacement.Native.partWrites(id, sent.ordinal, writer, body, content.rawBytes) ++ names(id, sent.ordinal, writer, received.messages.iterator.map(_.id))).buffered
     val room = attempts.entries + parts.entries
     def batch(): Vector[Written] = Ingest.batch(docs, math.max(1L, bounds.documents - 2L), math.max(1L, bounds.indexEntries.toLong - room), content.unitBytes)
     val first = batch()
@@ -198,7 +208,7 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
         case None => Uploads.writable(a).toLeft(Right(a))
       }
     }
-    admitted.fold(identity, a => new UploadCommit(storage, placement, a, target, sameSource, head, known, payload).run())
+    admitted.fold(identity, a => external.fold(new UploadCommit(storage, a, target, sameSource, head, known, payload).run())(_.commit(a)))
   }
 }
 
@@ -214,14 +224,14 @@ private[mongodb] object MongoUploads {
 
   /** Run the same JSONL line rule on streamed raw bytes, without joining a base into one String. CRLF contributes
     * one separator and empty lines contribute no record, so either delimiter can be handled independently. */
-  def rawRecords(unit: ReadUnit, head: HeadLayout, length: Long, placement: FileBytes, digest: Option[ResumableSha256])(ids: List[String] => Unit): Long = {
+  def rawRecords(unit: ReadUnit, head: HeadLayout, length: Long, placement: MongoFilePlacement, digest: Option[ResumableSha256])(ids: List[String] => Unit): Long = {
     val line = new ByteArrayOutputStream
     var records = 0L
     def take(): Unit = if (line.size() > 0) {
       records += UploadValidation.records(line.toString(UTF_8))(ids)
       line.reset()
     }
-    placement.read(unit, MongoFileBytes.raw(head.extent.epoch, 0), 0L, length) { (piece, from, size) =>
+    placement.read(unit, head.extent.epoch, 0, head.files.head.bytes, 0L, length) { (piece, from, size) =>
       digest.foreach(_.update(piece, from, size))
       var i = from
       var start = from

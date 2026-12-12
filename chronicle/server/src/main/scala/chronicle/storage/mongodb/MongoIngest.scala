@@ -130,21 +130,22 @@ private[mongodb] object Ingest {
     * revision may extend ([[HeadLayout.extendable]]) has no such place, and nothing is asked of it: an ingest writes
     * into its head's epoch only where its request extends the head ([[Cut.extendedFrom]]), and a head that may be
     * extended has one raw file. So a take-over asks of six ranges at the most, whatever its head holds. */
-  def unnamed(source: UUID, head: Option[HeadLayout]): Vector[(Collection, Bson)] = {
+  def unnamed(source: UUID, head: Option[HeadLayout]): Vector[(Collection, Bson)] = unnamed(source, head, raw = true)
+  def unnamed(source: UUID, head: Option[HeadLayout], raw: Boolean): Vector[(Collection, Bson)] = {
     val beyond = head.toVector.filter(_.extendable).flatMap { known =>
       val (epoch, count) = (known.extent.epoch, known.extent.messages)
       Vector(Heads.collection -> Heads.from(epoch, count), Pieces.collection -> Pieces.from(epoch, count)) ++
-        known.files.zipWithIndex.map((file, index) => RawStrides.collection -> RawStrides.from(epoch, index, file.bytes))
+        Option.when(raw)(known.files.zipWithIndex.map((file, index) => RawStrides.collection -> RawStrides.from(epoch, index, file.bytes))).toVector.flatten
     }
     val next = ContentEpoch(source, head.fold(0)(_.extent.revision) + 1)
-    beyond ++ Vector(Heads.collection, Pieces.collection, RawStrides.collection).map(_ -> next.all)
+    beyond ++ (Vector(Heads.collection, Pieces.collection) ++ Option.when(raw)(RawStrides.collection)).map(_ -> next.all)
   }
   /** The most bytes of one document of `collection` where the writer bounds it by the limits (a head carries its own size
     * in its index entry instead). A collection that no clean-up knows is refused. */
   private def largest(collection: Collection, limits: ContentLimits): Option[Long] = collection match {
     case Heads.collection => None
     case Pieces.collection => Some(math.max(limits.pieceDocument, UploadCommit.RestPieceDocument))
-    case RawStrides.collection | UploadRows.bytes.collection => Some(limits.strideDocument)
+    case RawStrides.collection | UploadRows.bytes.collection | MongoExternalFileRows.structured.collection => Some(limits.strideDocument)
     case UploadRows.parts | UploadRows.messageIds => Some(UploadRows.NameBytes)
     case Revisions.collection => Some(MongoStore.DocumentBytes.toLong)
     case other => throw new IllegalArgumentException(s"no bound of a document of ${other.name}")
