@@ -3,12 +3,14 @@ package chronicle.storage.clickhouse
 import chronicle.{AccountReading, AccountUnit, Check, IndexProfile, SearchPolicy, SearchUnits, SearchUnitsViews, SessionProjection}
 import ponygirls.auth.IndexingService
 import ponygirls.auth.clickhouse.IndexingPreferenceLayout
-import ponygirls.clickhouse.{Found, KeyRange, ReadView, Record, Row, SnapshotQuery, Stage, StagedRow, StagedTable, Staging, UnitLimits, WriteView}
-import ponygirls.retrieval.{RetrievalLayout, RetrievalReads, RetrievalUnit}
+import ponygirls.clickhouse.{Found, KeyRange, ReadView, Record, Row, SnapshotQuery, Stage, StagedRow, StagedTable, UnitLimits, WriteView}
+import ponygirls.retrieval.*
 import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
 
 /** Dark binding: construction neither prepares the store nor selects a search door. */
 private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage, deployed: IndexProfile, beforeFence: () => Unit) extends SearchUnits {
+  import ClickHouseSearchUnits.ArchiveWrite
+
   def this(storage: ClickHouseStorage, deployed: IndexProfile) = this(storage, deployed, () => ())
 
   private val preferences = Some(PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Chronicle),
@@ -43,7 +45,10 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
       borrowed { check =>
         val view = new BorrowedRead({ check(); raw })
         storage.accountUnits.joinReading(view) { account =>
-          work(view, scope.readAccount(account), scope.reads(pieces.reads(view)), scope.reads(heads.reads(view)))
+          val pieceIndex = pieces.reads(view)
+          val headIndex = heads.reads(view)
+          work(view, scope.readAccount(account), new BoundReads(scope.reads(pieceIndex), pieceIndex, check),
+            new BoundReads(scope.reads(headIndex), headIndex, check))
         }
       }
     }
@@ -53,13 +58,13 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
     writeJoined((_, account, pieces, heads) => work(account, pieces, heads))
 
   /** The caller makes its final authority check before returning. No refusal is caught on the way out to commit. */
-  def writeJoined[A](work: (AccountWrites, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = storage.writing { raw =>
+  def writeJoined[A](work: (ArchiveWrite, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A = storage.writing { raw =>
     ClickHouseRetrieval.joint(raw) { joint =>
       SearchUnitsViews.scoped { scope =>
         borrowed { check =>
-          val view = new BorrowedWrite({ check(); raw })
-          storage.accountUnits.joining(view) { (archive, account) =>
-            work(archive, scope.writeAccount(account), scope.writes(joint.view(pieces), _ => ()), scope.writes(joint.view(heads), _ => ()))
+          storage.accountUnits.joining(raw) { (archive, account) =>
+            def index(unit: RetrievalUnit): RetrievalUnit = new BoundWrites(scope.writes(unit, _ => ()), unit, check, scope)
+            work(new BorrowedWrite({ check(); archive }), scope.writeAccount(account), index(joint.view(pieces)), index(joint.view(heads)))
           }
         }
       }
@@ -87,13 +92,60 @@ private[clickhouse] final class ClickHouseSearchUnits(storage: ClickHouseStorage
       view.staged(table, namespace, source, stage, from, limit)
     def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = view.select(query)(decode)
   }
-  private final class BorrowedWrite(view: => WriteView) extends BorrowedRead(view) with WriteView {
+  private final class BorrowedWrite(view: => AccountWrites) extends BorrowedRead(view) with ArchiveWrite {
     def unitLimits: UnitLimits = view.unitLimits
     def put(row: Row): Unit = view.put(row)
     def delete(kind: String, key: String): Unit = view.delete(kind, key)
     def relyOnLease(until: Long): Unit = view.relyOnLease(until)
     def record(stage: Stage): String = view.record(stage)
-    def staging: Staging = view.staging
     def attempt[A](work: => A): A = view.attempt(work)
+    def required[A](work: => A): A = view.required(work)
+  }
+
+  // SearchUnitsViews covers the neutral seam; the additional port methods must not fall through to defaults.
+  private class BoundReads(guarded: RetrievalReads, unit: RetrievalReads, check: () => Unit) extends RetrievalReads {
+    export guarded.{accepted, requireCurrent, search, rank, members, visible, outstanding, values, facets}
+    override def layout: RetrievalLayout = guarded.layout
+    override def admissionAccounts(after: Option[String], limit: Int): AdmissionPage[String] = guarded.admissionAccounts(after, limit)
+    override def admissionMemberships(after: Option[AdmissionEdge], limit: Int): AdmissionPage[AdmissionEdge] = guarded.admissionMemberships(after, limit)
+    override def incarnation(id: String): Incarnation = guarded.incarnation(id)
+    override def manifestHead(id: String): Option[ManifestHead] = guarded.manifestHead(id)
+    override def stageStatus(token: StageToken): StageStatus = guarded.stageStatus(token)
+    override def collectionCheckpoint: Long = guarded.collectionCheckpoint
+    override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = guarded.manifestRecords(after, limit)
+    override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = guarded.manifestPieces(id, pin, first, count)
+    protected def additional[A](call: => A): A = { check(); call }
+    override def collectionBacklog: CollectionBacklog = additional(unit.collectionBacklog)
+    override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+      additional(unit.publishedVectors(id, pin, first, count, deadline)(proof))
+  }
+
+  private final class BoundWrites(guarded: RetrievalUnit, joint: RetrievalUnit, check: () => Unit, scope: SearchUnitsViews.Scope)
+      extends BoundReads(guarded, joint, check) with RetrievalUnit {
+    export guarded.{createIncarnation, beginStage, stagePart, sealStage, installStage, describeManifest, beginDescription, appendDescription,
+      applyDescription, abandonDescription, abandonStage, collectManifest, purgeManifest, put, putAll, describe, setAdmissionEnabled,
+      setAdmissionMembership, backfillPublishedOwners, remove, purge, purgeAll, claim, renew, accept, publish, fail}
+    override protected def additional[A](call: => A): A = scope.mutate(call)
+    override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority], proof: HeldProof): RestoreToken =
+      additional(joint.beginRestore(spec)(authority, proof))
+    override def restorePart(token: RestoreToken, part: RestorePart)(authority: => Option[ManifestAuthority], proof: HeldProof): StageProgress =
+      additional(joint.restorePart(token, part)(authority, proof))
+    override def sealRestore(token: RestoreToken, expected: StageProgress, checked: Int)(authority: => Option[ManifestAuthority], proof: HeldProof): SealProgress =
+      additional(joint.sealRestore(token, expected, checked)(authority, proof))
+    override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority], proof: HeldProof): ManifestPin =
+      additional(joint.restore(token)(authority, proof))
+  }
+}
+
+private[clickhouse] object ClickHouseSearchUnits {
+  /** The control side of the writer. It can name an existing stage, but cannot open one or export the account fuse. */
+  sealed trait ArchiveWrite extends ReadView {
+    def unitLimits: UnitLimits
+    def put(row: Row): Unit
+    def delete(kind: String, key: String): Unit
+    def relyOnLease(until: Long): Unit
+    def record(stage: Stage): String
+    def attempt[A](work: => A): A
+    def required[A](work: => A): A
   }
 }
