@@ -245,7 +245,7 @@ the published-piece index, and folded substring matching in the Archive's Lexica
 
 The `config` refusals for the unfinished stores list the remaining work:
 
-- **ClickHouse:** accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
+- **ClickHouse:** accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; a scalable Find index; serving wiring.
 - **MongoDB:** the archive index and embedding progress; second-space rules; serving wiring.
 
 Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts

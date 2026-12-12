@@ -386,7 +386,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     }
   }}
 
-  test("claim-order work does not grow with another owner's completed archive when live unfinished work is fixed") { ClickHouseFixture { fixture =>
+  test("another owner's completed archive leaves the claim-order answers unchanged and adds examined rows a live head, within the measured band") { ClickHouseFixture { fixture =>
     val (storage, wire) = measured(fixture, fixture.limits)
     val receipt = storage.ingest("a", Fixtures.snapshot())
     val beforeClock = Clock.fixed(Instant.now(), ZoneOffset.UTC)
