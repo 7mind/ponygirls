@@ -38,6 +38,17 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
 
   def standing: IO[SourceStanding] = decision((_,_,state) => state.standing)
 
+  /** Observe both members from the same committed control row; separate reads are not a decision witness. */
+  def rootStanding: IO[(SourceStanding, Option[RootReceipt])] = IO.raiseError(TransferFailure(Refusal.RootAuthority))
+
+  /** Record or replay the intent for this entire Retired witness. The caller holds the independently checked
+    * root and has observed the matching durable target Verified; the returned intent alone is not a disk stamp. */
+  def recordHandoff(root: RootBinding, retirement: Retirement): IO[RootHandoff] = IO.raiseError(TransferFailure(Refusal.RootAuthority))
+
+  /** Record once or replay the exact reclaim. Under the checked unstamped root the caller must first replay
+    * disable(cancelling) and observe its exact committed Disabled; Disabled alone does not identify its winner. */
+  def recordReclaim(root: RootBinding, cancelling: Cancelling, disabled: Disabled): IO[RootReclaim] = IO.raiseError(TransferFailure(Refusal.RootAuthority))
+
   /** One internal bounded read. The blocking lock and the marker read must be different SQL statements. */
   private[chronicle] def readFrozen[A](expected: Frozen)(materialize: ReadSession => A): IO[A] = IO.blocking {
     try db.transaction { c =>
