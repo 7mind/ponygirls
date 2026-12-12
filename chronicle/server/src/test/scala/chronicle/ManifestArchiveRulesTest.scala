@@ -235,6 +235,22 @@ final class ManifestArchiveRulesTest extends munit.FunSuite {
     for((q,ranking) <- List(list->PostgresArchiveIndex.ranking,token(clauseRanking,"0")->PostgresArchiveIndex.searchRanking))
       assertEquals(intercept[DomainError](ArchivePaging.decode(q,"reader",true,ranking)).code,"invalid")
   }
+  test("an oversized numeric column position on a semantic request is refused before embedding") {
+    val q=query("mode:semantic copper").copy(preferRelevance=false)
+    val bad=q.copy(cursor=Some(ArchivePaging.cursor(q,"a",Some("1e1000000"),uuid(1),1)))
+    MemoryAdapter.store(Fixtures.config()) { store =>
+      val parsed=ArchiveExpression.parse(bad.expression)
+      val legacy=intercept[DomainError](store.archiveIndex.browse("a",bad,parsed,List(ArchiveVector("copper",List(1d,0d,0d)))))
+      assertEquals(legacy.code,"invalid")
+      var embedded=List.empty[String]
+      def provider(text: String): Unit = embedded=embedded :+ text
+      val refused=intercept[DomainError] {
+        page(Surface.Table,"a",bad).embeddings.foreach(provider)
+      }
+      assertEquals((refused.getClass.getName,refused.code),(legacy.getClass.getName,legacy.code))
+      assertEquals(embedded,Nil)
+    }
+  }
   test("a column cursor survives switching doors but a changed anchored key conflicts") {
     val q=query("copper").copy(sort=ArchiveSort.Project,preferRelevance=false)
     val cursor=ArchivePaging.cursor(q,"reader",Some("original"),uuid(1),2)

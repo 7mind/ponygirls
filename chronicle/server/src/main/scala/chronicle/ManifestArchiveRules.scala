@@ -29,6 +29,14 @@ private[chronicle] object ManifestArchiveRules extends Rules {
         if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands)
     }
     val cursor=ArchivePaging.decode(query,reader,relevance,ranking)
+    // Legacy column seek and the ranked timestamp decoder accept the same numeric spelling.
+    // Reuse the callable check on the already-decoded key; keep the original column position.
+    if(surface==Surface.Table && !relevance && ArchiveRows.numeric(query.sort)) cursor.foreach { position =>
+      if(position.last.nonEmpty) {
+        val numeric=ArchivePaging.relevanceCursor(query,reader,listRanking,"0",position.last,position.id)
+        ArchivePaging.decode(query.copy(cursor=Some(numeric)),reader,true,listRanking)
+      }
+    }
     cursor.flatMap(_.relevanceScore).foreach { text =>
       try { if(ranking==listRanking) ScoreCodec.readDecimal(text) else ScoreCodec.readBinary64(text) }
       catch { case _: IllegalArgumentException | _: RetrievalError => throw DomainError("invalid","invalid archive score") }
