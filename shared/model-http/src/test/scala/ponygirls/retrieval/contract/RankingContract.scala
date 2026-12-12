@@ -457,7 +457,7 @@ private[retrieval] trait RankingContract extends BackendSuite {
     assertEquals(rankAt(index,r.copy(policy=WordCandidates.AllMatches)).refs.map(_.source),List("best","near"))
   }
 
-  test("T3 bounded Lexical cuts to eight per source above 200000 exact matches, without changing source totals") {
+  test(RankingContract.BoundedLexical) {
     val index=fixture(None).index
     val featured=projection("featured",((0 until 8).map(i => s"p$i"->"alpha") :+ ("ninth"->"alpha alpha alpha"))*)
     index.put(featured)
@@ -557,4 +557,10 @@ private[retrieval] trait RankingContract extends BackendSuite {
     assertEquals(intercept[RetrievalError](rankAt(fixture(None).index,semantic)).reason,Some(UnavailableReason.NotConfigured))
     assertEquals(intercept[RetrievalError](index.read(_.rank(semantic,Some(List(1.0))))).code,"invalid")
   }
+}
+
+private[retrieval] object RankingContract {
+  /** The contract's name of its heaviest Lexical case, which plants more than 200,000 exact matches. A leg that
+    * declares a bound of its own for this case names it by this value (`PostgresRetrievalContractTest.CaseBounds`). */
+  val BoundedLexical = "T3 bounded Lexical cuts to eight per source above 200000 exact matches, without changing source totals"
 }

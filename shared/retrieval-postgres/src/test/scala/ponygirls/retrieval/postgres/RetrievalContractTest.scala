@@ -16,7 +16,16 @@ class MemoryRetrievalContractTest extends RetrievalContractTest with OnMemory {
   protected def readsUnderIdPrefixes: Boolean = false
 }
 class PostgresRetrievalContractTest extends RetrievalContractTest with OnPostgres {
-  override val munitTimeout: Duration = PostgresRetrievalContractTest.CaseBound
+  /** The name of the case whose body is running: set on entering the body of every test and cleared on leaving it. */
+  @volatile private var running = Option.empty[String]
+  /** munit reads this inside a test's body, each time the body is called, so behind the transform below it is the
+    * running case's own bound where this leg declares one ([[PostgresRetrievalContractTest.CaseBounds]]) and the
+    * leg's for every other case. */
+  override def munitTimeout: Duration =
+    running.flatMap(PostgresRetrievalContractTest.CaseBounds.get).getOrElse(PostgresRetrievalContractTest.CaseBound)
+  /** The transform is the last, so it is the outermost: the name is set before munit reads [[munitTimeout]]. */
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("the bound of the running case", test => test.withBody { () => running = Some(test.name); try test.body() finally running = None })
   // PostgreSQL ignores a query's id prefixes: the statement of a query is the same with them.
   protected def readsUnderIdPrefixes: Boolean = false
   // PostgreSQL only: rewrites the rows of the profile registry to the retired v1 form.
@@ -185,4 +194,17 @@ object PostgresRetrievalContractTest {
     * interrupt a case: it fails one that is running at the bound ("test timed out after 120 seconds" from here on) and
     * reports it when the case's body returns. */
   val CaseBound: FiniteDuration = 120.seconds
+  /** The bound of the one case that has its own on this leg ([[ponygirls.retrieval.contract.RankingContract.BoundedLexical]]).
+    * Owner decision Q616 (2026-12-12): "Extend the rule to this one case: its limit becomes 6 minutes (about three
+    * times 130 s), stated beside it with the table above; every other PostgreSQL and in-memory case keeps its limit."
+    * The case's time follows the load of the host; its code path did not change between these runs:
+    *
+    * | Where run, 2026-12-12 | 1-minute load | Seconds |
+    * |---|---|---|
+    * | the lane on the host | about 40 | 54 |
+    * | the lane on the host | about 88 | 109 |
+    * | inside the `shared-jvm` Nix check, first build of a full verification | 100 to 160 | 130.3 (failed at [[CaseBound]]) |
+    * | the same check rebuilt once | 20 to 40 | passed (the time of a passing case is not printed) | */
+  val BoundedLexicalBound: FiniteDuration = 6.minutes
+  val CaseBounds: Map[String, FiniteDuration] = Map(RankingContract.BoundedLexical -> BoundedLexicalBound)
 }
