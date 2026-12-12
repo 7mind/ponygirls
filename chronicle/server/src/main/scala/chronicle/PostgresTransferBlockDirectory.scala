@@ -3,6 +3,8 @@ package chronicle
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import PostgresTransferBlockSeam.*
+import PostgresTransferOrderDirectory.{RangeRoot, RangeArena, RangeFile}
+import PostgresFrozenTransferBatch as Batch
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.{FileChannel, OverlappingFileLockException}
@@ -193,9 +195,9 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   private case class Span(recorded: Coverage, compared: Coverage, matched: Long, fields: Tail, pages: Tail)
   private val Start = Span(Coverage.Start,Coverage.Start,0,EmptyTail,EmptyTail)
   private case class State(spans: Map[Kind,Span], published: Boolean, terminal: Boolean, pending: UUID,
-    identity: UUID, order: Option[Physical])
+    identity: UUID, order: Option[Physical], ranges: Option[RangeRoot])
   private def fresh(kinds: Vector[Kind]): State =
-    State(kinds.map(_ -> Start).toMap,false,false,UUID.randomUUID(),UUID.randomUUID(),None)
+    State(kinds.map(_ -> Start).toMap,false,false,UUID.randomUUID(),UUID.randomUUID(),None,None)
   private def tail(out: DataOutputStream,t: Tail): Unit = { out.writeLong(t.count); out.writeLong(t.size); digest(out,t.root) }
   private def tail(in: DataInputStream): Tail = {
     val got = Tail(in.readLong(),in.readLong(),digest(in))
@@ -208,10 +210,16 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   def open(base: Path, frozen: Frozen, kinds: Set[Kind]): Directory = acquire(base,frozen,kinds)
 
   /** Composition uses a single handle. The namespace accessor takes no second lock and must not outlive it. */
-  def openTogether(base: Path, frozen: Frozen, kinds: Set[Kind], cut: String => Unit = _ => ()): (Directory,() => Storage) = {
+  def openTogether(base: Path, frozen: Frozen, kinds: Set[Kind], cut: String => Unit = _ => ()): (Directory,() => Storage) =
+    together(base,frozen,kinds,cut)((d,storage) => (d,storage))
+
+  def openCombined(base: Path, frozen: Frozen, blockKinds: Set[Kind], orderKinds: Set[Kind], budget: Long, cut: String=>Unit): Batch.Handle =
+    together(base,frozen,blockKinds,cut)((d,storage)=>PostgresTransferOrderDirectory.combined(d,storage,orderKinds,budget,cut))
+
+  private def together[A](base: Path, frozen: Frozen, kinds: Set[Kind], cut: String=>Unit)(attach: (Owned,()=>Storage)=>A): A = {
     val handle = acquire(base,frozen,kinds)
     handle.terminalCut = cut
-    (handle,() => handle.orderStorage())
+    try attach(handle,() => handle.orderStorage()) catch { case e: Throwable => handle.close(); throw e }
   }
 
   private def acquire(base: Path, frozen: Frozen, kinds: Set[Kind]): Owned = disk {
@@ -360,7 +368,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     result
   }
 
-  private final class Owned(base: Path, anchor: Dir, uid: Long, physical: Physical, lock: FileChannel, val frozen: Frozen,
+  final class Owned private[PostgresTransferBlockDirectory] (base: Path, anchor: Dir, uid: Long, physical: Physical, lock: FileChannel, val frozen: Frozen,
     kinds: Vector[Kind]) extends Directory {
     private val snapshot = ExportWitness.Source(frozen).snapshot
     private var closed = false
@@ -372,8 +380,8 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private def opened[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = files.checkedFile(name,flags*)(use)
     private def create(name: String)(use: FileChannel => Unit): Unit = Using.resource(channel(anchor,Path.of(name),Read,Write,New))(use)
     private def names(): Set[String] = Using.resource(anchor.newDirectoryStream(Self,NoFollow)) { stream =>
-      val items = stream.iterator().asScala.take(4*kinds.size+5).map(_.getFileName.toString).toSet
-      check(items.size <= 4*kinds.size+4,Refusal.SourceLayout)
+      val items = stream.iterator().asScala.take(4*kinds.size+6).map(_.getFileName.toString).toSet
+      check(items.size <= 4*kinds.size+5,Refusal.SourceLayout)
       items
     }
     private def active(): Unit = {
@@ -389,6 +397,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       }
       uuid(out,held.identity)
       out.writeBoolean(held.order.nonEmpty); held.order.foreach { (dev,ino) => out.writeLong(dev); out.writeLong(ino) }
+      held.ranges.foreach(_.write(out))
     }
     private def stateContent(file: FileChannel,offset: Long): (Array[Byte],Digest) = {
       val size = file.size()-offset
@@ -413,12 +422,13 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
           val storedId = in.readInt(); check(storedId > previousId,Refusal.JournalDivergence); previousId = storedId
           val k = Kind.values.find(_.id == storedId).getOrElse(throw TransferFailure(Refusal.JournalDivergence))
           val got = Span(kindState(in),kindState(in),in.readLong(),tail(in),tail(in))
-          check(got.matched >= 0 && got.matched <= got.fields.count,Refusal.JournalDivergence)
+          check(got.matched >= 0,Refusal.JournalDivergence)
           k -> got
         }.toMap
         val identity = uuid(in)
         val order = Option.when(in.readBoolean())(in.readLong() -> in.readLong())
-        id -> State(spans,complete,terminal,nonce,identity,order)
+        val ranges = Option.when(in.available() != 0)(PostgresTransferOrderDirectory.readRanges(in,spans.keySet))
+        id -> State(spans,complete,terminal,nonce,identity,order,ranges)
       }
       check(binding == snapshot,Refusal.SourceChanged)
       check(java.util.Arrays.equals(get(file,0,DigestBytes,DigestBytes),stamp(out.identity,"blocks",StateFile)),Refusal.JournalDivergence)
@@ -428,7 +438,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
           case Coverage.After(c) => c.check(k,snapshot)
           case _ => ()
         }
-        check((s.pages.count == 0) == (s.recorded == Coverage.Start) && (!out.published || complete(s)),Refusal.JournalDivergence)
+        check(s.matched <= out.ranges.filter(_.recording(k)).fold(s.fields.count)(_.fields(k)) && (s.pages.count == 0) == (s.recorded == Coverage.Start) && (!out.published || complete(k,s,out.ranges)),Refusal.JournalDivergence)
       }
       (out,seal)
     }
@@ -440,13 +450,13 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         check(names() == Set(LockFile),Refusal.SourceLayout)
         val got = fresh(kinds)
         val bytes = stateBytes(got); val seal = sha(bytes)
-        create(StateFile) { c => put(c,0,stamp(got.identity,"blocks",StateFile)); writeState(c,bytes,seal) }
+        create(StateFile) { c => put(c,0,stamp(got.identity,"blocks",StateFile)); writeState(c,bytes,seal,force=true) }
         sync(anchor)
         (got,seal)
       }
     }
-    private def writeState(c: FileChannel,bytes: Array[Byte],seal: Digest): Unit = {
-      put(c,DigestBytes,bytes); terminalCut("coverage-data"); put(c,DigestBytes+bytes.length.toLong,seal.bytes.toArray); terminalCut("coverage-seal"); c.force(true)
+    private def writeState(c: FileChannel,bytes: Array[Byte],seal: Digest,force: Boolean): Unit = {
+      put(c,DigestBytes,bytes); terminalCut("coverage-data"); put(c,DigestBytes+bytes.length.toLong,seal.bytes.toArray); terminalCut("coverage-seal"); if(force) c.force(true)
     }
     private val boot = initial()
     private var state = boot._1
@@ -465,13 +475,53 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       try {
         checkCoverage()
         val data = stateBytes(next); val seal = sha(data)
-        files.replaceObserved(StateFile,pendingStamp,if (next.terminal) terminalCut else _ => ())(payload)(c => writeState(c,data,seal))
+        files.replaceObserved(StateFile,pendingStamp,terminalCut)(payload)(c => writeState(c,data,seal,force=next.ranges.isEmpty))
         state = next; committed = seal
       } catch { case NonFatal(e) => failed = true; throw e }
     }
     private def change(spans: Map[Kind,Span], published: Boolean, terminal: Boolean): State =
       state.copy(spans=spans,published=published,terminal=terminal,pending=UUID.randomUUID())
-    private def complete(span: Span): Boolean = span.recorded == Coverage.End && span.compared == Coverage.End && span.matched == span.fields.count
+    private def complete(k: Kind,s: Span,root: Option[RangeRoot]): Boolean = {
+      val rec = root.exists(_.recorded(k)); val cmp = root.exists(_.compared(k))
+      (rec || s.recorded == Coverage.End) && (cmp || s.compared == Coverage.End) &&
+        (cmp || s.matched == (if (rec) root.get.fields(k) else s.fields.count))
+    }
+    @volatile private var nativeOwner: Thread = null
+    private def guardRanges(): Unit = check(state.ranges.isEmpty || nativeOwner == Thread.currentThread(),Refusal.NotReady)
+    def checkedRanges[A](use: => A): A = {
+      synchronized { check(nativeOwner == null,Refusal.SourceBusy); nativeOwner=Thread.currentThread() }
+      try use finally synchronized { nativeOwner=null }
+    }
+    private def writable(): Unit = { needReady(); check(!state.published,Refusal.JournalGap) }
+    def rangeRoot: Option[RangeRoot] = { active(); guardRanges(); checkCoverage(); state.ranges }
+    def identityOf(k: Kind): UUID = { needReady(); span(k); state.identity }
+    def registered: Vector[Kind] = kinds
+    def recordedDense(k: Kind): Coverage = { needReady(); check(!state.ranges.exists(_.recording(k)),Refusal.JournalGap); span(k).recorded }
+    def comparedDense(k: Kind): Coverage = { needReady(); check(!state.ranges.exists(_.comparing(k)),Refusal.JournalGap); span(k).compared }
+    def recordedCount(k: Kind): Long = span(k).fields.count
+    def requireDenseReference(k: Kind,r: Batch.Reference): Unit = {
+      val t=span(k).fields
+      val i=firstAt(t.count) { i => val f=loadField(k,t,i).entry; val c=keyOrder.compare(f.parent,r.parent)
+        c<0 || (c==0 && f.field.ordinal<r.field.ordinal) }
+      check(i<t.count && refOf(loadField(k,t,i).entry)==((r.parent,r.field,r.form,r.ref)),Refusal.ManifestMismatch)
+    }
+    /** Losing the backend after validation can leave the forced replacement durably renamed without acknowledgement.
+      * No such prefix is served until a fresh checked transaction authenticates its frozen binding and dependencies.
+      * A new pending file starts with one 32-byte stamp write (looped only for short FileChannel writes).
+      * A nonempty leaf without the complete expected stamp refuses SourceLayout: remove it by hand or discard
+      * and prepare the directory again. Recovery cannot distinguish a torn ownership stamp from foreign bytes. */
+    def replaceRange(next: RangeRoot)(data: => Unit): Unit = {
+      writable(); commit(change(state.spans,false,false).copy(ranges=Some(next)))(data)
+    }
+    lazy val ranges = new RangeArena(this,files,()=>terminalCut)
+    def checkedField(f: PreparedField): Array[Byte] = { validateGrid(f); saveField(f) }
+    def fingerprintField(f: PreparedField,out: DataOutputStream): Unit = {
+      f.entry.locator.parts.foreach {
+        case Coordinate.Text(s) => check(UTF_8.newEncoder().canEncode(s),Refusal.InvalidRecord)
+        case _ => ()
+      }; writeField(f,out)
+    }
+    def decodeField(k: Kind, b: Array[Byte]): PreparedField = fieldBytes(k,b)
 
     private final class Log(k: Kind, label: String) {
       val data = s"${k.id}-$label"
@@ -562,11 +612,11 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         Using.resource(dir)(_ => sync(anchor))
         commit(change(state.spans,state.published,false).copy(order=Some(identity)))(())
       }
-      orderFiles(() => { active(); check(!state.terminal,Refusal.NotReady); checkCoverage() })
+      orderFiles(() => { active(); guardRanges(); check(!state.terminal,Refusal.NotReady); if(nativeOwner==null) checkCoverage() })
     }}
     private def validateNames(): Set[String] = {
       val found = names()
-      val allowed = dataNames ++ Set(StateFile,LockFile,pendingStamp,OrderSpace)
+      val allowed = dataNames ++ Set(StateFile,LockFile,pendingStamp,OrderSpace,RangeFile)
       check(found.subsetOf(allowed),Refusal.SourceLayout)
       found.filterNot(_ == OrderSpace).foreach(exists)
       if (found(OrderSpace)) Using.resource(orderDir())(_ => ())
@@ -577,9 +627,9 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private val heldNames = validateNames().filterNot(n => dataNames(n) && files.removeEmpty(n))
     private var todo = 0
     private var validated = EmptyTail
-    private var ready = logs.forall(_._2.count == 0) && !heldNames(pendingStamp) && heldNames.intersect(dataNames).isEmpty
+    private var ready = logs.forall(_._2.count == 0) && !heldNames(pendingStamp) && heldNames.intersect(dataNames).isEmpty && !heldNames(RangeFile) && state.ranges.isEmpty
     def prepareStep(): DirectoryState = synchronized { disk {
-      active(); check(!state.terminal,Refusal.NotReady); checkCoverage()
+      active(); guardRanges(); check(!state.terminal,Refusal.NotReady); checkCoverage()
       if (!ready && todo < logs.size) {
         val (log,t) = logs(todo)
         log.verifySize(t)
@@ -594,15 +644,16 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
           todo += 1; validated = EmptyTail
         }
       }
-      if (!ready && todo == logs.size) { tidyPending(); ready = true }
+      if (!ready && todo == logs.size && ranges.recover(state.ranges)) { tidyPending(); ready = true }
       if (!ready) DirectoryState.Checking else if (state.published) DirectoryState.Published else DirectoryState.Building
     }}
-    private def needReady(): Unit = { active(); check(ready && !state.terminal,Refusal.NotReady); checkCoverage() }
+    private def needReady(): Unit = { active(); guardRanges(); check(ready && !state.terminal,Refusal.NotReady); checkCoverage() }
     private def span(k: Kind): Span = state.spans.getOrElse(k,throw TransferFailure(Refusal.InvalidRecord,Some(k)))
-    def recorded(k: Kind): Coverage = synchronized { disk { needReady(); span(k).recorded } }
-    def compared(k: Kind): Coverage = synchronized { disk { needReady(); span(k).compared } }
+    def recorded(k: Kind): Coverage = synchronized { disk { needReady(); check(!state.ranges.exists(_.recording(k)),Refusal.JournalGap); span(k).recorded } }
+    def compared(k: Kind): Coverage = synchronized { disk { needReady(); check(!state.ranges.exists(_.comparing(k)),Refusal.JournalGap); span(k).compared } }
 
-    private def saveField(f: PreparedField): Array[Byte] = write(MaxFrame) { out =>
+    private def saveField(f: PreparedField): Array[Byte] = write(MaxFrame)(writeField(f,_))
+    private def writeField(f: PreparedField,out: DataOutputStream): Unit = {
       val e = f.entry
       text(out,encodeCursor(Cursor(e.parent.kind,snapshot,CursorPosition.Keyset(e.parent))))
       out.writeInt(e.field.ordinal); out.writeInt(e.form.ordinal); out.writeLong(e.ref.length); digest(out,e.ref.sha256)
@@ -620,7 +671,8 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
           out.writeByte(2); out.writeInt(positions.size); positions.foreach { p => out.writeLong(p.ordinal); out.writeLong(p.intraElement) }
       }
     }
-    private def loadField(k: Kind, t: Tail, n: Long): PreparedField = parse(fields(k).read(t,n)._2) { in =>
+    private def loadField(k: Kind, t: Tail, n: Long): PreparedField = fieldBytes(k,fields(k).read(t,n)._2)
+    private def fieldBytes(k: Kind, b: Array[Byte]): PreparedField = parse(b) { in =>
       val parent = decodeCursor(text(in)); parent.check(k,snapshot)
       val field = ValueField.fromOrdinal(in.readInt()); val form = ValueForm.fromOrdinal(in.readInt())
       val ref = ValueRef(in.readLong(),digest(in))
@@ -670,6 +722,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     }
     def record(k: Kind, after: Option[Cursor], bounds: Bounds, page: ParentPage): Unit = synchronized { disk {
       needReady()
+      check(!state.ranges.exists(_.recording(k)),Refusal.JournalGap)
       val s = span(k); val p = page.read.page
       p.check(k,after,snapshot,bounds)
       check(references(p) == page.fields.map(f => refOf(f.entry)),Refusal.ManifestMismatch)
@@ -704,58 +757,63 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     }}
     def compare(k: Kind, after: Option[Cursor], bounds: Bounds, p: Page): Unit = synchronized { disk {
       needReady(); val s = span(k)
-      check(!state.published && s.recorded == Coverage.End && expected(s.compared) == after,Refusal.JournalGap)
+      check(!state.ranges.exists(_.comparing(k)),Refusal.JournalGap)
+      val native=state.ranges.filter(_.recording(k)); val total=native.fold(s.fields.count)(_.fields(k))
+      check(!state.published && (native.exists(_.recorded(k)) || s.recorded == Coverage.End) && expected(s.compared) == after,Refusal.JournalGap)
       p.check(k,after,snapshot,bounds)
       var n = s.matched
       references(p).foreach { r =>
-        check(n < s.fields.count && refOf(loadField(k,s.fields,n).entry) == r,Refusal.ManifestMismatch)
+        check(n < total,Refusal.ManifestMismatch)
+        native.fold(check(refOf(loadField(k,s.fields,n).entry) == r,Refusal.ManifestMismatch)) { root =>
+          ranges.requireReference(root,k,Batch.Reference(r._1,r._2,r._3,r._4))
+        }
         n += 1
       }
-      if (p.next.isEmpty) check(n == s.fields.count,Refusal.ManifestMismatch)
-      else if (n < s.fields.count) check(keyOrder.gt(loadField(k,s.fields,n).entry.parent,key(p.records.last)),Refusal.ManifestMismatch)
+      if (p.next.isEmpty) check(n == total,Refusal.ManifestMismatch)
+      else if (native.isEmpty && n < s.fields.count) check(keyOrder.gt(loadField(k,s.fields,n).entry.parent,key(p.records.last)),Refusal.ManifestMismatch)
       val updated = s.copy(compared=frontier(p.next),matched=n)
       commit(change(state.spans.updated(k,updated),false,false))(())
     }}
     def publish(): Unit = synchronized { disk {
       needReady()
-      check(state.spans.values.forall(complete),Refusal.NotReady)
+      check(state.spans.forall((k,s)=>complete(k,s,state.ranges)),Refusal.NotReady)
       if (!state.published) commit(change(state.spans,true,false))(())
     }}
     def seek(after: Option[Cursor]): Option[Selection] = synchronized { disk {
       needReady(); check(state.published,Refusal.NotReady)
-      def later(k: Option[Kind]): Option[(Kind,Long,Long,PreparedField)] = kinds.iterator.filter(q => k.forall(_.id < q.id)).find(span(_).fields.count > 0).map { found =>
-        (found,0L,0L,loadField(found,span(found).fields,0))
+      val root=state.ranges
+      def count(k: Kind) = root.filter(_.recording(k)).fold(span(k).fields.count)(_.fields(k))
+      val cut=after.map { c =>
+        try c.check(Kind.ValueBlock,snapshot) catch { case _: TransferFailure => throw TransferFailure(Refusal.InvalidCursor,Some(Kind.ValueBlock)) }
+        keyAt(c).parts match {
+          case Vector(Part.Parent(parent),Part.Num(field),Part.Num(offset)) =>
+            check(kinds.contains(parent.kind) && offset >= 0 && offset % BlockBytes == 0,Refusal.InvalidCursor)
+            (parent,field,offset)
+          case _ => throw TransferFailure(Refusal.InvalidCursor)
+        }
       }
-      val selected = after match {
-        case None => later(None)
-        case Some(c) =>
-          try c.check(Kind.ValueBlock,snapshot) catch { case _: TransferFailure => throw TransferFailure(Refusal.InvalidCursor,Some(Kind.ValueBlock)) }
-          keyAt(c).parts match {
-            case Vector(Part.Parent(parent),Part.Num(field),Part.Num(offset)) =>
-              check(kinds.contains(parent.kind) && offset >= 0 && offset % BlockBytes == 0,Refusal.InvalidCursor)
-              val t = span(parent.kind).fields
-              def order(p: PreparedField): Int = {
-                val cmp = keyOrder.compare(p.entry.parent,parent)
-                if (cmp != 0) cmp else java.lang.Long.compare(p.entry.field.ordinal.toLong,field)
-              }
-              val i = firstAt(t.count)(n => order(loadField(parent.kind,t,n)) < 0)
-              check(i < t.count,Refusal.InvalidCursor)
-              val f = loadField(parent.kind,t,i)
-              check(order(f) == 0 && offset < f.entry.ref.length,Refusal.InvalidCursor)
-              if (f.entry.ref.length-offset > BlockBytes) Some((parent.kind,i,offset+BlockBytes,f))
-              else if (i+1 < t.count) Some((parent.kind,i+1,0L,loadField(parent.kind,t,i+1)))
-              else later(Some(parent.kind))
-            case _ => throw TransferFailure(Refusal.InvalidCursor,Some(Kind.ValueBlock))
+      def inKind(k: Kind): Option[(Kind,Boolean,Long,PreparedField)] = root.filter(_.recording(k)) match {
+        case Some(r) => ranges.select(r,k,cut.filter(_._1.kind==k)).map((f,offset,more)=>(k,more,offset,f))
+        case None =>
+          val t=span(k).fields
+          def at(i: Long) = Option.when(i < t.count)((k,i+1<t.count,0L,loadField(k,t,i)))
+          cut.filter(_._1.kind==k).fold(at(0)) { (parent,field,offset) =>
+            def order(p: PreparedField): Int = { val cmp=keyOrder.compare(p.entry.parent,parent)
+              if(cmp!=0) cmp else java.lang.Long.compare(p.entry.field.ordinal.toLong,field) }
+            val i=firstAt(t.count)(n=>order(loadField(k,t,n))<0); check(i<t.count,Refusal.InvalidCursor)
+            val f=loadField(k,t,i); check(order(f)==0 && offset<f.entry.ref.length,Refusal.InvalidCursor)
+            if(f.entry.ref.length-offset>BlockBytes) Some((k,i+1<t.count,offset+BlockBytes,f)) else at(i+1)
           }
       }
+      val selected=kinds.iterator.filter(k=>cut.forall(_._1.kind.id<=k.id)).flatMap(inKind).nextOption()
       if (selected.isEmpty) kinds.foreach { k => fields(k).verifySize(span(k).fields); pages(k).verifySize(span(k).pages) }
-      selected.map { (k,i,offset,f) =>
+      selected.map { (k,moreInKind,offset,f) =>
         val window = f.grid match {
           case Grid.Datum => Window.Datum(offset)
           case Grid.Raw => Window.Raw(offset)
           case Grid.Elements(positions) => Window.Element(offset,positions((offset/BlockBytes).toInt))
         }
-        val more = f.entry.ref.length-offset > BlockBytes || i+1 < span(k).fields.count || kinds.exists(q => q.id > k.id && span(q).fields.count > 0)
+        val more = f.entry.ref.length-offset > BlockBytes || moreInKind || kinds.exists(q => q.id > k.id && count(q) > 0)
         Selection(f.entry,window,more)
       }
     }}
@@ -778,13 +836,16 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       }
       check(terminal,Refusal.WrongRetirement)
       if (!state.terminal) {
-        needReady()
+        // Terminal authority permits authentication and deletion, not serving or dereferencing a heap.
+        if (!ready && (state.ranges.nonEmpty || exists(RangeFile))) checkedRanges { while(prepareStep()==DirectoryState.Checking) () }
+        active(); check(ready,Refusal.NotReady); checkCoverage()
         commit(change(state.spans,state.published,true))(())
       }
       if (exists(StateFile)) {
         checkCoverage()
         val outstanding = validateNames()
         kinds.foreach { k => fields(k).verifySize(span(k).fields); pages(k).verifySize(span(k).pages) }
+        if (outstanding(RangeFile)) ranges.remove(state.ranges)
         if (outstanding(OrderSpace)) {
           val fs = orderFiles(() => ())
           Using.resource(orderDir()) { dir =>
