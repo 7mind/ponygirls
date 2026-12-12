@@ -18,27 +18,33 @@ the stack. The design this skill implements is `dual-tests-driven-design`:
 read it for the reasons and the order of work; `dual-tests` and
 `constructive-test-taxonomy` cover the tests.
 
-The code of sections 3, 6 and 8 is taken unchanged from two projects that
-compile and pass their tests with izumi 1.2.25 and ZIO 2.1 on Scala
-2.13.18, 3.3.7 and 3.9.0. Every form listed in sections 4, 5 and 9 was
-compiled as written.
+The code of sections 3, 6 and 8 comes from two projects that compile and
+pass their tests with izumi 1.2.25 and ZIO 2.1 on Scala 2.13.18, 3.3.7 and
+3.9.0 (JDK 21, sbt 1.12): the named files are unchanged, the two-line
+excerpt of section 6 is annotated. Every form listed in sections 4, 5 and
+9 was compiled as written. Other versions are not covered, and Scala 3.10.0
+is known not to work (section 10).
 
 ## 1. When this applies
 
-- **A new application, service or module**: the full shape of section 2,
-  unless the owner named another stack, and also when the repository's
-  other services are written differently. A request that names any of
-  "izumi", "distage", "logstage" or "BIO" means all of section 2, not the
-  one library that was named.
-- **The repository's shared code forces another shape** (a common runtime
-  tied to `cats.effect.IO`, a house test harness): neither follow it
-  silently nor diverge silently. Before writing, say what the shape would
-  be, what blocks it and what the options are, and let the owner choose.
-  Until there is an answer, do what the next item says.
-- **A change inside existing code that uses izumi in part** (distage
-  modules over a concrete effect, no roles, another test framework): do
-  not convert it unasked; a method added to an existing class follows the
-  class. For the components you add, do the parts that need no migration:
+- **A new application or service** (something with an entrypoint of its
+  own): the full shape of section 2, unless the owner named another stack.
+  This holds in a repository whose other services are written differently
+  too: a new service is new code, and it does not copy its neighbours'
+  style. Say at the start that it will differ from them. A request that
+  names any of "izumi", "distage", "logstage" or "BIO" means all of
+  section 2, not the one library that was named.
+- **The new service has to use shared code of the repository that is tied
+  to another shape** (a common runtime written against `cats.effect.IO`,
+  a house test harness): a conflict to settle before writing. Say what
+  the shape would be, what blocks it and what the options are, and let
+  the owner choose. Until there is an answer, do what the next item says.
+- **A change inside existing code that uses izumi in part or not at all**
+  (distage modules over a concrete effect, no roles, another test
+  framework), a new module or component of an existing application
+  included: do not convert it unasked; a method added to an existing class
+  follows the class. For the components you add, do the parts that need no
+  migration:
   an interface per component, a dummy in the main sources for every new
   integration point, axis-tagged bindings, one abstract suite run on both
   implementations, typed errors. A component written against `F[+_, +_]`
@@ -53,13 +59,17 @@ compiled as written.
   `dual-tests-driven-design`, and put section 2 into its acceptance
   criteria. "Use izumi" in a brief gets a `ModuleDef` and nothing else.
 - **Versions**: what the project pins; for a new project the latest stable
-  release (1.2.25 when this was written; `1.3.0-Mx` are milestones).
+  izumi (1.2.25 when this was written; `1.3.0-Mx` are milestones) with one
+  of the Scala versions named above.
 
 ## 2. The shape, and what "done" means
 
-1. **Interfaces over `F[+_, +_]`.** Every effectful component is a
-   `trait X[F[+_, +_]]` whose methods return `F[E, A]`. `E` is a closed
-   domain error type; `Nothing` when the caller has nothing to handle.
+1. **Interfaces over `F[+_, +_]`.** Every component of the domain and
+   every integration point is a `trait X[F[+_, +_]]` whose effectful
+   methods return `F[E, A]`. `E` is a closed domain error type; `Nothing`
+   when the caller has nothing to handle. Signatures that a framework or a
+   library fixes keep their types: a role's `start`, an `HttpRoutes`, an
+   adapter of a cats-effect library over `F[_]`.
 2. **Polymorphic implementations.**
    `final class Impl[F[+_, +_]: Error2](deps...) extends X[F]`, with the
    weakest BIO typeclasses that compile. No `zio.*`, `cats.effect.IO`,
@@ -73,9 +83,9 @@ compiled as written.
    when the logic reacts to it, a defect (`orTerminate`, `F.terminate`)
    when it does not.
 5. **distage wires.** `make[X[F]].from[X.Impl[F]]`; constructors and
-   context bounds are filled from the graph. No component is built with
-   `new` outside a binding, no stateful `object`, resources are
-   `Lifecycle`s.
+   context bounds are filled from the graph. No component receives its
+   dependencies through a hand-written `new` (a `Lifecycle` may construct
+   the value it manages), no stateful `object`, resources are `Lifecycle`s.
 6. **Every integration point has a `Dummy` and a real implementation**,
    both in `src/main`, both always bound, each tagged with an axis choice
    (`Repo.Dummy`/`Repo.Prod`, `World.Mock`/`World.Real`, or an axis of the
@@ -88,18 +98,21 @@ compiled as written.
 9. **Tests are distage-testkit suites** (`Spec2[F]`): abstract, taking
    components as arguments, with one final class per environment
    (`...Dummy`, `...Prod`), and a `SpecWiring` for the launcher.
-10. **The application starts on dummies**:
-    `./launcher -u repo:dummy :all-roles`.
+10. **The application starts with every integration point on its dummy**,
+    one `-u` for each axis it uses:
+    `sbt "runMain app.Launcher -u repo:dummy -u world:mock :all-roles"`
+    (`:all-roles` starts every service role).
 
-Before reporting the work as done, run these in the module and read every
-hit. Each line says what it should find.
+Before reporting the work as done, run these in the module and read what
+they print. Each line says what to expect; the hits are places to look at,
+not a proof.
 
 ```bash
-rg -n 'zio\.|cats\.effect\.IO|concurrent\.Future' src/main   # only the launcher and the plugins' wiring lines
-rg -n '\bthrow\b|IzLogger|LoggerFactory|def main\(|extends App\b' src/main   # nothing
+rg -n 'zio\.|cats\.effect\.(IO|\{[^}]*\bIO\b)|\bFuture\b' src/main   # only the launcher and the plugin files
+rg -n '\bthrow\b|IzLogger|LoggerFactory|def main\(|@main\b|extends App\b' src/main   # nothing
 rg -n 'munit|zio\.test|AnyFunSuite|AnyWordSpec|[Mm]ockito|\bmock\[' src/test   # nothing
-rg -n 'Dummy' src/main   # one per integration point, each next to its interface
-rg -n 'tagged\(|tag\(' src/main   # both implementations of every integration point
+rg -n 'Dummy' src/main   # a dummy of every integration point, next to its interface, and its binding
+rg -n 'tagged\(|tag\(' src/main   # both implementations of every integration point (a module-level `tag` covers its module)
 sbt test   # the dummy leg green; the real leg green, or cancelled and reported with the reason
 ```
 
@@ -113,10 +126,10 @@ and `plugins` in packages of their own.
 ### 3.1 Build and configuration
 
 ```scala
-// build.sbt
+// build.sbt (with project/build.properties: sbt.version=1.12.11)
 val izumi = "1.2.25" // the latest stable release; 1.3.0-Mx are milestones
 
-scalaVersion := "3.3.7" // or 2.13.x, see the options below
+scalaVersion := "3.3.7" // verified on JDK 21 with 3.3.7, 3.9.0 and 2.13.18; 3.10.0 does not compile PluginDef (section 10)
 name         := "shortener"
 organization := "example"
 version      := "0.1.0"
@@ -162,7 +175,14 @@ logger { levels = {}, json = false }
 // src/main/scala/shortener/model.scala
 package shortener
 
-final case class Slug(value: String) extends AnyVal
+/** A slug is made only here, so every `Slug` in the system is safe as a file name and in a URL. */
+final class Slug private (val value: String) extends AnyVal {
+  override def toString: String = s"Slug($value)"
+}
+object Slug {
+  def parse(raw: String): Option[Slug] = if (raw.matches("[0-9a-z]{1,13}")) Some(new Slug(raw)) else None
+  def fromNumber(n: Long): Slug = new Slug(java.lang.Long.toString(n & Long.MaxValue, 36))
+}
 final case class Url(value: String) extends AnyVal
 
 /** What `shorten` can end with besides a slug: expected domain outcomes, closed. */
@@ -191,7 +211,7 @@ import izumi.functional.bio.{BlockingIO2, Error2, F, IO2, Primitives2}
 import izumi.fundamentals.platform.integration.ResourceCheck
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{FileAlreadyExistsException, Files as JFiles, Path, StandardOpenOption}
+import java.nio.file.{FileAlreadyExistsException, Files as JFiles, NoSuchFileException, Path, StandardOpenOption}
 
 /** Integration point: where links are kept. Narrow and dumb; the decisions are in `Shortener`. */
 trait Links[F[+_, +_]] {
@@ -227,15 +247,17 @@ object Links {
         }
 
     override def get(slug: Slug): F[Nothing, Option[Url]] =
-      blocking.syncBlocking {
-        val file = dir.path.resolve(slug.value)
-        if (JFiles.exists(file)) Some(Url(new String(JFiles.readAllBytes(file), UTF_8))) else None
-      }.orTerminate
+      blocking
+        .syncBlocking(Option(Url(new String(JFiles.readAllBytes(dir.path.resolve(slug.value)), UTF_8))))
+        .catchAll {
+          case _: NoSuchFileException => F.pure(None)
+          case defect                 => F.terminate(defect)
+        }
 
-    /** Checked before anything starts: the application refuses to start, a test is cancelled. */
+    /** Checked when this is provisioned, before anything uses it. A returned failure stops the application and cancels a test. */
     override def resourcesAvailable(): F[Throwable, ResourceCheck] = F.sync {
-      if (JFiles.isDirectory(dir.path) && JFiles.isWritable(dir.path)) ResourceCheck.Success()
-      else ResourceCheck.ResourceUnavailable(s"${dir.path} is not a writable directory", None)
+      if (JFiles.isDirectory(dir.path) && JFiles.isReadable(dir.path) && JFiles.isWritable(dir.path)) ResourceCheck.Success()
+      else ResourceCheck.ResourceUnavailable(s"${dir.path} is not a readable and writable directory", None)
     }
   }
 
@@ -293,7 +315,7 @@ object Shortener {
       else
         for {
           n        <- entropy.nextLong(cfg.slugSpace)
-          candidate = Slug(java.lang.Long.toString(n, 36))
+          candidate = Slug.fromNumber(n)
           slug     <- links.put(candidate, url).as(candidate).catchAll {
             (taken: SlugTaken) =>
               log.debug(s"Collision on ${taken.slug}, $attemptsLeft attempts left") *> allocate(url, attemptsLeft - 1)
@@ -302,7 +324,7 @@ object Shortener {
 
     private def validate(raw: String): Either[ShortenError, Url] =
       Try(new URI(raw)).toOption
-        .filter(uri => uri.isAbsolute && Set("http", "https").contains(uri.getScheme))
+        .filter(uri => uri.getHost != null && Option(uri.getScheme).map(_.toLowerCase).exists(Set("http", "https")))
         .map(_ => Url(raw))
         .toRight(ShortenError.InvalidUrl(raw))
   }
@@ -350,10 +372,14 @@ final class ShortenerApi[F[+_, +_]: Async2: Fork2: Primitives2](
             case Left(ShortenError.SlugSpaceExhausted) => ServiceUnavailable("no free slug")
           }
       }
-    case GET -> Root / "links" / slug =>
-      shortener.resolve(Slug(slug)).attempt.flatMap {
-        case Right(url) => F.fromEither(Uri.fromString(url.value)).flatMap(uri => SeeOther(Location(uri)))
-        case Left(_)    => NotFound()
+    case GET -> Root / "links" / raw =>
+      Slug.parse(raw) match {
+        case None => NotFound() // what cannot be a slug is not looked up
+        case Some(slug) =>
+          shortener.resolve(slug).attempt.flatMap {
+            case Right(url) => F.fromEither(Uri.fromString(url.value)).flatMap(uri => SeeOther(Location(uri)))
+            case Left(_)    => NotFound()
+          }
       }
   }
 }
@@ -390,7 +416,7 @@ import logstage.LogIO2
 
 import scala.annotation.unused
 
-/** `:shortener`, a service. What its constructor names are the roots: only they and their dependencies get built. */
+/** `:shortener`, a service. A launched role is a root of the graph: only what it depends on, directly or not, gets built. */
 final class ShortenerRole[F[+_, +_]: Applicative2](
   @unused api: ShortenerApi[F],
   @unused server: HttpServer,
@@ -514,7 +540,7 @@ abstract class LinksContract extends ShortenerSpec {
     "return a link that was put" in {
       (links: Links[IO], entropy: Entropy2[IO]) =>
         for {
-          slug <- entropy.nextUUID().map(uuid => Slug(uuid.toString))
+          slug <- entropy.nextLong(Long.MaxValue).map(Slug.fromNumber)
           _    <- links.put(slug, Url("https://example.org/a"))
           got  <- links.get(slug)
           _    <- assertIO(got.contains(Url("https://example.org/a")))
@@ -523,7 +549,7 @@ abstract class LinksContract extends ShortenerSpec {
     "refuse a taken slug and keep the first url" in {
       (links: Links[IO], entropy: Entropy2[IO]) =>
         for {
-          slug   <- entropy.nextUUID().map(uuid => Slug(uuid.toString))
+          slug   <- entropy.nextLong(Long.MaxValue).map(Slug.fromNumber)
           _      <- links.put(slug, Url("https://example.org/first"))
           second <- links.put(slug, Url("https://example.org/second")).attempt
           got    <- links.get(slug)
@@ -549,8 +575,9 @@ abstract class ShortenerTest extends ShortenerSpec {
     "refuse what is not an http(s) url" in {
       (shortener: Shortener[IO]) =>
         for {
-          res <- shortener.shorten("ftp://example.org/file").attempt
-          _   <- assertIO(res == Left(ShortenError.InvalidUrl("ftp://example.org/file")))
+          ftp    <- shortener.shorten("ftp://example.org/file").attempt
+          noHost <- shortener.shorten("http:no-host").attempt
+          _      <- assertIO(ftp == Left(ShortenError.InvalidUrl("ftp://example.org/file")) && noHost == Left(ShortenError.InvalidUrl("http:no-host")))
         } yield ()
     }
   }
@@ -558,7 +585,7 @@ abstract class ShortenerTest extends ShortenerSpec {
 final class ShortenerTestDummy extends ShortenerTest with DummyEnv
 final class ShortenerTestFiles extends ShortenerTest with ProdEnv
 
-/** Fails the compilation when some role cannot be wired under some activation. */
+/** Fails the compilation when a role cannot be wired: a missing binding, a conflict, an axis choice that nothing covers. */
 final class WiringTest extends SpecWiring(Launcher)
 ```
 
@@ -571,11 +598,14 @@ constructor call in the wiring (5); both `Links` always bound, chosen by
 the same test bodies on both implementations (9).
 
 Run it: `sbt test`; `sbt "runMain shortener.Launcher -u repo:dummy :shortener"`;
-`... -u repo:dummy :import -- https://example.org`; `... :help`.
+`... -u repo:dummy :import -- https://example.org`; `... :help`. A packaged
+application gets a script around the same main class; "the launcher" below
+means either.
 
 ## 4. BIO: code against `F[+_, +_]`
 
-Declare the parameter as `F[+_, +_]` in every trait, class and module.
+Declare the parameter as `F[+_, +_]` in every trait, class and module of
+the application's own; an adapter of a cats-effect library may take `F[_]`.
 
 | The code needs | Constraint | It gives |
 |---|---|---|
@@ -591,7 +621,7 @@ Declare the parameter as `F[+_, +_]` in every trait, class and module.
 | time | `Temporal2` | `F.sleep`, `.timeout(d)`, `.timeoutFail(err)(d)` |
 | parallelism, racing | `Parallel2`, `Concurrent2` | `F.parTraverse`, `zipPar`, `race` |
 | fibers | `Fork2` | `fork` |
-| `Ref`, `Promise`, `Semaphore` | `Primitives2` | `F.mkRef`, `F.mkPromise`, `F.mkSemaphore` |
+| `Ref`, `Promise`, `Semaphore` | `Primitives2` | `F.mkRef`, `F.mkPromise`, `F.mkSemaphore` (with `Functor2` or more also in scope; alone, `Primitives2[F].mkRef`) |
 
 In the chain `Functor2 < Applicative2 < Monad2 < Error2 < Bracket2 < Panic2
 < IO2 < Async2` each includes those before it (`ApplicativeError2` sits
@@ -625,15 +655,15 @@ Capabilities taken as constructor parameters: `Clock2[F]`, `Entropy2[F]`,
   `import izumi.functional.bio.catz.*` derives the cats instances for
   `F[Throwable, _]` from the BIO ones in scope: `Monad`, `MonadError`,
   `MonadCancel` (from `Panic2`), `Sync` (from `IO2: BlockingIO2: Clock2`),
-  `Concurrent` (from `Async2: Fork2: Primitives2`; enough for http4s
-  routes), `Async` (from
-  `Async2: Temporal2: Fork2: Primitives2: BlockingIO2: Clock2`). Where
-  that list is too long (a server, a client, a pool), take
+  `Concurrent` (from `IO2: Concurrent2: Fork2: Primitives2`, so
+  `Async2: Fork2: Primitives2` is enough; this serves http4s routes),
+  `Async` (from `Async2: Temporal2: Fork2: Primitives2: BlockingIO2:
+  Clock2`). Where that list is too long (a server, a client, a pool), take
   `Async[F[Throwable, _]]` as an implicit constructor parameter instead:
   the graph has it. A cats `Resource` becomes a component through
-  `Lifecycle.fromCats` or `Lifecycle.OfCats`. Never import `catz.*` where
-  a cats instance for the same type is already in scope: the two are
-  ambiguous.
+  `Lifecycle.fromCats` or `Lifecycle.OfCats`. Keep the `catz.*` import
+  inside the class that needs it: where a cats instance for the same type
+  is also in scope, the two can be ambiguous.
 - **Why ZIO at the edges**: it is the effect runtime that BIO ships
   instances for. The components do not know which runtime runs them.
 
@@ -646,7 +676,7 @@ make[A].fromValue(a); make[A].fromEffect(fa); make[A].from((b: B) => f(b))
 make[X].named("id")                   // consumer: `x: X @Id("id")`
 many[Api[F]].add[A1[F]].weak[A2[F]]   // consumer: `Set[Api[F]]`; a weak element only if something else needs it
 modify[X](f)                          // change what another module bound
-make[X].tagged(Repo.Prod); tag(Repo.Prod) // one binding; every binding of the module
+make[X].tagged(Repo.Prod); tag(Repo.Prod) // one binding; every binding of the module (an included module keeps its own choice on that axis)
 makeConfig[Cfg]("path")               // in a ConfigModuleDef: a case class from HOCON
 makeRole[R[F]]                        // in a RoleModuleDef
 makeTrait[T]; makeFactory[Factory]    // abstract members filled from the graph; a factory of non-singletons
@@ -664,8 +694,9 @@ makeSubcontext[H](submodule).localDependency[RequestId] // consumer: `Subcontext
   the chosen `F`.
 - **Everything is a singleton of its graph, and only what the roots need
   is built.** Roots are the roles named at launch, or the arguments of a
-  test. An unused binding costs nothing, so always bind both
-  implementations.
+  test. A binding that no root needs is never provisioned, so always bind
+  both implementations. Construct nothing in the module itself:
+  `fromValue(new X(...))` runs when the module is defined.
 - **Cleanup is a `Lifecycle`**: `Lifecycle.make(acquire)(release)`,
   `Lifecycle.fromCats(resource)`, or a class extending `Lifecycle.Make`,
   `Lifecycle.LiftF` (no release), `Lifecycle.Of`, `Lifecycle.OfCats`. Prefer
@@ -677,20 +708,25 @@ makeSubcontext[H](submodule).localDependency[RequestId] // consumer: `Subcontext
   An own axis is `object Transport extends Axis { case object Http extends
   AxisChoiceDef; case object InProcess extends AxisChoiceDef }`, on the
   command line `transport:inprocess`. A binding contradicted by the
-  activation is dropped; of those left the one with more tags wins; an
-  untagged binding is a default that is used only when every tagged
-  alternative is contradicted; an axis left unset while bindings differ on
-  it is an error. Never branch on a flag inside a binding and never keep a
+  activation is dropped. Of those left, a binding whose tags include all
+  tags of another and more is the more specific and wins (a count of tags
+  decides nothing); an untagged binding is a default, used only when
+  every tagged alternative is contradicted. Two candidates of which
+  neither wins are an error: an axis they differ on is unset, or the key
+  is bound twice. Never branch on a flag inside a binding and never keep a
   plugin per environment.
-- **Config** is read from resources, the earlier overriding the later:
-  `<role>.conf`, `<role>-reference.conf`, `application.conf`,
-  `application-reference.conf`, `common.conf`, `common-reference.conf`;
-  `-c file` on the command line overrides them all. Tests read `test`
-  (`TestConfig.configBaseName`) in place of the role name. Do not call
-  `ConfigFactory` yourself.
+- **Config** is read from resources named `<name>.conf`,
+  `<name>-reference.conf` and `<name>-reference-dev.conf`, where `<name>`
+  is each launched role, then `application`, then `common`; the earlier
+  overrides the later, so a role's files outrank the shared ones. `-c file`
+  before the first `:role` overrides the shared files only; `-c file` after
+  a `:role` overrides that role's. The launcher logs the files it used,
+  highest priority first: read that list when a value is not the expected
+  one. Tests read `test` (`TestConfig.configBaseName`) in place of a role
+  name. Do not call `ConfigFactory` yourself.
 - **Looking at a graph**: `--debug-dump-graph` on the launcher writes
-  GraphViz files into `target/`; a planning error names the binding by
-  file and line.
+  GraphViz files into `target/`; most planning errors name the bindings
+  involved by file and line.
 
 ## 6. Roles and the launcher
 
@@ -699,8 +735,8 @@ makeSubcontext[H](submodule).localDependency[RequestId] // consumer: `Subcontext
   for the life of the service is a resource in the graph (a server) or a
   fiber: `Lifecycle.fork_((work *> F.sleep(10.seconds)).forever)`. The
   launcher then waits for a signal and releases everything in order.
-  `RoleTask[F[Throwable, _]]`: `start` returns `F[Throwable, Unit]`; the
-  process ends after it.
+  `RoleTask[F[Throwable, _]]`: `start` returns `F[Throwable, Unit]`. Tasks
+  run first; a launch of tasks only ends after the last one.
 - A role needs a companion `object X extends RoleDescriptor` with its `id`.
 - `launcher [options] :role [role options] -- [free arguments] :role ...`
   with `-u axis:choice` (repeatable), `-c file.conf`, `-ll debug`,
@@ -742,7 +778,7 @@ make[AnalyticsClient[F]].tagged(Transport.InProcess).from[AnalyticsClient.InProc
 make[AnalyticsClient[F]].tagged(Transport.Http).from[AnalyticsClient.Http[F]]           // takes an http4s Client
 ```
 
-  `./launcher -u repo:dummy -u transport:inprocess :all-roles` is then the
+  `Launcher -u repo:dummy -u transport:inprocess :all-roles` is then the
   whole product in one JVM with nothing external: the product simulation of
   `dual-tests-driven-design`. Keep it working.
 
@@ -752,34 +788,45 @@ make[AnalyticsClient[F]].tagged(Transport.Http).from[AnalyticsClient.Http[F]]   
   for `F[_]`; `SpecZIO` when tests should use the ZIO environment;
   `SpecIdentity` without effects. Suites are ScalaTest word specs:
   `"X" should { "do y" in { (dep: Dep[F]) => ... } }`. The arguments of the
-  function are the roots of that test's graph; the body returns
-  `F[_, Unit]` or `F[_, Assertion]`. A typed error that escapes fails the
-  test ("unexpectedly got bad branch"): assert on `.attempt`.
+  function are the roots of that test's graph; an effectful body returns
+  `F[_, Unit]` or `F[_, Assertion]`. An error that escapes fails the test
+  (one that is not a `Throwable` as "unexpectedly got bad branch"): assert
+  on `.attempt`.
 - **`TestConfig`**, changed with `super.config.copy(...)`: `pluginConfig`
   (the launcher's plugins, not a graph made for tests); `activation`
   (default `mode:test repo:prod world:real scene:managed`);
-  `moduleOverrides` (small: a fixed clock, a config value; write
-  `super.config.moduleOverrides ++ new ModuleDef {...}`, since `Spec2` keeps
-  `LogIO2[F]` there); `memoizationRoots`; `forcedRoots`;
+  `moduleOverrides` (small: a fixed clock, a config value; add with
+  `super.config.moduleOverrides ++ new ModuleDef {...}`, replace what a
+  base suite already overrides with `... overriddenBy new ModuleDef {...}`,
+  and never assign a fresh module: `Spec2` keeps `LogIO2[F]` there);
+  `memoizationRoots`; `forcedRoots`;
   `parallelEnvs`/`parallelSuites`/`parallelTests`; `configBaseName`.
-- **Environments.** The memoization roots and all they depend on (a pool,
-  a container, the DDL) are built once and shared by every suite whose
-  config gives the same memoized part of the graph. Derive every suite
-  from one base class and change its config only through
-  `super.config.copy`; the `Dummy` and `Prod` traits differ by activation
-  and so get an environment each. An override inside one suite that
-  touches a memoized component costs a new environment.
+- **Environments.** A memoization root and all it depends on (a pool, a
+  container, the DDL) is built once and shared by the suites of one
+  environment, when a test reaches it: listing a key there does not make
+  it a root. Suites are in one environment when their configs agree in
+  what the memoized part is made of (plugins, activation, overrides) and
+  in the execution options (log level, parallelism, planning options).
+  Derive every suite from one base class and change its config only
+  through `super.config.copy`; the `Dummy` and `Prod` traits differ by
+  activation, so each has instances of its own.
 - **Tests run in parallel on shared state.** Each test creates its own
   data under random identifiers and asserts nothing about the whole store.
-- **A failed integration check cancels the test, it does not fail it**, and
-  the run still exits with 0 ("canceled 8" in the summary). That is right
-  on a laptop without docker and wrong in CI: check the count there.
+- **An integration check that returns a failure cancels the test, it does
+  not fail it**, and a run with nothing else wrong still exits with 0
+  ("canceled 8" in the summary, each with its reason). That is right on a
+  laptop without docker and wrong in CI: check the count there. A check
+  that throws is an error, not a cancellation.
 - `forcedRoots` adds what no test argument reaches: a weak set element (an
-  API to mount on a test server), a migration.
+  API to mount on a test server), a migration (also among the memoization
+  roots, to run once).
 - **The wiring check**: `final class WiringTest extends SpecWiring(Launcher)`
-  in the test sources verifies every role under every activation while
-  compiling, and again when run. It has to be compiled apart from the
-  plugins it checks (test scope or another module).
+  in the test sources checks the wiring of every role while compiling,
+  and again when run: missing bindings, conflicts, an axis choice that
+  nothing covers. It has to be compiled apart from the plugins it checks
+  (test scope or another module). It does not prove every joint
+  combination of choices: bindings tagged with two axes at once can leave
+  a combination without a binding, so launch the combinations you support.
 - Not in this stack: munit, zio-test or bare ScalaTest for components; a
   mocking library; a module graph written for tests; `Thread.sleep`.
 
@@ -842,17 +889,19 @@ object PostgresDockerPlugin extends PluginDef {
 ```
 
 In the module tagged `Repo.Prod`: `make[SQL[F]]`,
-`make[Transactor[F[Throwable, _]]].fromResource[TransactorResource[F[Throwable, _]]]`,
-`make[PortCheck].from(new PortCheck(3.seconds))` and
-`makeConfig[PostgresCfg]("postgres")`; in a module tagged
-`Scene.Provided`: `makeConfig[PostgresPortCfg]("postgres")`, with
-`url = "jdbc:postgresql://{host}:{port}/postgres"` in the config.
+`make[Transactor[F[Throwable, _]]].fromResource[TransactorResource[F[Throwable, _]]]`
+and `make[PortCheck].from(new PortCheck(3.seconds))`. Among the configs (a
+`ConfigModuleDef`): `makeConfig[PostgresCfg]("postgres")`, and in one
+tagged `Scene.Provided`: `makeConfig[PostgresPortCfg]("postgres")`, with
+`url = "jdbc:postgresql://{host}:{port}/postgres"` in the config file.
 Dependencies: doobie and `distage-framework-docker`;
 `izumi.distage.docker.bundled` has Postgres, Kafka, Cassandra, DynamoDB,
-ElasticMQ and Zookeeper. Containers are reused between runs and stay up;
-`docker rm -f $(docker ps -q -a -f 'label=distage.type')` removes them. Put
-a component that depends on the container among the memoization roots.
-Never run a database or a broker inside the JVM as a "dummy".
+ElasticMQ and Zookeeper. By default a matching container is reused and
+stays up after the run. `docker ps -a -f 'label=distage.type'` lists what
+distage started on this docker daemon, for any project: remove by id the
+ones that are yours. Put a component that depends on the container among
+the memoization roots. Never run a database or a broker inside the JVM as
+a "dummy".
 
 ## 9. logstage
 
@@ -860,7 +909,7 @@ Never run a database or a broker inside the JVM as a "dummy".
   call. The macro keeps names and values apart (`url=... slug=...` in
   text, fields in JSON). `${expr -> "name"}` names an expression;
   `${expr -> "name" -> null}` prints its value without the name. Levels:
-  `trace`, `debug`, `info`, `warn`, `error`, `crit`.
+  `trace`, `debug`, `info`, `warn`, `error`, `crit`, and `audit`.
 - `LogIO2[F]` is injected: the launcher and `Spec2` bind it. Do not build
   an `IzLogger` in a component and do not use SLF4J in your own code;
   `logstage-adapter-slf4j` routes the libraries' logs.
@@ -874,15 +923,17 @@ Never run a database or a broker inside the JVM as a "dummy".
 
 | What you see | Cause and fix |
 |---|---|
-| `ambiguous implicit values: both method BIOToAsync ... and value evidence$N of type cats.effect.Async[F]` | `catz.*` is imported where a cats-effect instance is in scope. Import it inside the BIO class only, not at the top of a file that also has classes over cats' `F[_]`. |
+| `ambiguous implicit values: both method BIOToAsync ... and value evidence$N of type cats.effect.Async[F]` | `catz.*` is imported where a cats-effect instance for the same type is in scope and both apply. Import it inside the BIO class only, not at the top of a file that also has classes over cats' `F[_]`. |
 | `could not find implicit value ... QuasiApplicative` at `Lifecycle.LiftF` | The class asks for less than `Applicative2`. |
 | `value attempt is not a member of zio.IO[...]` in a test | Import the typeclass: `import izumi.functional.bio.Error2`. |
-| `Conflicting definitions available without a disambiguating axis choice ... active: {}` | An axis is unset. Give it a default in `Activation @Id("additional")`, or a choice in the test's `activation`. |
+| `Conflicting definitions available without a disambiguating axis choice` | Two bindings of one key are both valid; the message names them. They differ on an axis that is unset (give it a default in `Activation @Id("additional")`, or a choice in the test's `activation`), or the key is bound twice (in a test: `++` where `overriddenBy` was meant). |
 | `Instance is not available in the object graph: {type.X[...]}`, at start, in a test, or as a compilation error of the `SpecWiring` class ("Found a problem with your DI wiring") | No binding of `X` under this activation, or it is bound at another `F`, or its module is not included. For `logstage.LogIO`: `roleAppBootOverrides` without `super...++`, or a test's `moduleOverrides` replaced instead of appended. |
-| Tests `!!! CANCELED !!!` | An integration check failed: docker or the service is unreachable. |
+| Tests `!!! CANCELED !!!` | Usually an integration check that returned a failure: docker or the service is unreachable. The reason is printed with it. |
 | A route answers 404 in a test; an API is missing from a `Set` | A weak set element without a root: add its key to `forcedRoots`. |
-| A container or a pool per suite; slow tests | The suites' configs differ. One base class, memoization roots, no overrides of memoized parts. |
-| `Test failed, unexpectedly got bad branch. Typed error of class=...` | A typed error left the test body. |
+| A container or a pool per suite; slow tests | The suites' configs differ, or the component is not among the memoization roots. One base class, no overrides of memoized parts. |
+| `Test failed, unexpectedly got bad branch. Typed error of class=...` | A typed error that is not a `Throwable` left the test body. |
+| `Could not find implicit for izumi.distage.plugins.ForcedRecompilationToken[T]` at `extends PluginDef` | Scala 3.10 with izumi 1.2.25. Use Scala 3.9.x or 3.3 LTS. |
+| `Expected scalaVersion to be 2.13.18 or later` | A dependency was built with a newer Scala 2.13 patch than the project's: raise `scalaVersion`. |
 | `Undefined macro parameter product-name` (info) | The `-Xmacro-settings` of the skeleton's `build.sbt`. The `git-*` ones come from sbt-git and can be ignored. |
 | `F[Throwable, _] takes no type parameters, expected: 1` (Scala 2); `Type argument F[Throwable, ?] does not have the same kind as its bound` (Scala 3) | The kind-projector options of the skeleton's `build.sbt` are missing. |
 
@@ -892,9 +943,11 @@ Never run a database or a broker inside the JVM as a "dummy".
   the reference application (roles in `jvm/.../LeaderboardRole.scala`,
   plugins in `.../plugins/`, repositories and dummies in
   `shared/.../repo/`, tests in `jvm/src/test/.../tests.scala`). Its
-  Scala.js half runs the same graph on dummies in a browser.
+  Scala.js half runs the same components and routes on dummy repositories
+  in a browser.
 - https://izumi.7mind.io/ : `distage/basics`, `distage/distage-framework`,
   `distage/distage-testkit`, `distage/distage-framework-docker`, `bio/`,
   `logstage/`, and `guidelines.html`, the workflow this skill follows.
-- The sources of the pinned version in the coursier cache, when a
-  signature is in doubt. Check a signature before guessing it.
+- The sources of the pinned version, when a signature is in doubt: the
+  tag `v<version>` of https://github.com/7mind/izumi. Check a signature
+  before guessing it.

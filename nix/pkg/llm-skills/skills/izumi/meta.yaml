@@ -12,5 +12,5 @@ description: >-
   and a table of symptoms. TRIGGER when writing, designing, reviewing or
   delegating Scala application or service code, whether or not it imports
   izumi yet; when a request names izumi, distage, logstage, BIO, roles or
-  testkit; when choosing a Scala effect type, DI or test framework. SKIP for
-  projects with another established stack that the task does not change.
+  testkit; when choosing a Scala effect type, DI or test framework. For
+  changes inside code of another stack it says what still applies.
