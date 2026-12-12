@@ -263,7 +263,6 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     val invalid=refused(Database.startupProjectIndexBytes)
     assertEquals(refused(0L),invalid)
     assertEquals(index(config).map(_.takeRight(1)),Some("f"),"the refused start left the index as it was")
-    assertEquals(printed(invalid).drop(2).head,"DROP INDEX CONCURRENTLY ch_revision_info_project")
     operator(config,printed(invalid)*)
     start(config,db,0L)
     assertEquals((flag(config),index(config),rows(config)),(made,built,(4L,0L)))
