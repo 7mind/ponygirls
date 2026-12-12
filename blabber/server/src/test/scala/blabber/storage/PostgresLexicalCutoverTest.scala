@@ -1,5 +1,5 @@
 package ponygirls.retrieval.postgres {
-  import cats.effect.IO
+  import cats.effect.{IO,Resource}
   import ponygirls.runtime.JdbcDatabase
   import java.sql.Connection
   import java.time.Instant
@@ -86,15 +86,23 @@ package ponygirls.retrieval.postgres {
     def snapshot(c: Connection, namespace: String): List[List[String]] = paths.map { suffix =>
       rows(c,s"SELECT (to_jsonb(t)-$lexFields-'${ManifestAnn.EntryId}')::text AS row FROM pony_retrieval_$suffix t WHERE namespace=? ORDER BY row",key(namespace))(_.getString(1))
     }
-    def clearEmptyAdapter(c: Connection): Unit = {
+    private def discardOwnedAdapter(c: Connection): Unit = {
       val schema = one(c,"SELECT quote_ident(current_schema())")(_.getString(1)).get
       def qualified(names: Iterable[String]): String = names.toVector.sorted.map(name => s"$schema.$name").mkString(",")
-      exec(c,s"DROP VIEW ${qualified(RetrievalTables.views)}")
-      exec(c,s"DROP TABLE ${qualified(RetrievalTables.tables)}")
-      exec(c,s"DROP FUNCTION ${qualified(RetrievalTables.functions)}")
+      exec(c,s"DROP VIEW IF EXISTS ${qualified(RetrievalTables.views)}")
+      exec(c,s"DROP TABLE IF EXISTS ${qualified(RetrievalTables.tables)}")
+      exec(c,s"DROP FUNCTION IF EXISTS ${qualified(RetrievalTables.functions)}")
       ()
     }
 
+
+    /** The lane owns one database; its role cannot create another database or schema. The caller has
+      * truncated the adapter before acquisition. Later suites must find the registered layout, even if
+      * this rehearsal fails partway through installing or rebuilding its historical data. */
+    def historicalAdapter(db: JdbcDatabase): Resource[IO,Unit] =
+      Resource.make(db.transaction(discardOwnedAdapter))(_ => db.transaction { c =>
+        discardOwnedAdapter(c); PostgresRetrieval.migrate(c)
+      })
 
     final class Rehearsal(db: JdbcDatabase, index: PostgresRetrieval, profile: RetrievalProfile, suite: munit.FunSuite) {
       import suite.*
@@ -172,15 +180,15 @@ package blabber.storage {
         val configured = EmbeddingConfig.Declared(ManifestServer.declared(server.operationUrl,file,manifest.space))
         val start = new IndexStart(opening,RetrievalConfig(policy,Some(configured),1,0,4,120,500.millis),ManifestTiming.Production,
           IO.realTimeInstant,_ => IO.unit,_ => PartialFunction.empty)
-        for {
-          // The owned Blabber role cannot create a database. Only this fixture's empty adapter layout is reset.
-          _ <- db.transaction(BlabberLegacyCutoverCorpus.clearEmptyAdapter)
-          old <- rehearsal.prepare
-          _ <- server.serve(manifest)
-          _ <- Resource.eval(start.layout).flatMap(_.opened).use(indexed => rehearsal.verify(old,indexed.storage.index.get))
-          inputs <- server.received
-          _ = assertEquals(inputs,Vector.empty[String])
-        } yield ()
+        BlabberLegacyCutoverCorpus.historicalAdapter(db).use { _ =>
+          for {
+            old <- rehearsal.prepare
+            _ <- server.serve(manifest)
+            _ <- Resource.eval(start.layout).flatMap(_.opened).use(indexed => rehearsal.verify(old,indexed.storage.index.get))
+            inputs <- server.received
+            _ = assertEquals(inputs,Vector.empty[String])
+          } yield ()
+        }
       }}}.unsafeRunSync()
     }
   }
