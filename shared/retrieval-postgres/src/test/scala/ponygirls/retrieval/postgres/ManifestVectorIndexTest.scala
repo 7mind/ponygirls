@@ -220,11 +220,12 @@ class ManifestVectorIndexTest extends munit.FunSuite {
       assertEquals(aliasAndPad.refs.map(_.source),List("b","padding"))
       assertEquals(aliasAndPad.refs.head.publication,Some(other.id))
       assertEquals(phases,Vector("count","ann","finish"))
-      // Neither nearer current alias is allowed to spend a vector slot. The independent word hit
-      // survives with the same restriction, and disappears when only padding qualifies.
-      val wordAndPad=restricted(hybrid,"word","padding")
-      assertEquals(wordAndPad.refs.map(_.source).distinct.toSet,Set("word","padding"))
-      assertEquals(wordAndPad.legRows,Some(2L))
+      val ids=List("a","b","word","padding")
+      assertEquals(restricted(r,ids*).refs.map(_.source),List("a","b"))
+      // The aliases fill the vector cut and are both vetoed. Only the independent word cut can return this pin.
+      val wordOnly=restricted(hybrid,ids*)
+      assertEquals(wordOnly.refs.map(ref => (ref.source,ref.publication,ref.matched)),List(("word",Some(word.id),true)))
+      assertEquals(wordOnly.legRows,Some(2L))
       assertEquals(phases,Vector("count","ann","finish"))
       val pad=restricted(hybrid,"padding")
       assertEquals(pad.refs.map(_.source).distinct,List("padding"))
