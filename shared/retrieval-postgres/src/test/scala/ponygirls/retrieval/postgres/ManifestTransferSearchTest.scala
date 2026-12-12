@@ -47,7 +47,10 @@ final class ManifestTransferSearchTest extends munit.FunSuite {
     test(c,index,read)
   }
   private def publish(c: Connection,index: PostgresRetrieval,id: UUID,version: String,pairs: Vector[ProjectionAttribute],
-    input: InputChunk): ManifestPin = PostgresRetrieval.joint(c,List(index)) { joint =>
+    input: InputChunk): ManifestPin = publishParts(c,index,id,version,pairs,Vector(Vector(input)))
+
+  private def publishParts(c: Connection,index: PostgresRetrieval,id: UUID,version: String,pairs: Vector[ProjectionAttribute],
+    parts: Vector[Vector[InputChunk]]): ManifestPin = PostgresRetrieval.joint(c,List(index)) { joint =>
     val u = joint.view(index)
     val authority = ManifestAuthority("offline-test",None)
     val incarnation = u.incarnation(id.toString)
@@ -56,11 +59,14 @@ final class ManifestTransferSearchTest extends munit.FunSuite {
     val token = u.beginDescription(DescriptionSpec(id.toString,live,DescriptionTarget.Install(version,expected,Set("owner")),
       "metadata-"+version,ManifestDescription(Vector.empty,Set("label"),true,false,None),pairs.size))
     u.appendDescription(token,0,pairs)
-    val progress = StageProgress.append(StageProgress.Empty,input,None)
-    val stage = u.beginStage(StageSpec(id.toString,live,version,expected,authority,LexicalRule.id,ManifestMode.WordsOnly,1,
+    val progress = parts.iterator.flatten.foldLeft(StageProgress.Empty)((p,i) => StageProgress.append(p,i,None))
+    val stage = u.beginStage(StageSpec(id.toString,live,version,expected,authority,LexicalRule.id,ManifestMode.WordsOnly,progress.next,
       token,Set("owner"),Some("owner"),None,progress.digest,None))(Some(authority))
-    u.stagePart(stage,StagePart.Chunks(0,Vector(input),Vector(None)))(Some(authority))
-    u.sealStage(stage,progress,0)(Some(authority))
+    val starts = parts.scanLeft(0)((n,p) => n+p.size)
+    parts.zip(starts).foreach { (part,first) =>
+      u.stagePart(stage,StagePart.Chunks(first,part,Vector.fill(part.size)(None)))(Some(authority))
+    }
+    starts.dropRight(1).foreach(first => u.sealStage(stage,progress,first)(Some(authority)))
     u.installStage(stage)(Some(authority))
   }
 
@@ -145,13 +151,80 @@ final class ManifestTransferSearchTest extends munit.FunSuite {
       assertEquals(read.pairs(ns,head.root,1,1).map(_._2),p.slice(1,2))
       val address = read.address(ns,updated.id,0).get
       val got = read.piece(ns,address,ManifestMode.WordsOnly).get
-      assertEquals(got.input,content)
+      assertEquals((got.id,got.provenance,got.segments),(content.id,content.provenance,content.segments))
       assert(got.postingMatches)
       assertEquals(provenance(read.field(ns,address,PieceField.Provenance).get),content.provenance)
       assertEquals(segments(read.field(ns,address,PieceField.Segments).get),content.segments)
       val body = Jdbc.bytes(content.text)
+      assertEquals(read.proveBody(ns,address,body.length).get.inline,Some(body.toVector))
       assertEquals(read.bodyWindow(ns,address,body.length,2,body.length-2).get.toVector,body.drop(2).toVector)
+
     }
+  }
+
+  test("late range and exact pair seeks keep fixed suffix work across different earlier prefixes") {
+    fixture { (c,index,read) =>
+      val ns = index.namespace
+      val marker = InputChunk.withSegments("suffix","exact",ChunkProvenance("body",None,None,None),Vector("word"))
+      val prefix = Vector.tabulate(24)(n => marker.copy(id=s"prior-$n"))
+      val key = AttributeKey.parse("tag")
+      val suffix = ProjectionAttribute(key,AttributeValue("z-late"))
+      def shape(parts: Vector[Vector[InputChunk]], n: Int) = {
+        val id = UUID.randomUUID()
+        val pairs = Vector.tabulate(n)(i => ProjectionAttribute(key,AttributeValue(f"pre-$i%04d"))) :+ suffix
+        val pin = publishParts(c,index,id,"one",pairs,parts :+ Vector(marker))
+        val root = read.head(ns,id).get.root
+        Jdbc.exec(c,"SET LOCAL enable_seqscan=off")
+        Jdbc.exec(c,"SET LOCAL enable_bitmapscan=off")
+        Jdbc.exec(c,"SET LOCAL enable_sort=off")
+        val (address,range) = measured(c,"ORDER BY first DESC")(_.address(ns,pin.id,prefix.size))
+        val (actual,element) = measured(c,"ORDER BY ordinal")(_.pairs(ns,root,n,1))
+        assertEquals(read.chunkId(ns,address.get),Some(marker.id))
+        assertEquals(actual.map(_._2),Vector(suffix))
+        (range,element)
+      }
+      val small = shape(Vector(prefix),1)
+      val large = shape(prefix.map(Vector(_)),128)
+      def visits(p: Vector[(String,Long,Long)]) = p.map(_._2)
+      assert(small._1.nonEmpty && small._2.nonEmpty)
+      assertEquals(visits(small._1),visits(large._1))
+      assertEquals(visits(small._2),visits(large._2))
+      assert((large._1++large._2).forall(_._2 == 1L))
+      println(s"SEARCH INNER SEEK short-prefix=$small long-prefix=$large")
+    }
+  }
+
+  test("blocked bodies are proved and re-read on the raw grid without fetching an entire JDBC body") {
+    fixture { (c,index,read) =>
+      val id = UUID.randomUUID()
+      val chunk = InputChunk.withSegments("opaque","α\u0000😀"*190000,
+        ChunkProvenance("body",Some("🙂\\\""*155000),None,None),Vector("\u0001"*180000))
+      val pin = publish(c,index,id,"large",Vector(ProjectionAttribute(AttributeKey.parse("tag"),AttributeValue("raw"))),chunk)
+      val address = read.address(index.namespace,pin.id,0).get
+      val written = Jdbc.bytes(chunk.text)
+      val grid = 1024*1024
+      val (proof,plan) = measured(c,"substring(body")(_.proveBody(index.namespace,address,grid))
+      val body = proof.get
+      assertEquals(body.length,written.length.toLong)
+      assertEquals(body.digest,java.security.MessageDigest.getInstance("SHA-256").digest(written).toVector)
+      assertEquals(body.inline,None)
+      assertEquals(read.bodyWindow(index.namespace,address,body.length,grid,written.length-grid).get.toVector,written.drop(grid).toVector)
+      assertEquals(plan.map(_._2).sum,2L)
+      println(s"SEARCH RAW BODY bytes=${body.length} slices=$plan")
+      val started = System.nanoTime()
+      val p = read.field(index.namespace,address,PieceField.Provenance).get
+      assertEquals(provenance(p),chunk.provenance)
+      val afterProvenance = System.nanoTime()
+      val seg = read.field(index.namespace,address,PieceField.Segments).get
+      assertEquals(segments(seg),chunk.segments)
+      val afterSegments = System.nanoTime()
+      println(s"SEARCH DECODED FIELDS provenance=${p.length}/${(afterProvenance-started)/1000000L} segments=${seg.length}/${(afterSegments-afterProvenance)/1000000L}")
+    }
+  }
+
+  test("the admitted provenance decoder refuses an extra field rather than truncating it") {
+    val bytes = Jdbc.bytes("[\"piece\",null,null,null,1]")
+    assertEquals(intercept[RetrievalError](provenance(bytes)).reason,Some(UnavailableReason.Incomplete))
   }
 
   test("physical admission lookup returns an actual edge even when its account is disabled") {

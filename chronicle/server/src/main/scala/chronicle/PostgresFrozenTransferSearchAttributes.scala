@@ -60,14 +60,20 @@ private[chronicle] object PostgresFrozenTransferSearchAttributes {
       (page,next)
     }}.flatten.map((n,p) => fixedPair(p,n))
 
-  private def bytes(pair: Pair, ordinal: Long): Array[Byte] = pair.value match {
+  private def bytes(w: Read,pair: Pair, ordinal: Long): Array[Byte] = pair.value match {
     case Some(a) =>
+      // Each UTF-16 unit emits at most six bytes including escaping. Reserve before the JSON
+      // printer, builder, boxed canonical vector and framed byte array are allocated.
+      val units = a.key.value.length.toLong + a.value.value.length
+      w.budget.allocate(16L*(6L*units+16L)+512L)
       val value = canonicalJson(Json.arr(Json.fromString(a.key.value),Json.fromString(a.value.value)))
       val out = new Array[Byte](value.size+1)
       out(0) = (if (ordinal == 0) '[' else ',').toByte
       value.copyToArray(out,1)
       out
-    case None => if (ordinal == 0) Array('['.toByte,']'.toByte) else Array(']'.toByte)
+    case None =>
+      w.budget.allocate(32)
+      if (ordinal == 0) Array('['.toByte,']'.toByte) else Array(']'.toByte)
   }
 
   private def measure(w: Read,key: Key,locator: Locator,values: Iterator[Pair],identity: Option[Identity],reads: Set[Heap]): Proof = {
@@ -79,8 +85,7 @@ private[chronicle] object PostgresFrozenTransferSearchAttributes {
     var grid = 0L
     var ordinal = 0L
     (values ++ Iterator.single(end)).foreach { pair =>
-      val encoded = bytes(pair,ordinal)
-      w.budget.allocate(encoded.length.toLong*3)
+      val encoded = bytes(w,pair,ordinal)
       val next = Math.addExact(length,encoded.length.toLong)
       while (grid < next) {
         w.budget.allocate(160)
@@ -112,6 +117,7 @@ private[chronicle] object PostgresFrozenTransferSearchAttributes {
     measure(w,key,location,source.attributes.iterator.zipWithIndex.map(fixedPair),identity,Set.empty)
 
   def published(w: Read,key: Key,location: Locator,g: Generation,identity: Identity): Proof = {
+    w.check(!g.retired && g.currentFormat,Refusal.MissingLink)
     val (table,parent,_) = w.tagRelation(g)
     w.orders(table -> Vector(parent,"tag"))
     val heap = w.capture(table)
@@ -119,13 +125,50 @@ private[chronicle] object PostgresFrozenTransferSearchAttributes {
     measure(w,key,location,combine(meta.iterator.zipWithIndex.map(fixedPair),seekTags(w,g,heap,None)),Some(identity),Set(heap))
   }
 
-  def installed(w: Read,key: Key,location: Locator,d: Library.Description,projection: Option[SourceProjection]): Proof = {
+  def installed(w: Read,key: Key,location: Locator,d: Library.Description,projection: Option[SourceProjection],prepared: Option[(Int,Digest)] = None,
+    refreshed: Option[Generation] = None): Proof = {
     w.check(!d.retired && !d.drained && d.next == d.count && d.count >= 0,Refusal.InvalidDensity)
     w.orders(Library.Pairs -> Vector("namespace","root","ordinal"))
     val ns = key.parts.head.asInstanceOf[Part.Text].value
     val stored = readStored(w,ns,d,0)
     projection match {
-      case None => measure(w,key,location,stored,None,Set.empty)
+      case None =>
+        val input = prepared match {
+          case Some((count,_)) =>
+            w.check(d.count == count,Refusal.ManifestMismatch)
+            val digest = MessageDigest.getInstance("SHA-256")
+            val framed = java.nio.ByteBuffer.allocate(Integer.BYTES)
+            val hashed = stored.map { p =>
+              val a = p.value.get
+              List(a.key.value,a.value.value).foreach { text =>
+                w.budget.allocate(4L*text.length+32)
+                val bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                framed.clear()
+                framed.putInt(bytes.length)
+                digest.update(framed.array())
+                digest.update(bytes)
+              }
+              p
+            }
+            (hashed,Some(digest))
+          case None => (stored,None)
+        }
+        val other = refreshed.map { generation =>
+          w.check(!generation.retired && generation.currentFormat,Refusal.MissingLink)
+          val (table,parent,_) = w.tagRelation(generation)
+          w.orders(table -> Vector(parent,"tag"))
+          val heap = w.capture(table)
+          val metadata = fixed(w,generation)
+          combine(metadata.iterator.zipWithIndex.map(fixedPair),seekTags(w,generation,heap,None))
+        }
+        val checked = input._1.map { p =>
+          other.foreach(o => w.check(o.hasNext && o.next().value == p.value,Refusal.ManifestMismatch))
+          p
+        }
+        val result = measure(w,key,location,checked,None,Set.empty)
+        w.check(other.forall(!_.hasNext),Refusal.ManifestMismatch)
+        input._2.foreach(sha => w.check(prepared.exists(_._2 == Digest(sha.digest().toVector)),Refusal.ManifestMismatch))
+        result
       case Some(head) =>
         w.check(stored.map(_.value.get).sameElements(head.attributes.sorted(using order).iterator),Refusal.ManifestMismatch)
         metadataHead(w,key,location,head,None)
@@ -139,7 +182,7 @@ private[chronicle] object PostgresFrozenTransferSearchAttributes {
     val out = new ByteArrayOutputStream(count)
     var ordinal = pos.ordinal
     while (out.size < count && pairs.hasNext) {
-      val a = bytes(pairs.next(),ordinal)
+      val a = bytes(w,pairs.next(),ordinal)
       val start = if (ordinal == pos.ordinal) pos.intraElement else 0L
       w.check(start < a.length,Refusal.InvalidBytes)
       out.write(a,start.toInt,math.min(a.length-start,count-out.size).toInt)
@@ -164,6 +207,7 @@ private[chronicle] object PostgresFrozenTransferSearchAttributes {
     val b = w.need(p.boundary(BlockStart(identity,ValueField.Attributes,offset)),Refusal.InvalidBytes)
     w.check(b.position == pos,Refusal.InvalidBytes)
     val meta = fixed(w,g)
+    w.check(!g.retired && g.currentFormat,Refusal.MissingLink)
     val (table,parent,_) = w.tagRelation(g)
     w.orders(table -> Vector(parent,"tag"))
     val h = w.capture(table)

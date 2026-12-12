@@ -53,8 +53,11 @@ object ManifestTransferSearch {
   final case class Address(part: String, slot: Int, first: Int, count: Int) {
     override def toString: String = "SearchPieceAddress(<redacted>)"
   }
-  final case class PieceData(input: InputChunk, body: Vector[Byte], ordinal: HeldOrdinal, vector: Option[Vector[Int]], postingMatches: Boolean) {
+  final case class PieceData(id: String, provenance: ChunkProvenance, segments: Vector[String], ordinal: HeldOrdinal, vector: Option[Vector[Int]], postingMatches: Boolean) {
     override def toString: String = "SearchPiece(<redacted>)"
+  }
+  final case class RawBody(length: Long, digest: Vector[Byte], inline: Option[Vector[Byte]]) {
+    override def toString: String = "SearchRawBody(<redacted>)"
   }
   final case class Admission(tuple: Tuple, account: Option[String], group: Option[String]) {
     override def toString: String = "SearchAdmission(<redacted>)"
@@ -245,11 +248,13 @@ object ManifestTransferSearch {
 
     def piece(namespace: String, address: Address, mode: ManifestMode): Option[PieceData] = {
       val tail = s"FROM ONLY ${relation(Pieces)} p WHERE p.namespace=? AND p.part=? AND p.slot=?"
-      val size = s"""${length("p.body")}*16+${length("p.provenance")}*64+${length("p.segments")}*192+${length("p.chunk_id")}*8+
+      val size = s"""${length("p.provenance")}*64+${length("p.segments")}*192+${length("p.chunk_id")}*8+
         coalesce(pg_catalog.pg_column_size(p.embedding)::bigint,0)*16+
         (${List("terms","frequencies","lex_keys","plain_starts","plain_places","parts_starts","parts_places").map(x => packed(s"p.$x")).mkString("+")})*32"""
-      admitted(tail,List(key(namespace),address.part,address.slot),1,size,s"${ManifestWrite.ReadChunk},${ManifestWrite.ReadOrdinal},$vectorSend(p.embedding) AS embedding,${ManifestWrite.ReadAnalysis}") { r =>
-        val input = decode(ManifestEncoding.chunk(r))
+      admitted(tail,List(key(namespace),address.part,address.slot),1,size,s"p.chunk_id,p.provenance,p.segments,${ManifestWrite.ReadOrdinal},$vectorSend(p.embedding) AS embedding,${ManifestWrite.ReadAnalysis}") { r =>
+        val id = encoded(r.getString("chunk_id"))
+        val p = provenance(r.getBytes("provenance"))
+        val ss = segments(r.getBytes("segments"))
         val raw = Option(r.getBytes("embedding"))
         val words = raw.map { data =>
           val b = ByteBuffer.wrap(data)
@@ -260,13 +265,14 @@ object ManifestTransferSearch {
         }
         val widened = words.map(_.map(x => java.lang.Float.intBitsToFloat(x).toDouble).toList)
         check(ManifestWrite.validStored(mode,widened))
-        PieceData(input,r.getBytes("body").toVector,ManifestEncoding.ordinal(r),words,ManifestWrite.analysisMatches(r,input))
+        // The lexical columns depend only on the segment stream, never the returned body.
+        val document = InputChunk.withSegments(id,"",p,ss)
+        PieceData(id,p,ss,ManifestEncoding.ordinal(r),words,ManifestWrite.analysisMatches(r,document))
       }.headOption
     }
 
     def field(namespace: String, address: Address, field: PieceField): Option[Array[Byte]] = {
       val name = field match {
-        case PieceField.Body => "body"
         case PieceField.Provenance => "provenance"
         case PieceField.Segments => "segments"
       }
@@ -274,16 +280,48 @@ object ManifestTransferSearch {
         List(key(namespace),address.part,address.slot),1,s"${length(name)}*${field.factor}",name)(_.getBytes(1)).headOption
     }
 
-    def bodyWindow(namespace: String, address: Address, length: Long, offset: Long, count: Int): Option[Array[Byte]] = {
-      val ns = key(namespace)
-      val tail = s"FROM ONLY ${relation(Pieces)} WHERE namespace=? AND part=? AND slot=?"
-      val args = List(ns,address.part,address.slot)
-      val extent = oneAt(s"SELECT octet_length(body)::bigint $tail",args)(_.getLong(1))
-      extent.map { actual =>
-        check(actual == length && offset >= 0 && count > 0 && count <= actual - offset)
-        // Slicing an externally compressed datum can read/decompress its prefix in the backend.
-        charge.allocate(actual + count.toLong*16)
-        oneAt(s"SELECT substring(body FROM ? FOR ?) $tail",List(Math.toIntExact(offset+1),count) ++ args)(_.getBytes(1)).getOrElse(incomplete)
+    private def rawTail = s"FROM ONLY ${relation(Pieces)} WHERE namespace=? AND part=? AND slot=?"
+    private def rawArgs(namespace: String,address: Address): List[Value] = List(key(namespace),address.part,address.slot)
+    private def rawExtent(args: List[Value]): Option[(Long,Boolean)] = oneAt(
+      s"SELECT octet_length(body)::bigint,pg_catalog.pg_column_compression(body) IS NOT NULL $rawTail",args)(r => (r.getLong(1),r.getBoolean(2)))
+
+    private def rawWindow(args: List[Value], extent: (Long,Boolean), offset: Long, count: Int): Array[Byte] = {
+      val (length,compressed) = extent
+      check(offset >= 0 && count > 0 && count <= length-offset)
+      // PostgreSQL may have to decompress the raw prefix of compressed TOAST. For uncompressed
+      // external data the slice reads intersecting TOAST chunks; reserve rounding at each end.
+      charge.allocate(if (compressed) length + count.toLong*8 else count.toLong*8 + 16384)
+      val bytes = oneAt(s"SELECT substring(body FROM ? FOR ?) $rawTail",List(Math.toIntExact(offset+1),count) ++ args)(_.getBytes(1)).getOrElse(incomplete)
+      check(bytes.length == count)
+      bytes
+    }
+
+    def proveBody(namespace: String,address: Address,grid: Int): Option[RawBody] = {
+      check(grid > 0)
+      val args = rawArgs(namespace,address)
+      rawExtent(args).map { extent =>
+        val length = extent._1
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        if (length <= grid) {
+          val bytes = if (length == 0) Array.emptyByteArray else rawWindow(args,extent,0L,length.toInt)
+          RawBody(length,sha.digest(bytes).toVector,Some(bytes.toVector))
+        } else {
+          var at = 0L
+          while (at < length) {
+            val count = math.min(grid,length-at).toInt
+            sha.update(rawWindow(args,extent,at,count))
+            at += count
+          }
+          RawBody(length,sha.digest().toVector,None)
+        }
+      }
+    }
+
+    def bodyWindow(namespace: String,address: Address,length: Long,offset: Long,count: Int): Option[Array[Byte]] = {
+      val args = rawArgs(namespace,address)
+      rawExtent(args).map { extent =>
+        check(extent._1 == length)
+        rawWindow(args,extent,offset,count)
       }
     }
 
@@ -317,7 +355,6 @@ object ManifestTransferSearch {
   def segments(raw: Array[Byte]): Vector[String] = decode(LexicalColumns.readSegments(raw))
 
   enum PieceField(val factor: Int) {
-    case Body extends PieceField(16)
     case Provenance extends PieceField(64)
     case Segments extends PieceField(192)
   }

@@ -157,13 +157,22 @@ private[chronicle] object PostgresFrozenTransferSearchNative {
       val seek = after.fold("")(_ => "WHERE id>?")
       sized(s"FROM ONLY ${t(Sources)} $seek ORDER BY id LIMIT ?",after.toVector :+ limit,limit,s"${len("owner")}*8",sourceColumns)(sourceRow)
     }
-    def source(id: UUID): Option[Source] = sized(s"FROM ONLY ${t(Sources)} WHERE id=?",List(id),1,
-      s"${len("owner")}*8",sourceColumns)(sourceRow).headOption
-    def generation(id: UUID): Option[Generation] = sized(s"FROM ONLY ${t(Generations)} WHERE id=?",List(id),1,
+    def source(id: UUID): Option[Source] = {
+      orders(Sources -> Vector("id"))
+      sized(s"FROM ONLY ${t(Sources)} WHERE id=?",List(id),1,s"${len("owner")}*8",sourceColumns)(sourceRow).headOption
+    }
+    def head(namespace: String,id: UUID): Option[Library.Head] = {
+      orders(Library.Heads -> Vector("namespace","source_id"))
+      lib.head(namespace,id)
+    }
+    def generation(id: UUID): Option[Generation] = {
+      orders(Generations -> Vector("id"))
+      sized(s"FROM ONLY ${t(Generations)} WHERE id=?",List(id),1,
       s"${len("profile")}*8",s"id,session_id,revision,profile,retired,passage_format IN ${GenerationRows.formatsSql},lineage,lineage_version") { r =>
       val version = Option(r.getObject(8,classOf[java.lang.Integer])).map(_.intValue())
       Generation(uuid(r,1),uuid(r,2),r.getInt(3),r.getString(4),r.getBoolean(5),r.getBoolean(6),version.map(v => uuid(r,7) -> v))
-    }.headOption
+      }.headOption
+    }
     def generationKeys(after: Option[UUID],limit: Int): Vector[(UUID,UUID)] = {
       val seek = after.fold("")(_ => "WHERE id>?")
       rows(s"SELECT id,session_id FROM ONLY ${t(Generations)} $seek ORDER BY id LIMIT ?",after.toVector :+ limit,limit)(r => (uuid(r,1),uuid(r,2)))
@@ -172,11 +181,16 @@ private[chronicle] object PostgresFrozenTransferSearchNative {
       val seek = after.fold("")(_ => "WHERE session_id>?")
       one(s"SELECT session_id FROM ONLY ${t(Revisions)} $seek ORDER BY session_id,revision LIMIT 1",after.toSeq*)(uuid(_,1))
     }
-    def revisionBinding(id: RevisionId): UUID = need(one(s"SELECT binding_id FROM ONLY ${t(Revisions)} WHERE session_id=? AND revision=?",
-      id.session,id.revision)(uuid(_,1)))
-    def revisionExists(source: Source): Boolean = one(s"SELECT true FROM ONLY ${t(Revisions)} WHERE session_id=? AND revision=?",
-      source.id,source.revision)(_.getBoolean(1)).contains(true)
+    def revisionBinding(id: RevisionId): UUID = {
+      orders(Revisions -> Vector("session_id","revision"))
+      need(one(s"SELECT binding_id FROM ONLY ${t(Revisions)} WHERE session_id=? AND revision=?",id.session,id.revision)(uuid(_,1)))
+    }
+    def revisionExists(source: Source): Boolean = {
+      orders(Revisions -> Vector("session_id","revision"))
+      one(s"SELECT true FROM ONLY ${t(Revisions)} WHERE session_id=? AND revision=?",source.id,source.revision)(_.getBoolean(1)).contains(true)
+    }
     private def json(id: UUID, revision: Int, col: String): io.circe.Json = {
+      orders(RevisionInfo -> Vector("session_id","revision"))
       budget.visit(3)
       val plan = Query(s"SELECT $col FROM ONLY ${t(RevisionInfo)} WHERE session_id=? AND revision=?",List(id,revision))
       val datum = renderer.admit(s,kind,plan)
@@ -186,6 +200,7 @@ private[chronicle] object PostgresFrozenTransferSearchNative {
     }
     def metadata(id: UUID,revision: Int): Metadata = Wire.decode(Metadata.codecJson,json(id,revision,"metadata"))
     def headProjection(source: Source): ponygirls.retrieval.SourceProjection = {
+      orders(RevisionInfo -> Vector("session_id","revision"))
       val (completion,redacted,stamp) = need(sized(s"FROM ONLY ${t(RevisionInfo)} WHERE session_id=? AND revision=?",
         List(source.id,source.revision),1,s"(${len("last_timestamp")}+${len("completion")})*8","completion,redacted,last_timestamp") { r =>
         (need(Completion.parse(r.getString(1)),Refusal.InvalidRecord),r.getBoolean(2),Option(r.getString(3)).map(java.time.Instant.parse))
@@ -195,17 +210,24 @@ private[chronicle] object PostgresFrozenTransferSearchNative {
         metadata(source.id,source.revision),identity,completion,redacted)
       SessionProjection.liveHead(info,stamp)
     }
-    def ownerEnabled(owner: String): Boolean = one(s"SELECT enabled FROM ONLY ${t(Users)} WHERE id=?",owner)(_.getBoolean(1)).contains(true)
+    def ownerEnabled(owner: String): Boolean = {
+      orders(Users -> Vector("id"))
+      one(s"SELECT enabled FROM ONLY ${t(Users)} WHERE id=?",owner)(_.getBoolean(1)).contains(true)
+    }
     def target(owner: String): Option[Long] = Option.when(ownerEnabled(owner)) {
+      orders(Targets -> Vector("owner"))
       need(one(s"SELECT epoch FROM ONLY ${t(Targets)} WHERE owner=?",owner)(_.getLong(1)))
     }
     def allows(owner: String,default: Boolean): Boolean = {
+      orders(Preferences -> Vector("service","owner_key"))
       val pred = IndexingPreferenceSql.allowsAllSql(IndexingService.Chronicle,default,"ARRAY[owner.key]")
         .replace(s"LEFT JOIN $Preferences AS",s"LEFT JOIN ONLY ${t(Preferences)} AS")
       one(s"SELECT $pred FROM (VALUES (?::text)) owner(key)",IndexingPreferenceSql.ownerKey(owner))(_.getBoolean(1)).get
     }
-    def groupMember(account: String, group: UUID): Boolean = one(s"SELECT true FROM ONLY ${t(Members)} WHERE group_id=? AND user_id=?",
-      group,account)(_.getBoolean(1)).contains(true)
+    def groupMember(account: String, group: UUID): Boolean = {
+      orders(Members -> Vector("group_id","user_id"))
+      one(s"SELECT true FROM ONLY ${t(Members)} WHERE group_id=? AND user_id=?",group,account)(_.getBoolean(1)).contains(true)
+    }
     def directoryAccounts(after: Option[String],limit: Int): Vector[(String,Boolean)] = {
       val seek = after.fold("")(_ => "WHERE id>?")
       sized(s"FROM ONLY ${t(Users)} $seek ORDER BY id LIMIT ?",after.toVector :+ limit,limit,s"${len("id")}*8","id,enabled") { r =>
@@ -217,26 +239,67 @@ private[chronicle] object PostgresFrozenTransferSearchNative {
       sized(s"FROM ONLY ${t(Members)} $seek ORDER BY group_id,user_id LIMIT ?",after.toVector.flatMap((id,u) => Vector[Sql.Param](id,u)) :+ limit,
         limit,s"${len("user_id")}*8","group_id,user_id")(r => (uuid(r,1),r.getString(2)))
     }
-    def publicationCount(g: Generation): Long = one(s"SELECT pieces FROM ONLY ${t(Lineage)} WHERE generation=?",g.id)(_.getLong(1))
+    private def lineageCount(g: Generation): Option[Long] = {
+      orders(Lineage -> Vector("generation"))
+      one(s"SELECT pieces FROM ONLY ${t(Lineage)} WHERE generation=?",g.id)(_.getLong(1))
+    }
+    def publicationCount(g: Generation): Long = lineageCount(g)
       .getOrElse {
         nativeIndex(Chunks,"ch_chunks_order",Vector("generation","ordinal"),None)
         one(s"SELECT ordinal FROM ONLY ${t(Chunks)} WHERE generation=? ORDER BY ordinal DESC LIMIT 1",g.id)(_.getLong(1)+1).getOrElse(0L)
       }
-    def archiveChunk(id: UUID): chronicle.api.Chunk = {
+    /** Same bounded entrance facts as the product Fill plan, never the many-row coverage walk. */
+    def fillCount(g: Generation): Option[Long] = {
+      val held = lineageCount(g)
+      nativeIndex(Chunks,"ch_chunks_order",Vector("generation","ordinal"),None)
+      val lowest = one(s"SELECT ordinal FROM ONLY ${t(Chunks)} WHERE generation=? ORDER BY ordinal LIMIT 1",g.id)(_.getLong(1))
+      if (held.isEmpty && lowest.exists(_ != 0)) return None
+      val count = held.getOrElse(publicationCount(g))
+      val tail = g.lineage.filter(_._2 > 0) match {
+        case None => Option.when(!lowest.exists(_ < 0))(g.id)
+        case Some((lineage,_)) =>
+          openSegments()
+          rows(s"""SELECT lo_major,lo,hi_major,hi,origin FROM ONLY ${t(Segments)} WHERE lineage=? AND kind='piece'
+            AND since IS NOT NULL AND until IS NULL AND (hi_major,hi)>(0,?::bigint) ORDER BY hi_major,hi LIMIT 2""",
+            List(lineage,count),2)(r => (r.getInt(1),r.getLong(2),r.getInt(3),r.getLong(4),uuid(r,5))) match {
+            case Vector((0,lo,GenerationRows.openMajor,GenerationRows.openEnd,origin)) if lo <= count => Some(origin)
+            case _ => None
+          }
+      }
+      tail.filterNot(id => one(s"SELECT true FROM ONLY ${t(Chunks)} WHERE generation=? AND ordinal>=? LIMIT 1",id,count)(_.getBoolean(1)).nonEmpty).map(_ => count)
+    }
+    private def openSegments(): Unit = nativeIndex(Segments,"ch_lineage_segments_open",Vector("lineage","kind","hi_major","hi"),
+      Some("((since IS NOT NULL) AND (until IS NULL))"))
+
+    /** Source-side comparison of the logical piece without copying the archive body's full text
+      * to JDBC. Both JSONB selections are charged against the containing datum before detoast. */
+    def archiveEvidence(id: UUID): (UUID,UUID,String,List[String],ValueRef) = {
+      orders(Chunks -> Vector("id"))
+      val tail = s"FROM ONLY ${t(Chunks)} WHERE id=?"
+      val charged = need(one(s"SELECT ${PostgresFrozenTransferRead.packedBytes("value")} $tail",id)(_.getLong(1)))
+      budget.allocate(Math.multiplyExact(charged,2))
+      val ref = need(one(s"""WITH chosen(raw) AS MATERIALIZED(SELECT pg_catalog.convert_to(value->>'text','UTF8') $tail)
+        SELECT octet_length(raw)::bigint,pg_catalog.sha256(raw) FROM chosen WHERE raw IS NOT NULL""",id) { r =>
+        ValueRef(r.getLong(1),Digest(r.getBytes(2).toVector))
+      },Refusal.InvalidRecord)
       budget.visit(3)
-      val plan = Query(s"SELECT value FROM ONLY ${t(Chunks)} WHERE id=?",List(id))
-      val datum = renderer.admit(s,kind,plan)
-      val n = datum.nativeCharge
+      val plan = Query(s"""SELECT pg_catalog.jsonb_build_object('id',value->'id','session',value->'sessionId',
+        'summary',value->'summary','tags',value->'tags') $tail""",List(id))
+      val admitted = renderer.admit(s,kind,plan)
+      val n = admitted.nativeCharge
       budget.allocate(n.storedBytes + n.expandedBytes * 24 + n.textBytes * 8)
-      Wire.decode(chronicle.api.Chunk.codecJson,datum.prove().json)
+      val data = admitted.prove().json.hcursor
+      (UUID.fromString(data.get[String]("id").toOption.get),UUID.fromString(data.get[String]("session").toOption.get),
+        data.get[String]("summary").toOption.get,data.get[List[String]]("tags").toOption.get,ref)
     }
     def archivePiece(g: Generation, id: UUID, slot: Int): PieceId = {
+      orders(Chunks -> Vector("id"))
       val (origin,ordinal) = need(one(s"SELECT generation,ordinal FROM ONLY ${t(Chunks)} WHERE id=?",id)(r => (uuid(r,1),r.getInt(2))))
       check(ordinal == slot,Refusal.InvalidDensity)
       g.lineage match {
         case None => check(origin == g.id,Refusal.MissingLink)
         case Some((lineage,version)) =>
-          nativeIndex(Segments,"ch_lineage_segments_open",Vector("lineage","kind","hi_major","hi"),Some("((since IS NOT NULL) AND (until IS NULL))"))
+          openSegments()
           val ranges = rows(s"""SELECT origin,since,lo_major,lo FROM ONLY ${t(Segments)} WHERE lineage=? AND kind='piece'
             AND since IS NOT NULL AND until IS NULL AND (hi_major,hi)>(0,?::bigint) ORDER BY hi_major,hi LIMIT 2""",List(lineage,slot),2) { r =>
             (uuid(r,1),r.getInt(2),r.getInt(3),r.getLong(4))

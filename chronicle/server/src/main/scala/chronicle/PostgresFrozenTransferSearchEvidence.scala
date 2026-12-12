@@ -56,9 +56,35 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
       Option(r.getString("installed_pin")),r.getInt("appended"),Digest.parse(r.getString("appended_digest")),r.getInt("checked"))
   }
   private val attemptColumns = projections.mkString(",") + ",attempt,job_id,run_id,fence,revision,revision_binding,legacy_head,incarnation,pair_count,target_epoch,indexing_epoch,piece_count,remaining_epoch,remaining_live,detached_epoch,appended,checked"
-  def latest(w: Read,session: UUID,candidate: UUID): Option[Attempt] = w.sized(
-    s"${where(w)} WHERE session_id=? AND candidate=? ORDER BY attempt DESC LIMIT 1",List(session,candidate),1,
-    attemptSize(w),attemptColumns)(attempt(w,_,session,candidate)).headOption
+  private def attemptPlans(w: Read,session: UUID,candidate: UUID): (PostgresFrozenTransferRead.Query,PostgresFrozenTransferRead.Query) = {
+    import PostgresFrozenTransferRead.Query
+    w.orders(Attempts -> Vector("session_id","candidate","attempt"))
+    val tail = s"${where(w)} WHERE session_id=? AND candidate=? ORDER BY attempt DESC LIMIT 1"
+    val args = List(session,candidate)
+    (Query(s"SELECT 256+${attemptSize(w)} $tail",args),Query(s"SELECT $attemptColumns $tail",args))
+  }
+  def latestPlan(w: Read,session: UUID,candidate: UUID): PostgresFrozenTransferRead.Query = attemptPlans(w,session,candidate)._2
+  def latest(w: Read,session: UUID,candidate: UUID): Option[Attempt] = {
+    val (size,query) = attemptPlans(w,session,candidate)
+    w.rows(size.sql,size.args,1)(_.getLong(1)).headOption.flatMap { bytes =>
+      w.budget.allocate(bytes)
+      val result = w.rows(query.sql,query.args,1)(attempt(w,_,session,candidate)).headOption
+      w.check(result.nonEmpty,Refusal.SourceChanged)
+      result
+    }
+  }
+  /** Visible nonterminal rows are open preparations, whose product writer caps them per candidate.
+    * Receipt-bearing rows are terminal; abandoned rows never consume this partial index's suffix. */
+  private def decision(w: Read,session: UUID,candidate: UUID): Option[Omission] = {
+    w.orders(Attempts -> Vector("session_id","candidate","attempt"))
+    w.nativeIndex(Attempts,"ch_pieces_preparation_visible",Vector("session_id","candidate","attempt"),Some("(state <> 'abandoned'::text)"))
+    val n = PiecesPreparationJournal.AttemptsPerCandidate+1
+    val found = w.sized(s"${where(w)} WHERE session_id=? AND candidate=? AND state<>'abandoned' ORDER BY attempt DESC LIMIT ?",
+      List(session,candidate,n),n,s"(${w.len("state")}+${w.len("reason")})*8","state,reason")(r => (r.getString(1),Option(r.getString(2))))
+    val terminal = found.find((state,_) => state == "not-indexable" || state == "sealed")
+    w.check(terminal.nonEmpty || found.size < n,Refusal.ManifestMismatch)
+    terminal.collect { case ("not-indexable", reason) => w.need(reason.flatMap(r => Omission.values.find(_.toString.equalsIgnoreCase(r))),Refusal.InvalidRecord) }
+  }
   def attemptKeys(w: Read,after: Option[(UUID,UUID,Int)],limit: Int): Vector[(UUID,UUID,Int)] = {
     val where = after.fold("")(_ => "WHERE (session_id,candidate,attempt)>(?,?,?)")
     w.rows(s"SELECT session_id,candidate,attempt ${this.where(w)} $where ORDER BY session_id,candidate,attempt LIMIT ?",
@@ -98,18 +124,22 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
     w.check(g.session == source.id && !source.tombstone,Refusal.MissingLink)
     g
   }
-  private def policy(w: Read,source: Source,g: Generation,terminal: => Option[Attempt]): IndexPolicy = {
+  private def policy(w: Read,source: Source,g: Generation): IndexPolicy = {
     if (!PiecesPreparation.matchesSpace(catalog,activeProfile,g.profile)) IndexPolicy.Held(Hold.EmbeddingSpace)
     else if (g.retired || !g.currentFormat) IndexPolicy.Held(Hold.StoredForm)
     else if (w.target(source.owner).isEmpty) IndexPolicy.Held(Hold.OwnerDisabled)
     else if (!w.allows(source.owner,defaultIndexing)) IndexPolicy.Held(Hold.IndexingDisabled)
-    else terminal.filter(_.receipt.nonEmpty).flatMap(_.reason) match {
+    else decision(w,source.id,g.id) match {
       case Some(reason) => IndexPolicy.MetadataOnly(reason)
-      case None if w.publicationCount(g) > RetrievalUnit.MaxManifestPieces => IndexPolicy.MetadataOnly(Omission.Count)
-      case _ => IndexPolicy.Install
+      case None => w.fillCount(g) match {
+        case None => IndexPolicy.Held(Hold.StoredForm)
+        case Some(n) if n > RetrievalUnit.MaxManifestPieces => IndexPolicy.MetadataOnly(Omission.Count)
+        case _ => IndexPolicy.Install
+      }
     }
   }
   def expectation(w: Read, ns: String, source: Source, current: Option[Library.Head]): Option[(Record.IndexExpectation, Option[Attributes.Proof])] = {
+    w.orders(Library.Heads -> Vector("namespace","source_id"),Library.Lives -> Vector("namespace","source_id"))
     val actual = w.lib.life(ns,source.id)
     val installation = current.map(h => logicalId(w,ns,h))
     if (ns == heads && !source.tombstone && w.revisionExists(source)) {
@@ -122,7 +152,7 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
       Some((row,Some(proof)))
     } else if (ns == pieces && !source.tombstone && source.published.nonEmpty) {
       val g = currentGeneration(w,source).get
-      val decision = policy(w,source,g,latest(w,source.id,g.id))
+      val decision = policy(w,source,g)
       val desc = decision match {
         case IndexPolicy.MetadataOnly(_) => None
         case _ =>
@@ -163,11 +193,15 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
     val k = indexKey(Kind.IndexInstallation,i.id)
     val d = description(w,i)
     val headProjection = Option.when(i.g.isEmpty)(w.headProjection(i.source))
-    val proof = Attributes.installed(w,k,locator(k),d,headProjection)
+    val attempt = i.g.map(g => installationAttempt(w,i.id,g,i.head))
+    val original = i.head.root == i.stage.root
+    val prepared = Option.when(original)(attempt.flatMap(_.binding.indexed).map(x => x.pairCount -> x.pairDigest)).flatten
+    val refreshed = i.g.filterNot(_ => original)
+    val proof = Attributes.installed(w,k,locator(k),d,headProjection,prepared,refreshed)
     val desc = Description(d.eligible,d.archived,d.expiry,d.audience,d.count,proof.value,proof.digest)
     val (state,profile,space,binding,vector) = i.g match {
       case Some(g) =>
-        val a = installationAttempt(w,i.id,g,i.head)
+        val a = w.need(attempt,Refusal.MissingLink)
         val b = a.binding
         val v = w.need(b.indexed,Refusal.InvalidRecord)
         val held = i.stage.mode match {
@@ -185,11 +219,11 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
           case PreparationOrigin.PublishedFill => (None,None)
         }
         val binding = IndexBinding(b.revision,b.revisionBinding,b.targetEpoch,b.indexingEpoch,p,run,fence,a.appended,Some(a.appendedDigest),a.checked)
-        val status = policy(w,i.source,g,Some(a)) match {
+        val status = policy(w,i.source,g) match {
           case IndexPolicy.Held(_) => InstallationState.Held
           case _ => InstallationState.Installed
         }
-        (status,Some(g.profile),Some(held.profile.space.id),Some(binding),Some(f))
+        (status,Some(held.profile.id),Some(held.profile.space.id),Some(binding),Some(f))
       case None => (InstallationState.Installed,None,None,None,None)
     }
     (Record.IndexInstallation(i.id,i.head.incarnation.epoch,profile,space,i.stage.spec.owners.toVector,i.head.admissionOwner,state,
@@ -197,6 +231,7 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
   }
 
   def description(w: Read,i: Installed): Library.Description = {
+    w.orders(Library.Descriptions -> Vector("namespace","root"))
     val d = w.need(w.lib.description(i.id.namespace,i.head.root))
     w.check(d.source == i.id.session && d.epoch == i.head.incarnation.epoch,Refusal.ManifestMismatch)
     d
@@ -205,10 +240,11 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
   def omission(w: Read,source: Source): Option[Record.IndexOmission] =
     currentGeneration(w,source).flatMap(g => latest(w,source.id,g.id).flatMap(a => a.receipt.map { receipt =>
       val b = a.binding
+      w.orders(Library.Heads -> Vector("namespace","source_id"),Library.Lives -> Vector("namespace","source_id"))
       val life = w.lib.life(pieces,source.id)
       w.check(a.state == "not-indexable" && a.installed.isEmpty && b.owner == source.owner && b.profile == g.profile &&
         b.revision == RevisionId(source.id,g.revision) && b.revisionBinding == w.revisionBinding(b.revision) &&
-        receipt.remaining == IndexLife(life.epoch,life.live) && w.lib.head(pieces,source.id).isEmpty,Refusal.ManifestMismatch)
+        receipt.remaining == IndexLife(life.epoch,life.live) && w.head(pieces,source.id).isEmpty,Refusal.ManifestMismatch)
       Record.IndexOmission(pieces,source.id,g.id,a.number,b,w.need(a.reason,Refusal.InvalidRecord),receipt)
     }))
 
@@ -227,18 +263,27 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
   }
   def piece(w: Read,i: Installed,slot: Int): (Record.IndexPiece,Vector[PreparedField]) = {
     val ns = i.id.namespace
-    val store = w.need(w.lib.piece(ns,pieceAddress(w,i,slot),i.stage.mode),Refusal.InvalidDensity)
-    val id = store.input.id
+    val address = pieceAddress(w,i,slot)
+    val store = w.need(w.lib.piece(ns,address,i.stage.mode),Refusal.InvalidDensity)
+    val id = store.id
     w.check(w.lib.verifiedSlot(ns,i.head.pin.id,slot).contains(id),Refusal.InvalidDensity)
+    val raw = w.need(w.lib.proveBody(ns,address,BlockBytes),Refusal.InvalidDensity)
+    val bodyRef = ValueRef(raw.length,Digest(raw.digest))
     val p = i.g.map(g => w.archivePiece(g,UUID.fromString(id),slot))
     p match {
       case None =>
         val expected = w.headProjection(i.source).chunks.toVector
-        w.check(expected.size == i.head.count && expected(slot) == store.input,Refusal.ManifestMismatch)
+        w.check(expected.size == i.head.count,Refusal.ManifestMismatch)
+        val in = expected(slot)
+        w.check(in.id == store.id && in.provenance == store.provenance && in.segments == store.segments &&
+          raw.inline.contains(utf8(in.text)),Refusal.ManifestMismatch)
       case Some(p) =>
-        val archived = w.archiveChunk(p.id)
-        w.check(archived.id == p.id && archived.sessionId == i.id.session && SessionProjection.pieceChunk(archived) == store.input,
-          Refusal.ManifestMismatch)
+        val (archiveId,session,summary,tags,body) = w.archiveEvidence(p.id)
+        w.check(archiveId == p.id && session == i.id.session && body == bodyRef &&
+          store.provenance == ChunkProvenance("piece",None,None,None) && store.segments.size == 3 &&
+          store.segments(1) == summary && store.segments(2) == tags.mkString(" "),Refusal.ManifestMismatch)
+        // Segment text is already admitted for lexical analysis; it independently must equal the archive body.
+        w.check(textRef(w,store.segments.head) == bodyRef,Refusal.ManifestMismatch)
     }
     val (legacy,rank) = store.ordinal match {
       case HeldOrdinal.Dense => (false,None)
@@ -246,12 +291,13 @@ private[chronicle] final class PostgresFrozenTransferSearchEvidence(catalog: Ind
     }
     w.check(store.postingMatches,Refusal.InvalidPosting)
     val origin = p.fold(i.id.subject)(x => IndexSubject.Publication(x.origin))
-    val terms = LexicalRule.analyze(store.input.segments).postings.map(t => CountedWord(t.term.text,t.frequency))
+    val terms = LexicalRule.analyze(store.segments).postings.map(t => CountedWord(t.term.text,t.frequency))
     val postings = PostingEvidence.fromWords(i.source.owner,i.source.id,origin,id,terms)
     val k = indexKey(Kind.IndexPiece,i.id,Vector(Part.Num(slot),Part.Text(id)))
-    val (body,b) = field(w,k,ValueField.Body,Value.Opaque(store.body),Grid.Raw)
-    val (provenance,pf) = field(w,k,ValueField.Provenance,Value.SemanticJson(provenanceJson(store.input.provenance)),Grid.Datum)
-    val (segments,sf) = field(w,k,ValueField.Segments,Value.SemanticJson(segmentsJson(store.input.segments)),Grid.Datum)
+    val body = raw.inline.fold[Value](Value.Blocked(ValueForm.Opaque,bodyRef))(Value.Opaque.apply)
+    val b = Option.when(raw.inline.isEmpty)(PreparedField(Entry(k,ValueField.Body,ValueForm.Opaque,bodyRef,locator(k)),Grid.Raw))
+    val (provenance,pf) = field(w,k,ValueField.Provenance,Value.SemanticJson(provenanceJson(store.provenance)),Grid.Datum)
+    val (segments,sf) = field(w,k,ValueField.Segments,Value.SemanticJson(segmentsJson(store.segments)),Grid.Datum)
     val vector = store.vector.fold(VectorBits.Absent)(words => VectorBits.Present(words.size,words))
     (Record.IndexPiece(i.id,slot,id,p,rank,legacy,vector,body,provenance,segments,postings),Vector(b,pf,sf).flatten)
   }
@@ -322,6 +368,21 @@ private[chronicle] object PostgresFrozenTransferSearchEvidence {
       val ref = ValueRef(bytes.size.toLong,Digest.hash(bytes))
       (Value.Blocked(form,ref),Some(PreparedField(Entry(k,f,form,ref,locator(k)),grid)))
     }
+  }
+  private def textRef(w: Read,text: String): ValueRef = {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    var start = 0
+    var length = 0L
+    while (start < text.length) {
+      val next = start + math.min(8192,text.length-start)
+      val end = if (Character.isHighSurrogate(text.charAt(next-1))) next-1 else next
+      w.budget.allocate(8L*(end-start)+128)
+      val bytes = text.substring(start,end).getBytes(java.nio.charset.StandardCharsets.UTF_8)
+      digest.update(bytes)
+      length += bytes.length
+      start = end
+    }
+    ValueRef(length,Digest(digest.digest().toVector))
   }
   private def provenanceJson(p: ChunkProvenance): Json = Json.obj("field" -> Json.fromString(p.field),
     "pointer" -> p.pointer.fold(Json.Null)(Json.fromString),"start" -> p.start.fold(Json.Null)(Json.fromInt),"end" -> p.end.fold(Json.Null)(Json.fromInt))

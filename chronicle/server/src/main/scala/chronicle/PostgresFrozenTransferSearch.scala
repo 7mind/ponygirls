@@ -100,7 +100,7 @@ private[chronicle] final class PostgresFrozenTransferSearch(frozen: Frozen, rend
   private def withAttrs(before: Frontier,after: Frontier,entries: Vector[Entry],ps: Vector[PostgresFrozenTransferSearchAttributes.Proof]): Step =
     Step(before,after,entries,ps.flatMap(_.boundaries),ps.flatMap(_.reads).toSet)
 
-  private def expectation(w: Read,ns: String,source: Source) = evidence.expectation(w,ns,source,w.lib.head(ns,source.id))
+  private def expectation(w: Read,ns: String,source: Source) = evidence.expectation(w,ns,source,w.head(ns,source.id))
   private def logicalPreparation(w: Read,before: Frontier): Step = w.kind match {
     case Kind.IndexExpectation => phase(before) match {
       case 0 =>
@@ -172,7 +172,7 @@ private[chronicle] final class PostgresFrozenTransferSearch(frozen: Frozen, rend
           withAttrs(before,after,entries,found.flatMap(_._2))
         case Kind.IndexPiece =>
           val emitted = page.flatMap { s =>
-            w.lib.head(pieces,s.id).map { h =>
+            w.head(pieces,s.id).map { h =>
               val i = evidence.atHead(w,pieces,h)
               w.check(i.g.exists(w.publicationCount(_) == h.count),Refusal.InvalidDensity)
               i
@@ -261,10 +261,12 @@ private[chronicle] final class PostgresFrozenTransferSearch(frozen: Frozen, rend
     val native = if (after.exists(ns(_) != heads)) Iterator.empty else Iterator.unfold(Option(after.map(sourceId))) { cursor =>
       cursor.flatMap(w.revisionSession).map(n => (expectKey(heads,n),Some(Some(n))))
     }
-    val prepared = p.seek(after,PageRows+1).iterator.map(_.span match {
-      case Span.One(Identity.Expectation(ns,id)) => expectKey(ns,id)
+    val prepared = p.seek(after,PageRows+1).iterator.map {
+      case e @ Entry(Span.One(Identity.Expectation(ns,id)),_) =>
+        w.check(e == expectationEntry(ns,id),Refusal.ManifestMismatch)
+        expectKey(ns,id)
       case _ => throw TransferFailure(Refusal.ManifestMismatch,Some(w.kind))
-    })
+    }
     val a = native.buffered
     val b = prepared.buffered
     Iterator.unfold(()) { _ =>
@@ -286,7 +288,7 @@ private[chronicle] final class PostgresFrozenTransferSearch(frozen: Frozen, rend
   }
   private def checkHeadCursor(w: Read,k: Key): Installed = {
     val n = ns(k)
-    val h = w.need(w.lib.head(n,sourceId(k)),Refusal.InvalidCursor)
+    val h = w.need(w.head(n,sourceId(k)),Refusal.InvalidCursor)
     val i = evidence.atHead(w,n,h)
     w.check(i.id == indexId(k),Refusal.InvalidCursor)
     i
