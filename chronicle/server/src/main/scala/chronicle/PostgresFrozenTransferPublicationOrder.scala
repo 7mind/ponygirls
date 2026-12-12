@@ -2,6 +2,7 @@ package chronicle
 
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
+import PostgresFrozenTransferBatch.{Admission,Candidate,Charge,Matches,NativePrefix,Obligation,Outcome,Suffix}
 import PostgresFrozenTransferRead.*
 import PostgresFrozenTransferPublicationSql.*
 import PostgresTransferFence.ReadSession
@@ -21,20 +22,27 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     index.partition(frozen,kind,relation => Option.when(heap.identity.relation == relation)(heap.identity))
   }
 
-  def prepare(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = {
+  def prepare(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = prepareReported(s,frozen,kind)._1
+
+  def prepareReported(s: ReadSession,frozen: Frozen,kind: Kind): (Boolean,Option[PieceOrderReport]) = {
     val p = partition(s,frozen,kind)
     p.state match {
-      case State.Complete => true
+      case State.Complete => (true,None)
       case state =>
         requirePoints(s,kind)
         val before = state match {
           case State.Preparing(at) => at
           case _ => Frontier.Start
         }
-        val step = if (kind == Kind.Piece) preparePieces(s,before)
-          else inventory(s,kind,before,p.dependencies,compare=false)
+        val (step,report) = kind match {
+          case Kind.Piece =>
+            val (batch,work) = preparePieces(s,before)
+            batch -> Some(work)
+          case Kind.PieceLink | Kind.Span => prepareParents(s,kind,before) -> None
+          case _ => inventory(s,kind,before,p.dependencies,compare=false) -> None
+        }
         p.prepare(step)
-        step.through == Frontier.End
+        (step.through == Frontier.End,report)
     }
   }
 
@@ -47,6 +55,7 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
       val step = kind match {
         case Kind.Generation => generationCensus(s,before,p.dependencies)
         case Kind.Piece => pieceCensus(s,before)
+        case Kind.PieceLink | Kind.Span => compareParents(s,kind,before)
         case _ => inventory(s,kind,before,p.dependencies,compare=true)
       }
       p.compare(step)
@@ -59,8 +68,6 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     if (native.contains(kind)) requireNative(s,kind)
     val m = if (compare) Comparison else Preparation
     val records = if (compare && native.contains(kind)) childParents(s,kind,before)
-    else if (kind == Kind.Span)
-      walk(s,passages,Vector("generation","id"),before,m,kind,Ask)(r => ids(uuid(r,1),uuid(r,2)))
     else if (kind == Kind.StagedGeneration && !compare)
       walk(s,stages,Vector("generation"),before,m,kind,Ask)(r => ids(uuid(r,1)))
     else if (kind == Kind.StagedGeneration)
@@ -151,44 +158,259 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     one(s,Query(s"SELECT 1 FROM ONLY ${s.table(c.table)} WHERE $predicate LIMIT 1",parameters(parent)))(_ => true).nonEmpty
   }
 
-  private def preparePieces(s: ReadSession, before: Frontier): Step = {
-    requireNative(s,Kind.Piece)
-    enableSeeks(s)
-    val consumed = before match {
-      case Frontier.Start => None
-      case Frontier.At(Preparation,a,None,None) => Some(a)
-      case _ => throw TransferFailure(Refusal.JournalDivergence,Some(Kind.Piece))
+  private def ancestry(s: ReadSession, kind: Kind, before: Frontier, relation: String, columns: Vector[String], mode: Int,
+    ask: Int): NativePrefix[Address] = {
+    val after = logicalCut(before,mode,columns.size,kind)
+    val args = after.toVector.flatMap(parameters)
+    val seek = if (args.isEmpty) "" else s"WHERE (${columns.mkString(",")})>(${args.map(_ => "?").mkString(",")})"
+    val order = columns.mkString(",")
+    prefix(rows(s,Query(s"SELECT $order FROM ONLY ${s.table(relation)} $seek ORDER BY $order LIMIT ?",args :+ (ask+1))) { r =>
+      checkedIds(r,columns.size,kind)
+    },ask)
+  }
+
+  /** A loose reverse index scan, one indexed leading-key jump per iteration, not DISTINCT over children. */
+  private def reverseParents(s: ReadSession, kind: Kind, before: Frontier): NativePrefix[Address] = {
+    val c = native(kind)
+    val columns = c.columns.dropRight(1)
+    val names = columns.mkString(",")
+    val table = s.table(c.table)
+    val after = logicalCut(before,Comparison,columns.size,kind)
+    val args = after.toVector.flatMap(parameters)
+    val initial = if (args.isEmpty) "" else s"WHERE ($names)<(${args.map(_ => "?").mkString(",")})"
+    val tuple = columns.map("p." + _).mkString(",")
+    val order = columns.map(_ + " DESC").mkString(",")
+    val q = Query(s"""WITH RECURSIVE parents($names,depth) AS (
+      (SELECT $names,1 FROM ONLY $table $initial ORDER BY $order LIMIT 1)
+      UNION ALL
+      SELECT child.*,p.depth+1 FROM parents p CROSS JOIN LATERAL (
+        SELECT $names FROM ONLY $table WHERE ($names)<($tuple) ORDER BY $order LIMIT 1
+      ) child WHERE p.depth < ?
+    ) SELECT $names FROM parents ORDER BY depth""",args :+ (ParentAsk+1))
+    prefix(rows(s,q)(checkedIds(_,columns.size,kind)),ParentAsk)
+  }
+
+  /** Keys have already been selected. Preserve zero/one(actual)/multiple separately for each input,
+    * even if a point is missing. No profile, format, stage resume JSON or child payload is returned here. */
+  private def rootCandidates(s: ReadSession, kind: Kind, keys: Vector[Address]): Vector[Candidate[Root,UUID]] = {
+    if (keys.isEmpty) return Vector.empty
+    val requested = keys.map(firstId(_,kind))
+    val values = requested.map(_ => "(?::uuid,?::int)").mkString(",")
+    val bind = requested.zipWithIndex.flatMap((id,n) => Vector[Sql.Param](id,n))
+    val size = charge(accountFieldBytes("profile"),accountFieldBytes("passage_format"))
+    val q = Query(s"""WITH asked(id,slot) AS (VALUES $values)
+      SELECT a.slot,g.id,g.retired,g.lineage,g.version,g.bytes,st.generation,g.raw,j.bytes
+      FROM asked a LEFT JOIN LATERAL (
+        SELECT id,retired,lineage IS NOT NULL AS lineage,lineage_version IS NOT NULL AS version,
+          $size AS bytes,${textBytes("profile")}+${textBytes("passage_format")} AS raw
+        FROM ONLY ${s.table(generations)} WHERE id=a.id LIMIT 2
+      ) g ON true LEFT JOIN LATERAL (
+        SELECT generation,job_id FROM ONLY ${s.table(stages)} WHERE generation=g.id LIMIT 2
+      ) st ON true LEFT JOIN LATERAL (
+        SELECT ${textBytes("profile")} AS bytes FROM ONLY ${s.table("ch_jobs")} WHERE id=st.job_id LIMIT 2
+      ) j ON true""",bind)
+    val evidence = rows(s,q) { r =>
+      (r.getInt(1), Option(uuid(r,2)), r.getBoolean(3), r.getBoolean(4), r.getBoolean(5),
+        r.getLong(6), Option(uuid(r,7)), r.getLong(8), r.getLong(9))
+    }.groupBy(_._1)
+    keys.zipWithIndex.map { (key,n) =>
+      val obs = evidence.getOrElse(n,Vector.empty)
+      val expected = requested(n)
+      val root = obs.headOption match {
+        case Some((_,_,retired,lineage,version,bytes,staged,raw,job)) => Root(key,retired,lineage,version,bytes,staged.nonEmpty,raw,job)
+        case None => Root(key,false,false,false,0L,false,0L,0L)
+      }
+      val required = Obligation(expected,true,pointMatches(obs.flatMap(_._2)))
+      val optional = Obligation(expected,false,pointMatches(obs.flatMap(_._7)))
+      Candidate(root,Charge(root.nativeBytes,root.stagedBackend,0L),Vector(required,optional))
     }
-    val inOrigin = consumed.filter(_.parts.size == 2)
-    val afterOrigin = consumed.map(a => ids(firstId(a,Kind.Piece)))
-    val origin = inOrigin.map(firstId(_,Kind.Piece)).orElse {
-      val from = afterOrigin.fold[Frontier](Frontier.Start)(at(Preparation,_))
-      walk(s,generations,Vector("id"),from,Preparation,Kind.Piece,1)(r => ids(uuid(r,1))).headOption.map(firstId(_,Kind.Piece))
+  }
+
+  private def admitRoots(s: ReadSession, kind: Kind, keys: Vector[Address], budget: OrderBudget): Vector[Root] = {
+    val candidates = rootCandidates(s,kind,keys)
+    val spare = if (kind == Kind.Piece) 4*PositionBytes else 0L
+    val leading = candidates.takeWhile(c => budget.admit(c.charge,spare))
+    val admitted: Admission[Root,UUID] = if (leading.nonEmpty || candidates.isEmpty) Admission.Prefix(leading)
+      else Admission.Singleton(candidates.head)
+    val retained = admitted match {
+      case Admission.Prefix(selected) => selected
+      case Admission.Singleton(first) =>
+        // A singleton still proves the existing generation metadata limit, but does not load
+        // its text. Reserve the stage's backend equality operands, not expanded renderer output.
+        requireRead(budget.admit(Charge(0L,first.position.stagedBackend,0L),spare),Refusal.Limit,kind)
+        Vector(first)
     }
-    val (to,entries) = origin match {
-      case None => Frontier.End -> Vector.empty
-      case Some(id) =>
-        val anchor = ids(id)
-        val g = generation(s,id,Kind.Piece)
-        val keep = retention(g,stage(s,g,Kind.Piece),Kind.Piece)
-        if (!keep.carriesChildren) at(Preparation,anchor) -> Vector.empty
-        else {
-          val cut = inOrigin.map(a => a.parts(1) match {
-            case Coordinate.Number(n) => Math.toIntExact(n)
-            case _ => throw TransferFailure(Refusal.JournalDivergence,Some(Kind.Piece))
-          })
-          val linked = keep == Retention.FlatStage
-          val candidates = rows(s,piecePrefixQuery(s,id,cut,Ask+1,linked))(r => r.getInt(1) -> uuid(r,2))
-          if (linked) candidates.foreach { (ordinal,chunk) =>
-            val actual = one(s,Query(s"SELECT ordinal FROM ONLY ${s.table(chunks)} WHERE id=? AND generation=?",Seq(chunk,id)))(_.getInt(1))
-            requireRead(actual.contains(ordinal),Refusal.MissingLink,Kind.Piece)
-          }
-          requireRead(!candidates.zip(candidates.drop(1)).exists((a,b) => a._1 == b._1),Refusal.InvalidDensity,Kind.Piece)
-          if (candidates.size > Ask) at(Preparation,Address(anchor.parts :+ Coordinate.Number(candidates(Ask-1)._1),None)) -> Vector.empty
-          else at(Preparation,anchor) -> Option.when(candidates.nonEmpty || inOrigin.nonEmpty)(parentEntry(Kind.Piece,anchor)).toVector
+    retained.map { candidate =>
+      prove(candidate.obligations,kind)
+      requireRead(candidate.position.nativeBytes >= 0 && candidate.position.nativeBytes <= NativeBytes,Refusal.Limit,kind)
+      candidate.position
+    }
+  }
+
+  private def keepRoot(s: ReadSession, root: Root, kind: Kind): Retention = {
+    if (root.staged) {
+      val current = checkedStage(s,root,kind)
+      requireRead(!root.version,Refusal.UnrepresentableStaging,kind)
+      if (!current || root.retired) Retention.Scratch
+      else if (root.lineage) Retention.RedoStage else Retention.FlatStage
+    } else {
+      requireRead(root.lineage || !root.version,Refusal.InvalidRecord,kind)
+      if (root.retired) Retention.Retired else Retention.Published
+    }
+  }
+
+  /** The order-only projection of the stage proof: apply the same job/run, scope and head checks
+    * as `PublicationSql.stage`, without materializing either profile in JDBC. The equality is
+    * needed only for a current stage, and its operands were charged by admission. */
+  private def checkedStage(s: ReadSession,root: Root,kind: Kind): Boolean = {
+    val origin = firstId(root.key,kind)
+    val current = "st.run_id<>st.generation AND j.run_id=st.run_id AND j.state='Queued'"
+    val q = Query(s"""WITH selected AS MATERIALIZED (
+      SELECT generation,job_id,run_id FROM ONLY ${s.table(stages)} WHERE generation=? LIMIT 2
+    ) SELECT st.generation,g.id,st.job_id,j.id,($current),j.state='Running',h.present,
+      CASE WHEN $current THEN j.session_id=g.session_id AND j.revision=g.revision AND j.profile=g.profile AND g.run_id=st.run_id
+        ELSE false END
+    FROM selected st LEFT JOIN LATERAL (
+      SELECT id,session_id,revision,profile,run_id FROM ONLY ${s.table(generations)} WHERE id=st.generation LIMIT 2
+    ) g ON true LEFT JOIN LATERAL (
+      SELECT id,run_id,state,session_id,revision,profile FROM ONLY ${s.table("ch_jobs")} WHERE id=st.job_id LIMIT 2
+    ) j ON true LEFT JOIN LATERAL (
+      SELECT true AS present FROM ONLY ${s.table("ch_sources")} WHERE id=g.session_id AND published=g.id LIMIT 1
+    ) h ON true""",Seq(origin))
+    val proof = rows(s,q)(r => (uuid(r,1),Option(uuid(r,2)),uuid(r,3),Option(uuid(r,4)),
+      r.getBoolean(5),r.getBoolean(6),r.getBoolean(7),r.getBoolean(8)))
+    prove(Vector(Obligation(origin,true,pointMatches(proof.map(_._1))),
+      Obligation(origin,true,pointMatches(proof.flatMap(_._2)))),kind)
+    val (_,_,job,actual,isCurrent,running,published,scope) = proof.head
+    prove(Vector(Obligation(job,true,pointMatches(actual.toVector))),kind)
+    requireRead(!running,Refusal.LiveWork,kind)
+    requireRead(!published,Refusal.UnrepresentableStaging,kind)
+    requireRead(!isCurrent || scope,Refusal.InvalidRecord,kind)
+    isCurrent
+  }
+
+  private def prepareParents(s: ReadSession, kind: Kind, before: Frontier): Step = {
+    requireNative(s,kind)
+    val budget = new OrderBudget(kind)
+    val base = if (kind == Kind.Span) ancestry(s,kind,before,passages,Vector("generation","id"),Preparation,ParentAsk)
+      else ancestry(s,kind,before,generations,Vector("id"),Preparation,ParentAsk)
+    val selected = admitRoots(s,kind,base.positions,budget)
+    val eligible = selected.filter(keepRoot(s,_,kind).carriesChildren).map(_.key)
+    val entries = firstChildren(s,kind,eligible).map(parentEntry(kind,_))
+    Step(before,through(Preparation,base,selected,Frontier.End),entries,Vector.empty,Set.empty)
+  }
+
+  private def firstChildren(s: ReadSession, kind: Kind, eligible: Vector[Address]): Vector[Address] = {
+    if (eligible.isEmpty) return Vector.empty
+    val c = native(kind)
+    val columns = c.columns.dropRight(1)
+    val placeholders = (Vector("?::int") ++ columns.map(_ => "?::uuid")).mkString("(",",",")")
+    val values = eligible.map(_ => placeholders).mkString(",")
+    val bind = eligible.zipWithIndex.flatMap((key,slot) => Vector[Sql.Param](slot) ++ parameters(key))
+    val predicate = columns.map(col => s"$col=i.$col").mkString(" AND ")
+    val q = Query(s"""WITH admitted(slot,${columns.mkString(",")}) AS (VALUES $values)
+      SELECT i.slot,h.present FROM admitted i LEFT JOIN LATERAL (
+        SELECT true AS present FROM ONLY ${s.table(c.table)} WHERE $predicate ORDER BY ${c.columns.last} LIMIT 1
+      ) h ON true""",bind)
+    val actual = rows(s,q)(r => r.getInt(1) -> r.getBoolean(2)).sortBy(_._1)
+    requireRead(actual.map(_._1) == eligible.indices.toVector,Refusal.MissingLink,kind)
+    actual.collect { case (slot,true) => eligible(slot) }
+  }
+
+  private def compareParents(s: ReadSession, kind: Kind, before: Frontier): Step = {
+    requireNative(s,kind)
+    val budget = new OrderBudget(kind)
+    val base = reverseParents(s,kind,before)
+    val selected = admitRoots(s,kind,base.positions,budget)
+    val entries = selected.collect { case root if keepRoot(s,root,kind).carriesChildren => parentEntry(kind,root.key) }
+    Step(before,through(Comparison,base,selected,Frontier.End),entries,Vector.empty,Set.empty)
+  }
+
+  private def preparePieces(s: ReadSession,before: Frontier): (Step,PieceOrderReport) = {
+    val kind = Kind.Piece
+    requireNative(s,kind)
+    val budget = new OrderBudget(kind)
+    val (after,cut) = pieceCut(before)
+    val tail = ancestry(s,kind,after.fold[Frontier](Frontier.Start)(id => at(Preparation,ids(id))),generations,
+      Vector("id"),Preparation,ParentAsk-cut.size)
+    val keys = cut.map(p => ids(p.origin)).toVector ++ tail.positions
+    val selected = admitRoots(s,kind,keys,budget)
+    val entries = Vector.newBuilder[Entry]
+    var done = 0
+    var consumedOrdinals = 0
+    var lastChild = Option.empty[PiecePosition]
+    var partial = Option.empty[PiecePosition]
+    while (done < selected.size && partial.isEmpty && budget.slots >= 2) {
+      val root = selected(done)
+      val saved = if (done == 0) cut else None
+      val origin = firstId(root.key,kind)
+      val keep = keepRoot(s,root,kind)
+      requireRead(saved.isEmpty || keep.carriesChildren,Refusal.JournalDivergence,kind)
+      if (!keep.carriesChildren) done += 1
+      else {
+        val linked = keep == Retention.FlatStage
+        saved.foreach(p => verifyPiece(s,p,linked,budget))
+        val ask = budget.slots
+        val query = piecePrefixQuery(s,origin,saved.map(_.ordinal),ask,linked)
+        val observed = budget.probe(ask)(readPieces(s,origin,linked,query))
+        requireRead(!observed.iterator.zip(observed.iterator.drop(1)).exists((a,b) => a.ordinal == b.ordinal),Refusal.InvalidDensity,kind)
+        val p = prefix(observed,ask-1)
+        consumedOrdinals += p.positions.size
+        p.positions.lastOption.foreach(last => lastChild = Some(last))
+        p.suffix match {
+          case Suffix.Exhausted =>
+            if (p.positions.nonEmpty || saved.nonEmpty) entries += parentEntry(kind,root.key)
+            done += 1
+          case Suffix.Lookahead(_) => partial = p.positions.lastOption
         }
+      }
     }
-    Step(before,to,entries,Vector.empty,Set.empty)
+    val progress = partial.fold {
+      val consumed = selected.take(done)
+      requireRead(consumed.nonEmpty || keys.isEmpty,Refusal.Limit,kind)
+      through(Preparation,NativePrefix(keys,tail.suffix),consumed,Frontier.End)
+    }(p => at(Preparation,p.address))
+    val emitted = entries.result()
+    val order = Outcome(budget.examined,budget.charged,consumedOrdinals,lastChild.map(_.address),progress == Frontier.End,None,Vector.empty)
+    Step(before,progress,emitted,Vector.empty,Set.empty) ->
+      PieceOrderReport(keys.size + (if (tail.suffix == Suffix.Exhausted) 0 else 1),done,emitted.size,order,budget.peak)
+  }
+
+  private def verifyPiece(s: ReadSession, cut: PiecePosition, linked: Boolean, budget: OrderBudget): Unit = {
+    val (relation,ordinal,id) = if (linked) (pieces,"piece_ordinal","chunk_id") else (chunks,"ordinal","id")
+    val q = Query(s"SELECT $ordinal,$id FROM ONLY ${s.table(relation)} WHERE generation=? AND $ordinal=? LIMIT 2",Seq(cut.origin,cut.ordinal))
+    val actual = budget.probe(2)(readPieces(s,cut.origin,linked,q))
+    requireRead(actual.size <= 1,Refusal.InvalidDensity,Kind.Piece)
+    requireRead(actual == Vector(cut),Refusal.JournalDivergence,Kind.Piece)
+  }
+
+  private def readPieces(s: ReadSession, origin: UUID, linked: Boolean, q: Query): Vector[PiecePosition] = {
+    val kind = Kind.Piece
+    def position(r: ResultSet): PiecePosition = {
+      val id = uuid(r,2)
+      requireRead(id != null,Refusal.MissingLink,kind)
+      PiecePosition(origin,r.getInt(1),id)
+    }
+    if (!linked) rows(s,q)(position)
+    else {
+      val matches = Query(s"""WITH selected(ordinal,id) AS MATERIALIZED (${q.sql})
+        SELECT a.ordinal,a.id,m.n,m.generation,m.id,m.ordinal FROM selected a CROSS JOIN LATERAL (
+          SELECT count(*)::int AS n,(array_agg(c.generation))[1] AS generation,(array_agg(c.id))[1] AS id,
+            (array_agg(c.ordinal))[1] AS ordinal FROM (
+            SELECT id,generation,ordinal FROM ONLY ${s.table(chunks)} WHERE generation=? AND id=a.id LIMIT 2
+          ) c
+        ) m ORDER BY a.ordinal""",q.args :+ origin)
+      rows(s,matches) { r =>
+        val wanted = position(r)
+        val found = r.getInt(3) match {
+          case 0 => Matches.Zero
+          case 1 => Matches.One(PiecePosition(uuid(r,4),r.getInt(6),uuid(r,5)))
+          case _ => Matches.Multiple
+        }
+        prove(Vector(Obligation(wanted,true,found)),kind)
+        wanted
+      }
+    }
   }
 
   private def physical(s: ReadSession, before: Frontier, deps: Set[Heap], compare: Boolean): Step = {
@@ -229,23 +451,63 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
   private def pieceCensus(s: ReadSession,before: Frontier): Step = {
     val kind = Kind.Piece
     requireNative(s,kind)
-    val (base,mode) = before match {
-      case Frontier.At(FlatPieces,a,None,None) =>
-        walk(s,"ch_jobs",Vector("id"),before,FlatPieces,kind,Ask)(r => ids(uuid(r,1))) -> FlatPieces
-      case _ => childParents(s,kind,before) -> Comparison
+    val budget = new OrderBudget(kind)
+    before match {
+      case Frontier.At(FlatPieces,_,None,None) =>
+        val base = ancestry(s,kind,before,"ch_jobs",Vector("id"),FlatPieces,ParentAsk)
+        val entries = flatObligations(s,base.positions)
+        val end = base.suffix match {
+          case Suffix.Exhausted => Frontier.End
+          case Suffix.Lookahead(_) => at(FlatPieces,base.positions.last)
+        }
+        Step(before,end,entries,Vector.empty,Set.empty)
+      case _ =>
+        val base = reverseParents(s,kind,before)
+        val selected = admitRoots(s,kind,base.positions,budget)
+        val entries = selected.flatMap { root =>
+          if (root.retired) None
+          else if (!root.staged) Some(parentEntry(kind,root.key))
+          else {
+            // Even a stage that is not owed by this arm must pass the established stage checks.
+            val _ = checkedStage(s,root,kind)
+            None
+          }
+        }
+        Step(before,through(Comparison,base,selected,at(FlatPieces,Address(Vector.empty,None))),entries,Vector.empty,Set.empty)
     }
-    val entries = if (mode == Comparison) base.flatMap { anchor =>
-      val g = generation(s,firstId(anchor,kind),kind)
-      Option.when(!g.retired && stage(s,g,kind).isEmpty)(parentEntry(kind,anchor))
-    } else base.flatMap(jobStage(s,_)).flatMap { anchor =>
-      val id = firstId(anchor,kind)
-      val flat = one(s,Query(s"SELECT lineage IS NULL AND lineage_version IS NULL AND NOT retired FROM ONLY ${s.table(generations)} WHERE id=?",Seq(id)))(_.getBoolean(1))
-      Option.when(flat.contains(true) && nonempty(s,kind,anchor,Retention.FlatStage))(parentEntry(kind,anchor))
-    }
-    val through = base.lastOption.map(at(mode,_)).getOrElse {
-      if (mode == FlatPieces) Frontier.End else at(FlatPieces,Address(Vector.empty,None))
-    }
-    Step(before,through,entries,Vector.empty,Set.empty)
+  }
+
+  private def flatObligations(s: ReadSession, jobs: Vector[Address]): Vector[Entry] = {
+    if (jobs.isEmpty) return Vector.empty
+    val kind = Kind.Piece
+    val values = jobs.map(_ => "(?::uuid,?::int)").mkString(",")
+    val bind = jobs.zipWithIndex.flatMap((key,slot) => Vector[Sql.Param](firstId(key,kind),slot))
+    val q = Query(s"""WITH asked(id,slot) AS (VALUES $values)
+      SELECT a.slot,j.id,j.run_id,st.generation,st.job_id,st.run_id,g.id,h.generation
+      FROM asked a LEFT JOIN LATERAL (
+        SELECT id,run_id,state='Queued' AS queued FROM ONLY ${s.table("ch_jobs")} WHERE id=a.id LIMIT 2
+      ) j ON true LEFT JOIN LATERAL (
+        SELECT generation,job_id,run_id FROM ONLY ${s.table(stages)}
+        WHERE j.queued AND job_id=j.id AND run_id=j.run_id AND generation<>run_id LIMIT 2
+      ) st ON true LEFT JOIN LATERAL (
+        SELECT id,lineage IS NULL AND lineage_version IS NULL AND NOT retired AS flat
+        FROM ONLY ${s.table(generations)} WHERE id=st.generation LIMIT 2
+      ) g ON true LEFT JOIN LATERAL (
+        SELECT generation FROM ONLY ${s.table(pieces)} WHERE g.flat AND generation=g.id ORDER BY piece_ordinal LIMIT 1
+      ) h ON true""",bind)
+    val actual = rows(s,q) { r =>
+      val slot = r.getInt(1)
+      val job = Option(uuid(r,2)); val stage = Option(uuid(r,4)); val first = Option(uuid(r,8))
+      prove(Vector(Obligation(firstId(jobs(slot),kind),true,pointMatches(job.toVector))),kind)
+      stage.foreach { id =>
+        requireRead(uuid(r,5) == job.get && uuid(r,6) == uuid(r,3),Refusal.MissingLink,kind)
+        prove(Vector(Obligation(id,true,pointMatches(Option(uuid(r,7)).toVector)),
+          Obligation(id,false,pointMatches(first.toVector))),kind)
+      }
+      slot -> first.map(id => parentEntry(kind,ids(id)))
+    }.sortBy(_._1)
+    requireRead(actual.map(_._1) == jobs.indices.toVector,Refusal.MissingLink,kind)
+    actual.flatMap(_._2)
   }
 
   /** Heads and queued jobs are roots. For versioned history the child cut supplies its parent;
@@ -394,6 +656,97 @@ private[chronicle] object PostgresFrozenTransferPublicationOrder {
   private val FlatPieces = 5
   private val FlatHistory = 6
   private val Ask = 24
+  private val ParentAsk = Bounds.Production.records
+  private val PositionAsk = 4096
+  // Fixed SQL keys, point-match metadata, JDBC/Scala copies and the bounded sort/entry scratch.
+  // Reserve the entire parent probe (including its sentinel) before making any query.
+  private val ParentCharge = Charge(768L,768L,512L)
+  private val PositionCharge = Charge(384L,384L,256L)
+  private def total(c: Charge): Long = c.native+c.backend+c.scratch
+  private val PositionBytes = total(PositionCharge)
+  private final class OrderBudget(kind: Kind) {
+    private var native = (ParentAsk+1L)*ParentCharge.native
+    private var backend = (ParentAsk+1L)*ParentCharge.backend
+    private var scratch = (ParentAsk+1L)*ParentCharge.scratch
+    private var max = native+backend+scratch
+    private var positions = PositionAsk
+    def examined: Int = PositionAsk-positions
+    def charged: Charge = Charge(native,backend,scratch)
+    def peak: Long = max
+    private def bytes: Long = NativeBytes-native-backend-scratch
+    private def debit(c: Charge, count: Int): Unit = {
+      native += c.native*count
+      backend += c.backend*count
+      scratch += c.scratch*count
+      max = math.max(max,native+backend+scratch)
+    }
+    def admit(c: Charge, spare: Long): Boolean = {
+      val fits = c.native >= 0 && c.backend >= 0 && c.scratch >= 0 && c.native <= bytes-spare &&
+        c.backend <= bytes-spare-c.native && c.scratch <= bytes-spare-c.native-c.backend
+      if (fits) debit(c,1)
+      fits
+    }
+    def slots: Int = math.min(positions.toLong,bytes/PositionBytes).toInt
+    def probe[A](count: Int)(read: => Vector[A]): Vector[A] = {
+      requireRead(count > 0 && count <= slots,Refusal.Limit,kind)
+      debit(PositionCharge,count)
+      positions -= count
+      val got = read
+      requireRead(got.size <= count,Refusal.InvalidDensity,kind)
+      val unused = count-got.size
+      debit(PositionCharge,-unused)
+      positions += unused
+      got
+    }
+  }
+  private case class Root(key: Address, retired: Boolean, lineage: Boolean, version: Boolean,
+    nativeBytes: Long, staged: Boolean, rawBytes: Long, jobBytes: Long) {
+    def stagedBackend: Long = if (staged) 2L*(rawBytes+jobBytes) else 0L
+  }
+  final case class PieceOrderReport(examinedOrigins: Int,consumedOrigins: Int,parents: Int,outcome: Outcome[Address],peakReserved: Long)
+  private case class PiecePosition(origin: UUID,ordinal: Int,id: UUID) {
+    def address: Address = Address(Vector[Component](Coordinate.Id(origin),Coordinate.Number(ordinal),Coordinate.Id(id)),None)
+  }
+  private def logicalCut(before: Frontier,mode: Int,width: Int,kind: Kind): Option[Address] = before match {
+    case Frontier.Start => None
+    case Frontier.At(FlatPieces,Address(parts,None),None,None) if mode == FlatPieces && parts.isEmpty => None
+    case Frontier.At(m,a @ Address(parts,None),None,None) if m == mode && parts.size == width && parts.forall {
+      case Coordinate.Id(id) => id != null
+      case _ => false
+    } => Some(a)
+    case _ => throw TransferFailure(Refusal.JournalDivergence,Some(kind))
+  }
+  private def pieceCut(before: Frontier): (Option[UUID],Option[PiecePosition]) = before match {
+    case Frontier.Start => (None,None)
+    case Frontier.At(Preparation,Address(Vector(Coordinate.Id(origin)),None),None,None) => (Some(origin),None)
+    case Frontier.At(Preparation,Address(Vector(Coordinate.Id(origin),Coordinate.Number(n),Coordinate.Id(id)),None),None,None)
+        if n >= Int.MinValue && n <= Int.MaxValue => (Some(origin),Some(PiecePosition(origin,n.toInt,id)))
+    // In particular, never infer an ID for an older ordinal-only partial frontier.
+    case _ => throw TransferFailure(Refusal.JournalDivergence,Some(Kind.Piece))
+  }
+  private def checkedIds(r: ResultSet,n: Int,kind: Kind): Address = {
+    val got = (1 to n).map(uuid(r,_))
+    requireRead(got.forall(_ != null),Refusal.MissingLink,kind)
+    ids(got*)
+  }
+  private def prefix[P](examined: Vector[P],ask: Int): NativePrefix[P] =
+    NativePrefix(examined.take(ask),examined.lift(ask).fold[Suffix[P]](Suffix.Exhausted)(Suffix.Lookahead(_)))
+  private def through(mode: Int,base: NativePrefix[Address],consumed: Vector[Root],end: Frontier): Frontier =
+    if (consumed.size == base.positions.size && base.suffix == Suffix.Exhausted) end
+    else at(mode,consumed.last.key)
+  private def pointMatches[I](found: Vector[I]): Matches[I] = found match {
+    case Vector() => Matches.Zero
+    case Vector(one) => Matches.One(one)
+    case _ => Matches.Multiple
+  }
+  private def prove[I](obligations: Vector[Obligation[I]],kind: Kind): Unit = obligations.foreach { o =>
+    val correct = o.found match {
+      case Matches.Zero => !o.mandatory
+      case Matches.One(actual) => actual == o.expected
+      case Matches.Multiple => false
+    }
+    requireRead(correct,Refusal.MissingLink,kind)
+  }
   def enableSeeks(s: ReadSession): Unit = {
     Sql.exec(s.connection,"SET LOCAL enable_seqscan=off")
     Sql.exec(s.connection,"SET LOCAL enable_bitmapscan=off")
