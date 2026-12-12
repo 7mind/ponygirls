@@ -476,7 +476,15 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     * among them that are not answered by clauses); the eight of the two of `mode:lexical` and of the two without
     * a text, which send no such statement, are those of the three units' own trees. With that fragment taken out
     * of that one statement each of the twenty-two is the digest of unit MF's tree, as it was that of unit NF's
-    * tree and of unit D's before the next merge: every other statement is the one which that tree sends. */
+    * tree and of unit D's before the next merge: every other statement is the one which that tree sends.
+    *
+    * And since unit LC of that campaign (the list counts first) fourteen expressions stand here, where fifteen
+    * stood, and the numbers above are of the fifteen. The one that went is the one with a text under required
+    * fields, `(needle OR "copper bridge") AND project:project AND NOT tag:absent`: its list now sends the lock
+    * statement of its order, the count behind the gate and its page once with the legs exact, where it sent the
+    * page through the index and then the count up to a bound. Its digest held that order; by the coordinator's
+    * ruling on the unit no digest is taken again, and NarrowFilterLegTest's cases of unit LC execute the route.
+    * Its search is answered by clauses and had no digest. */
   private val oneItemTerms: List[(String,(String,Option[String]))]=List(
     "needle" -> ("5bbb2c200f912db457794150fbd623f988bb114dad74aa3b7934e9533662259f",None),
     "\"copper bridge\"" -> ("f904e8218543a82efa0587bd6d26e4cb8e963b279a9c43ebeb32221719af8e56",None),
@@ -484,7 +492,6 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     "needle AND amber" -> ("c93d8e0553235d184390d2792811682c1741f71ee8200d0abbb61a31b671520d",None),
     "needle OR NOT amber" -> ("0c99e761e16378f71eff63dda8a8a8d80d5230da0b9ee6d2cbbe888d373f4c9a",Some("d9dc5ed84864cd86a4c0c397e46abf4d84edcc49bb6a773875e6a112712cfead")),
     "NOT needle" -> ("a609df832aa4661ecb071a52151bd4bf116db98620e8d035d90f92f72537cbbd",Some("1e2774a63cc4eea16dbe29a0a80d7b7f9d906e46bc081d3f3cdc4e173adceccb")),
-    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> ("11615990046a91a080cf0485fec7d42fc2ae80631f6154d27c57dfcd79778c84",None),
     "\"->\" OR needle" -> ("f478fdd4af17425748c9c064d57ae1c1fad7b9ceb0d8568f749f843b48a18f23",None),
     "which" -> ("71c8b9d3b315d10fec1f4bb4fc22c91245c8916a38658919d89ed6c51ae16ba8",None),
     "mode:semantic needle AND amber" -> ("f69ae3a8cce0599dc8edc99a7040aeebb73857c356a55b0e2fd75ddbe554a254",None),

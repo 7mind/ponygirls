@@ -48,6 +48,15 @@ package chronicle
   * revision's row that is not marked, the owners are asked once as the list of ids asks them, and the project is
   * asked of the first 257 characters of the row's project. Each is its text of before once those three are undone
   * in that relation, and no other of the 31 differs.
+  * And since unit LC of that campaign (the list counts first) [[sent]] has 29 statements. The case's list request
+  * under a restriction counts its operand's visible set first, behind the gate of the retrieval of pieces, and
+  * sends no pass through the index. Of the three statements that stood last here for it, places 29 to 31, two
+  * are gone: the page through the index under a restriction, which that request no longer sends, and the count up
+  * to a bound under a restriction, in whose place it sends the count behind the gate. That count has no pinned
+  * text, by the coordinator's ruling on the unit (no statement's text is pinned anew; NarrowFilterLegTest's cases
+  * of unit LC execute the route and what it finds), and TextVectorSearchTest's case N7 compares what it recorded
+  * without it. The third, the page with the operand ranked exactly under a restriction, is sent as it was and is
+  * the last statement here.
   *
   * One statement here is of a space of the form `text` and no member of [[sent]]: [[archiveExactOfText]], the page
   * statement of an Archive operand ranked exactly in that form (unit NF, the coordinator's ruling 7 after the fault
@@ -243,9 +252,9 @@ private[chronicle] object PieceSearchStatements {
     s"""WITH ${admittedIds},${annPlain(walk)},${candidatesPlain}${clauseByMeaning}""",
     counted(admittedOfClause),
     s"""WITH ${admittedOfClause},${annPlain(exact)},${candidatesPlain}${clauseByMeaning}""",
-    // Archive browse, a hybrid operand under a restriction.
-    s"""WITH${archiveWordsLeg}ch_search_chunks ch WHERE vector_dims(ch.embedding)=3 AND ${compatible} AND CASE WHEN ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND (COALESCE(lower((c.metadata->>'project') COLLATE "pg_unicode_fast")=lower(? COLLATE "pg_unicode_fast"),false))) THEN (SELECT true FROM ch_sources ks WHERE ks.id=ch.session_id AND (ks.published=ch.generation OR (SELECT true FROM ch_generations p WHERE p.id=ks.published AND ks.published<>ch.generation AND (ks.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version) AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1)))) OFFSET 0) END ORDER BY l2_normalize(ch.embedding)::halfvec(3) <=> l2_normalize(?::vector)::halfvec(3)${archiveRows}page.id""",
-    s"""WITH${archiveCount}(COALESCE(lower((c.metadata->>'project') COLLATE "pg_unicode_fast")=lower(? COLLATE "pg_unicode_fast"),false)) LIMIT ?) visible""",
+    // Archive browse, a hybrid operand under a restriction. Since unit LC the request counts first and sends no pass
+    // through the index: of its statements the count behind the gate has no pinned text, and the page with the
+    // operand ranked exactly, which it sends as before, is the one that stands here.
     s"""WITH${archiveWordsLeg}${archiveExactRows}(COALESCE(lower((c.metadata->>'project') COLLATE "pg_unicode_fast")=lower(? COLLATE "pg_unicode_fast"),false)) ORDER BY distance,ch.session_id,ch.ordinal,ch.id${archiveRows}page.id"""
   )
 }

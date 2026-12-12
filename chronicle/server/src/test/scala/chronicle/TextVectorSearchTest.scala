@@ -163,7 +163,13 @@ final class TextVectorSearchTest extends munit.FunSuite {
       assertEquals(index.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted).page.rows.size,2)
       assertEquals(browse("project:main needle").rows.size,2)
     }
-    assertEquals(vectorStatements(recorded.taken()),PieceSearchStatements.sent)
+    // Since unit LC (the list counts first) the list request under a restriction sends, before its page with the
+    // operand ranked exactly, the count behind the gate, and no pass through the index. No text is pinned for that
+    // count (PieceSearchStatements has why): it is the one statement of the case that is not compared.
+    val gatedCountOfTheList=(statement: String) => statement.startsWith("WITH corpus AS MATERIALIZED(") && statement.endsWith("(SELECT g.few FROM gate g)")
+    val sent=vectorStatements(recorded.taken())
+    assertEquals(sent.count(gatedCountOfTheList),1,"the one request of the list under a restriction counts once, behind the gate")
+    assertEquals(sent.filterNot(gatedCountOfTheList),PieceSearchStatements.sent)
   }}
 
   test("unit NF, ruling 7: in a space of the form text a list request whose operand's first pass came back short sends the pass through the space's index, the count and the page once more with the operand ranked exactly, and that last statement is the pinned text, whole: the search rows of the admitted sessions, session by session, a passing row's reference and its vector each by its key, and the owner's indexing asked of the session") { text { (store,space) =>
