@@ -1706,6 +1706,32 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     !retired(generation) && kept.format.contains(PassageFormat.ContextAwareProblems) && kept.problems.isDefined,
     ownerTarget,ChronicleIndexing.Eligibility(on,epoch))
 
+  // Named reads for the held producer. Its caller holds the archive lock; no reader-triggered target creation.
+  private[memory] def admitHeldProof[A](work: => A): A = trySweep(work).getOrElse {
+    throw StorageFailure(StorageFailureClass.ConflictWithWriter,None,DomainError("conflict-with-writer","archive busy during held proof"))
+  }
+  private[memory] def heldMetadata(id: UUID,revision: Int): Option[Metadata] = revisions.get((id,revision)).map(_.metadata)
+  // publishGeneration stores rows.chunks itself as the search list. Check that immutable root in O(1);
+  // the content walk then proves that filtering this very list by searchable drops no slot.
+  private[memory] def heldSearchSequence(generation: UUID): Boolean =
+    generations.get(generation).exists(p => p.problems.exists(rows => rows.chunks eq p.chunks))
+  private[memory] def heldBirth(id: UUID): Option[UUID] = revisionIdentities.get((id,1))
+  private[memory] def heldRegistry(name: String): Option[IndexProfile] = for {
+    (space,policy,annotation) <- registry._2.get(name)
+    descriptor <- registry._1.get(space)
+  } yield HeldPiecesWork.profile(name,space,descriptor,policy.toString,annotation)
+  private[memory] def heldTarget(owner: String): Option[OwnerTarget] = targets.get(owner)
+  private[memory] def heldForm(space: String): StoredVector = storedForm(space)
+  private[memory] def heldVersion(generation: UUID) = publications.pieceVersion(generation).map(v => HeldVersion(v.session,v.job,v.lineage,v.version,v.pieces))
+  private[memory] def heldPrevious(pin: SessionProjection.LineagePin): Option[UUID] = publications.previousPieceVersion(pin).map(_._1)
+  private[memory] def heldOrigin(id: UUID): Option[UUID] = publications.entries.get(id)
+  private[memory] def heldVector(id: UUID,key: (String,String,String)): Option[List[Double]] =
+    publications.vectorReferences.get(id).filter(_==key).flatMap(publications.textVectors.get)
+  private[memory] def heldTagCounts(lineage: UUID) = publications.tagCounts.get(lineage)
+  private[memory] def heldView(generation: UUID) = generations.get(generation).map(p => (p.sessionId,p.view))
+  private[memory] def heldContent(generation: UUID): Option[MemoryPublication] = generations.get(generation).flatMap(_.problems)
+  private[memory] def heldJob(job: UUID): Option[(UUID,String)] = jobs.get(job).map(j => j.claim.sessionId -> j.claim.profile)
+
   private[memory] def piecesFillCatalog: IndexProfileCatalog = catalog
   private[memory] def piecesFillRegisteredSpace(profile: String): Option[String] = registeredSpace(profile)
   private def searchVerifyRow(identity: (String,String)): SearchFill.Source = {

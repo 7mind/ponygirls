@@ -449,6 +449,89 @@ or another fill. After an interruption, simply run it again. To pace writes besi
 whole number of milliseconds after the configuration path (within the timer's range). The command sleeps that
 long after installing a session's pieces, not after recognising a current session. Omit the argument for no pause.
 
+**Earlier-space proof (internal, memory and PostgreSQL).** Separate from this command, the held-pieces
+producer authenticates one current legacy publication in another embedding space. Its seal is neither a
+retrieval seal nor an installation receipt. Nothing is installed, served, queued or opted in. It reads the
+publication's own revision, metadata, generated tags, registered profile/space and component form. Its
+namespaced source key contains the session UUID and immutable birth-revision binding; a new collector
+lifetime has a different key. The pin names the generation and binds its published revision identity,
+lineage and Chronicle profile. The projection uses Chronicle's retrieval policy and lexical rule. Owners
+and admission owner come from the live source. PostgreSQL checks posting identity separately from its
+nullable tie; memory's historical order is the complete, present posting sequence in slot order. Both
+encode even an equal-to-slot legacy tie explicitly. Neither consults a model or the ordinary omission journal.
+
+One replaceable checkpoint per session commits each seek with its rolling digest. It contains no piece,
+vector or tag text. The pair commitment chains SHA-256 over JSON arrays of the previous digest, key and
+value, in canonical distinct pair order. A lost acknowledgement is resolved only by matching the exact
+prior or proposed record **and** the live observation; a mixed result stays unknown. Stable invalid source
+evidence ends that attempt with a named omission; a busy or unavailable store does not. A different
+publication or fence can be proved from the beginning. An unused row can remain after a tombstone; a
+fresh borrow will not validate it, and reopening an absent or same-space source reclaims it. A sealed borrow is local to the callback and thread and serves at most one page. It checks the
+seal against the live generation, owner, target, preference epoch, index life and complete expected head
+(including metadata) on use. A target created after the seal invalidates it, even at the same epoch with
+no head. The future restore writer must create under its own authority **before** its proof or prove again.
+It must reconstruct and verify description pages under that fence; a description token isn't evidence of
+what was appended. The producer authorizes fresh attempts only (`replaces=None`). If a consent cycle
+invalidates a seal after stage creation, the new proof names the same generation/digest version. The restore
+unit must authenticate the prior stage token from its own joined journal before requesting replacement.
+Substituting it into this unit's request is refused. No change here to the ordinary fill, verifier, either door or the serving caveat.
+
+PostgreSQL takes the publication reader's table prelude before the registry and a transaction-local try-lock
+per proof source. No source or owner row lock spans the scan. Unique chunk IDs and one-to-one posted rows,
+disjoint covering origin intervals and per-slot checks establish forward membership. Each checkpoint and
+borrow rechecks the published generation's exact parent. A root with no assigned version is flat even if
+an older writer left the root's own lineage ID in place. It uses generation tags and cross-checks its own
+ordinal index against the stored passage piece counts: a missing last chunk is not an empty tail.
+
+The reverse check covers every posting legacy search admits: the published generation's own postings
+unconditionally, and an earlier origin's posting when its ranking ordinal lies in an interval of that origin.
+Every admitted ID must address a chunk in the selected storage membership. On a child the same inventory
+page can now use two indexed interval probes per posting: one at the posting's tie to decide inherited
+admission and a separate one at the chunk's storage slot to check membership. Those ordinals need not be
+equal. Own postings skip the admission probe. The root path measured below is unchanged; no additional
+page or SQL execution is needed on a child. A short session fits one indexed header probe. If it doesn't fit, the proof walks the search
+heap backwards from a captured end in bounded block ranges; the session index has no second seek column.
+A long lineage may likewise need physical segment-block probes to exclude a closed interval with a future
+end. These paths can visit unrelated sessions or lineages; physical rewrites invalidate their locators.
+Each payload page addresses at most 128 slots; a 1 MiB
+working budget on JSON size plus component/framing allowance cuts a shorter prefix, with one large item on its
+own. This is not a new publication count limit. Memory tries the archive lock without waiting and holds it for
+one unit. It checks in constant time that the immutable list installed for search is the one the publisher
+used for the slot vector. Proving every slot has its posting then establishes that search filters none out.
+The memory journal keeps an immutable set of seen IDs until seal or omission. Its predecessor-version lookups may
+scan version headers, but do not copy the archive or materialize other publications. Memory has no independently
+nullable tie column or flat pre-lineage writer. The stores' internal proof is not portable transfer authority.
+
+**Held proof measurement.** One owned PostgreSQL run, 80,096 synthetic pieces in a flat *version-0
+lineage root*, one generated tag, 256 dimensions in `piece` (Float32) form. The fixture used the legacy
+publisher with index preparation disabled; it did not ingest 80,096 source messages. `work_mem=4MB`,
+fsync, synchronous commit and full-page writes on; one-minute load 69.65 at planting, 67.98 at proof
+start and 70.46 at completion. The plant was purged and the private cluster stopped. This is not a production estimate.
+
+| Proof unit | Units | JDBC executions per unit | Median socket bytes sent / received | Raw component bytes per unit |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 1 | 11 | 11,443 / 5,816 | 0 |
+| Check version, intervals and reverse posting inventory | 109 | 12–13 | 8,385 / 5,046 | 0 |
+| Content | 626 | 12 | 9,871 / 326,405 | 131,072 (98,304 on the last page) |
+| Reopen at slot 40,064 | 1 | 7 | 5,903 / 3,730 | 0 |
+| Description pairs | 1 | 12 | 8,015 / 5,047 | 0 |
+| Chronicle seal | 1 | 11 | 7,849 / 5,007 | 0 |
+
+**Total:** 739 units, including the read-only reopen; 8,864 JDBC executions, 7,129,772 bytes sent and
+204,787,208 received (211,916,980 combined), versus 82,018,304 actual logical component bytes. Maximum
+13 executions and 336,276 combined socket bytes in a unit. The 738 checkpoint writes had a sum of
+281,330 bytes of tuple images (`pg_column_size`, maximum and final tuple 453 bytes); that is not WAL or
+heap growth. Reopen took 7.13 ms, without re-reading a component. Seal took 9.83 ms, 9.25 ms from the
+checkpoint lock reply through the commit reply; the longest such lock interval was 88.54 ms. Content
+pages took 21.73 ms at the median. Elapsed proof time, including the separate tuple sampler, was 18.44 s.
+Statement counts are JDBC executes; socket counts include protocol framing and transaction control on the
+measured pool, not plant, sampler or purge traffic. Neither is a count of rows PostgreSQL visited. More
+origins, historical intervals, other component forms or wider annotations can change these costs.
+
+The held-proof migration creates only its checkpoint relation, once under the file-derived lifecycle marker.
+A transfer freeze now expects the layout left by this start. A database started only by an earlier build
+is refused by a freeze until this build has started it once. Nothing in a transfer is accepted as a live seal.
+
 Both passes page by `ch_sources.id`. For heads, a read-only snapshot compares the current revision with the installed head's
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source
