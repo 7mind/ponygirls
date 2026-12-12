@@ -68,10 +68,31 @@ private[mongodb] object ContentRows {
   def size(document: BsonDocument): Long = elements(document.entrySet.asScala.iterator.map(entry => entry.getKey -> entry.getValue))
 }
 
-/** A source's published generation as the source's document names it: the generation, its revision, and its lineage
-  * and version. The switch of a publication writes it and nothing of content does: a read of a session takes its
-  * default view from it, and a job finds its source's published lineage, each without a second read. */
-private[mongodb] final case class PublishedGeneration(generation: UUID, revision: Int, lineage: UUID, version: Int)
+/** The generation and its own revision that a source points to. A lineage pointer additionally locates the
+  * generation in its lineage; an older flat publication has no such coordinates. */
+private[mongodb] enum PublishedGeneration {
+  case Lineage(id: UUID, contentRevision: Int, lineageId: UUID, lineageVersion: Int)
+  case Flat(id: UUID, contentRevision: Int)
+
+  def generation: UUID = this match {
+    case Lineage(id, _, _, _) => id
+    case Flat(id, _) => id
+  }
+  def revision: Int = this match {
+    case Lineage(_, revision, _, _) => revision
+    case Flat(_, revision) => revision
+  }
+  /** Compatibility accessors for callers that require a position within a lineage. */
+  private def lineaged: Lineage = this match {
+    case point: Lineage => point
+    case _: Flat => throw DomainError("internal", "flat publication has no lineage coordinates")
+  }
+  def lineage: UUID = lineaged.lineageId
+  def version: Int = lineaged.lineageVersion
+}
+private[mongodb] object PublishedGeneration {
+  def apply(generation: UUID, revision: Int, lineage: UUID, version: Int): PublishedGeneration = Lineage(generation, revision, lineage, version)
+}
 
 /** A source as the store keeps it: its owner, the digest of its source key, its head revision, whether it was removed,
   * the producer's session id and the subagent id of its identity, and its published generation (none before a
@@ -90,7 +111,7 @@ private[mongodb] final case class StoredSource(id: UUID, owner: String, key: Str
   * | `head` | int | the head revision |
   * | `tombstone` | flag | whether the source was removed |
   * | `producer`, `subagent` | text; text or null | the identity's producer session id and subagent id |
-  * | `published` | document or null | `generation`, `lineage` text, `revision`, `version` int ([[PublishedGeneration]]) |
+  * | `published` | document or null | `generation` text and `revision` int, with either `lineage` text and `version` int, or `flat: true` ([[PublishedGeneration]]) |
   *
   * The index `keyed` (owner, key; unique) answers the source of a request, and its prefix an owner's sources; the
   * index `produced` (owner, producer) the sources that carry a producer's session id. A unit never meets the unique
@@ -100,8 +121,13 @@ private[mongodb] object Sources {
   val Produced: Index = Index("produced", Doc("owner" -> Doc.int(1), "producer" -> Doc.int(1)), unique = false)
   val collection: Collection = Collection("ch_sources", Vector(Keyed, Produced))
   private val Published = "published"
-  private def published(value: PublishedGeneration): BsonValue = Doc("generation" -> Doc.text(value.generation.toString), "lineage" -> Doc.text(value.lineage.toString),
-    "revision" -> Doc.int(value.revision), "version" -> Doc.int(value.version))
+  private val Flat = "flat"
+  private def published(value: PublishedGeneration): BsonValue = value match {
+    case PublishedGeneration.Lineage(id, revision, lineage, version) =>
+      Doc("generation" -> Doc.text(id.toString), "lineage" -> Doc.text(lineage.toString), "revision" -> Doc.int(revision), "version" -> Doc.int(version))
+    case PublishedGeneration.Flat(id, revision) =>
+      Doc("generation" -> Doc.text(id.toString), "revision" -> Doc.int(revision), Flat -> Doc.flag(true))
+  }
   def document(source: StoredSource): BsonDocument = Doc("_id" -> Doc.text(source.id.toString), "owner" -> Doc.text(source.owner), "key" -> Doc.text(source.key),
     "head" -> Doc.int(source.head), "tombstone" -> Doc.flag(source.tombstone), "producer" -> Doc.text(source.producer), "subagent" -> Doc.optional(source.subagent)(Doc.text),
     Published -> Doc.optional(source.published)(published))
@@ -112,7 +138,16 @@ private[mongodb] object Sources {
     val named = document.get(Published) match {
       case null => ContentRows.broken(collection, Published)
       case value if value.isNull => None
-      case _ => val of = stored.nested(Published); Some(PublishedGeneration(id(of, "generation"), of.int("revision"), id(of, "lineage"), of.int("version")))
+      case value if value.isDocument =>
+        val row = value.asDocument()
+        val of = stored.nested(Published)
+        val generation = id(of, "generation")
+        val revision = of.int("revision")
+        if (row.containsKey(Flat)) {
+          if (!of.flag(Flat) || row.containsKey("lineage") || row.containsKey("version")) ContentRows.broken(collection, Published)
+          Some(PublishedGeneration.Flat(generation, revision))
+        } else Some(PublishedGeneration(generation, revision, id(of, "lineage"), of.int("version")))
+      case _ => ContentRows.broken(collection, Published)
     }
     StoredSource(id(stored, "_id"), stored.text("owner"), stored.text("key"), stored.int("head"), stored.flag("tombstone"), stored.text("producer"), stored.textOption("subagent"), named)
   }

@@ -142,7 +142,10 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
         List(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection, TagCounts.counts.collection).foreach(removal.rows(_, under))
         removal.more
       case Leftover.Lineage(source, lineage, next) =>
-        !Sources.get(unit, source).flatMap(_.published).exists(_.lineage == lineage) && (GenerationDocs.versionOf(unit, lineage, next) match {
+        !Sources.get(unit, source).flatMap(_.published).exists {
+          case PublishedGeneration.Lineage(_, _, id, _) => id == lineage
+          case _: PublishedGeneration.Flat => false
+        } && (GenerationDocs.versionOf(unit, lineage, next) match {
           case Some(generation) =>
             val under = Keys.under(Keys.id(generation))
             removal.pieces(under, whole = false)

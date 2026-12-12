@@ -301,10 +301,12 @@ private[mongodb] object CheckpointPorts {
   def lineage(unit: ReadUnit, source: Option[StoredSource], stage: IndexingStage)(candidates: Vector[StoredCheckpoint]): StoredCheckpoint => Boolean =
     source.flatMap(_.published).filter(_ => candidates.size > 1) match {
       case None => _ => false
-      case Some(published) =>
-        val versions = Generations.versions(unit, published.lineage, published.version)
-        val runs = versions.map(_.run).toSet
-        val taken = versions.headOption.filter(_.version == 0).fold(Set.empty[Coordinates])(root => Work.naming(unit, root.job, root.run, stage, candidates.map(_.at)).map(_.named).toSet)
+      case Some(flat: PublishedGeneration.Flat) => DecisionLookup.flatWork(unit, source.get.id, flat, stage, candidates)
+      case Some(published: PublishedGeneration.Lineage) =>
+        val versions = Generations.versions(unit, published.lineageId, published.lineageVersion)
+        val runs = versions.flatMap(_.publishingRun).toSet
+        val taken = versions.headOption.filter(_.version == 0).flatMap(DecisionLookup.versionCoordinates(unit, _)).fold(Set.empty[Coordinates])((job, run) =>
+          Work.naming(unit, job, run, stage, candidates.map(_.at)).map(_.named).toSet)
         candidate => runs(candidate.at.run) || taken(candidate.at)
     }
   /** What discarded embedding parts undo of the staged generation of a run, in the unit that discards them

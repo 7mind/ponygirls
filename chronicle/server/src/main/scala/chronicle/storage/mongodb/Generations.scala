@@ -22,9 +22,47 @@ private[mongodb] object PassageDocs {
   val ById: Index = Index("byId", Doc(Id -> Doc.int(1)), unique = false)
   val collection: Collection = Collection("ch_passages", Vector(ById))
   def key(generation: UUID, ordinal: Int): String = Keys.of(Keys.id(generation), Keys.number(ordinal))
-  def document(generation: UUID, passage: ProblemPassages.Passage): BsonDocument = Doc("_id" -> Doc.text(key(generation, passage.ordinal)), Id -> Doc.text(passage.id.toString),
-    PublicationRows.Value -> Doc.text(PublicationRows.text(PassageInfo.codecJson, PassageStorage.info(passage))))
+  private val Initial = "initial"
+  def document(generation: UUID, passage: ProblemPassages.Passage): BsonDocument =
+    document(generation, passage.ordinal, passage.id, passage.initialSummary,
+      PublicationRows.text(PassageInfo.codecJson, PassageStorage.info(passage)), passage.spanCount)
+
+  /** The original text belongs to this passage, not to the interpretation of its current metadata. In
+    * particular closing an open passage must not replace its initial summary with the final summary. */
+  def document(generation: UUID, ordinal: Int, id: UUID, initial: String, payload: String, spanCount: Long): BsonDocument = {
+    val row = Doc("_id" -> Doc.text(key(generation, ordinal)), Id -> Doc.text(id.toString), Initial -> Doc.text(initial),
+      PublicationRows.Value -> Doc.text(payload))
+    if (checked(row).info.spanCount != spanCount) PublicationRows.broken(collection, PublicationRows.Value)
+    row
+  }
   def info(document: BsonDocument): PassageInfo = PublicationRows.value(collection, PassageInfo.codecJson, Stored(collection.name, document).text(PublicationRows.Value))
+  final case class Payload(origin: UUID, info: PassageInfo, initial: String, json: String)
+  def checked(document: BsonDocument): Payload = {
+    val stored = Stored(collection.name, document)
+    val (origin, ordinal) = named(document)
+    val value = info(document)
+    if (stored.id != key(origin, ordinal) || value.ordinal != ordinal || value.id != PublicationRows.id(collection, stored, Id) || value.spanCount < 1)
+      PublicationRows.broken(collection, PublicationRows.Value)
+    Payload(origin, value, stored.text(Initial), stored.text(PublicationRows.Value))
+  }
+
+  /** The product stage owns the first payload until closure. Its original text is carried into the
+    * closed row even when the publication stopped after recording the opening. */
+  final case class Opening(ordinal: Int, id: UUID, initial: String, payload: String)
+  def opening(passage: ProblemPassages.Passage): Opening = Opening(passage.ordinal, passage.id, passage.initialSummary,
+    PublicationRows.text(PassageInfo.codecJson, PassageStorage.info(passage)))
+  def openingDocument(value: Opening): BsonDocument = Doc("ordinal" -> Doc.int(value.ordinal), Id -> Doc.text(value.id.toString),
+    Initial -> Doc.text(value.initial), PublicationRows.Value -> Doc.text(value.payload))
+  def opening(stored: Stored): Opening = {
+    val json = stored.text(PublicationRows.Value)
+    val info = PublicationRows.value(collection, PassageInfo.codecJson, json)
+    val id = PublicationRows.id(collection, stored, Id)
+    val ordinal = stored.int("ordinal")
+    if (info.id != id || info.ordinal != ordinal) PublicationRows.broken(collection, PublicationRows.Value)
+    Opening(ordinal, id, stored.text(Initial), json)
+  }
+  def identity(document: BsonDocument): UUID = PublicationRows.id(collection, Stored(collection.name, document), Id)
+  val identityFields: Bson = ContentRows.only(Id)
   /** The generation that wrote the passage of a document, and the passage's ordinal. */
   def named(document: BsonDocument): (UUID, Int) = {
     val parts = ContentRows.parts(collection, Stored(collection.name, document).id, 2)
@@ -44,8 +82,32 @@ private[mongodb] object SpanDocs {
   def document(generation: UUID, passage: Int, span: ProblemPassages.SpanUpdate): BsonDocument = Doc("_id" -> Doc.text(key(generation, passage, span.ordinal)),
     PublicationRows.Value -> Doc.text(PublicationRows.text(PassageSourceSpan.codecJson, PassageSourceSpan(span.span.messageId, span.span.messagePosition, span.span.start, span.span.end))))
   def span(document: BsonDocument): PassageSourceSpan = PublicationRows.value(collection, PassageSourceSpan.codecJson, Stored(collection.name, document).text(PublicationRows.Value))
-  /** The ordinal of the span of a document. */
-  def ordinal(document: BsonDocument): Long = ContentRows.long(collection, ContentRows.parts(collection, Stored(collection.name, document).id, 3)(2))
+  private val Context = "context"
+  def contextKey(origin: UUID, ordinal: Long): String = Keys.of(Keys.id(origin), Keys.text(Context), Keys.number(ordinal))
+  def contextDocument(origin: UUID, ordinal: Long, span: ProblemPassages.SourceSpan): BsonDocument =
+    Doc("_id" -> Doc.text(contextKey(origin, ordinal)), PublicationRows.Value -> Doc.text(PublicationRows.text(PassageSourceSpan.codecJson,
+      PassageSourceSpan(span.messageId, span.messagePosition, span.start, span.end))))
+  final case class Position(origin: UUID, passage: Option[Int], ordinal: Long)
+  def position(document: BsonDocument): Position = {
+    val id = Stored(collection.name, document).id
+    val parts = ContentRows.parts(collection, id, 3)
+    val origin = ContentRows.uuid(collection, "_id", parts(0))
+    val passage = Option.when(parts(1) != Context)(ContentRows.int(collection, parts(1)))
+    val at = ContentRows.long(collection, parts(2))
+    if (id != passage.fold(contextKey(origin, at))(key(origin, _, at))) PublicationRows.broken(collection, "_id")
+    Position(origin, passage, at)
+  }
+  def context(document: BsonDocument): (Position, PassageSourceSpan) = {
+    val at = position(document)
+    if (at.passage.nonEmpty) PublicationRows.broken(collection, "_id")
+    at -> span(document)
+  }
+  /** The ordinal of a passage span; Context is not a passage span. */
+  def ordinal(document: BsonDocument): Long = {
+    val at = position(document)
+    if (at.passage.isEmpty) PublicationRows.broken(collection, "_id")
+    at.ordinal
+  }
 }
 
 /** The pieces that generations wrote, a document each under `<generation>/<ordinal>` (`ch_pieces`), so that the
@@ -112,7 +174,7 @@ private[mongodb] object Generations {
     * ([[PublicationPorts.forView]]): refused in the port's order (`SessionReads`, ''Views''). A staged generation
     * has no version and is no view. One statement, the generation's document by its id, under `within`. */
   def forView(unit: ReadUnit, source: UUID, generation: UUID, revision: Int, within: Option[FiniteDuration]): StoredGeneration = {
-    val stored = GenerationDocs.get(unit, generation, within).filter(found => found.source == source && found.revision == revision && found.version.nonEmpty)
+    val stored = GenerationDocs.get(unit, generation, within).filter(found => found.source == source && found.revision == revision && found.published)
       .getOrElse(throw DomainError("not-found", "content view not found"))
     Check(!stored.retired, "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
     Check(stored.current, "unavailable", "indexed content view is not in the current passage format")
