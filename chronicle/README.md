@@ -479,6 +479,32 @@ version's slots, and keeps an immutable set of seen IDs until seal or omission. 
 scan version headers, but do not copy the archive or materialize other publications. Memory has no independently
 nullable tie column or flat pre-lineage writer. The stores' internal proof is not portable transfer authority.
 
+**Held proof measurement.** One owned PostgreSQL run, 80,096 synthetic pieces in a flat *version-0
+lineage root*, one generated tag, 256 dimensions in `piece` (Float32) form. The fixture used the legacy
+publisher with index preparation disabled; it did not ingest 80,096 source messages. `work_mem=4MB`,
+fsync, synchronous commit and full-page writes on; one-minute load 93.49 at planting, 91.88–93.53
+during proof. The plant was purged and the private cluster stopped. This is not a production estimate.
+
+| Proof unit | Units | JDBC executions per unit | Median socket bytes sent / received | Raw component bytes per unit |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 1 | 11 | 10,865 / 5,754 | 0 |
+| Check intervals and version | 3 | 12–13 | 8,187 / 5,424 | 0 |
+| Content | 626 | 12 | 9,425 / 326,311 | 131,072 (98,304 on the last page) |
+| Reopen the committed cursor | 1 | 7 | 5,582 / 3,642 | 0 |
+| Description pairs | 1 | 12 | 7,702 / 4,953 | 0 |
+| Chronicle seal | 1 | 11 | 7,536 / 4,913 | 0 |
+
+**Total:** 633 units, including the read-only reopen; 7,591 JDBC executions, 5,955,256 bytes sent and
+204,192,718 received (210,147,974 combined), versus 82,018,304 actual logical component bytes. Maximum
+13 executions and 335,736 combined socket bytes in a unit. The 632 checkpoint writes had a sum of
+215,640 bytes of tuple images (`pg_column_size`, maximum and final tuple 405 bytes); that is not WAL or
+heap growth. Reopen took 8.44 ms, without re-reading a component. Seal took 15.00 ms, 13.90 ms from the
+checkpoint lock reply through the commit reply; the longest such lock interval was 104.14 ms. Content
+pages took 26.93 ms at the median. Elapsed proof time, including the separate tuple sampler, was 20.45 s.
+Statement counts are JDBC executes; socket counts include protocol framing and transaction control on the
+measured pool, not plant, sampler or purge traffic. Neither is a count of rows PostgreSQL visited. More
+origins, historical intervals, other component forms or wider annotations can change these costs.
+
 The held-proof migration creates only its checkpoint relation, once under the file-derived lifecycle marker.
 A transfer freeze now expects the layout left by this start. A database started only by an earlier build
 is refused by a freeze until this build has started it once. Nothing in a transfer is accepted as a live seal.
