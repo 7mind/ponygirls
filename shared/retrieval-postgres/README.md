@@ -685,6 +685,66 @@ repeatable snapshot, but grouped into 907 and 901 sources respectively (worktree
 `.local/evidence-plans/measure-large.WCPYst/125000_5000/run.log`). A deep page follows the exact window on the exact
 route; its length is not tied to ANN's groups. That deep page was not separately measured.
 
+### Paired Manifest rank plan measurement (after the completion change)
+
+**At 500,000 unrestricted logical slots the exact handle still did not answer within 30 s on this host.**
+Both statements refused `unavailable/deadline-exceeded`; one-minute load was 83.6→75.7 for the frozen exact
+statement and 75.7→66.6 for its replacement. No serving bound, routing threshold, setting or refusal changed.
+
+Seconds below: **frozen→changed**, first pair / warm repeat. Measurements used PostgreSQL 18.7, pgvector 0.8.7,
+4 MiB `work_mem`, a 1,000-slot leg, and the 256-coordinate half-rounded completion plant. Each pair used the same
+repeatable snapshot and physical graph. The first pair ran after planting and analyzing, frozen first, with shared
+caches and no cache eviction; these are not independent disk-cold timings. Setup and timed plan executions are
+excluded. At 20,000 slots both approximate handles counted then ranked exactly. At 125,000 the enum handle counted,
+scanned and finished; the budgeted handle counted then ranked exactly. `D` = deadline, `—` = not run. Group counts
+are for the changed serving page (all successful legs had 1,000 pre-veto slots). ID count 0 denotes unrestricted.
+
+| Slots / IDs | Default exact | Enum Approximate | Budgeted | Groups: exact / enum / budget | Load range | Decomposed ref: seconds / graph entries |
+|---|---|---|---|---|---|---|
+| 20k / 0 | 2.14→1.47 / 1.81→1.32 | 2.79→1.76 / 2.32→1.97 | 2.36→1.87 / 2.25→1.77 | 1000 / 1000 / 1000 | 73–82 | 3.93 / 1000 |
+| 20k / 1 | 1.64→0.70 / 1.28→1.38 | 1.37→0.76 / 1.60→0.71 | 1.48→0.71 / 1.47→0.64 | 1 / 1 / 1 | 78–86 | 0.57 / 3048 |
+| 20k / 100 | 2.26→0.76 / 1.22→0.73 | 1.35→0.79 / 1.65→0.90 | 1.44→0.90 / 1.42→0.84 | 100 / 100 / 100 | 86–89 | 0.62 / 3048 |
+| 20k / 5000 | 1.70→1.05 / 1.81→1.42 | 1.49→1.38 / 1.55→1.22 | 1.64→1.28 / 1.48→1.26 | 919 / 919 / 919 | 88–94 | 1.85 / 3048 |
+| 20k / 24506 | 3.66→3.19 / 4.66→4.34 | 4.62→4.54 / 6.47→6.39 | 5.20→4.29 / 6.22→4.90 | 1000 / 1000 / 1000 | 97–127 | 6.75 / 3048 |
+| 125k / 0 | 15.13→11.43 / 15.78→14.04 | 12.90→2.30 / 12.13→2.18 | 13.84→14.03 / 14.77→12.96 | 988 / 987 / 988 | 72–87 | 5.13 / 1000 |
+| 125k / 1 | 13.02→8.59 / 12.87→7.75 | 0.55→0.57 / 0.45→0.69 | 14.81→12.54 / 9.96→6.99 | 1 / 1 / 1 | 84–103 | 0.72 / 3048 |
+| 125k / 100 | 13.20→12.12 / 10.46→7.21 | 0.71→0.46 / 0.45→0.42 | 13.05→11.56 / 11.01→7.28 | 100 / 100 / 100 | 61–79 | 0.78 / 3048 |
+| 125k / 5000 | 17.19→14.15 / 10.99→8.50 | 6.06→1.35 / 4.12→1.11 | 13.86→9.31 / 14.33→8.78 | 901 / 903 / 901 | 70–150 | 1.55 / 3048 |
+| 125k / 24506 | 9.25→7.80 / 9.25→6.84 | D→2.55 / D→5.69 | 8.59→6.89 / 12.42→9.26 | 988 / 987 / 988 | 52–71 | 6.41 / 3048 |
+| 500k / 0 | D→D / — | — | — | — | 67–84 | 5.22 / 1000 |
+
+At 125,000 unrestricted slots the exact statement formerly expanded 256 coordinate rows 125,000 times. It now
+computes the query sum of squares once and accumulates the inline dot product and squared norm in coordinate
+order using scalar binary64 additions. In the paired ANN plans, 3,830 reverse references used to scan 24,506
+admitted keys each, followed by two more scans per emitted-group reference. Now the count probes one membership
+hash; emission joins the positive-quota slots to the admitted keys once and orders them within each entry.
+
+Ordered picks and whole `Ranked` values (including distance and score bits) matched the frozen statements where
+those statements completed. At 125k / 24506 the comparison with the frozen ANN statement is **unmeasured: the
+frozen statement returned no page within either bound** (30 s serving, 180 s SQL-only diagnostic). On a fresh
+plant, its replacement's 1,000 picks matched a decomposed reference: an unrestricted distance-ordered graph walk,
+logical slot expansion and inline ordering, then the first 1,000 rows allowed by a separately read token set.
+This reference matched the frozen picks, including distance bits, on all nine smaller/completing cells first.
+At 500k / 0, separate SQL diagnostics returned the same ordered picks and bit-equal exact and ANN pages as the
+frozen statements. The ANN pick statements took 1.01 s changed vs 64.79 s frozen; the decomposed reference
+also matched. These are **not** completed 30 s serving requests.
+
+The cancelled 500k exact request produced no final plan and had no allowance left. Its separately bounded full
+exact profile on the same plant took 42.26 s: about 0.55 s admission and ranges, 1.47 s piece seeks, 19.5 s
+ordered arithmetic (0.039 ms × 500k), 1.09 s other universe production; then 19.09 s additional at the first
+materialized-universe scan (88,906 KiB on disk, not necessarily 19.09 s of disk I/O), 0.32 s top-N, checks and
+page assembly, and 0.24 s client overhead. Isolated censuses without/with the inline calculation took 8.50/43.46 s.
+**COMPUTED, not measured:** linear interpolation of the unrestricted full exact profiles (12.38 s at 125k,
+42.26 s at 500k) puts the 30 s crossing at about **346,000 slots**. This is neither a limit nor a guarantee.
+**PROPOSAL for a later unit, not implemented:** score byte-identical inline values once, never trusting an ANN
+entry for exact truth, and stream completeness counts and a bounded top-N over narrower logical references
+instead of spooling the whole universe. Both changes would need their own page and plan comparisons.
+
+The 500k exact deadline stopped the sweep: no warm or other 500k serving reads, short/timeout injections,
+restricted 500k cells or unrestricted 2M plant. Production's 7,335,236 published pieces and real-embedding ANN
+recall were not measured. Worktree evidence and per-cell commands: `.local/paired/README`, `requests.tsv`,
+`reference.tsv`, and the corresponding `.local/runs/` cursor plans and phase logs.
+
 ### Operating the Manifest vector index
 
 The entries graph avoids indexing a large group of byte-identical stored vectors as separate HNSW nodes. For
