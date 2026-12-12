@@ -490,10 +490,11 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private def guardRanges(): Unit = check(state.ranges.isEmpty || nativeOwner == Thread.currentThread(),Refusal.NotReady)
     def checkedRanges[A](use: => A): A = {
       synchronized { check(nativeOwner == null,Refusal.SourceBusy); nativeOwner=Thread.currentThread() }
-      try use finally synchronized { nativeOwner=null }
+      try { authenticateRanges(); use } finally synchronized { nativeOwner=null }
     }
     private def writable(): Unit = { needReady(); check(!state.published,Refusal.JournalGap) }
-    def rangeRoot: Option[RangeRoot] = { active(); guardRanges(); checkCoverage(); state.ranges }
+    def authenticateRanges(): Unit = { active(); guardRanges(); checkCoverage() }
+    def rangeRoot: Option[RangeRoot] = { guardRanges(); state.ranges }
     def identityOf(k: Kind): UUID = { needReady(); span(k); state.identity }
     def registered: Vector[Kind] = kinds
     def recordedDense(k: Kind): Coverage = { needReady(); check(!state.ranges.exists(_.recording(k)),Refusal.JournalGap); span(k).recorded }
@@ -514,14 +515,15 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       writable(); commit(change(state.spans,false,false).copy(ranges=Some(next)))(data)
     }
     lazy val ranges = new RangeArena(this,files,()=>terminalCut)
-    def checkedField(f: PreparedField): Array[Byte] = { validateGrid(f); saveField(f) }
+    def checkedField(f: PreparedField): Array[Byte] = { validateGrid(f); write(MaxFrame)(fieldBody(f,_)) }
     def fingerprintField(f: PreparedField,out: DataOutputStream): Unit = {
       f.entry.locator.parts.foreach {
         case Coordinate.Text(s) => check(UTF_8.newEncoder().canEncode(s),Refusal.InvalidRecord)
         case _ => ()
-      }; writeField(f,out)
+      }
+      val parent=encodeKey(f.entry.parent); out.writeInt(parent.size); out.write(parent.toArray); fieldBody(f,out)
     }
-    def decodeField(k: Kind, b: Array[Byte]): PreparedField = fieldBytes(k,b)
+    def decodeField(parent: Key, b: Array[Byte]): PreparedField = parse(b)(readField(parent,_))
 
     private final class Log(k: Kind, label: String) {
       val data = s"${k.id}-$label"
@@ -647,7 +649,10 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       if (!ready && todo == logs.size && ranges.recover(state.ranges)) { tidyPending(); ready = true }
       if (!ready) DirectoryState.Checking else if (state.published) DirectoryState.Published else DirectoryState.Building
     }}
-    private def needReady(): Unit = { active(); guardRanges(); check(ready && !state.terminal,Refusal.NotReady); checkCoverage() }
+    private def needReady(): Unit = {
+      if(nativeOwner!=Thread.currentThread()) active() else check(!closed && !failed,Refusal.SourceLayout)
+      guardRanges(); check(ready && !state.terminal,Refusal.NotReady); if(nativeOwner!=Thread.currentThread()) checkCoverage()
+    }
     private def span(k: Kind): Span = state.spans.getOrElse(k,throw TransferFailure(Refusal.InvalidRecord,Some(k)))
     def recorded(k: Kind): Coverage = synchronized { disk { needReady(); check(!state.ranges.exists(_.recording(k)),Refusal.JournalGap); span(k).recorded } }
     def compared(k: Kind): Coverage = synchronized { disk { needReady(); check(!state.ranges.exists(_.comparing(k)),Refusal.JournalGap); span(k).compared } }
@@ -656,6 +661,10 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private def writeField(f: PreparedField,out: DataOutputStream): Unit = {
       val e = f.entry
       text(out,encodeCursor(Cursor(e.parent.kind,snapshot,CursorPosition.Keyset(e.parent))))
+      fieldBody(f,out)
+    }
+    private def fieldBody(f: PreparedField,out: DataOutputStream): Unit = {
+      val e=f.entry
       out.writeInt(e.field.ordinal); out.writeInt(e.form.ordinal); out.writeLong(e.ref.length); digest(out,e.ref.sha256)
       out.writeInt(e.locator.parts.size)
       e.locator.parts.foreach {
@@ -673,7 +682,9 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     }
     private def loadField(k: Kind, t: Tail, n: Long): PreparedField = fieldBytes(k,fields(k).read(t,n)._2)
     private def fieldBytes(k: Kind, b: Array[Byte]): PreparedField = parse(b) { in =>
-      val parent = decodeCursor(text(in)); parent.check(k,snapshot)
+      val parent = decodeCursor(text(in)); parent.check(k,snapshot); readField(keyAt(parent),in)
+    }
+    private def readField(parent: Key,in: DataInputStream): PreparedField = {
       val field = ValueField.fromOrdinal(in.readInt()); val form = ValueForm.fromOrdinal(in.readInt())
       val ref = ValueRef(in.readLong(),digest(in))
       val count = in.readInt()
@@ -694,7 +705,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
           Grid.Elements(Vector.fill(positions)(ElementPosition(in.readLong(),in.readLong())))
         case _ => throw TransferFailure(Refusal.JournalDivergence)
       }
-      PreparedField(Entry(keyAt(parent),field,form,ref,Locator(loc)),grid)
+      PreparedField(Entry(parent,field,form,ref,Locator(loc)),grid)
     }
     private def refOf(e: Entry): (Key,ValueField,ValueForm,ValueRef) = (e.parent,e.field,e.form,e.ref)
     private def references(p: Page): Vector[(Key,ValueField,ValueForm,ValueRef)] = p.records.flatMap { r =>

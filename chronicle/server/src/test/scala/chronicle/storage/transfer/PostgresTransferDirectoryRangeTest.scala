@@ -301,4 +301,18 @@ final class PostgresTransferDirectoryRangeTest extends munit.FunSuite {
         val thread=new Thread(probe); thread.start(); assertEquals(probe.get(5,java.util.concurrent.TimeUnit.SECONDS),Refusal.SourceBusy) }
     }}}
   }
+  test("unsorted block metadata exceeding the production sort budget merges without changing the reverse walk's cuts") {
+    withFrozen { (fix,f)=>base { path=>
+      val bytes=utf8("{\"id\":\"only\",\"text\":\"" + ("x" * BlockBytes) + "\"}"); val value=ValueRef(bytes.size,Digest.hash(bytes))
+      val n=3200; def field(i: Int) = { val epoch=Fixtures.id(i); val key=Key(k,Vector(Part.Archive(ArchiveOrigin.Epoch(epoch)),Part.Num(0)))
+        B.PreparedField(B.Entry(key,ValueField.Message,ValueForm.SemanticJson,value,B.Locator(Vector(B.Coordinate.Id(epoch),B.Coordinate.Number(0)))),B.Grid.Datum) }
+      val ordered=Vector.tabulate(n)(field).sortBy(_.entry.parent)(using keyOrder); var spills=0
+      val v=new Volume(fix,f,path,Set.empty,label=>if(label=="spill") spills+=1)
+      v.reopened { (_,b)=>b.record(step(b,start,end,"reverse epoch order"),ordered.reverse) }; assert(spills>0)
+      val split=n/3; v.reopened { (_,b)=>b.compare(step(b,start,pos(split),"even prefix"),ordered.take(split).map(reference)) }
+      v.reopened { (d,b)=>b.compare(step(b,pos(split),end,"remaining epochs"),ordered.drop(split).map(reference)); d.publish() }
+      v.reopened { (d,_)=>assertEquals(d.seek(None).map(_.entry),Some(ordered.head.entry)); val before=ordered(n-2).entry
+        assertEquals(d.seek(Some(cursor(f,before.parent,before.field,BlockBytes))).map(_.entry),Some(ordered.last.entry)) }
+    }}
+  }
 }

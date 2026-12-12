@@ -472,16 +472,19 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
         val p=if(isRecord) blocks.recordedDense(k) else blocks.comparedDense(k); Option.when(p!=B.Coverage.Start)(N.Position.Dense(p)) }
     }
     private def fieldData(c: Cell): Raw = parse(c.raw) { i=>check(i.readUnsignedByte()==4,Refusal.JournalDivergence); blob(i); blob(i) }
+    private def descriptor(c: Cell): B.PreparedField = c.lo.point match {
+      case Grid(parent,f,0) => val field=blocks.decodeField(parent,fieldData(c)); check(field.entry.field.ordinal==f,Refusal.JournalDivergence); field
+      case _ => bad
+    }
     private def stored(root: Option[Ptr],k: Kind,r: N.Reference,t: Tree): Cell = {
       val c=t.exact(root,Grid(r.parent,r.field.ordinal,0)).getOrElse(throw TransferFailure(Refusal.ManifestMismatch))
-      val e=blocks.decodeField(k,fieldData(c)).entry
+      val e=descriptor(c).entry
       check(e.parent==r.parent && e.field==r.field && e.form==r.form && e.ref==r.ref,Refusal.ManifestMismatch); c
     }
     def requireReference(root: RangeRoot,k: Kind,r: N.Reference): Unit = read(root)(t=>{ stored(at(root,k,t).index,k,r,t); () })
     def select(root: RangeRoot,k: Kind,cut: Option[(Key,Long,Long)]): Option[(B.PreparedField,Long,Boolean)] = read(root) { t =>
       val index=at(root,k,t).index
       def next(p: Point) = t.neighbor(index,p,true,false).filter(_.lo.point.isInstanceOf[Grid])
-      def descriptor(c: Cell) = blocks.decodeField(k,fieldData(c))
       val got=cut match {
         case None => next(First).map(c=>(descriptor(c),0L,c))
         case Some((key,f,offset)) =>
@@ -502,10 +505,13 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
       val key=ticket(matching,from); val receipt=key.raw ++ h.digest()
       val prev=root.tips.get(k)
       val s=if(prev.nonEmpty) read(root)(at(root,k,_)) else emptyPart
-      if(prev.nonEmpty && read(root)(_.exact(s.index,key.point)).exists { old=>check(equal(old.raw,receipt),Refusal.JournalDivergence); true }) return
-      val mode=position(k,if(matching) N.Pass.Comparison else N.Pass.Recording)
-      check(mode.forall(_==step.before) && mode.getOrElse(N.Position.Native(Frontier.Start))==step.before && from!=Frontier.End && to!=Frontier.Start && from!=to,Refusal.JournalGap)
-      check(prev.isEmpty || read(root)(_.exact(s.index,ticket(matching,to).point)).isEmpty,Refusal.JournalGap)
+      val prior=if(matching) s.compared else s.built
+      if(prior==Frontier.Start) check((if(matching) blocks.comparedDense(k) else blocks.recordedDense(k))==B.Coverage.Start,Refusal.JournalGap)
+      if(from!=prior || from==Frontier.End) {
+        val old=prev.flatMap(_=>read(root)(_.exact(s.index,key.point))).getOrElse(throw TransferFailure(Refusal.JournalGap))
+        check(equal(old.raw,receipt),Refusal.JournalDivergence); return
+      }
+      check(to!=Frontier.Start && from!=to && (to==Frontier.End || prev.isEmpty || read(root)(_.exact(s.index,ticket(matching,to).point)).isEmpty),Refusal.JournalGap)
       val dense=matching && !root.recording(k)
       if(matching) check(if(dense) blocks.recordedDense(k)==B.Coverage.End else root.recorded(k),Refusal.NotReady)
       val dependencies=union(s.deps,step.dependencies); var appended=Option.empty[RangeRoot]
@@ -515,7 +521,7 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
         val batch=ArrayBuffer.empty[Cell]; var used=0L
         def flush(): Unit = if(batch.nonEmpty) {
           try index=t.merge(index,batch.toVector,matching && !dense,(old,obligation)=>{
-            val e=blocks.decodeField(k,fieldData(old)).entry
+            val e=descriptor(old).entry
             parse(fieldData(obligation))(i=>(i.readInt(),i.readLong(),Digest(hash(i).toVector))) == ((e.form.ordinal,e.ref.length,e.ref.sha256))
           }) catch {
             case TransferFailure(Refusal.Duplicate,_,_) => throw TransferFailure(Refusal.ManifestMismatch) }
@@ -777,6 +783,7 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
       var tree=Option.empty[Tree]
       var invalidated=false
       var parts=Map.empty[Kind,PartState]
+      var committedDeps=noDeps
       var consumed=noDeps
       var usedKinds=Set.empty[Kind]
       var checkedPrefix=false
@@ -796,11 +803,11 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
         checkHeaps(d)
       }
       def fresh(d: N.Dependencies): Unit = {
-        blocks.rangeRoot; active(); val old=tree; tree=None; parts=Map.empty
+        blocks.authenticateRanges(); active(); val old=tree; tree=None; parts=Map.empty
         try validate(d) finally tree=old.filter(_.end eq head.end)
       }
       def prefix(): Unit = { check(!invalidated,Refusal.SourceChanged); if(!checkedPrefix && ready) {
-        val stored=blocks.ranges.dependencies(blocks.rangeRoot); validate(stored); checkedPrefix=true
+        val stored=blocks.ranges.dependencies(blocks.rangeRoot); validate(stored); committedDeps=stored; checkedPrefix=true
       }}
     }
     @volatile private var scope: Session=null
@@ -839,7 +846,7 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
       def position(k: Kind,pass: N.Pass): Option[N.Position] = { binding(k); blocks.ranges.position(k,pass) }
       private def advance(a: N.Advance,fields: Vector[B.PreparedField],refs: Vector[N.Reference],matching: Boolean): Unit = {
         val s=checked; check(a.binding==binding(a.binding.kind),Refusal.SourceChanged)
-        val previous=blocks.ranges.dependencies(blocks.rangeRoot)
+        val previous=s.committedDeps
         check(s.usedKinds.subsetOf(a.dependencies.order.keySet) && s.consumed.order.forall((k,d)=>a.dependencies.order.get(k).contains(d)) && s.consumed.heaps.subsetOf(a.dependencies.heaps),Refusal.JournalDivergence)
         val d=union(previous,a.dependencies); s.fresh(d)
         check(sequence.forall(k=>s.state(k).built==Frontier.End),Refusal.NotReady)
@@ -863,8 +870,13 @@ private[chronicle] object PostgresTransferOrderDirectory extends N.Factory {
     private def ordersCompared: Boolean = read(tree=>sequence.forall { k =>
       val s=state(k,tree); if(scope!=null) checkDeps(k,s.deps,scope.locked); s.built==Frontier.End && s.compared==Frontier.End
     })
-    def publish(): Unit = synchronized { active(); authorized(); check(ordersCompared,Refusal.NotReady); blocks.publish() }
-    def seek(a: Option[Cursor]): Option[B.Selection] = synchronized { active(); authorized(); check(ordersCompared,Refusal.NotReady); blocks.seek(a) }
+    def publish(): Unit = synchronized {
+      active(); authorized(); check(ordersCompared,Refusal.NotReady)
+      if(scope!=null && blocks.rangeRoot.nonEmpty) {
+        scope.fresh(scope.committedDeps); check(Sql.one(scope.currentRead.connection,"SELECT 1")(_.getInt(1)).contains(1),Refusal.SourceChanged)
+      }; blocks.publish()
+    }
+    def seek(a: Option[Cursor]): Option[B.Selection] = synchronized { active(); authorized(); if(scope!=null) blocks.authenticateRanges(); check(ordersCompared,Refusal.NotReady); blocks.seek(a) }
     def cleanup(s: SourceStanding,t: TargetStanding): Unit = synchronized { admittedThread(); blocks.cleanup(s,t); dead=true }
     def close(): Unit = synchronized { admittedThread(); dead=true; blocks.close() }
   }
