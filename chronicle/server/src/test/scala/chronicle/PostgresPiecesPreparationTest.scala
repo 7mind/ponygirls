@@ -88,6 +88,12 @@ final class PostgresPiecesPreparationTest extends PiecesPreparationContract(Post
   test("singleton capacity with a failed rollback does not journal an omission") {
     PostgresPiecesPreparationFixture.uncleanCapacity()
   }
+  test("claim expiry between candidate pages does not hide a failed staging rollback") {
+    PostgresPiecesPreparationFixture.uncleanStagingLoss()
+  }
+  test("a committed proof readback with a failed mode reset retains the parent-status refusal") {
+    PostgresPiecesPreparationFixture.uncleanProofReadback()
+  }
   test("preparation does not wait on a rebuild while start waits for the chunks table") {
     PostgresPiecesPreparationFixture.lockOrder()
   }
@@ -333,6 +339,61 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       }
       val failure=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,line.child(child,206,Vector.empty,Vector.empty))))
       assertUncleanCapacity(failure)
+      assertEquals(line.history(PiecesPreparationJournal.Key(line.session,f.staged(child))),Vector.empty)
+      assertEquals(line.head,held)
+      assertEquals(line.view.revision,1)
+    }
+  }
+
+  def uncleanStagingLoss(): Unit = {
+    import PiecesPreparationContract.{claim as take,request,rows}
+    import munit.Assertions.*
+    val config=Fixtures.config()
+    instrumented(config,SpaceForm.Piece) { (f,_,probe) =>
+      val count=PiecesPreparation.WorkingRows+1
+      val id=f.archive.ingest(Owner,request(count,None,0)).sessionId
+      val claim=take(f,config)
+      val trace=new PiecesCarryFixture.Trace(PiecesCarry.WorkingSlots)
+      var expired=false
+      trace.readCommitted=() => if(!expired && trace.legacy.nonEmpty) { f.expire(claim); expired=true }
+      // Arm the real rollback probe after the stale read has closed, so it stops the fresh staging check.
+      trace.readRefused=() => if(expired) probe.failRollback=true
+      val failure=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(claim,rows(claim,1,List(1.0,0.0,0.0)))))
+      assertEquals(failure.failureClass,StorageFailureClass.Fault)
+      assert(expired && !probe.failRollback)
+      val staging=StorageFailure.reported(failure)
+      assert(staging.getSuppressed.exists {
+        case e: ponygirls.runtime.JdbcFailure => e.code=="database-rollback-failed" && e.sqlState.contains("08006")
+        case _ => false
+      })
+      assertEquals(f.joined((j,_) => j.latest(PiecesPreparationJournal.Key(id,f.staged(claim)))),None)
+    }
+  }
+
+  def uncleanProofReadback(): Unit = {
+    import munit.Assertions.*
+    import PiecesCarryFixture.{Line,Trace,OrdinaryVector,config}
+    instrumented(config,SpaceForm.Piece) { (f,_,probe) =>
+      val line=new Line(f,config,OrdinaryVector,Vector(200,206),true)
+      val parent=line.next(1)
+      assert(f.archive.publishProblems(parent,line.root(parent,200,Vector(193))))
+      val held=line.head
+      val token=line.history(line.key).last.stage.get
+      val child=line.next(2)
+      val trace=new Trace(PiecesCarry.WorkingSlots)
+      val refused=RetrievalError("stale-claim","refused parent proof")
+      trace.status=(stage,read) => if(stage==token) throw refused else read()
+      trace.readRefused=() => if(!probe.snapshotResetFailed) probe.failSnapshotReset=true
+      val failure=intercept[StorageFailure](f.traceCarry(trace)(f.archive.publishProblems(child,line.child(child,206,Vector.empty,Vector.empty))))
+      assert(probe.snapshotResetFailed)
+      def evidence(error: Throwable): List[Throwable] =
+        error :: (Option(error.getCause).toList++error.getSuppressed.toList).flatMap(evidence)
+      val errors=evidence(failure)
+      assert(errors.exists {
+        case e: ponygirls.runtime.JdbcFailure => e.code=="database-close-failed" && e.sqlState.contains("XX000")
+        case _ => false
+      })
+      assert(errors.exists(_ eq refused))
       assertEquals(line.history(PiecesPreparationJournal.Key(line.session,f.staged(child))),Vector.empty)
       assertEquals(line.head,held)
       assertEquals(line.view.revision,1)
@@ -1382,6 +1443,8 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
     }
     var rolledBack: () => Unit = () => ()
     var failRollback=false
+    var failSnapshotReset=false
+    var snapshotResetFailed=false
     var stagedCommit: () => Unit = () => ()
     var rewriteCommitted: () => Unit = () => ()
     var written: () => Unit = () => ()
@@ -1405,6 +1468,7 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
       var preparation=false
       var snapshot=false
       var readOnly=false
+      var readCommitted=false
       var switching=false
       var switchKind="root"
       var stagingHeld=0L
@@ -1428,12 +1492,18 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
           Array[AnyRef](statement)++args.drop(1)
         }
         if(method.getName=="commit" && preparation) beforeCommit()
+        if(method.getName=="setReadOnly" && args(0)==java.lang.Boolean.FALSE && readOnly && readCommitted && failSnapshotReset) {
+          failSnapshotReset=false
+          snapshotResetFailed=true
+          throw new java.sql.SQLException("snapshot mode reset failed", "XX000")
+        }
         val result=call(physical,method,actual)
         method.getName match {
-          case "setAutoCommit" if args(0)==java.lang.Boolean.FALSE => started=System.nanoTime(); sent=0; pieceRows=0; snapshot=false; switchKind="root"; result
+          case "setAutoCommit" if args(0)==java.lang.Boolean.FALSE => started=System.nanoTime(); sent=0; pieceRows=0; snapshot=false; readCommitted=false; switchKind="root"; result
           case "setTransactionIsolation" => snapshot=args(0)==Integer.valueOf(Connection.TRANSACTION_REPEATABLE_READ); result
           case "setReadOnly" => readOnly=args(0)==java.lang.Boolean.TRUE; result
           case "commit" =>
+            readCommitted=readOnly
             allUnits+=1L; allStatements+=sent
             val notify=preparation
             val notifyStaged=stagedWrite

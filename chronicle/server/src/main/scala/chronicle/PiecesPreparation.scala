@@ -179,9 +179,14 @@ private[chronicle] object PiecesPreparation {
     }
   private def unclean(error: Throwable): StorageFailure = StorageFailure(StorageFailureClass.Fault,None,error)
   private def requireClean(error: Throwable): Unit = if(!clean(error)) throw unclean(error)
+  // Returning a committed snapshot can itself fail, without any suppressed exception.
+  private def failedClose(error: Throwable): Boolean = StorageFailure.reported(error) match {
+    case ponygirls.runtime.JdbcFailure("database-close-failed",_) => true
+    case _ => false
+  }
   private def observeRefusal[A](refusal: Throwable)(read: => A): A = {
     requireClean(refusal)
-    try read catch { case scala.util.control.NonFatal(failure) if !clean(failure) =>
+    try read catch { case scala.util.control.NonFatal(failure) if !clean(failure) || failedClose(failure) =>
       if(failure ne refusal) failure.addSuppressed(refusal)
       throw unclean(failure)
     }

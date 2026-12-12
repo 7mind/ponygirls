@@ -763,7 +763,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
     }
   }
   /** A run's staged generation no longer belongs to it, or its job's claim ended: the publication stops at the batch. */
-  private final class StaleStaging extends RuntimeException("stale staged generation",null,false,false)
+  private final class StaleStaging extends RuntimeException("stale staged generation",null,true,false)
   /** A transaction of a publication's phase P (ingest-limits spec §5.2.4, §5.2.5): the claim still valid and its run still
     * owning the staged generation, whose row it locks against the sweep (`StagedLock.Write` for a batch that records its
     * resume step, `Share` for the search-row writers). The job row is not locked: a renewal, which locks it, never waits
@@ -834,7 +834,10 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
         val prepared=preparePieces(claim,staged.generation)
         switch(claim,staged.generation,counts.passages,rows.parent,searched,prepared)
     }
-  } catch { case _: StaleStaging => false }
+  } catch {
+    case stale: StaleStaging if stale.getSuppressed.isEmpty => false
+    case stale: StaleStaging => throw StorageFailure(StorageFailureClass.Fault,None,stale)
+  }
   /** Whether the claim's publication may continue the source's published generation incrementally (ingest-limits spec
     * §5.6.2, eligibility): `indexing.incrementalPublication`; the published generation is a version of a lineage with a cut
     * under the configured horizon, of the claim's profile and not retired; its revision and the claim's are revisions of
