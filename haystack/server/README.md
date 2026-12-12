@@ -506,11 +506,12 @@ ends.
 `SemanticScan.Exact` of `shared/retrieval-postgres`, as Blabber's storage does. A page of the index is one
 statement that computes the distance of every published chunk in the query's scope, keeps each record's nearest
 chunk and ranks the nearest 1 000 records. No count goes before it, and no statement of this storage reads the HNSW
-index, which the library still creates with the index's profile and keeps at every publication. So a nearest set is
-the exact one at every size, and what a page costs grows with the chunks in its scope. `PostgresFindTest`, case X3,
-records the statements of a semantic and a hybrid find and retrieve through the storage as `Main` opens it: none is
-of the approximate path. Beside them it records the same reads over the adaptive scan above its bound, which send
-that path's count, its four settings and its page over the vector index's expression.
+index, which the library still creates with the index's profile and keeps at every publication. So the window that
+a nearest set is read from is the exact nearest 1 000 records at every size, and what a page costs grows with the
+chunks in its scope. `PostgresFindTest`, case X3, records the statements of a semantic and a hybrid find and
+retrieve through the storage as `Main` opens it: none is of the approximate path. Beside them it records the same
+reads over the adaptive scan above its bound, which send that path's count, its four settings and its page over the
+vector index's expression.
 
 The scan this replaces, the adaptive one (`SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)`), counted the
 chunks in the query's scope before every page and answered a scope above 20 000 published chunks from the HNSW
