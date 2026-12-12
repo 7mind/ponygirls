@@ -29,6 +29,14 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
     private var used = 0L
     def spent: Long = used
     def remaining: Long = cap-used
+    // A clipped batch's scalar probes are still charged, but are not an allocation of the
+    // single-datum budget. The singleton independently applies the existing native cap.
+    private var singletonUsed = 0L
+    def total: Long = PostgresTransferFrozenBudget.add(kind,used,singletonUsed)
+    def singleton[A](read: Budget => A): A = {
+      val independent = new Budget(kind,cap)
+      try read(independent) finally singletonUsed = PostgresTransferFrozenBudget.add(kind,singletonUsed,independent.spent)
+    }
     def charge(bytes: Long): Unit = {
       requireRead(bytes >= 0 && bytes <= cap-used,Refusal.Limit,kind)
       used += bytes
@@ -221,4 +229,114 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
     validateIntervals(Vector(row))
     row
   }
+
+  // Scoped to the checked transaction and the ONLY relation selected by the native seek. The table
+  // remains locked from the seek through materialization; no TID is an order key or a resume token.
+  final case class NativeChild(parent: Key, tuple: String, ordinal: Long, id: Option[UUID], bytes: Long) {
+    def pieceKey: Key = Key(parent.kind,parent.parts ++ Vector(Part.Num(ordinal),Part.Id(id.get)))
+  }
+  val BatchTupleBytes = 256L
+
+  def requireBatchOrders(s: ReadSession,kind: Kind): Unit = {
+    if (kind == Kind.Piece) { requirePoints(s,kind); requireNative(s,kind) }
+    else {
+      val child = native(kind)
+      val more = kind match {
+        case Kind.PieceLink => Vector(key(chunks,"generation","id"),key(passages,"generation","ordinal"))
+        case Kind.Span => Vector(key(passages,"generation","ordinal"),key(passages,"generation","id"))
+        case _ => Vector.empty
+      }
+      requireOrders(s,roots ++ more :+ Ordered(child.table,child.columns))
+    }
+  }
+
+  def batchChildren(s: ReadSession,parent: Key,child: Children,after: Option[Part],limit: Int): Vector[NativeChild] = {
+    def parameter(p: Part): Sql.Param = p match {
+      case Part.Id(id) => id
+      case Part.Num(n) => n
+      case Part.Text(t) => t
+      case _ => throw TransferFailure(Refusal.InvalidCursor,Some(parent.kind))
+    }
+    val column = child.columns.last
+    val prefix = child.columns.dropRight(1).map(_ + "=?").mkString(" AND ")
+    val resume = after.fold("")(_ => s" AND $column>?")
+    val from = s"FROM ONLY ${s.table(child.table)} WHERE $prefix$resume ORDER BY $column LIMIT ?"
+    val args = parent.parts.map(parameter) ++ after.map(parameter) :+ limit
+    val ctid = "ctid::pg_catalog.text"
+    parent.kind match {
+      case Kind.Piece =>
+        val id = if(child.table == pieces) "chunk_id" else "id"
+        rows(s,Query(s"SELECT $column,$id $from",args))(r => NativeChild(parent,"",r.getLong(1),Some(uuid(r,2)),BatchTupleBytes))
+      case Kind.Span | Kind.Context =>
+        rows(s,Query(s"SELECT $ctid,$column,${charge(accountFieldBytes("message_id"))} $from",args))(r =>
+          NativeChild(parent,r.getString(1),r.getLong(2),None,r.getLong(3)))
+      case Kind.PieceLink =>
+        rows(s,Query(s"SELECT $ctid,$column $from",args))(r => NativeChild(parent,r.getString(1),0L,Some(uuid(r,2)),BatchTupleBytes))
+      case Kind.PublicationTag | Kind.LineageTag | Kind.TagDelta =>
+        rows(s,Query(s"SELECT $ctid,${charge(accountFieldBytes("tag"))} $from",args))(r => NativeChild(parent,r.getString(1),0L,None,r.getLong(2)))
+      case _ => throw TransferFailure(Refusal.InvalidRecord,Some(parent.kind))
+    }
+  }
+
+  def loadBatchScalars(s: ReadSession,kind: Kind,positions: Vector[NativeChild]): Vector[Record] = {
+    import PostgresFrozenTransferBatch.Matches
+    val t = s.table(native(kind).table)
+    val placeholders = positions.map(_ => "(?::int,?::tid)").mkString(",")
+    val args = positions.zipWithIndex.flatMap { (p,i) => Vector[Sql.Param](i,p.tuple) }
+    val (projection,columns) = kind match {
+      case Kind.Span => "v.generation,v.passage_id,v.ordinal,v.message_id,v.message_position,v.start_byte,v.end_byte" ->
+        "generation,passage_id,ordinal,message_id,message_position,start_byte,end_byte"
+      case Kind.Context => "v.generation,v.ordinal,v.message_id,v.message_position,v.start_byte,v.end_byte" ->
+        "generation,ordinal,message_id,message_position,start_byte,end_byte"
+      case Kind.PieceLink => "v.generation,v.chunk_id,v.piece_ordinal,v.passage_ordinal,p.id,p.ordinal,q.generation,q.ordinal" ->
+        "generation,chunk_id,piece_ordinal,passage_ordinal"
+      case Kind.PublicationTag => "v.generation,v.tag" -> "generation,tag"
+      case Kind.LineageTag => "v.lineage,v.tag,v.pieces" -> "lineage,tag,pieces"
+      case Kind.TagDelta => "v.generation,v.tag,v.delta" -> "generation,tag,delta"
+      case _ => throw TransferFailure(Refusal.InvalidRecord,Some(kind))
+    }
+    // These are point lookups *from* admitted positions. The outer joins preserve each missing
+    // match, and the two-row caps expose multiplicity instead of returning a substituted row.
+    val endpoints = if(kind != Kind.PieceLink) "" else s"""
+      LEFT JOIN LATERAL (SELECT id,ordinal FROM ONLY ${s.table(chunks)}
+        WHERE generation=v.generation AND id=v.chunk_id LIMIT 2) p ON true
+      LEFT JOIN LATERAL (SELECT generation,ordinal FROM ONLY ${s.table(passages)}
+        WHERE generation=v.generation AND ordinal=v.passage_ordinal LIMIT 2) q ON true"""
+    val q = Query(s"""WITH want(i,row_id) AS (VALUES $placeholders)
+      SELECT w.i,v.row_id::text,$projection FROM want w
+      LEFT JOIN LATERAL (SELECT ctid AS row_id,$columns FROM ONLY $t WHERE ctid=w.row_id LIMIT 2) v ON true
+      $endpoints ORDER BY w.i""",args)
+    def span(r: ResultSet,i: Int): SpanBytes = SpanBytes(r.getString(i),r.getInt(i+1),r.getInt(i+2),r.getInt(i+3))
+    val out = rows(s,q) { r =>
+      val i = r.getInt(1)
+      requireRead(i>=0 && i<positions.size && positions(i).tuple==r.getString(2),Refusal.SourceChanged,kind)
+      val wanted = positions(i)
+      val origin = uuid(r,3)
+      requireRead(wanted.parent.parts.head==Part.Id(origin),Refusal.SourceChanged,kind)
+      val record: Record = kind match {
+        case Kind.Span =>
+          val passage = uuid(r,4); val ordinal = r.getLong(5)
+          requireRead(wanted.parent.parts(1)==Part.Id(passage) && wanted.ordinal==ordinal,Refusal.SourceChanged,kind)
+          Record.Span(origin,passage,ordinal,span(r,6))
+        case Kind.Context =>
+          val ordinal = r.getLong(4)
+          requireRead(wanted.ordinal==ordinal,Refusal.SourceChanged,kind)
+          Record.Context(origin,ordinal,span(r,5))
+        case Kind.PieceLink =>
+          val id = uuid(r,4); val pos = r.getInt(5); val passage = r.getInt(6)
+          val p = Option(uuid(r,7)).fold[Matches[(UUID,Int)]](Matches.Zero)(u => Matches.One(u -> r.getInt(8)))
+          val q = Option(uuid(r,9)).fold[Matches[(UUID,Int)]](Matches.Zero)(u => Matches.One(u -> r.getInt(10)))
+          requireRead(wanted.id.contains(id) && p==Matches.One(id -> pos) && q==Matches.One(origin -> passage),Refusal.MissingLink,kind)
+          Record.PieceLink(origin,id,pos,passage)
+        case Kind.PublicationTag => Record.PublicationTag(origin,r.getString(4))
+        case Kind.LineageTag => Record.LineageTag(origin,r.getString(4),r.getLong(5))
+        case Kind.TagDelta => Record.TagDelta(origin,r.getString(4),r.getLong(5))
+        case _ => throw TransferFailure(Refusal.InvalidRecord,Some(kind))
+      }
+      i -> record
+    }
+    requireRead(out.iterator.map(_._1).sameElements(positions.indices.iterator),Refusal.SourceChanged,kind)
+    out.map(_._2)
+  }
+
 }

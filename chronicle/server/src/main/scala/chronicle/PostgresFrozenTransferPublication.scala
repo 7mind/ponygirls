@@ -17,6 +17,8 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
   private val order = new PostgresFrozenTransferPublicationOrder(index)
   private val payloads = new PostgresFrozenTransferPublicationValues(renderer)
   private val nativeUnit = 24
+  private val parentGroup = 8
+  private val batchKinds = native.keySet - Kind.Passage
 
   def prepareOrder(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = order.prepare(s,frozen,kind)
   def compareOrder(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = order.compare(s,frozen,kind)
@@ -38,6 +40,8 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     }
     val partition = order.partition(s,frozen,kind)
     check(partition.compared == Frontier.End,kind,Refusal.NotReady)
+    if (batchKinds(kind) && (bounds.records > 1 || kind == Kind.Piece))
+      return batchParents(s,kind,after,cut,bounds,snapshot,partition)
     enableSeeks(s)
     requirePoints(s,kind)
     val ask = math.min(bounds.records,nativeUnit)
@@ -88,6 +92,126 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     val page = Page(result,next)
     page.check(kind,after,snapshot,bounds)
     ParentPage(ReadPage(page,visited,budget.spent,framed),fields.result())
+  }
+
+  private def batchParents(s: ReadSession,kind: Kind,after: Option[Cursor],cut: Option[Key],bounds: Bounds,snapshot: Digest,
+    partition: PostgresTransferOrderSeam.Partition): ParentPage = {
+    import PostgresFrozenTransferBatch.{NativePrefix, Outcome, Suffix}
+    requireBatchOrders(s,kind)
+    val budget = new Budget(kind,NativeBytes)
+    val limit = bounds.records+1
+    budget.charge(BatchTupleBytes*(limit+parentGroup))
+    val selected = Vector.newBuilder[NativeChild]
+    var examined = 0
+    var anchor = cut
+    var first = cut.map(k => partition.covering(k).getOrElse(throw TransferFailure(Refusal.InvalidCursor,Some(kind))))
+    var parents = Iterator.empty[PostgresTransferOrderSeam.Entry]
+    var lastGroup = false
+    while (examined < limit && (first.nonEmpty || parents.hasNext || !lastGroup)) {
+      val resume = first.nonEmpty
+      if (!resume && !parents.hasNext) {
+        val ask = math.min(parentGroup,limit-examined)
+        val group = partition.seek(anchor,ask)
+        parents = group.iterator
+        lastGroup = group.size < ask
+      }
+      if (resume || parents.hasNext) {
+        val entry = first.getOrElse(parents.next()); first = None
+        val parent = start(entry,kind)
+        val child = childOrder(s,parent)
+        val local = Option.when(resume)(cut.get)
+        local.foreach { k =>
+          check(k.parts.startsWith(parent.parts),kind,Refusal.InvalidCursor)
+          verifyCut(s,k,parent,child)
+        }
+        val range = batchChildren(s,parent,child,local.map(_.parts(parent.parts.size)),limit-examined)
+        check(resume || range.nonEmpty,kind,Refusal.ManifestMismatch)
+        if (kind == Kind.Piece) check(!range.iterator.sliding(2).withPartial(false).exists { pair =>
+          pair(0).ordinal == pair(1).ordinal
+        },kind,Refusal.InvalidDensity)
+        selected ++= range
+        examined += range.size
+        anchor = Some(parent)
+      }
+    }
+    val positions = selected.result()
+    val prefix = NativePrefix(positions.take(bounds.records),positions.drop(bounds.records).headOption.fold[Suffix[NativeChild]](Suffix.Exhausted)(Suffix.Lookahead(_)))
+    val pending = if (kind == Kind.Piece) {
+      // A real singleton keeps the independently admitted datum and vector routes.
+      if (prefix.positions.size <= 1) prefix.positions.map { child =>
+        val k = child.pieceKey
+        Pending(k,b => b.singleton { one => one.charge(BatchTupleBytes); piece(s,k,one) })
+      } else batchPieces(s,prefix.positions,budget)
+    } else batchScalars(s,kind,prefix.positions,budget)
+
+    val records = Vector.newBuilder[Record]
+    val fields = Vector.newBuilder[PreparedField]
+    var framed = 0L; var consumed = 0; var stop = false
+    val ready = pending.iterator
+    while (!stop && ready.hasNext) {
+      val p = ready.next()
+      val loaded = try {
+        val row = p.load(budget)
+        check(key(row.record) == p.key,kind,Refusal.ManifestMismatch)
+        Some(row -> encode(row.record).size.toLong)
+      } catch { case e: TransferFailure if e.code == Refusal.Limit && consumed > 0 => None }
+      loaded match {
+        case Some((row,frame)) if frame <= bounds.bytes-framed =>
+          records += row.record; fields ++= row.fields; framed += frame; consumed += 1
+        case _ => check(consumed > 0,kind,Refusal.Limit); stop = true
+      }
+    }
+    val result = records.result()
+    val exhausted = prefix.suffix == Suffix.Exhausted && consumed == prefix.positions.size
+    val next = Option.when(!exhausted)(Cursor(kind,snapshot,CursorPosition.Keyset(key(result.last))))
+    val outcome = Outcome(examined,PostgresFrozenTransferBatch.Charge(budget.total,0L,0L),consumed,
+      prefix.positions.take(consumed).lastOption,exhausted,next,fields.result())
+    val page = Page(result,outcome.emitted)
+    page.check(kind,after,snapshot,bounds)
+    ParentPage(ReadPage(page,outcome.examined,outcome.charged.native,framed),outcome.fields)
+  }
+
+  private def batchScalars(s: ReadSession,kind: Kind,positions: Vector[NativeChild],budget: Budget): Vector[Pending] = {
+    val data = if(positions.headOption.exists(_.bytes > budget.remaining)) {
+      budget.singleton { one =>
+        val first = positions.head
+        one.charge(first.bytes)
+        one.charge(java.lang.Long.BYTES.toLong)
+        loadBatchScalars(s,kind,Vector(first))
+      }
+    } else {
+      val (admitted,charged) = admit(kind,positions.map(p => p -> p.bytes).toList,budget.remaining)
+      budget.charge(charged)
+      if(admitted.isEmpty) Vector.empty else loadBatchScalars(s,kind,admitted.toVector)
+    }
+    data.map(r => Pending(key(r),_ => Candidate(r,Vector.empty)))
+  }
+
+  private def batchPieces(s: ReadSession,positions: Vector[NativeChild],budget: Budget): Vector[Pending] = {
+    if (!payloads.supportsBatch) return positions.map(p => Pending(p.pieceKey,b => { b.charge(BatchTupleBytes); piece(s,p.pieceKey,b) }))
+    val out = Vector.newBuilder[Pending]
+    val scratch = new PostgresFrozenTransferPublicationValues.PieceScratch
+    var rest = positions
+    var loaded = 0
+    var clipped = false
+    while (!clipped && rest.nonEmpty) {
+      val group = rest.takeWhile(_.parent == rest.head.parent)
+      val ids = group.map(p => PieceId(asId(p.parent.parts.head),Math.toIntExact(p.ordinal),p.id.get))
+      val records = try payloads.batchPieceGroup(s,ids,budget,scratch) catch {
+        case f: TransferFailure if f.code==Refusal.Limit => Vector.empty
+      }
+      if (records.isEmpty && loaded==0) {
+        val k = group.head.pieceKey
+        out += Pending(k,b => b.singleton { one => one.charge(BatchTupleBytes); piece(s,k,one) })
+      }
+      records.zip(group).foreach { case ((record,fields),p) =>
+        out += Pending(p.pieceKey,_ => Candidate(record,fields))
+      }
+      loaded += records.size
+      clipped = records.size < group.size
+      rest = rest.drop(group.size)
+    }
+    out.result()
   }
 
   private def point(s: ReadSession, kind: Kind, entry: PostgresTransferOrderSeam.Entry, budget: Budget): Candidate = {
@@ -199,8 +323,9 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
   private def childOrder(s: ReadSession,parent: Key): Children =
     if (parent.kind == Kind.Piece && flatStage(s,asId(parent.parts.head))) flatPieces else native(parent.kind)
 
-  private def verifyCut(s: ReadSession, cut: Key, parent: Key): Unit = {
-    val table = childOrder(s,parent)
+  private def verifyCut(s: ReadSession, cut: Key, parent: Key): Unit = verifyCut(s,cut,parent,childOrder(s,parent))
+
+  private def verifyCut(s: ReadSession, cut: Key, parent: Key, table: Children): Unit = {
     val parts = parent.parts :+ cut.parts(parent.parts.size)
     val predicate = table.columns.map(_ + "=?").mkString(" AND ")
     val from = s"FROM ONLY ${s.table(table.table)} WHERE $predicate"
