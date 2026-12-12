@@ -184,9 +184,11 @@ publication, or the next projection of the same version, copies its chunks to `r
 ## Staged versions (Manifest)
 
 Construct the index with `new ClickHouseRetrieval(namespace, profile, window, preferences, RetrievalLayout.Manifest)`.
-The four-argument constructor still selects `Direct`. Both are layout 3: Manifest's lexical marker has a
-`:manifest` suffix, and an incompatible handle refuses `config` even if it was opened before the binding.
-Admission facts do not bind or check this marker. Direct retains its statements, tables, queue and reads; no
+The four-argument constructor still selects `Direct`. The global layout stays 3; Manifest's namespace rule digest
+has a `:manifest-2` suffix. Its predecessor is refused with `config` even with no queued work, as is an
+occupied namespace without a rule (including one holding only queue rows or a checkpoint). Rebuild such
+Manifest namespaces rather than migrating them or inventing origins. Admission facts do not bind or check this
+marker. Direct retains its statements, tables, queue and reads; no
 Direct path declares or reads Manifest ranges, membership IDs, or metadata. The existing unbound Direct probe
 can still inspect a fact but does not treat it as populated data.
 
@@ -243,6 +245,14 @@ writes. This is logical unlink only: the engine's pass over the configured stage
 payload after both recorded floors permit it (production snapshot/staging horizons: 10 min/1 h). The pass is
 not a bounded delete operation or a latency guarantee. For retained profiles, include their stage tables in the
 collector's inventory.
+
+`collectionBacklog` is a Manifest-only read (`config` on Direct). One aggregation over a namespace's queue at the
+unit snapshot returns the exact live count and oldest origins overall and from purges. It includes the writing
+unit's own puts and deletes, excludes superseded versions and tombstones, and reads no staged payload. It costs
+O(selected queue versions plus the writing unit's queue overlay) and returns one scalar row under the engine's
+normal limits. Origins use the store clock at first enqueue and pass to derived work without changing FIFO order.
+This reports logical work, not pending physical deletion or a reclamation deadline. Backlog reporting does not
+add admission between collectors and writers; keep Manifest collection quiesced while writers run.
 
 ### Carried ranges
 

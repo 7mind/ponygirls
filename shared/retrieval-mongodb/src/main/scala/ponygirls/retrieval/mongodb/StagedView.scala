@@ -1,6 +1,7 @@
 package ponygirls.retrieval.mongodb
 
-import org.bson.{BSONException, BsonDocument}
+import java.time.Instant
+import org.bson.{BSONException, BsonDocument, BsonNull, BsonValue}
 import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.AttributeFilter.Step
@@ -31,7 +32,7 @@ private[mongodb] object StagedView {
     invalid(value.id.nonEmpty, "empty manifest chunk id")
     (Iterator(value.id, value.text, value.provenance.field) ++ value.provenance.pointer ++ value.segments).foreach(RetrievalChecks.encodable)
   }
-  def layoutRule(ns: String): BsonDocument = MongoRetrieval.ruleDocument(ns).append("retrievalLayout", Doc.text("manifest"))
+  def layoutRule(ns: String): BsonDocument = MongoRetrieval.ruleDocument(ns).append("retrievalLayout", Doc.text("manifest-2"))
 }
 
 private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot: ReadUnit) extends RetrievalViews(index, snapshot) {
@@ -71,7 +72,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
       case Some(held) => RetrievalChecks(held == expected, "config", mismatch); true
       case None =>
         val direct = read(Sources, Query(Doc("ns" -> Doc.text(index.ns))).projected(Doc("_id" -> Doc.int(1))))
-        RetrievalChecks(direct.isEmpty && read(Staged, StagedKeys.prefix(s"l/${index.ns}/")).isEmpty, "config", mismatch)
+        RetrievalChecks(direct.isEmpty && read(Staged, keys.occupancy).isEmpty, "config", mismatch)
         false
     }
   }
@@ -110,6 +111,32 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
   override def incarnation(id: String): Incarnation = { SourceAdmission.checkKey(id); checkRule(); fence(id) }
   override def manifestHead(id: String): Option[ManifestHead] = { SourceAdmission.checkKey(id); checkRule(); installed(id).map(rootHead) }
   override def collectionCheckpoint: Long = { checkRule(); get(keys.checkpoint).fold(0L)(_.long("next")) }
+  override def collectionBacklog: CollectionBacklog = {
+    checkRule()
+    val time = Doc.text(s"$$${WorkOrigin.Time}")
+    val purge = Doc.text(s"$$${WorkOrigin.Purge}")
+    def eq(left: BsonValue, right: BsonValue): BsonDocument = Doc("$eq" -> Doc.array(Vector(left, right)))
+    def sum(value: BsonValue): BsonDocument = Doc("$sum" -> value)
+    def min(value: BsonValue): BsonDocument = Doc("$min" -> value)
+    def cond(test: BsonDocument, yes: BsonValue, no: BsonValue): BsonDocument = Doc("$cond" -> Doc.array(Vector(test, yes, no)))
+    val valid = Doc("$and" -> Doc.array(Vector(eq(Doc("$type" -> time), Doc.text("long")), eq(Doc("$type" -> purge), Doc.text("bool")))))
+    val pipeline = Vector(Doc("$match" -> StagedKeys.prefixCondition(keys.workPrefix)), Doc("$group" -> Doc(
+      "_id" -> BsonNull.VALUE,
+      "items" -> sum(Doc.long(1L)),
+      "invalid" -> sum(cond(valid, Doc.long(0L), Doc.long(1L))),
+      "oldest" -> min(time),
+      "oldestPurge" -> min(cond(eq(purge, Doc.flag(true)), time, BsonNull.VALUE)))))
+    rows.aggregate(pipeline, None) match {
+      case Vector() => CollectionBacklog(0L, None, None)
+      case Vector(raw) =>
+        val result = Stored(Staged, raw)
+        val items = result.long("items")
+        if (items <= 0L || result.long("invalid") != 0L) throw MongoFailure.stored(Staged, WorkOrigin.Time)
+        CollectionBacklog(items, Some(Instant.ofEpochMilli(result.long("oldest"))),
+          result.longOption("oldestPurge").map(Instant.ofEpochMilli))
+      case _ => throw MongoFailure.stored(Staged, "collection backlog")
+    }
+  }
   override def stageStatus(value: StageToken): StageStatus = {
     checkRule()
     val held = stage(value)

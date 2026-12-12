@@ -30,6 +30,12 @@ private[mongodb] final class StagedKeys(ns: String) {
   val headPrefix = s"h/$ns/"
   val workPrefix = s"w/$ns/"
   val checkpoint = s"c/$ns"
+  // Check all staged key families when there is no namespace binding, including a queue or checkpoint alone.
+  def occupancy: Query = {
+    val prefixes = Vector("a", "b", "d", "h", "i", "l", "p", "r", "s", "u", "w")
+    val keys = Doc("_id" -> Doc.text(checkpoint)) +: prefixes.map(kind => prefixCondition(s"$kind/$ns/"))
+    Query(Doc("$or" -> Doc.array(keys))).projected(Doc("_id" -> Doc.int(1)))
+  }
   def head(source: String): String = headPrefix + hex(source)
   def life(source: String): String = s"l/$ns/${Keys.base64(source)}"
   private def subject(source: String, incarnation: Incarnation): String = s"$ns/${Keys.base64(source)}/${number(incarnation.epoch)}/"
@@ -53,6 +59,14 @@ private[mongodb] final class StagedKeys(ns: String) {
   def stageWork(root: String): String = workPrefix + s"0/$root"
   def descriptionWork(root: String): String = workPrefix + s"1/$root"
   def detachWork(source: String, incarnation: Incarnation): String = workPrefix + "2/" + subject(source, incarnation)
+}
+
+private[mongodb] final case class WorkOrigin(at: java.time.Instant, purge: Boolean)
+
+private[mongodb] object WorkOrigin {
+  val Time = "originMillis"
+  val Purge = "fromPurge"
+  def of(row: Stored): WorkOrigin = WorkOrigin(java.time.Instant.ofEpochMilli(row.long(Time)), row.flag(Purge))
 }
 
 private[mongodb] object StagedDocuments {
