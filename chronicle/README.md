@@ -602,6 +602,15 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 
 **What exists.**
 
+`ClickHouseSearchUnits` is not wired to either search door. It joins archive, accounts and the pieces and heads
+Manifest namespaces on one native snapshot or in one committing block. A reader-authorized answer also checks the
+indexing epoch in a fresh read. In the owned-server contract fixture, a joined switch fit a configured cap of 12 row
+versions (including the header): 8,681 encoded bytes, 378 ms. The same shape with one more preference row measured
+13 versions and 9,095 encoded bytes on a separate fixture with room. At the 12-row cap both Manifest switch
+reservations passed, but the engine refused that block as `unit-too-large` in 387 ms without sending it. Fresh
+readback found no archive, account or Manifest prefix. This measures the test shape, not a production-size limit;
+rollback leaves any unregistered immutable staging unreachable, not physically erased.
+
 - `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (56: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
   PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the
