@@ -16,8 +16,9 @@ private[clickhouse] object ClickHouseTransferPublicationTagsFacts {
   val GroupBytes = 128L * 1024
   val CensusRows = 512
   val CensusBytes = 1024L * 1024
-  val dependencies = Vector(Logical.Generation, Logical.Interval, Logical.Passage, Logical.Piece, Logical.Source, Logical.Revision)
-  val scan = Vector(Logical.TagDelta, Logical.PublicationTag, Logical.LineageTag) ++ dependencies
+  val restoredSweep = Vector(Logical.TagDelta, Logical.PublicationTag, Logical.LineageTag,
+    Logical.Generation, Logical.Interval, Logical.Passage, Logical.Piece)
+  val scan = restoredSweep ++ Vector(Logical.Source, Logical.Revision)
 
   def refuse(k: Key, code: Refusal): Nothing = throw TransferFailure(code, Some(k.kind), Some(rangeOf(k)))
   def requireAt(ok: Boolean, k: Key, code: Refusal): Unit = if (!ok) refuse(k, code)
@@ -136,7 +137,8 @@ private[clickhouse] object ClickHouseTransferPublicationTagsFacts {
           // Gen's native row contains the cut itself, not just the portable window reference.
           requireAt(!r.lineage.flatMap(_.cut).exists(_.isInstanceOf[Value.Blocked]), k, Refusal.Limit)
           generations(r.id.id) = generation(r); portable(r.id.id) = r
-          sourceIds += r.id.session; revisionIds += RevisionId(r.id.session, r.revision)
+          sourceIds += r.id.session
+          if (!r.retired) revisionIds += RevisionId(r.id.session, r.revision)
         case r: Record.Source => sources(r.session) = r
         case r: Record.Revision => revisions(r.id) = r
         case r: Record.Interval if r.segment == SegmentKind.Piece => intervals += r
@@ -150,6 +152,12 @@ private[clickhouse] object ClickHouseTransferPublicationTagsFacts {
           lineage(r.lineage) = lineage.getOrElse(r.lineage, Map.empty).updated(r.tag, r.pieces)
         case _ => refuse(k, Refusal.InvalidRecord)
       }
+    }
+
+    def archiveKeys: Vector[Key] = {
+      val sourceKeys = sourceIds.iterator.map(id => Key(Logical.Source, Vector(Part.Id(id))))
+      val revisionKeys = revisionIds.iterator.map(r => Key(Logical.Revision, Vector(Part.Id(r.session), Part.Num(r.revision.toLong))))
+      (sourceKeys ++ revisionKeys).toVector.sorted(using keyOrder)
     }
 
     def finish(): Map[Key, ponygirls.clickhouse.Row] = {

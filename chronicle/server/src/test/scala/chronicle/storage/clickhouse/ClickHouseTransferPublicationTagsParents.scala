@@ -118,8 +118,13 @@ private[clickhouse] object ClickHouseTransferPublicationTagsParents {
       val (origin, lane, items) = data; val ordinal = items.rows.head.ordinal
       BatchRow.row(StoredBatch(gs(origin).lineage.get.id, lane, origin, ordinal.toInt, name, "", (0, ordinal), (0, ordinal + 1L), 0, items.rows.size.toLong))
     }
-    def stage(r: Record): NativeRow = NativeRow(Json.fromString(token(r)), Vector.empty)
-    def restore(k: Logical, j: Json): Record = j.asString.flatMap(dictionary.get).filter(_.kind == k).getOrElse(bad(k))
+    private def document(r: Record): Json = r match {
+      case rev: Record.Revision => Json.arr(Json.fromString(token(r)), semantic(rev.envelope))
+      case _ => Json.arr(Json.fromString(token(r)))
+    }
+    def stage(r: Record): NativeRow = NativeRow(document(r), Vector.empty)
+    def restore(k: Logical, j: Json): Record = j.asArray.flatMap(_.headOption).flatMap(_.asString).flatMap(dictionary.get)
+      .filter(r => r.kind == k && document(r) == j).getOrElse(bad(k))
     def cost(r: Record, source: FrozenRecord): IO[Cost] = IO {
       val staged = insert(r)
       val name = staged.map(batch(_, SizedStage))

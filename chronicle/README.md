@@ -809,6 +809,9 @@ records applied-delta history. Resolve the excluded stage on PostgreSQL before f
 No tag product requires a staged INSERT or consumes another focus. Scratch and named products coexist until
 collection after Complete.
 
+Restored tag coverage seeks only the source and revision keys bound to retained generations;
+unrelated archive history is not materialized in that unit.
+
 The offline census is bounded to 512 relevant records and 1 MiB of charged frames and order keys, with up to
 128 records and 128 KiB per tag group or origin payload lane. The configured answer budget can lower the byte
 bounds. Native verification audits the whole count-kind keys before reading lineage/generation prefixes, and

@@ -164,6 +164,64 @@ final class PostgresToClickHousePublicationTagsTest extends munit.FunSuite {
     } }
   }
 
+  test("tag coverage reaches Ready when unrelated revision frames exceed a whole restored unit") {
+    postgres { config => started(config) { db =>
+      val pg = new PostgresArchive(db, config)
+      val written = write(pg, config)
+      val tailRevisions = 6
+      val field = "a" * 7000
+      val previous = written.inputs.metadata
+      val description = previous.copy(title = field, project = Some(field), workdir = Some(field), gitRemote = Some(field),
+        gitBranch = Some(field), gitCommit = Some(field), model = Some(field))
+      var messages = written.inputs.messages
+      for (i <- 0 until tailRevisions) {
+        messages = messages :+ chronicle.PublicationFixtures.context(messages.size)
+        val next = chronicle.PublicationFixtures.request(messages, Some(written.inputs.source), written.child.revision + i)
+        pg.ingest("a", next.copy(metadata = description))
+      }
+      val limits = Bounds(4, 256L * 1024)
+      val input = inputs(config, db); val binding = input.binding
+      ClickHouseFixture { f =>
+        val cfg = Engines.config(f.db, Engines.Units)
+        val default = ClickHouseTransfer.resource(cfg, input.declaration, binding.placement, binding.accountKeyIdentity,
+          binding.adoption, binding.policy, limits)
+        val fence = new PostgresTransferFence(db, binding)
+        (for {
+          root <- folder
+          empty <- Resource.eval(default.use(pristine))
+          frozen <- Resource.eval(fence.freeze(FreezeRequest(FreezeId(UUID.randomUUID()), empty.head.target, Placement.Store)))
+          read <- PostgresTransferPreparation.open(fence, frozen, root, db.profiles, config.indexingPolicy.defaultEnabled, None)
+        } yield read).use { read => for {
+          _ <- read.prepareForSeal(Wide, Single)
+          slice <- captured(prepared(read, all.toSet), all, read.frozen)
+          _ <- IO {
+            val linked = slice.rows(Logical.Generation).collect { case g: Record.Generation => g.revision }.toSet
+            assertEquals(linked, Set(written.root.revision, written.child.revision))
+            val unused = slice.rows(Logical.Revision).collect {
+              case r: Record.Revision if !linked(r.id.revision) => r.envelope match {
+                case Value.SemanticJson(j) => utf8(j.noSpaces).size.toLong
+                case _ => fail("the unused revision envelope was not inline")
+              }
+            }
+            assertEquals(unused.size, tailRevisions)
+            assert(unused.forall(_ < limits.bytes) && unused.sum > limits.bytes)
+            println(s"tag coverage: ${unused.size} unworked revision envelopes total ${unused.sum} bytes against a ${limits.bytes}-byte unit")
+            assert(slice.rows(Logical.PublicationTag).nonEmpty && slice.rows(Logical.LineageTag).nonEmpty)
+          }
+          parents = (archiveKinds ++ publicationKinds).toVector.flatMap(slice.rows)
+          entrance = ClickHouseTransferPublicationTagsParents.entrance(f, cfg, input.declaration, binding, limits, parents)
+          staged <- entrance.use(copy(_, slice, limits))
+          _ <- entrance.use { t =>
+            fill(t, slice.reservation, limits, staged) *> t.standing(Some(slice.reservation.id)).map {
+              case TargetStanding.Reserved(_, progress) => assertEquals(progress.phase, Phase.Ready)
+              case other => fail(s"unexpected standing: ${other.getClass.getSimpleName}")
+            }
+          }
+        } yield () }.unsafeRunSync()
+      }
+    } }
+  }
+
   test("a real prepared frozen flat-stage delta, including zero, is not applied history") {
     postgres { config => started(config) { db =>
       val pg = new PostgresArchive(db, config)

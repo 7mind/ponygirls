@@ -110,7 +110,7 @@ private[clickhouse] final class ClickHouseTransferPublicationTags(config: Engine
   def coverage(stage: StageView, position: Option[Bytes]): Option[Bytes] = {
     requireAt(position.isEmpty, Key(Logical.PublicationTag, Vector.empty), Refusal.InvalidCursor)
     val checked = census(stage.binding, stage.bounds, config.maxAnswerBytes)
-    scan.foreach { kind =>
+    restoredSweep.foreach { kind =>
       var previous = Option.empty[Key]
       var next = stage.next(kind, Vector.empty, previous)
       while (next.nonEmpty) {
@@ -119,6 +119,11 @@ private[clickhouse] final class ClickHouseTransferPublicationTags(config: Engine
         checked.add(row)
         previous = Some(k); next = stage.next(kind, Vector.empty, previous)
       }
+    }
+    // A StageView charges every restored frame. Use the same archive keys as the frozen census,
+    // without restoring the intervening unworked revisions or unrelated sources.
+    checked.archiveKeys.foreach { k =>
+      checked.add(stage.get(Link.Exact(k)).getOrElse(refuse(k, Refusal.MissingLink)))
     }
     checked.finish()
     None
