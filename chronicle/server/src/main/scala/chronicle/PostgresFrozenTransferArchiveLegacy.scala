@@ -27,6 +27,16 @@ private[chronicle] object PostgresFrozenTransferArchiveLegacy {
     select(s, id, s"(pg_catalog.jsonb_path_query_first(snapshot,'$path') #>> '{}')::integer")
   }
 
+  final case class FileMetadata(size: Query, payload: Query)
+  def fileMetadata(s: ReadSession, id: RevisionId, ordinal: Int): FileMetadata = {
+    import PostgresFrozenTransferRead.{accountFieldBytes, charge}
+    requireRead(ordinal >= 0, Refusal.InvalidRecord, Kind.RevisionFile)
+    val path = s"snapshot #>> ARRAY['files', '$ordinal', 'path']"
+    val hash = s"snapshot #>> ARRAY['files', '$ordinal', 'sha256']"
+    val length = s"pg_catalog.octet_length(snapshot #>> ARRAY['files', '$ordinal', 'content'])"
+    FileMetadata(select(s, id, charge(accountFieldBytes(path), accountFieldBytes(hash))), select(s, id, s"$path,$hash,$length"))
+  }
+
   def raw(s: ReadSession, id: RevisionId, file: Int, from: Long, length: Int): Query = {
     requireRead(file >= 0 && from >= 0 && length > 0 && length <= BlockBytes && from <= Int.MaxValue.toLong - length,
       Refusal.InvalidBytes, Kind.FileBlock)

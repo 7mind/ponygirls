@@ -152,7 +152,11 @@ object PostgresFrozenTransferArchiveMeasurements {
             // A new pool cannot borrow the backend that planted or ran the preceding measurement. Its
             // kernel high-water mark belongs to this unit (and session initialization), not the ingest.
             Using.resource(new Database(config, db.profiles)) { pool =>
-              timed(s"$label whole unit")(PostgresTransferFenceFixture.current(pool).readFrozen(frozen)(body).unsafeRunSync())
+              timed(s"$label whole unit")(PostgresTransferFenceFixture.current(pool).readFrozen(frozen) { s =>
+                val pid = Sql.one(s.connection, "SELECT pg_catalog.pg_backend_pid()")(_.getInt(1)).get
+                val before = peak(pid)
+                try body(s) finally println(s"$label whole unit backend-hwm-before=$before backend-hwm-after=${peak(pid)}")
+              }.unsafeRunSync())
             }
           }
           val (stored, expanded) = unit("legacy sizes") { s =>
@@ -165,20 +169,27 @@ object PostgresFrozenTransferArchiveMeasurements {
           val late = MessageCount - 1
           val byteAt = (FileBytes.toLong - 1) / BlockBytes * BlockBytes
           val byteCount = (FileBytes - byteAt).toInt
-          unit("late message plan") { s =>
-            PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.LegacyPositions, PostgresFrozenTransferArchive.Revisions))
-            val table = s.table(PostgresFrozenTransferArchive.LegacyPositions.relation)
-            val seek = Query(s"SELECT session_id,revision,position FROM ONLY $table WHERE (session_id,revision,position)>(?,?,?) ORDER BY session_id,revision,position LIMIT 1",
-              Seq(id.session, id.revision, late-1))
-            plan(s, "message position large preceding population", seek)
-            plan(s, "message position small preceding population", seek.copy(args = Seq(neighbor.session, neighbor.revision, 1)))
-            val source = PostgresFrozenTransferArchiveLegacy.message(s, id, late)
-            plan(s, "message size", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT pg_catalog.pg_column_size(value) FROM datum"))
-            plan(s, "message render", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT value::text FROM datum"))
-          }
-          unit("late raw plan") { s =>
-            PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.Revisions))
-            plan(s, "raw", PostgresFrozenTransferArchiveLegacy.raw(s, id, 0, byteAt, byteCount))
+          val populations = Vector(("large", id, late, byteAt, byteCount), ("small", neighbor, 2, 0L, 8))
+          populations.foreach { (label, revision, position, offset, length) =>
+            unit(s"late message plans $label") { s =>
+              PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.LegacyPositions, PostgresFrozenTransferArchive.Revisions))
+              val table = s.table(PostgresFrozenTransferArchive.LegacyPositions.relation)
+              val seek = Query(s"SELECT session_id,revision,position FROM ONLY $table WHERE (session_id,revision,position)>(?,?,?) ORDER BY session_id,revision,position LIMIT 1",
+                Seq(revision.session, revision.revision, position-1))
+              plan(s, s"$label position", seek)
+              val source = PostgresFrozenTransferArchiveLegacy.message(s, revision, position)
+              plan(s, s"$label message size", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT pg_catalog.pg_column_size(value)::bigint,pg_catalog.pg_column_compression(value),pg_catalog.current_setting('server_encoding')='UTF8' FROM datum"))
+              plan(s, s"$label message render", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT value::text FROM datum"))
+            }
+            unit(s"late file plans $label") { s =>
+              PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.Revisions))
+              val meta = PostgresFrozenTransferArchiveLegacy.fileMetadata(s, revision, 0)
+              plan(s, s"$label legacy message count", PostgresFrozenTransferArchiveLegacy.count(s, revision, files = false))
+              plan(s, s"$label legacy file count", PostgresFrozenTransferArchiveLegacy.count(s, revision, files = true))
+              plan(s, s"$label file metadata size", meta.size)
+              plan(s, s"$label file metadata payload", meta.payload)
+              plan(s, s"$label raw payload", PostgresFrozenTransferArchiveLegacy.raw(s, revision, 0, offset, length))
+            }
           }
           System.gc() // isolate rendering's JVM-pool high water from planting
           unit("late message") { s => rendering(s, "late legacy message", PostgresFrozenTransferArchiveLegacy.message(s, id, late)) }
@@ -216,13 +227,30 @@ object PostgresFrozenTransferArchiveMeasurements {
             val page = prepared.parents(s, frozen, Kind.FileBlock, Some(rawCursor), oneRow).read.page
             require(page.records.size == 1)
           }
-          unit("late independent file window") { s => require(prepared.fileWindow(s, frozen, file, byteAt, byteCount).size == byteCount) }
-          // Each message selects its snapshot three times; each emitted file block includes two array counts,
-          // two path/digest probes, three metadata extractions, and the window itself. The rest depends on
-          // the closure and block comparison the integration runs. The sum is not physical I/O.
-          val eachPass = BigInt(stored) * (3L * MessageCount + 8L * rawWindows)
-          val additionalPrefixAndFileProof = BigInt(stored) * (16L * rawWindows)
-          println(s"legacy windows=$rawWindows repeated-stored-bytes/copy-lower=$eachPass repeated-stored-bytes/seal-lower=${eachPass + additionalPrefixAndFileProof}")
+          unit("late independent file window") { s => require(prepared.storeFileWindow(s, frozen, file, byteAt, byteCount).size == byteCount) }
+          // Count only accesses to the large snapshot. A semantic proof selects it three times
+          // (size, numeric/depth probe, text); Revision also has two array counts. Each file block has
+          // two counts, two size extractions, three metadata extractions, and one raw extraction.
+          val parentWalk = 3L * MessageCount + 5
+          // Origin reads two counts twice (row and resume); RevisionFile and File each read a seven-fetch
+          // row and a two-fetch resume; FileBlock rereads seven metadata scalars when crossing its end.
+          val remainingKinds = 4L + 9L + 9L + 8L * rawWindows + 7L
+          val copyFetches = parentWalk + remainingKinds
+          // Each order walk reads two counts for Origin, Message, RecordKey, RevisionFile, and File.
+          // FileBlock additionally reads the seven-fetch row, then two counts on leaving its slots.
+          val largeKey = Key(Kind.Revision, Vector(Part.Id(id.session), Part.Num(id.revision)))
+          val smallKey = Key(Kind.Revision, Vector(Part.Id(neighbor.session), Part.Num(neighbor.revision)))
+          val prepare = 19L + (if (keyOrder.lt(largeKey, smallKey)) 2L else 0L) // the small row checks its base predecessor
+          val compare = 19L
+          val fileProof = 8L * rawWindows
+          val phases = Vector("order-prepare" -> prepare, "order-compare" -> compare, "parent-record" -> parentWalk,
+            "parent-compare" -> parentWalk, "remaining-seal-kinds" -> remainingKinds, "whole-file-proof" -> fileProof,
+            "revision-prefix-proof" -> fileProof)
+          val sealFetches = phases.map(_._2).sum
+          (phases ++ Vector("seal-known" -> sealFetches, "copy" -> copyFetches)).foreach { (phase, fetches) =>
+            println(s"legacy projection phase=$phase snapshot-fetches=$fetches repeated-stored-bytes=${BigInt(stored) * fetches}")
+          }
+          println("legacy projection assumes one seal traversal doubles as parent recording; add a parent walk if integration uses a separate recording walk")
           val cancelling = fence.beginCancel(asked.id).unsafeRunSync()
           fence.thaw(cancelling, PostgresTransferFenceFixture.negative(cancelling), None).unsafeRunSync()
           // Leave deterministic JSONB headroom below JENTRY_OFFLENMASK (postgres utils/jsonb.h)

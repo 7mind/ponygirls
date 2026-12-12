@@ -21,6 +21,9 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
   /** A borrow of disk bytes under the *caller-owned* live exclusive root lease. Acquire/recheck that
     * authority before the checked PostgreSQL unit and hold it through the unit, including at EOF. */
   final case class RootBytes(binding: RootBinding, bytes: ImmutableBytes)
+  // Even a two-byte uploaded part names a distinct object. A unit visits at most this many, independent
+  // of the file length and of how many objects the calling grid window still needs.
+  private val ObjectsPerUnit = 128
   final case class Cut(revision: RevisionMeta, file: FileId, path: String, ref: ValueRef, nativeBytes: Long)
   final class Reads(authority: Option[RootBytes]) {
     def root(c: UnitRead): RootBytes = (c.placement, authority) match {
@@ -42,13 +45,10 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
     def cut(c: UnitRead, rev: RevisionMeta, file: Int): Cut = {
       c.need(file >= 0 && file < rev.files, Refusal.InvalidCursor)
       val origin = FileId(rev.origin, file)
-      val args = revArgs(rev.id)
-      def read(select: String => Query, path: String, hash: String, length: String, hashInBytes: Boolean,
-        validate: java.sql.ResultSet => Unit = _ => ()): Cut = {
-        val chargeBytes = charge(accountFieldBytes(path), if (hashInBytes) "32" else accountFieldBytes(hash))
-        val admitted = c.must(select(chargeBytes))(_.getLong(1))
+      def read(size: Query, payload: Query, hashInBytes: Boolean, validate: java.sql.ResultSet => Unit = _ => ()): Cut = {
+        val admitted = c.must(size)(_.getLong(1))
         c.need(admitted > 0 && admitted <= NativeBytes, Refusal.Limit)
-        c.must(select(s"$path,$hash,$length")) { r =>
+        c.must(payload) { r =>
           validate(r)
           val end = r.getLong(3)
           c.need(!r.wasNull() && end >= 0, Refusal.InvalidBytes)
@@ -62,7 +62,7 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
         val physical = physicalEpoch(rev)
         def select(cols: String): Query = Query(s"SELECT $cols,source,epoch FROM ONLY ${c.table(Files)} WHERE revision_binding=? AND file_index=?",
           Seq(rev.binding, file))
-        val got = read(select, "path", "sha256", "committed_end", true, r => {
+        val got = read(select(charge(accountFieldBytes("path"), "32")), select("path,sha256,committed_end"), true, r => {
           c.need(c.uuid(r, 4) == rev.id.session && c.uuid(r, 5) == physical, Refusal.MissingLink)
         })
         val exists = c.must(Query(s"SELECT binding,retired FROM ONLY ${c.table(Sources)} WHERE source=?", Seq(rev.id.session))) { r =>
@@ -90,10 +90,8 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
       } else rev.origin match {
         case _: ArchiveOrigin.Epoch => epochCut(c, rev)
         case _: ArchiveOrigin.Legacy =>
-          val path = s"snapshot #>> ARRAY['files', '$file', 'path']"
-          val hash = s"snapshot #>> ARRAY['files', '$file', 'sha256']"
-          val raw = s"pg_catalog.octet_length(snapshot #>> ARRAY['files', '$file', 'content'])"
-          read(cols => Query(s"SELECT $cols FROM ONLY ${c.table(Revisions)} WHERE $RevisionWhere", args), path, hash, raw, false)
+          val queries = PostgresFrozenTransferArchiveLegacy.fileMetadata(c.s, rev.id, file)
+          read(queries.size, queries.payload, false)
       }
     }
 
@@ -119,19 +117,24 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
     def revisionState(c: UnitRead, rev: RevisionMeta, p: Prefix): Bytes = {
       val selected = cut(c, rev, 0)
       val pending = (p.rawBytes & 63).toInt
-      val tail = if (pending == 0) Vector.empty else window(c, selected, p.rawBytes - pending, pending)
+      val tail = new Array[Byte](pending)
+      // A SHA continuation needs at most 63 bytes, hence at most 63 positive-length objects.
+      val read = externalSlice(c, selected, p.rawBytes - pending, tail, 0)
+      c.need(read == pending, Refusal.InvalidBytes)
       val full = p.rawState ++ tail
       val digest = Digest(ResumableSha256.resume(full.toArray).digest.toVector)
       c.need(digest == selected.ref.sha256, Refusal.InvalidBytes)
       full
     }
 
-    def window(c: UnitRead, cut: Cut, offset: Long, size: Int): Bytes = {
+    private def checkRange(c: UnitRead, cut: Cut, offset: Long, size: Int): Unit =
       c.need(offset >= 0 && offset <= cut.ref.length && size >= 0 && size <= BlockBytes && size <= cut.ref.length - offset,
         Refusal.InvalidBytes)
-      if (cut.revision.external) root(c)
+
+    def window(c: UnitRead, cut: Cut, offset: Long, size: Int): Bytes = {
+      c.need(!cut.revision.external, Refusal.Placement)
+      checkRange(c, cut, offset, size)
       if (size == 0) Vector.empty
-      else if (cut.revision.external) externalWindow(c, cut, offset, size)
       else cut.file.origin match {
         case ArchiveOrigin.Legacy(id) => PostgresFrozenTransferArchiveLegacy.window(c.s, id, cut.file.file, offset, size)
         case ArchiveOrigin.Epoch(id) => storeWindow(c, id, offset, size)
@@ -194,8 +197,13 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
           out.state == "published" && out.clean == out.base && out.base == segment.start && out.end == segment.end, Refusal.InvalidBytes)
         out
       }
+      // The named form carries the immutable coordinates and proofs. Reservation-only object IDs are
+      // not extents, even if they have no erase ticket. The range excludes absent offsets natively.
       c.must(Query(s"""SELECT object_id,generation,start_offset,length,sha256,proof,seal,ticket,erased FROM ONLY ${c.table(Objects)}
-        WHERE tail=? AND start_offset<=? ORDER BY start_offset DESC LIMIT 1""", Seq(segment.tail, at))) { r =>
+        WHERE tail=? AND start_offset<=? AND start_offset IS NOT NULL AND length IS NOT NULL
+          AND generation IS NOT NULL AND sha256 IS NOT NULL AND proof IS NOT NULL AND seal IS NOT NULL
+          AND ticket IS NULL AND NOT erased
+        ORDER BY start_offset DESC LIMIT 1""", Seq(segment.tail, at))) { r =>
         import chronicle.storage.files.{FileExtent as NativeExtent, Sha256, WriterGeneration}
         val id = ObjectId.fromBytes(r.getBytes(1)); val generation = WriterGeneration(c.uuid(r, 2))
         val start = r.getLong(3); val length = r.getLong(4); val sha = Sha256.fromBytes(r.getBytes(5))
@@ -214,13 +222,21 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
       c.need(obj.start == at, Refusal.InvalidBytes)
       Record.FileExtent(cut.file, at, obj.id, obj.extent.objectOffset, obj.length, c.sha(obj.sha.hex), root(c).binding)
     }
-    private def externalWindow(c: UnitRead, cut: Cut, offset: Long, size: Int): Bytes = {
-      requireOrders(c.s, Vector(Segments, Tails, Objects))
-      val result = new Array[Byte](size)
-      val end = offset + size
+    /** Fill a bounded slice of the caller's single window buffer, returning its new filled length.
+      * Only the caller finishing the window can expose the buffer. No cursor, hash tail or bytes are
+      * saved in the order index. At a slice boundary the next unit independently rederives this cut.
+      */
+    def externalSlice(c: UnitRead, cut: Cut, offset: Long, result: Array[Byte], filled: Int): Int = {
+      c.need(cut.revision.external, Refusal.Placement)
+      checkRange(c, cut, offset, result.length)
+      c.need(filled >= 0 && filled <= result.length, Refusal.InvalidBytes)
+      root(c)
+      if (filled < result.length) requireOrders(c.s, Vector(Segments, Tails, Objects))
+      val end = offset + result.length
       val step = PostgresFileRows.ProofBlockBytes
-      var at = offset
-      while (at < end) {
+      var at = offset + filled
+      var objects = 0
+      while (at < end && objects < ObjectsPerUnit) {
         val obj = objAt(c, cut, at)
         if (at != offset) c.need(obj.start == at, Refusal.InvalidBytes)
         val until = math.min(end, obj.end)
@@ -237,8 +253,13 @@ private[chronicle] object PostgresFrozenTransferArchiveFiles {
           System.arraycopy(block, intra, result, (at - offset).toInt, n)
           at += n
         }
+        objects += 1
       }
-      result.toVector
+      if (at == end && offset == 0 && end == cut.ref.length) {
+        val digest = Digest(MessageDigest.getInstance("SHA-256").digest(result).toVector)
+        c.need(digest == cut.ref.sha256, Refusal.InvalidBytes)
+      }
+      (at - offset).toInt
     }
   }
 }

@@ -3,8 +3,10 @@ package chronicle.storage.transfer
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as PgFixtures, Wire as ProductWire, *}
-import chronicle.api.{Message, RawFile}
-import chronicle.storage.files.DiskByteFixture
+import chronicle.api.{IngestReceipt, IngestRequest, Message, RawFile, UploadOpen, UploadPhase, UploadState}
+import java.time.{Clock, Instant, OffsetDateTime}
+import scala.concurrent.duration.*
+import chronicle.storage.files.{DiskByteFixture, ObjectId}
 import chronicle.storage.transfer.Manifest.*
 import PostgresFrozenTransferArchiveFiles.{Reads, RootBytes}
 import PostgresFrozenTransferArchiveTestSupport.*
@@ -32,7 +34,49 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       (id, epoch.fold[ArchiveOrigin](ArchiveOrigin.Legacy(r))(ArchiveOrigin.Epoch.apply))
     }.get
   }
-  private def id(r: chronicle.api.IngestReceipt): RevisionId = RevisionId(r.sessionId, r.revision)
+  private def id(r: IngestReceipt): RevisionId = RevisionId(r.sessionId, r.revision)
+
+  private def semantic[A](codec: _root_.baboon.runtime.shared.BaboonJsonCodec[A], data: A): Value =
+    Value.SemanticJson(ProductWire.encode(codec, data))
+  private def proof(raw: String, messages: List[Message]): Prefix = {
+    val bytes = utf8(raw)
+    val texts = messages.map(m => utf8(m.text).size.toLong)
+    val messageBytes = messages.iterator.map(m => utf8(ProductWire.encode(Message.codecJson, m).noSpaces).size.toLong).sum
+    val fragmentBytes = EpochWriter.fragmentTextBytes.toLong
+    Prefix(messages.size, UploadValidation.recordLines(raw).size, bytes.size.toLong, messageBytes,
+      texts.map(n => (n + fragmentBytes - 1) / fragmentBytes).sum,
+      ResumableSha256().update(bytes.toArray).state.toVector,
+      Digest(MessageChain.extend(MessageChain.initial, messages).toVector),
+      messages.flatMap(_.timestamp.map(Instant.parse)).maxOption)
+  }
+  private def sourcePrefix(content: Content): Prefix = proof(content.raw, content.messages.map(m => m.copy(text = SnapshotProjection.text(m.text))))
+
+  // Product status supplies the decision and result. The ordinary row observation supplies only identities
+  // and clock facts the status hides. Contents/counters/state come from the actual accepted inputs.
+  private def terminal(db: Database, observed: UploadState, declaration: UploadOpen, base: Content, accepted: Content,
+    compact: Boolean = false): Record.TerminalUpload = {
+    val (attempt, session, epoch, expires, at) = db.transaction(c => Sql.one(c,
+      "SELECT attempt,session_id,epoch,expires_at,terminal_at FROM ch_uploads WHERE id=?", observed.uploadId) { r =>
+      def at(i: Int) = r.getObject(i, classOf[OffsetDateTime]).toInstant
+      (r.getInt(1), r.getObject(2, classOf[UUID]), r.getObject(3, classOf[UUID]), at(4), at(5))
+    }.get)
+    val start = sourcePrefix(base)
+    val full = sourcePrefix(base ++ accepted)
+    val end = if (compact) full.copy(rawState = full.rawState.dropRight((full.rawBytes & 63).toInt)) else full
+    val phase = Terminal.valueOf(observed.phase.toString)
+    if (phase == Terminal.Expired) assert(!at.isBefore(expires))
+    assertEquals((observed.receivedRawBytes, observed.receivedMessages), (end.rawBytes - start.rawBytes, end.messageCount - start.messageCount))
+    Record.TerminalUpload(observed.uploadId, "a", Uploads.sourceKey(declaration.source), observed.requestId, attempt, session, epoch,
+      observed.append, semantic(UploadOpen.codecJson, declaration), Uploads.declarationDigest(declaration),
+      UploadBase(start.messageCount, start.rawBytes, start.recordCount, start.messageBytes, start.fragmentCount), end,
+      observed.receivedParts, accepted.messages.map(_.recordIndex).maxOption.getOrElse(-1), phase,
+      observed.receipt.map(semantic(IngestReceipt.codecJson, _)), observed.failure, expires, at)
+  }
+  private def marker(accepted: UploadState, input: chronicle.api.UploadPart, whole: Content): Record.UploadPart = {
+    assertEquals(accepted.lastPartSha256, Some(input.sha256))
+    val content = sourcePrefix(whole)
+    Record.UploadPart(accepted.uploadId, input.ordinal, input.sha256, content.messageCount, content.rawBytes, content.recordCount)
+  }
 
   private final class Session(fence: PostgresTransferFence, witness: Frozen, root: Option[RootBytes]) {
     private val reopenOrder = index(witness, PostgresFrozenTransferArchive.orderKinds)
@@ -61,7 +105,7 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       }
       next(None)
     }
-    def window(file: FileId, offset: Long, length: Int): Bytes = checked(s => reader.fileWindow(s, witness, file, offset, length))
+    def window(file: FileId, offset: Long, length: Int): Bytes = read(reader.fileWindow(fence, witness, file, offset, length, IO.unit))
   }
 
   test("committed cuts, legacy positions, record keys and receipts survive narrow paging and a reopen") {
@@ -73,30 +117,52 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       val lead = "{\"id\":\"a\",\"uuid\":\"b\",\"pad\":\""
       val line = lead + "x" * (BlockBytes - 1 - lead.length) + "€\"}"
       val first = Content(List(line), List(Message("m", Some("b"), "user", "literal\u0000projection", None, 0)))
-      val one = archive.ingest("a", request(src, 0, first))
+      val initial = request(src, 0, first)
+      val one = archive.ingest("a", initial)
       val delta = Content(List("{\"id\":\"more\"}"), Nil)
       val grown = first ++ delta
-      val pending = uploads.open("a", declaration(src, 1, grown, Some(first)))
+      val grow = declaration(src, 1, grown, Some(first))
+      val pending = uploads.open("a", grow)
       val accepted = part(0, delta)
       val partState = send(uploads, "a", pending.uploadId, accepted)
       val two = uploads.commit("a", pending.uploadId)
       assertEquals(uploads.commit("a", pending.uploadId), two)
+      val extra = pi("new", "m", "assistant", "continued chain", 2)
+      val continued = grown ++ extra
+      val next = declaration(src, 2, continued, Some(grown))
+      val continuing = uploads.open("a", next)
+      val nextPart = part(0, extra)
+      val nextState = send(uploads, "a", continuing.uploadId, nextPart)
+      val three = uploads.commit("a", continuing.uploadId)
       val further = Content(List("{\"id\":\"private\"}"), Nil)
-      val abort = uploads.open("a", declaration(src, 2, grown ++ further, Some(grown)))
-      send(uploads, "a", abort.uploadId, part(0, further))
+      val abandon = declaration(src, 3, continued ++ further, Some(continued))
+      val abort = uploads.open("a", abandon)
+      val abortPart = part(0, further)
+      val abortState = send(uploads, "a", abort.uploadId, abortPart)
       uploads.abort("a", abort.uploadId)
-      val failed = uploads.open("a", declaration(source(), 0, header(1), None))
+      val failure = declaration(source(), 0, header(1), None)
+      val failed = uploads.open("a", failure)
       assertEquals(code(uploads.commit("a", failed.uploadId)), "content-mismatch")
-      val replacement = request(src, 2, Content(List("{\"id\":\"legacy\"}"), List(Message("old", None, "user", "old body", None, 0))))
+      val short = new PostgresUploads(f.db, f.config, UploadPolicy.production.copy(ttl = 50.millis))
+      val expiring = declaration(source(), 0, header(1), None)
+      val exp = short.open("a", expiring)
+      // The product owns the lease and performs the phase transition. Wait only for this owned row's
+      // real database-clock deadline; no timestamp writes, polling retries or application-clock simulation.
+      f.db.transaction(c => Sql.exec(c, "SELECT pg_sleep(greatest(0,extract(epoch FROM expires_at-clock_timestamp()))::double precision) FROM ch_uploads WHERE id=?", exp.uploadId))
+      val expired = short.status("a", exp.uploadId)
+      assertEquals(expired.phase, UploadPhase.Expired)
+      val replacement = request(src, 3, Content(List("{\"id\":\"legacy\"}"), List(Message("old", None, "user", "old body", None, 0))))
       val legacy = replacement.copy(files = replacement.files :+ RawFile("empty", ProductWire.hash(""), ""))
-      val three = archive.ingest("a", legacy)
-      val emptied = archive.ingest("a", request(source(), 0, Content(Nil, Nil)))
+      val four = archive.ingest("a", legacy)
+      val empty = Content(Nil, Nil)
+      val emptyInput = request(source(), 0, empty)
+      val emptied = archive.ingest("a", emptyInput)
       val discarded = request(source(), 0, header(1))
       val purged = archive.ingest("a", discarded)
       val owner = new PostgresOwnerMutations(new PostgresAccountUnits(f.db))
       assert(owner.mutate("a")(_.purge(purged.sessionId)))
       assertEquals(archive.ingest("a", discarded), purged)
-      val history = Vector(one, two, three, emptied)
+      val history = Vector(one, two, three, four, emptied)
       val expected = history.map { r =>
         val rid = id(r); val (binding, origin) = capture(f.db, rid)
         val source = archive.manifest("a", Allow, rid.session, Some(rid.revision))
@@ -110,10 +176,22 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
         }
         (rid, binding, origin, transcript, contents)
       }
-      val terminalTimes = f.db.transaction(c => Sql.rows(c, "SELECT id,expires_at,terminal_at FROM ch_uploads") { row =>
-        def at(n: Int) = row.getObject(n, classOf[java.time.OffsetDateTime]).toInstant
-        row.getObject(1, classOf[UUID]) -> (at(2), at(3))
-      }.toMap)
+      val expectedRevisions: Vector[Record.Revision] = expected.map { (id, binding, origin, transcript, files) =>
+        val observed = f.db.transaction(c => RevisionContent.request(c, RevisionContent.resolve(c, id.session, id.revision).get))
+        val envelope = ProductWire.encode(IngestRequest.codecJson, observed).mapObject(_.remove("messages").remove("files"))
+        val prefix = origin match {
+          case _: ArchiveOrigin.Epoch => Some(proof(observed.files.head.content, transcript))
+          case _: ArchiveOrigin.Legacy => None
+        }
+        Record.Revision(id, binding, origin, Some(observed.digest), Value.SemanticJson(envelope), prefix, transcript.size, files.size)
+      }
+      val expectedTerminals = Vector(terminal(f.db, uploads.status("a", pending.uploadId), grow, first, delta),
+        terminal(f.db, uploads.status("a", continuing.uploadId), next, grown, extra),
+        terminal(f.db, uploads.status("a", abort.uploadId), abandon, continued, further),
+        terminal(f.db, uploads.status("a", failed.uploadId), failure, empty, empty),
+        terminal(f.db, expired, expiring, empty, empty))
+      val expectedMarkers = Set(marker(partState, accepted, grown), marker(nextState, nextPart, continued),
+        marker(abortState, abortPart, continued ++ further))
       val fence = current(f.db)
       val asked = PostgresTransferFenceFixture.request()
       val witness = read(fence.freeze(asked))
@@ -121,14 +199,21 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       s.indexArchive()
       s.reader.kinds.foreach { k => assert(s.records(k, Small) == s.records(k, Wide), s"$k changed with page size") }
       val revisions = s.records(Kind.Revision).collect { case r: Record.Revision => r }
-      assertEquals(revisions.map(r => (r.id, r.binding, r.origin, r.messages, r.files)).toSet,
-        expected.map((id,b,o,m,f) => (id,b,o,m.size,f.size)).toSet)
+      assertEquals(revisions.toSet, expectedRevisions.toSet)
       val prefix = revisions.find(_.id == id(one)).flatMap(_.prefix).get
-      assertEquals(ResumableSha256.resume(prefix.rawState.toArray).update(utf8(delta.raw).toArray).digest.toVector, ref(utf8(grown.raw)).sha256.bytes)
+      assertEquals(ResumableSha256.resume(prefix.rawState.toArray).update(utf8((delta ++ extra).raw).toArray).digest.toVector,
+        ref(utf8(continued.raw)).sha256.bytes)
+      val end = revisions.find(_.id == id(three)).flatMap(_.prefix).get
+      assertEquals(end.messageChain, Digest(MessageChain.extend(prefix.messageChain.bytes.toArray, extra.messages).toVector))
       val epoch = expected.head._3
-      assertEquals(s.records(Kind.Origin).collect { case r: Record.Origin if r.id == epoch => (r.messageEnd, r.recordEnd) }, Vector(1 -> 2))
-      assertEquals(s.records(Kind.RecordKey).collect { case r: Record.RecordKey if r.origin == epoch => r.index -> r.digest }.toSet,
-        Set(0 -> Digest.hash(utf8("a")), 0 -> Digest.hash(utf8("b")), 1 -> Digest.hash(utf8("more"))))
+      val expectedOrigins = expected.map { (id, _, origin, transcript, file) =>
+        val cut = expectedRevisions.find(_.id == id).flatMap(_.prefix)
+        origin -> Record.Origin(origin, id.session, cut.map(_ => file.head._2), transcript.size, cut.fold(0)(_.recordCount))
+      }.toMap
+      assertEquals(s.records(Kind.Origin).toSet, expectedOrigins.values.toSet[Record])
+      assertEquals(s.records(Kind.RecordKey).toSet, Set[Record](Record.RecordKey(epoch, 0, Digest.hash(utf8("a"))),
+        Record.RecordKey(epoch, 0, Digest.hash(utf8("b"))), Record.RecordKey(epoch, 1, Digest.hash(utf8("more"))),
+        Record.RecordKey(epoch, 2, Digest.hash(utf8("new")))))
       assertEquals(s.records(Kind.Message).collect { case r: Record.Message => (r.origin, r.position, r.id, r.message) }.toSet,
         expected.flatMap((_,_,o,m,_) => m.zipWithIndex.map((v,i) => (o,i,v.id,Value.SemanticJson(ProductWire.encode(Message.codecJson,v))))).toSet)
       assertEquals(s.records(Kind.RevisionFile).collect { case r: Record.RevisionFile => (r.revision,r.file,r.origin,r.path,r.prefix) }.toSet,
@@ -137,20 +222,26 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       assertEquals(s.records(Kind.File).collect { case r: Record.File => r.id -> r.length }.toMap, wholes)
       val selected = FileId(epoch, 0)
       assertEquals(s.window(selected, BlockBytes - 1L, 3), utf8("€"))
-      val data = s.records(Kind.FileBlock).collect { case r: Record.FileBlock if r.file == selected => r.bytes }.flatten
-      assertEquals(data, utf8(grown.raw))
+      val completeFiles = expected.flatMap((_,_,o,_,fs) => fs.map((i,_,b) => FileId(o,i) -> b)).toMap
+      val blocks = completeFiles.toVector.flatMap { (file, bytes) =>
+        bytes.grouped(BlockBytes).zipWithIndex.map((chunk, ordinal) => Record.FileBlock(file, ordinal.toLong * BlockBytes, chunk))
+      }
+      assertEquals(s.records(Kind.FileBlock).toSet, blocks.toSet[Record])
       assertEquals(s.records(Kind.FileExtent), Vector.empty)
-      assertEquals(s.records(Kind.Source).collect { case r: Record.Source if r.session == purged.sessionId => (r.tombstone, r.revision, r.published) },
-        Vector((true, purged.revision, None)))
-      val replay = s.records(Kind.IngestReceipt).collect { case r: Record.IngestReceipt if r.request == discarded.requestId => r }
-      assertEquals(replay.map(r => (r.sourceKey, r.result)), Vector(archive.sourceKey(discarded) ->
-        Value.SemanticJson(ProductWire.encode(chronicle.api.IngestReceipt.codecJson, purged))))
-      assertEquals(s.records(Kind.UploadPart).collect { case r: Record.UploadPart if r.upload == pending.uploadId => (r.position,r.sha256,r.rawEnd,r.recordEnd) },
-        Vector((0,partState.lastPartSha256.get,utf8(grown.raw).size.toLong,2)))
-      assertEquals(s.records(Kind.TerminalUpload).collect { case r: Record.TerminalUpload => r.upload -> r.terminal }.toMap,
-        Map(abort.uploadId -> Terminal.Aborted, pending.uploadId -> Terminal.Committed, failed.uploadId -> Terminal.Failed))
-      assertEquals(s.records(Kind.TerminalUpload).collect { case r: Record.TerminalUpload => r.upload -> (r.expiresAt, r.terminalAt) }.toMap,
-        terminalTimes)
+      val expectedSources = Set[Record](Record.Source(four.sessionId, "a", archive.sourceKey(legacy), four.revision, None, false),
+        Record.Source(emptied.sessionId, "a", archive.sourceKey(emptyInput), emptied.revision, None, false),
+        Record.Source(purged.sessionId, "a", archive.sourceKey(discarded), purged.revision, None, true))
+      assertEquals(s.records(Kind.Source).toSet, expectedSources)
+      val ingests = Vector(initial -> one, legacy -> four, emptyInput -> emptied, discarded -> purged).map { (input, receipt) =>
+        val intent = ProductWire.hash(ProductWire.canonical(ProductWire.encode(IngestRequest.codecJson, input)))
+        Record.IngestReceipt("a", archive.sourceKey(input), receipt.requestId, intent, semantic(IngestReceipt.codecJson, receipt))
+      }
+      val appendedReceipts = Vector(grow -> two, next -> three).map { (open, receipt) =>
+        Record.IngestReceipt("a", Uploads.sourceKey(open.source), receipt.requestId, Uploads.declarationDigest(open), semantic(IngestReceipt.codecJson, receipt))
+      }
+      assertEquals(s.records(Kind.IngestReceipt).toSet, (ingests ++ appendedReceipts).toSet[Record])
+      assertEquals(s.records(Kind.UploadPart).toSet, expectedMarkers.toSet[Record])
+      assertEquals(s.records(Kind.TerminalUpload).toSet, expectedTerminals.toSet[Record])
       val old = s.page(Kind.Message, Small).read.page.next.get
       s.reopen()
       assert(s.page(Kind.Message, Wide, Some(old)).read.page.records.nonEmpty)
@@ -201,22 +292,56 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
         val src = source()
         val first = header(1)
         val last = first ++ Content(List("\"append-€\""), Nil)
-        val (a, b, terminal) = Using.resource(disk.open(root)) { bytes =>
+        val (a, b, terminals, markers, retained) = Using.resource(disk.open(root)) { bytes =>
           Using.resource(new Database(f.config, f.db.profiles)) { sessions =>
             val gate = new PostgresFilePlacement.Gate(sessions)
             val ext = new PostgresFileWrites.External(root, bytes)
             val product = ext.archive(f.db, f.config, RevisionLayoutPolicy.production, RawStream.Policy.production, logstage.IzLogger(), gate)
             val uploads = ext.uploads(f.db, f.config, UploadPolicy.production, gate)
             val committed = product.ingest("a", request(src, 0, first))
-            val opened = uploads.open("a", declaration(src, 1, last, Some(first)))
-            send(uploads, "a", opened.uploadId, part(0, Content(last.lines.drop(first.lines.size), Nil)))
+            val extension = declaration(src, 1, last, Some(first))
+            val opened = uploads.open("a", extension)
+            val delta = Content(last.lines.drop(first.lines.size), Nil)
+            val appendPart = part(0, delta)
+            val seenAppend = send(uploads, "a", opened.uploadId, appendPart)
             val appended = uploads.commit("a", opened.uploadId)
             val pin = product.pin("a", Allow, appended.sessionId, appended.revision, 0)
             assertEquals(product.window("a", Allow, pin, 0L, pin.file.bytes).toVector, utf8(last.raw))
-            (committed, appended, opened.uploadId)
+
+            val privateBytes = Content(List("\"unpublished rear tail\""), Nil)
+            val abandonment = declaration(src, 2, last ++ privateBytes, Some(last))
+            val abandoned = uploads.open("a", abandonment)
+            val privatePart = part(0, privateBytes)
+            val seenPrivate = send(uploads, "a", abandoned.uploadId, privatePart)
+            val tucked = f.db.transaction(c => Sql.one(c,
+              "SELECT o.object_id FROM ch_file_objects o JOIN ch_file_tails t ON o.tail=t.tail WHERE t.owner_id=?",
+              abandoned.uploadId)(r => ObjectId.fromBytes(r.getBytes(1))).get)
+            assertEquals(bytes.read(tucked, 0L, utf8(privateBytes.raw).size).toVector, utf8(privateBytes.raw))
+            uploads.abort("a", abandoned.uploadId)
+            val expected = terminal(f.db, uploads.status("a", abandoned.uploadId), abandonment, last, privateBytes, compact = true)
+            assert((expected.end.rawBytes & 63) != 0, "fixture must leave literal pending bytes on disk")
+            def saved() = f.db.transaction(c => Sql.one(c, "SELECT raw_state,cleaned FROM ch_uploads WHERE id=?",
+              abandoned.uploadId)(r => r.getBytes(1).toVector -> r.getBoolean(2)).get)
+            val (before, cleanedBefore) = saved()
+            assert(!cleanedBefore)
+            val maintenance = PostgresMaintenance.external(f.db.maintenance, logstage.IzLogger(), Clock.systemUTC(), new PostgresFileWrites.Staging(ext, gate))
+            read(maintenance.sweepUploads)
+            val (after, cleanedAfter) = saved()
+            assert(cleanedAfter)
+            assert(!Files.exists(DiskByteFixture.finalPath(disk.path, tucked)))
+            assertEquals(after, before)
+            assertEquals(after, expected.end.rawState)
+            val end = terminal(f.db, uploads.status("a", opened.uploadId), extension, first, delta, compact = true)
+            (committed, appended, Set(end, expected), Set(marker(seenAppend, appendPart, last), marker(seenPrivate, privatePart, last ++ privateBytes)),
+              abandoned.uploadId -> after)
           }
         }
         val (_, origin) = capture(f.db, id(b))
+        val expectedExtents = f.db.transaction(c => Sql.rows[Record.FileExtent](c, """SELECT o.object_id,o.start_offset,o.length FROM ch_file_segments s
+          JOIN ch_file_objects o ON o.tail=s.tail WHERE s.source=? ORDER BY o.start_offset""", b.sessionId) { r =>
+          val objectId = ObjectId.fromBytes(r.getBytes(1)); val offset = r.getInt(2); val length = r.getInt(3)
+          Record.FileExtent(FileId(origin, 0), offset, objectId, 0L, length, ref(utf8(last.raw).slice(offset, offset+length)).sha256, root)
+        }.toVector)
         val placement = Placement.Files(root)
         val fence = current(f.db, stored.copy(placement = placement))
         val witness = read(fence.freeze(PostgresTransferFenceFixture.request(placement)))
@@ -232,11 +357,12 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
           assertEquals(s.records(Kind.FileBlock), Vector.empty)
           val rev = s.records(Kind.Revision).collect { case r: Record.Revision if r.id == id(a) => r }.head
           assertEquals(ResumableSha256.resume(rev.prefix.get.rawState.toArray).update(utf8(last.raw).drop(utf8(first.raw).size).toArray).digest.toVector, ref(utf8(last.raw)).sha256.bytes)
-          val header = s.records(Kind.TerminalUpload).collect { case r: Record.TerminalUpload if r.upload == terminal => r }.head
-          val pending = utf8(last.raw).size & 63
-          val rawState = ResumableSha256().update(utf8(last.raw).toArray).state.toVector
-          assertEquals(header.end.rawState, rawState.dropRight(pending))
+          val headers = s.records(Kind.TerminalUpload).collect { case r: Record.TerminalUpload => r }
+          assertEquals(headers.toSet, terminals)
+          assertEquals(headers.find(_.upload == retained._1).get.end.rawState, retained._2)
+          assertEquals(s.records(Kind.UploadPart).toSet, markers.toSet[Record])
           val extents = s.records(Kind.FileExtent).collect { case e: Record.FileExtent => e }
+          assertEquals(extents, expectedExtents)
           assertEquals(extents.flatMap(e => bytes.read(e.objectId, e.objectOffset, e.length.toInt)), utf8(last.raw))
           val pos = extents.head
           val path = DiskByteFixture.finalPath(disk.path, pos.objectId)

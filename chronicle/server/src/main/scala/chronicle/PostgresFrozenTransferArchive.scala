@@ -1,5 +1,7 @@
 package chronicle
 
+import cats.effect.IO
+
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import PostgresFrozenTransferRead.*
@@ -22,8 +24,33 @@ private[chronicle] final class PostgresFrozenTransferArchive(renderer: Renderer,
   def prepareStep(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = prepared.prepareStep(s, frozen, kind)
   def compareStep(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = prepared.compareStep(s, frozen, kind)
   def orderKinds: Set[Kind] = PostgresFrozenTransferArchive.orderKinds
-  def fileWindow(s: ReadSession, frozen: Frozen, file: FileId, offset: Long, length: Int): Bytes =
-    prepared.fileWindow(new UnitRead(s, Kind.File, frozen.header.placement), frozen, file, offset, length)
+  def storeFileWindow(s: ReadSession, frozen: Frozen, file: FileId, offset: Long, length: Int): Bytes = {
+    val c = new UnitRead(s, Kind.File, frozen.header.placement)
+    c.need(c.placement == Placement.Store, Refusal.Placement)
+    fileReads.window(c, prepared.fileCut(c, frozen, file), offset, length)
+  }
+
+  /** The caller holds the matching exclusive root for this entire IO and rechecks it outside SQL in
+    * `checkRoot`. Each Files slice independently checks the whole Frozen witness under the fence.
+    * The filled prefix of this window is never returned, cached, or made durable. */
+  def fileWindow(fence: PostgresTransferFence, frozen: Frozen, file: FileId, offset: Long, length: Int,
+    checkRoot: IO[Unit]): IO[Bytes] = frozen.header.placement match {
+    case Placement.Store => fence.readFrozen(frozen)(s => storeFileWindow(s, frozen, file, offset, length))
+    case Placement.Files(_) => IO.defer {
+      requireRead(length >= 0 && length <= BlockBytes, Refusal.InvalidBytes, Kind.File)
+      val result = new Array[Byte](length)
+      def next(filled: Int): IO[Bytes] = (checkRoot *> fence.readFrozen(frozen) { s =>
+        val c = new UnitRead(s, Kind.File, frozen.header.placement)
+        val consumed = fileReads.externalSlice(c, prepared.fileCut(c, frozen, file), offset, result, filled)
+        c.need(consumed == result.length || consumed > filled, Refusal.InvalidBytes)
+        if (consumed == result.length) Right(result.toVector) else Left(consumed)
+      }).flatMap {
+        case Right(bytes) => IO.pure(bytes)
+        case Left(consumed) => next(consumed)
+      }
+      next(0)
+    }
+  }
 
   def parents(s: ReadSession, frozen: Frozen, kind: Kind, after: Option[Cursor], bounds: Bounds): ParentPage = {
     val ctx = new UnitRead(s, kind, frozen.header.placement)

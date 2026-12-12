@@ -242,6 +242,29 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
         step(before, at(3, id, Some(n)))
     }
   }
+  /** Walk the base revisions in reverse. The frontier is the actual successor of the next row this
+    * census consumes. At a zero row, an emitting successor is an exit from that gap. Internal zero rows
+    * and a trailing gap have no exit of their own. No preparation selector or predecessor probe is used.
+    */
+  private def revisionFileCensus(c: UnitRead, before: Frontier, successor: Option[RevisionId]): Step =
+    nativeRevision(c, successor, backwards = true) match {
+      case None => step(before, Frontier.End)
+      case Some(id) =>
+        val current = revision(c, id)
+        val exits = if (current.files != 0) Vector.empty else successor.toVector.flatMap { next =>
+          val exit = revision(c, next)
+          if (exit.files == 0) Vector.empty else {
+            val first = files.cut(c, exit, 0)
+            val last = if (exit.files == 1) first else files.cut(c, exit, exit.files-1)
+            def endpoint(file: PostgresFrozenTransferArchiveFiles.Cut): Identity =
+              Identity.Fixed(Kind.RevisionFile, Vector(Part.Id(next.session), Part.Num(next.revision), Part.Num(file.file.file)))
+            val location = Address(Vector[Component](Coordinate.Id(next.session), Coordinate.Number(next.revision)), None)
+            Vector(Entry(Span.Closed(endpoint(first), endpoint(last)), location))
+          }
+        }
+        step(before, at(2, id), exits)
+    }
+
   def compareStep(s: ReadSession, f: Frozen, k: Kind): Boolean = {
     val c = new UnitRead(s, k, f.header.placement)
     walkOrders(c)
@@ -259,7 +282,7 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
         case Some((r, file)) => produce(c, before, r, Some(file), 2)
         case None => nativeRevision(c, revCursor.map(addressId(c, _)), backwards = true) match {
           case None => if (k == Kind.Message) projectionCensus(c, before) else step(before, Frontier.End)
-          case Some(id) if k == Kind.RevisionFile || epochOf(c, id).isEmpty =>
+          case Some(id) if epochOf(c, id).isEmpty =>
             val r = revision(c, id)
             if (k == Kind.Message) certifyLegacyEnds(c, r)
             produce(c, before, r, slots(c, r, r.files, backwards = true), 2)
@@ -269,7 +292,7 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
     }
     val next = if (noPlacement(c)) step(before, Frontier.End) else before match {
       case Frontier.At(3, _, _, _) => projectionCensus(c, before)
-      case _ if k == Kind.RevisionFile => revisionCensus
+      case _ if k == Kind.RevisionFile => revisionFileCensus(c, before, revCursor.map(addressId(c, _)))
       case _ => epochCensus(c, before).getOrElse(revisionCensus)
     }
     partition.compare(next)
@@ -407,13 +430,13 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
       }
     }
   }
-  def fileWindow(c: UnitRead, f: Frozen, file: FileId, offset: Long, length: Int): Bytes = {
+  def fileCut(c: UnitRead, f: Frozen, file: FileId): PostgresFrozenTransferArchiveFiles.Cut = {
     walkOrders(c)
     val p = borrowed(c, f, Kind.File)
     val k = Key(Kind.File, Vector(Part.Archive(file.origin), Part.Num(file.file)))
     val entry = p.covering(k).getOrElse(c.fail(Refusal.MissingLink))
     val rev = revision(c, addressId(c, entry.locator))
     c.need(rev.origin == file.origin, Refusal.MissingLink)
-    files.window(c, files.cut(c, rev, file.file), offset, length)
+    files.cut(c, rev, file.file)
   }
 }
