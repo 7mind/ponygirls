@@ -4698,6 +4698,33 @@ with 977,995 publication tags, 293,965 lineage tags, and 79,720 synthetic parent
 (1.26 s; sum of JVM heap-pool peaks 722,659,832 bytes). The directory charge is not a JVM heap cap. Neither
 sample measures production tag widths, full census time, or outage.
 
+#### MongoDB cohort readback (unwired)
+
+The offline view of rebuild and mass-retry cohorts (kinds 32–33) reads product documents. A request replays
+its immutable receipt and keeps the selected profile separately for status. Its ordinary scalar representation
+is unchanged when it determines the whole receipt; only non-derivable receipt fields are stored separately.
+A member records its original pin, exact completion and retirement independently. A later revision can fulfill
+retirement without completing the captured run. A detached history member needs its owner-qualified request,
+not an invented source, job or pin. Purge drains members into the existing status aggregates, not into the receipt.
+Legacy flags still serve status and retirement but cannot prove missing publication identities for readback.
+
+Admission uses whole inline semantic receipts up to **16 KiB canonical**, and **24 KiB request / 16 KiB member
+BSON**. It refuses non-invertible values and native job/run alias collisions before reservation; the latter can
+exist in PostgreSQL because its index is not unique. No block or side collection substitutes for a receipt.
+An independent, head-bound order admits **10,240 locators and 24 MiB charged order per kind**, with at most
+**8 KiB BSON per locator**. It retains keys only and is rebuilt or reused under the same checked native head.
+Pages separately charge BSON, decoding/canonicalization (24 MiB), and framed bytes; a member’s parent is a
+point read, not a join on live work. No new index or layout is needed. A capacity refusal requires a smaller
+or otherwise representable source archive, not dropping members or reserving a partial target.
+
+In owned fixtures, 2 requests and 1,234 members built the order in 20 ms; 10,240 members in one request built
+it in 96 ms (4,915,200 member BSON bytes, status read in about 1.0 s). Across 10,240 requests at one source and
+epoch, the order took 89 ms and the product retirement check about 0.93 s (9,144,320 combined BSON bytes).
+At both the production-shaped fixture and the ceiling the census used `_id` without fetching documents.
+A late member sized and fetched one member and one parent; EOF needed no probes after checking the head.
+A 16 KiB canonical receipt was 16,636 BSON bytes and allocated about 1.03 MB cumulatively on-thread against
+2,133,504 charged bytes. These are fixture measurements, not coverage or an outage estimate for production.
+
 #### MongoDB registry readback (codec and view only)
 
 Registry readback walks Chronicle's adoption ledger, spaces, profiles, owner targets (including disabled owners),
