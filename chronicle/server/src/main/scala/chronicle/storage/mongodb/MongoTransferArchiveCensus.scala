@@ -23,7 +23,7 @@ private[mongodb] object MongoTransferArchiveCensus {
   final case class RawRange(origin: ArchiveOrigin, from: Long, until: Long, first: Int, end: Int) {
     def key: Key = archiveKey(Kind.RecordKey, origin, Part.Num(end - 1), Part.Hash(LastDigest))
   }
-  val LastDigest: Digest = Digest(Vector.fill(32)(-1.toByte))
+  val LastDigest: Digest = Digest(Vector.fill(32)(0xff.toByte))
   final case class BlockSlot(parent: Key, field: ValueField, length: Long, hash: Digest) {
     def key: Key = Key(Kind.ValueBlock, Vector(Part.Parent(parent), Part.Num(field.ordinal), Part.Num(length - 1)))
   }
@@ -142,7 +142,8 @@ private[mongodb] object MongoTransferArchiveCensus {
               meter.require(native.files.size == 1, Refusal.InvalidRecord)
               if (native.base == number) ArchiveOrigin.Epoch(native.epochIdentity.getOrElse(meter.fail(Refusal.UnrepresentableStaging)))
               else {
-                val previous = frontier.filter(f => originSlots(f._1).extent.epoch == native.extent.epoch).getOrElse(meter.fail(Refusal.MissingLink))
+                val previous = frontier.filter(f => f._1.isInstanceOf[ArchiveOrigin.Epoch] && originSlots(f._1).extent.epoch == native.extent.epoch)
+                  .getOrElse(meter.fail(Refusal.MissingLink))
                 meter.require(native.epochIdentity.isEmpty, Refusal.Duplicate)
                 previous._1
               }
