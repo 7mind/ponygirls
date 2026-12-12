@@ -4020,3 +4020,15 @@ any native write limit. Files are read in exact byte windows; a containing legac
 an 8 MiB datum limit. Each native selection charges examined rows and BSON including a raw predecessor
 even when most of that stride lies outside the logical window. Oversized or unprovable shapes need a
 source-side correction or an explicit limit decision before reservation, not omission during copy.
+
+An owned-replica sample with 38,403 messages and a 146,057,486-byte legacy file wrote 76,956 product
+rows, 153,764 index entries and 356,701,577 BSON bytes in bounded units. Its census took 5.16 s over
+753 units, charging 192,455 row observations and 265,167,113 BSON bytes. A late four-message page
+read 20 projected rows / 554,832 BSON bytes in 50 ms; EOF needed no content rows. A 4,096-byte late
+file window read one 305,527-byte stride in 10 ms. At the single-line ceiling an epoch key seek read
+four strides / 4,194,724 BSON bytes in 50 ms. The 8,388,586-byte canonical message sample charged
+2 product documents, 4 keys and 8,388,960 BSON bytes to promote, excluding control and staging;
+its final semantic block took 141 ms to reread. The legacy census's sampled process heap peak was
+669,321,200 bytes including the preceding fixture write. These are sample sizes and times, not an
+archive capacity or outage claim; actual locator volume depends on revision counts, file counts and
+sparse-key distribution, so the complete frozen source still needs its own preflight.
