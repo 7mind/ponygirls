@@ -120,7 +120,13 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     s.revokeSharing("b","a"); refused("conflict")(use(f,after)(_.fields.browse()))
   }}
   test("distinct per-window restrictions are replayable complete ids, including present-empty and more than a thousand") { check { f =>
-    val s=f.store; val all=List.fill(1001)(s.archive.ingest("a",request("bulk","bulk")).sessionId.toString).toSet
+    val s=f.store; val workers=java.util.concurrent.Executors.newFixedThreadPool(8)
+    val all=try {
+      import scala.jdk.CollectionConverters.*
+      val writes=List.fill(1001)(request("bulk","bulk")).map[java.util.concurrent.Callable[String]](r =>
+        () => s.archive.ingest("a",r).sessionId.toString)
+      workers.invokeAll(writes.asJava).asScala.iterator.map(_.get()).toSet
+    } finally workers.shutdownNow()
     val lone=s.archive.ingest("a",request("lone","lone").copy(metadata=Fixtures.snapshot().metadata.copy(project=Some("rare")))).sessionId
     val q=query("(project:project AND oak) OR (project:project AND elm) OR (project:rare AND ash) OR (project:none AND fir) OR yew").copy(preferRelevance=true)
     val p=ManifestArchiveRules.page(Surface.Cards,"a",q); val calls=ManifestArchiveRules.calls(p)
