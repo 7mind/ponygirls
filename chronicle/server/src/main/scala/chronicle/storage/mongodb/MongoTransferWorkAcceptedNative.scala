@@ -54,6 +54,13 @@ private[mongodb] object MongoTransferWorkAcceptedNative {
       decode += DecodeOverhead + bytes * (if (value) ValueMultiplier else ScalarMultiplier)
       demand(native <= nativeRoom && decode <= DecodeRoom, Refusal.Limit, k)
     }
+    /** Native text bought rendering work only up to its original width. Expanded decimal digits and their
+      * canonical byte vector, whole hash and frame must share the same cumulative materialization budget. */
+    def expansion(additional: Long, k: Key): Unit = {
+      time(k)
+      decode += additional.max(0L) * ValueMultiplier
+      demand(decode <= DecodeRoom, Refusal.Limit, k)
+    }
   }
   def locator(doc: BsonDocument, kind: Kind): String = {
     if (doc.getInt32(LocatorBytes).getValue > MaxLocator) throw TransferFailure(Refusal.Limit, Some(kind))
@@ -130,6 +137,23 @@ private[mongodb] object MongoTransferWorkAcceptedNative {
     demand(bytes <= RowBytes && selected.get(binding).isDocument, Refusal.Limit, k)
     budget.charge(bytes, k, value = false)
     selected.getDocument(binding)
+  }
+  private val PartialType = "partialType"
+  private val ActiveType = "activeType"
+  private val WindowTypes = Doc(Id -> Doc.int(0), PartialType -> Doc("$type" -> Doc.text("$partial")), ActiveType -> Doc("$type" -> Doc.text("$active")))
+  private val TypeBytes = Doc(N -> SizeMeasure, PartialType -> Doc.int(1), ActiveType -> Doc.int(1))
+  /** Skipping the other kind costs a point probe of two fixed-width type names, not a decoded window or
+    * its job/value. Product closure checks the whole base relation independently, including these rows. */
+  def windowEmits(unit: ReadUnit, native: String, k: Key, budget: Budget): Boolean = {
+    budget.time(k)
+    val found = Windows.collection.in(unit).aggregate(Vector(Aggregates.`match`(Filters.eq(Id, native)), Aggregates.limit(1),
+      Aggregates.project(WindowTypes), Aggregates.project(TypeBytes)), None).headOption.getOrElse(refuse(Refusal.TargetChanged, k))
+    budget.charge(found.getInt32(N).getValue, k, value = false)
+    val p = found.getString(PartialType).getValue
+    val m = found.getString(ActiveType).getValue
+    demand((p == "object" || p == "null") && (m == "string" || m == "null" || m == "missing") &&
+      (p == "object" || m != "missing"), Refusal.InvalidRecord, k)
+    if (k.kind == Kind.Partial) p == "object" else m != "missing"
   }
   def exists(unit: ReadUnit, collection: Collection, id: String, k: Key, budget: Budget): Boolean = {
     budget.time(k)

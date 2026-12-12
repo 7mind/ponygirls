@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
-import chronicle.storage.transfer.{Backend, ExportWitness, FreezeId, FreezeRequest, Frozen, NativeHead, Refusal, Reservation, TargetId, TransferFailure}
+import chronicle.storage.transfer.{Backend, ExportView, ExportWitness, FreezeId, FreezeRequest, Frozen, NativeHead, Refusal, Reservation, TargetId, TransferFailure}
 import chronicle.storage.transfer.ImportClosure
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
@@ -454,4 +454,102 @@ final class MongoTransferWorkAcceptedTest extends MongoCheckpointCases {
     val over = witness(store, fixture)
     refused(Refusal.Limit, extra)(page(store, over, Kind.Continuation))
   }}}
+
+  test("compact kept exponents share a cumulative allocation budget within a page") { measured("canonical expansion budget") { MongoFixture { fixture =>
+    val store = started(fixture)
+    val held = claimed(store)
+    val compact = "1e1400000"
+    val hash = IndexCheckpoints.hash(io.circe.parser.parse(compact).toOption.get)
+    val expectedBytes = utf8("1" + "0" * 1400000)
+    val expected = Vector.tabulate(2) { n =>
+      val p = recorded(held.claim, n, decision(held.claim, n), partial(UUID.randomUUID(), "kept fixture"))
+      val meta = KeptPartial(p.profile, p.contentHash, p.inputHash, p.attempt, p.windowFragments, p.coveredFragments, p.continuations,
+        p.stops, p.chain, p.format, hash, 1)
+      val native = StoredWindow(held.job.id, held.job.run, p.window.retry, n, Some(meta), ChainMarker.Absent)
+      store.writing(Windows.inserting(native).and(Values.writing(native.place, Vector(compact))).write)
+      p.copy(kept = Value.Blocked(ValueForm.SemanticJson, ValueRef(expectedBytes.size.toLong, Digest.hash(expectedBytes))), keptHash = hash)
+    }
+    val at = witness(store, fixture)
+    val first = page(store, at, Kind.Partial)
+    assertEquals(first.records, expected.take(1))
+    val reopened = fixture.storage(config)
+    assertEquals(page(reopened, at, Kind.Partial, first.next), Page(expected.drop(1), None))
+  }}}
+
+  test("a product discard and an admitted marker without a partial both retain a present null marker") { measured("cleared standalone markers") { MongoFixture { fixture =>
+    val store = started(fixture)
+    val held = claimed(store)
+    val k = decision(held.claim, 0)
+    val kept = partial(UUID.randomUUID(), "discarded kept answer")
+    assertEquals(store.reserveAnnotation(held.claim, k, false), AnnotationReservation.Reserved(1))
+    assertEquals(store.continueAnnotation(held.claim, k, 1, kept), 1)
+    store.discardPartial(held.claim, k)
+    val cleared = witness(store, fixture)
+    val product: Record.ActiveChain = Record.ActiveChain(windowOf(held.claim, 0), None)
+    assertEquals(page(store, cleared, Kind.ActiveChain).records, Vector(product))
+    assertEquals(page(store, cleared, Kind.Partial).records, Vector.empty)
+    val supplied: Record.ActiveChain = Record.ActiveChain(windowOf(held.claim, 1), None)
+    store.writing(prepareWindow(None, Some(supplied), JobBinding.of(held.job), limits).writes.write)
+    val reopen = fixture.storage(config)
+    val at = witness(store, fixture)
+    assertEquals(page(reopen, at, Kind.ActiveChain).records, ordered(product, supplied))
+    assertEquals(page(reopen, at, Kind.Partial).records, Vector.empty)
+  }}}
+
+
+  /** A paginated frozen input for the prewrite check, built independently of the combined window codec. */
+  private def windowInput(at: ExportWitness, records: Vector[Record], bounds: Bounds): ExportView = new ExportView {
+    def witness: ExportWitness = at
+    def requireUnchanged: IO[Unit] = IO.unit
+    def validateClosure: IO[Unit] = IO.unit
+    def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO.raiseError(new AssertionError("unexpected file read"))
+    def page(kind: Kind, after: Option[Cursor]): IO[Page] = IO {
+      val tail = after.map(_.position.asInstanceOf[CursorPosition.Keyset].last)
+      val next = ordered(records.filter(_.kind == kind)*).iterator.filter(r => tail.forall(keyOrder.lt(_, key(r)))).take(bounds.records + 1).toVector
+      val emitted = next.take(bounds.records)
+      Page(emitted, Option.when(next.size > emitted.size)(Cursor(kind, at.snapshot, CursorPosition.Keyset(key(emitted.last)))))
+    }
+  }
+
+  for (missing <- Vector(Kind.Partial, Kind.ActiveChain)) {
+    test(s"$missing leading and trailing nonemitting windows are checked before preparing any write") { measured(s"prewrite $missing gap") { MongoFixture { fixture =>
+      val store = started(fixture)
+      val held = claimed(store)
+      val kept = partial(UUID.randomUUID(), "gap fixture")
+      val raw = canonicalJson(kept.keptJson)
+      val job = JobBinding.of(held.job)
+      val cap = MongoTransferWorkAcceptedNative.Inspected
+      val bounds = Bounds(37, Bounds.Production.bytes)
+      val before = witness(store, fixture)
+      def p(n: Int): Record.Partial = recorded(held.claim, n, decision(held.claim, n), kept)
+      def m(n: Int): Record.ActiveChain = Record.ActiveChain(windowOf(held.claim, n), None)
+      def skipped(n: Int): Record = if (missing == Kind.Partial) m(n) else p(n)
+      def emitted(n: Int): Record = if (missing == Kind.Partial) p(n) else m(n)
+      def check(rows: Vector[Record]): Unit = MongoTransferWorkAcceptedGaps.check(windowInput(before, rows, bounds), bounds).unsafeRunSync()
+      val prefix = Vector.tabulate(cap - 1)(skipped)
+      val joined = Vector(p(cap), m(cap))
+      val suffix = Vector.tabulate(cap)(n => skipped(cap + n + 1))
+      val fit = prefix ++ joined ++ suffix
+      check(suffix) // The sparse kind can also start and end at EOF without emitting any record.
+      check(fit)
+      refused(Refusal.Limit, emitted(cap))(check((prefix :+ skipped(cap - 1)) ++ joined))
+      refused(Refusal.Limit, emitted(2 * cap + 1))(check(fit :+ skipped(2 * cap + 1)))
+      refused(Refusal.Limit, emitted(2 * cap + 1))(check(suffix :+ skipped(2 * cap + 1)))
+      assertEquals((head(store), rows(fixture, Windows.collection)), (before.head.generation, Vector.empty))
+
+      def plan(n: Int, both: Boolean): Insertion = prepareWindow(
+        Option.when(both || missing == Kind.ActiveChain)(p(n) -> raw), Option.when(both || missing == Kind.Partial)(m(n)), job, limits)
+      store.writing { unit =>
+        (0 until cap - 1).foreach(n => plan(n, both = false).writes.write(unit))
+        plan(cap, both = true).writes.write(unit)
+        (cap + 1 to 2 * cap).foreach(n => plan(n, both = false).writes.write(unit))
+      }
+      val after = witness(store, fixture)
+      val first = page(store, after, missing)
+      assertEquals(first.records, Vector(emitted(cap)))
+      assert(first.next.nonEmpty, "the admitted tail has not yet been inspected")
+      assertEquals(page(fixture.storage(config), after, missing, first.next), Page(Vector.empty, None))
+    }}}
+  }
+
 }

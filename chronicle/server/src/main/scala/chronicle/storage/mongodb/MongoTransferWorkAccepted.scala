@@ -154,7 +154,7 @@ private[mongodb] object MongoTransferWorkAccepted {
       val raw = text(unit, window.place, partial.chunks, k, budget)
       val encoded = bytes(raw, k)
       val json = valueJson(raw, partial.keptHash, k)
-      val canonicalBytes = canonical(json, encoded.size, k)
+      val canonicalBytes = canonical(json, encoded.size, k, width => budget.expansion(width - encoded.size, k))
       budget.time(k)
       canonicalBytes -> wireValue(ValueForm.SemanticJson, canonicalBytes, json)
     }
@@ -183,10 +183,13 @@ private[mongodb] object MongoTransferWorkAccepted {
     }
     private def window(native: String, k: Key): Option[StoredWindow] = raw(Windows.collection, native, k).map(Windows.window)
     def windowRow(native: String, k: Key): Option[Record] = checked(k.kind, Some(k)) {
-      val row = window(native, k).getOrElse(refuse(Refusal.TargetChanged, k))
-      if (!windowLive(row, k)) None
-      else if (k.kind == Kind.ActiveChain) marker(row)
-      else row.partial.map(p => partial(row, p, kept(row, p, k)._2))
+      if (!windowEmits(unit, native, k, budget)) None
+      else {
+        val row = window(native, k).getOrElse(refuse(Refusal.TargetChanged, k))
+        if (!windowLive(row, k)) None
+        else if (k.kind == Kind.ActiveChain) marker(row)
+        else row.partial.map(p => partial(row, p, kept(row, p, k)._2))
+      }
     }
     def block(o: BlockObligation, offset: Long): Bytes = checked(o.parent.kind, Some(o.parent)) {
       val k = o.parent

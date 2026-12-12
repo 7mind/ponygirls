@@ -4340,15 +4340,20 @@ On an owned replica, adding 512 earlier checkpoints and 512 opposite-variant row
 seeks at zero and one examined index keys, zero documents fetched by either locator seek. Product windows
 and attempts use native key order. The source-first continuation keys use a separate size-first census;
 12,288 locators fit (15,433,728 charged bytes, about 90 ms for the late page), and one more refused. The
-order budget is 16 MiB; the measured source has about 2,880 continuations. A 512-candidate nonemitting
-tail reached EOF; 513 refused rather than returning an empty advancing page. The window-ticket census is
+order budget is 16 MiB; the measured source has about 2,880 continuations. Before reservation,
+`MongoTransferWorkAcceptedGaps.check` merges the two frozen window streams once, even if one is empty.
+A leading or interior gap can skip 511 candidates and still visit its next parent. An EOF tail may skip 512;
+513 refuse rather than returning an empty advancing page. Opposite-kind windows only return a fixed-width
+type projection, so they do not consume the full metadata budget of a matching row. The window-ticket census is
 bounded to 512 lists, 25,000 members and 4 MiB BSON. An independent native sweep checks work variants,
 bindings and value ownership; canonical comparison, not a row count, detects live substitutions.
 
 Whole values are capped at 1.5 MiB before reservation, under the target's actual product chunk limit and
 at most 64 chunks. Metadata rows are capped at 32 KiB. Reads bound native BSON to 8 MiB, charge 160 times
 value BSON and 16 times scalar BSON plus 4 KiB per materialization against 288 MiB, and bound elapsed work
-separately. Semantic rendering also checks depth and decimal expansion before canonical allocation. A
+separately. Semantic rendering checks depth and decimal expansion before canonical allocation. Extra canonical
+width uses the same cumulative materialization charge (160 times the additional bytes); it cannot bypass the
+page's allocation bound by advertising a small blocked parent frame. A
 1.5 MiB opaque value cost three product documents, six index entries, and 1,573,708 BSON bytes; the largest
 row was 1,048,723 bytes. One more value byte refused. A 1,152,791-byte kept value returned its 104,215-byte
 tail after reopening with the marker cleared. The opaque and semantic tail reads allocated 23,614,528 and
@@ -4357,8 +4362,9 @@ window; windows are not cached. Production has about 243k checkpoints, 134k refe
 its largest measured checkpoint text was 85,686 bytes. The native seeks bound a page and its discarded
 candidates, not those relations' cardinality. These measurements do not estimate the production outage.
 
-The import family must check the exclusive own/reference coordinates and price the joined window and all
-its chunks, including the sibling's stage cleanup, in preflight. It must refuse incompatible or non-fitting
+The import family must run the gap merge once before admitting its first window cost (partial or marker),
+check the exclusive own/reference coordinates, and price the joined window and all its chunks, including
+the sibling's stage cleanup, in preflight. It must refuse incompatible or non-fitting
 state by type, kind and range before reservation. Smaller pages do not fix an indivisible value or a complete
 census over its limit. Preserve the frozen source and use a build or target with measured room; do not trim
 history to make the transfer fit.

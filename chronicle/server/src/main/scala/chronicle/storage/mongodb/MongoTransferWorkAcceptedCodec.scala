@@ -131,7 +131,8 @@ private[mongodb] object MongoTransferWorkAcceptedCodec {
     case ChainMarker.Live(chain) => Some(Record.ActiveChain(scope(window), Some(chain)))
   }
 
-  /** Size the complete shared product row once, with its siblings and kept chunks in the same insertion plan. */
+  /** Size the complete shared product row once, with its siblings and kept chunks in the same insertion plan.
+    * Preflight first runs [[MongoTransferWorkAcceptedGaps.check]] over both kinds; no single row proves pageability. */
   def prepareWindow(part: Option[(Record.Partial, Bytes)], active: Option[Record.ActiveChain], job: JobBinding, limits: CheckpointLimits): Insertion = {
     val focus = part.map(_._1).orElse(active).getOrElse(throw TransferFailure(Refusal.InvalidRecord, Some(Kind.Partial)))
     val k = key(focus)
@@ -230,7 +231,8 @@ private[mongodb] object MongoTransferWorkAcceptedCodec {
   }
   /** Canonical numbers may expand exponents. Account for the plain decimal width before calling the frozen
     * printer, and cap the result. Kept answer coordinates are small integers, but retained BSON is untrusted. */
-  def canonical(json: Json, sourceBytes: Int, k: Key): Bytes = {
+  def canonical(json: Json, sourceBytes: Int, k: Key): Bytes = canonical(json, sourceBytes, k, _ => ())
+  def canonical(json: Json, sourceBytes: Int, k: Key, admitWidth: Long => Unit): Bytes = {
     demand(sourceBytes <= ValueBytes, Refusal.Limit, k)
     var width = 0L
     def charge(next: Long): Unit = { width += next; demand(width <= ValueBytes, Refusal.Limit, k) }
@@ -255,7 +257,9 @@ private[mongodb] object MongoTransferWorkAcceptedCodec {
       demand(depth <= JsonDepth, Refusal.Limit, k)
       value.fold(charge(4), bool => charge(if (bool) 4 else 5), number => {
         demand(number.toString.length <= NumberLexeme, Refusal.Limit, k)
-        val decimal = number.toBigDecimal.getOrElse(refuse(Refusal.InvalidBytes, k)).bigDecimal.stripTrailingZeros()
+        val decimal = try number.toBigDecimal.getOrElse(refuse(Refusal.InvalidBytes, k)).bigDecimal.stripTrailingZeros() catch {
+          case _: ArithmeticException => refuse(Refusal.Limit, k)
+        }
         val precision = decimal.precision.toLong
         val scale = decimal.scale.toLong
         val unsigned = if (scale <= 0) precision - scale else if (precision > scale) precision + 1L else scale + 2L
@@ -268,6 +272,7 @@ private[mongodb] object MongoTransferWorkAcceptedCodec {
       })
     }
     check(json, 0)
+    admitWidth(width)
     val encoded = Manifest.canonicalJson(json)
     demand(encoded.size <= width, Refusal.InvalidBytes, k)
     encoded
