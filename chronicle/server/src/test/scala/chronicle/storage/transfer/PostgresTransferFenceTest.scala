@@ -271,21 +271,28 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
       val fence = current(f.db)
       val active = run(fence.standing)
       val r = Reservation(run(fence.freeze(request())),digest("root"))
-      val ready = new CountDownLatch(2)
-      val go = new CountDownLatch(1)
-      def contend[A](change: IO[A]): FutureTask[Either[Throwable,A]] = beside { ready.countDown(); await(go); run(change.attempt) }
-      val cancel = contend(fence.beginCancel(r.id))
-      val retire = contend(fence.retire(r,proof(r)))
-      try await(ready) finally go.countDown()
-      (cancel.get(10,TimeUnit.SECONDS),retire.get(10,TimeUnit.SECONDS)) match {
-        case (Right(c),Left(TransferFailure(Refusal.WrongRetirement,_,_))) =>
-          assertEquals(run(fence.thaw(c,negative(c),None)),active)
-          f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_model_minutes WHERE false"))
-        case (Left(TransferFailure(Refusal.SourceChanged,_,_)),Right(r)) =>
-          assertEquals(run(fence.standing),SourceStanding.Retired(r))
-          guarded(f,"DELETE FROM ch_model_minutes WHERE false")
-        case other => fail(s"expected exactly one committed source transition, got ${other.productIterator.map(_.getClass.getSimpleName).mkString(",")}")
+      val verified = proof(r)
+      val tested = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val beforeCancelCommit = new JdbcConnectionFactory {
+        def open(url: String, properties: Properties): Connection = {
+          val c = DriverManager.getConnection(url,properties)
+          Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,method,args) => {
+            // Cancel has written its CAS, but at this stop its real transaction still holds the locks.
+            // The contender uses the fixture's independent pool, never the connection paused here.
+            if (method.getName == "commit") {
+              refusal(Refusal.SourceBusy)(fence.retire(r,verified))
+              tested.set(true)
+            }
+            try method.invoke(c,Option(args).getOrElse(Array.empty[Object])*) catch { case e: InvocationTargetException => throw e.getCause }
+          }).asInstanceOf[Connection]
+        }
       }
+      val catalog = IndexProfileCatalog.current(f.config)
+      val c = Using.resource(Database.withFactory(f.config,catalog,beforeCancelCommit))(db => run(current(db).beginCancel(r.id)))
+      assert(tested.get())
+      refusal(Refusal.WrongRetirement)(fence.retire(r,verified))
+      assertEquals(run(fence.thaw(c,negative(c),None)),active)
+      f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_model_minutes WHERE false"))
     }
   }
 
