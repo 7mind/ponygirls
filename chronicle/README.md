@@ -736,7 +736,7 @@ rollback leaves any unregistered immutable staging unreachable, not physically e
   | `ch.jobkey` | `<source>/<revision>/<profile>` | the key of the job's row | |
   | `ch.jobq` | `<job>`, while the job is Queued or Running | none | what a claim's statement filters and orders by: `s1` owner, `s2` profile, `n1` state, `n2` revision, `t1` end of lease or hold (0: none), `a1` source, class, since when it waits, window count, attempts, indexing epoch, the name of its owner and profile |
   | `ch.ckpt` | `<job>/<run>/<stage>/<window>/<part>` | input hash, output hash, the rows of its staged value | `s1` the stage of its value in `ch_values`, `s2` content hash |
-  | `ch.ckhash` | `<source>/<profile>/<content hash>/<job>/<run>/<window>/<part>` | the job's revision, the stage, the output hash | |
+  | `ch.ckhash` | `<source>/<profile>/<content hash>/<stage>/<job>/<run>/<window>/<part>` | the job's revision, the output hash | |
   | `ch.ckref` | `<job>/<run>/<stage>/<window>/<part>` | input hash, the checkpoint of another run that it names, the output hash that checkpoint held | |
   | `ch.att` | `<job>/<run>/<retry epoch>/<window>/<attempt>` | input hash, the fence that reserved it, the reason of its answer, the hash of the kept parts and the chain of a kept answer, the kept answers before its acceptance | |
   | `ch.partial` | `<job>/<run>/<retry epoch>/<window>` | the window's partial answer (profile, hashes, attempt, fragments, continuations, stops, chain, format, the rows of its staged kept parts) and its chain marker | `s1` the stage of the kept parts |
@@ -1996,6 +1996,25 @@ T10 body (1,288 s, load 78.11 at launch and above 100 later) spent 306 s in 489 
 advancing leases, 94 s reading queue snapshots and 119 s planting job states. The bulk apply itself took
 0.7 s for the 892 jobs, leaving about 744 s outside those measured operations. With the declared bound and
 unchanged leases, T10 passed in 1,093 s (launch load 81; sampled range 69–156).
+
+**Second-space decision reads (H7a).** A registration uses one block (or none on equivalent JSON replay), without
+moving any target or changing the running process's executable profiles. Provisioning a new vector width is repeatable
+DDL, separate from the logical registration. The scaled registry draft fit at four versions including the header,
+8,027 measured bytes and 3,821 escaped JSON bytes for its largest line (apart from the slot digits); one short at any
+of the three ceilings refused the whole draft. The production engine admits up to 1,048,448 versions and 268,402,943
+measured bytes per block, plus its separate escaped row-JSON ceiling and 60-second unit bound, not a guaranteed number
+of profiles or a return-time promise. Vectors are per piece only, not distinct-text stored form.
+
+An existing handle reads the committed registry in its next snapshot. For two compatible spaces, exact work wins,
+then the current other-space publication, then compatible hash work on nonexpected windows only. A candidate scan
+pages the hash postings and either selects over the whole scan or refuses. In the native fixture, the winning
+root-referred decision was on the second page of 257 postings (877 ms including the reference commit); this is a
+measured case, not a row-count guarantee. The second-page registry discriminator used five statements and no
+block to exclude Annotation/1, which the same lookup took under the one-space rule. An expected miss never borrows
+a decision from replaced work. Retargeting at start, predecessors and ended embedding-part retirement remain
+unbuilt, and the store remains unselectable. The older inventory below predates these decision reads.
+`LVer` locates versions above zero: rows are removed only after generation retirement or during lineage purge,
+so a missing row for a live published generation above the root is corruption outside this guarantee.
 
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
