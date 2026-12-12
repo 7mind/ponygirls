@@ -229,6 +229,19 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
         files.zipWithIndex.map((f, index) => Record.RevisionFile(a.id, index, FileId(a.origin, index), f.path, ref(f)))
       }.toVector
       assertEquals(all(Kind.RevisionFile).map(Manifest.encode), expectedCuts.map(Manifest.encode))
+      val independentPrefix = epochParent.prefix.get
+      val independentEnvelope = epochParent.envelope match {
+        case Value.SemanticJson(json) => json
+        case _ => fail("the small epoch envelope did not fit inline")
+      }
+      val independentFiles = expectedCuts.collect { case f: Record.RevisionFile if f.revision == epochParent.id => f }
+      val rebuilt = ClickHouseTransferArchiveProducts.revisionRow(epochParent, independentEnvelope, None, next.segments,
+        independentFiles, ClickHouseTransferArchiveProducts.MessageCut(independentPrefix.messageCount, independentPrefix.messageBytes,
+          independentPrefix.fragmentCount, independentPrefix.messageChain, independentPrefix.messageTime),
+        ClickHouseTransferArchiveProducts.RawCut(independentPrefix.recordCount, Digest.hash(utf8(second.files.head.content)),
+          Some(independentPrefix.rawState)), BlockBytes)
+      val fromIngest = reopened.reading(_.get(ChronicleKinds.Rev.name, RevRow.key(next.id.session, next.id.revision))).get
+      assertEquals(rebuilt, fromIngest)
       val file = FileId(next.origin, 0)
       assertEquals(reopened.reading(reader.fileWindow(_, at, file, BlockBytes.toLong, 3)), utf8(raw).slice(BlockBytes, BlockBytes + 3))
       val substituted = intercept[TransferFailure](reopened.reading { view =>
@@ -490,6 +503,18 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
         TransferFailure(Refusal.MissingLink, Some(Kind.File), Some(rangeOf(k))))
       assertEquals(intercept[TransferFailure](prepareFromCensus(at, Vector.empty, Vector.empty, Vector.empty, spans, Set.empty, 1, 8, 8)),
         TransferFailure(Refusal.Limit, Some(Kind.File), Some(rangeOf(k))))
+      val ask = revision(identity(), 0, List("m" -> "purge remnant"))
+      val accepted = storage.ingest(owner, ask)
+      val nativeRev = this.revisionOf(storage, accepted.sessionId, accepted.revision)
+      val mapping = SourceAddress(owner, Uploads.sourceKey(ask.source), accepted.sessionId)
+      assert(storage.mutations.mutate(owner)(_.purge(accepted.sessionId)))
+      val (_, fresh) = fixtureWitness(fixture)
+      val (remnant, proof) = storage.reading { view =>
+        collectSpans(view, kind.prefix(accepted.sessionId, nativeRev.epoch), limits).toVector -> erasureProof(view, fresh, mapping).get
+      }
+      assert(remnant.nonEmpty)
+      val clean = prepareFromCensus(fresh, Vector.empty, Vector.empty, Vector.empty, remnant, Set(proof), 4096, 8, 8)
+      assertEquals(clean.origins.valuesIterator.toVector, Vector.empty)
     }
   }
 

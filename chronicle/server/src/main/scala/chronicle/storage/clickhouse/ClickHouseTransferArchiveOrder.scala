@@ -81,13 +81,19 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
   final case class SourceAddress(owner: String, key: String, session: UUID)
   final case class SpanAddress(native: String, source: UUID, epoch: UUID, file: Int, bucket: Long, start: Long)
 
-  /** A source identifier is not enough to excuse an unexplained product row. Use this at the census head. */
-  def isErasing(view: ReadView, source: SourceAddress): Boolean = {
+  final class ErasureProof private[ClickHouseTransferArchiveOrder] (val source: UUID, val at: ExportWitness.Target)
+
+  /** A session identifier is not enough to excuse an unexplained product row. The caller supplies the
+    * checked census unit; no code can construct the exemption without the native purge authorities. */
+  def erasureProof(view: ReadView, at: ExportWitness.Target, source: SourceAddress): Option[ErasureProof] = {
+    if (view.head != at.head.generation) throw TransferFailure(Refusal.TargetChanged)
     val id = source.session
-    view.get(ChronicleKinds.Tombstone.name, ChronicleKinds.Tombstone.key(id)).exists(_.body == source.owner) &&
+    Option.when(
+      view.get(ChronicleKinds.Tombstone.name, ChronicleKinds.Tombstone.key(id)).exists(_.body == source.owner) &&
       view.get(ChronicleKinds.PurgeQ.name, ChronicleKinds.PurgeQ.key(id)).exists(_.body == source.owner) &&
       view.get(ChronicleKinds.Src.name, ChronicleKinds.Src.key(id)).isEmpty &&
       view.get(ChronicleKinds.Source.name, SourceRow.key(source.owner, source.key)).exists(SourceRow.source(_) == id)
+    )(new ErasureProof(id, at))
   }
 
   /** Call before retaining a census page, and reserve the additional grouping budget before assembly. */
@@ -221,25 +227,29 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
     * budget as the ordered catalogue, then release them. The segment scan is independent of the revision cuts. */
   def prepareFromCensus(at: ExportWitness.Target, revisions: Vector[RevisionAddress],
     segments: Vector[(String, UUID, UUID, SegmentAddress)], receipts: Vector[ReceiptAddress], spans: Vector[SpanAddress],
-    erasing: Set[UUID], maxLocatorBytes: Long, maxSegmentsPerOrigin: Int, maxFilesPerRevision: Int): Catalogue = {
+    erasing: Set[ErasureProof], maxLocatorBytes: Long, maxSegmentsPerOrigin: Int, maxFilesPerRevision: Int): Catalogue = {
     // Account for the grouping maps, their vectors, sorting and the still-live inputs before allocating any of them.
     val peak = new CensusBudget(maxLocatorBytes)
     revisions.foreach(peak.revision)
     segments.foreach { (native, _, epoch, _) => peak.segment(native, epoch) }
     receipts.foreach(peak.receipt)
     spans.foreach(peak.span)
-    erasing.foreach(id => peak.charge(Key(Kind.Revision, Vector(Part.Id(id))), 128L))
+    erasing.foreach { proof =>
+      if (proof.at != at) throw TransferFailure(Refusal.TargetChanged)
+      peak.charge(Key(Kind.Revision, Vector(Part.Id(proof.source))), 128L)
+    }
+    val erased = erasing.map(_.source)
     val byPhysical = revisions.groupBy(r => r.id.session -> r.epoch)
     val native = segments.groupMap(row => row._2 -> row._3)(_._4)
     native.keysIterator.foreach { case (source, epoch) =>
       val key = originKey(Kind.Origin, ArchiveOrigin.Epoch(epoch))
-      check(key, byPhysical.contains(source -> epoch) || erasing(source), Refusal.MissingLink)
+      check(key, byPhysical.contains(source -> epoch) || erased(source), Refusal.MissingLink)
     }
     spans.foreach { a =>
       val cuts = byPhysical.get(a.source -> a.epoch)
       val id = cuts.fold[ArchiveOrigin](ArchiveOrigin.Epoch(a.epoch))(_.head.origin)
       val key = Key(Kind.File, Vector(Part.Archive(id), Part.Num(a.file)))
-      check(key, cuts.nonEmpty || erasing(a.source), Refusal.MissingLink)
+      check(key, cuts.nonEmpty || erased(a.source), Refusal.MissingLink)
       cuts.foreach { held =>
         check(key, held.exists(r => r.files.lift(a.file).exists(a.start < _)), Refusal.InvalidDensity)
       }
