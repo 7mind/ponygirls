@@ -22,7 +22,9 @@ final class PostgresToMongoCohortsTest extends ServerSuite {
 
   private val kinds = Kind.values.toVector.filter(k =>
     Pair.Authority.contains(k) || k.family == Family.Registry || MongoTransferArchiveImport.kinds(k) ||
-      MongoTransferWorkImport.Supported(k) || k == Kind.AdmissionAccount || k == Kind.AdmissionMember)
+      MongoTransferWorkImport.Supported(k) || k == Kind.AdmissionAccount || k == Kind.AdmissionMember ||
+      // The default entrance also installs the metadata heads: its coverage needs each live source's expectation.
+      MongoTransferSearchHeadsRows.kinds(k))
 
   private def directory: Resource[IO, Path] = Resource.make(IO.blocking(Files.createTempDirectory("chronicle-cohort-pair"))) { p =>
     IO.blocking(Using.resource(Files.walk(p))(_.iterator().asScala.toVector.reverse.foreach(Files.delete)))
