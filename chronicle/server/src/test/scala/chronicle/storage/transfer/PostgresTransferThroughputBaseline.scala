@@ -119,9 +119,16 @@ private[transfer] object PostgresTransferThroughputBaseline {
           Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,ordinal,value) SELECT id,?,ordinal,?::jsonb || jsonb_build_object('id',id,'text',body) FROM xt1""",
             g,ProductWire.encode(Chunk.codecJson,seed).noSpaces)
           if (!hist) {
-            // Vary two independent binary fractions; preserve diversity after halfvec conversion.
-            Sql.exec(c,s"""INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT 'a',sha256(convert_to(body,'UTF8')),
-              (ARRAY[(1+(i%512))::real/512,(1+(i/512))::real/256] || array_fill(0::real,ARRAY[?::int-2]))::vector::${text.parameter} FROM xt1""",text.dimensions)
+            // Fully populated, independently seeded vectors. Normalize with the owning stored
+            // form before PostgreSQL rounds to half precision; count distinct STORED values below.
+            Using.resource(c.prepareStatement(s"INSERT INTO ${text.vectors}(owner,text_key,embedding) VALUES('a',sha256(convert_to(?,'UTF8')),?::${text.parameter})")) { st =>
+              indexes.foreach { j =>
+                val i = done+j; val random = new java.util.SplittableRandom(i.toLong)
+                val v = text.unit(Vector.fill(text.dimensions)(random.nextDouble(-1d,1d)))
+                st.setString(1,source+i); st.setString(2,v.mkString("[",",","]")); st.addBatch()
+              }
+              st.executeBatch()
+            }
           }
           Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT id,'a',sha256(convert_to(body,'UTF8')) FROM xt1")
           Sql.exec(c,"INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal) SELECT ?,id,passage,ordinal FROM xt1",g)
