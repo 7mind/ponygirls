@@ -26,32 +26,38 @@ private[transfer] object PostgresTransferFenceFixture {
     def connection(): Connection = DriverManager.getConnection(config.jdbcUrl,config.databaseUser,PgFixtures.databasePassword)
     def reopened[A](f: PostgresTransferFence => A): A = Using.resource(new Database(config,IndexProfileCatalog.current(config)))(d => f(current(d)))
   }
-  /** Separate disposable schemas, dedicated ordinary login (not a superuser), provisioned bounds. */
+  /** Separate disposable schemas and an ordinary login in a new database of the marker-validated cluster.
+    * Other suites already have an archive in public. The base candidate-index migration can resolve an
+    * unqualified DROP into that archive, so this fixture only puts extensions in its own public schema.
+    */
   def owned[A](run: Fixture => A): A = {
     PostgresAdapter.required()
     val initial = PgFixtures.config()
     val suffix = uuid().toString.replace("-","")
     val role = s"fence_$suffix"
+    val database = s"fence_db_$suffix"
     val schema = s"fence_$suffix"
     val outside = s"Behind $suffix"
-    def admin[A](run: Connection => A): A = Using.resource(DriverManager.getConnection(initial.jdbcUrl,initial.databaseUser,PgFixtures.databasePassword))(run)
+    val jdbcUrl = initial.jdbcUrl.take(initial.jdbcUrl.lastIndexOf('/')+1) + database
+    def asAdmin[A](url: String)(run: Connection => A): A = Using.resource(DriverManager.getConnection(url,initial.databaseUser,PgFixtures.databasePassword))(run)
+    def admin[A](run: Connection => A): A = asAdmin(initial.jdbcUrl)(run)
     admin(c => Sql.exec(c,s"CREATE ROLE $role LOGIN PASSWORD '${PgFixtures.databasePassword}'"))
     try {
-      admin { c =>
-        val database = Sql.one(c,"SELECT current_database()")(_.getString(1)).get
-        Sql.exec(c,s"CREATE SCHEMA ${quote(schema)} AUTHORIZATION $role")
-        Sql.exec(c,s"CREATE SCHEMA ${quote(outside)} AUTHORIZATION $role")
-        Sql.exec(c,s"ALTER ROLE $role IN DATABASE ${quote(database)} SET search_path TO ${quote(schema)},${quote(outside)},public")
-        Sql.exec(c,s"ALTER ROLE $role IN DATABASE ${quote(database)} SET statement_timeout TO '1000ms'")
-        Sql.exec(c,s"ALTER ROLE $role IN DATABASE ${quote(database)} SET lock_timeout TO '250ms'")
-      }
-      val config = initial.copy(databaseUser=role,listenPort=ModelsMountCases.freePort())
-      Using.resource(new Database(config,IndexProfileCatalog.current(config)))(db => run(new Fixture(config,schema,outside,db)))
-    } finally admin { c =>
-      Sql.exec(c,s"DROP SCHEMA IF EXISTS ${quote(schema)} CASCADE")
-      Sql.exec(c,s"DROP SCHEMA IF EXISTS ${quote(outside)} CASCADE")
-      Sql.exec(c,s"DROP ROLE $role")
-    }
+      admin(c => Sql.exec(c,s"CREATE DATABASE $database TEMPLATE template0"))
+      try {
+        asAdmin(jdbcUrl) { c =>
+          Sql.exec(c,"CREATE EXTENSION vector")
+          Sql.exec(c,"CREATE EXTENSION pg_trgm")
+          Sql.exec(c,s"CREATE SCHEMA ${quote(schema)} AUTHORIZATION $role")
+          Sql.exec(c,s"CREATE SCHEMA ${quote(outside)} AUTHORIZATION $role")
+          Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET search_path TO ${quote(schema)},${quote(outside)},public")
+          Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET statement_timeout TO '1000ms'")
+          Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET lock_timeout TO '250ms'")
+        }
+        val config = initial.copy(jdbcUrl=jdbcUrl,databaseUser=role,listenPort=ModelsMountCases.freePort())
+        Using.resource(new Database(config,IndexProfileCatalog.current(config)))(db => run(new Fixture(config,schema,outside,db)))
+      } finally admin(c => Sql.exec(c,s"DROP DATABASE $database"))
+    } finally admin(c => Sql.exec(c,s"DROP ROLE $role"))
   }
   def code(lines: List[String]): Option[String] = lines.iterator.flatMap(_.split(" ").iterator).find(_.startsWith("code=")).map(_.stripPrefix("code="))
 }
