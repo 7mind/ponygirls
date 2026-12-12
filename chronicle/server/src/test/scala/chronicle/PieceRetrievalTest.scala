@@ -1095,6 +1095,68 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     }
   )
 
+  // ---- A session whose published generation names no row, under a filter ----
+
+  /** Two sessions of reader `a` under the project `kept`, each published as a root, every piece holding the
+    * fixture's word: `session`, whose publication a case repoints, and `beside`. Nothing else is in the archive. */
+  private final case class Orphaned(session: UUID,beside: UUID)
+  private def orphaned(s: PostgresStore): Orphaned = {
+    val (session,_)=publish(s,"a","orphaned","kept",5,0.3)
+    val (beside,_)=publish(s,"a","beside","kept",3,0.6)
+    s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
+    Orphaned(session,beside)
+  }
+
+  cases("a session whose published generation names no row, under a filter",orphaned)(
+    "specified: unit AS (the assertions to the rule), the fault run of unit WF, entry 22: a list row whose generation names no row of the generations is not found. A source of the reader's own that is no tombstone, whose published generation is set and names no row, with the lists of its pieces carrying that id, is not admitted in way Index under a filter: the test of a row by the select for one session asks for the generation's row, so no list of the session that the word leg's bounded read gives passes it; the word leg's rows and its best are the other session's pieces, as the exact search has them, no candidate is of the session and no row of a walk by meaning; under the wider reach of the word leg, under 64 MB and 4 MB; before the state is made the session's pieces are rows of the word leg with the other's. No writer of the server leaves the state: it is made by SQL, as the case of unit AL's ruling 4 makes the source's half of it" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val filter=project("kept"); val word="needle"
+      val built=admission(s,"a",filter)
+      assert(built.session.isDefined,"the admission has the select for one session")
+      def piecesOf(session: UUID): Set[UUID] = s.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_search_chunks WHERE session_id=?",session)(uuid(_,1))).toSet
+      val (own,beside)=(piecesOf(f.session),piecesOf(f.beside))
+      assertEquals((own.size,beside.size),(5,3),"the pieces of the two sessions")
+      val holding=s.db.transaction(c => Sql.rows(c,"SELECT w.id FROM ch_search_words w WHERE w.words @@ websearch_to_tsquery('english',?)",WordRule.websearch(word))(uuid(_,1))).toSet
+      assertEquals(holding,own++beside,s"the lists that hold `$word`: those of the two sessions' pieces")
+      // The walk under the filter for the word, under the wider reach of the word leg. Under today's reach the leg
+      // reads only behind a vector leg of a window's rows, which a walk of the vector index would have to give;
+      // under the wider reach it reads wherever the text has a word. So nothing that is compared here rests on
+      // what the vector index returns: the bounded read is the word index's, the candidates are the rows of the
+      // two legs, and a row of the vector leg is a piece that passed the walk's test.
+      val statement=module.candidates(built,reaching(word,WordReach.Every),form,VectorWay.Index)
+      /** Under `memory`: the bounded read's rows with whether they are few; the word leg's rows; its best; the
+        * candidates. */
+      def walked(memory: String): ((Int,Boolean),Set[UUID],Set[UUID],Set[UUID]) = {
+        val legs=relations(s,statement,memory,"matched","lexical","scored")
+        (read(s,statement,"SELECT (SELECT count(*) FROM lists),(SELECT f.yes FROM few f)",memory)(r => (r.getInt(1),r.getBoolean(2))).head,legs("matched").toSet,legs("lexical").toSet,legs("scored").toSet)
+      }
+      val memories=List(roomy,tight)
+      // Before: both sessions are admitted, and the word leg's rows are the pieces of both, through the bounded
+      // read, as the exact search has them.
+      assertEquals(matching(s,"a",filter,word).toSet,own++beside,"before: the exact search's pieces that hold the word")
+      for(memory <- memories) assertEquals(walked(memory),((own.size+beside.size,true),own++beside,own++beside,own++beside),s"before, $memory: the bounded read's rows and whether they are few; matched; lexical; the candidates")
+      // The state. No writer leaves it: a publication sets `published` to a generation that has its row, and a
+      // list is written with its search row's generation (the trigger of migration 036 and the two fills copy
+      // it). No constraint forbids it of a list, whose generation references nothing; a search row cannot carry
+      // the id, its generation references the generations (migration 002).
+      val (held,absent)=(published(s,f.session),UUID.randomUUID())
+      assertEquals(count(s,"SELECT count(*) FROM ch_generations WHERE id=?",absent),0)
+      s.db.transaction { c =>
+        Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",absent,f.session)
+        Sql.exec(c,"UPDATE ch_search_words SET generation=? WHERE session_id=?",absent,f.session)
+      }
+      assertEquals(s.db.transaction(c => Sql.rows(c,"SELECT DISTINCT sc.generation,w.generation FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id WHERE sc.session_id=?",f.session)(r => (uuid(r,1),uuid(r,2)))),List((held,absent)),
+        "the session's search rows keep their generation, and their lists carry the id that names no row")
+      // After: the exact search admits the other session alone. The bounded read still gives the lists of both
+      // sessions, so each list of the repointed session came to the row's test, and none passed it.
+      assertEquals((oracle(s,"a",filter).map(_.session).toSet,matching(s,"a",filter,word).toSet),(Set(f.beside),beside),"after: the exact search's sessions, and its pieces that hold the word")
+      for(memory <- memories) assertEquals(walked(memory),((own.size+beside.size,true),beside,beside,beside),s"after, $memory: the bounded read's rows and whether they are few; matched; lexical; the candidates")
+      // And by meaning: whatever the walk gives, no row of it is of the repointed session.
+      for(text <- List(semantic,wordless))
+        assertEquals(scored(s,module.candidates(built,text,form,VectorWay.Index)).map(_.session).toSet-f.beside,Set.empty[UUID],s"after, ${text.mode}, without a word: the sessions of the walk's rows other than the session beside")
+    }
+  )
+
   cases("the archive",plant)(
     "specified: OR.R3, OR.R6: in way Index the vector index is the ordered access path under the limit; without a filter the admission is one hashed sub-plan read once from admitted and no join, and nothing of the reader is read outside admitted; under a filter the walk tests the piece itself and no relation of the admitted sessions is executed; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s); val (relation,index)=vectorAccess(s)
