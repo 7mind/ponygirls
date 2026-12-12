@@ -222,19 +222,20 @@ launcher from them; what the roles must share is the wiring framework.
 | Python | `chibi-izumi` (`izumi.distage`, repository 7mind/izumi-chibi-py) |
 | TypeScript | `@izumi-framework/izumi-chibi-ts` |
 | C++ | 7mind/dicxx |
+| C#, Unity | DICS (NuGet `DICS`, repository PlayQ/dics): axes, no role launcher documented |
 | anything else | by hand, as below |
 
 These are ports of distage: modules of bindings, axes and activations,
-verification that every activation gives a plan, lifecycles, and a role
-launcher with `-u axis:choice :role`. The ports are young: each README
-gives the language version it needs (those of gore and chibi-izumi also
-their status), and none documents the integration checks, the
-configuration binding or the testkit of the Scala original, so those parts
-are done as in *By hand*. Read the README of the one in use before writing
-against it. In a new project a port is a choice to state together with its
-status, so that the owner can strike it. Inside an existing application
-keep the wiring tool it has: adding a port there is a dependency decision
-to propose, not to take.
+lifecycles and, DICS apart, verification that every activation gives a
+plan and a role launcher with `-u axis:choice :role`. The ports are
+young: each README gives the language version it needs (those of gore and
+chibi-izumi also their status), and none documents the integration
+checks, the configuration binding or the testkit of the Scala original,
+so those parts are done as in *By hand*. Read the README of the one in
+use before writing against it. In a new project a port is a choice to
+state together with its status, so that the owner can strike it. Inside
+an existing application keep the wiring tool it has: adding a port there
+is a dependency decision to propose, not to take.
 
 ### By hand
 
