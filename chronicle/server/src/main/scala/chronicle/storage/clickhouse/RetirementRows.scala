@@ -126,19 +126,23 @@ private[clickhouse] final case class OwnerOperationMeasure(rows: Long, bytes: Lo
 private[clickhouse] object OwnerOperationBudget {
   import OwnerOperationChange.*
 
-  // Rows.block allows 128 UTF-16 units per commit id and writer, each costing at most six JSON bytes. Timestamps
-  // are ten-digit seconds with a dot and respectively three (header) or six (column) fractional digits.
+  // Rows.block caps each commit id and writer at 128 UTF-16 units. A unit costs at most six JSON bytes.
+  // Rows.instant uses the JVM's FORMAT locale. Allow that same worst encoded width for each timestamp digit,
+  // but just one ASCII byte for the literal dot. The stand-ins encode entirely as ASCII escapes.
   private val MaxHeaderIdChars = 128
-  private val EscapedId = "\u0000" * MaxHeaderIdChars
-  private val SecondsWithDot = "0000000000."
+  private val MaxWidthUnit = "\u0000"
+  private val EscapedId = MaxWidthUnit * MaxHeaderIdChars
+  private val SecondsDigits = 10
+  private def timestamp(fractionDigits: Int): Json =
+    Json.fromString((MaxWidthUnit * SecondsDigits) + "." + (MaxWidthUnit * fractionDigits))
   private val Empty = Json.fromString("")
   private val EmptyArray = Json.arr()
   private val JsonBase = Json.obj("seq" -> Json.fromInt(0), "kind" -> Empty, "key" -> Empty, "deleted" -> Json.fromInt(0), "body" -> Empty,
     "s1" -> Empty, "s2" -> Empty, "n1" -> Json.fromLong(Long.MinValue), "n2" -> Json.fromLong(Long.MinValue),
-    "t1" -> Json.fromString(SecondsWithDot + "000000"), "a1" -> EmptyArray, "a2" -> EmptyArray,
+    "t1" -> timestamp(6), "a1" -> EmptyArray, "a2" -> EmptyArray,
     "commit_id" -> Json.fromString(EscapedId), "prev" -> Json.fromLong(Long.MaxValue), "void" -> Json.fromInt(0),
-    "writer" -> Json.fromString(EscapedId), "issued_at" -> Json.fromString(SecondsWithDot + "000"),
-    "valid_until" -> Json.fromString(SecondsWithDot + "000")).noSpaces.length.toLong - 1L // engine excludes the slot's digits
+    "writer" -> Json.fromString(EscapedId), "issued_at" -> timestamp(3),
+    "valid_until" -> timestamp(3)).noSpaces.length.toLong - 1L // engine excludes the slot's digits
 
   private def line(kind: String, key: String, body: String, columns: Columns): Long = {
     def elements(values: Vector[String]): Long = if (values.isEmpty) 0L else

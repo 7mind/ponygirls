@@ -214,6 +214,22 @@ package chronicle.storage.clickhouse {
     test("exact prepare measured-byte fit commits, and one byte short is refused whole")(exactFit(byRows = false))
 
     test("the escaped JSON ceiling covers the actual encoder at the worst header; the executing engine independently refuses a short line") {
+      import java.util.Locale
+      val onePin = PrepareDraft(source, PrepareBinding.sizing, Set(id(8)), Vector.empty)
+      val onePinRows = onePin.rows.toVector
+      val onePinLimits = Engines.Units.copy(rowJson = PrepareBudget.measure(onePin).rowJsonBytes.toInt)
+      val original = Locale.getDefault(Locale.Category.FORMAT)
+      try {
+        Locale.setDefault(Locale.Category.FORMAT, Locale.ROOT)
+        val asciiWidth = OwnerFreezeEngineBlock.width(onePinRows, UnitLimits.MaxRowJson)
+        List("ar-EG-u-nu-arab", "th-TH-u-nu-thai").foreach { tag =>
+          Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(tag))
+          val localizedWidth = OwnerFreezeEngineBlock.width(onePinRows, UnitLimits.MaxRowJson)
+          assert(localizedWidth > asciiWidth)
+          PrepareBudget.requireFits(onePinLimits, onePin)
+          assertEquals(OwnerFreezeEngineBlock.width(onePinRows, onePinLimits.rowJson), localizedWidth)
+        }
+      } finally Locale.setDefault(Locale.Category.FORMAT, original)
       ClickHouseFixture { fixture =>
         val draft = escapedDraft()
         val rows = draft.rows.toVector
