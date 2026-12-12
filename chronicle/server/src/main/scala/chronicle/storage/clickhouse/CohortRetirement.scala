@@ -28,8 +28,9 @@ private[clickhouse] object CohortRetirement extends RetirementReservation {
     if (!Keys.fits(claim.owner)) Vector.empty else Vector(CohortRun.name -> CohortRun.key(claim.owner, claim.jobId, claim.runId))
 
   // The cheap probe can travel with the source or authority read. Only a source at a target with member rows needs a second read.
-  def targetProbe(claim: Claim): Vector[KeyRange] = if (!Keys.fits(claim.owner)) Vector.empty else
-    Vector(KeyRange(CohortSource.name, SourceMemberLinkRow.targetPrefix(claim.owner, claim.sessionId, claim.profile, claim.targetEpoch), None, 1, reverse = false))
+  def targetProbe(claim: Claim): Vector[KeyRange] =
+    if (!Keys.fits(claim.owner) || claim.targetEpoch < 0L) Vector.empty
+    else Vector(KeyRange(CohortSource.name, SourceMemberLinkRow.targetPrefix(claim.owner, claim.sessionId, claim.profile, claim.targetEpoch), None, 1, reverse = false))
 
   private def exact(view: ReadView, claim: Claim, link: Option[Row]): Option[CohortMember] = link.map { row =>
     val pointer = RunMemberLinkRow.value(row)
