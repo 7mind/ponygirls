@@ -31,15 +31,24 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
 
   private final class Owning(view: AccountWrites, unit: AccountUnit, owner: String) extends OwnerUnit {
     export unit.*
-    private var executingReceipt = Option.empty[UUID]
+    private final class ReceiptExecution(val request: UUID) {
+      var bindingFailure = Option.empty[DomainError]
+    }
+    private var executingReceipt = Option.empty[ReceiptExecution]
     def receipted(request: UUID, digest: String, token: Option[UUID])(execute: => Result): Receipted = MutationRow.get(view, owner, request) match {
       case Some(prior) =>
         OwnerMutations.bound(prior.digest, digest)
         Receipted(prior.result, true, prior.token)
       case None =>
         val outer = executingReceipt
-        executingReceipt = Some(request)
-        val response = try execute finally executingReceipt = outer
+        val receipt = new ReceiptExecution(request)
+        executingReceipt = Some(receipt)
+        val response = try view.attempt {
+          val result = execute
+          // Even if an inner attempt handled the conflict, undo this receipt's whole callback before it can be kept.
+          receipt.bindingFailure.foreach(throw _)
+          result
+        } finally executingReceipt = outer
         view.required(view.put(MutationRow.row(owner, request, StoredMutation(digest, OwnerMutations.kept(response), token))))
         Receipted(response, false, token)
     }
@@ -74,12 +83,12 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
     def massRetry(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): MassRetryResult =
       mass.applyWithCompanions(view, owner, request, targetProfile, selectionHash, confirm, Iterator.single(fence))
     def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = {
+      val receipt = executingReceipt.filter(_.request == request)
       val draft = try storage.rebuilds.prepare(view, owner, request, targetProfile, selectionHash, confirm) catch {
-        case failure: DomainError if executingReceipt.contains(request) && failure.code == "conflict" &&
+        case failure: DomainError if receipt.nonEmpty && failure.code == "conflict" &&
             CohortRows.request(view, owner, request).nonEmpty =>
-          // On this snapshot, a conflict with a cohort already under the id is a binding failure, not a stale plan.
-          // Refuse the enclosing receipt even if the callback's attempt turns the conflict into a result.
-          view.refuse(failure)
+          // A cohort already under the id makes this a binding failure, not a stale plan.
+          receipt.foreach(r => r.bindingFailure = r.bindingFailure.orElse(Some(failure)))
           throw failure
       }
       draft.write(view, List(fence))

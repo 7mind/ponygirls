@@ -280,6 +280,59 @@ final class ClickHouseOwnerIntegrationTest extends munit.FunSuite {
     }
   }
 
+  for (enclosingAttempt <- List(true, false)) {
+    val behavior = if (enclosingAttempt) "an enclosing attempt keeps the preceding group" else "a handled collision leaves the writer able to keep a second receipt"
+    test(s"an occupied rebuild receipt rolls back only its step: $behavior") {
+      ClickHouseFixture { fixture =>
+        val store = fixture.storage(fixture.engine(), config)
+        seed(store, OperationKind.Rebuild)
+        val chosen = store.reindex.preview(owner)
+        val occupied = UUID.randomUUID()
+        store.reindex(owner, occupied, chosen.targetProfile, chosen.selectionHash, true)
+        val current = store.reindex.preview(owner)
+        val before = store.reindex.status(owner, occupied)
+        val kept = UUID.randomUUID()
+        val abandoned = UUID.randomUUID()
+        val followingGroup = UUID.randomUUID()
+        val free = UUID.randomUUID()
+        val response = Result.Mutation(MutationReceipt(free, "CreateGroup", Some(followingGroup)))
+
+        store.mutations.mutate(owner) { unit =>
+          unit.created(kept, "before the receipt")
+          var collision = Option.empty[DomainError]
+          def step(): Receipted = unit.receipted(occupied, current.selectionHash, None) {
+            unit.created(abandoned, "inside the refused receipt")
+            unit.attempt[Result] {
+              unit.reindex(occupied, current.targetProfile, current.selectionHash, true)
+              fail("an occupied rebuild id was accepted")
+            } { case refusal: DomainError if refusal.code == "conflict" =>
+              collision = Some(refusal)
+              Result.Error(Failure(refusal.code, "handled inside the receipt"))
+            }
+          }
+          if (enclosingAttempt) {
+            val caught = unit.attempt[DomainError] { step(); fail("the conflicting receipt returned") } {
+              case refusal: DomainError if refusal.code == "conflict" => refusal
+            }
+            assert(collision.exists(_ eq caught))
+          } else {
+            val caught = intercept[DomainError](step())
+            assert(collision.exists(_ eq caught))
+            assertEquals(unit.receipted(free, "another action", None) {
+              unit.created(followingGroup, "after the refused receipt")
+              response
+            }, Receipted(response, false, None))
+          }
+        }
+        val keptGroups = if (enclosingAttempt) Set(kept) else Set(kept, followingGroup)
+        assertEquals(store.mutations.groups(owner).groups.map(_.id).toSet, keptGroups)
+        assertEquals(intercept[DomainError](store.mutations.receipt(owner, occupied)).code, "not-found")
+        assertEquals(store.reindex.status(owner, occupied), before)
+        if (!enclosingAttempt) assertEquals(store.mutations.receipt(owner, free), response)
+      }
+    }
+  }
+
   test("the real Auth call recovers a landed switch receipt after losing the commit reply") {
     ClickHouseFixture { fixture =>
       val original = fixture.storage(fixture.engine(), config)
