@@ -2,7 +2,11 @@ package chronicle.storage.transfer
 
 import cats.effect.unsafe.implicits.global
 import chronicle.*
-import java.sql.{DriverManager, SQLException}
+import java.lang.reflect.{InvocationTargetException, Proxy}
+import java.sql.{Connection, DriverManager, SQLException}
+import java.util.Properties
+import java.util.concurrent.atomic.AtomicBoolean
+import ponygirls.runtime.JdbcConnectionFactory
 import scala.util.Using
 
 final class PostgresTransferClosureInventoryTest extends munit.FunSuite {
@@ -131,6 +135,52 @@ final class PostgresTransferClosureInventoryTest extends munit.FunSuite {
       f.db.transaction(c => Sql.exec(c,"""CREATE OR REPLACE VIEW pony_retrieval_mf_read_source_admission AS
         SELECT namespace,source_id,admission_owner AS account FROM pony_retrieval_mf_heads WHERE false"""))
       refusal(f)
+    }
+  }
+
+  test("session identifier quoting does not change compatibility view admission") {
+    owned { f =>
+      f.db.initialize()
+      Using.resource(f.connection())(c => Sql.exec(c,"ALTER ROLE CURRENT_USER SET quote_all_identifiers TO on"))
+      Using.resource(new Database(f.config,f.db.profiles)) { db =>
+        def quoting: Boolean = db.transaction(c => Sql.one(c,"SELECT current_setting('quote_all_identifiers')::boolean")(_.getBoolean(1)).get)
+        assert(quoting)
+        val fence = current(db)
+        val good = fence.freeze(request()).unsafeRunSync()
+        check(fence,good)
+        assert(quoting)
+        val cancel = fence.beginCancel(good.request.id).unsafeRunSync()
+        fence.thaw(cancel,negative(cancel),None).unsafeRunSync()
+        db.transaction(c => Sql.exec(c,"""CREATE OR REPLACE VIEW pony_retrieval_mf_read_source_admission AS
+          SELECT namespace,source_id,admission_owner AS account FROM pony_retrieval_mf_heads WHERE false"""))
+        val bad = fence.freeze(request()).unsafeRunSync()
+        assertEquals(intercept[TransferFailure](check(fence,bad)).code,Refusal.SourceLayout)
+        assert(quoting)
+      }
+    }
+  }
+
+  test("an oversized compatibility rule is refused before a deparse is submitted") {
+    owned { f =>
+      f.db.initialize()
+      // Same shape and type as the marker view. Repetition deliberately makes the stored rule compressible.
+      val oversized = "x" * (4 * 1024 * 1024)
+      f.db.transaction(c => Sql.exec(c,s"CREATE OR REPLACE VIEW ch_sessions AS SELECT '$oversized'::text || 'notice'::text AS moved"))
+      val frozen = current(f.db).freeze(request()).unsafeRunSync()
+      val deparse = new AtomicBoolean(false)
+      val observer = new JdbcConnectionFactory {
+        def open(url: String, props: Properties): Connection = {
+          val c = DriverManager.getConnection(url,props)
+          Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,m,args) => {
+            if (m.getName == "prepareStatement" && args(0).asInstanceOf[String].contains("pg_get_viewdef")) deparse.set(true)
+            try m.invoke(c,Option(args).getOrElse(Array.empty[Object])*) catch { case e: InvocationTargetException => throw e.getCause }
+          }).asInstanceOf[Connection]
+        }
+      }
+      Using.resource(Database.withFactory(f.config,f.db.profiles,observer)) { db =>
+        val result = checkCatalog(current(db),frozen,None).attempt.unsafeRunSync()
+        assertEquals((result.left.toOption.collect { case e: TransferFailure => e.code },deparse.get()),(Some(Refusal.SourceLayout),false))
+      }
     }
   }
 
