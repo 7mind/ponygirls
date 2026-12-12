@@ -4713,3 +4713,8 @@ Larger groups or gaps, combined documents that do not fit, and over-budget readb
 `Limit` before reservation; smaller pages do not raise these limits. These are measurements of the
 admitted operations, not a capacity or outage claim for production. A hardening review precedes any
 transfer of production.
+
+In the owned-store import, a 1,048,707-byte opaque original summary returned in two windows;
+its passage occupied 1,049,114 BSON bytes. A 1,145,220-byte numeric cut exceeded the shared lexical
+parse budget and refused before reservation. The native tag group measurement was 12,000 rows /
+1,800,862 BSON bytes; a group of 12,001 refused whole.
