@@ -141,15 +141,21 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       check(manifest.kinds(LogicalKind.Epochs.ordinal).count == 1L, Refusal.MissingLink, Some(LogicalKind.Epochs))
       check(manifest.kinds(LogicalKind.Enrollment.ordinal).count <= ClickHouseTransfer.EnrollmentRows, Refusal.Limit, Some(LogicalKind.Enrollment))
     }
+    plans <- families.collect { case f: ClickHouseTransfer.FrozenAdmission => f }
+      .traverse(f => f.admitFrozen(source, manifest).map(f.family -> _)).map(_.toMap)
     c <- catalog
     _ <- IO(pins(r, c.target))
     empty <- pristine(c)
     // The verified frozen stream certifies a digest-only seal, without checkpointing a raw SHA-256 tail.
     certified <- IO.defer {
-      val census = new ClickHouseTransferPreflight(r,source,runBounds,config,owner,priceCopy)
-      ExportView.scan(census.view,runBounds).map { verified =>
-        manifest.requireSame(verified); census.finish(); priceCutover(r,census.evidence,census.capacity)
-        CertifiedAdmission(Admission(r,empty), census.evidence,census.capacity)
+      val scoped = registered.map { (k, f) => k -> plans.get(f.family).fold(f)(new ClickHouseTransfer.ScopedCost(f, _)) }
+      val census = new ClickHouseTransferPreflight(r,source,runBounds,config,k => scoped.getOrElse(k,owner(k)),priceCopy)
+      ExportView.scan(census.view,runBounds).flatMap { verified =>
+        IO { manifest.requireSame(verified); census.finish() } *>
+          families.traverse_(f => plans.get(f.family).fold(IO.unit)(_.finish)) *> IO {
+          priceCutover(r,census.evidence,census.capacity)
+          CertifiedAdmission(Admission(r,empty), census.evidence,census.capacity)
+        }
       }
     }
     _ <- IO(issued.set(Some(certified)))
@@ -790,13 +796,31 @@ private[chronicle] object ClickHouseTransfer {
   /** The source's deployment binding must name the same declaration used for the target's role projection. */
   def deploymentWitness(declaration: chronicle.ArchiveDeclaration): Digest = ClickHouseTransferAuthority.deployment(declaration).identity
 
+  private[clickhouse] trait FrozenAdmission extends ClickHouseTransferKindSeam {
+    def admitFrozen(source: ExportView, manifest: SealedManifest): IO[FrozenPlan]
+  }
+  private[clickhouse] trait FrozenPlan {
+    def cost(row: Record, source: ClickHouseTransferKindSeam.FrozenRecord): IO[ClickHouseTransferKindSeam.Cost]
+    def finish: IO[Unit] = IO.unit
+  }
+  private final class ScopedCost(delegate: ClickHouseTransferKindSeam, plan: FrozenPlan) extends ClickHouseTransferKindSeam {
+    export delegate.{family, kinds, tables, groups, stage, restore, validate, coverage, promote, page, productBlock, checkProducts}
+    export plan.cost
+  }
+
+  private def installed(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, native: Physical,
+    bounds: Bounds): Vector[ClickHouseTransferKindSeam] = Vector(
+  )
+
   /** Open the engine and its offline reader at one configured endpoint. */
   def resource(config: EngineConfig, declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest,
     adoption: Digest, policy: Digest, bounds: Bounds): Resource[IO, StoreImport] = for {
     engine <- ClickHouseEngine.resource(config)
     wire <- Resource.fromAutoCloseable(IO(HttpWire(config.endpoint, config.connectTimeout, config.maxAnswerBytes)))
     client = new ponygirls.clickhouse.ClickHouseClient(wire, config.endpoint.database, config.statements, () => UUID.randomUUID().toString)
-  } yield new ClickHouseTransfer(engine, new Physical(client, config.endpoint.database, config.units), config, declaration, placement, accountKey, adoption, policy,bounds)
+    native = new Physical(client, config.endpoint.database, config.units)
+  } yield new ClickHouseTransfer(engine, native, config, declaration, placement, accountKey, adoption, policy, bounds,
+    installed(declaration, config, native, bounds))
 
   private object CompleteRows {
     import ClickHouseTransferRows.{given, *}
