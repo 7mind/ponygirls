@@ -41,6 +41,40 @@ final class ClickHouseTransferPublicationCoreTest extends munit.FunSuite with Cl
     assertEquals(reopened.pageChunks("a", src.id, 0, 100, None), before)
   }}
 
+  // The format and publishing run are independent optional historical facts on 41. Try the
+  // inverse on an actual published row, varying only the source facts and the repeated run column.
+  for ((absentFormat, absentRun) <- Vector((true, false), (false, true)))
+    test(s"a published history with absent format=$absentFormat and absent run=$absentRun survives the product codecs") { ClickHouseFixture { fixture =>
+      val storage = started(fixture)
+      val (src, gen) = root(storage, "a")
+      val chosen = gen.pointer
+      val captured = storage.reading(_.get(Gen.name, GenRow.key(src.id, chosen.generation)).get)
+      val version = storage.reading(_.get(LVer.name, LVer.key(chosen.lineage, chosen.version)).get)
+      val body = Wire.parse(captured.body).mapObject { fields =>
+        val f = if (absentFormat) fields.add("format", io.circe.Json.Null) else fields
+        if (absentRun) f.add("run", io.circe.Json.Null) else f
+      }
+      val historical = captured.copy(body = body.noSpaces, columns = if (absentRun) captured.columns.copy(s2 = "") else captured.columns)
+      val historicalVersion = if (absentRun) version.copy(columns = version.columns.copy(s1 = "")) else version
+      storage.writing { view => view.put(historical); view.put(historicalVersion) }
+      val reopened = started(fixture, fixture.engine())
+      if (absentFormat) assertEquals(code(reopened.pageChunks("a", src.id, 0, 100, None))._1, "unavailable")
+      else assertEquals(reopened.pageChunks("a", src.id, 0, 100, None).total, gen.pieces)
+      val encoded = reopened.reading { view =>
+        GenRow.row(GenRow.value(view.get(Gen.name, historical.key).get)) -> LVerRow.row(LVerRow.value(view.get(LVer.name, version.key).get))
+      }
+      assertEquals(encoded, historical -> historicalVersion)
+    }}
+
+  test("an interval cannot be moved by changing its columns while leaving its key behind") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val (_, gen) = root(storage, "a")
+    val context = storage.reading(_.range(LSeg.page(gen.lineage, GenerationRows.Kind.Context.sql)(None, 1))).head
+    val moved = context.copy(columns = context.columns.copy(a1 = Points.column((0, 1L), Points.Open)))
+    storage.writing(_.put(moved))
+    assertEquals(failure(storage.reading(_.get(LSeg.name, moved.key).map(LSegRow.value))), Some(StorageFailureClass.Fault) -> Some("stored-row"))
+  }}
+
   private def outcome(work: => Boolean): Either[(StorageFailureClass, Option[String]), Boolean] = try Right(work) catch {
     case failure: StorageFailure => Left(failure.failureClass -> failure.state)
   }
