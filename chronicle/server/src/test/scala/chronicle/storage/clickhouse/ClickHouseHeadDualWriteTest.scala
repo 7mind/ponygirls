@@ -2,15 +2,16 @@ package chronicle.storage.clickhouse
 
 import cats.effect.unsafe.implicits.global
 import chronicle.*
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import ponygirls.clickhouse.{ClickHouseEngine, ReadView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, ReadView, Row}
 import ponygirls.retrieval.InstantAttribute
 import scala.util.Using
 
 final class ClickHouseHeadDualWriteTest extends HeadDualWriteContract {
-  import ChronicleKinds.{FileObject, Receipt, Rev, Src, Upload}
+  import ChronicleKinds.{FileObject, Job, JobBy, JobKey, JobQ, JobSrc, RawSpan, Receipt, Rev, Seg, Src, SrcBy, Upload}
 
   private val config = Fixtures.config().copy(indexingPolicy = indexing)
   private val catalog = IndexProfileCatalog.current(config)
@@ -98,7 +99,27 @@ final class ClickHouseHeadDualWriteTest extends HeadDualWriteContract {
         val fresh = reopen()
         assertEquals((head(fresh), raw(fresh, 1), extents(fresh), fresh.reading(rows(_, Receipt)), attempts(fresh)),
           (old, first.raw, pending, receipts, open))
-        val committed = fresh.uploadStore(UploadPolicy.production).commit(owner, attempt)
+        val (measuredEngine, wire) = fixture.recorded()
+        val measured = writer(measuredEngine, fixture.limits, Some(selection), hook)
+        val commits = wire.commits.size
+        val load = oneMinuteLoad
+        val (committed, elapsed) = timed(measured.uploadStore(UploadPolicy.production).commit(owner, attempt))
+        val blocks = wire.commits.drop(commits)
+        assertEquals(blocks.size, 1)
+        val encoded = blocks.head.body
+        val versions = new String(encoded, UTF_8).linesIterator.map(Wire.parse).toVector
+        val changes = versions.tail.map { json =>
+          val c = json.hcursor
+          def text(k: String) = c.get[String](k).toOption.get
+          Row(text("kind"), text("key"), text("body"), Columns.empty.copy(s1 = text("s1"), s2 = text("s2"),
+            a1 = c.get[Vector[String]]("a1").toOption.get, a2 = c.get[Vector[String]]("a2").toOption.get))
+        }
+        val measuredBytes = Measure.HeaderBytes + changes.iterator.map(Measure.of).sum
+        val changedKeys = changes.map(r => r.kind -> r.key).toSet
+        val superseded = Set(JobQ.name -> JobQ.key(base.jobId), JobBy.name -> JobBy.key(owner, base.jobId), JobSrc.name -> JobSrc.key(id, base.jobId))
+        assert(superseded.subsetOf(changedKeys))
+        println(s"joined filesystem promotion: ${versions.size}/${fixture.limits.unitRows} versions with header, " +
+          s"$measuredBytes/${fixture.limits.unitBytes} measured bytes, ${encoded.length} encoded bytes, $elapsed ms at load $load")
         val promoted = head(other)
         assertEquals((promoted._1, promoted._2.head.pin.version, raw(other, 2)), (2, "2", next.raw))
         val max = InstantAttribute.value(Instant.parse("2026-01-01T00:00:01Z"))
@@ -113,4 +134,53 @@ final class ClickHouseHeadDualWriteTest extends HeadDualWriteContract {
       }
     }
   }
+
+  private def oneMinuteLoad: String = Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.takeWhile(_ != ' '))
+  private def timed[A](work: => A): (A, Long) = { val start = System.nanoTime(); val result = work; (result, (System.nanoTime() - start) / 1000000L) }
+
+  test("a native combined nonfit leaves no committed prefix after staging; a replay inside naming is inert") { ClickHouseFixture { fixture =>
+    import UploadFixtures.*
+    val hook = new AfterHeadWrite
+    val engine = fixture.engine()
+    val storage = writer(engine, fixture.limits, None, hook)
+    prepare(engine, storage)
+    val other = writer(fixture.engine(), fixture.limits, None, hook)
+    val reader = index(fixture.storage(fixture.engine(), config))
+    val first = header(3) ++ pi("u1", "s", "user", "base", 1)
+    val initial = request(source(), 0, first)
+    val kinds = List(Src, Rev, SrcBy, Seg, RawSpan, Receipt, Job, JobKey, JobQ, JobSrc, JobBy)
+    def snapshot = reader.readSnapshot((view, _, pieces, heads) =>
+      (view.head, kinds.map(rows(view, _)), heads.manifestRecords(None, 10), pieces.manifestRecords(None, 10)))
+    var compare: chronicle.api.IngestReceipt => Unit = _ => fail("the outer request did not reach naming")
+    val base = storage.ingest(owner, initial, initial, _ => {
+      val winner = other.ingest(owner, initial)
+      val published = snapshot
+      compare = replay => {
+        assertEquals(replay, winner)
+        assertEquals(snapshot, published)
+      }
+    })
+    compare(base)
+
+    val bounds = Engines.Units.copy(rows = 24)
+    val limited = writer(fixture.engine(bounds), StorageLimits.of(Engines.config(fixture.db, bounds)), None, hook)
+    val delta = first ++ pi("u2", "u1", "user", "more", 2)
+    val append = request(initial.source, 1, delta)
+    val requestWithTags = append.copy(metadata = append.metadata.copy(tags = List("pears", "plums", "apples", "quince")))
+    val before = snapshot
+    def rawStages = fixture.db.rows(s"SELECT DISTINCT stage FROM ${ChronicleTables.Raw.name}").map(_.text("stage")).toSet
+    val physical = rawStages
+    val prepared = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val installed = new java.util.concurrent.atomic.AtomicBoolean(false)
+    hook.arm(() => installed.set(true))
+    val load = oneMinuteLoad
+    val (error, elapsed) = timed(intercept[Throwable](limited.ingest(owner, requestWithTags, requestWithTags, _ => prepared.set(true))))
+    assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.UnitTooLarge))
+    assert(prepared.get() && installed.get(), "the engine judged the combined naming block after both sides had written")
+    assertEquals(snapshot, before)
+    assertEquals(other.rawStore(4096).raw(owner, base.sessionId, Some(base.revision)).files.head.content, first.raw)
+    val unnamed = rawStages -- physical
+    assert(unnamed.nonEmpty)
+    println(s"joined native refusal: row cap ${bounds.rows}, ${unnamed.size} new physical raw stage(s) without a name, $elapsed ms at load $load")
+  }}
 }
