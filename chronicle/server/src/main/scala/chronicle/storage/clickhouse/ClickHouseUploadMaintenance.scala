@@ -1,18 +1,18 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.IO
-import chronicle.{UploadPolicy, Uploads}
+import chronicle.Uploads
+import chronicle.storage.files.ObjectId
 import chronicle.api.UploadPhase
 import java.util.UUID
-import ponygirls.clickhouse.{Parameter, SnapshotQuery, SnapshotTable, WriteView}
+import ponygirls.clickhouse.{Parameter, ReadView, SnapshotQuery, SnapshotTable, WriteView}
 
 private[clickhouse] object ClickHouseUploadMaintenance {
   import ChronicleKinds.*
   import ClickHouseUploadRows.*
 
-  private def settled(view: WriteView, a: StoredUpload, forget: Boolean): Unit = {
-    if (a.phase == UploadPhase.Open || a.phase == UploadPhase.Committed) Stored.broken(Upload)
-    val parts = partsOf(view, a)
+  private def settled(view: WriteView, a: StoredUpload, parts: Vector[StoredUploadPart], forget: Boolean): Unit = {
+    if (!ClickHouseUploadFiles.ended(a) || parts.exists(_.file.nonEmpty)) Stored.broken(Upload)
     if (forget) {
       if (a.history.nonEmpty && (!view.get(Intent.name, intentKey(a)).exists(row => binding(row) == intended(a)) ||
         parts.exists(_.segment.nonEmpty))) Stored.broken(Upload)
@@ -27,20 +27,32 @@ private[clickhouse] object ClickHouseUploadMaintenance {
     if (!a.cleaned) dropPurgeCursor(view, a)
   }
 
+  final case class PrivateErase(upload: UUID, ordinal: Int, id: ObjectId)
+  private def nextFile(parts: Vector[StoredUploadPart]): Option[PrivateErase] =
+    parts.iterator.flatMap(p => p.file.map(PrivateErase(p.upload, p.ordinal, _))).nextOption()
+
   /** The purge marker keeps the identity used before a committed source id existed. No open or committed upload
     * owns private work here: mark ended the former, and the latter transferred its stages at the switch. */
-  def eraseSource(view: WriteView, owner: String, source: UUID): Boolean = {
+  private def purgeAttempt(view: ReadView, owner: String, source: UUID): Option[StoredUpload] = {
     val marker = view.get(PurgeQ.name, PurgeQ.key(source)).getOrElse(Stored.broken(PurgeQ))
     val key = marker.columns.s1
     if (marker.body != owner) Stored.broken(PurgeQ)
     // Older purge markers predate private upload work.
-    if (key.isEmpty) false
-    else view.range(UploadPurge.page(owner, key)(None, 1)).headOption.exists { cursor =>
+    if (key.isEmpty) None
+    else view.range(UploadPurge.page(owner, key)(None, 1)).headOption.map { cursor =>
       val attempt = required(view, Stored.id(UploadPurge, Stored.parts(UploadPurge, cursor.key)(2)))
-      if (attempt.owner != owner || attempt.key != key || attempt.cleaned) Stored.broken(UploadPurge)
-      settled(view, attempt, forget = false)
-      true
+      if (attempt.owner != owner || attempt.key != key || attempt.cleaned || !ClickHouseUploadFiles.ended(attempt)) Stored.broken(UploadPurge)
+      attempt
     }
+  }
+  def pendingPurgeFile(view: ReadView, owner: String, source: UUID): Option[PrivateErase] =
+    purgeAttempt(view, owner, source).flatMap(a => nextFile(partsOf(view, a)))
+
+  def eraseSource(view: WriteView, owner: String, source: UUID): Boolean = purgeAttempt(view, owner, source).exists { a =>
+    val parts = partsOf(view, a)
+    // Leave the source and attempt cursors until the physical acknowledgement no longer names this part.
+    if (nextFile(parts).isEmpty) settled(view, a, parts, forget = false)
+    true
   }
 
   def abortForPurge(view: WriteView, owner: String, key: String, source: UUID): Unit = active(view, owner, key).foreach { pointer =>
@@ -49,7 +61,7 @@ private[clickhouse] object ClickHouseUploadMaintenance {
     end(view, attempt, UploadPhase.Aborted, Some(Uploads.purged), None)
   }
 
-  private[clickhouse] def step(view: WriteView): Boolean = {
+  private def next(view: WriteView): Either[PrivateErase, Boolean] = {
     val stop = micros(Math.subtractExact(view.stamp, Uploads.retention.toMillis))
     val open = phase(UploadPhase.Open)
     val committed = phase(UploadPhase.Committed)
@@ -58,7 +70,7 @@ private[clickhouse] object ClickHouseUploadMaintenance {
       List(SnapshotTable("attempts", Upload.name, "")), List("now" -> Parameter.Whole(micros(view.stamp)), "retain" -> Parameter.Whole(stop)))) {
       row => Stored.id(Upload, row.text("key"))
     }.headOption
-    candidate.exists { id =>
+    candidate.fold[Either[PrivateErase, Boolean]](Right(false)) { id =>
       val before = required(view, id)
       val current = if (before.phase == UploadPhase.Open) {
         if (before.lease > view.stamp) Stored.broken(Upload)
@@ -66,11 +78,23 @@ private[clickhouse] object ClickHouseUploadMaintenance {
       } else before
       val forget = current.endedMicros.exists(_ < stop)
       if (current.cleaned && !forget) Stored.broken(Upload)
-      settled(view, current, forget)
-      true
+      val parts = partsOf(view, current)
+      nextFile(parts).toLeft {
+        settled(view, current, parts, forget)
+        true
+      }
     }
   }
 
+  private[clickhouse] def step(view: WriteView): Boolean = next(view).fold(_ => Stored.broken(Part), identity)
+
   val UnitName = "sweepUploads"
-  def sweep(storage: ClickHouseStorage): IO[Unit] = IO.blocking(storage.unit(UnitName)(step)).iterateWhile(identity).void
+  def sweep(storage: ClickHouseStorage): IO[Unit] = IO.blocking {
+    storage.unit(UnitName)(next) match {
+      case Left(work) =>
+        val fs = storage.filePlacement.getOrElse(ClickHouseFileRows.bindingFailure())
+        new ClickHouseFileRecovery(storage, fs).continueUpload(work)
+      case Right(more) => more
+    }
+  }.iterateWhile(identity).void
 }

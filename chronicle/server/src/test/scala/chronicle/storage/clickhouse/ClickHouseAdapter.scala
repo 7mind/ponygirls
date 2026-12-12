@@ -46,6 +46,26 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
       }
     }
 
+  private[clickhouse] def withFilesystemUploads(config: Config)(run: ClickHouseStore => Unit): Unit =
+    ClickHouseFilesystemAdapter.withDisk { (fixture, root) =>
+      scala.util.Using.resource(ClickHouseFilesystemAdapter.diskSelection(root)) { selection =>
+        val faults = new StoreFaults
+        def open(declared: Config): ClickHouseStore = {
+          def storage(catalog: IndexProfileCatalog): (ClickHouseStorage, ponygirls.clickhouse.ClickHouseEngine) = {
+            val engine = fixture.engine()
+            new ClickHouseStorage(engine, declared, catalog, global, fixture.limits, faults, Some(selection)) -> engine
+          }
+          val catalog = IndexProfileCatalog.current(declared)
+          val (primary, engine) = storage(catalog)
+          started(new ClickHouseStore(declared, primary, () => storage(catalog)._1, faults, executed => storage(executed)._1,
+            Some(ClickHouseAccountHooks.waiting(engine)), Some(open)))
+        }
+        val initial = open(config)
+        selection.activate(initial.storage)
+        run(initial)
+      }
+    }
+
   private def started(store: ClickHouseStore): ClickHouseStore = {
     store.lifecycle.start(store.declaration(store.config), _ => ())
     store
@@ -133,6 +153,9 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     with ClickHouseContentHooks with ClickHouseJobHooks with ClickHouseCheckpointHooks with ClickHousePublicationHooks
     with ClickHouseSearchHooks with ClickHouseActivityHooks with ClickHouseAccountHooks with ClickHouseFaultHooks with ClickHouseUnbuiltHooks with ClickHouseBulkRetryHooks
     with ClickHouseUploadHooks {
+  override def headSnapshot(reader: String, id: java.util.UUID): chronicle.api.IngestRequest =
+    if (storage.filesystemUploads) ClickHouseFilesystemAdapter.headSnapshot(storage, reader, id) else super.headSnapshot(reader, id)
+
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   val epochs: AccessEpochs = storage
   val lifecycle: ArchiveLifecycle = storage

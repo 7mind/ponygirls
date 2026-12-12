@@ -193,6 +193,9 @@ object ChronicleKinds {
     "a1 stages of private messages, raw, records and fragments", "ch_upload_parts", "A6")
   val UploadPurge: Kind = kind("uploadpurge", List(Text("owner"), Text("source digest"), Id("upload")), "none", "", "private upload cleanup by canonical source identity", "A6")
 
+  val UploadFileProof: Kind = kind("uploadfileproof", List(Id("object"), Number("start", 19)),
+    "one private logical bucket slice proof", "n1 length", "filesystem upload tail authentication", "H6b")
+
   // Jobs, checkpoints and the annotation ledger.
   /** A job as the store keeps it, with its retry epoch (the budget epoch of its annotation ledger) and whether it has
     * rows under [[Partial]]. `jobby` and `jobsrc` hold the same body. Written through one place, `JobRows`, by every
@@ -319,6 +322,7 @@ object ChronicleKinds {
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
   val All: Vector[Kind] = Vector(FileRoot, FileObject, FileSpan, FileObserved, FileOrphan, FileOwned) ++
+    Vector(UploadFileProof) ++
     Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src, Tombstone, PurgeQ,
     SrcBy, Receipt, Rev, Seg, RawSpan, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, LVer, Pub,
     PubTag, LTag, GCount, Producer, Retire, Reindex, ReindexLatest, CohortMember, CohortRun, CohortSource, PinRetirement, RetirementGuard, RetirementTicket, Collector, Layout, AccountFence) ++

@@ -1,0 +1,7 @@
+package chronicle.storage.clickhouse
+
+import chronicle.{OwnerMutationsContract, StorageMaintenanceContract, UploadStoreContract}
+
+final class FsUploadStoreClickHouseTest extends UploadStoreContract(ClickHouseFilesystemAdapter.Uploads)
+final class FsStorageMaintenanceClickHouseTest extends StorageMaintenanceContract(ClickHouseFilesystemAdapter.Uploads)
+final class FsOwnerMutationsClickHouseTest extends OwnerMutationsContract(ClickHouseFilesystemAdapter.Uploads)
