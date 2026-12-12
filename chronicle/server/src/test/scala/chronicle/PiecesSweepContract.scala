@@ -24,7 +24,7 @@ private[chronicle] object PiecesSweepContract {
 }
 
 abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends munit.FunSuite {
-  import PiecesPreparationContract.{Fixture as PreparationFixture,Owner,claim,request,rows}
+  import PiecesPreparationContract.{Fixture as PreparationFixture,Marker,Owner,SwitchStop,claim,request,rows,searchLegacy}
   import PiecesPreparationJournal.*
   import PiecesSweepContract.Store
 
@@ -56,6 +56,8 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
     assert(failure eq stopped,s"a committed checkpoint should stop this publication; got $failure: ${Option(failure.getCause)}")
     seen.get
   }
+  private def publication(f: PreparationFixture,id: UUID): Key = Key(id,f.archive.session(Owner,id).view.generationId.get)
+  private def hits(f: PreparationFixture,id: UUID): List[(chronicle.api.ContentView,UUID)] = searchLegacy(f.shared,id,Marker)
   private def pass(store: Store): Unit = store.maintenance.collectIndex.unsafeRunSync()
   private def stale(f: PreparationFixture,a: Attempt): Unit = {
     val refusal=intercept[RetrievalError] { f.joined { (_,index) =>
@@ -285,8 +287,10 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
     assertEquals(unfinished.receipt,None)
     publishLegacy(2)
     pass(store)
-    assertEquals(history(f,key),Vector(receipt))
     assertEquals(history(f,later),Vector(unfinished.retired(false)))
+    store.sweepOnly
+    assertEquals(history(f,key),Vector.empty)
+    assertEquals(history(f,later),Vector.empty)
   }}
 
   test("a pending switch overtaken by sweep of its detached seal is a writer conflict") { backend.use(config,examinationBudget) { store =>
@@ -329,9 +333,12 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
     store.purge(id)
     stale(f,a)
     val writes=Vector.newBuilder[String]
-    store.observeSweep(op => if(op.startsWith("abandon")) writes+=op)(pass(store))
+    store.observeSweep(op => if(op.startsWith("abandon")) writes+=op) {
+      pass(store)
+      store.sweepOnly
+    }
     assertEquals(writes.result(),Vector.empty)
-    assertEquals(history(f,a.key).last.state,State.Abandoned)
+    assertEquals(history(f,a.key),Vector.empty)
     assertEquals(store.backlog(PiecesCollection.Namespace.Pieces).items,0L)
   }}
 
@@ -341,10 +348,12 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
       val request1=request(publicationCount,None,0)
       val id=f.archive.ingest(Owner,request1).sessionId
       var c=claim(f,config)
-      if(hasInstalled) {
+      val predecessor=Option.when(hasInstalled) {
         assert(f.archive.publishProblems(c,rows(c,1,leaseVector)))
+        val key=publication(f,id)
         f.archive.ingest(Owner,request(publicationCount,Some(request1.source),1))
         c=claim(f,config)
+        key
       }
       val supplied=rows(c,manyTags,leaseVector)
       val a=hold(f,c,supplied,Stop.Draft)
@@ -357,8 +366,16 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
       assertEquals(writes.result(),if(hasInstalled) Vector.empty else Vector("abandonDescription"))
       stale(f,a)
       assert(!history(f,a.key).exists(_.number==a.number))
-      assert(history(f,a.key).last.receipt.exists(_.isInstanceOf[Receipt.NotIndexed]))
+      val omitted=history(f,a.key).last
+      assert(omitted.receipt.exists(_.isInstanceOf[Receipt.NotIndexed]))
       assertEquals(f.readIndex((i,_) => i.incarnation(id.toString)),before)
+      predecessor.foreach(key => assertEquals(history(f,key),Vector.empty))
+      f.archive.ingest(Owner,request(publicationCount,Some(request1.source),if(hasInstalled) 2 else 1))
+      val next=claim(f,config)
+      assert(f.archive.publishProblems(next,rows(next,1,leaseVector)))
+      store.sweepOnly
+      assertEquals(history(f,a.key),Vector.empty)
+      installed(f,publication(f,id))
     }
   }
 
@@ -442,6 +459,159 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
     batch.foreach((_,a) => stale(f,a))
   }}
 
+  test("open retirement and receipt pruning each make progress with a one-item budget across restart and wrap") {
+    backend.use(config,1) { store =>
+      val f=store.preparation
+      val ordered=Vector.fill(3) {
+        val original=request(2,None,0)
+        val id=f.archive.ingest(Owner,original).sessionId
+        val c=claim(f,config)
+        assert(f.archive.publishProblems(c,rows(c,1,leaseVector)))
+        (original,publication(f,id))
+      }.sortBy(_._2.session.toString)
+      val (_,keeper)=ordered(1)
+      val retained=history(f,keeper)
+      val dead=Vector(ordered.head,ordered.last).map { (original,key) =>
+        f.archive.ingest(Owner,request(2,Some(original.source),1))
+        val newer=claim(f,config)
+        assert(f.archive.publishProblems(newer,rows(newer,1,leaseVector)))
+        key
+      }
+      val open=Vector.fill(2) {
+        f.archive.ingest(Owner,request(2,None,0))
+        val c=claim(f,config)
+        (c,hold(f,c,rows(c,1,leaseVector),Stop.Seal))
+      }.sortBy(_._2.key.session.toString)
+      open.foreach((c,_) => f.archive.fail(c,"model-timeout",IndexingStage.Publication))
+      val pending=open.map(_._2)
+      store.sweepOnly
+      assertEquals(history(f,dead.head),Vector.empty)
+      assert(history(f,dead.last).nonEmpty)
+      assertEquals(history(f,pending.head.key).last.state,State.Abandoned)
+      assertEquals(history(f,pending.last.key).last,pending.last)
+      store.restartSweep()
+      store.sweepOnly
+      assertEquals(history(f,pending.last.key).last.state,State.Abandoned)
+      store.sweepOnly
+      assertEquals(history(f,dead.last),Vector.empty)
+      assertEquals(history(f,keeper),retained)
+      assert(hits(f,keeper.session).nonEmpty)
+    }
+  }
+
+  test("a filled receipt survives ingest, but a legacy-only successor makes it obsolete without changing its pin") {
+    backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      val first=claim(f,config)
+      assert(f.withoutPreparation(f.archive.publishProblems(first,rows(first,1,leaseVector))))
+      val old=Key(id,f.archive.session(Owner,id).view.generationId.get)
+      assertEquals(f.fill(id,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Installed)
+      val receipt=history(f,old).last
+      val oldHead=f.readIndex((i,_) => i.manifestHead(id.toString))
+      f.indexing(false)
+      pass(store)
+      assertEquals(history(f,old),Vector(receipt))
+      f.indexing(true)
+      f.archive.ingest(Owner,request(2,Some(original.source),1))
+      pass(store)
+      assertEquals(history(f,old),Vector(receipt))
+      val next=claim(f,config)
+      assert(f.withoutPreparation(f.archive.publishProblems(next,rows(next,1,leaseVector))))
+      assertEquals(f.fill(id,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Stale)
+      val verifier=new SearchVerify(f.verifyLane(f.archive,config),IO.unit)
+      def verify(): (Boolean,Vector[String]) = {
+        val findings=Vector.newBuilder[String]
+        val clean=SearchVerify.reporting(line => { findings+=line; () })(verifier.run(true,_)).unsafeRunSync()
+        (clean,findings.result())
+      }
+      val before=verify()
+      assert(!before._1)
+      val refusal=intercept[DomainError](hits(f,id)).code
+      pass(store)
+      assertEquals(history(f,old),Vector.empty)
+      assertEquals(f.readIndex((i,_) => i.manifestHead(id.toString)),oldHead)
+      assertEquals(f.fill(id,RetrievalUnit.MaxManifestPieces),PiecesFill.Outcome.Stale)
+      assertEquals(verify(),before)
+      assertEquals(intercept[DomainError](hits(f,id)).code,refusal)
+    }
+  }
+
+  test("rollback of a switch or tombstone leaves the current receipt and a later purge does not affect a neighbor") {
+    backend.use(config,examinationBudget) { store =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      val c=claim(f,config)
+      assert(f.archive.publishProblems(c,rows(c,1,leaseVector)))
+      val key=publication(f,id)
+      val receipt=history(f,key)
+      val neighbor=f.archive.ingest(Owner,request(2,None,0)).sessionId
+      val other=claim(f,config)
+      assert(f.archive.publishProblems(other,rows(other,1,leaseVector)))
+      val neighborHits=hits(f,neighbor)
+      assert(neighborHits.nonEmpty)
+      f.archive.ingest(Owner,request(2,Some(original.source),1))
+      val next=claim(f,config)
+      assert(!f.expireAtCompletion(next)(f.archive.publishProblems(next,rows(next,1,leaseVector))))
+      assert(intercept[RuntimeException] {
+        f.verifyOwners.mutate(Owner) { unit => assert(unit.purge(id)); throw stopped }
+      } eq stopped)
+      pass(store)
+      assertEquals(publication(f,id),key)
+      assertEquals(history(f,key),receipt)
+      assert(hits(f,id).nonEmpty)
+      store.purge(id)
+      pass(store)
+      assertEquals(history(f,key),Vector.empty)
+      assertEquals(hits(f,id),Nil)
+      assertEquals(hits(f,neighbor),neighborHits)
+    }
+  }
+
+  for(fill <- List(false,true); supersede <- List(false,true))
+    test(s"lost ${if(fill) "fill" else "switch"} commit answer after supersession=$supersede") {
+      backend.use(config,examinationBudget) { store =>
+        val f=store.preparation
+        val original=request(2,None,0)
+        val id=f.archive.ingest(Owner,original).sessionId
+        val c=claim(f,config)
+        if(fill) assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,1,leaseVector))))
+        var observed=Option.empty[Key]
+        val lost=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("commit answer lost"))
+        def afterCommit(): Unit = if(observed.isEmpty) {
+          val key=publication(f,id)
+          observed=Some(key)
+          assert(history(f,key).last.receipt.nonEmpty)
+          if(supersede) {
+            f.archive.ingest(Owner,request(2,Some(original.source),1))
+            val next=claim(f,config)
+            assert(f.archive.publishProblems(next,rows(next,1,leaseVector)))
+          }
+          store.sweepOnly
+          throw lost
+        }
+        val hooks=new PiecesFillFixture.Hooks
+        hooks.committed=() => if(f.readIndex((i,_) => i.manifestHead(id.toString)).nonEmpty) afterCommit()
+        def run(): Boolean = if(fill)
+          f.withFill(hooks)(f.fill(id,RetrievalUnit.MaxManifestPieces))==PiecesFill.Outcome.Installed
+        else f.atSwitch(SwitchStop.Committed)(() => afterCommit())(f.archive.publishProblems(c,rows(c,1,leaseVector)))
+        if(supersede) {
+          val refused=intercept[StorageFailure](run())
+          assert(refused eq lost)
+          assertEquals(history(f,observed.get),Vector.empty)
+          assertNotEquals(publication(f,id),observed.get)
+        } else {
+          assert(run())
+          assertEquals(publication(f,id),observed.get)
+          assert(history(f,observed.get).last.receipt.nonEmpty)
+        }
+        if(fill) assertEquals(hooks.observations,1)
+        assert(hits(f,id).nonEmpty)
+      }
+    }
+
   test("verification is clean and the installed parent's earlier retired work does not prevent carry") {
     val settings=PiecesCarryFixture.config
     backend.use(settings,examinationBudget) { store =>
@@ -472,7 +642,12 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
       assert(f.traceCarry(trace)(f.archive.publishProblems(child,line.child(child,count+30,Vector(0,491,628),Vector(110 until 156,279 until 310)))))
       assert(trace.begins.exists(_.parent.contains(pin)))
       assert(trace.parts.exists(_.parentFirst.nonEmpty))
+      val successor=Key(child.sessionId,f.archive.session(Owner,child.sessionId).view.generationId.get)
       pass(store)
+      assert(!history(f,earlier.key).exists(_.receipt.nonEmpty))
+      assert(f.joined((j,_) => j.replacement(earlier.key,false,earlier.stage.get.version,earlier.stage.get.incarnation))
+        .exists(_.state==State.Abandoned))
+      installed(f,successor)
       val lines=Vector.newBuilder[String]
       val verifier=new SearchVerify(f.verifyLane(f.archive,settings),IO.unit)
       assert(SearchVerify.reporting(line => { lines+=line; () })(verifier.run(true,_)).unsafeRunSync())

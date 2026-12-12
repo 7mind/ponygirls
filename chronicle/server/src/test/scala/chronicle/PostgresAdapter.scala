@@ -155,6 +155,56 @@ object PostgresAdapter extends StoreAdapter {
   private[chronicle] def sweepBlocks(db: Database,pid: Int): Boolean = db.transaction(c =>
     Sql.one(c,"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))",pid)(_.getBoolean(1)).get)
 
+  private[chronicle] def hasPiecesPrune(db: Database,session: java.util.UUID): Boolean = db.transaction(c =>
+    Sql.one(c,"SELECT 1 FROM ch_pieces_prune WHERE session_id=? LIMIT 1",session)(_ => true).nonEmpty)
+
+  private[chronicle] def withPruneReceiptLock[A](db: Database,key: PiecesPreparationJournal.Key,number: Int)(work: => A): A =
+    db.transaction { c =>
+      admit(own,c.getMetaData.getURL)
+      Check(Sql.one(c,"SELECT 1 FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=? FOR UPDATE",
+        key.session,key.candidate,number)(_ => true).nonEmpty,"internal","missing receipt to lock")
+      work
+    }
+
+  private[chronicle] def baseSettlePurgedFill(db: Database,key: PiecesPreparationJournal.Key): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.one(c,"SELECT tombstone FROM ch_sources WHERE id=? FOR NO KEY UPDATE NOWAIT",key.session)(_.getBoolean(1)).contains(true) &&
+      PostgresPiecesFill.tryCheckpoint(c,key),"internal","missing base sweep authority")
+    val journal=new PostgresPiecesPreparation(c)
+    val last=journal.latest(key).get
+    val open=journal.lockOpen(PiecesSweep.Position.of(last)).get
+    Check(open.binding.origin==PiecesPreparationJournal.Origin.PublishedFill && open.description.isEmpty && open.stage.isEmpty,
+      "internal","expected an open tokenless fill checkpoint")
+    // The base sweeper's settle statement is unchanged; it makes this marker without the new lane's requeue.
+    journal.settle(open,true,false)
+  }
+
+  private[chronicle] def removePruneSchema(db: Database): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Sql.exec(c,"DROP TRIGGER ch_pieces_prune_notice ON ch_sources")
+    Sql.exec(c,"DROP FUNCTION ch_pieces_prune_notice()")
+    Sql.exec(c,"DROP INDEX ch_pieces_preparation_prunable")
+    Sql.exec(c,"DROP TABLE ch_pieces_prune,ch_pieces_prune_seed")
+    Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.piecesPruneVersion)
+    ()
+  }
+
+  private[chronicle] def seedRetainedPruneReceipts(db: Database,key: PiecesPreparationJournal.Key,count: Int): Unit = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Check(Sql.exec(c,"""WITH keys AS MATERIALIZED(SELECT gen_random_uuid() AS session,gen_random_uuid() AS generation FROM generate_series(1,?)),
+        template AS (SELECT * FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND remaining_epoch IS NOT NULL),
+        sources AS (INSERT INTO ch_sources(id,owner,source_key,published,revision)
+          SELECT k.session,t.owner,k.session::text,k.generation,t.revision FROM keys k CROSS JOIN template t),
+        generations AS (INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,lineage,lineage_version)
+          SELECT k.generation,k.session,t.revision,t.profile,g.passage_format,k.generation,g.lineage_version
+          FROM keys k CROSS JOIN template t JOIN ch_generations g ON g.id=t.candidate)
+      INSERT INTO ch_pieces_preparation
+      SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(t)||jsonb_build_object('session_id',k.session,'candidate',k.generation))).*
+      FROM keys k CROSS JOIN template t""",count,key.session,key.candidate)==count,"internal","retained prune measurement receipts not seeded")
+    Sql.exec(c,"ANALYZE ch_pieces_preparation")
+    ()
+  }
+
   private[chronicle] def seedSweepReceipts(db: Database,receipt: PiecesPreparationJournal.Key,count: Int): Unit = db.transaction { c =>
     Check(Sql.exec(c,"""INSERT INTO ch_pieces_preparation
       SELECT (jsonb_populate_record(NULL::ch_pieces_preparation,to_jsonb(a)||jsonb_build_object('candidate',gen_random_uuid()))).*
@@ -250,6 +300,7 @@ object PostgresAdapter extends StoreAdapter {
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ponygirls_account_tokens,ch_mutations,ch_collector_progress,ch_model_minutes,ch_model_hours,ch_model_adoptions CASCADE")
+    Sql.exec(c,"TRUNCATE ch_pieces_prune,ch_pieces_prune_seed")
     // Manifest incarnations have no Chronicle FK. Leave the namespace bindings, but reset data in this owned fixture.
     Sql.exec(c,"""TRUNCATE pony_retrieval_mf_lives,pony_retrieval_mf_versions,pony_retrieval_mf_stages,pony_retrieval_mf_parts,
       pony_retrieval_mf_verified,pony_retrieval_mf_descriptions,pony_retrieval_mf_pair_pages,pony_retrieval_mf_pairs,

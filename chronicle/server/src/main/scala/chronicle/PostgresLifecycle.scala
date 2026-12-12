@@ -463,6 +463,12 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"062_pieces_carry.sql")
     migrate(c,PostgresLifecycle.piecesFillMigration)
     migrate(c,PostgresLifecycle.piecesSweepMigration)
+    // 065 is not repeatable (it creates the prune notices, their trigger and the upgrade seed): once, under its marker.
+    val pruneVersion=PostgresLifecycle.piecesPruneVersion
+    if(Sql.one(c,"SELECT 1 FROM ch_schema_migrations WHERE version=?",pruneVersion)(_ => true).isEmpty) {
+      migrate(c,PostgresLifecycle.piecesPruneMigration)
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?)",pruneVersion)
+    }
     val (lastMigration,lastVersion,_)=PostgresLifecycle.searchFillSchema
     migrate(c,lastMigration)
     Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(?) ON CONFLICT DO NOTHING",lastVersion)
@@ -572,13 +578,17 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
 object PostgresLifecycle {
   private val piecesFillMigration="063_pieces_fill.sql"
   private val piecesSweepMigration="064_pieces_sweep.sql"
+  private val piecesPruneMigration="065_pieces_prune.sql"
+  private def versionOf(name: String): Int = name.takeWhile(_!='_').toInt
+  /** The marker of the prune migration. It is not the latest migration: a start runs it once, when this marker is
+    * absent, and a fixture that removes the prune schema removes this marker with it. */
+  private[chronicle] val piecesPruneVersion: Int = versionOf(piecesPruneMigration)
   // The final registered migration and all markers a completed start leaves, including those from
   // ArchiveProjection.backfill and wordLists. Maintenance checks these without running a start.
   private[chronicle] val searchFillSchema = {
     val latest="066_file_placement.sql"
-    def versionOf(name: String): Int = name.takeWhile(_!='_').toInt
     val version=versionOf(latest)
-    (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 44) ++ (60 to versionOf(piecesSweepMigration)) + version)
+    (latest,version,Set(2,3,6,8,9,14,17,20,21,22) ++ (24 to 29) ++ (31 to 44) ++ (60 to version))
   }
   /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
     * library refused, or whose account tables are of a schema this release does not know. The library refuses with
