@@ -1,6 +1,8 @@
 package chronicle.storage.clickhouse
 
+import cats.{Id, Monad}
 import cats.effect.IO
+import cats.syntax.all.*
 import chronicle.{GenerationRows, StorageFailure}
 import chronicle.storage.transfer.{ExportWitness, Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
@@ -103,14 +105,15 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
       case _ => false
     }) }, k, Refusal.InvalidDensity)
   }
-  private def group(view: ReadView, g: Inventory.Group, pins: Intervals.Pins, l: Limits): Intervals.Group = {
+  private def group(view: ReadView, g: Inventory.Group, pins: Intervals.Pins, l: Limits, imported: Boolean): Intervals.Group = {
     val segments = Inventory.intervals(view,g,l.scan)
-    Intervals.admitIntervals(g.lineage,Intervals.lane(g.lane),segments.map(Intervals.record),pins,l.scan.groupRows,native=true)
+    Intervals.admitIntervals(g.lineage,Intervals.lane(g.lane),segments.map(Intervals.record),pins,l.scan.groupRows,native = !imported)
   }
-  private def pin(view: ReadView,raw: String,l: Limits): (StoredGeneration, Intervals.Pin) = {
+  private def pin(view: ReadView,raw: String,l: Limits, imported: Boolean): (StoredGeneration, Intervals.Pin) = {
     val k = kindKey(Logical.Generation,raw); val ids = k.parts.map(_.asInstanceOf[Part.Id].value)
     val g = generation(view,ids(0),ids(1),l)
     if (!g.published) {
+      need(!imported,k,Refusal.UnrepresentableStaging)
       val stage = must(k,point(view,SGen,SGenRow.key(g.job,g.run),k,l)).pipe(r => local(k)(SGenRow.value(r)))
       need(stage.source==g.source && stage.lineage==g.lineage && stage.generation==g.id && stage.described && g.version.isEmpty,k,Refusal.UnrepresentableStaging)
       return g -> Intervals.Pin.native(g,false)
@@ -122,7 +125,7 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
     g.version.foreach { n =>
       need(n >= 0,k,Refusal.InvalidRecord)
       val actual = point(view,LVer,LVer.key(g.lineage,n),k,l)
-      need(actual == versionRow(g) || (retired && actual.isEmpty),k,Refusal.MissingLink)
+      need(if (imported && retired) actual.isEmpty else actual == versionRow(g) || (retired && actual.isEmpty),k,Refusal.MissingLink)
     }
     g -> Intervals.Pin.native(g,retired)
   }
@@ -138,18 +141,29 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
   /** One short read per partition, pin, reverse join or interval group. The result retains only
     * small locator facts, bound to this reservation AND head, never a generation body or a ReadView. */
   def census(at: ExportWitness.Target, limits: Limits, provider: WitnessedReads): IO[ClickHouseTransferPublicationCore] = IO.defer {
-    def read[A](f: ReadView => A): IO[A] = provider.read(at)(v => { checkAt(v,at); f(v) })
-    def serial[A,B](xs: Vector[A])(f: A => IO[B]): IO[Vector[B]] = xs.foldLeft(IO.pure(Vector.empty[B]))((xs,a) => xs.flatMap(bs => f(a).map(bs :+ _)))
+    collect[IO](at, limits, imported = false)([A] => (f: ReadView => A) => provider.read(at)(f))
+  }
+  def censusInView(at: ExportWitness.Target, limits: Limits, unit: ReadView): ClickHouseTransferPublicationCore =
+    collect[Id](at, limits, imported = true)([A] => (f: ReadView => A) => f(unit))
+
+  private def collect[F[_]: Monad](at: ExportWitness.Target, limits: Limits, imported: Boolean)
+    (run: [A] => (ReadView => A) => F[A]): F[ClickHouseTransferPublicationCore] = {
+    def read[A](f: ReadView => A): F[A] = run(v => { checkAt(v,at); f(v) })
+    def serial[A,B](xs: Vector[A])(f: A => F[B]): F[Vector[B]] = xs.foldLeft(Vector.empty[B].pure[F])((xs,a) => xs.flatMap(bs => f(a).map(bs :+ _)))
     var room = limits.locators.min((limits.locatorBytes / AddressCharge).min(Int.MaxValue).toInt)
     val kinds = Map(Gen -> Logical.Generation,LVer -> Logical.Generation,Src -> Logical.Source,SGen -> Logical.StagedGeneration)
     for {
-      _ <- serial(families) { (t,l) => read(Inventory.audit(_,t,l,limits.scan)) }
-      inv <- serial(partitions) { (t,l,p) => read(v => { val rows = Inventory.addresses(v,t,l,p,room,limits.scan); room -= rows.size; (t,p) -> rows }) }
+      audited <- serial(families) { (t,l) => read(v => t -> Inventory.audit(v,t,l,limits.scan)) }
+      nonempty = audited.collect { case (t,n) if n != 0L => t }.toSet
+      inv <- serial(partitions) { (t,l,p) =>
+        if (nonempty(t)) read(v => { val rows = Inventory.addresses(v,t,l,p,room,limits.scan); room -= rows.size; (t,p) -> rows })
+        else ((t,p) -> Vector.empty[String]).pure[F]
+      }
       addresses = inv.toMap
       all = kinds.keysIterator.map(t => t -> Inventory.prefixes.flatMap(p => addresses(t -> p))).toMap
       _ = { val seen = mutable.HashSet.empty[UUID]; all(Gen).foreach { raw => val k=kindKey(Logical.Generation,raw)
         need(seen.add(k.parts(1).asInstanceOf[Part.Id].value),k,Refusal.Duplicate) } }
-      gens <- serial(all(Gen))(raw => read { v => val (g,p) = pin(v,raw,limits); Option.when(g.published)(PricedPin(p,g.revision,price(g,p))) })
+      gens <- serial(all(Gen))(raw => read { v => val (g,p) = pin(v,raw,limits,imported); Option.when(g.published)(PricedPin(p,g.revision,price(g,p))) })
       published = gens.flatten
       pins = Intervals.Pins(published.map(_.pin))
       prices = published.iterator.map(g => g.pin.id -> g.price).toMap
@@ -157,7 +171,9 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
         val k = kindKey(Logical.Source,raw); val id = k.parts.head.asInstanceOf[Part.Id].value; val s = source(v,id,limits)
         s.published.foreach { p => val g = must(k,pins.byId.get(p.generation)); need(!s.tombstone && g.id.session == id,k,Refusal.MissingLink)
           val gen = generation(v,id,p.generation,limits); need(gen.pointer == p && p.revision <= s.head,k,Refusal.MissingLink)
-          frozenHead(g.id,g.retired) }; id -> (s.head,s.tombstone) })
+          frozenHead(g.id,g.retired)
+          if (imported) ClickHouseTransferPublicationCoreImportRead.projection(v,s,gen,g.key,limits)
+        }; id -> (s.head,s.tombstone) })
       _ = { val heads = sources.toMap; published.foreach { g =>
         requireLiveSource(g.pin.key, g.revision, heads.get(g.pin.id.session))
       }}
@@ -166,14 +182,17 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
         need(pins.versions.get(version.lineage -> version.version).exists(_.id.id == version.generation),k,Refusal.MissingLink) })
       _ <- serial(all(SGen))(raw => read { v =>
         val k = localNative(SGen,raw,Logical.StagedGeneration); val row = must(k,point(v,SGen,raw,k,limits)); val s = local(k)(SGenRow.value(row))
+        if (imported) need(false, Key(Logical.StagedGeneration, Vector(Part.Id(s.generation))), Refusal.UnrepresentableStaging)
         need(SGenRow.row(s)==row && !pins.byId.contains(s.generation),k,Refusal.UnrepresentableStaging)
         if (s.described) { val g=generation(v,s.source,s.generation,limits); need(!g.published && g.job==s.job && g.run==s.run && g.lineage==s.lineage && g.version.isEmpty,k,Refusal.UnrepresentableStaging) } })
-      groups <- read(Inventory.groupLocators(_,limits.scan.copy(groups=limits.scan.groups.min(room.max(1)))))
+      groups <- if (nonempty(LSeg)) read(Inventory.groupLocators(_,limits.scan.copy(groups=limits.scan.groups.min(room.max(1))))) else Vector.empty[Inventory.Group].pure[F]
+      _ = if (imported && published.size + groups.iterator.map(_.rows.toLong).sum > ClickHouseTransferPublicationCoreImport.CoreRows)
+        throw TransferFailure(Refusal.Limit,Some(Logical.Interval))
       _ = if (groups.size > room) throw TransferFailure(Refusal.Limit,Some(Logical.Interval))
       _ = { val actual = groups.map(g => (g.lineage,g.lane)).toSet
         for ((line,ps) <- pins.lines; if ps.exists(!_.retired); lane <- Points.kinds) need(actual(line -> lane),Intervals.groupKey(line,Intervals.lane(lane)),Refusal.MissingLink) }
-      ends <- serial(groups)(g => read(v => group(v,g,pins,limits).records.lastOption.map(key)))
-    } yield new ClickHouseTransferPublicationCore(at.snapshot,limits,pins,prices,addresses,groups,groups.zip(ends).collect { case (g,Some(last)) => g -> last })
+      ends <- serial(groups)(g => read(v => group(v,g,pins,limits,imported).records.lastOption.map(key)))
+    } yield new ClickHouseTransferPublicationCore(at.snapshot,limits,imported,pins,prices,addresses,groups,groups.zip(ends).collect { case (g,Some(last)) => g -> last })
   }
   private def localNative(t: Kind,raw: String,kind: Logical): Key = {
     val prefix = raw.takeWhile(_!='/'); val id = try Stored.id(t,prefix) catch { case _: StorageFailure => throw TransferFailure(Refusal.InvalidRecord,Some(kind)) }
@@ -181,7 +200,7 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
   }
 }
 
-private[clickhouse] final class ClickHouseTransferPublicationCore private(binding: Digest, limits: ClickHouseTransferPublicationCore.Limits,
+private[clickhouse] final class ClickHouseTransferPublicationCore private(binding: Digest, limits: ClickHouseTransferPublicationCore.Limits, imported: Boolean,
   pins: ClickHouseTransferPublicationCoreIntervals.Pins, prices: Map[GenerationId, ClickHouseTransferPublicationCore.Price], addresses: Map[(Kind,String),Vector[String]], groups: Vector[ClickHouseTransferPublicationCoreInventory.Group],
   emitted: Vector[(ClickHouseTransferPublicationCoreInventory.Group, Key)]) {
   import ClickHouseTransferPublicationCore.*
@@ -233,7 +252,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCore private(bindin
           if (emitted(i)._2 == k) (i+1,None) else (i,Some(k))
         }
         if (index < emitted.size) {
-          val rows = group(v,emitted(index)._1,pins,limits).records
+          val rows = group(v,emitted(index)._1,pins,limits,imported).records
           val it = rows.iterator.drop(predecessor.fold(0)(k => locate(rows,k)(key)+1))
           while (!more && it.hasNext && count < bounds.records) {
             val r = it.next(); val n = local(key(r))(encode(r)).size
@@ -249,7 +268,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCore private(bindin
   def membership(v: ReadView, at: ExportWitness.Target, lineage: UUID, version: Int, lane: GenerationRows.Kind): Intervals.Membership = {
     check(v,at)
     val key = Intervals.groupKey(lineage,Intervals.lane(lane))
-    group(v,must(key,groups.find(g => g.lineage == lineage && g.lane == lane)),pins,limits).resolved(version)
+    group(v,must(key,groups.find(g => g.lineage == lineage && g.lane == lane)),pins,limits,imported).resolved(version)
   }
   def productBlock(v: ReadView, at: ExportWitness.Target, o: BlockObligation, offset: Long): Bytes = {
     check(v,at); val k=o.parent
@@ -269,6 +288,8 @@ private[clickhouse] final class ClickHouseTransferPublicationCore private(bindin
     check(v,at)
     // The opening census already performed the one whole-kind malformed-key audit at THIS
     // exact witness. Do not pay for it again when walking the independent reverse prefixes.
+    if (imported && after.isEmpty) return None
+    if (imported) invalid(Logical.Generation)
     val total = partitions.size + 1 + groups.size
     def token(i: Int) = binding.bytes ++ java.nio.ByteBuffer.allocate(4).putInt(i).array().toVector
     val n = after.fold(0)(b => { if(b.size!=binding.bytes.size+4 || !b.startsWith(binding.bytes)) invalid(Logical.Generation)
@@ -277,7 +298,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCore private(bindin
       if(Inventory.addresses(v,t,l,p,limits.locators,limits.scan)!=expected) throw TransferFailure(Refusal.ManifestMismatch,Some(l)) }
     else if(n==partitions.size) {
       if(Inventory.groupLocators(v,limits.scan)!=groups) throw TransferFailure(Refusal.ManifestMismatch,Some(Logical.Interval))
-    } else group(v,groups(n-partitions.size-1),pins,limits)
+    } else group(v,groups(n-partitions.size-1),pins,limits,imported)
     Option.when(n+1 < total)(token(n+1))
   }
 }

@@ -88,12 +88,30 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
       row match {
         case r: Record.Source =>
           ClickHouseTransferSources.admitSource(census, r)
-          check(key(r), r.published.isEmpty, Refusal.SourceLayout)
         case _ => ()
       }
       retain(row)
     })
-    view.requireUnchanged *> all *> scan(Logical.User) {
+    val selected = mutable.Set.empty[Key]
+    def published: IO[Unit] = IO.defer {
+      rows.valuesIterator.collect { case s: Record.Source => s }.foreach(s => s.published.foreach(id =>
+        selected += ClickHouseTransferPublicationCoreValues.generationKey(s.session, id)))
+      if (selected.isEmpty) IO.unit else {
+        var scanned = 0
+        scan(Logical.Generation) { r =>
+          val k = key(r)
+          scanned += 1
+          check(k, scanned <= ClickHouseTransferPublicationCoreImport.CoreRows, Refusal.Limit)
+          if (selected(k)) {
+            val charge = encode(r).size.toLong + ScratchRoom + encodeKey(k).size
+            check(k, charge <= room, Refusal.Limit)
+            room -= charge
+            check(k, rows.put(k, r).isEmpty, Refusal.Duplicate)
+          }
+        }
+      }
+    }
+    view.requireUnchanged *> all *> published *> scan(Logical.User) {
       case r: Record.User => census.owner(r.id)
       case row => refuse(key(row), Refusal.InvalidRecord)
     } *> scan(Logical.ValueBlock) {
@@ -142,7 +160,7 @@ private[clickhouse] object ClickHouseTransferArchiveImport {
         } else {
           val all = revisions(input, s.session)
           check(k, all.size == s.revision && all.indices.forall(i => all(i).id.revision == i + 1), Refusal.InvalidDensity)
-          val plan = live(input, s, assigned(all.head.id), assigned(all.last.id))
+          val plan = live(input, s, assigned(all.head.id), assigned(all.last.id), assigned.apply)
           census.live(plan, storage)
           Plan(plan.inserts, plan.control)
         }
@@ -199,7 +217,6 @@ private[clickhouse] final class ClickHouseTransferArchiveImport(native: RuntimeI
     val in = new Scratch(stage)
     row match {
       case r: Record.Source =>
-        check(k, r.published.isEmpty, Refusal.SourceLayout)
         sourcePlan(in, r, storage)
       case r: Record.Revision =>
         val src = source(in, r.id.session)

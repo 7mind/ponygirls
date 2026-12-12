@@ -248,12 +248,18 @@ private[clickhouse] object ClickHouseTransferArchiveImportPlan {
     }
     proof -> hold(ClickHouseTransferSources.tombstoneRows(src, proof))
   }
-  def live(in: Input, src: Record.Source, first: Row, head: Row): ClickHouseTransferSources.LivePlan = {
-    check(key(src), src.published.isEmpty, Refusal.SourceLayout)
+  def live(in: Input, src: Record.Source, first: Row, head: Row, assigned: RevisionId => Row): ClickHouseTransferSources.LivePlan = {
+    val publication = src.published.map { id =>
+      val g = in.need(ClickHouseTransferPublicationCoreValues.generationKey(src.session, id)).asInstanceOf[Record.Generation]
+      ClickHouseTransferPublicationCoreValues.frozenHead(g.id, g.retired)
+      val rev = RevisionId(g.id.session, g.revision)
+      val selection = revision(in, rev)
+      ClickHouseTransferSources.publication(src, g, ClickHouseTransferSources.assigned(src, selection, assigned(rev), limits))
+    }
     val base = revision(in, RevisionId(src.session, 1))
     val current = revision(in, RevisionId(src.session, src.revision))
     ClickHouseTransferSources.livePlan(src, ClickHouseTransferSources.assigned(src, base, first, limits),
-      ClickHouseTransferSources.assigned(src, current, head, limits), None, limits)
+      ClickHouseTransferSources.assigned(src, current, head, limits), publication, limits)
   }
   def sourcePlan(in: Input, src: Record.Source, storage: StorageLimits): Plan = {
     if (src.tombstone) tombstone(in, src)._2
@@ -264,7 +270,12 @@ private[clickhouse] object ClickHouseTransferArchiveImportPlan {
       // are assigned separately by each revision's promotion against its already installed predecessor.
       def at(index: Int): Row = cut(in, src, all(index), None, storage).row
       val first = at(0)
-      val plan = live(in, src, first, if (all.size == 1) first else at(all.size - 1))
+      val head = if (all.size == 1) first else at(all.size - 1)
+      val plan = live(in, src, first, head, rev => rev.revision match {
+        case 1 => first
+        case n if n == src.revision => head
+        case n => at(n - 1)
+      })
       Plan(plan.inserts, plan.control)
     }
   }

@@ -877,6 +877,7 @@ private[chronicle] object ClickHouseTransfer {
     new ClickHouseTransferWorkCohorts(declaration, config, bounds),
     new ClickHouseTransferRegistryImport(declaration, config, bounds),
     new ClickHouseTransferArchiveImport(native, config, bounds),
+    new ClickHouseTransferPublicationCoreImport(config, bounds),
     new ClickHouseTransferPublicationTags(config, bounds),
     new ClickHouseTransferPublicationPayload(config, bounds),
   ))

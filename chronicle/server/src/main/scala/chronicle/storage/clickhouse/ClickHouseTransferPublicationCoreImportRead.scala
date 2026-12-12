@@ -1,0 +1,49 @@
+package chronicle.storage.clickhouse
+
+import chronicle.storage.transfer.{ExportWitness, Refusal}
+import chronicle.storage.transfer.Manifest.*
+import chronicle.storage.transfer.ImportClosure.BlockObligation
+import java.util.concurrent.atomic.AtomicReference
+import ponygirls.clickhouse.ReadView
+
+private[clickhouse] object ClickHouseTransferPublicationCoreImportRead {
+  /** Derive the projection from the native pointer and its published revision, not the live head
+    * metadata nor a staged generation. Pieces and Tags verify their respective added columns. */
+  def projection(view: ReadView, s: StoredSource, g: StoredGeneration, k: Key, limits: ClickHouseTransferPublicationCore.Limits): Unit = {
+    import ClickHouseTransferPublicationCoreValues.{local, need}
+    def row(t: chronicle.storage.clickhouse.Kind, raw: String, max: Long): ponygirls.clickhouse.Row =
+      ClickHouseTransferPublicationCoreInventory.point(view, t, raw, k, limits.scan, max)
+        .getOrElse(throw chronicle.storage.transfer.TransferFailure(Refusal.MissingLink, Some(k.kind), Some(rangeOf(k))))
+    val bytes = ponygirls.clickhouse.ReadLimits.of(view.maxAnswerBytes).answerBytes
+    val revision = local(k)(RevRow.value(row(RevRow.kind, RevRow.key(s.id, g.revision), bytes)))
+    val request = ClickHouseTransferSources.request(s.id, s.key, revision, ClickHouseTransferArchiveImportPlan.limits)
+    val expected = ClickHouseTransferPublicationCoreImportRows.publish(s.owner, g, request)
+    val scope = row(PubRow.kind, expected.head.key, bytes)
+    local(k) {
+      val held = PubRow.value(scope)
+      val scalars = PubRow.value(expected.head)
+      need(scope == PubRow.row(scalars.copy(runs = held.runs)) && (g.pieces != 0 || held.runs.isEmpty), k, Refusal.ManifestMismatch)
+      val tags = row(PubTagRow.kind, expected.last.key, bytes)
+      val generated = PubTagRow.value(tags).generated
+      need(tags == PubTagRow.row(PubTagRow.of(s.owner, s.id, generated, request.metadata.tags)), k, Refusal.ManifestMismatch)
+    }
+  }
+}
+
+private[clickhouse] final class ClickHouseTransferPublicationCoreImportRead(limits: ClickHouseTransferPublicationCore.Limits) {
+  // Retain locator facts and charges only, never source rows, product bodies, or a runtime unit.
+  private val prepared = new AtomicReference[Option[(ExportWitness.Target, ClickHouseTransferPublicationCore)]](None)
+  private def prepare(unit: ReadView, at: ExportWitness.Target): ClickHouseTransferPublicationCore = {
+    val next = ClickHouseTransferPublicationCore.censusInView(at, limits, unit)
+    prepared.set(Some(at -> next))
+    next
+  }
+  private def read(unit: ReadView, at: ExportWitness.Target): ClickHouseTransferPublicationCore =
+    prepared.get().collect { case (`at`, census) => census }.getOrElse(prepare(unit, at))
+  def page(unit: ReadView, at: ExportWitness.Target, k: Kind, after: Option[Cursor], bounds: Bounds): Page =
+    read(unit, at).page(unit, at, k, after, bounds)
+  def block(unit: ReadView, at: ExportWitness.Target, o: BlockObligation, offset: Long): Bytes =
+    read(unit, at).productBlock(unit, at, o, offset)
+  def check(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] =
+    prepare(unit, at).checkProducts(unit, at, after, bounds)
+}

@@ -1,0 +1,259 @@
+package chronicle.storage.clickhouse
+
+import cats.Eval
+import cats.effect.IO
+import cats.syntax.all.*
+import chronicle.storage.transfer.*
+import chronicle.storage.transfer.Manifest.{Kind as Logical, *}
+import chronicle.storage.transfer.ImportClosure.{BlockObligation, FamilyOrder}
+import io.circe.Json
+import java.util.UUID
+import scala.collection.mutable
+import ponygirls.clickhouse.{EngineConfig, ReadView, Row, StagedTable}
+
+private[clickhouse] object ClickHouseTransferPublicationCoreImport {
+  import ClickHouseTransferPublicationCoreValues.*
+  val kinds = Set(Logical.Generation, Logical.Interval)
+  private[clickhouse] val CoreRows = 32
+  private val FlatPieces = 64
+  private val CensusRows = 256
+  private val CensusBytes = 6L * BlockBytes
+  private val Locators = 128
+  val limits = ClickHouseTransferPublicationCore.Limits(
+    ClickHouseTransferPublicationCoreInventory.Limits(32768, 8L * BlockBytes, CoreRows, CoreRows, BlockBytes),
+    Locators, Locators * ClickHouseTransferPublicationCore.AddressCharge, FlatPieces, 6L * BlockBytes)
+
+  def walk(in: ClickHouseTransferKindSeam.StageView, kind: Logical, prefix: Vector[Part] = Vector.empty): Iterator[Record] =
+    Iterator.unfold(Option.empty[Key]) { last => in.next(kind, prefix, last).map(r => (r, Some(key(r)))) }
+
+  /** A census lives for one frozen admission or one restored coverage step, never into promotion or export. */
+  private final class Census(bounds: Bounds) {
+    private var core = 0
+    private var records = 0
+    private var bytes = bounds.bytes.min(CensusBytes)
+    private val seen = mutable.HashSet.empty[Key]
+    def add(r: Record): Unit = {
+      val k = key(r)
+      need(records < CensusRows, k, Refusal.Limit); records += 1
+      if (kinds(r.kind)) { need(core < CoreRows, k, Refusal.Limit); core += 1 }
+      val size = encode(r).size.toLong
+      val weight = r match {
+        case _: Record.ValueBlock => (size * 4 + 2) / 3
+        case _ => size * 2
+      }
+      val frame = weight + ClickHouseTransferPublicationCore.AddressCharge
+      need(frame <= bytes, k, Refusal.Limit)
+      bytes -= frame
+      need(seen.add(k), k, Refusal.Duplicate)
+    }
+  }
+}
+
+private[clickhouse] final class ClickHouseTransferPublicationCoreImport(config: EngineConfig, bounds: Bounds)
+    extends ClickHouseTransfer.FrozenAdmission {
+  import ClickHouseTransferKindSeam.*
+  import ClickHouseTransferPublicationCore as Core
+  import ClickHouseTransferPublicationCoreImport.*
+  import ClickHouseTransferPublicationCoreImportRows.*
+  import ClickHouseTransferPublicationCoreIntervals as Intervals
+  import ClickHouseTransferPublicationCoreValues.*
+  import ChronicleKinds.{Job, JobKey, Rev, Src}
+
+  val family = FamilyOrder.Publication
+  val kinds = ClickHouseTransferPublicationCoreImport.kinds
+  val tables = Vector.empty[StagedTable]
+  val groups: Map[Logical, GroupLimit] = Map(Logical.Interval -> GroupLimit(2, limits.scan.groupRows, limits.scan.groupBytes))
+  private val nativeRowBytes = StorageLimits.of(config).rowBytes
+  private val product = new ClickHouseTransferPublicationCoreImportRead(limits)
+
+  def cost(r: Record, in: FrozenRecord): IO[Cost] =
+    IO.raiseError(TransferFailure(Refusal.NotReady, Some(r.kind), Some(rangeOf(key(r)))))
+
+  private def admitted(r: Record.Generation, job: Option[UUID], flat: Option[FlatPieces], block: Long => Record.ValueBlock): Admitted =
+    admit[Eval](r, job, flat, config.units, nativeRowBytes, bounds)(n => Eval.later(block(n))).value
+
+  private def flat(r: Record.Generation, pieces: Iterator[Record], links: Iterator[Record]): Option[FlatPieces] =
+    Option.when(r.lineage.isEmpty && !r.retired) {
+      val k = key(r)
+      // Ordered reverse scan proves even a zero-piece pin has no linked members.
+      val byId = links.map(_.asInstanceOf[Record.PieceLink]).take(limits.flatPieces + 1).toVector
+      need(byId.size <= limits.flatPieces, k, Refusal.Limit)
+      val index = byId.map(l => l.id -> l).toMap
+      need(index.size == byId.size, k, Refusal.Duplicate)
+      flatPieces(r, pieces.map(_.asInstanceOf[Record.Piece]).map(p => p.id -> index.get(p.id.id)), byId.iterator, limits.flatPieces)
+    }
+
+  private def publishingJob(r: Record.Generation, j: Option[UUID]): Option[UUID] = {
+    need(r.run.isEmpty || j.nonEmpty || r.retired, key(r), Refusal.MissingLink)
+    r.run.flatMap(_ => j)
+  }
+
+  private def plans(placement: Placement, generations: Vector[Record.Generation], intervals: Vector[Record.Interval],
+    sources: Vector[Record.Source], revisions: Map[Key, Record.Revision], jobs: Vector[Record.Job],
+    pieces: UUID => Iterator[Record], links: UUID => Iterator[Record], windows: (Key, ValueField, Long) => Record.ValueBlock): Map[Key, Cost] = {
+    val census = Core.frozenCensus(placement, limits)
+    sources.foreach(census.source)
+    val bySource = sources.map(s => s.session -> s).toMap
+    val byCoordinates = mutable.Map.empty[(RevisionId, String), UUID]
+    jobs.foreach { j => need(byCoordinates.put(j.revision -> j.profile, j.job).isEmpty, key(j), Refusal.Duplicate) }
+    val priced = generations.map { r =>
+      val k = key(r)
+      val s = bySource.get(r.id.session).getOrElse(throw TransferFailure(Refusal.MissingLink, Some(k.kind), Some(rangeOf(k))))
+      val rev = revisions.get(revisionKey(r))
+      need(r.retired || rev.exists(_.id == RevisionId(r.id.session, r.revision)), k, Refusal.MissingLink)
+      val job = publishingJob(r, byCoordinates.get(RevisionId(r.id.session, r.revision) -> r.profile))
+      val a = admitted(r, job, flat(r, pieces(r.id.id), links(r.id.id)), n => windows(k, ValueField.Cut, n))
+      census.generation(a)
+      val projection = if (!s.published.contains(r.id.id)) Vector.empty else {
+        val ptr = Core.publishedPointer(s, Some(a)).get
+        need(ptr.isInstanceOf[PublishedGeneration.Lineage], key(s), Refusal.SourceLayout)
+        val revision = rev.get
+        val headers = ClickHouseTransferArchiveImportPlan.limits
+        val in = new ClickHouseTransferArchiveImportPlan.Input {
+          def get(at: Key) = revisions.get(at)
+          def group(kind: Logical, prefix: Vector[Part]) = Vector.empty
+          def block(parent: Key, field: ValueField, n: Long) = windows(parent, field, n)
+        }
+        val body = ClickHouseTransferArchiveImportPlan.body(in, revision, ValueField.Envelope, revision.envelope, headers.envelopeBytes)
+        publish(s.owner, a.generation, ClickHouseTransferArchiveProducts.envelope(key(revision), body))
+      }
+      k -> charge(k, a.rows ++ projection, config)
+    }
+    census.closeIdentities()
+    intervals.groupBy(r => r.lineage -> r.segment).toVector.sortBy((a, _) => Intervals.groupKey(a._1, a._2))(using keyOrder).foreach {
+      case ((line, lane), rows) => census.intervals(line, lane, rows.iterator)
+    }
+    census.finish()
+    (priced ++ intervals.map(r => key(r) -> Core.cost(r, config.units, nativeRowBytes))).toMap
+  }
+
+  def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] = IO.defer {
+    val at = source.witness.snapshot
+    val census = new Census(bounds)
+    def scan(k: Logical)(select: Record => Boolean): IO[Vector[Record]] = {
+      val rows = Vector.newBuilder[Record]
+      val acc = new KindAccumulator(k)
+      var scanned = 0
+      def read(after: Option[Cursor]): IO[Unit] = source.page(k, after).flatMap { page =>
+        IO {
+          page.check(k, after, at, bounds)
+          page.records.foreach { r =>
+            scanned += 1
+            need(scanned <= CensusRows, key(r), Refusal.Limit)
+            acc.add(r)
+            if (select(r)) { census.add(r); rows += r }
+          }
+        } *> page.next.fold(IO.unit)(next => IO.defer(read(Some(next))))
+      }
+      read(None) *> IO {
+        if (acc.finish() != manifest.kinds(k.ordinal)) throw TransferFailure(Refusal.ManifestMismatch, Some(k))
+        rows.result()
+      }
+    }
+    for {
+      _ <- IO(effectivePlacement(manifest.header.placement))
+      g <- scan(Logical.Generation)(_ => true).map(_.map(_.asInstanceOf[Record.Generation]))
+      i <- scan(Logical.Interval)(_ => true).map(_.map(_.asInstanceOf[Record.Interval]))
+      subjects = g.map(_.id.session).toSet
+      revs = g.filterNot(_.retired).map(revisionKey).toSet
+      flat = g.filter(r => r.lineage.isEmpty && !r.retired).map(_.id.id).toSet
+      hasWork = g.exists(_.run.nonEmpty)
+      s <- if (subjects.isEmpty) IO.pure(Vector.empty) else scan(Logical.Source) { case r: Record.Source => subjects(r.session); case _ => false }
+      r <- if (revs.isEmpty) IO.pure(Vector.empty) else scan(Logical.Revision)(r => revs(key(r)))
+      j <- if (!hasWork) IO.pure(Vector.empty) else scan(Logical.Job)(_ => true)
+      p <- if (flat.isEmpty) IO.pure(Vector.empty) else scan(Logical.Piece) { case r: Record.Piece => flat(r.id.origin); case _ => false }
+      l <- if (flat.isEmpty) IO.pure(Vector.empty) else scan(Logical.PieceLink) { case r: Record.PieceLink => flat(r.origin); case _ => false }
+      parents = (g ++ r).filter(x => values(x).exists(_._2.isInstanceOf[Value.Blocked])).map(key).toSet
+      w <- if (parents.isEmpty) IO.pure(Vector.empty) else scan(Logical.ValueBlock) { case b: Record.ValueBlock => parents(b.parent); case _ => false }
+      _ <- source.requireUnchanged
+      result <- IO {
+        val windows = w.map(x => key(x) -> x.asInstanceOf[Record.ValueBlock]).toMap
+        val costs = plans(manifest.header.placement, g, i, s.map(_.asInstanceOf[Record.Source]), r.map(x => key(x) -> x.asInstanceOf[Record.Revision]).toMap,
+          j.map(_.asInstanceOf[Record.Job]), id => p.iterator.filter(_.asInstanceOf[Record.Piece].id.origin == id),
+          id => l.iterator.filter(_.asInstanceOf[Record.PieceLink].origin == id), (k, f, n) => {
+            windows.getOrElse(ClickHouseTransferStage.blockKey(k, f, n), throw TransferFailure(Refusal.InvalidBytes, Some(k.kind), Some(rangeOf(k))))
+          })
+        val proofs = (g ++ i).map(row => key(row) -> (Digest.hash(encode(row)), costs(key(row)))).toMap
+        new ClickHouseTransfer.FrozenPlan {
+          def cost(row: Record, in: FrozenRecord): IO[Cost] = IO {
+            val k = key(row)
+            val proof = proofs.getOrElse(k, throw TransferFailure(Refusal.ManifestMismatch, Some(k.kind), Some(rangeOf(k))))
+            need(in.source.witness.snapshot == at && proof._1 == Digest.hash(encode(row)), k, Refusal.ManifestMismatch)
+            proof._2
+          }
+        }
+      }
+    } yield result
+  }
+
+  def validate(in: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = {
+    need(position.isEmpty, key(row), Refusal.InvalidCursor)
+    None // This part checks the complete restored joins in the bounded coverage step below.
+  }
+
+  def coverage(in: StageView, position: Option[Bytes]): Option[Bytes] = {
+    need(position.isEmpty, Key(Logical.Generation, Vector.empty), Refusal.InvalidCursor)
+    val census = new Census(in.bounds)
+    def read(kind: Logical) = walk(in, kind).map { r => census.add(r); r }.toVector
+    def require(k: Key) = in.get(Link.Exact(k)).map { r => census.add(r); r }
+      .getOrElse(throw TransferFailure(Refusal.MissingLink, Some(k.kind), Some(rangeOf(k))))
+    val g = read(Logical.Generation).map(_.asInstanceOf[Record.Generation])
+    val intervals = read(Logical.Interval).map(_.asInstanceOf[Record.Interval])
+    val sources = g.map(_.id.session).distinct.map(s => require(ClickHouseTransferSources.sourceKey(s)).asInstanceOf[Record.Source])
+    val r = g.filterNot(_.retired).map(revisionKey).distinct.map(k => k -> require(k).asInstanceOf[Record.Revision]).toMap
+    val jobs = if (g.exists(_.run.nonEmpty)) read(Logical.Job).map(_.asInstanceOf[Record.Job]) else Vector.empty
+    def dependents(kind: Logical, id: UUID) = walk(in, kind, Vector(Part.Id(id))).map { r => census.add(r); r }
+    val windows = mutable.Map.empty[(Key, ValueField, Long), Record.ValueBlock]
+    plans(Placement.Store, g, intervals, sources, r, jobs, id => dependents(Logical.Piece, id), id => dependents(Logical.PieceLink, id),
+      (k, f, n) => windows.getOrElseUpdate((k, f, n), { val b = in.block(k, f, n); census.add(b); b }))
+    None
+  }
+
+  private def needRow(unit: ReadView, t: Kind, raw: String, k: Key): Row =
+    unit.get(t.name, raw).getOrElse(throw TransferFailure(Refusal.MissingLink, Some(k.kind), Some(rangeOf(k))))
+
+  def promote(unit: ReadView, in: StageView, row: Record, position: Option[Bytes]): Promotion = {
+    val k = key(row)
+    need(position.isEmpty, k, Refusal.InvalidCursor)
+    val rows = row match {
+      case r: Record.Generation =>
+        val s = local(k)(SrcRow.value(needRow(unit, Src, Src.key(r.id.session), k)))
+        requireLiveSource(k, r.revision, Some(s.head -> s.tombstone))
+        val locator = JobKey.key(r.id.session, r.revision, r.profile)
+        val j = r.run.flatMap(_ => unit.get(JobKey.name, locator)).map { address => local(k) {
+          val id = Stored.id(JobKey, address.body)
+          val raw = needRow(unit, Job, Job.key(id), k)
+          val job = JobRows.value(Job, raw.body)
+          need(address == Row(JobKey.name, locator, Job.key(id), ponygirls.clickhouse.Columns.empty) && raw == JobRows.rows(job).head && job.id == id && job.owner == s.owner && job.source == r.id.session &&
+            job.revision == r.revision && job.profile == r.profile, k, Refusal.MissingLink)
+          id
+        }}
+        val origin = Vector(Part.Id(r.id.id))
+        // The codec prices escaping before materializing the cut. Replay its checked windows in this
+        // call without charging the StageView for a third copy when control releases the focus.
+        val cutWindows = mutable.Map.empty[Long, Record.ValueBlock]
+        val a = admitted(r, publishingJob(r, j), flat(r, walk(in, Logical.Piece, origin), walk(in, Logical.PieceLink, origin)),
+          n => cutWindows.getOrElseUpdate(n, in.block(k, ValueField.Cut, n)))
+        val projection = if (s.published.exists(_.generation == r.id.id)) {
+          frozenHead(r.id, r.retired)
+          need(s.published.contains(a.generation.pointer), k, Refusal.ManifestMismatch)
+          val cut = local(k)(RevRow.value(needRow(unit, Rev, RevRow.key(s.id, r.revision), k)))
+          publish(s.owner, a.generation, ClickHouseTransferSources.request(s.id, s.key, cut, ClickHouseTransferArchiveImportPlan.limits))
+        } else Vector.empty
+        a.rows ++ projection
+      case i: Record.Interval => Vector(Intervals.intervalRow(i))
+      case _ => throw TransferFailure(Refusal.InvalidRecord, Some(k.kind), Some(rangeOf(k)))
+    }
+    charge(k, rows, config)
+    Promotion(Vector.empty, (write, ack) => {
+      need(ack.isEmpty, k, Refusal.InvalidRecord)
+      rows.foreach { r => need(write.get(r.kind, r.key).isEmpty, k, Refusal.Duplicate); write.put(r) }
+    }, None, Vector.empty)
+  }
+
+  def stage(row: Record): NativeRow = ClickHouseTransferPublicationCoreImportRows.stage(row)
+  def restore(kind: Logical, native: Json): Record = ClickHouseTransferPublicationCoreImportRows.restore(kind, native)
+  def page(unit: ReadView, at: ExportWitness.Target, kind: Logical, after: Option[Cursor], bounds: Bounds): Page = product.page(unit, at, kind, after, bounds)
+  def productBlock(unit: ReadView, at: ExportWitness.Target, o: BlockObligation, offset: Long): Bytes = product.block(unit, at, o, offset)
+  def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = product.check(unit, at, after, bounds)
+}
