@@ -20,7 +20,7 @@ import scala.util.Using
 import Manifest.*
 
 /** A reporting library, not a suite. Family mains in their own files call withFixture and
-  * Reporter.phase; pass actual returned pages to Counts.page or Counts.read. Never use a page
+  * Reporter.phase; pass actual returned reads to Counts.read. Never use a page
   * count to infer commits/forces, or manufacture frames for a non-record-producing operation. */
 object PostgresTransferThroughput {
   def main(args: Array[String]): Unit = PostgresTransferThroughputBaseline.run(args)
@@ -140,16 +140,26 @@ object PostgresTransferThroughput {
   final class Counts {
     var steps = 0L
     var rows = 0L; var pages = 0L; var bytes = 0L; var candidates = 0L; var charged = 0L
-    var empty = 0L; var singleton = 0L; var eof = false; var observations = 0L
+    var empty = 0L; var singleton = 0L; var eof = false
+    var consumed = 0L; var exhausted = 0L; var assemblyReads = 0L
+    var backend = 0L; var scratch = 0L; var payload = 0L
+    var nativeReads = 0L; var backendReads = 0L; var scratchReads = 0L; var windowReads = 0L
     private def add(p: Page, framed: Long): Unit = {
       rows += p.records.size; pages += 1; bytes += framed; eof = p.next.isEmpty
       if (p.records.isEmpty) empty += 1 else if (p.records.size == 1) singleton += 1
     }
-    /** Assembly returns Page, not ReadPage: account for its frames by consuming them. The wall
-      * figure includes this consumer. Native candidate/charge counters here are unavailable. */
-    def page(p: Page): Unit = add(p,p.records.iterator.map(encode(_).size.toLong).sum)
     def read(r: PostgresFrozenTransferRead.ReadPage): Unit = {
-      candidates += r.candidates; charged += r.nativeBytes; observations += 1; add(r.page,r.frameBytes)
+      candidates += r.candidates; charged += r.nativeBytes; nativeReads += 1; add(r.page,r.frameBytes)
+    }
+    def read(r: PostgresTransferPreparation.PageRead): Unit = {
+      val ev = r.evidence
+      assemblyReads += 1; candidates += ev.examined; consumed += ev.consumed
+      if (ev.exhausted) exhausted += 1
+      ev.nativeBytes.foreach { n => charged += n; nativeReads += 1 }
+      ev.backendBytes.foreach { n => backend += n; backendReads += 1 }
+      ev.scratchBytes.foreach { n => scratch += n; scratchReads += 1 }
+      ev.blockWindow.foreach { w => payload += w.payloadBytes; windowReads += 1 }
+      add(r.page,ev.frameBytes)
     }
   }
   /** Profile separately: JFR FileForce at zero threshold, only files inside the measured volume.
@@ -204,16 +214,19 @@ object PostgresTransferThroughput {
         val force = rec.map(forces); val sql = traffic.executes.sum()-e
         def rate(a: Long,b: Double): String = if (b == 0) "NA" else f"${a/b}%.4f"
         val hasPage = count.pages != 0
-        val reads = hasPage && count.observations == count.pages
-        val unavailable = if (hasPage) "\"not returned by the assembly on this base\"" else "NA"
+        def observed(n: Long, pages: Long): String = if (pages == 0) "NA" else n.toString
         val temporary = if (result.isSuccess) (temp()-tmp).toString else "NA"
         val ordinal = if (traffic.countOrdinals) s" examinedOrdinals=${traffic.ordinalRows} distinctOrdinals=${traffic.distinctOrdinals} ordinalsPerS=${rate(traffic.distinctOrdinals,secs)}" else ""
+        val rates = if (label.startsWith("product-")) "" else
+          s" rowsPerS=${if (hasPage) rate(count.rows,secs) else "NA"} frameMBPerS=${if (hasPage) rate(count.bytes,secs*1e6) else "NA"}"
         println(s"M fixture=$label phase=$phase kind=${kind.fold("-")(_.toString)} profile=$profile seconds=$secs jvmCpuSeconds=$cpuSec backendCpuSeconds=$backendCpuSec " +
           s"completed=${result.isSuccess} load=$load0->$load sampledMaxLoad=${maxLoad.get} checked=${traffic.checks.sum()-u} executes=$sql commits=${traffic.commits.sum()-c} forces=${force.fold("NA")(_.toString)} " +
           s"sampledHeapPeak=${peakHeap.get} sampledBackendRSSPeak=${peakBackend.get} databaseTempBytesDelta=$temporary " +
           s"pages=${count.pages} emptyPages=${count.empty} singletonPages=${count.singleton} eof=${if (hasPage) count.eof else "NA"} " +
-          s"steps=${count.steps} returned=${count.rows} consumedParents=${if (reads) count.rows else unavailable} candidates=${if (reads) count.candidates else unavailable} nativeCharge=${if (reads) count.charged else unavailable} " +
-          s"frameBytes=${if (hasPage) count.bytes else "NA"} rowsPerS=${if (hasPage) rate(count.rows,secs) else "NA"} frameMBPerS=${if (hasPage) rate(count.bytes,secs*1e6) else "NA"} " +
+          s"steps=${count.steps} returned=${count.rows} consumed=${observed(count.consumed,count.assemblyReads)} candidates=${observed(count.candidates,count.pages)} exhaustedPages=${observed(count.exhausted,count.assemblyReads)} " +
+          s"nativeCharge=${observed(count.charged,count.nativeReads)} nativeChargePages=${count.nativeReads} backendCharge=${observed(count.backend,count.backendReads)} backendChargePages=${count.backendReads} " +
+          s"scratchCharge=${observed(count.scratch,count.scratchReads)} scratchChargePages=${count.scratchReads} blockPayload=${observed(count.payload,count.windowReads)} windowReads=${count.windowReads} " +
+          s"frameBytes=${observed(count.bytes,count.pages)}$rates " +
           s"occupancy=${rate(count.rows,count.pages.toDouble)} executesPerRow=${rate(sql,count.rows.toDouble)} forcesPerPage=${force.fold("NA")(rate(_,count.pages.toDouble))}$ordinal")
         result.get
       } finally { traffic.countOrdinals = false; running.set(false); if (sampler.isAlive) sampler.join(); rec.foreach(_.close()) }

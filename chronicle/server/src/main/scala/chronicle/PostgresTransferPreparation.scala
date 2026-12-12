@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import PostgresFrozenTransferArchiveFiles.{Reads, RootBytes}
-import PostgresFrozenTransferRead.requireRead
+import PostgresFrozenTransferRead.{ReadPage, requireRead}
 import PostgresTransferBlockSeam.*
 import PostgresTransferFence.ReadSession
 import PostgresTransferOrderSeam.{CombinedDirectory, Factory, Frontier, HeapFile, Index, Partition}
@@ -97,20 +97,34 @@ private[chronicle] final class PostgresTransferPreparation private (
     }
   }
 
-  private def walkParent(kind: Kind, bounds: Bounds, comparison: Boolean): IO[Option[Page]] = checked { s =>
+  private def keyFrontier(kind: Kind, through: Option[Key]): ConsumedFrontier = through.fold(ConsumedFrontier.Unmoved)(k =>
+    ConsumedFrontier.Through(Cursor(kind,snapshot,CursorPosition.Keyset(k))))
+
+  private def evidence(kind: Kind, read: ReadPage): PageRead = {
+    val page = read.page
+    val prefix = read.prefix
+    val through = if (kind.accountKind.nonEmpty)
+      page.next.fold(ConsumedFrontier.Unsupported)(ConsumedFrontier.Through.apply)
+    else keyFrontier(kind,prefix.fold(page.records.lastOption.map(key))(_.through))
+    PageRead(page,PageEvidence(read.candidates,prefix.fold(page.records.size)(_.consumed),through,page.next,
+      prefix.fold(page.next.isEmpty)(_.exhausted),Some(read.nativeBytes),read.frameBytes,
+      prefix.flatMap(_.backendBytes),prefix.flatMap(_.scratchBytes),None))
+  }
+
+  private def walkParent(kind: Kind, bounds: Bounds, comparison: Boolean): IO[Option[PageRead]] = checked { s =>
     val reader = readers.blockReader(kind)
     // Check all of order before this walk (also after reopening) and again before publication.
     // Parent readers borrow their own prepared partitions under the same checked session as the commit.
     if (physical.isEmpty) checkPhysicalOrder(s,Some(kind))
     val frontier = if (comparison) volume.compared(kind) else volume.recorded(kind)
-    def walk(after: Option[Cursor]): Page = {
+    def walk(after: Option[Cursor]): PageRead = {
       val p = reader.parents(s,frozen,kind,after,bounds)
       if (comparison) volume.compare(kind,after,bounds,p.read.page)
       else {
         volume.record(kind,after,bounds,p)
         hasParentPrefix = true
       }
-      p.read.page
+      evidence(kind,p.read)
     }
     frontier match {
       case Coverage.Start => Some(walk(None))
@@ -122,12 +136,12 @@ private[chronicle] final class PostgresTransferPreparation private (
   }
 
   /** A returned page's exact consumed frontier is already durable. None means this walk was finished. */
-  def recordParentsStep(kind: Kind, bounds: Bounds): IO[Option[Page]] = walkParent(kind,bounds,false)
-  def compareParentsStep(kind: Kind, bounds: Bounds): IO[Option[Page]] = walkParent(kind,bounds,true)
+  def recordParentsStep(kind: Kind, bounds: Bounds): IO[Option[Page]] = recordParentsStepWithEvidence(kind,bounds).map(_.map(_.page))
+  def compareParentsStep(kind: Kind, bounds: Bounds): IO[Option[Page]] = compareParentsStepWithEvidence(kind,bounds).map(_.map(_.page))
 
   /** None means no read took place: this pass was already finished. */
-  def recordParentsStepWithEvidence(kind: Kind, bounds: Bounds): IO[Option[PageRead]] = ???
-  def compareParentsStepWithEvidence(kind: Kind, bounds: Bounds): IO[Option[PageRead]] = ???
+  def recordParentsStepWithEvidence(kind: Kind, bounds: Bounds): IO[Option[PageRead]] = walkParent(kind,bounds,false)
+  def compareParentsStepWithEvidence(kind: Kind, bounds: Bounds): IO[Option[PageRead]] = walkParent(kind,bounds,true)
 
   def publishBlocks: IO[Unit] = checked { s =>
     requireCompared(s,ordered,Refusal.NotReady)
@@ -148,14 +162,17 @@ private[chronicle] final class PostgresTransferPreparation private (
     checkPhysicalOrder(s,parent)
   }
 
-  def page(kind: Kind, after: Option[Cursor], bounds: Bounds): IO[Page] = IO.defer {
+  def page(kind: Kind, after: Option[Cursor], bounds: Bounds): IO[Page] = pageWithEvidence(kind,after,bounds).map(_.page)
+
+  /** The same checked page entrance on new and reopened handles. */
+  def pageWithEvidence(kind: Kind, after: Option[Cursor], bounds: Bounds): IO[PageRead] = IO.defer {
     after.foreach(_.check(kind,snapshot))
     readers.route(kind) match {
       case Route.Registry => admitted {
         // The registry opens its own checked unit, including its native account cursors. No JDBC
         // connection spans that call; recheck the published dependencies before releasing its result.
         readUnit(s => requirePublished(s,None)) *> (checkRoot *> readers.registry.page(kind,after,bounds))
-          .flatMap(p => readUnit(s => requirePublished(s,None)).as(p.page))
+          .flatMap(p => readUnit { s => requirePublished(s,None); evidence(kind,p) })
       }
       case Route.Parent(reader, mayBlock) => checked { s =>
         requirePublished(s,Some(kind))
@@ -164,11 +181,12 @@ private[chronicle] final class PostgresTransferPreparation private (
           case Value.Blocked(_,_) => true
           case _ => false
         })),Refusal.SourceLayout,kind)
-        p.read.page
+        evidence(kind,p.read)
       }
       case Route.Block => checked { s =>
         checkPhysicalOrder(s,None)
-        val p = volume.seek(after).fold(Page(Vector.empty,None)) { selected =>
+        val selection = volume.seek(after)
+        val (p, window) = selection.fold[(Page,Option[BlockWindow])](Page(Vector.empty,None) -> None) { selected =>
           val entry = selected.entry
           val offset = selected.window match {
             case Window.Datum(at) => at
@@ -182,16 +200,16 @@ private[chronicle] final class PostgresTransferPreparation private (
           val bytes = readers.blockReader(entry.parent.kind).block(s,entry,selected.window)
           requireRead(bytes.size == expected,Refusal.InvalidBytes,kind)
           val row = Record.ValueBlock(entry.parent,entry.field,offset,bytes)
-          Page(Vector(row),Option.when(selected.more)(Cursor(kind,snapshot,CursorPosition.Keyset(key(row)))))
+          Page(Vector(row),Option.when(selected.more)(Cursor(kind,snapshot,CursorPosition.Keyset(key(row))))) ->
+            Some(BlockWindow(selected.window,bytes.size.toLong))
         }
         p.check(kind,after,snapshot,bounds)
-        p
+        val count = selection.fold(0)(_ => 1)
+        PageRead(p,PageEvidence(count,count,keyFrontier(kind,p.records.lastOption.map(key)),p.next,p.next.isEmpty,
+          None,p.records.headOption.fold(0L)(encode(_).size.toLong),None,None,window))
       }
     }
   }
-
-  /** The same checked page entrance on new and reopened handles. */
-  def pageWithEvidence(kind: Kind, after: Option[Cursor], bounds: Bounds): IO[PageRead] = ???
 
   def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = admitted {
     readUnit(s => requirePublished(s,Some(Kind.File))) *> readers.archive.fileWindow(fence,frozen,file,offset,length,checkRoot)

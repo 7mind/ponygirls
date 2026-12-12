@@ -40,7 +40,11 @@ private[chronicle] final class PostgresFrozenTransferRead(fence: PostgresTransfe
 }
 
 private[chronicle] object PostgresFrozenTransferRead {
-  final case class ReadPage(page: Page, candidates: Int, nativeBytes: Long, frameBytes: Long)
+  final case class ReadPage(page: Page, candidates: Int, nativeBytes: Long, frameBytes: Long,
+    prefix: Option[ReadPrefix] = None)
+  // Batch readers know this independently of transport continuation. Legacy readers expose only the page.
+  final case class ReadPrefix(consumed: Int, through: Option[Key], exhausted: Boolean,
+    backendBytes: Option[Long], scratchBytes: Option[Long])
   val NativeBytes: Long = Bounds.Production.bytes
   private val TupleCharge = 256L
   private val MaxToastExpansion = 256L // pglz and lz4 encode matches shorter than this ratio, including length bytes
@@ -288,8 +292,10 @@ private[chronicle] object PostgresFrozenTransferRead {
     page.check(kind,after,snapshot,bounds)
     val fields = consumed.flatMap(_._3)
     val examined = selected + (if (nativeEnd) 0 else 1)
-    ParentPage(ReadPage(page,examined,charged.native,bytes),fields) ->
-      Outcome(examined,charged,consumed.size,consumed.lastOption.map(_._1),eof,emitted,fields)
+    val outcome = Outcome(examined,charged,consumed.size,consumed.lastOption.map(_._1),eof,emitted,fields)
+    val prefix = ReadPrefix(outcome.consumed,outcome.through.map(queries.positionKey),outcome.exhausted,
+      Some(outcome.charged.backend),Some(outcome.charged.scratch))
+    ParentPage(ReadPage(page,examined,charged.native,bytes,Some(prefix)),fields) -> outcome
   }
 
   final case class RowRange(order: Ordered, table: String, after: Option[Vector[Sql.Param]], charge: String, columns: String) {
