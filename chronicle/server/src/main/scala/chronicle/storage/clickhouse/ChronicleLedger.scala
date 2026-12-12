@@ -229,31 +229,33 @@ private[clickhouse] object Checkpoints {
     def live(g: StoredGeneration): Boolean = g.published && !CohortRetirement.retired(view, g)
     generation(pointer.generation).filter(g => g.published && (g.version.nonEmpty || g.flat) && g.pointer == pointer && live(g)).map { end =>
       def work(g: StoredGeneration): Option[Run] = GenRow.publishingWork(view, claim.owner, g)
-      def versioned(g: StoredGeneration, version: Int): Boolean =
-        g.lineage == pointer.lineage && g.version.contains(version) && g.profile == end.profile && live(g)
+      def versioned(g: StoredGeneration, lineage: PublishedGeneration.Lineage, version: Int): Boolean =
+        g.lineage == lineage.lineage && g.version.contains(version) && g.profile == end.profile && live(g)
       val root = pointer match {
         case _: PublishedGeneration.Flat => Some(end)
         case p: PublishedGeneration.Lineage =>
           val at = if (p.generation == p.lineage) Some(end) else generation(p.lineage)
-          at.filter(g => versioned(g, 0) && g.parent.isEmpty)
+          at.filter(g => versioned(g, p, 0) && g.parent.isEmpty)
       }
       val endRun = work(end)
       val rootRun = root.flatMap(g => if (g.id == end.id) endRun else work(g))
       val historical = Set.newBuilder[Run]
       historical ++= endRun
       historical ++= rootRun
-      if (pointer.version > 1) {
-        // Root and end were proved by their pins. An intermediate locator is not itself proof of a publishing run.
-        val range = LVer.page(pointer.lineage)(Some(LVer.key(pointer.lineage, 0)), Candidates)
-        val prior = rows(view, range, view.range(range)).map(LVerRow.value).takeWhile(_.version < pointer.version)
-        prior.grouped(Candidates).foreach { page =>
-          budget.take(page.size)
-          val found = Reads.all(view, page.map(v => Gen.name -> GenRow.key(claim.sessionId, v.generation)).toVector).rows
-          page.zip(found).foreach { (v, located) =>
-            located.map(GenRow.value).filter(g => versioned(g, v.version) &&
-              g.publishingRun == v.publishingRun && g.publishingJob == v.publishingJob).flatMap(work).foreach(historical += _)
+      pointer match {
+        case p: PublishedGeneration.Lineage if p.version > 1 =>
+          // Root and end were proved by their pins. An intermediate locator is not itself proof of a publishing run.
+          val range = LVer.page(p.lineage)(Some(LVer.key(p.lineage, 0)), Candidates)
+          val prior = rows(view, range, view.range(range)).map(LVerRow.value).takeWhile(_.version < p.version)
+          prior.grouped(Candidates).foreach { page =>
+            budget.take(page.size)
+            val found = Reads.all(view, page.map(v => Gen.name -> GenRow.key(claim.sessionId, v.generation)).toVector).rows
+            page.zip(found).foreach { (v, located) =>
+              located.map(GenRow.value).filter(g => versioned(g, p, v.version) &&
+                g.publishingRun == v.publishingRun && g.publishingJob == v.publishingJob).flatMap(work).foreach(historical += _)
+            }
           }
-        }
+        case _ => ()
       }
       val references = rootRun.iterator.flatMap { (j, r) =>
         val range = CkRef.page(j, r, stage.toString)(None, Candidates)
