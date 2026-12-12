@@ -63,7 +63,8 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
         val operation = ClientEnvelope(uuid(),Operation.CreateGroup("prepared source"))
         auth.mutate(actor,operation)
         val mutation = Value.SemanticJson(ProductWire.encode(Result.codecJson,auth.receipt(actor,operation.requestId)))
-        val archive = new PostgresArchive(db,config)
+        // Registering another annotation profile doesn't retarget the existing owners.
+        val archive = new PostgresArchive(fixture.db,fixture.config)
         val ingest = archive.ingest("a",PgFixtures.snapshot())
         val claim = archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get
         assertEquals(claim.jobId,ingest.jobId)

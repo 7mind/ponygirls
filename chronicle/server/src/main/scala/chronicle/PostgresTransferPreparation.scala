@@ -8,7 +8,7 @@ import PostgresFrozenTransferArchiveFiles.{Reads, RootBytes}
 import PostgresFrozenTransferRead.requireRead
 import PostgresTransferBlockSeam.*
 import PostgresTransferFence.ReadSession
-import PostgresTransferOrderSeam.{CombinedDirectory, Factory, Frontier, HeapFile, Index}
+import PostgresTransferOrderSeam.{CombinedDirectory, Factory, Frontier, HeapFile, Index, Partition}
 import java.nio.file.Path
 import scala.collection.mutable
 
@@ -22,33 +22,56 @@ private[chronicle] final class PostgresTransferPreparation private (
   private val snapshot = ExportWitness.Source(frozen).snapshot
   private val ordered = readers.orders.keys.toVector.sortBy(_.id)
   private val blocked = readers.blockKinds.toVector.sortBy(_.id)
+  // Accessed only under the volume monitor. Physical stores only kind names, never a borrowed
+  // partition, callback, or heap observation. Order steps reset it before touching any partition.
+  private var hasParentPrefix = false
+  private var physical = Option.empty[Vector[Kind]]
 
   private def checked[A](use: ReadSession => A): IO[A] =
     checkRoot *> fence.readFrozen(frozen)(s => volume.synchronized(use(s)))
 
-  private def recover: IO[Unit] = checked(_ => volume.prepareStep()).flatMap {
-    case DirectoryState.Checking => recover
-    case _ => IO.unit
+  private def recover: IO[Unit] = checked { _ =>
+    val ready = volume.prepareStep() != DirectoryState.Checking
+    if (ready) hasParentPrefix = blocked.exists(k => volume.recorded(k) != Coverage.Start)
+    ready
+  }.flatMap {
+    case false => recover
+    case true => IO.unit
   }
 
   // A read-only session borrows the current physical identities, including for a block seek that
   // never invokes an owning reader. Cache only the observations in this unit, under its relation locks.
-  private def requireCompared(s: ReadSession, kinds: Vector[Kind], code: Refusal): Unit = {
+  private def checkOrders(s: ReadSession, kinds: Vector[Kind], code: Refusal)(consume: (Kind,Partition) => Unit): Unit = {
     val observed = mutable.Map.empty[Long, Option[HeapFile]]
     kinds.foreach { k =>
       val p = volume.order.partition(frozen,k,oid => observed.getOrElseUpdate(oid,lockedHeap(s,oid)))
       requireRead(p.compared == Frontier.End,code,k)
+      consume(k,p)
     }
+  }
+  private def requireCompared(s: ReadSession, kinds: Vector[Kind], code: Refusal): Unit = checkOrders(s,kinds,code)((_,_) => ())
+
+  private def checkParentOrder(s: ReadSession, kind: Kind): Unit = physical match {
+    case None =>
+      val dependencies = Vector.newBuilder[Kind]
+      checkOrders(s,ordered,Refusal.NotReady) { (k,p) => if (p.dependencies.nonEmpty) dependencies += k }
+      physical = Some(dependencies.result())
+    case Some(kinds) =>
+      val needed = if (readers.orders.contains(kind) && !kinds.contains(kind)) kinds :+ kind else kinds
+      requireCompared(s,needed,Refusal.NotReady)
   }
 
   def orderStep(kind: Kind, comparison: Boolean): IO[Boolean] = checked { s =>
     val steps = readers.orders.getOrElse(kind,throw TransferFailure(Refusal.SourceLayout,Some(kind)))
-    if (blocked.exists(k => volume.recorded(k) != Coverage.Start)) {
+    if (hasParentPrefix) {
       // A block prefix is only derived from compared order. Invalidation removes order's completion,
       // not the old block prefix. Never rebuild order against that prefix, even after reopening.
       requireCompared(s,ordered,Refusal.SourceChanged)
       true
-    } else if (comparison) steps.compare(s,kind) else steps.prepare(s,kind)
+    } else {
+      physical = None
+      if (comparison) steps.compare(s,kind) else steps.prepare(s,kind)
+    }
   }
 
   def prepareOrder: IO[Unit] = {
@@ -56,22 +79,26 @@ private[chronicle] final class PostgresTransferPreparation private (
       case true => IO.unit
       case false => walk(k,comparison)
     }
-    ordered.traverse_(walk(_,false)) *> ordered.traverse_(walk(_,true))
-  }
-
-  private def parent(reader: KindReader, s: ReadSession, kind: Kind, after: Option[Cursor], bounds: Bounds): ParentPage = {
-    val p = reader.parents(s,frozen,kind,after,bounds)
-    p.read.page.check(kind,after,snapshot,bounds)
-    p
+    checked { s =>
+      if (hasParentPrefix) requireCompared(s,ordered,Refusal.SourceChanged)
+      hasParentPrefix
+    }.flatMap {
+      case true => IO.unit
+      case false => ordered.traverse_(walk(_,false)) *> ordered.traverse_(walk(_,true))
+    }
   }
 
   private def walkParent(kind: Kind, bounds: Bounds, comparison: Boolean): IO[Option[Page]] = checked { s =>
     val reader = readers.blockReader(kind)
-    requireCompared(s,ordered,Refusal.NotReady)
+    checkParentOrder(s,kind)
     val frontier = if (comparison) volume.compared(kind) else volume.recorded(kind)
     def walk(after: Option[Cursor]): Page = {
-      val p = parent(reader,s,kind,after,bounds)
-      if (comparison) volume.compare(kind,after,bounds,p.read.page) else volume.record(kind,after,bounds,p)
+      val p = reader.parents(s,frozen,kind,after,bounds)
+      if (comparison) volume.compare(kind,after,bounds,p.read.page)
+      else {
+        volume.record(kind,after,bounds,p)
+        hasParentPrefix = true
+      }
       p.read.page
     }
     frontier match {
@@ -105,7 +132,7 @@ private[chronicle] final class PostgresTransferPreparation private (
       case Route.Registry => (checkRoot *> readers.registry.page(kind,after,bounds)).map(_.page)
       case Route.Parent(reader, mayBlock) => checked { s =>
         if (readers.orders.contains(kind)) requireCompared(s,Vector(kind),Refusal.NotReady)
-        val p = parent(reader,s,kind,after,bounds)
+        val p = reader.parents(s,frozen,kind,after,bounds)
         requireRead(mayBlock || p.fields.isEmpty && !p.read.page.records.exists(r => values(r).exists(_._2 match {
           case Value.Blocked(_,_) => true
           case _ => false
