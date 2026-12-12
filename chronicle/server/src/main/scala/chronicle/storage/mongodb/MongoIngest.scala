@@ -229,13 +229,18 @@ private[mongodb] object Ingest {
     * What ending a job removes of what the job kept for its windows is bounded by `checkpoints`
     * ([[CheckpointPorts.superseding]]), so the writes fit one unit whatever the jobs kept. */
   def naming(unit: ReadUnit, indexing: Indexing, checkpoints: CheckpointLimits, owner: String, key: String, request: IngestRequest, digest: String, target: OwnerTarget, source: Option[StoredSource],
-    cut: CutRevision): Naming = {
+    cut: CutRevision, joined: Boolean): Naming = {
     val (id, next) = (cut.revision.source, cut.revision.revision)
     Check(source.forall(_.id == id) && source.fold(0)(_.head) + 1 == next, "internal", "an ingest's content was cut for another head")
     val judged = JobDocs.judged(unit)
     val unfinished = source.fold(Vector.empty[StoredJob])(known => JobDocs.unfinished(unit, known.id, known.owner)).filter(_.revision < next)
     val (kept, ended) = unfinished.partition(job => ClaimRule.leased(job.ruled, judged))
     val superseding = JobDocs.superseding(unit, ended, checkpoints)
+    // The legacy plan already counts each job's document and base index entries.
+    // The joint debit also accounts for the old keys that the replacement moves.
+    val changedQueueEntries = if (joined)
+      ended.iterator.map(job => JobDocs.changeEntries(job, job.superseded).toLong - JobDocs.collection.entries).sum
+    else 0L
     def predecessors(of: Vector[StoredJob]): List[Jobs.Predecessor] =
       of.toList.map(job => Jobs.Predecessor(job.id, job.revision, job.state == JobState.Queued, ClaimRule.invalidated(job.ruled, indexing.epoch)))
     val inherited = Jobs.successorOrder(predecessors(ended), predecessors(kept)).flatMap(of => unfinished.find(_.id == of))
@@ -245,7 +250,8 @@ private[mongodb] object Ingest {
     val receipt = IngestReceipt(request.requestId, id, next, job.id)
     val stored = Revisions.document(cut.revision)
     Naming(receipt, 4L + superseding.documents,
-      Revisions.collection.entries + Sources.collection.entries + JobDocs.collection.entries + Receipts.collection.entries + superseding.indexEntries, ContentRows.size(stored), { writing =>
+      Revisions.collection.entries + Sources.collection.entries + JobDocs.collection.entries + Receipts.collection.entries + superseding.indexEntries + changedQueueEntries,
+      ContentRows.size(stored), { writing =>
         Revisions.collection.in(writing).insert(stored)
         if (source.isEmpty) Sources.insert(writing, StoredSource(id, owner, key, next, tombstone = false, request.source.producerSessionId, request.source.subagentId, None))
         else Sources.advance(writing, id, next)
@@ -278,7 +284,8 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
     * entry fewer than a unit may: the first one of an attempt holds the ownership document beside them. */
   private def batch(): Vector[Written] = Ingest.batch(content, math.max(bounds.documents - 1L, 1L), math.max(bounds.indexEntries - Ingests.collection.entries.toLong, 1L), limits.unitBytes)
   private def named(unit: ReadUnit, target: OwnerTarget, source: Option[StoredSource], expiring: Option[MongoUpload]): Naming = {
-    val naming = Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints, owner, key, request, digest, target, source, cut)
+    val naming = Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints,
+      owner, key, request, digest, target, source, cut, joined = storage.namingSearchUnits.nonEmpty)
     expiring.fold(naming) { upload =>
       Naming(naming.receipt, naming.documents + 1, naming.indexEntries + UploadRows.attempts.entries, naming.bytes, { writing =>
         UploadRows.expire(writing, upload)
@@ -286,6 +293,9 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
       })
     }
   }
+
+  private def expiryEntries(expiring: Option[MongoUpload]): Long =
+    expiring.size * (UploadRows.EndedWrite - UploadRows.attempts.entries)
 
   /** What an attempt's first unit left to do. */
   private enum Begun {
@@ -315,9 +325,12 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
               val whole = !content.hasNext && first.size + naming.documents <= bounds.documents && Ingest.entries(first) + naming.indexEntries <= bounds.indexEntries &&
                 (first.isEmpty || Ingest.bytes(first) + naming.bytes <= limits.unitBytes)
               if (whole) {
-                Ingest.insert(unit, first, limits)
-                naming.write(unit)
-                Begun.Answered(naming.receipt)
+                MongoHeadDualWrite.naming(storage, unit, cut.revision, owner)(
+                  (first.size + naming.documents, Ingest.entries(first) + naming.indexEntries + expiryEntries(expiring))) {
+                  Ingest.insert(unit, first, limits)
+                  naming.write(unit)
+                  Begun.Answered(naming.receipt)
+                }
               } else {
                 admitted(naming)
                 bounds.admit(first.size + 1L, Ingest.entries(first) + Ingests.collection.entries)
@@ -369,9 +382,12 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
         }
         owning(Ingest.NamingUnit) { (unit, target, source, expiring, _) =>
           val naming = admitted(named(unit, target, source, expiring))
-          naming.write(unit)
-          Ingests.delete(unit, owner, key)
-          naming.receipt
+          MongoHeadDualWrite.naming(storage, unit, cut.revision, owner)(
+            (naming.documents + 1L, naming.indexEntries + Ingests.collection.entries + expiryEntries(expiring))) {
+            naming.write(unit)
+            Ingests.delete(unit, owner, key)
+            naming.receipt
+          }
         }.foreach(receipt => answer = Some(receipt))
         answer.getOrElse(throw DomainError("internal", "an ingest ended without an answer"))
     }

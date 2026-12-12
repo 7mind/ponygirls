@@ -198,7 +198,7 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
     val validationResult = validation()
     validationResult.fold(identity, refusal => {
       def naming(r: ReadUnit, cut: CutRevision, found: Option[StoredSource]): Naming = Ingest.naming(r, storage.ownerIndexing(r, owner, None), limits.jobs.checkpoints,
-        owner, key, envelope, start.digest, target(r, owner), found, cut)
+        owner, key, envelope, start.digest, target(r, owner), found, cut, joined = storage.namingSearchUnits.nonEmpty)
       def after(a: MongoUpload, n: Naming, now: Instant): MongoUpload = a.end(now, UploadPhase.Committed, None)
         .copy(receipt = Some(n.receipt), cleaned = false, writer = None, partWriter = None)
       def cost(a: MongoUpload, n: Naming, now: Instant): Cost = placement.publicationCost(n,
@@ -281,11 +281,17 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
             else {
               val plan = naming(w, cut, found)
               val held = selected(w, a)
-              placement.joined(w, cost(a, plan, now)) { placement.extent.publish(w, extentOwner(a), token(held), a.rawEnd) }
-              plan.write(w)
-              Ingests.delete(w, owner, key)
-              put(w, after(a, plan, now))
-              Right(plan.receipt)
+              val base = cost(a, plan, now)
+              MongoHeadDualWrite.naming(storage, w, cut.revision, owner) {
+                val joined = base + placement.plannedPublish(w, held)
+                (joined.documents, joined.entries)
+              } {
+                placement.joined(w, base) { placement.extent.publish(w, extentOwner(a), token(held), a.rawEnd) }
+                plan.write(w)
+                Ingests.delete(w, owner, key)
+                put(w, after(a, plan, now))
+                Right(plan.receipt)
+              }
             }
           }.orElse(replay.map(Right(_))).getOrElse(invalid("upload commit ended without its receipt")).fold(error => throw error, identity)
         } catch {
