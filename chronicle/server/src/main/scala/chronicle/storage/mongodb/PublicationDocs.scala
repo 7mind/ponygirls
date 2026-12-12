@@ -282,6 +282,42 @@ private[mongodb] object GenerationDocs {
       idOption(collection, stored, "run"), idOption(collection, stored, "job"), stored.int("revision"), stored.int("passages"), stored.int("pieces"), stored.intOption(Version),
       idOption(collection, stored, "parent"), stored.flag("retired"), holds)
   }
+  private val PublicationTags = "publicationTags"
+  val PublicationTagRows: Int = 12000
+  /** An exact generated set for a compatible flat pin. Absence uses the own-origin inverse; an empty
+    * array suppresses it. Versioned serving uses lineage counts, so it has no exception field. */
+  def publicationTags(document: BsonDocument): Option[Vector[String]] = Option.when(document.containsKey(PublicationTags)) {
+    val gen = generation(document)
+    val tags = Stored(collection.name, document).texts(PublicationTags)
+    if (!gen.flat || gen.lineageId.nonEmpty || gen.retired || tags.size > PublicationTagRows || !tags.forall(TagCounts.valid) ||
+      tags.iterator.sliding(2).withPartial(false).exists(pair => !chronicle.TextOrder.codePoints.lt(pair(0), pair(1))))
+      PublicationRows.broken(collection, PublicationTags)
+    tags
+  }
+  def withPublicationTags(document: BsonDocument, tags: Iterable[String], documentBytes: Long): BsonDocument = {
+    import chronicle.storage.transfer.{Refusal, TransferFailure}
+    val gen = generation(document)
+    val kind = Manifest.Kind.PublicationTag
+    def check(ok: Boolean, code: Refusal): Unit =
+      if (!ok) throw TransferFailure(code, Some(kind), Some(Manifest.rangeOf(Manifest.Key(kind, Vector(Manifest.Part.Id(gen.id))))))
+    check(gen.flat && gen.lineageId.isEmpty && !gen.retired, Refusal.InvalidRecord)
+    val here = tags.iterator.take(PublicationTagRows + 1).toVector
+    check(here.size <= PublicationTagRows, Refusal.Limit)
+    check(here.forall(TagCounts.valid), Refusal.InvalidRecord)
+    check(here.distinct.size == here.size, Refusal.Duplicate)
+    val result = document.clone()
+    result.put(PublicationTags, Doc.texts(here.sorted(using chronicle.TextOrder.codePoints)))
+    check(ContentRows.size(result) <= math.min(documentBytes, ponygirls.mongodb.MongoStore.DocumentBytes.toLong), Refusal.Limit)
+    result
+  }
+  /** Payload retirement clears the compatibility set in the same generation write. Ordinary replacement
+    * does not call this; purge already deletes the whole generation. */
+  def retireFlat(unit: WriteUnit, id: UUID, format: Option[String]): Unit = {
+    val flat = Filters.and(Filters.eq("_id", id.toString), Filters.eq(LineageOf, org.bson.BsonNull.VALUE), Filters.eq(Version, org.bson.BsonNull.VALUE))
+    if (!collection.in(unit).update(flat, Doc("$set" -> Doc("format" -> Doc.optional(format)(Doc.text), "retired" -> Doc.flag(true)),
+      "$unset" -> Doc(PublicationTags -> Doc.text(""))))) PublicationRows.broken(collection, PublicationTags)
+  }
+
   /** `closedIntervals` is publication history, never part of a serving selection or the parent switch. */
   private val withoutCut: Bson = Doc(Cut -> Doc.int(0), Closed -> Doc.int(0), LastWindow -> Doc.int(0))
   val membershipFields: Bson = Doc(Cut -> Doc.int(0), LastWindow -> Doc.int(0))
