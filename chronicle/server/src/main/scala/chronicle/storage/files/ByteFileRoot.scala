@@ -144,6 +144,8 @@ private[files] object ByteFileRoot {
       throw ByteFailure.Binding("expected a private regular file")
   }
   def regular(dir: Dir, name: String): Unit = requireFile(attributes(dir, Path.of(name)), dir)
+  // Point-only, descriptor-relative and NOFOLLOW: a symlink, directory or special entry is still present.
+  def entryExists(dir: Dir, name: String): Boolean = absent(attributes(dir, Path.of(name))).nonEmpty
   def child(dir: Dir, name: String): Dir = {
     val leaf = Path.of(name)
     val a = attributes(dir, leaf)

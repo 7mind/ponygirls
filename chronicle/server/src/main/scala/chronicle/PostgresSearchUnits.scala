@@ -160,6 +160,14 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
       }
     }
 
+  private[chronicle] def readCandidate[A](work: (Connection,PublicationPieces,RetrievalReads,
+    PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = db.readPublication { c =>
+    Sql.exec(c,"LOCK TABLE ch_jobs IN ACCESS SHARE MODE")
+    val reader=new PostgresPublicationPieces(c)
+    reader.lockTables()
+    SearchUnitsViews.scoped(scope => work(c,reader,scope.reads(pieces.reads(c)),new PostgresPiecesPreparation(c).latest))
+  }
+
   private[chronicle] def readPiecesFill[A](work: (Connection,PostgresPublicationPieces,RetrievalReads) => A): A = db.transaction { c =>
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     val reader=new PostgresPublicationPieces(c)

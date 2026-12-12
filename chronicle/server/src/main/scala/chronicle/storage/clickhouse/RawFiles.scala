@@ -292,7 +292,7 @@ private[clickhouse] object RawFiles {
     bytes
   }
 
-  final case class Manifest(id: UUID, revision: Int, binding: UUID, epoch: UUID, segments: Int, files: List[RawFileInfo]) {
+  final case class Manifest(id: UUID, revision: Int, binding: UUID, epoch: UUID, segments: Int, files: List[RawFileInfo], root: Option[chronicle.storage.files.RootBinding] = None) {
     def extent(owner: String, file: RawFileInfo): NativeExtent = NativeExtent(owner, LogicalView(id, epoch, file.index, file.bytes), segments)
   }
   private def noRevision(): Nothing = throw DomainError("not-found", "content view not found")
@@ -301,28 +301,36 @@ private[clickhouse] object RawFiles {
     if (revision < 1) noRevision()
     val key = RevRow.key(id, revision)
     val columns = "SELECT JSONExtractString(body, 'binding') AS binding, JSONExtractString(body, 'epoch') AS bound_epoch, " +
-      "JSONExtractRaw(body, 'segments') AS bound_segments, s1 AS epoch, s2 AS segments, JSONExtractRaw(body, 'files') AS files " +
+      "JSONExtractRaw(body, 'segments') AS bound_segments, s1 AS epoch, s2 AS segments, JSONExtractRaw(body, 'files') AS files, " +
+      "JSONExtractRaw(body, 'rawRoot') AS raw_root " +
       "FROM raw_revision WHERE key = {held:String}"
     val projected = view.select(SnapshotQuery(columns, List(SnapshotTable("raw_revision", Rev.name, key)), List("held" -> Parameter.Text(key)))) { record =>
-      (record.text("binding"), record.text("bound_epoch"), record.text("bound_segments"), record.text("epoch"), record.text("segments"), record.text("files"))
+      (record.text("binding"), record.text("bound_epoch"), record.text("bound_segments"), record.text("epoch"), record.text("segments"), record.text("files"), record.text("raw_root"))
     }.headOption.getOrElse(noRevision())
-    val (binding, boundEpoch, boundSegments, epoch, segmentText, fileText) = projected
+    val (binding, boundEpoch, boundSegments, epoch, segmentText, fileText, rootText) = projected
     // A pin cannot bind the metadata and digest of one revision to another revision's bytes, even on its first read.
     consistent(epoch == boundEpoch && segmentText == boundSegments)
     def uuid(text: String): UUID = try UUID.fromString(text) catch { case _: IllegalArgumentException => broken() }
     val segments = segmentText.toIntOption.filter(_ >= 0).getOrElse(broken())
     val files = io.circe.parser.parse(fileText).flatMap(_.as[List[StoredFile]]).getOrElse(broken())
     consistent(files.forall(_.bytes >= 0))
-    Manifest(id, revision, uuid(binding), uuid(epoch), segments, files.zipWithIndex.map((file, i) => RawFileInfo(i, file.path, file.sha256, file.bytes)))
+    val root = Option.when(rootText.nonEmpty) {
+      val text = io.circe.parser.parse(rootText).toOption.flatMap(_.asString).getOrElse(ClickHouseFileRows.bindingFailure())
+      ClickHouseFileRows.rootValue(text)
+    }
+    Manifest(id, revision, uuid(binding), uuid(epoch), segments, files.zipWithIndex.map((file, i) => RawFileInfo(i, file.path, file.sha256, file.bytes)), root)
   }
 
-  def file(view: ReadView, extent: NativeExtent, entry: RawFileInfo): RawFile = {
+  def file(view: ReadView, extent: NativeExtent, entry: RawFileInfo): RawFile =
+    assemble(view, entry)((from, until) => Native.window(view, extent, from, until))
+
+  private def assemble(view: ReadView, entry: RawFileInfo)(window: (Long, Long) => Array[Byte]): RawFile = {
     val bytes = new Array[Byte](Math.toIntExact(entry.bytes))
     val cap = windowBytes(view.maxAnswerBytes)
     var from = 0L
     while (from < entry.bytes) {
       val until = from + (entry.bytes - from).min(cap.toLong)
-      val slice = Native.window(view, extent, from, until)
+      val slice = window(from, until)
       System.arraycopy(slice, 0, bytes, from.toInt, slice.length)
       from = until
     }
@@ -339,21 +347,33 @@ private[clickhouse] object RawFiles {
       storage.accountUnits.joinReading(view)(judged)
       read(view, Reads.rawSource(view, reader, id))
     }
+    private def placement(view: ReadView, held: Manifest): Option[ClickHouseFilePlacement] = {
+      val fs = storage.filePlacement
+      if (fs.map(_.binding) != held.root) ClickHouseFileRows.bindingFailure()
+      fs.foreach(p => ClickHouseFileRows.checkRoot(view, p.binding))
+      fs
+    }
     def raw(reader: String, id: UUID, revision: Option[Int]): RawResult = storage.reading { view =>
       val source = Reads.rawSource(view, reader, id)
       val number = revision.getOrElse(source.head)
       Check(number > 0, "invalid", "content revision must be positive")
       val manifest = metadata(view, id, number)
+      val fs = placement(view, manifest)
       val bytes = manifest.files.foldLeft(BigInt(0))((sum, file) => sum + file.bytes)
       Check(bytes <= maxRaw, "too-large", s"raw revision of $bytes bytes exceeds the raw read bound of $maxRaw bytes")
-      RawResult(manifest.files.map(entry => file(view, manifest.extent(source.owner, entry), entry)), number)
+      RawResult(manifest.files.map { entry => fs match {
+        case None => file(view, manifest.extent(source.owner, entry), entry)
+        case Some(placed) => assemble(view, entry)((from, until) => placed.window(view, manifest, entry.index, from, until))
+      } }, number)
     }
     def manifest(reader: String, judged: AccountReading => Unit, id: UUID, revision: Option[Int]): RawManifest = browser(reader, judged, id) { (view, source) =>
       val result = metadata(view, id, revision.getOrElse(source.head))
+      placement(view, result)
       RawManifest(id, result.revision, result.files)
     }
     def pin(reader: String, judged: AccountReading => Unit, id: UUID, revision: Int, file: Int): RawStore.Pin = browser(reader, judged, id) { (view, _) =>
       val held = metadata(view, id, revision)
+      placement(view, held)
       val entry = held.files.lift(file).getOrElse(throw DomainError("not-found", "raw file not found"))
       Pinned(this, held, entry, cap.min(windowBytes(view.maxAnswerBytes)))
     }
@@ -364,9 +384,13 @@ private[clickhouse] object RawFiles {
       }
       browser(reader, judged, ours.id) { (view, source) =>
         val held = metadata(view, ours.id, ours.revision)
+        val selected = placement(view, held)
         if (held != ours.manifest) noRevision()
         consistent(from >= 0 && until > from && until <= ours.file.bytes && until - from <= ours.windowBytes)
-        Native.window(view, held.extent(source.owner, ours.file), from, until)
+        selected match {
+          case None => Native.window(view, held.extent(source.owner, ours.file), from, until)
+          case Some(placed) => placed.window(view, held, ours.file.index, from, until)
+        }
       }
     }
   }

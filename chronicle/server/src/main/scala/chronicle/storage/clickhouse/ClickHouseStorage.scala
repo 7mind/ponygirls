@@ -266,14 +266,10 @@ private[clickhouse] trait StorageUnits {
   * ([[PublicationPorts]]: `publishProblems`, `publicationParent`, `retire`), of [[SessionReads]] the description of a
   * session, its messages, its chunks, its passages and their spans, where a message stands, Find within a session,
   * the context of a message and the status page, the upkeep of what publications leave ([[maintenance]]), and the
-  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). What
-  * a job reads of its source's publication and a window's decision ([[CheckpointPorts]], slice A3-3) are built for
-  * the state in which one embedding space of a claim's annotation identity is registered: where a second one is,
-  * `windowDecision` raises [[NotBuilt]] (slice A3-4). A start registers the profile that it declares, and a start
-  * under another embedding space retargets nobody here yet, so after such a start a job of that annotation identity
-  * that reaches an annotation window ends at the read of its first window's decision, until that slice; a job
-  * without windows (an empty source) reads no decision and does not meet the refusal. Beside it one member of
-  * those ports raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3). The account
+  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). Registration
+  * and window decisions use persisted profiles without retargeting any owner. A start under another embedding space
+  * still does not retarget; predecessor reuse and ended embedding-part retirement are not built. Beside them one
+  * member raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3). The account
   * units and run authority share the archive snapshot and writes with the shared account store. No configuration
   * selects it.
   *
@@ -316,13 +312,44 @@ private[clickhouse] trait StorageUnits {
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
 final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
-  seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
+  seam: UnitSeam = UnitSeam.none, files: Option[ClickHouseFilePlacement.Selection] = None) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
   with PublicationPorts with SearchPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(view => work(LiveSources.reading(view))))
+  /** Acknowledged, committed proof of a serving layout on this handle; the boolean says whether a transfer
+    * completed here. A reservation can only win at the pristine head, so a proved serving layout cannot acquire
+    * one. Replacing the physical database under a running process is not supported. */
+  private val serving = new java.util.concurrent.atomic.AtomicReference[Option[Boolean]](None)
+  private val transferKey = ClickHouseTransferRows.State -> ClickHouseTransferRows.Archive
+  private val layoutKey = ChronicleKinds.Layout.name -> ChronicleKinds.LayoutKey
+  private def admitted(state: Option[Row]): Boolean = state.exists { row =>
+    ClickHouseTransferRows.check(row.columns.s1 == ClickHouseTransferRows.Serving, chronicle.storage.transfer.Refusal.NotReady)
+    true
+  }
+  private def guarded[A](work: WriteView => A)(await: IO[(A, Option[Boolean])] => IO[(A, Option[Boolean])]): IO[A] = {
+    val unit = engine.write { view =>
+      if (serving.get().nonEmpty) work(view) -> None
+      else {
+        val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+        val imported = admitted(found(0))
+        val checked = new TransferChanges(view, () => {
+          ClickHouseTransferRows.check(found(1).nonEmpty, chronicle.storage.transfer.Refusal.NotReady)
+          preparedLayout(found(1))
+        })
+        val result = work(checked)
+        result -> Option.when(checked.changed && checked.servingLayout(found(1)))(imported)
+      }
+    }
+    await(unit).map { case (result, proof) =>
+      proof.foreach(_ => serving.compareAndSet(None, proof))
+      result
+    }
+  }
   /** A unit of this storage that may write. */
-  private[clickhouse] def writing[A](work: WriteView => A): A = run(engine.write(view => work(LiveSources.writing(view))))
+  private[clickhouse] def writing[A](work: WriteView => A): A = run(guarded(view => work(LiveSources.writing(view)))(identity))
+  private def preparedLayout(row: Option[Row]): Unit = checkLayout(row.getOrElse(
+    throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
   private[clickhouse] def unit[A](name: String)(work: WriteView => A): A = {
     val answer = writing(seam.unit(name, work))
     seam.left(name)
@@ -332,11 +359,20 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some("deadline"), new java.util.concurrent.TimeoutException(text))
     if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
     val entered = seam.unit(name, work)
-    val answer = run(engine.write(raw => entered(LiveSources.writing(raw))).timeoutTo(deadline.timeLeft, IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline"))))
+    val answer = run(guarded(raw => entered(LiveSources.writing(raw)))(_.timeoutTo(deadline.timeLeft,
+      IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline")))))
     seam.left(name)
     answer
   }
-  private[clickhouse] def staging[A](work: Staging => A): A = run(engine.staging(work))
+  private[clickhouse] def staging[A](work: Staging => A): A = {
+    // Out-of-unit staging cannot rely on an Empty read. Once the layout exists, a reservation has already lost.
+    if (serving.get().isEmpty) run(engine.read { view =>
+      val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+      admitted(found(0))
+      preparedLayout(found(1))
+    })
+    run(engine.staging(work))
+  }
   protected def deployment: Config = config
   protected def executable: IndexProfileCatalog = catalog
   protected def storageLimits: StorageLimits = limits
@@ -344,22 +380,29 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows, limits.rowBytes)
   private val purged = new PurgedSources(limits, step => {
     // Erasure is the one consumer of the hidden rows, not a read of the live projection.
-    val more = run(engine.write(seam.unit(Units.DeletePurged, step)))
+    val more = run(guarded(seam.unit(Units.DeletePurged, step))(identity))
     seam.left(Units.DeletePurged)
     more
-  })
-  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged)
+  }, files.map(selection => () => new ClickHouseFileRecovery(this, selection.placement)))
+  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged).withUploadSweep(ClickHouseUploadMaintenance.sweep(this))
 
   /** Physical upkeep, separately from `StorageMaintenance`: a failed or slow mutation must not stop logical
     * cleanup. Use the writer's engine for the floor's unit; the engine serializes passes. The scheduler calls again
     * at the next interval after a failure (including a writer's first rejection after a server restart). */
   def collect(logger: logstage.IzLogger): IO[Collected] = (for {
     tables <- engine.read { view =>
-      import ChronicleKinds.{Layout, LayoutKey, Space}
-      checkLayout(view.get(Layout.name, LayoutKey).getOrElse(
-        throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
+      import ChronicleKinds.Space
+      val imported = serving.get() match {
+        case Some(proof) => preparedLayout(view.get(layoutKey._1, layoutKey._2)); proof
+        case None =>
+          val found = view.getAll(Vector(transferKey, layoutKey), Vector.empty).rows
+          val imported = admitted(found(0))
+          preparedLayout(found(1))
+          imported
+      }
       val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows)))
-      ChronicleTables.all(spaces.map(SpaceRow.dimensions))
+      val ordinary = ChronicleCollectionTables.in(view, spaces.map(SpaceRow.dimensions))
+      if (imported) ordinary :+ ClickHouseTransferRows.AuthorityTable else ordinary
     }
     result <- engine.collect(tables)
     _ <- IO {
@@ -385,14 +428,32 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def accounts: chronicle.AccountUnits = accountUnits
   val mutations: chronicle.OwnerMutations = new ClickHouseOwnerMutations(this, catalog)
   def authorization(auth: chronicle.Auth): chronicle.RunAuthorization = new ClickHouseRunAuthorization(this, (unit, identity) => auth.currentBrowser(unit, identity))
+  private[clickhouse] def filePlacement: Option[ClickHouseFilePlacement] = files.map(_.placement)
   private[clickhouse] def rawStore(windowBytes: Int): chronicle.RawStore = new RawFiles.Store(this, config.maxRawReadBytes, windowBytes)
+  private[clickhouse] def publishFiles[A](work: WriteView => A): A = {
+    val name = ClickHouseFilePlacement.PublishUnit
+    val commit = seam.unit(name, work)
+    // Only the engine's own answer is judged here: a hook after the commit (`left`) cannot unsettle or settle an ID.
+    val answer = try engine.writeHolding { raw =>
+      try commit(LiveSources.writing(raw)) catch { case scala.util.control.NonFatal(error) => throw new ClickHouseFilePlacement.Unsubmitted(error) }
+    }.unsafeRunSync()(using runtime) catch {
+      case error: ClickHouseFilePlacement.Unsubmitted => throw error
+      case scala.util.control.NonFatal(error) if ClickHouseFilePlacement.refused(error) => throw new ClickHouseFilePlacement.Unsubmitted(error)
+      case scala.util.control.NonFatal(error) => throw Failures.ofStore(error)
+    }
+    seam.left(name)
+    answer
+  }
+  private[clickhouse] def uploadStore(policy: chronicle.UploadPolicy): chronicle.UploadStore = uploadStore(config, policy, _ => ())
+  private[clickhouse] def uploadStore(configuration: Config, policy: chronicle.UploadPolicy, decided: String => Unit): chronicle.UploadStore =
+    new ClickHouseUploads(this, configuration, catalog, policy, decided)
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
     * but for a case's ingest of a start that only an earlier release admitted (`ContractStore.ingestLegacy`). */
   private[clickhouse] def ingest(owner: String, request: IngestRequest, judged: IngestRequest): IngestReceipt = ingest(owner, request, judged, _ => ())
   /** [[ingest]], with `staged` told what was staged before the unit that names it begins: a case's place between the
-    * two. Three steps ([[Ingest]]): a unit that only reads decides the request against the head that is there; the
-    * rows of the new revision are staged for that head, outside the writers' queue; one unit decides again at its own
+    * two. Three steps ([[Ingest]]): a no-change unit on the writer's queue decides the request against the head there;
+    * the rows of the new revision are staged for that head, outside the writers' queue; one unit decides again at its own
     * head and writes the new head whole. A request that is refused or replayed in the first step stages nothing. */
   private[clickhouse] def ingest(owner: String, request: IngestRequest, judged: IngestRequest, staged: StagedRevision => Unit): IngestReceipt = {
     SnapshotValidation.validate(judged, config)
@@ -401,7 +462,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
     val snapshot = SnapshotProjection(request)
-    val admitted = reading { view =>
+    val admitted = writing { view =>
       Ingest.read(view, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, None, revision = true) match {
         case Ingested.Replayed(receipt) => Left(receipt)
         case ready: Ingested.Admitted =>
@@ -412,9 +473,15 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     admitted match {
       case Left(receipt) => receipt
       case Right((ready, source, preflight)) =>
-        val rows = run(engine.staging(Content.stage(_, owner, source, ready.head, ready.described, snapshot, limits, preflight)))
-        staged(rows)
-        writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows))
+        filePlacement match {
+          case None =>
+            ClickHouseFileRows.checkPlacement(ready.placement, None)
+            val rows = staging(Content.stage(_, owner, source, ready.head, ready.described, snapshot, limits, preflight.native))
+            staged(rows)
+            writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows))
+          case Some(placement) =>
+            placement.ingest(this, catalog, owner, key, request, snapshot, digest, ready, source, preflight, staged)
+        }
     }
   }
 
@@ -612,6 +679,22 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def security(): Long = reading(Epochs.security)
   def indexing(): Long = reading(Epochs.indexing)
 
+  /** Register immutable declarations, without projecting accounts, moving targets, repairing jobs or changing the
+    * executable catalogue. Only an already prepared store can register; width provisioning is repeatable DDL. */
+  private[clickhouse] def registerProfiles(profiles: List[IndexProfile]): Unit = {
+    import ChronicleKinds.*
+    def prepared(view: ReadView): Unit = checkLayout(view.get(Layout.name, LayoutKey).getOrElse(
+      throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
+    val keys = ChronicleRegistry.keys(profiles)
+    reading(prepared)
+    run(engine.createTables(profiles.map(_.embedding.dimensions).distinct.map(ChronicleTables.vectors)))
+    writing { view =>
+      prepared(view)
+      val held = keys.grouped(ReadLimits.MaxKeys).flatMap(batch => batch.zip(Reads.all(view, batch).rows)).collect { case (key, Some(row)) => key -> row }.toMap
+      ChronicleRegistry.install(view, profiles, held)
+    }
+  }
+
   // ArchiveLifecycle.
   /** The tables, by repeatable statements that leave an existing table as it is (several statements, not atomic: what
     * a failed call created stays and the next call uses it); then the first phase, one unit ([[prepare]], [[project]]). This
@@ -619,6 +702,9 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * read and its block makes it fail `conflict-with-writer`; nothing of it exists then, and the start made again
     * reads what the other wrote. `report` gets the fill's line once the unit has committed. */
   def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
+    if (serving.get().isEmpty) run(engine.laidOut.flatMap { tables =>
+      if (tables.control && tables.incarnation) engine.read(view => admitted(view.get(transferKey._1, transferKey._2))).void else IO.unit
+    })
     run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
     val filled = writing { view =>
       val profiles = declaration.profiles
@@ -675,8 +761,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private def prepare(view: WriteView, catalog: IndexProfileCatalog): Prepared = {
     import ChronicleKinds.*
     val profiles = catalog.profiles
-    val registry = (profiles.map(profile => Space.name -> SpaceRow.kind.key(profile.embedding.id)) ++ profiles.map(profile => Profile.name -> ProfileRow.kind.key(profile.profile))).distinct
-    val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey)
+    val registry = ChronicleRegistry.keys(profiles)
+    val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey, FileRoot.name -> ClickHouseFileRows.RootKey)
     val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, 1))
     val asked = own ++ registry.take(ReadLimits.MaxKeys - own.size)
     val found = view.getAll(asked, pages)
@@ -689,6 +775,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
         List(SecurityKey, IndexingKey).foreach(key => if (!stored.contains(Epoch.name -> key)) view.put(EpochRow.row(key, 0L)))
       case Some(row) => checkLayout(row)
     }
+    val root = stored.get(FileRoot.name -> ClickHouseFileRows.RootKey).map(ClickHouseFileRows.root)
+    files match {
+      case None => if (root.nonEmpty) ClickHouseFileRows.bindingFailure()
+      case Some(selection) => selection.start(view, root, unprepared = !stored.contains(Layout.name -> LayoutKey) && !stored.contains(Epoch.name -> SecurityKey) && !stored.contains(Epoch.name -> IndexingKey))
+    }
     // The security epoch as the unit holds it: 0 in a store this unit lays out. A laid-out store without it is
     // inconsistent, and no counter is ever started again.
     val security = stored.get(Epoch.name -> SecurityKey).map(EpochRow.value)
@@ -698,17 +789,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val filled = QueueStart.start(view, found.ranges(3).nonEmpty, limits.rowBytes)
 
     // 3. The registry of profiles.
-    profiles.foreach { (profile: IndexProfile) =>
-      Check(Keys.fits(profile.profile) && Keys.fits(profile.embedding.id), "config", "the name of an index profile or of an embedding space is too long for a key of this store")
-      stored.get(Space.name -> SpaceRow.kind.key(profile.embedding.id)) match {
-        case None => view.put(SpaceRow.row(profile))
-        case Some(row) => if (!SpaceRow.same(row, profile)) throw DomainError("config", "immutable embedding space descriptor mismatch")
-      }
-      stored.get(Profile.name -> ProfileRow.kind.key(profile.profile)) match {
-        case None => view.put(ProfileRow.row(profile))
-        case Some(row) => if (!ProfileRow.same(row, profile)) throw DomainError("config", "immutable index profile descriptor mismatch")
-      }
-    }
+    ChronicleRegistry.install(view, profiles, stored)
 
     Prepared(found.ranges(0), found.ranges(1), found.ranges(2), security, filled)
   }

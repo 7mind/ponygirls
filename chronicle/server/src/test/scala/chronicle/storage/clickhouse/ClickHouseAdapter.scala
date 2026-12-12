@@ -18,12 +18,12 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
     * them (slice A3); Find within a session and the context of a message (slice A4a); the search index with
     * what it keeps of a published generation (slice A4b-1); accounts, sharing, the built owner mutations and bulk retry (A5).
     * Not yet: the archive index (A4b-2), owner rebuild, owner profile switch, the unchanged-epoch cohort,
-    * uploads (A6), the removal of the embedding parts of ended runs (StorePart.PartRetirement) and what a
+    * the removal of the embedding parts of ended runs (StorePart.PartRetirement) and what a
     * store does where a second embedding space of an annotation identity is registered (StorePart.SecondSpace,
     * slice A3-4: this storage refuses the read of a window's decision there). And in no slice: the stored form of
     * a space's vectors (StorePart.StoredForm): this storage keeps a vector for each piece, and the specification of
     * the forms builds nothing here (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24). */
-  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search, StorePart.Accounts, StorePart.BulkRetry, StorePart.Raw)
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search, StorePart.Accounts, StorePart.BulkRetry, StorePart.Raw, StorePart.Uploads)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
   def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = ClickHouseFixture { fixture =>
@@ -36,6 +36,15 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
   private[clickhouse] def withStore(config: Config)(run: ClickHouseStore => Unit): Unit = ClickHouseFixture { fixture =>
     run(started(open(fixture, config, new StoreFaults, identity)))
   }
+
+  private[clickhouse] def withFilesystem(config: Config)(run: ClickHouseStore => Unit): Unit =
+    ClickHouseFilesystemAdapter.withDisk { (fixture, root) =>
+      scala.util.Using.resource(ClickHouseFilesystemAdapter.diskSelection(root)) { selection =>
+        val storage = ClickHouseFilesystemAdapter.open(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)
+        run(new ClickHouseStore(config, storage, () =>
+          ClickHouseFilesystemAdapter.unopened(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)))
+      }
+    }
 
   private def started(store: ClickHouseStore): ClickHouseStore = {
     store.lifecycle.start(store.declaration(store.config), _ => ())
@@ -110,7 +119,8 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   private[clickhouse] val queuedWriters: Option[() => Int] = None,
   private[clickhouse] val redeploy: Option[Config => ClickHouseStore] = None) extends ContractStore
     with ClickHouseContentHooks with ClickHouseJobHooks with ClickHouseCheckpointHooks with ClickHousePublicationHooks
-    with ClickHouseSearchHooks with ClickHouseActivityHooks with ClickHouseAccountHooks with ClickHouseFaultHooks with ClickHouseUnbuiltHooks with ClickHouseBulkRetryHooks {
+    with ClickHouseSearchHooks with ClickHouseActivityHooks with ClickHouseAccountHooks with ClickHouseFaultHooks with ClickHouseUnbuiltHooks with ClickHouseBulkRetryHooks
+    with ClickHouseUploadHooks {
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   val epochs: AccessEpochs = storage
   val lifecycle: ArchiveLifecycle = storage

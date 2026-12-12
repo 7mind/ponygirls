@@ -40,6 +40,28 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     storage.mutations.mutate(reader)(_.accepted(invitation, group))
   }
 
+  test("erasure resumes an older purge marker and drains the purge queued behind it") { ClickHouseFixture { fixture =>
+    import ChronicleKinds.{Job, PurgeQ, Rev}
+    val storage = started(fixture)
+    val requests = List(revision(identity(), 0, List("m1" -> "first")), revision(identity(), 0, List("m2" -> "second")))
+    val purges = requests.map(request => request -> storage.ingest(owner, request)).sortBy(_._2.sessionId.toString)
+    purges.foreach { (_, receipt) => assert(purge(storage, receipt.sessionId)) }
+    val older = purges.head._2.sessionId
+    // Before uploads the marker named the owner in its body, and kept no canonical source key.
+    storage.writing { view =>
+      val marker = view.get(PurgeQ.name, PurgeQ.key(older)).get
+      view.put(marker.copy(columns = ponygirls.clickhouse.Columns.empty))
+    }
+    val remaining = purges.flatMap { (_, receipt) =>
+      List(PurgeQ.name -> PurgeQ.key(receipt.sessionId), Rev.name -> Rev.key(receipt.sessionId, 1), Job.name -> Job.key(receipt.jobId))
+    }.toSet
+    assert(remaining.subsetOf(state(fixture).keySet))
+    val resumed = started(fixture)
+    resumed.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(state(fixture).keySet.intersect(remaining), Set.empty[(String, String)])
+    purges.foreach { (request, receipt) => assertEquals(resumed.ingest(owner, request), receipt) }
+  }}
+
   test("purge removes the owner's session and job at its commit and keeps the ingest receipt") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val request = Fixtures.snapshot()

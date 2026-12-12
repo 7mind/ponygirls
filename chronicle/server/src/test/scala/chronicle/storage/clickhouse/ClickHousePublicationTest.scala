@@ -497,7 +497,7 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
 
   test("the published lineage's accepted work is reused first: of two runs that hold different outputs for one content, the run that published the source's generation is taken before the run of a newer revision; where neither published, the newest revision's is taken") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
-    def key(claim: Claim): CheckpointKey = IndexCheckpoints.key(claim, IndexingStage.Embedding, 0, 0, "synthetic-policy", Json.fromString("input"))
+    def key(claim: Claim): CheckpointKey = IndexCheckpoints.key(claim, IndexingStage.Annotation, 0, 0, "synthetic-policy", Json.fromString("input"))
       .copy(contentHash = Some(IndexCheckpoints.hash(Json.fromString("synthetic content"))))
     def output(label: String): Json = Json.obj("accepted" -> Json.fromString(label))
     for ((published, owner) <- List(true -> "a", false -> "b")) {
@@ -515,7 +515,7 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
       store(storage).advance(301.seconds)
       val three = owned().getOrElse(fail("revision 3 is claimed"))
       assertEquals((three.revision, storage.windowWork(three, key(three))), (3, Some(WindowWork.Reused(output(if (published) "first" else "second")))), s"published: $published")
-      assertEquals(store(storage).references(three.jobId).get((IndexingStage.Embedding, 0, 0)).map(_._1), Some(if (published) first.jobId else two.jobId))
+      assertEquals(store(storage).references(three.jobId).get((IndexingStage.Annotation, 0, 0)).map(_._1), Some(if (published) first.jobId else two.jobId))
     }
   }}
 

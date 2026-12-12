@@ -8,12 +8,17 @@ import java.security.SecureRandom
 import java.util.UUID
 import scala.util.Using
 
+/** Internal placement capability; ordinary byte-store puts do not convey archive inventory authority. */
+private[chronicle] trait ReservedObjectBytes extends ImmutableBytes {
+  def putReserved(expected: RootBinding, token: WriterToken, input: BoundedBlocks)(authorize: ObjectId => Unit): Prepared
+}
+
 private[chronicle] final class DiskImmutableBytes private (
     val binding: RootBinding,
     root: ByteFileRoot,
     service: FileChannel,
     objects: ByteFileRoot.Dir
-) extends ImmutableBytes with AutoCloseable {
+) extends ReservedObjectBytes with AutoCloseable {
   import ByteFileRoot.*
 
   private final class ShardLock(val channel: FileChannel) {
@@ -112,10 +117,38 @@ private[chronicle] final class DiskImmutableBytes private (
   def put(writerToken: WriterToken, boundedBlocks: BoundedBlocks): Prepared =
     putWithId(writerToken, boundedBlocks, ObjectId.generate(writerToken.shard, random))
 
-  private[files] def putWithId(token: WriterToken, input: BoundedBlocks, id: ObjectId): Prepared = {
+  def putReserved(expected: RootBinding, token: WriterToken, input: BoundedBlocks)(authorize: ObjectId => Unit): Prepared =
+    putReservedWithId(expected, token, input, ObjectId.generate(token.shard, random))(authorize)
+
+  private[files] def putReservedWithId(expected: RootBinding, token: WriterToken, input: BoundedBlocks, id: ObjectId)
+      (authorize: ObjectId => Unit): Prepared = {
+    if (expected != binding) throw ByteFailure.Binding("reservation does not match the file root")
+    checkPut(token, input, id)
+    usingRoot("probe immutable byte names") {
+      checkBoundRoot()
+      confirmObjects()
+      absent(openShard(id.shard)).foreach { shard =>
+        Using.resource(shard) { dir =>
+          val finalExists = entryExists(dir, FileLayout.finalName(id))
+          val tempExists = entryExists(dir, FileLayout.temporaryName(id))
+          if (finalExists || tempExists) throw ByteFailure.Collision(id)
+        }
+      }
+      // A missing shard is an absence, not permission to create it until the archive owns this ID.
+      confirmObjects()
+    }
+    authorize(id)
+    putWithId(token, input, id)
+  }
+
+  private def checkPut(token: WriterToken, input: BoundedBlocks, id: ObjectId): Unit = {
     if (scopes.get() != Right(token)) throw ByteFailure.Busy("no matching staging scope")
     if (id.shard != token.shard) throw ByteFailure.Invalid("ID is not in the writer's shard")
     ImmutableBytes.checkLength(input.length)
+  }
+
+  private[files] def putWithId(token: WriterToken, input: BoundedBlocks, id: ObjectId): Prepared = {
+    checkPut(token, input, id)
     usingRoot("prepare immutable bytes") {
       checkBoundRoot()
       val temporary = FileLayout.temporaryName(id)

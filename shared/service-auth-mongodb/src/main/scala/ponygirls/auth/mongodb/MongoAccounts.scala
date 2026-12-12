@@ -23,7 +23,7 @@ object MongoAccounts {
   // keys to be moved between documents within a unit (such as replacing an enrollment for the same username).
   private def index(field: String): Index = Index(field, Indexes.ascending(field), false)
   private val Credentials = Vector(index(AccountDocuments.Digest), index(AccountDocuments.Owner))
-  private val LayoutIndexes = Map(Layout -> Vector.empty, Fingerprints -> Vector.empty, Sessions -> Credentials, Tokens -> Credentials,
+  private[mongodb] val LayoutIndexes = Map(Layout -> Vector.empty, Fingerprints -> Vector.empty, Sessions -> Credentials, Tokens -> Credentials,
     ImperativeUsers -> Vector.empty, Enrollments -> Vector(index(AccountDocuments.Digest), index(AccountDocuments.Username), index(AccountDocuments.ExpiresAt)),
     Preferences -> Vector.empty)
   private[mongodb] def indexEntries(collection: String): Long = 1L + LayoutIndexes(collection).size

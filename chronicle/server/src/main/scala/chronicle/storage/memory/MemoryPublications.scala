@@ -338,25 +338,30 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     Purged(epochs,staged.size)
   }
 
-  /** PostgresArchive.publishProblems in memory: the start, the passages, the pieces, the search entries, the switch. */
-  def publish(claim: Claim,rows: ProblemRows,attempt: MemoryAttempt): Boolean = try {
-    archive.unit(stage(claim,rows.parent)) match {
-      case None => false
-      case Some((staging,resumed)) =>
-        if(staging.point.phase==StagedPhase.Passages) writePassages(claim,staging,rows,attempt)
+  /** Legacy staging keeps the archive lock over its part units. Carry only the searched identity to
+    * preparation and the switch; each of their joined units must obtain the archive lock anew. */
+  def publish(claim: Claim,rows: ProblemRows,attempt: => MemoryAttempt): Boolean = try {
+    val ready=archive.staging(claim) {
+      val progress=attempt
+      val parent=rows.parent
+      archive.unit(stage(claim,parent)).map { (staging,resumed) =>
+        if(staging.point.phase==StagedPhase.Passages) writePassages(claim,staging,rows,progress)
         val counts=staging.point.counts.getOrElse(throw DomainError("internal","staged generation without its counts"))
         if(staging.point.invalid) archive.unit { owned(claim,staging); staging.pieces.clear(); entries.filterInPlace((_,origin) => origin!=staging.point.generation); staging.point=staging.point.copy(step=0,invalid=false) }
-        if(staging.point.step<counts.steps) writePieces(claim,staging,counts,rows,attempt)
-        writeSearchEntries(claim,staging,counts.pieces,resumed,attempt)
-        val searched=staging.point
-        val stamp=staging.stamp
-        val prepared=archive.preparePieces(claim,staging.point.generation,() => {
-          if(!stagings.get(staging.point.generation).contains(staging)) throw new Stale
-          owned(claim,staging)
-        })
-        archive.switchPieces(claim) { (switching,pieces,journal) =>
-          switch(claim,staging,rows.parent,searched,stamp,prepared,switching,pieces,journal)
-        }
+        if(staging.point.step<counts.steps) writePieces(claim,staging,counts,rows,progress)
+        writeSearchEntries(claim,staging,counts.pieces,resumed,progress)
+        (staging,staging.point,staging.stamp,parent)
+      }
+    }
+    ready.exists { (staging,searched,stamp,parent) =>
+      val generation=searched.generation
+      val prepared=archive.preparePieces(claim,generation,() => {
+        if(!stagings.get(generation).contains(staging)) throw new Stale
+        owned(claim,staging)
+      })
+      archive.switchPieces(claim) { (switching,pieces,journal) =>
+        switch(claim,staging,parent,searched,stamp,prepared,switching,pieces,journal)
+      }
     }
   } catch { case _: Stale => false }
   /** The start (PostgresArchive.stage) under the claim's whole authority: the job's staged generations of other runs are
@@ -605,6 +610,8 @@ private[chronicle] object MemoryPublications {
   final case class Published(generation: UUID,revision: Int,profile: String,retired: Boolean,current: Boolean)
   /** What the publications read and change of the archive that holds them. */
   trait Archive {
+    /** The archive's publication entry guard and outer lock for legacy staging only. */
+    def staging[A](claim: Claim)(work: => Option[A]): Option[A]
     /** A boundary that also mutates archive state, not just the staged batch’s rows. */
     def unit[A](work: => A): A
     /** The claim is current (SessionArchive): the authority of a publication's start and of its switch. */

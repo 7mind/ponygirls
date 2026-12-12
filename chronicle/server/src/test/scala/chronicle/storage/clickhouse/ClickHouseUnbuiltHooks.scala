@@ -14,7 +14,7 @@ trait ClickHouseUnbuiltHooks { self: ClickHouseStore =>
       later("a process of another embedding space", "A3-4")
     else redeploy.getOrElse(throw DomainError("test", "this fixture opens no other configuration"))(declared)
   }
-  def register(declared: Config): Unit = later("a second registered embedding space", "A3-4")
+  def register(declared: Config): Unit = storage.registerProfiles(IndexProfileCatalog.current(declared).profiles)
   def continuations: Map[(UUID, UUID), (UUID, UUID)] = later("the runs that a run continues", "A3-4")
   def spaceChanges: List[EmbeddingSpaceChange.Record] = later("the record of a retargeting", "A3-4")
   def references(job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = later("the runs that a run continues", "A3-4")

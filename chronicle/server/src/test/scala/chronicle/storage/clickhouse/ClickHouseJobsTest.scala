@@ -32,6 +32,29 @@ private[clickhouse] final class ShiftedClock(inner: Wire, shift: AtomicLong) ext
   }
 }
 
+/** Empty revisions, with the same live-head and unfinished-job rows as ingest, planted in batches. No content is
+  * staged: these cases take a revision but do not index it. */
+private[clickhouse] object ClaimPopulation {
+  def plant(storage: ClickHouseStorage, request: IngestRequest, jobs: Vector[StoredJob]): Unit = {
+    val envelope = Wire.parse(EpochWriter.envelope(request))
+    val described = RevRow.described(request)
+    jobs.grouped(512).foreach { batch => storage.writing { view =>
+      batch.foreach { job =>
+        val digest = Wire.hash(job.source.toString)
+        view.put(SourceRow.row(job.owner, digest, job.source))
+        view.put(SrcRow.row(StoredSource(job.source, job.owner, digest, job.revision, job.source, None, false)))
+        view.put(SrcByRow.row(HeadDescription(job.owner, job.source, job.revision, 0, None, "")))
+        view.put(RevRow.row(StoredRevision(job.source, job.revision, job.run, job.source, 0, 0, 0, 0, 0, Nil,
+          java.util.HexFormat.of().formatHex(MessageChain.initial), None, None, described, envelope)))
+        JobRows.queued(view, job)
+      }
+    }}
+  }
+  def job(id: Int, source: Int, owner: String, profile: String, waiting: Long): StoredJob =
+    StoredJob(new UUID(0L, id.toLong), new UUID(1L, source.toLong), owner, 1, profile, JobState.Queued, 0L,
+      new UUID(2L, id.toLong), 0, None, None, None, 0, None, 0L, 0L, Some(waiting), Some(false), 0)
+}
+
 /** Jobs on the ClickHouse storage (slice A2 of the design): what stands in the place of PostgreSQL's row locks, and
   * what only this store has. Two engines on one database are two processes: of two claims at once one holds the job
   * and the other is refused for the other writer; a unit that another writer overtook after its opening read is
@@ -320,7 +343,209 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals((view.partials(receipt.jobId), view.chainMarkers(receipt.jobId)), (old._2, old._3), "the old run's rows are as they were")
   }}
 
-  test("a claim's statement offers the rule at most ClaimRule.maxProbes Queued jobs for each order it asks, whatever the queue holds, and of the Running jobs those the rule can act on, not the ones that are being worked on under a valid lease; the claim takes the first of its order") { ClickHouseFixture { fixture =>
+  for (waiting <- List(false, true)) test(s"a worker reclaims more than 4,096 expired heads without a job-key ceiling (waiting=$waiting)") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val scope = ClaimScope.Owner("a")
+    val lane = ClaimLane.of(2, 1, 1)
+    val now = store(storage).now
+    val count = 4097
+    val jobs = (1 to count).toVector.map { i =>
+      val source = if (i == count) 1 else if (i == count - 1) count else i + 1
+      val age = now.minusSeconds(if (i == count) 20L else if (i == count - 1) 30L else 10L).toEpochMilli
+      ClaimPopulation.job(if (waiting && i >= count - 1) 2 * count - 1 - i else i, source, "a", config.profile, age).copy(state = JobState.Running, fence = 3, attempts = 1,
+        until = Some(now.minusSeconds(60).toEpochMilli), completed = 1, total = Some(2))
+    }
+    ClaimPopulation.plant(storage, Fixtures.snapshot().copy(messages = Nil, files = Nil), jobs)
+    val sources = jobs.map(job => job.source -> ClaimRule.Source(job.source, job.owner, job.revision, true)).toMap
+    val pair = List(ClaimRule.Pair("a", config.profile, 0L, 0L))
+    var queue = ClaimRule.Queue(sources, jobs.map(_.ruled).toList, now)
+    for (i <- 0 until 3) {
+      val expected = (if (waiting) ClaimRule.waiting(queue, pair, lane, _ => true) else ClaimRule.today(queue, pair, LargeJobs.Admitted, _ => true)).taken.get
+      if (i == 0) assertEquals(expected.job.id, jobs(if (waiting) count - 2 else count - 1).id)
+      val actual = if (!waiting) storage.claim(profiles, scope, 300) else storage.claimInLane(profiles, scope, 300, lane) match {
+        case ClaimOutcome.Claimed(claim) => Some(claim)
+        case other => fail(s"the expired queue did not make progress: $other")
+      }
+      val claim = actual.getOrElse(fail("the expired queue did not make progress"))
+      val old = jobs.find(_.id == expected.job.id).get
+      assertEquals((claim.jobId, claim.runId, claim.fence, claim.facts), (old.id, old.run, old.fence + 1, expected.facts))
+      val after = jobOf(storage, old.id)
+      assertEquals(after, old.copy(fence = old.fence + 1, attempts = old.attempts + expected.charge, completed = 0, total = None, until = after.until))
+      assert(after.until.exists(_ > now.toEpochMilli))
+      queue = queue.without(List(expected.job))
+    }
+    val changed = jobs.map(job => job.id).toSet -- queue.jobs.map(_.id)
+    val current = fixture.db.rows("SELECT argMax(body, seq) AS body FROM control WHERE kind = 'ch.job' GROUP BY key")
+      .map(row => JobRows.value(JobRows.kind, row.text("body"))).filterNot(job => changed(job.id)).map(job => job.id -> job).toMap
+    assertEquals(current, jobs.filterNot(job => changed(job.id)).map(job => job.id -> job).toMap)
+  }}
+
+  test("both claim orders distinguish an epoch-zero lease from an absent lease before selecting or exhausting") {
+    for (waiting <- List(false, true)) ClickHouseFixture { fixture =>
+      val storage = started(fixture)
+      val now = store(storage).now
+      val lane = ClaimLane.of(2, 1, 1)
+      val scope = ClaimScope.Owner("a")
+      def job(i: Int): StoredJob = ClaimPopulation.job(i, i, "a", config.profile, now.minusSeconds(60 - i).toEpochMilli)
+      def running(i: Int, attempts: Int, until: Option[Long]): StoredJob = job(i).copy(state = JobState.Running, fence = 3, attempts = attempts, until = until)
+      val missing = running(1, 1, None)
+      val epoch = running(2, 1, Some(0L))
+      val spent = running(3, Jobs.attemptLimit, Some(0L))
+      val missingSpent = running(4, Jobs.attemptLimit, None)
+      val queued = job(5)
+      val jobs = Vector(missing, epoch, spent, missingSpent, queued)
+      ClaimPopulation.plant(storage, Fixtures.snapshot().copy(messages = Nil, files = Nil), jobs)
+      val heads = jobs.map(job => job.source -> ClaimRule.Source(job.source, job.owner, job.revision, true)).toMap
+      val pairs = List(ClaimRule.Pair("a", config.profile, 0L, 0L))
+      val queue = ClaimRule.Queue(heads, jobs.map(_.ruled).toList, now)
+      val plan = if (waiting) ClaimRule.waiting(queue, pairs, lane, _ => true) else ClaimRule.today(queue, pairs, LargeJobs.Admitted, _ => true)
+      assertEquals((plan.taken.map(_.job.id), plan.exhausted.map(_.id)), (Some(epoch.id), List(spent.id)))
+      val take = if (!waiting) storage.claim(profiles, scope, 300) else storage.claimInLane(profiles, scope, 300, lane) match {
+        case ClaimOutcome.Claimed(claim) => Some(claim)
+        case other => fail(s"the epoch-zero lease was not reclaimed: $other")
+      }
+      assertEquals(take.map(c => (c.jobId, c.fence, c.facts)), plan.taken.map(t => (t.job.id, epoch.fence + 1L, t.facts)))
+      val current = jobOf(storage, epoch.id)
+      assertEquals(current, epoch.copy(attempts = epoch.attempts + plan.taken.get.charge, fence = epoch.fence + 1L, until = current.until))
+      assert(current.until.exists(_ > now.toEpochMilli))
+      assertEquals(jobOf(storage, spent.id), spent.copy(state = JobState.Failed, fence = spent.fence + 1L, until = None, error = Some("lease-exhausted")))
+      Vector(missing, missingSpent, queued).foreach(job => assertEquals(jobOf(storage, job.id), job))
+    }
+  }
+
+  test("supersession deletes a combined window answer too large to read in one batch, in one block") { ClickHouseFixture { fixture =>
+    val ready = started(fixture)
+    val now = store(ready).now.toEpochMilli
+    val jobs = (1 to 128).toVector.map { i =>
+      val owner = if (i % 2 == 0) "a" else "b"
+      ClaimPopulation.job(i, i, owner, config.profile, now).copy(state = JobState.Running, fence = 3, attempts = 1,
+        until = Some(now - 60000L), kept = true)
+    }
+    val request = Fixtures.snapshot().copy(messages = Nil, files = Nil)
+    ClaimPopulation.plant(ready, request, jobs)
+    val heads = jobs.map(job => ClaimPopulation.job(128 + job.id.getLeastSignificantBits.toInt, job.source.getLeastSignificantBits.toInt,
+      job.owner, job.profile, now).copy(revision = 2, until = Some(now + 3600000L)))
+    ClaimPopulation.plant(ready, request.copy(expectedRevision = 1), heads)
+    val windows = jobs.flatMap { job =>
+      val count = if (job.id.getLeastSignificantBits <= 64L) 3 else 1
+      (0 until count).map(i => PartialRow.row(StoredWindow(job.id, job.run, job.retryEpoch, i, None, None)))
+    }
+    ready.writing(view => windows.foreach(view.put))
+    val bytes = 512L * 1024
+    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = bytes))
+    val storage = fixture.storage(engine, config, limits)
+    val before = slots(fixture)
+    assert(windows.take(192).map(Measure.of).sum > ponygirls.clickhouse.ReadLimits.of(bytes).answerBytes)
+    assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None)
+    assertEquals(slots(fixture), before + 1L)
+    val written = block(fixture, before + 1L)
+    assertEquals(written(PartialRow.kind.name).toSet, windows.map(_.key).toSet)
+    assertEquals(written.valuesIterator.map(_.size).sum, windows.size + jobs.size * 4)
+    val current = fixture.db.rows("SELECT argMax(body, seq) AS body FROM control WHERE kind = 'ch.job' GROUP BY key")
+      .map(row => JobRows.value(JobRows.kind, row.text("body"))).map(job => job.id -> job).toMap
+    assertEquals(current, (jobs.map(_.superseded.copy(kept = false)) ++ heads).map(job => job.id -> job).toMap)
+  }}
+
+  test("owner groups merge by the rule's step and unsigned source order, not by the first group's minimum") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val early = "0/%"; val late = "zz/%"
+    val owners = early :: late :: (1 to 1201).map(i => s"filler-$i").toList
+    owners.grouped(256).foreach { batch => storage.writing { rows =>
+      batch.foreach { owner =>
+        rows.put(UserRow.row(StoredUser(owner, owner, enabled = true, admin = false, credential = "")))
+        rows.put(TargetRow.row(owner -> OwnerTarget(config.profile, 7L)))
+      }
+    }}
+    val now = store(storage).now
+    def job(id: Int, source: Int, owner: String, age: Long): StoredJob =
+      ClaimPopulation.job(id, source, owner, config.profile, now.minusSeconds(age).toEpochMilli)
+    val tied = job(1, 1, late, 10)
+    val unclassified = job(2, 2, early, 100).copy(bulk = None)
+    val jobs = Vector(tied, unclassified, job(3, 3, early, 20).copy(waitingSince = None),
+      job(4, 4, late, 70).copy(bulk = Some(true)), job(5, 5, late, 80).copy(total = Some(2)), job(6, 6, early, 10))
+    ClaimPopulation.plant(storage, Fixtures.snapshot().copy(messages = Nil, files = Nil), jobs)
+    val heads = jobs.map(job => job.source -> ClaimRule.Source(job.source, job.owner, job.revision, true)).toMap
+    val queue = ClaimRule.Queue(heads, jobs.map(_.ruled).toList, now)
+    val asking = owners.sorted(using Claims.textOrder).map(ClaimRule.Pair(_, config.profile, 7L, 0L))
+    val today = ClaimRule.today(queue, asking, LargeJobs.Admitted, _ => true).taken.get
+    assertEquals(today.job.id, unclassified.id)
+    assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300).map(c => (c.jobId, c.targetEpoch)), Some((today.job.id, today.pair.targetEpoch)))
+    storage.writing(view => JobRows.put(view, unclassified))
+    val lane = ClaimLane.of(2, 1, 1)
+    val waiting = ClaimRule.waiting(queue, asking, lane, _ => true).taken.get
+    assertEquals(waiting.job.id, tied.id)
+    val taken = storage.claimInLane(profiles, ClaimScope.AllOwners, 300, lane)
+    assertEquals(Some(taken).collect { case ClaimOutcome.Claimed(c) => (c.jobId, c.targetEpoch, c.facts) },
+      Some((waiting.job.id, waiting.pair.targetEpoch, waiting.facts)))
+  }}
+
+  test("multi-page exhaustion and take refuse whole after a separate supersession; today leaves later owners alone") { ClickHouseFixture { fixture =>
+    val ready = started(fixture)
+    val view = store(ready)
+    val request = Fixtures.snapshot()
+    val older = ready.ingest("c", request)
+    val claim = owned(ready, "c").get
+    val window = key(claim, 0, content = true)
+    assertEquals(ready.reserveAnnotation(claim, window, false), AnnotationReservation.Reserved(1))
+    val partial = AnnotationPartial(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(1, 0), false, "synthetic goal", Nil))),
+      4, 2, 1, Vector(2), UUID.randomUUID())
+    assertEquals(ready.continueAnnotation(claim, window, 1, partial), 1)
+    val head = ready.ingest("c", again(request, 1))
+    val now = view.now
+    view.plant(older.jobId)(_.copy(until = Some(now.minusSeconds(60))))
+    view.plant(head.jobId)(_.copy(until = Some(now.plusSeconds(3600))))
+    def initial(id: Int, owner: String): StoredJob = ClaimPopulation.job(id, id, owner, config.profile, now.toEpochMilli)
+    def spent(id: Int, owner: String): StoredJob = initial(id, owner).copy(state = JobState.Running, fence = 3,
+      attempts = Jobs.attemptLimit, until = Some(now.minusSeconds(60).toEpochMilli))
+    val exhaustion = (1 to Claims.RepairPage + 1).toVector.map(i => spent(i, "a"))
+    val winner = initial(exhaustion.size + 1, "b")
+    val later = spent(exhaustion.size + 2, "c")
+    ClaimPopulation.plant(ready, request.copy(messages = Nil, files = Nil), exhaustion ++ Vector(winner, later))
+    val former = jobOf(ready, older.jobId)
+    val headJob = jobOf(ready, head.jobId)
+    val before = (exhaustion ++ Vector(winner, later, former, headJob)).map(job => job.id -> job).toMap
+    val heads = before.valuesIterator.filter(_.id != former.id).map(job => job.source -> ClaimRule.Source(job.source, job.owner, job.revision, true)).toMap
+    val queue = ClaimRule.Queue(heads, before.valuesIterator.map(_.ruled).toList, now)
+    val pairs = List("a", "b", "c").map(ClaimRule.Pair(_, config.profile, 0L, 0L))
+    val expected = ClaimRule.today(queue, pairs, LargeJobs.Admitted, _ => true)
+    assertEquals((expected.superseded.map(_.id), expected.exhausted.map(_.id).toSet, expected.taken.map(_.job.id)),
+      (List(former.id), exhaustion.map(_.id).toSet, Some(winner.id)))
+
+    val wire = new ConcurrentLinkedQueue[Int]
+    // Exactly enough room for both exhaustion pages alone, but not the take in that same block.
+    val scaled = fixture.over(inner => new Wire {
+      def send(request: WireRequest): WireAnswer = {
+        val answer = inner.send(request)
+        if (ClickHouseFixture.named(request) == "statement: claim repairs" && answer.status == 200)
+          wire.add(new String(answer.body, java.nio.charset.StandardCharsets.UTF_8).linesIterator.count(_.nonEmpty))
+        answer
+      }
+    }, Engines.Units.copy(rows = 1 + 4 * exhaustion.size))
+    val storage = fixture.storage(scaled, config)
+    val blocks = slots(fixture)
+    def current = fixture.db.rows("SELECT argMax(body, seq) AS body FROM control WHERE kind = 'ch.job' GROUP BY key")
+      .map(row => JobRows.value(JobRows.kind, row.text("body"))).map(job => job.id -> job).toMap
+    def poll() = storage.claim(profiles, ClaimScope.AllOwners, 300)
+    assertEquals(tried(poll()), Left(StorageFailureClass.UnitTooLarge))
+    assertEquals(wire.asScala.toList, List(1, Claims.RepairPage, 1), "one supersession, then two exhaustion pages")
+    val superseded = before.updated(former.id, former.superseded.copy(kept = false))
+    assertEquals((slots(fixture), current), (blocks + 1, superseded))
+    assertEquals((view.partials(former.id), view.chainMarkers(former.id)), (Nil, Nil))
+    val taken = ready.claim(profiles, ClaimScope.AllOwners, 300).get
+    assertEquals((taken.jobId, taken.fence), (winner.id, winner.fence + 1))
+    val after = current
+    val relieved = expected.exhausted.foldLeft(superseded) { (jobs, ruled) =>
+      val old = jobs(ruled.id)
+      jobs.updated(old.id, old.copy(state = JobState.Failed, error = Some("lease-exhausted"), failureStage = None, until = None, fence = old.fence + 1))
+    }
+    assertEquals((slots(fixture), after), (blocks + 2, relieved.updated(winner.id, winner.copy(state = JobState.Running,
+      attempts = expected.taken.get.charge, fence = taken.fence, until = after(winner.id).until))))
+    assertEquals(ready.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle)
+    assertEquals((slots(fixture), current), (blocks + 3, after.updated(later.id, later.copy(state = JobState.Failed,
+      error = Some("lease-exhausted"), until = None, fence = later.fence + 1))))
+  }}
+
+  test("a claim offers one ordered minimum of both Queued and reclaimable Running jobs, not jobs under a valid lease") { ClickHouseFixture { fixture =>
     val offered = new ConcurrentLinkedQueue[Int]
     val engine = fixture.over(inner => new Wire {
       def send(request: WireRequest): WireAnswer = {
@@ -337,25 +562,25 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     view.plant(receipts.head.jobId)(_.copy(waitingSince = Some(since.max.plusSeconds(3600))))
     view.plant(receipts.last.jobId)(_.copy(waitingSince = Some(since.min.minusSeconds(3600))))
     def rows(claim: => Any): List[Int] = { offered.clear(); claim; offered.asScala.toList }
-    // Today's order: the read's statement and the unit's, each of the first maxProbes Queued jobs.
+    // Today's order: the read and the writer independently return one minimum.
     var first = Option.empty[Claim]
-    assertEquals(rows { first = storage.claim(profiles, ClaimScope.AllOwners, 300) }, List(ClaimRule.maxProbes, ClaimRule.maxProbes))
+    assertEquals(rows { first = storage.claim(profiles, ClaimScope.AllOwners, 300) }, List(1, 1))
     assertEquals(first.map(_.jobId), Some(receipts.head.jobId), "the owner's first source, whatever its job's age")
     // A lane: its two steps, of which the fresh one has candidates. The job just taken is Running under a valid lease,
     // its source has no other unfinished job: no claim reads it.
     var second = Option.empty[ClaimOutcome]
-    assertEquals(rows { second = Some(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1))) }, List(ClaimRule.maxProbes, ClaimRule.maxProbes))
+    assertEquals(rows { second = Some(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1))) }, List(1, 1))
     assertEquals(second.collect { case ClaimOutcome.Claimed(claim) => claim.jobId }, Some(receipts.last.jobId), "the job that waits longest, whatever its source's place")
-    // Lane 0: the sized step has none, the step of any job the first maxProbes. Of the two Running jobs the one whose
-    // lease has ended is read, as a candidate: its source comes first, and today's order takes it again.
+    // Lane 0: there is no sized winner. An expired Running job competes with the Queued jobs. Its source comes
+    // first in today's order, which takes it again.
     view.plant(first.get.jobId)(row => row.copy(until = Some(view.now.minusSeconds(60))))
-    assertEquals(rows(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1, 1))), List(ClaimRule.maxProbes + 1, ClaimRule.maxProbes + 1))
+    assertEquals(rows(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1, 1))), List(1, 1))
     var again = Option.empty[Claim]
-    assertEquals(rows { again = storage.claim(profiles, ClaimScope.AllOwners, 300) }, List(ClaimRule.maxProbes + 1, ClaimRule.maxProbes + 1))
+    assertEquals(rows { again = storage.claim(profiles, ClaimScope.AllOwners, 300) }, List(1, 1))
     assertEquals(again.map(claim => (claim.jobId, claim.fence)), first.map(claim => (claim.jobId, claim.fence + 1)))
   }}
 
-  test("what a claim reads does not grow with the jobs that are being worked on: of 100 jobs taken one after another, each then Running under a valid lease, every fourth with a newer revision of its source waiting for it, every claim of either order sends the same statements, is offered the same rows by its statement and reads the same rows by key as the first claim of its order, made when none or one was Running") { ClickHouseFixture { fixture =>
+  test("what a claim receives on the wire does not grow with the jobs that are being worked on: of 100 jobs taken one after another, each then Running under a valid lease, every fourth with a newer revision of its source waiting for it, every claim of either order sends the same statements, is offered the same rows by its statement and reads the same rows by key as the first claim of its order, made when none or one was Running") { ClickHouseFixture { fixture =>
     /** What one claim read: its statements in order, the rows that its own statement returned (the read's and the
       * unit's together) and the rows that its reads by key returned. */
     final case class Read(statements: List[String], offered: Int, byKey: Int)
@@ -398,10 +623,11 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     for (today <- List(true, false)) {
       val reads = claims.collect { case (running, `today`, (_, read)) => running -> read }
       val first = reads.head._2
-      // The read's statement and the unit's: each is offered the first Queued jobs of its order, and no Running one.
-      assertEquals(first.offered, 2 * ClaimRule.maxProbes)
-      // Each of the two reads the rows of those jobs and of their sources by key, beside the owners it asks.
-      assert(first.byKey >= 4 * ClaimRule.maxProbes, s"the rows read by key: ${first.byKey}")
+      // The read and the writer are offered only the winner, a Queued head.
+      assertEquals(first.offered, 2)
+      // Each reads three users and three targets by range (the answers include their keys), plus the winning job
+      // and its source by key. The immutable revision is fetched once.
+      assertEquals(first.byKey, 2 * (3 + 3 + 2) + 1)
       reads.foreach { case (running, read) => assertEquals(read, first, s"the claim of ${if (today) "today's order" else "the waiting order"} made while $running jobs were being worked on") }
     }
   }}

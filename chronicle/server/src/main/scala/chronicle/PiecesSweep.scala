@@ -3,7 +3,8 @@ package chronicle
 import cats.effect.IO
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import ponygirls.retrieval.RetrievalUnit
+import ponygirls.retrieval.{Incarnation,RetrievalUnit}
+import scala.collection.immutable.TreeMap
 import scala.util.control.NonFatal
 
 private[chronicle] object PiecesSweep {
@@ -39,6 +40,29 @@ private[chronicle] object PiecesSweep {
     def seekPrunes(after: Option[PruneKey],through: Option[PruneKey],limit: Int): Option[Vector[PruneKey]]
     def prune(key: PruneKey,after: Option[Position]): PruneResult
   }
+  // Order the split seeks by the replacement index: within the prefix, ordinals run backwards.
+  final case class AnchorPosition(row: Position,fill: Boolean,version: String,epoch: Long)
+  object AnchorPosition {
+    given Ordering[AnchorPosition]=Ordering.by(p =>
+      (p.row.key.session.toString,p.row.key.candidate.toString,p.fill,p.version,p.epoch,-p.row.number))
+    def of(a: Attempt): Option[AnchorPosition] = a.stage.map(t =>
+      AnchorPosition(Position.of(a),a.binding.origin==Origin.PublishedFill,t.version,t.incarnation.epoch))
+  }
+  final case class AnchorWalk(after: AnchorPosition,epoch: Long,skipped: Boolean) {
+    def at(life: Incarnation): Boolean = epoch==life.epoch
+  }
+  enum AnchorStep {
+    case Next(walk: AnchorWalk,pruned: Boolean,busy: Boolean,yieldSource: Boolean)
+    /** No row was selected. Neither advance nor discard a saved frontier. */
+    case Busy
+    case End
+  }
+  trait AnchorLane extends Lane {
+    def pruneAnchor(key: PruneKey,after: Option[AnchorWalk]): AnchorStep
+  }
+  def detached(a: Attempt,at: Incarnation): Boolean = a.state==State.Abandoned && a.description.isEmpty &&
+    a.receipt.isEmpty && a.stage.exists(_.incarnation.epoch<at.epoch)
+
   final class PortRefused(val session: UUID,val error: Throwable) extends RuntimeException(error)
 
   /** The lane holds Chronicle's guards and has reread the selected open row. */
@@ -80,6 +104,10 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
   private var cursor=Option.empty[Position]
   private var pruneCursor=Option.empty[PruneKey]
   private var pruneResume=Option.empty[(PruneKey,Position)]
+  private var anchorCursor=Option.empty[PruneKey]
+  private var anchorResume=Option.empty[AnchorWalk]
+  private var parkedAnchors=TreeMap.empty[PruneKey,AnchorWalk]
+  private val lastCandidate=new UUID(-1L,-1L)
 
   def run(logger: logstage.IzLogger): IO[Unit] = IO.blocking(pass(logger))
 
@@ -96,6 +124,9 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
     var pruneExamined=0
     var deferred=0
     var pruneBusy=0
+    var anchorExamined=0
+    var anchorPruned=0
+    var anchorBusy=0
     var seedBusy=false
     var refused=Option.empty[UUID]
     @annotation.tailrec
@@ -123,6 +154,53 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
         case Some(page) =>
           page.iterator.filterNot(omit.contains).takeWhile(_ => pruneExamined<budget).foreach(tryNotice(_,None))
           page.size<remaining
+      }
+    }
+    def scanAnchors(anchors: AnchorLane): Unit = {
+      val from=anchorCursor
+      val continuing=anchorResume.nonEmpty
+      val order=summon[Ordering[PruneKey]]
+      var wrap=false
+      var more=true
+      def yieldSource(key: PruneKey,walk: Option[AnchorWalk]): Unit = {
+        walk.foreach(w => parkedAnchors=parkedAnchors.updated(key,w))
+        // A switch can enqueue more notices for this source before the next pass. Skip its whole key range.
+        anchorCursor=Some(PruneKey(key.session,Some(lastCandidate)))
+        anchorResume=None
+      }
+      while(more && anchorExamined<budget) {
+        val through=if(wrap) from else None
+        val next=if(anchorResume.nonEmpty) anchorCursor
+        else lane.seekPrunes(anchorCursor,through,1) match {
+          case None => anchorBusy+=1; more=false; None
+          case Some(page) =>
+            // Merge parked frontiers with the notice seek: visiting a notice another sweeper took also forgets its cursor.
+            val parked=anchorCursor.fold(parkedAnchors.iterator)(p => parkedAnchors.iteratorFrom(p).dropWhile(_._1==p))
+              .nextOption().map(_._1).filter(k => through.forall(order.gteq(_,k)))
+            (page.headOption++parked).minOption.filterNot(k => wrap && continuing && from.contains(k))
+        }
+        next match {
+          case None if more && !wrap && from.nonEmpty => wrap=true; anchorCursor=None
+          case None => more=false
+          case Some(key) =>
+            val prior=anchorResume.orElse(parkedAnchors.get(key))
+            anchorCursor=Some(key)
+            anchorExamined+=1
+            val result=anchors.pruneAnchor(key,prior)
+            parkedAnchors-=key
+            result match {
+              case AnchorStep.Next(walk,changed,busy,yielded) =>
+                if(yielded) yieldSource(key,Some(walk)) else anchorResume=Some(walk)
+                if(changed) anchorPruned+=1
+                if(busy) anchorBusy+=1
+              case AnchorStep.Busy =>
+                anchorBusy+=1
+                prior.foreach(w => parkedAnchors=parkedAnchors.updated(key,w))
+                // Leave the cursor on this notice so the next seek can reach a later notice of the same source.
+                anchorResume=None
+              case AnchorStep.End => anchorResume=None
+            }
+        }
       }
     }
     def scan(after: Option[Position],through: Option[Position]): Boolean = {
@@ -164,15 +242,17 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
           resume.foreach((key,row) => tryNotice(key,Some(row)))
           if(scanPrunes(from,None,None) && from.nonEmpty) scanPrunes(None,from,resume.map(_._1))
         }
+        // Separate budgets: inspecting retained replacements cannot spend the receipt or open-row budget.
+        phase { lane match { case anchors: AnchorLane => scanAnchors(anchors); case _ => () } }
         // A notice deferred on open work is visited again after retirement has committed, never acknowledged early.
         phase { if(scan(start,None) && start.nonEmpty) scan(None,start); () }
       }
       failure.foreach(throw _)
     } finally {
       if(acquired) running.set(false)
-      if(retired>0 || removed>0 || pruned>0 || deferred>0 || busy>0 || pruneBusy>0 || seedBusy || refused.nonEmpty) {
+      if(retired>0 || removed>0 || pruned>0 || deferred>0 || busy>0 || pruneBusy>0 || anchorPruned>0 || anchorBusy>0 || seedBusy || refused.nonEmpty) {
         val session=refused.fold("")(id => s" refusedSession=$id")
-        val line=s"pieces sweep: examined=$examined retired=$retired removed=$removed pruneExamined=$pruneExamined pruned=$pruned pruneDeferred=$deferred pruneBusy=$pruneBusy seedBusy=$seedBusy busy=$busy$session"
+        val line=s"pieces sweep: examined=$examined retired=$retired removed=$removed pruneExamined=$pruneExamined pruned=$pruned pruneDeferred=$deferred pruneBusy=$pruneBusy anchorExamined=$anchorExamined anchorPruned=$anchorPruned anchorBusy=$anchorBusy seedBusy=$seedBusy busy=$busy$session"
         logger.info(s"$line")
       }
     }

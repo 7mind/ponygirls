@@ -30,7 +30,9 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     val archive=new PostgresArchive(db,config)
     def fresh(): PostgresFilePlacement = new PostgresFilePlacement(root,bytes)
     def peer[A](loss: Option[Boolean]=None)(f: Database => A): A = Using.resource(placementPeer(config,schema,db.profiles,loss))(f)
+    val gate=new Gate(db)
     def units(writer: Database=db): EraseUnits = new EraseUnits {
+      def gate: Gate = Fixture.this.gate
       def read[A](work: Connection => A): A = db.transaction(work)
       def write[A](step: EraseUnit)(work: Connection => A): A = writer.transaction(work)
     }
@@ -38,9 +40,8 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
       val o=owner(v); val t=token(o)
       (o,t,db.transaction(c => placement.reserve(c,o,t,v)))
     }
-    def append(o: ExtentOwner,t: WriterToken,offset: Long,value: Array[Byte]): ObjectId = placement.staging(t) {
-      val made=placement.prepare(t,blocks(value))
-      db.transaction(c => placement.name(c,o,offset,made))
+    def append(o: ExtentOwner,t: WriterToken,offset: Long,value: Array[Byte]): ObjectId = placement.staging(t,gate) {
+      db.transaction(c => placement.name(c,o,offset,placement.prepare(t,blocks(value))))
       last
     }
     def seed(c: Connection,v: LogicalView,data: Array[Byte],revision: Int=1): UUID = {
@@ -50,7 +51,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
       rev
     }
     def purge(other: Database,source: UUID): Unit = {
-      assert(new PostgresOwnerMutations(new PostgresAccountUnits(other)).mutate("a")(_.purge(source)))
+      assert(new PostgresOwnerMutations(new PostgresAccountUnits(other),Some(new PostgresFileWrites.External(root,bytes))).mutate("a")(_.purge(source)))
       other.transaction(c => placement.retireSource(c,source))
     }
     def read(v: LogicalView,from: Long,until: Long): Vector[Byte] =
@@ -90,6 +91,73 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
       assertEquals(f.bytes.read(id,0,contents.length).toVector,contents.toVector)
     }
   }
+
+  test("a source-less reservation alone bars both native downs after repeat startup") {
+    placementDownDatabase { (config,db) =>
+      val f=new Fixture(config,"public",db)
+      val p=f.placement
+      val o=owner(f.base); val t=token(o)
+      intercept[Stopped.type] { p.staging(t,f.gate) { db.transaction { c =>
+        p.reserve(c,o,t,f.base)
+        p.name(c,o,0,p.prepare(t,blocks(utf8("reserved only"))))
+        throw Stopped
+      }}}
+      db.transaction { c =>
+        assertEquals(PostgresFileRows.source(c,o.identity.source,false),None)
+        assertEquals(PostgresFileRows.objectById(c,f.last),None)
+      }
+      db.initialize(); db.initialize()
+      val before=db.transaction(placementDownCensus)
+      List("down-024-epoch-layout.sql","down-025-uploads.sql").foreach { script =>
+        val refused=placementDown(config,script)
+        assertEquals(refused.exit,3)
+        assert("(?m)ERROR:\\s+CH0FP:".r.findFirstIn(refused.err).nonEmpty,refused.err)
+        assertEquals(db.transaction(placementDownCensus),before)
+      }
+    }
+  }
+
+  test("upgrade and ledger-only re-entry retain the named catalogue and its bytes beside a native revision") { fixture { f =>
+    val external=new PostgresFileWrites.External(f.root,f.bytes).archive(f.db,f.config,RevisionLayoutPolicy.Epochs,
+      RawStream.Policy.production,logstage.IzLogger(),f.gate)
+    val input=Fixtures.snapshot()
+    val named=external.ingest("a",input)
+    val id=f.last
+    val bytes=utf8(input.files.head.content)
+    val native=f.archive.ingest("a",Fixtures.snapshot())
+    val nativeBefore=f.archive.raw("a",native.sessionId,None)
+    val marker=PostgresLifecycle.fileReservationsVersion
+    def installed(c: Connection): List[String] = Sql.rows(c,"""SELECT temp FROM (
+      SELECT attname||':'||format_type(atttypid,atttypmod)||':'||attnotnull AS temp FROM pg_attribute
+        WHERE attrelid='ch_file_objects'::regclass AND attnum>0 AND NOT attisdropped
+      UNION ALL SELECT conname||':'||pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='ch_file_objects'::regclass
+      UNION ALL SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid='ch_file_objects'::regclass
+      ) checks ORDER BY temp""")(_.getString(1))
+    val original=f.db.transaction(installed)
+    f.db.transaction { c =>
+      // Construct the pre-reservation shape, retaining actual formerly written named objects in place.
+      Sql.exec(c,"DROP INDEX ch_file_objects_unnamed_actionable")
+      Sql.exec(c,"""ALTER TABLE ch_file_objects DROP CONSTRAINT ch_file_objects_form,
+        DROP CONSTRAINT ch_file_objects_tail_not_null,DROP CONSTRAINT ch_file_objects_start_offset_not_null,
+        DROP CONSTRAINT ch_file_objects_length_not_null,DROP CONSTRAINT ch_file_objects_sha256_not_null,
+        DROP CONSTRAINT ch_file_objects_proof_not_null,DROP CONSTRAINT ch_file_objects_seal_not_null,
+        DROP COLUMN reservation_binding,DROP COLUMN reservation_source,DROP COLUMN reservation_scope,
+        DROP COLUMN reservation_owner,DROP COLUMN reservation_file,DROP COLUMN first_observed_at,
+        ALTER COLUMN tail SET NOT NULL,ALTER COLUMN start_offset SET NOT NULL,ALTER COLUMN length SET NOT NULL,
+        ALTER COLUMN sha256 SET NOT NULL,ALTER COLUMN proof SET NOT NULL,ALTER COLUMN seal SET NOT NULL""")
+      assertEquals(Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",marker),1)
+    }
+    f.peer()(_.initialize())
+    val upgraded=f.db.transaction(placementDownCensus)
+    assertEquals(f.db.transaction(installed),original)
+    f.db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",marker),1))
+    f.db.initialize(); f.peer()(_.initialize())
+    assertEquals(f.db.transaction(installed),original)
+    assertEquals(f.db.transaction(placementDownCensus),upgraded)
+    assertEquals(external.raw("a",named.sessionId,Some(named.revision)).files,input.files)
+    assertEquals(f.bytes.read(id,0,bytes.length).toVector,bytes.toVector)
+    assertEquals(f.archive.raw("a",native.sessionId,None),nativeBefore)
+  }}
 
   test("additive startup leaves native epoch and legacy bytes in place across repeat starts") { fixture { f =>
     val request=Fixtures.snapshot()
@@ -205,10 +273,9 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     val p=f.placement
     val (o,t,tail)=f.reserve()
     val count=700
-    val last=f.placement.staging(t) {
-      val made=Vector.tabulate(count)(i => p.prepare(t,blocks(Array(i.toByte))))
+    val last=f.placement.staging(t,f.gate) {
       f.db.transaction { c =>
-        made.zipWithIndex.foreach((prepared,i) => p.name(c,o,i.toLong,prepared))
+        (0 until count).foreach(i => p.name(c,o,i.toLong,p.prepare(t,blocks(Array(i.toByte)))))
         p.publish(c,o,t,count)
         f.last
       }
@@ -223,23 +290,21 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     val p=f.placement
     val (o,t,_)=f.reserve()
     val data=utf8("durable only after naming")
-    val unnamed=p.staging(t) {
-      val made=p.prepare(t,blocks(data)); val id=f.last
+    val unnamed=p.staging(t,f.gate) {
       intercept[Stopped.type] { f.db.transaction { c =>
-        p.name(c,o,0,made)
+        p.name(c,o,0,p.prepare(t,blocks(data)))
         val v=p.publish(c,o,t,data.length)
         f.seed(c,v,data)
         throw Stopped
       }}
-      id
+      f.last
     }
     assertEquals(f.db.transaction(c => placementRevisionBinding(c,f.base.source,1)),None)
     assertEquals(p.reclaim(f.units(),unnamed,Some(t.generation)),ReclaimResult.Skipped)
     assertEquals(f.bytes.read(unnamed,0,data.length).toVector,data.toVector)
     f.peer(Some(true)) { lossy =>
-      val failure=intercept[StorageFailure] { p.staging(t) {
-        val made=p.prepare(t,blocks(data))
-        lossy.transaction { c => p.name(c,o,0,made); f.seed(c,p.publish(c,o,t,data.length),data) }
+      val failure=intercept[StorageFailure] { p.staging(t,f.gate) {
+        lossy.transaction { c => p.name(c,o,0,p.prepare(t,blocks(data))); f.seed(c,p.publish(c,o,t,data.length),data) }
       }}
       assertEquals(failure.state,Some("08006"))
     }
@@ -256,15 +321,17 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     val before=f.append(o,a,0,utf8("before"))
     val b=token(o)
     val worker=Executors.newSingleThreadExecutor()
-    try p.staging(a) {
-      val prepared=p.prepare(a,blocks(utf8("stale")))
-      val pending=f.last
-      assertEquals(worker.submit(new Callable[ReclaimResult] {
-        def call(): ReclaimResult = f.fresh().reclaim(f.units(),before,Some(a.generation))
-      }).get(UploadHooks.patience.toMillis,TimeUnit.MILLISECONDS),ReclaimResult.Busy)
-      f.peer()(_.transaction(c => f.fresh().takeOver(c,o,a,b)))
-      intercept[ByteFailure.Busy](f.db.transaction(c => p.name(c,o,6,prepared)))
-      assertEquals(f.bytes.read(pending,0,5).toVector,utf8("stale").toVector)
+    try p.staging(a,f.gate) {
+      f.bytes.afterPrepare=made => {
+        f.last=made.id
+        assertEquals(worker.submit(new Callable[ReclaimResult] {
+          def call(): ReclaimResult = f.fresh().reclaim(f.units(),before,Some(a.generation))
+        }).get(UploadHooks.patience.toMillis,TimeUnit.MILLISECONDS),ReclaimResult.Busy)
+        f.peer()(_.transaction(c => f.fresh().takeOver(c,o,a,b)))
+      }
+      intercept[ByteFailure.Busy](f.db.transaction(c => p.name(c,o,6,p.prepare(a,blocks(utf8("stale"))))))
+      assertEquals(f.bytes.read(f.last,0,5).toVector,utf8("stale").toVector)
+      f.bytes.afterPrepare=made => f.last=made.id
     } finally worker.shutdownNow()
     intercept[ByteFailure.Busy](f.db.transaction(c => p.takeOver(c,o,b,a)))
     f.append(o,b,6,utf8("after"))
@@ -308,7 +375,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     def replace(data: String): Unit = {
       f.bytes.tryReclaim(id.shard)(f.bytes.erase(id)).get
       f.bytes.chooseId=_ => Some(id)
-      f.placement.staging(t)(f.placement.prepare(t,blocks(utf8(data))))
+      f.bytes.withStaging(t)(f.bytes.put(t,blocks(utf8(data))))
       ()
     }
     replace("1")
@@ -339,6 +406,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     assertEquals(f.db.transaction(c => f.fresh().next(c,tail)).map(_.id),Some(id))
     f.bytes.before=_ => ()
     val ackFails=new EraseUnits {
+      def gate: Gate = f.gate
       def read[A](work: Connection => A): A = f.db.transaction(work)
       def write[A](step: EraseUnit)(work: Connection => A): A = f.db.transaction { c =>
         val result=work(c)
@@ -355,6 +423,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     val (newOwner,newToken,_)=f.reserve()
     f.bytes.chooseId=_ => Some(id)
     intercept[ByteFailure.Collision](f.append(newOwner,newToken,0,utf8("reuse")))
+    intercept[ByteFailure.Missing](f.bytes.read(id,0,1))
   }}
 
   test("a definite SQL fault on retry leaves a committed erase ticket pending") { fixture { f =>
@@ -368,6 +437,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     f.bytes.before=_ => ()
     val before=f.bytes.operations
     val failedClaim=new EraseUnits {
+      def gate: Gate = f.gate
       def read[A](work: Connection => A): A = f.db.transaction(work)
       def write[A](step: EraseUnit)(work: Connection => A): A = f.db.transaction { c =>
         val result=work(c)

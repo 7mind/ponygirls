@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingSpaceChange, OwnerTarget,
+import chronicle.{AccessEpochs, AccountAdmission, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, EmbeddingSpaceChange, OwnerTarget,
   PostgresLifecycle, StorageFailure, StorageFailureClass}
 import java.time.{Clock, Instant}
 import ponygirls.auth.{AccountFailure, ManagedToken}
@@ -23,11 +23,17 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
     * preparation is idempotent. Queue repair only writes missing values and ends obsolete jobs with their cleanup
     * cursor; an interrupted start runs the scan again and leaves repaired jobs alone. */
   def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
+    reading(MongoTransferJournal.guard)
     direct(_.prepare())
     reading(unit => Layout.held(unit).foreach(Layout.admit))
     direct(Catalogue.ensure)
     prepareAccounts()
-    val (at, changed) = writing(installation.archiveInstallation(install(_, declaration)))
+    val (at, changed) = searchAdmission match {
+      case None => writing(installation.archiveInstallation(install(_, declaration)))
+      case Some(admission) => AccountAdmission.boundary {
+        writing(installation.archiveInstallation(unit => admission.installing(unit)(install(unit, declaration))))
+      }
+    }
     installation.archiveInstalled()
     report(ArchiveLifecycle.startFillLine(startJobs(at)))
     changed.foreach(record => report(record.line))

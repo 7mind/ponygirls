@@ -174,12 +174,24 @@ object ChronicleKinds {
   val RawSpan: Kind = kind("rawspan", List(Id("source"), Id("epoch"), Number("file", 10), Number("bucket", 19), Number("start", 19)),
     "none", "s1 stage, s2 segment, n1 length, n2 stage ordinal", "byte seeks in ch_raw", "H5a")
 
+  val FileRoot: Kind = kind("fileroot", List(Fixed(List("raw"))), "root binding and adoption state", "", "raw filesystem authority", "H5b")
+  val FileObject: Kind = kind("fileobject", List(Id("object")), "root, owner, generation, length, digest and disposition", "", "point-addressed object naming and escape fences", "H5b")
+  val FileSpan: Kind = kind("filespan", List(Id("source"), Id("epoch"), Number("file", 10), Number("bucket", 19), Number("start", 19)),
+    "one logical bucket slice proof", "s1 object ID, n1 length", "filesystem byte seeks", "H5b")
+  val FileObserved: Kind = kind("fileobserved", List(Id("object")), "root binding", "t1 first observation", "orphan scan age", "H5b")
+  val FileOrphan: Kind = kind("fileorphan", List(Number("shard", 3)), "root binding", "s1 claimed object", "one outstanding orphan erase per shard", "H5b")
+  val FileOwned: Kind = kind("fileowned", List(Id("source"), Id("object")), "none", "", "source-owned physical cleanup", "H5b")
+
   // Uploads.
-  val Upload: Kind = kind("upload", List(Id("upload")), "declaration, phase, counters, digest state, terminal time", "s1 owner, s2 source, t1 lease end", "ch_uploads", "A6")
-  val UploadBy: Kind = kind("uploadby", List(Text("owner"), Id("upload")), "none", "", "the owner's count of live attempts", "A6")
-  val UploadSrc: Kind = kind("uploadsrc", List(Id("source")), "→ upload", "", "one live attempt of a source", "A6")
-  val Intent: Kind = kind("intent", List(Id("source"), Text("request id")), "→ upload", "", "one attempt of an intent", "A6")
-  val Part: Kind = kind("part", List(Id("upload"), Number("ordinal", 10)), "digest, counts, pending parents", "s1 stage", "ch_upload_parts, ch_upload_parents", "A6")
+  val Upload: Kind = kind("upload", List(Id("upload")), "declaration, phase, frontiers, digest state, unresolved parents and terminal history",
+    "s1 owner, s2 source, n1 phase, n2 cleaned, t1 lease or terminal time", "ch_uploads, ch_upload_parents", "A6")
+  val UploadBy: Kind = kind("uploadby", List(Text("owner"), Id("upload")), "none", "t1 lease end", "the owner's count of live attempts", "A6")
+  val UploadSrc: Kind = kind("uploadsrc", List(Text("owner"), Text("source digest")), "→ upload", "t1 lease end", "one open attempt of a source, even before its first revision", "A6")
+  val Intent: Kind = kind("intent", List(Text("owner"), Text("source digest"), Id("request id"), Number("attempt", 10)), "→ upload",
+    "s1 declaration digest", "one retained attempt of an intent", "A6")
+  val Part: Kind = kind("part", List(Id("upload"), Number("ordinal", 10)), "digest, segment frontiers and raw cuts",
+    "a1 stages of private messages, raw, records and fragments", "ch_upload_parts", "A6")
+  val UploadPurge: Kind = kind("uploadpurge", List(Text("owner"), Text("source digest"), Id("upload")), "none", "", "private upload cleanup by canonical source identity", "A6")
 
   // Jobs, checkpoints and the annotation ledger.
   /** A job as the store keeps it, with its retry epoch (the budget epoch of its annotation ledger) and whether it has
@@ -207,8 +219,8 @@ object ChronicleKinds {
   /** Which checkpoints a source's runs accepted for a content hash, for the reuse of `windowWork`: one row for each
     * checkpoint that has a content hash, put and deleted with it. The design's key ended at the run; a run can accept
     * the same content at two coordinates, and a discard removes one of them, so the key names the checkpoint. */
-  val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Id("job"), Id("run"), window, Number("part", 10)),
-    "the revision of the job, the stage, the output hash", "", "the reuse of a checkpoint", "A2")
+  val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Text("stage"), Id("job"), Id("run"), window, Number("part", 10)),
+    "the revision of the job, the output hash", "", "the reuse of a checkpoint", "A2")
   val CkRef: Kind = kind("ckref", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "input hash; → ckpt of another run, with the output hash it held", "",
     "ch_index_checkpoint_refs", "A2")
   /** The ledger of a window's annotation calls and the window's kept parts, keyed as both other stores key them: by
@@ -306,9 +318,11 @@ object ChronicleKinds {
   val Collector: Kind = kind("collector", List(Text("owner"), Text("collector id")), "the report, received at", "n1 sequence", "ch_collector_progress", "A4a")
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
-  val All: Vector[Kind] = Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src, Tombstone, PurgeQ,
+  val All: Vector[Kind] = Vector(FileRoot, FileObject, FileSpan, FileObserved, FileOrphan, FileOwned) ++
+    Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src, Tombstone, PurgeQ,
     SrcBy, Receipt, Rev, Seg, RawSpan, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, LVer, Pub,
-    PubTag, LTag, GCount, Producer, Retire, Reindex, ReindexLatest, CohortMember, CohortRun, CohortSource, PinRetirement, RetirementGuard, RetirementTicket, Collector, Layout, AccountFence)
+    PubTag, LTag, GCount, Producer, Retire, Reindex, ReindexLatest, CohortMember, CohortRun, CohortSource, PinRetirement, RetirementGuard, RetirementTicket, Collector, Layout, AccountFence) ++
+    Vector(UploadPurge)
 
   val AccountFenceKey: String = AccountFence.key("account")
   val LayoutKey: String = Layout.key("chronicle")
@@ -371,8 +385,8 @@ object ChronicleKinds {
   * garbage while a retained version of any naming row still holds it. */
 object ChronicleTables {
   import StagedColumn.{SearchableText, Text, Vector as Embedding}
-  import ChronicleKinds.{Batch, Ckpt, Partial, Pub, Seg, SrcBy}
-  private val segmentNames = List(StageNames.a1(Seg.name))
+  import ChronicleKinds.{Batch, Ckpt, Part, Partial, Pub, Seg, SrcBy}
+  private val segmentNames = List(StageNames.a1(Seg.name), StageNames.a1(Part.name))
   private val batchNames = List(StageNames.s1(Batch.name))
   private val publishedNames = List(StageNames.a2(Pub.name))
   /** A revision's messages. Ordinal: the position in the revision. `value` the stored message, as compact JSON; `fold`

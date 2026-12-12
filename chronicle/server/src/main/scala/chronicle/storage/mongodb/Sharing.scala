@@ -6,6 +6,7 @@ import java.time.temporal.ChronoUnit
 import java.util.UUID
 import com.mongodb.client.model.{Aggregates, Filters}
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
+import ponygirls.retrieval.AdmissionEdge
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 
@@ -23,7 +24,7 @@ private[mongodb] object Sharing {
 
   private val ListLimit = 100
   private val ids = ContentRows.ascending
-  private def memberKey(group: UUID, user: String): String = Keys.of(Keys.id(group), Keys.text(user))
+  def memberKey(group: UUID, user: String): String = Keys.of(Keys.id(group), Keys.text(user))
   private def ofGroup(group: UUID) = Filters.eq("group", group.toString)
   private def ofUser(user: String) = Filters.eq("user", user)
   private def open(unit: ReadUnit) = Filters.and(Filters.eq("accepted", false), Filters.gt("expires", Doc.instant(unit.now)))
@@ -52,20 +53,34 @@ private[mongodb] object Sharing {
     if (group(unit, id).isEmpty) 0 else Math.toIntExact(invites.in(unit).count(Filters.and(ofGroup(id), open(unit)), None))
   def isMember(unit: ReadUnit, group: UUID, user: String): Boolean = members.in(unit).get(memberKey(group, user)).nonEmpty
   def memberIds(unit: ReadUnit, group: UUID, limit: Int): Vector[String] = members.in(unit).all(Query(ofGroup(group)).projected(ContentRows.only("_id")).limited(limit)).map(Stored(members.name, _).id)
+  def membershipIdentities(unit: ReadUnit, group: Option[UUID], limit: Option[Int]): Vector[(String, AdmissionEdge)] = {
+    val selected = group.fold(Query.all)(id => Query(ofGroup(id))).projected(ContentRows.only("_id", "user", "group"))
+    val query = limit.fold(selected)(selected.limited)
+    members.in(unit).all(query).map { doc =>
+      val row = Stored(members.name, doc)
+      val group = StoredKeys.id(members, "group", row.text("group"))
+      row.id -> AdmissionEdge(row.text("user"), group.toString)
+    }
+  }
   private def inviteIds(unit: ReadUnit, group: UUID, limit: Int): Vector[String] = invites.in(unit).all(Query(ofGroup(group)).projected(ContentRows.only("_id")).limited(limit)).map(Stored(invites.name, _).id)
 
   def create(unit: WriteUnit, group: UUID, owner: String, name: String): Unit = {
     Check(deletedGroups.in(unit).get(group.toString).isEmpty, "conflict", "group deletion is still in progress")
-    groups.in(unit).insert(Doc("_id" -> Doc.text(group.toString), "owner" -> Doc.text(owner), "name" -> Doc.text(name)))
+    groups.in(unit).insert(groupDocument(group, owner, name))
   }
-  def add(unit: WriteUnit, group: UUID, user: String): Unit =
-    members.in(unit).insert(Doc("_id" -> Doc.text(memberKey(group, user)), "group" -> Doc.text(group.toString), "user" -> Doc.text(user)))
+  def groupDocument(group: UUID, owner: String, name: String): org.bson.BsonDocument =
+    Doc("_id" -> Doc.text(group.toString), "owner" -> Doc.text(owner), "name" -> Doc.text(name))
+  def add(unit: WriteUnit, group: UUID, user: String): Unit = members.in(unit).insert(memberDocument(group, user))
+  def memberDocument(group: UUID, user: String): org.bson.BsonDocument =
+    Doc("_id" -> Doc.text(memberKey(group, user)), "group" -> Doc.text(group.toString), "user" -> Doc.text(user))
   def remove(unit: WriteUnit, group: UUID, user: String): Unit = { members.in(unit).delete(memberKey(group, user)); () }
   def invite(unit: WriteUnit, invitation: UUID, id: UUID, target: String): Unit = {
     Check(group(unit, id).nonEmpty, "not-found", "group not found")
-    invites.in(unit).insert(Doc("_id" -> Doc.text(invitation.toString), "group" -> Doc.text(id.toString), "target" -> Doc.text(target),
-      "expires" -> Doc.instant(unit.now.plus(OwnerMutations.invitationHours.toLong, ChronoUnit.HOURS)), "accepted" -> Doc.flag(false)))
+    invites.in(unit).insert(inviteDocument(invitation, id, target, unit.now.plus(OwnerMutations.invitationHours.toLong, ChronoUnit.HOURS), false))
   }
+  def inviteDocument(invitation: UUID, group: UUID, target: String, expires: java.time.Instant, accepted: Boolean): org.bson.BsonDocument =
+    Doc("_id" -> Doc.text(invitation.toString), "group" -> Doc.text(group.toString), "target" -> Doc.text(target),
+      "expires" -> Doc.instant(expires), "accepted" -> Doc.flag(accepted))
   def openInvitation(unit: ReadUnit, invitation: UUID, target: String): Option[UUID] =
     invites.in(unit).first(Query(Filters.and(Filters.eq("_id", invitation.toString), Filters.eq("target", target), open(unit))))
       .map(doc => StoredKeys.id(invites, "group", Stored(invites.name, doc).text("group"))).filter(group(unit, _).nonEmpty)

@@ -250,6 +250,11 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         assertEquals(error.failureClass,StorageFailureClass.DeadlineExceeded)
         key=Some(Key(current.sessionId,f.staged(current)))
         assertEquals(f.job(current.jobId),JobState.Running)
+        if(step==Step.Begin) {
+          val prefix=history(f,key.get).last
+          assert(prefix.pairs>0 && prefix.pairs<prefix.binding.indexed.get.pairCount)
+          assertEquals(prefix.stage,None)
+        }
         f.joined { (journal,index) =>
           checkUninstalled(index,current.sessionId)
           journal.history(key.get).lastOption match {
@@ -269,12 +274,14 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
       }
       assert(seen eq lost)
       assertEquals(history(f,key.get).last.stage,Some(started))
-      assert(f.archive.publishProblems(current,offered))
+      var projected=Option.empty[Attempt]
+      assert(f.afterCommit(() => if(history(f,key.get).last.state==State.Sealed)
+        projected=Some(receipt(f,current,key.get,EmptyPieces)))(f.archive.publishProblems(current,offered)))
       val finished=history(f,key.get)
       assertEquals(finished.size,1)
       assertEquals(finished.head.stage,Some(started))
       assertEquals(finished.head.state,State.Sealed)
-      installed(f,finished.head.copy(receipt=None))
+      installed(f,projected.get)
     }
   }
 

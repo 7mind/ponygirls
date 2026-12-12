@@ -41,6 +41,12 @@ private[mongodb] object Epochs {
     advance(unit, Security, 1L)
     advance(unit, Indexing, 1L)
   }
+  def importExact(unit: WriteUnit, security: Long, indexing: Long): Unit = {
+    def install(counter: String, value: Long): Unit =
+      collection.in(unit).insert(Doc("_id" -> Doc.text(counter), Field -> Doc.long(value)))
+    install(Security, security)
+    install(Indexing, indexing)
+  }
   /** Both counters at 0 where a store that the unit lays out holds none. */
   def lay(unit: WriteUnit): Unit = List(Security, Indexing).foreach { counter =>
     collection.in(unit).upsert(Filters.eq("_id", counter), Doc("$setOnInsert" -> Doc(Field -> Doc.long(0L))))

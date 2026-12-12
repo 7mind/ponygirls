@@ -1,16 +1,14 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, AccountReading, AccountUnit, OwnerMutations, OwnerProfileSwitch, OwnerReindexOutcome, OwnerReindexPreview, OwnerUnit, Receipted}
+import chronicle.{Check, AccountAdmission, AccountReading, AccountUnit, OwnerMutations, OwnerProfileSwitch, OwnerReindexOutcome, OwnerReindexPreview, OwnerUnit, Receipted}
 import chronicle.api.*
 import java.util.UUID
 import ponygirls.mongodb.WriteUnit
 
 private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: MongoAccountUnits, retry: OwnerRetry, purged: PurgedSources, rebuild: MongoOwnerReindex) extends OwnerMutations {
-  def mutate[A](owner: String)(work: OwnerUnit => A): A = storage.writing { view =>
-    units.joinChanges(view) { (accounts, changes) =>
-      accounts.mutex(owner)
-      work(new Owning(view, accounts, changes, owner))
-    }
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = units.writeChanges { (view, accounts, changes) =>
+    accounts.mutex(owner)
+    work(new Owning(view, accounts, changes, owner))
   }
   def groups(user: String): GroupsResult = storage.reading(Sharing.groupsOf(_, user))
   def receipt(owner: String, request: UUID): Result = storage.reading { view =>
@@ -28,7 +26,7 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
 
   private final class Owning(view: WriteUnit, account: AccountUnit, changes: AccountWrites, owner: String) extends OwnerUnit {
     export account.*
-    def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = view.attempt(step)(refusal)
+    def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = changes.attempt(step)(refusal)
     def receipted(request: UUID, digest: String, token: Option[UUID])(execute: => Result): Receipted =
       MutationReceipts.get(view, owner, request) match {
         case Some(stored) =>
@@ -68,16 +66,22 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
       changes.admit(1, Sharing.members.entries)
       Sharing.remove(view, group, user)
       secure(1)
+      changes.enlist(AccountAdmission.Fact.Membership(user, group, false))
     }
     def deleted(group: UUID): Unit = if (Sharing.group(view, group).nonEmpty) {
-      val members = Sharing.memberIds(view, group, storage.limits.unit.documents)
+      val limit = storage.limits.unit.documents
+      val identities = if (changes.tracksAdmission) Sharing.membershipIdentities(view, Some(group), Some(limit)) else Vector.empty
+      val members = if (changes.tracksAdmission) identities.map(_._1) else Sharing.memberIds(view, group, limit)
+      // A limit-sized result cannot be truncated and committed: it cannot admit the group and marker as well.
       changes.admit(2L + members.size, Sharing.groups.entries + Sharing.deletedGroups.entries + members.size.toLong * Sharing.members.entries)
       Sharing.delete(view, group, members)
       secure(members.size)
+      identities.foreach { case (_, edge) => changes.enlist(AccountAdmission.Fact.Membership(edge.account, group, false)) }
     }
     private def addMember(group: UUID): Unit = {
       Sharing.add(view, group, owner)
       secure(1)
+      changes.enlist(AccountAdmission.Fact.Membership(owner, group, true))
     }
     private def secure(members: Int): Unit = if (members > 0) changes.required {
       changes.admit(1, Epochs.collection.entries)

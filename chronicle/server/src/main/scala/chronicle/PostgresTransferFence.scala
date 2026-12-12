@@ -38,6 +38,40 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
 
   def standing: IO[SourceStanding] = decision((_,_,state) => state.standing)
 
+  /** One internal bounded read. The blocking lock and the marker read must be different SQL statements. */
+  private[chronicle] def readFrozen[A](expected: Frozen)(materialize: ReadSession => A): IO[A] = IO.blocking {
+    try db.transaction { c =>
+      Sql.exec(c,"SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+      Sql.exec(c,"""SELECT pg_catalog.set_config('transaction_timeout',
+        least(coalesce(nullif((extract(epoch FROM pg_catalog.current_setting('transaction_timeout')::interval)*1000)::bigint,0),?),?)::text,true)""",ReadWaitMillis,ReadWaitMillis)
+      Sql.exec(c,"""SELECT pg_catalog.set_config('lock_timeout',
+        least(coalesce(nullif((extract(epoch FROM pg_catalog.current_setting('lock_timeout')::interval)*1000)::bigint,0),?),?)::text,true)""",LockWaitMillis,LockWaitMillis)
+      Sql.exec(c,TransferReadLock)
+      val schema = Schema.current(c)
+      val session = schema.isolatedRead(c)
+      check(schema.installed(c),Refusal.SourceLayout)
+      val state = schema.state(c)
+      state.standing match {
+        case SourceStanding.Frozen(actual) if actual == expected && bindings.matches(actual.header) => ()
+        case _ => throw TransferFailure(Refusal.SourceChanged)
+      }
+      val (_, layout, required) = PostgresLifecycle.searchFillSchema
+      val ledger = schema.table(Ledger)
+      val maximum = Sql.one(c,s"SELECT max(version) FROM ONLY $ledger") { r =>
+        Option(r.getObject(1,classOf[java.lang.Integer])).map(_.intValue())
+      }.flatten
+      val held = Sql.rows(c,s"SELECT version FROM ONLY $ledger WHERE version BETWEEN ? AND ?",required.min,layout)(_.getInt(1)).toSet
+      check(expected.header.sourceLayout == layout && maximum.contains(layout) && required.subsetOf(held),Refusal.SourceLayout)
+      val tables = schema.tables(c)
+      check(tables == state.tables,Refusal.SourceLayout)
+      schema.requireGuards(c,tables)
+      materialize(new ReadSession(c,session,tables.map(_.name).toSet))
+    } catch {
+      case e: StorageFailure if e.state.exists(Set("55P03","57014","40P01","25P04")) => throw TransferFailure(Refusal.SourceBusy)
+      case e: StorageFailure if e.state.exists(Set("42P01","42703","42804","3F000","42501")) => throw TransferFailure(Refusal.SourceLayout)
+    }
+  }
+
   def freeze(request: FreezeRequest): IO[Frozen] = decision { (c,schema,state) =>
     check(request.placement == bindings.placement,Refusal.Placement)
     state.standing match {
@@ -124,11 +158,20 @@ private[chronicle] object PostgresTransferFence {
   private val Guard = "ch_transfer_frozen"
   private val GuardFunction = "ch_transfer_reject_write"
   private val LockWaitMillis = 250L
+  private val ReadWaitMillis = 10000L
   val GuardState = "CHTF1"
   val StartLock = "SELECT pg_advisory_xact_lock(71393721)"
   // Separate from the lifecycle key's bigint lock space. Future export units take this lock shared, then read
   // standing with a fresh READ COMMITTED statement and keep it through consumption of that unit.
   private val TransferLock = "SELECT pg_catalog.pg_advisory_xact_lock(71393721,1)"
+  private val TransferReadLock = TransferLock.replace("pg_advisory_xact_lock", "pg_advisory_xact_lock_shared")
+
+  private[chronicle] final class ReadSession private[PostgresTransferFence] (val connection: Connection, val schema: String, relations: Set[String]) {
+    def table(name: String): String = {
+      check(relations(name),Refusal.SourceLayout)
+      s"${ident(schema)}.${ident(name)}"
+    }
+  }
   val Migration = "067_transfer_fence.sql"
   val Marker = Migration.takeWhile(_ != '_').toInt
 
@@ -223,6 +266,12 @@ private[chronicle] object PostgresTransferFence {
 
   private final class Schema(name: String) {
     def table(relation: String): String = s"${ident(name)}.${ident(relation)}"
+    def isolatedRead(c: Connection): String = {
+      // The account library uses unqualified relations. Check their membership separately, and do not resolve
+      // a missing relation in a later schema or in pg_temp before the owning schema.
+      Sql.exec(c,s"SET LOCAL search_path TO pg_catalog,${ident(name)},pg_temp")
+      name
+    }
     private def kind(c: Connection, relation: String): Option[String] = Sql.one(c,"""SELECT r.relkind::text
       FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=? AND r.relname=?""",name,relation)(_.getString(1))
     def installed(c: Connection): Boolean = kind(c,Ledger).exists { k =>

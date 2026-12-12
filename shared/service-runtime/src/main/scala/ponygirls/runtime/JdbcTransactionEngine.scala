@@ -36,12 +36,16 @@ private[runtime] final class JdbcTransactionEngine(config: JdbcConfig, factory: 
   private val budget = acquisitionBudget(config.limits.connectTimeout)
   private val timing = Acquisition(budget)
   private val pool = newPool(poolConfig(new LoginSource(config, factory), sizing, timing))
-  def transaction[A](f: Connection => A): A = run(Bounds.Configured)(f)
+  def transaction[A](f: Connection => A): A = run(Bounds.Configured,readOnly=false)(f)
   /** The configured bounds, except a transaction-local statement timeout of `timeout` (also above a stricter role
     * setting) with a network timeout of `timeout` plus the socket timeout. */
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = {
     require(timeout >= 1.millis && timeout <= 1.hour, "invalid JDBC timeout")
-    run(Bounds.Extended(timeout))(f)
+    run(Bounds.Extended(timeout),readOnly=false)(f)
+  }
+  def extendedReadOnlyTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = {
+    require(timeout >= 1.millis && timeout <= 1.hour, "invalid JDBC timeout")
+    run(Bounds.Extended(timeout),readOnly=true)(f)
   }
   /** The whole transaction by `deadline` D (R-a2 M1), converted once to the engine's clock: the acquisition ends by
     * min(D, its start + the budget), each reset by min(that, its start + the reset cap); from the handoff the transaction
@@ -102,28 +106,38 @@ private[runtime] final class JdbcTransactionEngine(config: JdbcConfig, factory: 
     }
     if (interrupted) Thread.currentThread().interrupt()
   }
-  private def run[A](bounds: Bounds)(f: Connection => A): A = {
+  private def run[A](bounds: Bounds,readOnly: Boolean)(f: Connection => A): A = {
       try {
         val c = acquire(bounds)
+        var settled = false
         // Using may suppress close errors onto the primary error: wrap close first so
         // even that secondary failure cannot retain raw server diagnostics.
         val owner = new AutoCloseable {
-          def close(): Unit = try c.close() catch {
-            case scala.util.control.NonFatal(error) => throw secondary("database-close-failed", error)
+          def close(): Unit = {
+            if(readOnly) returnSnapshot(c,settled)
+            try c.close() catch {
+              case scala.util.control.NonFatal(error) => throw secondary("database-close-failed", error)
+            }
           }
         }
         Using.resource(owner) { _ =>
+          if(readOnly) {
+            // The timeout SELECT starts the transaction; declare its mode before sending it.
+            c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+            c.setReadOnly(true)
+          }
           c.setAutoCommit(false)
           try {
             limit(c, bounds)
             val result = f(c)
             refuseFailed(c)
             c.commit()
+            settled = true
             result
           } catch {
             case scala.util.control.NonFatal(raw) =>
               val primary = sanitize(raw)
-              try c.rollback() catch {
+              try { c.rollback(); settled = true } catch {
                 case scala.util.control.NonFatal(error) => primary.addSuppressed(secondary("database-rollback-failed", error))
               }
               throw primary
@@ -132,6 +146,23 @@ private[runtime] final class JdbcTransactionEngine(config: JdbcConfig, factory: 
       } catch {
         case e: SQLException => throw sanitize(e)
       }
+  }
+
+  /** Restore the pool's modes before returning a settled snapshot. Never make an unsettled or half-reset
+    * connection available to a second borrower. */
+  private def returnSnapshot(c: Connection,settled: Boolean): Unit = {
+    def discard(): Unit = try pool.evictConnection(c) catch {
+      case scala.util.control.NonFatal(error) => throw secondary("database-close-failed",error)
+    }
+    if(!settled) discard()
+    else try {
+      c.setReadOnly(false)
+      c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
+    } catch { case scala.util.control.NonFatal(error) =>
+      val failure=secondary("database-close-failed",error)
+      try discard() catch { case scala.util.control.NonFatal(discarded) => failure.addSuppressed(discarded) }
+      throw failure
+    }
   }
 
   /** One deadline `now + budget` (a [[transactionWithin]]'s D if earlier) bounds the borrows, the resets and their retries
@@ -345,6 +376,7 @@ private[runtime] object JdbcTransactionEngine {
     * time left to its deadline) and when each borrow starts (with the time it may wait; the pool waits its whole
     * milliseconds). */
   private[runtime] trait Trace {
+    def beforeImmediateAdmission(): Unit = ()
     def admission(left: FiniteDuration): Unit
     def borrow(remaining: FiniteDuration): Unit
   }

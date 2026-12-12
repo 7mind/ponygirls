@@ -113,6 +113,11 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, re
     * failure of the store, or with the writers' `RuntimeFailure` (the unit did not start). */
   def write[A](work: WriteUnit => A): A = alone(writers.run { settle(); transaction(work) })
 
+  /** A writing unit whose ordinary single-document writes (including `insertAll` as individual inserts) are
+    * measured by the runtime. No batch updates/deletes or nested attempts: a refusal aborts the whole unit.
+    * The result, marker and charges describe the same durable transaction. An observation does not move the head. */
+  def writeMeasured[A](work: WriteUnit => MeasuredWrite[A]): MeasuredResult[A] = write(_.measured(work))
+
   /** Kills and releases sessions whose transaction end was not confirmed. Serialize from selection through release:
     * a second kill of the same session could otherwise arrive after the driver had lent it to another unit. */
   private def settle(): Unit =

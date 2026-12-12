@@ -245,8 +245,10 @@ the published-piece index, and folded substring matching in the Archive's Lexica
 
 The `config` refusals for the unfinished stores list the remaining work:
 
-- **ClickHouse:** accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; a scalable Find index; serving wiring.
+- **ClickHouse:** accounts and owner mutations (including rebuild and profile switch); the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; serving wiring.
 - **MongoDB:** the archive index and embedding progress; second-space rules; serving wiring.
+
+ClickHouse has a dark native `UploadStore` as described below; neither selection nor filesystem upload placement is enabled by it.
 
 The dashboard's Search that is answered by clauses
 ([contract](CONTRACT.md#search-by-clauses-current-19-no-change-of-the-model); `ArchiveIndex.searchRanking`, and the
@@ -291,6 +293,76 @@ nix develop .#chronicle --command bash scripts/backend-sbt.sh \
   'chronicleServer/Test/runMain chronicle.storage.transfer.PostgresTransferPreviousRelease'
 ```
 
+#### Frozen PostgreSQL authority and registry reads (internal)
+
+The reader covers only the directory and owner authority, Chronicle's account records, the embedding-adoption
+history, registered spaces and profiles, owner targets and recorded retargets. It is not a complete exporter.
+Every page begins a read-only READ COMMITTED transaction, takes the transfer lock shared, then
+checks the whole Frozen witness, registered layout, relation inventory and write guards. Cancellation, thaw,
+retirement or a different freeze invalidates the old reader. Materialization ends before the lock is released;
+there is no snapshot or lock between pages.
+
+These ordered reads require UTF-8 and a native B-tree whose effective key collations compare in byte order (the
+C family, POSIX or a built-in code-point collation). The reader refuses an incompatible source layout rather than
+sorting the archive. Account pages keep the account library's opaque records and scoped Chronicle preferences;
+account fingerprints are not native byte charges or transport sort keys. Adoption pages use the ledger's
+validation and preserve the stored document, source and time of every adoption in ordinal order.
+
+A unit selects at most 256 records, with a separate 8 MiB native charge cap before payload is fetched, as well
+as the manifest's frame bound. Native charges allow for TOAST expansion and rendering; they are not physical
+I/O measurements. A bounded preference lookup may read its admitted prefix a second time to obtain a shortened
+continuation. A value too large for the native charge, or a singleton frame that does not fit the requested page,
+is refused without advancing. This reader also refuses an authority or registry record whose semantic value would
+need blocks, before emitting the record. Inline semantic values use the manifest's canonical JSON; adoption documents
+keep their exact stored bytes. Reading and assembling value blocks is later work.
+
+#### Private directory of oversized PostgreSQL values
+
+The refusal above describes the inline-only reader. A separate, internal registry reader maps mutation results
+and space/profile descriptors by their checked native keys. It leaves values at or below 1 MiB inline, and an
+admitted larger value becomes a reference to its canonical length and whole SHA-256. A product startup can
+still register such a profile descriptor; the current embedding manifest bounds declarations and hence spaces,
+and current mutation receipts are bounded by their response shapes. The writer at `36c6dea9c` could register a
+larger space descriptor; the current read still checks its space identity and width. Adoption documents remain opaque.
+
+The caller provides a private, owned local directory and retains its exclusive OS lock through preparation and
+cleanup. The append-only field and page indexes contain only typed keys, source/window coordinates, lengths,
+and digests. Both indexes are forced before an atomic, directory-synced replacement of their committed lengths
+and the exact consumed parent frontier. The directory is bound to the entire Frozen witness. A separate parent
+walk compares references both ways before publication; on reopen, integrity checks advance in bounded steps.
+A live handle checks the committed coverage before using it, even at EOF. File stamps bind logs to their
+owned incarnation and leaf before recovery or cleanup may modify them. Missing, incomplete, stale or foreign
+state is never EOF. A matching observed terminal pair removes the data; an empty lock anchor remains so
+cleanup cannot split ownership. Interrupted terminal cleanup is retryable, but its residue cannot be prepared.
+The prepared-order namespace uses the same handle and terminal cleanup; block recovery leaves its contents alone.
+
+A block page seeks the typed parent/field index in logarithmic field lookups, moves on the exact byte grid, and
+never scans intervening inline parents. Each probe reads and decodes the whole field descriptor, including
+any stored element positions. Only single-datum windows were timed. The fresh Frozen check covers lookup
+and materialization, even at EOF.
+Insufficient framed budget refuses rather than shrinking a block. The single-datum renderer charges TOAST
+and numeric text expansion, parse shape, UTF-8 ordering, escapes, decimals and copies before allocating each
+phase. It checks whole length and digest and slices afresh per block: approximately `V × ceil(V / 1 MiB)` byte
+work, plus parsing and sorting. A typed `Limit` refuses a datum whose charge cannot be admitted; this is not a
+containing-snapshot limit or an owner-approved source ceiling. This build refuses a proved binary expansion
+above 2 MiB, a native text bound above 16 MiB, or a JVM charge above the lesser of 256 MiB and a quarter of
+maximum heap. The registry still applies its separate native page admission before these singleton checks.
+
+In a JVM with 32,178,700,288 bytes maximum heap, a fixture with 60 nested wrappers, 2,048 scalar siblings,
+escapes and expanded numbers took 310/83/27 ms at 1 MiB and 111/102/94 ms at 8 MiB (proof/first/last window).
+The maximum sums of JMX pool peaks were 23.1 and 100.4 MB, including the fixture and runtime. For this shape
+the last admitted window was at 10,072,875 input code units (10,073,066 canonical bytes); it took 102/125/110 ms
+and peaked at 160.2 MB. A blocked parent proof also reserves one full window; one more input unit refused the
+proof itself in 102 ms. The 64 MiB proof refused in 5 ms with the already constructed fixture
+occupying 159.1 MB; excessive depth, fanout and decimal expansion also refused.
+
+On an owned PostgreSQL cluster a registered profile yielded 1,136,142 canonical bytes after reopen, with
+88 ms for its first block and 42 ms for its short tail. Direct checked reads of product-registered profiles at
+1,048,776 and 2,096,328 stored bytes took 149/65/39 and 180/113/84 ms respectively (proof/first/last), with
+16.2 and 28.8 MB maximum sums of heap pool peaks. The 8 MiB registration was refused by the renderer before
+payload fetch (22 ms); the owned 64 MiB fixture hit its existing startup statement timeout before the renderer.
+These are shape-specific measurements, not coverage guarantees for every retained PostgreSQL value.
+
 ## Chronicle immutable byte placement
 
 The internal `chronicle.storage.files` seam places immutable raw and upload bytes; it does not yet change the
@@ -319,6 +391,20 @@ point for this check. Group- or other-writable ancestors must be sticky, as `/tm
 cannot replace a checked path component. This does not defend against another process of the same UID rewriting
 directories or entries, including a swap between the file-type check and opening, or hostile hard links. NFS and
 multi-host use are unsupported.
+
+PostgreSQL's external placement is explicitly selected in fixtures only. A staging writer waits for a shared
+PostgreSQL shard gate before entering its physical staging scope. A reclaimer only tries the exclusive gate,
+then tries the physical scope, and releases the physical scope first. Separate gate sessions make a lost claim
+reply independent of that exclusion. The fixture gate pool needs separate request and reserved slots within its bound; deployment sizing is not specified.
+Claim and acknowledgement pass over a held inventory row. Purge only
+hides and tombstones; upkeep retires the inventory after the committed tombstone and absence of revisions,
+once any open attempt that raced the purge has ended or expired. Upload upkeep retires only an ended attempt's private tail, even
+if the companion rows were already detached. Published prefixes and old readable revisions are not retired by
+upload upkeep. Acknowledgement keeps the root binding and object ID fence, including after a purge.
+
+Bytes that failed preparation or rolled-back naming left unnamed stay on disk. This upkeep never unlinks from a
+listing or from the absence of a row. Do not make the PostgreSQL placement selectable until orphan recovery can
+establish durable age and fence late naming under the same staging exclusion.
 
 ## Chronicle in-memory storage
 
@@ -525,7 +611,68 @@ ClickHouseEngine.resource(engineConfig)                                         
 new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineConfig))   // ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads, as far as built
 ```
 
+**Offline successor (not wired).** The dark PostgreSQL-to-ClickHouse importer checks the frozen source's layout
+witness without using JDBC. It binds the declared users (including administrator roles), configured tokens and
+profiles, account-key identity, adoption, policy, and placement. An indeterminate role, an unrepresentable record or
+an authority key collision refuses the import. The supported records are users, groups, memberships, invitations
+(with microsecond expiry), mutation receipts and epochs, and the six shared account kinds. Nonempty kinds outside
+authority are refused, not dropped. Registry, archives and files, work, publications and search are not yet imported.
+
+Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
+freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
+reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer
+registrations. Foreign objects, unnamed stages and pending mutations occupy the target. Admission requires sufficient
+visibility to prove absence, not merely an empty result from a privilege-filtered catalog. MergeTree presence is
+checked in unfiltered active-part metadata, not inferred from a table's visible rows or an empty read plan. The
+importer refuses non-Atomic databases and configurations that cannot expose the full catalog, mutation list, active
+parts, incarnation registrations or occupied stages (including an applicable filtering row policy). The catalog
+check refuses above 1,024 tables rather than inspecting a prefix. Before reserving it also proves visibility of the
+row-policy catalog (`SHOW ROW POLICIES` and unfiltered `SELECT` on `system.row_policies`) and refuses a policy
+on `control`, even if the table has no rows yet. Import and ordinary start use the same database principal.
+
+The reservation competes with the first ordinary write in the runtime's control log. A racing start may leave only
+its allowed DDL and writer registration; it cannot publish a serving layout after reservation. Acknowledged layout
+proof is local to a storage handle. Replacing or restoring a database (or its control log) under a running process is
+outside this claim. Old builds and direct writes that bypass Chronicle's admission are not fenced by the guard.
+This is detection, not a DDL or privilege lock: inspect before reservation, record a second passing
+inventory after reservation before copying, and inventory again before verification. Another principal's DDL or
+foreign staging between inventories is detected by the next inventory that can observe it, not prevented. Foreign
+objects found before reservation leave the target occupied; remove them before asking the runner to cancel. A refusal
+after reservation leaves it reserved so that the runner can disable it. Ordinary start, writes, staging and physical
+collection are refused while reserved, importing, verified or disabled with partial data.
+
+Each stage INSERT has its own preceding intent block identifying its exact table, namespace, source and stage ID.
+If the reply is lost, a new attempt gets a new ID; neither progress nor its journal receipt is written without an
+acknowledged, collector-named stage. Only this reservation's intents can explain orphan stages at the later inventories.
+Preflight certifies a digest-only seal of the source records against the frozen manifest. Before promotion,
+validation folds each bounded staged slice into running evidence in the same commit as its cursor and journal
+entry. Reopening resumes that evidence; the transition to installation compares the seals without rereading
+stages. A reopened importer rechecks its deployment, adoption, policy, key and placement bindings.
+The journal measures the final control versions (header included)
+and counts acknowledged staged rows and staged value characters. Each staged statement is limited to 20,000 rows
+and 4 Mi characters of values. The native three-user fixture charged 10 versions and 6,938 bytes for its copy block;
+the engine accepted that exact budget and refused one less row or byte. Its intent was a separate two-version,
+1,344-byte block. Opaque account rows are staged privately and written by the account adapter only at link;
+enrollment uniqueness reads the bounded enrollment set (at most one production manifest page and within one
+native answer budget in this slice).
+Treat a reserved, importing or disabled target as a store of account secrets until completed or dropped; do not dump
+its stages or transfer rows. A completed successor remains an ordinary account store.
+
+Verified compares the head that supplied the independent authority readback, then records the Verified event's
+own native commit. Complete compares that later head and the retirement and handoff witnesses; a matching replay
+never compares or rewrites later serving data. Native witnesses use the committed event row's physical sequence
+and commit ID and survive collection of an old header.
+
 **What exists.**
+
+`ClickHouseSearchUnits` is not wired to either search door. It joins archive, accounts and the pieces and heads
+Manifest namespaces on one native snapshot or in one committing block. A reader-authorized answer also checks the
+indexing epoch in a fresh read. In the owned-server contract fixture, a joined switch fit a configured cap of 12 row
+versions (including the header): 8,681 encoded bytes, 378 ms. The same shape with one more preference row measured
+13 versions and 9,095 encoded bytes on a separate fixture with room. At the 12-row cap both Manifest switch
+reservations passed, but the engine refused that block as `unit-too-large` in 387 ms without sending it. Fresh
+readback found no archive, account or Manifest prefix. This measures the test shape, not a production-size limit;
+rollback leaves any unregistered immutable staging unreachable, not physically erased.
 
 - `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (56: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
@@ -589,7 +736,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   | `ch.jobkey` | `<source>/<revision>/<profile>` | the key of the job's row | |
   | `ch.jobq` | `<job>`, while the job is Queued or Running | none | what a claim's statement filters and orders by: `s1` owner, `s2` profile, `n1` state, `n2` revision, `t1` end of lease or hold (0: none), `a1` source, class, since when it waits, window count, attempts, indexing epoch, the name of its owner and profile |
   | `ch.ckpt` | `<job>/<run>/<stage>/<window>/<part>` | input hash, output hash, the rows of its staged value | `s1` the stage of its value in `ch_values`, `s2` content hash |
-  | `ch.ckhash` | `<source>/<profile>/<content hash>/<job>/<run>/<window>/<part>` | the job's revision, the stage, the output hash | |
+  | `ch.ckhash` | `<source>/<profile>/<content hash>/<stage>/<job>/<run>/<window>/<part>` | the job's revision, the output hash | |
   | `ch.ckref` | `<job>/<run>/<stage>/<window>/<part>` | input hash, the checkpoint of another run that it names, the output hash that checkpoint held | |
   | `ch.att` | `<job>/<run>/<retry epoch>/<window>/<attempt>` | input hash, the fence that reserved it, the reason of its answer, the hash of the kept parts and the chain of a kept answer, the kept answers before its acceptance | |
   | `ch.partial` | `<job>/<run>/<retry epoch>/<window>` | the window's partial answer (profile, hashes, attempt, fragments, continuations, stops, chain, format, the rows of its staged kept parts) and its chain marker | `s1` the stage of the kept parts |
@@ -820,6 +967,19 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     unit, outside the writers' queue: it never changes. A job whose lease ends between a claim's units is found by
     the claim's last unit only, which ends it superseded in its own block, with the take, as the port allows; a
     claim that then fails has ended nothing of it, and a later claim does.
+    **Current ClickHouse selection (supersedes the candidate counts above):** At each snapshot, the server
+    joins unfinished jobs to the asked owner/profile pairs and live head revisions. After excluding held jobs,
+    spent attempts and heads with a remaining Running predecessor, it returns at most one ordered minimum per
+    group plus repair presence. This includes reclaimable Running heads; there is no 4,096-Running answer limit.
+    `ClaimRule` merges the minima and computes the charge and the pre-take facts from the canonical job. A
+    writer reads only actual repair keys in bounded key-order pages at its own head and stamp, and validates
+    the job and source before applying them. Supersession found initially has its own block; exhaustion and
+    the take share a block. A Running head with an ambiguous zero lease in the queue index is ordered using its
+    canonical job's lease presence, without changing the layout. Supersession pages kept window keys without
+    fetching the bodies. In today's order exhaustion stops at the winning owner, whereas the waiting order
+    exhausts all asked owners. An oversized block is refused whole, not partially applied as pages.
+    This bounds the returned rows, **not** the rows the server examines: job queue keys are by job UUID,
+    not by owner or claim order, and the general live-source guard still reads the global live-head relation.
   - **The claim's authority** (`Authority`, `Standing`): every operation of a claim reads, in one statement with
     whatever else it compares, the four rows the claim's standing is judged by, the job, its source, the owner's user
     row and the owner's target, and judges them by the unit's stamp: the claim is *current* while the owner is
@@ -1112,6 +1272,41 @@ this one, with the rows the server read for them at two sizes of an owner.
 | `passages`; `passageSpans` | 2, reading | 8 (the passages in the chunks' place); 10 (the passage by its id, then its spans, `floor` after each) | 165 ms; 164 ms (load 27) |
 | `readSession` of the default view, a generation published | 2, reading | 7: the opening read, the source, the generation's key, the revision's key, the chunks and `floor` after them, the last step | 116 ms (load 27) |
 
+**Current ClickHouse claim costs.** A simple idle poll is still four statements with no block; a simple take is
+13 with one four-version block, fetching just the winner and its source in each of the read and writer. The
+supersession example above takes 22 statements (6 + 9 + 7): the preliminary read can prefetch the winner's
+revision, the supersession unit pages repairs and the older job's kept window keys, and the take reuses the
+revision if it still matches. Exhaustion of one head with no take costs 13 statements and one four-version block.
+An idle poll that repairs nothing is different from a call that returns no claim but commits repairs.
+
+`ClickHouseJobCostsTest` measures a one-owner claim at 892 and 8,920 queued heads, all held for idle and exactly
+one due for take. Heads were split equally between asked and unasked owners, then concentrated all but one in
+the asked owner; planting and the oracle are not timed. Entries are base `2c6d0f628` → ordered selection, with
+split / concentrated where values differ. Candidate rows sum server `read_rows` for candidate selection only
+(one statement on idle, two on take); total rows include the other statements. Bytes are HTTP answer bodies.
+Wall times are single observations (split / concentrated) at one-minute load 61.49–64.74 before and 85.54–96.43
+after, not throughput estimates.
+
+| Heads | Order, result | Statements | Candidate rows | Total rows | Answer bytes | Wall ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 892 | today, idle | 4 | 64,393 → 24,149 | 83,915 → 43,671 | 537 → 537 | 194 / 133 → 256 / 188 |
+| 892 | today, take | 13 | 128,694 → 48,285 | 186,294 → 105,885 | 4,509 → 4,617 | 455 / 327 → 525 / 553 |
+| 892 | waiting, idle | 4 | 96,769 → 24,194 | 112,905 → 40,330 | 537 → 537 | 152 / 131 → 189 / 181 |
+| 892 | waiting, take | 13 | 193,628 → 48,413 | 266,273 → 121,058 | 4,509 → 4,617 | 449 / 425 → 619 / 491 |
+| 8,920 | today, idle | 4 | 150,877 → 52,502 | 166,003 → 67,628 | 538 → 538 | 193 / 271 → 241 / 217 |
+| 8,920 | today, take | 13 | 301,814 → 105,029 | 415,145 → 218,360 | 4,511 → 4,619 | 452 / 542 → 679 / 517 |
+| 8,920 | waiting, idle | 4 | 226,495 → 52,547 | 239,711 → 65,763 | 538 → 538 | 206 / 240 → 214 / 191 |
+| 8,920 | waiting, take | 13 | 453,110 → 105,124 | 586,238 → 238,252 | 4,511 → 4,619 | 539 / 520 → 738 / 542 |
+
+At these sizes the selection examines roughly 2.2 times as many rows at 10 times the queue size, despite its
+bounded answer. Prefixing the explicit `SrcBy` join to the asked owner saved **zero** candidate `read_rows`
+relative to that same query with all `SrcBy` keys, in either population at either size. The measured key ranges
+can narrow the explicit head relation, but not the global live-head guard or the UUID-keyed unfinished-job scan.
+One scoped head join replacing the separate guard would require preserving live-source admission at every
+snapshot (including marks before physical purge), and would eliminate a live-head traversal, not the queue scan.
+A physical claim-order seek would require its own ordered entries and atomic maintenance by job writers, including
+eligibility changes, ordered owner/source and waiting-step keys, predecessor blockers and purge; none is built here.
+
 **The reads of the search index at two sizes of an owner** (`ClickHouseSearchCostsTest`, which pins the statements
 of each read in a case of its own and prints these: an owner of 100 published sessions of 20 pieces each, 2 000
 pieces, and then of 400, 8 000 pieces; a piece of twelve words of a vocabulary of 300, two tags of 50 and a vector of
@@ -1166,6 +1361,76 @@ is answered in 1,057 bytes by ten statements, three of which read the message (3
 the read, the engine's and the storage's (`floor` apart, which reads the floor's row alone), the store of a case
 being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
 read rows that an ingest writes already (`ch_messages` with its `fold`).
+
+**Measured Find (H10a.2).** This supersedes the older extrapolation below of a 2.5–10 GiB cutoff and an
+8 GiB scan time. There is no measured text-size cutoff. Find answers exactly from one admitted revision or
+refuses the whole read: `read-budget` for a caller's byte excess or the 64 KiB locator ceiling (lookahead
+included), and `deadline` when a statement expires. In the scale fixture a two-hit page with a lookahead and
+a published head needed 195 charged bytes; 194 returned `read-budget` without sending the ID statement. The extent,
+match and ID statements keep the existing 5 s bound. The engine's opening, key and floor reads and the
+indexed-view release check still use the engine's bounds; 5 s is not a whole-call deadline.
+
+The owned fixture reached **24,000 live heads** (23,699 under one owner), **2,778,304 messages** and
+**9,820,325,026 UTF-8 text bytes**, with the same three-segment, 54,416-message, 150,657,426-byte target at
+each checkpoint. It used the real content stager and grouped naming writes, a normal ingest cross-check and a
+real publication of the target without pieces. Other publications, pieces/vectors, raw payloads and provenance,
+and job history were not populated at archive scale. The serial loader reached 14,368 heads and 1,685,770
+messages/5,941,460,148 text bytes in about 40 minutes; four staging workers reached all 24,000 in 28 minutes
+13 seconds (21.9 GB on disk at that checkpoint). The largest session answered exactly on source and published
+pins: no hit, final hit, short/dense and sparse first and continuation pages. At 24,000 heads the calls took
+144–260 ms (host one-minute load 77–79); match statements took 42–153 ms, ID statements 21–33 ms.
+
+For the same four-hit published page spanning the target, cells are **reported `read_rows` / reported
+`read_bytes` in decimal MB / response bytes / transport ms**. The first two figures come from ClickHouse's
+HTTP summary. `read_bytes` is neither the volume of text searched nor the bytes read from disk. The two
+loaders used the same product read; part placement and merges differ. The first call after each planting
+step and its immediate repeat were observed without flushing caches.
+
+| Statement | 12,000 serial | 14,368 serial | 12,000 four workers | 24,000 four workers |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 15,375 / 0.94 / 35 / 11 | 5,296 / 0.25 / 35 / 7 | 15,375 / 0.84 / 35 / 10 | 13,895 / 0.71 / 35 / 8 |
+| Source / authority | 21,419 / 2.07 / 741 / 29 | 19,477 / 1.96 / 741 / 28 | 23,451 / 3.76 / 742 / 26 | 23,327 / 3.76 / 742 / 37 |
+| Generation key | 16,385 / 0.11 / 588 / 16 | 16,385 / 0.11 / 588 / 12 | 16,385 / 0.11 / 588 / 12 | 16,385 / 0.11 / 588 / 14 |
+| Extent | 8,193 / 2.41 / 81 / 16 | 8,193 / 3.98 / 81 / 16 | 8,193 / 3.37 / 81 / 13 | 8,193 / 3.39 / 81 / 15 |
+| Match | 71,244 / 6.44 / 108 / 68 | 71,244 / 2.28 / 108 / 61 | 70,705 / 3.54 / 108 / 64 | 70,708 / 3.47 / 108 / 77 |
+| IDs | 29,813 / 6.10 / 152 / 29 | 29,813 / 1.94 / 152 / 18 | 29,276 / 3.24 / 152 / 22 | 70,708 / 3.33 / 152 / 22 |
+| Floor, three checks | 3 / <0.001 / 33 / 44 | 3 / <0.001 / 33 / 21 | 3 / <0.001 / 33 / 30 | 3 / <0.001 / 33 / 27 |
+| Final epoch opening | 15,375 / 0.94 / 35 / 10 | 5,296 / 0.25 / 35 / 7 | 15,375 / 0.84 / 35 / 7 | 13,895 / 0.71 / 35 / 10 |
+| Whole call, ms (host load) | 232 (36.79) | 178 (34.37) | 194 (56.97) | 219 (76.98) |
+
+At full scale the source-pin no-hit search starts from the first ordinal and searches all 54,416 target folds:
+about 150.66 MB of message text in this fixture. On the repeat, the match statement reported `read_rows` of
+63,770 and `read_bytes` of 3.24 MB; no ID statement was sent. The first short/dense page reported 65,573
+`read_rows` and 25.08 MB of `read_bytes` for matching and returned 100 locators. The wide page's reported
+match `read_rows` barely changed when adding 1.36 million messages from 12,000 to 24,000 heads. The ID
+statement's `read_rows` grew by 41,432 but already counted 70,708 at the 14,368-head checkpoint of that
+same run. Part/granule effects are not a linear archive-size slope.
+
+The cost is not the size of the reply. A charged
+sparse page may read granules in the gap between its first and last hit. In a separate settled-parts native
+fixture, adding 96 heads (all of one other owner) and 49,152 matching messages changed neither a two-locator
+page nor its one-locator continuation. Per added head, opening gained 12.13 `read_rows` and 498 `read_bytes`;
+the other metadata statements gained 6.06 and 1,780–2,169, respectively. Match and IDs each gained 0.012
+`read_rows` and 4.24 `read_bytes` per added message, including the segment subquery. Advancing the cursor
+reduced `read_rows` by about one for matching and two-thirds for IDs per skipped position; the last segment's
+granule still cost work.
+
+A numeric `ordinal IN` did not reduce the ID statement's `read_rows` of 49,286/49,868 at the two archive
+sizes. A pinned `(namespace, source, stage, ordinal)` tuple set reduced those to 32,902/33,484 for the
+two-locator page, but raised `read_bytes` from 1.09/1.30 MB to 1.81/2.01 MB. Neither counter changed on the
+one-locator continuation (`read_rows` of 16,518/17,100). Replies were identical. Neither candidate was kept. There is no new Find index,
+layout, runtime protocol, or readable-owner ceiling.
+
+To reproduce, use a short temp parent for the owned ClickHouse runner's Unix socket and keep the fork's
+temp files inside the private directory the runner creates. Run `ClickHouseFindMeasurement` with the desired
+checkpoints (`--serial` uses one staging worker):
+
+```bash
+TMPDIR=/tmp nix develop .#chronicle --command python3 nix/tests/with-owned-clickhouse.py bash -c '
+  opt="-Djava.io.tmpdir=$PONYGIRLS_OWNED_CLICKHOUSE_ROOT"
+  exec bash scripts/backend-sbt.sh "set chronicleServer / Test / javaOptions += \"$opt\"" "$@"
+' -- 'chronicleServer/Test/runMain chronicle.storage.clickhouse.ClickHouseFindMeasurement 202 12000 14368 24000'
+```
 
 **Measured Activity and hint reads (H10a.1).** This section supersedes the descriptions of the A4a/A4b-1
 implementation and the older `ActivityMeasurement` timings below. No row writer, layout, literal Find or
@@ -1434,6 +1699,105 @@ between a revision's typed and bound extents fail `internal`, not by scanning pa
 bounded pages of unfinished jobs only after admission; a replay does not query job history. Logical purge
 removes offsets before segment names; collection reclaims their old control versions and eligible unnamed payload.
 
+**Native part uploads (dark).** The writer's queue admits a whole ingest after any in-flight upload commit, then the ingest
+stages outside the queue and checks again on publication. Admission reads the live attempt by owner and canonical source
+key, even before a source exists. An ingest that actually switches the head also records any expired attempt it displaces.
+Each accepted part names its native messages, raw, record keys and fragments in one private ordinal row, with its frontier
+and renewed lease. The block is fenced by its predecessor snapshot and by the server's clock against the old lease. A part
+refused at that lease check leaves the attempt unchanged. Lost replies are resolved by replay of the ordinal and digest,
+or of the commit receipt, not by resending or replacing staged rows inside the adapter. Promotion transfers the existing
+stage names to contiguous segments and raw offsets in the block of the revision, head, jobs and receipt. No partial content
+is visible to readers. Purge aborts in the owner unit and records the canonical source key for cleanup, including private
+attempts that predate the first revision's source id. This lookup survives revision erasure. Purge cleanup and upload sweep
+detach private names without touching names held by another attempt or a committed prefix; physical collection respects
+retained control versions and the stage floor. A terminal attempt keeps no resumable SHA state, which includes literal
+raw bytes. Cleaned noncommitted attempts and their part receipts are forgotten after retention, along with each such
+attempt's intent binding; a surviving attempt keeps its binding.
+
+Part uploads do not use the whole-ingest raw ceiling. A part can stage at most 67,108,864 encoded bytes across 32,768 rows;
+JSON escaping, structured data and framing count. It can ask about 4,096 distinct parent or message keys and leave up to
+4,096 unresolved parents. An attempt can name at most 128 parts and 4,096 raw offset rows, including bucket duplication.
+These are additional store bounds on units, not declaration limits. Excess is `UnitTooLarge`: `upload-part-stages`,
+`upload-lookup`, `upload-parents`, `upload-parts` or `upload-offsets`, before staging. The part also checks individual
+staged rows, answerable ordinal rows and its naming block (`staged-row`, `upload-part-row`, `upload-part-block`).
+A wide declaration stays in one atomic attempt row. If a bounded point lookup cannot answer that row, the adapter
+reads its typed columns and bounded byte slices at the same snapshot. A 24 KiB answer engine could admit, replay,
+and clean a declaration with seven 4,096-byte display fields; the independently bounded revision still refused promotion.
+The promotion's revision, answer and versions can refuse `upload-revision-row`, `upload-promotion-answer` or
+`upload-promotion` respectively. The engine is the final authority on its 1,048,448-version and 268,402,943-byte measured
+block, 60 s unit, 20 s server / 25 s client statement and 64 MiB answer limits. An oversized promotion or sweep sends no
+block (`unit-too-large`), leaving the old head and private names; a read or unit that exceeds its deadline fails whole.
+
+On an owned server, the exact encoded byte boundary was a 67,096,572-byte raw record: 65 staged rows in six inserts,
+67,108,864 staged bytes, five control versions (4,472 encoded bytes), 2,568 ms end to end. The row boundary staged 32,768
+rows in 791 ms (7,623,782 encoded bytes); one byte or one row more was refused before staging. A 4,096-key query fixture
+resolved 2,048 parents in 12 lookups (8,464 rows and 1,397,974 bytes scanned, 161,792 answer bytes; 1,230 ms for the part).
+Promotion of eight parts totalling 268,435,456 raw bytes took 544 ms: 4,096 offset versions for 256 raw payload rows
+(16 references each), eight segment names, eight part receipts released, nine job/queue versions, and nine other
+versions including the header (4,130 total, 2,040,761 encoded bytes). Only the head's metadata fragments were newly staged.
+Sweeping one expired attempt at the 128-part bound detached 256 private stages in one block of 133 versions
+(70,312 encoded bytes), in 232 ms; it did not perform physical deletion. With scaled blocks, a representative part,
+first promotion and sweep fit at five, 19 and four versions respectively, and each refused on an engine with one fewer.
+
+**Filesystem raw files (dark).** This placement is an explicit storage resource, not a configuration option.
+The archive first commits a root reservation (`ch.fileroot`: archive ID, nonce, format, device and inode).
+Only that reservation can finish adoption on disk; once ready, a missing or different marker or directory is
+refused, not adopted again. An archive with any state (accounts, profiles, counters, sources: its layout row need not
+survive), a different root, and a revision of the other placement (including one with only empty files) are refused.
+A native handle over an archive bound to a root refuses to ingest, a fresh source included, and the check is made again
+where the publication is judged, from the same grouped reading of the head switch: an adoption that commits after a
+native ingest's admission cannot be followed by that ingest's publication. A filesystem ingest whose head names another
+placement or root is refused by binding before its shard's physical scope is entered. The resource uses one exclusive serving root in this
+cut; neither a second writer beside collection nor standby, transfer, uploads or deployment is enabled.
+
+One immutable object is installed per nonempty file delta; an append keeps the old prefix. Bytes are written to an
+exclusive temporary file, the inode is forced, its final name is installed without replacement, and the directory
+and its ancestors are forced before preparation returns. No `ch_raw` rows are staged. Before sending the head
+switch, the writer commits a point reservation for each prepared ID in a separate block. The shard's physical
+scope covers the install through the naming decision; the head switch re-admits the request and checks the
+reservation and its lease. It commits the names, revision, head, job and receipt together. A stop before the
+point reservation leaves an unnamed temp or final; a stop before a confirmed name leaves a pending reservation.
+After a committed name, a replay returns the receipt without installing another object.
+
+Filesystem windows seek `ch.filespan` under just the intersected 64 KiB logical buckets. The object indexed by
+`ch.fileobject` must still belong to that source, epoch, file and revision's segment range in the read snapshot.
+The adapter pages the proof rows and checks each page's coverage before reading that page's bytes; it hashes each
+intersecting slice before returning any bytes, and returns nothing when any page fails. Disk
+I/O is bounded by the intersected proofs (one proof up to 64 KiB at either edge of a window), plus a length check
+per touched object. A reader admitted before a purge can finish with the original bytes or fail; erasing and
+reappearing under the same ID cannot substitute other bytes. Metadata and whole-read refusals do not read payload.
+SHA resumption keeps only the chaining words and length in the revision; it verifies the state using the authorized
+persisted tail (at most 63 logical bytes). The whole-ingest raw cap is 128 MiB; windows take at most 1 MiB. A window
+has no limit on its number of proof rows, so a file of many short appends reads whole and by pin: the rows are fetched
+in pages of at most 1,024 (fewer under a small wire bound), each page with its own statements. Predictable block and row excess is refused before
+installation. Structured rows still use ClickHouse staging; the engine's ordinary bounds still apply.
+On the owned server, the ceiling case installed 134,217,728 disk bytes in one object in 4,753 ms end to end,
+with zero native raw rows and 2,048 proof rows. The ingest sent 15 statements, including a 1,163-byte
+reservation block and a 1,111,759-byte head-switch block. A 61-byte window near the end sent eight statements
+and received 2,243 wire bytes (control and admission); it read one 65,536-byte proof from disk plus its length
+check. On a scaled engine, 128 KiB fit a 17-version head switch; one more byte needed another proof row and
+was refused before changing either inventory. These are measurements of the owned fixture, not a deployment
+or a power-loss test.
+
+Known purge work is found through `ch.fileowned` independently of revisions. The tombstone hides the source first.
+Under shard exclusion a committed claim fences the ID; durable erase then precedes acknowledgement. A disputed
+claim is not authority to erase. An interruption after claim or unlink leaves work to resume; acknowledgement
+retains the ID fence. The separate orphan scan is unscheduled and visits pages of at most 32 entries in one shard.
+A shard's outstanding orphan ticket is also discoverable via `ch.fileorphan`, even when unlink already removed
+its last directory entry; acknowledgement clears the ticket and keeps the ID fence. A first observation in `ch.fileobserved` dates eligibility on the archive clock: seven days is necessary, never
+sufficient. A never-reserved ID or an ID proven not submitted may be claimed. A naming block that the engine or the writers' queue
+refused (`lease-ended`, an admission refusal, a conflict, a deadline or a layout or availability failure: the engine
+documents that nothing of such a unit exists) settles its IDs as `Failed`, which age out; a failure after the commit
+(a caller's hook) does not settle anything. Where the settling unit itself is refused (the same queue is still full,
+the server still unavailable), the IDs stay `Pending` although the refusal was definite, exactly as after an
+interruption between reserving and settling. A `Pending` row in `ch.fileobject`
+quarantines the ID even after seven days: check its key and `owner.length` to identify the object and its bytes.
+This can retain one prepared object per unresolved file delta. If such a block lands late on an already purged
+source, its name is confirmed: the scan puts the source's queue marker back (`ch.purgeq`, body the owner from the
+tombstone) and the ordinary purge claims, erases and acknowledges it. The scan does not update the pending row: after an
+unknown result, absence does not prove that a block the server has already judged will never name the object.
+No automatic reconciliation or operator tool clears such reservations in this cut.
+
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one
 `EngineConfig` it opens the engine with (the design's slice A7; the suites' fixture does so). That takes the
@@ -1553,6 +1917,12 @@ without logging the exception or its data again. An operator command at that wir
 report failure with unsuccessful exit status, and not run a separate collector beside the serving one. The engine
 serializes passes on one engine; it does not coordinate collectors in different processes.
 
+The staged inventory also includes canonical `ch_vectors_<dimension>` tables visible in the service's own
+ClickHouse database catalog. Startup can create one before registering its space. Registered widths are
+still in scope when their tables are missing; a failed catalog read stops the pass before any floor write or
+delete rather than treating the catalog as empty. A second writing process beside the serving collector is
+unsupported; the operator command must refuse while the service holds the store.
+
 A successful pass logs `Collected.line`. If the floor unit loses every attempt, the engine collects at the recorded
 floor and the line reports the conflicts. A table with an ended or unfinished mutation gets no further deletes in
 that pass; the other tables are still processed and the line is logged as incomplete. A failed statement stops the
@@ -1626,6 +1996,25 @@ T10 body (1,288 s, load 78.11 at launch and above 100 later) spent 306 s in 489 
 advancing leases, 94 s reading queue snapshots and 119 s planting job states. The bulk apply itself took
 0.7 s for the 892 jobs, leaving about 744 s outside those measured operations. With the declared bound and
 unchanged leases, T10 passed in 1,093 s (launch load 81; sampled range 69–156).
+
+**Second-space decision reads (H7a).** A registration uses one block (or none on equivalent JSON replay), without
+moving any target or changing the running process's executable profiles. Provisioning a new vector width is repeatable
+DDL, separate from the logical registration. The scaled registry draft fit at four versions including the header,
+8,027 measured bytes and 3,821 escaped JSON bytes for its largest line (apart from the slot digits); one short at any
+of the three ceilings refused the whole draft. The production engine admits up to 1,048,448 versions and 268,402,943
+measured bytes per block, plus its separate escaped row-JSON ceiling and 60-second unit bound, not a guaranteed number
+of profiles or a return-time promise. Vectors are per piece only, not distinct-text stored form.
+
+An existing handle reads the committed registry in its next snapshot. For two compatible spaces, exact work wins,
+then the current other-space publication, then compatible hash work on nonexpected windows only. A candidate scan
+pages the hash postings and either selects over the whole scan or refuses. In the native fixture, the winning
+root-referred decision was on the second page of 257 postings (877 ms including the reference commit); this is a
+measured case, not a row-count guarantee. The second-page registry discriminator used five statements and no
+block to exclude Annotation/1, which the same lookup took under the one-space rule. An expected miss never borrows
+a decision from replaced work. Retargeting at start, predecessors and ended embedding-part retirement remain
+unbuilt, and the store remains unselectable. The older inventory below predates these decision reads.
+`LVer` locates versions above zero: rows are removed only after generation retirement or during lineage purge,
+so a missing row for a live published generation above the root is corruption outside this guarantee.
 
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
@@ -2441,6 +2830,42 @@ its revision (`Content.claimed`).
   MiB read back in 166 ms. Find over 50 000 messages (59 MiB of folds): 126 ms where no message matches, 105 ms
   for a page of every 500th, 5.8 ms where every message matches. The context of a message, 2 048 bytes a side
   across four messages or 64 bytes a side inside the message of 20 MiB: 10 ms.
+- **Find at production shape** (`MongoFindMeasurement 12000 24000`, owned MongoDB, three reads per case).
+  The same largest session had 54,416 messages, 150,657,426 UTF-8 text bytes and 55,266 pieces holding
+  155,265,426 fold bytes including overlap. The archive grew from 12,000 sessions / 1,407,404 messages /
+  4.88 GB of text to 24,000 / 2,760,404 / 9.62 GB (23,701 sessions under one owner). This was synthetic
+  transcript content, not a transfer: no raw archive, embedding pieces, job history or concurrent writes.
+  Planting took about 3 min 23 s and 6 min 31–38 s respectively. Find now coalesces matching pieces while
+  reading the cursor and does not send their shared key prefix; it still seeks past a message when
+  duplicate pieces fill a batch, rather than scanning past the real lookahead to fill a larger speculative batch.
+
+  | Read of the largest session | Fold statements | Fold keys and docs examined (each) | Fold response bytes, before → after | Port median ms at 12k / 24k, before → after |
+  | --- | ---: | ---: | ---: | --- |
+  | Absent | 1 | 55,266 | 302 → 302 | 109 / 173 → 99 / 124 |
+  | Final hit, published pin | 1 | 55,266 | 401 → 355 | 149 / 229 → 144 / 93 |
+  | Short dense page | 1 | 101 | 10,393 → 5,747 | 6 / 8 → 7 / 5 |
+  | Sparse | 1 | 55,266 | 5,392 → 3,046 | 123 / 113 → 138 / 99 |
+  | Duplicate-heavy page with a distant lookahead | 14 | 55,182 | 49,517 → 28,633 | 122 / 140 → 113 / 97 |
+  | Continuation of that page | 1 | 54,188 | 401 → 355 | 98 / 83 → 83 / 75 |
+
+  The profiler counts include further batches (zero `getMore` here). Adding the unrelated sessions changed
+  neither keys nor documents examined, for any of the measured Find reads. An exhaustive search of the
+  remaining pin examined one key and one document per remaining piece in these runs; a sparse continuation
+  cut that from 55,266 to 28,519. The frame uses four queries (plus a generation and two epoch reads for an
+  indexed pin), and a nonempty page one query for its IDs after charge. These timings are observations at a
+  one-minute load of 77–95 before and 53–90 after, not a speedup or a latency bound. Response bytes are not
+  bytes examined; for example, the first absent scan at 24k recorded 316 MB of physical reads after the
+  change and returned 302 bytes from the scan.
+
+  A deployment of this shape gets exact pinned pages for the measured reads, including absence and the
+  last hit. On this fixture with scaled statement allowances, absence returned whole `deadline` at 10 and
+  50 ms, and answered exactly at 250 ms and 1 s. The unchanged production allowance is 5 s per statement;
+  the 45 s snapshot bound can shorten it, and there is up to 5 s of client answer margin and up to 30 s of
+  admission wait per snapshot (a separate one for the final indexed epoch check). This is not a five-second
+  bound on a call and no message-count cutoff is promised. Storage expiry is `DeadlineExceeded`, answered
+  by Find as `deadline`; an indexing fence mismatch is `unavailable`. A short caller budget or an excess
+  over the unconditional 64 KiB locator ceiling, including the lookahead, is whole `read-budget`, before
+  IDs are fetched. Neither refusal returns a page or a cursor.
 - Tests: the legs `ArchiveMongoTest` (10 cases), `SessionReadsMongoTest` (33), `SessionReadsBoundaryMongoTest`
   (2, one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (15) and
   `MessageContextMongoTest` (15), declared in `MongoContentLegs.scala`: the contracts' cases whose parts this
@@ -3159,6 +3584,24 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   the user and its target; the corpus as a whole; the window, whose answer comes in two parts; the chunks' ids and
   the scope documents of the page's sessions by their keys; then the six that end a lexical search. A scope adds
   one statement or two.
+- The shared Manifest transaction seam is internal and not selected at startup. `MongoSearchUnits` borrows one
+  snapshot for Chronicle, accounts, pieces and heads, and checks the indexing epoch again before returning an
+  indexed result. In an already prepared layout, both namespaces' admission facts commit with account changes,
+  group changes and startup reconciliation. This does not move either serving search door or the publication
+  writers. The initializer used by the owned fixture writes the database layout marker; it does not bind an empty
+  namespace or establish serving readiness.
+  The joined assembly requires matching Chronicle and runtime document and index-entry bounds. Native views are
+  callback- and thread-confined. A native budget refusal aborts the whole write even if the caller catches it,
+  including when both Manifest switches have already run.
+- Joined write limit, on the owned MongoDB fixture with production unit limits: **24,979** revision documents fit
+  alongside a source-head update, a named insert and its undo, an account disable (with epoch and admission), and
+  two reserved Manifest switches. That is **25,000 charged documents and 25,003 index entries**. With **24,980**
+  revisions, the combined change refuses `unit-too-large` and an independent handle sees the original archive,
+  search and admission state. The native change and the Manifest switches each fit separately. At one-minute load
+  84.03 the joined commit took 0.434 s; refusal and readback took 0.462 s. These counts describe the fixture's
+  document and index-entry shape, not a general publication limit. On the separate 3,000-account/3,000-edge case,
+  reconciliation applied 12,000 facts across the two namespaces in one start (4.158 s); a warm start wrote none
+  (0.152 s; load 96.66 during both measurements, suite launched at 66.00).
 - Tests. The part Search is stated (`MongoSearchHooks.parts`). The legs, declared in `MongoSearchLegs.scala`:
   `SearchIndexMongoTest` and `ExpressionHintsMongoTest` (over the seed `MongoHintSeed` plants).
   `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of
@@ -3440,9 +3883,9 @@ Indexing is streamed: a job holds one window of its revision at a time, keeps ea
 
 On memory and PostgreSQL, a publication prepares an **uninstalled** version of its pieces in `chronicle-pieces` after writing the legacy search rows and before switching the legacy publication. The version is the generation UUID plus the full content digest, not a manifest pin. The index handle identifies the session projection and the embedding space, so publications from different annotation profiles of that space are searchable together. The journal still records the claim's Chronicle profile. A candidate can carry slots only from its immediate legacy parent, where its plan inherits those slots and that parent's installed journal receipt still names the live incarnation and installed pin. The receipt and its sealed checkpoint bind the owner, Chronicle profile (which must resolve to the handle's embedding space), component form, count and digest under the namespace's lexical rule. Chronicle's legacy lineage requires the exact same Chronicle profile for parent and child, so an annotation profile change starts a new lineage. A receipt that matches the live pin and incarnation but contradicts its own sealed count or digest is a fault, judged before coverage; a consistent parent that is too short for the inherited slots is a miss. No receipt (including a restore without an installation receipt), different pin or incarnation, incompatible binding, no inherited slots, or no parent means stage whole.
 
-Preflight verifies the complete parent digest against its installed receipt by folding bounded index pages at the parent pin, including slots the child replaces or omits; stored content that differs from what the receipt sealed is a fault (the attempt ends, nothing is switched or staged whole). In the same pass it folds inherited digests and fresh stored vectors (Float32 or exactly widened half) into the child in logical order. This produces the same digest, count and version as whole staging. It uses one preflight unit and reads no inherited piece or vector page from the legacy store. Description pages still merge the named revision's metadata with its generated tags. Preparation units commit index changes and the Chronicle journal together. Fresh pieces and pairs keep the working bounds of 256 offered rows and a conservative 4 MiB estimate (an indivisible item is tried on its own). One carried append initially offers up to 128 slots inside one inherited run, limiting it to at most 128 intersected leaves. Each unit verifies at most one seal page, separately from any append for carried attempts.
+Preflight verifies the complete parent digest against its installed receipt by folding bounded index pages at the parent pin, including slots the child replaces or omits; stored content that differs from what the receipt sealed is a fault (the attempt ends, nothing is switched or staged whole). In the same pass it folds inherited digests and fresh stored vectors (Float32 or exactly widened half) into the child in logical order. This produces the same digest, count and version as whole staging. The candidate plan (including PostgreSQL's exact readiness count) is built once. Each read page checks the same staged write, claim authority, predecessor and journal markers, and pieces incarnation and complete head, including its metadata revision. No snapshot survives a page. Carry reads no inherited piece or vector page from the legacy store. Description pages merge the named revision's metadata with surviving generated tags; their examined-tag seek advances independently of the emitted pair checkpoint, including after an empty page or a partial append. The write unit checks the same witnesses under its publication guards, then commits index changes with the Chronicle journal. Fresh pieces and pairs keep the working bounds of 256 offered rows and a conservative 4 MiB estimate (an indivisible item is tried on its own). One carried append initially offers up to 128 slots inside one inherited run, limiting it to at most 128 intersected leaves. Each unit verifies at most one seal page, separately from any append for carried attempts.
 
-Definite capacity refusals split the offered page in a new unit, without advancing the checkpoint. A single-slot capacity refusal during preflight allows whole staging only before starting the carried attempt. After begin, a singleton carried append refusal fails preparation: storage already accepted those bytes in the parent, so this is not expected. Incomplete or unavailable parent data, a stale claim, or parent replacement during preparation ends the attempt without switching to whole: a parent replaced while its checkpoint is proven is a stale publication (replan), a broken checkpoint at an unchanged pin a fault. The per-candidate journal retains up to 16 attempts and their index tokens and progress, without storing payload or tags. It records the carried parent pin, absent for whole and for attempts from before migration 062. A confirmed same-version replacement drops its retired predecessor's record in the same commit, retaining the new token and all independent drafts and stages. A retry rereads the plan and parent, rederives the digest and resumes the matching durable prefix. A new call against a metadata-only refresh of the same proven parent replaces the uninstalled token with one bound to the new metadata fence. In-flight capacity splits retain the original expectation even if the opening unit rolled back.
+Definite capacity refusals split the offered page in a new unit, without advancing the checkpoint. A single-slot capacity refusal during preflight allows whole staging only before starting the carried attempt. After begin, a singleton carried append refusal fails preparation: storage already accepted those bytes in the parent, so this is not expected. Incomplete or unavailable parent data, a stale claim, or parent replacement during preparation ends the attempt without switching to whole: a parent replaced while its checkpoint is proven is a stale publication (replan), a broken checkpoint at an unchanged pin a fault. The per-candidate journal caps open attempts at 16 and retains their index tokens and progress, without storing payload or tags. It records the carried parent pin, absent for whole and for attempts from before migration 062. A confirmed same-version replacement drops its retired predecessor's record in the same commit, retaining the new token and all independent drafts and stages. A retry rereads the plan and parent, rederives the digest and resumes the matching durable prefix. A new call against a metadata-only refresh of the same proven parent replaces the uninstalled token with one bound to the new metadata fence. In-flight capacity splits retain the original expectation even if the opening unit rolled back.
 
 The switch pins the exact sealed version and records its pin on that attempt in the same unit as the legacy pointer, retirement, cohort and job. It compares a bounded witness of the staged write and the index fences; it does not reread pieces or metadata pairs. Inherited content remains readable through the child's pin after legacy retirement: its ranges name the immutable origins rather than following publication ancestry. If a switch response is lost, a fresh joint snapshot must confirm the receipt, job, pointer and index before acknowledging it. A known rollback may repeat the publication under live authority; a mixed or unavailable observation does not authorize another switch.
 
@@ -3491,7 +3934,7 @@ rollback with unchanged authority is retryable.
 | 80,096 / 336 | Whole | 1,497 | 48,143 | 112,066 | 440,057,248 | 4 MB | 75.50 / 75.01 |
 | 80,096 / 336 | Carried | 1,997 | 66,156 | 64,324 | 56,317,792 | 4 MB | 75.01 / 65.74 |
 
-The carried rows include the parent verification: the preflight unit reads every slot of the parent at its pin in pages of 256 (10, 78 and 312 reads for these parents), folds them against the digest the parent's receipt committed, and takes the inherited digests from the same pass. That adds no unit. Its reads replace the reads of the inherited slots alone that carry made before the verification; the statement counts of the three shapes are the same to within one statement, the added reads being the few slots the child replaces or omits. These runs took more units and statements for carry, but less wall time and WAL. Seal still visits the whole logical version; these observations are not ceilings or production latency estimates.
+These measurements predate splitting candidate preflight into read units. They include the parent verification: the former preflight unit read every slot at the parent pin in pages of 256 (10, 78 and 312 reads for these parents), folded them against the digest the parent's receipt committed, and took the inherited digests from the same pass. The reads replaced those of inherited slots alone; the additional slots were the few the child replaced or omitted. These runs took more units and statements for carry, but less wall time and WAL. Seal still visits the whole logical version; these observations are not ceilings or production latency estimates.
 
 **PostgreSQL fill measurement (768 dimensions, Float32, role `work_mem` 4 MB).**
 `PostgresPiecesFillMeasurement` uses the same owned-cluster settings and PostgreSQL insertion-LSN and JDBC counters.
@@ -3558,9 +4001,13 @@ reports pruning separately from open retirement and busy work; a port refusal lo
 
 Only open attempts count against the 16-place history limit. The sweep retains the working candidate's latest
 request ordinal and one inert replacement token per version staged in the live incarnation, including after index
-collection: a retry of the same content needs that token. Inert stage anchors (including those whose life later
-detaches) and ordinal markers of never-published, non-purged candidates still await pruning. Empty live incarnations
-stay open for the next preparation.
+collection: a retry of the same content needs that token. Successor and tombstone notices also drive a bounded,
+source-local walk of replacement rows, with a budget of its own beside receipt pruning and open retirement: an inert
+token is dropped only after its incarnation has advanced, the latest ordinal is kept when the candidate could
+return, and nothing is acknowledged past a busy row. Still awaiting pruning: historical detached anchors without a
+pending notice, the withdrawn omission of a first publication, a PostgreSQL tombstone repair after its notice was
+acknowledged, and markers of never-published, non-purged candidates. Empty live incarnations stay open for the next
+preparation.
 
 ### Shared-index collection
 
@@ -3694,3 +4141,119 @@ The collector (`chronicle/collector`, [README](collector/README.md)) uploads thr
 Job `completedWindows`/`totalWindows` count actual source windows, advancing only after annotation and embedding finish. Claim fencing, current revision and target profile gate progress updates; retries/new claims reset to zero/unknown. Historical jobs without measurements remain unknown rather than fabricated 100% completion. Publication still uses the existing generation transaction/fence.
 
 The default ingest body bound remains 8MiB; the named hard maximum is 512MiB. Size the explicit body limit for JSON encoding overhead, not raw source bytes alone. The observed import needs a 256MiB body limit, 256MiB per-file bound and 100,000-message bound; configure these explicitly rather than raising every deployment's defaults. Only ingestion uses the larger limit. Login remains capped at 16KiB; MCP, WebSocket frames and collector progress remain capped at 64KiB. Each small transport also respects a smaller configured body limit. Request streams remain bounded. Native resources include migrations001–005.
+
+### MongoDB transfer protocol (offline; no command is wired yet)
+
+Before freezing PostgreSQL, the runner opens the import-only target and obtains the MongoDB UUID of its
+runtime-head collection. Together with the database name this identifies the successor, including on reopen.
+Admission inventories the whole database on the primary: the exact runtime genesis and only declared,
+empty schemas are allowed, including empty indexes produced by a racing ordinary start. Collection options
+and installed index definitions must agree; even an empty foreign namespace is occupied. `listCollections`
+cannot run in a MongoDB transaction. The importer inspects before reservation, after its durable commit,
+and before verifying; it refuses newly visible foreign objects without undoing a committed reservation.
+Another principal's DDL between inspections can create an empty object, which the next inspection reports.
+The guarantee does not cover uncoordinated native DML, an older binary without the guard, or a database
+restore. Ordinary Chronicle writers of this build, including maintenance, serialize with reservation at the
+runtime head and refuse inside their transaction;
+an ordinary start also checks the guard before layout and bootstrap. No reserved, importing or disabled
+archive is available to serve. Treat those targets as stores of secrets: their private stages and product
+rows can contain credentials. Keep that protection until completion or drop; cancellation does not erase data.
+
+Each copied or maintained unit stores its reservation binding, expected and successor positions, digest,
+resulting native head and measured cost, not record payloads, with the data in one majority-journaled
+transaction. A refusal advances neither cursor nor head. A lost reply is resolved by standing or the
+sequence's stored entry; replay does not apply the writes again. The native counts include the control row,
+journal marker, runtime fence, actual indexed keys and BSON. A 4-document/6-key copy of one user includes
+all three control writes and the staged uniqueness entries. A separate bounded scan of staged authority
+validates its source commitment and links before promotion. Verification reads the actual product rows at
+one stable head, then records both that head and the post-verification head. Completion compares the latter
+against the runner's matching retirement witness; exact completed retries ignore newer serving writes.
+
+This slice handles authority only (users, groups, members, invitations, mutation receipts, epochs and the
+six opaque shared-account kinds). Nonempty deferred kinds, including the admission rows required by enabled
+users or group members, and blocked mutation payloads are refused before reservation. Filesystem placement is
+not supported by this slice. Later importers must extend the staged closure, product read-back and bounded
+link/fill work for those kinds; an ordinary bootstrap is not a substitute for importing registry or admission.
+
+Enrollment linking still reads all existing native enrollments for duplicate detection in the account library.
+On an owned replica set, inserting one enrollment and consuming its stage with 10, 100 and 1,000 existing
+rows took 72.93, 60.50 and 71.39 ms respectively (one measured unit at each size). The measured writer, stage
+deletion, fence and marker charged 4 documents, 11 keys and 1,040 BSON bytes each; the protocol's progress
+row is additional. These are sample times, not an elapsed-time guarantee: read work grows with the number of
+existing enrollments even though the native write charge does not. No separate enrollment lookup was added.
+
+An ordinary handle stops reading the transfer control row in its writing units only after a guarded unit
+has received majority acknowledgement and observed or installed the serving layout in that transaction.
+That proof is local to the handle: a laid-out database is no longer a pristine reservation target. An
+unconfirmed commit does not grant the proof. Do not replace or restore the database under a running handle.
+
+First copy records the native UUIDs and schemas of the transfer's own and checked collections, including
+control. Read-back, verification and the first completion reject missing, replaced or changed collections;
+first completion does not re-admit unrelated empty namespaces after retirement. The reservation keeps a
+separate durable anchor so that loss of control is not mistaken for an ordinary target. A start cannot lay
+out a database over orphaned, unlaid transfer data.
+
+Nobody but the transfer touches the target database from reservation until Complete. MongoDB does not fence
+another principal's destructive DDL against the import's data or control namespaces after the last inspection
+that precedes a decision. A catalogue change visible before the inspection is refused, not repaired silently.
+Reopened importers must match the admitted deployment and account key before new work, and their native limits
+must fit every admitted singleton link before promotion. Receipt recovery does not require the deployment to match.
+
+If no surviving record names the reservation, standing reports the remaining target as Empty if pristine, otherwise Occupied.
+The identity of a transfer target is the native identity of the runtime's head collection. A database whose head collection
+was dropped and created again is therefore another target: it is reported by what it holds (Occupied, and a journal
+read for the old reservation answers a wrong reservation), also when records of the old reservation survive in it. In
+both cases the transfer does not go on and the source stays frozen until an operator has looked.
+
+#### Family control (supersedes the authority slice's blocked-result restriction above)
+
+Before the first release, a target reserved by an earlier build of the importer is not continued by a later build.
+
+`MongoTransferKindSeam` is the plug-in surface. Only authority is installed by default; a nonempty
+kind without its family still refuses preflight. This is not a filesystem importer or a complete native
+contract leg. In particular no enabled account or membership bypasses the deferred admission projections.
+The family's `stage`/`restore` are reversible scratch codecs, not its product encoder. Preflight walks the
+frozen records, including the actual native account documents; a codec can read a field's first block using
+the previous real field's last grid key, not an invented cursor. It declares its worst indivisible product
+cost and any bounded primary-prefix group. The control charges the focus and its cleanup separately.
+The integration caller must pass the runner's same `Bounds` to `MongoTransfer.open`. A reservation records
+those row and byte ceilings; another configuration cannot resume its writes. Preflight packs possible pages
+under those ceilings, including block checkpoint BSON, the control replacement, and room for both cursor
+positions, the runtime fence and the measured receipt. Copy enforces the actual byte total before commit.
+
+Each reference has its own reservation-bound progress row; a full non-final grid window checkpoints SHA-256
+at a compression boundary in the same commit as the block. The final window compares the whole hash and
+persists no SHA tail. Validation checks the commitment of every stage row and its strong link targets, the
+completion of the obligations and the canonical encoding of semantic streams. Registered families then check
+reverse coverage, including empty families. Only a committed end of that sweep enables promotion. A partial
+promotion resumes at its committed focus and family position; ordinary start and writes remain fenced.
+Blocked mutation results go through the native receipt codec under a whole-datum charge (canonical length
+at most a third of the production page-byte budget). Opaque fields need no JSON conversion. Readback's
+sparse block directory contains bounded, charged parent/field locators from **products**, never copied bytes.
+
+Measurements on an owned replica, using the test family's product-written space and profiles (one blocked
+profile descriptor), in documents / index entries / BSON bytes:
+
+| Operation | Measured charge |
+|---|---:|
+| Profile stage row alone (largest in 256-profile fixture) | 1 / 3 / 1,297 |
+| Full grid piece alone | 1 / 2 / 1,049,780 |
+| Copy that piece, including SHA progress and receipt | 5 / 6 / 1,053,325 |
+| One copy page of 256 profiles (the row ceiling) | 260 / 772 / 334,909 |
+| One validation step / first authority promotion | 4 / 4 / 2,946 and 5 / 8 / 3,229 |
+
+At the last copy commit, the 2-profile and 256-profile runs had 19 and 273 stage rows respectively, plus
+one block progress document each: 1,062,946 and 1,392,278 BSON bytes; 57 and 819 index entries. This is
+logical scratch, not filesystem allocation, journal size or a prediction of the production disk high-water mark.
+A prepared copy page commits whole or not at all. Maintenance counts the resulting BSON, including deleted
+inputs, the fence and the receipt, before allowing the transaction to commit.
+
+When primary order does not suffice *within* a group, validation may sort that group, not a whole lineage.
+For a declared group, the control first journals the completed point probes. Family validation then reads
+the focus in a fresh bounded unit and measures the primary-prefix BSON and count before fetching the group. On the measured visible-interval
+shape, 844 bytes a row, **9,938** rows fit after reading the focus (8,387,672 group BSON bytes, **173 ms** for
+the journaled validation call, 4 documents / 4 entries / 4,553 BSON bytes written). This was a real
+import with the interval generation links closed; one additional row was refused in frozen preflight. The limit is bytes remaining in the validation unit,
+not a promise of 9,938 for other shapes. Preflight counts both rows and bytes by primary prefix and refuses
+an oversized group with `Limit`, kind and range, before reservation. Production's largest measured
+(lineage, segment kind) group was 1,595 (99th percentile 25); its largest lineage had 5,554 across kinds.

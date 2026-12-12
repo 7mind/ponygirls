@@ -119,13 +119,14 @@ CREATE TABLE IF NOT EXISTS ch_file_manifest(
   FOREIGN KEY(source,epoch,file_index) REFERENCES ch_file_epochs(source,epoch,file_index));
 
 -- The earlier offline downgrade scripts cannot reconstruct external content. The inventory's foreign keys
--- lead back to ch_file_sources even after purge or acknowledgement; also refuse a tagged archive row before
--- any tail was reserved. The upload relation and revision columns may already be absent after a native down.
+-- of named extents lead back to ch_file_sources. An independently committed object reservation can have no
+-- source, so count any object row too. Also refuse a tagged archive row before any tail was reserved. The
+-- upload relation and revision columns may already be absent after a native down.
 CREATE OR REPLACE FUNCTION ch_has_external_file_placement() RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
   external_placement boolean;
 BEGIN
-  external_placement := EXISTS(SELECT 1 FROM ch_file_sources);
+  external_placement := EXISTS(SELECT 1 FROM ch_file_sources) OR EXISTS(SELECT 1 FROM ch_file_objects);
   IF NOT external_placement AND EXISTS(SELECT 1 FROM pg_attribute
     WHERE attrelid=to_regclass('ch_revisions') AND attname='files_binding' AND NOT attisdropped) THEN
     SELECT EXISTS(SELECT 1 FROM ch_revisions WHERE files_binding IS NOT NULL) INTO external_placement;

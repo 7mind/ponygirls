@@ -49,6 +49,12 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   private[chronicle] def trySweepTransaction[A](f: Connection => A): Option[A] = PostgresFailures.boundary {
     if(lane==Database.Lane.Gated) gate.tryRun(transactions.transaction(f)) else Some(transactions.transaction(f))
   }
+  /** Fixture-only placement: once a shard is held neither publication nor work admission may queue. */
+  private[chronicle] def tryPlacementTransaction[A](f: Connection => A): Option[A] = PostgresFailures.boundary {
+    if(lane==Database.Lane.Gated) gate.tryRun(transactions.tryTransaction(f)).flatten else transactions.tryTransaction(f)
+  }
+  private[chronicle] def separateReservedAdmission: Boolean = runtime.reserved ne runtime.background
+  private[chronicle] def tryPlacementGateSession[A](f: Connection => A): Option[A] = PostgresFailures.boundary(runtime.reserved.tryTransaction(f))
   /** The background admission's shared permits. */
   lazy val background: Database = new Database(config,profiles,runtime,Database.Lane.Background,gate)
   /** Long background work (PostgresMaintenance, retirements, abandoned generations): each transaction takes a publication gate
@@ -57,6 +63,8 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   /** A publication's staging transaction: a publication gate permit (waiting at most the publication timeout), then the
     * background admission, its statements under the publication timeout. */
   def publication[A](f: Connection => A): A = PostgresFailures.boundary(gate.run(publicationTimeout)(runtime.background.extendedTransaction(publicationTimeout)(f)))
+  private[chronicle] def readPublication[A](f: Connection => A): A =
+    PostgresFailures.boundary(gate.run(publicationTimeout)(runtime.background.extendedReadOnlyTransaction(publicationTimeout)(f)))
   /** Lease renewals (restart-robustness spec §4, D3; §5 deviation A): the renewal permit, which no other work takes, so
     * they never wait behind publication statements, failure records or any other transaction for a connection (one
     * connection: the one admission). */
@@ -378,8 +386,8 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   def this(db: Database,config: Config,layout: RevisionLayoutPolicy) = this(db,config,layout,RawStream.Policy.production,logstage.IzLogger())
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
   // The graph uses the native primary constructor. Only explicit PG fixture construction overrides this value.
-  private[chronicle] def filePlacement: Option[PostgresFileWrites.External] = None
-  private lazy val files=filePlacement
+  private[chronicle] def fileStaging: Option[PostgresFileWrites.Staging] = None
+  private lazy val files=fileStaging.map(_.selected)
   private lazy val rawStore=new PostgresRawStore(db,this,config,raws,files)
   def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = rawStore.raw(reader,id,revision)
   def manifest(reader: String,judged: AccountReading => Unit,id: UUID,revision: Option[Int]): RawManifest = rawStore.manifest(reader,judged,id,revision)
@@ -464,9 +472,10 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
             receipt
         }
       }
-    files match {
+    fileStaging match {
       case None => joined(None,_ => ())
-      case Some(external) =>
+      case Some(staging) =>
+        val external=staging.selected
         val prospective=db.transaction { c =>
           c.setReadOnly(true)
           OwnerTargets.enabled(c,owner,false)
@@ -474,7 +483,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
         }.getOrElse(UUID.randomUUID())
         def staged(id: UUID): IngestReceipt = {
           val token=external.token(id,OwnerScope.Writer,r.requestId)
-          external.staging(token) {
+          staging(token) {
             PostgresFileWrites.confirmed[IngestReceipt,IngestReceipt](done => joined(Some((external,token)),done)) { expected =>
               db.transaction { c =>
                 OwnerTargets.enabled(c,owner,true)
@@ -860,7 +869,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
     }
   }
   /** A run's staged generation no longer belongs to it, or its job's claim ended: the publication stops at the batch. */
-  private final class StaleStaging extends RuntimeException("stale staged generation",null,false,false)
+  private final class StaleStaging extends RuntimeException("stale staged generation",null,true,false)
   /** A transaction of a publication's phase P (ingest-limits spec §5.2.4, §5.2.5): the claim still valid and its run still
     * owning the staged generation, whose row it locks against the sweep (`StagedLock.Write` for a batch that records its
     * resume step, `Share` for the search-row writers). The job row is not locked: a renewal, which locks it, never waits
@@ -886,9 +895,20 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   }
   protected def beforePiecesRewrite(): Unit = ()
   protected def installPreparedPieces(work: => Unit): Unit = work
-  protected def piecesPreparationLane(lane: PiecesPreparation.Lane): PiecesPreparation.Lane = lane
+  protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = lane
   protected def piecesCountLimit: Int = ponygirls.retrieval.RetrievalUnit.MaxManifestPieces
-  private def preparePieces(claim: Claim,generation: UUID): Option[PiecesPreparationJournal.Attempt] = PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.Lane {
+  private def preparePieces(claim: Claim,generation: UUID): Option[PiecesPreparationJournal.Attempt] = PiecesPreparation.prepare(claim,generation,piecesPreparationLane(new PiecesPreparation.CandidateLane {
+    private def revisionBound(c: Connection): Boolean = claim.revisionBinding.matches(claim) &&
+      Sql.one(c,"SELECT 1 FROM ch_revisions WHERE session_id=? AND revision=? AND binding_id=?",claim.sessionId,claim.revision,claim.revisionBinding.id)(_ => true).contains(true)
+    def readCandidate[A](work: PiecesPreparation.CandidateRead => A): A = db.searchUnits.readCandidate { (c,reader,pieces,latest) =>
+      def authorized(): Boolean = revisionBound(c) && Sql.one(c,"""SELECT 1 FROM ch_users u JOIN ch_owner_targets t ON t.owner=u.id
+        WHERE u.id=? AND u.enabled AND t.profile=? AND t.epoch=?""",claim.owner,claim.profile,claim.targetEpoch)(_ => true).contains(true) &&
+        ChronicleIndexing.read(c,db.indexingDefaultEnabled,claim.owner).admits(claim) &&
+        Sql.one(c,s"""SELECT 1 FROM ch_jobs j WHERE $validJob AND EXISTS (
+          SELECT 1 FROM ch_staged_generations st WHERE st.generation=? AND st.job_id=j.id AND st.run_id=j.run_id)""",
+          (jobArgs(claim) :+ generation)*)(_ => true).contains(true)
+      work(PiecesPreparation.CandidateRead(reader,pieces,db.searchUnits.publicationProfile,db.profiles,latest,() => authorized()))
+    }
     def unit[A](work: PiecesPreparation.Scope => A): A = db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>
       lockStagingJob(c,claim)
       val reader=new PostgresPublicationPieces(c)
@@ -896,8 +916,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       val target=PostgresPiecesPreparation.target(c,claim.owner)
       PostgresArchive.this.requireStaging(c,claim,generation,StagedLock.Write)
       // Owner, target and preference are held. Neither the immutable revision nor the source and job need a row lock.
-      val authorized=target.contains(OwnerTarget(claim.profile,claim.targetEpoch)) && claim.revisionBinding.matches(claim) &&
-        Sql.one(c,"SELECT 1 FROM ch_revisions WHERE session_id=? AND revision=? AND binding_id=?",claim.sessionId,claim.revision,claim.revisionBinding.id)(_ => true).contains(true)
+      val authorized=target.contains(OwnerTarget(claim.profile,claim.targetEpoch)) && revisionBound(c)
       work(PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,db.profiles,new PostgresPiecesPreparation(c),() => authorized))
     }
     def requireStaging(): Unit = staging(claim,generation,StagedLock.Share)(_ => ())
@@ -921,7 +940,10 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
         val prepared=preparePieces(claim,staged.generation)
         switch(claim,staged.generation,counts.passages,rows.parent,searched,prepared)
     }
-  } catch { case _: StaleStaging => false }
+  } catch {
+    case stale: StaleStaging if stale.getSuppressed.isEmpty => false
+    case stale: StaleStaging => throw StorageFailure(StorageFailureClass.Fault,None,stale)
+  }
   /** Whether the claim's publication may continue the source's published generation incrementally (ingest-limits spec
     * §5.6.2, eligibility): `indexing.incrementalPublication`; the published generation is a version of a lineage with a cut
     * under the configured horizon, of the claim's profile and not retired; its revision and the claim's are revisions of
