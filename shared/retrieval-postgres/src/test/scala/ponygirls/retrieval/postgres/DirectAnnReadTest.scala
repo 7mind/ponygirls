@@ -104,11 +104,16 @@ private[postgres] object DirectAnnReadFixture {
     (centre,targets,rest)
   }
   val orders=List("forward","reverse","seeded")
+  def inOrder[A](xs: Vector[A],order: String): Vector[A] = order match {
+    case "forward" => xs
+    case "reverse" => xs.reverse
+    case "seeded" => new Random(93671L).shuffle(xs)
+  }
   def corpus(p: RetrievalProfile,g: Int,order: String): (Seq[Chunk],Seq[Ask]) = {
     val (centre,targets,rest)=randomVectors(p.space.dimensions)
     val equal=Vector.tabulate(g)(i => Chunk(s"duplicate-${i%4}",i/4,centre))
     val input=equal++rest++targets
-    val chunks=if(order=="forward") input else if(order=="reverse") input.reverse else new Random(93671L).shuffle(input)
+    val chunks=inOrder(input,order)
     (chunks,targets.map(t => Ask(t.source,t.v,1)) :+ Ask("centre",centre,if(g==0) 1 else 4))
   }
 }
@@ -204,31 +209,37 @@ class DirectAnnReadTest extends munit.FunSuite {
     DirectAnnFixture.Publication(ns,p,src.copy(chunks=vs.indices.map(i => src.chunks.head.copy(id=s"chunk-$i")).toList),vs)
   }
 
-  test("the chunk prefix merges equal half-distances across entries by encoded source then ordinal") {
+  for(build <- DirectAnnReadFixture.orders) test(s"equal half-distances merge by encoded source and ordinal on adjacent pages ($build)") {
     DirectAnnFixture.withPredecessor { store =>
       val ns=DirectAnnReadFixture.namespace; val p=Mixed.profile; val nearest=List(1d,0d,0d)
       val a=List(1d,0.25d,0d); val b=List(1d,-0.25d,0d); val far=List(0d,0d,1d)
-      def publication(id: String,vs: List[List[Double]])=item(ns,p,id,vs)
-      store.plant(List(publication("n",List(nearest)),publication("a",List(a,b,a)),publication("b",List(a)),
-        publication("c",List(b,a,b)),publication("d",List(far))))
-      store.upgrade(); provision(store,p)
+      val chunks=Vector("n" -> List(nearest),"a" -> List(a,b,a),"b" -> List(a),
+        "c" -> List.tabulate(13)(i => if(i%2==0) b else a),"d" -> List(far)).flatMap { (id,vs) =>
+        vs.zipWithIndex.map((v,i) => DirectAnnReadFixture.Chunk(id,i,v))
+      }
+      DirectAnnReadFixture.plant(store,p,DirectAnnReadFixture.inOrder(chunks,build))
       store.tx { c =>
         val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="")
         val exact=store.reader(ns,p,SemanticScan.Exact)
         assertEquals(exact.search(c,q,Some(nearest)).hits.map(h => h.id -> h.chunk.id),List("n","a","b","c","d").map(_ -> "chunk-0"))
-        val order=List("n" -> 0,"a" -> 0,"a" -> 1,"a" -> 2,"b" -> 0,"c" -> 0,"c" -> 1,"c" -> 2,"d" -> 0)
-        for(fetch <- List(4L,5L,6L,productionFetch)) {
+        val order=List("n" -> 0,"a" -> 0,"a" -> 1,"a" -> 2,"b" -> 0)++(0 until 13).map("c" -> _)++List("d" -> 0)
+        val slots=4; val pagedFetch=slots.toLong*PostgresCandidatePolicy.annChunksPerCandidate
+        for(fetch <- List(4L,5L,6L,pagedFetch,productionFetch)) {
           val plan=statement(ns,p,q,nearest,fetch,_ => "true","true")
           assertEquals(read(c,p,plan).map(h => h.id -> h.ordinal),order.take(fetch.toInt))
         }
-        val index=new PostgresRetrieval(ns,Some(p),2,0)
-        val pages=List(0,1).map { offset =>
-          val ask=q.copy(limit=1,offset=offset); val v=DirectAnnReadFixture.vector(nearest)
-          val st=DirectAnnReadFixture.withEntry(index.plan(c,ask,Some(nearest)),p,ask,v,2L*PostgresCandidatePolicy.annChunksPerCandidate)
+        val index=new PostgresRetrieval(ns,Some(p),slots,0)
+        val exactWindow=new PostgresRetrieval(ns,Some(p),slots,SemanticScan.Exact)
+        val pages=List(0,2).map { offset =>
+          val ask=q.copy(limit=2,offset=offset); val v=DirectAnnReadFixture.vector(nearest)
+          val st=DirectAnnReadFixture.withEntry(index.plan(c,ask,Some(nearest)),p,ask,v,pagedFetch)
           val (hits,total,pending)=DirectAnnReadFixture.page(c,p,st)
-          assertEquals(total,2L); assertEquals(pending,0L); hits.map(h => h.id -> h.chunk.id)
+          val control=exactWindow.search(c,ask,Some(nearest))
+          assertEquals((hits,total,pending),(control.hits,control.total,control.pending))
+          assertEquals(hits.map(h => java.lang.Double.doubleToRawLongBits(h.score)),control.hits.map(h => java.lang.Double.doubleToRawLongBits(h.score)))
+          assertEquals(total,4L); assertEquals(pending,0L); hits.map(h => h.id -> h.chunk.id)
         }
-        assertEquals(pages.flatten,List("n" -> "chunk-0","a" -> "chunk-0"))
+        assertEquals(pages,List(List("n" -> "chunk-0","a" -> "chunk-0"),List("b" -> "chunk-0","c" -> "chunk-0")))
       }
     }
   }

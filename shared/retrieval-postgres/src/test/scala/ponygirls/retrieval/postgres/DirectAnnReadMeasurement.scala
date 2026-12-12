@@ -12,8 +12,13 @@ private[postgres] object DirectAnnReadMeasurement {
   import Jdbc.*
   import DirectAnnReadFixture.*
   private def nodes(node: Json): List[Json]=node :: node.hcursor.get[List[Json]]("Plans").getOrElse(Nil).flatMap(nodes)
+  private def binding(x: Value): String = x match {
+    case b: Array[Byte] => "bytea:"+java.util.HexFormat.of().formatHex(b)
+    case BytesArray(xs) => "bytea[]:"+Json.fromValues(xs.map(b => Json.fromString(java.util.HexFormat.of().formatHex(b)))).noSpaces
+    case other => other.toString
+  }
   private def observe(c: Connection,p: RetrievalProfile,route: String,sql: RetrievalPlan,path: Path): Unit = {
-    Files.writeString(Path.of(path.toString+".sql"),sql.sql+"\n-- bindings:\n"+sql.args.mkString("\n"))
+    Files.writeString(Path.of(path.toString+".sql"),sql.sql+"\n-- bindings:\n"+sql.args.map(binding).mkString("\n"))
     def decode(r: java.sql.ResultSet) = (Option(r.getString("source_id")).map(unkey),r.getInt("ordinal"),r.getLong("total"),r.getLong("pending"))
     def page()=if(route=="entry") DirectAnnScan.read(c,p.space.dimensions,sql)(decode) else rows(c,sql.sql,sql.args*)(decode)
     val before=System.nanoTime(); val cold=page(); val middle=System.nanoTime(); val warm=page(); val after=System.nanoTime()
@@ -47,6 +52,34 @@ private[postgres] object DirectAnnReadMeasurement {
       for(label <- List("broad","selective")) store.tx { c =>
         val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",principals=Principals.one(if(label=="broad") "reader" else "duplicate-3"),limit=1)
         plans(c,p,q,centre,1).foreach { (route,plan) => observe(c,p,route,plan,out.resolve(s"fixed-$group-$label-$route")) }
+      }
+    }
+  }
+
+  /** Distinct entries share one crossing distance. In the eight-entry cell the first two source keys
+    * have two references each, so all three winning sources fit in the twelve kept chunks. Entries at
+    * greater distances also fit the entry FETCH but must not be expanded. */
+  private def sharedCut(out: Path,entries: Int,perEntry: Int,budget: Int): Unit = {
+    val d=DirectAnnFixture.Window.dimensions; val p=profile(d); val (_,targets,rest)=randomVectors(d)
+    val wanted=1d :: List.fill(d-1)(0d); val ordinals=Array.fill(4)(0)
+    val tied=Vector.tabulate(entries*perEntry) { i =>
+      val source=if(entries==2) i%4 else if(i<4) i/2 else 2+i%2
+      val entry=(i%entries + i/entries.max(4))%entries
+      val ordinal=ordinals(source); ordinals(source)+=1
+      Chunk(s"duplicate-$source",ordinal,wanted.updated(1+entry/2,if(entry%2==0) 0.125d else -0.125d))
+    }
+    DirectAnnFixture.withPredecessor { store =>
+      plant(store,p,tied++rest++targets)
+      store.tx { c =>
+        val q=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",limit=budget)
+        plans(c,p,q,wanted,budget).foreach { (route,plan) => observe(c,p,route,plan,out.resolve(s"shared-cut-$entries-$perEntry-$route")) }
+        val ns=key(namespace); val w=vector(wanted); val g=DirectAnnScan.gate(d,"true")
+        val l=DirectAnnScan.leg(ns,p,w,ScopeSql.sources(ns,q.scope,false),_ => "true",budget.toLong*PostgresCandidatePolicy.annChunksPerCandidate)
+        val cuts=RetrievalPlan(s"""WITH wanted AS MATERIALIZED(SELECT ?::vector AS v),${g.sql},picked AS MATERIALIZED(${l.sql})
+          SELECT ann_gate.state AS ann_state,x.source_id,x.ordinal,ch.ann_entry_id FROM ann_gate JOIN picked x ON true
+          JOIN pony_retrieval_chunks ch ON ch.namespace=? AND ch.id=x.id ORDER BY x.source_id,x.ordinal""",List[Value](w)++g.args++l.args:+ns)
+        val keys=DirectAnnScan.read(c,d,cuts)(r => (unkey(r.getString(2)),r.getInt(3),r.getLong(4)))
+        println(s"shared cut retained (source,ordinal,entry) $keys")
       }
     }
   }
@@ -97,11 +130,15 @@ private[postgres] object DirectAnnReadMeasurement {
         exec(c,"INSERT INTO pony_retrieval_source_admission(namespace,source_id,account) VALUES(?,?,?)",key(namespace),key("pad-0"),ScopeSql.account(name))
         val base=ControlledFixtures.query(RetrievalMode.Semantic).copy(text="",limit=window)
         val exact=store.reader(namespace,p,SemanticScan.Exact)
-        val controls=List(("exact",exact,base),("small-reader",index,base.withReader(name)),
-          ("among-empty",index,base.copy(among=Some(SourceIds.of(Set.empty)))),
-          ("among-one",index,base.copy(among=Some(SourceIds.of(Set("near-1"))))))++
-          Option.when(chunkCount<=PostgresCandidatePolicy.exactScanChunks)(("inclusive",index,base))
-        controls.foreach { (route,handle,q) => observe(c,p,route,handle.plan(c,q,Some(wanted)),out.resolve(s"$label-absent-$route")) }
+        def record(route: String,handle: PostgresRetrieval,q: RetrievalQuery): Unit =
+          observe(c,p,route,handle.plan(c,q,Some(wanted)),out.resolve(s"$label-absent-$route"))
+        record("exact",exact,base)
+        if(chunkCount<=PostgresCandidatePolicy.exactScanChunks) record("inclusive",index,base)
+        for((scope,q) <- List("small-reader" -> base.withReader(name),
+          "among-empty" -> base.copy(among=Some(SourceIds.of(Set.empty))),
+          "among-one" -> base.copy(among=Some(SourceIds.of(Set("near-1")))))) {
+          record(s"$scope-exact",exact,q); record(scope,index,q)
+        }
       }
     }
   }
@@ -110,6 +147,8 @@ private[postgres] object DirectAnnReadMeasurement {
     val out=Path.of(args(0)); Files.createDirectories(out)
     args(1) match {
       case "random" => randomExperiment(out)
+      case "shared-pair" => sharedCut(out,2,400,1)
+      case "shared-cut" => sharedCut(out,8,50,3)
       case "fixed" => args.drop(2).map(_.toInt).foreach(fixed(out,_))
       case "scale" => scale(out,args(2).toInt,args(3).toInt,args(4).toInt)
     }

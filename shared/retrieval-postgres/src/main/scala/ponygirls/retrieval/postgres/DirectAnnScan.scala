@@ -45,6 +45,9 @@ private[postgres] object DirectAnnScan {
     val hits=DirectAnnContracts.orderedEntries(ns,binding,wanted,RetrievalPlan("SELECT namespace,ann_entry_id FROM admitted_refs",Nil),fetch)
     // All entries at the same half-distance see the same remaining quota. After taking each entry's
     // possible prefix, the final limit resolves competing prefixes by chunk keys, never by entry ID.
+    // The reverse index does not order references by those keys. At the crossing distance, sorting can
+    // consume the sum of ALL tied entries' admitted references (and inspect rejected refs for admission),
+    // not just F or one entry's list. Only the existing statement deadline bounds this work.
     RetrievalPlan(s"""WITH admitted_refs AS NOT MATERIALIZED(${refs.sql}),hits AS MATERIALIZED(${hits.sql}),
       quotas AS (SELECT *,?::bigint-coalesce(sum(matches) OVER (ORDER BY distance
         GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS remaining FROM hits),
