@@ -22,6 +22,8 @@ private[chronicle] object HeldRestorePreparation {
     case Absent, SameSpace, Occupied, Stale
     case Reconcile(key: PiecesPreparationJournal.Key)
     case Omitted(session: UUID,generation: UUID,reason: HeldPiecesProof.Reason)
+    /** Terminal for this attempt; the durable phase names the refusal. Only open can start a new proof. */
+    case Rejected(at: HeldRestoreJournal.Cursor,reason: HeldRestoreJournal.Refusal)
     case More(cursor: Cursor)
     /** Exact journal binding and port-verified but uninstalled token. A subsequent switch must still
       * authenticate this whole record and live authority together on its OWN joined transaction. */
@@ -43,6 +45,15 @@ private[chronicle] object HeldRestoreWork {
     def source: HeldPiecesWork.View
     def ordinary: PiecesPreparationJournal.Key => Vector[PiecesPreparationJournal.Attempt]
     def journal: HeldRestoreJournal.Journal
+    def forgetEndedProof(r: HeldRestoreJournal.Row): Unit
+  }
+  /** Called after retiring the exact token and writing its terminal row, in the same joined unit.
+    * Never invalidate another prover's checkpoint, even if its generation and digest happen to agree. */
+  def forgetEnded(r: HeldRestoreJournal.Row,source: HeldPiecesWork.View,journal: HeldRestoreJournal.Journal)(erase: => Unit): Unit = {
+    Check(r.phase==HeldRestoreJournal.Phase.ContentChanged && journal.current.contains(r) &&
+      source.checkpoint().exists(p => p.done && p.cursor.attempt==r.seal.attempt && p.cursor.session==r.cursor.session),
+      "conflict","ended restore does not own this source proof")
+    erase
   }
   trait Lane { def unit[A](session: UUID,proofWrite: Boolean)(work: Scope => A): A }
 }
@@ -138,11 +149,21 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
       case Subject.Bad(g,_) => s.ordinary(PiecesPreparationJournal.Key(id,g))
       case _ => Vector.empty
     }
-    val stage=row.filter(r => sub match {
-      case Subject.Ready(b,_,_) => r.seal.binding.fence.incarnation==b.fence.incarnation
-      case _ => false
-    }).flatMap(_.stage)
-    Witness(sub,s.source.checkpoint(),row,ordinary,stage.map(t => s.index.stageStatus(t.stage)))
+    val proof=s.source.checkpoint()
+    val status=row.flatMap(r => r.stage.flatMap { t =>
+      val current=r.phase!=Phase.ContentChanged && proof.exists(_.cursor.attempt==r.seal.attempt) && (sub match {
+        case Subject.Ready(b,_,_) => r.seal.binding==b
+        case _ => false
+      })
+      if(current) Some(s.index.stageStatus(t.stage)) else {
+        // A fresh proof can supersede an abandoned AND physically collected predecessor. For this
+        // retirement the CAS witness is the complete journal anchor, not liveness of the old leaf.
+        // A missing/mismatched anchor is a conflict; no storage or port refusal is caught here.
+        identityOf(r)
+        check(s.journal.anchor(t.stage.incarnation,t.stage.version).contains(t.stage)); None
+      }
+    })
+    Witness(sub,proof,row,ordinary,status)
   }
   private def guarded(id: UUID)(work: (Scope,() => Unit) => Outcome): Outcome = {
     var before=Option.empty[Witness]; var after=Option.empty[(Witness,Outcome)]
@@ -163,7 +184,12 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
             val out=after.get._2
             (before.get.journal,seen.journal) match {
               case (Some(prior),Some(recorded)) if prior.cursor.attempt==recorded.cursor.attempt && prior.cursor!=recorded.cursor =>
-                borrow(s,recorded.seal) { read =>
+                if(recorded.phase==Phase.ContentChanged) {
+                  // The same atomic end invalidated the proof. Requiring its borrow now would turn
+                  // the exact committed after-state into a stale refusal on a lost acknowledgement.
+                  check(seen.proof.isEmpty && prior.phase==Phase.Verify && prior.stage==recorded.stage)
+                  out
+                } else borrow(s,recorded.seal) { read =>
                   current(s,recorded)
                   val replay=transition(s,prior,recorded,read)
                   check(replay==recorded)
@@ -173,7 +199,14 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
             }
           } else if(before.contains(seen)) {
             compared=true
-            work(s,() => ())
+            val out=work(s,() => ())
+            // beginDescription alone cannot distinguish an identical request with a foreign page.
+            // Compare/write the first page before this recovery can commit its new journal row.
+            (seen.journal,s.journal.current) match {
+              case (Some(prior),Some(recorded)) if prior.phase==Phase.Description && recorded.phase==Phase.Pairs && prior.cursor.attempt==recorded.cursor.attempt =>
+                borrow(s,recorded.seal)(read => step(s,recorded,read,() => ()))
+              case _ => out
+            }
           } else throw e
         } catch { case NonFatal(o) if !compared || StorageFailure.classOf(o).nonEmpty =>
           if(o ne e) e.addSuppressed(o); throw e
@@ -216,6 +249,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
         }
       }}
       case Cursor.Preparing(at) => guarded(at.session) { (s,mark) => s.journal.current match {
+        case Some(r) if r.cursor==at && r.phase==Phase.ContentChanged => Rejected(at,HeldRestoreJournal.Refusal.ContentChanged)
         case Some(r) if r.cursor==at => borrow(s,r.seal)(read => step(s,r,read,mark))
         case _ => Stale
       }}
@@ -228,6 +262,16 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     current(s,r)
     if(r.phase==Phase.Sealed) return result(r)
     mark()
+    if(r.phase==Phase.Verify && r.appended.next==r.seal.binding.count && r.appended.digest!=r.seal.request.held.contentDigest) {
+      // This is the fold actually accepted by the port (checked by current), never a rehash of
+      // earlier source leaves. A later source repair cannot make this particular attempt seal.
+      if(!read.verify(HeldAccess.Import(r.seal.request))) PublicationPieces.stale()
+      val ended=r.copy(cursor=r.cursor.copy(sequence=Math.incrementExact(r.cursor.sequence)),phase=Phase.ContentChanged)
+      s.index.abandonStage(r.stage.get.stage)
+      s.journal.save(ended); s.forgetEndedProof(ended)
+      if(ready(s,r.cursor.session)!=Right(r.seal.binding)) PublicationPieces.stale()
+      return Rejected(ended.cursor,HeldRestoreJournal.Refusal.ContentChanged)
+    }
     val next=transition(s,r,r,read)
     s.journal.save(next); current(s,next)
     if(!read.verify(HeldAccess.Import(r.seal.request))) PublicationPieces.stale()
@@ -313,7 +357,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
         check(page.nonEmpty && page.forall(p => p.ordinal.isInstanceOf[HeldOrdinal.Legacy] && p.components.nonEmpty))
         val next=page.foldLeft(r.appended)(HeldProgress.append)
         check(imported(s.index.restorePart(r.stage.get,RestorePart.Chunks(r.appended.next,page))(authority,verifier))==next)
-        check(next.next<=t.chunkCount && (next.next!=t.chunkCount || next.digest==t.contentDigest))
+        check(next.next<=t.chunkCount)
         r.copy(appended=next,phase=if(next.next==t.chunkCount) Phase.Verify else Phase.Append)
       case Phase.Verify =>
         check(r.appended==StageProgress(t.chunkCount,t.contentDigest))

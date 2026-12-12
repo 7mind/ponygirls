@@ -16,6 +16,12 @@ final class PostgresHeldRestorePreparationTest extends HeldRestorePreparationCon
   def damagePosting(a: SessionArchive,chunk: java.util.UUID): Unit = a.asInstanceOf[PostgresArchive].db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ch_search_chunks WHERE id=?",chunk),1))
 
   def clearDisabledTarget(a: SessionArchive): Unit=a.asInstanceOf[PostgresArchive].db.transaction { c => Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner=?",PiecesPreparationContract.Owner); () }
+  def changeHeldLeaf(a: SessionArchive,id: java.util.UUID): () => (() => Unit) = {
+    val db=a.asInstanceOf[PostgresArchive].db
+    def original(): Unit=db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=NULL WHERE id=? AND ordinal=0",id),1))
+    original()
+    () => { db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET ordinal=0 WHERE id=? AND ordinal IS NULL",id),1)); () => original() }
+  }
   test("creator refuses a locked source and cannot revive it after purge") { fixture({ (f,h,a,l) =>
     val db=a.asInstanceOf[PostgresArchive].db; val p=new HeldRestoreWriter(l)
     val before=p.open(h.id).asInstanceOf[HeldRestorePreparation.Outcome.More].cursor
@@ -31,9 +37,17 @@ final class PostgresHeldRestorePreparationTest extends HeldRestorePreparationCon
     val rollback=new IllegalStateException("roll back lock holder"); var purging=Option.empty[java.util.concurrent.Future[Unit]]
     def run(): Unit = db.searchUnits.writeJoined { (c,_,pieces,_) => l.joined(c,h.id,pieces,false) { _ =>
       val pid=Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
-      purging=Some(UploadHooks.started("purging-through-restore")(f.purgeFilled(h.id))._2)
-      assert(UploadHooks.await(Sql.one(c,"""SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
-        AND ?=ANY(pg_blocking_pids(pid))""",pid)(_.getInt(1)).exists(_!=pid)))
+      val contender=new java.util.concurrent.CompletableFuture[Int]
+      purging=Some(UploadHooks.started("purging-through-restore") {
+        db.searchUnits.writeOwner { (connection,pending) =>
+          contender.complete(Sql.one(connection,"SELECT pg_backend_pid()")(_.getInt(1)).get)
+          val owner=PiecesPreparationContract.Owner
+          val owning=new PostgresOwnerMutations.Owning(connection,owner,db,pending)
+          owning.mutex(owner); assert(owning.purge(h.id))
+        }
+      }._2)
+      val waiting=UploadHooks.outcome(contender); assertNotEquals(waiting,pid)
+      assert(UploadHooks.await(Sql.one(c,"SELECT ?=ANY(pg_blocking_pids(?))",pid,waiting)(_.getBoolean(1)).get))
       if(!commit) throw rollback
     }}
     try { if(commit) run() else assert(intercept[IllegalStateException](run()) eq rollback) } finally purging.foreach(UploadHooks.outcome)

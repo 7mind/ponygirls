@@ -4,10 +4,13 @@ import java.util.UUID
 import ponygirls.retrieval.*
 
 /** Separate from both the ordinary publication history and the held-source checkpoint. No piece,
-  * component vector or callable proof is recorded. A stage anchor is for one exact life and version. */
+  * component vector or callable proof is recorded. A stage anchor is for one exact life and version.
+  * appended is the persisted fold accepted by the port, not proof of each prefix. Source changes
+  * between proof and append are detected at seal. ContentChanged loses this work and requires reproof. */
 private[chronicle] object HeldRestoreJournal {
   final case class Cursor(session: UUID,attempt: UUID,sequence: Long)
-  enum Phase { case Description, Pairs, Begin, Append, Verify, Sealed }
+  enum Phase { case Description, Pairs, Begin, Append, Verify, Sealed, ContentChanged }
+  enum Refusal(val code: String) { case ContentChanged extends Refusal("held-content-changed") }
   /** Fixed published revision pair index or a physical generated-tag locator, authenticated by digest. */
   final case class Seek(fixed: Option[Int],tag: String,digest: String)
   final case class Row(cursor: Cursor,seal: HeldPiecesProof.Seal,effective: RestoreSpec,phase: Phase,

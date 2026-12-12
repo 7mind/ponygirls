@@ -16,7 +16,9 @@ private[chronicle] final class MemoryHeldRestorePreparation(archive: MemoryArchi
           }
           def read(b: HeldPiecesProof.Binding,locator: String)=counts(b).drop(locator.toInt).headOption.map(_._1)
         }
-        work(new HeldRestoreWork.Scope { def hasSourceLock=true; def tags=seeks; def index=pieces; def source=v; def ordinary=k => { pieces.layout; history.history(k) }; def journal=restore })
+        work(new HeldRestoreWork.Scope { def hasSourceLock=true; def tags=seeks; def index=pieces; def source=v; def ordinary=k => { pieces.layout; history.history(k) }; def journal=restore
+          def forgetEndedProof(r: HeldRestoreJournal.Row): Unit=HeldRestoreWork.forgetEnded(r,v,restore)(held.erase())
+        })
       }
     }
   }

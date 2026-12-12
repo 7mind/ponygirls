@@ -545,6 +545,13 @@ through the port. A new proof after a consent cycle can replace only the last as
 life and version. Collection of abandoned bytes doesn't consume that anchor. Memory reopen means a new
 worker on the same archive, not restart durability.
 
+The held proof commits the whole publication, not each nonfinal leaf. If stored evidence changes after
+proof, a nonfinal append can therefore checkpoint different bytes. The checkpoint folds what the port
+actually accepted; reopening continues that fold, never rehashes the already staged prefix. At seal,
+`held-content-changed` ends a mismatching attempt, abandons its exact token and invalidates its proof
+in the same unit. Nothing is installed. Even if the source has since been repaired, that attempt's work
+is lost: opening the session again proves it afresh before replacing the abandoned stage.
+
 On an owned durable PostgreSQL cluster (`work_mem=4MB`, fsync, synchronous commit and full-page writes
 on), a two-piece source cost one 105-byte life tuple before proof. Removing the last piece's posting
 then left the same life plus a 381-byte proof-omission tuple, **no** restore checkpoint and no description.

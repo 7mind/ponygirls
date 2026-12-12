@@ -33,7 +33,9 @@ private[chronicle] final class PostgresHeldRestorePreparation(db: Database) exte
         }
       }
       // An absent first observation may never create/prove even if the source appears before return.
-      work(new HeldRestoreWork.Scope { def hasSourceLock=owner.isDefined; def tags=seeks; def index=pieces; def source=v; def ordinary=k => { pieces.layout; history.history(k) }; def journal=restore })
+      work(new HeldRestoreWork.Scope { def hasSourceLock=owner.isDefined; def tags=seeks; def index=pieces; def source=v; def ordinary=k => { pieces.layout; history.history(k) }; def journal=restore
+          def forgetEndedProof(r: HeldRestoreJournal.Row): Unit=HeldRestoreWork.forgetEnded(r,v,restore)(held.erase())
+        })
     }
   }
 }

@@ -88,8 +88,9 @@ object PostgresHeldRestorePreparationMeasurement {
       Using.resource(Database.withFactory(b,IndexProfileCatalog.current(b),meter(b.jdbcUrl,m))) { measured =>
         measured.transaction(c => Sql.one(c,"SELECT 1")(_.getInt(1))); require(m.sent.get()>0 && m.received.get()>0)
         // Host admission of the large plant, not a timing assertion or a retry of the measurement.
-        while(load.getSystemLoadAverage>=100) Thread.sleep(3000L)
-        println(s"PLANT $count x $dimensions Float32, v0 root, one generated tag, load=${load.getSystemLoadAverage}")
+        val admissionLoad=load.getSystemLoadAverage
+        require(admissionLoad>=0 && admissionLoad<100,s"large plant not admitted: one-minute load $admissionLoad")
+        println(s"PLANT $count x $dimensions Float32, v0 root, one generated tag, load=$admissionLoad")
         val line=new PiecesCarryFixture.Line(f,a,components,Vector(1),false); val first=line.next(1)
         require(f.withoutPreparation(f.archive.publishProblems(first,line.root(first,count,Vector.empty))))
         try {

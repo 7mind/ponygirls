@@ -20,6 +20,13 @@ final class MemoryHeldRestorePreparationTest extends HeldRestorePreparationContr
     }
   }
 
+  def changeHeldLeaf(a: SessionArchive,id: java.util.UUID): () => (() => Unit) = {
+    val archive=a.asInstanceOf[MemoryArchive]
+    val pub=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(archive).asInstanceOf[chronicle.storage.memory.MemoryPublications]
+    val (key,original)=archive.locked { val key=pub.vectorReferences(id); key -> pub.textVectors(key) }
+    val replacement=List(-1d,0d,0d); assertNotEquals(original,replacement)
+    () => { archive.locked { pub.textVectors.update(key,replacement) }; () => archive.locked { pub.textVectors.update(key,original) } }
+  }
   def clearDisabledTarget(a: SessionArchive): Unit = {
     val m=a.asInstanceOf[MemoryArchive]; m.locked {
       classOf[MemoryArchive].getDeclaredMethod("targets").invoke(m).asInstanceOf[scala.collection.mutable.Map[String,OwnerTarget]].remove(PiecesPreparationContract.Owner); ()

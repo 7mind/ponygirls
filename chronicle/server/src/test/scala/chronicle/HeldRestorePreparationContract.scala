@@ -42,7 +42,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     while(!stop(out) && out.isInstanceOf[Outcome.More] && i<10000) { out=p.advance(out.asInstanceOf[Outcome.More].cursor,width); i+=1 }
     assert(i<10000); out
   }
-  private def at(id: UUID,real: HeldRestoreWork.Lane,phase: Phase): Row = {
+  protected def at(id: UUID,real: HeldRestoreWork.Lane,phase: Phase): Row = {
     val p=new HeldRestoreWriter(real)
     drive(p,p.open(id),16) {
       case Outcome.More(Cursor.Preparing(cursor)) => saved(real,id).exists(r => r.phase==phase && r.cursor==cursor)
@@ -72,7 +72,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
         val in=Option(args).getOrElse(Array.empty[AnyRef]); see(method.getName,in)
         try method.invoke(s.index,in*) catch { case e: InvocationTargetException => throw e.getCause }
       }))
-      work(new HeldRestoreWork.Scope { def hasSourceLock=s.hasSourceLock; def tags=s.tags; def index=forwarding; def source=s.source; def journal=s.journal; def ordinary=s.ordinary })
+      work(new HeldRestoreWork.Scope { def forgetEndedProof(r: Row)=s.forgetEndedProof(r); def hasSourceLock=s.hasSourceLock; def tags=s.tags; def index=forwarding; def source=s.source; def journal=s.journal; def ordinary=s.ordinary })
     }
   }
   for(kind <- List("identical","different","split")) test(s"lost description begin and a contested $kind page") { fixture({ (f,h,_,real) =>
@@ -163,6 +163,97 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
     assertEquals(l.unit(h.id,false)(_.journal.anchor(t.incarnation,t.version)),Some(assigned))
     f.indexing(false); f.indexing(true); assertEquals(at(h.id,l,Phase.Description).effective.target.replaces,Some(assigned))
   })}
+  test("abandonment and physical collection before fresh binding preserve the exact predecessor") { fixture({ (f,h,a,l) =>
+    val old=at(h.id,l,Phase.Verify); val token=old.stage.get.stage; val present=firstPart(a,token)
+    f.indexing(false); f.indexing(true)
+    f.verifyWrite((i,_) => i.abandonStage(token)); maintenance(a); assert(!present())
+    assertEquals(saved(l,h.id),Some(old)); assertEquals(l.unit(h.id,false)(_.journal.anchor(token.incarnation,token.version)),Some(token))
+    val fresh=at(h.id,l,Phase.Append); assertEquals(fresh.effective.target.replaces,Some(token)); assertNotEquals(fresh.stage,old.stage)
+  })}
+  for(kind <- List("identical","different","split")) test(s"rolled-back description begin and a contested $kind page") { fixture({ (f,h,_,l) =>
+    val before=at(h.id,l,Phase.Description); val target=before.effective.target
+    val offer=kind match {
+      case "identical" => h.pairs
+      case "different" => h.pairs.updated(0,SessionProjection.Keys.publishedBranch.pair("other"))
+      case _ => h.pairs.take(1)
+    }
+    val failed=unknown; var inject=true
+    val fault=new HeldRestoreWork.Lane {
+      def unit[A](id: UUID,writing: Boolean)(work: HeldRestoreWork.Scope => A): A = if(!inject) l.unit(id,writing)(work) else {
+        inject=false
+        try l.unit(id,writing) { s => work(s); throw failed }
+        catch { case e: StorageFailure if e eq failed =>
+          assertEquals(saved(l,id),Some(before))
+          f.verifyWrite { (i,_) =>
+            val token=i.beginDescription(DescriptionSpec(target.source,target.incarnation,DescriptionTarget.Install(target.version,target.expected,target.owners),
+              target.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),h.pairs.size))
+            assertEquals(token,target.description); assertEquals(i.appendDescription(token,0,offer),offer.size)
+          }; throw e
+        }
+      }
+    }
+    def resume()=new HeldRestoreWriter(fault).advance(Cursor.Preparing(before.cursor),1)
+    if(kind=="identical") { assert(resume().isInstanceOf[Outcome.More]); assertEquals(saved(l,h.id).get.pairs.count,h.pairs.size) }
+    else { assertEquals(intercept[RetrievalError](resume()).code,"conflict"); assertEquals(saved(l,h.id),Some(before)) }
+  })}
+  /** Install a supported historical state, then lend a storage-only substitution and its undo. */
+  protected def changeHeldLeaf(a: SessionArchive,id: UUID): () => (() => Unit)
+  for(lost <- List(false,true)) test(s"restoring original evidence cannot repair the persisted append fold, lost end reply=$lost") {
+    backend.use(config,SpaceForm.Text) { f =>
+      val h=plant(f,129); val change=changeHeldLeaf(f.archive,h.chunks.head.id)
+      val a=f.startTransitionProfile(next)._1; val l=lane(a); val p=new HeldRestoreWriter(l)
+      val old=at(h.id,l,Phase.Append); val token=old.stage.get.stage; val original=old.seal.request.held.contentDigest
+      val undo=change()
+      val continued=try p.advance(Cursor.Preparing(old.cursor),3) finally undo()
+      val mid=saved(l,h.id).get; val port=f.readIndex((i,_) => i.stageStatus(token))
+      assert(mid.appended.next>0 && mid.appended.next<h.chunks.size); assertEquals(port,StageStatus(mid.appended,None,None))
+      val present=firstPart(a,token); assert(present()); val resumed=new HeldRestoreWriter(l); assertEquals(resumed.open(h.id),continued)
+      val verifying=drive(resumed,continued,3) { _ => saved(l,h.id).exists(_.phase==Phase.Verify) }
+      val full=saved(l,h.id).get; assertEquals(full.appended.next,h.chunks.size); assertNotEquals(full.appended.digest,original)
+      val last=if(lost) new HeldRestoreWriter(lose(l,true)) else resumed
+      val rejected=last.advance(verifying.asInstanceOf[Outcome.More].cursor,1)
+      val ended=saved(l,h.id).get
+      assertEquals(rejected,Outcome.Rejected(ended.cursor,HeldRestoreJournal.Refusal.ContentChanged)); assertEquals(ended.phase,Phase.ContentChanged)
+      assertEquals(ended.appended,full.appended); assertEquals(ended.stage,old.stage)
+      assertEquals(resumed.advance(Cursor.Preparing(ended.cursor),2),rejected)
+      assertEquals(resumed.advance(Cursor.Preparing(full.cursor),2),Outcome.Stale)
+      assertEquals(resumed.advance(Cursor.Start(old.seal),2),Outcome.Stale)
+      assertEquals(intercept[RetrievalError](f.readIndex((i,_) => i.stageStatus(token))).code,"stale-claim")
+      assertEquals(f.readIndex((i,_) => i.manifestHead(h.id.toString)),None)
+      maintenance(a); assert(!present())
+      val fresh=drive(resumed,resumed.open(h.id),16)(_ => false).asInstanceOf[Outcome.Prepared]
+      assertNotEquals(fresh.row.seal.attempt,old.seal.attempt); assertNotEquals(fresh.token.stage,token)
+      assertEquals(fresh.token.stage.incarnation,token.incarnation); assertEquals(fresh.row.effective.target.replaces,Some(token))
+      assertEquals(fresh.row.appended.digest,original)
+      assertEquals(f.readIndex((i,_) => i.stageStatus(fresh.token.stage)),StageStatus(fresh.row.appended,Some(SealProgress(h.chunks.size,true)),None))
+    }
+  }
+  test("a replacement-bearing begin probe refuses another predecessor differing only in token ID") { fixture({ (f,h,_,l) =>
+    val old=at(h.id,l,Phase.Append).stage.get.stage; f.indexing(false); f.indexing(true)
+    val before=at(h.id,l,Phase.Begin); assertEquals(before.effective.target.replaces,Some(old))
+    val wrong=old.copy(id=UUID.randomUUID().toString)
+    val altered=captured(l) { (name,args) => if(name=="beginRestore") {
+      val offered=args(0).asInstanceOf[RestoreSpec]; val probe=args(2).asInstanceOf[HeldProof]
+      val bad=offered.copy(target=offered.target.copy(replaces=Some(wrong)))
+      assert(probe.verify(HeldAccess.Import(offered))); assert(!probe.verify(HeldAccess.Import(bad))); args(0)=bad
+    }}
+    def port=f.readTransition((_,i,_,drafts) => (PiecesSwitch.point(i,h.id.toString),drafts))
+    val prior=port
+    assertEquals(intercept[RetrievalError](new HeldRestoreWriter(altered).advance(Cursor.Preparing(before.cursor),1)).code,"conflict")
+    assertEquals(port,prior); assertEquals(saved(l,h.id),Some(before)); assertEquals(l.unit(h.id,false)(_.journal.anchor(old.incarnation,old.version)),Some(old))
+    val next=at(h.id,l,Phase.Append); assertEquals(next.effective,before.effective); assertNotEquals(next.stage,Some(RestoreToken(old)))
+  })}
+  test("purge at a nonzero nonfinal append offset invalidates both cursor and token") { fixture({ (f,h,_,l) =>
+    val p=new HeldRestoreWriter(l); val start=at(h.id,l,Phase.Append)
+    val cursor=p.advance(Cursor.Preparing(start.cursor),1).asInstanceOf[Outcome.More].cursor
+    val part=saved(l,h.id).get; assert(part.appended.next>0 && part.appended.next<part.seal.binding.count)
+    val t=part.stage.get.stage; assertEquals(f.readIndex((i,_) => i.stageStatus(t)).appended,part.appended)
+    f.purgeFilled(h.id); val life=f.verifyWrite { (i,_) =>
+      val absent=i.incarnation(h.id.toString); i.createIncarnation(h.id.toString,absent)(!absent.live)
+    }; assertNotEquals(life,t.incarnation)
+    assertEquals(p.advance(cursor,1),Outcome.Stale); assertEquals(intercept[RetrievalError](f.readIndex((i,_) => i.stageStatus(t))).code,"stale-claim")
+    assertEquals(f.readIndex((i,_) => PiecesSwitch.point(i,h.id.toString)),PiecesSwitch.IndexPoint(life,None)); assertEquals(saved(l,h.id),Some(part))
+  },129)}
   test("resume from a generated-tag seek after losing the final nonempty description page acknowledgement") {
     backend.use(config,SpaceForm.Piece) { f =>
       val h=plant(f,145,labels=146); val a=f.startTransitionProfile(next)._1; val l=lane(a)
@@ -276,7 +367,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
           def anchor(life: Incarnation,version: String)=s.journal.anchor(life,version)
           def save(row: Row): Unit={ s.journal.save(row); throw crash }
         }
-        work(new HeldRestoreWork.Scope { def hasSourceLock=s.hasSourceLock; def tags=s.tags; def index=s.index; def journal=j; def ordinary=s.ordinary; def source=s.source })
+        work(new HeldRestoreWork.Scope { def forgetEndedProof(r: Row)=s.forgetEndedProof(r); def hasSourceLock=s.hasSourceLock; def tags=s.tags; def index=s.index; def journal=j; def ordinary=s.ordinary; def source=s.source })
       }
     }); assert(intercept[IllegalStateException](p.advance(Cursor.Preparing(r.cursor),1)) eq crash)
     assertEquals(index,before); assertEquals(saved(l,h.id),Some(r))
