@@ -6,7 +6,7 @@ import java.time.Instant
 import manure.{api => wire}
 import manure.storage.RootLease
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
-import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,CandidatePolicy,IndexProbe,ModelReadingsStore,ModelReadingsWriter,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
+import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,IndexProbe,ModelReadingsStore,ModelReadingsWriter,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
 import ponygirls.retrieval.postgres.{PostgresManifestLedger,PostgresModelReadings,PostgresRetrieval,RetrievalTransactions,SemanticScan}
 
 object PostgresSearch:
@@ -18,7 +18,7 @@ object PostgresSearch:
     * opens the index applies), in the index's namespace. */
   private[manure] val modelReadings: PostgresModelReadings = new PostgresModelReadings(PostgresModelReadings.AdapterTables,Namespace)
   private[manure] def retrieval(policy: IndexingPolicy,profile: Option[RetrievalProfile]): PostgresRetrieval =
-    new PostgresRetrieval(Namespace,profile,IndexingService.Manure,policy,SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
+    new PostgresRetrieval(Namespace,profile,IndexingService.Manure,policy,SemanticScan.Exact)
 
 /** The search side of the store on PostgreSQL: the shared retrieval index, the ledger of the manifests it was built
   * with and `manure.search_versions`, the snapshots of the projected versions. Every method that takes a connection
