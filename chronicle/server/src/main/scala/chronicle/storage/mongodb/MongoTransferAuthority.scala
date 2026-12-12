@@ -21,6 +21,7 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
   val family = FamilyOrder.Authority
   val kinds = Kind.values.filter(MongoTransferAuthority.supported).toSet
   def collections = MongoTransferAuthority.collections
+  override val groups = Map(Kind.Member -> MongoTransferAuthorityReadback.groupLimit)
   import MongoTransferAuthority.*
 
   private def administrator(id: String): Boolean = declared.get(id).exists(_.admin)
@@ -140,10 +141,7 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
           requireThat(u.admin == administrator(u.id), Refusal.Deployment, kind)
           Record.User(u.id, u.login, u.enabled, u.credential)
         case Kind.Group => Record.Group(id("_id"), held.text("owner"), held.text("name"))
-        case Kind.Member =>
-          val group = id("group"); val user = held.text("user")
-          requireThat(held.id == Sharing.memberKey(group, user), Refusal.InvalidRecord, kind)
-          Record.Member(group, user)
+        case Kind.Member => MongoTransferAuthorityReadback.decode(document)
         case Kind.Invite => Record.Invite(id("_id"), id("group"), held.text("target"), held.instant("expires"), held.flag("accepted"))
         case Kind.Mutation if document.containsKey("length") =>
           Record.Mutation(held.text("owner"), id("request"), held.text("digest"), Value.Blocked(ValueForm.SemanticJson,
@@ -161,8 +159,6 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
 
   def validate(view: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = {
     row match {
-      case r: Record.User if r.enabled => unsupported(Kind.AdmissionAccount)
-      case _: Record.Member => unsupported(Kind.AdmissionMember)
       case r: Record.Epochs => requireThat(r.security >= 0L && r.indexing >= 0L, Refusal.InvalidRecord, r.kind)
       case _ => ()
     }
@@ -175,9 +171,8 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
     def user(id: String): Boolean = Users.get(unit, id).nonEmpty
     def group(id: UUID): Boolean = Sharing.group(unit, id).nonEmpty
     val closed = row match {
-      case r: Record.User => !r.enabled
       case r: Record.Group => user(r.owner)
-      case _: Record.Member => false
+      case r: Record.Member => MongoTransferAuthorityReadback.links(unit, r); true
       case r: Record.Invite => group(r.group) && user(r.target)
       case r: Record.Mutation => user(r.owner)
       case _ => true
@@ -215,8 +210,18 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
       data.slice(offset.toInt, (offset + BlockBytes).min(data.size).toInt)
     case _ => unsupported(o.parent.kind)
   }
-  def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] =
-    validateMutationIds(unit, after.map(b => new String(b.toArray, UTF_8))).map(utf8)
+  def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
+    def members(last: Option[String]): Option[Bytes] =
+      MongoTransferAuthorityReadback.checkNext(unit, last).map(id => utf8("member:" + id))
+    def mutations(last: Option[String]): Option[Bytes] =
+      validateMutationIds(unit, last).map(id => utf8("mutation:" + id)).orElse(members(None))
+    after.map(b => new String(b.toArray, UTF_8)) match {
+      case None => mutations(None)
+      case Some(s) if s.startsWith("mutation:") => mutations(Some(s.stripPrefix("mutation:")))
+      case Some(s) if s.startsWith("member:") => members(Some(s.stripPrefix("member:")))
+      case _ => throw TransferFailure(Refusal.InvalidCursor)
+    }
+  }
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page = {
     val p = productPage(unit, at.head.target, at.snapshot, kind, after, bounds)
     p.records.foreach(validateProduct(unit, _)); p
@@ -258,10 +263,7 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
         case Kind.User => simple(Users.collection)
         case Kind.Group => simple(Sharing.groups)
         case Kind.Invite => simple(Sharing.invites)
-        case Kind.Member =>
-          // No successful G7a manifest has a membership without the two deferred admission projections.
-          if (Sharing.members.in(unit).first(Query.all).nonEmpty) unsupported(Kind.AdmissionMember)
-          None
+        case Kind.Member => MongoTransferAuthorityReadback.next(unit, keyAfter, bounds)
         case Kind.Mutation => mutation(unit, keyAfter).map(decoded(kind, _)).map {
           case r: Record.Mutation =>
             val bytes = canonicalJson(r.result.asInstanceOf[Value.SemanticJson].json)
