@@ -67,31 +67,31 @@ private[mongodb] final class MongoTransferPublicationTagsOrder(at: ExportWitness
     try {
       phase match {
         case Phase.Stages =>
-          val docs = MongoTransferPublicationCore.native(unit, StagedDocs.collection, last, bounds.records, Some(ContentRows.only("generation", "source", "lineage")))
-          docs.foreach { doc =>
-            val row = Stored(StagedDocs.collection.name, doc)
-            val id = PublicationRows.id(StagedDocs.collection, row, "generation")
+          val collection = StagedDocs.collection
+          val batch = slice(unit, collection, last, None, bounds, kind, _ => true) { (_, doc) =>
+            val row = Stored(collection.name, doc.get)
+            val id = native(kind, None)(PublicationRows.id(collection, row, "generation"))
             native(kind, Some(id)) {
-              check(PublicationRows.idOption(StagedDocs.collection, row, "lineage").nonEmpty, Refusal.UnrepresentableStaging, kind, id)
+              check(PublicationRows.idOption(collection, row, "lineage").nonEmpty, Refusal.UnrepresentableStaging, kind, id)
               check(!stages.contains(id), Refusal.Duplicate, kind, id)
-              recordStage(id, PublicationRows.id(StagedDocs.collection, row, "source"))
+              recordStage(id, PublicationRows.id(collection, row, "source"))
             }
-            last = Some(row.id)
           }
-          if (docs.size < bounds.records) next(Phase.Left)
+          last = batch.last
+          if (!batch.more) next(Phase.Left)
         case Phase.Left =>
-          val docs = MongoTransferPublicationCore.native(unit, Leftovers.collection, last, bounds.records)
-          docs.foreach { doc =>
-            Leftovers.entry(doc) match { case Leftover.Staged(source, id) => recordStage(id, source); case _ => () }
-            last = Some(Stored(Leftovers.collection.name, doc).id)
+          val batch = slice(unit, Leftovers.collection, last, None, bounds, kind, _ => true) { (_, doc) =>
+            native(kind, None)(Leftovers.entry(doc.get)) match { case Leftover.Staged(source, id) => recordStage(id, source); case _ => () }
           }
-          if (docs.size < bounds.records) next(Phase.Parents)
+          last = batch.last
+          if (!batch.more) next(Phase.Parents)
         case Phase.Parents =>
           val collection = GenerationDocs.collection
-          sized(unit, collection, filter(parentLast, None), 1).headOption match {
+          if (parentLast.isEmpty) stringTail(unit, collection, kind)
+          sized(unit, collection, filter(parentLast, None), 1, kind, None).headOption match {
             case None => next(Phase.Deltas)
             case Some(row) =>
-              val id = ContentRows.uuid(collection, "_id", row.id)
+              val id = row.parent
               val doc = new Budget(PreparationBytes).take(unit, collection, row, kind, id)
               val gen = native(kind, Some(id))(GenerationDocs.generation(doc))
               val source = Sources.get(unit, gen.source).getOrElse(refuse(Refusal.MissingLink, kind, Some(parentKey(kind, id))))
@@ -110,7 +110,7 @@ private[mongodb] final class MongoTransferPublicationTagsOrder(at: ExportWitness
           val p = generation.get
           val passage = phase == Phase.Passages
           val collection = if (passage) PassageDocs.collection else PieceDocs.collection
-          val batch = slice(unit, collection, last, Some(p.id), bounds, kind, name(collection), _ => true) { (id, doc) =>
+          val batch = slice(unit, collection, last, Some(p.id), bounds, kind, _ => true) { (id, doc) =>
             native(kind, Some(p.id))(ownTags(p, collection, doc.get)).foreach(add(kind, id, _))
           }
           last = batch.last
@@ -124,7 +124,7 @@ private[mongodb] final class MongoTransferPublicationTagsOrder(at: ExportWitness
           val p = generation.get
           if (p.root) {
             val counted = TagCounts.counts
-            val batch = slice(unit, counted.collection, last, Some(p.id), bounds, kind, name(counted.collection), _ => true) { (id, doc) =>
+            val batch = slice(unit, counted.collection, last, Some(p.id), bounds, kind, _ => true) { (id, doc) =>
               val (tag, _) = native(kind, Some(id))(counted.checked(id, doc.get))
               add(kind, id, tag)
             }
@@ -133,7 +133,7 @@ private[mongodb] final class MongoTransferPublicationTagsOrder(at: ExportWitness
           } else next(Phase.Parents)
         case Phase.Deltas =>
           val counted = TagCounts.deltas
-          val batch = slice(unit, counted.collection, last, None, bounds, kind, name(counted.collection), _ => true) { (id, doc) =>
+          val batch = slice(unit, counted.collection, last, None, bounds, kind, _ => true) { (id, doc) =>
             delta(id, doc.get, parents.get(id), stages.contains(id))
           }
           last = batch.last
@@ -180,9 +180,6 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
     }
   }
 
-  private def name(collection: Collection)(key: String): UUID =
-    ContentRows.uuid(collection, "_id", ContentRows.parts(collection, key, 2)(0))
-
   private def ownTags(parent: Parent, collection: Collection, doc: BsonDocument): List[String] = {
     val stored = Stored(collection.name, doc)
     val ordinal = PublicationRows.ordinal(collection, stored.id, 2)
@@ -204,15 +201,16 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
 
   private final case class Batch(last: Option[String], rows: Int, more: Boolean)
   private def slice(unit: ReadUnit, collection: Collection, after: Option[String], prefix: Option[UUID], bounds: Bounds, kind: Kind,
-    parent: String => UUID, fetch: UUID => Boolean)(consume: (UUID, Option[BsonDocument]) => Unit): Batch = {
-    val candidates = native(kind, prefix)(sized(unit, collection, filter(after, prefix), bounds.records + 1))
+    fetch: UUID => Boolean)(consume: (UUID, Option[BsonDocument]) => Unit): Batch = {
+    if (after.isEmpty && prefix.isEmpty) stringTail(unit, collection, kind)
+    val candidates = sized(unit, collection, filter(after, prefix), bounds.records + 1, kind, prefix)
     val planned = Vector.newBuilder[(UUID, String, Boolean)]
     var bytes = 0L
     var i = 0
     var cut = false
     while (!cut && i < math.min(candidates.size, bounds.records)) {
       val row = candidates(i)
-      val id = native(kind, prefix)(parent(row.id))
+      val id = row.parent
       val wanted = fetch(id)
       if (wanted && row.bytes > PreparationBytes - bytes) {
         check(i > 0, Refusal.Limit, kind, id)
@@ -225,8 +223,13 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
     }
     val batch = planned.result()
     val addresses = batch.collect { case (_, id, true) => id }
-    val documents = if (addresses.isEmpty) Map.empty[String, BsonDocument] else
-      collection.in(unit).all(Query(Filters.in("_id", addresses*)).limited(addresses.size)).map(doc => Stored(collection.name, doc).id -> doc).toMap
+    val documents = if (addresses.isEmpty) Map.empty[String, BsonDocument] else {
+      val query = Query(Filters.in("_id", addresses*)).limited(addresses.size)
+      val payload = if (collection == StagedDocs.collection) query.projected(ContentRows.only("generation", "source", "lineage"))
+        else if (collection == GenerationDocs.collection) query.projected(GenerationDocs.membershipFields)
+        else query
+      collection.in(unit).all(payload).map(doc => Stored(collection.name, doc).id -> doc).toMap
+    }
     batch.foreach { (id, address, wanted) =>
       val doc = documents.get(address)
       check(doc.nonEmpty == wanted, Refusal.MissingLink, kind, id)
@@ -242,13 +245,14 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
     ()
   }
 
-  private enum Census(val kind: Kind) {
-    case Passages extends Census(Kind.PublicationTag)
-    case Pieces extends Census(Kind.PublicationTag)
-    case Counts extends Census(Kind.LineageTag)
-    case Deltas extends Census(Kind.TagDelta)
-    case Scopes extends Census(Kind.PublicationTag)
-    case Sources extends Census(Kind.PublicationTag)
+  private enum Census(val kind: Kind, val collection: Collection) {
+    case Generations extends Census(Kind.PublicationTag, GenerationDocs.collection)
+    case Passages extends Census(Kind.PublicationTag, PassageDocs.collection)
+    case Pieces extends Census(Kind.PublicationTag, PieceDocs.collection)
+    case Counts extends Census(Kind.LineageTag, TagCounts.counts.collection)
+    case Deltas extends Census(Kind.TagDelta, TagCounts.deltas.collection)
+    case Scopes extends Census(Kind.PublicationTag, Published.collection)
+    case SourceRows extends Census(Kind.PublicationTag, Sources.collection)
   }
 
   final class Result private[MongoTransferPublicationTagsOrder](snapshot: Digest, publication: Groups, lineage: Groups,
@@ -268,9 +272,9 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
       utf8(encodeCursor(Cursor(Kind.PublicationTag, at.snapshot, CursorPosition.Keyset(tagKey(Kind.PublicationTag,
         new UUID(0L, phase.ordinal.toLong), last.getOrElse(""))))))
 
-    def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
+    def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds, preparedTags: Groups): Option[Bytes] = {
       witness(unit, at, Kind.PublicationTag)
-      val (phase, last) = after.fold(Census.Passages -> Option.empty[String]) { raw =>
+      val (phase, last) = after.fold(Census.Generations -> Option.empty[String]) { raw =>
         val cursor = decodeCursor(new String(raw.toArray, UTF_8))
         cursor.check(Kind.PublicationTag, snapshot)
         cursor.position match {
@@ -281,21 +285,34 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
         }
       }
       val kind = phase.kind
+      val collection = phase.collection
+      last.foreach { cursor =>
+        val id = try physicalParent(collection, cursor) catch { case _: ponygirls.mongodb.MongoFailure => refuse(Refusal.InvalidCursor, kind) }
+        check(collection.in(unit).first(Query.id(cursor).projected(ContentRows.keyAlone)).nonEmpty, Refusal.InvalidCursor, kind, id)
+      }
       val batch = phase match {
+        case Census.Generations =>
+          slice(unit, collection, last, None, bounds, kind, _ => true) { (id, raw) =>
+            val exact = native(kind, Some(id))(GenerationDocs.publicationTags(raw.get))
+            val p = parents.getOrElse(id, refuse(Refusal.MissingLink, kind, Some(parentKey(kind, id))))
+            check(p.overridden == exact.isDefined, Refusal.ManifestMismatch, kind, id)
+            exact.filter(_ => p.retained).foreach { tags =>
+              check(preparedTags.getOrElse(id, emptyGroup).iterator.sameElements(tags), Refusal.ManifestMismatch, kind, id)
+            }
+          }
         case Census.Pieces | Census.Passages =>
           val isPassage = phase == Census.Passages
-          val collection = if (isPassage) PassageDocs.collection else PieceDocs.collection
           def reads(id: UUID): Boolean = parents.get(id).exists(p => p.retained && !p.overridden && (isPassage || p.parentless))
-          slice(unit, collection, last, None, bounds, kind, name(collection), reads) { (id, raw) =>
+          slice(unit, collection, last, None, bounds, kind, reads) { (id, raw) =>
             check(parents.contains(id) || stages.contains(id), Refusal.MissingLink, kind, id)
             raw.foreach { doc =>
               val seen = native(kind, Some(id))(ownTags(parents(id), collection, doc))
-              check(seen.forall(tag => publication.get(id).exists(_(tag))), Refusal.ManifestMismatch, kind, id)
+              check(seen.forall(tag => preparedTags.get(id).exists(_(tag))), Refusal.ManifestMismatch, kind, id)
             }
           }
         case Census.Counts =>
           val counted = TagCounts.counts
-          slice(unit, counted.collection, last, None, bounds, kind, name(counted.collection), _ => true) { (id, doc) =>
+          slice(unit, counted.collection, last, None, bounds, kind, _ => true) { (id, doc) =>
             val parent = parents.getOrElse(id, refuse(Refusal.MissingLink, kind, Some(parentKey(kind, id))))
             check(parent.root, Refusal.InvalidRecord, kind, id)
             val (tag, _) = native(kind, Some(id))(counted.checked(id, doc.get))
@@ -303,16 +320,15 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
           }
         case Census.Deltas =>
           val counted = TagCounts.deltas
-          slice(unit, counted.collection, last, None, bounds, kind, name(counted.collection), _ => true) { (id, doc) =>
+          slice(unit, counted.collection, last, None, bounds, kind, _ => true) { (id, doc) =>
             delta(id, doc.get, parents.get(id), stages.contains(id))
           }
-        case Census.Scopes | Census.Sources =>
+        case Census.Scopes | Census.SourceRows =>
           val scopes = phase == Census.Scopes
-          val collection = if (scopes) Published.collection else Sources.collection
           // A scope also needs its revision envelope. Bound that second whole document separately.
           val ask = if (scopes) Bounds(1, bounds.bytes) else bounds
-          slice(unit, collection, last, None, ask, kind, id => ContentRows.uuid(collection, "_id", id), _ => true) { (id, doc) =>
-            if (scopes) checkScope(unit, native(kind, Some(id))(Published.scope(doc.get))) else {
+          slice(unit, collection, last, None, ask, kind, _ => true) { (id, doc) =>
+            if (scopes) checkScope(unit, native(kind, Some(id))(Published.scope(doc.get)), preparedTags) else {
               val source = native(kind, Some(id))(Sources.source(doc.get))
               source.published.filter(_ => !source.tombstone).foreach(point =>
                 check(Published.collection.in(unit).first(ponygirls.mongodb.Query.id(id.toString).projected(ContentRows.keyAlone)).nonEmpty,
@@ -324,7 +340,7 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
       else Census.values.lift(phase.ordinal + 1).map(continuation(at, _, None))
     }
 
-    private def checkScope(unit: ReadUnit, scope: PublishedScope): Unit = {
+    private def checkScope(unit: ReadUnit, scope: PublishedScope, preparedTags: Groups): Unit = {
       val kind = Kind.PublicationTag
       val id = scope.generation
       val p = parents.getOrElse(id, refuse(Refusal.MissingLink, kind, Some(parentKey(kind, id))))
@@ -335,10 +351,10 @@ private[mongodb] object MongoTransferPublicationTagsOrder {
       }
       check(p.source == scope.source && p.revision == scope.revision && p.lineage == scope.lineage &&
         p.version.getOrElse(0) == scope.version && scope.owner == source.owner && p.retained && matches, Refusal.InvalidRecord, kind, id)
-      val generated = if (p.flat) publication.get(id) else lineage.get(p.lineage)
+      val generated = if (p.flat) preparedTags.get(id) else lineage.get(p.lineage)
       val revisions = Revisions.collection
       val address = Revisions.key(p.source, p.revision)
-      val located = sized(unit, revisions, Filters.eq("_id", address), 1).headOption
+      val located = sized(unit, revisions, Filters.eq("_id", address), 1, kind, Some(id)).headOption
         .getOrElse(refuse(Refusal.MissingLink, kind, Some(parentKey(kind, id))))
       val revision = native(kind, Some(id))(Revisions.described(new Budget(PreparationBytes).take(unit, revisions, located, kind, id)))
       val (own, metadata) = Published.tagged(generated.getOrElse(emptyGroup), revision.request.metadata.tags)

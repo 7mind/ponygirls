@@ -4277,16 +4277,18 @@ source tags differ from the inverse (for example, an old tag left by a discarded
 refuses `ManifestMismatch` with its kind and range before reservation; inspect or repair the source, then seal
 it again, rather than dropping the tag.
 
-The view prepares keys from product parents and native `_id` prefixes, then compares a reverse physical census
-and the live scope. Pages order unsigned UUIDs and exact UTF-8 tags, never digests or folded strings. Each page,
-including EOF, checks the same witnessed runtime head. The ceilings are 12,000 tags per parent, 8 MiB for a
+The view prepares keys from product parents and native `_id` prefixes. Its reverse physical census rereads
+flat exception sets, including replaced pins with no live scope. Sizing sends only bounded native key fragments;
+a separate tail probe detects nontext keys that a string seek would skip. Pages order unsigned UUIDs and exact
+UTF-8 tags, never digests or folded strings. Every page and census continuation checks the same witnessed head
+and checks the existence and shape of its predecessor, including at EOF. The ceilings are 12,000 tags per parent, 8 MiB for a
 whole counted group or counted-page native payload, and a 512 MiB charged directory (keys and coordinates, no
 payloads). Preparation reads one bounded batch at a time. In the owned seek fixture, a 60-byte frame at the
 byte cut charged both documents it fetched (285 BSON bytes); late and EOF reads charged 141 and zero bytes.
 Sizing and fetching each examined one key and one document for early and late point seeks. The 48 nonemitting
 parents contributed to preparation's 18,851 charged bytes, not page work. The exact flat set added 95 BSON
 bytes to a 738-byte generation; its scope was 674 bytes. A native group of 12,000 deltas occupied 1,800,862 BSON
-bytes and prepared in 412 ms; the next row refused the whole group. A database-free directory measurement
+bytes and prepared in 454 ms; the next row refused the whole group. A database-free directory measurement
 with 977,995 publication tags, 293,965 lineage tags, and 79,720 synthetic parents charged 302,777,015 bytes
 (1.26 s; sum of JVM heap-pool peaks 722,659,832 bytes). The directory charge is not a JVM heap cap. Neither
 sample measures production tag widths, full census time, or outage.

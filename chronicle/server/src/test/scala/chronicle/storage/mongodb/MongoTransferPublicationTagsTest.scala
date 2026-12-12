@@ -45,11 +45,13 @@ final class MongoTransferPublicationTagsTest extends munit.FunSuite with MongoPu
     println(s"chronicle-mongodb tags: prepared ${order.bytes} bytes")
     new MongoTransferPublicationTags(order.result())
   }
-  private def coverage(storage: MongoStorage, view: MongoTransferPublicationTags, at: ExportWitness.Target): Unit = {
-    var position = storage.reading(view.checkProducts(_, at, None, Bounds.Production))
+  private def coverage(storage: MongoStorage, view: MongoTransferPublicationTags, at: ExportWitness.Target): Unit =
+    coverage(after => storage.reading(view.checkProducts(_, at, after, Bounds.Production)))
+  private def coverage(advance: Option[Bytes] => Option[Bytes]): Unit = {
+    var position = advance(None)
     var remaining = 2000
     while (position.nonEmpty && remaining > 0) {
-      position = storage.reading(view.checkProducts(_, at, position, Bounds.Production))
+      position = advance(position)
       remaining -= 1
     }
     assertEquals(position, None)
@@ -103,13 +105,13 @@ final class MongoTransferPublicationTagsTest extends munit.FunSuite with MongoPu
     val receipt = storage.ingest("a", request.copy(metadata = request.metadata.copy(tags = List(metadataOnly, "kept"))))
     val claim = claimed(storage)
     val origin = UUID.randomUUID()
-    val shape = Outline.root(receipt.sessionId, pieces = 1, perPassage = 1, perWindow = 1, "kept")
+    val shape = Outline.root(receipt.sessionId, pieces = 1, perPassage = 1, perWindow = 1, FlatTagHistory.Kept)
     val passage = shape.passage(0)
     val pieces = Vector.tabulate(shape.pieces)(shape.piece(claim.runId, _, dimensions))
-    // The historical flattening takes the exact retained counts, not the held pieces. The owned PG
-    // comparison trimmed the last piece by continuing its root and observed these two tags survive.
-    val old = "only in the old tail"
-    val membership = passage.tags.toSet ++ Set("p1", old)
+    // PublicationTagsHistoricalPostgresTest checks these fixture oracles by reading the actual rows
+    // after running the historical flattening (not by predicting what it would copy from lineage counts).
+    val old = FlatTagHistory.Tail
+    val membership = FlatTagHistory.FlatProjection
     val flat = StoredGeneration(origin, receipt.sessionId, claim.profile, GenerationRows.formats.head, None, Some(claim.runId), Some(claim.jobId), claim.revision,
       1, pieces.size, None, None, retired = false, Some(Runs.root(origin)))
     val basis = GenerationDocs.document(flat, None)
@@ -118,6 +120,9 @@ final class MongoTransferPublicationTagsTest extends munit.FunSuite with MongoPu
     val older = flat.copy(id = retiredId, held = Some(Runs.root(retiredId)), pieces = 0, passages = 0)
     val historic = "another preserved flat tag"
     val olderDoc = GenerationDocs.withPublicationTags(GenerationDocs.document(older, None), Set(historic), MongoStore.DocumentBytes)
+    val emptyId = UUID.randomUUID()
+    val emptyPin = older.copy(id = emptyId, held = Some(Runs.root(emptyId)))
+    val emptyDoc = GenerationDocs.withPublicationTags(GenerationDocs.document(emptyPin, None), Set.empty, MongoStore.DocumentBytes)
     val size = ContentRows.size(document)
     assertEquals(GenerationDocs.withPublicationTags(basis, membership, size), document)
     refused(Refusal.Limit, Kind.PublicationTag, origin)(GenerationDocs.withPublicationTags(basis, membership, size - 1L))
@@ -128,7 +133,7 @@ final class MongoTransferPublicationTagsTest extends munit.FunSuite with MongoPu
     val suppressed = Published.ofFlat(claim.owner, empty, description, fail("the exact empty set takes priority"), PublicationLimits.production)
     assertEquals((suppressed.generated, suppressed.metadata.toSet), (Vector.empty, Set(metadataOnly, "kept")))
     storage.writing { unit =>
-      GenerationDocs.collection.in(unit).insertAll(Vector(document, olderDoc))
+      GenerationDocs.collection.in(unit).insertAll(Vector(document, olderDoc, emptyDoc))
       PassageDocs.collection.in(unit).insert(PassageDocs.document(origin, passage))
       SpanDocs.collection.in(unit).insertAll((0 until Outline.Spans).map(n => SpanDocs.document(origin, 0, shape.span(0, n))))
       PieceWrite.insert(unit, pieces.map(PieceWrite.of(claim.owner, claim.sessionId, origin, _)))
@@ -148,6 +153,13 @@ final class MongoTransferPublicationTagsTest extends munit.FunSuite with MongoPu
     val reader = ordered(storage, before)
     coverage(storage, reader, before)
     readback(beside(fixture), reader, before, Kind.PublicationTag, rows :+ Record.PublicationTag(retiredId, historic))
+    val published = read(storage, receipt.sessionId, viewOf(storage, receipt.sessionId))
+    val inverse = (published.passages.flatMap(_.tags) ++ published.chunks.flatMap(_._3)).toSet
+    val observed = storage.reading(reader.page(_, before, Kind.PublicationTag, None, Bounds.Production)).records.collect {
+      case row: Record.PublicationTag if row.generation == origin => row.tag
+    }.toSet
+    assertEquals(inverse, FlatTagHistory.Remaining)
+    assertEquals((observed -- inverse, inverse -- observed), (membership -- FlatTagHistory.Remaining, FlatTagHistory.Remaining -- membership))
     readback(storage, reader, before, Kind.LineageTag, Vector.empty)
     assertEquals(MongoTransferPublicationTags.checkSourcePublicationTags(flat, rows.iterator, Iterator(passage.tags), Iterator.empty), membership)
     storage.ingest("a", PublicationFixtures.request(PublicationFixtures.dense(5), Some(request.source), 1))
@@ -159,13 +171,24 @@ final class MongoTransferPublicationTagsTest extends munit.FunSuite with MongoPu
     assert(!facets(old))
     // The cohort's recognition of flat pins belongs to WORK; exercise the checked product retirement
     // write for a retired flat payload without changing the new scope or the ordinary historical pin.
-    storage.writing(unit => Published.relabel(unit, older.copy(retired = true)))
+    storage.writing(unit => GenerationDocs.retireFlat(unit, older.id, older.formatLabel))
     val retired = storage.reading(GenerationDocs.collection.in(_).get(retiredId.toString)).get
     assert(GenerationDocs.generation(retired).retired)
     assertEquals(GenerationDocs.publicationTags(retired), None)
     val after = witness(storage)
     readback(storage, ordered(storage, after), after, Kind.PublicationTag,
       rows ++ replacement.tagCounts.keysIterator.map(Record.PublicationTag(viewOf(storage, receipt.sessionId).generationId.get, _)))
+    val prepared = new MongoTransferPublicationTagsOrder(after, MongoTransferPublicationTagsOrder.DirectoryBytes)
+    while (!storage.reading(prepared.step(_, after, Bounds.Production))) ()
+    val order = prepared.result()
+    val found = order.keys(Kind.PublicationTag)
+    val substitutions = Vector(
+      origin -> found.updated(origin, found(origin) - old + "substituted flat tag"),
+      emptyId -> found.updated(emptyId, MongoTransferPublicationTags.emptyGroup + "not in the authoritative empty set"))
+    // Inject only incorrect prepared keys, against unchanged physical products and a current witness.
+    for ((id, keys) <- substitutions) refused(Refusal.ManifestMismatch, Kind.PublicationTag, id) {
+      coverage(position => storage.reading(order.checkProducts(_, after, position, Bounds.Production, keys)))
+    }
     assert(storage.mutations.mutate("a")(_.purge(receipt.sessionId)))
     storage.maintenance.deletePurged.unsafeRunSync()
     val gone = witness(storage)
@@ -420,6 +443,64 @@ final class MongoTransferPublicationTagsTest extends munit.FunSuite with MongoPu
     bad.put(count.field, Doc.int(1))
     storage.writing(unit => count.collection.in(unit).put(bad))
     refused(Refusal.InvalidRecord, Kind.LineageTag, root)(ordered(storage, witness(storage)))
+  } }}
+
+
+  test("reverse census cannot skip a nontext count key beyond a complete string-key batch") { timed("mixed BSON key census") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage, messages = 8)
+    val claim = claimed(storage)
+    val shape = Outline.root(made.session, 8, 1, 1, "census").copy(own = 33)
+    assert(storage.publishProblems(claim, rootRows(claim, shape)))
+    val root = viewOf(storage, made.session).generationId.get
+    assert(shape.tagCounts.size > Bounds.Production.records)
+    val counts = TagCounts.counts
+    val stray = counts.document(root, "orphan", 1L)
+    stray.put("_id", new org.bson.BsonObjectId())
+    storage.writing(unit => counts.collection.in(unit).insert(stray))
+    val at = witness(storage)
+    val reader = ordered(storage, at)
+    val error = intercept[TransferFailure](coverage(storage, reader, at))
+    assertEquals((error.code, error.kind), (Refusal.InvalidRecord, Some(Kind.LineageTag)))
+  } }}
+
+  test("sizing returns a bounded fragment even when a native prefix contains long malformed keys") { timed("bounded sizing projection") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val parent = UUID.randomUUID()
+    val counted = TagCounts.deltas
+    val oversized = 65536
+    val rows = Vector.tabulate(3) { n =>
+      val doc = counted.document(parent, s"oversized-$n", -1L)
+      doc.put("_id", Doc.text(s"$parent/$n" + "x" * oversized))
+      doc
+    }
+    storage.writing(unit => counted.collection.in(unit).insertAll(rows))
+    val at = witness(storage)
+    val range = Keys.under(Keys.id(parent))
+    val projected = storage.reading(_.in(counted.collection.name).aggregate(MongoTransferPublicationTags.sizing(range, rows.size), None))
+    assertEquals(projected.size, rows.size)
+    assert(projected.map(ContentRows.size).sum <= 512L * rows.size, "the wire response does not carry the full oversized keys")
+    refused(Refusal.InvalidRecord, Kind.TagDelta, parent)(storage.reading(MongoTransferPublicationTags.prepareNativeDeltas(_, at, parent)))
+  } }}
+
+  test("coverage requires an actual native predecessor even at the last phase's EOF") { timed("census predecessor binding") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val sources = Vector.fill(2)(source(storage).session.toString).sorted
+    val at = witness(storage)
+    val reader = ordered(storage, at)
+    val positions = Iterator.unfold(Option.empty[Bytes]) { after =>
+      storage.reading(reader.checkProducts(_, at, after, one)).map(raw => raw -> Some(raw))
+    }.take(30).toVector
+    val last = positions.last
+    val mark = decodeCursor(new String(last.toArray, java.nio.charset.StandardCharsets.UTF_8))
+    val CursorPosition.Keyset(keyAt) = mark.position: @unchecked
+    assertEquals(keyAt.parts.last, Part.Text(sources.head))
+    assertEquals(storage.reading(reader.checkProducts(_, at, Some(last), one)), None)
+    for (prior <- Vector("zzzz", UUID.randomUUID().toString)) {
+      val invalid = mark.copy(position = CursorPosition.Keyset(keyAt.copy(parts = keyAt.parts.updated(1, Part.Text(prior)))))
+      val raw = utf8(encodeCursor(invalid))
+      assertEquals(intercept[TransferFailure](storage.reading(reader.checkProducts(_, at, Some(raw), one))).code, Refusal.InvalidCursor)
+    }
   } }}
 
 }

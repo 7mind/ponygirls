@@ -23,7 +23,7 @@ private[mongodb] final class MongoTransferPublicationTags(order: MongoTransferPu
   }
 
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] =
-    order.checkProducts(unit, at, after, bounds)
+    order.checkProducts(unit, at, after, bounds, order.keys(Kind.PublicationTag))
 }
 
 private[mongodb] object MongoTransferPublicationTags {
@@ -90,14 +90,62 @@ private[mongodb] object MongoTransferPublicationTags {
     document
   }
 
-  final case class Sized(id: String, bytes: Long)
+  final case class Sized(id: String, parent: UUID, bytes: Long)
   private val BytesField = "bytes"
+  private val TypeField = "keyType"
+  private val Fragment = "fragment"
+  private val StringType = "string"
+  private val NativeId = Doc.text("$_id")
+  private val NativeType = Doc("$type" -> NativeId)
+  private val DigestChars = TagCounts.digest("").length
+  // The counted key is the longest native locator here. Read one extra code point to detect truncation.
+  private val KeyChars = TagCounts.counts.key(new UUID(0L, 0L), "").length
   def sizing(filter: Bson, ask: Int): Seq[Bson] = Seq(Aggregates.`match`(filter), Aggregates.sort(ContentRows.ascending), Aggregates.limit(ask),
-    Aggregates.project(Doc(BytesField -> Doc("$bsonSize" -> Doc.text("$$ROOT")))))
-  def sized(unit: ReadUnit, collection: Collection, filter: Bson, ask: Int): Vector[Sized] =
+    Aggregates.project(Doc("_id" -> Doc.int(0), TypeField -> NativeType, BytesField -> Doc("$bsonSize" -> Doc.text("$$ROOT")),
+      Fragment -> Doc("$cond" -> Doc.array(Vector(Doc("$eq" -> Doc.array(Vector(NativeType, Doc.text(StringType)))),
+        Doc("$substrCP" -> Doc.array(Vector(NativeId, Doc.int(0), Doc.int(KeyChars + 1)))), Doc.text("")))))))
+
+  /** A string `$gt` cannot see BSON types above strings. One descending index probe checks that tail;
+    * the initial ascending sizing batch checks the other end. Neither sends a raw key to the caller. */
+  def stringTail(unit: ReadUnit, collection: Collection, kind: Kind): Unit = {
+    val tail = collection.in(unit).aggregate(Seq(Aggregates.sort(Doc("_id" -> Doc.int(-1))), Aggregates.limit(1),
+      Aggregates.project(Doc("_id" -> Doc.int(0), TypeField -> NativeType))), None)
+    ensure(tail.forall(Stored(collection.name, _).text(TypeField) == StringType), Refusal.InvalidRecord, kind)
+  }
+
+  /** Checked before a locator is kept or used for a point lookup. A counted key must still match its
+    * payload's digest, which is checked once the bounded payload is read. */
+  def physicalParent(collection: Collection, id: String): UUID = {
+    def uuid(text: String): UUID = ContentRows.uuid(collection, "_id", text)
+    if (id.length > KeyChars) ContentRows.broken(collection, "_id")
+    if (collection == TagCounts.counts.collection || collection == TagCounts.deltas.collection) {
+      val parts = ContentRows.parts(collection, id, 2)
+      if (parts(1).length != DigestChars || !parts(1).forall(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) ContentRows.broken(collection, "_id")
+      uuid(parts(0))
+    } else if (collection == PassageDocs.collection || collection == PieceDocs.collection || collection == Revisions.collection) {
+      val parts = ContentRows.parts(collection, id, 2)
+      ContentRows.int(collection, parts(1))
+      uuid(parts(0))
+    } else if (collection == StagedDocs.collection) {
+      val parts = ContentRows.parts(collection, id, 2)
+      uuid(parts(1))
+      uuid(parts(0))
+    } else if (collection == Leftovers.collection) {
+      val parts = id.split(Keys.Separator, -1)
+      parts.toList match {
+        case owner :: Leftovers.RangeKind :: origin :: point :: Nil => uuid(origin); ContentRows.long(collection, point); uuid(owner)
+        case owner :: (Leftovers.StagedKind | Leftovers.LineageKind | Leftovers.RebuiltKind) :: origin :: Nil => uuid(origin); uuid(owner)
+        case _ => ContentRows.broken(collection, "_id")
+      }
+    } else uuid(id)
+  }
+
+  def sized(unit: ReadUnit, collection: Collection, filter: Bson, ask: Int, kind: Kind, parent: Option[UUID]): Vector[Sized] =
     collection.in(unit).aggregate(sizing(filter, ask), None).map { doc =>
       val value = Stored(collection.name, doc)
-      Sized(value.id, value.int(BytesField).toLong)
+      ensure(value.text(TypeField) == StringType, Refusal.InvalidRecord, kind, parent.map(parentKey(kind, _)))
+      val id = value.text(Fragment)
+      Sized(id, native(kind, parent)(physicalParent(collection, id)), value.int(BytesField).toLong)
     }
   def filter(after: Option[String], prefix: Option[UUID]): Bson = (after, prefix) match {
     case (None, None) => new BsonDocument()
@@ -155,7 +203,7 @@ private[mongodb] object MongoTransferPublicationTags {
         case Kind.LineageTag | Kind.TagDelta =>
           val counted = if (kind == Kind.LineageTag) TagCounts.counts else TagCounts.deltas
           val address = counted.key(id, tag)
-          val size = sized(unit, counted.collection, Filters.eq("_id", address), 1).headOption
+          val size = sized(unit, counted.collection, Filters.eq("_id", address), 1, kind, Some(id)).headOption
             .getOrElse(refuse(Refusal.MissingLink, kind, Some(parentKey(kind, id))))
           sizedRows += 1
           if (!budget.fits(size)) None else {
@@ -198,7 +246,7 @@ private[mongodb] object MongoTransferPublicationTags {
     witness(unit, at, kind)
     val counted = TagCounts.deltas
     val prefix = filter(None, Some(parent))
-    val sizedRows = sized(unit, counted.collection, prefix, GroupRows + 1)
+    val sizedRows = sized(unit, counted.collection, prefix, GroupRows + 1, kind, Some(parent))
     val bytes = sizedRows.map(_.bytes).sum
     check(sizedRows.size <= GroupRows && bytes <= NativeBytes, Refusal.Limit, kind, parent)
     val docs = counted.collection.in(unit).all(Query(prefix).sorted(ContentRows.ascending).limited(GroupRows + 1))

@@ -273,8 +273,7 @@ private[mongodb] object Published {
     * where it is what its source has published, on the scope document's two flags, in one unit. The one place that
     * changes them: an explicit rebuild's publication would retire the source's earlier generations through it. */
   def relabel(unit: WriteUnit, generation: StoredGeneration): Unit = {
-    if (generation.flat && generation.lineageId.isEmpty && generation.retired) GenerationDocs.retireFlat(unit, generation.id, generation.formatLabel)
-    else GenerationDocs.mark(unit, generation.id, generation.formatLabel, generation.retired)
+    GenerationDocs.mark(unit, generation.id, generation.formatLabel, generation.retired)
     if (get(unit, generation.source).exists(_.generation == generation.id)) {
       collection.in(unit).update(Filters.eq("_id", generation.source.toString), Doc("$set" -> Doc(Field.Current -> Doc.flag(generation.current), Field.Retired -> Doc.flag(generation.retired))))
       ()
