@@ -128,7 +128,11 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     val storage = collecting(fixture)
     // Register a second dimension, as a preceding deployment could have.
     val oldDimension = config.embedding.dimensions + 1
-    val oldConfig = config.copy(embedding = config.embedding.copy(dimensions = oldDimension))
+    // A start retargets owners to a preferred profile that differs from theirs in the embedding space ONLY
+    // ([[ClickHouseSpaceRetarget]]). This start registers the second dimension and must leave the owner where the
+    // current deployment serves it: its profile therefore also has another annotation identity.
+    val oldConfig = config.copy(embedding = config.embedding.copy(dimensions = oldDimension),
+      annotation = config.annotation.copy(model = "a preceding annotation model"))
     val (oldEngine, oldLimits) = fixture.configured(shortened)
     val old = fixture.storage(oldEngine, oldConfig, oldLimits)
     old.start(declared(oldConfig), _ => ())

@@ -80,7 +80,11 @@ final class ClickHouseTransferRegistrySuite extends munit.FunSuite {
     ClickHouseFixture { source => ClickHouseFixture { destination =>
       val a = source.engine()
       val active = current.copy(annotation = current.annotation.copy(model = "another annotation model"))
-      val historical = current.copy(embedding = current.embedding.copy(dimensions = base.embedding.dimensions + 2, revision = "retained-width"))
+      // A start retargets owners to a preferred profile that differs from theirs in the embedding space ONLY
+      // ([[ClickHouseSpaceRetarget]]). This start is here to register a second space and profile, not to move
+      // owners: its profile therefore also has another annotation identity, as the third start's has.
+      val historical = current.copy(embedding = current.embedding.copy(dimensions = base.embedding.dimensions + 2, revision = "retained-width"),
+        annotation = current.annotation.copy(model = "a retired annotation model"))
       val now = IndexProfileCatalog.current(active).preferred
       val old = IndexProfileCatalog.current(historical).preferred
       val product = launch(source, a, current)
