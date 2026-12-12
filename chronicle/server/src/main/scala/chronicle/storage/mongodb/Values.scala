@@ -2,6 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{IndexingStage, StorageFailure, StorageFailureClass}
 import java.util.UUID
+import org.bson.BsonDocument
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored, WriteUnit}
 
@@ -101,21 +102,48 @@ private[mongodb] object Values {
     chunks
   }
 
+  def document(place: Place, number: Int, text: String): BsonDocument = Doc("_id" -> Doc.text(place.key(number)), Text -> Doc.text(text))
+
+  /** A native chunk's owner, independently of any parent selecting a range of chunks. */
+  enum Owner {
+    case Work(at: Coordinates)
+    case Window(job: UUID, run: UUID, epoch: Long, window: Int)
+  }
+  def owner(key: String): (Owner, Int) = {
+    val field = "_id"
+    val parts = key.split(Keys.Separator, -1)
+    def id(index: Int): UUID = StoredKeys.id(collection, field, parts(index))
+    def int(index: Int): Int = StoredKeys.int(collection, field, parts(index))
+    parts.lift(1) match {
+      case Some("work") if parts.length == 7 =>
+        Owner.Work(Coordinates(id(0), id(2), StoredKeys.stage(collection, field, parts(3)), int(4), int(5))) -> int(6)
+      case Some("kept") if parts.length == 6 =>
+        Owner.Window(id(0), id(2), StoredKeys.long(collection, field, parts(3)), int(4)) -> int(5)
+      case _ => StoredKeys.broken(collection, field)
+    }
+  }
+
   /** What writing `chunks` as the value at `place` holds: a document and an index entry a chunk. The place holds no
     * chunk in the unit's state, or the unit removes those it holds first. */
   def writing(place: Place, chunks: Vector[String]): JobWrites = JobWrites(chunks.size.toLong, chunks.size.toLong,
-    unit => collection.in(unit).insertAll(chunks.zipWithIndex.map((chunk, number) => Doc("_id" -> Doc.text(place.key(number)), Text -> Doc.text(chunk)))))
+    unit => collection.in(unit).insertAll(chunks.zipWithIndex.map((chunk, number) => document(place, number, chunk))))
   /** What removing the value of `chunks` chunks at `place` holds: its documents, each an index entry. */
   def removing(place: Place, chunks: Int): JobWrites = if (chunks == 0) JobWrites.none else JobWrites(chunks.toLong, chunks.toLong, unit => { collection.in(unit).deleteAll(place.all); () })
   /** The value of `chunks` chunks at `place`, a place that a document of the unit's state names. Chunks that are not
     * all there, or are not the chunks from 0 on, are a broken invariant of the store: `stored-row`. */
-  def read(unit: ReadUnit, place: Place, chunks: Int): String = {
+  def read(unit: ReadUnit, place: Place, chunks: Int): String = reading(unit, place, chunks, nonempty = false)
+  /** Transfer census uses the same reconstruction, and rejects an empty extra chunk even if the owner was
+    * edited to count it. Ordinary product chunks are always nonempty. */
+  def transferText(unit: ReadUnit, place: Place, chunks: Int): String = reading(unit, place, chunks, nonempty = true)
+  private def reading(unit: ReadUnit, place: Place, chunks: Int, nonempty: Boolean): String = {
     val text = new StringBuilder
     var next = 0
     collection.in(unit).foreach(Query(place.all).sorted(StoredKeys.ascending)) { document =>
       val stored = Stored(collection.name, document)
       if (stored.id != place.key(next)) StoredKeys.broken(collection, "_id")
-      text.append(stored.text(Text))
+      val value = stored.text(Text)
+      if (nonempty && value.isEmpty) StoredKeys.broken(collection, Text)
+      text.append(value)
       next += 1
     }
     if (next != chunks) StoredKeys.broken(collection, "_id")

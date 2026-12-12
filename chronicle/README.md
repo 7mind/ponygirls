@@ -4317,3 +4317,48 @@ represent the value. The reader and the native codecs are not wired into import 
 A registry read fetches each admitted native row only as rendering reaches it. The first row's allocation charge
 therefore does not depend on other sized candidates. Reverse owner coverage charges projected owner keys, not
 login or credential bytes.
+
+#### MongoDB accepted-work readback (codec and view only)
+
+The offline product view does not register WORK with the importer. It uses each receiving job's immutable
+source, revision and profile, never its current run, to read continuation edges, accepted checkpoints and
+references, and annotation history. A continuation can name an absent donor job. A checkpoint reference
+must name an own checkpoint of the same source and stage with the stated output hash; its own input hash is
+independent. Checkpoint values preserve exact UTF-8 bytes. Kept parts preserve canonical JSON and the
+product hash. No old attempt, accepted-zero, or non-resumable kept answer is discarded to make a cut fit.
+
+A window can have no marker, a cleared marker, or a marker naming a chain. A kept answer with no active
+chain is not resumable. At the cut all three shapes, including marker-only windows in older epochs, are
+read back exactly. After a single retry MongoDB's existing lifecycle removes the combined window rows;
+PostgreSQL removes the partials and leaves the old markers. The new epoch's `loadPartial` cannot see either
+old form. The shared cases “explicit retry resets only the budget epoch and preserves accepted checkpoints”
+and AnnotationContinuation `G2-T5` exercise accepted work and the fresh whole-window request after retry.
+Deferred run/epoch cleanup is not a job-wide cleanup ticket. Logical purge excludes a job's work before
+physical erasure; other historical runs are not inferred to be garbage from the current job's run or epoch.
+
+On an owned replica, adding 512 earlier checkpoints and 512 opposite-variant rows left the late stage-arm
+seeks at zero and one examined index keys, zero documents fetched by either locator seek. Product windows
+and attempts use native key order. The source-first continuation keys use a separate size-first census;
+12,288 locators fit (15,433,728 charged bytes, about 90 ms for the late page), and one more refused. The
+order budget is 16 MiB; the measured source has about 2,880 continuations. A 512-candidate nonemitting
+tail reached EOF; 513 refused rather than returning an empty advancing page. The window-ticket census is
+bounded to 512 lists, 25,000 members and 4 MiB BSON. An independent native sweep checks work variants,
+bindings and value ownership; canonical comparison, not a row count, detects live substitutions.
+
+Whole values are capped at 1.5 MiB before reservation, under the target's actual product chunk limit and
+at most 64 chunks. Metadata rows are capped at 32 KiB. Reads bound native BSON to 8 MiB, charge 160 times
+value BSON and 16 times scalar BSON plus 4 KiB per materialization against 288 MiB, and bound elapsed work
+separately. Semantic rendering also checks depth and decimal expansion before canonical allocation. A
+1.5 MiB opaque value cost three product documents, six index entries, and 1,573,708 BSON bytes; the largest
+row was 1,048,723 bytes. One more value byte refused. A 1,152,791-byte kept value returned its 104,215-byte
+tail after reopening with the marker cleared. The opaque and semantic tail reads allocated 23,614,528 and
+93,449,416 cumulative bytes on the read thread, not live peaks. Whole-byte hashes bind every blocked
+window; windows are not cached. Production has about 243k checkpoints, 134k references and 267k attempts;
+its largest measured checkpoint text was 85,686 bytes. The native seeks bound a page and its discarded
+candidates, not those relations' cardinality. These measurements do not estimate the production outage.
+
+The import family must check the exclusive own/reference coordinates and price the joined window and all
+its chunks, including the sibling's stage cleanup, in preflight. It must refuse incompatible or non-fitting
+state by type, kind and range before reservation. Smaller pages do not fix an indivisible value or a complete
+census over its limit. Preserve the frozen source and use a build or target with measured room; do not trim
+history to make the transfer fit.
