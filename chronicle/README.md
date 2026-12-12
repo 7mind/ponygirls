@@ -1165,6 +1165,21 @@ neither revision nor head: one `producer` of 6,850 U+0001 characters fit at 131,
 refused at 131,086 bytes (8,192 ordinary bytes or double quotes fit); PostgreSQL and memory accept the same upload,
 and production's largest escaped field was not measured.
 
+The dark native publication reader binds a reusable plan to the source pointer and, before switch, the
+claim and whole staged row. It reads named batches for exact logical slots, preserving raw per-piece Float32
+words (including signed zero) and distinguishing missing vectors. Tag pages continue in Unicode scalar order
+through removed keys. Flat batch membership can be proved, but the batch alone establishes neither historical
+ranking ordinals nor generated tags; unsupported tag evidence refuses `projection`. No Piece/PieceLink importer
+parity, completion switch or serving activation is implied. A hardening review of the importers is required
+before any production transfer; production stays on PostgreSQL.
+
+Each projection statement guards 65,536 physically read rows, 32 MiB scanned and 64 MiB query memory, including
+versions under the prefixes and the granules touched. A reply is priced before decoding, capped at 16 MiB and
+8,192 rows including lookahead; `facts` shares a 64-statement and 32 MiB projected-byte budget across its pages.
+A real owned-server fixture read 256 pieces (67,474 encoded bytes) in 225 ms; adding 70,000 tag counters to
+its prefix made a one-tag page refuse whole with `read-budget` in 88 ms (suite start load 64.08). Reducing the
+answer size does not shrink the scanned prefix. These are fixture measurements, not production sizing.
+
 - `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (56: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
   PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the
