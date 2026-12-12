@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Fixtures, IndexProfileCatalog, MessageChain, Wire}
+import chronicle.{Fixtures, IndexProfileCatalog, MessageChain, ReadBudget, UploadFixtures, Wire}
 import chronicle.api.Message
 import chronicle.storage.transfer.Manifest.*
 import java.nio.charset.StandardCharsets.UTF_8
@@ -42,7 +42,7 @@ private[mongodb] object MongoTransferArchiveContentMeasurements {
       println(s"$name elapsed-ms=${(System.nanoTime() - started) / 1000000L} heap-before=$before heap-sampled-peak=${peak.get()} heap-after=${heap.totalMemory() - heap.freeMemory()}")
     }
   }
-  def main(args: Array[String]): Unit = MongoFixture { fixture =>
+  private def legacy(): Unit = MongoFixture { fixture =>
     val config = Fixtures.config()
     val storage = fixture.storage(config)
     storage.start(chronicle.ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
@@ -105,5 +105,45 @@ private[mongodb] object MongoTransferArchiveContentMeasurements {
     require(bytes == chunk(offset, 4096).toVector)
     println(s"legacy late raw work=$rawWork")
     println("Production comparison: 24454 sources, 117325 revisions, 50734 epochs, 2744797 epoch messages, 2946195 epoch record rows, 110084 epoch raw rows, 12498223 legacy messages. This is one legacy revision, not end-to-end throughput.")
+  }
+
+  private def edge(): Unit = MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(chronicle.ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val limits = MongoTransferArchiveNative.production
+    val begin = """{"id":"bound","padding":""""
+    val end = "\"}"
+    val line = begin + "r" * (limits.lineBytes - begin.length - end.length - 1) + end
+    val empty = Message("m", None, "user", "display", Some(""), 0)
+    val frame = ReadBudget.bytes(io.circe.Json.obj("value" -> Wire.encode(Message.codecJson, empty))).toInt
+    val message = empty.copy(timestamp = Some("s" * (limits.valueBytes - frame)))
+    val request = UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.Content(List(line), List(message)))
+    val receipt = timed("edge product write")(storage.ingest("a", request))
+    val uuid = UUID.randomUUID()
+    setBase(storage, receipt, Some(uuid))
+    val origin = ArchiveOrigin.Epoch(uuid)
+    val at = witness(storage, fixture.db.name)
+    val archive = timed("edge epoch census")(prepare(storage, at))
+    println(s"edge epoch census line-bytes=${request.files.head.content.length} value-charge=${limits.valueBytes} ${archive.prepared.examined}")
+    val (record, keyWork) = timed("edge record-key seek") {
+      storage.reading(archive.pageMeasured(_, at, Kind.RecordKey, None, Bounds.Production))
+    }
+    require(record.records == Vector(Record.RecordKey(origin, 0, Digest.parse(Wire.hash("bound")))))
+    println(s"edge record-key seek work=$keyWork")
+    val canonical = canonicalJson(Wire.encode(Message.codecJson, message))
+    val key = Key(Kind.Message, Vector(Part.Archive(origin), Part.Num(0)))
+    val offset = (canonical.size.toLong - 1) / BlockBytes * BlockBytes
+    val parent: Record.Message = Record.Message(origin, 0, message.id, Value.Blocked(ValueForm.SemanticJson, ValueRef(canonical.size.toLong, Digest.hash(canonical))))
+    val charged = MongoTransferArchiveAdmission.message(parent, canonical, ContentEpoch(receipt.sessionId, receipt.revision), content, UnitBounds.production)
+    println(s"edge message canonical-bytes=${canonical.size} promoted-cost=${charged.cost}")
+    val block = timed("edge final semantic block") {
+      storage.reading(archive.valueBlock(_, at, key, ValueField.Message, offset))
+    }
+    require(block.bytes == canonical.drop(offset.toInt))
+  }
+  def main(args: Array[String]): Unit = {
+    legacy()
+    edge()
   }
 }
