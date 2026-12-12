@@ -259,6 +259,10 @@ answers is the same under either; the form decides how much is stored (in produc
 5,370,611 distinct texts of their owners, about 23% fewer vectors under `text`). The contract cases of the form `text`
 (`StorePart.StoredForm`) are cases of PostgreSQL and the in-memory store.
 
+Transfer verification compares the stored vector bits and actual posting words, counts and ownership. Sampled
+lexical and known-vector searches are only smoke checks: different query-vector conversions can order exact ties
+when comparing stores, even when the stored vectors agree.
+
 ## Chronicle immutable byte placement
 
 The internal `chronicle.storage.files` seam places immutable raw and upload bytes; it does not yet change the
