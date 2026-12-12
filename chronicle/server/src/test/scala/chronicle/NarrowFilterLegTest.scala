@@ -678,6 +678,19 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         val count=reached(legNodes(counting,page=false,"the capped count"),"the capped count",counting)
         check(count.bySession && count.loops<made.rare.size && count.returned<=least+each,"the count",s"the count under a cap of $least, of ${made.rare.size} admitted sessions of $each pieces: ${count.described}",counting)
       }
+      // The plan of a count behind the gate as the server prints it, for the unit's record: under the wide project,
+      // 60 published sessions of 300 pieces and the head without a published generation, planned with its values.
+      door(s,oneBatch) { d =>
+        val (_,sent)=d.executed(Request("a","mode:semantic project:main needle",east,false).send(d.index))
+        val first=sentBy(sent)._1.head
+        assert(isGated(first.sql),first.sql)
+        val printed=IndexedRead.transaction(s.db) { c =>
+          Sql.exec(c,s"SET LOCAL work_mem='$roomy'")
+          SemanticLeg.configure(c,SemanticLegBudget.production)
+          Sql.rows(c,"EXPLAIN (ANALYZE,COSTS OFF,TIMING OFF,BUFFERS OFF,SUMMARY OFF) "+first.sql,bound(first)*)(_.getString(1))
+        }
+        println(s"UNIT LC, the list's count behind the gate, form $form, under project:main, work_mem $roomy; its statement:\n${first.sql}\nits values: ${first.bound.map(value => s"${value.kind}:${value.value}").mkString(", ")}\nits plan:\n${printed.mkString("\n")}")
+      }
       val found=failures.result()
       assert(found.isEmpty,found.mkString(s"${found.size} of the plans' checks do not hold:\n","\n",""))
     },
