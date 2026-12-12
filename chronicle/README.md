@@ -4257,3 +4257,22 @@ import with the interval generation links closed; one additional row was refused
 not a promise of 9,938 for other shapes. Preflight counts both rows and bytes by primary prefix and refuses
 an oversized group with `Limit`, kind and range, before reservation. Production's largest measured
 (lineage, segment kind) group was 1,595 (99th percentile 25); its largest lineage had 5,554 across kinds.
+
+#### MongoDB registry readback (codec and view only)
+
+Registry readback walks Chronicle's adoption ledger, spaces, profiles, owner targets (including disabled owners),
+and changes at the checked majority head. It uses simple-collation native keysets and resumes after the last
+returned key. It neither registers the deployed profile nor reads the importer stage. An ordinary retarget uses
+the greater of the runtime head and the highest preserved change id, then advances it inside the same writer. A
+change id need not be dense or agree with the clock. Exhaustion refuses the whole retarget.
+
+Each bounded read sizes at most sixteen BSON candidates before fetching a prefix of at most 8 MiB. The contract's
+frame bound is separate. Descriptor depth, decimal expansion and allocation are charged before canonical JSON is
+rendered; large admitted descriptors carry references to checked byte windows. Preflight must refuse an over-limit
+singleton before reservation, with its kind and range. Smaller pages do not fix an indivisible value. No history is
+trimmed or normalized to make it fit; an operator must preserve the frozen source and use a target/build that can
+represent the value. The reader and the native codecs are not wired into import dispatch or serving.
+
+A registry read fetches each admitted native row only as rendering reaches it. The first row's allocation charge
+therefore does not depend on other sized candidates. Reverse owner coverage charges projected owner keys, not
+login or credential bytes.

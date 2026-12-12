@@ -5,6 +5,7 @@ import io.circe.Json
 import io.circe.parser.parse
 import org.bson.BsonDocument
 import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored}
+import ponygirls.retrieval.{EmbeddingSpace, RetrievalError}
 import scala.collection.mutable
 
 /** A registered profile as the store keeps it: its name, the id of its embedding space, its policy and its
@@ -19,23 +20,29 @@ private[mongodb] final case class StoredProfile(profile: String, space: String, 
 private[mongodb] object Registry {
   val profiles: Collection = Collection("ch_profiles", Vector.empty)
   val spaces: Collection = Collection("ch_spaces", Vector.empty)
-  private val Descriptor = "descriptor"
+  val Descriptor = "descriptor"
   private def descriptor(collection: Collection, document: BsonDocument): Json =
     parse(Stored(collection.name, document).text(Descriptor)).getOrElse(throw MongoFailure.stored(collection.name, Descriptor))
-  private def profile(document: BsonDocument): StoredProfile = {
+  def decodeSpace(document: BsonDocument): (String, EmbeddingSpace, Json) = {
+    val id = Stored(spaces.name, document).id
+    val json = descriptor(spaces, document)
+    val space = try EmbeddingSpace.verified(id, json) catch { case _: RetrievalError => throw MongoFailure.stored(spaces.name, Descriptor) }
+    (id, space, json)
+  }
+  def decodeProfile(document: BsonDocument): StoredProfile = {
     val stored = Stored(profiles.name, document)
     StoredProfile(stored.id, stored.text("space"), stored.text("policy"), descriptor(profiles, document))
   }
-  private def document(profile: IndexProfile): BsonDocument = Doc("_id" -> Doc.text(profile.profile), "space" -> Doc.text(profile.embedding.id),
-    "policy" -> Doc.text(profile.policy.toString), Descriptor -> Doc.text(profile.descriptor.noSpaces))
-  private def space(profile: IndexProfile): BsonDocument = Doc("_id" -> Doc.text(profile.embedding.id), Descriptor -> Doc.text(profile.embedding.json.noSpaces))
+  def profileDocument(profile: StoredProfile): BsonDocument = Doc("_id" -> Doc.text(profile.profile), "space" -> Doc.text(profile.space),
+    "policy" -> Doc.text(profile.policy), Descriptor -> Doc.text(profile.descriptor.noSpaces))
+  def spaceDocument(id: String, descriptor: Json): BsonDocument = Doc("_id" -> Doc.text(id), Descriptor -> Doc.text(descriptor.noSpaces))
   /** Every registered profile in the unit's state. */
-  def all(unit: ReadUnit): Vector[StoredProfile] = profiles.in(unit).all(Query.all).map(profile)
+  def all(unit: ReadUnit): Vector[StoredProfile] = profiles.in(unit).all(Query.all).map(decodeProfile)
   /** The registered profile of that name in the unit's state. */
-  def get(unit: ReadUnit, name: String): Option[StoredProfile] = profiles.in(unit).get(name).map(profile)
+  def get(unit: ReadUnit, name: String): Option[StoredProfile] = profiles.in(unit).get(name).map(decodeProfile)
   /** The same under the statement's own time bound (`within`; None: the store's bound of a statement). */
   def get(unit: ReadUnit, name: String, within: Option[scala.concurrent.duration.FiniteDuration]): Option[StoredProfile] =
-    profiles.in(unit).first(within.fold(Query.id(name))(Query.id(name).within)).map(profile)
+    profiles.in(unit).first(within.fold(Query.id(name))(Query.id(name).within)).map(decodeProfile)
   /** Profiles identify one annotation policy regardless of their embedding space or width. */
   def identifies(one: StoredProfile, other: StoredProfile): Boolean = one.policy == other.policy && one.descriptor == other.descriptor
 
@@ -58,9 +65,10 @@ private[mongodb] object Registry {
         case Some(held) => if (!same(held)) throw DomainError("config", mismatch)
       }
     declared.foreach { declaring =>
-      plan(spaces, declaring.embedding.id, space(declaring), "immutable embedding space descriptor mismatch")(held => descriptor(spaces, held) == declaring.embedding.json)
-      plan(profiles, declaring.profile, document(declaring), "immutable index profile descriptor mismatch") { held =>
-        val stored = profile(held)
+      plan(spaces, declaring.embedding.id, spaceDocument(declaring.embedding.id, declaring.embedding.json), "immutable embedding space descriptor mismatch")(held => descriptor(spaces, held) == declaring.embedding.json)
+      val next = StoredProfile(declaring.profile, declaring.embedding.id, declaring.policy.toString, declaring.descriptor)
+      plan(profiles, declaring.profile, profileDocument(next), "immutable index profile descriptor mismatch") { held =>
+        val stored = decodeProfile(held)
         stored.space == declaring.embedding.id && stored.policy == declaring.policy.toString && stored.descriptor == declaring.descriptor
       }
     }
