@@ -4016,3 +4016,7 @@ rendered; large admitted descriptors carry references to checked byte windows. P
 singleton before reservation, with its kind and range. Smaller pages do not fix an indivisible value. No history is
 trimmed or normalized to make it fit; an operator must preserve the frozen source and use a target/build that can
 represent the value. The reader and the native codecs are not wired into import dispatch or serving.
+
+A registry read fetches each admitted native row only as rendering reaches it. The first row's allocation charge
+therefore does not depend on other sized candidates. Reverse owner coverage charges projected owner keys, not
+login or credential bytes.

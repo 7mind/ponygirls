@@ -17,23 +17,28 @@ import ponygirls.retrieval.mongodb.{MongoManifestHistory, MongoManifestLedger}
 private[mongodb] object MongoTransferRegistry {
   private val Ledger = new MongoManifestLedger(EmbeddingLedger.namespace)
   private val AdoptionRange = rangeOf(Key(Kind.Adoption, Vector(Part.Text(Ledger.namespace), Part.Num(1L))))
-  private val ChangeRange = rangeOf(Key(Kind.SpaceChange, Vector(Part.Num(1L))))
   private val NativeBytes = Bounds.Production.bytes
   // Bound FETCH too, even on a collection of near-document-limit rows not made by a registry writer.
   private val NativeCandidates = 16
   private val Size = "nativeBytes"
-  private val First = "firstCodePoint"
+  private val KeyFragment = "keyFragment"
   private val IdType = "idType"
   private val StringType = "string"
   private val Descending = Doc("_id" -> Doc.int(-1))
   private val NativeId = Doc.text("$_id")
   private val NativeIdType = Doc("$type" -> NativeId)
-  private val sizeProjection = Doc("_id" -> Doc.int(0), Size -> Doc("$bsonSize" -> Doc.text("$$ROOT")), IdType -> NativeIdType,
-    First -> Doc("$cond" -> Doc.array(Vector(Doc("$eq" -> Doc.array(Vector(NativeIdType, Doc.text(StringType)))),
-      Doc("$substrCP" -> Doc.array(Vector(NativeId, Doc.int(0), Doc.int(1)))), Doc.text("")))))
+  // One extra code point distinguishes an oversized, malformed change key from a valid prefix.
+  private val ChangeKeyProbe = SpaceChanges.key(Long.MaxValue).length + 1
+  private def sizeProjection(keyChars: Int, idsOnly: Boolean): Bson = {
+    val payload = if (idsOnly) Doc("_id" -> NativeId) else Doc.text("$$ROOT")
+    Aggregates.project(Doc("_id" -> Doc.int(0), Size -> Doc("$bsonSize" -> payload), IdType -> NativeIdType,
+      KeyFragment -> Doc("$cond" -> Doc.array(Vector(Doc("$eq" -> Doc.array(Vector(NativeIdType, Doc.text(StringType)))),
+        Doc("$substrCP" -> Doc.array(Vector(NativeId, Doc.int(0), Doc.int(keyChars)))), Doc.text(""))))))
+  }
 
   final case class Measured(page: Page, candidates: Int, examinedBson: Long, fetchedBson: Long, canonicalPeak: Int, allocationCharge: Long, framed: Long)
-  private final case class Native(rows: Vector[BsonDocument], more: Boolean, candidates: Int, examinedBson: Long, fetchedBson: Long)
+  private final case class Sized(bytes: Long, range: Int)
+  private final case class Native(admitted: Vector[Sized], more: Boolean, candidates: Int, examinedBson: Long)
 
   private def check(ok: Boolean, code: Refusal, kind: Kind, range: Option[Int] = None): Unit =
     if (!ok) throw TransferFailure(code, Some(kind), range)
@@ -73,7 +78,8 @@ private[mongodb] object MongoTransferRegistry {
   // These are also the actual statements explained by the owned-store cases.
   private[mongodb] def ordered(filter: Bson, ask: Int): Vector[Bson] =
     Vector(Aggregates.`match`(filter), Aggregates.sort(StoredKeys.ascending), Aggregates.limit(ask))
-  private[mongodb] val sizes: Bson = Aggregates.project(sizeProjection)
+  private[mongodb] val sizes: Bson = sizeProjection(1, idsOnly = false)
+  private[mongodb] def payload(filter: Bson): Vector[Bson] = ordered(filter, 1)
 
   private def seek(unit: ReadUnit, collection: Collection, kind: Kind, filter: Bson, bounds: Bounds,
     firstPage: Boolean, idsOnly: Boolean = false, lookup: Boolean = false): Native = {
@@ -87,25 +93,32 @@ private[mongodb] object MongoTransferRegistry {
       check(high.forall(Stored(collection.name, _).text(IdType) == StringType), Refusal.InvalidRecord, kind)
     }
     val ask = math.min(bounds.records, NativeCandidates)
-    val candidates = in.aggregate(ordered(filter, ask) :+ sizes, None).map { doc =>
+    // Reverse coverage never admits a user's login or credential as payload. If the server does
+    // inspect whole documents, its document limit and this candidate cap bound that inspection separately.
+    val size = if (idsOnly) sizeProjection(1, idsOnly = true)
+      else if (kind == Kind.SpaceChange) sizeProjection(ChangeKeyProbe, idsOnly = false) else sizes
+    val candidates = in.aggregate(ordered(filter, ask) :+ size, None).map { doc =>
       val row = Stored(collection.name, doc)
       check(row.text(IdType) == StringType, Refusal.InvalidRecord, kind)
-      row.int(Size).toLong -> (if (kind == Kind.SpaceChange) ChangeRange else ofText(row.text(First)))
+      val fragment = row.text(KeyFragment)
+      val range = if (kind == Kind.SpaceChange) rangeOf(Key(kind, Vector(Part.Num(SpaceChanges.decodeKey(fragment))))) else ofText(fragment)
+      Sized(row.int(Size).toLong, range)
     }
     val max = if (idsOnly) bounds.bytes else NativeBytes
     var used = 0L
-    val admitted = candidates.takeWhile { (size, _) =>
-      val fits = size <= max - used
-      if (fits) used += size
+    val admitted = candidates.takeWhile { candidate =>
+      val fits = candidate.bytes <= max - used
+      if (fits) used += candidate.bytes
       fits
-    }.size
-    if (admitted == 0 && candidates.nonEmpty) throw TransferFailure(Refusal.Limit, Some(kind), Some(candidates.head._2))
-    val payload = if (admitted == 0) Vector.empty else {
-      val selected = ordered(filter, admitted)
-      in.aggregate(if (idsOnly) selected :+ Aggregates.project(ContentRows.only("_id")) else selected, None)
     }
-    check(payload.size == admitted, Refusal.TargetChanged, kind)
-    Native(payload, admitted < candidates.size || candidates.size == ask, candidates.size, candidates.iterator.map(_._1).sum, used)
+    if (admitted.isEmpty && candidates.nonEmpty) throw TransferFailure(Refusal.Limit, Some(kind), Some(candidates.head.range))
+    Native(admitted, admitted.size < candidates.size || candidates.size == ask, candidates.size, candidates.iterator.map(_.bytes).sum)
+  }
+
+  private def one(unit: ReadUnit, collection: Collection, kind: Kind, filter: Bson, candidate: Sized,
+    budget: MongoTransferRegistryValues.Budget): BsonDocument = {
+    budget.admitNative(kind, candidate.range, candidate.bytes)
+    collection.in(unit).aggregate(payload(filter), None).headOption.getOrElse(throw TransferFailure(Refusal.TargetChanged, Some(kind)))
   }
 
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page =
@@ -119,7 +132,8 @@ private[mongodb] object MongoTransferRegistry {
       val batch = MongoManifestHistory.seek(unit, Ledger, prior, math.min(bounds.records, NativeCandidates), NativeBytes)
       check(batch.rows.nonEmpty || !batch.more, Refusal.Limit, kind, Some(AdoptionRange))
       var ordinal = prior.getOrElse(0L)
-      val budget = new MongoTransferRegistryValues.Budget(batch.nativeBytes)
+      val budget = new MongoTransferRegistryValues.Budget
+      budget.admitNative(kind, AdoptionRange, batch.nativeBytes)
       val rows = batch.rows.iterator.map { row =>
         check(ordinal < Long.MaxValue && row.ordinal == ordinal + 1, Refusal.InvalidDensity, kind, Some(AdoptionRange))
         ordinal = row.ordinal
@@ -133,10 +147,16 @@ private[mongodb] object MongoTransferRegistry {
       val collection = registry(kind)
       val filter = last.fold(Query.all.filter)(k => Filters.gt("_id", nativeKey(kind, k, Refusal.InvalidCursor)))
       val batch = seek(unit, collection, kind, filter, bounds, firstPage = last.isEmpty)
-      val budget = new MongoTransferRegistryValues.Budget(batch.fetchedBson)
-      val rows = batch.rows.iterator.map { doc =>
-        val id = Stored(collection.name, doc).id
-        val range = if (kind == Kind.SpaceChange) ChangeRange else ofText(id)
+      val budget = new MongoTransferRegistryValues.Budget
+      var fetched = 0L
+      var nextFilter = filter
+      // Only fetch a payload when it is this candidate's turn, in the same snapshot. Charge the
+      // fetch before it happens, independently of any unconsumed neighbors in the sizing window.
+      val rows = batch.admitted.iterator.map { candidate =>
+        val doc = one(unit, collection, kind, nextFilter, candidate, budget)
+        fetched += candidate.bytes
+        nextFilter = Filters.gt("_id", Stored(collection.name, doc).id)
+        val range = candidate.range
         kind match {
           case Kind.Space | Kind.Profile => MongoTransferRegistryValues.render(kind, collection, doc, range, budget).row
           case Kind.OwnerTarget =>
@@ -150,12 +170,12 @@ private[mongodb] object MongoTransferRegistry {
           case _ => throw TransferFailure(Refusal.InvalidRecord, Some(kind))
         }
       }
-      finish(kind, after, at, bounds, rows, batch.more, batch.candidates, batch.examinedBson, batch.fetchedBson, budget)
+      finish(kind, after, at, bounds, rows, batch.more, batch.candidates, batch.examinedBson, fetched, budget)
     }
   }
 
   private def finish(kind: Kind, after: Option[Cursor], at: ExportWitness.Target, bounds: Bounds,
-    rows: Iterator[Record], more: Boolean, candidates: Int, examined: Long, fetched: Long, budget: MongoTransferRegistryValues.Budget): Measured = {
+    rows: Iterator[Record], more: Boolean, candidates: Int, examined: Long, fetched: => Long, budget: MongoTransferRegistryValues.Budget): Measured = {
     var framed = 0L
     var count = 0
     var cut = false
@@ -192,8 +212,10 @@ private[mongodb] object MongoTransferRegistry {
       val collection = registry(kind)
       val filter = Query.id(nativeKey(kind, parent, Refusal.InvalidRecord)).filter
       val batch = seek(unit, collection, kind, filter, Bounds(1, NativeBytes), firstPage = false, lookup = true)
-      val raw = batch.rows.headOption.getOrElse(throw TransferFailure(Refusal.MissingLink, Some(kind)))
-      val rendered = MongoTransferRegistryValues.render(kind, collection, raw, rangeOf(parent), new MongoTransferRegistryValues.Budget(batch.fetchedBson))
+      val candidate = batch.admitted.headOption.getOrElse(throw TransferFailure(Refusal.MissingLink, Some(kind)))
+      val budget = new MongoTransferRegistryValues.Budget
+      val raw = one(unit, collection, kind, filter, candidate, budget)
+      val rendered = MongoTransferRegistryValues.render(kind, collection, raw, candidate.range, budget)
       check(key(rendered.row) == parent && rendered.reference.contains(expected), Refusal.InvalidBytes, kind)
       val length = math.min(expected.length - offset, BlockBytes.toLong).toInt
       Record.ValueBlock(parent, field, offset, rendered.canonical.slice(offset.toInt, offset.toInt + length))
@@ -219,7 +241,10 @@ private[mongodb] object MongoTransferRegistry {
     val last = position(Kind.User, cursor, at)
     val filter = last.fold(Query.all.filter)(k => Filters.gt("_id", nativeKey(Kind.User, k, Refusal.InvalidCursor)))
     val batch = seek(unit, Users.collection, Kind.OwnerTarget, filter, bounds, firstPage = last.isEmpty, idsOnly = true)
-    val owners = batch.rows.map(Stored(Users.collection.name, _).id)
+    val keys = if (batch.admitted.isEmpty) Vector.empty else Users.collection.in(unit).aggregate(
+      ordered(filter, batch.admitted.size) :+ Aggregates.project(ContentRows.only("_id")), None)
+    check(keys.size == batch.admitted.size, Refusal.TargetChanged, Kind.OwnerTarget)
+    val owners = keys.map(Stored(Users.collection.name, _).id)
     if (owners.nonEmpty) {
       val target = Targets.collection
       val selection = Query(Filters.in("_id", owners*)).projected(ContentRows.only("_id")).limited(owners.size)

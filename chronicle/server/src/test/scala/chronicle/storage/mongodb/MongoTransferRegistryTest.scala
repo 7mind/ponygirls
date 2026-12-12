@@ -181,7 +181,8 @@ final class MongoTransferRegistryTest extends munit.FunSuite {
     val first = Fixtures.config()
     val second = EmbeddingSpaceCases.space(first, "change-after-transfer")
     val old = started(fixture, first)
-    val imported = Vector(13000L -> makeChange(second, At.plusSeconds(86400L * 365)), 19000L -> makeChange(first, At.minusNanos(12000)))
+    val now = old.reading(_.now)
+    val imported = Vector(13000L -> makeChange(second, now.plusSeconds(86400L)), 19000L -> makeChange(first, now.minusNanos(12000)))
     old.writing(unit => imported.foreach((id, c) => SpaceChanges.insert(unit, id, c)))
     val clock = new InstallationClock
     val moved = started(fixture, second, clock)
@@ -328,6 +329,86 @@ final class MongoTransferRegistryTest extends munit.FunSuite {
     } }
   }
 
+  test("wide profile pages do not charge neighbors against the first individually admissible descriptor") {
+    report("descriptor neighbors") { MongoFixture { fixture =>
+      val config = Fixtures.config()
+      val storage = started(fixture, config)
+      val original = current(config)
+      val descriptors = Vector.fill(3)(("/" * (BlockBytes / 2)) + ("x" * (BlockBytes / 2))) ++ Vector.fill(3)("x" * BlockBytes)
+      val declarations = descriptors.zipWithIndex.map { (text, i) =>
+        original.copy(profile = s"zz-neighbor-$i", descriptor = Json.fromString(text))
+      }
+      Registry.register(storage, declarations.toList)
+      val expected = frames(Vector(profile(original)) ++ declarations.zip(descriptors).map { (p, text) =>
+        val raw = utf8("\"" + text + "\"")
+        Record.Profile(p.profile, p.embedding.id, p.policy.toString, Value.Blocked(ValueForm.SemanticJson, ValueRef(raw.size.toLong, Digest.hash(raw))))
+      })
+      val store = fixture.store()
+      val at = witnessed(fixture, store)
+      assertEquals(seen(store, at, Kind.Profile, One).map(encode), expected)
+      val afterOriginal = Cursor(Kind.Profile, at.snapshot, CursorPosition.Keyset(key(profile(original))))
+      val first = store.read(Reg.measured(_, at, Kind.Profile, Some(afterOriginal), Wide))
+      assert(first.page.records.nonEmpty && first.page.next.nonEmpty)
+      assertEquals(encode(first.page.records.head), expected(1))
+      assert(first.fetchedBson < first.examinedBson)
+      assertEquals(seen(store, at, Kind.Profile, Wide).map(encode), expected)
+      println(s"registry descriptor neighbors candidates=${first.candidates} examinedBson=${first.examinedBson} fetchedBson=${first.fetchedBson} charge=${first.allocationCharge}")
+    } }
+  }
+
+  test("an oversized numeric change is refused in its own range without a payload read") {
+    report("change refusal range") { MongoFixture { fixture =>
+      val config = Fixtures.config()
+      val storage = started(fixture, config)
+      val small = makeChange(config, At)
+      val large = small.copy(profile = "x" * Wide.bytes.toInt)
+      val later = 1L << 56
+      storage.writing { unit =>
+        SpaceChanges.insert(unit, 1L, small)
+        SpaceChanges.insert(unit, later, large)
+      }
+      val store = fixture.store()
+      val at = witnessed(fixture, store)
+      val prefix = store.read(Reg.measured(_, at, Kind.SpaceChange, None, Wide))
+      assertEquals(prefix.page.records.map(encode), Vector(encode(change(1L, small))))
+      assert(prefix.examinedBson > Wide.bytes && prefix.fetchedBson < Wide.bytes)
+      val end = Cursor(Kind.SpaceChange, at.snapshot, CursorPosition.Keyset(key(change(later, small))))
+      def aggregates = fixture.db.ran("aggregate")
+      val beforeEnd = aggregates
+      assertEquals(store.read(Reg.page(_, at, Kind.SpaceChange, Some(end), Wide)), Page(Vector.empty, None))
+      val endCost = aggregates - beforeEnd
+      val beforeRefusal = aggregates
+      val refused = typed(Refusal.Limit, Kind.SpaceChange)(store.read(Reg.page(_, at, Kind.SpaceChange, prefix.page.next, Wide)))
+      assertEquals(aggregates - beforeRefusal, endCost)
+      val range = rangeOf(key(change(later, small)))
+      assertNotEquals(range, rangeOf(key(change(1L, small))))
+      assertEquals(refused.range, Some(range))
+    } }
+  }
+
+  test("reverse owner coverage charges projected keys rather than unrelated user data") {
+    report("reverse key budget") { MongoFixture { fixture =>
+      val base = Fixtures.config()
+      val user = base.users.head.copy(login = "long-login-" + ("x" * 100))
+      val config = base.copy(users = List(user))
+      val storage = started(fixture, config)
+      val store = fixture.store()
+      val at = witnessed(fixture, store)
+      val row = Record.OwnerTarget(user.id, config.profile, 0L)
+      val projected = ContentRows.size(Doc("_id" -> Doc.text(user.id)))
+      val bytes = math.max(projected, encode(row).size.toLong)
+      assert(ContentRows.size(fixture.db.rows(Users.collection.name).head) > bytes)
+      val compatible = Bounds(1, bytes)
+      assertEquals(store.read(Reg.page(_, at, Kind.OwnerTarget, None, compatible)).records.map(encode), Vector(encode(row)))
+      val next = store.read(Reg.checkProducts(_, at, None, compatible))
+      assert(next.nonEmpty)
+      assertEquals(store.read(Reg.checkProducts(_, at, next, compatible)), None)
+      storage.writing(Targets.collection.in(_).delete(user.id))
+      val missing = witnessed(fixture, store)
+      typed(Refusal.MissingLink, Kind.OwnerTarget)(store.read(Reg.checkProducts(_, missing, None, compatible)))
+    } }
+  }
+
   test("the actual resumed BSON sizing and payload plans do not revisit an added long prefix") { report("late native seek") { MongoFixture { fixture =>
     val config = Fixtures.config()
     val p = current(config)
@@ -351,21 +432,23 @@ final class MongoTransferRegistryTest extends munit.FunSuite {
       val cursor = Cursor(Kind.Profile, at.snapshot, CursorPosition.Keyset(key(profile(after))))
       store.read(Reg.measured(_, at, Kind.Profile, Some(cursor), ask))
     }
-    def plans(after: IndexProfile, size: Int) = {
+    def plans(after: IndexProfile, page: Page) = {
       val filter = Filters.gt("_id", after.profile)
-      tally(Reg.ordered(filter, ask.records) :+ Reg.sizes) -> tally(Reg.ordered(filter, size))
+      val starts = after.profile +: page.records.dropRight(1).map(_.asInstanceOf[Record.Profile].id)
+      val payload = starts.map(id => tally(Reg.payload(Filters.gt("_id", id))))
+      tally(Reg.ordered(filter, ask.records) :+ Reg.sizes) -> payload
     }
     val before = seek(tail.head)
-    val small = plans(tail.head, before.page.records.size)
+    val small = plans(tail.head, before.page)
     val many = (0 until 320).map(n => p.copy(profile = f"prior-$n%04d")).toList
     Registry.register(storage, many)
     val after = seek(tail.head)
     val end = seek(tail.last)
     assertEquals(after.page.records.map(encode), tail.slice(1, 1 + ask.records).map(r => encode(profile(r))).toVector)
     assertEquals(end.page, Page(Vector.empty, None))
-    val large = plans(tail.head, after.page.records.size)
+    val large = plans(tail.head, after.page)
     assertEquals(large, small)
-    assert(large._1._1 < many.size && large._2._2 < many.size)
+    assert(large._1._1 < many.size && large._2.map(_._2).sum < many.size)
     val endPlan = tally(Reg.ordered(Filters.gt("_id", tail.last.profile), ask.records) :+ Reg.sizes)
     assert(endPlan._1 <= large._1._1 && endPlan._2 <= large._1._2)
     println(s"registry seeks sizing/payload=$large end=$endPlan candidates=${after.candidates} examinedBson=${after.examinedBson} framed=${after.framed}")

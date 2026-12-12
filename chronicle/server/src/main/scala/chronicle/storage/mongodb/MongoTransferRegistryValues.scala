@@ -11,11 +11,12 @@ import ponygirls.mongodb.Stored
   * JSON expansion check used by the frozen reader (no JDBC or store calls); never expand a decimal to
   * determine whether it fits. No JSON value or block survives the caller's read unit. */
 private[mongodb] object MongoTransferRegistryValues {
-  final class Budget(nativeBytes: Long) {
-    private var bytes = nativeBytes * 12L
+  final class Budget {
+    private var bytes = 0L
     private var largestCanonical: Int = 0
     def peakCanonical: Int = largestCanonical
     def allocated: Long = bytes
+    def admitNative(kind: Kind, range: Int, bytes: Long): Unit = admit(kind, range, bytes * 12L)
     def admit(kind: Kind, range: Int, extra: Long): Unit = {
       val next = bytes + extra
       try PostgresTransferFrozenBudget.reserve(kind, next)

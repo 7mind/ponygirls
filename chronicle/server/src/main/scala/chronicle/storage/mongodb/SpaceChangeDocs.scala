@@ -59,8 +59,10 @@ private[mongodb] object SpaceChanges {
 
   def key(id: Long): String = Keys.of(Keys.text("change"), Keys.number(id))
 
-  def id(document: BsonDocument): Long = {
-    val parts = StoredKeys.parts(collection, "_id", Stored(collection.name, document).id, 2)
+  private def id(document: BsonDocument): Long = decodeKey(Stored(collection.name, document).id)
+
+  def decodeKey(key: String): Long = {
+    val parts = StoredKeys.parts(collection, "_id", key, 2)
     if (parts(0) != "change") StoredKeys.broken(collection, "_id")
     val value = StoredKeys.long(collection, "_id", parts(1))
     if (value == 0L) StoredKeys.broken(collection, "_id")
