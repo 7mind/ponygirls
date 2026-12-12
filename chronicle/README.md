@@ -1272,6 +1272,35 @@ now in 640 to 1 252 bytes, whoever asks; `ClickHouseSessionReadsTest`).
 revision's row, with the envelope (the request without messages and files) and the files' paths, and a dozen small
 rows. The storage keeps no row that a read of its engine could not return (`StorageLimits`).
 
+**Native raw files (dark).** The whole ingest takes at most 128 MiB of UTF-8 raw files combined, including
+an append's retained prefix. This ceiling binds only a deployment that raises `maxBodyBytes` above it
+(default 8 MiB, maximum 512 MiB); `maxFileBytes`, HTTP encoding, and the per-row and block limits still apply.
+Predictable excess is `UnitTooLarge` before any staged write. Raw payload in `ch_raw` is cut at UTF-8 scalar
+boundaries into rows of at most 1 MiB, independently of JSONL records, and inserted in batches of at most 16 MiB
+of encoded JSONEachRow. A row is measured with its columns, including JSON escaping; the row cap itself is
+in UTF-8 bytes, not escaped bytes. `ch.rawspan` keeps one offset reference per intersected 64 KiB logical
+bucket. With `F` nonempty deltas, `R` new raw bytes and `P` physical payload rows, the reference count is at most
+`floor(R/64 KiB) + F + P`: small files contribute separately and each row cut inside a bucket adds a reference.
+The preflight charges the actual references, control JSON row bounds and the head switch including the header,
+revision and jobs known beforehand; the engine still judges the block at publication.
+
+On an owned 26.10.4.207 server, a 128 MiB ingest took 5.0 s: 134,241,994 encoded payload bytes in nine statements
+(at most 15,731,510 bytes each), and 2,048 offset versions measuring 1,427,456 bytes, in a 1,014,509-byte encoded
+commit including the head switch. On a scaled engine a 128 KiB ingest fit a 15-version block exactly; one byte
+more needed another reference and was refused, with no stages or control changes. Fetching 61 bytes late in a
+40 MiB merged stage read one of three payload primary-key granules (10 rows / 10,486,870 bytes in the separate
+payload measurement; 222 encoded answer bytes with the naming check). A window costs up to a granule of
+payload for each granule its rows touch, whatever the window's size. At a 1 MiB row size the selected granule
+here held 10 rows (about 10 MiB). The naming relation separately read 673 control rows / 148,157 bytes; the
+bucket lookup read 673 rows / 148,894 bytes, answering 260 bytes. These are MergeTree scan costs, not the
+number of bytes returned by byte-oriented SQL `substring`. With 67 real appends and scaled 16-row control
+marks, the index seek selected one control granule versus five for the full offset history (17 rows / 5,118
+bytes read, 257 bytes answered); the payload check above did not scale its granularity. Windows are at most
+1 MiB and scale down with the wire bound, without lowering `maxRawReadBytes`. Missing offsets or a mismatch
+between a revision's typed and bound extents fail `internal`, not by scanning payload. Raw ingest reads
+bounded pages of unfinished jobs only after admission; a replay does not query job history. Logical purge
+removes offsets before segment names; collection reclaims their old control versions and eligible unnamed payload.
+
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one
 `EngineConfig` it opens the engine with (the design's slice A7; the suites' fixture does so). That takes the

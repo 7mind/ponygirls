@@ -53,7 +53,9 @@ final class NotBuilt(what: String, slice: String) extends UnsupportedOperationEx
   *                        segment is a row or three of the switch's block */
 final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long, unitRows: Int, unitBytes: Long,
   maintenanceRows: Int = StorageLimits.MaintenanceRows,
-  lineageSegments: Int = StorageLimits.LineageSegments) {
+  lineageSegments: Int = StorageLimits.LineageSegments, rawIngestBytes: Long = RawFiles.MaxIngestBytes,
+  rawUnitRowJson: Int = ponygirls.clickhouse.UnitLimits.MaxRowJson) {
+  require(rawIngestBytes > 0 && rawIngestBytes <= RawFiles.MaxIngestBytes, "invalid ClickHouse raw ingest bound")
   require(answerBytes >= 4096 && stagedRowBytes >= 4096 && unitRows >= 2 && unitBytes >= 1 && maintenanceRows >= 1 && lineageSegments >= 1, "invalid storage limits")
   require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of an admitted read's statement is whole milliseconds")
   require(admittedStatement <= statement,
@@ -84,7 +86,7 @@ object StorageLimits {
   /** The limits of a storage on an engine opened with `engine`: its answer, statement and commit block bounds,
     * with the ports' own bounds. Refused, with an `IllegalArgumentException`, for an engine that
     * lets no statement run as long as an admitted read's ([[AdmittedStatement]]). */
-  def of(engine: EngineConfig): StorageLimits = StorageLimits(engine.maxAnswerBytes, statementBound(engine.statements), AdmittedStatement, StagedRowBytes, engine.units.rows, engine.units.bytes)
+  def of(engine: EngineConfig): StorageLimits = StorageLimits(engine.maxAnswerBytes, statementBound(engine.statements), AdmittedStatement, StagedRowBytes, engine.units.rows, engine.units.bytes, rawUnitRowJson = engine.units.rowJson)
 }
 
 /** How the engine's failures reach a caller of Chronicle's ports, which decides on the class of a
@@ -383,6 +385,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def accounts: chronicle.AccountUnits = accountUnits
   val mutations: chronicle.OwnerMutations = new ClickHouseOwnerMutations(this, catalog)
   def authorization(auth: chronicle.Auth): chronicle.RunAuthorization = new ClickHouseRunAuthorization(this, (unit, identity) => auth.currentBrowser(unit, identity))
+  private[clickhouse] def rawStore(windowBytes: Int): chronicle.RawStore = new RawFiles.Store(this, config.maxRawReadBytes, windowBytes)
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
     * but for a case's ingest of a start that only an earlier release admitted (`ContractStore.ingestLegacy`). */
@@ -398,10 +401,18 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
     val snapshot = SnapshotProjection(request)
-    reading(Ingest.read(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, None, revision = true, jobs = false)) match {
-      case Ingested.Replayed(receipt) => receipt
-      case Ingested.Admitted(_, source, head, described, _, _) =>
-        val rows = run(engine.staging(Content.stage(_, owner, source.fold(UUID.randomUUID())(_.id), head, described, snapshot, limits.stagedRowBytes)))
+    val admitted = reading { view =>
+      Ingest.read(view, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, None, revision = true) match {
+        case Ingested.Replayed(receipt) => Left(receipt)
+        case ready: Ingested.Admitted =>
+          val source = ready.source.fold(UUID.randomUUID())(_.id)
+          Right((ready, source, Ingest.rawBudget(view, limits, owner, key, request, snapshot, digest, ready, source)))
+      }
+    }
+    admitted match {
+      case Left(receipt) => receipt
+      case Right((ready, source, preflight)) =>
+        val rows = run(engine.staging(Content.stage(_, owner, source, ready.head, ready.described, snapshot, limits, preflight)))
         staged(rows)
         writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows))
     }

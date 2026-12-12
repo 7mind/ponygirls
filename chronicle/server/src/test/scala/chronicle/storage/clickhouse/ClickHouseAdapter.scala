@@ -23,7 +23,7 @@ object ClickHouseAdapter extends StoreAdapter with ClickHouseActivitySeed with C
     * slice A3-4: this storage refuses the read of a window's decision there). And in no slice: the stored form of
     * a space's vectors (StorePart.StoredForm): this storage keeps a vector for each piece, and the specification of
     * the forms builds nothing here (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24). */
-  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search, StorePart.Accounts, StorePart.BulkRetry)
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search, StorePart.Accounts, StorePart.BulkRetry, StorePart.Raw)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
   def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = ClickHouseFixture { fixture =>

@@ -36,7 +36,6 @@ trait ClickHouseUnbuiltHooks { self: ClickHouseStore =>
   def retryFailed(owner: String): Long = later("OwnerMutations", "A5")
 
   // Raw (slice A6).
-  def raws(windowBytes: Int): RawStore = later("RawStore", "A6")
 
   // Uploads (A6).
   def uploads(config: Config, policy: UploadPolicy): UploadStore = later("UploadStore", "A6")

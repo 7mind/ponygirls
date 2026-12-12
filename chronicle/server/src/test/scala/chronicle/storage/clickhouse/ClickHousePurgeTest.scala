@@ -106,12 +106,20 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assert(hints.read(reader, ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 10).values.nonEmpty)
     val cursor = storage.searchSessionMessages(reader, id, published, "copper", None, 1, budget).nextCursor
     assert(cursor.nonEmpty)
+    val raws = storage.rawStore(64)
+    val judged: AccountReading => Unit = _ => ()
+    val pinned = raws.pin(reader, judged, id, receipt.revision, 0)
     val security = storage.security()
     assert(purge(storage, id))
     assertEquals(storage.security(), security + 1)
     val purged = state(fixture)
     assert(purged.contains(ChronicleKinds.Job.name -> ChronicleKinds.Job.key(running.jobId)), "no erasure has run")
     val inventory: List[(Class[?], List[(Signature, () => Any)])] = List(
+      classOf[RawStore] -> List(
+        sig("raw", stringType, uuidType, optionType) -> (() => fails("not-found")(raws.raw(reader, id, None))),
+        sig("manifest", stringType, classOf[Function1[?, ?]], uuidType, optionType) -> (() => fails("not-found")(raws.manifest(reader, judged, id, None))),
+        sig("pin", stringType, classOf[Function1[?, ?]], uuidType, intType, intType) -> (() => fails("not-found")(raws.pin(reader, judged, id, receipt.revision, 0))),
+        sig("window", stringType, classOf[Function1[?, ?]], classOf[RawStore.Pin], java.lang.Long.TYPE, java.lang.Long.TYPE) -> (() => fails("not-found")(raws.window(reader, judged, pinned, 0L, 1L)))),
       classOf[SessionReads] -> List(
         sig("session", stringType, uuidType) -> (() => fails("not-found")(storage.session(reader, id))),
         sig("readSession", stringType, uuidType, optionType, classOf[ReadBudget]) -> (() => fails("not-found")(storage.readSession(reader, id, Some(published), budget))),
