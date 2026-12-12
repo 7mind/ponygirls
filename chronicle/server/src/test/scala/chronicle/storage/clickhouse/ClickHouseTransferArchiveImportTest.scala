@@ -93,10 +93,13 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
     import chronicle.storage.transfer.*
     import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical}
     ClickHouseFixture { fixture =>
-      val engineConfig = Engines.config(fixture.db, Engines.Units).copy(maxAnswerBytes = 1200000L)
+      // The registry family's census of 513 header rows starts only with an answer of 1,576,448 bytes or more, so
+      // the cap stays above that; the message's value and fold together exceed the archive's row room at the cap.
+      val cap = 2000000L
+      val engineConfig = Engines.config(fixture.db, Engines.Units).copy(maxAnswerBytes = cap)
       val physical = new Physical(fixture.db.direct, fixture.db.name, Engines.Units)
       val target = TargetId(physical.identity(), fixture.db.name, Backend.ClickHouse)
-      val LegacyInput(source, records, _, _, _) = legacyInput(target, "x" * 80000)
+      val LegacyInput(source, records, _, _, _) = legacyInput(target, "x" * (ClickHouseTransferArchiveValues.nativeRowRoom(cap) / 2 + 1024).toInt)
       val message = records.collectFirst { case row: Record.Message => key(row) }.get
       val r = source.reservation
       val open = ClickHouseTransfer.resource(engineConfig, deployment, Placement.Store, digest, digest, digest, batches)
