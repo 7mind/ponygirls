@@ -345,6 +345,7 @@ private[runtime] object JdbcTransactionEngine {
     * time left to its deadline) and when each borrow starts (with the time it may wait; the pool waits its whole
     * milliseconds). */
   private[runtime] trait Trace {
+    def beforeImmediateAdmission(): Unit = ()
     def admission(left: FiniteDuration): Unit
     def borrow(remaining: FiniteDuration): Unit
   }

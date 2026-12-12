@@ -49,6 +49,12 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   private[chronicle] def trySweepTransaction[A](f: Connection => A): Option[A] = PostgresFailures.boundary {
     if(lane==Database.Lane.Gated) gate.tryRun(transactions.transaction(f)) else Some(transactions.transaction(f))
   }
+  /** Fixture-only placement: once a shard is held neither publication nor work admission may queue. */
+  private[chronicle] def tryPlacementTransaction[A](f: Connection => A): Option[A] = PostgresFailures.boundary {
+    if(lane==Database.Lane.Gated) gate.tryRun(transactions.tryTransaction(f)).flatten else transactions.tryTransaction(f)
+  }
+  private[chronicle] def separateReservedAdmission: Boolean = runtime.reserved ne runtime.background
+  private[chronicle] def tryPlacementGateSession[A](f: Connection => A): Option[A] = PostgresFailures.boundary(runtime.reserved.tryTransaction(f))
   /** The background admission's shared permits. */
   lazy val background: Database = new Database(config,profiles,runtime,Database.Lane.Background,gate)
   /** Long background work (PostgresMaintenance, retirements, abandoned generations): each transaction takes a publication gate
@@ -331,8 +337,8 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   def this(db: Database,config: Config,layout: RevisionLayoutPolicy) = this(db,config,layout,RawStream.Policy.production,logstage.IzLogger())
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
   // The graph uses the native primary constructor. Only explicit PG fixture construction overrides this value.
-  private[chronicle] def filePlacement: Option[PostgresFileWrites.External] = None
-  private lazy val files=filePlacement
+  private[chronicle] def fileStaging: Option[PostgresFileWrites.Staging] = None
+  private lazy val files=fileStaging.map(_.selected)
   private lazy val rawStore=new PostgresRawStore(db,this,config,raws,files)
   def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = rawStore.raw(reader,id,revision)
   def manifest(reader: String,judged: AccountReading => Unit,id: UUID,revision: Option[Int]): RawManifest = rawStore.manifest(reader,judged,id,revision)
@@ -417,9 +423,10 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
             receipt
         }
       }
-    files match {
+    fileStaging match {
       case None => joined(None,_ => ())
-      case Some(external) =>
+      case Some(staging) =>
+        val external=staging.selected
         val prospective=db.transaction { c =>
           c.setReadOnly(true)
           OwnerTargets.enabled(c,owner,false)
@@ -427,7 +434,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
         }.getOrElse(UUID.randomUUID())
         def staged(id: UUID): IngestReceipt = {
           val token=external.token(id,OwnerScope.Writer,r.requestId)
-          external.staging(token) {
+          staging(token) {
             PostgresFileWrites.confirmed[IngestReceipt,IngestReceipt](done => joined(Some((external,token)),done)) { expected =>
               db.transaction { c =>
                 OwnerTargets.enabled(c,owner,true)
