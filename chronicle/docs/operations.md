@@ -2269,8 +2269,9 @@ largeLanes=N`, or `claim order mode=source-id lanes=L largeLanes=N`.
   other work, so it does not stand idle; a large lane that finds one runs it for as long as its windows take, and
   the other work has the other lanes. Under `source-id` no lane is set aside: the setting bounds how many
   lanes run such a job at once.
-- **Memory, as measured** on 2026-12-11: scripted models that answer at once; a scratch archive made to production's
-  sizes of a window, with eight conversations of 518 to 1,531 windows; the claim order `waiting`; 1, 2, 3, 4 and 6
+- **Memory, as measured** on 2026-12-11, on the PostgreSQL storage: scripted models that answer at once; a scratch
+  archive made to production's sizes of a window, with eight conversations of 518 to 1,531 windows; the claim order
+  `waiting`; 1, 2, 3, 4 and 6
   large lanes; a server bounded as the production pod is (8 GiB, a heap of at most 6,553 MiB). What the server held
   after a full collection did not grow with a job's windows (0.0001 to 0.0023 MiB a window) and was at most 23.4 MiB
   with one large lane, 34.3 with two, 46.9 with three, 60.5 with four and 64.3 with six; its resident size was 67 to
