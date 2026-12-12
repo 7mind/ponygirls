@@ -61,7 +61,7 @@ private object MemoryPublicationPiecesFixture extends PublicationPiecesContract.
     def legacy(plan: Plan): Vector[Piece] = locked {
       chunksOf(plan.publication.generation).iterator.zipWithIndex.map { (indexed,ordinal) =>
         val id=indexed.chunk.id
-        val origin=publications.entries(id)
+        val origin=publications.entries(id).origin
         val vector=if(form==MemoryVectorForm.Piece) VectorBits.Piece(indexed.vector.iterator.map(x => java.lang.Float.floatToRawIntBits(x.toFloat)).toVector)
           else VectorBits.Text(indexed.vector.iterator.map(x => java.lang.Float.floatToFloat16(x.toFloat)).toVector)
         Piece(ordinal,id,SessionProjection.Piece(SessionProjection.PiecePin(SessionProjection.PieceLocation(origin,ordinal),Some(ordinal)),indexed.chunk),vector)

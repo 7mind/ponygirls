@@ -67,7 +67,8 @@ private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) ext
       (first until (first.toLong+limit).min(b.count.toLong).toInt).map { slot =>
         val indexed=c.chunkSlots.lift(slot).getOrElse(throw new Invalid(Reason.Coverage)); val chunk=indexed.chunk
         requireFact(c.links.lift(slot).exists(_.chunkId==chunk.id),Reason.Identity)
-        val origin=archive.heldOrigin(chunk.id).getOrElse(throw new Invalid(Reason.Posting))
+        val posting=archive.heldPosting(chunk.id).getOrElse(throw new Invalid(Reason.Posting))
+        val origin=posting.origin
         val v=archive.heldVersion(origin).getOrElse(throw new Invalid(Reason.Lineage))
         requireFact(v.session==session && v.lineage==pin.id && v.version<=pin.version && archive.heldJob(v.job).contains(session -> b.profile.profile),Reason.Lineage)
         requireFact(content(origin).chunkSlots.lift(slot).contains(indexed),Reason.Identity)
@@ -85,7 +86,7 @@ private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) ext
             PublicationPieces.VectorBits.Text(held.iterator.map(x => java.lang.Float.floatToFloat16(x.toFloat)).toVector)
         }
         // MemorySearch enumerates only present postings, in this very slot order. No seal if one is missing.
-        piece(b,chunk,chunk.id,Some(slot),bits)
+        piece(b,chunk,chunk.id,posting.ordinal,bits)
       }.toVector
     }
     private def counts(b: Binding)=Some(archive.heldTagCounts(b.source.lineage.get.id).getOrElse(throw new Invalid(Reason.Attributes)))

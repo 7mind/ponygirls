@@ -7,8 +7,9 @@ import ponygirls.retrieval.*
 import ManifestArchiveInterfaces.*
 
 private[memory] object ManifestArchiveHydration {
-  final case class Publication(view: ContentView,binding: UUID,retired: Boolean,currentFormat: Boolean,
-    identity: Int => Option[(UUID,UUID)],bytes: Int => Option[Long],fetch: Int => Option[Chunk])
+  final case class Member(id: UUID,tieOrdinal: Option[Int])
+  final case class Publication(view: ContentView,binding: UUID,profile: String,retired: Boolean,currentFormat: Boolean,
+    member: Int => Option[Member],bytes: Int => Option[Long],fetch: Int => Option[Chunk])
   final case class Source(owner: String,revision: Int,consenting: Boolean,headSlots: Int,serving: Option[Publication],viewBytes: () => Long)
   def mismatch(): Nothing=throw DomainError("projection","inconsistent Archive selection")
 }
@@ -18,6 +19,7 @@ private[memory] final class ManifestArchiveHydration(archive: MemoryArchive,read
   import ManifestArchiveHydration.*
   import PiecesPreparationJournal.{Key,Receipt}
 
+  private val prepared=scala.collection.mutable.Map.empty[Address,Bound]
   private def index(corpus: ValueCorpus): RetrievalReads=if(corpus==ValueCorpus.Heads) heads else pieces
   def address(corpus: ValueCorpus,id: UUID,version: String,pin: Option[String],slot: Int,chunk: String): Address = {
     check(); Address(corpus,id,version,pin,index(corpus).incarnation(id.toString),slot,chunk)
@@ -35,22 +37,22 @@ private[memory] final class ManifestArchiveHydration(archive: MemoryArchive,read
         val p=s.serving.filter(_.currentFormat).getOrElse(mismatch()); val g=p.view.generationId.getOrElse(mismatch())
         val key=Key(a.session,g)
         val receipt=history(key).collectFirst { case attempt if attempt.key==key && attempt.binding.owner==s.owner &&
-          attempt.binding.revision==p.view.revision && attempt.binding.revisionBinding==p.binding && attempt.binding.indexed.exists(_.incarnation==life) &&
+          attempt.binding.profile==p.profile && attempt.binding.revision==p.view.revision && attempt.binding.revisionBinding==p.binding && attempt.binding.indexed.exists(_.incarnation==life) &&
           attempt.version.contains(current.version) && attempt.receipt.contains(Receipt.Installed(current)) => current }
         if(!a.publication.contains(current.id) || receipt.isEmpty) mismatch()
-        val (_,member)=p.identity(a.slot).filter(_._1==a.session).getOrElse(mismatch())
-        Authority(Address(ValueCorpus.Publications,a.session,current.version,Some(current.id),life,a.slot,member.toString),p.view,Some(current),receipt,Some(a.slot),true)
+        val member=p.member(a.slot).getOrElse(mismatch())
+        Authority(Address(ValueCorpus.Publications,a.session,current.version,Some(current.id),life,a.slot,member.id.toString),p.view,Some(current),receipt,member.tieOrdinal,true)
     }
     ManifestArchiveRules.bind(a,stored)
   }
-  def bind(a: Address): Bound={ check(); bound(a,source(a.session)) }
+  def bind(a: Address): Bound={ check(); prepared.getOrElseUpdate(a,bound(a,source(a.session))) }
   def piece(ref: Bound): PieceRead = {
     check(); val a=ref.address; val s=source(a.session)
     if(a.corpus!=ValueCorpus.Publications || bound(a,s)!=ref) mismatch()
     val p=s.serving.getOrElse(mismatch()); budget.admit(s.viewBytes())
     if(p.retired) PieceRead.Retired(ref) else {
       budget.admit(p.bytes(a.slot).getOrElse(mismatch()))
-      val chunk=p.fetch(a.slot).getOrElse(mismatch()); fetched(chunk.id)
+      val chunk=p.fetch(a.slot).filter(c=>c.id.toString==a.id && c.sessionId==a.session).getOrElse(mismatch()); fetched(chunk.id)
       PieceRead.Available(chunk)
     }
   }

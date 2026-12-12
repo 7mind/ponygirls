@@ -1023,11 +1023,23 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     for { k <- searchVerifyIds.get(id.toString); h <- sources.get(k) if readable(h,reader); r <- revisions.get((id,revision)) } yield (h.owner,r.metadata)
   private[memory] def archiveDoorSource(reader: String,id: UUID): Option[ManifestArchiveHydration.Source] =
     searchVerifyIds.get(id.toString).flatMap(sources.get).filter(readable(_,reader)).map { h =>
-      val serving=for { (view,_,_) <- indexedView(h); g <- view.generationId; kept <- generations.get(g) if kept.sessionId==id && kept.view==view
-        binding <- revisionIdentities.get((id,view.revision)) } yield {
-        def slot(n: Int): Option[Chunk]=kept.problems.flatMap(_.chunkSlots.lift(n)).map(_.chunk)
-        ManifestArchiveHydration.Publication(view,binding,retired(g),kept.format.contains(PassageFormat.ContextAwareProblems),
-          n => slot(n).map(c=>(c.sessionId,c.id)),n => slot(n).map(c=>ReadBudget.bytes(Json.obj("value"->Wire.encode(Chunk.codecJson,c)))),slot)
+      val serving=for { (view,_,profile) <- indexedView(h); g <- view.generationId; kept <- generations.get(g) if kept.sessionId==id && kept.view==view
+        binding <- revisionIdentities.get((id,view.revision)) if revisions.contains((id,view.revision)) } yield {
+        def slot(generation: Publication,n: Int): Option[Chunk]=generation.problems.flatMap(_.chunkSlots.lift(n)).map(_.chunk)
+        def member(n: Int): Option[ManifestArchiveHydration.Member]=for {
+          chunk <- slot(kept,n) if chunk.sessionId==id
+          posting <- heldPosting(chunk.id)
+          servingVersion <- publications.pieceVersion(g) if servingVersion.session==id
+          originVersion <- publications.pieceVersion(posting.origin)
+          if originVersion.session==id && originVersion.lineage==servingVersion.lineage && originVersion.version<=servingVersion.version
+          origin <- generations.get(posting.origin) if origin.sessionId==id
+          writer <- jobs.get(originVersion.job).map(_.claim) if writer.sessionId==id && writer.profile==profile && writer.revision==origin.view.revision
+          if slot(origin,n).exists(c=>c.id==chunk.id && c.sessionId==id)
+          // A descendant's realized slot may contain this ID but did not write it.
+          if originVersion.parent.fold(originVersion.version==0)(p=>generations.get(p).exists(parent=> !slot(parent,n).exists(_.id==chunk.id)))
+        } yield ManifestArchiveHydration.Member(chunk.id,posting.ordinal)
+        ManifestArchiveHydration.Publication(view,binding,profile,retired(g),kept.format.contains(PassageFormat.ContextAwareProblems),
+          member,n => slot(kept,n).map(c=>ReadBudget.bytes(Json.obj("value"->Wire.encode(Chunk.codecJson,c)))),n=>slot(kept,n))
       }
       ManifestArchiveHydration.Source(h.owner,h.revision,eligibility(h.owner)._1,
         ArchiveProjection.metadataValues(h.request.metadata,h.request.source).size,serving,() => viewBytes(h))
@@ -1724,7 +1736,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private[memory] def heldForm(space: String): StoredVector = storedForm(space)
   private[memory] def heldVersion(generation: UUID) = publications.pieceVersion(generation).map(v => HeldVersion(v.session,v.job,v.lineage,v.version,v.pieces))
   private[memory] def heldPrevious(pin: SessionProjection.LineagePin): Option[UUID] = publications.previousPieceVersion(pin).map(_._1)
-  private[memory] def heldOrigin(id: UUID): Option[UUID] = publications.entries.get(id)
+  private[memory] def heldPosting(id: UUID): Option[MemoryPublications.Posting] = publications.entries.get(id)
   private[memory] def heldVector(id: UUID,key: (String,String,String)): Option[List[Double]] =
     publications.vectorReferences.get(id).filter(_==key).flatMap(publications.textVectors.get)
   private[memory] def heldTagCounts(lineage: UUID) = publications.tagCounts.get(lineage)

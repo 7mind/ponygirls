@@ -20,7 +20,8 @@ final class MemoryHeldPiecesProofTest extends HeldPiecesProofContract(MemoryPiec
       val h=plant(f,2); val other=plant(f,2); val a=f.startTransitionProfile(next)._1.asInstanceOf[MemoryArchive]
       a.locked {
         val stored=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(a).asInstanceOf[MemoryPublications]
-        stored.entries(h.chunks.last.id)=other.generation
+        val id=h.chunks.last.id
+        stored.entries(id)=stored.entries(id).copy(origin=other.generation)
       }
       assertEquals(finish(new HeldPiecesProducer(store(a)),h.id,1),HeldPiecesProof.Outcome.Omitted(h.id,h.generation,HeldPiecesProof.Reason.Lineage))
     }
