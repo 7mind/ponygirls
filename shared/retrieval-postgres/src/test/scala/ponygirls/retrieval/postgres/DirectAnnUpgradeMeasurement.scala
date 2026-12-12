@@ -11,7 +11,8 @@ import scala.util.Using
 
 /** Reporting main, on a fresh isolated database for each cell. The fixture owner creates the dedicated
   * non-superuser role, database, empty schema and extension; it alone starts/stops the durable server.
-  * plant rows group; then cancel, restart the server, measure. No index on the entry table. */
+  * plant ROWS GROUP; then cancel, restart the server, measure. For the no-graph control start a different
+  * fresh database with plant-no-graph ROWS GROUP and measure directly. Neither path drops an index. */
 object DirectAnnUpgradeMeasurement {
   import Jdbc.*
   private val role="ov1_measure"
@@ -24,12 +25,14 @@ object DirectAnnUpgradeMeasurement {
     require(one(c,"""SELECT current_user=? AND current_schema()=current_user AND current_database()=?
       AND current_setting('fsync')='on' AND current_setting('synchronous_commit')='on' AND current_setting('full_page_writes')='on'""",role,role)(_.getBoolean(1)).get)
   }
-  private def plant(c: Connection,n: Int,group: Int): Unit = {
+  private def plant(c: Connection,n: Int,group: Int,chunkGraph: Boolean): Unit = {
     require(n>0 && group>0 && group<=n/2)
     require(one(c,"SELECT to_regclass('pony_retrieval_migrations') IS NULL")(_.getBoolean(1)).get)
     val before=Schema.migrations.takeWhile(_._2!=ManifestSchema.annDdl); Schema.migrate(c,before :+ Schema.migrations.find(_._2==ManifestSchema.annDdl).get)
     val idx=new PostgresRetrieval(namespace,Some(binding),CandidatePolicy.candidatesPerLeg,SemanticScan.Exact); idx.bindRule(c)
-    LegacyCutoverCorpus.registerProfile(c,ns,binding)
+    if(chunkGraph) LegacyCutoverCorpus.registerProfile(c,ns,binding)
+    else exec(c,"INSERT INTO pony_retrieval_profiles(namespace,id,space,descriptor,policy) VALUES(?,?,?,?,?)",
+      ns,binding.id,binding.space.id,binding.space.json.noSpaces,bytes(binding.policy))
     val repeated=(n/2/group)*group; val distinct=n-repeated+repeated/group
     val sources=(n+99)/100
     exec(c,s"""INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,epoch,head_generation,published)
@@ -48,7 +51,7 @@ object DirectAnnUpgradeMeasurement {
         (List[Value](ns,bytes(chunk.text),ManifestEncoding.provenance(provenance),ns)++LexicalColumns.values(chunk):+binding.id)*)
       c.commit()
     }
-    exec(c,s"ANALYZE $table"); c.commit(); println(s"plant chunks=$n group=$group groups=${repeated/group} singleton=${n-repeated} distinct=$distinct sources=$sources dimensions=$dims jobs=0")
+    exec(c,s"ANALYZE $table"); c.commit(); println(s"plant chunks=$n group=$group groups=${repeated/group} singleton=${n-repeated} distinct=$distinct sources=$sources dimensions=$dims jobs=0 chunkGraph=$chunkGraph")
   }
   private def held(c: Connection): String=one(c,s"""SELECT (SELECT max(version) FROM pony_retrieval_migrations),
     (SELECT count(*) FROM $table),(SELECT count(*) FROM ${ManifestAnn.Entries}),
@@ -97,9 +100,9 @@ object DirectAnnUpgradeMeasurement {
   def main(args: Array[String]): Unit = Using.resource(open()) { c =>
     c.setAutoCommit(false); cell(c); c.commit()
     args.toList match {
-      case "plant"::n::g::Nil => plant(c,n.toInt,g.toInt)
+      case op::n::g::Nil if Set("plant","plant-no-graph")(op) => plant(c,n.toInt,g.toInt,op=="plant")
       case op::dir::Nil if Set("cancel","measure")(op) => measure(c,op=="cancel",Path.of(dir))
-      case _ => throw new IllegalArgumentException("plant ROWS GROUP or cancel|measure OWNED_PGSQL_TMP")
+      case _ => throw new IllegalArgumentException("plant|plant-no-graph ROWS GROUP or cancel|measure OWNED_PGSQL_TMP")
     }
   }
 }
