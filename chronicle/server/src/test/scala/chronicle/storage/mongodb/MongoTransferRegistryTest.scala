@@ -28,7 +28,7 @@ final class MongoTransferRegistryTest extends munit.FunSuite {
   private val Reg = MongoTransferRegistry
   private val Ledger = new MongoManifestLedger(EmbeddingLedger.namespace)
   private val At = Instant.parse("2026-12-05T10:00:00.000123Z")
-  private val Detail = ManifestDetails("Controlled registry", "a" * 64, "controlled-runtime 1.0", "float32", "mean", 512, 8, List(8, 4, 2))
+  private val Detail = ManifestDetails("Controlled registry", "a" * 64, "controlled-runtime 1.0", "float32", "mean", 512, 8, List(8, 7, 4, 2))
   private val Kinds = Vector(Kind.Adoption, Kind.Space, Kind.Profile, Kind.OwnerTarget, Kind.SpaceChange)
 
   private class InstallationClock extends UnitSeam {
