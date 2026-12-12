@@ -1036,7 +1036,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
           writer <- jobs.get(originVersion.job).map(_.claim) if writer.sessionId==id && writer.profile==profile && writer.revision==origin.view.revision
           if slot(origin,n).exists(c=>c.id==chunk.id && c.sessionId==id)
           // A descendant's realized slot may contain this ID but did not write it.
-          if originVersion.parent.fold(originVersion.version==0)(p=>generations.get(p).exists(parent=> !slot(parent,n).exists(_.id==chunk.id)))
+          if originVersion.parent.fold(originVersion.version==0)(p=>generations.get(p).flatMap(_.problems)
+            .exists(parent=> !parent.chunkSlots.lift(n).exists(_.chunk.id==chunk.id)))
         } yield ManifestArchiveHydration.Member(chunk.id,posting.ordinal)
         ManifestArchiveHydration.Publication(view,binding,profile,retired(g),kept.format.contains(PassageFormat.ContextAwareProblems),
           member,n => slot(kept,n).map(c=>ReadBudget.bytes(Json.obj("value"->Wire.encode(Chunk.codecJson,c)))),n=>slot(kept,n))

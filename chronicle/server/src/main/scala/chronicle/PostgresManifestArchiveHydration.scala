@@ -51,15 +51,17 @@ private[chronicle] final class PostgresManifestArchiveHydration(c: Connection,ar
     if(!life.live || addresses.exists(a=>a.corpus!=ValueCorpus.Publications || a.session!=first.session ||
       a.incarnation!=life || a.slot<0 || a.version!=current.version || !a.publication.contains(current.id))) mismatch()
     val authority=pinQuery(archive,reader,first.session,current.version,current.id,life.epoch)
-    val query=slotQuery(authority,addresses.map(_.slot).distinct,receipt=true)
+    val wanted=addresses.groupBy(_.slot)
+    val query=slotQuery(authority,wanted.keysIterator.toVector.sorted,receipt=true)
     val found=guard.statement(Sql.rows(c,query.sql,query.args*) { r =>
       val id=r.getObject("id",classOf[UUID])
-      if(r.getLong("members")!=1 || id==null || r.getObject("posting_id",classOf[UUID])==null) mismatch()
+      val slot=r.getInt("slot")
+      if(r.getLong("members")!=1 || id==null || wanted(slot).exists(_.id!=id.toString) || r.getObject("posting_id",classOf[UUID])==null) mismatch()
       val located=Located(id,r.getObject("origin",classOf[UUID]),
         Option(r.getObject("tie_ordinal",classOf[java.lang.Integer])).map(_.intValue),r.getBoolean("retired"))
       val view=ContentView(r.getInt("revision"),Some(r.getObject("serving_id",classOf[UUID])))
       val receipt=ManifestPin(r.getString("version"),r.getString("installed_pin"))
-      r.getInt("slot") -> (located,view,receipt)
+      slot -> (located,view,receipt)
     }).toMap
     addresses.iterator.map { a =>
       val (slot,view,receipt)=found.getOrElse(a.slot,mismatch())
