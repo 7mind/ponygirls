@@ -23,7 +23,7 @@ private[mongodb] final class MongoExternalIngest(storage: StorageUnits, external
     (ExtentOwner(identity, index), start, file.bytes)
   }.toVector
   private def naming(r: ReadUnit, admitted: Ingested.Admitted): Naming = Ingest.naming(r, storage.ownerIndexing(r, owner, None), limits.jobs.checkpoints,
-    owner, key, request, digest, admitted.target, admitted.source, cut)
+    owner, key, request, digest, admitted.target, admitted.source, cut, joined = storage.namingSearchUnits.nonEmpty)
   private def companion(r: ReadUnit, admitted: Ingested.Admitted, n: Naming): Cost = {
     val expiry = admitted.expiring.fold(Cost.empty) { a =>
       external.replaceCost(UploadRows.attempts, UploadRows.encode(a), UploadRows.encode(a.end(r.now, chronicle.api.UploadPhase.Expired, None)))

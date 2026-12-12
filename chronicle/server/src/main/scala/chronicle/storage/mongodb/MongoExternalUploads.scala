@@ -198,7 +198,7 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
     val validationResult = validation()
     validationResult.fold(identity, refusal => {
       def naming(r: ReadUnit, cut: CutRevision, found: Option[StoredSource]): Naming = Ingest.naming(r, storage.ownerIndexing(r, owner, None), limits.jobs.checkpoints,
-        owner, key, envelope, start.digest, target(r, owner), found, cut)
+        owner, key, envelope, start.digest, target(r, owner), found, cut, joined = storage.namingSearchUnits.nonEmpty)
       def after(a: MongoUpload, n: Naming, now: Instant): MongoUpload = a.end(now, UploadPhase.Committed, None)
         .copy(receipt = Some(n.receipt), cleaned = false, writer = None, partWriter = None)
       def cost(a: MongoUpload, n: Naming, now: Instant): Cost = placement.publicationCost(n,

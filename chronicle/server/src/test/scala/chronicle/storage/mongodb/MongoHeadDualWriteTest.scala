@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.*
+import chronicle.api.Metadata
 import chronicle.storage.files.{DiskByteFixture, ObservedImmutableBytes}
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -93,6 +94,34 @@ final class MongoHeadDualWriteTest extends HeadDualWriteContract {
       val unnamed = bytes.operations.count(_.isInstanceOf[ObservedImmutableBytes.Operation.Put]) - puts
       println(s"joined external ingest refusal: $unnamed physical preparations without new named objects")
     }}
+  }}
+
+  test("joined naming refuses when changing a superseded job's queue keys exceeds the entry budget") { MongoFixture { fixture =>
+    val config = Fixtures.config().copy(indexingPolicy = indexing)
+    val prepared = new MongoSearchAdmissionFixture(fixture, (_, _) => ())
+    val storage = prepared.handle(config)
+    prepared.start(storage, config, _ => ())
+    val other = prepared.independent(config)
+    val first = UploadFixtures.request(UploadFixtures.source(), 0, ArchiveStateFixtures.question).copy(
+      metadata = Metadata("archive", None, None, None, None, None, "pi", None, None, None, Nil))
+    val receipt = storage.ingest(owner, first)
+    val id = receipt.sessionId
+    def state = (
+      other.session(owner, id).revision,
+      prepared.search(other).read((_, _, heads) => heads.manifestHead(id.toString)),
+      fixture.db.rows(JobDocs.collection.name),
+      fixture.db.rows(Receipts.collection.name)
+    )
+    val before = state
+    // Four metadata chunks; no transcript changes. The 47 credits cover the old
+    // archive estimate and the switch, but not the superseded job's two changed keys.
+    val bounds = UnitBounds(64, 47)
+    val runtime = fixture.db.store(ServerSuite.Limits.copy(unitDocuments = bounds.documents, unitIndexEntries = bounds.indexEntries))
+    val bounded = prepared.handle(runtime, config, Limits.production.copy(unit = bounds), UnitSeam.none)
+    val next = first.copy(requestId = UUID.randomUUID(), expectedRevision = receipt.revision)
+    val refused = intercept[Throwable](bounded.ingest(owner, next))
+    assertEquals(StorageFailure.classOf(refused), Some(StorageFailureClass.UnitTooLarge))
+    assertEquals(state, before)
   }}
 
   protected def fixture(run: (Store, (() => Unit) => Unit) => Unit): Unit = MongoFixture { fixture =>

@@ -97,7 +97,7 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, start: MongoUpl
   }
   private def plan(unit: ReadUnit, selected: CutRevision, found: Option[StoredSource]): Naming =
     Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints,
-      owner, key, envelope, start.digest, target(unit, owner), found, selected)
+      owner, key, envelope, start.digest, target(unit, owner), found, selected, joined = storage.namingSearchUnits.nonEmpty)
 
   def run(): IngestReceipt = {
     val refusal = mismatch()
