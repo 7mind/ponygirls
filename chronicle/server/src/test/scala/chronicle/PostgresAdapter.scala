@@ -371,6 +371,12 @@ object PostgresAdapter extends StoreAdapter {
     ()
   }
 
+  private[chronicle] def hasPiecesAttempt(db: Database,key: PiecesPreparationJournal.Key,number: Int): Boolean = db.transaction { c =>
+    admit(own,c.getMetaData.getURL)
+    Sql.one(c,"SELECT 1 FROM ch_pieces_preparation WHERE session_id=? AND candidate=? AND attempt=?",
+      key.session,key.candidate,number)(_ => true).nonEmpty
+  }
+
   private[chronicle] def tombstoneBeforeSearchDetach(db: Database,id: UUID): Unit = db.transaction { c =>
     admit(own,c.getMetaData.getURL)
     Check(Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND NOT tombstone",id)==1,

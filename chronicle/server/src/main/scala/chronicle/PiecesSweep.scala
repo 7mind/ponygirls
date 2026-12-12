@@ -4,6 +4,7 @@ import cats.effect.IO
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.retrieval.{Incarnation,RetrievalUnit}
+import scala.collection.immutable.TreeMap
 import scala.util.control.NonFatal
 
 private[chronicle] object PiecesSweep {
@@ -51,8 +52,10 @@ private[chronicle] object PiecesSweep {
     def at(life: Incarnation): Boolean = epoch==life.epoch
   }
   enum AnchorStep {
-    case Next(walk: AnchorWalk,pruned: Boolean,busy: Boolean)
-    case End(busy: Boolean)
+    case Next(walk: AnchorWalk,pruned: Boolean,busy: Boolean,yieldSource: Boolean)
+    /** No row was selected. Neither advance nor discard a saved frontier. */
+    case Busy
+    case End
   }
   trait AnchorLane extends Lane {
     def pruneAnchor(key: PruneKey,after: Option[AnchorWalk]): AnchorStep
@@ -103,6 +106,8 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
   private var pruneResume=Option.empty[(PruneKey,Position)]
   private var anchorCursor=Option.empty[PruneKey]
   private var anchorResume=Option.empty[AnchorWalk]
+  private var parkedAnchors=TreeMap.empty[PruneKey,AnchorWalk]
+  private val lastCandidate=new UUID(-1L,-1L)
 
   def run(logger: logstage.IzLogger): IO[Unit] = IO.blocking(pass(logger))
 
@@ -154,28 +159,44 @@ private[chronicle] final class PiecesSweep(lane: PiecesSweep.Lane,budget: Int) {
     def scanAnchors(anchors: AnchorLane): Unit = {
       val from=anchorCursor
       val continuing=anchorResume.nonEmpty
+      val order=summon[Ordering[PruneKey]]
       var wrap=false
       var more=true
+      def yieldSource(key: PruneKey,walk: Option[AnchorWalk]): Unit = {
+        walk.foreach(w => parkedAnchors=parkedAnchors.updated(key,w))
+        // A switch can enqueue more notices for this source before the next pass. Skip its whole key range.
+        anchorCursor=Some(PruneKey(key.session,Some(lastCandidate)))
+        anchorResume=None
+      }
       while(more && anchorExamined<budget) {
+        val through=if(wrap) from else None
         val next=if(anchorResume.nonEmpty) anchorCursor
-        else lane.seekPrunes(anchorCursor,if(wrap) from else None,1) match {
+        else lane.seekPrunes(anchorCursor,through,1) match {
           case None => anchorBusy+=1; more=false; None
-          case Some(page) => page.headOption.filterNot(k => wrap && continuing && from.contains(k))
+          case Some(page) =>
+            // Merge parked frontiers with the notice seek: visiting a notice another sweeper took also forgets its cursor.
+            val parked=anchorCursor.fold(parkedAnchors.iterator)(p => parkedAnchors.iteratorFrom(p).dropWhile(_._1==p))
+              .nextOption().map(_._1).filter(k => through.forall(order.gteq(_,k)))
+            (page.headOption++parked).minOption.filterNot(k => wrap && continuing && from.contains(k))
         }
         next match {
           case None if more && !wrap && from.nonEmpty => wrap=true; anchorCursor=None
           case None => more=false
           case Some(key) =>
+            val prior=anchorResume.orElse(parkedAnchors.get(key))
             anchorCursor=Some(key)
             anchorExamined+=1
-            anchors.pruneAnchor(key,anchorResume) match {
-              case AnchorStep.Next(walk,changed,busy) =>
-                anchorResume=Some(walk)
+            val result=anchors.pruneAnchor(key,prior)
+            parkedAnchors-=key
+            result match {
+              case AnchorStep.Next(walk,changed,busy,yielded) =>
+                if(yielded) yieldSource(key,Some(walk)) else anchorResume=Some(walk)
                 if(changed) anchorPruned+=1
                 if(busy) anchorBusy+=1
-              case AnchorStep.End(busy) =>
-                anchorResume=None
-                if(busy) anchorBusy+=1
+              case AnchorStep.Busy =>
+                anchorBusy+=1
+                yieldSource(key,prior)
+              case AnchorStep.End => anchorResume=None
             }
         }
       }

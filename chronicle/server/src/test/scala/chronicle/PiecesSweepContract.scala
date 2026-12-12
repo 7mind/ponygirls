@@ -772,6 +772,56 @@ abstract class PiecesSweepContract(backend: PiecesSweepContract.Backend) extends
     }
   }
 
+  test("a source whose incarnation keeps moving cannot monopolize budget-one anchor pruning") {
+    backend.use(config,1) { store =>
+      val f=store.preparation
+      val ordered=Vector.fill(2) {
+        val original=request(2,None,0)
+        f.archive.ingest(Owner,original).sessionId -> original
+      }.sortBy(_._1.toString)
+      val (moving,movingSource)=ordered.head
+      val (waiting,waitingSource)=ordered.last
+      val retired=Vector.fill(2) {
+        val c=claim(f,config)
+        if(c.sessionId==waiting) {
+          val a=hold(f,c,distinctRows(c,1),Stop.Seal)
+          f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+          store.sweepOnly
+          assert(f.archive.publishProblems(c,distinctRows(c,2)))
+          Some(a)
+        } else {
+          assertEquals(c.sessionId,moving)
+          assert(f.archive.publishProblems(c,rows(c,1,leaseVector)))
+          None
+        }
+      }.flatten.head
+      val token=retired.stage.get
+      def anchor() = f.joined((j,_) => j.replacement(retired.key,false,token.version,token.incarnation))
+      def switch(original: chronicle.api.IngestRequest,previous: Int,omit: Boolean): Unit = {
+        f.archive.ingest(Owner,request(2,Some(original.source),previous))
+        val c=claim(f,config)
+        def publish() = f.archive.publishProblems(c,rows(c,1,leaseVector))
+        assert(if(omit) f.limitCount(0)(publish()) else publish())
+      }
+      switch(movingSource,1,false)
+      store.sweepOnly // Only the moving source is noticed, and its installed row begins the anchor walk.
+      switch(waitingSource,1,true)
+      val omission=history(f,publication(f,waiting)).last
+      assertEquals(anchor(),Some(retired.retired(true)))
+      for(pass <- 0 until 4) {
+        val previous=2+pass*3
+        val before=f.readIndex((i,_) => i.incarnation(moving.toString))
+        switch(movingSource,previous,false)
+        switch(movingSource,previous+1,false)
+        switch(movingSource,previous+2,true)
+        assert(f.readIndex((i,_) => i.incarnation(moving.toString)).epoch>before.epoch)
+        store.sweepOnly
+      }
+      assertEquals(anchor(),None)
+      assertEquals(history(f,publication(f,waiting)).last,omission)
+    }
+  }
+
   test("the first publication withdrawing its own headless draft leaves its older detached replacement") {
     backend.use(config,examinationBudget) { store =>
       val f=store.preparation

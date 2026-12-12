@@ -28,11 +28,12 @@ private[memory] final class MemoryPiecesSweep(archive: MemoryArchive) extends Pi
   }.getOrElse(PruneResult.Busy(None))
 
   def pruneAnchor(key: PruneKey,after: Option[AnchorWalk]): AnchorStep = archive.trySweep {
-    if(!archive.canPrunePieces(key)) AnchorStep.End(false)
+    if(!archive.canPrunePieces(key)) AnchorStep.End
     else archive.withPruneNoticeUndo {
       archive.publicationSearchUnits.sweepJoined { (index,journal) =>
         val life=index.incarnation(key.session.toString)
         val prior=after.filter(_.at(life))
+        val moved=after.nonEmpty && prior.isEmpty
         journal.nextAnchor(key.session,prior.map(_.after)) match {
           case Some((row,a)) =>
             val pruned=detached(a,life)
@@ -42,14 +43,14 @@ private[memory] final class MemoryPiecesSweep(archive: MemoryArchive) extends Pi
               journal.removeAnchor(row,a,keepOrdinal)
               if(keepOrdinal) archive.retiredPiecesMarker(a)
             }
-            AnchorStep.Next(AnchorWalk(row,life.epoch,false),pruned,false)
+            AnchorStep.Next(AnchorWalk(row,life.epoch,false),pruned,false,moved)
           case None =>
             if(!journal.pendingPrune(key)) archive.acknowledgePiecesPrune(key)
-            AnchorStep.End(false)
+            AnchorStep.End
         }
       }
     }
-  }.getOrElse(AnchorStep.End(true))
+  }.getOrElse(AnchorStep.Busy)
 
   def examine(selected: Selected): Result = archive.trySweep {
     archive.withPruneNoticeUndo {

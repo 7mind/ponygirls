@@ -75,38 +75,43 @@ private[chronicle] final class PostgresPiecesSweep(db: Database,units: PostgresS
   }
 
   def pruneAnchor(key: PruneKey,after: Option[AnchorWalk]): AnchorStep = {
-    var selected=Option.empty[AnchorWalk]
-    val end=AnchorStep.End(false)
+    var selected=Option.empty[(AnchorWalk,Boolean)]
     try units.writeSweepJoined(lockWait) { (c,index) =>
-      withNotice(c,key,end,end) { (tombstone,published) =>
+      withNotice[AnchorStep](c,key,AnchorStep.End,AnchorStep.End) { (tombstone,published) =>
         val journal=new PostgresPiecesPreparation(c)
         val life=index.incarnation(key.session.toString)
         // New anchors behind this frontier can only name the current life. A detach invalidates the whole proof.
         val prior=after.filter(_.at(life))
+        val moved=after.nonEmpty && prior.isEmpty
         journal.nextAnchor(key.session,prior.map(_.after)) match {
           case Some(row) =>
             val next=AnchorWalk(row,life.epoch,prior.exists(_.skipped))
-            selected=Some(next)
-            val pruned=row.epoch<life.epoch && journal.lockAnchor(row).exists { a =>
-              if(!detached(a,life)) false
-              else {
+            selected=Some((next,moved))
+            val anchor=if(row.epoch<life.epoch) journal.lockAnchor(row).filter(detached(_,life)) else None
+            anchor match {
+              case None => AnchorStep.Next(next,false,false,moved)
+              case Some(a) =>
                 val candidate=a.key.candidate
-                val keepOrdinal= !tombstone && !key.candidate.contains(candidate) && journal.latest(a.key).exists(_.number==a.number)
-                journal.removeAnchor(a,keepOrdinal)
-                if(keepOrdinal && !published.contains(candidate) && Sql.one(c,"""SELECT 1 FROM ch_generations
-                    WHERE id=? AND session_id=? AND NOT EXISTS(SELECT 1 FROM ch_staged_generations WHERE generation=?)""",
-                    candidate,key.session,candidate)(_ => true).nonEmpty) requeue(c,PruneKey(key.session,Some(candidate)))
-                true
-              }
+                val knowsObsolete=tombstone || key.candidate.contains(candidate)
+                if(!knowsObsolete && !tryOrdinalGuard(c,a.key)) AnchorStep.Next(next.copy(skipped=true),false,true,moved)
+                else {
+                  val keepOrdinal= !knowsObsolete && journal.latest(a.key).exists(_.number==a.number)
+                  journal.removeAnchor(a,keepOrdinal)
+                  if(keepOrdinal && !published.contains(candidate) && Sql.one(c,"""SELECT 1 FROM ch_generations
+                      WHERE id=? AND session_id=? AND NOT EXISTS(SELECT 1 FROM ch_staged_generations WHERE generation=?)""",
+                      candidate,key.session,candidate)(_ => true).nonEmpty) requeue(c,PruneKey(key.session,Some(candidate)))
+                  AnchorStep.Next(next,true,false,moved)
+                }
             }
-            AnchorStep.Next(next,pruned,false)
           case None =>
             if(!prior.exists(_.skipped) && journal.nextPrunable(key,None).isEmpty && !journal.hasOpenForPrune(key)) acknowledge(c,key)
-            end
+            AnchorStep.End
         }
       }
-    }.getOrElse(AnchorStep.End(true)) catch {
-      case error if busy(error) => selected.fold(AnchorStep.End(true))(p => AnchorStep.Next(p.copy(skipped=true),false,true))
+    }.getOrElse(AnchorStep.Busy) catch {
+      case error if busy(error) => selected.fold[AnchorStep](AnchorStep.Busy) { (walk,moved) =>
+        AnchorStep.Next(walk.copy(skipped=true),false,true,moved)
+      }
     }
   }
 
@@ -186,6 +191,17 @@ private[chronicle] object PostgresPiecesSweep {
     Sql.one(c,"SELECT 1 FROM ch_pieces_prune_seed WHERE only_row FOR SHARE NOWAIT")(_ => true)
     Sql.exec(c,"INSERT INTO ch_pieces_prune VALUES(?,?,?) ON CONFLICT DO NOTHING",notice(key)*)
     ()
+  }
+  /** KEY SHARE does not exclude a checkpoint insert under our source guard. Use the same candidate's
+    * fill gate and conflict with preparation's NO KEY UPDATE on the exact staged generation. A missing
+    * staged UUID cannot be recreated. No wait is allowed: these writers can already hold a journal lock. */
+  private def tryOrdinalGuard(c: Connection,key: Key): Boolean = {
+    if(!PostgresPiecesFill.tryCheckpoint(c,key)) false
+    else {
+      Sql.exec(c,"LOCK TABLE ch_staged_generations IN ROW SHARE MODE NOWAIT")
+      Sql.one(c,"SELECT 1 FROM ch_staged_generations WHERE generation=? FOR SHARE NOWAIT",key.candidate)(_ => true)
+      true
+    }
   }
   private def coordinates(p: Position): List[Sql.Param] = List(p.key.session,p.key.candidate,p.number)
   private def position(r: ResultSet,from: Int): Position =

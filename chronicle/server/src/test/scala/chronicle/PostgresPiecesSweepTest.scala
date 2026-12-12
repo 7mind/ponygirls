@@ -168,6 +168,82 @@ final class PostgresPiecesSweepTest extends PiecesSweepContract(PostgresPiecesSw
     }
   }
 
+  test("overlapping a new checkpoint with detached pruning leaves no older marker") {
+    PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,probe) =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      def advance(previous: Int): Unit = {
+        if(previous>0) f.archive.ingest(Owner,request(2,Some(original.source),previous))
+        val c=claim(f,settings)
+        assert(f.archive.publishProblems(c,rows(c,1,vector)))
+      }
+      advance(0)
+      advance(1)
+      f.archive.ingest(Owner,request(2,Some(original.source),2))
+      val c=claim(f,settings)
+      val supplied=rows(c,1,vector)
+      val a=hold(f,c,supplied,Stop.Seal)
+      f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+      store.sweepOnly
+      val token=a.stage.get
+      assert(checkpoint(f,a.key).stage.contains(token))
+      f.joined((_,index) => index.purgeManifest(id.toString,token.incarnation))
+
+      val gate=new Gate
+      val worker="new checkpoint not yet committed"
+      val inserted=new AtomicBoolean(false)
+      val stopped=new AtomicBoolean(false)
+      probe.observing(sql => if(Thread.currentThread().getName==worker && sql.startsWith("INSERT INTO ch_pieces_preparation")) inserted.set(true)) {
+        probe.beforePreparationCommit(() => if(Thread.currentThread().getName==worker && inserted.get() && !stopped.getAndSet(true)) gate.stop()) {
+          val (_,publishing)=UploadHooks.started(worker)(f.archive.publishProblems(c,supplied))
+          try {
+            gate.await()
+            assertEquals(checkpoint(f,a.key),a.retired(true))
+            (1 to 5).foreach(_ => store.sweepOnly)
+          } finally gate.open()
+          assert(UploadHooks.outcome(publishing))
+        }
+      }
+      (1 to 5).foreach(_ => store.sweepOnly)
+      assert(checkpoint(f,a.key).receipt.exists(_.isInstanceOf[Receipt.Installed]))
+      assert(!PostgresAdapter.hasPiecesAttempt(db.db,a.key,a.number))
+    }
+  }
+
+  test("intermittent source contention does not reset a guarded anchor frontier") {
+    PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,_) =>
+      val f=store.preparation
+      val original=request(2,None,0)
+      val id=f.archive.ingest(Owner,original).sessionId
+      val initial=claim(f,settings)
+      assert(f.archive.publishProblems(initial,rows(initial,1,vector)))
+      f.archive.ingest(Owner,request(2,Some(original.source),1))
+      val c=claim(f,settings)
+      val ordered=Vector(vector,List(0.0,1.0,0.0)).map { offered =>
+        val supplied=rows(c,1,offered)
+        val a=hold(f,c,supplied,Stop.Seal)
+        f.archive.discardCheckpoints(c,IndexingStage.Embedding,0)
+        store.sweepOnly
+        (a,supplied)
+      }.sortBy(_._1.stage.get.version)
+      assert(f.archive.publishProblems(c,ordered.head._2))
+      val retained=checkpoint(f,ordered.head._1.key)
+      val detached=ordered.last._1
+      val token=detached.stage.get
+      f.joined((_,index) => index.purgeManifest(id.toString,token.incarnation))
+      assertEquals(f.joined((j,_) => j.replacement(detached.key,false,token.version,token.incarnation)),Some(detached.retired(true)))
+      store.sweepOnly // The current receipt comes first in the replacement index under this candidate.
+      db.db.transaction { c =>
+        Sql.one(c,"SELECT 1 FROM ch_sources WHERE id=? FOR NO KEY UPDATE",id)(_ => true)
+        store.sweepOnly
+      }
+      store.sweepOnly
+      assertEquals(f.joined((j,_) => j.replacement(detached.key,false,token.version,token.incarnation)),None)
+      assertEquals(checkpoint(f,retained.key),retained)
+    }
+  }
+
   test("a busy detached replacement does not hide a later one or acknowledge the tombstone") {
     PostgresPiecesPreparationFixture.sweep(settings,1) { (store,db,_) =>
       val f=store.preparation
