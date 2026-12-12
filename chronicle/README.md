@@ -906,6 +906,43 @@ of authority scratch, 6,243 in the product values table (including the unnamed a
 control (journal, scratch locators and products together). This is a compressed fixture footprint, not a
 production capacity or outage estimate.
 
+**Publication-tag extension.** The default dark entrance also registers the tag part of the Publication family.
+It has no generation, interval or payload writer of its own. Kind 48 compares the stored generation's tag
+membership in both directions against its own named closed passages and, for roots, its own pieces. This
+includes empty tag streams and older pins; metadata and carried pieces are not generation membership. There
+is no additional membership row or journal value. A live flat pointer still needs joined product pin and search
+support and refuses before reserve. Kind 49 installs the actual positive `ch.ltag` counts. Independent readback
+checks each native digest against its original text, orders by the manifest's UTF-8 keys, and checks active counts
+against the pieces held by the version. A superseded lineage may retain only some of its counts while retirement
+runs; each retained count still has to agree. On the final count the importer writes the active source's full tag
+projection, with metadata from its published revision. The source/publication parents must supply the live owner
+head, serving scope and metadata-only base projection, including when there are no counts.
+
+Kind 50 does not install an excluded stage. A signed outstanding delta or a retained zero from such a binding
+refuses as `UnrepresentableStaging` before reserve, at its kind and range. Nothing simulates a switch, folds it or
+records applied-delta history. Resolve the excluded stage on PostgreSQL before freezing, or keep the source there.
+No tag product requires a staged INSERT or consumes another focus. Scratch and named products coexist until
+collection after Complete.
+
+Restored tag coverage seeks only the source and revision keys bound to retained generations;
+unrelated archive history is not materialized in that unit.
+
+The offline census is bounded to 512 relevant records and 1 MiB of charged frames and order keys, with up to
+128 records and 128 KiB per tag group or origin payload lane. The configured answer budget can lower the byte
+bounds. Native verification audits the whole count-kind keys before reading lineage/generation prefixes, and
+reads passage and piece payloads only at their named `(owner, source, stage)` addresses. Native statement guards
+include 100,000 physical rows, 32 MiB read bytes and 64 MiB query memory: the remaining prefix and whole index
+granules cost work even for a one-row logical page. Refusal beyond the bounded census leaves the target pristine;
+keep PostgreSQL rather than truncating a tag group. PostgreSQL remains the production store. A hardening review
+is owed before any production transfer.
+
+With one record requested at a time, the counter census charged 120,320 bytes for 11 tags; 131,259 bytes
+for 12 tags crossed the group bound and refused before reserve (1.614 s on the owned fixture).
+The owned PostgreSQL-to-ClickHouse slice transferred 10 tag facts among 51 records. Including the test
+parents, admission and copy ran at 1.62 records/s; validation and promotion ran at 0.83 records/s. The
+largest of the active-part samples at the interrupted promotion and at Ready was 117,414 bytes of scratch
+and products. These are small offline fixture measurements, not production throughput or peak estimates.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer
