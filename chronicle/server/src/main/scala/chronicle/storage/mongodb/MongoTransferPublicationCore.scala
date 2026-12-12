@@ -22,17 +22,18 @@ private[mongodb] final class MongoTransferPublicationCore(order: Option[MongoTra
       case _ => refuse(Refusal.InvalidCursor, kind)
     })
     def directory: Order = order.filter(_.snapshot == at.snapshot).getOrElse(refuse(Refusal.NotReady, kind))
+    val room = new NativeRoom
     val rows = kind match {
       case Kind.StagedGeneration => noStage(unit); Iterator.empty
-      case Kind.Generation => generations(unit, last, bounds.records + 1)
-      case Kind.Passage => passages(unit, last, bounds.records + 1)
+      case Kind.Generation => generations(unit, last, bounds.records + 1, room)
+      case Kind.Passage => passages(unit, last, bounds.records + 1, room)
       case Kind.Interval => directory.intervals.after(last).take(bounds.records + 1).map { (key, address) =>
         val row = GenerationDocs.locatedInterval(unit, address)
         ensure(Manifest.key(row) == key, Refusal.InvalidInterval, kind, Some(key))
         row
       }
-      case Kind.Span => spans(unit, directory, last, bounds.records + 1)
-      case Kind.Context => contexts(unit, directory, last, bounds.records + 1)
+      case Kind.Span => spans(unit, directory, last, bounds.records + 1, room)
+      case Kind.Context => contexts(unit, directory, last, bounds.records + 1, room)
       case _ => refuse(Refusal.InvalidRecord, kind)
     }
     build(kind, at.snapshot, after, bounds, rows)
@@ -91,15 +92,24 @@ private[mongodb] object MongoTransferPublicationCore {
     }
   }
   private val DocumentLimit = MongoStore.DocumentBytes
+  private final class NativeFull(val key: Key) extends RuntimeException(null, null, false, false)
+  private final class NativeRoom {
+    private var remaining = Bounds.Production.bytes
+    def take(bytes: Long, key: Key): Unit = {
+      if (bytes > remaining) throw new NativeFull(key)
+      remaining -= bytes
+    }
+  }
   private def charged(document: BsonDocument, key: Key): Unit =
     ensure(ContentRows.size(document) <= DocumentLimit, Refusal.Limit, key.kind, Some(key))
-  private def found(unit: ReadUnit, collection: Collection, id: String, key: Key): BsonDocument = {
+  private def found(unit: ReadUnit, collection: Collection, id: String, key: Key, room: Option[NativeRoom] = None): BsonDocument = {
     val rows = collection.in(unit)
     val size = rows.aggregate(Seq(Aggregates.`match`(Filters.eq("_id", id)),
       Aggregates.project(Doc("bytes" -> Doc("$bsonSize" -> Doc.text("$$ROOT"))))), None)
       .headOption.map(row => Stored(collection.name, row).int("bytes"))
       .getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key)))
     ensure(size <= DocumentLimit, Refusal.Limit, key.kind, Some(key))
+    room.foreach(_.take(size, key))
     val doc = rows.get(id).getOrElse(refuse(Refusal.MissingLink, key.kind, Some(key)))
     charged(doc, key)
     doc
@@ -143,7 +153,7 @@ private[mongodb] object MongoTransferPublicationCore {
     }
     Record.Generation(GenerationId(gen.source, gen.id), gen.revision, gen.profile, gen.formatLabel, gen.passages.toLong, gen.retired, gen.publishingRun, lineage)
   }
-  private def generations(unit: ReadUnit, after: Option[Key], limit: Int): Iterator[Record.Generation] = {
+  private def generations(unit: ReadUnit, after: Option[Key], limit: Int, room: NativeRoom): Iterator[Record.Generation] = {
     val collection = GenerationDocs.collection.in(unit)
     def find(filter: Bson, count: Int): Vector[BsonDocument] = collection.all(Query(filter).sorted(GenerationDocs.BySource.keys)
       .hinted(GenerationDocs.BySource.keys).projected(ContentRows.only("source")).limited(count))
@@ -159,12 +169,12 @@ private[mongodb] object MongoTransferPublicationCore {
       val row = Stored(store.name, address)
       val id = ContentRows.uuid(store, "_id", row.id)
       val key = Key(Kind.Generation, Vector(Part.Id(PublicationRows.id(store, row, "source")), Part.Id(id)))
-      val record = generation(found(unit, store, row.id, key))
+      val record = generation(found(unit, store, row.id, key, Some(room)))
       ensure(Manifest.key(record) == key, Refusal.InvalidRecord, key.kind, Some(key))
       record
     }
   }
-  private def passages(unit: ReadUnit, after: Option[Key], limit: Int): Iterator[Record.Passage] = {
+  private def passages(unit: ReadUnit, after: Option[Key], limit: Int, room: NativeRoom): Iterator[Record.Passage] = {
     val seek = after.map {
       case key @ Key(_, Vector(Part.Id(origin), Part.Num(ordinal), Part.Id(id))) if ordinal >= 0 && ordinal <= Int.MaxValue =>
         val at = PassageDocs.key(origin, ordinal.toInt)
@@ -177,7 +187,7 @@ private[mongodb] object MongoTransferPublicationCore {
       val (origin, ordinal) = PassageDocs.named(address)
       val key = Key(Kind.Passage, Vector(Part.Id(origin), Part.Num(ordinal), Part.Id(PassageDocs.identity(address))))
       publishedOrigin(unit, origin, key)
-      passage(found(unit, PassageDocs.collection, PassageDocs.key(origin, ordinal), key))
+      passage(found(unit, PassageDocs.collection, PassageDocs.key(origin, ordinal), key, Some(room)))
     }
   }
   def passage(document: BsonDocument): Record.Passage = {
@@ -187,13 +197,23 @@ private[mongodb] object MongoTransferPublicationCore {
     val raw = utf8(parsed.initial)
     Record.Passage(parsed.origin, parsed.info.ordinal, parsed.info.id, value(ValueForm.Opaque, raw)(Value.Opaque(raw)), jsonValue(parsed.json, key), parsed.info.spanCount)
   }
-  private def ranged(unit: ReadUnit, under: Bson, after: Option[String], limit: Int): Vector[BsonDocument] =
-    SpanDocs.collection.in(unit).all(Query(after.fold(under)(id => Filters.and(under, Filters.gt("_id", id)))).sorted(ContentRows.ascending).limited(limit))
+  private def ranged(unit: ReadUnit, under: Bson, after: Option[String], limit: Int): Vector[BsonDocument] = {
+    val filter = after.fold(under)(id => Filters.and(under, Filters.gt("_id", id)))
+    SpanDocs.collection.in(unit).aggregate(Seq(Aggregates.`match`(filter), Aggregates.sort(ContentRows.ascending), Aggregates.limit(limit),
+      Aggregates.project(Doc("bytes" -> Doc("$bsonSize" -> Doc.text("$$ROOT"))))), None)
+  }
+  private def rangedPayload(unit: ReadUnit, locator: BsonDocument, key: Key, room: NativeRoom): BsonDocument = {
+    val meta = Stored(SpanDocs.collection.name, locator)
+    val bytes = meta.int("bytes")
+    ensure(bytes <= DocumentLimit, Refusal.Limit, key.kind, Some(key))
+    room.take(bytes, key)
+    SpanDocs.collection.in(unit).get(meta.id).getOrElse(refuse(Refusal.TargetChanged, key.kind, Some(key)))
+  }
   private def point(span: chronicle.api.PassageSourceSpan, key: Key): SpanBytes = {
     ensure(span.messagePosition >= 0 && span.start >= 0 && span.end > span.start, Refusal.InvalidBytes, key.kind, Some(key))
     SpanBytes(span.messageId, span.messagePosition, span.start, span.end)
   }
-  private def spans(unit: ReadUnit, order: Order, after: Option[Key], limit: Int): Iterator[Record.Span] = {
+  private def spans(unit: ReadUnit, order: Order, after: Option[Key], limit: Int, room: NativeRoom): Iterator[Record.Span] = {
     val prefix = after.map(k => k.copy(parts = k.parts.take(2)))
     order.spans.from(prefix).flatMap { (address, ordinal) =>
       val Vector(Part.Id(origin), Part.Id(passage)) = address.parts: @unchecked
@@ -205,11 +225,12 @@ private[mongodb] object MongoTransferPublicationCore {
         val at = SpanDocs.position(doc)
         val key = Key(Kind.Span, address.parts :+ Part.Num(at.ordinal))
         ensure(at.origin == origin && at.passage.contains(ordinal), Refusal.InvalidRecord, Kind.Span, Some(key))
-        Record.Span(origin, passage, at.ordinal, point(SpanDocs.span(doc), key))
+        val stored = rangedPayload(unit, doc, key, room)
+        Record.Span(origin, passage, at.ordinal, point(SpanDocs.span(stored), key))
       }
     }
   }
-  private def contexts(unit: ReadUnit, order: Order, after: Option[Key], limit: Int): Iterator[Record.Context] = {
+  private def contexts(unit: ReadUnit, order: Order, after: Option[Key], limit: Int, room: NativeRoom): Iterator[Record.Context] = {
     val prefix = after.map(k => k.copy(parts = k.parts.take(1)))
     order.contexts.from(prefix).flatMap { (address, origin) =>
       val seek = after.filter(_ => prefix.contains(address)).map(_.parts.last match {
@@ -217,10 +238,11 @@ private[mongodb] object MongoTransferPublicationCore {
         case _ => refuse(Refusal.InvalidCursor, Kind.Context, after)
       })
       ranged(unit, Keys.under(Keys.id(origin), Keys.text("context")), seek, limit).iterator.map { doc =>
-        val (at, span) = SpanDocs.context(doc)
+        val at = SpanDocs.position(doc)
         val key = Key(Kind.Context, address.parts :+ Part.Num(at.ordinal))
-        ensure(at.origin == origin, Refusal.InvalidRecord, Kind.Context, Some(key))
-        Record.Context(origin, at.ordinal, point(span, key))
+        ensure(at.origin == origin && at.passage.isEmpty, Refusal.InvalidRecord, Kind.Context, Some(key))
+        val raw = rangedPayload(unit, doc, key, room)
+        Record.Context(origin, at.ordinal, point(SpanDocs.context(raw)._2, key))
       }
     }
   }
@@ -231,7 +253,7 @@ private[mongodb] object MongoTransferPublicationCore {
     var next = Option.empty[Key]
     var more = false
     while (!more && input.hasNext) {
-      if (count == bounds.records) more = true else {
+      if (count == bounds.records) more = true else try {
         val row = input.next()
         val key = Manifest.key(row)
         val charge = encode(row).size.toLong
@@ -244,6 +266,10 @@ private[mongodb] object MongoTransferPublicationCore {
           next = Some(key)
           rows += row
         }
+      } catch {
+        case full: NativeFull =>
+          ensure(count > 0, Refusal.Limit, kind, Some(full.key))
+          more = true
       }
     }
     val page = Page(rows.result(), next.filter(_ => more).map(k => Cursor(kind, snapshot, CursorPosition.Keyset(k))))
