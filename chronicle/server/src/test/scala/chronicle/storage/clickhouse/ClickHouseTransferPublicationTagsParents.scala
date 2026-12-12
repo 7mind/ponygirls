@@ -128,11 +128,17 @@ private[clickhouse] object ClickHouseTransferPublicationTagsParents {
     def cost(r: Record, source: FrozenRecord): IO[Cost] = IO {
       val staged = insert(r)
       val name = staged.map(batch(_, SizedStage))
-      val cost = ClickHouseTransferArchiveProducts.charge(key(r), plan(r) ++ name, staged.map(_._3).toVector,
+      // The archive's charge prices control rows; since the archive import it also requires an archive
+      // segment reference for every insert, which a generation batch does not have. The inserts are priced as
+      // the real parts price theirs, from the control's own evidence of the staged frames.
+      val control = ClickHouseTransferArchiveProducts.charge(key(r), plan(r) ++ name, Vector.empty,
         StorageLimits.of(config), Bounds.Production.bytes).seam(0, Set.empty, 0)
-      cost.copy(inserts = cost.inserts.zip(name).map { (insert, row) =>
-        insert.copy(collectorReferenceBytes = utf8(s"${row.kind}:${row.key}").size)
-      })
+      val inserts = staged.map(_._3).toVector.zip(name).map { (insert, row) =>
+        val (content, frames, characters) = ClickHouseTransferPromotion.evidence(insert)
+        InsertCost(insert.table, insert.namespace, insert.source, insert.rows.size, characters, content.length,
+          frames.map(_.length).max, utf8(s"${row.kind}:${row.key}").size)
+      }
+      control.copy(stageRows = inserts.iterator.map(_.rows.toLong).sum, characters = inserts.iterator.map(_.characters).sum, inserts = inserts)
     }
     def validate(s: StageView, r: Record, p: Option[Bytes]) = None
     def coverage(s: StageView, p: Option[Bytes]) = None
