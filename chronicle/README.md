@@ -4718,6 +4718,14 @@ None of this enables an import command or a storage selection, initializes the s
 or supports filesystem placement or nonempty archive/work/publication/search kinds. There is no new fence
 against independent native MongoDB writes. The two-store PostgreSQL-to-MongoDB rehearsal remains required.
 
+The owned `PostgresToMongoRegistryTest` starts PostgreSQL in one embedding space, moves away and back with
+unchanged annotation identity, and compares both observed changes with the frozen history. The default MongoDB
+importer reads back the same IDs, instants, profile, space and all seven counts from product state. After a
+fixture-only completion, an ordinary MongoDB start on a third space advances the owners' target epochs and
+appends above the imported IDs without changing them; an unchanged start adds nothing. This Store-placement
+slice has no files, queued work or source retirement and is not an all-family rehearsal. Production stays on
+PostgreSQL; the importers need a hardening review before any production transfer.
+
 #### MongoDB authority import (supersedes the enabled-user and membership refusal above)
 
 The default importer now validates and promotes enabled and disabled users and group membership through the
