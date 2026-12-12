@@ -179,7 +179,7 @@ private[clickhouse] final class ChronicleDecisionReads(view: ReadView, claim: Cl
             case Some(checkpoint) => Option.when(names(checkpoint.input))(checkpoint)
             case None =>
               view.get(CkRef.name, CkRefRow.key(id, run, annotation, key.window, 0)).map(CkRefRow.value)
-                .filter(ref => ref.sourceStage == annotation && ref.sourcePart == 0 && names(ref.input))
+                .filter(ref => ref.sourceStage == annotation && ref.sourcePart == 0 && ref.sourceWindow >= 0 && names(ref.input))
                 .flatMap { ref => view.get(Ckpt.name, ref.named).map(CkptRow.value)
                   .filter(named => named.output == ref.output && verifies(named, key.input)) }
           }

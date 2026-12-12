@@ -46,6 +46,13 @@ final class ClickHouseSpaceRetargetTest extends munit.FunSuite with ClickHouseCo
     val expected = Map((IndexingStage.Annotation, 0, 0) -> (claim.jobId, 0, 0))
     assertEquals(store(before).references(returned.jobId), expected)
     assertEquals(store(before).references(successor.jobId, successor.runId), expected)
+
+    // A previous run's unverified reference is not a decision for this run.
+    val other = PublishedDecisionCases.input("different window", "carry")
+    val suspect = PublishedDecisionCases.plain(successor, 1, other)
+    after.writing(_.put(CkRefRow.row(StoredReference(successor.jobId, successor.runId, suspect.stage, suspect.window, suspect.part,
+      suspect.inputHash, claim.jobId, claim.runId, suspect.stage, -1, 0, IndexCheckpoints.hash(decision)))))
+    assertEquals(before.windowDecision(returned, PublishedDecisionCases.plain(returned, 1, other), published = false), WindowDecision.Undecided)
     val returnedVector = IndexCheckpoints.key(returned, IndexingStage.Embedding, 0, 0, "old vectors", input)
     assertEquals(before.windowWork(returned, returnedVector), None)
     val links = Map((returned.jobId, returned.runId) -> (successor.jobId, successor.runId),
