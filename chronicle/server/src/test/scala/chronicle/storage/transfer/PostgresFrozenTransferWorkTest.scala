@@ -74,7 +74,8 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
       }
       if (first.read.page.records.size < ordered.size) assert(first.read.page.next.nonEmpty)
       val sample = seek(fence,witness,kind,key(ordered.head),Bounds(4,NativeBytes))
-      println(s"frozen-work kind=$kind indexes=${sample.map(_.index).distinct.mkString("/")} visits=${sample.map(_.visits).mkString("/")}")
+      val visits = sample.range ++ sample.points
+      println(s"frozen-work kind=$kind indexes=${visits.map(_.index).distinct.mkString("/")} visits=${visits.map(_.visits).mkString("/")}")
     }
   }
   private final case class Visit(index: String, visits: Int, hits: Long, reads: Long)
@@ -92,17 +93,33 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
     assert(perLoop <= bounded,"the actual statement walked rows outside the requested range")
     Visit(index,perLoop,root.get[Long]("Shared Hit Blocks").getOrElse(0L),root.get[Long]("Shared Read Blocks").getOrElse(0L))
   }
-  private def seek(fence: PostgresTransferFence, witness: Frozen, kind: Kind, after: Key, bound: Bounds): Vector[Visit] =
+  private final case class Seek(rows: Vector[Key], range: Vector[Visit], points: Vector[Visit])
+  private def seek(fence: PostgresTransferFence, witness: Frozen, kind: Kind, after: Key, bound: Bounds): Seek =
     run(fence.readFrozen(witness) { s =>
       val reader = new PostgresFrozenTransferWork(fence,renderer)
+      val cursor = Cursor(kind,ExportWitness.Source(witness).snapshot,CursorPosition.Keyset(after))
+      val rows = reader.parents(s,witness,kind,Some(cursor),bound).read.page.records.map(key)
       val range = reader.orderedRange(s,kind,Some(after))
       val (prefix,_) = admit(kind,range.candidates(s.connection,bound.records),NativeBytes)
-      val observations = Vector(explain(s.connection,range.sizeProbe(bound.records),bound.records)) ++
-        Option.when(prefix.nonEmpty)(explain(s.connection,range.payload(prefix.size),prefix.size)) ++
-        reader.datumQueries(s,after).map(explain(s.connection,_,1))
-      assert(observations.forall(_.index == s"${range.order.relation}_pkey"),"the native primary key did not serve the seek")
-      observations
+      val walks = Vector(explain(s.connection,range.sizeProbe(bound.records),bound.records)) ++
+        Option.when(prefix.nonEmpty)(explain(s.connection,range.payload(prefix.size),prefix.size))
+      assert(walks.forall(_.index == s"${range.order.relation}_pkey"),"the native primary key did not serve the range seek")
+      // Each datum query binds the key of a consumed row, not the preceding cursor. A point query may use
+      // another applicable index (e.g. the embedding-only one); explain still requires an indexed one-row visit.
+      val points = rows.flatMap(reader.datumQueries(s,_)).map(explain(s.connection,_,1))
+      Seek(rows,walks,points)
     })
+  private def assertFrozenHold(fence: PostgresTransferFence, witness: Frozen, expected: Run): Unit = {
+    val (state,runId,hold) = run(fence.readFrozen(witness) { s =>
+      Sql.one(s.connection,s"SELECT state, run_id, lease_until FROM ONLY ${s.table("ch_jobs")} WHERE id=?",expected.job)(r =>
+        (r.getString("state"),ident(r,"run_id"),at(r,"lease_until"))).get
+    })
+    assert(state == "Queued" && hold.exists(_.isAfter(witness.header.frozenAt)),"the interrupted worker did not leave an active queue hold")
+    assertEquals(runId,expected.run)
+    val jobs = page(fence,witness,Kind.Job,None,wider).read.page.records
+    val exported = jobs.collectFirst { case job: Record.Job if job.job == expected.job => job }.get
+    assertEquals((exported.state,exported.run,exported.holdUntil),(JobState.Queued,runId,hold))
+  }
   private def take(archive: PostgresArchive, owner: String): Claim =
     archive.claim(archive.knownProfiles,ClaimScope.Owner(owner),leaseSeconds).getOrElse(fail("no product claim"))
   private def report(id: String, sequence: Long, instant: Instant): CollectorProgressUpdate =
@@ -212,14 +229,17 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
 
   test("real retries retain accepted opaque checkpoint lexemes and both hashes of references to ended work") {
     owned { f =>
-      val config = f.config.copy(indexing=f.config.indexing.copy(incrementalPublication=false))
+      val config = f.config.copy(indexing=f.config.indexing.copy(incrementalPublication=false,providerBackoff=true))
       Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
         db.initialize()
         val archive = new PostgresArchive(db,config)
         val ann = new WindowReuseFixtures.Annotator("work transfer")
+        val stoppedOwner = "b"
         val beforeFailure = new AtomicInteger(-1)
+        val dispatched = new ConcurrentLinkedQueue[List[String]]()
         val embedder = new Embedder {
           def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO {
+            if (owner == stoppedOwner) dispatched.add(text)
             if (beforeFailure.getAndDecrement() == 0) throw DomainError("model-timeout","fixture interrupted a later batch")
             text.map(_ => List(1e-10,-0.0,1.25))
           }
@@ -244,7 +264,7 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
         // A successful publication retires the run's embedding parts. A later model call failing during phase W
         // leaves its accepted first part in the current queued run, with no manufactured storage rows.
         beforeFailure.set(1)
-        val stopped = archive.ingest("b",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,config.indexing.embeddingBatchSize+1)))
+        val stopped = archive.ingest(stoppedOwner,WindowReuseFixtures.request(WindowReuseFixtures.messages(0,config.indexing.embeddingBatchSize+1)))
         assert(run(worker.once))
         val expected = checkpoints(db)
         val embedded = expected.filter(r => r.id.run.job == stopped.jobId && r.id.stage == Stage.Embedding)
@@ -256,8 +276,25 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
         assert(referenced.exists(r => r.id.run.job == appended.jobId && !ended(r.id.run.run) && ended(r.source.run.run)))
         assert(referenced.forall(r => source.get(r.source).exists(k => k.outputHash == r.outputHash && k.inputHash != r.inputHash)))
         val (fence,witness) = frozen(db)
+        val stoppedRun = embedded.head.id.run
+        assert(embedded.forall(_.id.run == stoppedRun))
+        assertFrozenHold(fence,witness,stoppedRun)
         assertPages(f,fence,witness,Kind.Checkpoint,expected)
         assertPages(f,fence,witness,Kind.CheckpointRef,referenced)
+
+        val beforeResume = dispatched.iterator().asScala.toVector
+        assertEquals(beforeResume.map(_.size),Vector(config.indexing.embeddingBatchSize,1))
+        val cancel = run(fence.beginCancel(witness.request.id))
+        run(fence.thaw(cancel,negative(cancel),None))
+        // Clear the hold through the product's operator action, not the database clock. This action does not
+        // rotate an unfinished run. A real worker must reuse the first batch and dispatch only the failed second one.
+        archive.retry(stoppedOwner,stopped.jobId)
+        assert(run(worker.once))
+        val finished = db.transaction(c => Sql.one(c,"SELECT state, run_id FROM ch_jobs WHERE id=?",stopped.jobId)(r =>
+          r.getString("state") -> ident(r,"run_id"))).get
+        assertEquals(finished,("Complete",stoppedRun.run))
+        assert(archive.session(stoppedOwner,stopped.sessionId).view.generationId.nonEmpty)
+        assert(dispatched.iterator().asScala.toVector == (beforeResume :+ beforeResume.last),"the resumed worker did not reuse the accepted embedding batch")
       }
     }
   }
@@ -419,6 +456,7 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
       (0 until 8).foreach(i => update(s"z-$i"))
       val bound = Bounds(4,NativeBytes)
       val after = Key(Kind.Collector,Vector(Part.Text("a"),Part.Text(marker)))
+      val expected = Vector.tabulate(bound.records)(i => Key(Kind.Collector,Vector(Part.Text("a"),Part.Text(s"z-$i"))))
       val (fence,first) = frozen(f.db)
       val sparse = seek(fence,first,Kind.Collector,after,bound)
       val cancel = run(fence.beginCancel(first.request.id))
@@ -426,8 +464,10 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
       (0 until 80).foreach(i => update(s"a-$i"))
       val dense = run(fence.freeze(request()))
       val longer = seek(fence,dense,Kind.Collector,after,bound)
-      assertEquals(longer.map(_.visits),sparse.map(_.visits))
-      println(s"frozen-work shifted collector prefix: sparse=$sparse dense=$longer")
+      assert(sparse.rows == expected && longer.rows == expected,"lookup parameters are not the admitted page's keys")
+      assertEquals(longer.range.map(_.visits),sparse.range.map(_.visits))
+      assertEquals(longer.points.map(_.visits),sparse.points.map(_.visits))
+      println(s"frozen-work shifted collector prefix: sparse range=${sparse.range} points=${sparse.points}; dense range=${longer.range} points=${longer.points}")
     }
   }
 
@@ -435,7 +475,8 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
     * widths are normal production-path limits; only the double lexemes are chosen to straddle admission. */
   private def wideCheckpoint(f: PostgresTransferFenceFixture.Fixture, number: Double)(check: (Database,Record.Checkpoint,Record.Checkpoint,Long) => Unit): Unit = {
     val width = ponygirls.retrieval.Vectors.maxDimensions
-    val config = f.config.copy(embedding=f.config.embedding.copy(dimensions=width,maxResponseBytes=2*BlockBytes))
+    val config = f.config.copy(embedding=f.config.embedding.copy(dimensions=width,maxResponseBytes=2*BlockBytes),
+      indexing=f.config.indexing.copy(providerBackoff=true))
     Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
       db.initialize()
       val archive = new PostgresArchive(db,config)
@@ -476,6 +517,7 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
       val raw = bytesOf(embedding)
       assert(raw.size > BlockBytes,"the worker did not produce a blocked checkpoint")
       val (fence,witness) = frozen(db)
+      assertFrozenHold(fence,witness,embedding.id.run)
       val first = page(fence,witness,Kind.Checkpoint,None,Bounds(wider.records,encode(annotation).size.toLong))
       assert(first.read.page.records == Vector(annotation))
       assert(first.fields.isEmpty,"a descriptor escaped the unconsumed suffix")
@@ -526,6 +568,7 @@ abstract class PostgresFrozenTransferWorkSuite(renderer: Renderer) extends munit
     owned { f => wideCheckpoint(f,1.2345678901234567e-20) { (db,annotation,embedding,stored) =>
       assert(stored < BlockBytes && bytesOf(embedding).size > BlockBytes)
       val (fence,witness) = frozen(db)
+      assertFrozenHold(fence,witness,embedding.id.run)
       val first = page(fence,witness,Kind.Checkpoint,None,wider)
       assert(first.read.page.records == Vector(annotation) && first.fields.isEmpty)
       val after = reopen(first.read.page.next)
