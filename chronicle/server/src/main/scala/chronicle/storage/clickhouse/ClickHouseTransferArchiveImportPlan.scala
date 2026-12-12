@@ -233,7 +233,7 @@ private[clickhouse] object ClickHouseTransferArchiveImportPlan {
     val k = key(row)
     val value = body(in, row, ValueField.Result, row.result, limits.envelopeBytes)
     val result = checked(k, Refusal.InvalidRecord)(Wire.decode(IngestReceipt.codecJson, value))
-    check(k, row.owner == src.owner && row.sourceKey == src.sourceKey && result.sessionId == src.session && result.revision <= src.revision, Refusal.MissingLink)
+    check(k, row.owner == src.owner && row.sourceKey == src.sourceKey && result.sessionId == src.session && (src.tombstone || result.revision <= src.revision), Refusal.MissingLink)
     (value, result, hold(Vector(receiptRow(row, src.session, value, Vector.empty, limits.envelopeBytes))))
   }
   def tombstone(in: Input, src: Record.Source): (ClickHouseTransferSources.Receipts, Plan) = {
