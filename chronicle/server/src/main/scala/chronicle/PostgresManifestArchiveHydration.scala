@@ -112,7 +112,7 @@ private[chronicle] object PostgresManifestArchiveHydration {
   def slotQuery(generation: UUID,slots: Vector[Int]): Query = slotQuery(Query(
     "SELECT id,session_id,profile,lineage,lineage_version,revision,retired FROM ch_generations WHERE id=?",List(generation)),slots,receipt=false)
   // Scan lineage ranges once, intersecting with the sparse request before materializing any ranges. Do not discard
-  // an invalid range or chunk before checking multiplicity. The exact composite chunk seek cannot use a generation-only index.
+  // an invalid range or chunk before checking multiplicity. Scalar equalities expose both keys of ch_chunks_order.
   private def slotQuery(serving: Query,slots: Vector[Int],receipt: Boolean): Query = Query(
     s"""WITH serving AS MATERIALIZED(${serving.sql}), wanted AS MATERIALIZED(SELECT slot FROM unnest(?::int[]) w(slot)),
       coverage AS (SELECT range_agg(int8range(slot::bigint,slot::bigint+1)) AS slots FROM wanted),
@@ -129,8 +129,7 @@ private[chronicle] object PostgresManifestArchiveHydration {
         UNION ALL
         SELECT segment.origin FROM (SELECT seg.origin FROM ranges seg WHERE seg.lo<=w.slot AND seg.hi>w.slot LIMIT 2) segment
       ) m
-      LEFT JOIN LATERAL (SELECT id FROM ch_chunks WHERE (generation,ordinal)>=(m.origin,w.slot)
-        AND (generation,ordinal)<=(m.origin,w.slot) LIMIT 2) ch ON true
+      LEFT JOIN LATERAL (SELECT id FROM ch_chunks WHERE generation=m.origin AND ordinal=w.slot LIMIT 2) ch ON true
       LEFT JOIN LATERAL (SELECT o.id,o.revision FROM ch_generations o
         WHERE o.id=m.origin AND o.session_id=g.session_id AND o.profile=g.profile LIMIT 1) origin ON true
       LEFT JOIN LATERAL (SELECT p.id,p.ordinal FROM ch_search_chunks p WHERE p.id=ch.id AND p.generation=origin.id
