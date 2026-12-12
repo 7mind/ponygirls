@@ -25,6 +25,33 @@ final class PostgresHeldRestoreSwitchTest extends HeldRestoreSwitchContract(Post
     }
     competing.publishProblems(c,PiecesPreparationContract.rows(c,2,List(3d,4d,0d)))
   }
+  for(flat <- List(false,true)) test(s"compatible replay rechecks the published count, flat=$flat") {
+    PostgresPiecesPreparationFixture.use(config,SpaceForm.Piece) { f =>
+      val line=new PiecesCarryFixture.Line(f,config,List(3d,4d,0d),Vector(4,6),true)
+      val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
+      val db=f.archive.asInstanceOf[PostgresArchive].db
+      if(flat) {
+        val g=line.key.candidate
+        db.transaction { c =>
+          Sql.exec(c,"DELETE FROM ch_lineage_segments WHERE lineage=?",g); Sql.exec(c,"DELETE FROM ch_lineage_tags WHERE lineage=?",g)
+          Sql.exec(c,"DELETE FROM ch_generation_lineage WHERE generation=?",g); Sql.exec(c,"UPDATE ch_generations SET lineage=NULL,lineage_version=NULL WHERE id=?",g)
+        }
+      } else {
+        val child=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,6,Vector.empty,Vector.empty))))
+      }
+      val foreign=lane(f.startTransitionProfile(next)._1); val h=seal(foreign,line.session)
+      val receipt=new HeldRestoreSwitch(foreign).install(h); val home=lane(f.startTransitionProfile(config)._1)
+      val worker=readonly(home); assertEquals(worker.install(h),receipt)
+      val g=receipt.binding.source.generation
+      db.transaction { c =>
+        val changed=if(flat) Sql.exec(c,"UPDATE ch_chunks SET ordinal=ordinal+1 WHERE generation=? AND ordinal=?",g,receipt.content.next-1)
+          else Sql.exec(c,"UPDATE ch_generation_lineage SET pieces=pieces+1 WHERE generation=?",g)
+        assertEquals(changed,1)
+      }
+      assertEquals(intercept[DomainError](worker.install(h)).code,"stale-publication")
+      home.read(line.session,None) { v => assertEquals(v.journal.current.flatMap(_.receipt),Some(receipt)); assertEquals(v.index.manifestHead(line.session.toString),Some(receipt.head)) }
+    }
+  }
   test("pre-receipt checkpoint decodes uninstalled, and an actual receipt constraint failure rolls the head back") { plant(SpaceForm.Piece,2,false) { p =>
     val db=p.a.asInstanceOf[PostgresArchive].db
     db.transaction { c =>

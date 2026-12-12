@@ -17,7 +17,7 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
   protected def ties(a: SessionArchive,generation: UUID,count: Int): Vector[Option[Int]]
   protected def contest(f: PublicationFixture,a: SessionArchive,trace: PiecesCarryFixture.Trace,c: Claim): Boolean
   private val direction=List(3d,4d,0d)
-  private def seal(l: Lane,id: UUID): Outcome.Prepared = {
+  protected def seal(l: Lane,id: UUID): Outcome.Prepared = {
     val p=new HeldRestoreWriter(l.preparation); var out=p.open(id); var steps=0
     while(out.isInstanceOf[Outcome.More] && steps<1000) { out=p.advance(out.asInstanceOf[Outcome.More].cursor,8); steps+=1 }
     val h=out.asInstanceOf[Outcome.Prepared]; assertEquals(new HeldRestoreWriter(l.preparation).open(id),h); h
@@ -50,7 +50,8 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
     def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A=real.write(id)(work)
     def read[A](id: UUID,ended: Option[String])(work: HeldRestoreSwitch.Read => A): A=real.read(id,ended)(work)
   }
-  private def readonly(p: Plant)=new HeldRestoreSwitch(new Forward(p.l) {
+  private def readonly(p: Plant): HeldRestoreSwitch=readonly(p.l)
+  protected def readonly(l: Lane)=new HeldRestoreSwitch(new Forward(l) {
     override def write[A](id: UUID)(work: (HeldRestoreWork.Scope,Option[String]) => A): A=fail("replay entered the switching writer")
   })
   private def lost(p: Plant,committed: Boolean,failure: Throwable,between: () => Unit): Lane=new Forward(p.l) {
@@ -145,6 +146,12 @@ private[chronicle] abstract class HeldRestoreSwitchContract(backend: PiecesPrepa
       }
     }
     assert(intercept[StorageFailure](new HeldRestoreSwitch(broken).install(p.h)) eq failure); assertEquals(p.row,p.h.row); assertEquals(p.head,None)
+  }}
+  for(field <- List("attempt","session")) test(s"a substituted cursor $field is not a stale preparation") { plant(SpaceForm.Piece,2,false) { p =>
+    val r=p.h.row; val other=UUID.randomUUID()
+    val fake=if(field=="attempt") r.cursor.copy(attempt=other) else r.cursor.copy(session=other)
+    assertEquals(intercept[DomainError](p.switch.install(new Outcome.Prepared(r.copy(cursor=fake),p.h.token))).code,"conflict")
+    assertEquals(p.row,r); assertEquals(p.head,None)
   }}
   test("reject partial and swapped handoffs; a consent cycle requires a newly proved attempt") { plant(SpaceForm.Piece,2,false) { p =>
     val h=p.h
