@@ -21,20 +21,31 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
 
   private val family = Key(Logical.Source, Vector.empty)
   private val ReadLimitCodes = Set(158, 241, 307)
-  private case class Physical(rows: Long, bytes: Long)
-  // The entire newest-state subquery is bounded, not just its answer. Old versions and adjacent granules count.
+  private[clickhouse] final case class Physical(rows: Long, bytes: Long) {
+    require(rows > 0 && bytes > 0)
+  }
+  // Server execution settings, not admission counters. A whole-kind sample of 48 mappings in three committed
+  // versions each reported 167 physical rows / 19,709 bytes; one short of the summary still returned the mappings.
+  // The summary includes work beyond the returned keys but does not identify the execution guard's exact edge.
   private val WholeKind = Physical(65536, 16L * 1024 * 1024)
   private val Prefix = Physical(32768, 8L * 1024 * 1024)
+  private[clickhouse] def physicalGuard(prefix: String): Physical = if (prefix.isEmpty) WholeKind else Prefix
   private val ScanMemory = 64L * 1024 * 1024
-  private val PointRow = 81920L
-  private val AnswerFrame = 256L
   private val CursorBytes = 1024
   private val Prefixes = ClickHouseTransferArchiveOrder.uuidPrefixes
   private val UuidPattern = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
   private def bound(view: ReadView, native: RuntimeInventory, at: ExportWitness.Target): Unit = {
     store(at.reservation.placement)
+    // The identity and sequence below must describe the very database that answers the product reads.
+    val inView = select(view, family, Prefix,
+      "SELECT currentDatabase() AS name, " +
+        "(SELECT toString(any(uuid)) FROM system.databases WHERE name=currentDatabase() AND engine='Atomic') AS identity " +
+        "FROM (SELECT count() FROM source_origin)", List(SnapshotTable("source_origin", Layout.name, LayoutKey)), Nil) { row =>
+      row.text("name") -> row.text("identity")
+    }
     val id = TargetId(native.identity(), native.database, Backend.ClickHouse)
+    check(family, inView == Vector(id.database -> id.instance.toString), Refusal.TargetChanged)
     val now = native.current().fold(NativeHead(id, 0L, utf8(id.instance.toString)))(c => NativeHead(id, c.sequence, utf8(c.id)))
     check(family, at.reservation.target == id && at.head == now && view.head == now.generation, Refusal.TargetChanged)
   }
@@ -49,17 +60,23 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
   /** A cap+1 probe speaks for the whole prefix only when under its cap. Suppress every variable-width field
     * on an oversized answer; even a malformed key cannot send a payload-sized refusal. */
   private def scan(view: ReadView, key: Key, kind: chronicle.storage.clickhouse.Kind, prefix: String, cap: Int, bytes: Long,
-    after: Option[String], exact: Boolean = false, latest: Boolean = false): Vector[Row] = {
-    val room = ((view.maxAnswerBytes - (cap.toLong + 1L) * AnswerFrame) / 8L).min(bytes)
+    after: Option[String], exact: Boolean = false, latest: Boolean = false, selected: Vector[(String, Long)] = Vector.empty): Vector[Row] =
+    scanBounded(view, key, kind, prefix, physicalGuard(prefix), cap, bytes, after, exact, latest, selected)
+
+  private[clickhouse] def scanBounded(view: ReadView, key: Key, kind: chronicle.storage.clickhouse.Kind, prefix: String,
+    physical: Physical, cap: Int, bytes: Long, after: Option[String], exact: Boolean, latest: Boolean,
+    selected: Vector[(String, Long)]): Vector[Row] = {
+    val room = answerRoom(view.maxAnswerBytes, cap, bytes)
     check(key, room > 0L, Refusal.Limit)
     val predicate = if (exact) "WHERE key = {after:String}" else if (after.nonEmpty) "WHERE key > {after:String}" else ""
     val order = if (latest) "DESC LIMIT 1" else s"ASC LIMIT ${cap + 1}"
     val columns = "length(key)+length(body)+length(s1)+length(s2) AS weight, length(a1)+length(a2) AS arrays"
     val visible = List("key", "body", "s1", "s2").map(n => s"if(admitted,$n,'') AS p_$n").mkString(", ")
+    val fields = selected.iterator.map((field, max) => s" AND length(JSONExtractRaw(body,'$field')) <= $max").mkString
     val sql = s"SELECT admitted, $visible, n1, n2, t1, arrays FROM (SELECT *, " +
-      s"sum(weight) OVER () <= $room AND weight <= $bytes AND count() OVER () <= $cap AS admitted " +
+      s"if(sum(weight) OVER () <= $room AND weight <= $bytes AND count() OVER () <= $cap, toUInt8(1$fields), toUInt8(0)) AS admitted " +
       s"FROM (SELECT *, $columns FROM stored $predicate ORDER BY key $order)) ORDER BY key"
-    val rows = select(view, key, if (prefix.isEmpty) WholeKind else Prefix, sql,
+    val rows = select(view, key, physical, sql,
       List(SnapshotTable("stored", kind.name, prefix)), after.toList.map(p => "after" -> Parameter.Text(p))) { r =>
       check(key, r.whole("admitted") == 1, Refusal.Limit)
       check(key, r.whole("arrays") == 0)
@@ -68,10 +85,12 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     }
     rows
   }
-  private def point(view: ReadView, key: Key, kind: chronicle.storage.clickhouse.Kind, native: String): Option[Row] =
-    scan(view, key, kind, native, 1, PointRow, Some(native), exact = true).headOption
-  private def required(view: ReadView, key: Key, kind: chronicle.storage.clickhouse.Kind, native: String): Row =
-    point(view, key, kind, native).getOrElse(refuse(key, Refusal.MissingLink))
+  private def point(view: ReadView, key: Key, kind: chronicle.storage.clickhouse.Kind, native: String,
+    selected: Vector[(String, Long)] = Vector.empty): Option[Row] =
+    scan(view, key, kind, native, 1, PointRow, Some(native), exact = true, selected = selected).headOption
+  private def required(view: ReadView, key: Key, kind: chronicle.storage.clickhouse.Kind, native: String,
+    selected: Vector[(String, Long)] = Vector.empty): Row =
+    point(view, key, kind, native, selected).getOrElse(refuse(key, Refusal.MissingLink))
   private def locate(id: String): UUID = checked(family, Refusal.InvalidRecord)(Stored.id(Src, id))
   private def reanchor[A](key: Key)(work: => A): A = try work catch {
     case e: TransferFailure if e.kind != Some(key.kind) || e.range != Some(rangeOf(key)) => refuse(key, e.code)
@@ -84,7 +103,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
 
   def prepareRead(view: ReadView, native: RuntimeInventory, at: ExportWitness.Target, limits: Limits): Prepared = {
     bound(view, native, at)
-    supported(limits)
+    checkAnswer(limits, view.maxAnswerBytes)
     val bySession = mutable.Map.empty[UUID, Address]
     val perOwner = mutable.Map.empty[String, Int]
     var room = limits.locatorBytes
@@ -108,8 +127,6 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     def address(id: UUID): Address = bySession.getOrElse(id, refuse(sourceKey(id), Refusal.MissingLink))
     // Independently audit receipt *parents*, not receipt payloads. A key with an upper-case or out-of-partition
     // session could otherwise disappear before the per-tombstone prefix fold. Kind 27 still validates its own rows.
-    val parentRooms = (limits.sources.toLong + 1L) * AnswerFrame
-    check(family, parentRooms <= view.maxAnswerBytes, Refusal.Limit)
     val parents = select(view, family, WholeKind,
       s"SELECT if(match(key,'^$UuidPattern/$UuidPattern$$'),substring(key,1,36),'') AS parent " +
         s"FROM receipts GROUP BY parent LIMIT ${limits.sources + 1}",
@@ -176,11 +193,11 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
       result += a.key -> Locator(a, dead(a.session), producers.get(a.session), pending(a.session))
     }
     bound(view, native, at)
-    new Prepared(native, at, result.result(), limits, limits.locatorBytes - room)
+    new Prepared(native, at, result.result(), limits, view.maxAnswerBytes, limits.locatorBytes - room)
   }
 
   private def revision(view: ReadView, a: Address, n: Int, limits: Limits): StoredRevision = checked(a.key, Refusal.InvalidRecord) {
-    val native = required(view, a.key, Rev, RevRow.key(a.session, n))
+    val native = required(view, a.key, Rev, RevRow.key(a.session, n), Vector("envelope" -> limits.envelopeBytes))
     val cut = RevRow.value(native)
     check(a.key, cut.extent == RevRow.extent(native.key, native.columns.s1, native.columns.s2, native.columns.n1) &&
       native.columns.n2 == cut.described && n == cut.revision, Refusal.MissingLink)
@@ -211,7 +228,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
     check(a.key, description.metadataStage.nonEmpty == expected.nonEmpty, Refusal.InvalidDensity)
     if (expected.nonEmpty) {
       check(a.key, stageName(description.metadataStage))
-      val room = limits.fragmentBytes.min((view.maxAnswerBytes - (limits.fragmentRows + 1L) * AnswerFrame) / 8L)
+      val room = answerRoom(view.maxAnswerBytes, limits.fragmentRows, limits.fragmentBytes)
       check(a.key, room > 0, Refusal.Limit)
       val sql = s"SELECT ordinal, admitted, if(admitted,value,'') AS value FROM (SELECT ordinal, value, " +
         s"sum(length(value)) OVER () <= $room AND count() OVER () <= ${limits.fragmentRows} AS admitted FROM (" +
@@ -265,7 +282,8 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
       val expected = ProducerRow.row(a.owner, a.session, request(a.session, a.digest, first, limits).source)
       check(a.key, native == expected.key && required(view, a.key, Producer, native) == expected, Refusal.MissingLink)
     }
-    val group = scan(view, a.key, Receipt, Receipt.prefix(a.session), limits.byReceipt, limits.envelopeBytes * limits.byReceipt, None)
+    val group = scan(view, a.key, Receipt, Receipt.prefix(a.session), limits.byReceipt, limits.receiptBytes, None,
+      selected = Vector("receipt" -> limits.envelopeBytes))
     val maximum = group.iterator.map { row =>
       val request = Stored.id(Receipt, Stored.parts(Receipt, row.key)(1))
       check(a.key, row.key == ReceiptRow.key(a.session, request))
@@ -289,7 +307,7 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
       val serial = Stored.number(Intent, Stored.parts(Intent, intent.key)(3), 10)
       check(a.key, intent.key == Intent.key(a.owner, a.digest, request, serial))
       val id = Stored.id(Intent, intent.body)
-      val product = required(view, a.key, Upload, Upload.key(id))
+      val product = required(view, a.key, Upload, Upload.key(id), Vector("declaration" -> limits.envelopeBytes, "receipt" -> limits.envelopeBytes))
       val fields = Stored.fields(Upload, product.body)
       val declaration = fields.json(Upload, "declaration")
       val result = fields.json(Upload, "receipt")
@@ -312,9 +330,10 @@ private[clickhouse] object ClickHouseTransferSourcesRead {
   }
 
   final class Prepared private[ClickHouseTransferSourcesRead] (native: RuntimeInventory, witness: ExportWitness.Target,
-    directory: SortedMap[Key, Locator], limits: Limits, val locatorBytes: Long) {
+    directory: SortedMap[Key, Locator], limits: Limits, answerBytes: Long, val locatorBytes: Long) {
     private def bind(view: ReadView, at: ExportWitness.Target): Unit = {
       check(family, at == witness, Refusal.TargetChanged)
+      check(family, view.maxAnswerBytes == answerBytes, Refusal.Limit)
       bound(view, native, at)
     }
     private def position(after: Option[Cursor]): Option[Key] = after.map { cur =>

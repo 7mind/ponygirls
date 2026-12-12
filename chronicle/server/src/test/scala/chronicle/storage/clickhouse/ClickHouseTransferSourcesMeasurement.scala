@@ -20,14 +20,17 @@ final class ClickHouseTransferSourcesMeasurement extends munit.FunSuite with Cli
   private final class Meter(inner: Wire) extends Wire {
     var tables = Work()
     var snapshots = Work()
-    def reset(): Unit = { tables = Work(); snapshots = Work() }
+    var witness = Work()
+    def reset(): Unit = { tables = Work(); snapshots = Work(); witness = Work() }
     def send(request: WireRequest): WireAnswer = {
       val answer = inner.send(request)
       val summary = answer.summary.flatMap(io.circe.parser.parse(_).toOption).map(_.hcursor)
       def read(field: String): Long = summary.flatMap(c => c.get[Long](field).toOption.orElse(c.get[String](field).toOption.flatMap(_.toLongOption))).getOrElse(0L)
       val work = Work(read("read_rows"), read("read_bytes"), answer.body.length.toLong, 1)
       val name = ClickHouseFixture.named(request)
-      if (name == "opening read" || name == ClickHouseFixture.Floor) snapshots += work else tables += work
+      if (name == "opening read" || name == ClickHouseFixture.Floor) snapshots += work
+      else if (ClickHouseFixture.text(request).contains("currentDatabase() AS name")) witness += work
+      else tables += work
       answer
     }
   }
@@ -95,7 +98,7 @@ final class ClickHouseTransferSourcesMeasurement extends munit.FunSuite with Cli
         val from = System.nanoTime()
         val value = f
         val seconds = (System.nanoTime() - from) / 1e9
-        println(f"$label: $seconds%.4f s, ${records / seconds}%.1f rows/s, product=${wire.tables}, snapshot=${wire.snapshots}, witness=${physical.tables}")
+        println(f"$label: $seconds%.4f s, ${records / seconds}%.1f rows/s, product=${wire.tables}, snapshot=${wire.snapshots}, witness=${physical.tables + wire.witness}")
         value
       }
       val prepared = time("whole-kind audit", measured.sources)(engine.read(prepareRead(_, native, at, measured)).unsafeRunSync())
@@ -116,7 +119,7 @@ final class ClickHouseTransferSourcesMeasurement extends munit.FunSuite with Cli
       val reverse = time("reverse proof of one source", 1)(engine.read(prepared.checkProducts(_, at, None, Bounds.Production)).unsafeRunSync())
       assertEquals(reverse.map(b => decodeCursor(new String(b.toArray, java.nio.charset.StandardCharsets.UTF_8)).position),
         Some(CursorPosition.Keyset(key(expected.head))))
-      val census = startCensus(Placement.Store, measured)
+      val census = startCensus(Placement.Store, measured, fixture.limits.answerBytes)
       expected.foreach(admitSource(census, _))
       val extra = new Record.Source(new UUID(-1L, -1L), "c", Digest.hash(utf8("excess")).hex, 1, None, true)
       assertEquals(intercept[TransferFailure](admitSource(census, extra)), TransferFailure(Refusal.Limit, Some(Kind.Source), Some(rangeOf(key(extra)))))
@@ -132,6 +135,40 @@ final class ClickHouseTransferSourcesMeasurement extends munit.FunSuite with Cli
       val (_, outside) = ClickHouseTransferSourcesFixture.witness(fixture)
       val tooMany = time("one extra permanent mapping", 0)(intercept[TransferFailure](engine.read(prepareRead(_, native, outside, measured)).unsafeRunSync()))
       assertEquals(tooMany.code, Refusal.Limit)
+    }
+  }
+
+  test("the whole-kind execution guard includes retained versions") {
+    ClickHouseFixture { fixture =>
+      val wire = new Meter(fixture.db.wire())
+      val engine = fixture.over(_ => wire)
+      val storage = started(fixture, engine)
+      val mapping = ChronicleKinds.Source
+      fixture.db.command("SYSTEM STOP MERGES control")
+      val seeds = Vector.tabulate(48) { n =>
+        val owner = if (n < 16) "a" else "b"
+        SourceRow.row(owner, Digest.hash(utf8(s"physical guard $n")).hex, new UUID(0L, n.toLong))
+      }
+      // All of these versions are still in control. The newest-state CTE emits only a single version per key.
+      Vector.fill(3)(()).foreach { _ => storage.writing { view => seeds.foreach(view.put) } }
+      val k = sourceKey(new UUID(0L, 0L))
+      def read(guard: Physical): Vector[ponygirls.clickhouse.Row] = {
+        wire.reset()
+        engine.read(scanBounded(_, k, mapping, "", guard, measured.sources, measured.locatorBytes,
+          None, exact = false, latest = false, selected = Vector.empty)).unsafeRunSync()
+      }
+      val rows = read(physicalGuard(""))
+      assertEquals(rows, seeds.sortBy(_.key))
+      val physical = wire.tables
+      assert(physical.rows > rows.size.toLong && physical.bytes > rows.iterator.map(projectionBytes).sum)
+      assertEquals(physical.statements, 1L)
+      val observed = Physical(physical.rows, physical.bytes)
+      println(s"single whole-kind read: $physical")
+      assertEquals(read(observed), rows)
+      // The summary is not the guard's counter. Test a clearly insufficient setting, not a one-unit delta.
+      assertEquals(intercept[TransferFailure](read(observed.copy(rows = rows.size.toLong / 2L))),
+        TransferFailure(Refusal.Limit, Some(Kind.Source), Some(rangeOf(k))))
+      assert(wire.tables.answer < physical.answer)
     }
   }
 }

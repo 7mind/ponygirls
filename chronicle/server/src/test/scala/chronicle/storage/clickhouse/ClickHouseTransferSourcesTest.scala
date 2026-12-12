@@ -150,14 +150,24 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
         all.add(r2, v2, Vector(ClickHouseTransferArchiveProducts.CommittedUpload(id, owner, dead.sourceKey, r2.request, latest.sessionId, digest, v2)))
         all
       }
-      val frozen = startCensus(Placement.Store, measured)
+      val frozen = startCensus(Placement.Store, measured, fixture.limits.answerBytes)
       admitSource(frozen, dead); frozen.owner(owner)
       checkRefused(Refusal.MissingLink, dead)(finishCensus(frozen))
       frozen.dead(proved(dead), fixture.limits); finishCensus(frozen)
+      val claimedEarly: Record.Source = dead.copy(revision = one.revision)
+      val early = startCensus(Placement.Store, measured, fixture.limits.answerBytes)
+      val unsettled = receipts(claimedEarly, measured)
+      val (directRecord, directBody) = receipt(owner, dead, requestHash(direct), one)
+      unsettled.add(directRecord, directBody, Vector.empty)
+      admitSource(early, claimedEarly); early.owner(owner); early.dead(unsettled, fixture.limits)
+      val uploadDigest = Uploads.declarationDigest(Uploads.stored(ask))
+      val (later, laterBody) = receipt(owner, dead, uploadDigest, latest)
+      val binding = ClickHouseTransferArchiveProducts.CommittedUpload(id, owner, dead.sourceKey, later.request, latest.sessionId, uploadDigest, laterBody)
+      checkRefused(Refusal.InvalidRecord, claimedEarly)(unsettled.add(later, laterBody, Vector(binding)))
       val wrong = dead.copy(revision = latest.revision + 1)
       checkRefused(Refusal.ManifestMismatch, wrong)(tombstoneRows(wrong, proved(wrong)))
       checkRefused(Refusal.MissingLink, dead)(tombstoneRows(dead, receipts(dead, measured)))
-      checkRefused(Refusal.InvalidRecord, dead)(admitSource(startCensus(Placement.Store, measured), dead.copy(published = Some(UUID.randomUUID()))))
+      checkRefused(Refusal.InvalidRecord, dead)(admitSource(startCensus(Placement.Store, measured, fixture.limits.answerBytes), dead.copy(published = Some(UUID.randomUUID()))))
       val (alien, alienBody) = receipt(owner, dead, digest, unrelated)
       checkRefused(Refusal.InvalidRecord, dead)(receipts(dead, measured).add(alien, alienBody, Vector.empty))
       val receiptKey = ReceiptRow.key(one.sessionId, latest.requestId)
@@ -195,7 +205,7 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
       val semanticBytes = canonicalJson(envelope).size.toLong
       assigned(wanted, portable, assignedRow, measured.copy(envelopeBytes = semanticBytes))
       checkRefused(Refusal.Limit, wanted)(assigned(wanted, portable, assignedRow, measured.copy(envelopeBytes = semanticBytes - 1L)))
-      val frozen = startCensus(Placement.Store, measured)
+      val frozen = startCensus(Placement.Store, measured, target.limits.answerBytes)
       admitSource(frozen, wanted); frozen.owner(owner); frozen.live(plan, target.limits); finishCensus(frozen)
       val another = again(ask.copy(source = identity()), 0)
       val deleted = storage.ingest(owner, another)
@@ -249,10 +259,10 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
       val (prepared, _) = opened(target, engine)
       val locatorFit = measured.copy(locatorBytes = prepared.locatorBytes, byOwner = 2, sources = 2)
       opened(target, engine, locatorFit)
-      val tight = startCensus(Placement.Store, locatorFit)
+      val tight = startCensus(Placement.Store, locatorFit, target.limits.answerBytes)
       Vector(wanted, dead).foreach(admitSource(tight, _))
       for (short <- Vector(locatorFit.copy(locatorBytes = locatorFit.locatorBytes - 1L), locatorFit.copy(byOwner = 1))) {
-        val tight = startCensus(Placement.Store, short)
+        val tight = startCensus(Placement.Store, short, target.limits.answerBytes)
         admitSource(tight, wanted)
         checkRefused(Refusal.Limit, dead)(admitSource(tight, dead))
         assertEquals(intercept[TransferFailure](opened(target, engine, short)).code, Refusal.Limit)
@@ -349,6 +359,123 @@ final class ClickHouseTransferSourcesTest extends munit.FunSuite with ClickHouse
       val before = wire.answers.size
       checkRefused(Refusal.Limit, wanted.last)(raw(engine)(onceMore.page(_, now, Kind.Source, Some(Cursor(Kind.Source, now.snapshot, CursorPosition.Keyset(key(wanted(1))))), range)))
       assert(wire.answers.drop(before).forall(_._2 < 4096L))
+    }
+  }
+
+  test("a foreign raw unit at the same sequence cannot prepare or resume at EOF") {
+    ClickHouseFixture { a => ClickHouseFixture { b =>
+      val first = a.engine(); val other = b.engine()
+      val onA = started(a, first); val onB = started(b, other)
+      onA.ingest(owner, revision(identity(), 0, List("a" -> "database A")))
+      onB.ingest(owner, revision(identity(), 0, List("b" -> "database B")))
+      val (inventory, at) = witness(a)
+      val (_, foreign) = witness(b)
+      assertEquals(at.head.generation, foreign.head.generation)
+      assertNotEquals(at.head.target, foreign.head.target)
+      assertEquals(intercept[TransferFailure](raw(other)(prepareRead(_, inventory, at, measured))).code, Refusal.TargetChanged)
+      val prepared = raw(first)(prepareRead(_, inventory, at, measured))
+      val last = raw(first)(prepared.page(_, at, Kind.Source, None, Bounds(1, range.bytes))).next
+      assert(last.nonEmpty)
+      assertEquals(raw(first)(prepared.page(_, at, Kind.Source, last, range)).records, Vector.empty)
+      assertEquals(intercept[TransferFailure](raw(other)(prepared.page(_, at, Kind.Source, last, range))).code, Refusal.TargetChanged)
+      val tail = raw(first)(prepared.checkProducts(_, at, None, range))
+      assert(tail.nonEmpty)
+      assertEquals(raw(first)(prepared.checkProducts(_, at, tail, range)), None)
+      assertEquals(intercept[TransferFailure](raw(other)(prepared.checkProducts(_, at, tail, range))).code, Refusal.TargetChanged)
+    }}
+  }
+
+  test("empty frozen census and native preparation agree on the exact answer boundary") {
+    ClickHouseFixture { fixture =>
+      started(fixture)
+      val (native, at) = witness(fixture)
+      val fit = minimumAnswerBytes(measured)
+      val (good, _) = fixture.configured(_.copy(maxAnswerBytes = fit))
+      val (short, _) = fixture.configured(_.copy(maxAnswerBytes = fit - 1L))
+      finishCensus(startCensus(Placement.Store, measured, fit))
+      val empty = raw(good)(prepareRead(_, native, at, measured))
+      assertEquals(raw(good)(empty.page(_, at, Kind.Source, None, range)).records, Vector.empty)
+      for (bytes <- Vector(fit - 1L, 16384L)) {
+        assertEquals(intercept[TransferFailure](startCensus(Placement.Store, measured, bytes)).code, Refusal.Limit)
+      }
+      assertEquals(intercept[TransferFailure](raw(short)(prepareRead(_, native, at, measured))).code, Refusal.Limit)
+    }
+  }
+
+  test("a direct receipt fits its separate exact result and native group budgets, including a long owner") {
+    ClickHouseFixture { fixture =>
+      val engine = fixture.engine()
+      val longOwner = "x" * (8192 + 1)
+      val storage = started(fixture, engine)
+      val ask = revision(identity(), 0, List("m" -> "receipt"))
+      val got = storage.ingest(owner, ask)
+      val written = logical(owner, ask, got, dead = true)
+      val dead = logical(longOwner, ask, got, dead = true)
+      val (r, body) = receipt(longOwner, dead, requestHash(ask), got)
+      val native = product(storage, Receipt, ReceiptRow.key(dead.session, got.requestId))
+      val wireSize = native.key.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + native.body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+      val exact = measured.copy(byReceipt = 1, receiptBytes = wireSize, envelopeBytes = canonicalJson(body).size.toLong)
+      def preflight(limits: Limits): Vector[Row] = {
+        val all = startCensus(Placement.Store, limits, fixture.limits.answerBytes)
+        admitSource(all, dead); all.owner(longOwner)
+        val proof = receipts(dead, limits)
+        proof.add(r, body, Vector.empty)
+        all.dead(proof, fixture.limits); finishCensus(all)
+        tombstoneRows(dead, proof)
+      }
+      val rows = preflight(exact)
+      assert(storage.mutations.mutate(owner)(_.purge(dead.session)))
+      storage.maintenance.deletePurged.unsafeRunSync()
+      // The receipt came from the live writer. Install a long historical owner in the product key space,
+      // without trying to sign that owner in through the separate account-declaration contract.
+      storage.writing { view =>
+        view.put(UserRow.row(StoredUser(longOwner, "long-source-owner", false, false, "")))
+        view.delete(Mapping.name, Mapping.key(owner, written.sourceKey))
+        rows.foreach(view.put)
+      }
+      def readAt(limits: Limits): Vector[Bytes] = {
+        val (ready, at) = opened(fixture, engine, limits)
+        raw(engine)(ready.page(_, at, Kind.Source, None, range)).records.map(encode)
+      }
+      assertEquals(readAt(exact), Vector(encode(dead)))
+      val over = exact.copy(receiptBytes = wireSize - 1L)
+      checkRefused(Refusal.Limit, dead)(preflight(over))
+      checkRefused(Refusal.Limit, dead)(readAt(over))
+    }
+  }
+
+  test("semantic one-over revision and upload dependencies are withheld before the answer") {
+    import UploadFixtures.{declaration, header as uploadHeader, part, pi, send}
+    ClickHouseFixture { fixture =>
+      val (engine, wire) = fixture.answered()
+      val storage = started(fixture, engine)
+      val first = revision(identity(), 0, List("m" -> "with large metadata"))
+      val wide = first.copy(metadata = first.metadata.copy(title = "a" * 7000))
+      val head = storage.ingest(owner, wide)
+      def nativeFieldSize(row: Row, field: String): Long =
+        utf8(Wire.parse(row.body).hcursor.downField(field).focus.get.noSpaces).size.toLong
+      def prove(wanted: Record.Source, fieldBytes: Long): Unit = {
+        val exact = measured.copy(envelopeBytes = fieldBytes)
+        val (fits, at) = opened(fixture, engine, exact)
+        assert(raw(engine)(fits.page(_, at, Kind.Source, None, range)).records.map(encode).contains(encode(wanted)))
+        val (over, same) = opened(fixture, engine, exact.copy(envelopeBytes = fieldBytes - 1L))
+        val before = wire.answers.size
+        checkRefused(Refusal.Limit, wanted)(raw(engine)(over.page(_, same, Kind.Source, None, range)))
+        assert(wire.answers.drop(before).forall(_._2 < 4096L))
+      }
+      prove(logical(owner, wide, head), nativeFieldSize(product(storage, Rev, RevRow.key(head.sessionId, head.revision)), "envelope"))
+      assert(storage.mutations.mutate(owner)(_.purge(head.sessionId)))
+      storage.maintenance.deletePurged.unsafeRunSync()
+      val bytes = uploadHeader(3) ++ pi("m", "s", "user", "upload", 1)
+      val open = declaration(identity(), 0, bytes, None).copy(metadata = wide.metadata)
+      val uploads = storage.uploadStore(UploadPolicy.production)
+      val upload = uploads.open(owner, open).uploadId
+      send(uploads, owner, upload, part(0, bytes))
+      val done = uploads.commit(owner, upload)
+      assert(storage.mutations.mutate(owner)(_.purge(done.sessionId)))
+      storage.maintenance.deletePurged.unsafeRunSync()
+      val dead = new Record.Source(done.sessionId, owner, Uploads.sourceKey(open.source), done.revision, None, true)
+      prove(dead, nativeFieldSize(product(storage, Upload, Upload.key(upload)), "declaration"))
     }
   }
 }

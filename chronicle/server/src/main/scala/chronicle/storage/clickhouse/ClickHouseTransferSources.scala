@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.{ArchiveProjection, Uploads, Wire}
 import chronicle.api.IngestReceipt
-import chronicle.storage.transfer.{Manifest, Refusal, TransferFailure}
+import chronicle.storage.transfer.{Refusal, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
 import java.util.UUID
@@ -11,16 +11,16 @@ import ponygirls.clickhouse.{Columns, Row}
 
 /** Kind 18 plans. These build product rows, not migration rows. The caller owns all units and INSERTs. */
 private[clickhouse] object ClickHouseTransferSources {
-  import ClickHouseTransferArchiveProducts.{ProductCharge, charge, envelope, origin, receiptBinding}
+  import ClickHouseTransferArchiveProducts.{ProductCharge, charge, envelope, origin, receiptRow}
   import ClickHouseTransferArchiveValues.*
   import ClickHouseTransferKindSeam.{Acknowledged, ProductInsert}
 
-  final case class Limits(sources: Int, byOwner: Int, byReceipt: Int, locatorBytes: Long, envelopeBytes: Long,
+  final case class Limits(sources: Int, byOwner: Int, byReceipt: Int, receiptBytes: Long, locatorBytes: Long, envelopeBytes: Long,
     fragmentRows: Int, fragmentBytes: Long, insertBytes: Long) {
-    require(sources > 0 && byOwner > 0 && byReceipt > 0 && locatorBytes > 0 && envelopeBytes > 0 &&
+    require(sources > 0 && byOwner > 0 && byReceipt > 0 && receiptBytes > 0 && locatorBytes > 0 && envelopeBytes > 0 &&
       fragmentRows > 0 && fragmentBytes > 0 && insertBytes > 0)
   }
-  val measured: Limits = Limits(64, 32, 8, 131072, 16384, 32, 65536, 131072)
+  val measured: Limits = Limits(64, 32, 8, 8192, 131072, 16384, 32, 65536, 131072)
   def sourceKey(id: UUID): Key = Key(Kind.Source, Vector(Part.Id(id)))
   private val family = Key(Kind.Source, Vector.empty)
   private val StageClockWidth = RawFiles.StageWidthPlaceholder.length - 37
@@ -29,8 +29,23 @@ private[clickhouse] object ClickHouseTransferSources {
     scala.util.Try(UUID.fromString(id.drop(StageClockWidth + 1))).toOption.exists(_.toString == id.drop(StageClockWidth + 1))
   private def atSource[A](key: Key)(work: => A): A = try work catch { case e: TransferFailure => refuse(key, e.code) }
   def supported(limits: Limits): Unit = check(family, limits.sources <= measured.sources && limits.byOwner <= measured.byOwner &&
-    limits.byReceipt <= measured.byReceipt && limits.locatorBytes <= measured.locatorBytes && limits.envelopeBytes <= measured.envelopeBytes &&
+    limits.byReceipt <= measured.byReceipt && limits.receiptBytes <= measured.receiptBytes && limits.locatorBytes <= measured.locatorBytes && limits.envelopeBytes <= measured.envelopeBytes &&
     limits.fragmentRows <= measured.fragmentRows && limits.fragmentBytes <= measured.fragmentBytes && limits.insertBytes <= measured.insertBytes, Refusal.Limit)
+
+  private[clickhouse] val AnswerFrame = 256L
+  private[clickhouse] val PointRow = 81920L
+  private val EscapeRoom = 8L
+  private def frames(cap: Int): Long = (cap.toLong + 1L) * AnswerFrame
+  private[clickhouse] def answerRoom(answerBytes: Long, cap: Int, bytes: Long): Long =
+    ((answerBytes - frames(cap)) / EscapeRoom).min(bytes)
+  // Hold a complete maximum-sized projection on any admitted handle. This also covers the refusal framing at EOF.
+  def minimumAnswerBytes(limits: Limits): Long = {
+    supported(limits)
+    Vector(limits.sources -> limits.locatorBytes, limits.byOwner -> limits.locatorBytes, limits.byReceipt -> limits.receiptBytes,
+      limits.fragmentRows -> limits.fragmentBytes, 1 -> PointRow).iterator.map { (cap, bytes) => frames(cap) + EscapeRoom * bytes }.max
+  }
+  private[clickhouse] def checkAnswer(limits: Limits, answerBytes: Long): Unit =
+    check(family, answerBytes >= minimumAnswerBytes(limits), Refusal.Limit)
 
   def store(placement: Placement): Unit = check(family, placement == Placement.Store, Refusal.Placement)
   def shape(source: Record.Source): Unit = {
@@ -40,7 +55,6 @@ private[clickhouse] object ClickHouseTransferSources {
   }
   def identity(key: Key, owner: String, sourceDigest: String): Unit = {
     check(key, owner.nonEmpty)
-    check(key, owner.length <= 8192, Refusal.Limit)
     check(key, Keys.fits(owner), Refusal.AccountKey)
     check(key, digest(key, sourceDigest).hex == sourceDigest)
   }
@@ -50,21 +64,27 @@ private[clickhouse] object ClickHouseTransferSources {
     private val key = sourceKey(source.session)
     private val requests = mutable.HashSet.empty[UUID]
     private var largest = Option.empty[Int]
+    private var room = limits.receiptBytes
+    private var sealedGroup = false
     def add(receipt: Record.IngestReceipt, result: Json,
       committed: Vector[ClickHouseTransferArchiveProducts.CommittedUpload]): Unit = atSource(key) {
       checked(key, Refusal.InvalidRecord) {
+        check(key, !sealedGroup)
         check(key, (receipt.owner, receipt.sourceKey) == ((source.owner, source.sourceKey)), Refusal.MissingLink)
         check(key, !requests(receipt.request), Refusal.Duplicate)
         check(key, requests.size < limits.byReceipt, Refusal.Limit)
         // Retain only the request identity and maximum, never a receipt or upload payload.
-        val logical = Manifest.key(receipt)
-        restored(logical, receipt.result, result, limits.envelopeBytes)
-        receiptBinding(receipt, source.session, result, committed, limits.envelopeBytes)
+        val native = receiptRow(receipt, source.session, result, committed, limits.envelopeBytes)
+        val weight = projectionBytes(native)
+        check(key, weight <= room, Refusal.Limit)
+        checkSelected(key, result, limits.envelopeBytes)
+        room -= weight
         requests += receipt.request
         val next = Wire.decode(IngestReceipt.codecJson, result).revision
         largest = Some(largest.fold(next)(_.max(next)))
       }
     }
+    private[ClickHouseTransferSources] def seal(): Unit = { sealedGroup = true }
     def maximum: Int = largest.getOrElse(refuse(key, Refusal.MissingLink))
   }
   def receipts(source: Record.Source, limits: Limits): Receipts = {
@@ -83,11 +103,22 @@ private[clickhouse] object ClickHouseTransferSources {
   def tombstone(id: UUID, owner: String): Row =
     Row(ChronicleKinds.Tombstone.name, ChronicleKinds.Tombstone.key(id), owner, Columns.empty)
 
+  private[clickhouse] def projectionBytes(row: Row): Long = {
+    def size(text: String): Long = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
+    size(row.key) + size(row.body) + size(row.columns.s1) + size(row.columns.s2)
+  }
+  private[clickhouse] def checkSelected(key: Key, value: Json, bytes: Long): Unit = {
+    canonicalSize(key, value, bytes)
+    check(key, value.noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong <= bytes, Refusal.Limit)
+  }
+
   /** Later B obtains these cuts from the checked kind-19 assignment, including its private legacy epoch.
     * Compare the restored semantic envelope before letting it supply names, text or timestamps. */
   def assigned(source: Record.Source, portable: Record.Revision, native: Row, limits: Limits): StoredRevision = {
     val key = sourceKey(source.session)
-    check(key, Measure.of(native) <= limits.envelopeBytes + 65536L, Refusal.Limit)
+    check(key, native.body.length.toLong + native.key.length + native.columns.s1.length + native.columns.s2.length <= PointRow,
+      Refusal.Limit)
+    check(key, projectionBytes(native) <= PointRow, Refusal.Limit)
     checked(key, Refusal.InvalidRecord) {
       val cut = RevRow.value(native)
       check(key, native.kind == RevRow.kind.name && native.key == RevRow.key(portable.id.session, portable.id.revision) &&
@@ -117,7 +148,7 @@ private[clickhouse] object ClickHouseTransferSources {
     val key = sourceKey(id)
     check(key, cut.source == id && cut.revision > 0 && cut.messages >= 0, Refusal.MissingLink)
     atSource(key)(origin(cut))
-    canonicalSize(key, cut.envelope, limits.envelopeBytes)
+    checkSelected(key, cut.envelope, limits.envelopeBytes)
     val value = envelope(key, cut.envelope)
     check(key, value.expectedRevision == cut.revision - 1 && Uploads.sourceKey(value.source) == sourceDigest, Refusal.MissingLink)
     digest(key, value.digest)
@@ -185,7 +216,7 @@ private[clickhouse] object ClickHouseTransferSources {
 
   /** Frozen-stream caller: read kind 18 first; join other kinds by bounded passes over the frozen view.
     * A positive proof is recorded only after the actual ready-to-install plan has passed its cost check. */
-  final class Census private[ClickHouseTransferSources] (val limits: Limits) {
+  final class Census private[ClickHouseTransferSources] (val limits: Limits, answerBytes: Long) {
     private val bySession = mutable.LinkedHashMap.empty[UUID, Record.Source]
     private val mapping = mutable.Map.empty[(String, String), UUID]
     private val owners = mutable.Map.empty[String, (Int, Boolean)]
@@ -213,12 +244,15 @@ private[clickhouse] object ClickHouseTransferSources {
     }
     def live(plan: LivePlan, storage: StorageLimits): Unit = {
       check(sourceKey(plan.source.session), plan.limit == limits, Refusal.Limit)
+      check(sourceKey(plan.source.session), storage.answerBytes == answerBytes, Refusal.Limit)
       plan.cost(storage)
       prove(plan.source)
     }
     def dead(proof: Receipts, storage: StorageLimits): Unit = {
+      check(sourceKey(proof.source.session), storage.answerBytes == answerBytes, Refusal.Limit)
       cost(proof.source, proof, storage, limits)
       prove(proof.source)
+      proof.seal()
     }
     private[ClickHouseTransferSources] def complete(): Unit = bySession.valuesIterator.foreach { row =>
       check(sourceKey(row.session), owners(row.owner)._2 && verified(row.session), Refusal.MissingLink)
@@ -227,7 +261,11 @@ private[clickhouse] object ClickHouseTransferSources {
   /** Budget the reverse producer locator too. Frozen and native census charge the same address footprint. */
   def locatorCost(owner: String, key: String): Long = 512L + 8L * (owner.length + key.length) +
     4L * (Keys.text(owner).length + key.length + 36 + 2)
-  def startCensus(placement: Placement, limits: Limits): Census = { store(placement); supported(limits); new Census(limits) }
+  def startCensus(placement: Placement, limits: Limits, answerBytes: Long): Census = {
+    store(placement)
+    checkAnswer(limits, answerBytes)
+    new Census(limits, answerBytes)
+  }
   def admitSource(census: Census, row: Record.Source): Unit = census.add(row)
   def finishCensus(census: Census): Unit = census.complete()
 }
