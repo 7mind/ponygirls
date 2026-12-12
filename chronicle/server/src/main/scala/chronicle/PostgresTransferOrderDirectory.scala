@@ -440,7 +440,9 @@ private[chronicle] object PostgresTransferOrderDirectory extends Factory {
           }
         } else { check(head.end.bytes==0 && head.parts.isEmpty,Refusal.JournalGap); ready=true }
       }
-      if (ready) phase else B.DirectoryState.Checking
+      if (!ready) B.DirectoryState.Checking
+      else if (phase==B.DirectoryState.Published && !ordersCompared) B.DirectoryState.Building
+      else phase
     }
     private def read[A](body: Tree=>A): A = {
       if (head.end.count==0) body(new Tree(null,fs.headerBytes,empty,budget,event)) // root is necessarily absent
@@ -558,8 +560,13 @@ private[chronicle] object PostgresTransferOrderDirectory extends Factory {
       active(); check(read(t=>sequence.forall(k=>state(k,t).built==Frontier.End)),Refusal.NotReady); blocks.record(k,a,b,p)
     }
     def compare(k: Kind,a: Option[Cursor],b: Bounds,p: Page): Unit = synchronized { active(); blocks.compare(k,a,b,p) }
-    def publish(): Unit = synchronized { active(); check(read(t=>sequence.forall(k=>state(k,t).compared==Frontier.End)),Refusal.NotReady); blocks.publish() }
-    def seek(a: Option[Cursor]): Option[B.Selection] = synchronized { active(); blocks.seek(a) }
+    // Block publication survives reopening and may predate this order index. It does not
+    // establish publication of the combined handle after a dependent census is invalidated.
+    private def ordersCompared: Boolean = read(tree=>sequence.forall { k =>
+      val s=state(k,tree); s.built==Frontier.End && s.compared==Frontier.End
+    })
+    def publish(): Unit = synchronized { active(); check(ordersCompared,Refusal.NotReady); blocks.publish() }
+    def seek(a: Option[Cursor]): Option[B.Selection] = synchronized { active(); check(ordersCompared,Refusal.NotReady); blocks.seek(a) }
     def cleanup(s: SourceStanding,t: TargetStanding): Unit = synchronized { blocks.cleanup(s,t); dead=true }
     def close(): Unit = synchronized { dead=true; blocks.close() }
   }

@@ -423,5 +423,39 @@ final class PostgresTransferBlockDirectoryTest extends munit.FunSuite {
       }
     }
   }
+  test("only the exact interrupted bootstrap layout can surrender empty coverage") {
+    base { path =>
+      val sentinel=Array[Byte](37,91); val other=path.resolve("unrelated"); val coverage=path.resolve("coverage")
+      privateFile(path.resolve("lock"),Array.emptyByteArray); privateFile(coverage,Array.emptyByteArray); privateFile(other,sentinel)
+      refuses(Refusal.SourceLayout)(Using.resource(open(path))(_ => ()))
+      assertEquals(Files.size(coverage),0L); assert(Files.readAllBytes(other).sameElements(sentinel))
+      Files.delete(other) // now this really is the layout immediately after CREATE_NEW on coverage
+      Using.resource(open(path))(d => assertEquals(d.recorded(Kind.Profile),Coverage.Start))
+      assert(Files.size(coverage)>0)
+    }
+  }
+
+  test("nonempty bootstrap coverage too short for an ownership stamp remains foreign") {
+    base { path =>
+      privateFile(path.resolve("lock"),Array.emptyByteArray)
+      val coverage=path.resolve("coverage"); val sentinel=Array[Byte](113); privateFile(coverage,sentinel)
+      refuses(Refusal.SourceLayout)(Using.resource(open(path))(_ => ()))
+      assert(Files.readAllBytes(coverage).sameElements(sentinel))
+    }
+  }
+
+  test("a foreign Frozen refuses the combined open independently of the caller's kind registration") {
+    base { path =>
+      Using.resource(open(path))(d => publish(d,Vector(inlineProfile("retained")),Vector.empty))
+      val changed=frozen.copy(request=frozen.request.copy(successor=frozen.request.successor.copy(database="other")))
+      def contents = Using.resource(Files.list(path))(_.iterator().asScala.map(p=>p->Files.readAllBytes(p).toVector).toMap)
+      val before=contents
+      for (otherKinds<-Vector(Set(Kind.Generation),Set(Kind.Profile,Kind.Generation))) {
+        refuses(Refusal.SourceChanged)(Using.resource(chronicle.PostgresTransferOrderDirectory.open(path,changed,otherKinds,Set(Kind.Generation)))(_=>()))
+        assertEquals(contents,before)
+      }
+      Using.resource(open(path)) { d => assertEquals(prepare(d),DirectoryState.Published); matchingCleanup(d) }
+    }
+  }
 
 }

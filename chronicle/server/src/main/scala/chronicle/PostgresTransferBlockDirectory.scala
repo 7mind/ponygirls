@@ -260,7 +260,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   /** Shared stamped-file and atomic frontier primitives. A stamp binds the namespace incarnation and
     * final leaf. Order replacements also bind the pending leaf for terminal cleanup. */
   final class Storage private[PostgresTransferBlockDirectory] (
-    base: Path, uid: Long, openDir: () => Dir, identity: () => UUID, space: String, guard: () => Unit, monitor: AnyRef, deletion: String => Unit
+    base: Path, uid: Long, openDir: () => Dir, identity: () => UUID, space: String, guard: () => Unit, monitor: Owned
   ) {
     private val isOrder = space == OrderSpace
     private val stampDomain = if (isOrder) s"$space/file" else space
@@ -291,13 +291,14 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       checked(dir,name); Using.resource(channel(dir,leaf(name),flags*))(use)
     }
     def exists(name: String): Boolean = in { dir => present(checked(dir,name)).isDefined }
-    /** Only callers that recognize this leaf as a reserved unfinished creation may use this. */
     private def unlink(dir: Dir,name: String): Unit = {
-      dir.deleteFile(leaf(name)); deletion("unlinked:" + name); sync(dir); deletion("unlink-synced:" + name)
+      dir.deleteFile(leaf(name)); monitor.terminalCut("unlinked:" + name); sync(dir); monitor.terminalCut("unlink-synced:" + name)
     }
-    def removeEmpty(name: String): Boolean = in { dir =>
+    /** Only callers that recognize this leaf as a reserved unfinished creation may use this. */
+    def removeEmpty(name: String): Boolean = removeEmptyAfter(name)(())
+    private[PostgresTransferBlockDirectory] def removeEmptyAfter(name: String)(authorize: => Unit): Boolean = in { dir =>
       val empty = present { checked(dir,name); Using.resource(channel(dir,leaf(name),Read))(_.size() == 0) }.contains(true)
-      if (empty) unlink(dir,name)
+      if (empty) { authorize; unlink(dir,name) }
       empty
     }
     def requireNames(allowed: Set[String]): Unit = in { dir =>
@@ -366,7 +367,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private var failed = false
     var terminalCut: String => Unit = _ => ()
     private val lockIdentity = fileKey(base.resolve(LockFile))
-    private val files = new Storage(base,uid,() => anchor.newDirectoryStream(Self,NoFollow),() => state.identity,"blocks",() => (),this,s => terminalCut(s))
+    private val files = new Storage(base,uid,() => anchor.newDirectoryStream(Self,NoFollow),() => state.identity,"blocks",() => (),this)
     private def exists(name: String): Boolean = files.exists(name)
     private def opened[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = files.checkedFile(name,flags*)(use)
     private def create(name: String)(use: FileChannel => Unit): Unit = Using.resource(channel(anchor,Path.of(name),Read,Write,New))(use)
@@ -398,14 +399,19 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       (data,seal)
     }
     private def stateRead(): (State,Digest) = opened(StateFile,Read) { file =>
+      check(file.size() >= DigestBytes,Refusal.SourceLayout)
       val (data,seal) = stateContent(file,DigestBytes)
       val (binding,out) = parse(data) { in =>
         check(text(in) == Tag,Refusal.SourceLayout)
         val id = digest(in)
         val complete = in.readBoolean(); val terminal = in.readBoolean(); val nonce = uuid(in)
-        check(in.readInt() == kinds.size,Refusal.SourceLayout)
-        val spans = kinds.map { k =>
-          check(in.readInt() == k.id,Refusal.SourceLayout)
+        // Decode the stored registration, not the new caller's. A valid stale witness must
+        // be distinguishable from journal damage even if it registered different kinds.
+        val count = in.readInt(); check(count > 0 && count <= Kind.values.length,Refusal.JournalDivergence)
+        var previousId = Int.MinValue
+        val spans = Vector.fill(count) {
+          val storedId = in.readInt(); check(storedId > previousId,Refusal.JournalDivergence); previousId = storedId
+          val k = Kind.values.find(_.id == storedId).getOrElse(throw TransferFailure(Refusal.JournalDivergence))
           val got = Span(kindState(in),kindState(in),in.readLong(),tail(in),tail(in))
           check(got.matched >= 0 && got.matched <= got.fields.count,Refusal.JournalDivergence)
           k -> got
@@ -416,6 +422,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       }
       check(binding == snapshot,Refusal.SourceChanged)
       check(java.util.Arrays.equals(get(file,0,DigestBytes,DigestBytes),stamp(out.identity,"blocks",StateFile)),Refusal.JournalDivergence)
+      check(out.spans.keySet == kinds.toSet,Refusal.JournalDivergence)
       out.spans.foreach { (k,s) =>
         Seq(s.recorded,s.compared).foreach {
           case Coverage.After(c) => c.check(k,snapshot)
@@ -426,7 +433,8 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       (out,seal)
     }
     private def initial(): (State,Digest) = {
-      files.removeEmpty(StateFile)
+      // Before the first valid coverage stamp there is no ownership witness for this base.
+      files.removeEmptyAfter(StateFile) { check(names() == Set(LockFile,StateFile),Refusal.SourceLayout) }
       if (exists(StateFile)) stateRead()
       else {
         check(names() == Set(LockFile),Refusal.SourceLayout)
@@ -545,7 +553,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       } catch { case e: Throwable => dir.close(); throw e }
     }
     private def orderDir(): Dir = orderDirectory()._1
-    private def orderFiles(guard: () => Unit): Storage = new Storage(orderPath,uid,() => orderDir(),() => state.identity,OrderSpace,guard,this,s => terminalCut(s))
+    private def orderFiles(guard: () => Unit): Storage = new Storage(orderPath,uid,() => orderDir(),() => state.identity,OrderSpace,guard,this)
     def orderStorage(): Storage = synchronized { disk {
       needReady()
       if (state.order.isEmpty) {

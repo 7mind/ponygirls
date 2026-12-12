@@ -105,6 +105,47 @@ final class PostgresTransferOrderDirectoryTest extends PostgresTransferOrderCont
     val cuts=exercise(None); assert(cuts>0); (1 to cuts).foreach(n=>exercise(Some(n)))
   }
 
+  private def publishEmptyBlocks(d: B.Directory): Unit = {
+    val empty=Page(Vector.empty,None)
+    d.record(Kind.Profile,None,Bounds.Production,B.ParentPage(PostgresFrozenTransferRead.ReadPage(empty,0,0,0),Vector.empty))
+    d.compare(Kind.Profile,None,Bounds.Production,empty); d.publish()
+  }
+  private def buildingWithoutBlockAccess(d: CombinedDirectory): Unit = {
+    val phase=d.prepareStep()
+    refuse(Refusal.NotReady)(d.seek(None)); refuse(Refusal.NotReady)(d.publish())
+    assertEquals(phase,B.DirectoryState.Building)
+  }
+
+  test("a published block base loses combined publication when a heap rewrite invalidates its comparison") {
+    base { path =>
+      val old=Heap(HeapFile(63,15,32),17); val now=old.identity.copy(file=70)
+      Using.resource(open(path)) { d =>
+        recover(d); val p=d.order.partition(witness,k,_=>Some(old.identity))
+        p.prepare(first.copy(reads=Set(old))); p.prepare(end); p.compare(census)
+        publishEmptyBlocks(d); assertEquals(d.seek(None),None)
+        refuse(Refusal.SourceChanged)(d.order.partition(witness,k,_=>Some(now)))
+        buildingWithoutBlockAccess(d)
+      }
+      Using.resource(open(path)) { d =>
+        recover(d); buildingWithoutBlockAccess(d)
+        val p=d.order.partition(witness,k,_=>Some(now)); p.prepare(first.copy(reads=Set(Heap(now,17)))); p.prepare(end)
+        buildingWithoutBlockAccess(d); p.compare(census); d.publish()
+        assertEquals(d.prepareStep(),B.DirectoryState.Published); assertEquals(d.seek(None),None)
+      }
+    }
+  }
+
+  test("attaching required order partitions to published blocks cannot expose block EOF before the census") {
+    base { path =>
+      Using.resource(chronicle.PostgresTransferBlockDirectory.open(path,witness,blockKinds))(publishEmptyBlocks)
+      Using.resource(open(path)) { d =>
+        recover(d); buildingWithoutBlockAccess(d)
+        val p=partition(d); p.prepare(first); p.prepare(end); buildingWithoutBlockAccess(d)
+        p.compare(census); d.publish(); assertEquals(d.prepareStep(),B.DirectoryState.Published); assertEquals(d.seek(None),None)
+      }
+    }
+  }
+
   test("a heap rewrite between consumed ranges refuses the next step and clears its frontier after reopen") {
     base { path =>
       val old=Heap(HeapFile(63,15,32),17); val replacement=old.identity.copy(file=70)
