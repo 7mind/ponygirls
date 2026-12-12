@@ -94,6 +94,13 @@ private[mongodb] object MongoTransferPublicationPieces {
       .map(e => e.getKey -> e.getValue).toVector*)
     ContentRows.size(projected) + ContentRows.size(Doc("_id" -> Doc.text(ZeroId.toString), "tombstone" -> Doc.flag(false))) + 2L * SizeProbeBson
   }
+  /** The piece arm can cut a page early, but its first candidate must fit after the native seek and
+    * cursor binding. The importer supplies a measured singleton and any binding carried across origins. */
+  def admitPieceRead(row: Record.Piece, bounds: Bounds, bson: Long): Unit = {
+    val key = pieceKey(row.id)
+    ensure(bson >= 0L && bson <= NativeLimit - ScanRow * (bounds.records + 1L) && encode(row).size.toLong <= bounds.bytes,
+      Refusal.Limit, key.kind, Some(key))
+  }
   private def discoveryBson(first: Boolean, examined: Boolean): Long = ContentRows.size(Doc(
     FirstLink -> Doc.array(Option.when(first)(Doc("_id" -> Doc.text(NativeAddress), Probe -> Doc.long(0L))).toList),
     Census -> Doc.array(Option.when(examined)(Doc(Probe -> Doc.int(1))).toList)))

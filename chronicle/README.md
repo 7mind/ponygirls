@@ -5030,3 +5030,32 @@ page does not raise the limit; the operator keeps the frozen source and does not
 Still refused with their kind and range: nonempty index expectations, installations, pieces and omissions
 (51 to 53 and 56), and file placement. This is no serving or index-content import and no import command. A
 hardening review of the importers is required before any production transfer.
+
+### MongoDB publication import (offline)
+
+The default transfer entrance installs publication kinds 41–49. It rebuilds versioned pins,
+including exact interval boundaries and provenance, and promotes native passages, spans and Context.
+It preserves opaque summaries, canonical payloads, independent archive and legacy FLOAT32 vectors,
+nullable legacy rank, actual legacy postings, positional links, and positive lineage tag counts.
+Versioned generation tags must equal the own-origin inverse; discrepant historical tags refuse
+`ManifestMismatch` before reservation. A replaced pin remains a pin. An already-retired pin (including
+flat identity-only history) needs no `Leftover.Rebuilt` or live scope and has no retained payload to copy.
+
+A live flat pin temporarily refuses `UnrepresentableStaging` before reservation. Enable it only once
+ordinary rebuild selection includes flat pins and an imported flat pin is proved to retire through that
+path. A queued flat stage (40) also refuses: the MongoDB stage infers horizon presence and lineage-tag
+mode rather than retaining their independent wire values. Nonempty tag deltas (50) are refused while
+flat stages are unsupported. Refusals identify the kind and manifest range; keep the frozen source.
+
+Import keeps the existing native limits. The publication view measured 10,000 intervals in one lane
+at 1,229,955 BSON bytes and 1,480,750 charged directory bytes, and refused 10,001. It measured 100,000
+linked-piece locators at 3.6 MB projected BSON, and a sparse gap of 8,771 pieces at 8,326,034 bytes.
+Larger groups or gaps, combined documents that do not fit, and over-budget readback transitions refuse
+`Limit` before reservation; smaller pages do not raise these limits. These are measurements of the
+admitted operations, not a capacity or outage claim for production. A hardening review precedes any
+transfer of production.
+
+In the owned-store import, a 1,048,707-byte opaque original summary returned in two windows;
+its passage occupied 1,049,114 BSON bytes. A 1,145,220-byte numeric cut exceeded the shared lexical
+parse budget and refused before reservation. The native tag group measurement was 12,000 rows /
+1,800,862 BSON bytes; a group of 12,001 refused whole.

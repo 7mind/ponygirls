@@ -43,6 +43,9 @@ private[mongodb] trait MongoTransferKindSeam {
   /** Reads product data only, within the control's short majority snapshot checked at the witnessed head.
     * block reads by typed parent from actual products; control orders these by the independent product census.
     * Empty advancing keyset pages are not legal. A file family also supplies bounded file windows. */
+  /** Optional ordered-page preparation. Each slice must use the caller's checked snapshot. */
+  def preparePage(at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds)(
+    held: (ReadUnit => Boolean) => IO[Boolean]): IO[Unit] = IO.unit
   def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], bounds: Bounds): Page
   def productBlock(unit: ReadUnit, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes]

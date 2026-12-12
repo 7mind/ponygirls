@@ -75,7 +75,8 @@ private[mongodb] final class MongoTransferPublicationCoreOrder(expected: ExportW
             ensure(gen.published, Refusal.UnrepresentableStaging, Kind.Generation, Some(key))
             charge(key, 48)
             origins(gen.id) = ((gen.source, gen.lineageId, gen.version))
-            gen.version.foreach { version =>
+            // An explicitly retired pin retains its cut and identity, not its logical intervals.
+            gen.version.filter(_ => !gen.retired).foreach { version =>
               ensure(versions.add(gen.lineage -> version), Refusal.Duplicate, Kind.Generation, Some(key))
               versionCounts(gen.lineage) = versionCounts.getOrElse(gen.lineage, 0) + 1
               val slice = GenerationDocs.membership(document, gen, history = true).getOrElse(refuse(Refusal.InvalidInterval, Kind.Interval,

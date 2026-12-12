@@ -39,10 +39,11 @@ private[mongodb] object MongoTransferPublicationCoreCoverage {
       val (gen, membership) = GenerationDocs.forSwitch(unit, p.id).getOrElse(refuse(Refusal.MissingLink, Kind.Generation))
       val gKey = Key(Kind.Generation, Vector(Part.Id(gen.source), Part.Id(gen.id)))
       ensure(gen.published, Refusal.UnrepresentableStaging, Kind.Generation, Some(gKey))
-      val resolved = if (gen.flat) {
+      lazy val resolved = if (gen.flat) {
         ensure(gen.holds == Runs.root(gen.id), Refusal.InvalidInterval, Kind.Generation, Some(gKey))
         PublicationMembership.root(gen.id)
       } else membership.getOrElse(refuse(Refusal.InvalidInterval, Kind.Interval, Some(gKey)))
+      if (!gen.retired) resolved
       if (p == start(p.id)) GenerationDocs.cut(unit, gen.id).foreach(GenerationDocs.restored(_, gen.source, gen.id))
       // A retired pin keeps identity/membership, but does not promise that its old payload was not erased.
       val more = if (gen.retired) next(unit, Some(p.id))

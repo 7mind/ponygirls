@@ -416,7 +416,8 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         f(unit)
       }
     }
-    def pageOf(kind: Kind, after: Option[Cursor]): IO[Page] = held { unit =>
+    def pageOf(kind: Kind, after: Option[Cursor]): IO[Page] =
+      byKind.get(kind).traverse_(_.preparePage(at, kind, after, bounds)(held[Boolean])) *> held { unit =>
       after.foreach(_.check(kind, at.snapshot))
       val p = byKind.get(kind).fold(Page(Vector.empty, None))(_.page(unit, at, kind, after, bounds))
       p.check(kind, after, at.snapshot, bounds); p
@@ -546,6 +547,7 @@ private[mongodb] object MongoTransfer {
     bounds => new MongoTransferRegistryImport(bounds),
     bounds => new MongoTransferArchiveImport(bounds),
     bounds => new MongoTransferWorkImport(bounds),
+    bounds => new MongoTransferPublicationImport(bounds),
     bounds => new MongoTransferSearchAdmission(bounds),
   )
   private[mongodb] lazy val installedKinds: Set[Kind] = installed.flatMap(_(Bounds.Production).kinds).toSet - Kind.FileExtent
