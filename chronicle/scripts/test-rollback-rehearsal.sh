@@ -185,6 +185,7 @@ WAYS_BACK = {
     42: (None, False, 'The place index of the word lists (migration 042): "The way back" (the earlier release needs nothing)'),
     43: (None, False, 'The old search columns and their index (migration 043): "Rollback" (no down-script; the release before builds the index ch_search_fts inside its start, and before such a start on a large archive an operator builds it)'),
     44: (None, False, 'Vectors of a `text` space (migration 044): "The one-way step" (no script while no space of the form `text` is registered)'),
+    45: (None, False, 'The marks of superseded revisions (migration 045): "The release before, and the way back" (no script: the release before names neither the flag nor the index)'),
 }
 # The one line of the previous release where it cannot start on a moved database (the sections of 034 and of 035).
 REFUSAL = 'chronicle failure stage=migrate code=jdbc-42809 error=JdbcFailure message="database-unavailable"'

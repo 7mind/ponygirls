@@ -148,7 +148,11 @@ There is no fallback from a missing/null run binding to the executor. An explici
 bound different executor is permitted without republishing: PostgreSQL, fixture
 bytes, annotation/embedding profiles, fact format, model, generated codec files
 and config template still must match the seed exactly. All metadata/data/source
-fingerprint checks remain in force. `owned.json` and summary/prepared metadata
+fingerprint checks remain in force. Both publication fingerprints leave one member
+out of the rows of `ch_revision_info`, `superseded` (migration 045), which the
+server writes at its own time as upkeep and derives from rows that are
+fingerprinted: a seed that a native from before that migration prepared keeps
+its fingerprint under an executor with it. `owned.json` and summary/prepared metadata
 record both `publicationNative` and `executorNative`; the seed is never rewritten.
 No alternate prepared-fixture or new-task projection is supported. Existing
 frozen runs use their frozen workflow/schema; supply the new fields only in a

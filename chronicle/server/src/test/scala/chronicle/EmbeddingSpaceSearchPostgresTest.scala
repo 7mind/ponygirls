@@ -110,13 +110,13 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
     def archive(budget: SemanticLegBudget): PostgresArchiveIndex = new PostgresArchiveIndex(changed.db,changed.postgres,changed.config,budget)
     // The first pass reaches no piece that the reader may see: with no exact ranking and no wider pass the leg is
     // refused as incomplete.
-    val alone=SemanticLegBudget(1,0,1,64,5000)
+    val alone=SemanticLegBudget(1,0,1,64,5000,SemanticLegBudget.gatePieces,0,0)
     List[(String,() => Any)]("the search" -> (() => search(alone).search("a",asking(SearchMode.Semantic),Some(near))),"the archive" -> (() => rows(archive(alone),"a",s"mode:semantic $word"))).foreach { (name,read) =>
       val refused=intercept[DomainError](read())
       assertEquals((refused.code,refused.detail),("unavailable",SemanticLeg.incompleteDetail),name)
     }
     // Completed by the exact ranking of the reader's visible set.
-    val completed=SemanticLegBudget(1,50,10000,64,5000)
+    val completed=SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50)
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(hits(search(completed).search("a",asking(mode),Some(near))),Set(embedded),mode.toString))
     assertEquals(rows(archive(completed),"a",s"mode:semantic $word"),Set(embedded))
     assertEquals(rows(archive(completed),"a",s"mode:hybrid $absent"),Set(embedded))
@@ -192,6 +192,29 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
         case other => fail(s"the lexical ArchiveSearch answered $other")
       }
       assertEquals(tool(SearchMode.Lexical).map(hits),Right(Set(own,pending)))
+    }
+  }}
+  test("a Search by clauses of which no clause is left embeds nothing and is refused all the same: while a session that the reader may read is pending, `<word> AND NOT <word>` by relevance is refused embedding-change with the two numbers, in the Semantic and in the Hybrid mode, and asks the embedding server for nothing, where a request of two clauses asks for each clause's text and is refused so too") { store { s =>
+    published(s,"a","own",near); published(s,"b","pending",near)
+    s.share("b","a")
+    val changed=postgres(s.under(space(s.config,"space-2")))
+    publish(changed,claim(changed,"a"),near)
+    val reader=ReadAccess.current(Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic"))
+    for(mode <- List("semantic","hybrid")) {
+      val requests=new AtomicInteger(0)
+      val app=application(changed,IO { requests.incrementAndGet(); near })
+      /** What the Search of `expression` by relevance is answered, which has to be answered by `clauses` clauses, and
+        * the requests to the embedding server that it adds. */
+      def search(expression: String,clauses: Int): (Either[(String,String),Result],Int) = {
+        val query=ArchiveQuery(s"mode:$mode $expression",ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+        val route=ArchiveClauses.route(query,ArchiveExpression.parse(query.expression)) match { case ClauseRoute.Clauses(of) => Some(of.size); case ClauseRoute.Statements => None }
+        assertEquals(route,Some(clauses),s"$mode `$expression`: answered by clauses, and by so many")
+        val before=requests.get()
+        val answer=try Right(app.read(reader,Operation.ArchiveSearch(query)).unsafeRunSync()) catch { case refusal: DomainError => Left((refusal.code,refusal.detail)) }
+        (answer,requests.get()-before)
+      }
+      assertEquals(search(s"((user:a $word) OR (copper NOT zinc))",2),(Left(refused(1,1)),2),s"$mode, two clauses: each clause's text is embedded, and the search is refused for the pending session")
+      assertEquals(search(s"($word AND NOT $word)",0),(Left(refused(1,1)),0),s"$mode, no clause is left: nothing is embedded, and the search is refused for the pending session all the same")
     }
   }}
   test("U7b.R5: the code embedding-change is of the refusal for pending sessions and of no other: while a session that the reader may read is pending, a search whose query embedding the hold refuses is answered embedding-held and one whose answer is refused for its stamp unavailable, and the archive search answers every failed query embedding unavailable, each as without a change") { store { s =>

@@ -66,6 +66,7 @@ A stored revision is bounded only by what stored it: one request (`maxBodyBytes`
 - Indexing holds one window of a revision at a time, whatever the revision's size (streamed indexing): a job reads its messages by position in short transactions, keeps each window's accepted annotation and embedding parts as its durable checkpoints (not in memory), and then publishes from those checkpoints in bounded committed batches into a staged generation that no read reaches, switching the source to it in one short transaction. `maxIndexingBudgetBytes` bounds one window and one message, not the job: a window whose pieces would hold more than `pieces · (8·d + 13312) + ContextSpans · 256` bytes (`d` embedding dimensions), or a message whose decode would take more than 7 times its stored text, ends the job `Failed` with error `index-budget-exceeded` and failure stage `Embedding`, terminally, before the window is embedded or the message fetched (a valid annotation that cuts its fragments into many pieces or Context spans; a message above `maxIndexingBudgetBytes / 7` bytes of stored text). No job is refused for the size of its revision. The job keeps its attempt count, is visible in `IngestStatus`, Activity and MCP `ingest_status`, and `RetryJob` reaches the same verdict until the budget or the dimensions change. Jobs that an earlier release ended `index-budget-exceeded` for their whole size stay so (nothing is retried automatically); `RetryJob` indexes them, and so does the source's next upload, which queues an ordinary job. A message above 8 MiB of stored text is fetched and decoded under the same one-at-a-time admission as a large ingest. One lane at a time holds the large-job permit, which a job of more than 100 windows needs: it shares lane time, not heap. A job's heap is bounded by its window, its decision (`annotation.maxResponseBytes`), one embedding part, one statement batch (at most 500 rows and 8 MiB), the carry between windows (at most 16 KiB of JSON) and the message being decoded (about 7 times its stored text while it is decoded, 2 times while a window stands inside it). The publication becomes visible only at its switch: before it, no search, Archive, Activity, tag or content read reaches the staged generation, and an explicit content view of it is `not-found`; a crashed or interrupted publication is continued by the same job's run, and one no run will continue is deleted by the background upkeep. After the switch the search rows of the replaced generation are deleted in bounded statements, and so are the derived rows of the generations an accepted explicit rebuild retires at that switch (their pins answer `indexed-view-retired` from the switch on); the background upkeep completes what a crash leaves; until PostgreSQL vacuums deleted search rows they cost semantic search time in an embedding space of the form `piece`, whose vector index holds the search rows (in one of the form `text` it holds each owner's texts, and "Indexed search and count scope" says what costs a scan there). The session stays readable and searchable throughout: pages, `LocateMessage`, context, Find and Archive search read stored rows and never decode it. `maxSmallJobBudgetBytes` is retired: still accepted (positive) so existing configurations start, it has no effect, and a server that finds it logs one warning at start.
 - An append publishes only its tail (incremental publication): when a source's new revision continues the epoch of its published revision, the job indexes the windows from that publication's last window on and publishes them as the next version of its generation: a new generation (a new `ContentView` pin) that shares the earlier pieces, passages, spans and Context spans with the published one (their chunk and passage IDs persist across such revisions), and rewrites only the pieces of the passage open at that window whose metadata the new windows change: by default all of that passage's earlier pieces when its final summary or tags change, under a finite metadata horizon those of at most that many windows ("Problem-context passages"). It reads exactly as a full publication of the same content up to chunk and passage IDs; earlier pins read exactly as before. Limit: append publication work = the addition plus the passage still open at the cut (clone: p99 20 windows / 1,210 pieces, max 64 windows / 3,858 pieces); the open passage's pieces are written again when the new windows change its summary or tags. A full publication (a new epoch, a legacy revision, an explicit rebuild, `indexing.incrementalPublication` false, the first publication of a session published by an earlier release or under another `indexing.metadataHorizonWindows`) starts a new lineage. Server JSON `indexing` takes optional `incrementalPublication` (default true) and `metadataHorizonWindows` (1..2147483647, default 2147483647: every piece its passage's final metadata); neither is part of the index profile.
 - Purge makes a source's content unreachable at its commit. Revisions stored per revision are deleted at the commit; the shared rows of revisions stored append-only (an epoch: messages by position, raw by byte offset) are deleted by a later pass of the server's background upkeep, and an epoch that an ingest in flight still holds waits for a later pass. In an embedding space of the form `text` ("A change of the embedding space") a vector is of an owner's text and of no one source: the vectors of a purged source's texts to which no other piece of its owner refers are erased by the next pass of the same upkeep that reaches them, is granted that owner's lock and succeeds, unless the owner has published the text again by then, which keeps its vector for the new piece. No time is promised for either: a pass begins 60 s after the one before it ended, and the 60 s are no bound of the deletion or of the erasure. While no piece of the owner refers to such a vector, no read is answered from it: it is no hit and gives no piece its distance.
+- On the PostgreSQL storage a session keeps a row of metadata for every revision that it ever had, and from migration 045 on the server marks such a row once a later revision of the session is the published one (no wire change, 1.9.0): the worker right after the switch of its publication, and the background upkeep for the rows that no worker marked, those that a release before the migration superseded among them, at most 80,000 rows a pass. Only a row below its session's published revision is ever marked, and nothing unmarks it. Under a filter (`project`, `gitBranch`, `after`, `before`, `tags`) the relations of the admitted sessions that `Search`, `Facets` and the tag catalog (`search_sessions`, `list_facets`, `search_tags`) read, as the session search of `search.index: legacy` (the default) answers them, take the row of a session's published revision where it is not marked, so that the store finds a project's rows through an index that holds no marked row; where `Search` tests one session by itself (the session of a row that a walk of an index reads, a session of a scope), that test reads no mark, and no request without a filter reads one. No answer depends on whether or when a row is marked, and none changes with the migration: the row of a published revision is never marked, and a superseded row that is not marked yet costs time only (`docs/operations.md`, "The marks of superseded revisions (migration 045)"). The marks, that index and the upkeep's passes are the PostgreSQL storage's, the store that has migrations: the in-memory store (`storage: memory`) keeps no mark and needs none: a filter there reads the metadata of a session's published revision as it was stored, and for `tags` the tags of its published generation's pieces as well.
 
 ### NUL display projection (all API ingesters)
 
@@ -177,7 +178,7 @@ Jobs. Of the live sources of a retargeted owner: an unfinished job of another pr
 
 A job whose source is published under a profile of its annotation identity on another embedding space, and that is no member of a cohort (of a confirmed owner rebuild, or of a mass retry that renewed the job), embeds the session again: it has no parent publication, indexes every window, embeds every piece itself and publishes a whole generation, and the replaced generation's views stay readable (its text is kept, its search rows go and with them, in a space of the form `piece`, its vectors; in one of the form `text` its pieces stop referring to their owner's vectors when their search rows go, and a vector to which no piece of its owner refers any more is erased by the background upkeep as after a purge, with no time promised: "Oversize guards", the purge). A cohort's member takes no work of another run and retires the earlier generations, as "Explicit fixed-current owner rebuild" and "Mass retry of failed indexing jobs" say. For a window of published content (every fragment of a message of the published revision) it takes the annotation decision that the published generation was built from, verified by its input hash computed again from stored rows, or the window fails `annotation-decision-unmatched`: `failureStage` `Annotation`, terminal (the job is `Failed` at once, whatever its attempts), no annotation authorization reserved and no request sent; a retry fails at the same window, as does the job of a newer revision while that window holds published content alone; a confirmed owner rebuild lets the annotation model decide again, for every source of the owner, and a mass retry for exactly the jobs that failed so, which it renews (a job that it re-queues, of any other failure, is no member). Where a second embedding space of an annotation identity is registered, a run takes accepted decisions of the source's runs across the registered profiles of that identity (a decision of another profile only when verified so); where none is, accepted work is taken as "Current indexing and durable accepted work" says, unchanged.
 
-Search. For a reader, a session it may read whose owner's indexing is on and that is published under a registered profile is *embedded* (a profile of the deployed embedding space), *pending* (another space; its published revision is its head revision; its owner targets the deployed profile; the job of its head under that profile is `Queued` or `Running`, and no retry took that job since a start or a rebuild last queued it: its annotation retry epoch is 0) or *waiting* (another space, not pending: where its head is newer than its published revision, or a retry took the job of its head, `RetryJob` of a job in any state, `ApplyRetryFailed` or `ApplyMassRetry`, the job of its head embeds it again while that job is `Queued` or `Running` under the deployed profile and its owner targets that profile; another waiting session has no `Queued` or `Running` job of its head under the deployed profile that embeds it, for example one whose head's job is `Failed` (a retried one that failed again among them), one whose head has none under the deployed profile, or one whose owner targets another profile). A session refuses its readers only while it waits to be embedded again as it stands (the owner's decision of 2026-12-09). While one is pending the reader's semantic and hybrid `Search` and `ArchiveSearch` with a text operand in such a mode are `embedding-change` with the message of "Error/close vocabulary", under a scope as without one, once their query is embedded: a query embedding that is held or fails is answered as it is at any time ("Error/close vocabulary"), whatever is pending, and the operation record has that outcome. No reader is refused for a waiting session or for an owner whose target is a registered profile of another embedding space: a waiting session is in no semantic leg, lexical `Search` finds it, hybrid `Search` does not (its text leg reads the deployed space's pieces only), and `ArchiveSearch` holds it as a member of a text operand in the Lexical mode and, by its words alone, in the Hybrid mode, so a negated operand holds for it in the Semantic mode and, without the operand's words, in the Hybrid mode. Where a session that the reader may read is published under a profile that is not registered, or has an owner without a target of a registered profile, both modes are `unavailable`, "visible publications or owner targets have an unknown or incompatible embedding profile", also while another session is pending. Before either check a reader whose indexing is on and whose own target is not a registered profile is `unavailable`, "index profile has no verified descriptor". No operation of 1.9.0 answers the three counts.
+Search. For a reader, a session it may read whose owner's indexing is on and that is published under a registered profile is *embedded* (a profile of the deployed embedding space), *pending* (another space; its published revision is its head revision; its owner targets the deployed profile; the job of its head under that profile is `Queued` or `Running`, and no retry took that job since a start or a rebuild last queued it: its annotation retry epoch is 0) or *waiting* (another space, not pending: where its head is newer than its published revision, or a retry took the job of its head, `RetryJob` of a job in any state, `ApplyRetryFailed` or `ApplyMassRetry`, the job of its head embeds it again while that job is `Queued` or `Running` under the deployed profile and its owner targets that profile; another waiting session has no `Queued` or `Running` job of its head under the deployed profile that embeds it, for example one whose head's job is `Failed` (a retried one that failed again among them), one whose head has none under the deployed profile, or one whose owner targets another profile). A session refuses its readers only while it waits to be embedded again as it stands (the owner's decision of 2026-12-09). While one is pending the reader's semantic and hybrid `Search` and `ArchiveSearch` with a text operand in such a mode are `embedding-change` with the message of "Error/close vocabulary", under a scope as without one, once their query is embedded (a Search by clauses of which no clause is left has no query to embed and is refused all the same: "Search by clauses"): a query embedding that is held or fails is answered as it is at any time ("Error/close vocabulary"), whatever is pending, and the operation record has that outcome. No reader is refused for a waiting session or for an owner whose target is a registered profile of another embedding space: a waiting session is in no semantic leg, lexical `Search` finds it, hybrid `Search` does not (its text leg reads the deployed space's pieces only), and an `ArchiveSearch` that is not answered by clauses holds it as a member of a text operand in the Lexical mode and, by its words alone, in the Hybrid mode, so a negated operand holds for it in the Semantic mode and, without the operand's words, in the Hybrid mode. In one that is answered by clauses ("Search by clauses") a waiting session's piece is in Hybrid a candidate by its words alone within that section's bounds (one of the at most 1000 pieces that hold the clause's items best, while at most 10000 hold them), or the session is found by a metadata value of its HEAD; in Semantic it is no candidate; and an excluded text is no test of the session as a whole: it drops the candidates that hold it, and it keeps a HEAD from being the metadata match of its clause where a metadata value of that HEAD holds it ("Search by clauses"); a session that has another candidate is still found. Where a session that the reader may read is published under a profile that is not registered, or has an owner without a target of a registered profile, both modes are `unavailable`, "visible publications or owner targets have an unknown or incompatible embedding profile", also while another session is pending. Before either check a reader whose indexing is on and whose own target is not a registered profile is `unavailable`, "index profile has no verified descriptor". No operation of 1.9.0 answers the three counts.
 
 The stored form of a space's vectors (no wire change). An embedding space has one of two forms, recorded when a start registers the space and never changed (`docs/operations.md`, "Vectors of a `text` space"). `piece`: a 4-byte vector in each piece's rows; every space that a release before migration 044 registered. `text`: one stored 2-byte vector for each distinct text of an owner (the piece's text alone, byte for byte: not its summary or its tags), to which that owner's pieces of that text refer while search serves them, while their generation is being published and while a published generation holds them; every space registered from migration 044 on, a new database's first one included. Pieces of one text of two owners have each owner's own vector. Once a start has registered a space of the form `text` no release before migration 044 is started on the database (the same section, "The one-way step").
 
@@ -257,7 +258,7 @@ Semantic search obtains at most1000 authorized, filtered chunk candidates throug
 
 Exact ties (equal cover density, equal distance, equal fused score) are ordered by session, the chunk's place in its session (Hybrid's ranking and lexical leg, and Lexical with a text, read it from the chunk's word list; a semantic leg's exact pass, Semantic and the empty Lexical query read the search row's, unknown for rows published before it: last), then chunk ID, in every mode. Current Hybrid recomputes lexical and stored-vector ranks (the stored vectors of the paragraph above) over the candidate union, then selects each session's best fused chunk. A candidate receives lexical RRF credit only when its word list satisfies the full `@@ websearch_to_tsquery('english', …)` predicate of the word-cut query; a positive cover-density score alone is insufficient. Nonmatching ANN candidates remain eligible for the vector term, but receive zero lexical score before lexical rank assignment. In particular, lexical exclusions are not hard semantic filters.
 
-Live ACLs, owner/reader enabled state, profile identity, published-generation equality and all structured filters apply before EACH candidate LIMIT. pgvector strict iterative scanning continues beyond rejected tuples (ef_search1000, max_scan_tuples200000, scan_mem_multiplier4), and every rejected index entry spends that budget: other owners' or filtered-out rows, and rows of generations being published or retired and not yet vacuumed. An index entry is a search row in a space of the form `piece` and one owner's text in a space of the form `text`: there the entries that give a scan no piece are also the texts whose pieces are all rejected, and a text to which no piece refers any more and whose vector is not yet erased, or is erased and not yet vacuumed. A semantic leg (Search, each Archive operand) that returns fewer chunks than min(1000, its visible set) is short: the server counts the visible set (bounded) only then and runs the leg again in the same snapshot — ranked exactly by the distance to the stored vectors when the visible set holds at most20000 chunks, otherwise by a wider iterative scan (max_scan_tuples1000000, scan_mem_multiplier64, at most5s). Under a structured filter without a scope (Search) the visible set is counted first, to 20001: at most 20000 chunks are ranked exactly through their sessions and no index scan is sent; more are scanned through the index as above, once more under the wider budget when short. A leg still short then fails the request with `unavailable` and the message `semantic candidates incomplete: …` (retry later, narrow the filters or use lexical mode); Hybrid fails as a whole, never a silently partial or lexical-only window. A full leg remains approximate. There is no unbounded application postfilter of a global topK and no unauthorized count contribution. In a space of the form `piece` full vectors are `vector` and HNSW indexes their normalized `halfvec(dimensions)` by an expression; in a space of the form `text` an owner's text has one stored vector, as `halfvec(dimensions)`, and HNSW indexes those in a table of the space's own; both include2048-dimensional models. Literal dimension and partial-index predicates match even under generic prepared plans.
+What this paragraph says of Search (the candidate scan and its budgets, the count first under a structured filter, the exact ranking up to its bounds, the completion and the refusal) is of the session search of `search.index: legacy` (the default); an Archive operand and a clause of Search by clauses are completed so under either choice. Live ACLs, owner/reader enabled state, profile identity, published-generation equality and all structured filters apply before EACH candidate LIMIT. pgvector strict iterative scanning continues beyond rejected tuples (ef_search1000, max_scan_tuples200000, scan_mem_multiplier4), and every rejected index entry spends that budget: other owners' or filtered-out rows, and rows of generations being published or retired and not yet vacuumed. An index entry is a search row in a space of the form `piece` and one owner's text in a space of the form `text`: there the entries that give a scan no piece are also the texts whose pieces are all rejected, and a text to which no piece refers any more and whose vector is not yet erased, or is erased and not yet vacuumed. A semantic leg (Search, each Archive operand) that returns fewer chunks than min(1000, its visible set) is short: the server counts the visible set (bounded) only then and runs the leg again in the same snapshot — ranked exactly by the distance to the stored vectors when the visible set holds at most 125000 chunks, otherwise by a wider iterative scan (max_scan_tuples1000000, scan_mem_multiplier64, at most5s). A leg that is still short after that scan, or whose scan its 5s ended, has its visible set counted once more, to 500001, and where the set holds at most 500000 chunks the leg is run a third time, ranked exactly, under the request's own statement deadline. Under a structured filter without a scope (Search), and for a clause with a field (Search by clauses), the visible set is counted first: to 125001 where the piece counts that the admitted sessions' publications recorded under the configured embedding space sum to at most 125000, and at most 125000 chunks are then ranked exactly through their sessions and no index scan is sent; to 20001 where they sum to more, and at most 20000 chunks are then ranked so (a publication of a release before the count was recorded, migration 028, has none and adds none; the sum chooses where the count stops, and only the count decides what is ranked exactly); a larger set is scanned through the index, and once more under the wider budget when short: a wider scan that fills the leg is the answer, and only a leg that is still short after it, or whose scan its 5s ended, is then counted once more and ranked exactly as above. The count and the exact ranking of an Archive operand ask for the search rows of the sessions that the reader may see whose owner's indexing is on and that pass the expression's required fields, session by session; the count stops at 125001, and the count that follows a wider scan at 500001. A leg still short then fails the request with `unavailable` and the message `semantic candidates incomplete: …` (retry later, narrow the filters or use lexical mode): its visible set holds more than 500000 chunks, or an exact ranking returned fewer chunks than min(1000, the number counted), or, in a statement of several legs, a leg that was full before came back short in an execution that nothing follows; Hybrid fails as a whole, never a silently partial or lexical-only window. Outside a scope, a count or an exact ranking that a statement deadline ends is not that refusal and has no words of its own: the request fails as it does whenever one of its statements meets its deadline, also without a partial window. A full leg that came through the index, by the first scan or the wider one, remains approximate; a leg that was ranked exactly (under a scope; its set counted first; or run again to complete a short leg) is exact. Outside a scope the release before ranked exactly only up to 20000 chunks, scanned the index above that, and refused a leg that was still short after the wider scan or whose scan its 5s ended; so where a set of 20001 to 125000 chunks is now ranked exactly in the place of a scan (counted first under a structured filter of Search without a scope, the recorded counts summing to at most 125000, as above; or, for a leg that is scanned first, which is Search without a filter and without a scope and an Archive operand, run again after a first scan that came back short), an answer can differ from the one that release gave from its scan in the hits or rows, the chunks that represent them and their scores (in Hybrid the fused scores), in their order and in `total`, toward the exact ranking, and the bound changes nothing else of an answer. A clause of Search by clauses has the same bounds, with a field as a structured filter of Search without a scope and without one as a leg that is scanned first; the release before answered no Search by clauses. There is no unbounded application postfilter of a global topK and no unauthorized count contribution. An excluded text of Search by clauses removes candidates of the window inside the statement and fetches none in their place. In a space of the form `piece` full vectors are `vector` and HNSW indexes their normalized `halfvec(dimensions)` by an expression; in a space of the form `text` an owner's text has one stored vector, as `halfvec(dimensions)`, and HNSW indexes those in a table of the space's own; both include2048-dimensional models. Literal dimension and partial-index predicates match even under generic prepared plans.
 
 There is no API-version-based exact search path or compatibility fallback. MCP and the dashboard use the same current result shape, including scope metadata. The exact search oracle retained for diagnostics is not a negotiated API.
 
@@ -370,13 +371,19 @@ In Hybrid and Semantic the items of a run are ONE term, in the order typed: one
 query embedding, of the term's text (its items joined by one space, a quoted item
 without its quotation marks), one candidate window, one rank, one score and one
 place of evidence. Written operators keep making terms of their own: `a AND b` is
-two terms. A term is its items' texts in order, quoted or not: `a "b c" d` (items
+two terms. In Search by clauses a written AND between texts joins them into one
+clause ("Search by clauses"). There a clause has the one query embedding, the one
+candidate window and the one score, and no place of evidence of its own: a row has
+at most two places, of its session's best pieces, whichever clauses found them.
+A term is its items' texts in order, quoted or not: `a "b c" d` (items
 `a`, `b c`, `d`) and `a b c d` are two terms of one text, embedded once, each with
 its own word match. In Lexical nothing merges: every item is a term and a
 substring search, as before terms; the operators' spelling is the same in every
 mode. A term of one item is what a text operand was before terms: for an
 expression whose every term has one item (single words, single quoted phrases,
 items joined by written operators) the statements and the answers are unchanged.
+This is said of the Archive list and of a search that is not answered by clauses;
+Search by clauses answers `a AND b` by its own rule ("Search by clauses").
 Bounds: at most 16 distinct terms; a term's text at most 2,048 characters, the
 bound of an MCP query; at most 64 nodes of the tree, a term counting one; the
 bounds on the expression's bytes, tokens, nesting and a literal's bytes are
@@ -384,7 +391,8 @@ unchanged, and in Lexical every item counts as a term and a node, as before. The
 Activity views' expressions keep their rule: operators in any letter case, every
 item an operand, no mode.
 
-Text membership is exact normalized HEAD literal matching in Lexical and bounded
+In the Archive list, and in a search that is not answered by clauses, text
+membership is exact normalized HEAD literal matching in Lexical and bounded
 published ANN membership in Semantic. In Hybrid it is that ANN membership or a
 word match: ONE piece of the published generation, or ONE metadata value of the
 HEAD, holds every item of the term under the store's word rule, each item as it
@@ -439,7 +447,8 @@ is account-scoped tab memory, not persistent browser storage. Consumers must
 validate the returned Boolean: the pinned generated TypeScript primitive casts
 alone do not reject an absent or incorrectly typed field.
 
-Boolean membership, HEAD substring fragments, published ANN candidate sets,
+In the Archive list, and in a search that is not answered by clauses, Boolean
+membership, HEAD substring fragments, published ANN candidate sets,
 authorization and `matchedView` provenance are unchanged. For every distinct
 positive term, Lexical literal membership and Hybrid word membership
 contribute `1/61`, once a term however many items it has.
@@ -455,15 +464,21 @@ unbounded over published pieces and HEAD metadata.
 
 Literal evidence is binary, not a graded full-text score. Lexical AND matches
 can all tie and therefore retain recency order; OR can reward matching more
-terms. Semantic noise is ordered, not removed. RRF scores are not confidence
+terms. In Search by clauses a session has its best score of its best clause:
+matching more clauses adds nothing; sessions that only their HEAD's metadata
+matches all tie, in recency order. Semantic noise is ordered, not removed. RRF scores are not confidence
 and have no acceptance threshold. Dashboard Lexical substring retrieval remains
 distinct from MCP's published-passage websearch/RRF algorithm; Dashboard Hybrid
-and MCP read the same word lists.
+and MCP read the same word lists, and Search by clauses and MCP rank by one
+implementation (MCP as the session search of `search.index: legacy`, the default,
+answers it).
 
-Column ordering retains version2 opaque cursors. Relevance uses version4 with
+In the Archive list, and in a search that is not answered by clauses, column
+ordering retains version2 opaque cursors. Relevance uses version4 with
 the name of the store's ranking (`postgres-terms-1`), exact numeric score text
 and nullable timestamp, binding the exact expression, reader, requested column
-tuple and UUID. A relevance cursor of another ranking (`postgres-words-1` of the
+tuple and UUID. Search by clauses names the store's ranking of such a page
+(`postgres-clauses-1`), with its own score's decimal text and the timestamp as here. A relevance cursor of another ranking (`postgres-words-1` of the
 release before terms, which scored every item of a run by itself, among them), or
 the unnamed version3 cursor of a release before the word search, fails `invalid`:
 the page is asked again from its start. Mixed ordering versions and malformed
@@ -665,23 +680,25 @@ the new operation/result branch explicitly rather than fabricating compatibility
 ## Archive-expression source cards (current 1.9)
 
 Browser `Operation.ArchiveSearch{query:ArchiveQuery}` returns
-`Result.ArchiveSearch{result:ArchiveSearchResult}`. The result contains the exact
-shared `page:ArchiveResult` and one ordered `ArchiveSearchEvidence{sessionId,matches}`
+`Result.ArchiveSearch{result:ArchiveSearchResult}`. The result contains a
+`page:ArchiveResult` and one ordered `ArchiveSearchEvidence{sessionId,matches}`
 per page row. Existing `Operation.Search`, `SearchQuery`, structured `SearchFilter`
 and all MCP tools are unchanged; no Archive-expression MCP tool is added.
 
-The application shares Archive expression parsing, validation and the query
-embeddings (one request for each distinct text of a term, none in Lexical) with
-ordinary Archive browsing. One shared PostgreSQL kernel
+The application shares Archive expression parsing and validation with ordinary
+Archive browsing, and for a request that is not answered by clauses the query
+embeddings (one request for each distinct text of a term, none in Lexical); a
+request answered by clauses embeds each distinct clause text once. For a request
+that is not answered by clauses one shared PostgreSQL kernel
 implements both paths: identical all-authorized-live-HEAD universe, Boolean
 membership, candidate restrictions before ANN limits, ranking by the distance
 to the stored vectors, keysets, i64 totals and count scope. Source cards use the same
-REPEATABLE READ transaction for page selection and evidence. The selected page
+REPEATABLE READ transaction for page selection and evidence. There, the selected page
 (including lookahead and retained ANN witness IDs) is materialized once in a
 transaction-local relation; admission does not rerun candidate retrieval.
 
 Each `ArchiveSourceMatch{view,span,kind,operand,summary}` has its own immutable
-view and exact normalized-source UTF8 byte span; `operand` is the term's text. In Lexical, literal evidence
+view and exact normalized-source UTF8 byte span; `operand` is the term's text, in Search by clauses the clause's text. In Lexical, literal evidence
 selects actual HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never
 metadata fragments or a fabricated first chunk. Whole-field folded character coordinates
 are mapped to original scalar boundaries by bounded binary search over lengths
@@ -690,7 +707,8 @@ Under pinned `pg_unicode_fast` default Unicode lower, U+0130 expands, while
 contextual sigma changes character value but not length; prefix lengths remain
 strictly monotone. Matches inside an expansion round outward to the original
 scalar. SQL checks the enclosing prefix-length inequalities; a violated
-projection invariant fails rather than returning an unrelated preview. In
+projection invariant fails rather than returning an unrelated preview. In a
+search that is not answered by clauses, in
 Hybrid, `Literal` evidence is a term's word match: the published view and, in the
 piece of the lowest ordinal that holds every item of the term, the bytes of the
 first item, in typed order, that the word match asks for and that stands in the
@@ -702,7 +720,8 @@ the store drops (on PostgreSQL the stop words of the `english` configuration):
 piece. Which items the store drops is asked of the store, once a search and only
 for a term of several items that has a word place on the page.
 
-Semantic evidence comes only from retained positive-term ANN candidate IDs,
+In a search that is not answered by clauses, semantic evidence comes only from
+retained positive-term ANN candidate IDs,
 ordered deterministically by the distance to the stored vector, term order, the chunk's
 place in its session and chunk ID. The selected chunk is fetched without
 retrieval or model calls, after validating
@@ -743,3 +762,89 @@ captured security-epoch delivery checks, before and after the source read.
 Source ACL and immutable views are validated in the shared source snapshot;
 retired/foreign pins never redirect to HEAD. The existing final-check revocation
 race boundary remains unchanged.
+
+## Search by clauses (current 1.9; no change of the model)
+
+A request of `ArchiveSearch` in Hybrid or Semantic mode that prefers relevance is
+answered by clauses when its expression converts into OR-ed clauses, at most 16 at
+every step of the conversion, each with a text that is not negated and of at most
+2048 characters. A clause is the texts that an AND joins, written or not (`a AND b`
+is the clause `a b`), the texts that a NOT excludes, and a formula of fields; OR and
+NOT are distributed. A clause that asks for a text and excludes it is dropped, and
+clauses of the same texts and exclusions are one, under the OR of their fields; an
+expression of which no clause is left (`a AND NOT a`) embeds nothing, and is answered
+with no row and a total of zero where the checks that a search by meaning makes of
+its reader pass; where one of them refuses (the refusals of a profile that is not
+registered, `unavailable`, and `embedding-change` while a session that the reader may
+read is pending: "A change of the embedding space"), it refuses this request too.
+Each clause embeds its texts as one text, once (a
+request, each distinct clause text once); a negated text is not embedded.
+
+A clause's candidates are the at most 1000 pieces of the sessions that pass its
+fields, nearest to that vector, and in Hybrid at most 1000 more that hold every item
+of the clause in ONE piece (an item's words as a phrase), while at most 10000 such
+pieces exist in the sessions that pass its fields; above that the words only raise
+the candidates that hold them. The sessions that pass a clause's fields are the
+published sessions that the reader may read and whose owner's indexing is on, each
+by the fields of its HEAD, as in the list. A clause's leg is completed, counted
+first under a field, or fails `unavailable`, as a leg of Indexed search is ("Indexed
+search and count scope"). A candidate that holds every item of an excluded text (by
+stem; in its text, summary or tags) is dropped; an excluded text of which the store
+keeps no word excludes nothing. Candidates are scored as Indexed search scores them.
+
+In Hybrid a piece of a session that waits under another embedding space ("A change of
+the embedding space": published, and not embedded again) stays a candidate by its
+words alone: as one of the at most 1000 pieces that hold the clause's items best,
+while at most 10000 hold them with such pieces counted. It has no distance and no
+place among the vector ranks, and its score is its lexical part alone. Indexed
+search takes no such piece, so for a text that a waiting piece matches the two can
+rank and score one embedded piece differently. In Semantic a waiting piece is no
+candidate.
+
+In Hybrid a session is also found by its HEAD's metadata, published or not: ONE
+metadata value holds every item of the clause (for `a AND b` one value holds both),
+no metadata value holds an excluded text, the HEAD passes the clause's fields and its
+owner's indexing is on; for that clause such a session has at least the score `1/61`.
+In Semantic no session is found by a metadata value. A session takes its best score
+of its clauses, for each the larger of its best piece's score and, where a metadata
+value matched, that `1/61`: matching more clauses, or a piece and a metadata value,
+adds nothing. Rows are ordered by that
+score descending, last message time descending with nulls last, and UUID ascending;
+`total` counts the sessions that are a candidate or such a metadata match, not every
+match of the archive; `textScope=BoundedCandidateSets`,
+`annChunkLimitPerOperand=1000`. The cursor is of version4 and names the ranking
+`postgres-clauses-1`; a cursor of the list's ranking fails `invalid` here, and this
+one there, before any embedding call.
+
+Evidence is at most two places a row, of the session's best pieces in the order of
+their scores; a piece that several clauses found counts once, at its best score and
+for the clause that gave it. In Hybrid a piece that holds its clause's items is one
+`Literal` place: the bytes of the first of the clause's asked-for items, in typed
+order, that stands in the piece's text as typed, else the piece's whole span; no
+summary. Any other piece gives `Semantic` places, its spans, with the piece's
+summary. `operand` is the clause's text. `matchedView` is the published view where
+a piece of the session was found; a row that only a metadata value selected has no
+evidence and its `matchedView` is the HEAD's view. A piece that is shown is read
+through the row's published view and checked as a witness is checked today: a
+word's place needs a piece of one span whose text has that span's length in bytes,
+else the whole request fails `projection`. The text's bytes are not compared with
+the source's, so a stored text of that length and other bytes is answered, and its
+place is where the item stands in the stored text. A search with a candidate whose
+score is no finite number (in Semantic, a stored vector of length zero) is refused,
+`projection`, with the UUIDs of the session and of the chunk.
+
+The bounds of "Archive-expression source cards" hold (page size, matches per row,
+source admission, the result's cap, the statement deadline; in Hybrid the floor of
+`work_mem`), and every statement of the request runs in one REPEATABLE READ
+transaction. Admission charges the page's rows, as many as the page has (there is no
+lookahead row: whether a next page exists is known from the merged sessions), each
+view projection and each shown piece's complete chunk JSON; the clauses' candidates
+and the HEADs' ids, times and flags never leave the read and are not charged.
+
+Every other request of `ArchiveSearch` (Lexical, another order, a clause without a
+text, more clauses, a longer text) is answered as the list answers it, by terms.
+
+The name of the ranking (`postgres-clauses-1`), the bound of 10000 pieces on a clause's
+word candidates and the one transaction of this section are those of the PostgreSQL
+storage; what a server on the in-memory store (`storage: memory`) has in their place
+is in the README ("Selecting a store").

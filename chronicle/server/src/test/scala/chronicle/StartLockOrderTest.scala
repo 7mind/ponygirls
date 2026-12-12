@@ -250,7 +250,7 @@ final class StartLockOrderTest extends munit.FunSuite {
   /** A budget whose first pass meets one tuple (SemanticLegBudgetTest's device): beside another owner's pieces nearest
     * the query a leg through the index of the search rows comes back short, and the transaction goes on to the count
     * of the visible set and the exact pass. */
-  private val onePass=SemanticLegBudget(1,50,10000,64,5000)
+  private val onePass=SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50)
   /** What the reads below read: two sessions of another owner whose pieces are nearest the query, twice a batch of the
     * index's scan; a session of the reader with three stored pieces, farther; a session of the reader that the worker
     * published. Returns the reader's two sessions. */
@@ -320,12 +320,71 @@ final class StartLockOrderTest extends munit.FunSuite {
       val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
       assertEquals(parsed.textOperands.size,operands,s"the operands of `$expression`")
       val vectors=parsed.textOperands.map(ArchiveVector(_,vector))
-      val taken=orders(transactions) { if(source) assert(index.sourceSearch("a",q,parsed,vectors,ReadBudget.unrestricted).page.rows.nonEmpty,expression) else assert(index.browse("a",q,parsed,vectors).rows.nonEmpty,expression) }
+      // A source search is given the vectors of its route's texts: of `needle AND own` the one of the clause `needle own`.
+      val taken=orders(transactions) { if(source) assert(index.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted).page.rows.nonEmpty,expression) else assert(index.browse("a",q,parsed,vectors).rows.nonEmpty,expression) }
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> taken
     }
     val pinned=for((budget,_) <- budgets; (expression,_,order) <- expressions; source <- List(false,true)) yield
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> List(if(source) order.init++evidence else order,verified)
     assertEquals(obtained.toMap,pinned.toMap)
+  }}
+
+  // Unit WW (the web's wide field). Under a field whose pieces are above the exact bound a source search walks, and
+  // its walk tests each row by the clause's select for one session, which under `status:` names the owners'
+  // targets and the jobs beside the sessions' tables: every table of it that a start locks is named before, by the
+  // reader's checks and by the lock statement, so the transaction's order is the one that the case above pins.
+  for(form <- List(SpaceForm.Piece,SpaceForm.Text))
+  test(s"unit WW (the web's wide field), WW.R12: a source search whose clause is walked under `status:`, on a space of the form ${form.toString.toLowerCase}, asks for the tables that a start locks in the order of an Archive read of the release before the forms: with an exact bound below the pieces under the field, by meaning and in the default mode; and its walk tests a row by the select for one session") { reading(form) { (store,db,transactions) =>
+    searchable(store,db)
+    val vector=turned(0.0,0.0)
+    val index=new PostgresArchiveIndex(db,store.postgres,store.config,SemanticLegBudget.production.copy(exactScanChunks=2))
+    for((expression,order) <- List("status:complete mode:semantic needle" -> browseSemanticOrder,"status:complete needle" -> browseHybridOrder)) {
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
+      transactions.taken()
+      assert(index.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted).page.rows.nonEmpty,expression)
+      val sent=transactions.taken()
+      assertEquals(sent.map(StartLocks.named),List(order.init++evidence,verified),expression)
+      // The clause is walked: a statement of the transaction tests a row by the select of the clause's admission,
+      // which a walk alone does.
+      val clause=ArchiveClauses.route(q,parsed) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"$expression: not one clause: $other") }
+      val select=index.admitted("a",clause.filter).session.getOrElse(fail(s"$expression: the admission has no select for one session"))
+      assert(sent.flatten.exists(_.contains(s"(${select("ch.session_id").sql} AND ")),s"$expression: no statement of the transaction tests a row by the select for one session")
+    }
+  }}
+
+  // Unit MF (the medium filter). A leg that is short after its second pass is counted once more and ranked exactly:
+  // two more statements, of texts that the transaction has sent, in a transaction of the release before the forms.
+  /** A budget under which the reader's legs are above the exact bound and short after both passes through the
+    * index, each of one tuple (SemanticLegBudgetTest's device), and within the completion's bound. */
+  private val completed=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=0)
+  /** The statements of a recorded transaction that count a visible set: the retrieval's count, and the list's. */
+  private def counts(statements: List[String]): Int = statements.count(statement => statement.endsWith("(SELECT g.few FROM gate g)") || statement.endsWith("LIMIT ?) visible"))
+
+  for(form <- List(SpaceForm.Piece,SpaceForm.Text))
+  test(s"unit MF (the medium filter): a search by meaning and an Archive read whose leg is counted once more and ranked exactly after its second pass, on a space of the form ${form.toString.toLowerCase}, ask for the tables that a start locks in the order of the release before the forms: the two statements that complete a leg name no such table first") { reading(form) { (store,db,transactions) =>
+    searchable(store,db)
+    val vector=turned(0.0,0.0)
+    /** The transactions of `read`, each as the tables that a start locks in the order of their first naming, after
+      * the check that the read's own transaction counted a visible set twice: before the second pass, and after it. */
+    def completing(label: String)(read: => Any): List[List[String]] = {
+      transactions.taken(); read
+      val taken=transactions.taken()
+      assertEquals(taken.map(counts),List(2,0),s"$label: the counts of the read's transaction and of the one that verifies it")
+      taken.map(StartLocks.named)
+    }
+    val index=new PostgresSearch(db,store.postgres,store.config,completed)
+    for((name,mode,filter) <- List(("semantic",SearchMode.Semantic,everything),("hybrid",SearchMode.Hybrid,everything),("hybrid with a filter",SearchMode.Hybrid,everything.copy(project=Some("project")))))
+      assertEquals(completing(name)(assert(index.search("a",SearchQuery(if(mode==SearchMode.Hybrid) "needle" else "",mode,filter,10,0),Some(vector)).hits.nonEmpty,name)),List(searchOrder,verified),name)
+    val archive=new PostgresArchiveIndex(db,store.postgres,store.config,completed)
+    for((expression,order) <- List("mode:semantic needle" -> browseSemanticOrder,"project:project mode:semantic needle" -> browseSemanticOrder,"needle" -> browseHybridOrder); source <- List(false,true)) {
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
+      val label=s"${if(source) "a source search" else "a browse"} of `$expression`"
+      val taken=completing(label) {
+        if(source) assert(archive.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted).page.rows.nonEmpty,label)
+        else assert(archive.browse("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,vector))).rows.nonEmpty,label)
+      }
+      assertEquals(taken,List(if(source) order.init++evidence else order,verified),label)
+    }
   }}
 
   // Slice 6. A maintenance pass is six steps, each a chain of transactions that the release before the forms had.
@@ -337,9 +396,30 @@ final class StartLockOrderTest extends munit.FunSuite {
   // start: the read names the queue alone; a unit asks for its owner's lock while it has named no relation, then
   // reads the registry of the spaces, which only the first application of migration 044 locks, then names the
   // queue and its space's two tables, which a start locks only in the transaction that creates them.
+  //
+  // Unit FR (the filter's relation; FR.R6, ruling 1). The marking of superseded revisions adds transactions of its
+  // own, as the erasure does, and writes none of its statements into a transaction that existed: `tune` makes them
+  // for every session, behind its one transaction of that release, and the worker's retirement makes them for its
+  // claim's session, after everything else it does. A start locks ch_revision_info, ch_generations and ch_sources
+  // exclusively, in that order (StartLocks.tables), and holds each to its transaction's end: a marking names those
+  // three in that order, and its transaction names no other table that a start locks, so it waits for a start
+  // before it holds anything, or a start waits for it at the first of the three.
+  /** The statement of a marking, told among the recorded ones by the assignment that no other statement makes. */
+  private val marks="SET superseded=true"
+  /** The tables that a start locks which a marking's transaction names, in the order in which it first names them. */
+  private val marked=List("ch_revision_info","ch_generations","ch_sources")
+  /** The reading that every case of SupersededRevisionsTest ends with, here over the whole archive: which rows are
+    * marked, each by its session and its revision, and the invariant of a mark as docs/operations.md gives it to
+    * the operator: the marked rows whose session has no published generation, or one of a revision that is not
+    * greater than the row's. The count of the marked rows alone passes for a mark of any row. */
+  private def supersededRows(db: Database): List[(UUID,Int)] =
+    db.transaction(c => Sql.rows(c,"SELECT session_id,revision FROM ch_revision_info WHERE superseded ORDER BY session_id,revision")(r => (uuid(r,1),r.getInt(2))))
+  private def brokenMarks(db: Database): Long = db.transaction(c => Sql.one(c,
+    "SELECT count(*) FROM ch_revision_info r JOIN ch_sources s ON s.id=r.session_id LEFT JOIN ch_generations g ON g.id=s.published WHERE r.superseded AND (g.id IS NULL OR r.revision>=g.revision)")(_.getLong(1)).get)
   /** What a pass finds to do in each of its steps: a superseded range and a replaced generation that their workers
-    * did not retire, a purged session, and an abandoned staged generation. */
-  private def worked(f: Archive): Unit = {
+    * did not retire, a purged session, and an abandoned staged generation. Returns the session of the superseded
+    * range: the one session with a row below its published revision, its first revision's. */
+  private def worked(f: Archive): UUID = {
     val session=f.first("a",twoPassages(200,100)); drain(f.switching)
     f.revise("a",session,twoPassages(260,100)); drain(f.switching)
     val replaced=f.first("a",steady(6)); drain(f.rootSwitching)
@@ -347,6 +427,7 @@ final class StartLockOrderTest extends munit.FunSuite {
     val gone=f.first("b",steady(6)); drain(f.worker); f.store.purge(gone)
     val (_,_,staged)=stopped(f,"c")
     f.db.transaction(PassageStorage.abandon(_,staged))
+    session
   }
   /** The steps of a pass in their order, each with the orders in which its transactions first named the tables that a
     * start locks at `f906b4eb2`, by the same course and the same recording there (the unit's build log names its
@@ -361,14 +442,17 @@ final class StartLockOrderTest extends munit.FunSuite {
     ("retire",_.retire,Set(Nil,List("ch_sources","ch_generations"),List("ch_sources","ch_chunks","ch_search_chunks","ch_generations","ch_lineage_segments"),
       List("ch_chunks","ch_search_chunks","ch_sources","ch_generations","ch_lineage_segments"),List("ch_index_checkpoints","ch_jobs","ch_sources","ch_index_checkpoint_refs"))))
   for(form <- List(SpaceForm.Piece,SpaceForm.Text))
-  test(s"A10: a maintenance pass, on a space of the form ${form.toString.toLowerCase}: every transaction of its six steps that the release before the forms had asks for the tables that a start locks in the order of that release; the erasure adds transactions of its own to deletePurged and to retire and to no other step: its read of the queue names none of those tables, and a unit names the registry of the spaces alone, after it has asked for its owner's lock") { reading(form) { (store,db,transactions) =>
+  test(s"A10: a maintenance pass, on a space of the form ${form.toString.toLowerCase}: every transaction of its six steps that the release before the forms had asks for the tables that a start locks in the order of that release; the erasure adds transactions of its own to deletePurged and to retire and to no other step: its read of the queue names none of those tables, and a unit names the registry of the spaces alone, after it has asked for its owner's lock; the marking of superseded revisions adds transactions of its own to tune and to no other step, each of which names ch_revision_info, ch_generations and ch_sources in that order and no other of those tables") { reading(form) { (store,db,transactions) =>
     val f=new Archive(store)
-    worked(f)
+    val revised=worked(f)
+    def superseded: Long = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_revision_info WHERE superseded")(_.getLong(1)).get)
+    assertEquals(superseded,0L)
     transactions.taken()
     val pass=new PostgresMaintenance(db.maintenance,logstage.IzLogger())
     val units=steps.map { (name,step,pinned) =>
       step(pass).unsafeRunSync()
-      val (erasing,had)=transactions.taken().partition(_.exists(_.contains("ch_text_erasures")))
+      val (marking,others)=transactions.taken().partition(_.exists(_.contains(marks)))
+      val (erasing,had)=others.partition(_.exists(_.contains("ch_text_erasures")))
       val orders=had.map(StartLocks.named)
       val known=pinned.flatten
       assertEquals(orders.map(_.filter(known)).toSet,pinned,s"$name: the order of the tables that its transactions named at f906b4eb2, of ${orders.distinct.mkString("; ")}")
@@ -383,11 +467,36 @@ final class StartLockOrderTest extends munit.FunSuite {
         assertEquals(sent.take(asked).filter(_.contains("ch_")),Nil,s"$name: an erasing unit names no relation before it has asked for its owner's lock")
         assertEquals(sent.drop(asked+1).filter(_.contains("ch_")).map(_.contains("ch_embedding_spaces")).take(1),List(true),s"$name: the unit's first relation after the lock is the registry of the spaces")
       }
+      // The marking's own: in tune, which has rows to mark here (`worked` revises a session that it published), and
+      // in no other step.
+      assertEquals(marking.nonEmpty,name=="tune",s"$name: the markings of superseded revisions")
+      marking.foreach(sent => assertEquals(StartLocks.named(sent),marked,s"$name: a marking"))
       name -> asking.size
     }
     // A space of the form piece queues nothing, and no unit runs. On one of the form text the purge's keys meet
     // the first erasure of the pass, and those of the removed staged generation and of the retirements its second.
     assertEquals(units.map((name,count) => name -> (count>0)),steps.map((name,_,_) => name -> (form==SpaceForm.Text && (name=="deletePurged" || name=="retire"))))
+    // What tune's markings marked: the first revision's row of the session that `worked` revised and published again.
+    assertEquals(superseded,1L)
+    // Which row that is, and that no mark of the archive breaks the invariant.
+    assertEquals((supersededRows(db),brokenMarks(db)),(List(revised -> 1),0L))
+  }}
+
+  test("FR.R6: the marking of superseded revisions by the worker's retirement, on a space of the form piece, is a transaction of its own that names ch_revision_info, ch_generations and ch_sources in the order in which a start locks them, and no other table that a start locks; it marks the row below the published revision") { recorded { (f,transactions) =>
+    val session=f.first("a",steady(6)); drain(f.worker)
+    f.revise("a",session,steady(7))
+    transactions.taken()
+    drain(f.worker)
+    val marking=transactions.taken().filter(_.exists(_.contains(marks)))
+    assert(marking.nonEmpty,"the retirement sent no marking")
+    marking.foreach { sent =>
+      assertEquals(StartLocks.named(sent),marked,sent.mkString("; "))
+      // The transaction's own: no other statement of it names a relation of the archive.
+      assertEquals(sent.filterNot(_.contains(marks)).filter(_.contains("ch_")),Nil)
+    }
+    assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT revision FROM ch_revision_info WHERE session_id=? AND superseded ORDER BY revision",session)(_.getInt(1))),List(1))
+    // The marked rows of the whole archive, and that none of them breaks the invariant.
+    assertEquals((supersededRows(f.db),brokenMarks(f.db)),(List(session -> 1),0L))
   }}
 
   // ---- The owner's mass retry (unit MR, MR.R17; the specification's amendments A3.7 and A4.6) ----
