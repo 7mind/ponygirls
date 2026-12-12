@@ -22,7 +22,8 @@ final class ManifestArchiveStoreMemoryTest extends ManifestArchiveStoreContract 
     val joined: Joined=new ManifestArchiveJoined(units,clock,()=>elapsed,(pieces,request,restriction,vector)=>{
       requests+=((request.scope,request.deadline,restriction))
       // This base has no internal restriction. Exercise the real unrestricted cut, never approximate a restricted cut.
-      assertEquals(restriction,None); pieces.rank(request,Some(vector))
+      if(restriction.nonEmpty) throw ManifestArchiveStoreContract.RestrictionObserved
+      pieces.rank(request,Some(vector))
     }) {
       override protected def membersRequested(request: MembersRequest): Unit={ requests+=((request.scope,request.deadline,None)); () }
       override protected def fetchedPiece(id: UUID): Unit={ fetched+=id; () }
