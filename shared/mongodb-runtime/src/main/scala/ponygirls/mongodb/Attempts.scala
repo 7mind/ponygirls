@@ -17,6 +17,12 @@ private[mongodb] final class Attempts(charge: (Long, Long) => Unit) {
   }
   private var frames = List.empty[Frame]
   private var failed = Option.empty[Throwable]
+  private var measuring = false
+  def measured[A](work: => A): A = {
+    require(!measuring && !active)
+    measuring = true
+    try work finally measuring = false
+  }
   def active: Boolean = frames.nonEmpty
   def check(): Unit = failed.foreach(throw _)
 
@@ -51,6 +57,8 @@ private[mongodb] final class Attempts(charge: (Long, Long) => Unit) {
     }
     charge(docsDue, entriesDue)
     frames.head.documents += 1; frames.head.entries += entries
+    // A measured transaction aborts rather than retaining preimages to undo a step.
+    if (measuring) return
     undo = (() => work) :: undo
   }
 
@@ -61,6 +69,7 @@ private[mongodb] final class Attempts(charge: (Long, Long) => Unit) {
 
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = {
     check()
+    if (measuring && active) call(throw RuntimeFailure("nested-attempt-in-measured-unit"))
     val enclosing = frames
     val frame = new Frame
     frames = frame :: enclosing
