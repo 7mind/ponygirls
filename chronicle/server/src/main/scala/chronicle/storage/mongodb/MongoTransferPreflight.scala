@@ -124,7 +124,7 @@ private[mongodb] final class MongoTransferPreflight(r: Reservation, input: Expor
       val sizePage = if (kind.accountKind.nonEmpty) accountPeaks.sum else recent.iterator.map(_.bytes).sum
       if (copyPeak.isEmpty || sizePage > copyPeak.get._1) copyPeak = Some(sizePage -> k)
       certificates.update(kind, certificates.getOrElse(kind, EmptyCertificate).add(row))
-    }.adaptError { case TransferFailure(Refusal.Limit, _, _) => TransferFailure(Refusal.Limit, Some(kind), Some(rangeOf(k))) }
+    }.adaptError { case TransferFailure(Refusal.Limit, _, None) => TransferFailure(Refusal.Limit, Some(kind), Some(rangeOf(k))) }
   }
   private def observeCursor(cursor: Cursor): Unit = copyCursorBytes = copyCursorBytes.max(encodeCursor(cursor).length.toLong)
   val view: ExportView = new ExportView {

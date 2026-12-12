@@ -224,6 +224,8 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     catalogue
   }
 
+  private[mongodb] def coverageOrder: Vector[ImportClosure.FamilyOrder] = families.map(_.family)
+
   def journal(r: Reservation): IO[Progress] = backend()(store.read(unit => matching(unit, r).progress))
   private def previousEntry(unit: ReadUnit, state: State, sequence: Sequence): Option[JournalEntry] =
     if (sequence.value < state.progress.sequence.value) entry(unit, state.reservation, sequence) else None
@@ -542,7 +544,9 @@ private[mongodb] object MongoTransfer {
 
   private val installed: Vector[Bounds => MongoTransferKindSeam] = Vector(
     bounds => new MongoTransferRegistryImport(bounds),
+    bounds => new MongoTransferWorkImport(bounds),
   )
+  private[mongodb] lazy val installedKinds: Set[Kind] = installed.flatMap(_(Bounds.Production).kinds).toSet - Kind.FileExtent
 
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
     open(endpoint, limits, config, bounds, seam, installed.map(_(bounds)))

@@ -152,8 +152,8 @@ final class MongoTransferRegistryImportRecoveryTest extends ServerSuite {
           else {
             val registrySweep = at.coverage.contains(ImportClosure.FamilyOrder.Registry)
             val local = Option.unless(at.coverage.nonEmpty)(focus(db, at)).flatten.filter(_.family == Manifest.Family.Registry)
-            val answer = if (registrySweep || local.nonEmpty) {
-              val finalSweep = registrySweep && sweptOne
+            val finalSweep = at.coverage.contains(t.coverageOrder.last) && (!registrySweep || sweptOne)
+            val answer = if (registrySweep || local.nonEmpty || finalSweep) {
               val label = local.fold(if (finalSweep) "Validated" else "coverage")(k => s"validate $k")
               transition(db, reader, r, p, t, reopen, fault, Step.Validate, if (finalSweep) Step.Validated else Step.Validate, label, if (finalSweep) 0 else 1)(
                 _.fill(r, p, Wide))
