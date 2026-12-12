@@ -79,7 +79,14 @@ object ArchiveRanking {
   *    that holds one item in one piece and another item in another piece is not selected by the term's words; a
   *    written AND between the items asks for each by itself. This part has no window: it is complete. A window is
   *    complete or the read fails: when no more pieces than its bound qualify, all of them are in it; a backend that
-  *    cannot give a term its nearest pieces fails `unavailable` and returns no partial page. On a store that keeps an
+  *    cannot give a term its nearest pieces fails `unavailable` and returns no partial page. Where the expression
+  *    has a required field conjunct and no more pieces qualify than the backend ranks exactly, a window holds the
+  *    nearest of the qualifying pieces, by the distances of their stored vectors and not by an approximate index:
+  *    the in-memory index ranks every qualifying piece; PostgreSQL counts the qualifying pieces before it ranks
+  *    any and ranks a set within its bound of an exact ranking exactly ([[SemanticLegBudget.exactPieces]]; a lower
+  *    bound where the publications' recorded piece counts sum to more than [[SemanticLegBudget.gatePieces]]),
+  *    while a larger set, and a term of an expression without such a conjunct, may come through its vector index,
+  *    whose windows are approximate. On a store that keeps an
   *    embedding space's vectors in the form `text`, ''nearest'' is as [[SearchIndex.search]] says it: an owner's
   *    pieces of one text have one stored vector and one distance, and a distance is between that stored vector, of
   *    2-byte floats, and the operand's vector as the store converts it
@@ -462,7 +469,8 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * is built ([[compile]]); None for a statement without such an operand. */
   private[chronicle] def statement(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],stored: Option[StoredVector]): ArchiveSql =
     compile(reader,query,parsed,vectors,position,false,stored)
-  /** [[statement]] with the semantic operands of `passes` (by index) evaluated as a second execution evaluates them. */
+  /** [[statement]] with the semantic operands of `passes` (by index) evaluated as an execution that names them
+    * evaluates them. */
   private[chronicle] def statement(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],stored: Option[StoredVector],passes: Map[Int,LegPass]): ArchiveSql =
     compile(reader,query,parsed,vectors,position,false,stored,passes)
   // A term is known by its place in `parsed.terms` (its index): the relations of a statement, the witnesses of a page
@@ -541,7 +549,10 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12): the count reads no reference and no
     * vector. It reads the corpus, and then the search rows of the admitted sessions, session by session
     * ([[visibleRows]]), until as many as the cap have passed. What is bounded is the number counted: a row of an
-    * admitted session that fails a row's test is read and does not count. */
+    * admitted session that fails a row's test is read and does not count. Sent where a leg that went through the
+    * index came back short: after the first pass of an expression without a required field, and before the exact
+    * ranking that completes a leg which is still short after its second pass. The count that precedes the legs of
+    * an expression under its required fields is [[gatedCount]], of the same rows. */
   private def visibleCount(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,stored: StoredVector,cap: Int): Long = {
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
     Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed),named=false)} SELECT count(*) FROM (SELECT 1 FROM ${visibleRows("1",stored,"",restrictions.text)} LIMIT ?) visible",
@@ -569,7 +580,10 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       (List[Sql.Param](reader,reader,reader)++admitted++List[Sql.Param](budget.gatePieces)++admitted++List[Sql.Param](SemanticLeg.visibleCap(budget.exactScanChunks),SemanticLeg.visibleCap(budget.gatedScanChunks)))*)(r => (r.getLong(1),r.getBoolean(2))).get
   }
 
-  /** `passes`: the terms (by index) whose windows are evaluated otherwise than by the first pass through the index.
+  /** `passes`: how an execution evaluates the windows of the terms that it names (by index), exactly or through
+    * the index; a term that it does not name goes through the index. The first execution of a request without a
+    * required field names none; the one execution of a request whose set was counted first and found within its
+    * bound names every term `Exact` ([[SemanticLeg.complete]], [[SemanticLeg.counted]]).
     * `stored`: the stored form of the vectors of the configured embedding space. Of the form `piece` an operand's leg
     * through the index is the statement of the release before the form `text`. Of the form `text` its index pass scans
     * the space's vector table and takes each entry's pieces that pass the leg's tests ([[StoredVector.Text.nearest]]).
