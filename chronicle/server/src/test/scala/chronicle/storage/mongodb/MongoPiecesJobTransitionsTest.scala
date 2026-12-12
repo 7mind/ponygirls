@@ -1,0 +1,5 @@
+package chronicle.storage.mongodb
+
+import chronicle.PiecesJobTransitionsContract
+
+final class MongoPiecesJobTransitionsTest extends PiecesJobTransitionsContract(MongoPiecesFixture)
