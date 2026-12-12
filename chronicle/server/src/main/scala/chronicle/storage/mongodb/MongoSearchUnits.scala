@@ -1,7 +1,9 @@
 package chronicle.storage.mongodb
 
+import chronicle.PiecesCollection
 import chronicle.{AccessEpochs, AccountReading, AccountUnit, Check, SearchPolicy, SearchUnits, SearchUnitsViews, SessionProjection}
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
+import ponygirls.retrieval.CollectionBacklog
 import ponygirls.retrieval.{RetrievalLayout, RetrievalProfile, RetrievalReads, RetrievalUnit}
 import ponygirls.retrieval.mongodb.{MongoRetrieval, PreferenceDocuments, RetrievalLimits}
 
@@ -65,6 +67,30 @@ private[mongodb] final class MongoSearchUnits(storage: StorageUnits, accounts: M
         def view(at: Int): RetrievalUnit = scope.writes(views(at), op => hooks.afterMutation(indexes(at).namespace, op))
         work(scope, view(0), view(1))
       }
+    }
+
+  // The serving assembly must use this one lane for the runtime, not start a lane on another handle.
+  val piecesCollection = new MongoPiecesCollection(this)
+
+  private def collectionIndex(namespace: PiecesCollection.Namespace): Int = namespace match {
+    case PiecesCollection.Namespace.Pieces => 0
+    case PiecesCollection.Namespace.Heads => 1
+  }
+
+  private[mongodb] def writeCollection[A](name: String, namespace: PiecesCollection.Namespace)(work: RetrievalUnit => A): A =
+    storage.unit(name) { unit =>
+      jointOn(unit, Switches.Facts) { (_, pieces, heads) =>
+        work(if (namespace == PiecesCollection.Namespace.Pieces) pieces else heads)
+      }
+    }
+
+  private[mongodb] def collectionCursor(namespace: PiecesCollection.Namespace): Long =
+    storage.reading(unit => indexes(collectionIndex(namespace)).reads(unit).collectionCheckpoint)
+
+  /** Materialize both native facts before leaving their shared majority snapshot. SearchUnitsViews is not a backlog view. */
+  private[mongodb] def collectionBacklogs: Map[PiecesCollection.Namespace, CollectionBacklog] =
+    storage.reading { unit =>
+      PiecesCollection.Namespace.values.iterator.map(ns => ns -> indexes(collectionIndex(ns)).reads(unit).collectionBacklog).toMap
     }
 }
 
