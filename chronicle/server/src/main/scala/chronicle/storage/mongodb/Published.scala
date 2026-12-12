@@ -28,6 +28,8 @@ private[mongodb] object SearchDocs {
   val vectors: Collection = Collection("ch_vectors", Vector.empty)
   /** The field of a document of `ch_vectors` that holds the piece's vector. */
   val Embedding = "v"
+  val Rank = "rank"
+  val HasVector = "hasVector"
   private def owned(key: String, owner: String, source: UUID, generation: UUID, ordinal: Int): List[(String, org.bson.BsonValue)] = List("_id" -> Doc.text(key), SearchEntry.Owner -> Doc.text(owner),
     SearchEntry.Source -> Doc.text(source.toString), SearchEntry.Generation -> Doc.text(generation.toString), SearchEntry.Ordinal -> Doc.int(ordinal))
   /** The document of `ch_words` of the piece at `ordinal` of `generation`, a generation of `source`, whose owner is
@@ -42,9 +44,69 @@ private[mongodb] object SearchDocs {
     * index of the words one for each word, or one where it has none. What `SearchEntry.entries` counts of the
     * document before it is written. */
   def wordEntries(words: Int): Int = 1 + math.max(1, words)
-  val vectorFields: Bson = ContentRows.only(Embedding)
+  val vectorFields: Bson = ContentRows.only(Embedding, Rank)
   /** The vector of a document that holds [[vectorFields]]. */
-  def vector(stored: Stored): Seq[Double] = stored.vector(Embedding).iterator.map(_.toDouble).toVector
+  def vector(stored: Stored): Seq[Double] = PieceDocs.readVector(stored, Embedding).iterator.map(_.toDouble).toVector
+
+  import chronicle.storage.transfer.{Refusal, TransferFailure}
+  import chronicle.storage.transfer.Manifest.*
+  import org.bson.BsonValue
+
+  def floats(bits: VectorBits, width: Int, key: Key): Option[Array[Float]] = bits match {
+    case VectorBits.Absent => None
+    case VectorBits.Present(n, words) =>
+      requireEvidence(n == width && words.size == width, Refusal.InvalidRecord, key)
+      val values = words.iterator.map(java.lang.Float.intBitsToFloat).toArray
+      requireEvidence(values.forall(java.lang.Float.isFinite), Refusal.InvalidRecord, key)
+      Some(values)
+  }
+  def bits(values: Option[Array[Float]], width: Int, key: Key): VectorBits = values.fold[VectorBits](VectorBits.Absent) { array =>
+    requireEvidence(array.length == width && array.forall(java.lang.Float.isFinite), Refusal.InvalidRecord, key)
+    VectorBits.Present(width, array.iterator.map(java.lang.Float.floatToRawIntBits).toVector)
+  }
+  private def requireEvidence(ok: Boolean, code: Refusal, key: Key): Unit =
+    if (!ok) throw TransferFailure(code, Some(key.kind), Some(rangeOf(key)))
+
+  private def rankField(rank: Option[Int]): BsonValue = Doc.optional(rank)(Doc.int)
+  def legacyWord(owner: String, source: UUID, id: PieceId, entry: SearchEntry, rank: Option[Int], vector: Boolean): BsonDocument =
+    word(owner, source, id.origin, id.ordinal, entry).append(Rank, rankField(rank)).append(HasVector, Doc.flag(vector))
+  def legacyVector(owner: String, source: UUID, id: PieceId, values: Array[Float], rank: Option[Int]): BsonDocument =
+    Doc((owned(PieceDocs.key(id.origin, id.ordinal), owner, source, id.origin, id.ordinal) ++
+      List(Embedding -> Doc.vector(values), Rank -> rankField(rank), SearchEntry.Id -> Doc.text(id.id.toString)))*)
+
+  def posting(owner: String, source: UUID, id: PieceId, entry: SearchEntry): PostingEvidence =
+    PostingEvidence.fromWords(owner, source, IndexSubject.Publication(id.origin), id.id.toString,
+      entry.counted.map((term, count) => CountedWord(term, count.toLong)))
+
+  /** The portable digest is over the actual stored rows. There is no digest or word list copied from the wire. */
+  def evidence(owner: String, source: UUID, id: PieceId, width: Int, word: Option[Stored], vector: Option[Stored]): Option[LegacySearch] = {
+    val key = Key(Kind.Piece, Vector(Part.Id(id.origin), Part.Num(id.ordinal), Part.Id(id.id)))
+    def check(ok: Boolean): Unit = requireEvidence(ok, Refusal.InvalidPosting, key)
+    def owns(row: Stored): Unit = check(row.id == PieceDocs.key(id.origin, id.ordinal) && row.text(SearchEntry.Owner) == owner &&
+      row.text(SearchEntry.Source) == source.toString && row.text(SearchEntry.Generation) == id.origin.toString && row.int(SearchEntry.Ordinal) == id.ordinal)
+    def rank(row: Stored): Option[Int] = if (row.document.containsKey(Rank)) row.intOption(Rank) else Some(row.int(SearchEntry.Ordinal))
+    check(word.nonEmpty || vector.isEmpty)
+    word.map { row =>
+      owns(row)
+      check(row.text(SearchEntry.Id) == id.id.toString)
+      val explicit = row.document.containsKey(Rank)
+      check(explicit == row.document.containsKey(HasVector) && vector.nonEmpty == (!explicit || row.flag(HasVector)))
+      val ordinal = rank(row)
+      val embedding = vector.map { v =>
+        owns(v)
+        check(v.document.containsKey(Rank) == explicit && rank(v) == ordinal)
+        if (explicit) check(v.text(SearchEntry.Id) == id.id.toString)
+        PieceDocs.readVector(v, Embedding)
+      }
+      val terms = row.texts(SearchEntry.Words)
+      val counts = row.nested(SearchEntry.Counts)
+      check(terms.distinct.size == terms.size && terms.size == counts.document.size && terms.forall(term => term.nonEmpty && counts.document.containsKey(term)))
+      val actual = terms.map(term => CountedWord(term, counts.int(term).toLong))
+      check(actual.forall(_.count > 0))
+      LegacySearch(ordinal, bits(embedding, width, key), PostingEvidence.fromWords(row.text(SearchEntry.Owner),
+        UUID.fromString(row.text(SearchEntry.Source)), IndexSubject.Publication(UUID.fromString(row.text(SearchEntry.Generation))), row.text(SearchEntry.Id), actual))
+    }
+  }
 }
 
 /** What a unit writes of one piece: the piece's document, the two that make it searchable, and what the three add
@@ -52,7 +114,26 @@ private[mongodb] object SearchDocs {
   * words' document one for each word that differs: `SearchEntry.entries`). A piece of the largest size that the
   * profile admits adds 1 710 entries. */
 private[mongodb] final case class PieceWrite(ordinal: Int, tags: List[String], piece: BsonDocument, words: BsonDocument, vector: BsonDocument, indexEntries: Int)
+    extends PieceWrite.Plan {
+  def wordDocument: Option[BsonDocument] = Some(words)
+  def vectorDocument: Option[BsonDocument] = Some(vector)
+}
 private[mongodb] object PieceWrite {
+  import chronicle.storage.transfer.{Refusal, TransferFailure}
+  import chronicle.storage.transfer.Manifest.*
+
+  sealed trait Plan {
+    def piece: BsonDocument
+    def wordDocument: Option[BsonDocument]
+    def vectorDocument: Option[BsonDocument]
+    def indexEntries: Int
+    def documents: Int = 1 + wordDocument.size + vectorDocument.size
+    def bsonBytes: Long = ContentRows.size(piece) + wordDocument.iterator.map(ContentRows.size).sum + vectorDocument.iterator.map(ContentRows.size).sum
+    def largestDocument: Long = (Iterator.single(piece) ++ wordDocument.iterator ++ vectorDocument.iterator).map(ContentRows.size).max
+  }
+  final class Checked private[PieceWrite](val piece: BsonDocument, val wordDocument: Option[BsonDocument], val vectorDocument: Option[BsonDocument], val indexEntries: Int)
+      extends Plan
+
   val Documents = 3
   def of(owner: String, source: UUID, generation: UUID, piece: ProblemRows.Piece): PieceWrite = {
     val entry = SearchEntry.of(piece.chunk)
@@ -61,12 +142,50 @@ private[mongodb] object PieceWrite {
       SearchDocs.vector(owner, source, generation, piece.ordinal, piece.vector.getOrElse(throw DomainError("internal", "a piece without its vector"))),
       PieceDocs.collection.entries + entry.entries + SearchDocs.vectors.entries)
   }
-  /** The documents of `pieces`, inserted: one statement a collection. The unit has read that none of them is there:
-    * a piece is written above the last point that a recorded part of its generation added. */
-  def insert(unit: WriteUnit, pieces: Seq[PieceWrite]): Unit = {
+  /** The caller resolves the message position against this generation's bound revision and supplies its
+    * registered space's width (not the width of today's deployment). Blocks must have been closed first. */
+  def checked(owner: String, generation: StoredGeneration, width: Int, record: Record.Piece, payload: io.circe.Json,
+    link: Option[Record.PieceLink], messagePosition: Int): Checked = {
+    val key = chronicle.storage.transfer.Manifest.key(record)
+    def demand(ok: Boolean, code: Refusal): Unit = if (!ok) throw TransferFailure(code, Some(key.kind), Some(rangeOf(key)))
+    val id = record.id
+    demand(generation.id == id.origin && generation.published && !generation.retired && id.ordinal >= 0 && messagePosition >= 0 &&
+      width > 0 && width <= ponygirls.retrieval.Vectors.maxDimensions, Refusal.InvalidRecord)
+    demand(link.forall(l => l.origin == id.origin && l.id == id.id && l.position == id.ordinal && l.passageOrdinal >= 0) &&
+      (link.nonEmpty || !generation.current), Refusal.MissingLink)
+    val chunk = chronicle.api.Chunk.codecJson.decode(chronicle.Wire.ctx, payload).toOption.getOrElse(throw TransferFailure(Refusal.InvalidRecord, Some(key.kind), Some(rangeOf(key))))
+    demand(chunk.id == id.id && chunk.sessionId == generation.source && chunk.spans.size == 1 && java.lang.Double.isFinite(chunk.score), Refusal.InvalidRecord)
+    val encoded = chronicle.Wire.encode(chronicle.api.Chunk.codecJson, chunk)
+    demand(encoded == payload, Refusal.InvalidRecord)
+    val normalized = encoded.noSpaces
+    chronicle.PostgresTransferFrozenBudget.preflight(key.kind, normalized, window = false)
+    val bytes = canonicalJson(encoded)
+    record.payload match {
+      case Value.SemanticJson(expected) => demand(bytes.size <= BlockBytes && expected == encoded, Refusal.InvalidBytes)
+      case Value.Blocked(ValueForm.SemanticJson, ref) => demand(bytes.size > BlockBytes && bytes.size.toLong == ref.length && Digest.hash(bytes) == ref.sha256, Refusal.InvalidBytes)
+      case _ => demand(false, Refusal.InvalidBytes)
+    }
+    val archive = SearchDocs.floats(record.vector, width, key)
+    val legacy = record.legacySearch.map { evidence =>
+      val terms = SearchEntry.of(chunk)
+      demand(SearchDocs.posting(owner, generation.source, id, terms) == evidence.postings, Refusal.InvalidPosting)
+      val vector = SearchDocs.floats(evidence.vector, width, key)
+      (SearchDocs.legacyWord(owner, generation.source, id, terms, evidence.rank, vector.nonEmpty),
+        vector.map(SearchDocs.legacyVector(owner, generation.source, id, _, evidence.rank)), terms.entries)
+    }
+    val doc = PieceDocs.document(id, chunk, link.map(_.passageOrdinal), messagePosition, archive)
+    val result = new Checked(doc, legacy.map(_._1), legacy.flatMap(_._2), PieceDocs.collection.entries + legacy.fold(0)(_._3) +
+      legacy.flatMap(_._2).size * SearchDocs.vectors.entries)
+    demand(result.largestDocument <= ponygirls.mongodb.MongoStore.DocumentBytes && result.bsonBytes <= Bounds.Production.bytes &&
+      result.indexEntries <= ponygirls.mongodb.MongoStore.UnitIndexEntries, Refusal.Limit)
+    result
+  }
+
+  /** The documents of `pieces`, inserted: one statement per nonempty collection. */
+  def insert(unit: WriteUnit, pieces: Seq[Plan]): Unit = {
     PieceDocs.collection.in(unit).insertAll(pieces.map(_.piece))
-    SearchDocs.words.in(unit).insertAll(pieces.map(_.words))
-    SearchDocs.vectors.in(unit).insertAll(pieces.map(_.vector))
+    SearchDocs.words.in(unit).insertAll(pieces.flatMap(_.wordDocument))
+    SearchDocs.vectors.in(unit).insertAll(pieces.flatMap(_.vectorDocument))
   }
 }
 

@@ -4276,3 +4276,33 @@ represent the value. The reader and the native codecs are not wired into import 
 A registry read fetches each admitted native row only as rendering reaches it. The first row's allocation charge
 therefore does not depend on other sized candidates. Reverse owner coverage charges projected owner keys, not
 login or credential bytes.
+
+#### MongoDB publication piece readback (codec and view only)
+
+The transfer expands PostgreSQL's resolved text vectors to individual pieces. MongoDB does not import
+its text-vector dictionary. The piece's archive vector is separate from optional legacy search evidence.
+The latter can have a NULL rank or no vector; neither is inferred from the membership ordinal or the
+archive vector. This leaves ordinary publication documents unchanged. Imported archive bits travel with
+the piece during parent rewrites and are removed with it during payload erasure. The legacy word projection
+keeps the product's own terms and counts; readback measures that stored evidence rather than replaying an
+imported digest. A historical piece can have no passage link. Its piece ordinal and the source revision's
+message position are separate coordinates.
+
+Readback takes short snapshots at one witnessed native head. Pieces seek by origin and ordinal; links use
+unsigned chunk UUID order within each origin. A link page retains only its candidates and lookahead, and
+examines a bounded projection of native locators. A separate bounded seek covers gaps through unlinked
+origins, including trailing gaps. No directory survives the page and there is no new index. The family is
+not registered for import, and this work makes no claim about production disk usage or transfer time.
+
+On an owned replica, sample product singletons charged the following; these are combined product BSON
+bytes, not staged bytes or storage-engine allocation. Chunk payload and vector width change the charge.
+
+| Piece evidence | Documents / index entries / BSON bytes |
+|---|---:|
+| Archive and legacy vectors, two distinct legacy terms | 3 / 5 / 916 |
+| Archive vector, legacy terms but no legacy vector | 2 / 4 / 668 |
+| Archive vector only | 1 / 1 / 356 |
+| Legacy row with an empty word array and no vectors | 2 / 3 / 577 |
+
+A piece that does not fit is refused whole before reservation when this family is installed. There is no
+configuration that enables a larger native document or changes the wire block grid.

@@ -124,17 +124,51 @@ private[mongodb] object SpanDocs {
   * searchable is two documents under the same key in collections of their own ([[SearchDocs]]), which a retirement
   * removes while the piece stays for the views of a replaced generation. */
 private[mongodb] object PieceDocs {
+  import chronicle.storage.transfer.Manifest.{PieceId, Record}
   private val Cost = "cost"
+  val Passage = "passage"
+  private val Position = "position"
+  private val Archive = "archive"
   val collection: Collection = Collection("ch_pieces", Vector.empty)
   def key(generation: UUID, ordinal: Int): String = Keys.of(Keys.id(generation), Keys.number(ordinal))
-  def document(generation: UUID, piece: ProblemRows.Piece): BsonDocument = {
-    val encoded = Wire.encode(Chunk.codecJson, piece.chunk)
-    Doc("_id" -> Doc.text(key(generation, piece.ordinal)), PublicationRows.Value -> Doc.text(encoded.noSpaces), Cost -> Doc.long(ReadBudget.bytes(Json.obj(PublicationRows.Value -> encoded))),
-      "passage" -> Doc.int(piece.passageOrdinal), "position" -> Doc.int(piece.source.messagePosition))
+  def named(stored: Stored): (UUID, Int) = {
+    val parts = ContentRows.parts(collection, stored.id, 2)
+    ContentRows.uuid(collection, "_id", parts(0)) -> ContentRows.int(collection, parts(1))
   }
+  private def document(generation: UUID, ordinal: Int, chunk: Chunk, passage: org.bson.BsonValue, position: Int): BsonDocument = {
+    val encoded = Wire.encode(Chunk.codecJson, chunk)
+    Doc("_id" -> Doc.text(key(generation, ordinal)), PublicationRows.Value -> Doc.text(encoded.noSpaces), Cost -> Doc.long(ReadBudget.bytes(Json.obj(PublicationRows.Value -> encoded))),
+      Passage -> passage, Position -> Doc.int(position))
+  }
+  def document(generation: UUID, piece: ProblemRows.Piece): BsonDocument =
+    document(generation, piece.ordinal, piece.chunk, Doc.int(piece.passageOrdinal), piece.source.messagePosition)
+
+  /** Independent archive evidence survives removal of the serving row. Missing field is the ordinary coupled
+    * form, whose vector is only borrowed while the publication's parent is still current. BSON null is explicit
+    * archive absence and never borrows a legacy vector. */
+  def document(id: PieceId, chunk: Chunk, passage: Option[Int], position: Int, archive: Option[Array[Float]]): BsonDocument =
+    document(id.origin, id.ordinal, chunk, Doc.optional(passage)(Doc.int), position).append(Archive, Doc.optional(archive)(Doc.vector))
+
   val costFields: Bson = ContentRows.only(Cost)
   val chunkFields: Bson = ContentRows.only(PublicationRows.Value)
-  val pieceFields: Bson = ContentRows.only(PublicationRows.Value, "passage", "position")
+  val pieceFields: Bson = ContentRows.only(PublicationRows.Value, Passage, Position, Archive)
+  def position(stored: Stored): Int = stored.int(Position)
+  def link(stored: Stored, id: PieceId): Option[Record.PieceLink] =
+    stored.intOption(Passage).map { passage =>
+      if (passage < 0) PublicationRows.broken(collection, Passage)
+      Record.PieceLink(id.origin, id.id, id.ordinal, passage)
+    }
+  def independent(stored: Stored): Boolean = stored.document.containsKey(Archive)
+  def archive(stored: Stored, borrowed: => Option[Array[Float]]): Option[Array[Float]] =
+    if (!independent(stored)) borrowed
+    else if (stored.document.get(Archive).isNull) None
+    else Some(readVector(stored, Archive))
+
+  def readVector(stored: Stored, field: String): Array[Float] = {
+    val values = try stored.vector(field) catch { case scala.util.control.NonFatal(_) => throw ponygirls.mongodb.MongoFailure.stored(stored.collection, field) }
+    if (values.isEmpty || !values.forall(java.lang.Float.isFinite)) throw ponygirls.mongodb.MongoFailure.stored(stored.collection, field)
+    values
+  }
   def cost(stored: Stored): Long = stored.long(Cost)
   def chunk(stored: Stored): Chunk = PublicationRows.value(collection, Chunk.codecJson, stored.text(PublicationRows.Value))
   /** The piece of a document that holds [[pieceFields]] as a version writes it again from its parent: its chunk, its
@@ -144,7 +178,7 @@ private[mongodb] object PieceDocs {
   def piece(stored: Stored, ordinal: Int, vector: Seq[Double]): ProblemRows.Piece = {
     val value = chunk(stored)
     val span = value.spans match { case List(one) => one; case _ => throw DomainError("internal", "a stored piece without its one source span") }
-    ProblemRows.Piece(stored.int("passage"), ordinal, value, ProblemRows.Embedded.Rewritten(value.id, Some(vector)), ProblemPassages.SourceSpan(span.messageId, stored.int("position"), span.start, span.end))
+    ProblemRows.Piece(stored.int(Passage), ordinal, value, ProblemRows.Embedded.Rewritten(value.id, Some(vector)), ProblemPassages.SourceSpan(span.messageId, position(stored), span.start, span.end))
   }
 }
 
@@ -265,8 +299,14 @@ private[mongodb] object Generations {
     * piece without its vector is `projection`. */
   def members(unit: ReadUnit, parent: StoredGeneration, from: Long, until: Long): Vector[ProblemRows.Piece] = {
     val parts = Runs.ordinals(parent.holds.piece, from, math.min(until, parent.pieces.toLong))
-    val vectors = ordinals(unit, SearchDocs.vectors, PieceDocs.key, parts, SearchDocs.vectorFields, None).map((ordinal, stored) => ordinal -> SearchDocs.vector(stored)).toMap
-    ordinals(unit, PieceDocs.collection, PieceDocs.key, parts, PieceDocs.pieceFields, None).map((ordinal, stored) => PieceDocs.piece(stored, ordinal, vectors.getOrElse(ordinal, missing)))
+    val vectors = ordinals(unit, SearchDocs.vectors, PieceDocs.key, parts, SearchDocs.vectorFields, None).iterator.map((_, row) => row.id -> row).toMap
+    ordinals(unit, PieceDocs.collection, PieceDocs.key, parts, PieceDocs.pieceFields, None).map { (ordinal, stored) =>
+      val vector = PieceDocs.archive(stored, vectors.get(stored.id).map { legacy =>
+        if (legacy.document.containsKey(SearchDocs.Rank)) PublicationRows.broken(PieceDocs.collection, "archive")
+        PieceDocs.readVector(legacy, SearchDocs.Embedding)
+      }).getOrElse(missing)
+      PieceDocs.piece(stored, ordinal, vector.iterator.map(_.toDouble).toVector)
+    }
   }
   /** The tags of the pieces at `ordinals` of what `parent` holds, each that it holds: what the pieces that a version
     * puts in their place take from its lineage's counts. By the keys of those pieces and of no other, wherever the
