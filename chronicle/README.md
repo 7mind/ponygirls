@@ -305,6 +305,53 @@ is refused without advancing. This reader also refuses an authority or registry 
 need blocks, before emitting the record. Inline semantic values use the manifest's canonical JSON; adoption documents
 keep their exact stored bytes. Reading and assembling value blocks is later work.
 
+#### Private directory of oversized PostgreSQL values
+
+The refusal above describes the inline-only reader. A separate, internal registry reader maps mutation results
+and space/profile descriptors by their checked native keys. It leaves values at or below 1 MiB inline, and an
+admitted larger value becomes a reference to its canonical length and whole SHA-256. A product startup can
+still register such a profile descriptor; the current embedding manifest bounds declarations and hence spaces,
+and current mutation receipts are bounded by their response shapes. The writer at `36c6dea9c` could register a
+larger space descriptor; the current read still checks its space identity and width. Adoption documents remain opaque.
+
+The caller provides a private, owned local directory and retains its exclusive OS lock through preparation and
+cleanup. The append-only field and page indexes contain only typed keys, source/window coordinates, lengths,
+and digests. Both indexes are forced before an atomic, directory-synced replacement of their committed lengths
+and the exact consumed parent frontier. The directory is bound to the entire Frozen witness. A separate parent
+walk compares references both ways before publication; on reopen, integrity checks advance in bounded steps.
+A live handle checks the committed coverage before using it, even at EOF. File stamps bind logs to their
+owned incarnation and leaf before recovery or cleanup may modify them. Missing, incomplete, stale or foreign
+state is never EOF. A matching observed terminal pair removes the data; an empty lock anchor remains so
+cleanup cannot split ownership. Interrupted terminal cleanup is retryable, but its residue cannot be prepared.
+The prepared-order namespace uses the same handle and terminal cleanup; block recovery leaves its contents alone.
+
+A block page seeks the typed parent/field index in logarithmic field lookups, moves on the exact byte grid, and
+never scans intervening inline parents. Each probe reads and decodes the whole field descriptor, including
+any stored element positions. Only single-datum windows were timed. The fresh Frozen check covers lookup
+and materialization, even at EOF.
+Insufficient framed budget refuses rather than shrinking a block. The single-datum renderer charges TOAST
+and numeric text expansion, parse shape, UTF-8 ordering, escapes, decimals and copies before allocating each
+phase. It checks whole length and digest and slices afresh per block: approximately `V × ceil(V / 1 MiB)` byte
+work, plus parsing and sorting. A typed `Limit` refuses a datum whose charge cannot be admitted; this is not a
+containing-snapshot limit or an owner-approved source ceiling. This build refuses a proved binary expansion
+above 2 MiB, a native text bound above 16 MiB, or a JVM charge above the lesser of 256 MiB and a quarter of
+maximum heap. The registry still applies its separate native page admission before these singleton checks.
+
+In a JVM with 32,178,700,288 bytes maximum heap, a fixture with 60 nested wrappers, 2,048 scalar siblings,
+escapes and expanded numbers took 310/83/27 ms at 1 MiB and 111/102/94 ms at 8 MiB (proof/first/last window).
+The maximum sums of JMX pool peaks were 23.1 and 100.4 MB, including the fixture and runtime. For this shape
+the last admitted window was at 10,072,875 input code units (10,073,066 canonical bytes); it took 102/125/110 ms
+and peaked at 160.2 MB. A blocked parent proof also reserves one full window; one more input unit refused the
+proof itself in 102 ms. The 64 MiB proof refused in 5 ms with the already constructed fixture
+occupying 159.1 MB; excessive depth, fanout and decimal expansion also refused.
+
+On an owned PostgreSQL cluster a registered profile yielded 1,136,142 canonical bytes after reopen, with
+88 ms for its first block and 42 ms for its short tail. Direct checked reads of product-registered profiles at
+1,048,776 and 2,096,328 stored bytes took 149/65/39 and 180/113/84 ms respectively (proof/first/last), with
+16.2 and 28.8 MB maximum sums of heap pool peaks. The 8 MiB registration was refused by the renderer before
+payload fetch (22 ms); the owned 64 MiB fixture hit its existing startup statement timeout before the renderer.
+These are shape-specific measurements, not coverage guarantees for every retained PostgreSQL value.
+
 ## Chronicle immutable byte placement
 
 The internal `chronicle.storage.files` seam places immutable raw and upload bytes; it does not yet change the

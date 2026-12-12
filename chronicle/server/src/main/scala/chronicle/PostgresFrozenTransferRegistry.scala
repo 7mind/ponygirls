@@ -42,6 +42,14 @@ private[chronicle] final class PostgresFrozenTransferRegistry(fence: PostgresTra
     }
   }
 
+  private[chronicle] def blockOrderedRange(s: PostgresTransferFence.ReadSession, kind: Kind, after: Option[Cursor]): RowRange = {
+    requireOrders(s,orders)
+    orderedRange(s,kind,after).map(_._1).getOrElse(throw TransferFailure(Refusal.InvalidRecord,Some(kind)))
+  }
+
+  private[chronicle] def blockParameters(key: Key): Vector[Sql.Param] = params(key)
+  private[chronicle] def blockSpaceWidth(id: String,json: Json): Int = verifiedSpace(id,json).dimensions
+
   private def adoptionSeek(s: PostgresTransferFence.ReadSession, after: Option[Long], count: Int): PostgresManifestHistory.Page =
     try PostgresManifestHistory.seek(s.connection,s.schema,EmbeddingLedger.table,EmbeddingLedger.namespace,after,count,NativeBytes)
     catch {

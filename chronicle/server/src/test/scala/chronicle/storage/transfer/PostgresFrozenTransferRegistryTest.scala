@@ -248,32 +248,152 @@ final class PostgresFrozenTransferRegistryTest extends munit.FunSuite {
     Base64.getEncoder.withoutPadding().encodeToString(data)
   }
 
-  test("a registered profile needing blocks is refused even when it fits the native byte budget") {
+  test("a product profile crosses the inline boundary and survives a reopened block copy") {
     owned { f =>
+      import PostgresTransferBlockSeam.*
       val model = randomModel(BlockBytes*3/4+65536)
       val config = f.config.copy(annotation=f.config.annotation.copy(model=model))
+      f.db.initialize()
       Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
         db.initialize()
         val configured = db.profiles.preferred
-        val canonicalBytes = canonicalJson(configured.descriptor).size
+        val canonical = canonicalJson(configured.descriptor)
         val native = db.transaction(c => Sql.one(c,"SELECT octet_length(descriptor::text),pg_column_size(descriptor) FROM ch_index_profiles WHERE profile=?",configured.profile)(r => r.getInt(1) -> r.getInt(2)).get)
-        assert(canonicalBytes>BlockBytes,"the registered profile did not cross the inline boundary")
+        assert(canonical.size > BlockBytes,"the registered profile did not cross the inline boundary")
+        val auth = new Auth(db,config)
+        val (_, actor) = AccountFixtures.session(auth,"a")
+        val operation = ClientEnvelope(uuid(),Operation.CreateGroup("covered group"))
+        auth.mutate(actor,operation)
+        val receipt = auth.receipt(actor,operation.requestId)
         val (fence,witness) = frozen(db)
-        val reader = new PostgresFrozenTransferRegistry(fence,witness)
+        val inline = new PostgresFrozenTransferRegistry(fence,witness)
+        val reader = new PostgresFrozenTransferRegistryBlocks(inline,PostgresTransferDatumRenderer)
         val charge = run(fence.readFrozen(witness) { s =>
           import PostgresFrozenTransferRead.*
-          val range = reader.orderedRange(s,Kind.Profile,None).get._1
+          val range = inline.orderedRange(s,Kind.Profile,None).get._1
           requireOrders(s,Vector(range.order))
-          val (accepted,nativeCharge) = admit(Kind.Profile,range.candidates(s.connection,one.records),NativeBytes)
-          assertEquals(accepted.size,1)
-          nativeCharge
+          val charges = range.candidates(s.connection,wider.records)
+          // The independent probe applies the original reader's byte admission to each actual candidate.
+          assertEquals(charges.size,2)
+          charges.map { c =>
+            val (accepted,nativeCharge) = admit(Kind.Profile,List(c),NativeBytes)
+            assertEquals(accepted.size,1)
+            nativeCharge
+          }.max
         })
+        val earlier = run(fence.readFrozen(witness)(s => reader.parents(s,witness,Kind.Mutation,None,wider))).read.page
+        val mutation = earlier.records.collectFirst { case m: Record.Mutation if m.request == operation.requestId => m }.get
+        assert(mutation.result == Value.SemanticJson(ProductWire.encode(Result.codecJson,receipt)),"receipt changed on the block-aware path")
+        val spaces = run(fence.readFrozen(witness)(s => reader.parents(s,witness,Kind.Space,None,wider))).read.page.records
+        assert(spaces.contains(Record.Space(configured.embedding.id,configured.embedding.dimensions,Value.SemanticJson(configured.embedding.json))),
+          "the block-aware space path changed the verified identity or width")
+        def parentPage(dir: Directory,at: Option[Cursor],bounds: Bounds): Page =
+          run(PostgresFrozenTransferRegistryBlocks.parentPage(fence,dir,reader,Kind.Profile,at,bounds)).page
+        def independent(dir: Directory, at: Option[Cursor]): Unit = {
+          val p = run(fence.readFrozen(witness)(s => reader.parents(s,witness,Kind.Profile,at,wider))).read.page
+          dir.compare(Kind.Profile,at,wider,p)
+          p.next.foreach(c => independent(dir,Some(c)))
+        }
         val start = System.nanoTime()
-        assertEquals(refusal(reader.page(Kind.Profile,None,one)),Refusal.Limit)
-        val wallMs = (System.nanoTime()-start)/1000000
-        assert(run(fence.standing)==SourceStanding.Frozen(witness),"the refused page changed standing")
-        println(s"frozen-profile inline refusal storedBytes=${native._2} sourceTextBytes=${native._1} nativeCharge=$charge canonicalValueBytes=$canonicalBytes wallMs=$wallMs")
+        withBlockBase { base =>
+          val profile = Using.resource(PostgresTransferBlockDirectory.open(base,witness,Set(Kind.Profile))) { directory =>
+            val observed = run(fence.readFrozen(witness)(s => reader.parents(s,witness,Kind.Profile,None,wider))).read.page
+            val row = observed.records.maxBy(r => encode(r).size)
+            val shortened = Bounds(wider.records,encode(row).size.toLong)
+            val prefix = parentPage(directory,None,shortened)
+            assert(prefix.records.size == 1 && prefix.next.nonEmpty,"the framed budget did not shorten the native prefix")
+            val suffix = parentPage(directory,prefix.next,wider)
+            assert(suffix.next.isEmpty && prefix.records ++ suffix.records == observed.records,"the recorded frontier skipped a registry row")
+            independent(directory,None); directory.publish()
+            observed.records.collectFirst { case r: Record.Profile if r.id == configured.profile => r }.get
+          }
+          val reference = profile.descriptor match {
+            case Value.Blocked(ValueForm.SemanticJson,ref) => ref
+            case _ => fail("the admitted profile had no blocked descriptor")
+          }
+          val parentMs = (System.nanoTime()-start)/1000000
+          val blocks = f.reopened { reopened =>
+            val reopenedReader = new PostgresFrozenTransferRegistryBlocks(new PostgresFrozenTransferRegistry(reopened,witness),PostgresTransferDatumRenderer)
+            Using.resource(PostgresTransferBlockDirectory.open(base,witness,Set(Kind.Profile))) { directory =>
+              assertEquals(intercept[TransferFailure](directory.seek(None)).code,Refusal.NotReady)
+              var steps = 0
+              while (directory.prepareStep() == DirectoryState.Checking && steps < 20) steps += 1
+              def page(at: Option[Cursor], bounds: Bounds): IO[Page] = PostgresTransferBlockDirectory.page(reopened,directory,Vector(reopenedReader),at,bounds)
+              assertEquals(refusal(page(None,Bounds(1,BlockBytes))),Refusal.Limit)
+              val early = System.nanoTime()
+              val first = run(page(None,one))
+              val middle = System.nanoTime()
+              val last = run(page(first.next.map(c => decodeCursor(encodeCursor(c))),one))
+              val end = System.nanoTime()
+              val contended = new KindReader {
+                val kinds = reopenedReader.kinds
+                def parents(s: PostgresTransferFence.ReadSession, w: Frozen, k: Kind, after: Option[Cursor], bounds: Bounds): ParentPage =
+                  reopenedReader.parents(s,w,k,after,bounds)
+                def block(s: PostgresTransferFence.ReadSession, entry: Entry, window: Window): Bytes = {
+                  assertEquals(refusal(fence.beginCancel(witness.request.id)),Refusal.SourceBusy)
+                  reopenedReader.block(s,entry,window)
+                }
+              }
+              val held = run(PostgresTransferBlockDirectory.page(reopened,directory,Vector(contended),None,one))
+              assert(held == first,"cancellation moved standing between the index seek and native read")
+              assert(last.next.isEmpty,"a short tail advanced the block cursor")
+              val result = (first.records ++ last.records).collect { case b: Record.ValueBlock => b }
+              val proof = new ByteCheck(reference)
+              result.foreach(b => proof.block(b.offset,b.bytes))
+              proof.finish()
+              assert(result.flatMap(_.bytes) == canonical,"reopened blocks changed the configured descriptor's exact canonical bytes")
+              val lastKey = Cursor(Kind.ValueBlock,ExportWitness.Source(witness).snapshot,CursorPosition.Keyset(key(result.last)))
+              assert(run(page(Some(lastKey),one)).records.isEmpty,"a late cursor did not reach EOF")
+              assert(run(fence.standing) == SourceStanding.Frozen(witness),"the reads changed standing")
+              run(fence.beginCancel(witness.request.id))
+              assertEquals(refusal(page(Some(lastKey),one)),Refusal.SourceChanged)
+              println(s"frozen-profile blocks storedBytes=${native._2} sourceTextBytes=${native._1} nativeCharge=$charge canonicalBytes=${canonical.size} prepareMs=$parentMs firstMs=${(middle-early)/1000000} tailMs=${(end-middle)/1000000}")
+              result
+            }
+          }
+          memoryRegistry(profile,blocks,canonical)
+        }
       }
+    }
+  }
+
+  private def withBlockBase[A](use: java.nio.file.Path => A): A = {
+    val base = java.nio.file.Files.createTempDirectory("chronicle-profile-blocks")
+    try use(base) finally Using.resource(java.nio.file.Files.newDirectoryStream(base)) { stream =>
+      stream.iterator().asScala.foreach(java.nio.file.Files.delete)
+      java.nio.file.Files.delete(base)
+    }
+  }
+
+  private def memoryRegistry(row: Record.Profile, blocks: Vector[Record.ValueBlock], canonical: Bytes): Unit = {
+    val seed = Fixtures.seed()
+    val fixtureParent = seed.records.collectFirst { case p: Record.Profile => p }.get
+    val parent = fixtureParent.copy(descriptor=row.descriptor)
+    val adapted = blocks.map[Record.ValueBlock](b => Record.ValueBlock(key(parent),b.field,b.offset,b.bytes))
+    val archive = seed.replace { case p: Record.Profile if p.id == fixtureParent.id => parent }
+    val withBlocks = archive.copy(records=archive.records ++ adapted)
+    def request(p: Fixtures.Pair): FreezeRequest = FreezeRequest(FreezeId(seed.header.freeze),p.targetId,seed.header.placement)
+    def seal(p: Fixtures.Pair): IO[SealedManifest] = p.source.freeze(request(p)) *> p.source.exporting(wider)(ExportView.scan(_,wider))
+    run(Fixtures.memory(withBlocks,Fixtures.Options()).use { p => for {
+      expected <- seal(p)
+      _ <- new StoreMigration(p.source,p.target,None,seed.header.archive,request(p),wider,IO.pure(false),_ => IO.unit).run
+      reopened <- p.reopenTarget
+      _ <- reopened.exporting(wider) { v => for {
+        read <- ExportView.scan(v,wider)
+        _ <- IO(expected.requireSame(read))
+        page <- v.page(Kind.ValueBlock,None)
+        copied = page.records.collect { case b: Record.ValueBlock if b.parent == key(parent) => b }.flatMap(_.bytes)
+        _ <- IO(assert(copied == canonical,"the reopened target changed the copied registry bytes"))
+      } yield () }
+    } yield () })
+    val first = adapted.head
+    val last = adapted.last
+    val extra = Record.ValueBlock(last.parent,last.field,last.offset+BlockBytes,last.bytes)
+    val substituted = Record.ValueBlock(first.parent,first.field,first.offset,first.bytes.updated(0,(first.bytes.head ^ 1).toByte))
+    val variants = Vector(adapted.dropRight(1),adapted :+ extra,substituted +: adapted.tail)
+    variants.foreach { bad =>
+      val broken = archive.copy(records=archive.records ++ bad)
+      assertEquals(refusal(Fixtures.memory(broken,Fixtures.Options()).use(seal)),Refusal.InvalidBytes)
     }
   }
 
@@ -317,7 +437,13 @@ final class PostgresFrozenTransferRegistryTest extends munit.FunSuite {
         assert(native._1 < native._2/10,"the fixture did not exercise TOAST compression")
         val (fence,witness) = frozen(db)
         val start = System.nanoTime()
-        assertEquals(refusal(new PostgresFrozenTransferRegistry(fence,witness).page(Kind.Profile,None,one)),Refusal.Limit)
+        withBlockBase { base =>
+          val reader = new PostgresFrozenTransferRegistryBlocks(new PostgresFrozenTransferRegistry(fence,witness),PostgresTransferDatumRenderer)
+          Using.resource(PostgresTransferBlockDirectory.open(base,witness,Set(Kind.Profile))) { directory =>
+            assertEquals(refusal(PostgresFrozenTransferRegistryBlocks.parentPage(fence,directory,reader,Kind.Profile,None,one)),Refusal.Limit)
+            assertEquals(directory.recorded(Kind.Profile),PostgresTransferBlockSeam.Coverage.Start)
+          }
+        }
         val tookMs = (System.nanoTime()-start)/1000000
         assert(run(fence.standing)==SourceStanding.Frozen(witness),"the read did not leave the original freeze in place")
         println(s"frozen-profile refusal storedBytes=${native._1} sourceTextBytes=${native._2} wallMs=$tookMs")
