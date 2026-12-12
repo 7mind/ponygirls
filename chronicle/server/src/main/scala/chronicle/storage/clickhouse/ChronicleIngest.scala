@@ -13,7 +13,8 @@ private[clickhouse] enum Ingested {
   /** The request may become the next revision of its source: the owner's target, the source as the head holds it (none
     * for a source's first revision), its head revision where that was asked for, the head's description for the
     * archive index. No jobs are read to make the decision. */
-  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], indexing: Ingest.Indexing)
+  case Admitted(target: OwnerTarget, source: Option[StoredSource], head: Option[StoredRevision], described: Option[HeadDescription], indexing: Ingest.Indexing,
+    placement: Option[ClickHouseFileRows.Root])
 }
 
 /** An ingest's reads and its one block (the design's 2.4, "Ingest and revisions"; `SessionArchive.ingest`).
@@ -73,7 +74,8 @@ private[clickhouse] object Ingest {
     hint: Option[UUID], revision: Boolean): Ingested = {
     def about(source: UUID): Vector[(String, String)] = Vector(Src.name -> Src.key(source), Receipt.name -> ReceiptRow.key(source, request.requestId),
       SrcBy.name -> SrcBy.key(owner, source)) ++ Option.when(revision && request.expectedRevision >= 1)(Rev.name -> RevRow.key(source, request.expectedRevision))
-    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner)) ++ hint.toVector.flatMap(about))
+    val found = Reads.all(view, Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), Source.name -> SourceRow.key(owner, key), OwnerAccess.preference(owner),
+      FileRoot.name -> ClickHouseFileRows.RootKey) ++ hint.toVector.flatMap(about))
     /** The store's own bound of a request the port admits: the row of its revision, at its longest. */
     def kept(): Unit = {
       val row = Measure.of(RevRow.row(RevRow.largest(snapshot)))
@@ -84,6 +86,7 @@ private[clickhouse] object Ingest {
     /** The owner's target, admitted as `Database.ingestTarget` admits it: a profile this deployment does not execute
       * refuses the ingest while the owner's indexing is on. */
     val indexing = OwnerAccess.indexing(found.rows(3), policy)
+    val placement = found.rows(4).map(ClickHouseFileRows.root)
     def target: OwnerTarget = {
       val target = found.rows(1).map(TargetRow.value(_)._2).getOrElse(throw DomainError("internal", "missing owner target profile"))
       if (!catalog.knownProfiles(target.profile) && indexing.allowed) catalog.resolve(target.profile)
@@ -94,9 +97,9 @@ private[clickhouse] object Ingest {
         val admitted = target
         Check(request.expectedRevision == 0, "conflict", "expected revision mismatch; current=0")
         kept()
-        Admitted(admitted, None, None, None, indexing)
+        Admitted(admitted, None, None, None, indexing, placement)
       case Some(source) =>
-        val rows = if (hint.contains(source)) found.rows.drop(4) else Reads.all(view, about(source)).rows
+        val rows = if (hint.contains(source)) found.rows.drop(5) else Reads.all(view, about(source)).rows
         rows(1).map(ReceiptRow.value) match {
           case Some((bound, receipt)) =>
             Check(bound == digest, "conflict", "request ID bound to different payload")
@@ -112,7 +115,7 @@ private[clickhouse] object Ingest {
             Check(stored.head < MaxRevision, "too-large", RevisionLimit)
             val head = Option.when(revision)(rows.lift(3).flatten.map(RevRow.value).getOrElse(throw DomainError("internal", "head revision of a live source is missing")))
             kept()
-            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), indexing)
+            Admitted(admitted, Some(stored), head, rows(2).map(SrcByRow.value), indexing, placement)
         }
     }
   }
@@ -139,15 +142,20 @@ private[clickhouse] object Ingest {
     }
   }
 
+  final class RawBudget(val filesystem: (List[RawFiles.AtFile], (Long, Long), Int, List[RawRange], Boolean) => Unit) {
+    def native(files: List[RawFiles.AtFile], segment: Int, ranges: List[RawRange], hasSegment: Boolean): Unit =
+      filesystem(files, (0L, 0L), segment, ranges, hasSegment)
+  }
+
   /** Reserve the ordinary switch's versions before allowing a plan to spend any of the block on raw offsets.
     * All values not yet assigned have their maximum width. Changes after this admission are the engine's to judge. */
   def rawBudget(view: ReadView, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest,
-    digest: String, admission: Admitted, source: UUID): (List[RawFiles.AtFile], Int, List[RawRange], Boolean) => Unit = {
+    digest: String, admission: Admitted, source: UUID): RawBudget = {
     val next = request.expectedRevision + 1
     // An unchanged raw prefix needs no offset budget. Do not query its jobs twice for a metadata-only switch.
     val unchanged = admission.head.exists(previous => Content.extendable(snapshot) && previous.files.size == 1 &&
       previous.files.head.path == snapshot.files.head.path && previous.files.head.sha256 == snapshot.files.head.sha256 && previous.messages == snapshot.messages.size &&
-      previous.rawState.nonEmpty && Content.hex(chronicle.MessageChain.extend(chronicle.MessageChain.initial, snapshot.messages)) == previous.chain)
+      RevRow.rawEncoding(previous.rawState)._2.nonEmpty && Content.hex(chronicle.MessageChain.extend(chronicle.MessageChain.initial, snapshot.messages)) == previous.chain)
     val jobs = if (unchanged || snapshot.files.forall(_.content.isEmpty)) Vector.empty else admission.source.toVector.flatMap(known => unfinished(view, known.id))
     val ended = jobs.filter(job => job.revision < next && !(job.state == JobState.Running && job.until.exists(_ > view.stamp)))
     val partials = ended.filter(_.kept).flatMap { job =>
@@ -159,9 +167,9 @@ private[clickhouse] object Ingest {
       }
     }
     val old = ended.flatMap(job => JobRows.rows(job.superseded.copy(kept = false)).map(Measure.of) :+ Measure.deletion(JobQ.name, JobQ.key(job.id)))
-    (files, segment, ranges, hasSegment) => if (files.nonEmpty) {
+    new RawBudget((files, external, segment, ranges, hasSegment) => if (ranges.nonEmpty) {
       val stage = RawFiles.StageWidthPlaceholder
-      val identity = files.head.plan.token.owner.scopeId
+      val identity = source // only the width of the UUID matters
       val job = StoredJob(source, source, owner, next, admission.target.profile, JobState.Queued, 0L, source, 0, None, None, None, 0, None, 0L, admission.target.epoch,
         Some(Long.MaxValue), Some(false), 0)
       val first = Option.when(admission.source.isEmpty)(List(SourceRow.row(owner, key, source), ProducerRow.row(owner, source, request.source))).toList.flatten
@@ -174,11 +182,11 @@ private[clickhouse] object Ingest {
       if (stored.exists(row => RawFiles.maxControlLine(row) > limits.rawUnitRowJson))
         RawFiles.oversized("raw-index", s"a raw head-switch row can exceed the ${limits.rawUnitRowJson} byte control row bound")
       val (indexRows, indexBytes) = RawFiles.size(files, segment, limits.rawUnitRowJson)
-      val rows = 1L + stored.size + old.size + partials.iterator.map(_._1).sum + indexRows
-      val bytes = Measure.HeaderBytes + stored.map(Measure.of).sum + old.sum + partials.iterator.map(_._2).sum + indexBytes
+      val rows = 1L + stored.size + old.size + partials.iterator.map(_._1).sum + indexRows + external._1
+      val bytes = Measure.HeaderBytes + stored.map(Measure.of).sum + old.sum + partials.iterator.map(_._2).sum + indexBytes + external._2
       if (rows > limits.unitRows || bytes > limits.unitBytes)
         RawFiles.oversized("raw-index", s"the raw index and head switch need up to $rows versions and $bytes bytes; a block takes ${limits.unitRows} versions and ${limits.unitBytes} bytes")
-    }
+    })
   }
 
   /** The unit of an ingest: the request decided at the unit's head and, when it is admitted, the new head written
@@ -188,7 +196,7 @@ private[clickhouse] object Ingest {
   def commit(view: WriteView, catalog: IndexProfileCatalog, policy: ponygirls.auth.IndexingPolicy, limits: StorageLimits, owner: String, key: String, request: IngestRequest, snapshot: IngestRequest, digest: String,
     staged: StagedRevision): IngestReceipt = read(view, catalog, policy, limits, owner, key, request, snapshot, digest, Some(staged.source), revision = false) match {
     case Replayed(receipt) => receipt
-    case Admitted(target, source, _, described, indexing) =>
+    case Admitted(target, source, _, described, indexing, placement) =>
       Check(source.forall(_.id == staged.source) && source.map(_.head) == staged.base.map(_.revision), "internal", "an ingest's rows were staged for another head")
       staged.metadata.foreach {
         case MetadataFragments.Kept(stage) => Check(described.exists(_.metadataStage == stage), "internal", "the head's description names other fragments than the ingest kept")
@@ -197,12 +205,14 @@ private[clickhouse] object Ingest {
       val next = request.expectedRevision + 1
       val jobs = source.toVector.flatMap(known => unfinished(view, known.id))
       // The staged rows get their names: the unit records each stage, and the block alone makes them a revision's.
+      ClickHouseFileRows.checkPlacement(placement, RevRow.rawEncoding(staged.rawState)._1)
       val segment = staged.segment.map(of => StoredSegment(staged.source, staged.epoch, of.number, of.first, of.messages, of.raw, of.firstRecord, of.records, of.fragments,
         of.stages.map(_.fold("")(view.record))))
       segment.zip(staged.segment).foreach { (of, prepared) =>
         prepared.rawFiles.foreach { file =>
           RawFiles.Native.name(RawFiles.Naming(view, of, file), ExtentOwner(file.plan.token.owner, file.file), file.offset, file.plan)
         }
+        prepared.rawExtents.foreach(ClickHouseFilePlacement.name(view, of, _))
         view.put(SegRow.row(of))
       }
       val revision = StoredRevision(staged.source, next, UUID.randomUUID(), staged.epoch, staged.segments, staged.messages, staged.records, staged.messageBytes, staged.fragments,
