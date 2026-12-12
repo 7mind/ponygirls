@@ -800,6 +800,13 @@ rows are copied once, ordered by the wire keys (a passage UUID and within-passag
 then resolves each version independently, checking both passage aliases, spans against closed extents and counts,
 and the carried ranges of the separate Context lane. Context is not inferred from messages.
 
+The original bytes are authoritative for imported rows: if PostgreSQL accepts opening A and a later close supplies
+B, transfer still re-emits A and serves the final closed payload. In a native ClickHouse publication the closed row
+uses the closing notification's opening field. Where opening and close are in the same part and agree, this is
+exact. If a part accepts A and, after resume, a later part's closing notification supplies B instead, the native
+inverse gives B. The current product resume row (`StoredStaging` / `SGenRow`) retains the open id and ordinal but
+not those original bytes. Retaining them durably at this fence is owed to the hardening review.
+
 This part admits at most **128 authored payload rows across all origins and three lanes**, also bounding the
 whole generation and interval directories to 128 entries each. The combined retained census is capped at 4 MiB
 or the configured smaller allowance. A whole opening or description is bounded at 2 MiB and must also fit the

@@ -161,8 +161,8 @@ private[clickhouse] object Generations {
     * column `words` of `ch_pieces` holds and its text index splits again into the same words. */
   def words(chunk: Chunk): String = chronicle.SearchWords.of(chronicle.SearchWords.document(chunk)).mkString(" ")
   private def text(value: String): StagedValue = StagedValue.Text(value)
-  /** A closed passage still carries the opening that the replayed state kept while its metadata changed.
-    * Old rows can still serve their final description, but cannot supply an exact opening to transfer. */
+  /** The closed description and its accompanying opening bytes. Native publication takes the opening from
+    * its closing notification; import supplies the opening independently. Older rows serve only the description. */
   def closedValue(value: String): (PassageInfo, Option[String]) = {
     val json = Wire.parse(value)
     val fields = json.asObject.getOrElse(missing)

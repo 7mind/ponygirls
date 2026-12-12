@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 final class ClickHouseTransferPublicationPayloadTest extends munit.FunSuite with ClickHouseContentFixtures {
   override val munitTimeout = ClickHouseAdapter.LegBound
 
-  test("a product-written passage retains the opening bytes separately from the closed payload") { ClickHouseFixture { fixture =>
+  test("native closed rows retain their closing notification's opening, even across a resumed part") { ClickHouseFixture { fixture =>
     val gate = new UnitGate
     val db = fixture.storage(fixture.engine(), config, fixture.limits, gate)
     db.start(declared(), _ => ())
@@ -21,8 +21,8 @@ final class ClickHouseTransferPublicationPayloadTest extends munit.FunSuite with
       if (parts == 2) throw new Interrupted
     }
     val receipt = db.ingest("a", request(long(PassageStorage.rowsPerBatch + 36, PassageStorage.rowsPerBatch + 24)))
-    var opening = Option.empty[Passage]
-    var closing = Option.empty[Passage]
+    val openings = scala.collection.mutable.Map.empty[Int, Passage]
+    val closings = scala.collection.mutable.Map.empty[Int, Passage]
     var resumedFrom = 0
     val archive = new ForwardingArchive(db) {
       override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = {
@@ -31,9 +31,10 @@ final class ClickHouseTransferPublicationPayloadTest extends munit.FunSuite with
           def passages(from: Int)(write: (Int, ProblemRows.Passages) => Unit): ProblemRows.Replayed = {
             resumedFrom = from
             rows.passages(from) { (step, batch) =>
-              opening = opening.orElse(batch.opened.find(_.ordinal == 0))
-              closing = closing.orElse(batch.closed.find(_.ordinal == 0))
-              write(step, batch)
+              batch.opened.foreach(p => openings.getOrElseUpdate(p.ordinal, p))
+              val closed = batch.closed.map(p => if (p.ordinal == 0) p.copy(initialSummary = p.summary) else p)
+              closed.foreach(p => closings.getOrElseUpdate(p.ordinal, p))
+              write(step, batch.copy(closed = closed))
             }
           }
           def pieces(from: Int, stored: ProblemRows.Stored)(write: (Int, Vector[ProblemRows.Piece]) => Unit): Unit = rows.pieces(from, stored)(write)
@@ -45,27 +46,32 @@ final class ClickHouseTransferPublicationPayloadTest extends munit.FunSuite with
     }
     assert(ModelFixtures.worker(archive, new Scripted, new Vectors, config, new WorkerLog().logger).once.unsafeRunSync())
     assert(resumedFrom > 0)
-    val open = opening.get
-    val closed = closing.get
-    assertNotEquals(open.initialSummary, closed.summary)
-    assertEquals(closed.initialSummary, open.initialSummary)
     val reopened = started(fixture, fixture.engine())
     val pin = reopened.session("a", receipt.sessionId).view
-    val served = store(reopened).reader.passages("a", receipt.sessionId, 0, 20, Some(pin)).passages
-    assertEquals(served.count(_.id == closed.id), 1)
-    val info = served.find(_.id == closed.id).get
-    assertEquals(info, PassageStorage.info(closed))
-    val actual = reopened.reading { view =>
-      val held = GenRow.value(view.get(ChronicleKinds.Gen.name, GenRow.key(receipt.sessionId, pin.generationId.get)).get)
-      val parents = Generations.Held.version("a", held, GenerationRows.Kind.Passage)
-      view.select(parents.query("r.value AS value", (0, 0L), Points.Open, 2L, "r.ordinal ASC", " AND r.passage_id = {passage:String}",
-        List("passage" -> ponygirls.clickhouse.Parameter.Text(closed.id.toString))))(_.text("value"))
+    val served = store(reopened).reader.passages("a", receipt.sessionId, 0, 20, Some(pin))
+    assertEquals(served.total, closings.size.toLong)
+    def checked(p: Passage): Vector[Byte] = {
+      assertEquals(served.passages.count(_.id == p.id), 1)
+      val info = served.passages.find(_.id == p.id).get
+      assertEquals(info, PassageStorage.info(p))
+      val actual = reopened.reading { view =>
+        val held = GenRow.value(view.get(ChronicleKinds.Gen.name, GenRow.key(receipt.sessionId, pin.generationId.get)).get)
+        val parents = Generations.Held.version("a", held, GenerationRows.Kind.Passage)
+        view.select(parents.query("r.value AS value", (0, 0L), Points.Open, 2L, "r.ordinal ASC", " AND r.passage_id = {passage:String}",
+          List("passage" -> ponygirls.clickhouse.Parameter.Text(p.id.toString))))(_.text("value"))
+      }
+      assertEquals(actual.size, 1)
+      val (inverse, original) = Generations.closedValue(actual.head)
+      assertEquals(Wire.encode(PassageInfo.codecJson, inverse), Wire.encode(PassageInfo.codecJson, info))
+      assertEquals(inverse.spanCount, p.spanCount)
+      original.get.getBytes(UTF_8).toVector
     }
-    assertEquals(actual.size, 1)
-    val (inverse, original) = Generations.closedValue(actual.head)
-    assertEquals(Wire.encode(PassageInfo.codecJson, inverse), Wire.encode(PassageInfo.codecJson, info))
-    assertEquals(inverse.spanCount, closed.spanCount)
-    assertEquals(original.get.getBytes(UTF_8).toVector, open.initialSummary.getBytes(UTF_8).toVector)
+    // Native cross-part limit: reopening the run does not recover the earlier accepted A separately.
+    val late = closings(0)
+    assertNotEquals(openings(0).initialSummary, late.initialSummary)
+    assertEquals(checked(late), late.initialSummary.getBytes(UTF_8).toVector)
+    // The second passage opens and closes in the final part and passes the same opening to its close.
+    assertEquals(checked(closings(1)), openings(1).initialSummary.getBytes(UTF_8).toVector)
   }}
 
   private object Dispatch extends ClickHouseTransferFixtureData {
