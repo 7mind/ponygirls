@@ -53,6 +53,7 @@ final class MemoryPiecesPreparationTest extends PiecesPreparationContract(Memory
 private object MemoryPiecesPreparationFixture extends MemoryPiecesPreparationBackend(identity,true)
 
 private class MemoryPiecesPreparationBackend(decorate: RetrievalUnit => RetrievalUnit,val pieceCountSealCursor: Boolean) extends PiecesPreparationContract.Backend {
+  val forms=List(SpaceForm.Piece,SpaceForm.Text)
   import PiecesPreparationContract.{Owner,ReaderFault,Step,SwitchStop,WidePiece}
   import PiecesPreparationJournal.Journal
 

@@ -81,6 +81,7 @@ private[chronicle] object PiecesPreparationContract {
     def startTransitionProfile(config: Config): (SessionArchive,Auth)
   }
   trait Backend {
+    def forms: List[SpaceForm]
     def pieceCountSealCursor: Boolean
     def use(config: Config,form: SpaceForm)(work: Fixture => Unit): Unit
     def withAlternate(config: Config,catalog: IndexProfileCatalog)(work: Fixture => Unit): Unit
@@ -197,7 +198,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
     attempt
   }
 
-  for(form <- SpaceForm.values) test(s"$form: whole pieces, named metadata, several leaves, text first winner and empty seal") {
+  for(form <- backend.forms) test(s"$form: whole pieces, named metadata, several leaves, text first winner and empty seal") {
     val config=Fixtures.config()
     backend.use(config,form) { f =>
       val requests=List(request(1,None,0),request(2*PiecesPreparation.WorkingRows+7,None,0),request(0,None,0))

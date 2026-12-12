@@ -251,7 +251,7 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       !(first until first+size).exists(inherited.contains) })
   }
 
-  for(form <- SpaceForm.values) test(s"$form: carry split origins through child and grandchild after legacy retirement") {
+  for(form <- backend.forms) test(s"$form: carry split origins through child and grandchild after legacy retirement") {
     fixture(form) { (f,line) =>
       val root=parent(f,line,Cut)
       val old=line.head.get.pin
