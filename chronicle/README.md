@@ -3330,6 +3330,9 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   group changes and startup reconciliation. This does not move either serving search door or the publication
   writers. The initializer used by the owned fixture writes the database layout marker; it does not bind an empty
   namespace or establish serving readiness.
+  The joined assembly requires matching Chronicle and runtime document and index-entry bounds. Native views are
+  callback- and thread-confined. A native budget refusal aborts the whole write even if the caller catches it,
+  including when both Manifest switches have already run.
 - Joined write limit, on the owned MongoDB fixture with production unit limits: **24,979** revision documents fit
   alongside a source-head update, a named insert and its undo, an account disable (with epoch and admission), and
   two reserved Manifest switches. That is **25,000 charged documents and 25,003 index entries**. With **24,980**

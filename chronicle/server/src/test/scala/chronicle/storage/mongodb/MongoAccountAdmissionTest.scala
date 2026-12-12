@@ -27,7 +27,11 @@ final class MongoAccountAdmissionTest extends AccountAdmissionContract {
       val profile = port.publicationProfile
       val writes = observer
       def read[A](group: Option[UUID])(work: Reading[A]): A = prepared.search(other).readJoined { (view, account, pieces, heads) =>
-        val members = group.fold(Set.empty[String])(id => Sharing.membershipIdentities(view, Some(id), None).iterator.map(_._2.account).toSet)
+        val members = group.fold(Set.empty[String]) { id =>
+          val rows = view.in(Sharing.members.name)
+          rows.all(Query(Filters.eq("group", id.toString)).projected(ContentRows.only("user")))
+            .iterator.map(doc => Stored(Sharing.members.name, doc).text("user")).toSet
+        }
         work(account, members, pieces, heads)
       }
       def readerAtSnapshot(thread: Thread, snapshot: CountDownLatch): Unit = await(snapshot)

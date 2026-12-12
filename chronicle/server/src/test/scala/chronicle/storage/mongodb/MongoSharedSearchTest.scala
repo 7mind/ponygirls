@@ -61,8 +61,22 @@ final class MongoSharedSearchTest extends munit.FunSuite {
     modes.foreach(mode => assertEquals(search(mode).hits.map(_.session.id), List(own)))
   }}
 
+  test("the dark assembly refuses bounds that the shared runtime cannot enforce for the joined unit") { MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val prepared = new MongoSearchAdmissionFixture(fixture, (_, _) => ())
+    val storage = prepared.handle(config)
+    prepared.start(storage, config, _ => ())
+    val current = Limits.production.unit
+    for (bounds <- List(current.copy(documents = 2), current.copy(indexEntries = 2))) {
+      val smaller = Limits.production.copy(unit = bounds)
+      intercept[IllegalArgumentException](prepared.handle(prepared.runtime, config, smaller, UnitSeam.none))
+      val legacy = fixture.storage(prepared.runtime, config, smaller, UnitSeam.none)
+      assert(legacy.accounts.read(_.enabled("a")))
+    }
+  }}
+
   test("the combined native archive, account and Manifest write refuses whole at the first nonfit") {
-    import ponygirls.mongodb.{MongoStore, WriteUnit}
+    import ponygirls.mongodb.MongoStore
     import ponygirls.retrieval.*
     import ponygirls.retrieval.lexical.LexicalRule
 
@@ -102,7 +116,7 @@ final class MongoSharedSearchTest extends munit.FunSuite {
         val token = unit.beginStage(StageSpec(name, incarnation, version, None, authority, LexicalRule.id,
           mode, 1, description, owners, Some(owner), None, progress.digest, None))(Some(authority))
         assertEquals(unit.stagePart(token, StagePart.Chunks(0, Vector(chunk), Vector(values)))(Some(authority)), progress)
-        assert(unit.sealStage(token, progress, 0)(Some(authority)).sealedVersion)
+        StageSeals.finish(unit, token, progress)(Some(authority))
         token
       }
       val (piece, head) = port.writeJoined(MongoSearchUnits.Switches.Facts) { (_, _, pieces, heads) =>
@@ -116,16 +130,20 @@ final class MongoSharedSearchTest extends munit.FunSuite {
         Revisions.document(revision.copy(revision = source.head + i + 1, binding = UUID.randomUUID())))
       val cancelledRevision = source.head + firstNonfit + 1
       val cancelled = DomainError("conflict", "cancel the named archive step")
-      def writeArchive(view: WriteUnit, account: AccountUnit, count: Int): Unit = {
+      def disable(account: AccountUnit): Unit = assert(account.updated(changed, account.credential(changed).get, false))
+      def appendArchive(view: SearchNative.Writing, count: Int): Unit = {
         view.attempt {
           view.admit(1, Revisions.collection.entries)
-          Revisions.insert(view, revision.copy(revision = cancelledRevision, binding = UUID.randomUUID()))
+          view.in(Revisions.collection.name).insert(Revisions.document(revision.copy(revision = cancelledRevision, binding = UUID.randomUUID())))
           throw cancelled
         } { case `cancelled` => () }
         view.admit(count + 1L, count.toLong * Revisions.collection.entries + Sources.collection.entries)
-        Revisions.collection.in(view).insertAll(documents.take(count))
-        Sources.advance(view, id, source.head + count)
-        assert(account.updated(changed, account.credential(changed).get, false))
+        view.in(Revisions.collection.name).insertAll(documents.take(count))
+        prepared.advanceSource(view, id, source.head + count)
+      }
+      def writeArchive(view: SearchNative.Writing, account: AccountUnit, count: Int): Unit = {
+        appendArchive(view, count)
+        disable(account)
       }
       def install(pieces: RetrievalUnit, heads: RetrievalUnit): Unit = {
         pieces.installStage(piece)(Some(authority))
@@ -136,14 +154,14 @@ final class MongoSharedSearchTest extends munit.FunSuite {
         val reopened = prepared.independent(config)
         assertEquals(reopened.session(owner, id).revision, expectedRevision)
         prepared.search(reopened).readJoined { (view, account, pieces, heads) =>
-          assertEquals(account.enabled(changed), enabled)
           Vector(pieces -> piece, heads -> head).foreach { (index, token) =>
             assertEquals(index.admissionAccounts(None, 20).rows.contains(changed), enabled)
             assertEquals(index.manifestHead(name).map(_.pin), Option.when(installed)(ManifestPin(version, token.id)))
             assertEquals(index.stageStatus(token).installed.nonEmpty, installed)
           }
-          assertEquals(Revisions.collection.in(view).get(Revisions.key(id, cancelledRevision)), None)
-          assertEquals(Revisions.collection.in(view).get(Revisions.key(id, source.head + firstNonfit)).nonEmpty,
+          assertEquals(account.enabled(changed), enabled)
+          assertEquals(view.in(Revisions.collection.name).get(Revisions.key(id, cancelledRevision)), None)
+          assertEquals(view.in(Revisions.collection.name).get(Revisions.key(id, source.head + firstNonfit)).nonEmpty,
             expectedRevision == source.head + firstNonfit)
         }
       }
@@ -166,6 +184,19 @@ final class MongoSharedSearchTest extends munit.FunSuite {
         inspect(source.head, installed = false, enabled = true)
         assertEquals(legacy(prepared.independent(config)), before)
         val refusedIn = (System.nanoTime() - started) / 1e9
+        // This time both switches and the account change precede the refusal of the caller's own native budget.
+        val nativeFailure = scala.util.Try {
+          port.writeJoined(MongoSearchUnits.Switches.Pair) { (view, account, pieces, heads) =>
+            install(pieces, heads)
+            disable(account)
+            val refused = intercept[ponygirls.storage.StorageFailure](appendArchive(view, firstNonfit))
+            assertEquals(refused.failureClass, ponygirls.storage.StorageFailureClass.UnitTooLarge)
+          }
+        }
+        inspect(source.head, installed = false, enabled = true)
+        assertEquals(legacy(prepared.independent(config)), before)
+        assertEquals(nativeFailure.failed.toOption.collect { case failure: ponygirls.storage.StorageFailure => failure.failureClass },
+          Some(ponygirls.storage.StorageFailureClass.UnitTooLarge))
         val fitStarted = System.nanoTime()
         port.writeJoined(MongoSearchUnits.Switches.Pair) { (view, account, pieces, heads) =>
           writeArchive(view, account, lastFit)

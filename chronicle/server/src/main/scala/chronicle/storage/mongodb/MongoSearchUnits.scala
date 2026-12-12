@@ -18,9 +18,9 @@ private[mongodb] final class MongoSearchUnits(storage: StorageUnits, accounts: M
   def read[A](work: (AccountReading, RetrievalReads, RetrievalReads) => A): A =
     readJoined((_, account, pieces, heads) => work(account, pieces, heads))
 
-  /** Reader-authorized delivery: close the snapshot before checking its epoch on a new one. Native units are
-    * borrowed by internal callers only; neither they nor any of their collection views may escape or cross threads. */
-  def readJoined[A](work: (ReadUnit, AccountReading, RetrievalReads, RetrievalReads) => A): A = {
+  /** Reader-authorized delivery: close the snapshot before checking its epoch on a new one. All views are
+    * confined to the thread and lifetime of the callback. */
+  def readJoined[A](work: (SearchNative.Reading, AccountReading, RetrievalReads, RetrievalReads) => A): A = {
     val (answer, epoch) = storage.reading { unit =>
       val epoch = Epochs.indexing(unit)
       (readOn(unit)(work), epoch)
@@ -31,13 +31,15 @@ private[mongodb] final class MongoSearchUnits(storage: StorageUnits, accounts: M
   }
 
   /** An internal snapshot for candidate pages, journal witnesses and verification, not reader-authorized delivery. */
-  def readForFill[A](work: (ReadUnit, AccountReading, RetrievalReads, RetrievalReads) => A): A =
+  def readForFill[A](work: (SearchNative.Reading, AccountReading, RetrievalReads, RetrievalReads) => A): A =
     storage.reading(readOn(_)(work))
 
-  private def readOn[A](unit: ReadUnit)(work: (ReadUnit, AccountReading, RetrievalReads, RetrievalReads) => A): A =
+  private def readOn[A](unit: ReadUnit)(work: (SearchNative.Reading, AccountReading, RetrievalReads, RetrievalReads) => A): A =
     accounts.joinReading(unit) { account =>
       SearchUnitsViews.scoped { scope =>
-        work(unit, scope.readAccount(account), scope.reads(indexes(0).reads(unit)), scope.reads(indexes(1).reads(unit)))
+        SearchNative.reading(unit) { native =>
+          work(native, scope.readAccount(account), scope.reads(indexes(0).reads(unit)), scope.reads(indexes(1).reads(unit)))
+        }
       }
     }
 
@@ -47,11 +49,13 @@ private[mongodb] final class MongoSearchUnits(storage: StorageUnits, accounts: M
   /** Native journal/archive writes declare their documents and index entries to this same unit, once, before writing.
     * All mutations and final authority checks must finish inside the joint callback. The native borrow has the same
     * lifetime and thread discipline as `readJoined`. */
-  def writeJoined[A](switches: Switches)(work: (WriteUnit, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A =
+  def writeJoined[A](switches: Switches)(work: (SearchNative.Writing, AccountUnit, RetrievalUnit, RetrievalUnit) => A): A =
     storage.writing { unit =>
       jointOn(unit, switches) { (scope, pieces, heads) =>
         val effects = MongoSearchAdmission.Effects.Joined(fact => scope.mutate { fact.write(pieces); fact.write(heads) })
-        accounts.joinChanges(unit, effects)((account, _) => work(unit, scope.writeAccount(account), pieces, heads))
+        accounts.joinChanges(unit, effects) { (account, _) =>
+          SearchNative.writing(unit, scope)(native => work(native, scope.writeAccount(account), pieces, heads))
+        }
       }
     }
 
