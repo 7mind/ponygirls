@@ -4119,7 +4119,8 @@ run" or "a run" without one of the two names is of an earlier run.
     word, names the search rows first in its page statement as in its count, and sends no such statement.
     So an answer under a required field can differ from the one that the release before this one gave, which
     walked every operand first, and only where the fields leave a set that is now ranked exactly: a request whose
-    first count is above the bound of its limit sends, after that count, what that release sent. The comparison
+    first count is above the bound of its limit goes on with that release's statements, without the count after
+    a short pass where its first count already went to 125,001. The comparison
     is by operand. An operand whose window that release's first pass filled from more than 1,000 pieces was as
     the index gave it there and is exact now: the rows, their order, their evidence and `total` can change,
     toward the exact ranking. An operand whose pass came back short was ranked exactly by that release too, and
