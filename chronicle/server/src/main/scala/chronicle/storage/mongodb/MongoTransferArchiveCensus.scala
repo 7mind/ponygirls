@@ -35,7 +35,12 @@ private[mongodb] object MongoTransferArchiveCensus {
     val origins: Vector[OriginSlot], val files: Vector[FileSlot], val recordRanges: Vector[RawRange], val blocks: Vector[BlockSlot], val examined: Work) {
     val revisionsWithFiles: Vector[RevisionSlot] = revisions.filter(_.fileCount != 0)
   }
-  final case class Work(rows: Long, bsonBytes: Long, renderedBytes: Long, planBytes: Long, steps: Long)
+  /** Archive-query results (not server keys examined or runtime/control reads), and separate value work. */
+  final case class Work(rows: Long = 0, bsonBytes: Long = 0, renderedBytes: Long = 0, productBytes: Long = 0,
+    planBytes: Long = 0, steps: Long = 0) {
+    def include(meter: Meter): Work = copy(rows = rows + meter.rows, bsonBytes = bsonBytes + meter.nativeBytes,
+      renderedBytes = renderedBytes + meter.logicalBytes, productBytes = productBytes + meter.productBytes)
+  }
 
   private final case class Frontier(messages: Int, messageBytes: Long, fragments: Long, chain: Bytes, time: Option[Instant],
     rawLength: Long, rawState: Bytes, records: Int)
@@ -66,7 +71,7 @@ private[mongodb] object MongoTransferArchiveCensus {
     private var rawBefore = Option.empty[(FileId, Long)]
     private var phase = 0
     private var unusable = false
-    private var work = Work(0, 0, 0, 0, 0)
+    private var work = Work()
 
     private def charge(key: Key, bytes: Long): Unit = {
       if (bytes > limits.planBytes - work.planBytes) refuse(key, Refusal.Limit)
@@ -75,12 +80,13 @@ private[mongodb] object MongoTransferArchiveCensus {
     private def metered[A](key: Key)(body: Meter => A): A = {
       val meter = new Meter(key, limits)
       val result = checked(meter, Refusal.InvalidRecord)(body(meter))
-      work = work.copy(rows = work.rows + meter.rows, bsonBytes = work.bsonBytes + meter.nativeBytes, renderedBytes = work.renderedBytes + meter.logicalBytes)
+      work = work.include(meter)
       result
     }
-    private def after(collection: Collection, unit: ReadUnit, previous: Option[String]): Option[String] = {
+    private def after(collection: Collection, unit: ReadUnit, previous: Option[String]): Option[(String, Long)] = {
       val range = previous.fold(Query.all)(pos => Query(Filters.gt("_id", pos)))
-      collection.in(unit).first(range.sorted(ContentRows.ascending).projected(ContentRows.keyAlone)).map(row => Stored(collection.name, row).id)
+      collection.in(unit).first(range.sorted(ContentRows.ascending).projected(ContentRows.keyAlone))
+        .map(row => Stored(collection.name, row).id -> ContentRows.size(row))
     }
 
     /** Advances by one charge: one source, a revision's metadata, a bounded message batch or a bounded raw window.
@@ -107,9 +113,10 @@ private[mongodb] object MongoTransferArchiveCensus {
 
     private def seekSource(unit: ReadUnit): Unit = after(Sources.collection, unit, previousSource) match {
       case None => phase = 1
-      case Some(key) =>
+      case Some((key, bson)) =>
         val id = ContentRows.uuid(Sources.collection, "_id", key)
         metered(sourceKey(id)) { meter =>
+          meter.read(bson)
           val native = source(unit, id, meter)
           sourceRecord(unit, native, meter)
           charge(meter.focus, 144)
@@ -124,10 +131,11 @@ private[mongodb] object MongoTransferArchiveCensus {
 
     private def seekRevision(unit: ReadUnit): Unit = after(Revisions.collection, unit, nativeAfter) match {
       case None => closedSource(); phase = 2
-      case Some(key) =>
+      case Some((key, bson)) =>
         val (id, number) = Revisions.named(key)
         val revisionId = RevisionId(id, number)
         metered(revisionKey(Kind.Revision, revisionId)) { meter =>
+          meter.read(bson)
           val (head, tombstone) = references.getOrElse(id, meter.fail(Refusal.MissingLink))
           if (tombstone) nativeAfter = Some(key) // Deferred purge rows are no longer committed content.
           else {
@@ -195,7 +203,9 @@ private[mongodb] object MongoTransferArchiveCensus {
       metered(archiveKey(Kind.Message, of.origin, Part.Num(of.end.messages))) { meter =>
         val from = of.end.messages
         val sizes = messageSizes(unit, of.extent, from, from + math.min(128, of.extent.messages - from), meter)
-        val budget = math.min(limits.unitBytes / 4L, limits.valueBytes.toLong)
+        // Compact message JSON can grow to six times the framed product charge (escaped controls).
+        // Bound both stages of a batch, but allow a singleton to use its separately measured ceiling.
+        val budget = math.min(limits.unitBytes / 8L, limits.valueBytes.toLong)
         var charged = 0L
         val selected = sizes.takeWhile { size =>
           val take = charged == 0 || size.cost <= budget - charged

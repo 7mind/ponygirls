@@ -30,9 +30,8 @@ private[mongodb] final class MongoTransferArchiveContent(val prepared: MongoTran
     ValueRef(file.bytes, Digest.parse(file.sha256))
   }
   private def fileFor(unit: ReadUnit, slot: FileSlot, meter: Meter): StoredFile = {
-    val native = revision(unit, slot.revision, meter)
-    meter.require(native.extent.epoch == slot.epoch, Refusal.MissingLink)
-    val file = native.files.lift(slot.id.file).getOrElse(meter.fail(Refusal.MissingLink))
+    val planned = byRevision.getOrElse(slot.revision, meter.fail(Refusal.MissingLink))
+    val file = files(unit, slot.revision, slot.id.file, 1, Some(planned.fileCount), Some(slot.epoch.base), meter).head
     meter.require(file.bytes == slot.length, Refusal.TargetChanged)
     file
   }
@@ -58,17 +57,17 @@ private[mongodb] final class MongoTransferArchiveContent(val prepared: MongoTran
   }
 
   private final class ReadWork {
-    private var counted = Work(0, 0, 0, 0, 0)
+    private var counted = Work()
     def result: Work = counted
     def spend[A](focus: Key)(body: Meter => A): A = {
       val meter = new Meter(focus, limits)
       val result = checked(meter, Refusal.InvalidRecord)(body(meter))
-      counted = counted.copy(rows = counted.rows + meter.rows, bsonBytes = counted.bsonBytes + meter.nativeBytes,
-        renderedBytes = counted.renderedBytes + meter.logicalBytes, steps = counted.steps + 1)
+      counted = counted.include(meter).copy(steps = counted.steps + 1)
       result
     }
     // Stop before opening another bounded native selection, independently of the size of its encoded frame.
-    def room: Boolean = counted.bsonBytes < limits.unitBytes / 2 && counted.renderedBytes < limits.unitBytes / 2 && counted.rows < limits.unitRows / 2
+    def room: Boolean = counted.bsonBytes < limits.unitBytes / 2 && counted.renderedBytes + counted.productBytes < limits.unitBytes / 2 &&
+      counted.rows < limits.unitRows / 2
   }
   private def seek[A](rows: Vector[A], prior: Option[Key], inclusive: Boolean = false)(at: A => Key): Iterator[A] = {
     var low = 0
@@ -98,14 +97,15 @@ private[mongodb] final class MongoTransferArchiveContent(val prepared: MongoTran
     kind match {
       case Source =>
         val range = from.fold(Query.all)(prior => Query(Filters.gt("_id", idOf(prior.parts.head).toString)))
-        Sources.collection.in(unit).all(range.sorted(ContentRows.ascending).projected(ContentRows.keyAlone).limited(bounds.records))
-          .iterator.map { row =>
-            val id = ContentRows.uuid(Sources.collection, "_id", Stored(Sources.collection.name, row).id)
-            work.spend(sourceKey(id)) { meter =>
-              meter.read(ContentRows.size(row))
-              sourceRecord(unit, source(unit, id, meter), meter)
-            }
-          }
+        val selected = work.spend(from.getOrElse(Key(Source, Vector.empty))) { meter =>
+          val rows = Sources.collection.in(unit).all(range.sorted(ContentRows.ascending).projected(ContentRows.keyAlone).limited(bounds.records))
+          rows.foreach(row => meter.read(ContentRows.size(row)))
+          rows
+        }
+        selected.iterator.map { row =>
+          val id = ContentRows.uuid(Sources.collection, "_id", Stored(Sources.collection.name, row).id)
+          work.spend(sourceKey(id))(meter => sourceRecord(unit, source(unit, id, meter), meter))
+        }
       case Revision => seek(prepared.revisions, from)(_.key).map { row =>
         work.spend(row.key)(revisionRecord(unit, row, _))
       }
@@ -150,10 +150,13 @@ private[mongodb] final class MongoTransferArchiveContent(val prepared: MongoTran
         seek(emitting, from)(last).flatMap { slot =>
           val start = from.filter(k => idOf(k.parts.head) == slot.id.session && numberOf(k.parts(1)) == slot.id.revision)
             .fold(0)(k => math.max(0L, numberOf(k.parts(2)) + 1).toInt)
-          work.spend(last(slot)) { meter =>
-            val revision = rev(unit, slot, meter)
-            revision.files.iterator.zipWithIndex.drop(start).map { (file, number) =>
-              Record.RevisionFile(slot.id, number, FileId(slot.proof.origin, number), file.path, fileRef(file, meter))
+          (start until slot.fileCount by bounds.records).iterator.flatMap { first =>
+            work.spend(revisionKey(RevisionFile, slot.id, Part.Num(first))) { meter =>
+              val selected = files(unit, slot.id, first, math.min(bounds.records, slot.fileCount - first), Some(slot.fileCount), None, meter)
+              selected.zipWithIndex.map { (file, index) =>
+                val number = first + index
+                Record.RevisionFile(slot.id, number, FileId(slot.proof.origin, number), file.path, fileRef(file, meter))
+              }.iterator
             }
           }
         }
@@ -202,7 +205,7 @@ private[mongodb] final class MongoTransferArchiveContent(val prepared: MongoTran
     var last = Option.empty[Key]
     var more = true
     var stopped = false
-    while (!stopped && count < bounds.records && work.room) {
+    while (!stopped && count < bounds.records && (count == 0 || work.room)) {
       if (!rows.hasNext) { more = false; stopped = true }
       else {
         val row = rows.next()

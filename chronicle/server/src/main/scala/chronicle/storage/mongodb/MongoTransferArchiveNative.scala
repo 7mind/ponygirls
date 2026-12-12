@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{ArchiveProjection, DomainError, EpochWriter, ResumableSha256, UploadValidation, Wire}
+import chronicle.{ArchiveProjection, DomainError, EpochWriter, JsonUtf8Size, ResumableSha256, UploadValidation, Wire}
 import chronicle.api.Message
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
@@ -24,6 +24,7 @@ private[mongodb] object MongoTransferArchiveNative {
     var rows = 0
     var nativeBytes = 0L
     var logicalBytes = 0L
+    var productBytes = 0L
     def fail(code: Refusal): Nothing = refuse(focus, code)
     def require(ok: Boolean, code: Refusal): Unit = if (!ok) fail(code)
     def read(bson: Long): Unit = {
@@ -32,8 +33,12 @@ private[mongodb] object MongoTransferArchiveNative {
       nativeBytes += bson
     }
     def rendered(bytes: Long): Unit = {
-      require(bytes >= 0 && bytes <= limits.valueBytes && bytes <= limits.unitBytes - logicalBytes, Refusal.Limit)
+      require(bytes >= 0 && bytes <= limits.valueBytes && bytes <= limits.unitBytes - logicalBytes - productBytes, Refusal.Limit)
       logicalBytes += bytes
+    }
+    def reconstruct(bytes: Long): Unit = {
+      require(bytes > 0 && bytes <= limits.valueBytes && bytes <= limits.unitBytes - logicalBytes - productBytes, Refusal.Limit)
+      productBytes += bytes
     }
   }
 
@@ -60,10 +65,13 @@ private[mongodb] object MongoTransferArchiveNative {
     val size = in.aggregate(Seq(Doc("$match" -> Doc("_id" -> Doc.text(id))),
       Doc("$project" -> Doc("_id" -> Doc.int(0), "bytes" -> Doc("$bsonSize" -> Doc.text("$$ROOT"))))), None)
     meter.require(size.size == 1, Refusal.MissingLink)
+    meter.read(ContentRows.size(size.head))
     val bytes = size.head.getInt32("bytes").getValue.toLong
     meter.require(bytes <= meter.limits.valueBytes, Refusal.Limit)
-    meter.read(bytes)
-    in.get(id).getOrElse(meter.fail(Refusal.MissingLink))
+    meter.read(bytes) // Charge the measured BSON before fetching it, at this same snapshot.
+    val row = in.get(id).getOrElse(meter.fail(Refusal.MissingLink))
+    meter.require(ContentRows.size(row) == bytes, Refusal.TargetChanged)
+    row
   }
 
   def revision(unit: ReadUnit, id: RevisionId, meter: Meter): StoredRevision = checked(meter, Refusal.InvalidRecord) {
@@ -72,6 +80,25 @@ private[mongodb] object MongoTransferArchiveNative {
       row.messages >= 0 && row.chain.size == 32 && row.files.forall(file => file.bytes >= 0 && file.bytes != Long.MaxValue), Refusal.InvalidRecord)
     row
   }
+
+  /** Read just the ordinal interval, never the whole embedded manifest or its preceding file entries.
+    * The server still fetches the one revision document by its primary key. */
+  def files(unit: ReadUnit, id: RevisionId, start: Int, count: Int, expectedCount: Option[Int], expectedBase: Option[Int], meter: Meter): Vector[StoredFile] =
+    checked(meter, Refusal.InvalidRecord) {
+      meter.require(id.revision > 0 && start >= 0 && count > 0, Refusal.InvalidRecord)
+      val query = Seq(
+        Doc("$match" -> Doc("_id" -> Doc.text(Revisions.key(id.session, id.revision)))),
+        Doc("$project" -> Doc("_id" -> Doc.int(0), "base" -> Doc.int(1), "count" -> Doc("$size" -> Doc.text("$files")),
+          "files" -> Doc("$slice" -> Doc.array(List(Doc.text("$files"), Doc.int(start), Doc.int(count)))))))
+      val rows = Revisions.collection.in(unit).aggregate(query, None)
+      val row = rows.headOption.getOrElse(meter.fail(Refusal.MissingLink))
+      meter.read(ContentRows.size(row))
+      val stored = Stored(Revisions.collection.name, row)
+      meter.require(expectedCount.forall(_ == stored.int("count")) && expectedBase.forall(_ == stored.int("base")), Refusal.TargetChanged)
+      val selected = Revisions.files(stored).toVector
+      meter.require(selected.size == count, Refusal.MissingLink)
+      selected
+    }
 
   def source(unit: ReadUnit, id: UUID, meter: Meter): StoredSource = checked(meter, Refusal.InvalidRecord) {
     val row = Sources.source(point(unit, Sources.collection, id.toString, meter))
@@ -118,30 +145,55 @@ private[mongodb] object MongoTransferArchiveNative {
     def value: Value = if (bytes.size <= BlockBytes) Value.SemanticJson(json)
       else Value.Blocked(ValueForm.SemanticJson, ValueRef(bytes.size.toLong, Digest.hash(bytes)))
   }
-  /** Canonical numbers are rendered in plain decimal. Bound that expansion before the frozen renderer can
-    * materialize it, even for an envelope read from older data. The product's normal writer uses fixed integers. */
-  def semantic(json: Json, lexicalBytes: Long, meter: Meter): Semantic = {
-    var room = lexicalBytes
-    def numbers(value: Json, depth: Int): Unit = {
-      meter.require(depth <= 128, Refusal.Limit)
-      value.asNumber.foreach { number =>
-        val decimal = number.toBigDecimal.getOrElse(meter.fail(Refusal.InvalidRecord)).bigDecimal
-        val possible = decimal.precision().toLong + math.abs(decimal.scale().toLong) + 3L
-        room = Math.addExact(room, math.max(0L, possible - number.toString.length))
-        meter.require(room <= meter.limits.valueBytes, Refusal.Limit)
-      }
-      value.asObject.foreach(_.values.foreach(numbers(_, depth + 1)))
-      value.asArray.foreach(_.foreach(numbers(_, depth + 1)))
+  /** Same compact string representation as the frozen renderer, with plain decimal numbers measured
+    * without allocating their expanded text. Object order changes no byte count. This is not ReadBudget. */
+  def semantic(json: Json, meter: Meter): Semantic = {
+    var length = 0L
+    def add(bytes: Long): Unit = {
+      length = Math.addExact(length, bytes)
+      meter.require(length <= meter.limits.valueBytes, Refusal.Limit)
     }
-    numbers(json, 0)
-    meter.rendered(room)
+    def size(value: Json, depth: Int): Unit = {
+      meter.require(depth <= 128, Refusal.Limit)
+      value.fold(
+        add(4),
+        boolean => add(if (boolean) 4 else 5),
+        number => {
+          val decimal = number.toBigDecimal.getOrElse(meter.fail(Refusal.InvalidRecord)).bigDecimal.stripTrailingZeros()
+          val p = decimal.precision().toLong
+          val s = decimal.scale().toLong
+          add(if (decimal.signum() == 0) 1L else {
+            val sign = if (decimal.signum() < 0) 1 else 0
+            sign + (if (s <= 0) p - s else if (p > s) p + 1 else s + 2)
+          })
+        },
+        text => add(JsonUtf8Size.string(text)),
+        items => {
+          add(2L + (items.size - 1).max(0))
+          items.foreach(size(_, depth + 1))
+        },
+        fields => {
+          add(2L + (fields.size - 1).max(0))
+          fields.toIterable.foreach { (key, member) => add(1 + JsonUtf8Size.string(key)); size(member, depth + 1) }
+        })
+    }
+    size(json, 0)
+    meter.rendered(length)
     val bytes = canonicalJson(json)
-    meter.require(bytes.size <= room, Refusal.InvalidRecord)
+    meter.require(bytes.size == length, Refusal.InvalidRecord)
     Semantic(json, bytes)
   }
+  /** Only the envelope that the product codec itself represents may cross the transfer boundary. */
+  def productEnvelope(text: String, supplied: Semantic, meter: Meter): (chronicle.api.IngestRequest, String, Semantic) = {
+    val request = Revisions.request(text)
+    val encoded = Revisions.envelope(request)
+    val product = semantic(Wire.parse(encoded), meter)
+    meter.require(supplied.bytes == product.bytes, Refusal.InvalidRecord)
+    (request, encoded, product)
+  }
   def envelope(row: StoredRevision, meter: Meter): Semantic = checked(meter, Refusal.InvalidRecord) {
-    row.request // Require the saved object to be usable by the product codec, not merely parseable JSON.
-    semantic(Wire.parse(row.envelope), row.envelope.getBytes(UTF_8).length.toLong, meter)
+    val supplied = semantic(Wire.parse(row.envelope), meter)
+    productEnvelope(row.envelope, supplied, meter)._3
   }
   def digest(of: Semantic, meter: Meter): Option[String] = of.json.asObject.flatMap(_.apply("digest")) match {
     case None => None
@@ -150,24 +202,25 @@ private[mongodb] object MongoTransferArchiveNative {
 
   def messageSizes(unit: ReadUnit, extent: RevisionExtent, first: Int, until: Int, meter: Meter): Vector[SizedMessage] =
     checked(meter, Refusal.InvalidDensity) {
-      val sizes = Content.sizes(unit, extent, first, until, None)
+      val sizes = Content.archiveSizes(unit, extent, first, until, meter.read)
       sizes.foreach { size =>
-        meter.read(128) // fixed numeric projection and the fixed-width primary key
         meter.require(size.size >= 0 && size.size <= size.cost && size.cost > 0 && size.step > 0, Refusal.InvalidRecord)
       }
       sizes
     }
   def messages(unit: ReadUnit, extent: RevisionExtent, sizes: Vector[SizedMessage], meter: Meter): Vector[Message] =
     checked(meter, Refusal.InvalidRecord) {
-      sizes.foreach(size => meter.rendered(size.cost))
-      Content.archiveValues(unit, extent, sizes, meter.read)
+      sizes.foreach(size => meter.reconstruct(size.cost))
+      var splitBytes = 0L
+      Content.archiveValues(unit, extent, sizes, meter.read, rest => {
+        meter.require(rest <= meter.limits.valueBytes && rest <= meter.limits.unitBytes - meter.productBytes - splitBytes, Refusal.Limit)
+        splitBytes += rest
+      })
     }
   def messageValue(message: Message, size: SizedMessage, meter: Meter): Semantic = checked(meter, Refusal.InvalidRecord) {
     val value = Wire.encode(Message.codecJson, message)
-    // The product's checked message reply already charged this JSON plus its frame before materialization.
-    val canonical = canonicalJson(value)
-    meter.require(canonical.size <= size.cost, Refusal.InvalidRecord)
-    Semantic(value, canonical)
+    meter.require(Cut.messageCost(value) == size.cost, Refusal.InvalidRecord)
+    semantic(value, meter)
   }
   def measures(message: Message, size: SizedMessage): (Long, Long, Option[Instant]) = {
     val bytes = Wire.encode(Message.codecJson, message).noSpaces.getBytes(UTF_8).length.toLong
@@ -178,7 +231,7 @@ private[mongodb] object MongoTransferArchiveNative {
   def raw(unit: ReadUnit, epoch: ContentEpoch, file: Int, end: Long, from: Long, length: Int, meter: Meter): Array[Byte] =
     checked(meter, Refusal.InvalidBytes) {
       meter.require(from >= 0 && from <= end && length >= 0 && length <= end - from, Refusal.InvalidBytes)
-      meter.require(length <= meter.limits.valueBytes && length <= meter.limits.unitBytes - meter.logicalBytes, Refusal.Limit)
+      meter.require(length <= meter.limits.valueBytes && length <= meter.limits.unitBytes - meter.logicalBytes - meter.productBytes, Refusal.Limit)
       meter.logicalBytes += length
       val out = new Array[Byte](length)
       var position = 0

@@ -4,7 +4,6 @@ import chronicle.{StorageFailure, StorageFailureClass, UploadValidation, Wire}
 import chronicle.api.{Message, SourceIdentity}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
-import io.circe.Json
 import java.time.Instant
 import ponygirls.mongodb.MongoStore
 
@@ -33,13 +32,23 @@ private[mongodb] object MongoTransferArchiveAdmission {
     }
     Measured(result.result(), Cost(documents, keys, bytes, largest))
   }
-  private def checkSemantic(expected: Value, bytes: Bytes, meter: Meter): Json = checked(meter, Refusal.InvalidRecord) {
+  private def checkSemantic(expected: Value, bytes: Bytes, meter: Meter): Semantic = checked(meter, Refusal.InvalidRecord) {
     meter.require(bytes.size <= meter.limits.valueBytes, Refusal.Limit)
     val json = Wire.parse(Content.decoded(bytes.toArray))
-    val restored = semantic(json, bytes.size.toLong, meter)
+    val restored = semantic(json, meter)
     meter.require(restored.bytes == bytes, Refusal.InvalidBytes)
     meter.require(restored.value == expected, Refusal.InvalidRecord)
-    json
+    restored
+  }
+
+  private def coordinate(origin: ArchiveOrigin, epoch: ContentEpoch, meter: Meter): Unit = {
+    meter.require(epoch.base > 0, Refusal.InvalidRecord)
+    origin match {
+      case ArchiveOrigin.Legacy(id) =>
+        meter.require(id.revision > 0, Refusal.InvalidRecord)
+        meter.require(id.session == epoch.source && id.revision == epoch.base, Refusal.MissingLink)
+      case _: ArchiveOrigin.Epoch => () // The caller has independently resolved the epoch's UUID to this native base.
+    }
   }
 
   /** A source's optional pointer is resolved separately against its own generation, never synthesized from head. */
@@ -63,9 +72,9 @@ private[mongodb] object MongoTransferArchiveAdmission {
     evidence: CutEvidence, limits: Limits = production): StoredRevision = {
     val meter = new Meter(key(record), limits)
     checked(meter, Refusal.InvalidRecord) {
-      val json = checkSemantic(record.envelope, canonical, meter)
-      val stored = Semantic(json, canonical)
-      val request = Revisions.request(json.noSpaces)
+      meter.require(record.id.revision > 0 && base > 0 && base <= record.id.revision, Refusal.InvalidRecord)
+      val supplied = checkSemantic(record.envelope, canonical, meter)
+      val (request, encoded, stored) = productEnvelope(supplied.json.noSpaces, supplied, meter)
       meter.require(digest(stored, meter) == record.digest && record.prefix == evidence.prefix && record.messages >= 0, Refusal.InvalidRecord)
       meter.require(origin.id == record.origin && origin.session == record.id.session && origin.messageEnd >= record.messages &&
         files.size == record.files && files.zipWithIndex.forall { (file, index) =>
@@ -78,14 +87,14 @@ private[mongodb] object MongoTransferArchiveAdmission {
           false -> None
         case ArchiveOrigin.Epoch(id) =>
           val prefix = evidence.prefix.getOrElse(meter.fail(Refusal.InvalidRecord))
-          meter.require(base > 0 && base <= record.id.revision && files.size == 1 && origin.rawPath.contains(files.head.path) &&
+          meter.require(files.size == 1 && origin.rawPath.contains(files.head.path) &&
             files.head.prefix.length == prefix.rawBytes && record.digest.contains(files.head.prefix.sha256.hex) && origin.recordEnd >= prefix.recordCount &&
             prefix.messageCount == record.messages && prefix.messageChain == evidence.chain && prefix.messageTime == evidence.latest, Refusal.InvalidRecord)
           true -> Option.when(base == record.id.revision)(id)
       }
       val native = StoredRevision(record.id.session, record.id.revision, record.binding, base, record.messages,
         files.map(file => StoredFile(file.path, file.prefix.sha256.hex, file.prefix.length)).toList, evidence.chain.bytes,
-        extendable, evidence.latest.map(_.toString), Revisions.described(request), json.noSpaces, identity)
+        extendable, evidence.latest.map(_.toString), Revisions.described(request), encoded, identity)
       meter.require(ContentRows.size(Revisions.document(native)) <= math.min(limits.valueBytes, MongoStore.DocumentBytes), Refusal.Limit)
       native
     }
@@ -95,11 +104,15 @@ private[mongodb] object MongoTransferArchiveAdmission {
     limits: Limits = production): Measured = {
     val meter = new Meter(key(record), limits)
     checked(meter, Refusal.InvalidRecord) {
-      val json = checkSemantic(record.message, canonical, meter)
-      val message = Wire.decode(Message.codecJson, json)
+      coordinate(record.origin, epoch, meter)
+      meter.require(record.position >= 0 && record.position < Int.MaxValue, Refusal.InvalidRecord)
+      val supplied = checkSemantic(record.message, canonical, meter)
+      meter.reconstruct(Cut.messageCost(supplied.json))
+      val message = Wire.decode(Message.codecJson, supplied.json)
       UploadValidation.message(message)
-      meter.require(record.position >= 0 && message.id == record.id && canonicalJson(Wire.encode(Message.codecJson, message)) == canonical,
-        Refusal.InvalidRecord)
+      val product = Wire.encode(Message.codecJson, message)
+      meter.require(message.id == record.id && Cut.messageCost(product) == Cut.messageCost(supplied.json) &&
+        semantic(product, meter).bytes == canonical, Refusal.InvalidRecord)
       try measured(UploadCommit.storedMessage(epoch, record.position, message, content), meter, bounds, content)
       catch {
         case e: StorageFailure if e.failureClass == StorageFailureClass.UnitTooLarge => meter.fail(Refusal.Limit)
@@ -110,8 +123,10 @@ private[mongodb] object MongoTransferArchiveAdmission {
   def fileBlock(record: Record.FileBlock, epoch: ContentEpoch, end: ValueRef, content: ContentLimits, bounds: UnitBounds): Measured = {
     val meter = new Meter(key(record), production)
     checked(meter, Refusal.InvalidBytes) {
-      encode(record)
-      meter.require(record.offset < end.length && record.bytes.size.toLong == math.min(BlockBytes.toLong, end.length - record.offset), Refusal.InvalidBytes)
+      coordinate(record.file.origin, epoch, meter)
+      meter.require(record.file.file >= 0 && record.file.file < Int.MaxValue, Refusal.InvalidRecord)
+      meter.require(record.offset >= 0 && record.offset < end.length && end.length < Long.MaxValue && record.offset % BlockBytes == 0 &&
+        record.bytes.size.toLong == math.min(BlockBytes.toLong, end.length - record.offset), Refusal.InvalidBytes)
       measured(MongoFilePlacement.Native.writes(epoch, record.file.file, record.offset, record.bytes.toArray, content.rawBytes), meter, bounds, content)
     }
   }

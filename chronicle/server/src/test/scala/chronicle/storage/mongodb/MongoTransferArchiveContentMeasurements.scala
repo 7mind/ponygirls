@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.{Fixtures, IndexProfileCatalog, MessageChain, ReadBudget, UploadFixtures, Wire}
-import chronicle.api.Message
+import chronicle.api.{Message, RawFile}
 import chronicle.storage.transfer.Manifest.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
@@ -149,8 +149,33 @@ private[mongodb] object MongoTransferArchiveContentMeasurements {
     }
     require(block.bytes == canonical.drop(offset.toInt))
   }
+  private def lateFile(): Unit = MongoFixture { fixture =>
+    val count = 128
+    val config = Fixtures.config().copy(maxFiles = count)
+    val storage = fixture.storage(config)
+    storage.start(chronicle.ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val hash = Wire.hash("")
+    val dir = "directory/" + "x" * 96
+    val files = (0 until count).map(i => RawFile(f"$dir/$i%03d.jsonl", hash, "")).toList
+    val made = storage.ingest("a", Fixtures.snapshot().copy(digest = hash, messages = Nil, files = files))
+    val id = RevisionId(made.sessionId, made.revision)
+    val at = witness(storage, fixture.db.name)
+    val archive = prepare(storage, at)
+    val bounds = Bounds(1, Bounds.Production.bytes)
+    val prior = Key(Kind.RevisionFile, Vector(Part.Id(id.session), Part.Num(id.revision), Part.Num(count - 2)))
+    val cursor = Some(Cursor(Kind.RevisionFile, at.snapshot, CursorPosition.Keyset(prior)))
+    val (last, work) = timed("late revision-file ordinal") {
+      storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, cursor, bounds))
+    }
+    require(last.records == Vector(Record.RevisionFile(id, count - 1, FileId(ArchiveOrigin.Legacy(id), count - 1), files.last.path,
+      ValueRef(0, Digest.parse(hash)))))
+    val (eof, end) = timed("revision-file EOF")(storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, last.next, bounds)))
+    require(eof == Page(Vector.empty, None))
+    println(s"revision-file manifest entries=$count late=$work eof=$end")
+  }
   def main(args: Array[String]): Unit = {
     legacy()
     edge()
+    lateFile()
   }
 }

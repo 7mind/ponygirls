@@ -93,6 +93,20 @@ final class MongoTransferArchiveContentTest extends munit.FunSuite with MongoPub
 
   import MongoTransferArchiveContentCases.*
   private val one = Bounds(1, Bounds.Production.bytes)
+  private val contentKinds = Vector(Kind.Source, Kind.Revision, Kind.Origin, Kind.Message, Kind.RecordKey, Kind.RevisionFile, Kind.File, Kind.FileBlock)
+
+  private def checkContent(storage: MongoStorage, at: ExportWitness.Target, archive: MongoTransferArchiveContent, expected: Vector[Record]): Unit =
+    contentKinds.foreach { kind =>
+      assertEquals(readArchive(storage, at, archive, kind, one).map(encode), expected.filter(_.kind == kind).sortBy(key)(using keyOrder).map(encode), kind.toString)
+    }
+
+  private def envelopeOf(input: IngestRequest): io.circe.Json =
+    Wire.encode(IngestRequest.codecJson, input).mapObject(_.remove("messages").remove("files"))
+
+  private def refusal(record: Record, code: Refusal)(attempt: => Any): Unit = {
+    val got = intercept[TransferFailure](attempt)
+    assertEquals((got.code, got.kind, got.range), (code, Some(record.kind), Some(rangeOf(key(record)))))
+  }
 
   test("line-aligned legacy and epoch diverge on append; each historical committed cut and the raw-only extension read back exactly") { MongoFixture { fixture =>
     val storage = started(fixture)
@@ -291,11 +305,191 @@ final class MongoTransferArchiveContentTest extends munit.FunSuite with MongoPub
     assertEquals(storage.raws(4096).raw("a", id.session, Some(id.revision)).files, input.files)
     val at = witness(storage, fixture.db.name)
     val prepared = prepare(storage, at)
-    Vector(expectedSource, expectedRevision, expectedMessage, expectedOrigin, expectedFile, expectedBlock).foreach { expected =>
-      val found = readArchive(storage, at, prepared, expected.kind).head
-      compare(expected, found)
-    }
+    checkContent(storage, at, prepared, Vector(expectedSource, expectedRevision, expectedMessage, expectedOrigin,
+      expectedFile, Record.File(fileId, ref), expectedBlock))
   }}
+
+  test("epoch admission builds a portable base and extension and gives back all committed record streams") { MongoFixture { fixture =>
+    import MongoTransferArchiveAdmission.*
+    val storage = started(fixture)
+    val identity = UploadFixtures.source()
+    val first = UploadFixtures.header(3) ++ UploadFixtures.pi("m0", "s", "user", "base", 1)
+    val second = first ++ UploadFixtures.Content(List("""{"id":"late","uuid":"also-late"}"""), Nil)
+    val input = Vector(UploadFixtures.request(identity, 0, first), UploadFixtures.request(identity, 1, second))
+    val session = UUID.randomUUID()
+    val uuid = UUID.randomUUID()
+    val origin = ArchiveOrigin.Epoch(uuid)
+    val physical = ContentEpoch(session, 1)
+    val fileId = FileId(origin, 0)
+    val path = input.head.files.head.path
+    val expectedOrigin: Record.Origin = Record.Origin(origin, session, Some(path), 1, 3)
+    val expectedSource: Record.Source = Record.Source(session, "a", chronicle.Uploads.sourceKey(identity), 2, None, false)
+    val revisions = input.zip(Vector(2, 3)).map { (request, recordCount) =>
+      val id = RevisionId(session, request.expectedRevision + 1)
+      val file = request.files.head
+      val raw = file.content.getBytes(UTF_8)
+      val chain = Digest(MessageChain.extend(MessageChain.initial, request.messages).toVector)
+      val time = request.messages.flatMap(_.timestamp.map(Instant.parse)).maxOption
+      val messageBytes = request.messages.map(m => Wire.encode(Message.codecJson, m).noSpaces.getBytes(UTF_8).length.toLong).sum
+      val prefix = Prefix(request.messages.size, recordCount, raw.length.toLong, messageBytes, 1L,
+        ResumableSha256().update(raw).state.toVector, chain, time)
+      val envelope = envelopeOf(request)
+      val revision: Record.Revision = Record.Revision(id, UUID.randomUUID(), origin, Some(request.digest), Value.SemanticJson(envelope), Some(prefix), 1, 1)
+      val fileCut: Record.RevisionFile = Record.RevisionFile(id, 0, fileId, path, ValueRef(raw.length.toLong, Digest.parse(file.sha256)))
+      val stored = MongoTransferArchiveAdmission.revision(revision, canonicalJson(envelope), expectedOrigin, physical.base, Vector(fileCut),
+        CutEvidence(chain, time, Some(prefix)))
+      (revision, fileCut, stored)
+    }
+    val value = Wire.encode(Message.codecJson, first.messages.head)
+    val expectedMessage: Record.Message = Record.Message(origin, 0, first.messages.head.id, Value.SemanticJson(value))
+    val messageRows = message(expectedMessage, canonicalJson(value), physical, ContentLimits.production, UnitBounds.production).rows
+    val bytes = utf8(second.raw)
+    val finalRef = ValueRef(bytes.size.toLong, Digest.parse(Wire.hash(second.raw)))
+    val finalBlock: Record.FileBlock = Record.FileBlock(fileId, 0L, bytes)
+    val rawRows = fileBlock(finalBlock, physical, finalRef, ContentLimits.production, UnitBounds.production).rows
+    storage.writing { unit =>
+      Sources.insert(unit, MongoTransferArchiveAdmission.source(expectedSource, Some(identity), None))
+      revisions.foreach { (_, _, stored) => Revisions.insert(unit, stored) }
+      Ingest.insert(unit, messageRows ++ rawRows, ContentLimits.production)
+    }
+    input.foreach { request =>
+      assertEquals(storage.raws(4096).raw("a", session, Some(request.expectedRevision + 1)).files, request.files)
+    }
+    val expectedKeys = Vector(0 -> "s", 1 -> "m0", 2 -> "late", 2 -> "also-late").map { (index, id) =>
+      Record.RecordKey(origin, index, Digest.parse(Wire.hash(id)))
+    }
+    val observed = witness(storage, fixture.db.name)
+    val archive = prepare(storage, observed)
+    val reopened = fixture.storage(config)
+    checkContent(reopened, observed, archive, Vector(expectedSource, expectedOrigin, expectedMessage, Record.File(fileId, finalRef), finalBlock) ++
+      revisions.flatMap { (revision, file, _) => Vector(revision, file) } ++ expectedKeys)
+  }}
+
+  test("message admission and native readback distinguish escaped canonical bytes from the framed product charge") { MongoFixture { fixture =>
+    import MongoTransferArchiveAdmission.*
+    val storage = started(fixture)
+    val limits = MongoTransferArchiveNative.production.copy(valueBytes = 2048)
+    val rawInput = Fixtures.snapshot()
+    val empty = rawInput.messages.head.copy(text = "", recordIndex = 0)
+    def json(m: Message) = Wire.encode(Message.codecJson, m)
+    val del = empty.copy(id = "del", text = "\u007f" * 32)
+    val frame = empty.copy(id = "ascii")
+    val productFrame = chronicle.ReadBudget.bytes(io.circe.Json.obj("value" -> json(frame))).toInt
+    val fits = frame.copy(text = "s" * (limits.valueBytes - productFrame))
+    val canonicalFrame = canonicalJson(json(frame)).size
+    val tooWide = frame.copy(text = "s" * (limits.valueBytes - 10 - canonicalFrame))
+    val tooEscaped = del.copy(text = "\u007f" * (limits.valueBytes / 6 + 1))
+    val input = rawInput.copy(messages = List(del, fits))
+    val id = RevisionId(UUID.randomUUID(), input.expectedRevision + 1)
+    val physical = ContentEpoch(id.session, id.revision)
+    val origin = ArchiveOrigin.Legacy(id)
+    val file = input.files.head
+    val bytes = utf8(file.content)
+    val fileId = FileId(origin, 0)
+    val ref = ValueRef(bytes.size.toLong, Digest.parse(file.sha256))
+    val expectedOrigin: Record.Origin = Record.Origin(origin, id.session, None, 2, 0)
+    val expectedFile: Record.RevisionFile = Record.RevisionFile(id, 0, fileId, file.path, ref)
+    val expectedBlock: Record.FileBlock = Record.FileBlock(fileId, 0L, bytes)
+    val expectedSource: Record.Source = Record.Source(id.session, "a", chronicle.Uploads.sourceKey(input.source), id.revision, None, false)
+    val envelope = envelopeOf(input)
+    val expectedRevision: Record.Revision = Record.Revision(id, UUID.randomUUID(), origin, Some(input.digest), Value.SemanticJson(envelope), None, 2, 1)
+    def record(m: Message, position: Int): Record.Message = Record.Message(origin, position, m.id, Value.SemanticJson(json(m)))
+    for (m <- Vector(tooWide, tooEscaped)) {
+      val row = record(m, 1)
+      refusal(row, Refusal.Limit)(message(row, canonicalJson(json(m)), physical, ContentLimits.production, UnitBounds.production, limits))
+    }
+    val expectedMessages = input.messages.zipWithIndex.map(record).toVector
+    val nativeMessages = input.messages.zip(expectedMessages).flatMap { (m, row) =>
+      message(row, canonicalJson(json(m)), physical, ContentLimits.production, UnitBounds.production, limits).rows
+    }
+    val evidence = CutEvidence(Digest(MessageChain.extend(MessageChain.initial, input.messages).toVector), None, None)
+    val stored = MongoTransferArchiveAdmission.revision(expectedRevision, canonicalJson(envelope), expectedOrigin, id.revision, Vector(expectedFile), evidence, limits)
+    storage.writing { unit =>
+      Sources.insert(unit, MongoTransferArchiveAdmission.source(expectedSource, Some(input.source), None))
+      Revisions.insert(unit, stored)
+      Ingest.insert(unit, nativeMessages.toVector ++ fileBlock(expectedBlock, physical, ref, ContentLimits.production, UnitBounds.production).rows, ContentLimits.production)
+    }
+    val at = witness(storage, fixture.db.name)
+    val archive = prepare(storage, at, limits)
+    checkContent(storage, at, archive, Vector(expectedSource, expectedOrigin, expectedFile, expectedBlock, expectedRevision,
+      Record.File(fileId, ref)) ++ expectedMessages)
+
+    // The ordinary product can store more than the transfer admits. Check the same held message from that direction.
+    val over = input.copy(requestId = UUID.randomUUID(), source = UploadFixtures.source(), messages = List(tooWide))
+    val receipt = storage.ingest("a", over)
+    setBase(storage, receipt, None)
+    val actual = Record.Message(ArchiveOrigin.Legacy(RevisionId(receipt.sessionId, receipt.revision)), 0, tooWide.id, Value.SemanticJson(json(tooWide)))
+    refusal(actual, Refusal.Limit)(prepare(storage, witness(storage, fixture.db.name), limits))
+  }}
+
+  test("shadow messages in an envelope refuse admission and reverse coverage even when product decoding ignores them") { MongoFixture { fixture =>
+    import MongoTransferArchiveAdmission.*
+    val storage = started(fixture)
+    val input = Fixtures.snapshot()
+    val made = storage.ingest("a", input)
+    setBase(storage, made, None)
+    val id = RevisionId(made.sessionId, made.revision)
+    val origin = ArchiveOrigin.Legacy(id)
+    val file = input.files.head
+    val expectedOrigin: Record.Origin = Record.Origin(origin, id.session, None, input.messages.size, 0)
+    val fileCut: Record.RevisionFile = Record.RevisionFile(id, 0, FileId(origin, 0), file.path, ValueRef(utf8(file.content).size.toLong, Digest.parse(file.sha256)))
+    val shadow = envelopeOf(input).mapObject(_.add("messages", io.circe.Json.arr(Wire.encode(Message.codecJson, input.messages.head.copy(text = "hidden")))))
+    val bogus: Record.Revision = Record.Revision(id, UUID.randomUUID(), origin, Some(input.digest), Value.SemanticJson(shadow), None, input.messages.size, 1)
+    val evidence = CutEvidence(Digest(MessageChain.extend(MessageChain.initial, input.messages).toVector), None, None)
+    refusal(bogus, Refusal.InvalidRecord)(MongoTransferArchiveAdmission.revision(bogus, canonicalJson(shadow), expectedOrigin, id.revision, Vector(fileCut), evidence))
+    storage.writing { unit =>
+      val rows = Revisions.collection.in(unit)
+      val native = Revisions.revision(rows.get(Revisions.key(id.session, id.revision)).get)
+      rows.put(Revisions.document(native.copy(envelope = shadow.noSpaces)))
+    }
+    refusal(bogus, Refusal.InvalidRecord)(prepare(storage, witness(storage, fixture.db.name)))
+  }}
+
+  test("a late revision-file seek selects only its ordinal interval and EOF selects no manifest") { MongoFixture { fixture =>
+    val count = 128
+    val storage = started(fixture, of = config.copy(maxFiles = count))
+    val path = "directory/" + "x" * 96
+    val inputs = (0 until count).map(i => RawFile(f"$path/$i%03d.jsonl", Wire.hash(""), "")).toList
+    val input = Fixtures.snapshot().copy(digest = Wire.hash(""), messages = Nil, files = inputs)
+    val made = storage.ingest("a", input)
+    val at = witness(storage, fixture.db.name)
+    val archive = prepare(storage, at)
+    val id = RevisionId(made.sessionId, made.revision)
+    val origin = ArchiveOrigin.Legacy(id)
+    val expected = inputs.zipWithIndex.map { (file, i) =>
+      Record.RevisionFile(id, i, FileId(origin, i), file.path, ValueRef(0, Digest.parse(file.sha256)))
+    }
+    val cursor = Some(Cursor(Kind.RevisionFile, at.snapshot, CursorPosition.Keyset(key(expected(count - 2)))))
+    val (first, earlyWork) = storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, None, one))
+    val (last, lateWork) = storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, cursor, one))
+    assertEquals(first.records, Vector(expected.head))
+    assertEquals(last.records, Vector(expected.last))
+    assertEquals((earlyWork.rows, lateWork.rows), (1L, 1L))
+    val manifestBson = fixture.db.rows(Revisions.collection.name).head.getArray("files").getValues
+    assertEquals(lateWork.bsonBytes, earlyWork.bsonBytes)
+    assert(lateWork.bsonBytes < manifestBson.size().toLong * 4L)
+    val (end, endWork) = storage.reading(archive.pageMeasured(_, at, Kind.RevisionFile, last.next, one))
+    assertEquals(end, Page(Vector.empty, None))
+    assertEquals((endWork.rows, endWork.bsonBytes), (0L, 0L))
+  }}
+
+  test("invalid revision and file coordinates refuse at the admission entry points") {
+    import MongoTransferArchiveAdmission.*
+    val session = UUID.randomUUID()
+    val id = RevisionId(session, 0)
+    val origin = ArchiveOrigin.Legacy(id)
+    val envelope = envelopeOf(Fixtures.snapshot())
+    val invalidRevision: Record.Revision = Record.Revision(id, UUID.randomUUID(), origin,
+      envelope.hcursor.get[String]("digest").toOption, Value.SemanticJson(envelope), None, 0, 0)
+    val expectedOrigin: Record.Origin = Record.Origin(origin, session, None, 0, 0)
+    refusal(invalidRevision, Refusal.InvalidRecord)(MongoTransferArchiveAdmission.revision(invalidRevision, canonicalJson(envelope), expectedOrigin, 0,
+      Vector.empty, CutEvidence(Digest(MessageChain.initial.toVector), None, None)))
+    val bytes = utf8("x")
+    val fileOrigin = ArchiveOrigin.Legacy(RevisionId(session, 1))
+    val invalidFile: Record.FileBlock = Record.FileBlock(FileId(fileOrigin, -1), 0L, bytes)
+    refusal(invalidFile, Refusal.InvalidRecord)(fileBlock(invalidFile, ContentEpoch(session, 1), ValueRef(1L, Digest.hash(bytes)),
+      ContentLimits.production, UnitBounds.production))
+  }
 
   test("the census checks a flat pointer against its generation rather than borrowing a foreign source's") { MongoFixture { fixture =>
     val storage = started(fixture)
