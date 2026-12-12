@@ -54,6 +54,10 @@ private[chronicle] object PostgresStore extends ModuleDef {
       .evalMap(answered => stage("database-wait",IO.interruptibleMany {
         val connection=DatabaseWait.connection(file.jdbcConfig,file.databaseStartWait,line => System.err.println("chronicle " + line))
         answered.set(Some(connection))
+        connection
+      })).evalMap(connection => stage("identity",IO.blocking {
+        // Every PostgreSQL entry point must pass through this probe, including future database commands.
+        PostgresTransferFence.admit(connection,file.databaseLimits)
         () => EmbeddingLedger.saved(connection,file.databaseLimits)
       }))
 

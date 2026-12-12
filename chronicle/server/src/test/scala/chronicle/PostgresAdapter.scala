@@ -148,7 +148,7 @@ object PostgresAdapter extends StoreAdapter {
     Sql.exec(c,"ALTER TABLE ch_uploads DROP COLUMN files_binding")
     Sql.exec(c,"DROP FUNCTION ch_immutable_files()")
     Sql.exec(c,"DROP FUNCTION ch_has_external_file_placement()")
-    Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.searchFillSchema._2)
+    Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.filePlacementVersion)
     ()
   }
   // Pieces-sweep race and cost probes, only on the owned preparation fixture's database.

@@ -263,6 +263,25 @@ Transfer verification compares the stored vector bits and actual posting words, 
 lexical and known-vector searches are only smoke checks: different query-vector conversions can order exact ties
 when comparing stores, even when the stored vectors agree.
 
+### PostgreSQL transfer source fence (internal)
+
+This is the source decision only: there is no transfer command, exporter, or supported cutover yet. Before a
+future transfer, stop both serving modes, all automatic restarts, and other writers. The freeze waits a bounded
+time for existing transactions to leave the owned base tables in Chronicle's schema, then commits the write
+guards and the freeze marker together. A process left running is not stopped by the fence; its later writes fail.
+Cancellation leaves the source fenced until a matching durable target disable and, for files, a matching root
+reclaim. Retirement leaves the fence in place; recovery is forward-only. The fence does not defend against a
+superuser, a restore, or uncoordinated DDL (including modifying or disabling the guards by hand).
+
+Before a real transfer, the owner repeats the previous-release rehearsal with the **deployed** revision and
+native executable, on an owned test cluster only. With the owned JDBC fixture environment of
+`scripts/test-postgres.sh`, set `PREVIOUS_REV` and `PREVIOUS_SERVER` and run from the repository root:
+
+```shell
+nix develop .#chronicle --command bash scripts/backend-sbt.sh \
+  'chronicleServer/Test/runMain chronicle.storage.transfer.PostgresTransferPreviousRelease'
+```
+
 ## Chronicle immutable byte placement
 
 The internal `chronicle.storage.files` seam places immutable raw and upload bytes; it does not yet change the
