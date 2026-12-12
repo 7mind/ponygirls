@@ -71,6 +71,12 @@ private[mongodb] final class MongoExternalContractStore(val config: Config, val 
   def reopen(bounds: Limits): MongoExternalContractStore = new MongoExternalContractStore(config, fixture, bounds, root, bytes, faults)
   def archive: SessionArchive & SessionReads = storage
   def opened(): SessionArchive = process(config)
+  /** A process of another embedding space on the same database, root and bytes, as [[MongoContractStore]] starts one. */
+  protected def startOtherSpace(declared: Config): ContractStore = {
+    val next = new MongoExternalContractStore(declared, fixture, limits, root, bytes, faults)
+    next.lifecycle.start(next.declaration(declared), _ => ())
+    next
+  }
   override def under(declared: Config): ContractStore = {
     if (IndexProfileCatalog.current(declared).preferred.embedding.id != catalog.preferred.embedding.id) super.under(declared)
     else {
