@@ -1,5 +1,6 @@
 package chronicle.storage.memory
 
+import chronicle.MemoryPiecesPreparationBackend
 import java.lang.reflect.{InvocationTargetException,Proxy}
 import ponygirls.retrieval.*
 
@@ -24,3 +25,5 @@ private[chronicle] object OpaqueSealCursor {
       }
     }))
 }
+
+private[chronicle] object OpaqueSealCursorFixture extends MemoryPiecesPreparationBackend(OpaqueSealCursor.apply,false)

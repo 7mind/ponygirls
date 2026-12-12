@@ -307,7 +307,9 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       val short=Option.when(miss=="compatible parent too short") {
         val shortVersion=s"${parentKey.candidate}.${StageProgress.Empty.digest}"
         val (token,pin)=installAlternative(f,line,false,shortVersion)
-        (token,pin,f.readIndex((index,_) => index.stageStatus(token).verification.get.checked))
+        val checked=f.readIndex((index,_) => index.stageStatus(token).verification.get.checked)
+        if(backend.pieceCountSealCursor) assertEquals(checked,0)
+        (token,pin,checked)
       }
       val trace=new Trace(Working)
       trace.journal = a => if(a.key!=parentKey) a else miss match {

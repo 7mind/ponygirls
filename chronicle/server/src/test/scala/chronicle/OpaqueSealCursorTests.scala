@@ -1,8 +1,6 @@
 package chronicle
 
-import chronicle.storage.memory.OpaqueSealCursor
-
-private object OpaqueSealCursorFixture extends MemoryPiecesPreparationBackend(OpaqueSealCursor.apply,false)
+import chronicle.storage.memory.OpaqueSealCursorFixture
 
 final class OpaqueSealCursorPreparationTest extends PiecesPreparationContract(OpaqueSealCursorFixture)
 final class OpaqueSealCursorCarryTest extends PiecesCarryContract(OpaqueSealCursorFixture)
