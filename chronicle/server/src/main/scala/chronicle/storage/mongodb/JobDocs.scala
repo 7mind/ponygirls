@@ -167,6 +167,9 @@ private[mongodb] object JobDocs {
       Sized -> Doc.flag(sized(job)), Since -> Doc.long(since(job)),
       Cost -> Doc.long(cost(job)), ParkedCost -> Doc.long(cost(job.parked)))
   }
+  /** Shared with transfer admission: the live codec derives the index keys and both costs before the insert. */
+  private[mongodb] def insertionDocument(job: StoredJob): BsonDocument = document(job)
+
   /** The job of a document of the collection. A document that [[put]] did not write so is `stored-row`: one without a
     * field or with a field of another type, and one whose order keys are not those of its job, which the queue's
     * indexes would show a claim as another job than the document holds (the costs are held to their type: a status

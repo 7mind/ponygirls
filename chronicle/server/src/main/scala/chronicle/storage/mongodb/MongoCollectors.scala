@@ -24,16 +24,31 @@ private[mongodb] object Collectors {
   private val Sequence = "sequence"
   private val Report = "report"
   private val Received = "received"
-  private def id(owner: String, collector: String): String = Keys.of(Keys.text(owner), Keys.text(collector))
+  private[mongodb] def id(owner: String, collector: String): String = Keys.of(Keys.text(owner), Keys.text(collector))
+  /** Invert only the spells of the native key that the product writer can make. */
+  private[mongodb] def named(native: String): (String, String) = {
+    def unescape(part: String): String = part.replace("%2F", "/").replace("%25", "%")
+    native.split(Keys.Separator, -1) match {
+      case Array(a, b) if id(unescape(a), unescape(b)) == native => unescape(a) -> unescape(b)
+      case _ => throw MongoFailure.stored(collection.name, "_id")
+    }
+  }
+  private[mongodb] def reportJson(report: CollectorProgressUpdate): io.circe.Json = Wire.encode(CollectorProgressUpdate.codecJson, report)
   /** The report of a document of `owner`'s and when it was received. A report that the wire does not read, one whose
     * sequence is not the document's and one of another collector than the document's key names is no document of
     * this store's. */
-  private def kept(owner: String)(document: BsonDocument): (CollectorProgressUpdate, Instant) = {
+  private def kept(owner: String)(document: BsonDocument): (CollectorProgressUpdate, Instant) =
+    checked(owner, document)._1
+
+  private[mongodb] def checked(owner: String, document: BsonDocument): ((CollectorProgressUpdate, Instant), io.circe.Json) = {
     val stored = Stored(collection.name, document)
-    val report = try Wire.decode(CollectorProgressUpdate.codecJson, Wire.parse(stored.text(Report))) catch { case _: DomainError => throw MongoFailure.stored(collection.name, Report) }
+    val (json, report) = try {
+      val parsed = Wire.parse(stored.text(Report))
+      parsed -> Wire.decode(CollectorProgressUpdate.codecJson, parsed)
+    } catch { case _: DomainError => throw MongoFailure.stored(collection.name, Report) }
     if (report.sequence != stored.long(Sequence)) throw MongoFailure.stored(collection.name, Sequence)
     if (stored.id != id(owner, report.collectorId)) throw MongoFailure.stored(collection.name, "_id")
-    report -> stored.instant(Received)
+    (report -> stored.instant(Received)) -> json
   }
   /** The sequence of the report that the store keeps of the owner's collector in the unit's state. */
   def sequence(unit: ReadUnit, owner: String, collector: String): Option[Long] =
@@ -53,8 +68,11 @@ private[mongodb] object Collectors {
     * instant beyond what 64 bits of microseconds hold is no time of a receipt: `ArithmeticException`, and nothing is
     * written. */
   def put(unit: WriteUnit, owner: String, report: CollectorProgressUpdate, received: Instant): Unit =
-    collection.in(unit).put(Doc("_id" -> Doc.text(id(owner, report.collectorId)), Sequence -> Doc.long(report.sequence),
-      Report -> Doc.text(Wire.encode(CollectorProgressUpdate.codecJson, report).noSpaces), Received -> Doc.instant(received)))
+    collection.in(unit).put(insertionDocument(owner, report, received))
+
+  private[mongodb] def insertionDocument(owner: String, report: CollectorProgressUpdate, received: Instant): BsonDocument =
+    Doc("_id" -> Doc.text(id(owner, report.collectorId)), Sequence -> Doc.long(report.sequence),
+      Report -> Doc.text(reportJson(report).noSpaces), Received -> Doc.instant(received))
 }
 
 /** `CollectorProgressStore` on the MongoDB storage ([[Collectors]]).
