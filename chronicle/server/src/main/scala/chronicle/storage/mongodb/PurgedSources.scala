@@ -39,7 +39,13 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
         val cleanup = new MongoExternalFileCleanup(storage, external)
         def advance(): Boolean = storage.reading(view => first(view, queue, Query.all)).exists { marker =>
           val source = ContentRows.uuid(queue, "_id", marker.id)
-          cleanup.purge(source) && storage.unit(Step)(step)
+          if (!cleanup.purge(source)) false
+          else {
+            // Cleanup authorizes only this marker. A concurrent purge may insert a different first marker,
+            // or another maintenance pass may already have removed this one.
+            storage.unit(Step)(view => first(view, queue, Query.id(marker.id)).foreach(step(view, _)))
+            true
+          }
         }
         while (advance()) {}
       }
@@ -47,9 +53,8 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
     sources *> IO.blocking(storage.unit(SharingStep)(view => Sharing.clearDeleted(view, storage.limits.publications.maintenanceRows, storage.limits.unit))).iterateWhile(identity).void
   }
 
-  private def step(view: WriteUnit): Boolean = first(view, queue, Query.all).filter { marker =>
-    storage.files == MongoFilePlacement.Native || MongoExternalFileCleanup.ready(view, ContentRows.uuid(queue, "_id", marker.id))
-  }.exists { marker =>
+  private def step(view: WriteUnit): Boolean = first(view, queue, Query.all).exists(step(view, _))
+  private def step(view: WriteUnit, marker: Stored): Boolean = {
     val source = ContentRows.uuid(queue, "_id", marker.id)
     val range = Keys.under(Keys.id(source))
     val erased = files(view, source) || Rebuilds.eraseSource(view, source, storage.limits.unit) ||

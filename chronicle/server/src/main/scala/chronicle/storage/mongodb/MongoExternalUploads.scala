@@ -65,6 +65,19 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
       messages = a.messages + received.messages.size, rawBytes = a.rawBytes + received.rawBytes, recordEnd = a.recordEnd + received.records,
       rawState = state, chain = MessageChain.extend(a.chain, received.messages), maxRecordIndex = math.max(a.maxRecordIndex, received.maxRecordIndex.getOrElse(-1)),
       lastPart = Some(sent.sha256), last = (a.last ++ received.messageTime).maxOption, expires = now.plusMillis(policy.ttl.toMillis), observed = now, partWriter = None)
+    lazy val body = MongoExternalFileRows.encode(received)
+    lazy val marker = Part(writer, body.length, sent.sha256)
+    def charge(a: MongoUpload, after: MongoUpload): Cost = placement.insertCost(parts, partDocument(id, ordinal, marker)) +
+      placement.replaceCost(attempts, encode(a), encode(after))
+    val max = ImmutableBytes.MaxObjectBytes.toInt
+    def offsets: Iterator[(Int, Int)] = Iterator.iterate(0)(at => at + math.min(max, raw.length - at)).takeWhile(_ < raw.length)
+      .map(at => at -> (at + math.min(max, raw.length - at)))
+    def admitAcceptance(a: MongoUpload, held: Tail, now: Instant): Unit = {
+      val (cost, _) = offsets.foldLeft((charge(a, updated(a, now, a.rawState)), held)) { case ((cost, t), (from, end)) =>
+        (cost + placement.plannedName(t, end.toLong - from), t.copy(end = t.end + (end.toLong - from)))
+      }
+      placement.budget.admit(cost)
+    }
     val initial = storage.unit(MongoExternalUploads.ReservePart) { w =>
       val a = known(w, owner, id)
       if (!a.live(w.now) && a.phase == UploadPhase.Open) { expire(w, a); Left(Uploads.expired) }
@@ -76,14 +89,18 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
           val owned = extentOwner(a)
           val next = MongoFilePlacement.token(owned.identity, writer)
           val original = tail(w, a)
-          if (!a.live(freshTime(w, id))) throw Uploads.expired
+          val prefix = view(epoch(a, previous), 0, a.rawEnd)
+          val planned = original.fold(placement.plannedTail(owned, next, prefix)) { old =>
+            if (old.end != a.rawEnd) invalid("upload tail disagrees with part marker")
+            old.copy(generation = next.generation, shard = next.shard)
+          }
           val reserved = a.copy(partWriter = Some(writer))
+          admitAcceptance(reserved, planned, w.now)
+          if (!a.live(freshTime(w, id))) throw Uploads.expired
           placement.joined(w, placement.replaceCost(attempts, encode(a), encode(reserved))) {
             original match {
-              case None => placement.extent.reserve(w, owned, next, view(epoch(a, previous), 0, a.rawEnd), None); ()
-              case Some(old) =>
-                if (old.end != a.rawEnd) invalid("upload tail disagrees with part marker")
-                placement.extent.takeOver(w, owned, token(old), next)
+              case None => placement.extent.reserve(w, owned, next, prefix, None); ()
+              case Some(old) => placement.extent.takeOver(w, owned, token(old), next)
             }
           }
           put(w, reserved)
@@ -91,13 +108,6 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
       }
     }.fold(error => throw error, identity)
     initial.fold(identity, (next, earlier) => {
-      val body = MongoExternalFileRows.encode(received)
-      val marker = Part(writer, body.length, sent.sha256)
-      def charge(a: MongoUpload, after: MongoUpload): Cost = placement.insertCost(parts, partDocument(id, ordinal, marker)) +
-        placement.replaceCost(attempts, encode(a), encode(after))
-      val max = ImmutableBytes.MaxObjectBytes.toInt
-      def offsets: Iterator[(Int, Int)] = Iterator.iterate(0)(at => at + math.min(max, raw.length - at)).takeWhile(_ < raw.length)
-        .map(at => at -> (at + math.min(max, raw.length - at)))
       var replay = Option.empty[UploadState]
       def continuing[A](name: String)(work: (WriteUnit, MongoUpload, Tail) => A): Option[A] = if (replay.nonEmpty) None else storage.unit(name) { w =>
         val a = known(w, owner, id)
@@ -112,12 +122,7 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
         case Left(found) => replay = Some(found); None
         case Right(result) => Some(result)
       }
-      continuing(MongoExternalUploads.AdmitPart) { (w, a, held) =>
-        val (cost, _) = offsets.foldLeft((charge(a, updated(a, w.now, a.rawState)), held)) { case ((cost, t), (from, end)) =>
-          (cost + placement.plannedName(t, end.toLong - from), t.copy(end = t.end + (end.toLong - from)))
-        }
-        placement.budget.admit(cost)
-      }
+      continuing(MongoExternalUploads.AdmitPart)((w, a, held) => admitAcceptance(a, held, w.now))
       earlier.foreach { previous =>
         val range = Keys.under(Keys.id(id), Keys.number(ordinal), Keys.id(previous))
         var clearing = Vector(MongoExternalFileRows.structured.collection -> range, messageIds -> range)
@@ -226,23 +231,26 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
             val cut = CutRevision(stored, place, pos, List(first), () => transcript())
             val plan = naming(w, cut, found)
             val reserve = tail(w, a)
-            val other = cost(a, plan, w.now)
-            reserve match {
-              case Some(held) => placement.budget.admit(other + placement.plannedPublish(w, held))
-              case None => bounds.admit(other.documents + 2L, other.entries + 8L)
-            }
-            val earlier = Ingests.get(w, owner, key)
-            if (found.isEmpty && earlier.exists(_.source != a.source)) throw Ingest.overtaken
+            val prefixView = view(place, 0, first)
+            val reservation = Option.when(reserve.isEmpty)(fresh(extentOwner(a).identity))
+            val extentCost = reserve.fold {
+              val planned = placement.plannedTail(extentOwner(a), reservation.get, prefixView)
+              placement.plannedInitialPublish(w, planned)
+            }(placement.plannedPublish(w, _))
+            placement.budget.admit(cost(a, plan, w.now) + extentCost)
+            val earlier = Ingests.lease(w, owner, key)
+            if (found.isEmpty && earlier.exists(_.owner.source != a.source)) throw Ingest.overtaken
+            val current = IngestLease(owned, earlier.fold(Some(id): Option[UUID])(_.uploadTail))
             val preparing = a.copy(writer = Some(writer))
-            val lease = MongoExternalUploads.ingestLease(w, owner, key, owned)
+            val lease = MongoExternalUploads.ingestLease(w, owner, key, current)
             val updates = lease + placement.replaceCost(attempts, encode(a), encode(preparing))
-            if (reserve.isEmpty) {
-              val next = fresh(extentOwner(a).identity)
+            reservation.fold(placement.budget.admit(updates)) { next =>
               placement.joined(w, updates) {
-                placement.extent.reserve(w, extentOwner(a), next, view(place, 0, first), None)
+                placement.extent.reserve(w, extentOwner(a), next, prefixView, None)
+                ()
               }
-            } else placement.budget.admit(updates)
-            Ingests.put(w, owner, key, IngestLease(owned, Some(id)))
+            }
+            Ingests.put(w, owner, key, current)
             put(w, preparing)
             Right(Right((cut, earlier.fold(Vector.empty[(Collection, org.bson.conversions.Bson)])(_ => Ingest.unnamed(a.source, previous, raw = false)))))
         }
@@ -260,7 +268,10 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
         }
         var left = clearing
         while (replay.isEmpty && left.nonEmpty) writing(Ingest.ClearingUnit) { (w, _, _) =>
-          Ingest.clear(w, left, bounds.documents.toLong, bounds.indexEntries.toLong, limits.content)
+          val remaining = Ingest.clear(w, left, bounds.documents.toLong - 1L,
+            bounds.indexEntries.toLong - Ingests.collection.entries, limits.content)
+          if (remaining.isEmpty) Ingests.put(w, owner, key, IngestLease(owned, Some(id)))
+          remaining
         }.foreach(left = _)
         if (replay.isEmpty) batches(cut.content().takeWhile(_ => replay.isEmpty)) { batch => writing(Ingest.ContentUnit)((w, _, _) => insert(w, batch)) }
         val receipt = try {
@@ -290,10 +301,11 @@ private[mongodb] final class MongoExternalUploads(storage: MongoStorage, placeme
 private[mongodb] object MongoExternalUploads {
   val ReservePart = "uploadExtentReserve"
   val AdmitPart = "uploadExtentAdmit"
-  def ingestLease(r: ReadUnit, owner: String, key: String, owned: IngestOwner): Cost = {
+  def ingestLease(r: ReadUnit, owner: String, key: String, lease: IngestLease): Cost = {
     val id = Ingests.key(owner, key)
-    val document = ponygirls.mongodb.Doc("_id" -> ponygirls.mongodb.Doc.text(id), "attempt" -> ponygirls.mongodb.Doc.text(owned.attempt.toString),
-      "source" -> ponygirls.mongodb.Doc.text(owned.source.toString), "uploadTail" -> ponygirls.mongodb.Doc.text(owned.attempt.toString))
+    val document = ponygirls.mongodb.Doc("_id" -> ponygirls.mongodb.Doc.text(id), "attempt" -> ponygirls.mongodb.Doc.text(lease.owner.attempt.toString),
+      "source" -> ponygirls.mongodb.Doc.text(lease.owner.source.toString))
+    lease.uploadTail.foreach(upload => document.append("uploadTail", ponygirls.mongodb.Doc.text(upload.toString)))
     val existing = Ingests.collection.in(r).get(id)
     Cost(1L, Ingests.collection.entries.toLong * (1L + existing.size), ContentRows.size(document) + existing.fold(0L)(ContentRows.size))
   }

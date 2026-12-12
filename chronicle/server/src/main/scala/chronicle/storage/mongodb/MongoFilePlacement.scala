@@ -127,7 +127,10 @@ private[mongodb] object MongoFilePlacement {
       * companion rows encoded by this path. Opaque native job BSON and deletes are not counted as inserted BSON;
       * the store runtime still enforces its bounds. For F files with D named objects and P nonempty deltas, the
       * extent switch adds 2F+P+2D document writes and 8F+2P+6D index entries (old and new replacement entries).
-      * If already named (upload), D is zero at publication, independent of part count. */
+      * If already named (upload), D is zero at publication, independent of part count. With one new object
+      * per nonempty file and no pre-existing companion work, a first ingest writes 5 + 5F documents (four
+      * archive writes and release of its lease). The production bound 5 + 5F <= 25,000 admits 4,999 such
+      * files; other companion costs can lower the bound. */
     def publicationCost(naming: Naming, companion: Cost): Cost = Cost(naming.documents, naming.indexEntries, naming.bytes) + companion
 
     private def bsonSize(row: org.bson.BsonDocument): Long = {
@@ -142,6 +145,10 @@ private[mongodb] object MongoFilePlacement {
     def deleteCost(c: Collection): Cost = Cost(1L, c.entries.toLong, 0L)
 
     private val placeholderId = ObjectId(0L, 0L)
+    // These identities are used only to size BSON. G3a allocates the real tail ID inside its reserve unit.
+    def plannedTail(owner: ExtentOwner, token: WriterToken, prefix: LogicalView): Tail =
+      Tail(new UUID(0L, 0L), owner, prefix.epoch, prefix.committedEnd, prefix.committedEnd, prefix.committedEnd,
+        token.generation, token.shard, TailState.Private)
     private val placeholderHash = Sha256("0" * (2 * Sha256.Size))
     /** Shape of the actual changes, including proof width. Object ID, hash, and UUID values have fixed widths. */
     def plannedName(held: Tail, size: Long): Cost = {
@@ -149,8 +156,21 @@ private[mongodb] object MongoFilePlacement {
       val row = obj(root, Held(placeholderId, held.file.source, held.id, held.end, size, placeholderHash, proof, held.generation, ObjectState.Named, None))
       insertCost(Objects, row) + replaceCost(Tails, tail(root, held), tail(root, held.copy(end = checkedEnd(held.end, size))))
     }
-    def plannedPublish(r: ReadUnit, held: Tail): Cost = {
-      val current = Epochs.in(r).get(held.file.key).map(epoch(root, _)).getOrElse(invalid("missing epoch before publication"))
+    private def currentEpoch(r: ReadUnit, key: FileKey): Option[Epoch] = Epochs.in(r).get(key.key).map { raw =>
+      val current = epoch(root, raw)
+      if (current.file != key) invalid("wrong epoch before publication")
+      current
+    }
+    def plannedInitialPublish(r: ReadUnit, held: Tail): Cost = {
+      val before = currentEpoch(r, held.file).getOrElse {
+        if (held.base != 0L) invalid("missing extent prefix before publication")
+        Epoch(held.file, 0L, published = false, retired = false)
+      }
+      plannedPublish(held, before)
+    }
+    def plannedPublish(r: ReadUnit, held: Tail): Cost =
+      plannedPublish(held, currentEpoch(r, held.file).getOrElse(invalid("missing epoch before publication")))
+    private def plannedPublish(held: Tail, current: Epoch): Cost = {
       val segmentCost = if (held.end == held.base) Cost.empty else insertCost(Segments, segment(root, Segment(held.file, held.base, held.end, held.id)))
       segmentCost + replaceCost(Tails, tail(root, held), tail(root, held.copy(state = TailState.Published))) +
         replaceCost(Epochs, epoch(root, current), epoch(root, current.copy(end = held.end, published = true)))

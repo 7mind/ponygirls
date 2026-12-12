@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
-import chronicle.storage.files.{ByteFailure, ImmutableBytes}
+import chronicle.storage.files.{BoundedBlocks, ByteFailure, ImmutableBytes, ObjectId}
 import chronicle.storage.files.ObservedImmutableBytes.Operation
 import java.nio.charset.StandardCharsets.UTF_8
 
@@ -170,6 +170,17 @@ final class MongoExternalFilePlacementTest extends munit.FunSuite with MongoCont
         case _ => ()
       }
       assertEquals(intercept[DomainError](raw.window("a", _ => (), ownerPin, 0L, 1L)).code, "internal")
+      s.bytes.before = _ => ()
+      val objectId = ObjectId.fromBytes(s.fixture.db.rows(MongoExtentRows.Objects.name).head.getBinary("object").getData)
+      val (writer, length) = reads.collectFirst { case Operation.Put(token, count) => (token, count) }.get
+      // Corrupt the physical store under the same ID without changing Mongo's proof or declared length.
+      assertEquals(s.bytes.tryReclaim(objectId.shard) { s.bytes.erase(objectId) }, Some(()))
+      s.bytes.chooseId = _ => Some(objectId)
+      s.bytes.withStaging(writer) {
+        val wrong = Array.fill[Byte](Math.toIntExact(length))(0)
+        s.bytes.put(writer, BoundedBlocks(length, None, Iterator.single(wrong)))
+      }
+      assertEquals(intercept[DomainError](raw.window("a", _ => (), ownerPin, 0L, 1L)).code, "internal")
     }
   }
 
@@ -215,6 +226,112 @@ final class MongoExternalFilePlacementTest extends munit.FunSuite with MongoCont
     assertEquals(s.reopen().archive.ingest("a", request), receipt)
     assertEquals(s.bytes.operations, before)
     assertEquals(s.raw("a", receipt.sessionId, 1).files, request.files)
+  }}
+
+
+  test("sweep clears an interrupted upload's transcript debt without dropping the new ingest lease") { using { s =>
+    val key = identity()
+    val content = ArchiveStateFixtures.question
+    val uploads = s.uploads(config, UploadPolicy.production)
+    val id = uploads.open("a", declaration(key, 0, content, None)).uploadId
+    send(uploads, "a", id, part(0, content))
+    s.faults.arm(Ingest.ContentUnit, afterCommit = true)
+    assertEquals(intercept[StorageFailure](uploads.commit("a", id)).failureClass, StorageFailureClass.OutcomeUnknown)
+    uploads.abort("a", id)
+    val request = UploadFixtures.request(key, 0, content)
+    s.faults.arm(Ingest.FirstUnit, afterCommit = true)
+    assertEquals(intercept[StorageFailure](s.archive.ingest("a", request)).failureClass, StorageFailureClass.OutcomeUnknown)
+    val lease = s.fixture.db.rows(Ingests.collection.name).head.getString("attempt")
+    assert(s.fixture.db.rows(Heads.collection.name).nonEmpty)
+    assert(s.fixture.db.rows(Pieces.collection.name).nonEmpty)
+    s.reopen().maintenance.sweepUploads.unsafeRunSync()
+    assertEquals(s.fixture.db.rows(Heads.collection.name), Vector.empty)
+    assertEquals(s.fixture.db.rows(Pieces.collection.name), Vector.empty)
+    assert(s.uploadRecord(id).exists(_.cleaned))
+    assertEquals(s.fixture.db.rows(Ingests.collection.name).map(_.getString("attempt")), Vector(lease))
+    assert(!s.fixture.db.rows(Ingests.collection.name).head.containsKey("uploadTail"))
+    val receipt = s.archive.ingest("a", request)
+    assertEquals(s.raw("a", receipt.sessionId, 1).files.head.content, content.raw)
+  }}
+
+  test("a second upload taking over a stopped commit carries its transcript debt until cleared") { using { s =>
+    val key = identity()
+    val content = ArchiveStateFixtures.question
+    val uploads = s.uploads(config, UploadPolicy.production)
+    def start(): java.util.UUID = {
+      val id = uploads.open("a", declaration(key, 0, content, None)).uploadId
+      send(uploads, "a", id, part(0, content))
+      id
+    }
+    val first = start()
+    s.faults.arm(Ingest.ContentUnit, afterCommit = true)
+    intercept[StorageFailure](uploads.commit("a", first))
+    uploads.abort("a", first)
+    val next = start()
+    s.faults.arm(UploadCommit.PrepareUnit, afterCommit = true)
+    intercept[StorageFailure](uploads.commit("a", next))
+    assert(s.fixture.db.rows(Heads.collection.name).nonEmpty)
+    s.reopen().maintenance.sweepUploads.unsafeRunSync()
+    assertEquals(s.fixture.db.rows(Heads.collection.name), Vector.empty)
+    assertEquals(s.fixture.db.rows(Ingests.collection.name).map(_.getString("attempt").getValue), Vector(next.toString))
+    assertEquals(uploads.status("a", next).phase, UploadPhase.Open)
+    val receipt = uploads.commit("a", next)
+    assertEquals(s.raw("a", receipt.sessionId, 1).files.head.content, content.raw)
+  }}
+
+  test("a part refused by its acceptance budget does not change the writer or accumulate fences") { using { s =>
+    val limited = s.reopen(Limits.production.copy(unit = UnitBounds(64, 16)))
+    val uploads = limited.uploads(config, UploadPolicy.production)
+    val content = ArchiveStateFixtures.question
+    val id = uploads.open("a", declaration(identity(), 0, content, None)).uploadId
+    val rows = Vector(UploadRows.attempts, MongoExtentRows.Slots, MongoExtentRows.Generations, MongoExternalFileRows.structured.collection)
+    def state = rows.map(c => s.fixture.db.rows(c.name))
+    val before = state
+    (1 to 2).foreach { _ =>
+      val refused = intercept[StorageFailure](send(uploads, "a", id, part(0, content)))
+      assertEquals((refused.failureClass, StorageFailure.state(refused)), (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State)))
+    }
+    assertEquals(state, before)
+    assertEquals(puts(s), Vector.empty)
+  }}
+
+  test("a whole ingest refused by joined BSON leaves no lease, transcript, slot, or generation") { using { s =>
+    val limited = s.reopen(Limits.production.copy(content = Limits.production.content.copy(unitBytes = 2000L)))
+    val request = revision(identity(), 0, List("m1" -> "text"))
+    (1 to 2).foreach { _ =>
+      val refused = intercept[StorageFailure](limited.archive.ingest("a", request))
+      assertEquals((refused.failureClass, StorageFailure.state(refused)), (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State)))
+    }
+    Vector(Ingests.collection, Heads.collection, Pieces.collection, MongoExtentRows.Slots, MongoExtentRows.Generations).foreach { c =>
+      assertEquals(s.fixture.db.rows(c.name), Vector.empty, c.name)
+    }
+    assertEquals(puts(s), Vector.empty)
+  }}
+
+  test("an earlier purge marker appearing after a drain does not break or redirect the pass") { using { s =>
+    val sources = Vector.fill(2)(s.archive.ingest("a", revision(identity(), 0, List("m1" -> "text"))).sessionId).sortBy(_.toString)
+    val (earlier, drained) = (sources.head, sources.last)
+    s.purge(drained)
+    s.faults.before("deletePurged") { s.reopen().purge(earlier) }
+    s.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(sources.map(s.leftBehind), Vector(0, 0))
+    assertEquals(s.fixture.db.rows(PurgedSources.queue.name), Vector.empty)
+  }}
+
+  test("an external continuation open over its write budget refuses before reading the base") { using { s =>
+    import scala.concurrent.duration.*
+    val key = identity()
+    val base = ArchiveStateFixtures.question
+    s.archive.ingest("a", UploadFixtures.request(key, 0, base))
+    val content = ArchiveStateFixtures.answered
+    val uploads = s.uploads(config, UploadPolicy.production)
+    uploads.open("a", declaration(key, 1, content, Some(base)))
+    s.advance(2.hours)
+    val limited = s.reopen(Limits.production.copy(unit = UnitBounds(1, 100)))
+    val before = s.bytes.operations
+    val refused = intercept[StorageFailure](limited.uploads(config, UploadPolicy.production).open("a", declaration(key, 1, content, Some(base))))
+    assertEquals((refused.failureClass, StorageFailure.state(refused)), (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State)))
+    assertEquals(s.bytes.operations, before)
   }}
 
 }

@@ -68,7 +68,10 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
                   Uploads.continues(open, declared, h.files.head.path, h.files.head.sha256, h.files.head.bytes, h.extent.messages, h.chain.toArray))
                   .getOrElse(throw Uploads.baseMismatch)
               }
-              if (external.nonEmpty) Uploads.withinOwnerBound(live(unit, owner), policy)
+              if (external.nonEmpty) {
+                Uploads.withinOwnerBound(live(unit, owner), policy)
+                bounds.admit(1L + pending.size, attempts.entries + pending.size * EndedWrite)
+              }
               val sha = ResumableSha256()
               val records = base.fold(0L)(h => rawRecords(unit, h, h.files.head.bytes, storage.files, Some(sha))(_ => ()))
               if (external.isEmpty) Uploads.withinOwnerBound(live(unit, owner), policy)
@@ -76,7 +79,7 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
               val a = MongoUpload(UUID.randomUUID(), owner, key, session, earlier.fold(1)(a => Math.addExact(a.attempt, 1)), open, digest,
                 UploadPhase.Open, 0, 0, 0L, records, external.fold(sha.state)(_ => MongoExternalFileRows.shaHeader(sha.state)), base.fold(MessageChain.initial)(_.chain.toArray), -1, None,
                 base.flatMap(_.last).map(Instant.parse), now.plusMillis(policy.ttl.toMillis), None, None, None, cleaned = false, now, None, None)
-              bounds.admit(1L + pending.size, (1L + pending.size) * attempts.entries)
+              if (external.isEmpty) bounds.admit(1L + pending.size, (1L + pending.size) * attempts.entries)
               pending.foreach(expire(unit, _))
               put(unit, a)
               state(a)

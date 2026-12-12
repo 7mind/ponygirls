@@ -56,14 +56,32 @@ private[mongodb] final class MongoExternalIngest(storage: StorageUnits, external
         case Right(result) => Some(result)
       }
     }
+    def projected(w: WriteUnit, admitted: Ingested.Admitted, named: Naming, beforeReserve: Boolean): Unit = {
+      val cost = files.iterator.foldLeft(companion(w, admitted, named)) { case (cost, (o, from, end)) =>
+        val tail = if (beforeReserve) external.plannedTail(o, token, view(cut.epoch, o.fileIndex, from)) else selected(w, o, from)
+        val (charged, planned) = sizes(from, end).foldLeft((cost, tail)) { case ((sum, held), size) =>
+          (sum + external.plannedName(held, size), held.copy(end = held.end + size))
+        }
+        charged + (if (beforeReserve) external.plannedInitialPublish(w, planned) else external.plannedPublish(w, planned))
+      }
+      external.budget.admit(cost)
+    }
     var clearing = judged(Ingest.FirstUnit, first = true) { (w, admitted) =>
-      counts(companion(w, admitted, naming(w, admitted)))
-      val old = Ingests.get(w, owner, key)
-      Ingests.put(w, owner, key, owned)
+      val named = naming(w, admitted)
+      counts(companion(w, admitted, named))
+      projected(w, admitted, named, beforeReserve = true)
+      val old = Ingests.lease(w, owner, key)
+      Ingests.put(w, owner, key, IngestLease(owned, old.flatMap(_.uploadTail)))
       old.fold(Vector.empty[(Collection, org.bson.conversions.Bson)])(_ => Ingest.unnamed(source, head, raw = false))
     }.getOrElse(Vector.empty)
     while (clearing.nonEmpty && replay.isEmpty) judged(Ingest.ClearingUnit) { (w, _) =>
-      Ingest.clear(w, clearing, limits.unit.documents.toLong, limits.unit.indexEntries.toLong, limits.content)
+      // A sweep may already have cleared the carried upload's transcript. Drop its obligation only with
+      // the last deletion, and only from this ingest's lease.
+      val debt = Ingests.lease(w, owner, key).flatMap(_.uploadTail).size
+      val remaining = Ingest.clear(w, clearing, limits.unit.documents.toLong - debt,
+        limits.unit.indexEntries.toLong - debt * Ingests.collection.entries, limits.content)
+      if (remaining.isEmpty && debt != 0) Ingests.put(w, owner, key, owned)
+      remaining
     }.foreach(clearing = _)
     val documents = input.transcript().buffered
     while (replay.isEmpty && documents.hasNext) {
@@ -76,17 +94,7 @@ private[mongodb] final class MongoExternalIngest(storage: StorageUnits, external
     files.foreach { (file, from, _) => judged(MongoExternalIngest.ReserveUnit) { (w, _) =>
       external.joined(w, Cost.empty) { external.extent.reserve(w, file, token, view(cut.epoch, file.fileIndex, from), None) }
     }}
-    def projected(w: WriteUnit, admitted: Ingested.Admitted, named: Naming): Unit = {
-      val cost = files.iterator.foldLeft(companion(w, admitted, named)) { case (cost, (o, from, end)) =>
-        val tail = selected(w, o, from)
-        val (charged, planned) = sizes(from, end).foldLeft((cost, tail)) { case ((sum, held), size) =>
-          (sum + external.plannedName(held, size), held.copy(end = held.end + size))
-        }
-        charged + external.plannedPublish(w, planned)
-      }
-      external.budget.admit(cost)
-    }
-    judged(MongoExternalIngest.AdmitUnit)((w, a) => projected(w, a, naming(w, a)))
+    judged(MongoExternalIngest.AdmitUnit)((w, a) => projected(w, a, naming(w, a), beforeReserve = false))
     replay.getOrElse {
       try external.extent.staging(token) {
         val prepared = files.iterator.zip(input.deltas()).flatMap { case ((file, from, end), bytes) =>

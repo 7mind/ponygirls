@@ -28,6 +28,8 @@ private[mongodb] final class ExternalFileFaults extends UnitSeam {
   val shared = new StoreFaults
   private final case class Fault(name: String, afterCommit: Boolean)
   private val fault = new AtomicReference[Fault]
+  private val entry = new AtomicReference[(String, () => Unit)]
+  def before(name: String)(work: => Unit): Unit = require(entry.compareAndSet(null, name -> (() => work)))
   def arm(name: String, afterCommit: Boolean): Unit = require(fault.compareAndSet(null, Fault(name, afterCommit)))
   private def cut(name: String, after: Boolean): Unit = {
     val asked = fault.get()
@@ -37,11 +39,15 @@ private[mongodb] final class ExternalFileFaults extends UnitSeam {
     }
   }
   override def uploadPartChecked(): Unit = shared.uploadPartChecked()
-  def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = shared.unit(name, w => {
-    val result = work(w)
-    if (w.wrote) cut(name, after = false)
-    result
-  })
+  def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = {
+    val asked = entry.get()
+    if (asked != null && asked._1 == name && entry.compareAndSet(asked, null)) asked._2()
+    shared.unit(name, w => {
+      val result = work(w)
+      if (w.wrote) cut(name, after = false)
+      result
+    })
+  }
   def left(name: String): Unit = { shared.left(name); cut(name, after = true) }
   def part(part: StagedPart): Unit = shared.part(part)
 }
@@ -61,7 +67,8 @@ private[mongodb] final class MongoExternalContractStore(val config: Config, val 
     storage.direct(d => MongoExternalFileRows.collections.foreach(c => d.ensure(c.name, c.indexes)))
     storage.writing(w => MongoFilePlacement.bindingRows.in(w).insert(MongoFilePlacement.bindingRow(root)))
   }
-  def reopen(): MongoExternalContractStore = new MongoExternalContractStore(config, fixture, limits, root, bytes, faults)
+  def reopen(): MongoExternalContractStore = reopen(limits)
+  def reopen(bounds: Limits): MongoExternalContractStore = new MongoExternalContractStore(config, fixture, bounds, root, bytes, faults)
   def archive: SessionArchive & SessionReads = storage
   def opened(): SessionArchive = process(config)
   override def under(declared: Config): ContractStore = {

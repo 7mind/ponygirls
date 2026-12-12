@@ -106,15 +106,17 @@ private[mongodb] final class MongoExternalFileCleanup(storage: StorageUnits, ext
           var more = true
           while (more) more = storage.unit(UploadSweep.Unit) { w => UploadRows.get(w, id).exists { held =>
             if (held.phase == UploadPhase.Open) false else {
-              val debt = Ingests.lease(w, held.owner, held.key).filter(_.owner.attempt == held.id)
+              val debt = Ingests.lease(w, held.owner, held.key).filter(lease => lease.owner.attempt == held.id || lease.uploadTail.contains(held.id))
               val (docs, entries) = (bounds.documents.toLong - 1L, bounds.indexEntries.toLong - UploadRows.CleanedWrite)
               debt match {
-                case Some(_) =>
-                  val latest = Sources.keyed(w, held.owner, held.key).filterNot(_.tombstone)
-                  val previous = latest.map(s => Content.layout(w, s.id, s.head).getOrElse(Reads.noView))
-                  if (Ingest.clear(w, Ingest.unnamed(held.source, previous, raw = false), docs, entries, limits.content).isEmpty)
-                    Ingests.delete(w, held.owner, held.key)
-                  else Check(w.wrote, "internal", "external upload transcript cleanup made no progress")
+                case Some(lease) =>
+                  val known = Sources.keyed(w, held.owner, held.key)
+                  val previous = known.filterNot(_.tombstone).map(s => Content.layout(w, s.id, s.head).getOrElse(Reads.noView))
+                  val clearing = if (known.exists(_.tombstone)) Vector.empty else Ingest.unnamed(held.source, previous, raw = false)
+                  if (Ingest.clear(w, clearing, docs, entries, limits.content).isEmpty) {
+                    if (lease.owner.attempt == held.id) Ingests.delete(w, held.owner, held.key)
+                    else Ingests.put(w, held.owner, held.key, lease.owner)
+                  } else Check(w.wrote, "internal", "external upload transcript cleanup made no progress")
                   true
                 case None =>
                   if (!held.cleaned) bounds.admit(1L, UploadRows.CleanedWrite)
@@ -152,5 +154,4 @@ private[mongodb] object MongoExternalFileCleanup {
     Cursor(row.textOption("epoch").map(e => LogicalView(source, ContentRows.uuid(purges, "epoch", e), row.int("file"), 0L)),
       row.textOption("tail").map(ContentRows.uuid(purges, "tail", _)), row.flag("epochsDone"), row.flag("done"))
   }
-  def ready(r: ReadUnit, source: UUID): Boolean = purgeCursor(r, source).done
 }
