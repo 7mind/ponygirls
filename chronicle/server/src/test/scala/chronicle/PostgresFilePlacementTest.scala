@@ -118,11 +118,12 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
   }
 
   test("upgrade and ledger-only re-entry retain the named catalogue and its bytes beside a native revision") { fixture { f =>
-    val bytes=utf8("exact historical named bytes")
-    val (o,t,_)=f.reserve()
-    val id=f.append(o,t,0,bytes)
-    val view=f.db.transaction(c => f.placement.publish(c,o,t,bytes.length))
-    val key=f.db.transaction(c => f.seed(c,view,bytes))
+    val external=new PostgresFileWrites.External(f.root,f.bytes).archive(f.db,f.config,RevisionLayoutPolicy.Epochs,
+      RawStream.Policy.production,logstage.IzLogger(),f.gate)
+    val input=Fixtures.snapshot()
+    val named=external.ingest("a",input)
+    val id=f.last
+    val bytes=utf8(input.files.head.content)
     val native=f.archive.ingest("a",Fixtures.snapshot())
     val nativeBefore=f.archive.raw("a",native.sessionId,None)
     val marker=PostgresLifecycle.fileReservationsVersion
@@ -153,8 +154,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     f.db.initialize(); f.peer()(_.initialize())
     assertEquals(f.db.transaction(installed),original)
     assertEquals(f.db.transaction(placementDownCensus),upgraded)
-    assertEquals(f.db.transaction(c => f.placement.manifest(c,view.source,key)).map(_.view),Vector(view))
-    assertEquals(f.read(view,0,bytes.length),bytes.toVector)
+    assertEquals(external.raw("a",named.sessionId,Some(named.revision)).files,input.files)
     assertEquals(f.bytes.read(id,0,bytes.length).toVector,bytes.toVector)
     assertEquals(f.archive.raw("a",native.sessionId,None),nativeBefore)
   }}
