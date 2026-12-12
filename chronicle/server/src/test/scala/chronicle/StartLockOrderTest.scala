@@ -315,7 +315,12 @@ final class StartLockOrderTest extends munit.FunSuite {
     val vector=turned(0.0,0.0)
     // Each expression with the number of its operands, which the case asserts of it. Since the word search's terms
     // what is typed together is one operand, with one leg; two operands are joined by a written operator.
-    val expressions=List(("mode:semantic needle",1,browseSemanticOrder),("project:project mode:semantic needle",1,browseSemanticOrder),("needle",1,browseHybridOrder),("needle AND own",2,browseHybridOrder))
+    // Since unit LC (the list counts first) a browse under a required field counts its visible set before its page,
+    // and the count names the search rows before the lineages' segments: in hybrid mode with a restriction, whose
+    // page names the segments first, the browse sends the lock statement of that order before its count
+    // (`project:project needle`).
+    val expressions=List(("mode:semantic needle",1,browseSemanticOrder),("project:project mode:semantic needle",1,browseSemanticOrder),("needle",1,browseHybridOrder),("needle AND own",2,browseHybridOrder),
+      ("project:project needle",1,browseHybridOrder))
     val obtained=for((budget,value) <- budgets; index=new PostgresArchiveIndex(db,store.postgres,store.config,value); (expression,operands,_) <- expressions; source <- List(false,true)) yield {
       val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
       assertEquals(parsed.textOperands.size,operands,s"the operands of `$expression`")
@@ -327,6 +332,18 @@ final class StartLockOrderTest extends munit.FunSuite {
     val pinned=for((budget,_) <- budgets; (expression,_,order) <- expressions; source <- List(false,true)) yield
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> List(if(source) order.init++evidence else order,verified)
     assertEquals(obtained.toMap,pinned.toMap)
+    // Unit LC, the coordinator's ruling 2. A page statement names the segments before the search rows exactly where
+    // its first term has a word query: that term's word relations stand before its leg. A browse in the default
+    // mode whose first term has none names the search rows first, as one by meaning does, before the unit and
+    // with it: its count's order is its page's, and it sends no lock statement.
+    val unworded="\"->\" AND needle AND project:project"
+    for((budget,value) <- budgets) {
+      val index=new PostgresArchiveIndex(db,store.postgres,store.config,value)
+      val q=ArchiveQuery(unworded,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(unworded)
+      assertEquals((parsed.mode,parsed.terms.map(term => OperandWords.query(term).isDefined)),(SearchMode.Hybrid,List(false,true)),"the default mode; the first term has no word, the second has one")
+      val taken=orders(transactions)(assert(index.browse("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,vector))).rows.nonEmpty,unworded))
+      assertEquals(taken,List(browseSemanticOrder,verified),s"a browse of `$unworded`, $budget")
+    }
   }}
 
   // Unit WW (the web's wide field). Under a field whose pieces are above the exact bound a source search walks, and

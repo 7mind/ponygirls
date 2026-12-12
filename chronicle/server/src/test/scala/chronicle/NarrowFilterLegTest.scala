@@ -65,6 +65,14 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   private val corpus="WITH corpus AS MATERIALIZED("
   /** The count of a leg's visible set: the rows of the corpus's sessions that it counts, up to a bound. */
   private val counted=") SELECT count(*) FROM (SELECT 1 FROM corpus c "
+  /** The count that a request under a required field sends before its legs (unit LC, the list counts first): the
+    * same rows, counted up to a limit that the statement chooses behind the gate of the retrieval of pieces, the
+    * relation `gate` after `corpus`; one row, the count and whether the pieces that the publications of the
+    * admitted sessions recorded were within the gate. */
+  private val gate=",gate AS MATERIALIZED("
+  private val gated=" SELECT (SELECT count(*) FROM (SELECT 1 FROM corpus c "
+  private def isCount(sql: String): Boolean = sql.startsWith(corpus) && sql.contains(counted)
+  private def isGated(sql: String): Boolean = sql.startsWith(corpus) && sql.contains(gate) && sql.contains(gated)
   /** The relation of a term's leg in a page statement. */
   private def leg(term: Int): String = s",a$term AS MATERIALIZED("
   /** A leg that is ordered through a vector index: of the form `piece` by the index's own expression of a search
@@ -73,11 +81,18 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   /** What a search that is not answered by clauses writes before each of its page statements: the relation that it
     * keeps the page in. */
   private val kept="CREATE TEMP TABLE ch_archive_search_page ON COMMIT DROP AS "
-  /** Of what a read sent: its count of the visible set, and its page statements in their order, a search's without
-    * the relation that it keeps the page in. */
+  /** Of what a read sent: its counts of the visible set in their order, the one behind the gate and the one up to
+    * a bound alike, and its page statements in their order, a search's without the relation that it keeps the page
+    * in. */
   private def sentBy(sent: List[SentStatements.Sent]): (List[SentStatements.Sent],List[SentStatements.Sent]) = {
     val selects=sent.map(statement => statement.copy(sql=statement.sql.stripPrefix(kept)))
-    (selects.filter(statement => statement.sql.startsWith(corpus) && statement.sql.contains(counted)),selects.filter(statement => statement.sql.startsWith(corpus) && statement.sql.contains(leg(0))))
+    (selects.filter(statement => isCount(statement.sql) || isGated(statement.sql)),selects.filter(statement => statement.sql.startsWith(corpus) && statement.sql.contains(leg(0))))
+  }
+  /** The row of a count behind the gate, executed again with the values that the read bound: the pieces counted,
+    * and whether the recorded pieces were within the gate. */
+  private def gatedRow(s: PostgresStore,count: SentStatements.Sent): (Long,Boolean) = {
+    assert(isGated(count.sql),s"a count behind the gate:\n${count.sql}")
+    s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(r => (r.getLong(1),r.getBoolean(2))).get)
   }
   /** A request of the list, or (`search`) of a search in a column's order, which is not answered by clauses: the
     * expression, its reader, and the vector of each of its terms' texts. */
@@ -93,17 +108,21 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     def send(index: PostgresArchiveIndex): ArchiveResult = if(search) searched(index,false).page else index.browse(reader,listed(expression),parsed,vectors)
   }
   /** What a read sent of a term's legs and of the settings of the vector index's scan, in order: a setting (`set`);
-    * a page statement whose leg goes through the index (`index`) or is exact (`exact`); the count (`count`). A
-    * search keeps each page in a relation, and a pass of it is three statements: the relation dropped (`drop`), the
-    * page statement that fills it (`kept index`, `kept exact`), and the read of its legs' rows (`rows`); its count
-    * is the list's statement, in no relation. */
+    * a page statement whose leg goes through the index (`index`) or is exact (`exact`); the count up to a bound
+    * (`count`) and the count behind the gate (`gated count`); the lock statement of a read whose page names the
+    * lineages' segments before the search rows (`lock`). A search keeps each page in a relation, and a pass of it
+    * is three statements: the relation dropped (`drop`), the page statement that fills it (`kept index`,
+    * `kept exact`), and the read of its legs' rows (`rows`); its counts are the list's statements, in no
+    * relation. */
   private def sequence(sent: List[SentStatements.Sent]): List[String] = sent.map(_.sql).flatMap { sql =>
     def pass: String = if(throughIndex(sql)) "index" else "exact"
     if(sql.startsWith("SET LOCAL hnsw.")) Some("set")
+    else if(sql==PostgresArchiveIndex.hybridLocks) Some("lock")
     else if(sql=="DROP TABLE IF EXISTS pg_temp.ch_archive_search_page") Some("drop")
     else if(sql.startsWith(kept+corpus) && sql.contains(leg(0))) Some(s"kept $pass")
     else if(sql.startsWith("SELECT ann_rows_0") && sql.endsWith(" FROM ch_archive_search_page LIMIT 1")) Some("rows")
-    else if(sql.startsWith(corpus) && sql.contains(counted)) Some("count")
+    else if(isGated(sql)) Some("gated count")
+    else if(isCount(sql)) Some("count")
     else if(sql.startsWith(corpus) && sql.contains(leg(0))) Some(pass)
     else None
   }
@@ -111,6 +130,24 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * pass, the first pass, the count, and (`again`) the pass with the leg exact. */
   private def shortLeg(search: Boolean,again: Boolean): List[String] =
     List.fill(5)("set")++(if(search) List("drop","kept index","rows","count")++(if(again) List("drop","kept exact","rows") else Nil) else List("index","count")++(if(again) List("exact") else Nil))
+  /** A page as a read sends it, with every leg exact (`exact`) or through the index: one statement of the list,
+    * three of a search. */
+  private def sentPage(search: Boolean,exact: Boolean): List[String] = {
+    val pass=if(exact) "exact" else "index"
+    if(search) List("drop",s"kept $pass","rows") else List(pass)
+  }
+  /** The sequence of a read under a required field whose set is within the exact bound (unit LC): the five settings
+    * of the scan, the lock statement where the request's first term has a word query (`locked`), the count behind
+    * the gate, and the page once, every leg exact. No pass through the index. */
+  private def countedFirst(search: Boolean,locked: Boolean): List[String] =
+    List.fill(5)("set")++(if(locked) List("lock") else Nil)++List("gated count")++sentPage(search,exact=true)
+  /** The sequence of a read under a required field whose set the count found above the exact bound, where both
+    * passes through the index end after one batch that holds rows of sessions that are not admitted alone (unit
+    * LC, with unit MF's completion): the settings, the count behind the gate, the page through the index, the
+    * second pass's two settings and the page through the index again, the count once more up to the completion's
+    * bound, and the page with the leg exact. */
+  private def countedAndWalked(search: Boolean): List[String] =
+    List.fill(5)("set")++List("gated count")++sentPage(search,exact=false)++List("set","set")++sentPage(search,exact=false)++List("count")++sentPage(search,exact=true)
 
   /** Connections on which the first execution of a statement that `armed` takes fails as the driver fails a
     * statement that PostgreSQL cancelled (SQLSTATE 57014), and is not sent. They keep, in order and over all of
@@ -186,6 +223,28 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     val text=count.sql.substring(0,at+2)+countBefore(form,dimensions,restrictions)
     assertEquals(text.count(_=='?'),count.args.size,"every argument keeps its parameter")
     Statement(text,count.args)
+  }
+  /** The count as the base of unit NF sent it for the request of a count behind the gate (unit LC), up to `cap`:
+    * the product's corpus, with the rows of before in the place of the rows that it counts, and no gate. After the
+    * reader's three a count behind the gate binds, for the gate, the space, the arguments of the required fields
+    * and the gate's pieces, and then, for the rows that it counts, the space and the fields' arguments again, and
+    * its two limits: the count of before takes the reader's three, the arguments of the rows, and `cap`. */
+  private def countedBeforeGate(count: Statement,form: StoredVector,dimensions: Int,restrictions: String,cap: Int): Statement = {
+    val at=count.sql.indexOf(gate)
+    assert(isGated(count.sql) && at>0,count.sql)
+    val fields=(count.args.size-8)/2
+    assertEquals(count.args.size,8+2*fields,"the reader's three, the gate's space, fields and pieces, the rows' space and fields, and two limits")
+    val rows=count.args.slice(5+fields,6+2*fields)
+    assertEquals(rows,count.args.slice(3,4+fields),"the gate reads the sessions that the count reads: the same space and the same arguments of the fields")
+    val text=count.sql.substring(0,at)+" "+countBefore(form,dimensions,restrictions)
+    val args=count.args.take(3)++rows++List[Sql.Param](cap)
+    assertEquals(text.count(_=='?'),args.size,"every argument has its parameter")
+    Statement(text,args)
+  }
+  /** What a page statement answers: the sessions of its rows in their order, and its total. */
+  private def answered(c: Connection,page: Statement): (List[UUID],Long) = {
+    val rows=Sql.rows(c,page.sql,page.args*)(r => (Option(r.getObject("id",classOf[UUID])),r.getLong("total")))
+    (rows.flatMap(_._1),rows.head._2)
   }
   private val window=s" LIMIT ${SearchPolicy.candidatesPerLeg})"
   /** A page statement whose legs are exact as the base sent it for the same request: the product's statement with
@@ -572,6 +631,55 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       }
       val found=failures.result()
       assert(found.isEmpty,found.mkString(s"${found.size} of the plans' checks do not hold:\n","\n",""))
+    },
+    "unit LC (the list counts first), the gate and the bound through the port: the count that a request under a required field sends before its legs is taken to one piece above the exact bound where the pieces that the publications of the admitted sessions recorded sum to at most the gate's pieces, and to one piece above the bound of before unit MF where they sum to more; the statement says which limit it applied and the read decides by the bound of that limit: a set that the count found within it is ranked exactly in one page statement, with no pass through the index, and a count that stopped at its limit is walked, and completed where both walks come back short; at the exact bound's edge a set of the bound's pieces is ranked exactly and a set of one piece more is walked; a recorded number chooses the limit and never the route: where the numbers say less than the rows, the gate holds, the count goes to the exact bound's limit and finds the set above the bound, and the set is walked; the answer is the exact ranking's in every case; for the list and for a search in a column's order" -> { (s,made) =>
+      // Both passes through the index end after one batch of the scan, which holds rows of sessions that are not
+      // admitted alone (the group `hidden` and the rows that are no pieces stand nearest the query): a set above
+      // its bound is walked twice, counted once more and ranked exactly in a third execution (unit MF).
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1)
+      // The project `rare`: 30 sessions of 300 pieces, each with the number that its publication recorded.
+      val pieces=made.rare.size*each
+      def recorded: Int = count(s,"SELECT coalesce(sum(l.pieces),0) FROM ch_sources s JOIN ch_generation_lineage l ON l.generation=s.published WHERE s.id=ANY(?::uuid[])",literal(made.rare))
+      assertEquals(recorded,pieces,"the fixture: the pieces that the publications of rare recorded")
+      // The bound of the limit that a count takes where the recorded pieces are above the gate.
+      val gatedBound=5000
+      for(search <- List(false,true)) {
+        val route=if(search) "a search in a column's order" else "the list"
+        val request=Request("a","mode:semantic project:rare needle",east,search)
+        /** Under `budget`: the request's answer (the sessions of its rows in their order, and its total), what it
+          * sent of its leg, the row of its first count, and the number of each count after it. */
+        def under(budget: SemanticLegBudget): ((List[UUID],Long),List[String],(Long,Boolean),List[Long]) = door(s,budget) { d =>
+          val (answer,sent)=d.executed(request.send(d.index))
+          val counts=sentBy(sent)._1
+          assert(counts.nonEmpty,s"$route: the request sent no count")
+          ((answer.rows.map(_.head.id),answer.total),sequence(sent),gatedRow(s,counts.head),counts.tail.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get)))
+        }
+        // The recorded pieces are the gate's pieces: the count goes past the product's exact bound, finds the set,
+        // and the set is ranked exactly.
+        val (expected,ranked,within,after)=under(starved.copy(gatePieces=pieces,gatedScanChunks=gatedBound))
+        assertEquals((ranked,within,after),(countedFirst(search,locked=false),(pieces.toLong,true),Nil),s"$route: recorded pieces within the gate")
+        assert(expected._1.nonEmpty && expected._1.forall(made.rare.contains) && expected._2>=expected._1.size,s"$route: the exact ranking's page is of sessions of rare: $expected")
+        // One piece less in the gate: the count stops one piece above the bound of its limit, and the set is walked.
+        assertEquals(under(starved.copy(gatePieces=pieces-1,gatedScanChunks=gatedBound)),(expected,countedAndWalked(search),(gatedBound+1L,false),List(pieces.toLong)),s"$route: recorded pieces above the gate")
+        // Above the gate and within the bound of that limit: ranked exactly, by that bound.
+        assertEquals(under(starved.copy(gatePieces=pieces-1,gatedScanChunks=pieces)),(expected,countedFirst(search,locked=false),(pieces.toLong,false),Nil),s"$route: recorded pieces above the gate, the set within the bound of that limit")
+        // The exact bound's edge, within the gate: a set of the bound's pieces, and a set of one piece more, whose
+        // count stops at its limit.
+        assertEquals(under(starved.copy(exactScanChunks=pieces,gatePieces=pieces,gatedScanChunks=gatedBound)),(expected,countedFirst(search,locked=false),(pieces.toLong,true),Nil),s"$route: an exact bound of the set's pieces")
+        assertEquals(under(starved.copy(exactScanChunks=pieces-1,gatePieces=pieces,gatedScanChunks=gatedBound)),(expected,countedAndWalked(search),(pieces.toLong,true),List(pieces.toLong)),s"$route: an exact bound one piece below the set")
+        // The gate and the exact bound one number, as the product has them, one piece below the set. With the
+        // numbers as recorded they are above the gate. With one session's number gone they say less than the
+        // rows and are within the gate: the count goes to the exact bound's limit, finds the set above the bound,
+        // and the set is walked: the numbers chose the limit, the count decided.
+        val edge=starved.copy(exactScanChunks=pieces-1,gatePieces=pieces-1,gatedScanChunks=gatedBound)
+        assertEquals(under(edge),(expected,countedAndWalked(search),(gatedBound+1L,false),List(pieces.toLong)),s"$route: the numbers as recorded, above the gate")
+        def said(number: Int): Unit = s.db.transaction { c => assertEquals(Sql.exec(c,"UPDATE ch_generation_lineage SET pieces=? WHERE generation=(SELECT published FROM ch_sources WHERE id=?)",number.toLong,made.rare.head),1); () }
+        said(0)
+        try {
+          assertEquals(recorded,pieces-each,"the numbers say less than the rows")
+          assertEquals(under(edge),(expected,countedAndWalked(search),(pieces.toLong,true),List(pieces.toLong)),s"$route: numbers that say less than the rows, within the gate")
+        } finally said(each)
+      }
     }
   )
 
@@ -749,6 +857,82 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           // What preceded it is the read as it goes where nothing is cancelled: the first pass, and before an exact pass the count.
           assertEquals(events.collect { case ("executed",sql) if sql.stripPrefix(kept).startsWith(corpus) => if(isCount(sql)) "count" else if(throughIndex(sql)) "index" else "exact" },if(armed eq isCount) List("index","count") else List("index","count","exact"),label)
         } finally db.close()
+      }
+    },
+    "unit LC (the list counts first), the route through the port: a request with a text that is not lexical under a required field sends, behind the five settings of the scan, the count behind the gate and then its page once, every leg ranked exactly, where its first pass through the index would end after one batch, and no statement of it orders through a vector index: with one term, with two, with a negated one, and in the default mode; a request whose first term has a word query sends the lock statement before its count, and one whose first term has none does not; a search each page as its three statements; a field under OR is no required field, and its request keeps the walk first, counts after it and ranks exactly then" -> { (s,f) =>
+      val form=stored(s)
+      val rare=Set(f.rare,f.sharedRare,f.plain)
+      door(s,oneBatch) { d =>
+        for(search <- List(false,true)) {
+          val route=if(search) "a search in a column's order" else "the list"
+          // Each request with whether its first term has a word query, and the sessions that it selects: the
+          // project's three, whose forty pieces every window holds; under the negated term the project's one other
+          // session, whose rows are of another space's profile and in no window.
+          for((expression,locked,sessions) <- List(("mode:semantic project:rare needle",false,rare),("mode:semantic project:rare needle AND thread",false,rare),("project:rare absent",true,rare),
+            ("project:rare NOT absent",true,Set(f.waiting)),("\"->\" AND needle AND project:rare",false,rare))) {
+            val (found,sent)=d.executed(Request("a",expression,east,search).send(d.index))
+            assertEquals((found.rows.map(_.head.id).toSet,found.total,sequence(sent)),(sessions,sessions.size.toLong,countedFirst(search,locked)),s"$route: $expression")
+            assert(!sent.exists(statement => throughIndex(statement.sql)),s"$route: $expression: a statement of the read orders through a vector index")
+          }
+          // A field under OR restricts no leg: the walk first, which ends after one batch, then the count up to a
+          // bound, and the page once more with the legs exact. Its legs rank every piece that reader a may read:
+          // in the form text the one that has lost its reference is counted and not ranked, and refuses the read.
+          val every=Set(f.plain,f.rare,f.again,f.grown,f.rewritten,f.branched,f.tagged,f.lost,f.shared,f.sharedRare)
+          val (answer,walked)=d.executed(Try(Request("a","mode:semantic (project:rare AND needle) OR thread",east,search).send(d.index)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other })
+          assertEquals((answer.map(page => (page.rows.map(_.head.id).toSet,page.total)),sequence(walked)),
+            (form match { case _: StoredVector.Text => Left(("unavailable",SemanticLeg.incompleteDetail)); case StoredVector.Piece => Right((every,every.size.toLong)) },shortLeg(search,again=true)),s"$route: a field under OR")
+        }
+      }
+    },
+    "unit LC (the list counts first), who may be found on the changed route: through the port, under the product's budget, a request under a required field is answered with the sessions, in their order, and the total that the statements of before unit NF give its reader, by the count behind the gate and one page whose legs are exact, and by no statement that orders through a vector index; where those statements count a piece that their leg does not rank (the form text: a piece that has lost its reference) the request is refused, and a reader who is no enabled user is refused; under project:, tag:, user:, branch:, a negated field, two fields and a field that admits nothing, with two terms and with a negated one; for the list and for a search in a column's order; for three readers; with an owner's indexing off, with an owner disabled and with the reader disabled" -> { (s,f) =>
+      val form=stored(s); val dimensions=SearchPolicy.dimensions(s.config)
+      val product=SemanticLegBudget.production
+      val expressions=List("mode:semantic project:rare needle","project:main needle","tag:wordtag needle",s"mode:semantic tag:$metadataTag needle","user:b mode:semantic needle",s"branch:$branch needle","NOT project:main needle",
+        "project:main user:a needle AND thread","mode:semantic project:rare needle AND thread","project:absent needle","mode:semantic project:lost needle","project:rare NOT absent")
+      // Of each expression, for the list and for a search: the count and the page statement as the read of reader a
+      // sent them, with the text of its required fields.
+      final case class Asked(expression: String,parsed: ParsedArchiveExpression,restrictions: String,search: Boolean,count: Statement,page: Statement)
+      door(s,product) { d =>
+        val texts=for(expression <- expressions; search <- List(false,true)) yield {
+          val parsed=ArchiveExpression.parse(expression)
+          val (_,sent)=d.executed(Try(Request("a",expression,east,search).send(d.index)))
+          val (counts,pages)=sentBy(sent)
+          assertEquals((counts.map(count => isGated(count.sql)),pages.map(page => throughIndex(page.sql)),sent.exists(statement => throughIndex(statement.sql))),(List(true),List(false),false),
+            s"$expression, search $search: the count behind the gate, one page with its legs exact, and no statement through a vector index")
+          val indexed=s.archiveIndex.statement("a",listed(expression),parsed,parsed.textOperands.map(ArchiveVector(_,east)),None,Some(form))
+          Asked(expression,parsed,restrictionsOf(indexed.text),search,statement(counts.head),statement(pages.head))
+        }
+        /** For `reader`, of whom `enabled` says whether it is an enabled user: each request through the port
+          * beside the statements of before. */
+        def held(reader: String,enabled: Boolean,state: String): Unit = for(t <- texts) {
+          val label=s"$state, reader $reader, ${if(t.search) "a search in a column's order" else "the list"}: ${t.expression}"
+          val terms=t.parsed.terms.size
+          // What the statements of before give: the count, each leg's rows, and the page.
+          val (visible,legs,page)=IndexedRead.transaction(s.db) { c =>
+            if(t.parsed.mode!=SearchMode.Semantic) ArchiveSearchPolicy.configureLexical(c)
+            SemanticLeg.configure(c,product)
+            val count=countedBeforeGate(t.count.of(reader),form,dimensions,t.restrictions,SemanticLeg.visibleCap(product))
+            val before=rankedBefore(t.page.of(reader),terms,form,dimensions,t.restrictions)
+            (Sql.one(c,count.sql,count.args*)(_.getLong(1)).get,legRows(c,before,terms),answered(c,before))
+          }
+          // A leg that holds fewer rows than a window and than the pieces counted is no complete window.
+          val complete=(0 until terms).forall(term => legs.count(_.term==term)>=math.min(SearchPolicy.candidatesPerLeg.toLong,visible))
+          val limit=if(t.search) ArchiveSearchPolicy.maximumPageSize else listed(t.expression).limit
+          val expected=if(!enabled) Left("unauthorized") else if(!complete) Left("unavailable") else Right((page._1.take(limit),page._2))
+          val (answer,sent)=d.executed(Try(Request(reader,t.expression,east,t.search).send(d.index)).toEither.left.map { case refused: DomainError => refused.code; case other => throw other })
+          assertEquals(answer.map(found => (found.rows.map(_.head.id),found.total)),expected,label)
+          assert(!sent.exists(statement => throughIndex(statement.sql)),s"$label: a statement of the read orders through a vector index")
+        }
+        for(reader <- List("a","b","c")) held(reader,enabled=true,"every owner enabled and indexed")
+        s.chooseIndexing("b",false)
+        try for(reader <- List("a","b","c")) held(reader,enabled=true,"owner b's indexing off") finally s.chooseIndexing("b",true)
+        s.disable("b")
+        try { held("a",enabled=true,"owner b disabled"); held("b",enabled=false,"owner b disabled") } finally s.enable("b")
+        s.disable("a")
+        try { held("a",enabled=false,"reader a disabled"); held("b",enabled=true,"reader a disabled") } finally s.enable("a")
+        // The fixture's own check that the comparison compared something: the project's three sessions for reader a.
+        val rare=texts.find(t => t.expression=="mode:semantic project:rare needle" && !t.search).get
+        assertEquals(d.index.browse("a",listed(rare.expression),rare.parsed,rare.parsed.textOperands.map(ArchiveVector(_,east))).rows.map(_.head.id).toSet,Set(f.rare,f.sharedRare,f.plain))
       }
     }
   )
