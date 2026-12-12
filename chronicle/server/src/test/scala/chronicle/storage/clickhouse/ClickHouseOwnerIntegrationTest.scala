@@ -104,7 +104,11 @@ final class ClickHouseOwnerIntegrationTest extends munit.FunSuite {
   }
 
   for (kind <- OperationKind.values; axis <- Axis.values) {
-    test(s"$kind through Auth charges the actual final $axis with its receipt and sends no insert on overflow") {
+    val boundary = axis match {
+      case Axis.EscapedLine => "checks the handler-and-fence escaped-line ceiling before sending a block"
+      case _ => s"charges the actual final $axis with its receipt and sends no insert on overflow"
+    }
+    test(s"$kind through Auth $boundary") {
       ClickHouseFixture { fixture =>
         val (engine, sampleWire) = fixture.recorded()
         val seedStore = fixture.storage(engine, config)
@@ -237,6 +241,42 @@ final class ClickHouseOwnerIntegrationTest extends munit.FunSuite {
         assertEquals(signed.receipt(identity, receipt), result)
         assertEquals(intercept[DomainError](signed.reindexStatus(identity, receipt)).code, "not-found")
       }
+    }
+  }
+
+  test("a direct rebuild's occupied id refuses a fresh browser selection without keeping a stale receipt") {
+    ClickHouseFixture { fixture =>
+      val (engine, wire) = fixture.recorded()
+      val store = fixture.storage(engine, config)
+      val source = seed(store, OperationKind.Rebuild)
+      val signed = auth(store, config)
+      val identity = signed.browser(Fixtures.signIn(signed, LoginRequest(login, "synthetic"))._2)
+      val chosen = store.reindex.preview(owner)
+      val request = UUID.randomUUID()
+      val accepted = store.reindex(owner, request, chosen.targetProfile, chosen.selectionHash, true)
+      val current = signed.previewOwnerReindex(identity)
+      assertNotEquals(current.selectionHash, chosen.selectionHash)
+      val target = Target.name -> Target.key(owner)
+      val job = Job.name -> Job.key(source.jobId)
+      def state() = (store.reading(_.getAll(List(target, job), Nil).rows), signed.reindexStatus(identity, request))
+      val original = Operation.ApplyOwnerReindex(chosen.targetProfile, chosen.selectionHash, true)
+      val collision = ClientEnvelope(request, Operation.ApplyOwnerReindex(current.targetProfile, current.selectionHash, true))
+      val before = state()
+      val offset = wire.requests.size
+      assertEquals(intercept[DomainError](signed.mutate(identity, collision)).code, "conflict")
+      unpublished(wire, offset)
+      assertEquals(intercept[DomainError](signed.receipt(identity, request)).code, "not-found")
+      assertEquals(state(), before)
+
+      val stale = ClientEnvelope(UUID.randomUUID(), original)
+      val refusal = signed.mutate(identity, stale).asInstanceOf[Result.Error]
+      assertEquals(refusal.failure.code, "conflict")
+      assertEquals(signed.receipt(identity, stale.requestId), refusal)
+      assertEquals(intercept[DomainError](signed.reindexStatus(identity, stale.requestId)).code, "not-found")
+
+      val recovered = signed.mutate(identity, ClientEnvelope(request, original)).asInstanceOf[Result.OwnerReindexed].result
+      assertEquals((recovered.requestId, recovered.targetProfile, recovered.queued), (accepted.requestId, accepted.targetProfile, accepted.queued))
+      assertEquals(state(), before)
     }
   }
 

@@ -1688,7 +1688,9 @@ ceilings were 2,822 / 2,822 / 2,848 bytes (actual longest lines: 1,095 / 1,095 /
 refused each final block without sending it; one fewer byte in the respective draft line ceiling refused before
 buffering the handler's rows. These are fixture edges, not guaranteed input counts. The 18-version contract engine
 keeps its account and bulk-retry sizes. The separate 32-version retirement fixture allows 28 pins and one member or 27
-pins and two members for one source, not one more pin. For two members of different sources, acceptance used 20
+pins and two members for one source, not one more pin. With Unicode keys, the 28-pin, one-member prepare fit at
+23,013 measured bytes and a 2,730-byte escaped-line ceiling. One byte less at either ceiling refused before staging.
+These are fixture edges, not production pin limits. For two members of different sources, acceptance used 20
 versions for rebuild and 19 for mass retry; the tagged replacement switch used 18 in both fixtures. The executing
 engine checks the prepare budget before changing staging; a later oversize switch leaves dormant work without
 retiring pins. Purge folds one member in five versions.
