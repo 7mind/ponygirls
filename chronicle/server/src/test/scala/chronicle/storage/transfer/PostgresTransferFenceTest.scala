@@ -150,6 +150,29 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
     }
   }
 
+  test("a freeze accepts retained historical markers but refuses an unknown maximum") {
+    owned { f =>
+      f.db.initialize()
+      val (_,maximum,required) = PostgresLifecycle.searchFillSchema
+      // An upgraded store can retain a marker outside the required set, as in ArchiveProjectionTest's legacy index upgrade.
+      val historical = (required.min until maximum).iterator.find(v => !required(v)).get
+      val newer = maximum + 1
+      val fence = current(f.db)
+      val asked = request()
+      val active = run(fence.standing)
+      f.db.transaction { c =>
+        Sql.exec(c,"INSERT INTO ch_schema_migrations(version) VALUES (?)",historical)
+        Sql.exec(c,"INSERT INTO ch_schema_migrations(version) VALUES (?)",newer)
+      }
+      refusal(Refusal.SourceLayout)(fence.freeze(asked))
+      assertEquals(run(fence.standing),active)
+      f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",newer))
+      val frozen = run(fence.freeze(asked))
+      assertEquals(run(fence.standing),SourceStanding.Frozen(frozen))
+      assertEquals(f.db.transaction(c => Sql.one(c,"SELECT version FROM ch_schema_migrations WHERE version=?",historical)(_.getInt(1))),Some(historical))
+    }
+  }
+
   test("a freeze refuses incomplete layout, a running job, and an open upload without leaving any guard") {
     owned { f =>
       import UploadFixtures.{declaration,header,pi,source}
@@ -157,7 +180,8 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
       val fence = current(f.db)
       val asked = request()
       val active = run(fence.standing)
-      f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=25"))
+      val required = PostgresLifecycle.searchFillSchema._3.filterNot(_ == PostgresTransferFence.Marker).max
+      f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",required))
       refusal(Refusal.SourceLayout)(fence.freeze(asked))
       f.db.initialize()
       val archive = new PostgresArchive(f.db,f.config)
@@ -198,11 +222,16 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
   test("cancellation and its exact retry need the matching disable and, for files, the matching root receipt") {
     owned { f =>
       f.db.initialize()
-      val binding = RootBinding(FileLayout.Version,uuid(),uuid(),11,13)
+      val active = run(current(f.db).standing).asInstanceOf[SourceStanding.Active]
+      val binding = RootBinding(FileLayout.Version,active.archive,uuid(),11,13)
+      val foreign = Placement.Files(binding.copy(archive=uuid()))
+      val wrongArchive = current(f.db,stored.copy(placement=foreign))
+      refusal(Refusal.Placement)(wrongArchive.freeze(request(foreign)))
+      assertEquals(run(wrongArchive.standing),active)
+      f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_model_hours WHERE false"))
       val placement = Placement.Files(binding)
       val bindings = stored.copy(placement=placement)
       val fence = current(f.db,bindings)
-      val active = run(fence.standing)
       val first = request(placement)
       val frozen = run(fence.freeze(first))
       val c = run(fence.beginCancel(first.id))
@@ -325,6 +354,27 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
     }
   }
 
+  test("admission does not change the saved adoption's repeatable-read snapshot") {
+    owned { f =>
+      f.db.initialize()
+      val before = f.db.transaction(EmbeddingLedger.saved)
+      Using.resource(f.connection())(c => Sql.exec(c,"ALTER ROLE current_user SET default_transaction_isolation TO 'repeatable read'"))
+      Using.resource(f.connection()) { read =>
+        PostgresTransferFence.admit(read,f.config.databaseLimits)
+        // Stop the saved read after its catalog query established the snapshot, and commit on a second session.
+        val between = Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,method,args) => {
+          val arguments = Option(args).getOrElse(Array.empty[Object])
+          if (method.getName == "prepareStatement" && arguments.headOption.exists(_.toString.contains("FROM ch_embedding_manifests")))
+            f.db.transaction(c => Sql.exec(c,"""INSERT INTO ch_embedding_manifests(namespace,ordinal,id,document,source,adopted_at)
+              SELECT namespace,ordinal+1,id,document,source,adopted_at+interval '1 second' FROM ch_embedding_manifests ORDER BY ordinal DESC LIMIT 1"""))
+          try method.invoke(read,arguments*) catch { case e: InvocationTargetException => throw e.getCause }
+        }).asInstanceOf[Connection]
+        assertEquals(EmbeddingLedger.saved(between,f.config.databaseLimits),before)
+      }
+      assertNotEquals(f.db.transaction(EmbeddingLedger.saved),before)
+    }
+  }
+
   test("a marked archive whose control row is malformed or missing never passes admission") {
     owned { f =>
       f.db.initialize()
@@ -344,6 +394,19 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
   test("a start stopped before its middle backfill is guard-refused if freeze commits between phases") {
     owned { f =>
       f.db.initialize()
+      val legacy = uuid()
+      val snapshot = PgFixtures.snapshot()
+      f.db.transaction { c =>
+        Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision) VALUES(?,'a',?,1)",legacy,legacy.toString)
+        Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) VALUES(?,1,?::jsonb)",legacy,
+          chronicle.Wire.encode(chronicle.api.IngestRequest.codecJson,snapshot).noSpaces)
+      }
+      def projection = f.db.transaction { c =>
+        List("ch_messages","ch_archive_fragments","ch_revision_info").map { table =>
+          Sql.rows(c,s"SELECT to_jsonb(p)::text FROM $table p WHERE session_id=? ORDER BY 1",legacy)(_.getString(1))
+        }
+      }
+      val before = projection
       val stopping = new CountDownLatch(1)
       val resume = new CountDownLatch(1)
       val factory = new JdbcConnectionFactory {
@@ -373,6 +436,11 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
         assertEquals(cause.asInstanceOf[StorageFailure].state,Some(PostgresTransferFence.GuardState))
         assertEquals(code(List(Main.failureLine(error))),Some(s"jdbc-${PostgresTransferFence.GuardState}"))
         assertEquals(run(fence.standing),SourceStanding.Frozen(frozen))
+        assertEquals(projection,before)
+        val cancelling = run(fence.beginCancel(frozen.request.id))
+        run(fence.thaw(cancelling,negative(cancelling),None))
+        f.db.initialize()
+        assert(projection.forall(_.nonEmpty),"the unfenced backfill writes the missing message, fragment and revision projections")
       }
     }
   }

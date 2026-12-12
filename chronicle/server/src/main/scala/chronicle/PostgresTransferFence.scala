@@ -46,12 +46,16 @@ private[chronicle] final class PostgresTransferFence(db: Database, bindings: Pos
         schema.requireGuards(c,state.tables)
         frozen
       case SourceStanding.Active(archive) =>
+        request.placement match {
+          case Placement.Files(binding) => check(binding.archive == archive,Refusal.Placement)
+          case Placement.Store => ()
+        }
         check(schema.closed(c,request.id).isEmpty,Refusal.SourceChanged)
         val tables = schema.lockTables(c)
         val qualified = schema.table
         val versions = Sql.rows(c,s"SELECT version FROM ${qualified(Ledger)}")(_.getInt(1)).toSet
         val (_,layout,required) = PostgresLifecycle.searchFillSchema
-        check(versions == required,Refusal.SourceLayout)
+        check(required.subsetOf(versions) && versions.maxOption.contains(layout),Refusal.SourceLayout)
         check(tables.exists(_.name == "ch_jobs") && tables.exists(_.name == "ch_uploads"),Refusal.SourceLayout)
         val live = Sql.one(c,s"""SELECT EXISTS(SELECT 1 FROM ${qualified("ch_jobs")} WHERE state='Running')
           OR EXISTS(SELECT 1 FROM ${qualified("ch_uploads")} WHERE phase='Open')""")(_.getBoolean(1)).get
@@ -144,8 +148,9 @@ private[chronicle] object PostgresTransferFence {
   def admit(connection: Connection, limits: JdbcLimits): Unit = PostgresFailures.boundary {
     DatabaseWait.reset(connection,limits)
     try {
-      connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
       connection.setAutoCommit(false)
+      // Do not change the session default used by the saved-adoption transaction that follows.
+      Sql.exec(connection,"SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
       requireActive(connection)
       connection.commit()
       connection.setAutoCommit(true)
