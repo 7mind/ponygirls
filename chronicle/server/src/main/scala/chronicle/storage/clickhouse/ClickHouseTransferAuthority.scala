@@ -344,7 +344,7 @@ private[clickhouse] final class ClickHouseTransferAuthority(deployment: ClickHou
   private def offsets(o: BlockObligation) = (0L until o.ref.length by BlockBytes.toLong).toVector
   private def price(r: Record): Cost = {
     val rows = projected(r).rows
-    Cost(rows.size, rows.iterator.map(Measure.of).sum, rows.iterator.map(RawFiles.maxControlLine).maxOption.getOrElse(0L),0,0,Vector.empty,0,Set.empty)
+    Cost(rows.size, rows.iterator.map(Measure.of).sum, rows.iterator.map(RawFiles.maxControlLine).maxOption.getOrElse(0L),0,0,Vector.empty,0,Set.empty,0)
   }
   def cost(row: Record, source: FrozenRecord): IO[Cost] = row match {
     case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] => IO.defer {

@@ -78,7 +78,7 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
         }
       }
     }
-    val product = walked *> IO.defer { if (kind == Logical.ValueBlock) { actualWindows = Math.incrementExact(actualWindows); IO.pure(ClickHouseTransferKindSeam.Cost(0,0,0,0,0,Vector.empty,0,Set.empty)) } else family(kind).cost(record,frozen) }
+    val product = walked *> IO.defer { if (kind == Logical.ValueBlock) { actualWindows = Math.incrementExact(actualWindows); IO.pure(ClickHouseTransferKindSeam.Cost(0,0,0,0,0,Vector.empty,0,Set.empty,0)) } else family(kind).cost(record,frozen) }
     product.map { cost =>
       val p = prepare(record,r.binding,family); val bytes = p.frameBytes
       largestFrame = largestFrame.updated(kind,largestFrame.getOrElse(kind,0L).max(bytes)); val region = (kind,rangeOf(k))

@@ -367,7 +367,7 @@ private[clickhouse] final class TestReceiptFamily(pair: Boolean, groupMax: Optio
       val changes = namingRows.iterator.map(Measure.of).sum + extra.iterator.map(Measure.deletion).sum
       val joinedRead = siblings.iterator.map(s => ClickHouseTransferStage.prepare(s,source.source.witness.snapshot,_ => this).frameBytes).sum
       Cost(namingRows.size+extra.size,changes+joinedRead,namingRows.map(RawFiles.maxControlLine).max,products.size,
-        inserts.map(_.characters).sum,inserts,0,Set.empty)
+        inserts.map(_.characters).sum,inserts,0,Set.empty,siblings.size)
     }
   }
   def validate(v: StageView,row: Record,pos: Option[Bytes]): Option[Bytes] = {
