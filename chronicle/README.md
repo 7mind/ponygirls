@@ -791,6 +791,36 @@ Registry charges both complete scratch frames for each descriptor window, includ
 read: installation reconstructs the descriptor, then reads the same windows again to consume them. At a
 2,820,000-byte run bound, a blocked profile with a 4,096-byte ID refuses before reservation, not during install.
 
+**Publication payload extension.** The default dark entrance also dispatches kinds 43–45. These are one part
+of Publication: nonempty transfers still need the source/revision, generation and interval parents installed.
+Kind 40 (flat staging or an open resume) is not admitted. Closed passage rows keep their original opening bytes
+separately from the final description. Old rows still serve their final description, but the independent inverse
+will not fabricate an opening for them. Span and Context use their existing product layouts. Each origin's added
+rows are copied once, ordered by the wire keys (a passage UUID and within-passage position for spans). The proof
+then resolves each version independently, checking both passage aliases, spans against closed extents and counts,
+and the carried ranges of the separate Context lane. Context is not inferred from messages.
+
+This part admits at most **128 authored payload rows across all origins and three lanes**, also bounding the
+whole generation and interval directories to 128 entries each. The combined retained census is capped at 4 MiB
+or the configured smaller allowance. A whole opening or description is bounded at 2 MiB and must also fit the
+actual encoded native row, acknowledgement read and joint control limits. Smaller result pages do not raise these
+limits; an over-cap source refuses `Limit` with kind and range before reservation. Product reads bound the whole
+Batch catalogue, its `(lineage, lane, origin)` prefixes, and the rows and bytes of the actual `(owner, source, stage)`
+tuples, including rows below a batch's added range. Physical guards are 65,536 rows, 32 MiB read and 64 MiB query
+memory per statement (including surrounding granules), not guarantees that `LIMIT` makes a scan cheaper.
+
+Each promotion prices one product row/INSERT and one `ch.batch` collector name, including actual frame bytes,
+control-row encoding and the installing reread. It consumes only its focus and that focus's own control-priced
+windows. Scratch and products coexist on disk until collection after Complete. At the 128-row cap, an owned
+PostgreSQL/ClickHouse pair carried a 1,048,583-byte opening in two windows, recovered a lost physical INSERT reply,
+verified a fresh Ready handle and served both pins after Complete. It took 299.24 s at start load 65.08: copy,
+validation and promotion averaged 4.11, 1.43 and 0.98 payload rows/s including their parent/control work;
+readback took 24.13 s and cutover 0.36 s. The sampled active-parts peak was 317,995 bytes. Readback's largest
+reported control inventory scan was 2,804 rows / 750,705 bytes, and the named physical query reported maxima
+of 3,020 rows / 1,800,515 bytes. The separately bounded 14-row functional pair took 129.36 s at start load 52.87;
+one row beyond the cap refused with the target still pristine. These are fixture measurements, not an outage
+estimate. PostgreSQL remains the production store; a hardening review is owed before any production transfer.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer
