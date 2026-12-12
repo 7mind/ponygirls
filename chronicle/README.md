@@ -735,9 +735,10 @@ An owned PostgreSQL → ClickHouse slice through the dark default resource carri
 a five-record raw origin, a split scalar, an empty file and out-of-order permanent receipts. With authority and
 empty-kind work included, copy took 55.08 s (0.51 Archive records/s), validation plus promotion 82.96 s (0.34/s)
 and readback 41.43 s (0.68/s). One-minute load was 70.24 at suite start and 83.90 at the Ready sample. The Ready
-active parts held 160,506 bytes of control, scratch and products together. This is a sample, not a bound on
-merge space or a rehearsal of the complete manifest. The registry-joined pair additionally requires the real
-owner target and exercises the ordinary append that consumes a raw-only record key.
+active parts held 160,506 bytes of control, scratch and products together. A one-origin lost-INSERT/replay
+fixture sampled after Copy and at Ready reached 91,278 active bytes, including abandoned scratch (start load
+67.41). Neither observation bounds merge space or rehearses the complete manifest. The registry-joined pair
+additionally requires the real owner target to exercise the ordinary append that consumes a raw-only record key.
 
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
