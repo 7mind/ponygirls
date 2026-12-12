@@ -367,10 +367,18 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
         (s"${root.send}.vector_send(c.embedding)",s"l.id,l.ordinal,${root.send}.vector_send(l.embedding)",join,Seq.empty)
     }
     val wordFunction = s"${identifier(s.schema)}.ch_passage_words"
-    // The product function expands tags as an array. A bad shape must reach the Chunk decoder
-    // (InvalidRecord), not raise inside the fused statement before that decoder can see it.
+    // The native proof runs only for a row whose chunk has the structure the word function reads; any other row
+    // is returned unproved and refused by the Chunk decoder (InvalidRecord), as the one-row route refuses it. The
+    // function (migration 036, ch_passage_words) reads, and the decoder (api.Chunk) requires of each:
+    //   value->>'text'              a JSON string
+    //   value->>'summary'           a JSON string
+    //   value->'tags'               a JSON array, every element a JSON string (jsonb_array_elements_text)
+    // Nothing else of the chunk is read by it.
+    val shaped = """pg_catalog.jsonb_typeof(c.value->'text')='string' AND pg_catalog.jsonb_typeof(c.value->'summary')='string'
+        AND pg_catalog.jsonb_typeof(c.value->'tags')='array'
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.jsonb_array_elements(c.value->'tags') e WHERE pg_catalog.jsonb_typeof(e.value)<>'string')"""
     val query = Query(s"""SELECT x.i,c.id,c.generation,c.ordinal,c.value::text,$embedding,$legacyColumns,
-        CASE WHEN x.legacy AND pg_catalog.jsonb_typeof(c.value->'tags')='array' THEN w.words=$wordFunction(c.value) END
+        CASE WHEN x.legacy AND $shaped THEN w.words=$wordFunction(c.value) END
       FROM $fetch
       LEFT JOIN LATERAL (SELECT id,generation,ordinal,value,embedding FROM ONLY $t WHERE id=x.id LIMIT 2) c ON true
       LEFT JOIN LATERAL (SELECT words FROM ONLY $words WHERE x.legacy AND id=x.id LIMIT 2) w ON true
