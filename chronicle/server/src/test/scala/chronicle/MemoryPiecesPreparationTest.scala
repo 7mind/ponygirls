@@ -50,7 +50,10 @@ final class MemoryPiecesCarryTest extends PiecesCarryContract(MemoryPiecesPrepar
 
 final class MemoryPiecesPreparationTest extends PiecesPreparationContract(MemoryPiecesPreparationFixture)
 
-private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.Backend {
+private object MemoryPiecesPreparationFixture extends MemoryPiecesPreparationBackend(identity,true)
+
+private class MemoryPiecesPreparationBackend(decorate: RetrievalUnit => RetrievalUnit,val pieceCountSealCursor: Boolean) extends PiecesPreparationContract.Backend {
+  val forms=List(SpaceForm.Piece,SpaceForm.Text)
   import PiecesPreparationContract.{Owner,ReaderFault,Step,SwitchStop,WidePiece}
   import PiecesPreparationJournal.Journal
 
@@ -67,6 +70,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
   }
   private final class Archive(config: Config,catalog: IndexProfileCatalog,clock: StoreClock,form: MemoryVectorForm)
       extends MemoryArchive(config,catalog,clock,form) with PiecesPreparationContract.Fixture {
+    override protected def piecesView(unit: RetrievalUnit): RetrievalUnit = decorate(unit)
     def archive: SessionArchive & SessionReads = this
     def competing: SessionArchive = this
     def legacy(id: UUID,text: String): List[(chronicle.api.ContentView,UUID)] = PiecesPreparationContract.searchLegacy(this,id,text)
@@ -182,7 +186,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
         field.setAccessible(true)
         field.get(units).asInstanceOf[MemoryRetrieval]
       }.find(_.namespace==SessionProjection.piecesNamespace).get
-      index.unit(work)
+      index.unit(unit => work(piecesView(unit)))
     }
     def readIndex[A](work: (RetrievalReads,RetrievalReads) => A): A = publicationSearchUnits.read((_,pieces,heads) => work(pieces,heads))
     def reindex: OwnerReindex = this

@@ -29,7 +29,8 @@ private[chronicle] object PiecesCarryFixture {
     var beforeRead: () => Unit = () => ()
     var readCommitted: () => Unit = () => ()
     var readRefused: () => Unit = () => ()
-    var seals=0
+    val sealRequests=ArrayBuffer.empty[(StageToken,Int)]
+    def seals: Int = sealRequests.size
     var sealedVersion=false
     var units=0
     private def proxy[A](cls: Class[A],real: A)(handle: (String,Array[AnyRef],() => AnyRef) => AnyRef): A =
@@ -78,7 +79,11 @@ private[chronicle] object PiecesCarryFixture {
               }
               parts+=append
               part(append,() => run().asInstanceOf[StageProgress])
-            case "sealStage" => val result=run().asInstanceOf[SealProgress]; seals+=1; sealedVersion=result.sealedVersion; result
+            case "sealStage" =>
+              val result=run().asInstanceOf[SealProgress]
+              sealRequests+=((args(0).asInstanceOf[StageToken],args(2).asInstanceOf[Int]))
+              sealedVersion=result.sealedVersion
+              result
             case _ => run()
           }}
           val j=proxy(classOf[Journal],scope.journal) { (name,_,run) =>
@@ -251,7 +256,7 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       !(first until first+size).exists(inherited.contains) })
   }
 
-  for(form <- SpaceForm.values) test(s"$form: carry split origins through child and grandchild after legacy retirement") {
+  for(form <- backend.forms) test(s"$form: carry split origins through child and grandchild after legacy retirement") {
     fixture(form) { (f,line) =>
       val root=parent(f,line,Cut)
       val old=line.head.get.pin
@@ -306,7 +311,10 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       if(miss=="restored parent") assert(line.head.isDefined)
       val short=Option.when(miss=="compatible parent too short") {
         val shortVersion=s"${parentKey.candidate}.${StageProgress.Empty.digest}"
-        installAlternative(f,line,false,shortVersion)
+        val (token,pin)=installAlternative(f,line,false,shortVersion)
+        val checked=f.readIndex((index,_) => index.stageStatus(token).verification.get.checked)
+        if(backend.pieceCountSealCursor) assertEquals(checked,0)
+        (token,pin,checked)
       }
       val trace=new Trace(Working)
       trace.journal = a => if(a.key!=parentKey) a else miss match {
@@ -315,9 +323,9 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
         case "different executable profile" => a.copy(binding=a.binding.copy(profile="another profile"))
         case "different form" => a.copy(binding=a.binding.copy(indexed=a.binding.indexed.map(_.copy(form=ManifestVectorForm.Float16))))
         case "compatible parent too short" =>
-          val (token,pin)=short.get
+          val (token,pin,cursor)=short.get
           a.copy(binding=a.binding.copy(count=0,indexed=a.binding.indexed.map(_.copy(digest=StageProgress.Empty.digest))),
-            stage=Some(token),appended=StageProgress.Empty,checked=0,receipt=Some(Receipt.Installed(pin)))
+            stage=Some(token),appended=StageProgress.Empty,checked=cursor,receipt=Some(Receipt.Installed(pin)))
         case _ => a
       }
       val child=line.next(2)
@@ -581,6 +589,43 @@ abstract class PiecesCarryContract(backend: PiecesPreparationContract.Backend) e
       assert(trace.begins.forall(_.parent.contains(old)))
     }}
   }
+
+  protected final def carryFromResumedSeal(): Unit = fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>
+    var switches=Vector.empty[ManifestPin]
+    def publish(trace: Trace): Boolean = f.atSwitch(PiecesPreparationContract.SwitchStop.Committed)(() => switches :+= line.head.get.pin) {
+      f.traceCarry(trace)(f.archive.publishProblems(child,rows))
+    }
+    val stopped=new Trace(Working)
+    stopped.committed=() => if(stopped.seals>0 && !stopped.sealedVersion)
+      throw StorageFailure(StorageFailureClass.OutcomeUnknown,None,new IllegalStateException("lost nonfinal seal response"))
+    assertEquals(intercept[StorageFailure](publish(stopped)).failureClass,StorageFailureClass.OutcomeUnknown)
+    val key=Key(line.session,f.staged(child))
+    val saved=line.history(key).last
+    val token=saved.stage.get
+    assertEquals(saved.state,State.Preparing)
+    assert(saved.checked>0)
+    assertEquals(f.readIndex((i,_) => i.stageStatus(token)),StageStatus(saved.appended,Some(SealProgress(saved.checked,false)),None))
+    assertEquals(line.head.map(_.pin),Some(old))
+    assertEquals(switches,Vector.empty)
+
+    val resumed=new Trace(Working)
+    assert(publish(resumed))
+    assertEquals(resumed.sealRequests.headOption,Some(token -> saved.checked))
+    val pin=line.head.get.pin
+    assertEquals(switches,Vector(pin))
+    assertEquals(line.key,key)
+    assertEquals(line.history(key).last.stage,Some(token))
+    assertEquals(line.history(key).last.receipt,Some(Receipt.Installed(pin)))
+    assertEquals(f.readIndex((i,_) => i.stageStatus(token).installed),Some(pin))
+
+    val next=line.next(3)
+    val carried=new Trace(Working)
+    assert(f.traceCarry(carried)(f.archive.publishProblems(next,line.child(next,ChildCount+23,Vector.empty,Vector.empty))))
+    assertEquals(line.view.revision,3)
+    assertEquals(carried.begins.map(_.parent).toVector,Vector(Some(pin)))
+    assert(carried.parts.exists(_.parentFirst.isDefined))
+    compareAppends(carried)
+  }}
 
   for(point <- List("append rollback","lost append answer","lost seal answer")) test(s"$point replays the carried checkpoint without switching early") {
     fixture(SpaceForm.Piece) { (f,line) => pending(f,line) { (child,rows,old) =>

@@ -30,6 +30,7 @@ final class PostgresPublicationPiecesTest extends PublicationPiecesContract(Post
 }
 
 private object PostgresPublicationPiecesFixture extends PublicationPiecesContract.Backend {
+  val forms=List(SpaceForm.Piece,SpaceForm.Text)
   import PublicationPieces.*
   def use(config: Config,form: SpaceForm)(work: PublicationPiecesContract.Fixture => Unit): Unit =
     PostgresAdapter.database(config,form)(store => work(new Fixture(store,form)))
@@ -66,13 +67,18 @@ private object PostgresPublicationPiecesFixture extends PublicationPiecesContrac
     def damaged[A](absent: UUID,zero: UUID)(work: PublicationPieces => A): A = db.transaction { c =>
       val restore=c.setSavepoint()
       try {
-        val text=StoredVector.ofProfile(c,store.config.profile).get.asInstanceOf[StoredVector.Text]
-        // halfvec itself holds zero, but this space's invariant prevents it in normal publications.
-        val constraint=Sql.one(c,"""SELECT quote_ident(conname) FROM pg_constraint
-          WHERE conrelid=?::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%l2_norm%'""",text.vectors)(_.getString(1)).get
-        Sql.exec(c,s"ALTER TABLE ${text.vectors} DROP CONSTRAINT $constraint")
-        Sql.exec(c,s"DELETE FROM ${text.pieces} WHERE chunk=?",absent)
-        Sql.exec(c,s"UPDATE ${text.vectors} v SET embedding='[0,0,0]'::halfvec FROM ${text.pieces} r WHERE r.chunk=? AND v.owner=r.owner AND v.text_key=r.text_key",zero)
+        if(form==SpaceForm.Piece) {
+          Sql.exec(c,"UPDATE ch_chunks SET embedding=NULL WHERE id=?",absent)
+          Sql.exec(c,"UPDATE ch_chunks SET embedding='[0,0,0]'::vector WHERE id=?",zero)
+        } else {
+          val text=StoredVector.ofProfile(c,store.config.profile).get.asInstanceOf[StoredVector.Text]
+          // halfvec itself holds zero, but this space's invariant prevents it in normal publications.
+          val constraint=Sql.one(c,"""SELECT quote_ident(conname) FROM pg_constraint
+            WHERE conrelid=?::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%l2_norm%'""",text.vectors)(_.getString(1)).get
+          Sql.exec(c,s"ALTER TABLE ${text.vectors} DROP CONSTRAINT $constraint")
+          Sql.exec(c,s"DELETE FROM ${text.pieces} WHERE chunk=?",absent)
+          Sql.exec(c,s"UPDATE ${text.vectors} v SET embedding='[0,0,0]'::halfvec FROM ${text.pieces} r WHERE r.chunk=? AND v.owner=r.owner AND v.text_key=r.text_key",zero)
+        }
         work(new PostgresPublicationPieces(c))
       } finally {
         // Restores both the schema and the I1T audit rows; the damaged state never commits.

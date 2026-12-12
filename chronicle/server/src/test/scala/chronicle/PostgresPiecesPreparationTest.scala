@@ -116,6 +116,8 @@ object PostgresPiecesCarryMeasurement {
 }
 
 private object PostgresPiecesPreparationFixture extends PiecesPreparationContract.Backend {
+  val forms=List(SpaceForm.Piece,SpaceForm.Text)
+  val pieceCountSealCursor=true
   import PiecesPreparationContract.{Owner,ReaderFault,Step,SwitchStop,WidePiece}
   import PiecesPreparationJournal.Journal
 

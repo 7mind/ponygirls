@@ -47,11 +47,12 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private val lock=new ReentrantLock()
   private val units=new MemoryUnit.Scope
   private lazy val searchState=new MemorySearchUnits.State
-  private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState,afterSearchMutation)
+  private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState,afterSearchMutation,piecesView)
   private lazy val ingestSearchUnits=searchUnits(built.preferred)
   protected def afterHeadWrite(): Unit = ()
   protected def afterSearchMutation(namespace: String,operation: String): Unit = ()
   protected def afterPiecesPreparationUnit(): Unit = ()
+  protected def piecesView(unit: RetrievalUnit): RetrievalUnit = unit
   protected def piecesPreparationLane(lane: PiecesPreparation.CandidateLane): PiecesPreparation.CandidateLane = lane
   protected def piecesCountLimit: Int = RetrievalUnit.MaxManifestPieces
   protected def afterPiecesSwitchUnit(): Unit = ()

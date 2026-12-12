@@ -704,8 +704,9 @@ private[chronicle] object PiecesPreparation {
                 Check(attempt.appended==expected,"internal","prepared pieces differ from publication preflight")
                 // T4 admits one bounded verification page per unit, regardless of unused append budget.
                 val seal=scope.index.sealStage(token,expected,attempt.checked)(probe)
-                Check((seal.checked>attempt.checked || seal.sealedVersion) && seal.checked<=expected.next &&
-                  (!seal.sealedVersion || seal.checked==expected.next),"internal","unexpected publication seal progress")
+                Check(seal.checked>attempt.checked || (seal.sealedVersion && seal.checked==attempt.checked),"internal","unexpected publication seal progress")
+                if(seal.sealedVersion) Check(scope.index.stageStatus(token)==StageStatus(expected,Some(seal),None),
+                  "internal","sealed pieces index and journal checkpoints disagree")
                 attempt=attempt.copy(checked=seal.checked,state=if(seal.sealedVersion) State.Sealed else State.Preparing)
               }
             }
@@ -719,7 +720,8 @@ private[chronicle] object PiecesPreparation {
       val indexed=plan.binding.indexed.get
       if(scope.index.incarnation(source)!=indexed.incarnation || scope.index.manifestHead(source)!=indexed.expected) PublicationPieces.stale()
       val status=scope.index.stageStatus(attempt.stage.get)
-      Check(status.installed.isEmpty && status.appended==attempt.appended && status.verification.contains(SealProgress(attempt.checked,true)),
+      Check(attempt.appended==StageProgress(plan.binding.count,indexed.digest) &&
+        status==StageStatus(attempt.appended,Some(SealProgress(attempt.checked,true)),None),
         "internal","sealed pieces index and journal checkpoints disagree")
     }
     requirePoint()
