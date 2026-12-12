@@ -32,10 +32,29 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
     }
   }
 
-  def complete(): IO[Unit] = IO.blocking(storage.unit(Step)(step)).iterateWhile(identity).void *>
-    IO.blocking(storage.unit(SharingStep)(view => Sharing.clearDeleted(view, storage.limits.publications.maintenanceRows, storage.limits.unit))).iterateWhile(identity).void
+  def complete(): IO[Unit] = {
+    val sources = storage.files match {
+      case MongoFilePlacement.Native => IO.blocking(storage.unit(Step)(step)).iterateWhile(identity).void
+      case external: MongoFilePlacement.External => IO.blocking {
+        val cleanup = new MongoExternalFileCleanup(storage, external)
+        def advance(): Boolean = storage.reading(view => first(view, queue, Query.all)).exists { marker =>
+          val source = ContentRows.uuid(queue, "_id", marker.id)
+          if (!cleanup.purge(source)) false
+          else {
+            // Cleanup authorizes only this marker. A concurrent purge may insert a different first marker,
+            // or another maintenance pass may already have removed this one.
+            storage.unit(Step)(view => first(view, queue, Query.id(marker.id)).foreach(step(view, _)))
+            true
+          }
+        }
+        while (advance()) {}
+      }
+    }
+    sources *> IO.blocking(storage.unit(SharingStep)(view => Sharing.clearDeleted(view, storage.limits.publications.maintenanceRows, storage.limits.unit))).iterateWhile(identity).void
+  }
 
-  private def step(view: WriteUnit): Boolean = first(view, queue, Query.all).exists { marker =>
+  private def step(view: WriteUnit): Boolean = first(view, queue, Query.all).exists(step(view, _))
+  private def step(view: WriteUnit, marker: Stored): Boolean = {
     val source = ContentRows.uuid(queue, "_id", marker.id)
     val range = Keys.under(Keys.id(source))
     val erased = files(view, source) || ContinuedRuns.eraseSource(view, source, storage.limits.publications.maintenanceRows, storage.limits.unit) ||
@@ -66,8 +85,17 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
   /** The revision rows, heads, pieces and raw strides of the source and the staging of its uploads: by the byte-capped
     * clean-up of the files' unit, one cap for the unit ([[MongoFilePurge.deleteContent]]), not by the row count of
     * [[remove]]. It is the first work of the unit, and a unit that wrote something in it ends there. */
-  private def files(view: WriteUnit, source: UUID): Boolean =
-    MongoFilePurge.deleteContent(view, source, Sources.get(view, source), storage.limits.unit, storage.limits.content)
+  private def files(view: WriteUnit, source: UUID): Boolean = storage.files match {
+    case MongoFilePlacement.Native =>
+      MongoFilePurge.deleteContent(view, source, Sources.get(view, source), storage.limits.unit, storage.limits.content)
+    case _: MongoFilePlacement.External =>
+      val limits = storage.limits
+      val ranges = Vector(Revisions.collection, Pieces.collection, Heads.collection).map(_ -> MongoFileBytes.source(source))
+      val left = Ingest.clear(view, ranges, limits.unit.documents.toLong, limits.unit.indexEntries.toLong, limits.content)
+      chronicle.Check(!left.exists((collection, range) => !view.wrote && collection.in(view).first(Query(range).projected(ContentRows.keyAlone)).nonEmpty),
+        "internal", "external purged transcript cleanup made no progress")
+      view.wrote
+  }
 
   private def eraseGeneration(view: WriteUnit, id: UUID): Boolean = {
     val range = Keys.under(Keys.id(id))

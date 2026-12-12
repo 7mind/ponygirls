@@ -56,9 +56,9 @@ private[mongodb] object MongoFileBytes {
   def source(id: UUID): Bson = Keys.under(Keys.id(id))
 }
 
-private[mongodb] final class MongoRawStore(storage: MongoStorage, placement: FileBytes, maxRawReadBytes: Long, windowSize: Int) extends RawStore {
+private[mongodb] final class MongoRawStore(storage: MongoStorage, placement: MongoFilePlacement, maxRawReadBytes: Long, windowSize: Int) extends RawStore {
   require(windowSize > 0, "raw windows have a positive size")
-  private final class Pinned(val id: UUID, val revision: Int, val file: RawFileInfo, val binding: UUID) extends RawStore.Pin {
+  private final class Pinned(val id: UUID, val revision: Int, val file: RawFileInfo, val binding: UUID, val epoch: ContentEpoch) extends RawStore.Pin {
     val windowBytes: Int = windowSize
     def belongsTo(store: MongoRawStore): Boolean = store eq MongoRawStore.this
   }
@@ -71,7 +71,11 @@ private[mongodb] final class MongoRawStore(storage: MongoStorage, placement: Fil
     if (number < 1) Reads.noView
     val row = Revisions.collection.in(unit).first(Query.id(Revisions.key(id, number)).projected(rawFields)).getOrElse(Reads.noView)
     val stored = Stored(Revisions.collection.name, row)
-    RawRevision(Revisions.extent(row), ContentRows.uuid(Revisions.collection, "binding", stored.text("binding")), Revisions.files(stored))
+    val extent = Revisions.extent(row)
+    val files = Revisions.files(stored)
+    Check(extent.source == id && extent.revision == number && extent.base > 0 && extent.base <= number && files.forall(_.bytes >= 0L),
+      "internal", "invalid raw revision extent")
+    RawRevision(extent, ContentRows.uuid(Revisions.collection, "binding", stored.text("binding")), files)
   }
   private def info(number: Int, file: StoredFile): RawFileInfo = RawFileInfo(number, file.path, file.sha256, file.bytes)
   private def read[A](judged: AccountReading => Unit)(work: ReadUnit => A): A = storage.reading { unit =>
@@ -80,10 +84,12 @@ private[mongodb] final class MongoRawStore(storage: MongoStorage, placement: Fil
   }
   def raw(reader: String, id: UUID, asked: Option[Int]): RawResult = storage.reading { unit =>
     val row = revision(unit, reader, id, asked, validate = true)
-    val size = row.files.iterator.map(_.bytes).foldLeft(0L)(Math.addExact)
+    val size = try row.files.iterator.map(_.bytes).foldLeft(0L)(Math.addExact) catch {
+      case _: ArithmeticException => throw DomainError("internal", "invalid aggregate raw size")
+    }
     Check(size <= maxRawReadBytes, "too-large", s"raw revision of $size bytes exceeds the raw read bound of $maxRawReadBytes bytes")
     RawResult(row.files.zipWithIndex.map { (file, number) =>
-      RawFile(file.path, file.sha256, new String(placement.window(unit, MongoFileBytes.raw(row.extent.epoch, number), 0L, file.bytes), UTF_8))
+      RawFile(file.path, file.sha256, new String(placement.window(unit, row.extent.epoch, number, file.bytes, 0L, file.bytes), UTF_8))
     }, row.extent.revision)
   }
   def manifest(reader: String, judged: AccountReading => Unit, id: UUID, asked: Option[Int]): RawManifest = read(judged) { unit =>
@@ -92,7 +98,7 @@ private[mongodb] final class MongoRawStore(storage: MongoStorage, placement: Fil
   }
   def pin(reader: String, judged: AccountReading => Unit, id: UUID, number: Int, file: Int): RawStore.Pin = read(judged) { unit =>
     val row = revision(unit, reader, id, Some(number), validate = false)
-    new Pinned(id, number, info(file, row.files.lift(file).getOrElse(throw DomainError("not-found", "raw file not found"))), row.binding)
+    new Pinned(id, number, info(file, row.files.lift(file).getOrElse(throw DomainError("not-found", "raw file not found"))), row.binding, row.extent.epoch)
   }
   def window(reader: String, judged: AccountReading => Unit, pin: RawStore.Pin, from: Long, until: Long): Array[Byte] = {
     val held = pin match {
@@ -102,9 +108,9 @@ private[mongodb] final class MongoRawStore(storage: MongoStorage, placement: Fil
     read(judged) { unit =>
       val row = revision(unit, reader, held.id, Some(held.revision), validate = false)
       val file = held.file.index
-      if (row.binding != held.binding || !row.files.lift(file).exists(info(file, _) == held.file)) Reads.noView
+      if (row.binding != held.binding || row.extent.epoch != held.epoch || !row.files.lift(file).exists(info(file, _) == held.file)) Reads.noView
       Check(0 <= from && from < until && until <= held.file.bytes && until - from <= windowSize, "internal", "invalid raw window")
-      placement.window(unit, MongoFileBytes.raw(row.extent.epoch, file), from, until)
+      placement.window(unit, row.extent.epoch, file, held.file.bytes, from, until)
     }
   }
 }

@@ -131,8 +131,9 @@ private[mongodb] object UploadRows {
   }
   def part(unit: ReadUnit, id: UUID, ordinal: Int): Part = marker(unit, id, ordinal).getOrElse(ContentRows.broken(parts, "_id"))
   def acceptedBy(unit: ReadUnit, id: UUID, ordinal: Int, writer: UUID): Boolean = marker(unit, id, ordinal).exists(_.writer == writer)
-  def record(unit: WriteUnit, id: UUID, ordinal: Int, part: Part): Unit = parts.in(unit).insert(Doc("_id" -> Doc.text(partKey(id, ordinal)),
-    "size" -> Doc.int(part.bytes), "digest" -> Doc.text(part.digest), "writer" -> Doc.text(part.writer.toString)))
+  def partDocument(id: UUID, ordinal: Int, part: Part): BsonDocument = Doc("_id" -> Doc.text(partKey(id, ordinal)),
+    "size" -> Doc.int(part.bytes), "digest" -> Doc.text(part.digest), "writer" -> Doc.text(part.writer.toString))
+  def record(unit: WriteUnit, id: UUID, ordinal: Int, part: Part): Unit = parts.in(unit).insert(partDocument(id, ordinal, part))
   def stagedMessageCount(unit: ReadUnit, id: UUID, accepted: Int): Int = {
     val filter = ContentRows.between(partKey(id, 0), partKey(id, accepted))
     messageIds.in(unit).aggregate(acceptedMessages(filter) :+ Aggregates.count("count"), None).headOption.fold(0)(_.getInt32("count").getValue)

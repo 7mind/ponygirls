@@ -2369,6 +2369,20 @@ its revision (`Content.claimed`).
   (`2 * 65 536 + 131 072 + 65 536`), 1 088 KiB for a stride and 4 096 for a name. The attempt is found by the index `uncleaned` (owner, source key, cleaned), which examines
   one entry whatever the cleaned history of the key holds. What stays is the attempt's document, its receipt and
   digests (see above). `MongoFilePurgeTest` (11 cases) holds each sentence.
+- **Mongo external file placement (dark).** The same raw, upload and maintenance contracts run on the native
+  and immutable-byte placements on owned MongoDB. External ingest joins its prepared raw objects to the same
+  revision/head/job/receipt switch; uploads join the ordinal and bounded SHA state to their private extent tail and
+  promote it at commit without another raw copy. Reads authenticate containing blocks after rejudging access and
+  checking the pin, and do not consult native strides. Purge and upload sweep use a committed erase claim, physical
+  erase and committed acknowledgement; a busy shard defers cleanup. Existing prefix extents and committed receipts
+  stay. With `F` files, `P` nonempty deltas and `D` new objects in the switch, the placement adds `2F+P+2D` writes
+  and `8F+2P+6D` index entries (both images for replacements) to archive naming; on upload commit `D=0` whatever
+  the number of parts. For an ordinary first ingest with one object per nonempty file, the 25,000-document unit
+  admits up to 4,999 such files (`5 + 5F`); other companion costs may lower that bound. The shipped 16-file default
+  fits. An over-budget request is refused before preparing bytes. Root admission and collection registration at
+  start, selection, real disk acceptance and recovery of strictly unnamed bytes are not built here. The archive
+  retains one payload-free object fence per erased object, one fence per owner/file generation, and its slot,
+  tail, epoch, segment and purge cursor rows; this integration does not compact them.
 - **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
