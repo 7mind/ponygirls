@@ -4408,6 +4408,18 @@ model's tools), and `Search`, `ScopedSearch`, `Related`, `Facets` and `ScopedFac
 MCP catalog follows the selected reader. The dashboard's Archive uses its own `ArchiveIndex` and does not follow
 `search.index`; neither does Find within a session. One-shot commands do not build a session search reader.
 
+The joined Archive reader (not selected by `search.index`) binds every returned evidence address before
+choosing pieces. PostgreSQL takes the tie from `ch_search_chunks.ordinal`, distinguishing an unknown ordinal
+from a missing or misattributed posting. Binding makes one pass over the serving lineage's piece-range
+metadata, keeping only version-valid ranges that contain a requested slot. That pass scales with the range
+rows for the lineage, not the number of pieces they cover; only the named chunk and posting keys are probed.
+The earlier single-slot probe visited 27 ranges and discarded 26. At 24,000 pieces on an owned PostgreSQL
+fixture, binds for either one or 32 early or deep slots visited 0 ranges (flat), 1 (carried), or 24,000
+(fragmented), once per bind. The chunk seek uses scalar generation and ordinal equalities: PostgreSQL reduced
+the tested row comparison to a generation-only scan, discarding 23,999 chunks on each of 32 probes. The
+scalar form used both keys of `ch_chunks_order`; the posting probes used `ch_search_chunks_pkey`. These are
+fixture observations, not production ceilings; the 80,096-piece plans were deferred under the host hold.
+
 **What the shared index does not do yet in this release** (the owner's decisions of 11 December 2026). With
 `search.index: shared`:
 
