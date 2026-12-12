@@ -133,6 +133,10 @@ final class MongoStorage private[mongodb] (store: MongoStore, config: Config, ca
   private[mongodb] lazy val searchUnits: Option[MongoSearchUnits] = searchHooks.map(hooks =>
     new MongoSearchUnits(this, accountUnits, chronicle.SearchUnits.profile(catalog.preferred), preferences, hooks))
   override private[mongodb] def searchAdmission: Option[MongoSearchAdmission] = searchUnits.map(_.admission)
+  private[mongodb] lazy val embeddingStanding: MongoEmbeddingStanding = {
+    val timing = chronicle.ModelsTiming.production
+    new MongoEmbeddingStanding(this, catalog.preferred, preferences, timing.probeDeadline, timing.readDeadline, MongoStandingRows.production, _ => ())
+  }
   private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing =
     IndexingDocuments.read(unit, preferences, owner, within)
   def capture(identity: Identity): IO[RunAuthority] = IO.blocking {
