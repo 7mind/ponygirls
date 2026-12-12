@@ -141,6 +141,37 @@ final class MongoEmbeddingStandingTest extends EmbeddingStandingContract(MongoAd
     assertEquals(port.status("a", made.sessionId), ArchiveStatus.Running)
   }}
 
+  test("standing refuses a selected flat generation that holds a foreign publication's rows") { MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val (foreign, _) = published(storage, config, "b")
+    val foreignPin = storage.session("b", foreign.sessionId).view.generationId.get
+    val own = storage.ingest("a", revision(source(), 0, question))
+    val claim = storage.claim(Set(config.profile), ClaimScope.Owner("a"), 300).get
+    val port = storage.embeddingStanding
+    val foreignRoot = Runs.root(foreignPin)
+    def read(run: => Any): Either[(StorageFailureClass, Option[String]), Any] = try Right(run) catch {
+      case failure: StorageFailure => Left(failure.failureClass -> failure.state)
+    }
+    def reject(holds: UUID => Held): Unit = {
+      val selected = UUID.randomUUID()
+      storage.writing { unit =>
+        GenerationDocs.insert(unit, StoredGeneration(selected, own.sessionId, claim.profile, GenerationRows.formats.head,
+          None, Some(claim.runId), None, claim.revision, 1, 3, None, None, retired = false, Some(holds(selected))), None)
+        Sources.publish(unit, own.sessionId, Some(PublishedGeneration.Flat(selected, claim.revision)))
+      }
+      assertEquals(intercept[DomainError](storage.passages("a", own.sessionId, 0, 1, None)).code, "not-found")
+      val refused = Left(StorageFailureClass.Fault -> Some("stored-row"))
+      assertEquals((read(port.visible("a")), read(port.archive)), (refused, refused))
+    }
+    reject(_ => foreignRoot)
+    reject { id =>
+      val root = Runs.root(id)
+      root.copy(span = root.span ++ foreignRoot.span)
+    }
+  }}
+
   test("indexed bounded folds count late rows, reject the first nonfit, and may stop on a pending witness") { MongoFixture { fixture =>
     val plant = new MongoStandingPlant(fixture)
     val log = new StatementLog(fixture)

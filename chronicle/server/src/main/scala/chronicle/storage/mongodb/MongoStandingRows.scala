@@ -4,7 +4,7 @@ import chronicle.{IndexPolicy, StorageFailure, StorageFailureClass}
 import chronicle.api.JobState
 import com.mongodb.client.model.Filters
 import java.util.UUID
-import org.bson.BsonDocument
+import org.bson.{BsonDocument, BsonValue}
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Query, Stored}
 import ponygirls.retrieval.mongodb.PreferenceDocuments
@@ -147,9 +147,13 @@ private[mongodb] final class MongoStandingRows(unit: SearchNative.Reading, prefe
   def publications(sources: Vector[StoredSource], weigh: Boolean): Vector[(StoredSource, Publication)] = {
     val named = sources.flatMap(source => source.published.map(source -> _))
     val c = GenerationDocs.collection
-    // Check publication presence without bringing any membership array (or the cut) into the snapshot fold.
+    // The projected flag proves self-root membership on flat rows; no membership array or cut is returned.
     val projection = Doc(Vector("source", "revision", "profile", "version", "lineage", "parent", "retired").map(_ -> Doc.int(1))*)
-    projection.append(HasMembership, Doc("$eq" -> Doc.array(List(Doc("$type" -> Doc.text(s"$$${GenerationDocs.HeldField}")), Doc.text("object")))))
+    val hasFlat = named.exists {
+      case (_, _: PublishedGeneration.Flat) => true
+      case _ => false
+    }
+    projection.append(HasMembership, if (hasFlat) FlatAwareMembership else MembershipObject)
     if (weigh) projection.append("pieces", Doc.int(1))
     val rows = keys(c.name, named.map(_._2.generation.toString), projection).iterator.map(doc => Stored(c.name, doc)).map(row => row.id -> row).toMap
     named.map { (source, pin) =>
@@ -158,7 +162,7 @@ private[mongodb] final class MongoStandingRows(unit: SearchNative.Reading, prefe
       val lineage = row.textOption("lineage")
       val coords = pin match {
         case PublishedGeneration.Lineage(_, _, id, v) => v >= 0 && version.contains(v) && lineage.contains(id.toString)
-        case PublishedGeneration.Flat(id, _) => version.isEmpty && lineage.forall(_ == id.toString) && row.textOption("parent").isEmpty
+        case _: PublishedGeneration.Flat => version.isEmpty && lineage.isEmpty && row.textOption("parent").isEmpty
       }
       if (!coords || !row.flag(HasMembership) || row.flag("retired") || row.text("source") != source.id.toString || row.int("revision") != pin.revision)
         ContentRows.broken(c, "published")
@@ -192,6 +196,31 @@ private[mongodb] object MongoStandingRows {
   val production = Bounds(16384, 8L * 1024 * 1024, 128)
   private val ById = ContentRows.ascending
   private val HasMembership = "standingHasMembership"
+  private val held = "$" + GenerationDocs.HeldField
+  private def expression(operator: String, args: BsonValue*): BsonDocument = Doc(operator -> Doc.array(args))
+  private def typeIs(value: BsonValue, kind: String): BsonDocument = expression("$eq", Doc("$type" -> value), Doc.text(kind))
+  private val MembershipObject = typeIs(Doc.text(held), "object")
+
+  /** The scalar equivalent of `holds == Runs.root(id)`: all three product lanes have one full, self-owned run.
+    * Inspect only the first two array slots per lane; the second must be absent, not null. The guards keep bad
+    * types from becoming aggregation errors instead of the standing read's stored-row fault. */
+  private val FlatAwareMembership = {
+    def number(field: String, kind: String, expected: BsonValue): BsonDocument = {
+      val actual = Doc.text("$$run." + field)
+      expression("$and", typeIs(actual, kind), expression("$eq", actual, expected))
+    }
+    val self = expression("$and", typeIs(Doc.text("$$run"), "object"), expression("$eq", Doc.text("$$run.g"), Doc.text("$_id")),
+      number("loMajor", "int", Doc.int(Points.First._1)), number("lo", "long", Doc.long(Points.First._2)),
+      number("hiMajor", "int", Doc.int(Points.Open._1)), number("hi", "long", Doc.long(Points.Open._2)))
+    val lanes = Points.kinds.map { kind =>
+      val lane = Doc.text(s"$held.${kind.sql}")
+      def at(index: Int): BsonDocument = expression("$arrayElemAt", lane, Doc.int(index))
+      val one = Doc("$let" -> Doc("vars" -> Doc("run" -> at(0)), "in" -> expression("$and", typeIs(at(1), "missing"), self)))
+      expression("$cond", Doc("$isArray" -> lane), one, Doc.flag(false))
+    }
+    expression("$cond", MembershipObject,
+      expression("$cond", typeIs(Doc.text("$version"), "null"), expression("$and", lanes*), Doc.flag(true)), Doc.flag(false))
+  }
   private val policies = IndexPolicy.values.iterator.map(_.toString).toSet
 
   final case class Publication(revision: Int, profile: String, pieces: Long)
