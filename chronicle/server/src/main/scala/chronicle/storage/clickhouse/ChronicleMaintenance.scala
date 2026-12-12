@@ -118,6 +118,11 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, byte
 
 /** Logical upkeep, independent of the engine's physical collection pass. */
 private[clickhouse] final class ClickHouseMaintenance(retiring: Retiring, purged: PurgedSources) extends StorageMaintenance {
+  def withUploadSweep(sweep: IO[Unit]): StorageMaintenance = new StorageMaintenance {
+    private val other = ClickHouseMaintenance.this
+    export other.{pruneCandidates, deletePurged, tune, sweepStaged, retire, collectIndex}
+    def sweepUploads: IO[Unit] = sweep
+  }
   def pruneCandidates: IO[Unit] = IO.unit
   def deletePurged: IO[Unit] = purged.complete()
   def sweepUploads: IO[Unit] = IO.unit

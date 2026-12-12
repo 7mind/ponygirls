@@ -15,10 +15,12 @@ private[clickhouse] object PurgedSources {
     view.get(Src.name, key).map(SrcRow.value) match {
       case Some(source) if source.owner == owner => view.required {
         val security = Epochs.security(view)
+        ClickHouseUploadMaintenance.abortForPurge(view, owner, source.key, id)
         view.delete(Src.name, key)
         view.delete(SrcBy.name, SrcBy.key(owner, id))
         view.put(Row(Tombstone.name, Tombstone.key(id), owner, Columns.empty))
-        view.put(Row(PurgeQ.name, PurgeQ.key(id), owner, Columns.empty))
+        // Private attempts can predate the committed source id. Keep their lookup key past erasure of the head.
+        view.put(Row(PurgeQ.name, PurgeQ.key(id), owner, Columns.empty.copy(s1 = source.key)))
         Epochs.secure(view, security, 1)
         true
       }
@@ -59,6 +61,7 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
 
   // Additional source-owned file kinds go here, before the queue entry can be retired.
   private def eraseSource(view: WriteView, owner: String, source: UUID): Boolean = {
+    if (ClickHouseUploadMaintenance.eraseSource(view, owner, source)) return true
     val firstRevision = RevRow.key(source, 1)
     // Keep the first revision until its producer index entry is gone, projecting only the digest that keys it.
     val digest = "ifNull(lower(hex(SHA256(JSONExtract(body, 'envelope', 'source', 'producerSessionId', 'Nullable(String)')))), '')"

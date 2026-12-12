@@ -348,7 +348,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     seam.left(Units.DeletePurged)
     more
   }, files.map(selection => () => new ClickHouseFileRecovery(this, selection.placement)))
-  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged)
+  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged).withUploadSweep(ClickHouseUploadMaintenance.sweep(this))
 
   /** Physical upkeep, separately from `StorageMaintenance`: a failed or slow mutation must not stop logical
     * cleanup. Use the writer's engine for the floor's unit; the engine serializes passes. The scheduler calls again
@@ -401,13 +401,16 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     seam.left(name)
     answer
   }
+  private[clickhouse] def uploadStore(policy: chronicle.UploadPolicy): chronicle.UploadStore = uploadStore(config, policy, _ => ())
+  private[clickhouse] def uploadStore(configuration: Config, policy: chronicle.UploadPolicy, decided: String => Unit): chronicle.UploadStore =
+    new ClickHouseUploads(this, configuration, catalog, policy, decided)
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
     * but for a case's ingest of a start that only an earlier release admitted (`ContractStore.ingestLegacy`). */
   private[clickhouse] def ingest(owner: String, request: IngestRequest, judged: IngestRequest): IngestReceipt = ingest(owner, request, judged, _ => ())
   /** [[ingest]], with `staged` told what was staged before the unit that names it begins: a case's place between the
-    * two. Three steps ([[Ingest]]): a unit that only reads decides the request against the head that is there; the
-    * rows of the new revision are staged for that head, outside the writers' queue; one unit decides again at its own
+    * two. Three steps ([[Ingest]]): a no-change unit on the writer's queue decides the request against the head there;
+    * the rows of the new revision are staged for that head, outside the writers' queue; one unit decides again at its own
     * head and writes the new head whole. A request that is refused or replayed in the first step stages nothing. */
   private[clickhouse] def ingest(owner: String, request: IngestRequest, judged: IngestRequest, staged: StagedRevision => Unit): IngestReceipt = {
     SnapshotValidation.validate(judged, config)
@@ -416,7 +419,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
     val snapshot = SnapshotProjection(request)
-    val admitted = reading { view =>
+    val admitted = writing { view =>
       Ingest.read(view, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, None, revision = true) match {
         case Ingested.Replayed(receipt) => Left(receipt)
         case ready: Ingested.Admitted =>

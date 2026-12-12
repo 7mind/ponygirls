@@ -4,7 +4,7 @@ import chronicle.*
 import chronicle.api.*
 import java.time.Instant
 import java.util.UUID
-import ponygirls.clickhouse.ReadView
+import ponygirls.clickhouse.{ReadView, SnapshotQuery, SnapshotTable}
 import scala.concurrent.duration.FiniteDuration
 
 trait ClickHouseJobHooks { self: ClickHouseStore =>
@@ -38,7 +38,13 @@ trait ClickHouseJobHooks { self: ClickHouseStore =>
   private def stage(job: StoredJob): Option[IndexingStage] = job.failureStage.map(IndexingStage.valueOf)
   private def queueRow(row: StoredJob): QueueRow =
     QueueRow(row.state, row.attempts, row.fence, row.until.map(instant), row.indexingEpoch, row.waitingSince.map(instant), row.bulk, row.total, row.completed, row.error, row.consecutive)
-  def queueRow(job: UUID): QueueRow = storage.reading(view => queueRow(stored(view, job)))
+  def queueRow(job: UUID): QueueRow = storage.reading { view =>
+    val row = stored(view, job)
+    val byOwner = ChronicleKinds.JobBy
+    val live = view.select(SnapshotQuery("SELECT key FROM jobs", List(SnapshotTable("jobs", byOwner.name, byOwner.key(row.owner, job))), Nil))(_.text("key"))
+    if (live.isEmpty) throw new NoSuchElementException(s"no job $job")
+    queueRow(row)
+  }
   /** The job's rows written as `change` makes them of the row as one unit reads it, through the one place that writes a
     * job: the queue's row follows. */
   def plant(job: UUID)(change: QueueRow => QueueRow): Unit = storage.writing { view =>
