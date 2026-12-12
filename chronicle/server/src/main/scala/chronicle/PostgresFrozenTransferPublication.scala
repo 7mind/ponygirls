@@ -258,7 +258,11 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
   }
 
   private def batchPieces(s: ReadSession,positions: Vector[NativeChild],budget: Budget): Vector[Pending] = {
-    if (!payloads.supportsBatch) return positions.map(p => Pending(p.pieceKey,b => { b.charge(BatchTupleBytes); piece(s,p.pieceKey,b) }))
+    if (!payloads.supportsBatch) return positions.zipWithIndex.map { (p,i) =>
+      val k = p.pieceKey
+      def read(b: Budget): Candidate = { b.charge(BatchTupleBytes); piece(s,k,b) }
+      Pending(k,b => if (i==0) b.independentFirst(read) else read(b))
+    }
     val out = Vector.newBuilder[Pending]
     val scratch = new PostgresFrozenTransferPublicationValues.PieceScratch
     var rest = positions

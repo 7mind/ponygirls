@@ -45,6 +45,16 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
       val independent = new Budget(kind,cap)
       try read(independent) finally singletonUsed = PostgresTransferFrozenBudget.add(kind,singletonUsed,independent.spent)
     }
+    /** The first delegated datum has the full singleton allowance. Its retained bytes still
+      * count against later candidates, including when its solo charge exhausts the batch. */
+    def independentFirst[A](read: Budget => A): A = {
+      val independent = new Budget(kind,cap)
+      val result = read(independent)
+      val shared = math.min(remaining,independent.spent)
+      charge(shared)
+      singletonUsed = PostgresTransferFrozenBudget.add(kind,singletonUsed,independent.spent-shared)
+      result
+    }
     def charge(bytes: Long): Unit = {
       requireRead(bytes >= 0 && bytes <= cap-used,Refusal.Limit,kind)
       used += bytes

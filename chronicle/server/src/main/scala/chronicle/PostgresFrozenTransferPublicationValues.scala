@@ -367,17 +367,16 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
         (s"${root.send}.vector_send(c.embedding)",s"l.id,l.ordinal,${root.send}.vector_send(l.embedding)",join,Seq.empty)
     }
     val wordFunction = s"${identifier(s.schema)}.ch_passage_words"
+    // The product function expands tags as an array. A bad shape must reach the Chunk decoder
+    // (InvalidRecord), not raise inside the fused statement before that decoder can see it.
     val query = Query(s"""SELECT x.i,c.id,c.generation,c.ordinal,c.value::text,$embedding,$legacyColumns,
-        CASE WHEN x.legacy THEN w.words=$wordFunction(c.value) END
+        CASE WHEN x.legacy AND pg_catalog.jsonb_typeof(c.value->'tags')='array' THEN w.words=$wordFunction(c.value) END
       FROM $fetch
       LEFT JOIN LATERAL (SELECT id,generation,ordinal,value,embedding FROM ONLY $t WHERE id=x.id LIMIT 2) c ON true
       LEFT JOIN LATERAL (SELECT words FROM ONLY $words WHERE x.legacy AND id=x.id LIMIT 2) w ON true
       $vectorJoin ORDER BY x.i""",args++vectorArgs)
-    val loaded = rows(s,query) { r =>
-      val i = r.getInt(1)-1
-      requireRead(i>=0 && i<admitted.size,Refusal.SourceChanged,kind)
-      val probe = admitted(i); val id = probe.id
-      requireRead(uuid(r,2)==id.id && uuid(r,3)==id.origin && r.getInt(4)==id.ordinal,Refusal.SourceChanged,kind)
+    def materialize(r: java.sql.ResultSet,probe: PieceProbe): (Record,Vector[PreparedField]) = {
+      val id = probe.id
       val k = Key(kind,Vector(Part.Id(id.origin),Part.Num(id.ordinal),Part.Id(id.id)))
       val input = r.getString(5)
       requireRead(input!=null,Refusal.InvalidRecord,kind)
@@ -416,10 +415,23 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
           .map((word,count) => CountedWord(word,count)).toVector
         LegacySearch(rank,bits,PostingEvidence.fromWords(root.owner,root.g.session,IndexSubject.Publication(id.origin),id.id.toString,words))
       }
-      i -> (Record.Piece(id,value,vector,evidence),fields)
+      (Record.Piece(id,value,vector,evidence),fields)
+    }
+    var clipped = false
+    val loaded = rows(s,query) { r =>
+      val i = r.getInt(1)-1
+      requireRead(i>=0 && i<admitted.size,Refusal.SourceChanged,kind)
+      val probe = admitted(i); val id = probe.id
+      requireRead(uuid(r,2)==id.id && uuid(r,3)==id.origin && r.getInt(4)==id.ordinal,Refusal.SourceChanged,kind)
+      // JDBC already owns the admitted bounded result. Even after a render Limit check the
+      // identities of its remaining rows, but do not parse or reserve any subsequent payload.
+      val record = if(clipped) None else try Some(materialize(r,probe)) catch {
+        case f: TransferFailure if f.code == Refusal.Limit => clipped = true; None
+      }
+      i -> record
     }
     requireRead(loaded.iterator.map(_._1).sameElements(admitted.indices.iterator),Refusal.SourceChanged,kind)
-    loaded.map(_._2)
+    loaded.takeWhile(_._2.nonEmpty).flatMap(_._2)
   }
 
   private def batchVector(bytes: Array[Byte],width: Int,half: Boolean): VectorBits = {

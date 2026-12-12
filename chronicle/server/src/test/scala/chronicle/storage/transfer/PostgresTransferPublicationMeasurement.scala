@@ -118,7 +118,7 @@ object PostgresTransferPublicationMeasurement {
   private def elapsed(start: Long): Double = (System.nanoTime()-start)/1e9
   private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
 
-  private final class Meter extends JdbcConnectionFactory {
+  private[transfer] final class Meter extends JdbcConnectionFactory {
     var executes = 0L; var commits = 0L; var jdbcNanos = 0L
     val times = scala.collection.mutable.Map.empty[String,Long]
     val plans = scala.collection.mutable.Map.empty[String,(PostgresFrozenTransferRead.Query,PostgresFrozenTransferRead.Query)]
@@ -176,6 +176,53 @@ object PostgresTransferPublicationMeasurement {
     }
   }
 
+  /** Build the expected v1 stream before freeze from the fixture's committed rows, not from either
+    * exporter walk. The exact stored vector is read by the product coordinates and widened here.
+    * Each fixture origin is small enough for its own database operation; only digests survive it. */
+  private def expectedFrames(db: Database,roots: Vector[Control]): Map[Kind,KindSummary] = {
+    def originKey(root: Control): Key = Key(Kind.Piece,Vector(Part.Id(root.origin),Part.Num(0),Part.Id(root.chunk.id)))
+    val ordered = roots.sortBy(originKey)(using keyOrder)
+    val expected = kinds.map(k => k -> new KindAccumulator(k)).toMap
+    def emit(row: Record): Unit = expected(row.kind).add(row)
+    def uuid(r: java.sql.ResultSet,n: Int): UUID = r.getObject(n,classOf[UUID])
+    def span(r: java.sql.ResultSet,n: Int): SpanBytes = SpanBytes(r.getString(n),r.getInt(n+1),r.getInt(n+2),r.getInt(n+3))
+    ordered.foreach { root => db.transaction { c =>
+      val query = s"""SELECT ch.id,ch.ordinal,ch.value::text,halfvec_send(v.embedding),l.id,l.ordinal
+        FROM ch_chunks ch
+        CROSS JOIN LATERAL (SELECT owner,text_key FROM ${root.space.pieces} WHERE chunk=ch.id OFFSET 0) ref
+        CROSS JOIN LATERAL (SELECT embedding FROM ${root.space.vectors} WHERE owner=ref.owner AND text_key=ref.text_key OFFSET 0) v
+        LEFT JOIN LATERAL (SELECT id,ordinal FROM ch_search_chunks WHERE id=ch.id OFFSET 0) l ON true
+        WHERE ch.generation=? AND ref.owner=? ORDER BY ch.ordinal,ch.id"""
+      Sql.rows(c,query,root.origin,root.owner) { r =>
+        val id = uuid(r,1)
+        val json = chronicle.Wire.parse(r.getString(3))
+        val chunk = chronicle.Wire.decode(Chunk.codecJson,json)
+        val native = java.nio.ByteBuffer.wrap(r.getBytes(4))
+        val width = native.getShort().toInt
+        require(width==root.space.dimensions && native.getShort()==0 && native.remaining()==2*width)
+        val bits = VectorBits.Present(width,Vector.fill(width)(java.lang.Float.floatToRawIntBits(java.lang.Float.float16ToFloat(native.getShort()))))
+        val legacy = Option(uuid(r,5)).map { actual =>
+          require(actual==id)
+          val rank = Option(r.getObject(6,classOf[java.lang.Integer])).map(_.intValue)
+          val terms = SearchWords.of(Vector(chunk.text,chunk.summary,chunk.tags.mkString(" ")).mkString(" "))
+            .groupMapReduce(identity)(_ => 1L)(_+_).iterator.map(CountedWord.apply).toVector
+          LegacySearch(rank,bits,PostingEvidence.fromWords(root.owner,root.session,IndexSubject.Publication(root.origin),id.toString,terms))
+        }
+        emit(Record.Piece(PieceId(root.origin,r.getInt(2),id),Value.SemanticJson(json),bits,legacy))
+      }
+      Sql.rows(c,"SELECT chunk_id,piece_ordinal,passage_ordinal FROM ch_problem_pieces WHERE generation=? ORDER BY chunk_id",root.origin)(r =>
+        emit(Record.PieceLink(root.origin,uuid(r,1),r.getInt(2),r.getInt(3))))
+      Sql.rows(c,"""SELECT passage_id,ordinal,message_id,message_position,start_byte,end_byte FROM ch_problem_spans
+        WHERE generation=? ORDER BY passage_id,ordinal""",root.origin)(r => emit(Record.Span(root.origin,uuid(r,1),r.getLong(2),span(r,3))))
+      Sql.rows(c,"SELECT ordinal,message_id,message_position,start_byte,end_byte FROM ch_context_spans WHERE generation=? ORDER BY ordinal",root.origin)(r =>
+        emit(Record.Context(root.origin,r.getLong(1),span(r,2))))
+      Sql.rows(c,"SELECT tag FROM ch_generation_tags WHERE generation=? ORDER BY tag",root.origin)(r => emit(Record.PublicationTag(root.origin,r.getString(1))))
+      Sql.rows(c,"SELECT tag,pieces FROM ch_lineage_tags WHERE lineage=? ORDER BY tag",root.origin)(r => emit(Record.LineageTag(root.origin,r.getString(1),r.getLong(2))))
+      Sql.rows(c,"SELECT tag,delta FROM ch_lineage_tag_deltas WHERE generation=? ORDER BY tag",root.origin)(r => emit(Record.TagDelta(root.origin,r.getString(1),r.getLong(2))))
+    }}
+    expected.map((kind,frames) => kind -> frames.finish())
+  }
+
   def main(args: Array[String]): Unit = {
     if (args.headOption.contains("--cold-child")) coldRead(args.drop(1))
     else plantAndMeasure(args)
@@ -215,6 +262,8 @@ object PostgresTransferPublicationMeasurement {
         println(s"population byKind=$counts sampleJsonb ${sample.mkString(";")}")
         counts
       }
+      val expected = expectedFrames(db,roots)
+      require(kinds.forall(k => expected(k).count==population(k)),"independent frame oracle is incomplete")
       val fence = current(db)
       val frozen = fence.freeze(request()).unsafeRunSync()
       println(s"population pieces=${n+controlCount} origins=$controlCount owners=2 actualPostings=$postings postingPercent=$postingPercent plantedWidths=$Width halfvec storage=EXTERNAL seed=ordinal/$VectorModulus (product ids randomized) initialLoad=$load")
@@ -261,6 +310,7 @@ object PostgresTransferPublicationMeasurement {
               var records = 0L; var candidates = 0L; var charged = 0L; var framed = 0L; var units = 0
               var full = 0; var fullNanos = 0L
               var sample = Option.empty[Page]
+              val frames = Option.when(profile)(new KindAccumulator(kind))
               meter.times.clear(); meter.plans.clear()
               val prior = load; val started = System.nanoTime()
               val cpu = ManagementFactory.getOperatingSystemMXBean.asInstanceOf[com.sun.management.OperatingSystemMXBean]
@@ -273,6 +323,7 @@ object PostgresTransferPublicationMeasurement {
                   full += 1; fullNanos += System.nanoTime()-pageStart
                   if(profile && sample.isEmpty) sample = Some(result.page)
                 }
+                frames.foreach(a => result.page.records.foreach(a.add))
                 records += result.page.records.size; candidates += result.candidates; charged += result.nativeBytes; framed += result.frameBytes
                 through = result.page.next; done = through.isEmpty; units += 1
                 require(records<=population(kind) && units<=population(kind)+1,s"fixture walk exceeded $kind population")
@@ -288,6 +339,8 @@ object PostgresTransferPublicationMeasurement {
               val net = secs-units*fixed(1)
               if(net>0) println(f"ownRowsPerSec=${records/net}%.1f lessFenceRowsPerSec=${records/(secs-units*fixed(0))}%.1f")
               if (profile) {
+                require(frames.get.finish()==expected(kind),s"$kind frames differ from the independent plant")
+                println(s"independent frames match kind=$kind rows=$records")
                 println(s"jdbcMillisByGroup=${meter.times.toVector.sortBy(_._1).map((k,v) => s"$k=${v/1000000}").mkString(" ")}")
                 for ((group,(early,late)) <- meter.plans.toVector.sortBy(_._1); (when,q) <- Vector("early" -> early,"late" -> late)) {
                   fence.readFrozen(frozen) { s =>
@@ -299,7 +352,7 @@ object PostgresTransferPublicationMeasurement {
                     if (group=="piece-payload" && when=="early") {
                       // Attribution only: stripping the proof shows its server-side cost. No rows from
                       // this EXPLAIN are returned or used, and it is not a candidate throughput arm.
-                      val variant = q.sql.replaceFirst("CASE WHEN x\\.legacy THEN w\\.words=[^\\n]+ END", "NULL::boolean")
+                      val variant = q.sql.replaceFirst("CASE WHEN x\\.legacy[^\\n]+ END", "NULL::boolean")
                       if(variant!=q.sql) {
                         val stripped = Sql.rows(s.connection,"EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) "+variant,q.args*)(_.getString(1))
                         println(s"plan-only without English proof ${stripped.find(_.contains("Execution Time")).getOrElse("unmeasured")}")

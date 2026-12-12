@@ -210,11 +210,104 @@ final class PostgresFrozenTransferPublicationBatchTest extends munit.FunSuite {
     }}
   }
 
+  test("a late lexical limit preserves every earlier materialized piece") {
+    owned { f =>
+      f.db.initialize()
+      val root = control(f.db,f.config,"a")
+      val rejectedOrdinal = 15
+      plant(f.db,root,rejectedOrdinal+1,2,0,25)
+      val before = f.db.transaction { c =>
+        assertEquals(Sql.exec(c,"""UPDATE ch_chunks SET value=value || jsonb_build_object('extra',?::numeric)
+          WHERE generation=? AND ordinal=?""","1e10000",root.origin,rejectedOrdinal),1)
+        Sql.rows(c,"SELECT id,ordinal FROM ch_chunks WHERE generation=? AND ordinal<? ORDER BY ordinal",root.origin,rejectedOrdinal) { r =>
+          Key(Kind.Piece,Vector(Part.Id(root.origin),Part.Num(r.getInt(2)),Part.Id(r.getObject(1,classOf[java.util.UUID]))))
+        }.toVector
+      }
+      val fence = current(f.db); val frozen = fence.freeze(request()).unsafeRunSync()
+      withVolume(frozen,Vector(Kind.Piece)) { h =>
+        val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,h.order)
+        prepare(fence,frozen,reader,Vector(Kind.Piece))
+        val first = fence.readFrozen(frozen)(s => reader.parents(s,frozen,Kind.Piece,None,Bounds.Production)).unsafeRunSync()
+        assertEquals(first.read.page.records.map(key),before)
+        assertEquals(first.read.page.next.map(_.position),Some(CursorPosition.Keyset(before.last)))
+        assertEquals(intercept[TransferFailure](fence.readFrozen(frozen)(s =>
+          reader.parents(s,frozen,Kind.Piece,first.read.page.next,Bounds.Production)).unsafeRunSync()).code,Refusal.Limit)
+      }
+    }
+  }
+
+  test("a non-array legacy tag field refuses as InvalidRecord in a multirow page") {
+    checkDamaged(Kind.Piece,Refusal.InvalidRecord) { (db,root) => db.transaction { c =>
+      assertEquals(Sql.exec(c,"""UPDATE ch_chunks SET value=jsonb_set(value,'{tags}','{}'::jsonb)
+        WHERE generation=? AND ordinal=4""",root.origin),1)
+    }}
+  }
+
+  test("batch probe charges do not reduce the forwarding renderer's independent first-row allowance") {
+    owned { f =>
+      import PostgresTransferFence.ReadSession
+      import PostgresTransferRenderSeam.*
+      import PostgresFrozenTransferRead.{NativeBytes,Query}
+      f.db.initialize()
+      val root = control(f.db,f.config,"a")
+      plant(f.db,root,8,2,0,25)
+      val renderer = new Renderer {
+        def admit(s: ReadSession,kind: Kind,datum: Query): Admitted = {
+          val actual = PostgresTransferDatumRenderer.admit(s,kind,datum)
+          new Admitted {
+            // Supply a legal per-datum test charge without changing the shipped cap or the real proof.
+            val nativeCharge = actual.nativeCharge.copy(expandedBytes=NativeBytes-32L*1024)
+            def prove(): Proof = actual.prove()
+            def window(expected: ValueRef,offset: Long): Bytes = actual.window(expected,offset)
+          }
+        }
+      }
+      val firstKey = f.db.transaction(c => Sql.one(c,"SELECT id FROM ch_chunks WHERE generation=? AND ordinal=1",root.origin)(r =>
+        Key(Kind.Piece,Vector(Part.Id(root.origin),Part.Num(1),Part.Id(r.getObject(1,classOf[java.util.UUID]))))).get)
+      val fence = current(f.db); val frozen = fence.freeze(request()).unsafeRunSync()
+      withVolume(frozen,Vector(Kind.Piece)) { h =>
+        val reader = new PostgresFrozenTransferPublication(renderer,h.order)
+        prepare(fence,frozen,reader,Vector(Kind.Piece))
+        // Start after the product control, so the first selected piece has no legacy posting
+        // and the independent portable-word scratch charge does not dominate this test.
+        val cut = Key(Kind.Piece,Vector(Part.Id(root.origin),Part.Num(0),Part.Id(root.chunk.id)))
+        val after = Cursor(Kind.Piece,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(cut))
+        def read(bounds: Bounds) = fence.readFrozen(frozen)(s => reader.parents(s,frozen,Kind.Piece,Some(after),bounds)).unsafeRunSync().read.page
+        val single = read(Bounds(1,Bounds.Production.bytes))
+        assertEquals(single.records.map(key),Vector(firstKey))
+        assertEquals(read(Bounds.Production),single)
+      }
+    }
+  }
+
   test("registered width must match the bits in storage for an admitted vector") {
     checkDamaged(Kind.Piece,Refusal.InvalidRecord) { (db,root) => db.transaction { c =>
       assertEquals(Sql.exec(c,"UPDATE ch_embedding_spaces SET descriptor=jsonb_set(descriptor,'{3}',to_jsonb(?::int)) WHERE id=?",
         root.space.dimensions+1,root.space.space),1)
     }}
+  }
+
+  private def checkPieceSeek(s: PostgresTransferFence.ReadSession,planName: String,q: PostgresFrozenTransferRead.Query,
+    expected: Int,hasCut: Boolean): Unit = {
+    PostgresFrozenTransferPublicationOrder.enableSeeks(s)
+    val explained = Sql.one(s.connection,"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+q.sql,q.args*)(_.getString(1)).get
+    val top = chronicle.Wire.parse(explained).asArray.get.head.hcursor.get[io.circe.Json]("Plan").toOption.get
+    def nodes(plan: io.circe.Json): Vector[io.circe.Json] =
+      plan +: plan.hcursor.get[Vector[io.circe.Json]]("Plans").getOrElse(Vector.empty).flatMap(nodes)
+    val heap = nodes(top).map(_.hcursor).filter(_.get[String]("Relation Name").contains("ch_chunks"))
+    assertEquals(heap.size,1)
+    val scan = heap.head
+    val node = scan.get[String]("Node Type").toOption.get
+    val rows = scan.get[Double]("Actual Rows").toOption.get
+    val loops = scan.get[Int]("Actual Loops").toOption.get
+    val rejects = scan.get[Int]("Rows Removed by Filter").getOrElse(0)
+    val indexCond = scan.get[String]("Index Cond").toOption.get
+    println(s"shipping piece seek $planName: $node rows=$rows loops=$loops rejects=$rejects")
+    assert(Set("Index Scan","Index Only Scan")(node))
+    assertEquals(rows,expected.toDouble)
+    assertEquals(loops,1)
+    assertEquals(rejects,0)
+    assert(indexCond.contains("generation") && (!hasCut || indexCond.contains("ordinal")))
   }
 
   test("lookahead refuses an ordinal tie even when the duplicate would be outside the page") {
@@ -243,8 +336,45 @@ final class PostgresFrozenTransferPublicationBatchTest extends munit.FunSuite {
       val step = Step(Frontier.Start,Frontier.End,Vector(parentEntry(kind,ids(root.origin))),Vector.empty,Set.empty)
       partition.prepare(step); partition.compare(step)
       val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,index)
-      val code = intercept[TransferFailure](fence.readFrozen(frozen)(s => reader.parents(s,frozen,kind,None,Bounds(2,Bounds.Production.bytes))).unsafeRunSync()).code
-      assertEquals(code,Refusal.InvalidDensity)
+      val meter = new Meter
+      scala.util.Using.resource(Database.withFactory(f.config,IndexProfileCatalog.current(f.config),meter)) { traced =>
+        val code = intercept[TransferFailure](current(traced).readFrozen(frozen)(s => reader.parents(s,frozen,kind,None,Bounds(2,Bounds.Production.bytes))).unsafeRunSync()).code
+        assertEquals(code,Refusal.InvalidDensity)
+      }
+      fence.readFrozen(frozen)(s => checkPieceSeek(s,"tie lookahead",meter.plans("piece-seek")._2,3,hasCut=false)).unsafeRunSync()
+    }
+  }
+
+  test("shipping piece seeks cross a sparse ordinal gap and prove the empty successor with indexed work") {
+    owned { f =>
+      f.db.initialize()
+      val root = control(f.db,f.config,"a")
+      val tail = 69
+      val far = 1000000
+      plant(f.db,root,tail,2,0,25)
+      val keys = f.db.transaction { c =>
+        assertEquals(Sql.exec(c,"UPDATE ch_chunks SET ordinal=? WHERE generation=? AND ordinal=?",far,root.origin,tail),1)
+        assertEquals(Sql.exec(c,"UPDATE ch_problem_pieces SET piece_ordinal=? WHERE generation=? AND piece_ordinal=?",far,root.origin,tail),1)
+        Sql.rows(c,"SELECT id,ordinal FROM ch_chunks WHERE generation=? AND ordinal>=? ORDER BY ordinal",root.origin,tail-1) { r =>
+          Key(Kind.Piece,Vector(Part.Id(root.origin),Part.Num(r.getInt(2)),Part.Id(r.getObject(1,classOf[java.util.UUID]))))
+        }.toVector
+      }
+      val fence = current(f.db); val frozen = fence.freeze(request()).unsafeRunSync()
+      withVolume(frozen,Vector(Kind.Piece)) { h =>
+        val reader = new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,h.order)
+        prepare(fence,frozen,reader,Vector(Kind.Piece))
+        val meter = new Meter
+        scala.util.Using.resource(Database.withFactory(f.config,IndexProfileCatalog.current(f.config),meter)) { traced =>
+          Vector(("sparse gap",keys.head,keys.tail),("empty successor",keys.last,Vector.empty)).foreach { (label,cut,expected) =>
+            meter.plans.clear()
+            val after = Cursor(Kind.Piece,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(cut))
+            val page = current(traced).readFrozen(frozen)(s => reader.parents(s,frozen,Kind.Piece,Some(after),Bounds.Production)).unsafeRunSync().read.page
+            assertEquals(page.records.map(key),expected)
+            assertEquals(page.next,None)
+            fence.readFrozen(frozen)(s => checkPieceSeek(s,label,meter.plans("piece-seek")._2,expected.size,hasCut=true)).unsafeRunSync()
+          }
+        }
+      }
     }
   }
 
