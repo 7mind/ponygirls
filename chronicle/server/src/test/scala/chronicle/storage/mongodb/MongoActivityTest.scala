@@ -165,22 +165,32 @@ final class MongoActivityTest extends munit.FunSuite {
     assertEquals(full.summary(user, collectors).archiveHeads, 110L)
     assertEquals(storage.hints(view, clock).hints("a", hint).hints.size, 7)
 
-    val unit = 5.millis
-    val short = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = unit)), config, Limits.production, UnitSeam.none)
-    val bounded = activity(short)
-    val boundedHints = short.hints(view, clock)
+    val unitLimit = 5.millis
+    val short = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = unitLimit)), config, Limits.production, UnitSeam.none)
+    val catalog = IndexProfileCatalog.current(config)
+    val gated = new StorageUnits {
+      override protected def deployment: Config = config
+      override protected def executable: IndexProfileCatalog = catalog
+      export short.{limits, ownerIndexing, prepareAccounts, writing, unit, within, direct, refusing}
+      private[mongodb] def reading[A](work: ReadUnit => A): A = short.reading { admitted =>
+        // The runtime has opened its unit. Hold it here until the unit's limit has passed, rather than
+        // assuming one of its server statements always uses the entire remaining time.
+        val until = unitLimit.fromNow
+        while (until.hasTimeLeft()) java.util.concurrent.locks.LockSupport.parkNanos(until.timeLeft.toNanos)
+        work(admitted)
+      }
+    }
+    val bounded = new MongoActivity(gated, catalog, view, clock)
+    val boundedHints = new CorpusExpressionHintIndex(new MongoExpressionHints(gated, bounded, clock))
     val log = new StatementLog(fixture)
     try {
       val reads = List[(String, () => Any)]("list" -> (() => bounded.jobs("a", jobs(50, None))),
         "summary" -> (() => bounded.summary(user, collectors)), "hint" -> (() => boundedHints.hints("a", hint)))
       for ((name, read) <- reads) {
         val statements = log.during {
-          val entered = System.nanoTime()
           assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.DeadlineExceeded, name)
-          // The runtime retires a unit once it has less than one whole server millisecond left.
-          assert(System.nanoTime() - entered >= (unit - 1.milli).toNanos, name)
         }
-        assert(!statements.exists(_.collection == "ch_epochs"), s"$name must not reach its final fence")
+        assertEquals(statements, Vector.empty[Statement], s"$name must send nothing after its unit has expired")
       }
     } finally log.close()
   }}
