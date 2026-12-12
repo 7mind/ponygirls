@@ -10,8 +10,14 @@ import scala.util.Using
   * index of the rows that are not marked, as a start makes them: on an empty archive and on one that the release
   * before left, at a second start, above the bound of the index's build with the operator's commands, beside an
   * invalid index, and for a row that a statement inserts without naming the flag. And that the index takes every
-  * row that an ingest may store: its first key is the first 257 characters of a row's project, so a project that
-  * is longer than a B-tree entry may be stops neither the migration nor an insert.
+  * row that an ingest may store: its first key is the first characters of a row's project
+  * (Database.projectKeyCharacters), so a project that is longer than a B-tree entry may be stops neither the
+  * migration nor an insert.
+  *
+  * The index is stated in two places, the migration's file and the operator's build (Database.projectIndexBuild).
+  * No case holds a copy of either: what the catalog prints of the index after a case's first start, which the file
+  * made, is what the catalog is to print after every later start and after the operator's commands ([[started]]),
+  * and what the index is for is read through it ([[listed]]).
   *
   * Each case has a database of its own in the runner's cluster (OwnedDatabase). No earlier release can be run here, so
   * the archive of one is made from this release's: its start, and then what migration 045 made taken away by the
@@ -37,8 +43,14 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assert(stream!=null,s"no migration resource $name")
     Using.resource(stream)(open => Using.resource(scala.io.Source.fromInputStream(open))(_.mkString))
   }
-  /** A database of the case's own that this release started. */
-  private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("superseded_revisions")(config => service(config) { db => db.initialize(); run(config,db) })
+  /** A database of the case's own that this release started, with the index of the rows that are not marked as the
+    * catalog prints it after that start ([[index]]): the migration's file made it, and it is valid. */
+  private def started(run: (Config,Database,Option[String]) => Unit): Unit = OwnedDatabase.created("superseded_revisions")(config => service(config) { db =>
+    db.initialize()
+    val built=index(config)
+    assert(built.exists(_.endsWith(" t")),s"the first start left no valid index: $built")
+    run(config,db,built)
+  })
   /** What migration 045 made, taken away again: the database as the release before it leaves it. */
   private def earlier(config: Config): Unit = admin(config,"DROP INDEX ch_revision_info_project","ALTER TABLE ch_revision_info DROP COLUMN superseded",s"DELETE FROM ch_schema_migrations WHERE version=$version")
   /** A start of `db` with `bound` for the index of the rows that are not marked and the production's other bounds. */
@@ -62,7 +74,6 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
   private val made=Some(("boolean",true,"false"))
   /** The index as the catalog prints it, with its validity. None: no such index. */
   private def index(config: Config): Option[String] = texts(config,"SELECT concat_ws(' ',pg_get_indexdef(i.indexrelid),i.indisvalid) FROM pg_index i WHERE i.indexrelid=to_regclass('ch_revision_info_project')").headOption
-  private val built=Some("CREATE INDEX ch_revision_info_project ON public.ch_revision_info USING btree (\"left\"((metadata ->> 'project'::text), 257), session_id, revision) WHERE (NOT superseded) t")
   private def ledger(config: Config): Long = count(config,s"SELECT count(*) FROM ch_schema_migrations WHERE version=$version")
   /** The revisions' rows and those of them that are marked. */
   private def rows(config: Config): (Long,Long) = connected(config)(c => Sql.one(c,"SELECT count(*),count(*) FILTER (WHERE superseded) FROM ch_revision_info")(r => (r.getLong(1),r.getLong(2))).get)
@@ -75,7 +86,7 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
   private def listed(config: Config): Long = connected(config) { c =>
     c.setAutoCommit(false)
     exec(c,"SET LOCAL enable_seqscan=off","SET LOCAL enable_bitmapscan=off")
-    val read="SELECT session_id,revision FROM ch_revision_info WHERE NOT superseded ORDER BY left(metadata->>'project',257),session_id,revision"
+    val read=s"SELECT session_id,revision FROM ch_revision_info WHERE NOT superseded ORDER BY left(metadata->>'project',${Database.projectKeyCharacters}),session_id,revision"
     val through=Sql.rows(c,s"EXPLAIN (COSTS OFF) $read")(_.getString(1))
     assert(through.exists(_.contains("using ch_revision_info_project")) && !through.exists(_.contains("Sort")),through.mkString("\n"))
     val rows=Sql.one(c,s"SELECT count(*) FROM ($read) read")(_.getLong(1)).get
@@ -118,11 +129,11 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     LEFT JOIN pg_index i ON i.indexrelid=c.oid LEFT JOIN pg_class t ON t.oid=i.indrelid
     WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND c.relnamespace=current_schema()::regnamespace""")(_.getString(1)).sorted
 
-  test("FR (h): a start on an empty archive makes the flag, NOT NULL with the default false, and the index of the rows that are not marked, as the catalog prints them, and records the migration") { started { (config,_) =>
-    assertEquals((flag(config),index(config),ledger(config),rows(config)),(made,built,1L,(0L,0L)))
+  test("FR (h): a start on an empty archive makes the flag, NOT NULL with the default false, as the catalog prints it, and a valid index through which the rows that are not marked are read in the order of its keys, and records the migration") { started { (config,_,_) =>
+    assertEquals((flag(config),ledger(config),rows(config),listed(config)),(made,1L,(0L,0L),0L))
   }}
 
-  test("FR (h): a start on an archive that the release before left makes both without rewriting the table: every row that exists is unmarked, the rows below a publication too (the migration marks none), and none has a new version") { started { (config,db) =>
+  test("FR (h): a start on an archive that the release before left makes both without rewriting the table: every row that exists is unmarked, the rows below a publication too (the migration marks none), and none has a new version") { started { (config,db,built) =>
     earlier(config)
     assertEquals((flag(config),index(config),ledger(config)),(None,None,0L))
     // The release before writes its rows on such a database: the insert names no flag.
@@ -142,7 +153,7 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals(listed(config),12L)
   }}
 
-  test("FR ruling 5: a start makes the index on an archive that the release before left with a revision whose project is longer than a B-tree entry may be, 3,840 bytes that do not compress: the index is valid and lists the row, whose project is stored whole as before") { started { (config,db) =>
+  test("FR ruling 5: a start makes the index on an archive that the release before left with a revision whose project is longer than a B-tree entry may be, 3,840 bytes that do not compress: the index is valid and lists the row, whose project is stored whole as before") { started { (config,db,built) =>
     earlier(config)
     val project=unbounded(config)
     admitted(project)
@@ -154,7 +165,7 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals((listed(config),stored(config,session,project)),(1L,List("1 3840 t")))
   }}
 
-  test("FR (h): a second start finds the flag and the index and changes nothing, a mark included; the text of the migration, where both are there, takes no lock of the archive's relations but the ledger's, and where both are lacking it locks the revisions' table and its new index alone") { started { (config,db) =>
+  test("FR (h): a second start finds the flag and the index and changes nothing, a mark included; the text of the migration, where both are there, takes no lock of the archive's relations but the ledger's, and where both are lacking it locks the revisions' table and its new index alone") { started { (config,db,built) =>
     val sessions=ingested(config,db,2,3)
     // A mark as a later publication leaves it (planted: nothing is published here, and no start reads a mark).
     assertEquals(count(config,"WITH marked AS (UPDATE ch_revision_info SET superseded=true WHERE session_id=? AND revision=1 RETURNING 1) SELECT count(*) FROM marked",sessions.head),1L)
@@ -202,7 +213,7 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals((flag(config),index(config),ledger(config)),(None,None,0L),"the transaction that was rolled back left nothing")
   }}
 
-  test("FR (h): a table of revisions above the bound without the index refuses the start with the operator's commands, the column first and then the build; the refused start leaves nothing, and the commands as printed let the next start pass") { started { (config,db) =>
+  test("FR (h): a table of revisions above the bound without the index refuses the start with the operator's commands, the column first and then the build; the refused start leaves nothing, and the commands as printed let the next start pass") { started { (config,db,built) =>
     earlier(config)
     ingested(config,db,3,4)
     val bytes=count(config,"SELECT pg_table_size('ch_revision_info')")
@@ -232,7 +243,7 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals((flag(config),index(config),ledger(config),rows(config)),(made,built,1L,(14L,0L)))
   }}
 
-  test("FR (h): an invalid index, which an interrupted concurrent build leaves, refuses the start at any size with the drop and the build; the refused start leaves it as it was, and the commands as printed let the next start pass") { started { (config,db) =>
+  test("FR (h): an invalid index, which an interrupted concurrent build leaves, refuses the start at any size with the drop and the build; the refused start leaves it as it was, and the commands as printed let the next start pass") { started { (config,db,built) =>
     ingested(config,db,2,2)
     def refused(bound: Long): String = {
       val error=intercept[DomainError](start(config,db,bound))
@@ -258,7 +269,7 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals((flag(config),index(config),rows(config)),(made,built,(4L,0L)))
   }}
 
-  test("FR ruling 5: after the migration the product's insert writes a row whose project is longer than a B-tree entry may be, 3,840 bytes that do not compress, at a session's first revision and at its next: each row is born unmarked with its project whole, and the index lists it") { started { (config,db) =>
+  test("FR ruling 5: after the migration the product's insert writes a row whose project is longer than a B-tree entry may be, 3,840 bytes that do not compress, at a session's first revision and at its next: each row is born unmarked with its project whole, and the index lists it") { started { (config,db,_) =>
     val (project,archive)=(unbounded(config),new PostgresArchive(db,config))
     admitted(project)
     val first=under(project)
@@ -266,10 +277,10 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals((stored(config,session,project),rows(config)),(List("1 3840 t"),(1L,0L)))
     archive.ingest("a",request(steady(2),Some(first.source),1).copy(metadata=first.metadata))
     assertEquals((stored(config,session,project),rows(config)),(List("1 3840 t","2 3840 t"),(2L,0L)))
-    assertEquals((index(config),listed(config)),(built,2L))
+    assertEquals(listed(config),2L)
   }}
 
-  test("FR (e): a row that a statement inserts without naming the flag is born unmarked: the product's insert, whose text is the one of the release before, and an insert that gives the table's first ten columns by their places") { started { (config,db) =>
+  test("FR (e): a row that a statement inserts without naming the flag is born unmarked: the product's insert, whose text is the one of the release before, and an insert that gives the table's first ten columns by their places") { started { (config,db,built) =>
     // The product's one insert of a revision's row, as its pool sends it.
     val transactions=new RecordedTransactions
     val session=Using.resource(Database.withFactory(config,IndexProfileCatalog.current(config),transactions)) { pool =>
