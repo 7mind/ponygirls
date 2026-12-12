@@ -94,7 +94,8 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
         val run = UUID.randomUUID()
         val next = job.fold(StoredJob(UUID.randomUUID(), source.id, owner, source.head, profile, JobState.Queued, 0L, run, 0, None, None, None,
           0, None, 0L, 0L, waiting, Some(true), 0, 0L))(job => job.copy(state = JobState.Queued, fence = job.fence + (if (job.unfinished) 2L else 1L),
-          run = run, attempts = 0, until = None, error = None, failureStage = None, completed = 0, total = None, waitingSince = waiting, bulk = Some(true), consecutive = 0))
+          run = run, attempts = 0, until = None, error = None, failureStage = None, completed = 0, total = None, waitingSince = waiting, bulk = Some(true), consecutive = 0,
+          retryEpoch = 0L))
         next -> job.fold(JobDocs.collection.entries)(JobDocs.changeEntries(_, next))
       }
       val nextIds = jobs.iterator.map(_._1.id).toSet
