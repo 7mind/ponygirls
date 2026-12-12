@@ -9,6 +9,7 @@ private[clickhouse] enum IdScope(val column: String, val values: Vector[String])
   case Keys(ids: Vector[String]) extends IdScope("substring(key, {skip:UInt64})", ids)
   case Generations(ids: Vector[String]) extends IdScope("JSONExtractString(body, 'generation')", ids)
   case AdmittedGenerations(ids: Vector[String]) extends IdScope("JSONExtractString(body, 'generation')", ids)
+  case PackedAdmittedGenerations(ids: Vector[String]) extends IdScope("JSONExtractString(body, 'generation')", ids)
 }
 
 private[clickhouse] final case class Scope(admission: SourceAdmission, filters: AttributeFilter.Program, includeArchived: Boolean, now: String, among: Option[IdScope]) {
@@ -92,8 +93,27 @@ private[clickhouse] object ScopeSql {
     case Some(ids: IdScope.AdmittedGenerations) =>
       if (ids.values.isEmpty) ScopeSql("0", Nil, Nil, 0L)
       else ScopeSql(s"${ids.column} IN {among:Array(String)}", Nil, List("among" -> plainArray(ids.values)), 0L)
+    case Some(ids: IdScope.PackedAdmittedGenerations) => packedAdmitted(ids)
     case _ => scoped(scope, prefix)
   }
+
+  private val Identity = Names.Plain.r
+  private def packedAdmitted(ids: IdScope.PackedAdmittedGenerations): ScopeSql = {
+    if (ids.values.isEmpty) ScopeSql("0", Nil, Nil, 0L)
+    else {
+      // A period cannot occur in a generation name, and costs just one URL byte. The fragments are fields,
+      // not separate selections: reassemble one exact set, even when a field ends inside a name.
+      val size = ids.values.iterator.map(_.length.toLong + 1L).sum - 1L
+      ScopeParameters.checkBytes(size, RequestLimits.server.lineBytes.toLong)
+      require(ids.values.forall(Identity.matches), "a head generation is not a plain identity")
+      val fields = ids.values.mkString(".").grouped(RequestLimits.server.valueBytes).zipWithIndex.map { (part, i) =>
+        s"rank_heads_$i" -> Parameter.Text(part)
+      }.toList
+      val joined = fields.map((name, _) => s"{$name:String}").mkString(", ")
+      ScopeSql(s"${ids.column} IN (SELECT arrayJoin(splitByChar('.', concat($joined, ''))))", Nil, fields, size)
+    }
+  }
+
   private def scoped(scope: Scope, prefix: String): ScopeSql = {
     val parameters = List("archived" -> Parameter.Whole(if (scope.includeArchived) 1L else 0L), "now" -> Parameter.Text(scope.now))
     val (admission, tables, accounts) = scope.admission match {
