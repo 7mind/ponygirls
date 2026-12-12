@@ -2478,6 +2478,19 @@ candidates. A successful reuse writes one direct reference, not a second value. 
 advertises the register-only capability; `PublishedDecisionContract` and the owner retarget cases still wait for
 start to retarget owners. This work does not add predecessor lookup, embedding-part retirement, or search.
 
+**Atomic second-space start (MongoDB).** The installation now retargets matching owners in one snapshot and
+commit, with a record and links to the pre-switch runs. A governing other-space publication has precedence even
+when the caller says the window is not published. Only a nonpublished window can take a continued run's verified
+decision, nearest first and never across sources or annotation identities. The whole `PublishedDecisionMongoTest` leg and the three second-space owner-mutation cases run on
+MongoDB. This does not add archive search, embedding standing or embedding-part retirement. MongoDB keeps one
+single-precision vector per piece (including pieces with equal text), not the `text` stored form.
+
+The install shares one 25,000-document, 100,000-index-entry, 45-second unit with the account and registry writes;
+see `CONTRACT.md`, “A change of the embedding space”. On an owned server, 640 queued heads changed 1,924
+application documents and committed in 371 ms; 8,324 index entries is the calculated cost, not a measured
+admission boundary. The scaled two-owner test fits at 36 entries with a managed-token insert and at 37 with
+its same-ID rotation, each refusing one entry below. No partial retarget is visible if the installation does not fit.
+
 **Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
 `PublicationDocs.scala`, `Generations.scala`, `Published.scala`, `Publication.scala`, `PublicationPorts.scala`,
 `Retiring.scala`). Of `SessionArchive`, `publishProblems`, `publicationParent` and `retire` are built; of

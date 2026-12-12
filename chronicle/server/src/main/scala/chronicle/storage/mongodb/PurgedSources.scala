@@ -38,7 +38,8 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
   private def step(view: WriteUnit): Boolean = first(view, queue, Query.all).exists { marker =>
     val source = ContentRows.uuid(queue, "_id", marker.id)
     val range = Keys.under(Keys.id(source))
-    val erased = files(view, source) || Rebuilds.eraseSource(view, source, storage.limits.unit) ||
+    val erased = files(view, source) || ContinuedRuns.eraseSource(view, source, storage.limits.publications.maintenanceRows, storage.limits.unit) ||
+      Rebuilds.eraseSource(view, source, storage.limits.unit) ||
       first(view, GenerationDocs.collection, Query(Filters.eq("source", source.toString))).exists { generation =>
         val id = ContentRows.uuid(GenerationDocs.collection, "_id", generation.id)
         eraseGeneration(view, id) || remove(view, GenerationDocs.collection, Filters.eq("_id", generation.id))

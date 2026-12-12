@@ -12,6 +12,38 @@ import ponygirls.mongodb.{Doc, Query, WriteUnit}
 final class MongoPurgeTest extends munit.FunSuite {
   import ArchiveStateFixtures.*
 
+  test("a purge rollback restores the continued run, while a committed purge hides it before the source's bounded drain") { MongoFixture { fixture =>
+    val initial = Fixtures.config()
+    val store = new MongoContractStore(initial, fixture)
+    store.lifecycle.start(store.declaration(initial), _ => ())
+    val source = store.archive.ingest("a", Fixtures.snapshot())
+    val other = store.archive.ingest("b", Fixtures.snapshot())
+    val changed = store.under(EmbeddingSpaceCases.space(initial, "purge-continued"))
+    val claim = changed.archive.claim(Set(changed.config.profile), ClaimScope.Owner("a"), 300).get
+    val key = IndexCheckpoints.annotation(claim, 0, Json.Null)
+    val links = changed.continuations
+    assertEquals(links(claim.jobId -> claim.runId)._1, source.jobId)
+    val rollback = new RuntimeException("abandon the purge")
+    intercept[RuntimeException] {
+      changed.mutations.mutate("a") { writer =>
+        assert(writer.purge(source.sessionId))
+        throw rollback
+      }
+    }
+    assertEquals(changed.continuations, links)
+    assertEquals(changed.archive.session("a", source.sessionId).revision, 1)
+    assert(changed.mutations.mutate("a")(_.purge(source.sessionId)))
+    assertEquals(changed.continuations, links - (claim.jobId -> claim.runId))
+    assertEquals(fixture.db.rows(ContinuedRuns.collection.name).size, links.size)
+    assertEquals(List(true, false).map(published => intercept[DomainError](changed.archive.windowDecision(claim, key, published)).code), List.fill(2)("stale-claim"))
+    val third = changed.under(EmbeddingSpaceCases.space(initial, "purge-next-space"))
+    assertEquals(EmbeddingSpaceCases.jobs(third, source.sessionId), Map.empty[(Int, String), UUID])
+    assertEquals(third.continuations.values.count(_._1 == other.jobId), 1)
+    third.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(fixture.db.rows(ContinuedRuns.collection.name).size, third.continuations.size)
+    assertEquals(third.spaceChanges.size, 2)
+  }}
+
   test("purge immediately fences ingest and publication, and a stopped bounded deletion resumes on reopen") { MongoFixture { fixture =>
     val config = Fixtures.config()
     val declaration = ArchiveDeclaration.of(config, IndexProfileCatalog.current(config))

@@ -10,11 +10,16 @@ trait MongoUnbuiltHooks {
   // The archive index.
   def archiveIndex: ArchiveIndex = storage.archiveIndex
   // A second registered embedding space of an annotation identity.
-  def under(declared: Config): ContractStore = unbuilt("a process of another embedding space")
+  protected def startOtherSpace(declared: Config): ContractStore
+  def under(declared: Config): ContractStore = startOtherSpace(declared)
   def register(declared: Config): Unit = Registry.register(storage, IndexProfileCatalog.current(declared).profiles)
-  def continuations: Map[(UUID, UUID), (UUID, UUID)] = unbuilt("the runs that a run continues")
-  def spaceChanges: List[EmbeddingSpaceChange.Record] = unbuilt("the record of a retargeting")
-  def vectorWidths(session: UUID): Set[Int] = unbuilt("the widths of a session's vectors")
+  def continuations: Map[(UUID, UUID), (UUID, UUID)] = storage.reading(ContinuedRuns.live)
+  def spaceChanges: List[EmbeddingSpaceChange.Record] = storage.reading(SpaceChanges.all)
+  def vectorWidths(session: UUID): Set[Int] = storage.reading { unit =>
+    val source = com.mongodb.client.model.Filters.eq("source", session.toString)
+    val query = ponygirls.mongodb.Query(source).projected(SearchDocs.vectorFields)
+    SearchDocs.vectors.in(unit).all(query).map(row => SearchDocs.vector(ponygirls.mongodb.Stored(SearchDocs.vectors.name, row)).size).toSet
+  }
   // The stored form of a space's vectors (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the
   // storage on ClickHouse does, and the specification of the forms builds nothing here
   // (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24).
