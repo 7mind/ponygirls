@@ -146,7 +146,8 @@ final class MongoTransferRegistryTest extends munit.FunSuite {
       val ledgerBytes = original.db.rows(MongoRetrieval.Manifests).map(ContentRows.size).max
       println(s"registry product costs (min/max BSON, keys)=$costs ledgerMaximumBson=$ledgerBytes")
       val installed = copy.db.store()
-      for (c <- Vector(Users.collection, Targets.collection, Registry.spaces, Registry.profiles, SpaceChanges.collection)) installed.direct.ensure(c.name, c.indexes)
+      for (c <- Vector(Layout.collection, Users.collection, Targets.collection, Registry.spaces, Registry.profiles, SpaceChanges.collection))
+        installed.direct.ensure(c.name, c.indexes)
       MongoRetrieval.prepare(installed)
       val heldUsers = moved.reading(Users.all)
       installed.write { unit =>
@@ -167,7 +168,9 @@ final class MongoTransferRegistryTest extends munit.FunSuite {
       val held = Kinds.flatMap(k => seen(copy.store(), adopted, k, Bounds(3, Wide.bytes)))
       assertEquals(held.map(encode), frames(expected))
       closed(installed, adopted, held)
-      // Registration still compares this imported canonical descriptor with the original declaration.
+      // Register is a serving writer: in this fixture alone, mark the inverse store laid out before entering it.
+      // Its registry must still compare the imported canonical descriptor with the original declaration.
+      installed.write(Layout.write)
       val oldHead = installed.read(_.head)
       Registry.register(copy.storage(first), List(unused))
       assertEquals(installed.read(_.head), oldHead)
