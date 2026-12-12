@@ -532,6 +532,25 @@ The held-proof migration creates only its checkpoint relation, once under the fi
 A transfer freeze now expects the layout left by this start. A database started only by an earlier build
 is refused by a freeze until this build has started it once. Nothing in a transfer is accepted as a live seal.
 
+**Earlier-space preparation (internal; no producer is connected).** The memory and PostgreSQL workers
+can now create a headless target, then prove a single earlier publication and reproduce it up to a sealed,
+**uninstalled** restore stage. A claimed ordinary omission must be reconciled before touching its recorded
+index point. A failed proof does not detach the empty life: a different writer may have a draft there.
+Purge detaches it normally. Neither the empty life nor the sealed restore makes a piece searchable.
+
+Each step releases its Chronicle and retrieval guards. The separate restore journal names the source proof,
+actual replacement mapping, description seek and pair commitment, appended digest, verification offset and
+exact stage. A lost acknowledgement is checked on a fresh joint unit; a repeated page must compare equal
+through the port. A new proof after a consent cycle can replace only the last assigned restore token in that
+life and version. Collection of abandoned bytes doesn't consume that anchor. Memory reopen means a new
+worker on the same archive, not restart durability.
+
+The restore journal migration runs once under its file-derived marker and is re-entrant on existing objects.
+It is now the required source layout: an older active database needs this start before transfer freeze. A frozen
+header and any draft are not portable restore authority. Before connecting any producer, the next unit needs
+an installation receipt atomic with the switch, reconciliation of ordinary omissions, and discovery and
+bounded cleanup of interrupted work even if nobody revisits that session. Neither selector changes here.
+
 Both passes page by `ch_sources.id`. For heads, a read-only snapshot compares the current revision with the installed head's
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source

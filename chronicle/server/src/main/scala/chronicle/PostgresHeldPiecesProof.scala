@@ -24,6 +24,9 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
     journal.lock()
     scoped(new ReadingUnit(c,id,index,journal,false),false)(v => new HeldPiecesProducer(this).borrow(v,expected)(work))
   }
+  /** The preparation lane owns the Chronicle and proof locks and the retrieval unit already. */
+  private[chronicle] def joinedRestoreView[A](c: Connection,id: UUID,index: RetrievalReads,journal: PostgresHeldPiecesJournal,writing: Boolean)(work: View => A): A =
+    scoped(new ReadingUnit(c,id,index,journal,writing),writing)(work)
   /** Later callers take the Chronicle locks before obtaining retrieval guards. This view never asks for
     * a source row lock or invokes a retrieval mutation. The journal and all reads use the caller's connection. */
   private final class ReadingUnit(c: Connection,id: UUID,index: RetrievalReads,journal: PostgresHeldPiecesJournal,writing: Boolean) extends View {

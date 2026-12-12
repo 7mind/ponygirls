@@ -1,0 +1,28 @@
+package chronicle
+
+import chronicle.storage.memory.{MemoryArchive,MemoryHeldRestorePreparation}
+
+final class MemoryHeldRestorePreparationTest extends HeldRestorePreparationContract(MemoryPiecesPreparationFixture) {
+  def lane(a: SessionArchive)=new MemoryHeldRestorePreparation(a.asInstanceOf[MemoryArchive])
+  def maintenance(a: SessionArchive): Unit = { import cats.effect.unsafe.implicits.global; val m=a.asInstanceOf[MemoryArchive]; (m.sweepStaged *> m.collectIndex).unsafeRunSync() }
+  def ordinals(a: SessionArchive,g: java.util.UUID,n: Int)=Vector.tabulate(n)(Some(_))
+  def damagePosting(a: SessionArchive,chunk: java.util.UUID): Unit = {
+    val m=a.asInstanceOf[MemoryArchive]; m.locked {
+      val pubs=classOf[MemoryArchive].getDeclaredMethod("publications").invoke(m).asInstanceOf[chronicle.storage.memory.MemoryPublications]
+      assert(pubs.entries.remove(chunk).nonEmpty)
+    }
+  }
+
+  def clearDisabledTarget(a: SessionArchive): Unit = {
+    val m=a.asInstanceOf[MemoryArchive]; m.locked {
+      classOf[MemoryArchive].getDeclaredMethod("targets").invoke(m).asInstanceOf[scala.collection.mutable.Map[String,OwnerTarget]].remove(PiecesPreparationContract.Owner); ()
+    }
+  }
+  test("archive admission refuses a competing creator without leaving a proof or target") { fixture({ (f,h,_,l) =>
+    val p=new HeldRestoreWriter(l); val cursor=p.open(h.id).asInstanceOf[HeldRestorePreparation.Outcome.More].cursor
+    l.unit(h.id,false) { _ =>
+      val (_,task)=UploadHooks.started("blocked-memory-restore")(p.advance(cursor,1))
+      assertEquals(intercept[StorageFailure](UploadHooks.outcome(task)).failureClass,StorageFailureClass.ConflictWithWriter)
+    }; assertEquals(p.open(h.id),HeldRestorePreparation.Outcome.More(cursor)); assert(!f.readIndex((i,_) => i.incarnation(h.id.toString)).live)
+  })}
+}
