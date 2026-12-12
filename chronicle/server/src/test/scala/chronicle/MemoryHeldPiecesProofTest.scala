@@ -28,6 +28,11 @@ final class MemoryHeldPiecesProofTest extends HeldPiecesProofContract(MemoryPiec
       assertEquals(finish(p,h.id,1),HeldPiecesProof.Outcome.Omitted(h.id,h.generation,HeldPiecesProof.Reason.Identity))
     }
   }
+  test("a retained journal borrow cannot inspect detached memory state") { scenario(1,SpaceForm.Piece) { (_,h,a,p) =>
+    p.open(h.id)
+    val escaped=storage.memory.HeldPiecesJournalBorrow.capture(a.asInstanceOf[MemoryArchive],h.id)
+    intercept[IllegalStateException](escaped())
+  }}
   def change(a: SessionArchive,session: UUID,generation: UUID,piece: UUID,damage: String): () => Unit = {
     val archive=a.asInstanceOf[MemoryArchive]
     // Use the fixture's real immutable registry and publication maps, under the archive lock. Do not add a
@@ -52,5 +57,13 @@ final class MemoryHeldPiecesProofTest extends HeldPiecesProofContract(MemoryPiec
           methods.find(_.getName=="registry_$eq").get.invoke(archive,(registry._1,updated))
       }
     }; () => () // isolated archive per case
+  }
+}
+
+package storage.memory {
+  private[chronicle] object HeldPiecesJournalBorrow {
+    def capture(archive: MemoryArchive,id: UUID): () => Unit = archive.publicationSearchUnits.heldProofUnit(id) { (_,journal) =>
+      require(journal.get.nonEmpty); () => { journal.get; () }
+    }
   }
 }

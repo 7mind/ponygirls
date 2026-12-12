@@ -101,7 +101,9 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
 
   private[memory] def heldProofUnit[A](session: java.util.UUID)(work: (RetrievalReads,MemoryHeldPiecesJournal) => A): A =
     archive.committed { scopedRows { (joint,scope) =>
-      work(scope.reads(joint.view(pieces)),new MemoryHeldPiecesJournal(joint,state.heldProof,session))
+      val read=scope.reads(joint.view(pieces))
+      // Checking the scoped layout is payload-free and shares this borrow's lifetime and thread guard.
+      work(read,new MemoryHeldPiecesJournal(joint,state.heldProof,session,() => { read.layout; () }))
     }}
 
   private[memory] def readCandidate[A](work: (PublicationPieces,RetrievalReads,
