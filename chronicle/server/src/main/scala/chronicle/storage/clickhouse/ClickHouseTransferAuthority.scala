@@ -322,7 +322,7 @@ private[clickhouse] final class ClickHouseTransferAuthority(deployment: ClickHou
   private def projected(r: Record) = item(r, deployment.directory, config.units, config.maxAnswerBytes)
   def stage(row: Record): NativeRow = row match {
     case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] =>
-      val o = obligations(deployment.identity, r).head
+      val o = ClickHouseTransferStage.obligationsAt(deployment.identity, r).head
       val doc = summon[Codec[Blocked]].apply(Blocked(r.owner,r.request,r.digest,r.token,o.ref.length,o.ref.sha256.hex))
       NativeRow(doc,Vector(NativeIdentity(ChronicleKinds.Mutation.name,ChronicleKinds.Mutation.key(r.owner,r.request))))
     case _ => val p = projected(row); NativeRow(summon[Codec[Item]].apply(p),p.rows.map(r => NativeIdentity(r.kind,r.key)))
@@ -348,7 +348,7 @@ private[clickhouse] final class ClickHouseTransferAuthority(deployment: ClickHou
   }
   def cost(row: Record, source: FrozenRecord): IO[Cost] = row match {
     case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] => IO.defer {
-      val o = obligations(source.source.witness.snapshot,r).head; charged(o,runBounds)
+      val o = ClickHouseTransferStage.obligationsAt(source.source.witness.snapshot,r).head; charged(o,runBounds)
       offsets(o).traverse(source.block(ValueField.Result,_)).map(ws => price(expand(r,o,ws.map(_.bytes))))
     }
     case r => IO(price(r))
@@ -358,7 +358,7 @@ private[clickhouse] final class ClickHouseTransferAuthority(deployment: ClickHou
   def promote(unit: ReadView, stage: StageView, row: Record, position: Option[Bytes]): Promotion = {
     val actual = row match {
       case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] =>
-        val o = obligations(stage.binding,r).head; charged(o,stage.bounds)
+        val o = ClickHouseTransferStage.obligationsAt(stage.binding,r).head; charged(o,stage.bounds)
         expand(r,o,offsets(o).map(n => stage.block(o.parent,o.field,n).bytes))
       case other => other
     }

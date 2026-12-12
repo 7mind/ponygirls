@@ -48,6 +48,11 @@ private[clickhouse] object ClickHouseTransferStage {
     lazy val keyId = id(key(row))
     lazy val unique = ids.map(i => ClickHouseTransferAuthority.claim(i.kind,i.key))
   }
+  /** Keep the neutral refusal's code and kind. It is the native census that knows which range
+    * of this witnessed row was being processed. No parent key or field value is diagnostic text. */
+  def obligationsAt(binding: Digest,row: Record): Vector[BlockObligation] = try ImportClosure.obligations(binding,row) catch {
+    case TransferFailure(code,kind,None) => throw TransferFailure(code,kind,Some(rangeOf(key(row))))
+  }
   def prepare(row: Record, binding: Digest, family: Logical => ClickHouseTransferKindSeam): Prepared = {
     val native = row match {
       case b: Record.ValueBlock => ClickHouseTransferKindSeam.NativeRow(summon[Codec[BlockFrame]].apply(BlockFrame(keyToken(b.parent,binding),b.field.ordinal,b.offset,

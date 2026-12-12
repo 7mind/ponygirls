@@ -117,5 +117,26 @@ final class ClickHouseTransferClosureTest extends munit.FunSuite with ImportClos
     val native = db.read(_.range(ponygirls.clickhouse.KeyRange("test.ordered","",None,keys.size+1,false))).unsafeRunSync()
     assertEquals(native.map(r => keys(r.columns.n1.toInt)),keys.sorted(using keyOrder))
   }}
+  test("a wrong-form blocked value reports the offending manifest range, not the first range of the kind") {
+    ClickHouseTransferRangeFixture.checkOnTarget()
+  }
 
+}
+
+private object ClickHouseTransferRangeFixture extends ClickHouseTransferFixtureData {
+  def checkOnTarget(): Unit = ClickHouseFixture { f =>
+    val t = target(f); val original = authority.collectFirst { case m: Record.Mutation => m }.get
+    val later = original.copy(owner = "reserved"); val source = new FrozenMemory(t.id,authority :+ later)
+    val altered = new ExportView {
+      export source.{witness,requireUnchanged,validateClosure,fileWindow}
+      def page(k: Logical,after: Option[Cursor]) = source.page(k,after).map { p =>
+        p.copy(records = p.records.map { case m: Record.Mutation if m == later =>
+          m.copy(result = Value.Blocked(ValueForm.Opaque,ValueRef(BlockBytes+1L,digest))); case other => other })
+      }
+    }
+    assertNotEquals(rangeOf(key(original)),rangeOf(key(later)))
+    val failure = intercept[TransferFailure](run(t.importer.preflight(source.reservation,source.manifest,altered)))
+    assertEquals(failure,TransferFailure(Refusal.InvalidRecord,Some(Logical.Mutation),Some(rangeOf(key(later)))))
+    assert(run(t.importer.standing()).isInstanceOf[TargetStanding.Empty])
+  }
 }

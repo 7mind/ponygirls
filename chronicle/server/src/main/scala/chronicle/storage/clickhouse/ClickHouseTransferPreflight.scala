@@ -59,9 +59,9 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
   private val late = Sequence(Long.MaxValue - 1L)
   private def decide(p: Prepared,after: Option[Cursor],next: Option[Cursor],rows: Vector[Prepared]) =
     price(r, Progress(late,Phase.Copy(p.row.kind,after)),Page(Vector.empty,next),rows)
-  private def charge(record: Record, more: Boolean): IO[Unit] = IO.defer {
+  private def charge(record: Record,more: Boolean): IO[Unit] = IO.defer {
     val k = key(record); val kind = k.kind
-    val obs = obligations(r.binding,record).sortBy(_.field.ordinal)
+    val obs = obligationsAt(r.binding,record).sortBy(_.field.ordinal)
     var predecessors = Map.empty[ValueField,Option[Key]]
     val walked = obs.traverse_ { o => IO.defer {
       directory = Math.addExact(directory,ClickHouseTransferBlocks.locatorBytes(o)); checkPeak(k,directory <= bounds.bytes)
@@ -211,7 +211,7 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
         opaqueBytes = (opaqueBytes :+ (b -> p)).sortBy(-_._1).take(bounds.records)
       }
       seal = seal.add(record)
-    }.adaptError { case TransferFailure(code,_,None) => TransferFailure(code,Some(kind),Some(rangeOf(k))) }
+    }.adaptError { case TransferFailure(code,why,None) => TransferFailure(code,why.orElse(Some(kind)),Some(rangeOf(k))) }
   }
   def finish(): Unit = {
     if (expectedWindows != actualWindows) throw TransferFailure(Refusal.InvalidBytes,Some(Logical.ValueBlock),previousBlock.map(rangeOf))
@@ -229,7 +229,16 @@ private[clickhouse] final class ClickHouseTransferPreflight(r: Reservation,input
     def validateClosure = input.validateClosure
     def fileWindow(f: FileId,o: Long,n: Int) = input.fileWindow(f,o,n)
     def page(kind: Logical, after: Option[Cursor]): IO[Page] = input.page(kind,after).flatTap { page => IO.defer {
-      page.check(kind,after,witness.snapshot,bounds)
+      try page.check(kind,after,witness.snapshot,bounds) catch {
+        case failure @ TransferFailure(_,_,None) =>
+          // Page.check may have refused a record during encoding. Preserve that refusal and localize
+          // it; a cursor-only refusal with no offending record stays a page-level refusal.
+          var left = bounds.bytes
+          val bad = if (page.records.size > bounds.records) page.records.lift(bounds.records) else page.records.find { row =>
+            row.kind != kind || (try { left -= encode(row).size; left < 0 } catch { case _: TransferFailure => true })
+          }
+          throw failure.copy(range = bad.map(row => rangeOf(key(row))))
+      }
       if (kind.accountKind.nonEmpty) largestOpaque = (largestOpaque.filter(_.kind == kind).toVector ++ after ++ page.next).maxByOption(encodeCursor(_).length)
       page.records.zipWithIndex.traverse_((r,i) => charge(r,page.next.nonEmpty || i+1 < page.records.size)) *> IO {
         price(r,if (kind == Logical.values.head && after.isEmpty) Progress.Initial else Progress(late,Phase.Copy(kind,after)),page,page.records.map(prepare(_,r.binding,family)))

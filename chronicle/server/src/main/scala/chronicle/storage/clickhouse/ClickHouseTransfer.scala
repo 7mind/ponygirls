@@ -8,7 +8,6 @@ import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.auth.AccountRecord
 import ponygirls.auth.clickhouse.ClickHouseAccounts
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseEngine, ClickHouseFailure, CollectionNotPermitted, Columns, EngineConfig, HttpWire, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable,
   RuntimeInventory as Physical, Stage as NativeStage, StageTooOld, StagedRow, StagedValue, WriteView}
@@ -20,10 +19,9 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   declaration: chronicle.ArchiveDeclaration, placement: Placement, accountKey: Digest, adoption: Digest, policy: Digest, runBounds: Bounds, extensions: Vector[ClickHouseTransferKindSeam] = Vector.empty) extends StoreImport {
   import ClickHouseTransfer.{CertifiedAdmission, CompleteRows, Continue, PhysicalCatalog, Transition, stageDigest}
   import ClickHouseTransferRows.{given, *}
-  import ClickHouseTransferAuthority.{Item, claim, given}
+  import ClickHouseTransferAuthority.{claim, given}
   import ClickHouseTransferStage.Prepared
   import ClickHouseTransferKindSeam.{StageView, Acknowledged, Promotion}
-  import ImportClosure.{obligations, probes, FamilyOrder}
 
 
   private val deployment = ClickHouseTransferAuthority.deployment(declaration)
@@ -309,7 +307,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
       frames.zipWithIndex.foreach { (f,j) =>
         val p = items(start); start += 1
         rows ++= ClickHouseTransferStage.locators(p,name,j,f.digest,f.length)
-        obligations(r.binding,p.row).foreach(o => rows += ClickHouseTransferBlocks.start(o))
+        ClickHouseTransferStage.obligationsAt(r.binding,p.row).foreach(o => rows += ClickHouseTransferBlocks.start(o))
         if (kind == LogicalKind.Enrollment) rows ++= ClickHouseTransferAuthority.item(p.row,deployment.directory,config.units,config.maxAnswerBytes).rows.map(enrollmentClaim)
       }
     }
@@ -402,7 +400,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
                 locs.foreach(view.put)
                 projected.foreach { p => p.row match {
                   case b: Record.ValueBlock => ClickHouseTransferBlocks.advance(view,r.binding,b)
-                  case other => obligations(r.binding,other).foreach(o => view.put(ClickHouseTransferBlocks.start(o)))
+                  case other => ClickHouseTransferStage.obligationsAt(r.binding,other).foreach(o => view.put(ClickHouseTransferBlocks.start(o)))
                 }}
                 enrollmentKeys(view,kind,projected)
                 at = 0
@@ -766,7 +764,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
         val d = new ClickHouseTransferBlocks.Directory(runBounds)
         registered.keysIterator.filter(k => Manifest.ValueField.values.exists(f => scala.util.Try(valueForm(k,f)).isSuccess)).toVector.sortBy(_.id).traverse_ { k =>
           def loop(pos: Option[Cursor]): IO[Unit] = page(k,pos).flatMap { p =>
-            p.records.foreach(v => obligations(fixed.reservation.binding,v).sortBy(_.field.ordinal).foreach(d.add))
+            p.records.foreach(v => ClickHouseTransferStage.obligationsAt(fixed.reservation.binding,v).sortBy(_.field.ordinal).foreach(d.add))
             p.next.fold(IO.unit)(n => IO.defer(loop(Some(n))))
           }
           loop(None)
