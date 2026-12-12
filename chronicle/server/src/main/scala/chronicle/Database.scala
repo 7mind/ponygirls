@@ -4,6 +4,7 @@ import scala.concurrent.duration.{Deadline, DurationInt, FiniteDuration}
 import scala.util.Using
 import java.util.UUID
 import chronicle.api.*
+import chronicle.storage.files.{OwnerScope,WriterToken}
 import io.circe.Json
 
 /** The process's one pool (restart-robustness spec §5) through one of its admissions: this view the requests',
@@ -329,7 +330,10 @@ final case class WorkerArchive(archive: SessionArchive)
 class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy, raws: RawStream.Policy, logger: logstage.IzLogger) extends SessionArchive with SessionReads with RawStore {
   def this(db: Database,config: Config,layout: RevisionLayoutPolicy) = this(db,config,layout,RawStream.Policy.production,logstage.IzLogger())
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
-  private val rawStore=new PostgresRawStore(db,this,config,raws)
+  // The graph uses the native primary constructor. Only explicit PG fixture construction overrides this value.
+  private[chronicle] def filePlacement: Option[PostgresFileWrites.External] = None
+  private lazy val files=filePlacement
+  private lazy val rawStore=new PostgresRawStore(db,this,config,raws,files)
   def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = rawStore.raw(reader,id,revision)
   def manifest(reader: String,judged: AccountReading => Unit,id: UUID,revision: Option[Int]): RawManifest = rawStore.manifest(reader,judged,id,revision)
   def pin(reader: String,judged: AccountReading => Unit,id: UUID,revision: Int,file: Int): RawStore.Pin = rawStore.pin(reader,judged,id,revision,file)
@@ -361,40 +365,78 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   val knownProfiles: Set[String] = db.profiles.knownProfiles
   def ingest(owner: String, r: IngestRequest): IngestReceipt = HeadDualWrite.boundary {
     SnapshotValidation.validate(r,config)
-    db.searchUnits.writeJoined { (c,_,_,heads) =>
-      OwnerTargets.enabled(c,owner,true)
-      val key = sourceKey(r); val payload = Wire.encode(IngestRequest.codecJson,r); val digest = Wire.hash(Wire.canonical(payload))
-      Sql.lock(c,s"ingest:$owner:$key")
+    val key = sourceKey(r); val payload = Wire.encode(IngestRequest.codecJson,r); val digest = Wire.hash(Wire.canonical(payload))
+    def recorded(c: Connection): Option[(String,IngestReceipt)] =
       Sql.one(c,"SELECT digest,result FROM ch_ingest_receipts WHERE owner=? AND source_key=? AND request_id=?",owner,key,r.requestId) { x =>
-        Check(x.getString("digest") == digest,"conflict","request ID bound to different payload"); Wire.decode(IngestReceipt.codecJson,Sql.json(x,"result"))
-      } match {
-        case Some(receipt) => receipt
-        case None =>
-          PostgresUploads.admitIngest(c,owner,key)
-          val target=db.headIngestTarget(c,owner)
-          Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?) ON CONFLICT(owner,source_key) DO NOTHING",UUID.randomUUID(),owner,key)
-          def source(lock: String): (UUID,Int) = Sql.one(c,s"SELECT id,revision,tombstone FROM ch_sources WHERE owner=? AND source_key=?$lock",owner,key) { x =>
-            Check(!x.getBoolean("tombstone"),"gone","source purged; use a new collector namespace to restore")
-            val revision=x.getInt("revision")
-            Check(revision == r.expectedRevision,"conflict",s"expected revision mismatch; current=$revision")
-            (x.getObject("id",classOf[UUID]),revision)
-          }.get
-          // The advisory lock above serializes the ingests of this source; the source row is locked only for the switch
-          // to the new revision, not while a large snapshot is projected (indexing claims lock that row on every write),
-          // and NO KEY UPDATE does not wait for a publication that is writing its generation.
-          val (id,head) = source("")
-          Check(head<PostgresArchive.maxRevision,"too-large",PostgresArchive.revisionLimit)
-          val next = head+1
-          val snapshot=SnapshotProjection(r)
-          val written=EpochWriter.write(c,layout,id,head,next,snapshot,() => source(""))
-          source(" FOR NO KEY UPDATE")
-          Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",next,id)
-          EpochWriter.switched(c,written)
-          val receipt = IngestReceipt(r.requestId,id,next,Jobs.switched(c,id,next,target.profile))
-          Sql.exec(c,"INSERT INTO ch_ingest_receipts VALUES(?,?,?,?,?::jsonb)",owner,key,r.requestId,digest,Wire.encode(IngestReceipt.codecJson,receipt).noSpaces)
-          HeadDualWrite.install(heads,owner,id,next,snapshot,written.lastTimestamp)
-          receipt
+        (x.getString("digest"),Wire.decode(IngestReceipt.codecJson,Sql.json(x,"result")))
       }
+    def joined(staging: Option[(PostgresFileWrites.External,WriterToken)],decided: IngestReceipt => Unit): IngestReceipt =
+      db.searchUnits.writeJoined { (c,_,_,heads) =>
+        OwnerTargets.enabled(c,owner,true)
+        Sql.lock(c,s"ingest:$owner:$key")
+        recorded(c) match {
+          case Some((bound,receipt)) =>
+            PostgresFileWrites.checkReceipt(c,receipt,files)
+            Check(bound==digest,"conflict","request ID bound to different payload")
+            decided(receipt)
+            receipt
+          case None =>
+            PostgresUploads.admitIngest(c,owner,key,files)
+            val target=db.headIngestTarget(c,owner)
+            Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?) ON CONFLICT(owner,source_key) DO NOTHING",
+              staging.fold(UUID.randomUUID())(_._2.owner.source),owner,key)
+            def source(lock: String): (UUID,Int) = Sql.one(c,s"SELECT id,revision,tombstone FROM ch_sources WHERE owner=? AND source_key=?$lock",owner,key) { x =>
+              Check(!x.getBoolean("tombstone"),"gone","source purged; use a new collector namespace to restore")
+              val revision=x.getInt("revision")
+              Check(revision == r.expectedRevision,"conflict",s"expected revision mismatch; current=$revision")
+              (x.getObject("id",classOf[UUID]),revision)
+            }.get
+            // Native keeps its late switch lock, so large projections don't block indexing or a purge. The
+            // external path likewise takes no placement lock during projection, or while acquiring SQL locks.
+            val (id,head) = source("")
+            Check(head<PostgresArchive.maxRevision,"too-large",PostgresArchive.revisionLimit)
+            staging.foreach { (_,token) => if(token.owner.source!=id) throw PostgresFileWrites.Rescope(id) }
+            val next = head+1
+            val snapshot=SnapshotProjection(r)
+            val written=EpochWriter.write(c,layout,id,head,next,snapshot,() => source(""),staging)
+            source(" FOR NO KEY UPDATE")
+            Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",next,id)
+            EpochWriter.switched(c,written)
+            val receipt = IngestReceipt(r.requestId,id,next,Jobs.switched(c,id,next,target.profile))
+            Sql.exec(c,"INSERT INTO ch_ingest_receipts VALUES(?,?,?,?,?::jsonb)",owner,key,r.requestId,digest,Wire.encode(IngestReceipt.codecJson,receipt).noSpaces)
+            HeadDualWrite.install(heads,owner,id,next,snapshot,written.lastTimestamp)
+            written.finishFiles()
+            decided(receipt)
+            receipt
+        }
+      }
+    files match {
+      case None => joined(None,_ => ())
+      case Some(external) =>
+        val prospective=db.transaction { c =>
+          c.setReadOnly(true)
+          OwnerTargets.enabled(c,owner,false)
+          Sql.one(c,"SELECT id FROM ch_sources WHERE owner=? AND source_key=?",owner,key)(_.getObject(1,classOf[UUID]))
+        }.getOrElse(UUID.randomUUID())
+        def staged(id: UUID): IngestReceipt = {
+          val token=external.token(id,OwnerScope.Writer,r.requestId)
+          external.staging(token) {
+            PostgresFileWrites.confirmed[IngestReceipt,IngestReceipt](done => joined(Some((external,token)),done)) { expected =>
+              db.transaction { c =>
+                OwnerTargets.enabled(c,owner,true)
+                Sql.lock(c,s"ingest:$owner:$key")
+                recorded(c).collect { case (`digest`,`expected`) =>
+                  PostgresFileWrites.checkReceipt(c,expected,files)
+                  expected
+                }
+              }
+            }
+          }
+        }
+        try staged(prospective) catch { case PostgresFileWrites.Rescope(id) =>
+          // Only a positively abandoned entry, with no byte preparation, may re-enter. Never retry SQL failures.
+          try staged(id) catch { case _: PostgresFileWrites.Rescope => throw DomainError("conflict","source changed") }
+        }
     }
   }
   def authorized(c: Connection, reader: String, id: UUID): Unit = Check(Sql.one(c,s"SELECT 1 FROM ch_sources s WHERE s.id=? AND $visible",id,reader,reader,reader)(_ => true).contains(true),"not-found","session not found")
