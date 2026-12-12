@@ -155,8 +155,6 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       } finally Sql.exec(c,"DEALLOCATE piece_retrieval_case")
     }
   }
-  /** The options of a plan that a case prints for a unit's record: what was executed, without costs and times. */
-  private val asPrinted="ANALYZE,COSTS OFF,TIMING OFF,BUFFERS OFF,SUMMARY OFF"
   private val everything="SELECT (SELECT count(*) FROM ann),(SELECT count(*) FROM sessions)"
   /** The nodes of the plan that stand in the plan of the relation `relation`. */
   private def of(placed: List[(String,Json)],relation: String): List[Json] = placed.collect { case (`relation`,node) => node }
@@ -1843,8 +1841,6 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // Every admitted session's rows: its pieces, and the ten rows of a staged and of a retired generation.
         assert(loops(scan)==sessions && examined(scan)>=rows && examined(scan)<=rows+2*archive.extraRows,s"${loops(scan)} sessions, ${examined(scan)} rows\n$described")
       }
-      // The plan as the server prints it, for the unit's record.
-      println(s"UNIT MF, the gate's plan, form $form, 28,800 pieces of 96 sessions without a recorded number under the product's budget:\n${explained(s,module.count(admission(s,"a",ofBranch),form),"",false,roomy,asPrinted,Nil).mkString("\n")}")
     },
     "specified: OR.R12 (round 1): a candidate whose list holds a word of the query and a word the query negates has no credit, and one whose list satisfies the query has it, in each way" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
@@ -2734,8 +2730,6 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         def bare(text: String): String = text.replace("pg.profile","row.profile").replace("ch.profile","row.profile").replaceAll("\\$[0-9]+","\\$n")
         (str(node,"Node Type"),bare(str(node,"Index Cond")),bare(str(node,"Filter")))
       }
-      // The statement as the product sends it, for the unit's record.
-      println(s"UNIT MF, ruling 5, the count's statement, form $form, under a filter by a project and the product's budget:\n${module.count(built,form).sql}\nits arguments: ${module.count(built,form).args.mkString(", ")}")
       recording(s,f,said) {
         for((generic,memory) <- kinds) {
           val label=s"generic $generic, $memory"
@@ -2749,7 +2743,6 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           val (ofGate,ofCount)=RankedSearches.placed(executed).filter((_,node) => str(node,"Relation Name")=="ch_index_profiles").partition(_._1=="gate")
           assertEquals((ofGate.map((_,node) => (spaceTest(node),loops(node))),ofCount.size),(ofCount.map((_,node) => (spaceTest(node),added)),1),described)
           assertEquals(gate(executed).filter(node => str(node,"Relation Name")=="ch_search_chunks"),Nil,described)
-          println(s"UNIT MF, ruling 5, the gate's plan, form $form, 1,001 sessions with 1,000 pieces recorded for each, generic $generic, work_mem $memory:\n${explained(s,module.count(built,form),"",generic,memory,asPrinted,Nil).mkString("\n")}")
         }
       }
       // A count that follows a walk: in the place of the gate's pieces a number below every sum, so the gate ends
