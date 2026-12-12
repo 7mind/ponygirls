@@ -13,7 +13,10 @@ import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 
-/** Private lifetime for the two indexes and the bounded reads they support. No seal or export port. */
+/** Private lifetime for the two indexes and the bounded reads they support. No seal or export port.
+  * Streamed attribute window selection after reopen is covered by the durable reader legs only,
+  * not by the combined assembly's tests.
+  */
 private[chronicle] final class PostgresTransferPreparation private (
   fence: PostgresTransferFence, readers: PostgresTransferPreparation.Readers, volume: CombinedDirectory,
   checkRoot: IO[Unit]
