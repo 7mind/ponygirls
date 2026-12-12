@@ -39,9 +39,9 @@ final class ClickHouseTransferPublicationPayloadTest extends munit.FunSuite with
     assertEquals(info, PassageStorage.info(closed))
     val actual = fixture.db.rows(s"SELECT value FROM ${ChronicleTables.Passages.name} WHERE passage_id = '${closed.id}'").map(_.text("value"))
     assertEquals(actual.size, 1)
-    val inverse = Wire.decode(PassageInfo.codecJson, Wire.parse(actual.head))
+    val (inverse, original) = Generations.closedValue(actual.head)
     assertEquals(Wire.encode(PassageInfo.codecJson, inverse), Wire.encode(PassageInfo.codecJson, info))
     assertEquals(inverse.spanCount, closed.spanCount)
-    assertEquals(inverse.summary.getBytes(UTF_8).toVector, open.initialSummary.getBytes(UTF_8).toVector)
+    assertEquals(original.get.getBytes(UTF_8).toVector, open.initialSummary.getBytes(UTF_8).toVector)
   }}
 }
