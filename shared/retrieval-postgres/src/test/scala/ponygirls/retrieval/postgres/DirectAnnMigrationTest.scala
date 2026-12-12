@@ -122,10 +122,30 @@ final class DirectAnnMigrationTest extends munit.FunSuite {
     }
   }
 
-  test("an unrecognized lexical check refuses before conversion") {
+  List[(String,Connection => Unit)](
+    "renamed" -> (c => exec(c,s"ALTER TABLE $chunks RENAME CONSTRAINT ${check(c)._2} TO renamed_lex_check")),
+    "additional" -> (c => exec(c,s"ALTER TABLE $chunks ADD CHECK (ordinal>=0)")),
+    "wrong kind" -> (c => { val name=check(c)._2; exec(c,s"ALTER TABLE $chunks DROP CONSTRAINT $name, ADD CONSTRAINT $name UNIQUE(namespace,id,ordinal)") })
+  ).foreach { (fault,change) => test(s"a $fault lexical constraint refuses before conversion") {
     withPredecessor { s =>
-      s.tx { c => exec(c,s"ALTER TABLE $chunks RENAME CONSTRAINT ${check(c)._2} TO renamed_lex_check") }
-      val held=snapshot(s); config(s.upgrade()); assertEquals(snapshot(s),held)
+      s.tx(change); val old=snapshot(s)
+      def columns=s.tx(c => rows(c,s"SELECT attname FROM pg_attribute WHERE attrelid='$chunks'::regclass ORDER BY attnum")(_.getString(1)))
+      val held=columns; config(s.upgrade()); assertEquals(snapshot(s),old); assertEquals(columns,held)
+    }
+  }}
+
+  test("the sweep returns only named entries without either kind of physical reference") {
+    withPredecessor { s =>
+      s.plantMixed(); manifest(s); s.upgrade()
+      s.tx { c =>
+        val ns=key(Mixed.namespace); val p=Mixed.profile
+        def orphan(v: String): Long = one(c,s"""INSERT INTO $Entries(namespace,profile,space,digest,embedding)
+          VALUES(?,?,?,sha256(vector_send(?::vector)),?::vector) RETURNING id""",ns,p.id,p.space.id,v,v)(_.getLong(1)).get
+        val eligible=orphan("[1,2,3]"); val unnamed=orphan("[3,2,1]")
+        val named=s"SELECT namespace,id AS $EntryId FROM $Entries WHERE id<>?"
+        val swept=DirectAnnContracts.deletable(RetrievalPlan(s"$named UNION ALL $named",List(unnamed,unnamed)))
+        assertEquals(rows(c,swept.sql,swept.args*)(r => r.getString(1) -> r.getLong(2)),List(ns -> eligible))
+      }
     }
   }
 
