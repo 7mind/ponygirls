@@ -175,7 +175,8 @@ object PostgresTransferWitnessMeasurement {
       require(count > 1 && count < o.count-3)
       sample("materialized",kind,after,wide,Vector.tabulate(count)(i => span(o,i+1)),reps)
       val bytes = Vector(span(o,1),span(o,2)).map(encode(_).size.toLong).sum
-      sample("byte-short",kind,after,Bounds(wide.records,bytes),Vector(span(o,1),span(o,2)),reps)
+      val byteShort = sample("byte-short",kind,after,Bounds(wide.records,bytes),Vector(span(o,1),span(o,2)),reps)
+      require(byteShort.next.contains(cursor(span(o,2))),"byte-short continuation did not name planted span 2")
       sample("singleton",kind,after,one,Vector(span(o,1)),reps)
       val near = run(p.page(kind,Some(cursor(span(o,o.count-4))),one)); require(near.records == Vector(span(o,o.count-3)))
       val short = sample("late-short",kind,near.next,wide,Vector(span(o,o.count-2),span(o,o.count-1)),reps)
