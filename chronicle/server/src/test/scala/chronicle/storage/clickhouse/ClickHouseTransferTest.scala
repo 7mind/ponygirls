@@ -562,6 +562,35 @@ final class ClickHouseTransferTest extends munit.FunSuite {
     assertEquals(run(resumed.engine.read(Users.all)).size, 1)
   }}
 
+  test("deleting a validated stage name after the last one-record slice prevents installation without another stage read") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val t = new Target(fixture, engine, Engines.Units)
+    val source = new FrozenMemory(t.id, authority)
+    val r = source.reservation
+    run(t.importer.reserve(source.admit(t.importer)))
+    val bound = Bounds(1, batches.bytes)
+    val start = copyTo(t.importer, source, !_.phase.isInstanceOf[Phase.Copy])
+    val validated = authority.foldLeft(start)((at, _) => run(t.importer.fill(r, at, bound)).next)
+    val named = ClickHouseTransferRows.Named
+    val other = fixture.engine()
+    val last = run(other.read(_.range(ponygirls.clickhouse.KeyRange(named, "", None, 1, reverse = true)).head))
+    val beforeDelete = head(fixture)
+    run(other.write(_.delete(named, last.key)))
+    val changed = head(fixture)
+    assert(changed > beforeDelete)
+    assertEquals(run(t.importer.journal(r)), validated)
+
+    val before = wire.requests.size
+    refused(Refusal.TargetChanged)(run(t.importer.fill(r, validated, bound)))
+    val stageTable = ClickHouseTransferRows.AuthorityTable.name
+    assert(!wire.requests.drop(before).exists(req => ClickHouseFixture.text(req).contains(s"FROM $stageTable")))
+    assertEquals(head(fixture), changed)
+    assertEquals(run(t.importer.journal(r)), validated)
+    assertEquals(run(t.importer.committed(r, validated.sequence)), None)
+    assert(run(engine.read(Users.all)).isEmpty)
+    assert(run(engine.read(ClickHouseTransferAuthority.epochs)).isEmpty)
+  }}
+
   test("a correctly digested omission of the singleton fails the staged seal before promotion") {
     rejectsChangedCopy(LogicalKind.Epochs, page => page.copy(records = Vector.empty))
   }

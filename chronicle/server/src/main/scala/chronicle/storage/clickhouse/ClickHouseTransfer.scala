@@ -400,11 +400,22 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     (proof, items, at.copy(last = Some(row.key), skip = if (consumed == proof.frames.size) 0 else consumed))
   }
 
-  private def validationSeal(view: ReadView, expected: Progress, position: Option[Bytes]): StagedSeal = position match {
+  private def validationSeal(view: ReadView, r: Reservation, expected: Progress, position: Option[Bytes]): StagedSeal = position match {
     case None => StagedSeal.empty
     case Some(_) =>
       val saved = unpack[SealProgress](lookup(view, State, RunningSeal).body)
       check(saved.sequence == expected.sequence, Refusal.JournalDivergence)
+      val prior = receipt(view, r, Sequence(expected.sequence.value - 1L)).getOrElse(refuse(Refusal.JournalDivergence))
+      val wasValidation = prior.expected.phase match {
+        case Phase.Link(after) => after.forall(Continue.unpack(_).validating)
+        case _ => false
+      }
+      check(prior.next == expected && wasValidation, Refusal.JournalDivergence)
+      val priorHead = prior.evidence match {
+        case CommitEvidence.ClickHouse(committed, _, _) => committed
+        case _ => refuse(Refusal.JournalDivergence)
+      }
+      check(at(r.target, view) == priorHead, Refusal.TargetChanged)
       saved.evidence
   }
 
@@ -431,31 +442,35 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private def maintenance(view: WriteView, r: Reservation, expected: Progress, bounds: Bounds): Transition = expected.phase match {
     case Phase.Link(position) =>
       val at = position.fold(Continue(validating = true, None, 0))(Continue.unpack)
+      // Reject a moved validation head before looking up or reading the next stage.
+      val running = Option.when(at.validating)(validationSeal(view, r, expected, position))
       namedStage(view, at) match {
         case Some(row) =>
           val (proof, items, next) = slice(view, row, at, bounds)
           val consumed = at.skip + items.size
-          if (at.validating) {
-            checkLinkBudget(view, bounds, row.key, proof, items)
-            val dependencies = items.flatMap(_.dependencies).distinct
-            dependencies.grouped(ponygirls.clickhouse.ReadLimits.MaxKeys).foreach(chunk =>
-              check(view.getAll(chunk.map(Claim -> _), Vector.empty).rows.forall(_.nonEmpty), Refusal.MissingLink, Some(proof.kind)))
-            val evidence = items.foldLeft(validationSeal(view, expected, position)) { (running, staged) =>
-              running.add(ClickHouseTransferAuthority.logical(staged, proof.kind, deployment.directory, config.units, view.maxAnswerBytes))
-            }
-            // The evidence, cursor and receipt are final changes of this same control block.
-            view.put(data(State, RunningSeal, SealProgress(expected.sequence.next, evidence)))
-          } else if (proof.kind.accountKind.nonEmpty) {
-            val records = items.map(i => ClickHouseTransferAuthority.accountOf(i.rows, proof.kind, view.unitLimits, view.maxAnswerBytes))
-            ClickHouseTransferAuthority.accountImport(view, records, proof.kind)
-          } else items.foreach(_.rows.foreach(view.put))
+          running match {
+            case Some(seal) =>
+              checkLinkBudget(view, bounds, row.key, proof, items)
+              val dependencies = items.flatMap(_.dependencies).distinct
+              dependencies.grouped(ponygirls.clickhouse.ReadLimits.MaxKeys).foreach(chunk =>
+                check(view.getAll(chunk.map(Claim -> _), Vector.empty).rows.forall(_.nonEmpty), Refusal.MissingLink, Some(proof.kind)))
+              val evidence = items.foldLeft(seal) { (running, staged) =>
+                running.add(ClickHouseTransferAuthority.logical(staged, proof.kind, deployment.directory, config.units, view.maxAnswerBytes))
+              }
+              // The evidence, cursor and receipt are final changes of this same control block.
+              view.put(data(State, RunningSeal, SealProgress(expected.sequence.next, evidence)))
+            case None if proof.kind.accountKind.nonEmpty =>
+              val records = items.map(i => ClickHouseTransferAuthority.accountOf(i.rows, proof.kind, view.unitLimits, view.maxAnswerBytes))
+              ClickHouseTransferAuthority.accountImport(view, records, proof.kind)
+            case None => items.foreach(_.rows.foreach(view.put))
+          }
           val work = io.circe.Json.arr(io.circe.Json.fromString(row.key), io.circe.Json.fromInt(at.skip), io.circe.Json.fromInt(consumed),
             io.circe.Json.fromString(proof.content.digest.hex))
           Transition(Some(next.bytes), Digest.hash(Manifest.canonicalJson(work)), Some(proof.kind))
-        case None if at.validating =>
+        case None if running.nonEmpty =>
           val committed = lookup(view, State, SourceSeal)
           check(committed.columns.s1 == r.binding.hex, Refusal.WrongReservation)
-          check(validationSeal(view, expected, position) == unpack[StagedSeal](committed.body), Refusal.ManifestMismatch)
+          check(running.contains(unpack[StagedSeal](committed.body)), Refusal.ManifestMismatch)
           Transition(Some(Continue(validating = false, None, 0).bytes), r.root, None)
         case None => Transition(None, Digest.hash(utf8("authority-link-boundary")), None)
       }
