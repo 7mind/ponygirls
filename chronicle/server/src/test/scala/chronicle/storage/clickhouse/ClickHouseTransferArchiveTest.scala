@@ -221,7 +221,8 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
       val acknowledged = ChronicleTables.SegmentTables.zip(realSegment.stages).collect { case (table, name) if name.nonEmpty =>
         ClickHouseTransferKindSeam.Acknowledged(table, owner, next.id.session.toString, name)
       }.toVector
-      val coordinate = ClickHouseTransferArchiveProducts.segmentCoordinate(epochParent, None)
+      val nativeParent = reopened.reading(_.get(ChronicleKinds.Rev.name, RevRow.key(next.id.session, next.id.revision))).get
+      val coordinate = ClickHouseTransferArchiveProducts.segmentCoordinate(epochParent, nativeParent)
       ClickHouseTransferArchiveProducts.segmentRow(epochParent, realSegment, acknowledged, owner, coordinate, (0, 0, 0))
       assertEquals(intercept[TransferFailure](ClickHouseTransferArchiveProducts.segmentRow(epochParent,
         realSegment.copy(epoch = legacy.epoch), acknowledged, owner, coordinate, (0, 0, 0))).code, Refusal.MissingLink)
@@ -550,5 +551,120 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
       ClickHouseTransferArchiveValues.admitValue(key, Value.SemanticJson(mixed), bytes)
       assertEquals(intercept[TransferFailure](ClickHouseTransferArchiveValues.admitValue(key, Value.SemanticJson(mixed), bytes - 1L)), observed)
     }
+  }
+
+  test("one-over message withholds the folded text as well as the message body") {
+    import ClickHouseTransferArchiveOrder.*
+    import chronicle.api.Message
+    ClickHouseFixture { fixture =>
+      val (engine, wire) = fixture.answered()
+      val storage = started(fixture, engine)
+      val request = revision(identity(), 0, List("m" -> ("a" * (64 * 1024))))
+      val put = storage.ingest(owner, request)
+      val rev = this.revisionOf(storage, put.sessionId, put.revision)
+      val origin = ArchiveOrigin.Epoch(rev.epoch)
+      val address = RevisionAddress(RevisionId(put.sessionId, put.revision), owner, rev.epoch, origin,
+        rev.segments, rev.messages, rev.records, rev.files.map(_.bytes).toVector)
+      val held = this.segments(storage, put.sessionId, rev.epoch).map(s => SegmentAddress(s.number, s.first, s.messages, s.firstRecord, s.records, s.stages(2).nonEmpty))
+      val (native, at) = fixtureWitness(fixture)
+      val catalogue = prepare(at, Iterator(address), Iterator(OriginAddress(address, held)), Iterator.empty, BlockBytes, 8, 8)
+      val cap = utf8(Wire.encode(Message.codecJson, request.messages.head).noSpaces).size.toLong - 1L
+      val reader = new ClickHouseTransferArchiveRead(native, catalogue, storage.limits, cap, BlockBytes, BlockBytes, 8)
+      val before = wire.answers.size
+      assertEquals(intercept[TransferFailure](storage.reading(reader.page(_, at, Kind.Message, None, Bounds.Production))).code, Refusal.Limit)
+      val returned = wire.answers.drop(before).map(_._2).max
+      assert(returned < 4096L, s"refusal returned $returned bytes")
+    }
+  }
+
+  test("binding admission does not render an expansive upload result") {
+    import ClickHouseTransferArchiveProducts.*
+    import java.util.UUID
+    import io.circe.Json
+    val result = IngestReceipt(UUID.randomUUID(), UUID.randomUUID(), 1, UUID.randomUUID())
+    val body = Wire.encode(IngestReceipt.codecJson, result)
+    val digest = Digest.hash(utf8("receipt declaration")).hex
+    val row = new Record.IngestReceipt(owner, "source", result.requestId, digest, Value.SemanticJson(body))
+    val matching = CommittedUpload(UUID.randomUUID(), owner, row.sourceKey, row.request, result.sessionId, digest, body)
+    receiptRow(row, result.sessionId, body, Vector(matching), 1024L)
+    val number = io.circe.parser.parse("1e1048576").toOption.get
+    val over = matching.copy(result = body.mapObject(_.add("extra", number)))
+    val meter = java.lang.management.ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+    val thread = Thread.currentThread().threadId()
+    val before = meter.getThreadAllocatedBytes(thread)
+    val refused = intercept[TransferFailure](receiptRow(row, result.sessionId, body, Vector(over), 1024L))
+    val allocated = meter.getThreadAllocatedBytes(thread) - before
+    assertEquals((refused.code, allocated < BlockBytes), (Refusal.Limit, true), s"comparison allocated $allocated bytes")
+    assertEquals(intercept[TransferFailure](receiptBinding(row, result.sessionId, body, Vector(over), 1024L)).code, Refusal.Limit)
+  }
+
+  test("reverse committed receipt check does not receive an oversized intent digest") {
+    ClickHouseFixture { fixture =>
+      val (engine, wire) = fixture.answered()
+      val storage = started(fixture, engine)
+      val raw = UploadFixtures.header(3) ++ UploadFixtures.pi("q", "s", "user", "upload", 1)
+      val ask = UploadFixtures.declaration(identity(), 0, raw, None)
+      val uploads = storage.uploadStore(UploadPolicy.production)
+      val id = uploads.open(owner, ask).uploadId
+      UploadFixtures.send(uploads, owner, id, UploadFixtures.part(0, raw))
+      uploads.commit(owner, id)
+      val intent = ChronicleKinds.Intent
+      val native = storage.reading(_.range(intent.page(owner, Uploads.sourceKey(ask.source), ask.requestId)(None, 1))).head
+      storage.writing(_.put(native.copy(columns = native.columns.copy(s1 = "z" * (64 * 1024)))))
+      val before = wire.answers.size
+      assertEquals(intercept[TransferFailure](storage.reading(ClickHouseTransferArchiveOrder.checkCommitted(_, id, BlockBytes))).code,
+        Refusal.InvalidRecord)
+      val returned = wire.answers.drop(before).map(_._2).max
+      assert(returned < 4096L, s"refusal returned $returned bytes")
+    }
+  }
+
+  test("revision metadata and a one KiB envelope use the same admission at preflight and readback") {
+    import ClickHouseTransferArchiveOrder.*
+    import ClickHouseTransferArchiveProducts.*
+    import java.util.UUID
+    ClickHouseFixture { fixture =>
+      val storage = started(fixture)
+      val ask = Fixtures.snapshot().copy(digest = Wire.hash(""), files = Nil, messages = Nil)
+      val id = RevisionId(UUID.randomUUID(), 1)
+      val epoch = UUID.randomUUID()
+      val origin = ArchiveOrigin.Legacy(id)
+      val body = Wire.encode(IngestRequest.codecJson, ask).mapObject(_.remove("files").remove("messages"))
+      val digest = Digest.hash(Vector.empty)
+      val files = Vector.tabulate(250)(i => new Record.RevisionFile(id, i, FileId(origin, i), s"empty-$i.jsonl", ValueRef(0L, digest)))
+      val logical = new Record.Revision(id, UUID.randomUUID(), origin, Some(digest.hex), Value.SemanticJson(body), None, 0, files.size)
+      val row = revisionRow(logical, body, Some(epoch), 0, files, MessageCut.empty, RawCut(0, digest, None), 1024L)
+      val admitted = try { charge(revisionKey(id), Vector(row), Vector.empty, storage.limits, BlockBytes); true }
+      catch { case e: TransferFailure if e.code == Refusal.Limit => false }
+      if (admitted) {
+        storage.writing(_.put(row))
+        val (native, at) = fixtureWitness(fixture)
+        val addr = RevisionAddress(id, owner, epoch, origin, 0, 0, 0, files.map(_.prefix.length))
+        val cat = prepare(at, Iterator(addr), Iterator(OriginAddress(addr, Vector.empty)), Iterator.empty, BlockBytes, 8, files.size)
+        val reader = new ClickHouseTransferArchiveRead(native, cat, storage.limits, 1024L, BlockBytes, BlockBytes, 8)
+        assertEquals(storage.reading(reader.page(_, at, Kind.Revision, None, Bounds.Production)).records.map(Manifest.encode),
+          Vector(Manifest.encode(logical)))
+      } else assertEquals(storage.reading(_.get(row.kind, row.key)), None)
+    }
+  }
+
+  test("the legacy segment cannot choose F after its parent assigned E") {
+    import ClickHouseTransferArchiveProducts.*
+    import java.util.UUID
+    val ask = Fixtures.snapshot().copy(digest = Wire.hash("\n"), files = Nil, messages = Nil)
+    val id = RevisionId(UUID.randomUUID(), 1)
+    val e = UUID.randomUUID(); val f = UUID.randomUUID()
+    val origin = ArchiveOrigin.Legacy(id)
+    val digest = Digest.hash(utf8("\n"))
+    val body = Wire.encode(IngestRequest.codecJson, ask).mapObject(_.remove("files").remove("messages"))
+    val logical = new Record.Revision(id, UUID.randomUUID(), origin, Some(digest.hex), Value.SemanticJson(body), None, 0, 1)
+    val file = new Record.RevisionFile(id, 0, FileId(origin, 0), "legacy.jsonl", ValueRef(1L, digest))
+    val assigned = revisionRow(logical, body, Some(e), 1, Vector(file), MessageCut.empty, RawCut(0, digest, None), 1024L)
+    val stage = RawFiles.StageWidthPlaceholder
+    val names = Vector(ClickHouseTransferKindSeam.Acknowledged(ChronicleTables.Raw, owner, id.session.toString, stage))
+    val s = StoredSegment(id.session, f, 0, 0, 0, List(RawRange(0, 0L, 1L)), 0, 0, 0, Vector("", stage, "", ""))
+    val coordinate = segmentCoordinate(logical, assigned)
+    assertEquals(intercept[TransferFailure](segmentRow(logical, s, names, owner, coordinate, (0, 0, 0))).code, Refusal.MissingLink)
+    segmentRow(logical, s.copy(epoch = RevRow.value(assigned).epoch), names, owner, coordinate, (0, 0, 0))
   }
 }

@@ -205,7 +205,7 @@ private[clickhouse] object ClickHouseTransferArchiveOrder {
     val (attempt, _) = ClickHouseTransferArchiveProducts.boundAttempt(view, bindingKey, id, maxValueBytes)
     val key = receiptKey(attempt.owner, attempt.key, attempt.requestId)
     check(key, attempt.phase == chronicle.api.UploadPhase.Committed, Refusal.MissingLink)
-    val latest = ClickHouseUploadRows.latest(view, attempt.owner, attempt.key, attempt.requestId)
+    val latest = ClickHouseTransferArchiveProducts.boundIntent(view, key, attempt.owner, attempt.key, attempt.requestId)
     check(key, latest.exists(_.upload == id), Refusal.Duplicate)
     ClickHouseTransferArchiveProducts.readReceipt(view, attempt.owner, attempt.key, attempt.requestId, attempt.source, maxValueBytes)
       .getOrElse(refuse(key, Refusal.MissingLink))

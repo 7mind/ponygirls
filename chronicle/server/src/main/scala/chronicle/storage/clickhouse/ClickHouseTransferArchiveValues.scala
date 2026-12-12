@@ -69,11 +69,15 @@ private[clickhouse] object ClickHouseTransferArchiveValues {
     size
   }
 
+  /** Leave room for escaped JSON on the native answer line. Revision preflight uses this same ceiling. */
+  def nativeRowRoom(answerBytes: Long): Long = ((answerBytes - 1024L) / 8L).max(0L)
+
   /** The server returns only lengths for refused rows. Guard the whole body before extracting nested fields. */
   def boundedRow(view: ReadView, logical: Key, kind: String, native: String, fields: Vector[String], maxValueBytes: Long): Option[Row] = {
-    val reply = ((view.maxAnswerBytes - 1024L) / 8L).max(0L)
+    val reply = nativeRowRoom(view.maxAnswerBytes)
     check(logical, maxValueBytes > 0, Refusal.Limit)
-    val room = (maxValueBytes.min(reply) * fields.size + 16L * 1024).min(reply)
+    // A revision's ordered files and other metadata are not part of its semantic envelope.
+    val room = if (kind == ChronicleKinds.Rev.name) reply else (maxValueBytes.min(reply) * fields.size + 16L * 1024).min(reply)
     val members = if (fields.isEmpty) "1" else fields.map(n => s"length(JSONExtractRaw(body,'$n')) <= {value:UInt64}").mkString(" AND ")
     val sql = "SELECT admitted, if(admitted,body,'') AS payload, if(admitted,s1,'') AS first, if(admitted,s2,'') AS second, n1,n2,t1 " +
       s"FROM (SELECT *, if(length(body)+length(s1)+length(s2) <= {room:UInt64}, toUInt8($members), toUInt8(0)) AS admitted " +

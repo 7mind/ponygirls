@@ -87,6 +87,14 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
     if (state.isEmpty) ArchiveOrigin.Legacy(RevisionId(cut.source, cut.revision)) else ArchiveOrigin.Epoch(cut.epoch)
   }
 
+  /** Pre-reservation native readback charge, separate from the revision's semantic envelope ceiling. */
+  def revisionReadBytes(key: Key, row: Row, limits: StorageLimits): Long = {
+    check(key, row.kind == ChronicleKinds.Rev.name)
+    val bytes = Measure.of(row) - Measure.deletion(row.kind, row.key)
+    check(key, bytes <= nativeRowRoom(limits.answerBytes), Refusal.Limit)
+    bytes
+  }
+
   /** Independent receiving-side charges, with the current unit's actual control limits and every product header.
     * The seam adds its own intents, consumption and journal costs to these product-only quantities. */
   final case class ProductCharge(versions: Long, bytes: Long, largestRow: Long, inserts: Vector[ClickHouseTransferKindSeam.InsertCost]) {
@@ -98,6 +106,7 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
   }
   def charge(key: Key, control: Iterable[Row], inserts: Iterable[ClickHouseTransferKindSeam.ProductInsert],
     limits: StorageLimits, maxInsertBytes: Long): ProductCharge = {
+    control.iterator.filter(_.kind == ChronicleKinds.Rev.name).foreach(revisionReadBytes(key, _, limits))
     val versions = 1L + control.size
     val bytes = Measure.HeaderBytes + control.iterator.map(Measure.of).sum
     val largest = control.iterator.map(Measure.of).maxOption.getOrElse(0L)
@@ -133,25 +142,24 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
     snapshot
   }
 
-  final class SegmentCoordinate private[ClickHouseTransferArchiveProducts] (val revision: RevisionId, val origin: ArchiveOrigin, val epoch: UUID)
+  final class SegmentCoordinate private[ClickHouseTransferArchiveProducts] (val revision: RevisionId, val origin: ArchiveOrigin,
+    val binding: UUID, val epoch: UUID)
 
-  /** The installer chooses the collision-checked private UUID once for a legacy revision. Epoch parents
-    * cannot choose a coordinate: it is the UUID of the portable origin. */
-  def segmentCoordinate(parent: Record.Revision, legacy: Option[UUID]): SegmentCoordinate = {
+  /** Use the native assignment produced by revisionRow, not a second choice of the private epoch. */
+  def segmentCoordinate(parent: Record.Revision, assigned: Row): SegmentCoordinate = {
     val key = Manifest.key(parent)
-    val epoch = parent.origin match {
-      case ArchiveOrigin.Epoch(id) => check(key, legacy.isEmpty, Refusal.MissingLink); id
-      case ArchiveOrigin.Legacy(id) =>
-        check(key, id == parent.id && parent.prefix.isEmpty, Refusal.MissingLink)
-        legacy.getOrElse(refuse(key, Refusal.MissingLink))
-    }
-    new SegmentCoordinate(parent.id, parent.origin, epoch)
+    check(key, assigned.kind == ChronicleKinds.Rev.name && assigned.key == RevRow.key(parent.id.session, parent.id.revision), Refusal.MissingLink)
+    val row = checked(key, Refusal.InvalidRecord)(RevRow.value(assigned))
+    val c = assigned.columns
+    check(key, row.binding == parent.binding && origin(row) == parent.origin &&
+      checked(key, Refusal.InvalidRecord)(RevRow.extent(assigned.key, c.s1, c.s2, c.n1)) == row.extent, Refusal.MissingLink)
+    new SegmentCoordinate(parent.id, parent.origin, parent.binding, row.epoch)
   }
 
   def segmentRow(parent: Record.Revision, value: StoredSegment, acknowledged: Vector[ClickHouseTransferKindSeam.Acknowledged],
     owner: String, coordinate: SegmentCoordinate, previous: (Int, Int, Int)): Row = {
     val key = Manifest.key(parent)
-    check(key, coordinate.revision == parent.id && coordinate.origin == parent.origin && value.epoch == coordinate.epoch, Refusal.MissingLink)
+    check(key, coordinate.revision == parent.id && coordinate.origin == parent.origin && coordinate.binding == parent.binding && value.epoch == coordinate.epoch, Refusal.MissingLink)
     check(key, value.source == parent.id.session &&
       (value.number, value.first, value.firstRecord) == previous && value.messages >= 0 && value.records >= 0 && value.fragments >= 0)
     check(key, acknowledged.map(_.table).distinct == acknowledged.map(_.table) && acknowledged.forall(a =>
@@ -257,11 +265,13 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
     receipt
   }
 
-  def receiptBinding(row: Record.IngestReceipt, session: UUID, body: Json, committed: Vector[CommittedUpload]): Option[UUID] = {
+  def receiptBinding(row: Record.IngestReceipt, session: UUID, body: Json, committed: Vector[CommittedUpload], maxValueBytes: Long): Option[UUID] = {
     val key = Manifest.key(row)
     digest(key, row.digest)
-    result(key, row.request, session, body)
+    canonicalSize(key, body, maxValueBytes)
     check(key, committed.size <= 1, Refusal.Duplicate)
+    committed.headOption.foreach(upload => canonicalSize(key, upload.result, maxValueBytes))
+    result(key, row.request, session, body)
     committed.headOption.map { upload =>
       check(key, (upload.owner, upload.sourceKey, upload.request, upload.session, upload.digest) ==
         ((row.owner, row.sourceKey, row.request, session, row.digest)), Refusal.MissingLink)
@@ -273,7 +283,7 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
   def receiptRow(row: Record.IngestReceipt, session: UUID, body: Json, committed: Vector[CommittedUpload], maxValueBytes: Long): Row = {
     val key = Manifest.key(row)
     restored(key, row.result, body, maxValueBytes)
-    val bound = receiptBinding(row, session, body, committed)
+    val bound = receiptBinding(row, session, body, committed, maxValueBytes)
     val native = if (bound.isEmpty) row.digest else ClickHouseUploadRows.receiptDigest(row.digest)
     ReceiptRow.row(native, result(key, row.request, session, body))
   }
@@ -292,7 +302,7 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
     (attempt, receipt)
   }
 
-  private def boundIntent(view: ReadView, key: Key, owner: String, sourceKey: String, request: UUID): Option[ClickHouseUploadRows.Binding] = {
+  def boundIntent(view: ReadView, key: Key, owner: String, sourceKey: String, request: UUID): Option[ClickHouseUploadRows.Binding] = {
     val intent = ChronicleKinds.Intent
     val prefix = intent.prefix(owner, sourceKey, request)
     view.select(SnapshotQuery("SELECT key, length(body) AS idBytes, length(s1) AS digestBytes, " +
@@ -331,7 +341,7 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
           upload.digest
         }
         val record = new Record.IngestReceipt(owner, sourceKey, request, bare, value)
-        receiptBinding(record, session, body, committed)
+        receiptBinding(record, session, body, committed, maxValueBytes)
         record -> body
       }
     }

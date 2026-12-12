@@ -112,20 +112,16 @@ object ClickHouseTransferArchiveMeasurement {
     val key = revisionKey(id)
     val engine = Engines.config(fixture.db, Engines.Units)
     val native = new RuntimeInventory(new ClickHouseClient(witnessWire, fixture.db.name, engine.statements, () => UUID.randomUUID().toString), fixture.db.name, Engines.Units)
-    var messageCut = MessageCut.empty
     var records = 0
     var segmentNumber = 0
     var versions = 0L
     var charged = 0L
     var rows = 0L
     val hash = MessageDigest.getInstance("SHA-256")
-    val stub = new Record.Revision(id, original.binding, origin, None, Value.SemanticJson(io.circe.Json.obj()), None, shape.messages, 1)
-
-    val coordinate = segmentCoordinate(stub, Some(original.epoch))
-    def writeSegment(s: StoredSegment, inserts: Vector[ClickHouseTransferKindSeam.ProductInsert],
-      index: Option[RawFiles.AtFile]): Unit = {
+    def writeSegment(parent: Record.Revision, coordinate: SegmentCoordinate, s: StoredSegment,
+      inserts: Vector[ClickHouseTransferKindSeam.ProductInsert], index: Option[RawFiles.AtFile]): Unit = {
       val fixtureNames = inserts.map(i => ClickHouseTransferKindSeam.Acknowledged(i.table, i.namespace, i.source, RawFiles.StageWidthPlaceholder))
-      val hypothetical = segmentRow(stub, s.copy(stages = ChronicleTables.SegmentTables.map(t => fixtureNames.find(_.table == t).fold("")(_.id)).toVector),
+      val hypothetical = segmentRow(parent, s.copy(stages = ChronicleTables.SegmentTables.map(t => fixtureNames.find(_.table == t).fold("")(_.id)).toVector),
         fixtureNames, Owner, coordinate, (s.number, s.first, s.firstRecord))
       val chargeable = hypothetical +: index.iterator.flatMap(_.index(s.number, RawFiles.StageWidthPlaceholder)).toVector
       val cost = charge(key, chargeable, inserts, storage.limits, NativeStatementBytes)
@@ -137,48 +133,58 @@ object ClickHouseTransferArchiveMeasurement {
           ClickHouseTransferKindSeam.Acknowledged(in.table, in.namespace, in.source, view.record(stage))
         }
         val actual = s.copy(stages = ChronicleTables.SegmentTables.map(t => names.find(_.table == t).fold("")(_.id)).toVector)
-        view.put(segmentRow(stub, actual, names, Owner, coordinate, (s.number, s.first, s.firstRecord)))
+        view.put(segmentRow(parent, actual, names, Owner, coordinate, (s.number, s.first, s.firstRecord)))
         index.foreach(_.index(s.number, actual.stages(1)).foreach(view.put))
       }
       segmentNumber += 1
     }
 
     elapsed(wire, witnessWire, s"plant messages=${shape.messages} rawBytes=${shape.rawBytes} precedingOrigins=${shape.precedingOrigins}") {
+      def messageAt(index: Int): Message = {
+        val bytes = shape.textBytes / shape.messages + (if (index < shape.textBytes % shape.messages) 1 else 0)
+        Message(s"msg-$index", None, "user", "x" * bytes, None, 0)
+      }
+      val windows = 0 until shape.rawBytes by BlockBytes
+      windows.foreach(i => hash.update(rawWindow(shape.rawBytes, i).toArray))
+      val digest = Digest(hash.digest().toVector)
+      val envelope = ChronicleWire.parse(chronicle.EpochWriter.envelope(request.copy(digest = digest.hex)))
+      val revision = new Record.Revision(id, original.binding, origin, Some(digest.hex), Value.SemanticJson(envelope), None, shape.messages, 1)
+      val prefix = new Record.RevisionFile(id, 0, file, empty.path, ValueRef(shape.rawBytes, digest))
+      val cut = (0 until shape.messages).foldLeft(MessageCut.empty) { (before, i) =>
+        val message = messageAt(i)
+        before.append(message, ChronicleWire.encode(Message.codecJson, message).noSpaces.getBytes(UTF_8).length.toLong)
+      }
+      val segments = Math.ceilDiv(shape.messages, Batch) + Math.ceilDiv(windows.size, MaxFilePlan / BlockBytes)
+      val row = revisionRow(revision, envelope, Some(original.epoch), segments, Vector(prefix), cut, RawCut(windows.size, digest, None), BlockBytes)
+      val coordinate = segmentCoordinate(revision, row)
       (0 until shape.messages).grouped(Batch).foreach { positions =>
         val msgRows = Vector.newBuilder[StagedRow]
         val fragments = Vector.newBuilder[StagedRow]
         var fragment = 0
         positions.foreach { index =>
-          val bytes = shape.textBytes / shape.messages + (if (index < shape.textBytes % shape.messages) 1 else 0)
-          val message = Message(s"msg-$index", None, "user", "x" * bytes, None, 0)
+          val message = messageAt(index)
           val json = ChronicleWire.encode(Message.codecJson, message)
           val portable = new Record.Message(origin, index, message.id, Value.SemanticJson(json))
           val product = messageRow(portable, json, storage.limits.stagedRowBytes, BlockBytes)
           msgRows += product.row
           product.fragments(fragment).foreach { f => fragments += f; fragment += 1 }
-          messageCut = messageCut.append(message, product.bytes)
         }
         val data = Vector(ChronicleTables.Messages -> msgRows.result(), ChronicleTables.Fragments -> fragments.result()).collect {
           case (table, data) if data.nonEmpty => ClickHouseTransferKindSeam.ProductInsert(table, Owner, id.session.toString, data)
         }
         val s = StoredSegment(id.session, original.epoch, segmentNumber, positions.head, positions.size, Nil, records, 0, fragment, Vector.empty)
-        writeSegment(s, data, None)
+        writeSegment(revision, coordinate, s, data, None)
       }
-      (0 until shape.rawBytes by BlockBytes).grouped(MaxFilePlan / BlockBytes).foreach { offsets =>
+      windows.grouped(MaxFilePlan / BlockBytes).foreach { offsets =>
         val length = (shape.rawBytes - offsets.head).min(offsets.size * BlockBytes)
-        val raw = offsets.iterator.map { i => val bytes = rawWindow(shape.rawBytes, i); hash.update(bytes.toArray); bytes }
+        val raw = offsets.iterator.map(rawWindow(shape.rawBytes, _))
         val prepared = ClickHouseTransferArchiveFiles.prepare(file, id.session, original.epoch, UUID.randomUUID(), offsets.head.toLong, 0L, length, raw, MaxFilePlan)
         val in = ClickHouseTransferKindSeam.ProductInsert(ChronicleTables.Raw, Owner, id.session.toString, prepared.rows.toVector)
         val s = StoredSegment(id.session, original.epoch, segmentNumber, shape.messages, 0, List(RawRange(0, offsets.head.toLong, length.toLong)),
           records, offsets.size, 0, Vector.empty)
-        writeSegment(s, Vector(in), Some(prepared))
+        writeSegment(revision, coordinate, s, Vector(in), Some(prepared))
         records += offsets.size
       }
-      val digest = Digest(hash.digest().toVector)
-      val envelope = ChronicleWire.parse(chronicle.EpochWriter.envelope(request.copy(digest = digest.hex)))
-      val revision = new Record.Revision(id, original.binding, origin, Some(digest.hex), Value.SemanticJson(envelope), None, shape.messages, 1)
-      val prefix = new Record.RevisionFile(id, 0, file, empty.path, ValueRef(shape.rawBytes, digest))
-      val row = revisionRow(revision, envelope, Some(original.epoch), segmentNumber, Vector(prefix), messageCut, RawCut(records, digest, None), BlockBytes)
       val cost = charge(key, Vector(row), Vector.empty, storage.limits, NativeStatementBytes)
       versions += cost.versions; charged += cost.bytes
       storage.writing(_.put(row))

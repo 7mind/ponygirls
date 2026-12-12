@@ -86,9 +86,10 @@ private[clickhouse] final class ClickHouseTransferArchiveRead(native: RuntimeInv
     val cap = maxValueBytes.min((view.maxAnswerBytes - 1024) / 8)
     val nativeKey = ChronicleKinds.Seg.key(seg.source, seg.epoch, seg.number)
     val wireBytes = "length(value) + length(fold) + length(message_id) + length(size) + length(cost)"
-    val found = view.select(SnapshotQuery(s"SELECT if(wire_bytes <= {wire:UInt64}, message_id, '') AS id, length(value) AS actual, " +
-      s"$wireBytes AS wire_bytes, if(actual <= {cap:UInt64} AND wire_bytes <= {wire:UInt64}, value, '') AS body, " +
-      "if(wire_bytes <= {wire:UInt64}, fold, '') AS folded, if(wire_bytes <= {wire:UInt64}, size, '') AS saved_size, if(wire_bytes <= {wire:UInt64}, cost, '') AS saved_cost " +
+    val found = view.select(SnapshotQuery(s"SELECT length(value) AS actual, $wireBytes AS wire_bytes, " +
+      "actual > 0 AND actual <= {cap:UInt64} AND wire_bytes <= {wire:UInt64} AS admitted, " +
+      "if(admitted,message_id,'') AS id, if(admitted,value,'') AS body, if(admitted,fold,'') AS folded, " +
+      "if(admitted,size,'') AS saved_size, if(admitted,cost,'') AS saved_cost " +
       s"FROM ${ChronicleTables.Messages.name} WHERE namespace = {owner:String} AND source = {source:String} AND stage = {stage:String} AND ordinal = {index:UInt32} " +
       "AND stage IN (SELECT a1[1] FROM segment WHERE key = {segment:String}) LIMIT 2",
       List(SnapshotTable("segment", ChronicleKinds.Seg.name, nativeKey)), List("owner" -> Parameter.Text(address.owner),
