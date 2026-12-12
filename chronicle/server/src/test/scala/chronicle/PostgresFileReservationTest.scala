@@ -7,6 +7,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.sql.{Connection,SQLException}
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.duration.*
 
 final class PostgresFileReservationTest extends munit.FunSuite {
   import PostgresAdapter.*
@@ -324,11 +325,12 @@ final class PostgresFileReservationTest extends munit.FunSuite {
   }}
 
   test("the gate's reservation times out while a peer still owns the uncommitted key") { fileIntegration { f =>
-    f.controlledGate { (gate,stops) => f.connection { peer =>
+    val lockBound=2.seconds
+    f.controlledGateWith(f.config.databaseLimits.copy(lockTimeout=lockBound)) { (gate,stops) => f.connection { peer =>
       val snapshot=Fixtures.snapshot()
       val standing=new Write(f)
       var selected=Option.empty[ObjectId]
-      var insertState=Option.empty[String]
+      var insertFailure=Option.empty[(String,Long)]
       f.bytes.chooseId=shard => {
         val key=ObjectId(shard.value.toLong << 56,36L)
         selected=Some(key)
@@ -341,14 +343,17 @@ final class PostgresFileReservationTest extends munit.FunSuite {
           assertEquals(PostgresFileRows.reserveObject(peer,f.root,standing.owner,standing.token.copy(shard=key.shard),key),1)
           // This connection does not settle until after the real gate statement has returned and we have
           // checked the archive outcome. A committed duplicate would not exercise the server timeout.
+          val started=System.nanoTime()
           try execute() catch {
-            case e: SQLException => insertState=Option(e.getSQLState); throw e
+            case e: SQLException => insertFailure=Some((e.getSQLState,System.nanoTime()-started)); throw e
           }
         }
         val error=intercept[StorageFailure](f.archive(writerGate=gate).ingest("a",snapshot))
         val key=selected.get
-        assertEquals((error.failureClass,error.state),(StorageFailureClass.DeadlineExceeded,Some("57014")))
-        assertEquals(insertState,Some("57014"))
+        assertEquals((error.failureClass,error.state),(StorageFailureClass.LockTimeout,Some("55P03")))
+        val (state,elapsed)=insertFailure.get
+        assertEquals(state,"55P03")
+        assert(elapsed>=lockBound.toNanos)
         assertEquals(reservationOwner(peer,key),Some((f.root,standing.owner,standing.token.generation)))
         assertEquals(f.db.transaction(inventory(_,key)),None)
         assertEquals(f.names(key),(false,false))

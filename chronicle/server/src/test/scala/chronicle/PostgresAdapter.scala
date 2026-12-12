@@ -169,17 +169,20 @@ object PostgresAdapter extends StoreAdapter {
       admit(own,url)
       scala.util.Using.resource(java.sql.DriverManager.getConnection(url,config.databaseUser,Fixtures.databasePassword))(run)
     }
-    def controlled[A](run: (Database,FileConnectionStops) => A): A = {
-      val url=s"${config.jdbcUrl}?currentSchema=$schema,public"
+    def controlled[A](run: (Database,FileConnectionStops) => A): A = controlledAt(config)(run)
+    private def controlledAt[A](settings: Config)(run: (Database,FileConnectionStops) => A): A = {
+      val url=s"${settings.jdbcUrl}?currentSchema=$schema,public"
       admit(own,url)
       val stops=new FileConnectionStops
-      scala.util.Using.resource(Database.withFactory(config,db.profiles,new ponygirls.runtime.JdbcConnectionFactory {
+      scala.util.Using.resource(Database.withFactory(settings,db.profiles,new ponygirls.runtime.JdbcConnectionFactory {
         def open(ignored: String,properties: java.util.Properties): java.sql.Connection =
           stops.wrap(java.sql.DriverManager.getConnection(url,properties))
       }))(run(_,stops))
     }
     def controlledGate[A](run: (PostgresFilePlacement.Gate,FileConnectionStops) => A): A =
-      controlled((sessions,stop) => run(new PostgresFilePlacement.Gate(sessions),stop))
+      controlledGateWith(config.databaseLimits)(run)
+    def controlledGateWith[A](limits: ponygirls.runtime.JdbcLimits)(run: (PostgresFilePlacement.Gate,FileConnectionStops) => A): A =
+      controlledAt(config.copy(databaseLimits=limits))((sessions,stop) => run(new PostgresFilePlacement.Gate(sessions),stop))
     def purge(at: Database,id: UUID): Boolean = ownedPurge(at,id,Some(selection))
     def draft(id: UUID): Option[PostgresFileRows.Tail] = db.transaction { c =>
       Sql.one(c,"SELECT session_id FROM ch_uploads WHERE id=?",id)(_.getObject(1,classOf[UUID])).flatMap(source =>
