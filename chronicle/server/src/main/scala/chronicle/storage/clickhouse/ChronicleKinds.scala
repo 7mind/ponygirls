@@ -96,7 +96,7 @@ object Keys {
   def fits(value: String): Boolean = value.length <= MaxText && text(value).length <= MaxText
   def number(value: Long, digits: Int): String = {
     require(digits >= 1 && digits <= 19 && value >= 0 && (digits == 19 || value < math.pow(10, digits).toLong), s"$value is not a number of $digits digits")
-    String.format("%0" + digits + "d", java.lang.Long.valueOf(value))
+    String.format(java.util.Locale.ROOT, "%0" + digits + "d", java.lang.Long.valueOf(value))
   }
 }
 
