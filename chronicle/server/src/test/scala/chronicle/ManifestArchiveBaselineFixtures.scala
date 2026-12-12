@@ -102,6 +102,13 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
   final class Corpus(val backend: Backend) {
     private val byRole = scala.collection.mutable.LinkedHashMap.empty[String,Plant]
     private val pins = scala.collection.mutable.Map.empty[UUID,Vector[ContentView]]
+    private val jobs = scala.collection.mutable.Map.empty[(UUID,Int,String),UUID]
+    def jobIdentity(id: UUID,revision: Int,profile: String): Option[UUID] = jobs.get((id,revision,profile))
+    private def rememberJob(id: UUID,revision: Int,profile: String,job: UUID): Unit = {
+      val key = (id,revision,profile)
+      Check(jobs.get(key).forall(_==job),"test",s"fixture ingest and claim disagree on job identity for $key")
+      jobs(key) = job
+    }
     def publications(id: UUID): Vector[ContentView] = pins.getOrElse(id,Vector.empty)
     def plant(role: String): Plant = byRole(role)
     def all: List[Plant] = byRole.values.toList
@@ -114,6 +121,8 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
         tags=tags,startedAt=time,endedAt=None)),texts,time)
       Check(!byRole.contains(role),"test",s"duplicate fixture role $role")
       val receipt = backend.archive.ingest(owner,request)
+      Check(receipt.revision==1,"test",s"first fixture ingest did not create revision one: $role")
+      rememberJob(receipt.sessionId,receipt.revision,backend.config.profile,receipt.jobId)
       val p = Plant(role,owner,request,receipt.sessionId,ContentView(1,None),None)
       byRole(role) = p
       p
@@ -131,6 +140,8 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
       val request = snapshot(p.request.copy(requestId=UUID.randomUUID(),expectedRevision=p.head.revision),texts,p.request.metadata.startedAt)
       val receipt = backend.archive.ingest(p.owner,request)
       Check(receipt.sessionId==p.id,"test","advance replaced fixture source")
+      Check(receipt.revision==p.head.revision+1,"test",s"fixture advance did not create the next revision: $role")
+      rememberJob(receipt.sessionId,receipt.revision,backend.config.profile,receipt.jobId)
       val newer = p.copy(request=request,head=ContentView(p.head.revision+1,None))
       byRole(role) = newer
       newer
@@ -138,6 +149,10 @@ private[chronicle] object ManifestArchiveBaselineFixtures {
 
     def claim(store: Backend,owner: String): Option[Claim] =
       store.archive.claim(Set(store.config.profile),ClaimScope.Owner(owner),claimLeaseSeconds)
+        .map { taken =>
+          rememberJob(taken.sessionId,taken.revision,taken.profile,taken.jobId)
+          taken
+        }
     def finish(store: Backend,p: Plant,notes: List[Note]): Plant = {
       val taken = claim(store,p.owner).getOrElse(throw DomainError("test",s"no claim for ${p.role}"))
       publishClaim(store,taken,p,notes)

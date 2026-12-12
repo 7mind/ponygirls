@@ -63,11 +63,15 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
         val rows = result.page.rows.map { r =>
           val id = r.head.id
           val p = plants.getOrElse(id,fail(s"unplanted row $id for ${step.label}"))
+          assertEquals((r.head.view,r.head.revision),(p.head,p.head.revision),s"head revision for ${p.role}")
           val source = if(!sharedPlant && r.head.source==p.request.source) r.head.source.copy(collectorNamespace=p.role) else r.head.source
           val head = if(sharedPlant) r.head else r.head.copy(id=normalizedId,source=source,view=r.head.view.copy(generationId=None))
           val job = r.headJob.map { j =>
-            // Job UUIDs have different allocations in the two plants. Check the relationship to the row before erasing them.
-            assertEquals(j.sessionId,id,s"job attribution for ${p.role}")
+            // Job UUIDs have different allocations in the two plants. Check the write or claim identity before erasing them.
+            assertEquals((j.sessionId,j.revision),(id,p.head.revision),s"job attribution for ${p.role}")
+            val expected = c.jobIdentity(id,p.head.revision,step.deployment)
+              .getOrElse(fail(s"missing fixture job identity for ${p.role} at ${step.label}"))
+            assertEquals(j.id,expected,s"job identity for ${p.role} at ${step.label}")
             if(sharedPlant) j else j.copy(id=normalizedId,sessionId=normalizedId)
           }
           p.role -> Projected(head,view(id,r.head.view),r.publishedView.map(view(id,_)),r.matchedView.map(view(id,_)),
