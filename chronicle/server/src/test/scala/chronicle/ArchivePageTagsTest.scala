@@ -625,14 +625,28 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((probes(s,selectOf(sent.head)),probes(s,selectOf(taggedSent.head))),(limit.toLong,limit.toLong),s"$what: built for the page, a tag list for each of its rows, in both reads")
       } else {
         val (statements,taggedStatements)=(sent.filter(_.sql.contains(pageRelation)),taggedSent.filter(_.sql.contains(pageRelation)))
-        // The expression joined to NOT tag: is under a required field. With a text that is not lexical its read
-        // counts its legs' set first (unit LC of the campaign of the embedding models: the list counts first); on
-        // this fixture the count finds the set within the bound of its limit, and the read executes its page
-        // statement once, with the legs exact. The read without the field goes through the index first, and
-        // executes its page statement once more only where its count shows that a leg came back short of the set.
-        // Without such a text both reads execute it as often.
-        val countsFirst={ val parsed=ArchiveExpression.parse(q.expression); parsed.mode!=SearchMode.Lexical && parsed.textOperands.nonEmpty }
-        assert(statements.nonEmpty && taggedStatements.size==(if(countsFirst) 1 else statements.size),s"$what: ${statements.size} executions of the page statement, and ${taggedStatements.size} under the field")
+        // How often each read executes its page statement, held for each read on its own.
+        // The read without the field goes through the index first where it has a leg, and executes its page
+        // statement once more, with the leg exact, only where its count shows that the first execution left a leg
+        // short of the set (SemanticLeg.complete). Whether it did is taken from that read's own statements,
+        // executed again as they were sent under a read's scan settings: the count's number, and the rows that
+        // each leg gave the first execution, which every row of a page carries. A read that sent no count had a
+        // full window from each leg, and a read without a leg sends its page once.
+        val legs={ val parsed=ArchiveExpression.parse(q.expression); if(parsed.mode==SearchMode.Lexical) Nil else parsed.terms.indices.toList }
+        val leftShort=legs.nonEmpty && counts(sent).headOption.zip(statements.headOption).exists { (count,first) =>
+          val (size,walked)=s.db.transaction { c =>
+            SemanticLeg.configure(c,SemanticLegBudget.production)
+            val select=selectOf(first)
+            (Sql.one(c,count.sql,count.args*)(_.getLong(1)).get,Sql.rows(c,select.sql,select.args*)(row => legs.map(leg => row.getLong(s"ann_rows_$leg"))).head)
+          }
+          walked.exists(_<math.min(SearchPolicy.candidatesPerLeg.toLong,size))
+        }
+        assertEquals(statements.size,if(leftShort) 2 else 1,s"$what: the executions of the page statement without the field, whose first ${if(leftShort) "left a leg short of the set" else "left no leg short"}")
+        // The expression joined to NOT tag: is under a required field. With a leg its read counts the legs' set
+        // first (unit LC of the campaign of the embedding models: the list counts first); on this fixture the
+        // count finds the set within the bound of its limit, and the read executes its page statement once, with
+        // the legs exact. Without a leg it sends its page once, as the read without the field does.
+        assertEquals(taggedStatements.size,1,s"$what: the executions of the page statement under the field")
         // Every execution of the page statement, the second of a leg that the first left short too.
         assertEquals(taggedStatements.map(probes(s,_)),taggedStatements.map(_ => visible.toLong),s"$what: built in the corpus, a tag list for every visible session")
         assertEquals(statements.map(probes(s,_)),statements.map(_ => limit+1L),s"$what: built for the page, a tag list for each of its rows and the lookahead")
