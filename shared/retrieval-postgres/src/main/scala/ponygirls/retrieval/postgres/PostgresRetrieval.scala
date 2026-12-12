@@ -1061,6 +1061,9 @@ CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT 
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {
+    migrate(c,migrations)
+  }
+  private[postgres] def migrate(c: Connection,migrations: List[(Int,String)]): Unit = {
     import Jdbc.*
     exec(c,"SELECT pg_advisory_xact_lock(71393722)")
     exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
