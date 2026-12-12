@@ -79,6 +79,11 @@ private[chronicle] object PostgresTransferClosureInventory {
   private val movedViews = Set("ch_sessions","ch_tokens")
   // The shared-account compatibility stubs serve just one constant text column. Its notice is not authority.
   private val movedView = """^SELECT \('(?:[^']|'')*'::text \|\| '(?:[^']|'')*'::text\) AS moved;$"""
+  // The stored tree includes node tags, types, aliases and dependency OIDs absent from the SQL.
+  // Allow 64 tree bytes per byte of the largest supported comparison form, including the stubs.
+  private val TreeBytesPerViewByte = 64L
+  private val MaxViewRuleBytes = TreeBytesPerViewByte *
+    (manifestViews.valuesIterator ++ Iterator(movedView)).map(_.getBytes(java.nio.charset.StandardCharsets.UTF_8).length).max
   // The direct retrieval compatibility projection installs one ordinary inheritance edge.
   private val parent = "pony_retrieval_attributes"
   private val child = "pony_retrieval_extra_attributes"
@@ -217,6 +222,16 @@ private[chronicle] object PostgresTransferClosureInventory {
   }
 
   private def view(s: ReadSession, name: String, oid: Long): Unit = {
+    // pg_node_tree -> text is a binary cast. Both functions use varlena headers, including the raw
+    // length in a TOAST pointer; a compressed rule cannot hide its expanded size from admission.
+    val (stored,raw) = need(Sql.one(s.connection,"""SELECT pg_catalog.pg_column_size(r.ev_action),
+      pg_catalog.octet_length(r.ev_action::pg_catalog.text) FROM pg_catalog.pg_rewrite r
+      WHERE r.ev_class=?::pg_catalog.oid AND r.rulename='_RETURN'""",oid)(r => r.getInt(1) -> r.getInt(2)))
+    check(stored > 0 && stored <= MaxViewRuleBytes && raw > 0 && raw <= MaxViewRuleBytes)
+
+    // Pin quote_all_identifiers here; readFrozen already pins search_path to pg_catalog, the archive
+    // schema and pg_temp. The deparse below explicitly disables pretty printing.
+    Sql.exec(s.connection,"SET LOCAL quote_all_identifiers = off")
     val definition = "pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.pg_get_viewdef(?::pg_catalog.oid,false),'[[:space:]]+',' ','g')) COLLATE pg_catalog.\"C\""
     val proof = manifestViews.get(name) match {
       case Some(expected) => Sql.one(s.connection,s"SELECT $definition = ?",oid,expected)(_.getBoolean(1))
