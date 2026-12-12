@@ -801,19 +801,25 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         "an exact bound one piece below the set" -> SemanticLegBudget.production.copy(exactScanChunks=pieces-1,gatePieces=pieces),
         // The recorded pieces are above the gate, and the count stops one piece above the bound of that limit.
         "a count that stopped at the limit above the gate" -> SemanticLegBudget.production.copy(gatePieces=pieces-1,gatedScanChunks=5000))
+      // Every route is asked under every budget, and what does not hold of any is reported together: a fault of
+      // the walk is seen on the list and on a search each by its own checks, not on the first of them alone.
+      val failures=List.newBuilder[String]
       for((name,budget) <- budgets; search <- List(false,true)) door(s,budget) { d =>
         val route=s"${if(search) "a search in a column's order" else "the list"}, $name"
+        def held(condition: Boolean,what: => String): Unit = if(!condition) failures+=s"$route: $what"
         val request=Request("a","mode:semantic project:rare needle",east,search)
         val (found,sent)=d.executed(request.send(d.index))
         // The count, the page through the index, and nothing after it: the product's scan passes the pieces of the
         // other projects, which stand nearer, and fills the window.
-        assertEquals(sequence(sent),List.fill(5)("set")++List("gated count")++sentPage(search,exact=false),route)
+        held(sequence(sent)==List.fill(5)("set")++List("gated count")++sentPage(search,exact=false),s"it sent ${sequence(sent)}")
         val sessions=found.rows.map(_.head.id)
-        assert(sessions.forall(made.rare.contains) && sessions.distinct.size==sessions.size,s"$route: each row a session of the project, none twice: $sessions")
+        held(sessions.forall(made.rare.contains) && sessions.distinct.size==sessions.size,s"each row a session of the project, none twice: $sessions")
         val page=if(search) ArchiveSearchPolicy.maximumPageSize else listed(request.expression).limit
-        assertEquals(sessions.size.toLong,math.min(found.total,page.toLong),s"$route: the rows of a total of ${found.total}")
-        assert(found.total>=fewest && found.total<=made.rare.size,s"$route: a total of ${found.total} sessions, of a window of ${SearchPolicy.candidatesPerLeg} pieces in sessions of $each")
+        held(sessions.size.toLong==math.min(found.total,page.toLong),s"${sessions.size} rows of a total of ${found.total}")
+        held(found.total>=fewest && found.total<=made.rare.size,s"a total of ${found.total} sessions, of a window of ${SearchPolicy.candidatesPerLeg} pieces in sessions of $each")
       }
+      val broken=failures.result()
+      assert(broken.isEmpty,broken.mkString(s"${broken.size} of the walk's checks do not hold:\n","\n",""))
     }
   )
 
