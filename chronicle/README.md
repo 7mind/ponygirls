@@ -4014,21 +4014,27 @@ writer and payload awaiting purge are not part of the archive.
 Before paging, a bounded census checks the product cuts in both directions. Its witness-bound locators
 hold keys, ranges, byte lengths and proof digests, not archived text or raw SHA tails. Sparse record-key
 ranges seek only windows with keys (up to 64 KiB or 128 keys per range, except for one indivisible line).
-The first readback admits individually measured values and revision BSON up to 8 MiB, raw lines up to
-4 MiB including their terminator, and up to 128 MiB of charged locator state. The bounds do not increase
-any native write limit. Files are read in exact byte windows; a containing legacy file is not subject to
-an 8 MiB datum limit. Each native selection charges examined rows and BSON including a raw predecessor
-even when most of that stride lies outside the logical window. Oversized or unprovable shapes need a
-source-side correction or an explicit limit decision before reservation, not omission during copy.
+Canonical JSON bytes, the product's framed message reconstruction charge, and revision BSON each have
+an independent 8 MiB ceiling. Raw lines admit up to 4 MiB including their terminator, and the census
+admits up to 128 MiB of charged locator state. These ceilings do not increase native write limits. Files
+are read in exact byte windows; a containing legacy file is not subject to an 8 MiB datum limit. File
+metadata pages project only the requested ordinal interval from one revision document.
+
+Read counters measure archive query results returned to the client, not server index entries examined,
+empty replies or runtime control reads. They include discovery rows, `$bsonSize` replies, product size
+projections, and whole raw predecessors even when most of a stride lies outside the logical window.
+Oversized or unprovable shapes need a source-side correction or an explicit limit decision before
+reservation, not omission during copy.
 
 An owned-replica sample with 38,403 messages and a 146,057,486-byte legacy file wrote 76,956 product
-rows, 153,764 index entries and 356,701,577 BSON bytes in bounded units. Its census took 5.16 s over
-753 units, charging 192,455 row observations and 265,167,113 BSON bytes. A late four-message page
-read 20 projected rows / 554,832 BSON bytes in 50 ms; EOF needed no content rows. A 4,096-byte late
-file window read one 305,527-byte stride in 10 ms. At the single-line ceiling an epoch key seek read
-four strides / 4,194,724 BSON bytes in 50 ms. The 8,388,586-byte canonical message sample charged
-2 product documents, 4 keys and 8,388,960 BSON bytes to promote, excluding control and staging;
-its final semantic block took 141 ms to reread. The legacy census's sampled process heap peak was
-669,321,200 bytes including the preceding fixture write. These are sample sizes and times, not an
+rows, 153,764 index entries and 356,701,577 BSON bytes in bounded units. Its census took 6.13 s over
+753 units, returning 192,601 rows and 265,515,157 BSON bytes. A late four-message page returned
+20 rows / 554,868 BSON bytes in 61 ms; EOF returned no content rows. A 4,096-byte late file window
+read one 305,527-byte stride in 10 ms. On a 128-file revision, a late one-file page returned one
+265-byte projection in 20 ms, and EOF read no manifest. At the single-line ceiling an epoch key seek
+read four strides / 4,194,724 BSON bytes in 50 ms. The 8,388,586-byte canonical message sample used
+an 8,388,608-byte product reconstruction charge and cost 2 product documents, 4 keys and 8,388,960
+BSON bytes to promote, excluding control and staging. Its final semantic block took 131 ms to reread.
+The legacy census's sampled process heap peaked at 669,473,968 bytes. These are sample sizes and times, not an
 archive capacity or outage claim; actual locator volume depends on revision counts, file counts and
 sparse-key distribution, so the complete frozen source still needs its own preflight.
