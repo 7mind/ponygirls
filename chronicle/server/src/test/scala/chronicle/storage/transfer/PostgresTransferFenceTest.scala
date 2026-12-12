@@ -269,6 +269,13 @@ final class PostgresTransferFenceTest extends munit.FunSuite {
         val foreign = other.reserve().copy(archive=archive); other.adopt(foreign)
         val placement = Placement.Files(binding); val fence = current(f.db,stored.copy(placement=placement))
         val frozen = run(fence.freeze(request(placement)))
+        DiskByteFixture.fresh { volume => Using.resource(disk.openExclusive(binding)) { bytes =>
+          val held = PostgresTransferPreparation.RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(binding,bytes),
+            IO.blocking { bytes.candidates(chronicle.storage.files.Shard(0),None,1); () })
+          val ready = PostgresTransferPreparation.open(fence,frozen,volume,f.db.profiles,f.config.indexingPolicy.defaultEnabled,Some(held))
+          assertEquals(run(ready.use(p => p.prepareForSeal(Bounds.Production,Bounds.Production) *>
+            p.page(Kind.ValueBlock,None,Bounds.Production))),Page(Vector.empty,None))
+        }}
         DiskByteFixture.fresh { volume => Using.resource(other.openExclusive(foreign)) { bytes =>
           val held = PostgresTransferPreparation.RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(foreign,bytes),
             IO.blocking { bytes.candidates(chronicle.storage.files.Shard(0),None,1); () })

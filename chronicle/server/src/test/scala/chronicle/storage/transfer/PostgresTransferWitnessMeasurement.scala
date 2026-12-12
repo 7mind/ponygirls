@@ -196,9 +196,12 @@ object PostgresTransferWitnessMeasurement {
         val root = Option.when(files)(PostgresTransferPreparation.RootBorrow(PostgresFrozenTransferArchiveFiles.RootBytes(binding,bytes),
           IO.blocking { bytes.candidates(Shard(0),None,1); () })) // live marker and object-tree check on the held exclusive handle
         val bindings = stored.copy(placement=if (files) Placement.Files(binding) else Placement.Store)
-        val source = if (!files) new PostgresArchive(f.db,f.config) else new PostgresFileWrites.External(binding,bytes)
-          .archive(f.db,f.config,RevisionLayoutPolicy.production,RawStream.Policy.production,logstage.IzLogger(),new PostgresFilePlacement.Gate(f.db))
-        val receipt = source.ingest("a",PgFixtures.snapshot())
+        val snapshot = PgFixtures.snapshot()
+        val receipt = if (!files) new PostgresArchive(f.db,f.config).ingest("a",snapshot)
+        else Using.resource(new Database(f.config,f.db.profiles)) { sessions =>
+          new PostgresFileWrites.External(binding,bytes).archive(f.db,f.config,RevisionLayoutPolicy.production,RawStream.Policy.production,
+            logstage.IzLogger(),new PostgresFilePlacement.Gate(sessions)).ingest("a",snapshot)
+        }
         val origins = plant(f,receipt.sessionId,population)
         val w = run(current(f.db,bindings).freeze(request(bindings.placement)))
         println(s"origins=${origins.map(_.count)} Span messageId=span-<decimal ordinal> pos=ordinal [0,1); spans have no vectors/postings")
