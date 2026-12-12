@@ -1,15 +1,33 @@
 package chronicle.storage.memory
 
 import chronicle.*
+import chronicle.api.{ArchiveQuery,ArchiveSort,SortDirection}
 import java.util.UUID
 import ponygirls.retrieval.*
 import scala.collection.mutable.ArrayBuffer
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 import ManifestArchiveInterfaces.*
 
 final class ManifestArchiveStoreMemoryTest extends ManifestArchiveStoreContract {
   import ManifestArchiveStoreContract.Fixture as DoorFixture
   protected def withFixture(config: Config)(work: DoorFixture => Unit): Unit=work(new MemoryFixture(new MemoryStore(config)))
+
+  test("a longer configuration cannot extend the in-memory cards ceiling past thirty seconds") {
+    val fixture=new MemoryFixture(new MemoryStore(Fixtures.config()))
+    val joined=fixture.reader(SearchDoor.SharedIndex(1.minute,SearchDoor.Scan.Exact))
+    val query=ArchiveQuery("mode:semantic copper",ArchiveSort.Title,SortDirection.Asc,None,1,true)
+    val page=ManifestArchiveRules.page(Surface.Cards,"a",query)
+    val window=ManifestArchiveRules.calls(page).windows.head
+    val east=List(1d,0d,0d)
+    val refused=intercept[DomainError] { joined.joined("a",page,ReadBudget.unrestricted) { snap =>
+      fixture.advanceReadClock(29.seconds)
+      assertEquals(snap.windows.get.rank(window,None,east).refs,Nil)
+      fixture.advanceReadClock(1.second)
+      snap.windows.get.rank(window,None,east)
+    }}
+    assertEquals(refused.code,"deadline")
+    assertEquals(fixture.observations.size,1)
+  }
 
   private final class MemoryFixture(val store: MemoryStore) extends DoorFixture {
     def restart(config: Config): DoorFixture=new MemoryFixture(store.under(config).asInstanceOf[MemoryStore])
@@ -19,12 +37,9 @@ final class ManifestArchiveStoreMemoryTest extends ManifestArchiveStoreContract 
     private val clock=new StoreClock(store.now)
     private var elapsed=0L
     def advanceReadClock(by: FiniteDuration): Unit={ clock.advance(by); elapsed+=by.toNanos }
-    val joined: Joined=new ManifestArchiveJoined(units,clock,()=>elapsed,(pieces,request,restriction,vector)=>{
-      requests+=((request.scope,request.deadline,restriction))
-      // This base has no internal restriction. Exercise the real unrestricted cut, never approximate a restricted cut.
-      if(restriction.nonEmpty) throw ManifestArchiveStoreContract.RestrictionObserved
-      pieces.rank(request,Some(vector))
-    }) {
+    val joined: Joined=reader(SearchDoor.SharedIndex(ArchiveSearchPolicy.statementDeadlineMillis.millis,SearchDoor.Scan.Exact))
+    def reader(settings: SearchDoor.SharedIndex): Joined=new ManifestArchiveJoined(units,clock,()=>elapsed,ManifestArchiveRanks.rank,settings.within) {
+      override protected def rankRequested(request: RankRequest,ids: Option[QualifyingIds]): Unit={ requests+=((request.scope,request.deadline,ids)); () }
       override protected def membersRequested(request: MembersRequest): Unit={ requests+=((request.scope,request.deadline,None)); () }
       override protected def fetchedPiece(id: UUID): Unit={ fetched+=id; () }
     }

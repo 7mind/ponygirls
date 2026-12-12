@@ -6,12 +6,11 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.auth.{IndexingPolicy,IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{ManifestAnnIndex,ManifestRankScan,PostgresRetrieval}
+import ponygirls.retrieval.postgres.{ManifestAnnIndex,ManifestCompletionBudget,ManifestRankScan,PostgresRetrieval}
 import ponygirls.runtime.ServerTimeout
 import ManifestArchiveInterfaces.*
 
 private[chronicle] object PostgresManifestArchiveRead {
-  /** The integration supplies the D3 adapter of this call when the restriction lands. */
   type Rank = (RetrievalReads,RankRequest,Option[QualifyingIds],List[Double]) => Ranked
   trait Observer {
     def retrieval(scope: RetrievalScope,deadline: ReadDeadline,ids: Option[QualifyingIds]): Unit = ()
@@ -56,11 +55,13 @@ private[chronicle] final class PostgresManifestArchiveRead(archive: PostgresArch
   private val db=archive.db
   private val deployment=db.profiles.preferred
   private val indexingControl=Some(IndexingService.Chronicle -> indexing)
-  private val pieces=PostgresRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(deployment)),
-    SearchPolicy.candidatesPerLeg,indexingControl,settings.scan match {
-      case SearchDoor.Scan.Exact => ManifestRankScan.Exact
-      case SearchDoor.Scan.Approximate => ManifestRankScan.Approximate
-    })
+  private val profile=Some(SearchUnits.profile(deployment))
+  private val pieces=settings.scan match {
+    case SearchDoor.Scan.Exact => PostgresRetrieval.manifest(SessionProjection.piecesNamespace,profile,
+      SearchPolicy.candidatesPerLeg,indexingControl,ManifestRankScan.Exact)
+    case SearchDoor.Scan.Approximate => PostgresRetrieval.manifest(SessionProjection.piecesNamespace,profile,
+      SearchPolicy.candidatesPerLeg,indexingControl,ManifestCompletionBudget(SemanticLegBudget.exactPieces,SemanticLegBudget.completedPieces))
+  }
   private val heads=PostgresRetrieval.manifest(SessionProjection.headsNamespace,None,SearchPolicy.candidatesPerLeg,indexingControl)
 
   protected def read[A](reader: String,page: Page,budget: ReadBudget)(work: ReadUnit => A): A = {

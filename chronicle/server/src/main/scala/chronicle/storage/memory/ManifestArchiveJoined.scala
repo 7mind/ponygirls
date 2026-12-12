@@ -8,11 +8,16 @@ import scala.concurrent.duration.*
 import ManifestArchiveInterfaces.*
 
 private[chronicle] object ManifestArchiveJoined {
-  /** Integration attaches ids to one request before one rank call. In particular None is not Some(empty). */
   type Rank = (RetrievalReads,RankRequest,Option[QualifyingIds],List[Double]) => Ranked
 }
-private[chronicle] class ManifestArchiveJoined(units: MemorySearchUnits,clock: Clock,nanos: () => Long,rankPieces: ManifestArchiveJoined.Rank) extends Joined {
+private[chronicle] class ManifestArchiveJoined(units: MemorySearchUnits,clock: Clock,nanos: () => Long,
+    rankPieces: ManifestArchiveJoined.Rank,within: FiniteDuration) extends Joined {
+  def this(units: MemorySearchUnits,clock: Clock,nanos: () => Long,rankPieces: ManifestArchiveJoined.Rank) =
+    this(units,clock,nanos,rankPieces,ArchiveSearchPolicy.statementDeadlineMillis.millis)
+
+  private val allowance=within.min(ArchiveSearchPolicy.statementDeadlineMillis.millis).toNanos
   protected def membersRequested(request: MembersRequest): Unit=()
+  protected def rankRequested(request: RankRequest,ids: Option[QualifyingIds]): Unit=()
   protected def fetchedPiece(id: UUID): Unit=()
 
   protected def read[A](reader: String,page: Page,budget: ReadBudget)(work: ReadUnit => A): A = {
@@ -31,7 +36,7 @@ private[chronicle] class ManifestArchiveJoined(units: MemorySearchUnits,clock: C
       val thread=Thread.currentThread(); var open=true
       def left(): Long = {
         if(Thread.currentThread()!=thread || !open) throw new IllegalStateException("Archive read used outside its callback")
-        val remaining=ArchiveSearchPolicy.statementDeadlineMillis.millis.toNanos-(nanos()-start)
+        val remaining=allowance-(nanos()-start)
         Check(remaining>0,"deadline","Archive read exceeded its deadline"); remaining
       }
       def check(): Unit={ left(); () }
@@ -49,7 +54,7 @@ private[chronicle] class ManifestArchiveJoined(units: MemorySearchUnits,clock: C
             (if(request.corpus==ValueCorpus.Heads) heads else pieces).members(request,initial)(append)
           }
           def rank(request: RankRequest,ids: Option[QualifyingIds],vector: List[Double]): Ranked = {
-            check(); rankPieces(pieces,request,ids,vector)
+            check(); rankRequested(request,ids); rankPieces(pieces,request,ids,vector)
           }
         }
         val result=work(unit); check(); result
