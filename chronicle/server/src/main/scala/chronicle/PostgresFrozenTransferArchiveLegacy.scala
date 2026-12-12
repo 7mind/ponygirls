@@ -35,6 +35,8 @@ private[chronicle] object PostgresFrozenTransferArchiveLegacy {
     val maxDepth = PostgresTransferFrozenBudget.MaxDepth
     val beyondRenderer = s"strict $$.**{${maxDepth + 1}}"
     val numbers = s"strict $$.**{0 to $maxDepth} ? (@.type() == \"number\")"
+    // The function scan may pack small elements into short varlena headers. Measure both values expanded.
+    val emptyPath = "#> '{}'::text[]"
     // Equal JSONB trees print identically except for numeric display scales. Walk matching numeric slots
     // in native JSONB order without formatting them: rendering their text here could allocate precisely
     // the giant decimal representations the renderer refuses. Deeper values also keep the old path.
@@ -50,11 +52,11 @@ private[chronicle] object PostgresFrozenTransferArchiveLegacy {
         SELECT count(m.position) AS present, count(*) FILTER (WHERE CASE WHEN m.position IS NOT NULL
           AND (e.value -> 'id') IS NOT DISTINCT FROM pg_catalog.to_jsonb(m.message_id)
           AND m.message_id IS NOT NULL AND e.value IS NOT DISTINCT FROM m.value
-          AND pg_catalog.pg_column_size(e.value)=pg_catalog.pg_column_size(m.value)
+          AND pg_catalog.pg_column_size(e.value $emptyPath)=pg_catalog.pg_column_size(m.value $emptyPath)
           THEN $sameText ELSE false END) AS equivalent
         FROM pg_catalog.jsonb_array_elements(CASE WHEN ($length) IS NULL THEN '[]'::jsonb ELSE a.messages END)
           WITH ORDINALITY AS e(value, ordinal)
-        LEFT JOIN LATERAL (SELECT p.position,p.message_id,p.value #> '{}'::text[] AS value FROM (${projected.sql}) p
+        LEFT JOIN LATERAL (SELECT p.position,p.message_id,p.value $emptyPath AS value FROM (${projected.sql}) p
           WHERE p.position=(e.ordinal-1)::integer LIMIT 1) m ON true
       ) compared""", source.args ++ projected.args ++ projected.args)
   }
