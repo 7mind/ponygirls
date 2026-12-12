@@ -72,7 +72,7 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
   }
 
   /** Reverse obligations: every enabled user has an account fact and every directory membership an edge, in each
-    * namespace. Users, then members, one parent at a time with the next one as the position. */
+    * namespace. Users, then members, a few parents at a time with the last one as the position. */
   def coverage(view: StageView, position: Option[Bytes]): Option[Bytes] = {
     val at = position.map { bytes =>
       val c = decodeCursor(new String(bytes.toArray, UTF_8))
@@ -85,22 +85,27 @@ private[mongodb] final class MongoTransferSearchAdmission(bounds: Bounds) extend
     def present(expected: Vector[Record]): Unit = expected.foreach { fact =>
       if (view.get(Link.Exact(key(fact))).isEmpty) throw failure(fact, Refusal.MissingLink)
     }
-    def members(after: Option[Key]): Option[Bytes] = view.next(Kind.Member, Vector.empty, after).map {
-      case m: Record.Member =>
-        present(Namespaces.map(Record.AdmissionMember(_, m.user, m.group.toString)))
-        cursor(view.binding, key(m))
-      case other => throw failure(other, Refusal.InvalidRecord)
-    }
-    def users(after: Option[Key]): Option[Bytes] = view.next(Kind.User, Vector.empty, after) match {
-      case Some(u: Record.User) =>
-        if (u.enabled) present(Namespaces.map(Record.AdmissionAccount(_, u.id)))
-        Some(cursor(view.binding, key(u)))
-      case Some(other) => throw failure(other, Refusal.InvalidRecord)
-      case None => members(None)
-    }
+    def members(after: Option[Key], left: Int): Option[Bytes] =
+      if (left == 0) after.map(cursor(view.binding, _))
+      else view.next(Kind.Member, Vector.empty, after) match {
+        case Some(m: Record.Member) =>
+          present(Namespaces.map(Record.AdmissionMember(_, m.user, m.group.toString)))
+          members(Some(key(m)), left - 1)
+        case Some(other) => throw failure(other, Refusal.InvalidRecord)
+        case None => None
+      }
+    def users(after: Option[Key], left: Int): Option[Bytes] =
+      if (left == 0) after.map(cursor(view.binding, _))
+      else view.next(Kind.User, Vector.empty, after) match {
+        case Some(u: Record.User) =>
+          if (u.enabled) present(Namespaces.map(Record.AdmissionAccount(_, u.id)))
+          users(Some(key(u)), left - 1)
+        case Some(other) => throw failure(other, Refusal.InvalidRecord)
+        case None => members(None, left)
+      }
     at match {
-      case Some(last) if last.kind == Kind.Member => members(Some(last))
-      case other => users(other)
+      case Some(last) if last.kind == Kind.Member => members(Some(last), CoverageParents)
+      case other => users(other, CoverageParents)
     }
   }
 
@@ -219,6 +224,8 @@ private[mongodb] object MongoTransferSearchAdmission {
   private val Accounts = Collection(MongoRetrieval.AdmissionAccounts, MongoRetrieval.Collections.toMap.apply(MongoRetrieval.AdmissionAccounts).toVector)
   private val Edges = Collection(MongoRetrieval.AdmissionEdges, MongoRetrieval.Collections.toMap.apply(MongoRetrieval.AdmissionEdges).toVector)
   private val Namespaces = Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace).sorted(using textOrder)
+  /** Directory parents swept in one bounded step, with at most two staged fact probes for each. */
+  private val CoverageParents = 16
   private val Shape = Digest.hash(Vector.empty)
   private val UserPosition = "user:"
   private val MemberPosition = "member:"
