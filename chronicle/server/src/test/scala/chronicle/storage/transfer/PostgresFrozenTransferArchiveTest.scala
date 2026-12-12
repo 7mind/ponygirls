@@ -400,7 +400,11 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       }
       assertEquals(compare("[]", Vector.empty), Projection(0, true))
       assertEquals(compare(array, dense), Projection(3, true))
-      assertEquals(compare(array, dense.updated(0, (0, "a", """{"retained":{"number":1.0},"id":"a"}"""))), Projection(3, true))
+      assertEquals(compare(array, dense.updated(0, (0, "a", """{"retained":{"number":1},"id":"a"}"""))), Projection(3, true))
+      assertEquals(compare(array, dense.updated(0, (0, "a", """{"retained":{"number":1.0},"id":"a"}"""))), Projection(3, false))
+      val mixedScales = """{"id":"a","x":1,"y":1.0}"""
+      val exchangedScales = """{"id":"a","x":1.0,"y":1}"""
+      assertEquals(compare(s"[$mixedScales]", Vector((0, "a", exchangedScales))), Projection(1, false))
       assertEquals(compare(array, dense.updated(0, (0, "a", """{"id":"a"}"""))), Projection(3, false))
       assertEquals(compare(array, dense.updated(0, (0, "wrong", a))), Projection(3, false))
       assertEquals(compare(array, Vector((0, "b", b), (1, "a", a), dense.last)), Projection(3, false))
@@ -415,6 +419,35 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
       check(Refusal.InvalidDensity)(compare(array, dense.patch(1, Nil, 1)))
       check(Refusal.InvalidDensity)(compare(array, dense :+ (3, "extra", """{"id":"extra"}""")))
       check(Refusal.InvalidDensity)(compare(array, Vector((-1, "a", a), dense(1), dense(2))))
+    }
+  }
+
+  test("legacy certificate preserves renderer admission in both directions for equal numbers") {
+    import PostgresFrozenTransferArchive.UnitRead
+    import PostgresFrozenTransferArchiveLegacy.{Projection, census, projection}
+    import PostgresFrozenTransferRead.Query
+    owned { f =>
+      f.db.initialize()
+      val fence = current(f.db); val witness = read(fence.freeze(PostgresTransferFenceFixture.request()))
+      val s = new Session(fence, witness, None)
+      def message(number: String): String = s"""{"id":"a","retained":{"number":$number}}"""
+      val short = message("1")
+      val long = message("1." + "0" * 8200)
+      def outcome(q: Query): Either[Refusal, ValueRef] = s.checked { checked =>
+        try Right(PostgresTransferDatumRenderer.admit(checked, Kind.Message, q).prove().ref)
+        catch { case TransferFailure(code, _, _) => Left(code) }
+      }
+      val pairs = Vector(short -> long, long -> short)
+      val decisions = pairs.map { (snapshot, row) =>
+        val source = Query("SELECT ?::jsonb", Seq(s"[$snapshot]"))
+        val projected = Query("SELECT 0 AS position,'a'::text AS message_id,?::jsonb AS value", Seq(row))
+        val slow = outcome(Query("SELECT (?::jsonb) #> '{0}'::text[]", source.args))
+        val fast = outcome(Query("SELECT (?::jsonb) #> '{}'::text[]", Seq(row)))
+        (slow, fast, s.checked(c => projection(new UnitRead(c, Kind.Origin, Placement.Store), census(source, projected))))
+      }
+      val expected = Right(ref(canonicalJson(io.circe.parser.parse(short).toOption.get)))
+      assertEquals(decisions.map((slow, fast, _) => slow -> fast), Vector(expected -> Left(Refusal.Limit), Left(Refusal.Limit) -> expected))
+      assertEquals(decisions.map(_._3), Vector(Projection(1, false), Projection(1, false)))
     }
   }
 

@@ -32,17 +32,29 @@ private[chronicle] object PostgresFrozenTransferArchiveLegacy {
     */
   private[chronicle] def census(source: Query, projected: Query): Query = {
     val length = "CASE WHEN pg_catalog.jsonb_typeof(a.messages)='array' THEN pg_catalog.jsonb_array_length(a.messages) END"
+    val maxDepth = PostgresTransferFrozenBudget.MaxDepth
+    val beyondRenderer = s"strict $$.**{${maxDepth + 1}}"
+    val numbers = s"strict $$.**{0 to $maxDepth} ? (@.type() == \"number\")"
+    // Equal JSONB trees print identically except for numeric display scales. Walk matching numeric slots
+    // in native JSONB order without formatting them: rendering their text here could allocate precisely
+    // the giant decimal representations the renderer refuses. Deeper values also keep the old path.
+    val sameText = s"""NOT pg_catalog.jsonb_path_exists(e.value,'$beyondRenderer') AND NOT EXISTS (
+      SELECT FROM ROWS FROM (pg_catalog.jsonb_path_query(e.value,'$numbers'),
+        pg_catalog.jsonb_path_query(m.value,'$numbers')) AS pair(snapshot_number,row_number)
+      WHERE pg_catalog.scale(pair.snapshot_number::numeric) IS DISTINCT FROM pg_catalog.scale(pair.row_number::numeric))"""
     Query(s"""WITH legacy_array(messages) AS MATERIALIZED (${source.sql})
-      SELECT ($length) AS expected, compared.present, compared.equal,
+      SELECT ($length) AS expected, compared.present, compared.equivalent,
         (SELECT count(*) FROM (SELECT p.position FROM (${projected.sql}) p ORDER BY p.position
           LIMIT coalesce(($length)::bigint+1,0)) AS bounded) AS native
       FROM legacy_array a CROSS JOIN LATERAL (
-        SELECT count(m.position) AS present, count(*) FILTER (WHERE m.position IS NOT NULL
+        SELECT count(m.position) AS present, count(*) FILTER (WHERE CASE WHEN m.position IS NOT NULL
           AND (e.value -> 'id') IS NOT DISTINCT FROM pg_catalog.to_jsonb(m.message_id)
-          AND m.message_id IS NOT NULL AND e.value IS NOT DISTINCT FROM m.value) AS equal
+          AND m.message_id IS NOT NULL AND e.value IS NOT DISTINCT FROM m.value
+          AND pg_catalog.pg_column_size(e.value)=pg_catalog.pg_column_size(m.value)
+          THEN $sameText ELSE false END) AS equivalent
         FROM pg_catalog.jsonb_array_elements(CASE WHEN ($length) IS NULL THEN '[]'::jsonb ELSE a.messages END)
           WITH ORDINALITY AS e(value, ordinal)
-        LEFT JOIN LATERAL (SELECT p.position,p.message_id,p.value FROM (${projected.sql}) p
+        LEFT JOIN LATERAL (SELECT p.position,p.message_id,p.value #> '{}'::text[] AS value FROM (${projected.sql}) p
           WHERE p.position=(e.ordinal-1)::integer LIMIT 1) m ON true
       ) compared""", source.args ++ projected.args ++ projected.args)
   }
@@ -54,7 +66,7 @@ private[chronicle] object PostgresFrozenTransferArchiveLegacy {
       Query(s"SELECT position,message_id,value FROM ONLY ${c.table(LegacyPositions)} WHERE $RevisionWhere", args))
   }
 
-  final case class Projection(end: Int, equal: Boolean)
+  final case class Projection(end: Int, renderEquivalent: Boolean)
   def projection(c: PostgresFrozenTransferArchive.UnitRead, q: Query): Projection = c.must(q) { r =>
     val expected = r.getInt(1)
     c.need(!r.wasNull() && expected >= 0)

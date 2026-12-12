@@ -141,7 +141,7 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
     if (reverse && c.kind == Kind.Message) certifyLegacyEnds(c, rev)
     val slot = slots(c, rev, if (reverse) rev.files else -1, reverse)
     val through = at(if (reverse) 2 else 0, id, slot)
-    val entries = proof.filter(_.equal) match {
+    val entries = proof.filter(_.renderEquivalent) match {
       case Some(p) =>
         val origin = identified(Kind.Origin, Part.Archive(ArchiveOrigin.Legacy(id)))
         Vector(Entry(Span.One(origin), address(id, Some(p.end))))
@@ -161,7 +161,7 @@ private[chronicle] final class PostgresFrozenTransferArchiveOrder(index: Index, 
     val entry = p.exact(Key(Kind.Origin, Vector(part))).getOrElse(c.fail(Refusal.ManifestMismatch))
     val expected = address(id)
     c.need(entry.span == Span.One(identified(Kind.Origin, part)) && entry.locator.tuple.isEmpty, Refusal.ManifestMismatch)
-    if (entry.locator == expected) false // value mismatch or completed pre-certificate directory
+    if (entry.locator == expected) false // no equivalent rendering proved, or completed pre-certificate directory
     else entry.locator.parts match {
       case Vector(session, rev, Coordinate.Number(end)) if Vector(session, rev) == expected.parts =>
         c.need(position >= 0 && position < c.count(end, Refusal.ManifestMismatch), Refusal.InvalidRecord)
