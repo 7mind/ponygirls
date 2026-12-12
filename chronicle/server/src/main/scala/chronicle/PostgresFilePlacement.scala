@@ -76,6 +76,15 @@ private[chronicle] object PostgresFilePlacement {
       val locked=lockStatement(c)(Sql.one(c,"SELECT pg_try_advisory_lock(?,?)",lockClass,shard.value)(_.getBoolean(1)).get)
       Option.when(locked)(held(c,shard,"SELECT pg_advisory_unlock(?,?)")(work))
     }}.flatten
+    def tryUnnamedReclaim[A](shard: Shard,root: RootBinding)(work: => A): Option[A] = sessions.tryPlacementGateSession { c => session(c) {
+      val locked=lockStatement(c)(Sql.one(c,"SELECT pg_try_advisory_lock(?,?)",lockClass,shard.value)(_.getBoolean(1)).get)
+      if(!locked) None else held(c,shard,"SELECT pg_advisory_unlock(?,?)") {
+        if(!lockStatement(c)(PostgresTransferFence.tryUnnamedTransfer(c,sessionScoped=true))) None
+        else Using.resource(new AutoCloseable {
+          def close(): Unit = if(!c.isClosed) lockStatement(c)(PostgresTransferFence.unlockUnnamedTransfer(c))
+        })(_ => Option.when(PostgresTransferFence.unnamedReclaimActive(c,root))(work))
+      }
+    }}.flatten
   }
   /** The admission (not the SQL unit) was busy. The callback was never run. */
   final class EraseAdmissionBusy extends RuntimeException with scala.util.control.NoStackTrace

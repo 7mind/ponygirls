@@ -28,6 +28,10 @@ private[chronicle] object PostgresFileWrites {
     val placement=new PostgresFilePlacement(binding,bytes)
     val tag=hex(binding.encode)
 
+    def unnamedReclaim(db: Database,gate: Gate): PostgresUnnamedFileReclaim =
+      new PostgresUnnamedFileReclaim(db,gate,binding,bytes.unnamedReclaimBytes.getOrElse(
+        throw DomainError("config","unnamed reclaim requires a filesystem serving root")))
+
     def archive(db: Database,config: Config,layout: RevisionLayoutPolicy,raws: RawStream.Policy,logger: logstage.IzLogger,gate: Gate): PostgresArchive =
       new PostgresArchive(db,config,layout,raws,logger) { override private[chronicle] val fileStaging=Some(new Staging(External.this,gate)) }
     def uploads(db: Database,config: Config,policy: UploadPolicy,gate: Gate): PostgresUploads =

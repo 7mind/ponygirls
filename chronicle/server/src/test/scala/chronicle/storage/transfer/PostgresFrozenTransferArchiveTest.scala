@@ -324,7 +324,7 @@ private[transfer] abstract class PostgresFrozenTransferArchiveCases extends muni
               abandoned.uploadId)(r => r.getBytes(1).toVector -> r.getBoolean(2)).get)
             val (before, cleanedBefore) = saved()
             assert(!cleanedBefore)
-            val maintenance = PostgresMaintenance.external(f.db.maintenance, logstage.IzLogger(), Clock.systemUTC(), new PostgresFileWrites.Staging(ext, gate))
+            val maintenance = PostgresMaintenance.external(f.db.maintenance, logstage.IzLogger(), Clock.systemUTC(), new PostgresFileWrites.Staging(ext, gate), armUnnamedReclaim = false)
             read(maintenance.sweepUploads)
             val (after, cleanedAfter) = saved()
             assert(cleanedAfter)
