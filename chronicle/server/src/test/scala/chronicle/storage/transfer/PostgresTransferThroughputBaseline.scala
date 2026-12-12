@@ -5,7 +5,6 @@ import chronicle.{Fixtures as PgFixtures, Wire as ProductWire, *}
 import chronicle.api.{Chunk,Message}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files,Path}
-import java.sql.DriverManager
 import java.util.UUID
 import scala.util.Using
 import Manifest.*
@@ -169,12 +168,22 @@ private[transfer] object PostgresTransferThroughputBaseline {
       after = vals.lastOption.map((o,k,_) => (o,k)); more = vals.size == group
     }
     println(s"PLANT distinctTextKeys=${keys.size} distinctStoredVectors=${stored.size} registeredWidth=${text.dimensions}")
-    distribution("pieces,distinctTexts", "SELECT count(*),count(DISTINCT value->>'text') FROM ch_chunks")
+    val texts = scala.collection.mutable.HashSet.empty[String]
+    var prior = Option.empty[UUID]; var count = 0L; var total = 0L; var minimum = Option.empty[Int]; var maximum = Option.empty[Int]
+    more = true
+    while (more) {
+      val pred = prior.fold("")(_ => "WHERE id>?")
+      val vals = f.db.transaction(c => Sql.rows(c,s"SELECT id,value->>'text',octet_length(value::text) FROM ch_chunks $pred ORDER BY id LIMIT ?",(prior.toList :+ group)*) { r =>
+        (r.getObject(1,classOf[UUID]),r.getString(2),r.getInt(3))
+      })
+      vals.foreach { (_,s,n) => texts += s; count+=1; total+=n; minimum=Some(minimum.fold(n)(_.min(n))); maximum=Some(maximum.fold(n)(_.max(n))) }
+      prior=vals.lastOption.map(_._1); more=vals.size==group
+    }
+    println(s"PLANT pieces=$count distinctTexts=${texts.size} pieceJsonBytesMin=$minimum mean=${Option.when(count>0)(total.toDouble/count)} max=$maximum")
     distribution("origins,empty,min,p50,p90,p99,max","""SELECT count(*),count(*) FILTER(WHERE n=0),min(n),percentile_disc(0.5) WITHIN GROUP(ORDER BY n),percentile_disc(0.9) WITHIN GROUP(ORDER BY n),percentile_disc(0.99) WITHIN GROUP(ORDER BY n),max(n) FROM (SELECT g.id,count(c.id) n FROM ch_generations g LEFT JOIN ch_chunks c ON c.generation=g.id GROUP BY g.id) t""")
     distribution("passages,linksPerPassageMin,linksPerPassageMax", "SELECT count(*),min(n),max(n) FROM (SELECT count(*) n FROM ch_problem_pieces GROUP BY generation,passage_ordinal)t")
     distribution("databaseBytes,admissions", "SELECT pg_database_size(current_database()),(SELECT count(*) FROM pony_retrieval_enabled_accounts)")
     distribution("rawFiles,minFileBytes,meanFileBytes,maxFileBytes", "SELECT count(*),min(n),avg(n),max(n) FROM (SELECT sum(octet_length(content)) n FROM ch_epoch_raw GROUP BY epoch)t")
-    distribution("pieceJsonBytesMin,mean,max", "SELECT min(octet_length(value::text)),avg(octet_length(value::text)),max(octet_length(value::text)) FROM ch_chunks")
     distribution("messages,minWidth,meanWidth,maxWidth,rawBytes,postings,recordKeys", "SELECT count(*),min(octet_length(value->>'text')),avg(octet_length(value->>'text')),max(octet_length(value->>'text')),(SELECT sum(octet_length(content)) FROM ch_epoch_raw),(SELECT count(*) FROM ch_search_words),(SELECT count(*) FROM ch_epoch_records) FROM ch_epoch_messages")
   }
 
@@ -235,21 +244,21 @@ private[transfer] object PostgresTransferThroughputBaseline {
     finally finish.unsafeRunSync()
   }
 
-  // Restart only the cluster created by the parent pg-one invocation for this main: corroborate
-  // the marker against the connected server's own data_directory. Never evict the OS cache.
-  private def restart(): Unit = {
-    val jdbc = PostgresAdapter.named().get
-    val root = Path.of(sys.env("PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT")).toRealPath()
-    require(root.getFileName.toString.startsWith("chronicle-pg-one."))
-    val data = root.resolve("data").toRealPath()
-    Using.resource(DriverManager.getConnection(jdbc,"postgres",PgFixtures.databasePassword)) { c =>
-      require(Path.of(Sql.one(c,"SHOW data_directory")(_.getString(1)).get).toRealPath() == data)
-      val storage = Files.getFileStore(data)
-      println(s"CLUSTER storage=${storage.`type`()} sharedBuffers=${Sql.one(c,"SHOW shared_buffers")(_.getString(1)).get} restartingOwnedPostmaster=true droppedOsCache=false")
-      require(Vector("fsync","synchronous_commit","full_page_writes").forall(name => Sql.one(c,"SELECT current_setting(?)",name)(_.getString(1)).contains("on")))
-    }
-    val ctl = Path.of(sys.env("POSTGRES_HOME"),"bin","pg_ctl")
-    require(new ProcessBuilder(ctl.toString,"-D",data.toString,"-l",root.resolve("server.log").toString,"-m","fast","-w","restart").inheritIO().start().waitFor()==0)
+  // Do not stop or restart PostgreSQL. Eviction on the verified private server keeps the
+  // listener continuously bound, and the OS cache is not ours to drop. The extension lives
+  // in the runner database, not in the service's fenced schema.
+  private def cold(database: String): Unit = verifiedAdmin(None) { (c,data) =>
+    require(Vector("fsync","synchronous_commit","full_page_writes").forall(name => Sql.one(c,"SELECT current_setting(?)",name)(_.getString(1)).contains("on")))
+    Sql.exec(c,"CREATE EXTENSION IF NOT EXISTS pg_buffercache WITH SCHEMA public")
+    val oid = Sql.one(c,"SELECT oid::bigint FROM pg_database WHERE datname=?",database)(_.getLong(1)).get
+    val size = Sql.one(c,"SHOW shared_buffers")(_.getString(1)).get
+    Sql.exec(c,"CHECKPOINT")
+    val (evicted,flushed,skipped) = Sql.one(c,"SELECT buffers_evicted,buffers_flushed,buffers_skipped FROM public.pg_buffercache_evict_all()") { r =>
+      (r.getInt(1),r.getInt(2),r.getInt(3))
+    }.get
+    val retained = Sql.one(c,"SELECT count(*) FROM public.pg_buffercache WHERE reldatabase=?::oid",oid)(_.getLong(1)).get
+    println(s"CLUSTER storage=${Files.getFileStore(data).`type`()} sharedBuffers=$size evicted=$evicted flushed=$flushed skipped=$skipped fixtureBuffersRemaining=$retained postmasterRestarted=false droppedOsCache=false")
+    require(retained == 0,s"cold control unavailable: $retained fixture buffers remain")
   }
   /** Shared with subsequent family mains. Use inside the durable pg-one runner: create the
     * private catalogue, publish the control, plant all native rows BEFORE freeze, inventory its
@@ -278,7 +287,7 @@ private[transfer] object PostgresTransferThroughputBaseline {
         case SourceStanding.Frozen(w) if w.request.id.value == id => w
         case _ => throw TransferFailure(Refusal.SourceChanged)
       }
-      for (cache <- Vector("fresh-server-fresh-jvm-os-uncontrolled","same-server-warm-jvm")) directory { p =>
+      for (cache <- Vector("evicted-fixture-buffers-fresh-jvm-os-uncontrolled","same-server-warm-jvm")) directory { p =>
         println(s"VOLUME fixture=$label cache=$cache filesystem=${Files.getFileStore(p).`type`()} newVolume=true; cold describes startup, not cold storage for subsequent phases; reader-only and assembly are separate invocations")
         walk(s"$label/$cache",f,frozen,meter,p,profile,sample)
       }
@@ -298,11 +307,18 @@ private[transfer] object PostgresTransferThroughputBaseline {
       withPlant(shape,n) { (f,frozen,_) =>
         val width = f.config.embedding.dimensions
         for (profile <- Vector(false,true)) {
-          restart()
+          cold(f.config.jdbcUrl.split('/').last)
           val name = PostgresTransferThroughput.getClass.getName.stripSuffix("$")
           val process = new ProcessBuilder(Path.of(sys.props("java.home"),"bin","java").toString,"-cp",sys.props("java.class.path"),name,
             "child",f.schema.stripPrefix("fence_"),width.toString,s"$shape-$n",profile.toString,frozen.request.id.value.toString,(shape=="historical" && n>=100000).toString)
-          require(process.inheritIO().start().waitFor()==0,s"baseline child failed: $shape/$n profile=$profile")
+          val child = process.inheritIO().start()
+          try {
+            require(child.waitFor(1,java.util.concurrent.TimeUnit.DAYS),s"measurement did not finish in one day: $shape/$n")
+            require(child.exitValue()==0,s"baseline child failed: $shape/$n profile=$profile")
+          } finally if (child.isAlive) {
+            child.destroy()
+            if (!child.waitFor(5,java.util.concurrent.TimeUnit.SECONDS)) child.destroyForcibly()
+          }
         }
       }
     }

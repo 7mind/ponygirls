@@ -8,12 +8,13 @@ import java.sql.{Connection,DriverManager,PreparedStatement,ResultSet,Statement}
 import java.time.Duration
 import java.util.{Properties,UUID}
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong,LongAdder}
+import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong,DoubleAccumulator,LongAdder}
 import jdk.jfr.Recording
 import jdk.jfr.consumer.RecordingFile
 import org.postgresql.PGConnection
 import ponygirls.runtime.JdbcConnectionFactory
 import scala.jdk.CollectionConverters.*
+import scala.jdk.OptionConverters.*
 import scala.sys.process.*
 import scala.util.Using
 import Manifest.*
@@ -26,14 +27,45 @@ object PostgresTransferThroughput {
   def load: Double = ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
   def source(): Unit = println(s"SOURCE commit=${Seq("git","rev-parse","HEAD").!!.trim} dirty=${Seq("git","status","--porcelain").!!.nonEmpty} processors=${Runtime.getRuntime.availableProcessors()} heapMax=${Runtime.getRuntime.maxMemory()} load1=$load")
 
-  /** The owned fence fixture validates the runner database, allocates a private database and drops
-    * only that database at exit. Width changes the product catalogue before its first initialize. */
-  def withFixture[A](width: Int)(use: (PostgresTransferFenceFixture.Fixture,Traffic) => A): A = PostgresTransferFenceFixture.owned { owned =>
-    val config = owned.config.copy(embedding=owned.config.embedding.copy(dimensions=width))
-    val meter = new Traffic
-    Using.resource(Database.withFactory(config,IndexProfileCatalog.current(config),meter)) { db =>
-      use(new PostgresTransferFenceFixture.Fixture(config,owned.schema,owned.outside,db),meter)
+  /** pg-one has verified the TCP endpoint, and the meter never releases its port. Verify on
+    * this connection too, BEFORE using any superuser operation, even on cleanup. On failure
+    * issue no cleanup SQL: pg-one disposes of its private cluster by data directory. */
+  private[transfer] def verifiedAdmin[A](database: Option[String])(run: (Connection,Path) => A): A = {
+    val base = PostgresAdapter.named().getOrElse(throw new IllegalStateException(PostgresAdapter.unowned))
+    val root = Path.of(sys.env("PONYGIRLS_OWNED_CHRONICLE_POSTGRES_ROOT")).toRealPath()
+    require(root.getFileName.toString.startsWith("chronicle-pg-one."))
+    val data = root.resolve("data").toRealPath()
+    val url = database.fold(base) { name =>
+      require(name.matches("fence_db_[0-9a-f]{32}")); base.take(base.lastIndexOf('/')+1)+name
     }
+    Using.resource(DriverManager.getConnection(url,"postgres",PgFixtures.databasePassword)) { c =>
+      require(Path.of(Sql.one(c,"SHOW data_directory")(_.getString(1)).get).toRealPath() == data,"unowned measurement endpoint")
+      run(c,data)
+    }
+  }
+  def withFixture[A](width: Int)(use: (PostgresTransferFenceFixture.Fixture,Traffic) => A): A = {
+    val initial = PgFixtures.config(); val suffix = UUID.randomUUID().toString.replace("-","")
+    val role = s"fence_$suffix"; val database = s"fence_db_$suffix"; val outside = s"Behind $suffix"
+    verifiedAdmin(None) { (c,_) =>
+      Sql.exec(c,s"CREATE ROLE $role LOGIN PASSWORD '${PgFixtures.databasePassword}'")
+      Sql.exec(c,s"CREATE DATABASE $database TEMPLATE template0")
+    }
+    verifiedAdmin(Some(database)) { (c,_) =>
+      val second = PostgresTransferFenceFixture.quote(outside)
+      Sql.exec(c,"CREATE EXTENSION vector"); Sql.exec(c,"CREATE EXTENSION pg_trgm")
+      Sql.exec(c,s"CREATE SCHEMA $role AUTHORIZATION $role"); Sql.exec(c,s"CREATE SCHEMA $second AUTHORIZATION $role")
+      Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET search_path TO $role,$second,public")
+      Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET statement_timeout TO '1000ms'")
+      Sql.exec(c,s"ALTER ROLE $role IN DATABASE $database SET lock_timeout TO '250ms'")
+    }
+    val config = initial.copy(jdbcUrl=initial.jdbcUrl.take(initial.jdbcUrl.lastIndexOf('/')+1)+database,databaseUser=role,
+      embedding=initial.embedding.copy(dimensions=width))
+    val meter = new Traffic
+    val result = Using.resource(Database.withFactory(config,IndexProfileCatalog.current(config),meter)) { db =>
+      use(new PostgresTransferFenceFixture.Fixture(config,role,outside,db),meter)
+    }
+    verifiedAdmin(None) { (c,_) => Sql.exec(c,s"DROP DATABASE $database"); Sql.exec(c,s"DROP ROLE $role") }
+    result
   }
   def directory[A](use: Path => A): A = {
     val path = Files.createTempDirectory("chronicle-throughput-")
@@ -47,6 +79,9 @@ object PostgresTransferThroughput {
     private[transfer] var distinctOrdinals = 0L
     private[transfer] var lastOrdinal = Option.empty[(UUID,Int,UUID)]
     private val pids = ConcurrentHashMap.newKeySet[Int]()
+    private val closedCpu = new LongAdder
+    private def cpu(pid: Int): Long = ProcessHandle.of(pid).toScala.flatMap(_.info().totalCpuDuration().toScala).fold(0L)(_.toNanos)
+    def backendCpuNanos: Long = closedCpu.sum() + pids.asScala.iterator.map(cpu).sum
     def backendRss: Long = pids.asScala.iterator.map { pid =>
       try Files.readAllLines(Path.of(s"/proc/$pid/status")).asScala.find(_.startsWith("VmRSS:")).fold(0L)(_.split("\\s+")(1).toLong*1024)
       catch { case _: java.nio.file.NoSuchFileException => 0L }
@@ -88,12 +123,13 @@ object PostgresTransferThroughput {
       val pid = c.unwrap(classOf[PGConnection]).getBackendPID
       pids.add(pid)
       wrap(classOf[Connection]) { (m,a) =>
+        val endingCpu = if (m.getName == "close") cpu(pid) else 0L
         val result = invoke(c,m,a)
         m.getName match {
           case "prepareStatement" => stmt(classOf[PreparedStatement],result,a(0).toString)
           case "createStatement" => stmt(classOf[Statement],result,"")
           case "commit" => commits.increment(); result
-          case "close" => pids.remove(pid); result
+          case "close" => if (pids.remove(pid)) closedCpu.add(endingCpu); result
           case _ => result
         }
       }
@@ -144,7 +180,9 @@ object PostgresTransferThroughput {
       traffic.ordinalRows = 0; traffic.distinctOrdinals = 0; traffic.lastOrdinal = None
       val peakHeap,peakBackend = new AtomicLong
       val running = new AtomicBoolean(true)
+      val maxLoad = new DoubleAccumulator(math.max,0d)
       def sample(): Unit = {
+        maxLoad.accumulate(load)
         peakHeap.accumulateAndGet(ManagementFactory.getMemoryMXBean.getHeapMemoryUsage.getUsed,math.max)
         peakBackend.accumulateAndGet(traffic.backendRss,math.max)
       }
@@ -156,9 +194,10 @@ object PostgresTransferThroughput {
       try {
         rec.foreach { r => r.enable("jdk.FileForce").withThreshold(Duration.ZERO).withStackTrace(); r.start() }
         sample(); sampler.start()
-        val cpu = os.getProcessCpuTime; val t = System.nanoTime()
-        val result = use(count)
+        val cpu = os.getProcessCpuTime; val backendCpu = traffic.backendCpuNanos; val t = System.nanoTime()
+        val result = scala.util.Try(use(count))
         val secs = (System.nanoTime()-t)/1e9; val cpuSec = (os.getProcessCpuTime-cpu)/1e9
+        val backendCpuSec = (traffic.backendCpuNanos-backendCpu)/1e9
         running.set(false); sampler.join(); sample()
         rec.foreach(_.stop())
         val force = rec.map(forces); val sql = traffic.executes.sum()-e
@@ -166,15 +205,16 @@ object PostgresTransferThroughput {
         val hasPage = count.pages != 0
         val reads = hasPage && count.observations == count.pages
         val unavailable = if (hasPage) "\"not returned by the assembly on this base\"" else "NA"
+        val temporary = if (result.isSuccess) (temp()-tmp).toString else "NA"
         val ordinal = if (traffic.countOrdinals) s" examinedOrdinals=${traffic.ordinalRows} distinctOrdinals=${traffic.distinctOrdinals} ordinalsPerS=${rate(traffic.distinctOrdinals,secs)}" else ""
-        println(s"M fixture=$label phase=$phase kind=${kind.fold("-")(_.toString)} profile=$profile seconds=$secs cpuSeconds=$cpuSec " +
-          s"load=$load0->$load checked=${traffic.checks.sum()-u} executes=$sql commits=${traffic.commits.sum()-c} forces=${force.fold("NA")(_.toString)} " +
-          s"sampledHeapPeak=${peakHeap.get} sampledBackendRSSPeak=${peakBackend.get} databaseTempBytesDelta=${temp()-tmp} " +
+        println(s"M fixture=$label phase=$phase kind=${kind.fold("-")(_.toString)} profile=$profile seconds=$secs jvmCpuSeconds=$cpuSec backendCpuSeconds=$backendCpuSec " +
+          s"completed=${result.isSuccess} load=$load0->$load sampledMaxLoad=${maxLoad.get} checked=${traffic.checks.sum()-u} executes=$sql commits=${traffic.commits.sum()-c} forces=${force.fold("NA")(_.toString)} " +
+          s"sampledHeapPeak=${peakHeap.get} sampledBackendRSSPeak=${peakBackend.get} databaseTempBytesDelta=$temporary " +
           s"pages=${count.pages} emptyPages=${count.empty} singletonPages=${count.singleton} eof=${if (hasPage) count.eof else "NA"} " +
           s"steps=${count.steps} returned=${count.rows} consumedParents=${if (reads) count.rows else unavailable} candidates=${if (reads) count.candidates else unavailable} nativeCharge=${if (reads) count.charged else unavailable} " +
           s"frameBytes=${if (hasPage) count.bytes else "NA"} rowsPerS=${if (hasPage) rate(count.rows,secs) else "NA"} frameMBPerS=${if (hasPage) rate(count.bytes,secs*1e6) else "NA"} " +
           s"occupancy=${rate(count.rows,count.pages.toDouble)} executesPerRow=${rate(sql,count.rows.toDouble)} forcesPerPage=${force.fold("NA")(rate(_,count.pages.toDouble))}$ordinal")
-        result
+        result.get
       } finally { traffic.countOrdinals = false; running.set(false); if (sampler.isAlive) sampler.join(); rec.foreach(_.close()) }
     }
   }
