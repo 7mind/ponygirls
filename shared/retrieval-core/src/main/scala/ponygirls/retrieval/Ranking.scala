@@ -48,10 +48,29 @@ object ReadDeadline {
     } catch { case NonFatal(error) => check(); throw error }
   }
 }
+/** An internal input to one rank, not an explicit `among` scope or an exact-scan request. */
+final class RankRestriction private (val values: Set[String]) {
+  override def equals(other: Any): Boolean = other match {
+    case that: RankRestriction => values==that.values
+    case _ => false
+  }
+  override def hashCode: Int = values.hashCode
+}
+object RankRestriction {
+  def of(ids: IterableOnce[String]): RankRestriction = {
+    val values=ids.iterator.toSet
+    RetrievalChecks(values.forall(RetrievalChecks.nonemptyKey),"invalid","invalid rank restriction")
+    new RankRestriction(values)
+  }
+}
 final case class RankRequest(scope: RetrievalScope, mode: RetrievalMode, plan: Option[LexPlan], excluded: Vector[TermPlan],
   reach: HybridReach, policy: WordCandidates, window: SemanticWindow, scan: RankRequest.SemanticScan, sourceOrder: SourceOrder,
-  perSource: Int, page: RankPage, deadline: ReadDeadline) {
+  perSource: Int, page: RankPage, deadline: ReadDeadline, restriction: Option[RankRestriction] = None) {
   private[retrieval] def check(windowBound: Long): Unit = {
+    if(restriction.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+    checkWithRestriction(windowBound)
+  }
+  private[retrieval] def checkWithRestriction(windowBound: Long): Unit = {
     import RankRequest.*
     val lexical=mode==RetrievalMode.Lexical
     RetrievalChecks(perSource>=1 && perSource<=MaxPerSource,"invalid","invalid retrieval evidence depth")
