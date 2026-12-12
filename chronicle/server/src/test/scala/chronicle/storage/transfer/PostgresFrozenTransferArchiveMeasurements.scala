@@ -353,6 +353,9 @@ object PostgresFrozenTransferArchiveMeasurements {
               val source = PostgresFrozenTransferArchiveLegacy.message(s, revision, position)
               plan(s, s"$label message size", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT pg_catalog.pg_column_size(value)::bigint,pg_catalog.pg_column_compression(value),pg_catalog.current_setting('server_encoding')='UTF8' FROM datum"))
               plan(s, s"$label message render", source.copy(sql = s"WITH datum(value) AS MATERIALIZED (${source.sql}) SELECT value::text FROM datum"))
+              val c = new PostgresFrozenTransferArchive.UnitRead(s, Kind.Message, Placement.Store)
+              val row = PostgresFrozenTransferArchiveLegacy.messageRow(c, revision, position)
+              plan(s, s"$label message row render", row.copy(sql = s"WITH datum(value) AS MATERIALIZED (${row.sql}) SELECT value::text FROM datum"))
             }
             unit(s"late file plans $label") { s =>
               PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.Revisions))
@@ -458,6 +461,12 @@ object PostgresFrozenTransferArchiveMeasurements {
           probes.foreach { (n, r) =>
             System.gc() // isolate each diagnostic's JVM allocation from the loaded fixture
             unit(s"legacy message of $n")(s => rendering(s, s"legacy message of $n", PostgresFrozenTransferArchiveLegacy.message(s, r, 0)))
+            System.gc()
+            unit(s"legacy point row of $n") { s =>
+              PostgresFrozenTransferRead.requireOrders(s, Vector(PostgresFrozenTransferArchive.LegacyPositions))
+              val c = new PostgresFrozenTransferArchive.UnitRead(s, Kind.Message, Placement.Store)
+              rendering(s, s"legacy point row of $n", PostgresFrozenTransferArchiveLegacy.messageRow(c, r, 0))
+            }
           }
           }
         }
