@@ -1,0 +1,16 @@
+name: dual-tests-driven-design
+description: >-
+  Default way to design and build an application, service or component in any
+  language. Every component is an interface with implementations; business
+  logic depends on interfaces only; every integration point (database, queue,
+  transport, file system, third-party API, another service) has a hand-written
+  in-memory dummy beside its real implementation, both in the main sources;
+  tests are written once against interfaces and run on dummies and on real
+  implementations. Bonus with distage or its ports: services as roles of one
+  launcher, the whole product in one process on dummies (a micro-monolith).
+  Gives the rules, the order of work (logic and dummies first, real
+  integrations last) and the tooling. TRIGGER when starting a
+  project, service or component; adding or changing an integration point;
+  choosing a layout, wiring or DI; splitting a system into services; or before
+  writing code that would need mocks. SKIP for one-off scripts and pure
+  libraries. Changes inside existing code follow that project's architecture.
