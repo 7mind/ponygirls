@@ -54,7 +54,14 @@ private[clickhouse] object ClickHouseTransferKindSeam {
     * persisted family cursor. Control adds its intents, headers, claims, deletions, progress and receipt.
     * streamed names fields consumed a grid window at a time rather than together with the parent. */
   final case class Cost(versions: Long, bytes: Long, largestRow: Long, stageRows: Long, characters: Long,
-    inserts: Int, continuationBytes: Int, streamed: Set[ValueField])
+    inserts: Vector[InsertCost], continuationBytes: Int, streamed: Set[ValueField])
+  /** One indivisible product INSERT in plan order, including its exact private address. Bounds are
+    * inclusive: rows, value characters, encoded bytes of all frames and the largest single frame,
+    * and bytes of the eventual collector reference (before the receipt encoder). Control bounds the
+    * list, prices each intent/name/receipt with its native encoders, and checks the executing plan.
+    * No payload, predicted stage id or prospective acknowledgement belongs here. */
+  final case class InsertCost(table: StagedTable, namespace: String, source: String, rows: Int, characters: Long,
+    encodedBytes: Long, largestFrame: Long, collectorReferenceBytes: Int)
 
   /** Exactly one physical statement. Control reserves a fresh id via an exact intent before sending it. */
   final case class ProductInsert(table: StagedTable, namespace: String, source: String, rows: Vector[StagedRow])
