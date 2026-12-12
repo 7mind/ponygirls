@@ -20,6 +20,9 @@ private[mongodb] object MongoTransferArchiveCensus {
   final case class OriginSlot(id: ArchiveOrigin, extent: RevisionExtent, records: Int) {
     def key: Key = archiveKey(Kind.Origin, id)
   }
+  val RecordRangeBytes = 112L
+  val RecordRangeSpan = BlockBytes / 16
+  val RecordRangeKeys = 128
   final case class RawRange(origin: ArchiveOrigin, from: Long, until: Long, first: Int, end: Int) {
     def key: Key = archiveKey(Kind.RecordKey, origin, Part.Num(end - 1), Part.Hash(LastDigest))
   }
@@ -260,13 +263,13 @@ private[mongodb] object MongoTransferArchiveCensus {
               var pending = Option.empty[RawRange]
               var keys = 0
               def flush(): Unit = {
-                pending.foreach { span => charge(meter.focus, 112); ranges += span }
+                pending.foreach { span => charge(meter.focus, RecordRangeBytes); ranges += span }
                 pending = None
                 keys = 0
               }
               records = rawLines(bytes, taken, before.records, meter) { (start, stop, record, next, lineKeys) =>
                 if (lineKeys > 0) {
-                  if (pending.exists(span => from + stop - span.from > BlockBytes / 16 || keys.toLong + lineKeys > 128)) flush()
+                  if (pending.exists(span => from + stop - span.from > RecordRangeSpan || keys.toLong + lineKeys > RecordRangeKeys)) flush()
                   pending = Some(pending.fold(RawRange(of.origin, from + start, from + stop, record, next))(
                     span => span.copy(until = from + stop, end = next)))
                   keys += lineKeys

@@ -579,7 +579,7 @@ final class MongoTransferProtocolTest extends ServerSuite {
         _ <- IO(assertEquals(error.kind, Some(deferred)))
         state <- target.standing()
         _ <- IO(assert(state.isInstanceOf[TargetStanding.Empty]))
-      } yield () }
+              } yield () }
     }.unsafeRunSync()
   }
 

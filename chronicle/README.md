@@ -4964,3 +4964,28 @@ charged); 2,048 collector locators / 4 MiB charged (2,049 locators were refused 
 response). The continuation census, window gaps and 1.5 MiB value ceiling use the measurements above.
 A capacity refusal (`Limit`) names the kind and range; preserve the frozen source rather than trimming
 history. A hardening review must precede any transfer of production.
+
+#### MongoDB committed archive import
+
+The default importer also installs the committed archive family (18–25) for store placement. It preserves
+source identity and tombstones; revision bindings, original epoch UUIDs and historical cuts; ordered messages;
+and file paths, lengths, hashes and raw bytes. The target derives record keys from committed raw bytes and
+re-emits legacy and epoch origins from the actual product revision history. The frozen preflight compares
+message chains, message measures, raw states and every file cut; promotion uses product codecs only after
+the common controller validates the whole stage. No reserved archive can serve. Recovery uses the journaled
+position; an exact replay consumes no second copy. No record-key collection or transfer payload is installed
+in the serving layout.
+
+This family does not install extents, retained ingest receipts, terminal uploads or their part markers
+(26–29). A source that holds one is refused with its kind and occupied range before reservation. A published
+source also needs its generation imported by the publication family; this slice does not install it. Preserve
+the frozen PostgreSQL source when a bound or product inverse refuses rather than omitting or editing records.
+A hardening review precedes any transfer of production.
+
+Admission uses the archive readback's ceilings above: 8 MiB for a semantic value or reconstructed product
+value, and 128 MiB of charged metadata and locators, not a heap or outage guarantee. The run's own BSON,
+grid-window and write budgets can refuse a smaller value when its product and staged work must fit together.
+The 4 MiB raw line ceiling includes its line ending: the import probe uses a 4,194,305-byte line, and refuses
+its File range before reserving. It does not impose a 4 MiB ceiling on a file. Bounded units that resolve an
+epoch's native base may visit earlier revisions of that source; the bound is on a unit, not the total number
+of units a deep history needs. There is no new index or transfer layout.
