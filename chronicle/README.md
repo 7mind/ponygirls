@@ -800,6 +800,8 @@ its operation: a positive, zero-invalidation cohort without a matching operation
 Unsupported result shapes, including blocked results and extra JSON fields, also refuse; no selection is rerun.
 
 A live source's cohort has both exact-run and source/target postings, even when the member's run is historical.
+If the exact job and run still stand, they must name that member's source; a different current run does not
+supply evidence about a historical run.
 A purged or absent source leaves identity under the request only, with original prior pin and independent completion
 and retirement witnesses. A retirement-only member is not complete. Cleanup cannot fold an identity-only member
 again; an ordinary native purge that already folded a count cannot reconstruct the erased identities. Each

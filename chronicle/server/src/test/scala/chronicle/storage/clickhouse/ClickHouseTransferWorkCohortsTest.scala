@@ -141,19 +141,67 @@ final class ClickHouseTransferWorkCohortsTest extends ClickHouseTransferFixture 
     assertNotEquals(replaced.run, first.run)
     val source = new FrozenMemory(targetId(f), authority)
     val seam = new ClickHouseTransferWorkCohorts(deployment, Engines.config(f.db, Engines.Units), batches)
-    val restored = seam.restore(portable.kind, seam.stage(portable).document)
-    store.writing { v =>
-      CohortRows.memberRows(first).foreach(r => v.delete(r.kind, r.key))
-      val stage = new ClickHouseTransferClosure(v, source.reservation.binding, batches, _ => seam,
-        (_, _, _, _) => fail("member promotion tried to recover a discarded stage"))
-      seam.promote(v, stage, restored, None).install(v, Vector.empty)
+    def reinstall(record: Record.CohortMember): Unit = {
+      val restored = seam.restore(record.kind, seam.stage(record).document)
+      store.writing { v =>
+        CohortRows.memberRows(CohortRows.member(v, ref).get).foreach(r => v.delete(r.kind, r.key))
+        val stage = new ClickHouseTransferClosure(v, source.reservation.binding, batches, _ => seam,
+          (_, _, _, _) => fail("member promotion tried to recover a discarded stage"))
+        seam.promote(v, stage, restored, None).install(v, Vector.empty)
+      }
     }
+    reinstall(portable)
     assertEquals(store.reading(CohortRows.byRun(_, "a", first.job, first.run)).map(_.ref), Some(ref))
     assertEquals(store.reading(CohortRows.byRun(_, "a", replaced.job, replaced.run)).map(_.ref), Some(replaced.ref))
     def check(): Unit = {
       val h = native(f).current().get
       store.reading(ClickHouseTransferWorkCohortsRead.check(_, ExportWitness.Target(source.reservation, NativeHead(targetId(f), h.sequence, utf8(h.id)))))
     }
+    check()
+    val b = store.ingest("a", Fixtures.snapshot())
+    val jobB = store.reading(v => JobRows.value(JobRows.kind, v.get(JobRows.kind.name, JobRows.kind.key(b.jobId)).get.body))
+    val substituted = portable.copy(run = Run(jobB.id, jobB.run))
+    def bindingRefused(work: => Any): Unit = {
+      val error = refused(Refusal.MissingLink, Some(Logical.CohortMember))(work)
+      assertEquals(error.range, Some(rangeOf(key(substituted))))
+    }
+
+    // Exercise the sole Work part's frozen pass: this branch does not register Job or its archive parents.
+    val requestRow = store.reading(v => ClickHouseTransferWorkCohortsProducts.project(CohortRows.request(v, "a", id).get))
+    val job = Record.Job(jobB.id, RevisionId(b.sessionId, b.revision), jobB.profile, jobB.run, jobB.state, jobB.attempts,
+      jobB.fence, jobB.until.map(Instant.ofEpochMilli), jobB.error, jobB.failureStage, jobB.completed, jobB.total,
+      jobB.retryEpoch, jobB.consecutive, None, jobB.indexingEpoch, jobB.waitingSince.map(Instant.ofEpochMilli), jobB.bulk)
+    val sources = Vector(a, b).map { ingest => store.reading { view =>
+      val kind = SrcRow.kind
+      val row = SrcRow.value(view.get(kind.name, kind.key(ingest.sessionId)).get)
+      Record.Source(row.id, row.owner, row.key, row.head, row.published.map(_.generation), row.tombstone)
+    }}
+    val records = sources ++ Vector(requestRow, substituted, job)
+    val frozen = new FrozenMemory(targetId(f), records)
+    val sealedKinds = Logical.values.toVector.map { k =>
+      val acc = new KindAccumulator(k)
+      records.filter(_.kind == k).sortBy(key)(using keyOrder).foreach(acc.add)
+      acc.finish()
+    }
+    val admitting = run(seam.admitFrozen(frozen, seal(frozen.frozen.header, sealedKinds)))
+    val input = new ClickHouseTransferKindSeam.FrozenRecord {
+      val source = frozen
+      def block(field: ValueField, offset: Long): IO[Record.ValueBlock] = IO(fail("inline records have no windows"))
+    }
+    run(admitting.cost(requestRow, input))
+    bindingRefused(run(admitting.cost(substituted, input)))
+
+    val unchanged = head(f)
+    bindingRefused(reinstall(substituted))
+    assertEquals(head(f), unchanged)
+    assertEquals(store.reading(CohortRows.byRun(_, "a", jobB.id, jobB.run)), None)
+    // Substitute both the canonical member and the posting: comparing projections alone is not enough.
+    store.writing { v =>
+      CohortRows.memberRows(first).foreach(r => v.delete(r.kind, r.key))
+      CohortRows.memberRows(first.copy(job = jobB.id, run = jobB.run)).foreach(v.put)
+    }
+    bindingRefused(check())
+    reinstall(portable)
     check()
     store.writing { v =>
       val m = CohortRows.member(v, ref).get

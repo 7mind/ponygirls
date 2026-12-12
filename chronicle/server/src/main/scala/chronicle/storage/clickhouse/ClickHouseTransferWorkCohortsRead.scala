@@ -108,6 +108,7 @@ private[clickhouse] object ClickHouseTransferWorkCohortsRead {
       val parent = requestKey(m.ref.owner, m.ref.request)
       val q = indexed.getOrElse(parent, refuse(k, Refusal.MissingLink))
       val row = Products.project(view, m)
+      Products.checkNativeRun(view, row)
       val product = Products.member(row, parent, q.profile, sourceRows(row.owner -> row.session))
       requireAt(k, product.profile == m.profile && product.identityOnly == m.identityOnly, Refusal.InvalidRecord)
       requireAt(k, scope.add((m.ref.owner, m.job, m.run)), Refusal.Duplicate)

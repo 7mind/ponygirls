@@ -55,6 +55,8 @@ private[clickhouse] final class ClickHouseTransferWorkCohorts(declaration: Archi
   def admitFrozen(source: ExportView, manifest: SealedManifest): IO[ClickHouseTransfer.FrozenPlan] = IO.defer {
     val requests = mutable.HashMap.empty[Key, (String, String)]
     val sessions = mutable.HashSet.empty[UUID]
+    val memberJobs = mutable.HashSet.empty[UUID]
+    val retained = mutable.HashMap.empty[UUID, Products.RetainedRun]
     val receipts = mutable.HashMap.empty[Key, (Option[Products.Receipt], Long)]
     val sources = mutable.HashMap.empty[UUID, Products.Source]
     val snapshot = source.witness.snapshot
@@ -83,7 +85,7 @@ private[clickhouse] final class ClickHouseTransferWorkCohorts(declaration: Archi
         case row => refuse(key(row), Refusal.InvalidRecord)
       }
       _ <- walk(Logical.CohortMember) {
-        case r: Record.CohortMember => admit(r); sessions.add(r.session); ()
+        case r: Record.CohortMember => admit(r); sessions.add(r.session); memberJobs.add(r.run.job); ()
         case row => refuse(key(row), Refusal.InvalidRecord)
       }
       _ <- IO.defer(if (requests.isEmpty) IO.unit else walk(Logical.Mutation) {
@@ -98,6 +100,10 @@ private[clickhouse] final class ClickHouseTransferWorkCohorts(declaration: Archi
         case s: Record.Source if sessions(s.session) =>
           requireAt(key(s), encode(s).size <= SourceFrameBytes / 4L, Refusal.Limit)
           sources.update(s.session, Products.Source(s.owner, s.tombstone))
+        case _ => ()
+      })
+      _ <- IO.defer(if (memberJobs.isEmpty) IO.unit else walk(Logical.Job) {
+        case j: Record.Job if memberJobs(j.job) => retained.update(j.job, Products.RetainedRun(j.run, j.revision.session, None))
         case _ => ()
       })
     } yield new ClickHouseTransfer.FrozenPlan {
@@ -130,6 +136,7 @@ private[clickhouse] final class ClickHouseTransferWorkCohorts(declaration: Archi
             val parent = requestKey(r.owner, r.request)
             val (q, bytes) = found.getOrElse(parent, refuse(k, Refusal.MissingLink))
             requireAt(k, scratch.frameBytes + bytes + (if (sources.contains(r.session)) SourceFrameBytes else 0L) <= bounds.bytes, Refusal.Limit)
+            Products.checkRun(r, retained.get(r.run.job))
             val m = Products.member(r, parent, q.profile, sources.get(r.session))
             val source = r.owner -> r.session
             perSource(source) += 1
@@ -162,6 +169,8 @@ private[clickhouse] final class ClickHouseTransferWorkCohorts(declaration: Archi
         val parent = requestKey(r.owner, r.request)
         val q = typedRequest(s.get(Link.Exact(parent)).getOrElse(refuse(k, Refusal.MissingLink)), parent)
         // Profile comes from the request projection, never from a current job or from its receipt profile.
+        // Preflight joins the sealed Job census; control proves the restored frames against that same seal.
+        // Promotion checks the job again from product state, after the earlier Job kind has been installed.
         Products.member(r, key(q), q.targetProfile, stageSource(s, r))
       case _ => refuse(k, Refusal.InvalidRecord)
     }
@@ -196,6 +205,7 @@ private[clickhouse] final class ClickHouseTransferWorkCohorts(declaration: Archi
         Products.requestRows(q, CohortRows.latest(unit, q.owner))
       case r: Record.CohortMember =>
         val q = CohortRows.request(unit, r.owner, r.request).getOrElse(refuse(k, Refusal.MissingLink))
+        Products.checkNativeRun(unit, r)
         CohortRows.memberRows(Products.member(r, requestKey(q.owner, q.request), q.profile, Products.readSource(unit, r.session, k)))
       case _ => refuse(k, Refusal.InvalidRecord)
     }

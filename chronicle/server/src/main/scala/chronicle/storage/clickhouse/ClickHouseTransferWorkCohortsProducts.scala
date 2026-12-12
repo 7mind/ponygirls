@@ -13,6 +13,27 @@ private[clickhouse] object ClickHouseTransferWorkCohortsProducts {
 
   final case class Receipt(digest: String, result: () => Result)
   final case class Source(owner: String, removed: Boolean)
+  final case class RetainedRun(run: UUID, source: UUID, owner: Option[String])
+
+  def checkRun(member: Record.CohortMember, retained: Option[RetainedRun]): Unit =
+    // A surviving job can have a newer run. It says nothing about the identity of the old run.
+    requireAt(key(member), retained.filter(_.run == member.run.run).forall { r =>
+      r.source == member.session && r.owner.forall(_ == member.owner)
+    }, Refusal.MissingLink)
+
+  def checkNativeRun(view: ReadView, member: Record.CohortMember): Unit = {
+    val k = key(member)
+    val kind = JobRows.kind
+    val retained = at(k) {
+      view.get(kind.name, kind.key(member.run.job)).map { row =>
+        val job = JobRows.value(kind, row.body)
+        requireAt(k, job.id == member.run.job, Refusal.InvalidRecord)
+        RetainedRun(job.run, job.source, Some(job.owner))
+      }
+    }
+    checkRun(member, retained)
+  }
+
   private def opDigest(op: Operation): String = Wire.hash(Wire.canonical(Wire.encode(Operation.codecJson, op)))
   private def at[A](k: Key)(body: => A): A = try body catch {
     case _: StorageFailure | _: chronicle.DomainError | _: IllegalArgumentException => refuse(k, Refusal.InvalidRecord)
