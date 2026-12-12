@@ -41,6 +41,13 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     base.copy(metadata=base.metadata.copy(title=title,tags=Nil,startedAt=None,endedAt=None))
   }
   private def next(r: IngestRequest,title: String): IngestRequest=r.copy(requestId=UUID.randomUUID(),expectedRevision=r.expectedRevision+1,metadata=r.metadata.copy(title=title))
+  private def share(s: ContractStore,owner: String,reader: String): () => Unit = {
+    val group=UUID.randomUUID(); val invitation=UUID.randomUUID()
+    s.mutations.mutate(owner) { u => u.created(group,"Archive readers"); u.invited(invitation,group,reader) }
+    s.mutations.mutate(reader)(_.accepted(invitation,group))
+    () => s.mutations.mutate(owner)(_.removed(group,reader))
+  }
+  private def disable(s: ContractStore,id: String): Unit=s.accounts.write { u => assert(u.updated(id,u.taken(id).get,false)) }
   private def claim(s: ContractStore,owner: String)=s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
   private case class Pub(id: UUID,view: ContentView,chunks: List[Chunk],life: Incarnation,pin: ManifestPin) {
     def addr(slot: Int)=Address(ValueCorpus.Publications,id,pin.version,Some(pin.id),life,slot,chunks(slot).id.toString)
@@ -66,15 +73,15 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     val a=s.archive.ingest("a",request("a","not published")).sessionId
     val other=s.archive.ingest("c",request("c","foreign")).sessionId
     val purged=s.archive.ingest("a",request("purged","gone")).sessionId; s.purge(purged)
-    assertEquals(ids(browse(f,"")),List(a)); s.share("b","a")
+    assertEquals(ids(browse(f,"")),List(a)); val revoke=share(s,"b","a")
     val q=query("",1); val first=use(f,q)(_.fields.browse()); assertEquals((ids(first),first.total),(List(a),2L))
     val tail=use(f,q.copy(cursor=Some(first.nextCursor.get)))(_.fields.browse()); assertEquals(ids(tail),List(published.id))
     assertEquals(tail.rows.head.tags,List("T00")++tags.take(31)); assertEquals(ids(browse(f,"tag:ZZ-generated AND tag:t33 AND NOT tag:old-tag")),List(published.id))
     s.chooseIndexing("b",false); val off=browse(f,"tag:t30").rows.head
     assertEquals((off.publishedView,off.head.indexedRevision,off.publishedFormat),(None,None,None)); assertEquals(browse(f,"tag:zz-generated").total,0L)
     assertEquals(ids(browse(f,"user:b")),List(published.id)); assertEquals(browse(f,"user:B").total,0L)
-    s.revokeSharing("b","a"); assertEquals(use(f,q.copy(cursor=first.nextCursor))(_.fields.browse()).total,1L)
-    s.share("c","a"); assert(ids(browse(f,"")).contains(other)); s.disable("c"); assertEquals(ids(browse(f,"")),List(a))
+    revoke(); assertEquals(use(f,q.copy(cursor=first.nextCursor))(_.fields.browse()).total,1L)
+    share(s,"c","a"); assert(ids(browse(f,"")).contains(other)); disable(s,"c"); assertEquals(ids(browse(f,"")),List(a))
     assertEquals(f.observations,Vector.empty)
   }}
   test("folded fields, exact root and source agent; nanosecond time prefers valid message then end then start") { check { f =>
@@ -99,7 +106,7 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
       val r=request(key,List.fill(count)("message")*); s.archive.ingest(owner,r.copy(source=r.source.copy(format=fmt),metadata=r.metadata.copy(project=opt,gitBranch=opt,model=opt,producer=key,tags=opt.toList,startedAt=at))).sessionId
     }
     val a=put("a","aaa",1,Some("2026-01-01T00:00:00Z"),SourceFormat.Codex,Some("A")); val b=put("b","bbb",2,Some("2026-01-02T00:00:00Z"),SourceFormat.Pi,Some("B"))
-    val n=put("b","bbb",2,None,SourceFormat.Pi,None); s.share("b","a"); assertEquals(claim(s,"a").sessionId,a)
+    val n=put("b","bbb",2,None,SourceFormat.Pi,None); share(s,"b","a"); assertEquals(claim(s,"a").sessionId,a)
     val tied=List(b,n).sortBy(_.toString)
     for(sort <- ArchiveSort.all; direction <- List(SortDirection.Asc,SortDirection.Desc)) {
       val asc=direction==SortDirection.Asc
@@ -113,11 +120,11 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
     }
   }}
   test("continuation resolves an authorized historical anchor; changed digest, missing revision and revoked anchor conflict") { check { f =>
-    val s=f.store; val r=request("a","one"); val a=s.archive.ingest("b",r).sessionId; val b=s.archive.ingest("a",request("b","two")).sessionId; s.share("b","a")
+    val s=f.store; val r=request("a","one"); val a=s.archive.ingest("b",r).sessionId; val b=s.archive.ingest("a",request("b","two")).sessionId; val revoke=share(s,"b","a")
     val q=query("",1); val token=use(f,q)(_.fields.browse()).nextCursor.get; val after=q.copy(cursor=Some(token))
     s.archive.ingest("b",next(r,"z")); assertEquals(ids(use(f,after)(_.fields.browse())),List(b))
     for((key,rev)<-List("wrong"->1,"a"->99)) refused("conflict")(use(f,q.copy(cursor=Some(ArchivePaging.cursor(q,"a",Some(key),a,rev))))(_.fields.browse()))
-    s.revokeSharing("b","a"); refused("conflict")(use(f,after)(_.fields.browse()))
+    revoke(); refused("conflict")(use(f,after)(_.fields.browse()))
   }}
   test("distinct per-window restrictions are replayable complete ids, including present-empty and more than a thousand") { check { f =>
     val s=f.store; val workers=java.util.concurrent.Executors.newFixedThreadPool(8)
@@ -137,7 +144,7 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
   }}
   test("list evaluates the full tree against readable heads, including negative-only and off heads, without re-search") { check { f =>
     val s=f.store; val p=publish(f,request("a","é Copper door")); val h=s.archive.ingest("a",request("b","not in the index")).sessionId
-    val off=s.archive.ingest("b",request("c","copper brass")).sessionId; s.share("b","a"); s.chooseIndexing("b",false)
+    val off=s.archive.ingest("b",request("c","copper brass")).sessionId; share(s,"b","a"); s.chooseIndexing("b",false)
     s.archive.ingest("c",request("hidden","absent")); val veto=s.archive.ingest("a",request("d","allow")).sessionId
     val facts=Facts(Vector(p.word(0,0),head(h,0),head(veto,1)),Vector.empty)
     val q=query("mode:lexical (copper OR user:b OR NOT copper) AND NOT brass")
@@ -233,15 +240,22 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
       val observed=f.observations.drop(before); assertEquals(observed.map(_._1.admission),Vector.fill(2)(SourceAdmission.Reader(reader))); assertEquals(observed.map(_._1.now).distinct.size,1)
       (observed.head._2,observed.last._2) match { case (ReadDeadline.Within(x),ReadDeadline.Within(y)) => assert(x-y>=1.second && y>Duration.Zero); case _ => fail("unbounded statement") }
     }
+    val q=query("copper"); val p=ManifestArchiveRules.page(Surface.Table,"a",q); val calls=ManifestArchiveRules.calls(p)
+    def seen(): (Set[String],Set[String])=use(f,q) { snap =>
+      val ws=snap.members(calls.members.find(_.corpus==ValueCorpus.Publications).get,Set.empty[String])((acc,r)=>acc+r.source)
+      (ws,snap.windows.get.rank(calls.windows.head,None,east).refs.map(_.source).toSet)
+    }
+    val revoke=share(f.store,"b","a"); val pair=Set(a.id.toString,b.id.toString); assertEquals(seen(),(pair,pair))
+    revoke(); val own=Set(a.id.toString); assertEquals(seen(),(own,own))
   }}
   test("semantic standing precedes contradicted empty clauses and ignores the filter's restriction") { check { f =>
-    val s=f.store; publish(f,request("pending","body"),"b"); s.share("b","a")
+    val s=f.store; publish(f,request("pending","body"),"b"); share(s,"b","a")
     val changed=EmbeddingSpaceCases.space(s.config,"archive-door-second-space")
     // Start retargets the head's job too, leaving its previous-space publication pending for the new deployment.
-    val restarted=f.restart(changed); val live=restarted.store; live.archive.ingest("c",request("unknown","body")); live.share("c","a"); live.retarget("c","no-such-profile")
+    val restarted=f.restart(changed); val live=restarted.store; live.archive.ingest("c",request("unknown","body")); val revoke=share(live,"c","a"); live.retarget("c","no-such-profile")
     val q=query("copper AND NOT copper AND project:absent").copy(preferRelevance=true)
     def attempt(reader: String)=use(restarted,q,Surface.Cards,reader)(_=>fail("callback ran without standing"))
-    refused("unavailable")(attempt("a")); live.revokeSharing("c","a"); refused("embedding-change")(attempt("a")); live.disable("a"); refused("unauthorized")(attempt("a"))
+    refused("unavailable")(attempt("a")); revoke(); refused("embedding-change")(attempt("a")); disable(live,"a"); refused("unauthorized")(attempt("a"))
   }}
   test("foreign-thread, nested and escaped operational reads never execute") { check { f =>
     val p=publish(f,request("copper","body")); val q=query("copper"); val page=ManifestArchiveRules.page(Surface.Table,"a",q); val calls=ManifestArchiveRules.calls(page)
