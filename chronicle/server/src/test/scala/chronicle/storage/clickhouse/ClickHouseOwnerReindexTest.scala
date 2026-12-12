@@ -449,7 +449,9 @@ final class ClickHouseOwnerReindexTest extends munit.FunSuite {
     assertEquals(blocks.size, 1)
     val inserts = wire.requests.drop(calls).map(ClickHouseFixture.named)
     assert(!inserts.exists(_.startsWith("staged ")))
-    assertEquals(inserts.size, 33)
+    // Cold: 34 includes registration, the first chain page and the guard read.
+    // ClickHouseStartTest pins the guard read before proof and its absence afterward.
+    assertEquals(inserts.size, 31)
     println(s"chronicle-clickhouse rebuild: heads=$heads new=$newJobs versions=${measure.rows} bytes=${measure.bytes} json-ceiling=${measure.rowJsonBytes} " +
       s"block-wire=${blocks.head.body.length} max-line-wire=${OwnerFreezeEngineBlock.lineBytes(blocks.head.body)} read-wire=${reply.answers.drop(at).map(_._2).sum} statements=${inserts.size} preview-ms=$previewMs accept-ms=$applyMs")
   }}

@@ -110,8 +110,11 @@ final class ClickHouseStartTest extends munit.FunSuite {
       assertEquals(ordinary.reading(_.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey)), Some(LayoutRow.row(ChronicleKinds.LayoutVersion)))
       val before = wire.requests.size
       ordinary.writing(_.put(Row("fixture", "after", "", Columns.empty)))
-      assert(wire.requests.drop(before).exists(_.query.exists(_._2 == ClickHouseTransferRows.State)),
-        "the first acknowledged write has to judge transfer admission itself")
+      def guardReads(from: Int): Int = wire.requests.drop(from).count(_.query.exists(_._2 == ClickHouseTransferRows.State))
+      assertEquals(guardReads(before), 1, "the first acknowledged write has to judge transfer admission itself")
+      val proved = wire.requests.size
+      ordinary.writing(_.put(Row("fixture", "proved", "", Columns.empty)))
+      assertEquals(guardReads(proved), 0, "proof is retained after acknowledgement")
     }}.unsafeRunSync()
   }}
 
