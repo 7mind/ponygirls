@@ -286,9 +286,16 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
   private val memoryFloor="set_config('work_mem'"
   /** A statement that reads a word list. */
   private val lists="ch_search_words"
-  /** How a request's lock statement begins. Which tables it names, and in which order for each mode, is not held
-    * here: StartLockOrderTest reads the tables that a search's transaction asks for, in their order. */
+  /** How a request's lock statement begins. The statement of each mode is the product's
+    * (PostgresArchiveIndex.hybridLocks, PostgresArchiveIndex.semanticLocks): what a request sends is compared with
+    * it by name, and what it asks for is read where it is executed ([[lockedTables]]). In which order it names its
+    * tables is StartLockOrderTest's, which reads the tables that a search's transaction asks for, in their order. */
   private val locks="LOCK TABLE "
+  /** The three tables that a request's lock statement names in ACCESS SHARE mode
+    * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.9: the mode of a read, which a role that may
+    * only select is granted and which waits behind no lock that a read does not wait behind), in the order of
+    * their names. */
+  private val lockedTables=List("ch_lineage_segments","ch_revision_info","ch_search_chunks")
   /** The statement of a page's rows: the one statement of a request that sends the list's relation of rows. */
   private val corpus="corpus AS MATERIALIZED("
   private val rowsOfNamed=" AND s.id=ANY(?::uuid[]))"
@@ -317,21 +324,33 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     }
   }}
 
-  test("OR.R42, OR.R16: in the default mode a request gives its transaction the floor of 16 MB of working memory before its first statement that reads a list, and by meaning it sets none; each sends one lock statement, before its first clause's statement") { database { s =>
+  test("OR.R42, OR.R16: in the default mode a request gives its transaction the floor of 16 MB of working memory before its first statement that reads a list, and by meaning it sets none; each sends one lock statement, its mode's, before its first clause's statement") { database { s =>
     publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
     door(s) { d =>
       val (_,hybrid)=d.executed(searched(d.index,card("copper NOT iron")))
       val floors=hybrid.zipWithIndex.collect { case (statement,at) if statement.sql.contains(memoryFloor) => at -> bound(statement) }
       assertEquals(floors.map(_._2),List(List[Sql.Param](ArchiveSearchPolicy.minimumLexicalWorkMemory)))
       assert(floors.head._1<hybrid.indexWhere(_.sql.contains(lists)),"the floor is set before the first statement that reads a list")
-      assertEquals(hybrid.count(_.sql.startsWith(locks)),1,"one lock statement")
+      assertEquals(hybrid.map(_.sql).filter(_.startsWith(locks)),List(PostgresArchiveIndex.hybridLocks))
       assert(hybrid.indexWhere(_.sql.startsWith(locks))<hybrid.indexWhere(_.sql.contains(admitted)),"the lock statement precedes the first clause's statement")
       // By meaning an excluded word still reads the candidates' lists, and the request sets no working memory.
       val (_,semantic)=d.executed(searched(d.index,card("mode:semantic copper NOT iron")))
       assert(semantic.exists(_.sql.contains(lists)),"an exclusion reads the candidates' lists")
       assertEquals(semantic.map(_.sql).filter(_.contains("work_mem")),Nil)
-      assertEquals(semantic.count(_.sql.startsWith(locks)),1,"one lock statement")
+      assertEquals(semantic.map(_.sql).filter(_.startsWith(locks)),List(PostgresArchiveIndex.semanticLocks))
       assert(semantic.indexWhere(_.sql.startsWith(locks))<semantic.indexWhere(_.sql.contains(admitted)))
+    }
+  }}
+  test("OR.R16: the lock statement of each mode asks for the lock of a read and for no other: executed in a transaction of the case's own, it leaves its backend holding ACCESS SHARE on ch_revision_info, on ch_search_chunks and on ch_lineage_segments, and no other mode on any of the three") { database { s =>
+    val named=lockedTables.map(table => "'"+table+"'").mkString(",")
+    /** The locks that this backend holds on the three tables, as `table mode`, in the order of the tables' names. */
+    def held(c: java.sql.Connection): List[String] = Sql.rows(c,s"""SELECT t.relname||' '||l.mode FROM pg_locks l JOIN pg_class t ON t.oid=l.relation
+      WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.granted AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+        AND t.relnamespace=current_schema()::regnamespace AND t.relname IN ($named) ORDER BY 1""")(_.getString(1))
+    for((mode,statement) <- List("the default mode" -> PostgresArchiveIndex.hybridLocks,"by meaning" -> PostgresArchiveIndex.semanticLocks)) {
+      // Nothing of the three is held before the statement, so what is held after it is the statement's.
+      val (before,after)=s.db.transaction { c => val first=held(c); Sql.exec(c,statement); (first,held(c)) }
+      assertEquals((before,after),(Nil,lockedTables.map(_+" AccessShareLock")),mode)
     }
   }}
 
@@ -386,7 +405,7 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
   }}
   test("OR.R33, OR.R16: the request's lock statement that the statement timeout ends while it waits fails the request `deadline`, at the configured time and with no page") { database { s =>
     publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
-    deadline(s,"ch_lineage_segments","mode:semantic copper",_.startsWith(locks))
+    deadline(s,"ch_lineage_segments","mode:semantic copper",_==PostgresArchiveIndex.semanticLocks)
   }}
 
   // ---- A score that is no number (OR.R44) ----
