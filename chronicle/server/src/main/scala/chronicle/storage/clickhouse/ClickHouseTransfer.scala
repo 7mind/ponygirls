@@ -874,6 +874,7 @@ private[chronicle] object ClickHouseTransfer {
   private def installed(declaration: chronicle.ArchiveDeclaration, config: EngineConfig, native: Physical,
     bounds: Bounds): Vector[ClickHouseTransferKindSeam] = ClickHouseTransferParts.compose(Vector(
     new ClickHouseTransferWorkAccepted(config, bounds),
+    new ClickHouseTransferWorkCohorts(declaration, config, bounds),
     new ClickHouseTransferRegistryImport(declaration, config, bounds),
     new ClickHouseTransferArchiveImport(native, config, bounds),
     new ClickHouseTransferPublicationTags(config, bounds),

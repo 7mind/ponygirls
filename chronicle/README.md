@@ -989,6 +989,40 @@ of 3,020 rows / 1,800,515 bytes. The separately bounded 14-row functional pair t
 one row beyond the cap refused with the target still pristine. These are fixture measurements, not an outage
 estimate. PostgreSQL remains the production store; a hardening review is owed before any production transfer.
 
+**Work cohorts.** The same dark entrance admits rebuild and mass-retry request and member kinds (32–33).
+The owner-qualified request keeps the original replay binding and result independently of current progress.
+The request profile supplies the member projection; replay uses the receipt profile if different. Latest uses
+creation instant then UUID, including two requests in one millisecond. Rows written by older ClickHouse builds
+without a sub-millisecond field retain their original instant. An unbound rebuild-shaped answer does not prove
+its operation: a positive, zero-invalidation cohort without a matching operation receipt refuses before reservation.
+Unsupported result shapes, including blocked results and extra JSON fields, also refuse; no selection is rerun.
+
+A live source's cohort has both exact-run and source/target postings, even when the member's run is historical.
+If the exact job and run still stand, they must name that member's source; a different current run does not
+supply evidence about a historical run.
+A purged or absent source leaves identity under the request only, with original prior pin and independent completion
+and retirement witnesses. A retirement-only member is not complete. Cleanup cannot fold an identity-only member
+again; an ordinary native purge that already folded a count cannot reconstruct the erased identities. Each
+promotion installs only its focus, prices its actual product rows (including latest or reverse updates), and
+consumes no additional scratch records. The control charges its own staged names, proofs, deletions and journal.
+
+The owned census exercised 32 requests and 128 members, with 32 in one owner/request group and in one owner/source
+history. Admission caps each primary/native kind at 128 rows, each owner at 32 requests and each request at
+32 members; the owner/source ceiling follows from one member per request. A kind's charged native answer and a
+scratch group each have at most 256 KiB (the native answer also respects the handle's smaller answer budget).
+The independent reverse census reads whole native kinds, even at logical EOF, and compares each exact posting
+in both directions. Individual group or point reads use the owner/request, owner/source or full key, but every
+complete census charges the whole suffix, including surrounding granules and earlier physical versions. An output
+`LIMIT` does not bound that work: physical reads throw above the statement guards of 65,536 rows, 32 MiB read
+and 96 MiB of query memory. These guards are not production-size claims.
+
+At a start load of 33.9 (falling to about 32), the owned default-entrance run copied the 160 cohort records in 17.854 s,
+validated and installed them in 229.455 s, and independently read them back in 10.905 s (8.96 / 0.70 / 14.67 cohort
+records/s, with the other kinds' protocol work included). The active parts measured 134,570 bytes after copy and
+320,162 bytes with scratch and products coexisting, including the control log. Retain space for both until post-Complete collection. This is not a production rehearsal.
+On limit refusal keep PostgreSQL; do not trim the manifest or split a prepared copy. If products contradict the
+seal after reservation, disable and discard the successor. A hardening review is owed before any production transfer.
+
 Use a dedicated **Atomic** database. Its native UUID, name and backend identify the target even before the source
 freezes. Absent runtime tables and exact empty ordinary start tables (including the declared dimensions) can precede
 reservation. The physical control log must be empty; the nonpersistent `incarnation` table may contain only writer

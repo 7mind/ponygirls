@@ -137,9 +137,6 @@ private[clickhouse] object ClickHouseOwnerReindex {
     Check(Users.get(view, owner).exists(_.enabled), "unauthorized", "owner disabled")
   private def target(view: ReadView, owner: String): OwnerTarget = view.get(Target.name, Target.key(owner)).map(TargetRow.value(_)._2)
     .getOrElse(throw DomainError("internal", "missing owner target"))
-  private def outcome(request: CohortRequest): OwnerReindexOutcome = OwnerReindexOutcome(request.request, request.profile,
-    request.acceptedTotal, request.acceptedTotal, 0L, request.invalidations)
-
   private def jobChanges(job: StoredJob, brandNew: Boolean): Iterator[OwnerOperationChange] = {
     val key = Option.when(brandNew)(Put(Row(JobKey.name, JobKey.key(job.source, job.revision, job.profile), Job.key(job.id), Columns.empty)))
     key.iterator ++ JobRows.rows(job).iterator.map(Put.apply) ++
@@ -185,9 +182,10 @@ private[clickhouse] final class ClickHouseOwnerReindex(catalog: IndexProfileCata
     enabled(view, owner)
     CohortRows.request(view, owner, request) match {
       case Some(prior) =>
-        Check(prior.family == RequestFamily.Rebuild && prior.profile == profile && prior.selectionHash == selectionHash,
+        val answer = prior.answer
+        Check(prior.family == RequestFamily.Rebuild && answer.targetProfile == profile && prior.selectionHash == selectionHash,
           "conflict", "rebuild request ID bound to another selection")
-        Draft(outcome(prior), Vector.empty)
+        Draft(answer, Vector.empty)
       case None => fresh(view, owner, request, profile, selectionHash)
     }
   }
@@ -206,7 +204,7 @@ private[clickhouse] final class ClickHouseOwnerReindex(catalog: IndexProfileCata
     val stamp = view.stamp
     val recorded = CohortRequest(owner, request, RequestFamily.Rebuild, profile, hash, selected.heads,
       allJobs.iterator.count(_.state == JobState.Running).toLong, stamp, 0L, 0L)
-    val latest = LatestRequest(stamp, request)
+    val latest = recorded.latest
     val movesLatest = CohortRows.latest(view, owner).forall(latest.after)
     val owningHeads = sources.iterator.map(source => source.id -> source.head).toMap
     val (candidates, others) = allJobs.partition(job => job.profile == profile && owningHeads.get(job.source).contains(job.revision))
@@ -247,7 +245,7 @@ private[clickhouse] final class ClickHouseOwnerReindex(catalog: IndexProfileCata
     val finalChanges = changes.result()
     OwnerOperationBudget.requireFits(view.unitLimits, finalChanges.iterator)
     reservation.reserve(view, view.unitLimits, members.result().iterator)
-    Draft(outcome(recorded), finalChanges)
+    Draft(recorded.answer, finalChanges)
   }
 
   def status(view: ReadView, owner: String, request: UUID): ReindexStatusResult = {
@@ -279,7 +277,7 @@ private[clickhouse] final class ClickHouseOwnerReindex(catalog: IndexProfileCata
         if (done) complete = Math.incrementExact(complete)
         done
       }.filter { member =>
-        val matches = current == OwnerTarget(member.profile, member.targetEpoch)
+        val matches = !member.identityOnly && current == OwnerTarget(member.profile, member.targetEpoch)
         if (!matches) superseded = Math.incrementExact(superseded)
         matches
       }.toVector

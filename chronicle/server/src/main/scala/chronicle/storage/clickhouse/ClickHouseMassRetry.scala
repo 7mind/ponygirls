@@ -85,7 +85,7 @@ private[clickhouse] final class ClickHouseMassRetry(catalog: IndexProfileCatalog
         throw StorageFailure(StorageFailureClass.Fault, Some("cohort-request-held"), new IllegalStateException("owner's cohort request id already stands"))
       Some(CohortRequest(owner, request, RequestFamily.MassRetry, profile, selectionHash, counts.renewed, 0L, view.stamp, 0L, 0L))
     }
-    val latest = cohort.map(row => LatestRequest(row.created, row.request)).filter(candidate => CohortRows.latest(view, owner).forall(candidate.after))
+    val latest = cohort.map(_.latest).filter(candidate => CohortRows.latest(view, owner).forall(candidate.after))
     val fixed = cohort.iterator.map(CohortRequestRow.row)
     val data = Vector.newBuilder[Row]
     val members = Vector.newBuilder[CohortMember]
