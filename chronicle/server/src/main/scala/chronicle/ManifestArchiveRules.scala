@@ -77,6 +77,27 @@ private[chronicle] object ManifestArchiveRules extends Rules {
     window.excluded,window.reach,WordCandidates.BoundedPieces,SemanticWindow.Chunks,RankRequest.SemanticScan.Completed,
     SourceOrder.Utf8,maxPlaces,RankPage.WholeWindow,remaining)
 
+  /** Seal the adapter side before invoking the consumer. The reader and time sample cannot be
+    * overridden on individual calls. Check standing eagerly, even if a clause page needs no cut. */
+  def scoped(reader: String,page: Page,unit: ReadUnit): Snapshot = {
+    val admission=scope(reader,unit.now)
+    val checked=Option.when(needsStanding(page)) {
+      val verified=unit.semantic()
+      new Windows {
+        val standing=verified
+        def rank(window: Window,ids: Option[QualifyingIds],vector: List[Double]): Ranked =
+          unit.rank(ManifestArchiveRules.rank(window,admission,unit.remaining),ids,vector)
+      }
+    }
+    new Snapshot {
+      def fields: Fields=unit.fields
+      def hydration: Hydration=unit.hydration
+      val windows=checked
+      def members[A](batch: Membership,initial: A)(append: (A,MemberRef) => A): A =
+        unit.members(ManifestArchiveRules.members(batch,admission,unit.remaining),initial)(append)
+    }
+  }
+
   def words(batch: Membership,ref: MemberRef): Vector[Word] = ref.matches.map { hit =>
     val i=batch.indices.lift(hit.clause).getOrElse(mismatch())
     Word(i,batch.corpus,ref.source,ref.version,ref.publication,hit)
@@ -142,9 +163,11 @@ private[chronicle] object ManifestArchiveRules extends Rules {
       }
     }.take(maxPlaces)
     val shown=first.map(_.ref.address.id).toSet
-    val rest=semantic.filter((i,_,ref) => positives.contains(i) && !shown(ref.address.id)).sortBy { (i,d,ref) =>
+    // The list retains at most two semantic refs BEFORE word evidence is shown; never refill that cut.
+    val retained=semantic.filter((i,_,_) => positives.contains(i)).sortBy { (i,d,ref) =>
       (finite(d),i,ref.tieOrdinal.isEmpty,ref.tieOrdinal,ref.address.id)
-    }.take(maxPlaces-first.size).map((i,_,ref) => Place(ref,parsed.terms(i).text,None))
+    }.take(maxPlaces)
+    val rest=retained.filterNot((_,_,ref) => shown(ref.address.id)).take(maxPlaces-first.size).map((i,_,ref) => Place(ref,parsed.terms(i).text,None))
     first++rest
   }
   def clausePlaces(clauses: List[ArchiveClause],session: ArchiveClauseSession,pins: Map[(Int,UUID),Bound]): List[Place] =
@@ -162,10 +185,15 @@ private[chronicle] object ManifestArchiveRules extends Rules {
         !row.matchedView.contains(ref.view) || !row.publishedView.contains(ref.view)
     }) mismatch()
 
-  def places(place: Place,payload: Chunk,remaining: Int): List[ArchiveSourceMatch] = {
+  def places(place: Place,read: PieceRead,remaining: Int): List[ArchiveSourceMatch] = {
     val bound=place.ref
-    if(remaining<1 || remaining>maxPlaces || bound.address.corpus!=ValueCorpus.Publications || bound.view.generationId.isEmpty ||
-      payload.sessionId!=bound.address.session || payload.id.toString!=bound.address.id || payload.spans.isEmpty) mismatch()
+    if(remaining<1 || remaining>maxPlaces || bound.address.corpus!=ValueCorpus.Publications || bound.view.generationId.isEmpty) mismatch()
+    val payload=read match {
+      case PieceRead.Available(chunk) => chunk
+      case PieceRead.Retired(ref) if ref==bound => throw DomainError("indexed-view-retired","indexed content view was retired")
+      case PieceRead.Retired(_) => mismatch()
+    }
+    if(payload.sessionId!=bound.address.session || payload.id.toString!=bound.address.id || payload.spans.isEmpty) mismatch()
     def valid(span: Span): Unit = if(span.start<0 || span.end<=span.start) mismatch()
     place.word match {
       case Some(term) =>

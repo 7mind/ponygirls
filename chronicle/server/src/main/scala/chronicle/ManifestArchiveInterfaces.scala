@@ -46,41 +46,61 @@ private[chronicle] object ManifestArchiveInterfaces {
   final case class Place(ref: Bound,operand: String,word: Option[TermPlan])
   final case class Selection(page: ArchiveResult,places: Map[UUID,List[Place]])
 
+  /** A named view read after binding; retirement is not a missing or inconsistent piece. */
+  enum PieceRead {
+    case Available(chunk: Chunk)
+    case Retired(ref: Bound)
+  }
+
+  /** Bound to the joined page (including its decoded position and route) as well as the reader. */
   trait Fields {
     /** Raw readable live heads, including unpublished and indexing-off. No index read. Full tags for
       * tag predicates and first tag for Tags order; generated tags only under current consent. */
-    def browse(page: Page): ArchiveResult
+    def browse(): ArchiveResult
     /** Evaluate a nontrivial field-only formula locally, once per distinct formula needed by a rank. */
     def qualifyingIds(fields: ArchiveExpression): QualifyingIds
     /** The store evaluates the full expression (NOT over all readable live heads), counts distinct
       * sessions before seek, orders, cuts and materializes its own rows. Count scope is exact iff no
       * window was consulted. Use full tags, effective job and nanosecond time; never export the corpus. */
-    def finishList(page: Page,facts: Facts): Selection
+    def finishList(facts: Facts): Selection
     /** Field-qualify each complete head flag only for its own clause, union with every candidate
       * session, merge/count/seek. Materialize returned rows only. Neither finish joins retrieval
       * tables nor evaluates words/vectors. Bind selected identities through this snapshot's hydration. */
-    def finishClauses(page: Page,clauses: List[ArchiveClause],facts: Facts): Selection
+    def finishClauses(facts: Facts): Selection
   }
   trait Hydration {
     /** Validate exact source, lifetime, version, named revision/generation, receipt, logical slot/id
       * and live authority; return also the independent tie ordinal. No payload; mismatch = projection. */
     def bind(address: Address): Bound
-    /** Authorize the named view, propagate indexed-view-retired, measure/admit view and whole piece
-      * before fetching. Never hydrate a replacement, a carried origin's revision, or a lookahead place. */
-    def piece(ref: Bound): Chunk
+    /** Authorize the named view, distinguish retirement from projection mismatch, measure/admit view
+      * and whole piece before fetching. Never hydrate a replacement, origin's revision or lookahead. */
+    def piece(ref: Bound): PieceRead
+  }
+  /** The only cut capability offered to the consumer. Its form and dimensions come from successful
+    * unrestricted standing; the caller supplies the compared vector and the pre-cut field ids. */
+  trait Windows {
+    def standing: (StoredVector,Int)
+    def rank(window: Window,ids: Option[QualifyingIds],vector: List[Double]): Ranked
   }
   trait Snapshot {
     def fields: Fields
     def hydration: Hydration
-    def pieces: RetrievalReads
-    def heads: RetrievalReads
-    /** Check enabled reader, own target if indexing, deployed descriptor/form, unknown then pending
-      * across the UNRESTRICTED readable universe, even for an empty clauses route. */
-    def semantic(): (StoredVector,Int)
-    /** Reader admission and one sample of now per page. Never include archived sources. */
-    def scope: RetrievalScope
-    /** Recompute remaining time immediately before each call; no per-call allowance reset. */
+    def members[A](batch: Membership,initial: A)(append: (A,MemberRef) => A): A
+    def windows: Option[Windows]
+  }
+  /** Adapter side only. Forward members to the corpus's RetrievalReads; attach the optional ids
+    * to the request and call the pieces RetrievalReads.rank exactly once. No store-private search. */
+  trait ReadUnit {
+    def fields: Fields
+    def hydration: Hydration
+    def now: EpochSeconds
+    /** Remaining allowance, recomputed at call time against one page deadline. */
     def remaining: ReadDeadline
+    def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A
+    def rank(request: RankRequest,ids: Option[QualifyingIds],vector: List[Double]): Ranked
+    /** Check enabled reader, own target if indexing, deployed descriptor/form, unknown then pending
+      * across the unrestricted readable universe. A successful return grants a cut capability. */
+    def semantic(): (StoredVector,Int)
   }
   trait Joined {
     /** One reader-scoped repeatable state. Enforce thread and callback lifetime; no nested reads or
@@ -89,10 +109,12 @@ private[chronicle] object ManifestArchiveInterfaces {
       * content, not raw fields. Table uncharged, limit 1–100 with lookahead/anchor. Cards use the
       * cumulative ArchiveSearchPolicy budget plus caller admission, charge selected rows/tags once,
       * including list lookahead/anchor, cap each statement and check serialized result before return. */
-    def joined[A](reader: String,budget: ReadBudget)(work: Snapshot => A): A
+    protected def read[A](reader: String,page: Page,budget: ReadBudget)(work: ReadUnit => A): A
+    final def joined[A](reader: String,page: Page,budget: ReadBudget)(work: Snapshot => A): A =
+      read(reader,page,budget)(unit => work(ManifestArchiveRules.scoped(reader,page,unit)))
   }
 
-  /** Pure preflight and request construction. The consumer attaches D3's optional internal ids to
+  /** Pure preflight and request construction. The adapter attaches D3's optional internal ids to
     * `rank`'s request, and supplies the standing-checked vector for window.text to RetrievalReads.rank. */
   trait Planning {
     def listRanking: ArchiveRanking
@@ -115,6 +137,6 @@ private[chronicle] object ManifestArchiveInterfaces {
     def matchedView(row: ArchiveRow,positiveHead: Boolean,positivePiece: Boolean): Option[ContentView]
     def listPlaces(parsed: ParsedArchiveExpression,words: List[(Int,Bound)],semantic: List[(Int,Double,Bound)]): List[Place]
     def clausePlaces(clauses: List[ArchiveClause],session: ArchiveClauseSession,pins: Map[(Int,UUID),Bound]): List[Place]
-    def places(place: Place,payload: Chunk,remaining: Int): List[ArchiveSourceMatch]
+    def places(place: Place,read: PieceRead,remaining: Int): List[ArchiveSourceMatch]
   }
 }

@@ -48,11 +48,15 @@ final class ManifestArchiveRulesTest extends munit.FunSuite {
   }
   test("a routed expansion beyond sixteen or a joined text beyond the embedding bound uses list calls") {
     val wide="(amber OR brass OR copper OR tin OR iron) AND (zinc OR bronze OR nickel OR gold)"
-    val long=s"${"a"*512} ${"b"*511} AND ${"c"*512} ${"d"*511}"
-    for(text <- List(wide,long)) {
+    val left=s"${"a"*512} ${"b"*511}"; val right=s"${"c"*512} ${"d"*511}"
+    for((text,texts) <- List(wide -> List("amber","brass","copper","tin","iron","zinc","bronze","nickel","gold"),
+        s"$left AND $right" -> List(left,right))) {
       val p=cards(text)
       assertEquals(p.route,ClauseRoute.Statements)
-      assertEquals(calls(p),calls(table(text)))
+      val requested=calls(p)
+      assertEquals(requested.windows.map(_.text),texts)
+      assertEquals(requested.members.map(b => b.corpus -> b.indices),
+        List(ValueCorpus.Publications,ValueCorpus.Heads).map(_ -> texts.indices.toVector))
     }
   }
   test("all contradicted clauses: no vector, but guarded and counted as bounded; field-only browse calls no index") {
@@ -61,6 +65,41 @@ final class ManifestArchiveRulesTest extends munit.FunSuite {
     assertEquals((dropped.embeddings,calls(dropped),needsStanding(dropped),countScope(dropped)),
       (Nil,Calls(Nil,Nil),true,ArchiveTextScope.BoundedCandidateSets))
     assertEquals((calls(fields),needsStanding(fields),countScope(fields)),(Calls(Nil,Nil),false,ArchiveTextScope.ExactLexical))
+  }
+  test("joined membership and rank use one reader and time; denied standing blocks even an empty clauses callback") {
+    val requests=List.newBuilder[(RetrievalScope,ReadDeadline)]
+    var samples=0; var deadlines=0; var checked=List.empty[String]
+    val door=new Joined {
+      protected def read[A](reader: String,page: Page,budget: ReadBudget)(work: ReadUnit => A): A = work(new ReadUnit {
+        def now: EpochSeconds = { samples+=1; EpochSeconds(BigDecimal(samples)) }
+        def remaining: ReadDeadline = { deadlines+=1; ReadDeadline.Within((4-deadlines).seconds) }
+        def semantic(): (StoredVector,Int) = {
+          checked=checked :+ reader
+          if(reader!="alice") throw DomainError("embedding-change","pending")
+          (StoredVector.Piece,1)
+        }
+        def members[B](request: MembersRequest,initial: B)(append: (B,MemberRef) => B): B = {
+          requests+=request.scope -> request.deadline; initial
+        }
+        def rank(request: RankRequest,ids: Option[QualifyingIds],vector: List[Double]): Ranked = {
+          requests+=request.scope -> request.deadline; Ranked(Nil,0,CountScope.CandidateWindow,None,Some(0L))
+        }
+        def fields: Fields=fail("unexpected field read")
+        def hydration: Hydration=fail("unexpected hydration")
+      })
+    }
+    val p=page(Surface.Cards,"alice",query("copper")); val c=calls(p)
+    door.joined("alice",p,ReadBudget.unrestricted) { state =>
+      assertEquals(checked,List("alice"))
+      state.members(c.members.head,0)((n,_) => n+1)
+      state.windows.get.rank(c.windows.head,None,List(1d))
+    }
+    val expected=RetrievalScope(SourceAdmission.Reader("alice"),Vector.empty,false,EpochSeconds(BigDecimal(1)),None)
+    assertEquals(requests.result(),List(expected -> ReadDeadline.Within(3.seconds),expected -> ReadDeadline.Within(2.seconds)))
+    val empty=page(Surface.Cards,"bob",query("tin NOT tin"))
+    assertEquals(intercept[DomainError](door.joined("bob",empty,ReadBudget.unrestricted)(_ => fail("unguarded answer"))).code,"embedding-change")
+    val lexical=page(Surface.Table,"bob",query("mode:lexical tin"))
+    assert(door.joined("bob",lexical,ReadBudget.unrestricted)(_.windows.isEmpty))
   }
   test("list membership stays complete across namespaces; terms stay inside one value, negatives also get a window") {
     val p=table("project:x AND (copper zinc OR NOT tin)")
@@ -199,27 +238,38 @@ final class ManifestArchiveRulesTest extends munit.FunSuite {
   test("a column cursor survives switching doors but a changed anchored key conflicts") {
     val q=query("copper").copy(sort=ArchiveSort.Project,preferRelevance=false)
     val cursor=ArchivePaging.cursor(q,"reader",Some("original"),uuid(1),2)
-    val next=q.copy(cursor=Some(cursor)); val pos=page(Surface.Cards,"reader",next).cursor.get
-    assertEquals(ArchivePaging.decode(next,"reader",false,PostgresArchiveIndex.ranking),Some(pos))
-    assertEquals(RevisionSortAnchor.resolve(pos.anchor.get,Some("original")),Some("original"))
-    assertEquals(intercept[DomainError](RevisionSortAnchor.resolve(pos.anchor.get,Some("changed"))).code,"conflict")
+    val next=q.copy(cursor=Some(cursor))
+    for(pos <- List(page(Surface.Cards,"reader",next).cursor.get,ArchivePaging.decode(next,"reader",false,PostgresArchiveIndex.ranking).get)) {
+      val anchor=pos.anchor.get
+      assertEquals((pos.id,anchor.revision),(uuid(1),2))
+      assertEquals(RevisionSortAnchor.resolve(anchor,Some("original")),Some("original"))
+      assertEquals(intercept[DomainError](RevisionSortAnchor.resolve(anchor,Some("changed"))).code,"conflict")
+    }
   }
   test("fallback: first positive word at original UTF-8 bytes then nearest unshown positive semantic span with summary") {
     val p=table("copper zinc AND NOT lead").parsed; val word=bound(1,11,0); val meaning=bound(1,12,1)
     val chosen=listPlaces(p,List(1->meaning,0->word),List((0,0.0,word),(1,0.1,meaning),(0,0.2,meaning)))
-    val w=places(chosen.head,payload(word,"é zinc COPPER","summary",10),2)
-    val s=places(chosen(1),payload(meaning,"gate","about the gate",20),1)
+    val w=places(chosen.head,PieceRead.Available(payload(word,"é zinc COPPER","summary",10)),2)
+    val s=places(chosen(1),PieceRead.Available(payload(meaning,"gate","about the gate",20)),1)
     assertEquals(w++s,List(ArchiveSourceMatch(publication,Span("m",18,24),ArchiveMatchKind.Literal,"copper zinc",None),
       ArchiveSourceMatch(publication,Span("m",20,24),ArchiveMatchKind.Semantic,"copper zinc",Some("about the gate"))))
     assertEquals(listPlaces(p,List(1->meaning),List((1,0d,word))),Nil)
   }
+  test("overlapping fallback windows: do not refill a retained semantic witness already shown by words") {
+    val p=cards("copper OR zinc OR project:x")
+    val w=bound(1,11,0); val z=bound(1,12,1)
+    val refs=listPlaces(p.parsed,List(0->w),List((0,0.7,z),(1,0.2,w),(0,0.1,w)))
+    val bodies=Map(w -> payload(w,"a copper latch","latch",0),z -> payload(z,"gate","gate",0))
+    val evidence=refs.flatMap(place => places(place,PieceRead.Available(bodies(place.ref)),1))
+    assertEquals(evidence,List(ArchiveSourceMatch(publication,Span("m",2,8),ArchiveMatchKind.Literal,"copper",None)))
+  }
   test("a summary-only word shows the whole single span without a summary; semantic spans use only the remaining places") {
     val ref=bound(1,11,1); val chunk=payload(ref,"gate","copper latch",18)
     val w=listPlaces(table("mode:lexical copper").parsed,List(0->ref),Nil).head
-    assertEquals(places(w,chunk,1),List(ArchiveSourceMatch(publication,Span("m",18,22),ArchiveMatchKind.Literal,"copper",None)))
+    assertEquals(places(w,PieceRead.Available(chunk),1),List(ArchiveSourceMatch(publication,Span("m",18,22),ArchiveMatchKind.Literal,"copper",None)))
     val multi=chunk.copy(spans=List(Span("first",3,5),Span("second",0,4)))
-    assertEquals(places(w.copy(word=None),multi,1).map(_.span),List(Span("first",3,5)))
-    assertEquals(intercept[DomainError](places(w,multi,2)).code,"projection")
+    assertEquals(places(w.copy(word=None),PieceRead.Available(multi),1).map(_.span),List(Span("first",3,5)))
+    assertEquals(intercept[DomainError](places(w,PieceRead.Available(multi),2)).code,"projection")
   }
   test("carried content binds serving view and logical slot, not historical ordinal or origin; mismatches fail whole") {
     val a=address(1,11,5); val proof=authority(a,None)
@@ -240,7 +290,15 @@ final class ManifestArchiveRulesTest extends munit.FunSuite {
     assertEquals(onlyHead.view,ContentView(3,None))
     assertEquals(listPlaces(table("copper").parsed,List(0->onlyHead),Nil),Nil)
     assertEquals(intercept[DomainError](bind(h,raw.copy(view=ContentView(4,None)))).code,"projection")
-    assertEquals(intercept[DomainError](places(Place(ref,"copper",None),payload(ref,"gate","gate",0).copy(id=uuid(12)),1)).code,"projection")
+    assertEquals(intercept[DomainError](places(Place(ref,"copper",None),PieceRead.Available(payload(ref,"gate","gate",0).copy(id=uuid(12))),1)).code,"projection")
+  }
+  test("retirement of the selected named view refuses evidence, distinct from a stale or misbound slot") {
+    val a=address(1,11,5); val ref=bind(a,authority(a,None))
+    val place=Place(ref,"copper",None)
+    checkPlaces(row(1).copy(matchedView=Some(publication)),List(place))
+    assertEquals(intercept[DomainError](places(place,PieceRead.Retired(ref),1)).code,"indexed-view-retired")
+    val swapped=ref.copy(address=ref.address.copy(slot=4))
+    assertEquals(intercept[DomainError](places(place,PieceRead.Retired(swapped),1)).code,"projection")
   }
   test("table and cards enforce different delivery limits; source charges accumulate and reach the caller") {
     val q=query("harbour")
