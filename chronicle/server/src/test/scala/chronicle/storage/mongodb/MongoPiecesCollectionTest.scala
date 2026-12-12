@@ -226,39 +226,41 @@ final class MongoPiecesCollectionTest extends munit.FunSuite {
     owned(seam) { f =>
       val inStep = new CountDownLatch(1)
       val release = new CountDownLatch(1)
-      val startOverlap = new CountDownLatch(1)
       val piecesTurns = new AtomicInteger(0)
       val group = UUID.randomUUID()
       val current = lives(f.port, source)
       publish(f.port, source, current, "queued", chunks("queued", 1), None)
       detach(f.port, source, current)
       val before = f.cursors
+      // MUnit evaluates assertions under a suite-wide lock. Never hold it while waiting for another test thread.
       seam.beforeCommit = (name, unit) => if (name == piecesStep) {
         if (piecesTurns.incrementAndGet() == 1) {
           inStep.countDown()
-          assert(release.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS))
-        } else assert(Sharing.group(unit, group).nonEmpty, "the waiting archive writer must be visible to the next unit")
-      }
-      val (writer, writing) = UploadHooks.started("queued-archive-writer") {
-        assert(inStep.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS))
-        f.storage.mutations.mutate(owner)(_.created(group, "Queued writer"))
-      }
-      val (_, overlapping) = UploadHooks.started("overlapping-collector-tick") {
-        if (startOverlap.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS)) f.run(one, clock, quiet)
-        else fail("overlapping tick was never released")
+          val released = release.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS)
+          assert(released, "the held collection unit was not released")
+        } else {
+          val visible = Sharing.group(unit, group)
+          assert(visible.nonEmpty, "the waiting archive writer must be visible to the next unit")
+        }
       }
       val (_, collection) = UploadHooks.started("first-collector-tick")(f.run(2, clock, quiet))
-      try {
-        assert(inStep.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS))
-        assert(UploadHooks.await {
-          writer.getState == Thread.State.TIMED_WAITING && writer.getStackTrace.exists(frame =>
-            frame.getClassName == "java.util.concurrent.Semaphore" && frame.getMethodName == "tryAcquire")
-        }, "the archive writer must be queued before releasing the collection unit")
-        startOverlap.countDown()
+      val writing = try {
+        val entered = inStep.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS)
+        assert(entered, "the first collection unit did not reach its commit boundary")
+        val (writer, result) = UploadHooks.started("queued-archive-writer")(f.storage.mutations.mutate(owner)(_.created(group, "Queued writer")))
+        val queued = UploadHooks.await {
+          val stack = writer.getStackTrace
+          writer.getState == Thread.State.TIMED_WAITING &&
+            stack.exists(frame => frame.getClassName == "java.util.concurrent.Semaphore" && frame.getMethodName == "tryAcquire") &&
+            stack.exists(frame => frame.getClassName == "ponygirls.mongodb.Gate" && frame.getMethodName == "run")
+        }
+        assert(queued, "the archive writer must be queued before releasing the collection unit")
+        val (_, overlapping) = UploadHooks.started("overlapping-collector-tick")(f.run(one, clock, quiet))
         UploadHooks.outcome(overlapping)
-        assert(!writing.isDone)
+        assert(!result.isDone)
         assertEquals(f.cursors, before)
-      } finally { startOverlap.countDown(); release.countDown() }
+        result
+      } finally release.countDown()
       UploadHooks.outcome(writing)
       UploadHooks.outcome(collection)
       assertEquals(f.cursors, (before._1 + 2L, before._2 + 2L))
