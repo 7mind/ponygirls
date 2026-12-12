@@ -4646,3 +4646,11 @@ This family does not install extents, retained ingest receipts, terminal uploads
 source also needs its generation imported by the publication family; this slice does not install it. Preserve
 the frozen PostgreSQL source when a bound or product inverse refuses rather than omitting or editing records.
 A hardening review precedes any transfer of production.
+
+Admission uses the archive readback's ceilings above: 8 MiB for a semantic value or reconstructed product
+value, and 128 MiB of charged metadata and locators, not a heap or outage guarantee. The run's own BSON,
+grid-window and write budgets can refuse a smaller value when its product and staged work must fit together.
+The 4 MiB raw line ceiling includes its line ending: the import probe uses a 4,194,305-byte line, and refuses
+its File range before reserving. It does not impose a 4 MiB ceiling on a file. Bounded units that resolve an
+epoch's native base may visit earlier revisions of that source; the bound is on a unit, not the total number
+of units a deep history needs. There is no new index or transfer layout.
