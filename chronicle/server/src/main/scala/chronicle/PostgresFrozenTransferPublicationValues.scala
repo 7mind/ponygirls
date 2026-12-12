@@ -73,7 +73,8 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
     val sources = s.table("ch_sources")
     val ownerSize = found(s,Query(s"SELECT ${charge(accountFieldBytes("owner"))} FROM ONLY $sources WHERE id=?",Seq(g.session)),kind)(_.getLong(1))
     budget.charge(ownerSize)
-    val (owner,current) = found(s,Query(s"SELECT owner,published=? FROM ONLY $sources WHERE id=?",Seq(g.id,g.session)),kind)(r => r.getString(1) -> r.getBoolean(2))
+    val (owner,published) = found(s,Query(s"SELECT owner,published FROM ONLY $sources WHERE id=?",Seq(g.session)),kind)(r => r.getString(1) -> Option(uuid(r,2)))
+    val held = flatStage(s,g.id) || currentHolds(s,g,published,id.ordinal)
     requireRead(owner != null,Refusal.MissingLink,kind)
     val registered = s"""FROM ONLY ${s.table("ch_index_profiles")} p
       JOIN ONLY ${s.table("ch_embedding_spaces")} e ON e.id=p.embedding_space WHERE p.profile=?"""
@@ -95,18 +96,19 @@ private[chronicle] final class PostgresFrozenTransferPublicationValues(renderer:
     val vector = form match {
       case StoredVector.Piece.form =>
         val have = if (inline) vectorAt(s,kind,width,send,"vector_send",chunks,"id=?",Seq(id.id),budget,half=false) else VectorBits.Absent
-        requireRead(have != VectorBits.Absent || (!current && old.isEmpty),Refusal.MissingLink,kind)
+        requireRead(have != VectorBits.Absent || (!held && old.isEmpty),Refusal.MissingLink,kind)
         have
       case StoredVector.Text.form =>
         requireRead(!inline && !old.exists(_._2),Refusal.InvalidRecord,kind)
         val text = try StoredVector.Text(space,width) catch { case NonFatal(_) => throw TransferFailure(Refusal.InvalidRecord,Some(kind)) }
+        requireOrders(s,Vector(Ordered(text.pieces,Vector("chunk")),Ordered(text.vectors,Vector("owner","text_key"))))
         val ref = one(s,Query(s"SELECT owner=?,pg_catalog.encode(text_key,'hex') FROM ONLY ${s.table(text.pieces)} WHERE chunk=?",Seq(owner,id.id))) { r =>
           requireRead(r.getBoolean(1),Refusal.MissingLink,kind)
           r.getString(2)
         }
         ref match {
           case None =>
-            requireRead(old.isEmpty && !current,Refusal.MissingLink,kind)
+            requireRead(old.isEmpty && !held,Refusal.MissingLink,kind)
             VectorBits.Absent
           case Some(key) =>
             requireRead(StoredVector.key(chunk.text) == key,Refusal.MissingLink,kind)

@@ -4,7 +4,7 @@ import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import PostgresFrozenTransferRead.*
 import PostgresFrozenTransferPublicationSql.*
-import PostgresFrozenTransferPublicationOrder.{ReplayProof, enableSeeks, firstId, start}
+import PostgresFrozenTransferPublicationOrder.{enableSeeks, firstId, start}
 import PostgresTransferBlockSeam.*
 import PostgresTransferFence.ReadSession
 import PostgresTransferRenderSeam.Renderer
@@ -12,9 +12,9 @@ import PostgresTransferOrderSeam.{Frontier, Index}
 import java.util.UUID
 
 /** Private slice of the checked source, not an export view or a preflight guarantee on its own. */
-private[chronicle] final class PostgresFrozenTransferPublication(renderer: Renderer, index: Index, replay: ReplayProof) extends KindReader {
+private[chronicle] final class PostgresFrozenTransferPublication(renderer: Renderer, index: Index) extends KindReader {
   val kinds: Set[Kind] = native.keySet ++ Set(Kind.StagedGeneration,Kind.Generation,Kind.Interval)
-  private val order = new PostgresFrozenTransferPublicationOrder(index,replay)
+  private val order = new PostgresFrozenTransferPublicationOrder(index)
   private val payloads = new PostgresFrozenTransferPublicationValues(renderer)
   private val nativeUnit = 24
 
@@ -22,7 +22,7 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
   def compareOrder(s: ReadSession, frozen: Frozen, kind: Kind): Boolean = order.compare(s,frozen,kind)
 
   private final case class Candidate(record: Record, fields: Vector[PreparedField])
-  private final case class Pending(key: Key, nativeBytes: Long, load: Budget => Candidate)
+  private final case class Pending(key: Key, load: Budget => Candidate)
   private final case class Inner(pending: Vector[Pending], visited: Int, more: Boolean)
   private def check(ok: Boolean, kind: Kind, code: Refusal = Refusal.InvalidRecord): Unit = requireRead(ok,code,kind)
 
@@ -39,11 +39,13 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     val partition = order.partition(s,frozen,kind)
     check(partition.compared == Frontier.End,kind,Refusal.NotReady)
     enableSeeks(s)
+    requirePoints(s,kind)
     val ask = math.min(bounds.records,nativeUnit)
+    val budget = new Budget(kind,NativeBytes)
     val Inner(pending,visited,more) = if (!native.contains(kind)) {
       cut.foreach(k => check(partition.exact(k).nonEmpty,kind,Refusal.InvalidCursor))
       val selected = partition.seek(cut,ask+1)
-      Inner(selected.take(ask).map(e => Pending(start(e,kind),256L,b => point(s,kind,e,b))),selected.size,selected.size > ask)
+      Inner(selected.take(ask).map(e => Pending(start(e,kind),b => { b.charge(256L); point(s,kind,e,b) })),selected.size,selected.size > ask)
     } else {
       requireNative(s,kind)
       val covering = cut.map(k => partition.covering(k).getOrElse(throw TransferFailure(Refusal.InvalidCursor,Some(kind))))
@@ -51,14 +53,14 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
         val parent = start(entry,kind)
         check(cut.exists(k => k.parts.startsWith(parent.parts)),kind,Refusal.InvalidCursor)
         verifyCut(s,cut.get,parent)
-        inner(s,parent,cut,ask)
+        inner(s,parent,cut,ask,budget)
       }.getOrElse(Inner(Vector.empty,0,false))
       if (local.pending.nonEmpty) local.copy(more=local.more || partition.seek(Some(local.pending.last.key),1).nonEmpty)
       else partition.seek(cut,2) match {
         case Vector() => local
         case next =>
           val parent = start(next.head,kind)
-          val loaded = inner(s,parent,None,ask)
+          val loaded = inner(s,parent,None,ask,budget)
           check(loaded.pending.nonEmpty,kind,Refusal.ManifestMismatch)
           loaded.copy(more=next.size > 1 || loaded.more)
       }
@@ -66,21 +68,18 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     // Record only the framed prefix. Move neither cursor nor block descriptors past an unconsumed row.
     val records = Vector.newBuilder[Record]
     val fields = Vector.newBuilder[PreparedField]
-    var framed = 0L; var nativeBytes = 0L; var count = 0; var stop = false
+    var framed = 0L; var count = 0; var stop = false
     val candidates = pending.iterator
     while (!stop && candidates.hasNext) {
       val p = candidates.next()
       val selected = try {
-        val budget = new Budget(kind,NativeBytes-nativeBytes)
-        budget.charge(p.nativeBytes)
         val row = p.load(budget)
-        val charged = budget.spent
         check(key(row.record) == p.key,kind,Refusal.ManifestMismatch)
-        Some((row,charged,encode(row.record).size.toLong))
+        Some(row -> encode(row.record).size.toLong)
       } catch { case e: TransferFailure if e.code == Refusal.Limit && count > 0 => None }
       selected match {
-        case Some((row,bytes,frame)) if frame <= bounds.bytes-framed =>
-          records += row.record; fields ++= row.fields; nativeBytes += bytes; framed += frame; count += 1
+        case Some((row,frame)) if frame <= bounds.bytes-framed =>
+          records += row.record; fields ++= row.fields; framed += frame; count += 1
         case _ => check(count > 0,kind,Refusal.Limit); stop = true
       }
     }
@@ -88,7 +87,7 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     val next = Option.when(more || count < pending.size)(Cursor(kind,snapshot,CursorPosition.Keyset(key(result.last))))
     val page = Page(result,next)
     page.check(kind,after,snapshot,bounds)
-    ParentPage(ReadPage(page,visited,nativeBytes,framed),fields.result())
+    ParentPage(ReadPage(page,visited,budget.spent,framed),fields.result())
   }
 
   private def point(s: ReadSession, kind: Kind, entry: PostgresTransferOrderSeam.Entry, budget: Budget): Candidate = {
@@ -125,9 +124,9 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     }
   }
 
-  private def inner(s: ReadSession, parent: Key, after: Option[Key], max: Int): Inner = {
+  private def inner(s: ReadSession, parent: Key, after: Option[Key], max: Int,budget: Budget): Inner = {
     val kind = parent.kind
-    val table = native(kind)
+    val table = childOrder(s,parent)
     val t = s.table(table.table)
     val prefix = parent.parts.map(param)
     val column = table.columns.last
@@ -138,15 +137,19 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     val args = (prefix ++ suffix.map(param)) :+ max
     kind match {
       case Kind.Passage | Kind.Piece =>
-        val selected = rows(s,Query(s"SELECT ordinal,id $common",args))(r => r.getInt(1) -> uuid(r,2))
+        val idColumn = if (table.table == pieces) "chunk_id" else "id"
+        val selected = rows(s,Query(s"SELECT $column,$idColumn $common",args))(r => r.getInt(1) -> uuid(r,2))
+        budget.charge(256L*selected.size)
         val pending = selected.map { (ordinal,id) =>
           val k = Key(kind,parent.parts ++ Vector(Part.Num(ordinal),Part.Id(id)))
-          Pending(k,256L,b => if (kind == Kind.Passage) passage(s,k,b) else piece(s,k,b))
+          Pending(k,b => if (kind == Kind.Passage) passage(s,k,b) else piece(s,k,b))
         }
         Inner(pending,selected.size,selected.size == max)
       case Kind.Span | Kind.Context =>
         val sizes = rows(s,Query(s"SELECT ${charge(accountFieldBytes("message_id"))} $common",args))(_.getLong(1))
-        val (admitted,_) = admit(kind,sizes.map(n => ((),n)).toList,NativeBytes)
+        budget.charge(8L*sizes.size)
+        val (admitted,charged) = admit(kind,sizes.map(n => ((),n)).toList,budget.remaining)
+        budget.charge(charged)
         if (admitted.isEmpty) Inner(Vector.empty,0,false)
         else {
           val data = rows(s,Query(s"SELECT ordinal,message_id,message_position,start_byte,end_byte $common",args.init :+ admitted.size)) { r =>
@@ -156,21 +159,24 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
             else Record.Context(asId(parent.parts(0)),pos,bytes)
           }
           check(data.size == admitted.size,kind,Refusal.SourceChanged)
-          Inner(data.zip(sizes).map((r,n) => Pending(key(r),n,_ => Candidate(r,Vector.empty))),sizes.size,
+          Inner(data.map(r => Pending(key(r),_ => Candidate(r,Vector.empty))),sizes.size,
             sizes.size == max || sizes.size > data.size)
         }
       case Kind.PieceLink =>
         val data = rows(s,Query(s"SELECT chunk_id,piece_ordinal,passage_ordinal $common",args)) { r =>
           val record: Record.PieceLink = Record.PieceLink(asId(parent.parts(0)),uuid(r,1),r.getInt(2),r.getInt(3))
-          Pending(key(record),256L,_ => {
+          Pending(key(record),_ => {
             checkLink(s,record)
             Candidate(record,Vector.empty)
           })
         }
+        budget.charge(256L*data.size)
         Inner(data,data.size,data.size == max)
       case Kind.PublicationTag | Kind.LineageTag | Kind.TagDelta =>
         val sizes = rows(s,Query(s"SELECT ${charge(accountFieldBytes("tag"))} $common",args))(_.getLong(1))
-        val (admitted,_) = admit(kind,sizes.map(n => ((),n)).toList,NativeBytes)
+        budget.charge(8L*sizes.size)
+        val (admitted,charged) = admit(kind,sizes.map(n => ((),n)).toList,budget.remaining)
+        budget.charge(charged)
         if (admitted.isEmpty) Inner(Vector.empty,0,false)
         else {
           val sub = kind match { case Kind.LineageTag => ",pieces"; case Kind.TagDelta => ",delta"; case _ => "" }
@@ -183,20 +189,24 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
             }
           }
           check(data.size == admitted.size,kind,Refusal.SourceChanged)
-          Inner(data.zip(sizes).map((r,n) => Pending(key(r),n,_ => Candidate(r,Vector.empty))),sizes.size,
+          Inner(data.map(r => Pending(key(r),_ => Candidate(r,Vector.empty))),sizes.size,
             sizes.size == max || sizes.size > data.size)
         }
       case _ => throw TransferFailure(Refusal.InvalidRecord,Some(kind))
     }
   }
 
+  private def childOrder(s: ReadSession,parent: Key): Children =
+    if (parent.kind == Kind.Piece && flatStage(s,asId(parent.parts.head))) flatPieces else native(parent.kind)
+
   private def verifyCut(s: ReadSession, cut: Key, parent: Key): Unit = {
-    val table = native(cut.kind)
+    val table = childOrder(s,parent)
     val parts = parent.parts :+ cut.parts(parent.parts.size)
     val predicate = table.columns.map(_ + "=?").mkString(" AND ")
     val from = s"FROM ONLY ${s.table(table.table)} WHERE $predicate"
     val has = if (cut.kind == Kind.Piece || cut.kind == Kind.Passage) {
-      val matches = rows(s,Query(s"SELECT id $from LIMIT 2",parts.map(param)))(r => uuid(r,1))
+      val idColumn = if (table.table == pieces) "chunk_id" else "id"
+      val matches = rows(s,Query(s"SELECT $idColumn $from LIMIT 2",parts.map(param)))(r => uuid(r,1))
       if (cut.kind == Kind.Piece) check(matches.size <= 1,cut.kind,Refusal.InvalidDensity)
       matches == Vector(asId(cut.parts.last))
     } else one(s,Query(s"SELECT 1 $from",parts.map(param)))(_ => true).nonEmpty
@@ -225,6 +235,7 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     val t = s.table(chunks)
     val actual = found(s,Query(s"SELECT generation,ordinal FROM ONLY $t WHERE id=?",Seq(id.id)),k.kind)(r => uuid(r,1) -> r.getInt(2))
     check(actual == (id.origin -> id.ordinal),k.kind,Refusal.MissingLink)
+    if (flatStage(s,id.origin)) check(one(s,Query(s"SELECT chunk_id FROM ONLY ${s.table(pieces)} WHERE generation=? AND piece_ordinal=?",Seq(id.origin,id.ordinal)))(uuid(_,1)).contains(id.id),k.kind,Refusal.MissingLink)
     id -> Query(s"SELECT value FROM ONLY $t WHERE id=?",Seq(id.id))
   }
 
@@ -239,6 +250,7 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     val kind = k.kind
     check(entry.locator == PostgresFrozenTransferPublicationValues.locator(k) && entry.form == valueForm(kind,entry.field),kind)
     enableSeeks(s)
+    requirePoints(s,kind)
     (kind,entry.field,window) match {
       case (Kind.StagedGeneration,ValueField.Resume,Window.Datum(offset)) =>
         val id = asId(k.parts.head)

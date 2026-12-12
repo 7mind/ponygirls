@@ -11,7 +11,7 @@ import java.sql.ResultSet
 import java.util.UUID
 
 /** Order metadata only. Every step is invoked under readFrozen; the caller owns the directory lifecycle. */
-private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Index, replay: PostgresFrozenTransferPublicationOrder.ReplayProof) {
+private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Index) {
   import PostgresFrozenTransferPublicationOrder.*
 
   def partition(s: ReadSession, frozen: Frozen, kind: Kind): Partition = {
@@ -26,12 +26,13 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     p.state match {
       case State.Complete => true
       case state =>
+        requirePoints(s,kind)
         val before = state match {
           case State.Preparing(at) => at
           case _ => Frontier.Start
         }
         val step = if (kind == Kind.Piece) preparePieces(s,before)
-          else inventory(s,frozen,kind,before,p.dependencies,compare=false)
+          else inventory(s,kind,before,p.dependencies,compare=false)
         p.prepare(step)
         step.through == Frontier.End
     }
@@ -42,13 +43,18 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     val before = p.compared
     if (before == Frontier.End) true
     else {
-      val step = inventory(s,frozen,kind,before,p.dependencies,compare=true)
+      requirePoints(s,kind)
+      val step = kind match {
+        case Kind.Generation => generationCensus(s,before)
+        case Kind.Piece => pieceCensus(s,before)
+        case _ => inventory(s,kind,before,p.dependencies,compare=true)
+      }
       p.compare(step)
       step.through == Frontier.End
     }
   }
 
-  private def inventory(s: ReadSession, frozen: Frozen, kind: Kind, before: Frontier, deps: Set[Heap], compare: Boolean): Step = {
+  private def inventory(s: ReadSession, kind: Kind, before: Frontier, deps: Set[Heap], compare: Boolean): Step = {
     if (kind == Kind.Interval) return physical(s,before,deps,compare)
     if (native.contains(kind)) requireNative(s,kind)
     val m = if (compare) Comparison else Preparation
@@ -67,24 +73,11 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
       val g = generation(s,id,kind)
       val st = stage(s,g,kind)
       val keep = retention(g,st,kind)
-      if (kind == Kind.StagedGeneration && keep == Retention.RedoStage) {
-        // Metadata binding is checked here; the accepted-work verifier must establish replay from the same
-        // frozen message/parent cuts and grouped checkpoint inputs before any stage may be dropped.
-        val (parent,horizon) = stageBasis(s,g,kind)
-        val root = g.lineage.contains(g.id)
-        requireRead(root == parent.isEmpty && horizon.nonEmpty,Refusal.UnrepresentableStaging,kind)
-        parent.foreach { previous =>
-          val p = generation(s,previous,kind)
-          requireRead(p.session == g.session && p.profile == g.profile && p.version.nonEmpty && p.lineage == g.lineage && !p.retired,
-            Refusal.UnrepresentableStaging,kind)
-        }
-        requireRead(replay.matches(s,frozen,g,st.get,parent,horizon.get),Refusal.UnrepresentableStaging,kind)
-      }
       kind match {
         case Kind.StagedGeneration => Option.when(keep == Retention.FlatStage)(single(kind,Vector(Part.Id(id)),anchor))
         case Kind.Generation => Option.when(keep.carriesIdentity)(single(kind,Vector(Part.Id(g.session),Part.Id(id)),anchor))
         case _ =>
-          Option.when(childEligible(kind,g,keep) && (compare || nonempty(s,kind,anchor)))(parentEntry(kind,anchor))
+          Option.when(childEligible(kind,g,keep) && (compare || nonempty(s,kind,anchor,keep)))(parentEntry(kind,anchor))
       }
     }
     Step(before,through,entries,Vector.empty,Set.empty)
@@ -125,13 +118,6 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     parents.result()
   }
 
-  private def stageBasis(s: ReadSession, g: Generation, kind: Kind): (Option[UUID],Option[Int]) = {
-    val range = s"FROM ONLY ${s.table(stages)} WHERE generation=?"
-    val bytes = found(s,Query(s"SELECT ${packedBytes("resume")} $range",Seq(g.id)),kind)(_.getLong(1))
-    requireRead(bytes >= 0 && bytes <= NativeBytes,Refusal.Limit,kind)
-    found(s,Query(s"SELECT (resume->>'parent')::uuid,(resume->>'horizon')::integer $range",Seq(g.id)),kind)(r => (Option(uuid(r,1)),int(r,2)))
-  }
-
   // The origin of a nonretired pin is retained once, including carried content even when the head has replaced
   // it. An explicit rebuild retires all earlier versions together and may leave an arbitrary deleted prefix.
   // Its identity is retained but its collector's remaining payload is not a publication.
@@ -149,6 +135,7 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     val args = before match {
       case Frontier.Start => Vector.empty
       case Frontier.At(w,a,None,None) if w == mode && a.tuple.isEmpty && a.parts.size == columns.size => parameters(a)
+      case Frontier.At(w,a,None,None) if w == mode && mode >= Heads && mode <= FlatPieces && a.parts.isEmpty && a.tuple.isEmpty => Vector.empty
       case _ => throw TransferFailure(Refusal.JournalDivergence,Some(kind))
     }
     val reverse = mode == Comparison
@@ -158,8 +145,8 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
     rows(s,Query(s"SELECT ${ordered.orderBy} FROM ONLY ${s.table(relation)} $tail ORDER BY $order LIMIT ?",args :+ ask))(decode)
   }
 
-  private def nonempty(s: ReadSession, kind: Kind, parent: Address): Boolean = {
-    val c = native(kind)
+  private def nonempty(s: ReadSession, kind: Kind, parent: Address, keep: Retention): Boolean = {
+    val c = if (kind == Kind.Piece && keep == Retention.FlatStage) flatPieces else native(kind)
     val predicate = c.columns.dropRight(1).map(_ + "=?").mkString(" AND ")
     one(s,Query(s"SELECT 1 FROM ONLY ${s.table(c.table)} WHERE $predicate LIMIT 1",parameters(parent)))(_ => true).nonEmpty
   }
@@ -190,7 +177,12 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
             case Coordinate.Number(n) => Math.toIntExact(n)
             case _ => throw TransferFailure(Refusal.JournalDivergence,Some(Kind.Piece))
           })
-          val candidates = piecePrefix(s,id,cut,Ask+1)
+          val linked = keep == Retention.FlatStage
+          val candidates = rows(s,piecePrefixQuery(s,id,cut,Ask+1,linked))(r => r.getInt(1) -> uuid(r,2))
+          if (linked) candidates.foreach { (ordinal,chunk) =>
+            val actual = one(s,Query(s"SELECT ordinal FROM ONLY ${s.table(chunks)} WHERE id=? AND generation=?",Seq(chunk,id)))(_.getInt(1))
+            requireRead(actual.contains(ordinal),Refusal.MissingLink,Kind.Piece)
+          }
           requireRead(!candidates.zip(candidates.drop(1)).exists((a,b) => a._1 == b._1),Refusal.InvalidDensity,Kind.Piece)
           if (candidates.size > Ask) at(Preparation,Address(anchor.parts :+ Coordinate.Number(candidates(Ask-1)._1),None)) -> Vector.empty
           else at(Preparation,anchor) -> Option.when(candidates.nonEmpty || inOrigin.nonEmpty)(parentEntry(Kind.Piece,anchor)).toVector
@@ -224,9 +216,97 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
         row -> Address(Vector.empty,Some(TupleAt(heap,nextBlock,slot)))
       }
       requireRead(candidates.size <= Bounds.Production.records,Refusal.Limit,kind)
-      val entries = candidates.collect { case (row,loc) if intervalRetained(s,row) => single(kind,fixedParts(key(row)),loc) }
+      val entries = candidates.collect {
+        case (row,loc) if (if (compare) intervalObligation(s,row) else intervalRetained(s,row)) => single(kind,fixedParts(key(row)),loc)
+      }
       val through = Frontier.At(mode,Address(Vector(Coordinate.Number(nextBlock+(if (compare) -1 else 1))),None),None,Some(heap))
       Step(before,through,entries,Vector.empty,Set(heap))
+    }
+  }
+
+  /** The flat arm's existence obligation comes from an authoritative queued run and its first linked
+    * child, not from chunks the abandoned/staged writer left in that generation. */
+  private def pieceCensus(s: ReadSession,before: Frontier): Step = {
+    val kind = Kind.Piece
+    requireNative(s,kind)
+    val (base,mode) = before match {
+      case Frontier.At(FlatPieces,a,None,None) =>
+        walk(s,"ch_jobs",Vector("id"),before,FlatPieces,kind,Ask)(r => ids(uuid(r,1))) -> FlatPieces
+      case _ => childParents(s,kind,before) -> Comparison
+    }
+    val entries = if (mode == Comparison) base.flatMap { anchor =>
+      val g = generation(s,firstId(anchor,kind),kind)
+      Option.when(!g.retired && stage(s,g,kind).isEmpty)(parentEntry(kind,anchor))
+    } else base.flatMap(jobStage(s,_)).flatMap { anchor =>
+      val id = firstId(anchor,kind)
+      val flat = one(s,Query(s"SELECT lineage IS NULL AND lineage_version IS NULL AND NOT retired FROM ONLY ${s.table(generations)} WHERE id=?",Seq(id)))(_.getBoolean(1))
+      Option.when(flat.contains(true) && nonempty(s,kind,anchor,Retention.FlatStage))(parentEntry(kind,anchor))
+    }
+    val through = base.lastOption.map(at(mode,_)).getOrElse {
+      if (mode == FlatPieces) Frontier.End else at(FlatPieces,Address(Vector.empty,None))
+    }
+    Step(before,through,entries,Vector.empty,Set.empty)
+  }
+
+  /** Head pointers and current jobs are independent roots. The remaining generation rows are historical
+    * selectable pins or retired identities; enumerate them without using the preparation classifier. */
+  private def generationCensus(s: ReadSession, before: Frontier): Step = {
+    val kind = Kind.Generation
+    val sources = s.table("ch_sources"); val gens = s.table(generations); val staged = s.table(stages)
+    val arm = before match {
+      case Frontier.Start => Heads
+      case Frontier.At(mode,_,None,None) if mode >= Heads && mode <= History => mode
+      case _ => throw TransferFailure(Refusal.JournalDivergence,Some(kind))
+    }
+    val relation = arm match { case Heads => "ch_sources"; case Jobs => "ch_jobs"; case _ => generations }
+    val base = walk(s,relation,Vector("id"),before,arm,kind,Ask)(r => ids(uuid(r,1)))
+    val entries = base.flatMap { anchor =>
+      val id = firstId(anchor,kind)
+      arm match {
+        case Heads =>
+          val head = found(s,Query(s"SELECT published FROM ONLY $sources WHERE id=?",Seq(id)),kind)(r => Option(uuid(r,1)))
+          head.map { current =>
+            val valid = one(s,Query(s"""SELECT NOT retired AND session_id=? AND
+              NOT EXISTS (SELECT 1 FROM ONLY $staged WHERE generation=g.id) FROM ONLY $gens g WHERE id=?""",Seq(id,current)))(_.getBoolean(1))
+            requireRead(valid.contains(true),Refusal.ManifestMismatch,kind)
+            single(kind,Vector(Part.Id(id),Part.Id(current)),ids(current))
+          }
+        case Jobs => jobStage(s,anchor).flatMap { selected =>
+          val g = firstId(selected,kind)
+          val (session,flat,version,head) = found(s,Query(s"""SELECT g.session_id,g.lineage IS NULL AND NOT g.retired,g.lineage_version IS NOT NULL,s.published=g.id
+            FROM ONLY $gens g JOIN ONLY $sources s ON s.id=g.session_id WHERE g.id=?""",Seq(g)),kind)(r => (uuid(r,1),r.getBoolean(2),r.getBoolean(3),r.getBoolean(4)))
+          requireRead(!version && !head,Refusal.UnrepresentableStaging,kind)
+          Option.when(flat)(single(kind,Vector(Part.Id(session),Part.Id(g)),selected))
+        }
+        case _ =>
+          one(s,Query(s"""SELECT g.session_id FROM ONLY $gens g JOIN ONLY $sources s ON s.id=g.session_id
+            WHERE g.id=? AND s.published IS DISTINCT FROM g.id AND NOT EXISTS (SELECT 1 FROM ONLY $staged WHERE generation=g.id)""",Seq(id)))(uuid(_,1))
+            .map(session => single(kind,Vector(Part.Id(session),Part.Id(id)),anchor))
+      }
+    }
+    val through = base.lastOption.map(at(arm,_)).getOrElse {
+      if (arm == History) Frontier.End else at(arm+1,Address(Vector.empty,None))
+    }
+    Step(before,through,entries,Vector.empty,Set.empty)
+  }
+
+  /** A physical census obtains the locator, not eligibility. A real pinned version at the lower cut owns
+    * the interval. Independently resolve both cuts and the origin to authoritative version rows. */
+  private def intervalObligation(s: ReadSession,row: Record.Interval): Boolean = row.since.exists { since =>
+    val k = Kind.Interval; val g = s.table(generations); val nativeCuts = s.table(lineageRows); val st = s.table(stages)
+    def cut(version: Int): (UUID,Boolean) = found(s,Query(s"""SELECT v.session_id,v.retired FROM ONLY $g v
+      JOIN ONLY $nativeCuts c ON c.generation=v.id WHERE v.lineage=? AND v.lineage_version=?
+      AND NOT EXISTS (SELECT 1 FROM ONLY $st WHERE generation=v.id)""",Seq(row.lineage,version)),k,Refusal.InvalidInterval)(r => uuid(r,1) -> r.getBoolean(2))
+    val (session,retired) = cut(since)
+    if (retired) false
+    else {
+      row.until.foreach { end => requireRead(cut(end) == (session -> false),Refusal.InvalidInterval,k) }
+      (Vector(row.origin) ++ row.stagedBy).distinct.foreach { id =>
+        val authorized = one(s,Query(s"""SELECT NOT retired AND session_id=? AND lineage=? AND lineage_version<=?
+          AND NOT EXISTS (SELECT 1 FROM ONLY $st WHERE generation=v.id) FROM ONLY $g v WHERE id=?""",Seq(session,row.lineage,since,id)))(_.getBoolean(1))
+        requireRead(authorized.contains(true),Refusal.InvalidInterval,k)
+      }
+      true
     }
   }
 
@@ -252,13 +332,12 @@ private[chronicle] final class PostgresFrozenTransferPublicationOrder(index: Ind
 }
 
 private[chronicle] object PostgresFrozenTransferPublicationOrder {
-  /** Integration supplies the bounded seal check of the actual transferred accepted work and selected
-    * parent, with the deployment's grouping and configuration, not merely the existence of a stage. */
-  trait ReplayProof {
-    def matches(s: ReadSession, frozen: Frozen, generation: Generation, stage: NativeStage, parent: Option[UUID], horizon: Int): Boolean
-  }
   private val Preparation = 0
   private val Comparison = 1
+  private val Heads = 2
+  private val Jobs = 3
+  private val History = 4
+  private val FlatPieces = 5
   private val Ask = 24
   def enableSeeks(s: ReadSession): Unit = {
     Sql.exec(s.connection,"SET LOCAL enable_seqscan=off")
@@ -304,9 +383,10 @@ private[chronicle] object PostgresFrozenTransferPublicationOrder {
   def heapBlock(s: ReadSession,b: Long): Query = Query(s"""SELECT $intervalColumns,
     split_part(trim(both '()' FROM ctid::text),',',2)::integer FROM ONLY ${s.table(intervals)}
     WHERE ctid >= ?::tid AND ctid < ?::tid LIMIT ?""",Seq(s"($b,0)",s"(${b+1},0)",Bounds.Production.records+1))
-  def piecePrefixQuery(s: ReadSession,id: UUID,after: Option[Int],limit: Int): Query = {
-    val range = if (after.nonEmpty) "AND ordinal>?" else ""
-    Query(s"SELECT ordinal,id FROM ONLY ${s.table(chunks)} WHERE generation=? $range ORDER BY ordinal LIMIT ?",
+  def piecePrefixQuery(s: ReadSession,id: UUID,after: Option[Int],limit: Int,linked: Boolean = false): Query = {
+    val (table,ordinal,idColumn) = if (linked) (pieces,"piece_ordinal","chunk_id") else (chunks,"ordinal","id")
+    val range = if (after.nonEmpty) s"AND $ordinal>?" else ""
+    Query(s"SELECT $ordinal,$idColumn FROM ONLY ${s.table(table)} WHERE generation=? $range ORDER BY $ordinal LIMIT ?",
       Vector[Sql.Param](id) ++ after :+ limit)
   }
   def piecePrefix(s: ReadSession,id: UUID,after: Option[Int],limit: Int): Vector[(Int,UUID)] =

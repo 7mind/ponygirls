@@ -28,10 +28,28 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
   final class Budget(kind: Kind, cap: Long) {
     private var used = 0L
     def spent: Long = used
+    def remaining: Long = cap-used
     def charge(bytes: Long): Unit = {
       requireRead(bytes >= 0 && bytes <= cap-used,Refusal.Limit,kind)
       used += bytes
     }
+  }
+  val flatPieces = Children(pieces,Vector("generation","piece_ordinal"))
+  val versionOrder = Ordered(generations,Vector("lineage","lineage_version"))
+  private def key(relation: String, columns: String*): Ordered = Ordered(relation,columns.toVector)
+  private val roots = Vector(key(generations,"id"),key(stages,"generation"),key("ch_sources","id"),key("ch_jobs","id"))
+  def requirePoints(s: ReadSession,kind: Kind): Unit = {
+    val auxiliary = kind match {
+      case Kind.StagedGeneration => Vector(key(stages,"job_id","run_id"))
+      case Kind.Generation | Kind.Interval => Vector(versionOrder,key(lineageRows,"generation"),key(stages,"job_id","run_id"))
+      case Kind.Piece => Vector(versionOrder,key(stages,"job_id","run_id"),key(chunks,"id"),key("ch_search_chunks","id"),key("ch_search_words","id"),
+        key("ch_index_profiles","profile"),key("ch_embedding_spaces","id"),key(pieces,"generation","piece_ordinal"))
+      case Kind.PieceLink => Vector(key(chunks,"generation","id"),key(passages,"generation","ordinal"))
+      case Kind.Passage | Kind.Span => Vector(key(passages,"generation","ordinal"),key(passages,"generation","id"))
+      case _ => Vector.empty
+    }
+    requireOrders(s,roots ++ auxiliary)
+    if (kind == Kind.Piece) requireOpenSegments(s)
   }
   val native = Map(
     Kind.Passage -> Children(passages,Vector("generation","ordinal")),
@@ -73,13 +91,15 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
   def stage(s: ReadSession, g: Generation, kind: Kind): Option[NativeStage] = {
     val native = s.table(stages); val jobs = s.table("ch_jobs")
     one(s,Query(s"""SELECT st.job_id,st.run_id,st.phase='Passages',j.id IS NOT NULL,j.run_id=st.run_id,
-      j.state='Queued',j.state='Running',j.session_id=g.session_id AND j.revision=g.revision AND j.profile=g.profile
+      j.state='Queued',j.state='Running',j.session_id=g.session_id AND j.revision=g.revision AND j.profile=g.profile,
+      EXISTS (SELECT 1 FROM ONLY ${s.table("ch_sources")} src WHERE src.id=g.session_id AND src.published=g.id)
       FROM ONLY $native st JOIN ONLY ${s.table(generations)} g ON g.id=st.generation LEFT JOIN ONLY $jobs j ON j.id=st.job_id
       WHERE st.generation=?""",Seq(g.id))) { r =>
       val run = Run(uuid(r,1),uuid(r,2)); val current = run.run != g.id && r.getBoolean(5) && r.getBoolean(6)
       requireRead(r.getBoolean(4),Refusal.MissingLink,kind)
       requireRead(!r.getBoolean(7),Refusal.LiveWork,kind)
-      requireRead(!current || (r.getBoolean(8) && g.run.contains(run.run) && !g.retired),Refusal.UnrepresentableStaging,kind)
+      requireRead(!r.getBoolean(9),Refusal.UnrepresentableStaging,kind)
+      requireRead(!current || (r.getBoolean(8) && g.run.contains(run.run)),Refusal.InvalidRecord,kind)
       NativeStage(g.id,run,if (r.getBoolean(3)) PublicationPhase.Passages else PublicationPhase.Pieces,current)
     }
   }
@@ -88,11 +108,17 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
     case None =>
       requireRead(g.lineage.nonEmpty || g.version.isEmpty,Refusal.InvalidRecord,kind)
       if (g.retired) Retention.Retired else Retention.Published
-    case Some(row) if !row.current => Retention.Scratch
-    case Some(_) =>
+    case Some(row) =>
       requireRead(g.version.isEmpty,Refusal.UnrepresentableStaging,kind)
-      if (g.lineage.isEmpty) Retention.FlatStage else Retention.RedoStage
+      if (!row.current || g.retired) Retention.Scratch
+      else if (g.lineage.isEmpty) Retention.FlatStage else Retention.RedoStage
   }
+
+  /** Applied only to an already selected emitting origin. Both the preparation and comparison independently
+    * identify flat stages; native child reads rederive which physical order that identity requires. */
+  def flatStage(s: ReadSession,id: UUID): Boolean = one(s,Query(s"""SELECT g.lineage IS NULL
+    FROM ONLY ${s.table(stages)} st JOIN ONLY ${s.table(generations)} g ON g.id=st.generation
+    WHERE st.generation=?""",Seq(id)))(_.getBoolean(1)).contains(true)
 
   def requireNative(s: ReadSession, kind: Kind): Unit = {
     val child = native(kind)
@@ -116,6 +142,52 @@ private[chronicle] object PostgresFrozenTransferPublicationSql {
         AND i.indkey[0]=g.attnum AND i.indkey[1]=o.attnum AND i.indoption[0]=0 AND i.indoption[1]=0
         AND gc.opcdefault AND oc.opcdefault AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent=t.oid))""",Seq(s.schema,chunks)))(_.getBoolean(1))
     requireRead(ok.contains(true),Refusal.SourceLayout,Kind.Piece)
+  }
+
+  /** The current publication is the last switched version of its lineage. Its open ranges have their own
+    * partial index, even when the history or the current lineage has many earlier origins. */
+  def requireOpenSegments(s: ReadSession): Unit = {
+    s.table(intervals)
+    val ok = one(s,Query("""SELECT EXISTS(
+      SELECT 1 FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      JOIN pg_catalog.pg_index i ON i.indrelid=t.oid JOIN pg_catalog.pg_class x ON x.oid=i.indexrelid
+      JOIN pg_catalog.pg_am am ON am.oid=x.relam
+      WHERE n.nspname=? AND t.relname=? AND t.relkind='r' AND NOT t.relrowsecurity
+        AND i.indisvalid AND i.indisready AND i.indnkeyatts=4 AND am.amname='btree'
+        AND pg_catalog.pg_get_expr(i.indpred,t.oid)='((since IS NOT NULL) AND (until IS NULL))'
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent=t.oid)
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(ARRAY['lineage','kind','hi_major','hi']) WITH ORDINALITY AS k(name,pos)
+          WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_opclass c ON c.oid=i.indclass[k.pos::int-1]
+            WHERE a.attrelid=t.oid AND a.attname=k.name AND a.attnum=i.indkey[k.pos::int-1] AND NOT a.attisdropped
+              AND c.opcdefault AND i.indoption[k.pos::int-1]=0 AND i.indcollation[k.pos::int-1]=a.attcollation)))""",Seq(s.schema,intervals)))(_.getBoolean(1))
+    requireRead(ok.contains(true),Refusal.SourceLayout,Kind.Piece)
+  }
+  def latestVersionQuery(s: ReadSession,lineage: UUID): Query = Query(s"""SELECT lineage_version FROM ONLY ${s.table(generations)}
+    WHERE lineage=? AND lineage_version IS NOT NULL ORDER BY lineage_version DESC LIMIT 1""",Seq(lineage))
+  def openPieceQuery(s: ReadSession,lineage: UUID,ordinal: Int): Query = Query(s"""SELECT origin,since,lo_major,lo,hi_major,hi
+    FROM ONLY ${s.table(intervals)} WHERE lineage=? AND kind='piece' AND since IS NOT NULL AND until IS NULL
+    AND (hi_major,hi)>(0,?::bigint) ORDER BY hi_major,hi LIMIT 2""",Seq(lineage,ordinal))
+
+  def currentHolds(s: ReadSession,origin: Generation,published: Option[UUID],ordinal: Int): Boolean = published.exists { id =>
+    val k = Kind.Piece; val g = s.table(generations)
+    val (lineage,version,valid) = found(s,Query(s"""SELECT lineage,lineage_version,session_id=? AND NOT retired
+      FROM ONLY $g WHERE id=?""",Seq(origin.session,id)),k)(r => (Option(uuid(r,1)),int(r,2),r.getBoolean(3)))
+    requireRead(valid,Refusal.MissingLink,k)
+    version match {
+      case None => id == origin.id
+      case Some(v) =>
+        val root = lineage.getOrElse(throw TransferFailure(Refusal.InvalidInterval,Some(k)))
+        requireRead(one(s,latestVersionQuery(s,root))(_.getInt(1)).contains(v),Refusal.InvalidInterval,k)
+        // Since the selected version is the latest and closed intervals end at switched versions,
+        // half-open version membership here is since <= v with an absent upper cut.
+        val candidates = rows(s,openPieceQuery(s,root,ordinal)) { r =>
+          val major = r.getInt(3); val hiMajor = r.getInt(5); val lo = r.getLong(4); val hi = r.getLong(6)
+          requireRead(r.getInt(2) <= v && major == 0 && (hiMajor == 0 || (hiMajor == GenerationRows.openMajor && hi == GenerationRows.openEnd)),Refusal.InvalidInterval,k)
+          (uuid(r,1),lo <= ordinal && (hiMajor > 0 || ordinal < hi))
+        }.filter(_._2)
+        requireRead(candidates.size <= 1,Refusal.InvalidInterval,k)
+        candidates.headOption.exists(_._1 == origin.id)
+    }
   }
 
   /** Lock before observing the physical file, and keep it through the caller's range scan/dereference. Only

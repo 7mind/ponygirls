@@ -6,13 +6,16 @@ import chronicle.{Fixtures as PgFixtures, Wire as ProductWire, *}
 import chronicle.api.*
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
+import java.lang.reflect.{InvocationTargetException, Method, Proxy}
+import java.sql.{Connection, DriverManager, PreparedStatement, ResultSet}
+import java.util.Properties
+import scala.util.Using
 import java.lang.management.{ManagementFactory, MemoryType}
 import java.util.UUID
 import scala.jdk.CollectionConverters.*
 
 abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
   import PostgresTransferFenceFixture.*
-  import PostgresFrozenTransferPublicationOrder.ReplayProof
 
   protected def volume(): (Frozen,Set[Kind]) => PostgresTransferOrderSeam.Index
   private val kinds = Set(Kind.StagedGeneration,Kind.Generation,Kind.Interval,Kind.Passage,Kind.Span,Kind.Context,
@@ -20,9 +23,8 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
   private val rows = Bounds(17,Bounds.Production.bytes)
   private val one = Bounds(1,Bounds.Production.bytes)
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
-  private val noStage: ReplayProof = (_,_,_,_,_,_) => false
-  private def reader(index: PostgresTransferOrderSeam.Index, replay: ReplayProof): PostgresFrozenTransferPublication =
-    new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,index,replay)
+  private def reader(index: PostgresTransferOrderSeam.Index): PostgresFrozenTransferPublication =
+    new PostgresFrozenTransferPublication(PostgresTransferDatumRenderer,index)
 
   private def order(fence: PostgresTransferFence, frozen: Frozen, reader: PostgresFrozenTransferPublication): Unit = {
     def walk(kind: Kind, comparison: Boolean): Unit = {
@@ -113,10 +115,36 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
         (observed,passages,spans)
       }
       assert(oracle(0)._1.nonEmpty && oracle(1)._1.nonEmpty && oracle(1)._1.exists(c => oracle(0)._1.exists(_.id == c.id)))
+      // Capture what was committed before freeze, independently of the reader's ordering and interval selectors.
+      val (generationsSeen,contextsSeen,linksSeen,ranksSeen,intervalsSeen) = f.db.transaction { c =>
+        import PostgresFrozenTransferPublicationSql.{uuid as id,int as optionalInt}
+        val gs = Sql.rows(c,"""SELECT g.session_id,g.id,g.revision,g.profile,g.passage_format,g.passage_count,g.retired,g.run_id,
+          g.lineage,g.lineage_version,l.parent,l.last_window,l.cut,l.pieces
+          FROM ch_generations g LEFT JOIN ch_generation_lineage l ON l.generation=g.id""") { r =>
+          val lineage = optionalInt(r,10).map(v => Lineage(id(r,9),v,Option(id(r,11)),optionalInt(r,12),
+            Option(r.getString(13)).map(raw => Value.SemanticJson(ProductWire.parse(raw))),r.getLong(14)))
+          Record.Generation(GenerationId(id(r,1),id(r,2)),r.getInt(3),r.getString(4),Option(r.getString(5)),r.getLong(6),r.getBoolean(7),Option(id(r,8)),lineage)
+        }.toSet
+        val ctx = Sql.rows(c,"""SELECT p.generation,p.ordinal,p.message_id,p.message_position,p.start_byte,p.end_byte
+          FROM ch_context_spans p JOIN ch_generations g ON g.id=p.generation WHERE NOT g.retired""") { r =>
+          Record.Context(id(r,1),r.getLong(2),SpanBytes(r.getString(3),r.getInt(4),r.getInt(5),r.getInt(6)))
+        }.toSet
+        val links = Sql.rows(c,"""SELECT p.generation,p.chunk_id,p.piece_ordinal,p.passage_ordinal
+          FROM ch_problem_pieces p JOIN ch_generations g ON g.id=p.generation WHERE NOT g.retired""") { r =>
+          Record.PieceLink(id(r,1),id(r,2),r.getInt(3),r.getInt(4))
+        }.toSet
+        val ranks = Sql.rows(c,"SELECT id,ordinal FROM ch_search_chunks")(r => id(r,1) -> optionalInt(r,2)).toMap
+        val intervals = Sql.rows(c,"""SELECT s.lineage,s.kind,s.since,s.staged_by,s.lo_major,s.lo,s.origin,s.until,s.hi_major,s.hi
+          FROM ch_lineage_segments s JOIN ch_generations g ON g.id=s.lineage WHERE s.since IS NOT NULL AND NOT g.retired""") { r =>
+          val segment = SegmentKind.values.find(_.toString.equalsIgnoreCase(r.getString(2))).get
+          Record.Interval(id(r,1),segment,optionalInt(r,3),Option(id(r,4)),Position(r.getInt(5),r.getLong(6)),id(r,7),optionalInt(r,8),Position(r.getInt(9),r.getLong(10)))
+        }.toSet
+        (gs,ctx,links,ranks,intervals)
+      }
       val fence = current(f.db)
       val frozen = run(fence.freeze(request()))
       val open = volume()
-      val initial = reader(open(frozen,kinds),noStage)
+      val initial = reader(open(frozen,kinds))
       order(fence,frozen,initial)
       val generationPage = run(fence.readFrozen(frozen)(s => initial.parents(s,frozen,Kind.Generation,None,one))).read.page
       assertEquals(generationPage.records.size,1)
@@ -135,11 +163,12 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
           assert(plan.contains("ch_chunks_order") && !plan.contains("Sort") && !plan.contains("Rows Removed by Filter"),plan)
         }
         println(plans.mkString("\n--\n"))
-        val actual = reader(open(frozen,kinds),noStage)
+        val actual = reader(open(frozen,kinds))
         val gs = (generationPage.records ++ scan(reopened,frozen,actual,Kind.Generation,one,generationPage.next)).collect { case r: Record.Generation => r }
         val retiredId = GenerationId(other.sessionId,retired.generationId.get)
         val expectedIds = pins.map((_,session,view) => GenerationId(session,view.generationId.get)).toSet + retiredId
         assertEquals(gs.map(_.id).toSet,expectedIds)
+        assertEquals(gs.map(r => r: Record).toSet,generationsSeen)
         assertEquals(gs.filter(_.retired).map(_.id),Vector(retiredId))
         assertEquals(gs.map(key),gs.map(key).sorted(using keyOrder))
         val (readPieces,measure) = sample(scan(reopened,frozen,actual,Kind.Piece,rows))
@@ -150,10 +179,14 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
         assertEquals(ps.filter(p => removed(p.id.id)).map(p => p.vector -> p.legacySearch),Vector.fill(removed.size)(VectorBits.Absent -> None))
         val intervals = scan(reopened,frozen,actual,Kind.Interval,one).collect { case r: Record.Interval => r }
         validateIntervals(intervals)
+        assertEquals(intervals.map(r => r: Record).toSet,intervalsSeen)
         val passages = scan(reopened,frozen,actual,Kind.Passage,rows).collect { case r: Record.Passage => r }
         val spans = scan(reopened,frozen,actual,Kind.Span,rows).collect { case r: Record.Span => r }
-        assert(scan(reopened,frozen,actual,Kind.Context,rows).nonEmpty)
+        assert(contextsSeen.nonEmpty)
+        assertEquals(scan(reopened,frozen,actual,Kind.Context,rows).toSet,contextsSeen)
         val links = scan(reopened,frozen,actual,Kind.PieceLink,rows).collect { case r: Record.PieceLink => r }
+        assertEquals(links.map(r => r: Record).toSet,linksSeen)
+        assertEquals(ps.flatMap(p => p.legacySearch.map(s => p.id.id -> s.rank)).toMap,ranksSeen)
         val pt = scan(reopened,frozen,actual,Kind.PublicationTag,one).collect { case r: Record.PublicationTag => r }
         val lt = scan(reopened,frozen,actual,Kind.LineageTag,one).collect { case r: Record.LineageTag => r }
         assertEquals(scan(reopened,frozen,actual,Kind.TagDelta,rows),Vector.empty)
@@ -175,7 +208,7 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
               assertEquals(record.vector,fromOwner)
               val legacy = record.legacySearch.get
               assertEquals(legacy.vector,fromOwner)
-              assertEquals(legacy.rank,Some(record.id.ordinal))
+              assertEquals(legacy.rank,ranksSeen(record.id.id))
               assertEquals(legacy.postings,PostingEvidence.fromWords(owner,session,IndexSubject.Publication(record.id.origin),body.id.toString,counted(body)))
             }
             assert(links.exists(l => l.origin == record.id.origin && l.id == record.id.id && l.position == record.id.ordinal))
@@ -191,6 +224,78 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
         assertEquals(pt.filter(_.generation == pin.generationId.get).map(_.tag),tags.sorted(using textOrder).toVector)
         assertEquals(lt.filter(_.lineage == pin.generationId.get).map(r => r.tag -> r.pieces).toMap,
           tags.map(_ -> oracle(1)._1.size.toLong).toMap)
+        val eagerTag = run(reopened.readFrozen(frozen)(s => actual.parents(s,frozen,Kind.PublicationTag,None,rows))).read
+        assert(eagerTag.page.records.size > 1)
+        val shortTag = run(reopened.readFrozen(frozen)(s => actual.parents(s,frozen,Kind.PublicationTag,None,
+          Bounds(rows.records,encode(eagerTag.page.records.head).size.toLong)))).read
+        assertEquals(shortTag.page.records,Vector(eagerTag.page.records.head))
+        assertEquals(shortTag.nativeBytes,eagerTag.nativeBytes)
+        assert(shortTag.frameBytes < eagerTag.frameBytes)
+        println(s"publication eager tag accounting: ${shortTag.nativeBytes} bytes cropped, ${eagerTag.nativeBytes} bytes wide, ${shortTag.candidates} and ${eagerTag.candidates} candidates")
+        val rootPieces = ps.filter(_.id.origin == pin.generationId.get)
+        val carried = rootPieces.find(p => oracle(1)._1.exists(_.id == p.id.id) && p.id.ordinal > 0).get
+        val prev = rootPieces.find(_.id.ordinal == carried.id.ordinal-1).get
+        def cursorFor(row: Record) = Cursor(row.kind,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(key(row)))
+        val negativeRead = new ReadProbe(Some(carried.id.id))
+        Using.resource(Database.withFactory(f.config,IndexProfileCatalog.current(f.config),negativeRead)) { db =>
+          val fenceUnderProbe = current(db)
+          assertEquals(intercept[TransferFailure](run(fenceUnderProbe.readFrozen(frozen)(s => actual.parents(s,frozen,Kind.Piece,Some(cursorFor(prev)),one)))).code,
+            Refusal.MissingLink)
+        }
+        val trace = new ReadProbe
+        val (pieceQueries,passageQueries,intervalQueries) = Using.resource(Database.withFactory(f.config,IndexProfileCatalog.current(f.config),trace)) { db =>
+          val checked = current(db)
+          def record(kind: Kind,after: Option[Cursor]): Vector[PostgresFrozenTransferRead.Query] = {
+            run(checked.readFrozen(frozen)(s => actual.parents(s,frozen,kind,after,one)))
+            trace.drain()
+          }
+          val stableTail = rootPieces.lastIndexWhere(p => oracle(1)._1.exists(_.id == p.id.id)) - 1
+          assert(stableTail > rootPieces.size/2)
+          val pieceQueries = Vector(0,stableTail).map(i => record(Kind.Piece,Some(cursorFor(rootPieces(i)))))
+          val rootPassages = passages.filter(_.origin == pin.generationId.get)
+          val passageQueries = Vector(0,rootPassages.size-3).map(i => record(Kind.Passage,Some(cursorFor(rootPassages(i)))))
+          (pieceQueries,passageQueries,record(Kind.Interval,None))
+        }
+        val measuredPlans = run(reopened.readFrozen(frozen) { s =>
+          PostgresFrozenTransferPublicationOrder.enableSeeks(s)
+          def plans(queries: Vector[PostgresFrozenTransferRead.Query],isRead: String => Boolean): Vector[(String,Long)] = {
+            val measured = queries.filter(q => isRead(q.sql)).distinct.flatMap(analyze(s,_))
+            assert(measured.nonEmpty)
+            assert(measured.forall(_._2 <= 2),measured.toString)
+            measured
+          }
+          val piece = pieceQueries.map(queries => (
+            plans(queries,sql => sql.contains("ch_chunks") && sql.startsWith("SELECT generation,ordinal FROM")),
+            plans(queries,sql => sql.contains("ch_chunks") && sql.startsWith("WITH datum(value)")),
+            plans(queries,sql => sql.startsWith("SELECT ") && (sql.contains("ch_text_vectors_") || sql.contains("ch_search_words") || sql.contains("ch_lineage_segments")))))
+          val passage = passageQueries.map(queries => plans(queries,sql => sql.startsWith("WITH datum(value)") && sql.contains("ch_problem_passages")))
+          val interval = plans(intervalQueries,sql => sql.startsWith("SELECT 1 FROM ONLY") && sql.contains("lineage_version=?"))
+          assertEquals(piece.head,piece.last)
+          assertEquals(passage.head,passage.last)
+          (piece,passage,interval)
+        })
+        println(s"publication actual scalar/payload/auxiliary relation visits: $measuredPlans")
+        // A bad preparation selector cannot reproduce its hole in the authoritative census.
+        def droppedObligation(kind: Kind,probe: ReadProbe): Unit = {
+          Using.resource(Database.withFactory(f.config,IndexProfileCatalog.current(f.config),probe)) { db =>
+            val checked = current(db)
+            val partial = reader(volume()(frozen,kinds))
+            var done = false; var steps = 0
+            while (!done) {
+              done = run(checked.readFrozen(frozen)(s => partial.prepareOrder(s,frozen,kind)))
+              steps += 1; assert(steps < 1024)
+            }
+            assertEquals(intercept[TransferFailure] {
+              done = false; steps = 0
+              while (!done) {
+                done = run(checked.readFrozen(frozen)(s => partial.compareOrder(s,frozen,kind)))
+                steps += 1; assert(steps < 1024)
+              }
+            }.code,Refusal.ManifestMismatch)
+          }
+        }
+        droppedObligation(Kind.Generation,new ReadProbe(skippedGeneration = latest.generationId))
+        droppedObligation(Kind.Interval,new ReadProbe(hiddenLineage = pin.generationId))
         val samplePage = run(reopened.readFrozen(frozen)(s => actual.parents(s,frozen,Kind.Piece,None,rows))).read
         println(s"publication piece scan: ${ps.size} pieces, first candidates=${samplePage.candidates}, native=${samplePage.nativeBytes}, framed=${samplePage.frameBytes}; ${measure._1} ms, heap peak=${measure._2}")
         val take = ps.indexWhere(_.id.origin == pin.generationId.get)
@@ -209,6 +314,9 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
           val (page,timing) = sample(run(reopened.readFrozen(frozen)(s => actual.parents(s,frozen,kind,None,rows))).read)
           println(s"publication $kind: candidates=${page.candidates}, native=${page.nativeBytes}, framed=${page.frameBytes}; ${timing._1} ms, heap peak=${timing._2}")
         }
+        // Layout mutation, not data corruption: the frozen tables and independently captured rows are unchanged.
+        f.db.transaction(c => Sql.exec(c,"DROP INDEX ch_generations_lineage_version"))
+        assertEquals(intercept[TransferFailure](run(reopened.readFrozen(frozen)(s => actual.parents(s,frozen,Kind.Interval,None,one)))).code,Refusal.SourceLayout)
         val moved = run(reopened.beginCancel(frozen.request.id))
         assertEquals(intercept[TransferFailure](run(reopened.readFrozen(frozen)(s => actual.parents(s,frozen,Kind.TagDelta,None,one)))).code,Refusal.SourceChanged)
         run(reopened.thaw(moved,negative(moved),None))
@@ -260,17 +368,9 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
         ProductWire.decode(Chunk.codecJson,ProductWire.parse(r.getString(1)))
       }.toVector)
       assertEquals(scratch.map(_.text),Vector(same,same))
-      val replay: ReplayProof = (s,_,g,st,parent,horizon) => {
-        g.id == dropped && g.session == claim.sessionId && g.profile == claim.profile && st.run == Run(claim.jobId,claim.runId) &&
-          parent.isEmpty && horizon == f.config.indexing.metadataHorizonWindows &&
-          receipts(s.connection,s.table("ch_index_checkpoints")) == accepted
-      }
       val fence = current(f.db)
       val frozen = run(fence.freeze(request()))
-      val withoutProof = reader(volume()(frozen,kinds),noStage)
-      assertEquals(intercept[TransferFailure](run(fence.readFrozen(frozen)(s => withoutProof.prepareOrder(s,frozen,Kind.StagedGeneration)))).code,
-        Refusal.UnrepresentableStaging)
-      val actual = reader(volume()(frozen,kinds),replay)
+      val actual = reader(volume()(frozen,kinds))
       order(fence,frozen,actual)
       assertEquals(scan(fence,frozen,actual,Kind.StagedGeneration,one),Vector.empty)
       val records = scan(fence,frozen,actual,Kind.Generation,one).collect { case g: Record.Generation => g }
@@ -279,11 +379,18 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
       assertEquals(kept.map(p => semantic(p.payload,Chunk.codecJson)),originalPieces)
       assertEquals(kept.map(_.vector),Vector.fill(2)(bits(Vector(1f,0f,0f))))
       assertEquals(kept.map(_.legacySearch.map(_.vector)),Vector.fill(2)(Some(bits(Vector(1f,0f,0f)))))
+      val all = kinds.toVector.flatMap(kind => scan(fence,frozen,actual,kind,rows))
+      assert(!all.map(key).exists(_.parts.contains(Part.Id(dropped))))
+      val generationLinks = all.flatMap(links).collect { case Link.Generation(id) => id }
+      assert(generationLinks.forall(id => records.exists(_.id.id == id)))
+      val retainedWork = run(fence.readFrozen(frozen)(s => receipts(s.connection,s.table("ch_index_checkpoints"))))
+      assertEquals(retainedWork,accepted)
       val cancelled = run(fence.beginCancel(frozen.request.id))
       run(fence.thaw(cancelled,negative(cancelled),None))
       f.db.transaction(c => PassageStorage.abandon(c,dropped))
       PassageStorage.deleteAbandoned(f.db,dropped)
-      val noModel = worker(f,archive,scripted(() => fail("replay dispatched annotation")),embed((_,_) => fail("replay dispatched embedding")))
+      val noModel = worker(f,archive,scripted(() => throw new AssertionError("replay dispatched annotation")),
+        embed((_,_) => throw new AssertionError("replay dispatched embedding")))
       assert(run(noModel.once))
       val restaged = archive.session("a",next.sessionId).view
       assert(restaged.generationId.nonEmpty && !restaged.generationId.contains(dropped))
@@ -313,7 +420,7 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
       val fence = current(store.db)
       val frozen = run(fence.freeze(request()))
       try {
-        val readerNow = reader(volume()(frozen,kinds),noStage)
+        val readerNow = reader(volume()(frozen,kinds))
         order(fence,frozen,readerNow)
         val exported = scan(fence,frozen,readerNow,Kind.Piece,one).collect { case p: Record.Piece => p }
         assertEquals(exported.map(p => semantic(p.payload,Chunk.codecJson)),oracle)
@@ -325,10 +432,156 @@ abstract class PostgresFrozenTransferPublicationCases extends munit.FunSuite {
     }
   }
 
+  test("a queued predecessor's flat stage exports its linked pieces before legacy search rows exist") {
+    PostgresAdapter.database(PgFixtures.config(),SpaceForm.Piece) { store =>
+      val stageId = uuid()
+      val written = Vector.newBuilder[ProblemRows.Piece]
+      var held: Option[(Run,ProblemRows.Counts)] = None
+      // Replay the P0 insertion statements of 964db53e4 (PassageStorage.stage), not a relabelled
+      // current lineage. The current compatible P1/P2 statements write the worker's real replay batches.
+      val archive = new PostgresArchive(store.db,store.config) {
+        override def publishProblems(claim: Claim, logical: ProblemRows): Boolean = {
+          store.db.transaction { c =>
+            Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) VALUES(?,?,?,?,?,0,?)",
+              stageId,claim.sessionId,claim.revision,claim.profile,PassageFormat.ContextAwareProblems.toString,claim.runId)
+            Sql.exec(c,"INSERT INTO ch_staged_generations(generation,job_id,run_id,phase,resume) VALUES(?,?,?,'Passages',?::jsonb)",
+              stageId,claim.jobId,claim.runId,Json.obj("step" -> Json.fromInt(0)).noSpaces)
+          }
+          // As in the predecessor, reads of checkpoints and the staged writes have separate units. In
+          // particular the stage's job FK lock must not be held across the worker's own checkpoint lock.
+          val replayed = logical.passages(0)((_,row) => store.db.transaction(c => PassageStorage.writePassages(c,stageId,Vector(row))))
+          val staged = chronicle.StagedGeneration(stageId,StagedPhase.Pieces,0,Some(replayed.counts))
+          Check(store.db.transaction(c => PassageStorage.resume(c,claim,staged)),"fixture", "flat stage did not record its passage frontier")
+          val accumulated = new ProblemRows.Stored {
+            def passage(ordinal: Int): ProblemRows.Final = store.db.transaction(c => PassageStorage.finals(c,stageId,ordinal,1)).head
+            def carried(ordinals: Vector[Long]): Vector[ProblemRows.Final] = throw new AssertionError("flat root has no parent")
+            def members(from: Long,until: Long): Vector[ProblemRows.Piece] = throw new AssertionError("flat root has no parent")
+          }
+          logical.pieces(0,accumulated) { (step,part) =>
+            store.db.transaction { c =>
+              PassageStorage.writePieces(c,claim,stageId,part,None,StoredVector.Piece)
+              Check(PassageStorage.resume(c,claim,staged.copy(step=step)),"fixture","flat stage did not record its piece frontier")
+            }
+            written ++= part
+          }
+          held = Some(Run(claim.jobId,claim.runId) -> replayed.counts)
+          // Stop after P2 as if P3 had failed: the worker records its ordinary failure/queue outcome.
+          throw DomainError("fixture-stop","P3 not committed")
+        }
+      }
+      val receipt = archive.ingest("a",requestFor(Vector("the running first","the running second"),PgFixtures.snapshot().source,0))
+      val runtime = ModelFixtures.worker(archive,scripted(),embed((_,_) => List(1.0,0.0,0.0)),store.config,logstage.IzLogger())
+      val ran = run(runtime.once)
+      assert(ran)
+      val (claim,_) = held.get
+      val expected = written.result()
+      assertEquals(expected.size,2)
+      val before = store.db.transaction(c => Sql.one(c,"""SELECT j.state,st.resume FROM ch_staged_generations st JOIN ch_jobs j
+        ON j.id=st.job_id AND j.run_id=st.run_id WHERE st.generation=?""",stageId)(r => r.getString(1) -> ProductWire.parse(r.getString(2)))).get
+      assertEquals(before._1,"Queued")
+      val fence = current(store.db)
+      val frozen = run(fence.freeze(request()))
+      try {
+        val actual = reader(volume()(frozen,kinds))
+        order(fence,frozen,actual)
+        assertEquals(scan(fence,frozen,actual,Kind.StagedGeneration,one),Vector(Record.StagedGeneration(stageId,claim,PublicationPhase.Pieces,Value.SemanticJson(before._2))))
+        val exported = scan(fence,frozen,actual,Kind.Piece,one).collect { case p: Record.Piece => p }
+        assertEquals(exported.map(p => semantic(p.payload,Chunk.codecJson)),expected.map(_.chunk))
+        assertEquals(exported.map(_.legacySearch),Vector(None,None))
+        assertEquals(exported.map(_.vector),Vector.fill(2)(bits(Vector(1f,0f,0f))))
+        assertEquals(scan(fence,frozen,actual,Kind.PieceLink,one).toSet,expected.map(p => Record.PieceLink(stageId,p.chunk.id,p.ordinal,p.passageOrdinal)).toSet)
+        val generations = scan(fence,frozen,actual,Kind.Generation,one).collect { case g: Record.Generation => g }
+        assertEquals(generations.map(_.id),Vector(GenerationId(receipt.sessionId,stageId)))
+        assertEquals(generations.flatMap(_.lineage),Vector.empty)
+      } finally {
+        val cancelled = run(fence.beginCancel(frozen.request.id))
+        run(fence.thaw(cancelled,negative(cancelled),None))
+      }
+    }
+  }
+
   private def semantic[A](value: Value,codec: baboon.runtime.shared.BaboonJsonCodec[A]): A = value match {
     case Value.SemanticJson(json) => ProductWire.decode(codec,json)
     case _ => fail("the product fixture's value did not fit inline")
   }
+  /** Observe the reader's actual statements and bindings. The optional negative read hides only two
+    * independently nullable results for one genuine carried piece; it never constructs storage rows. */
+  private final class ReadProbe(hidden: Option[UUID] = None, skippedGeneration: Option[UUID] = None,
+    hiddenLineage: Option[UUID] = None) extends ponygirls.runtime.JdbcConnectionFactory {
+    private val seen = new java.util.concurrent.ConcurrentLinkedQueue[PostgresFrozenTransferRead.Query]
+    def drain(): Vector[PostgresFrozenTransferRead.Query] = {
+      val result = seen.iterator().asScala.toVector
+      seen.clear(); result
+    }
+    private def invoke(target: AnyRef,m: Method,args: Array[AnyRef]): AnyRef =
+      try m.invoke(target,Option(args).getOrElse(Array.empty[AnyRef])*)
+      catch { case e: InvocationTargetException => throw e.getCause }
+    private def proxy[A <: AnyRef](kind: Class[A])(call: (Method,Array[AnyRef]) => AnyRef): A =
+      kind.cast(Proxy.newProxyInstance(kind.getClassLoader,Array(kind),(ignored,m,args) => call(m,args)))
+    def open(url: String,properties: Properties): Connection = {
+      val actual = DriverManager.getConnection(url,properties)
+      proxy(classOf[Connection]) { (method,args) =>
+        val result = invoke(actual,method,args)
+        if (method.getName != "prepareStatement") result
+        else {
+          val sql = args(0).asInstanceOf[String]
+          val statement = result.asInstanceOf[PreparedStatement]
+          val parameters = scala.collection.mutable.Map.empty[Int,Sql.Param]
+          proxy(classOf[PreparedStatement]) { (operation,values) =>
+            operation.getName match {
+              case "setString" | "setInt" | "setLong" | "setBoolean" | "setObject" if values.length == 2 =>
+                values(1) match {
+                  case v: String => parameters(values(0).asInstanceOf[Int]) = v
+                  case v: java.lang.Integer => parameters(values(0).asInstanceOf[Int]) = v.intValue
+                  case v: java.lang.Long => parameters(values(0).asInstanceOf[Int]) = v.longValue
+                  case v: java.lang.Boolean => parameters(values(0).asInstanceOf[Int]) = v.booleanValue
+                  case v: UUID => parameters(values(0).asInstanceOf[Int]) = v
+                  case _ => ()
+                }
+              case _ => ()
+            }
+            val observed = invoke(statement,operation,values)
+            if (operation.getName != "executeQuery" || values != null) observed
+            else {
+              val bound = parameters.toVector.sortBy(_._1).map(_._2)
+              seen.add(PostgresFrozenTransferRead.Query(sql,bound))
+              val hiddenRow = hidden.exists(bound.contains) && (sql.startsWith("SELECT ordinal,generation=?") || sql.startsWith("SELECT owner=?,pg_catalog.encode(text_key"))
+              val badWalk = skippedGeneration.nonEmpty && sql.startsWith("SELECT id FROM ONLY") && sql.contains("ch_generations")
+              val badRoot = hiddenLineage.exists(bound.contains) && sql.startsWith("SELECT session_id,revision,profile,passage_format,passage_count,retired")
+              if (!hiddenRow && !badWalk && !badRoot) observed
+              else proxy(classOf[ResultSet]) { (m,a) =>
+                if (hiddenRow && m.getName == "next") java.lang.Boolean.FALSE
+                else if (badWalk && m.getName == "next") {
+                  val result = observed.asInstanceOf[ResultSet]
+                  var more = result.next()
+                  while (more && skippedGeneration.contains(result.getObject(1,classOf[UUID]))) more = result.next()
+                  java.lang.Boolean.valueOf(more)
+                } else if (badRoot && m.getName == "getBoolean" && a(0) == java.lang.Integer.valueOf(6)) java.lang.Boolean.TRUE
+                else invoke(observed,m,a)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private def analyze(s: PostgresTransferFence.ReadSession, q: PostgresFrozenTransferRead.Query): Vector[(String,Long)] = {
+    val encoded = Sql.one(s.connection,"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+q.sql,q.args*)(_.getString(1)).get
+    val result = ProductWire.parse(encoded).asArray.get.head.hcursor.downField("Plan").focus.get
+    def loop(node: Json): Vector[(String,Long)] = {
+      val c = node.hcursor
+      val current = c.get[String]("Relation Name").toOption.map { relation =>
+        val scans = c.get[String]("Node Type").toOption.get
+        assert(Set("Index Scan","Index Only Scan","Tid Scan","Tid Range Scan")(scans),s"$relation in $scans")
+        val count = Vector("Actual Rows","Rows Removed by Filter","Rows Removed by Index Recheck").map(c.get[Long](_).getOrElse(0L)).sum
+        relation -> (count*c.get[Long]("Actual Loops").getOrElse(0L))
+      }
+      current.toVector ++ c.get[Vector[Json]]("Plans").getOrElse(Vector.empty).flatMap(loop)
+    }
+    loop(result)
+  }
+
   private def sample[A](f: => A): (A,(Long,Long)) = {
     val pools = ManagementFactory.getMemoryPoolMXBeans.asScala.filter(_.getType == MemoryType.HEAP)
     pools.foreach(_.resetPeakUsage())
