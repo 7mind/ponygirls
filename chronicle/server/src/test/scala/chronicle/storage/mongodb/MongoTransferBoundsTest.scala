@@ -67,7 +67,7 @@ final class MongoTransferBoundsTest extends ServerSuite {
   }
   database.test("one-record packing admits eight disabled users on a ten-document runtime; a wider page cannot advance") { db =>
     val users = Vector.tabulate(8)(i => Record.User(s"user-$i",s"login-$i",false,"credential"))
-    val seed = authoritySeed.copy(records = users :+ Record.Epochs(1,1))
+    val seed = MongoTransferRegistryImportFixtures.closeUsers(authoritySeed.copy(records = users :+ Record.Epochs(1,1)))
     F.memory(seed,F.Options()).use { pair => open(db,seed,Single,10).use { target => for {
       rm <- prepare(pair.source,target,seed); (r,m) = rm
       a <- pair.source.exporting(Single)(target.preflight(r,m,_)); _ <- target.reserve(a)

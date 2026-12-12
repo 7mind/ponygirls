@@ -138,7 +138,9 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       r.matches(manifest)
       checkDeployment(manifest.header)
       check(source.witness == ExportWitness.Source(r.frozen) && r.target == identity, Refusal.WrongReservation)
-      manifest.kinds.foreach(s => if (s.count != 0 && !supported(s.kind)) unsupported(s.kind))
+      manifest.kinds.foreach { s =>
+        if (s.count != 0 && !supported(s.kind)) throw TransferFailure(Refusal.UnrepresentableStaging, Some(s.kind), Some(s.ranges.head.range))
+      }
       requireThat(manifest.kinds.find(_.kind == Kind.Epochs).exists(_.count == 1), Refusal.MissingLink, Kind.Epochs)
       check(store.read(unit => negative(unit, r.id).isEmpty), Refusal.Disabled)
       val visible = inventory.empty(inventory.inspect())
@@ -539,6 +541,7 @@ private[mongodb] object MongoTransfer {
   private val DuplicateKey = 11000
 
   private val installed: Vector[Bounds => MongoTransferKindSeam] = Vector(
+    bounds => new MongoTransferRegistryImport(bounds),
   )
 
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =

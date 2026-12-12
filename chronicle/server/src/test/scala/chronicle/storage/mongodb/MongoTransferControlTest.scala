@@ -131,7 +131,7 @@ final class MongoTransferControlTest extends ServerSuite {
     val bytes = canonicalJson(chronicle.Wire.encode(chronicle.api.Result.codecJson,retained.result))
     val parent = Record.Mutation(owner,request,retained.digest,Value.Blocked(ValueForm.SemanticJson,ValueRef(bytes.size,Digest.hash(bytes))),retained.token)
     val blocks = bytes.grouped(BlockBytes).zipWithIndex.map((b,i) => Record.ValueBlock(key(parent),ValueField.Result,i.toLong * BlockBytes,b)).toVector
-    val seed = authoritySeed.copy(records = authoritySeed.records ++ Vector(parent) ++ blocks)
+    val seed = MongoTransferRegistryImportFixtures.closeUsers(authoritySeed.copy(records = authoritySeed.records ++ Vector(parent) ++ blocks))
     F.memory(seed,F.Options()).use { pair => MongoTransferProtocolTest.open(db,seed,bounds = Bounds.Production).use { target => for {
       rm <- MongoTransferProtocolTest.prepare(pair.source,target,seed); (r,m) = rm
       a <- pair.source.exporting(Bounds.Production)(target.preflight(r,m,_)); _ <- target.reserve(a)

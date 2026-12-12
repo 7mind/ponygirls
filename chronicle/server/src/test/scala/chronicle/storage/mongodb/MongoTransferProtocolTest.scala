@@ -53,7 +53,7 @@ final class MongoTransferProtocolTest extends ServerSuite {
   }
   private def copyAndFill(source: StoreRetirement, target: StoreImport, r: Reservation): IO[Unit] =
     copyAll(source, target, r, Progress.Initial).flatMap(fillAll(target, r, _)).void
-  private def fixture[A](db: TestDatabase, seed: TransferFixtures.Seed = authoritySeed, fault: MongoTransfer.Seam = MongoTransfer.Seam.none, bounds: Bounds = Single)(
+  private def fixture[A](db: TestDatabase, seed: TransferFixtures.Seed = defaultSeed, fault: MongoTransfer.Seam = MongoTransfer.Seam.none, bounds: Bounds = Single)(
     test: (StoreRetirement, MongoTransfer, Admission, SealedManifest) => IO[A]): IO[A] =
     TransferFixtures.memory(seed, TransferFixtures.Options()).use { pair =>
       open(db, seed, seam = fault, bounds = bounds).use { importer =>
@@ -574,7 +574,7 @@ final class MongoTransferProtocolTest extends ServerSuite {
       open(db, seed).use { target => for {
         admitted <- prepare(pair.source, target, seed)
         error <- expect(pair.source.exporting(Single)(target.preflight(admitted._1, admitted._2, _)), Refusal.UnrepresentableStaging)
-        _ <- IO(assertEquals(error.kind, Some(Kind.Adoption)))
+        _ <- IO(assertEquals(error.kind, Some(Kind.Source)))
         state <- target.standing()
         _ <- IO(assert(state.isInstanceOf[TargetStanding.Empty]))
       } yield () }
@@ -665,13 +665,14 @@ private[mongodb] object MongoTransferProtocolTest {
       Record.Group(group, owner, "group"), Record.Invite(TransferFixtures.id(6), group, owner, TransferFixtures.now, true),
       Record.Mutation(owner, request, "mutation-digest", semantic, Some(TransferFixtures.id(8))), Record.Epochs(12, 3)), Map.empty)
   }
+  lazy val defaultSeed: TransferFixtures.Seed = MongoTransferRegistryImportFixtures.closeUsers(authoritySeed)
   def deployment(seed: TransferFixtures.Seed): MongoTransfer.Deployment = {
     val h = seed.header
     val users = seed.records.collect { case u: Record.User => DeclaredUser(u.id, u.login, u.enabled, u.id == TransferFixtures.owner, u.credentialIdentity) }.toList
     MongoTransfer.Deployment(Set(h.sourceLayout), h.deployment, h.accountKeyIdentity, h.adoption, h.policy, users,
       Some(Digest.hash(Vector.fill(32)(0.toByte)).hex.take(16)))
   }
-  def open(db: TestDatabase, seed: TransferFixtures.Seed = authoritySeed, limits: MongoLimits = ServerSuite.Limits,
+  def open(db: TestDatabase, seed: TransferFixtures.Seed = defaultSeed, limits: MongoLimits = ServerSuite.Limits,
     seam: MongoTransfer.Seam = MongoTransfer.Seam.none, bounds: Bounds = Single): Resource[IO, MongoTransfer] = MongoTransfer.open(db.endpoint, limits, deployment(seed), bounds, seam)
 
   def prepare(source: StoreRetirement, importer: MongoTransfer, seed: TransferFixtures.Seed): IO[(Reservation, SealedManifest)] = for {
@@ -681,9 +682,9 @@ private[mongodb] object MongoTransferProtocolTest {
   } yield Reservation(frozen, manifest.root) -> manifest
 
   def reserveOnly(db: TestDatabase, seam: MongoTransfer.Seam = MongoTransfer.Seam.none): IO[TargetStanding] =
-    TransferFixtures.memory(authoritySeed, TransferFixtures.Options()).use { pair =>
+    TransferFixtures.memory(defaultSeed, TransferFixtures.Options()).use { pair =>
       open(db, seam = seam).use { importer => for {
-        ready <- prepare(pair.source, importer, authoritySeed)
+        ready <- prepare(pair.source, importer, defaultSeed)
         admission <- pair.source.exporting(Single)(importer.preflight(ready._1, ready._2, _))
         reserved <- importer.reserve(admission)
       } yield reserved }
