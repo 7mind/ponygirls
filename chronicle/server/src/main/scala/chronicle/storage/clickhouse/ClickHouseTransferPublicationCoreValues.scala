@@ -63,7 +63,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
   final case class Charge(versions: Int, bytes: Long, largestRow: Long, largestLine: Long) {
     def fits(limits: UnitLimits, nativeRowBytes: Long, key: Key): Unit = need(versions < limits.rows && bytes <= limits.bytes - Measure.HeaderBytes &&
       largestRow <= nativeRowBytes && largestLine <= limits.rowJson, key, Refusal.Limit)
-    def seam = Cost(versions, bytes, largestLine, 0, 0, Vector.empty, 0, Set.empty)
+    def seam = Cost(versions, bytes, largestLine, 0, 0, Vector.empty, 0, Set.empty, 0)
   }
   def versionRow(g: StoredGeneration): Option[Row] = g.version.map(v => LVerRow.row(StoredVersion(g.lineage, v, g.id, g.publishingRun, g.publishingJob)))
   def cost(g: StoredGeneration, cut: Option[Size], ver: Option[Row], k: Key): Charge = {
