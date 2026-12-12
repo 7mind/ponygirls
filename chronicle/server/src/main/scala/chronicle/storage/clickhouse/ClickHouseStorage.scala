@@ -406,7 +406,10 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       }
       val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows)))
       val ordinary = ChronicleCollectionTables.in(view, spaces.map(SpaceRow.dimensions))
+      val productTables = {
       if (imported) ordinary :+ ClickHouseTransferRows.AuthorityTable else ordinary
+      }
+      if (imported) productTables :+ ClickHouseTransferRows.FamilyTable else productTables
     }
     result <- engine.collect(tables)
     _ <- IO {

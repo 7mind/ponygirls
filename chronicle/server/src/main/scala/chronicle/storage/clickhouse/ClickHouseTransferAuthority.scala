@@ -2,9 +2,14 @@ package chronicle.storage.clickhouse
 
 import chronicle.{ArchiveDeclaration, DeclaredUsers, Wire}
 import chronicle.api.Result
-import chronicle.storage.transfer.{Manifest, Refusal, TransferFailure}
+import cats.effect.IO
+import cats.syntax.all.*
+import chronicle.storage.transfer.*
+import chronicle.storage.transfer.ImportClosure.*
+import java.nio.charset.StandardCharsets.UTF_8
 import chronicle.storage.transfer.Manifest.{Digest, Part, Record, Value}
 import io.circe.{Codec, Json}
+import ponygirls.clickhouse.EngineConfig
 import java.time.Instant
 import java.util.UUID
 import ponygirls.auth.{AccountImportRefusal, AccountImportRefused, AccountRecord, DeclaredDirectory, IndexingService}
@@ -173,7 +178,7 @@ private[clickhouse] object ClickHouseTransferAuthority {
 
   /** The product key escapes '%' and '/', which does not preserve the manifest's UTF-8 order. Order and seek in
     * logical components, then decode the selected native rows. No sorted copy of the authority set is retained. */
-  def ordered(view: ReadView, kind: Logical, after: Option[Manifest.Cursor], limit: Int): Vector[Record] = {
+  def ordered(view: ReadView, head: NativeHead, prefixes: ClickHouseTransferControlPrefixes, kind: Logical, after: Option[Manifest.Cursor], limit: Int): Vector[Record] = {
     val native = kind match {
       case Logical.User => User
       case Logical.Group => Group
@@ -210,9 +215,20 @@ private[clickhouse] object ClickHouseTransferAuthority {
       s" WHERE $tuple > $beyond"
     }
     val select = fields.zip(names).map((field, name) => s"$field AS $name").mkString(", ")
-    val query = SnapshotQuery(s"SELECT key, $select FROM authority$condition ORDER BY $tuple LIMIT $limit",
-      List(SnapshotTable("authority", native.name, "")), args.toList)
-    val keys = view.select(query)(_.text("key"))
+    val textFirst = kind == Logical.User || kind == Logical.Mutation
+    val prefixExpr = s"substringUTF8(${fields.head},1,2)"
+    val partitions = prefixes(view,head,native.name,"",prefixExpr)
+    val out = Vector.newBuilder[String]; var left = limit
+    val first = parts.headOption.map { case Part.Text(t) => t; case Part.Id(id) => id.toString; case _ => throw TransferFailure(Refusal.InvalidCursor,Some(kind)) }
+    val it = partitions.iterator.filter(p => first.forall(k => k.startsWith(p) || Manifest.textOrder.gt(p,k)))
+    while (left > 0 && it.hasNext) {
+      val part = it.next(); val prefix = if (textFirst) Keys.text(part) else part
+      val where = if (condition.isEmpty) " WHERE" else condition + " AND"
+      val query = SnapshotQuery(s"SELECT key, $select FROM authority$where $prefixExpr = {part:String} ORDER BY $tuple LIMIT $left",
+        List(SnapshotTable("authority",native.name,prefix)),("part" -> Parameter.Text(part)) :: args.toList)
+      val got = view.select(query)(_.text("key")); out ++= got; left -= got.size
+    }
+    val keys = out.result()
     keys.grouped(ReadLimits.MaxKeys).flatMap { page =>
       view.getAll(page.map(key => native.name -> key), Vector.empty).rows.map { row =>
         val observed = read(view, kind, kept(row, kind))
@@ -263,9 +279,11 @@ private[clickhouse] object ClickHouseTransferAuthority {
     else Vector(Record.Epochs(EpochRow.value(kept(values(0), Logical.Epochs)), EpochRow.value(kept(values(1), Logical.Epochs))))
   }
 
-  val reverseKinds: Vector[Kind] = Vector(Login, MemberOf, InviteByGroup, InviteByUser)
+  val reverseKinds: Vector[Kind] = Vector(Login, MemberOf, InviteByGroup, InviteByUser, Epoch)
   def validateReverse(view: ReadView, kind: Kind, rows: Vector[Row]): Unit = rows.foreach { row =>
-    if (kind == Login) {
+    if (kind == Epoch) {
+      check(row.key == SecurityKey || row.key == IndexingKey,Refusal.InvalidDensity,Some(Logical.Epochs)); EpochRow.value(row); ()
+    } else if (kind == Login) {
       val (login, user) = LoginRow.value(row)
       check(Users.get(view, user).exists(_.login == login), Refusal.MissingLink, Some(Logical.User))
     } else if (kind == MemberOf) {
@@ -282,4 +300,146 @@ private[clickhouse] object ClickHouseTransferAuthority {
 
   def exported(view: ReadView, after: Option[String], limit: Int): ponygirls.auth.AccountPiece =
     ClickHouseAccounts.exported(view, Service).records(after, limit)
+}
+
+/** Product codecs of the merged authority importer. Blocked mutation metadata is reversible scratch;
+  * only MutationRow's actual typed result is installed and supplies bytes on readback. */
+private[clickhouse] final class ClickHouseTransferAuthority(deployment: ClickHouseTransferAuthority.Deployment,
+  config: EngineConfig, runBounds: Manifest.Bounds) extends ClickHouseTransferKindSeam {
+  import ClickHouseTransferKindSeam.*
+  import ClickHouseTransferAuthority.{given, *}
+  import ClickHouseTransferRows.{check, refuse}
+  import Manifest.{Kind as LogicalKind, *}
+  private val prefixes = new ClickHouseTransferControlPrefixes(config.maxAnswerBytes.min(Bounds.Production.bytes),runBounds.bytes)
+  val family = FamilyOrder.Authority
+  val kinds = LogicalKind.values.filter(supported).toSet
+  val tables = Vector.empty[StagedTable]
+  val groups = Map.empty[LogicalKind, GroupLimit]
+
+  private final case class Blocked(owner: String, request: UUID, digest: String, token: Option[UUID], length: Long, hash: String)
+  private given Codec[Blocked] = Codec.forProduct6("owner", "request", "digest", "token", "length", "hash")(Blocked.apply)(b =>
+    (b.owner, b.request, b.digest, b.token, b.length, b.hash))
+  private def projected(r: Record) = item(r, deployment.directory, config.units, config.maxAnswerBytes)
+  def stage(row: Record): NativeRow = row match {
+    case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] =>
+      val o = obligations(deployment.identity, r).head
+      val doc = summon[Codec[Blocked]].apply(Blocked(r.owner,r.request,r.digest,r.token,o.ref.length,o.ref.sha256.hex))
+      NativeRow(doc,Vector(NativeIdentity(ChronicleKinds.Mutation.name,ChronicleKinds.Mutation.key(r.owner,r.request))))
+    case _ => val p = projected(row); NativeRow(summon[Codec[Item]].apply(p),p.rows.map(r => NativeIdentity(r.kind,r.key)))
+  }
+  def restore(kind: LogicalKind, native: Json): Record = {
+    if (kind == LogicalKind.Mutation && native.hcursor.downField("length").succeeded) {
+      val b = native.as[Blocked].getOrElse(throw TransferFailure(Refusal.InvalidBytes,Some(kind)))
+      Record.Mutation(b.owner,b.request,b.digest,Value.Blocked(ValueForm.SemanticJson,ValueRef(b.length,Digest.parse(b.hash))),b.token)
+    } else logical(native.as[Item].getOrElse(throw TransferFailure(Refusal.InvalidBytes,Some(kind))),kind,deployment.directory,config.units,config.maxAnswerBytes)
+  }
+  private def charged(o: BlockObligation, bounds: Bounds): Unit =
+    check(o.ref.length <= bounds.bytes / 3 && o.ref.length <= ponygirls.clickhouse.ReadLimits.of(config.maxAnswerBytes).answerBytes,
+      Refusal.Limit,Some(o.parent.kind))
+  private def expand(r: Record.Mutation, o: BlockObligation, windows: Vector[Bytes]): Record.Mutation = {
+    semantic(o,windows.iterator,o.ref.length)
+    val json = io.circe.parser.parse(new String(windows.flatten.toArray,UTF_8)).getOrElse(throw TransferFailure(Refusal.InvalidBytes,Some(r.kind)))
+    r.copy(result = Value.SemanticJson(json))
+  }
+  private def offsets(o: BlockObligation) = (0L until o.ref.length by BlockBytes.toLong).toVector
+  private def price(r: Record): Cost = {
+    val rows = projected(r).rows
+    Cost(rows.size, rows.iterator.map(Measure.of).sum, rows.iterator.map(RawFiles.maxControlLine).maxOption.getOrElse(0L),0,0,Vector.empty,0,Set.empty)
+  }
+  def cost(row: Record, source: FrozenRecord): IO[Cost] = row match {
+    case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] => IO.defer {
+      val o = obligations(source.source.witness.snapshot,r).head; charged(o,runBounds)
+      offsets(o).traverse(source.block(ValueField.Result,_)).map(ws => price(expand(r,o,ws.map(_.bytes))))
+    }
+    case r => IO(price(r))
+  }
+  def validate(stage: StageView,row: Record,position: Option[Bytes]): Option[Bytes] = None
+  def coverage(stage: StageView,position: Option[Bytes]): Option[Bytes] = None
+  def promote(unit: ReadView, stage: StageView, row: Record, position: Option[Bytes]): Promotion = {
+    val actual = row match {
+      case r: Record.Mutation if r.result.isInstanceOf[Value.Blocked] =>
+        val o = obligations(stage.binding,r).head; charged(o,stage.bounds)
+        expand(r,o,offsets(o).map(n => stage.block(o.parent,o.field,n).bytes))
+      case other => other
+    }
+    val put = actual match {
+      case a: Record.Account => (v: WriteView) => accountImport(v,Vector(a.account),a.kind)
+      case r => val rows = projected(r).rows; (v: WriteView) => rows.foreach(v.put)
+    }
+    Promotion(Vector.empty,(v,_) => put(v),None,Vector.empty)
+  }
+  private def reblock(r: Record): Record = r match {
+    case m @ Record.Mutation(_,_,_,Value.SemanticJson(j),_) =>
+      val b = canonicalJson(j); if (b.size <= BlockBytes) m else m.copy(result = Value.Blocked(ValueForm.SemanticJson,ValueRef(b.size,Digest.hash(b))))
+    case other => other
+  }
+  def productBlock(unit: ReadView, at: ExportWitness.Target, o: BlockObligation, offset: Long): Bytes = o.parent.parts match {
+    case Vector(Part.Text(owner),Part.Id(request)) if o.parent.kind == LogicalKind.Mutation && o.field == ValueField.Result =>
+      charged(o,runBounds)
+      val result = MutationRow.get(unit,owner,request).getOrElse(throw TransferFailure(Refusal.MissingLink,Some(o.parent.kind))).result
+      val bytes = canonicalJson(chronicle.Wire.encode(Result.codecJson,result)); check(bytes.size == o.ref.length && Digest.hash(bytes) == o.ref.sha256,Refusal.InvalidBytes,Some(o.parent.kind))
+      bytes.slice(offset.toInt,offset.toInt + BlockBytes)
+    case _ => throw TransferFailure(Refusal.InvalidBytes,Some(o.parent.kind))
+  }
+  def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
+    val (i,key) = after.fold(0 -> Option.empty[String]) { p =>
+      val s = new String(p.toArray,UTF_8); val cut = s.indexOf(':'); s.take(cut).toInt -> Option.when(s.length > cut+1)(s.drop(cut+1))
+    }
+    if (i == reverseKinds.size) {
+      // The primary pages check their complete shared-codec projections at this same head. Its id posting points
+      // to that primary's digest; its owner posting binds the same record. With that injective inclusion,
+      // independent native cardinalities also detect secondary-only extras (including an empty primary).
+      import ponygirls.auth.clickhouse.AccountKinds as A
+      for ((logical,primary,secondaries) <- Vector((LogicalKind.BrowserSession,A.Session,Vector(A.SessionId,A.SessionOwner)),
+        (LogicalKind.Token,A.Token,Vector(A.TokenId,A.TokenOwner)))) {
+        val n = prefixes.nativeCount(unit,at.head,primary)
+        check(secondaries.forall(k => prefixes.nativeCount(unit,at.head,k) == n),Refusal.MissingLink,Some(logical))
+      }; None
+    } else {
+      check(i >= 0 && i < reverseKinds.size,Refusal.InvalidCursor)
+      val kind = reverseKinds(i); val rows = prefixes.narrowed(unit,at.head).range(kind.page()(key,bounds.records)); validateReverse(unit,kind,rows)
+      if (rows.size == bounds.records) Some(utf8(s"$i:${rows.last.key}")) else Some(utf8(s"${i+1}:"))
+    }
+  }
+  def page(view: ReadView, fixed: ExportWitness.Target, kind: LogicalKind, after: Option[Cursor], bounds: Bounds): Page = {
+    after.foreach(_.check(kind, fixed.snapshot))
+    val page = if (!supported(kind)) Page(Vector.empty, None)
+    else if (kind == LogicalKind.Epochs) {
+      check(after.isEmpty, Refusal.InvalidCursor, Some(kind))
+      Page(ClickHouseTransferAuthority.epochs(view), None)
+    } else if (kind.accountKind.nonEmpty) {
+      val position = after.map(_.position match {
+        case CursorPosition.Account(issuer, bytes) if issuer == fixed.head.target.instance => new String(bytes.toArray, UTF_8)
+        case _ => throw TransferFailure(Refusal.InvalidCursor, Some(kind))
+      })
+      val piece = ClickHouseTransferAuthority.exported(prefixes.narrowed(view,fixed.head), position, bounds.records)
+      val wanted = kind.accountKind.get
+      val found = piece.records.filter(_.kind == wanted).map(Record.Account.apply)
+      found.foreach { account =>
+        check(item(account, deployment.directory, config.units, config.maxAnswerBytes).rows.forall(row =>
+          view.get(row.kind, row.key).contains(row)), Refusal.MissingLink, Some(kind))
+      }
+      val beyond = piece.records.exists(r => AccountRecord.Kinds.indexOf(r.kind) > AccountRecord.Kinds.indexOf(wanted))
+      val next = if (beyond) None else piece.next.map(p => Cursor(kind, fixed.snapshot, CursorPosition.Account(fixed.head.target.instance, utf8(p))))
+      Page(found, next)
+    } else {
+      val found = ClickHouseTransferAuthority.ordered(view,fixed.head,prefixes,kind,after,bounds.records + 1).map { r =>
+        val rows = projected(r).rows
+        check(rows.forall(p => view.get(p.kind,p.key).contains(p)), Refusal.InvalidRecord,Some(kind))
+        reblock(r)
+      }
+      var left = bounds.bytes
+      val records = found.take(bounds.records).takeWhile { row =>
+        val size = encode(row).size.toLong
+        val fits = size <= left
+        if (fits) left -= size
+        fits
+      }
+      check(records.nonEmpty || found.isEmpty, Refusal.Limit, Some(kind))
+      val next = Option.when(records.size < found.size)(Cursor(kind, fixed.snapshot, CursorPosition.Keyset(key(records.last))))
+      Page(records, next)
+    }
+    page.check(kind, after, fixed.snapshot, bounds)
+    page
+  }
 }
