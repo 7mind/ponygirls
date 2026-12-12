@@ -24,7 +24,7 @@ import ponygirls.clickhouse.{KeyRange, ReadView, Row, Stage, WriteView}
   *  - `ch.ckhash`: nothing: its row is put and deleted with the checkpoint it names, by the unit that read that
   *    checkpoint's coordinates.
   *  - `ch.ckref`: the row at its coordinates and the checkpoint there, and the rows of `ch.ckhash` under the key's
-  *    content hash, one range: a reference is put only where the run has neither. */
+  *    content hash, a bounded prefix walk: a reference is put only where the run has neither. */
 private[clickhouse] object Ledger {
   import ChronicleKinds.*
   private def internal(detail: String): Nothing = throw DomainError("internal", detail)
@@ -202,52 +202,88 @@ private[clickhouse] object Checkpoints {
         key.contentHash.foreach(content => view.put(CkHashRow.row(CkHashRow.of(claim.sessionId, claim.profile, claim.revision, stored, content))))
     }
   }
-  /** The checkpoint that another run of the claim's source and profile accepted for the key's content hash, of the
-    * rows of [[ChronicleKinds.CkHash]] under it (`IndexCheckpoints.reusable`): the published lineage's first, the
-    * work of a run that published a version of it up to the published one (`lineage`, [[published]]); then the
-    * newest revision's; then in the order of job, run, window and part; never the run's own. A checkpoint that the
-    * published lineage's root took by reference is not preferred here as PostgreSQL prefers it: this store keeps no
-    * row by which a reference is found from the checkpoint it names. A confirmed owner rebuild's run takes no other
-    * run's work once rebuilds exist (slice A5). */
-  def reusable(view: ReadView, source: Option[StoredSource], claim: Claim, key: CheckpointKey, rows: Vector[Row]): Option[StoredContent] = {
-    source.flatMap(_.published) match {
-      case Some(p: PublishedGeneration.Flat) => return flatReusable(view, claim, key, rows, p)
-      case _ => ()
-    }
-    val candidates = rows.map(CkHashRow.value).filter(candidate => candidate.stage == key.stage && (candidate.job, candidate.run) != (claim.jobId, claim.runId))
-    val accepted = published(view, source)(candidates)
-    candidates.sortBy(candidate => (!accepted(candidate.run), -candidate.revision, candidate.job.toString, candidate.run.toString, candidate.window, candidate.part)).headOption
-  }
-  /** A flat is its own root. Only the exact named foreign checkpoint (not every window of
-    * that run) inherits its priority. Keep only a page of candidate and matching coordinates. */
-  private def flatReusable(view: ReadView, claim: Claim, key: CheckpointKey, first: Vector[Row], pointer: PublishedGeneration.Flat): Option[StoredContent] = {
-    if (first.isEmpty) return None
-    val gen = view.get(Gen.name, GenRow.key(claim.sessionId,pointer.generation)).map(GenRow.value)
-    val work = gen.filter(g => g.flat && g.pointer == pointer && !CohortRetirement.retired(view,g)).flatMap(GenRow.publishingWork(view,claim.owner,_))
-    def named(row: StoredContent): String = CkptRow.key(row.job,row.run,row.stage,row.window,row.part)
-    val stream = if (first.size < Candidates) first.iterator else OwnerOperationRows.rows(view,CkHash,CkHash.prefix(claim.sessionId,claim.profile,key.contentHash.get,key.stage.toString))
-    val ranked = stream.map(CkHashRow.value).filter(row => row.stage == key.stage && (row.job,row.run) != (claim.jobId,claim.runId)).grouped(Candidates).flatMap { page =>
-      val targets = page.iterator.map(named).toSet
-      val referred = work.iterator.flatMap { (j,r) => OwnerOperationRows.rows(view,CkRef,CkRef.prefix(j,r)).map(CkRefRow.value).map(_.named).filter(targets) }.toSet
-      page.iterator.map(row => ((!work.contains(row.job -> row.run) && !referred(named(row)), -row.revision,row.job.toString,row.run.toString,row.window,row.part),row))
-    }
-    ranked.minByOption(_._1).map(_._2)
-  }
-  /** Of the runs of `candidates`, those that published a version of the source's published lineage, up to the
-    * published one, in the unit's state: one statement over the lineage's versions, and none where the source has
-    * published nothing or the candidates are of one run, between which the lineage decides nothing. */
-  def published(view: ReadView, source: Option[StoredSource])(candidates: Vector[StoredContent]): Set[UUID] = {
-    val runs = candidates.map(_.run).distinct
-    source.flatMap(_.published).filter(_ => runs.size > 1).fold(Set.empty[UUID]) { of =>
-      view.select(ponygirls.clickhouse.SnapshotQuery("SELECT s1 AS run FROM vers WHERE s1 != '' AND n1 <= {version:Int64} AND position({runs:String}, s1) > 0 LIMIT {most:UInt64}",
-        List(ponygirls.clickhouse.SnapshotTable("vers", LVer.name, LVer.prefix(of.lineage))), List("version" -> ponygirls.clickhouse.Parameter.Whole(of.version.toLong),
-          "runs" -> ponygirls.clickhouse.Parameter.Text(runs.mkString(" ")), "most" -> ponygirls.clickhouse.Parameter.Whole(runs.size.toLong + 1L))))(record => Stored.id(LVer, record.text("run"))).toSet
-    }
-  }
-  /** The rows of [[ChronicleKinds.CkHash]] that a reuse reads for a content hash: the checkpoints that the source's
-    * runs accepted for it, one for each run that annotated or embedded that content itself. */
   val Candidates = 256
+  val ReuseRows = 4096
   def candidates(claim: Claim, stage: IndexingStage, content: String): KeyRange = CkHash.page(claim.sessionId, claim.profile, content, stage.toString)(None, Candidates)
+
+  private final class ReuseBudget {
+    private var remaining = ReuseRows
+    def take(rows: Int): Unit = {
+      Check(rows <= remaining, "read-budget", "ordinary checkpoint reuse exceeds its posting and publication-proof budget")
+      remaining -= rows
+    }
+  }
+  private def rows(view: ReadView, range: KeyRange, first: Vector[Row]): Iterator[Row] =
+    Iterator.iterate(first) { page =>
+      if (page.size < range.limit) Vector.empty else view.range(range.copy(beyond = Some(page.last.key)))
+    }.takeWhile(_.nonEmpty).flatten
+
+  private type Run = (UUID, UUID)
+  private type Named = (String, String)
+  private final case class Priority(runs: Set[Run], references: Set[Named]) {
+    def contains(row: StoredContent): Boolean = runs(row.job -> row.run) ||
+      references((CkptRow.key(row.job, row.run, row.stage, row.window, row.part), row.output))
+  }
+  private def priority(view: ReadView, claim: Claim, stage: IndexingStage, pointer: PublishedGeneration, budget: ReuseBudget): Option[Priority] = {
+    def generation(id: UUID): Option[StoredGeneration] = view.get(Gen.name, GenRow.key(claim.sessionId, id)).map(GenRow.value)
+    def live(g: StoredGeneration): Boolean = g.published && !CohortRetirement.retired(view, g)
+    generation(pointer.generation).filter(g => g.published && (g.version.nonEmpty || g.flat) && g.pointer == pointer && live(g)).map { end =>
+      def work(g: StoredGeneration): Option[Run] = GenRow.publishingWork(view, claim.owner, g)
+      def versioned(g: StoredGeneration, version: Int): Boolean =
+        g.lineage == pointer.lineage && g.version.contains(version) && g.profile == end.profile && live(g)
+      val root = pointer match {
+        case _: PublishedGeneration.Flat => Some(end)
+        case p: PublishedGeneration.Lineage =>
+          val at = if (p.generation == p.lineage) Some(end) else generation(p.lineage)
+          at.filter(g => versioned(g, 0) && g.parent.isEmpty)
+      }
+      val endRun = work(end)
+      val rootRun = root.flatMap(g => if (g.id == end.id) endRun else work(g))
+      val historical = Set.newBuilder[Run]
+      historical ++= endRun
+      historical ++= rootRun
+      if (pointer.version > 1) {
+        // Root and end were proved by their pins. An intermediate locator is not itself proof of a publishing run.
+        val range = LVer.page(pointer.lineage)(Some(LVer.key(pointer.lineage, 0)), Candidates)
+        val prior = rows(view, range, view.range(range)).map(LVerRow.value).takeWhile(_.version < pointer.version)
+        prior.grouped(Candidates).foreach { page =>
+          budget.take(page.size)
+          val found = Reads.all(view, page.map(v => Gen.name -> GenRow.key(claim.sessionId, v.generation)).toVector).rows
+          page.zip(found).foreach { (v, located) =>
+            located.map(GenRow.value).filter(g => versioned(g, v.version) &&
+              g.publishingRun == v.publishingRun && g.publishingJob == v.publishingJob).flatMap(work).foreach(historical += _)
+          }
+        }
+      }
+      val references = rootRun.iterator.flatMap { (j, r) =>
+        val range = CkRef.page(j, r, stage.toString)(None, Candidates)
+        rows(view, range, view.range(range)).map { row =>
+          budget.take(1)
+          CkRefRow.value(row)
+        }.filter(_.sourceStage == stage).map(ref => ref.named -> ref.output)
+      }.toSet
+      Priority(historical.result(), references)
+    }
+  }
+  /** One ranked fold at this head: published work through the selected version (or the flat itself), including only
+    * the exact donor coordinates named by the root, then the ordinary revision and coordinate ties. A full page is
+    * not a complete prefix. Exceeding the combined budget refuses the lookup, even if a winner has already been seen. */
+  def reusable(view: ReadView, source: Option[StoredSource], claim: Claim, key: CheckpointKey, range: KeyRange, first: Vector[Row]): Option[StoredContent] = {
+    if (first.isEmpty) return None
+    val budget = new ReuseBudget
+    lazy val published = source.flatMap(_.published).flatMap(priority(view, claim, key.stage, _, budget))
+    type Rank = (Boolean, Int, String, String, Int, Int)
+    val order = summon[Ordering[Rank]]
+    rows(view, range, first).foldLeft(Option.empty[(Rank, StoredContent)]) { (best, row) =>
+      budget.take(1)
+      val candidate = CkHashRow.value(row)
+      if ((candidate.job, candidate.run) == (claim.jobId, claim.runId)) best
+      else {
+        val rank = (!published.exists(_.contains(candidate)), -candidate.revision, candidate.job.toString, candidate.run.toString, candidate.window, candidate.part)
+        if (best.exists((prior, _) => order.lteq(prior, rank))) best else Some(rank -> candidate)
+      }
+    }.map(_._2)
+  }
   /** `discardCheckpoints`: the run's own checkpoints and references of one window and stage removed, with the rows of
     * [[ChronicleKinds.CkHash]] that name the checkpoints; how many parts went. Every checkpoint's value was read and
     * held to its hash first (`verified`): a corrupt part is a fault and keeps all. */
@@ -384,7 +420,8 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
           else if (asDecision && registered.secondSpace(claim.profile)) {
             val source = found.source.getOrElse(Stored.broken(ChronicleKinds.Src))
             new ChronicleDecisionReads(view, claim, registered).choose(source, key, published)
-          } else ranges.drop(profilePage.size).headOption.flatMap(Checkpoints.reusable(view, found.source, claim, key, _))
+          } else candidates.headOption.zip(ranges.drop(profilePage.size).headOption)
+            .flatMap((range, first) => Checkpoints.reusable(view, found.source, claim, key, range, first))
             .map(Checkpoints.posted(view, _)).toRight(WindowDecision.Undecided)
       }
       job -> selected
