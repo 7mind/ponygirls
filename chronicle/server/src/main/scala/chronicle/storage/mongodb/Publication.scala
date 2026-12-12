@@ -410,7 +410,7 @@ private[mongodb] object Publication {
         case _ => Vector.empty
       }
     }
-    val rebuilt = Rebuilds.published(unit, claim, parent.isEmpty)
+    val rebuilt = Rebuilds.published(unit, claim, parent.isEmpty, generation.id, replaced.map(_._2))
     bounds.admit(SwitchDocuments + counts.documents + staged.size + left.size + rebuilt.documents, switchEntries +
       counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries + rebuilt.indexEntries)
 
