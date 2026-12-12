@@ -301,8 +301,9 @@ A unit selects at most 256 records, with a separate 8 MiB native charge cap befo
 as the manifest's frame bound. Native charges allow for TOAST expansion and rendering; they are not physical
 I/O measurements. A bounded preference lookup may read its admitted prefix a second time to obtain a shortened
 continuation. A value too large for the native charge, or a singleton frame that does not fit the requested page,
-is refused without advancing. Semantic values beyond the inline grid keep their exact canonical length and hash;
-their fixed-grid blocks are read by parent, field and offset. There is no global block stream in this slice.
+is refused without advancing. This reader also refuses an authority or registry record whose semantic value would
+need blocks, before emitting the record. Inline semantic values use the manifest's canonical JSON; adoption documents
+keep their exact stored bytes. Reading and assembling value blocks is later work.
 
 ## Chronicle immutable byte placement
 

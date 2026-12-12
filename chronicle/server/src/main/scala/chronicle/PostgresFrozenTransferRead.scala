@@ -114,13 +114,30 @@ private[chronicle] object PostgresFrozenTransferRead {
     (prefix.map(_._1),admitted)
   }
 
-  def rowRange(c: Connection, kind: Kind, from: String, args: Seq[Sql.Param], order: String, columnCharge: String,
-    columns: String, count: Int)(decode: ResultSet => Record): (Vector[Record], Boolean, Int, Long) = {
-    val tail = s"$from${if (order.isEmpty) "" else s" ORDER BY $order"} LIMIT ?"
-    val candidates = Sql.rows(c,s"SELECT $columnCharge $tail",(args :+ count)*)(r => (() -> r.getLong(1)))
-    val (prefix, charged) = admit(kind,candidates,NativeBytes)
-    val loaded = if (prefix.isEmpty) Vector.empty else Sql.rows(c,s"SELECT $columns $tail",(args :+ prefix.size)*)(decode).toVector
-    requireRead(loaded.size == prefix.size,Refusal.SourceChanged,kind)
-    (loaded,prefix.size < candidates.size || candidates.size == count,candidates.size,charged)
+  final case class Query(sql: String, args: Seq[Sql.Param]) {
+    override def toString: String = "FrozenReadQuery(<redacted>)"
+  }
+
+  final case class RowRange(order: Ordered, table: String, after: Option[Vector[Sql.Param]], charge: String, columns: String) {
+    override def toString: String = "FrozenRowRange(<redacted>)"
+    private def tail = s"FROM ONLY $table${after.fold("")(_ => s" WHERE ${order.after}")} ORDER BY ${order.orderBy} LIMIT ?"
+    def sizeProbe(count: Int): Query = Query(s"SELECT $charge $tail",after.toVector.flatten :+ count)
+    def payload(count: Int): Query = Query(s"SELECT $columns $tail",after.toVector.flatten :+ count)
+
+    def candidates(c: Connection, count: Int): List[(Unit,Long)] = {
+      val query = sizeProbe(count)
+      Sql.rows(c,query.sql,query.args*)(r => (() -> r.getLong(1)))
+    }
+
+    def read(c: Connection, kind: Kind, count: Int)(decode: ResultSet => Record): (Vector[Record], Boolean, Int, Long) = {
+      val sized = candidates(c,count)
+      val (prefix,charged) = admit(kind,sized,NativeBytes)
+      val loaded = if (prefix.isEmpty) Vector.empty else {
+        val query = payload(prefix.size)
+        Sql.rows(c,query.sql,query.args*)(decode).toVector
+      }
+      requireRead(loaded.size == prefix.size,Refusal.SourceChanged,kind)
+      (loaded,prefix.size < sized.size || sized.size == count,sized.size,charged)
+    }
   }
 }

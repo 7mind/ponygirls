@@ -25,70 +25,21 @@ private[chronicle] final class PostgresFrozenTransferRegistry(fence: PostgresTra
     requireOrders(s,orders)
     if (kind == Kind.Adoption) adoptions(s,after,bounds)
     else if (accounts.contains(kind)) account(s,kind,after,bounds)
-    else {
-      val plan = plans.getOrElse(kind,throw TransferFailure(Refusal.InvalidRecord,Some(kind)))
-      val cursor = read.cursor(kind,after)
-      val table = s"FROM ONLY ${s.table(plan.order.relation)}"
-      if (kind == Kind.Epochs && cursor.nonEmpty) read.result(kind,after,bounds,Vector.empty,false,0,0)
-      else {
-        val range = table + cursor.fold("")(_ => s" WHERE ${plan.order.after}")
-        val (rows,more,examined,charged) = rowRange(s.connection,kind,range,cursor.toVector.flatMap(params),plan.order.orderBy,
-          plan.size,plan.columns,bounds.records)(plan.decode)
+    else orderedRange(s,kind,after) match {
+      case None => read.result(kind,after,bounds,Vector.empty,false,0,0)
+      case Some((range,decode)) =>
+        val (rows,more,examined,charged) = range.read(s.connection,kind,bounds.records)(decode)
         if (kind == Kind.Epochs) requireRead(rows.size == 1,Refusal.SourceLayout,kind)
         read.result(kind,after,bounds,rows,kind != Kind.Epochs && more,examined,charged)
-      }
     }
   }
 
-  /** A child stream of a single parent/field. Compose the all-kind ValueBlock walk from blocked references in the
-    * parent streams; searching for the next non-inline value can otherwise traverse an unbounded inline gap. */
-  def blocks(parent: Key, field: ValueField, after: Option[Cursor], bounds: Bounds): IO[BlockPage] = read.unit { s =>
-    requireOrders(s,orders)
-    Cursor(parent.kind,read.snapshot,CursorPosition.Keyset(parent)).check(parent.kind,read.snapshot)
-    val last = read.cursor(Kind.ValueBlock,after).map { k => k.parts match {
-      case Vector(Part.Parent(p),Part.Num(f),Part.Num(at)) if p == parent && f == field.ordinal => at
-      case _ => throw TransferFailure(Refusal.InvalidCursor,Some(Kind.ValueBlock))
-    }}
-    val (value,charged) = parent.kind match {
-      case Kind.Adoption if field == ValueField.Document =>
-        val position = adoptionPosition(parent)
-        val seek = adoptionSeek(s,Option.when(position > 1)(position-1),1)
-        val held = seek.rows.headOption.filter(_.ordinal == position).getOrElse(throw TransferFailure(Refusal.MissingLink,Some(parent.kind)))
-        (utf8(held.document),seek.nativeBytes)
-      case kind =>
-        val plan = plans.getOrElse(kind,throw TransferFailure(Refusal.InvalidRecord,Some(kind)))
-        val column = plan.valueColumn.filter(_._1 == field).map(_._2).getOrElse(throw TransferFailure(Refusal.InvalidRecord,Some(kind)))
-        val predicate = plan.order.columns.map(k => s"$k=?").mkString(" AND ")
-        val from = s"FROM ONLY ${s.table(plan.order.relation)} WHERE $predicate"
-        val args = params(parent)
-        val size = Sql.one(s.connection,s"SELECT ${plan.size} $from",args*)(_.getLong(1))
-          .getOrElse(throw TransferFailure(Refusal.MissingLink,Some(parent.kind)))
-        requireRead(size <= NativeBytes,Refusal.Limit,kind)
-        val bytes = Sql.one(s.connection,s"SELECT $column::text $from",args*) { r =>
-          val json = parseJson(r.getString(1),kind)
-          if (kind == Kind.Space) verifiedSpace(args.head.asInstanceOf[String],json)
-          canonicalJson(json)
-        }.getOrElse(throw TransferFailure(Refusal.SourceChanged,Some(kind)))
-        requireRead(bytes.size.toLong <= NativeBytes,Refusal.Limit,kind)
-        (bytes,size)
+  private[chronicle] def orderedRange(s: PostgresTransferFence.ReadSession, kind: Kind, after: Option[Cursor]): Option[(RowRange,ResultSet => Record)] = {
+    val plan = plans.getOrElse(kind,throw TransferFailure(Refusal.InvalidRecord,Some(kind)))
+    val cursor = read.cursor(kind,after)
+    Option.unless(kind == Kind.Epochs && cursor.nonEmpty) {
+      RowRange(plan.order,s.table(plan.order.relation),cursor.map(params),plan.size,plan.columns) -> plan.decode
     }
-    val blocked = value.size > BlockBytes
-    last.foreach(at => requireRead(blocked && at >= 0 && at < value.size && at % BlockBytes == 0,Refusal.InvalidCursor,Kind.ValueBlock))
-    val from = last.fold(0L)(_ + BlockBytes)
-    var framed = 0L
-    var offset = from
-    var done = 0
-    val records = Vector.newBuilder[Record]
-    var full = false
-    while (blocked && offset < value.size && done < bounds.records && !full) {
-      val until = math.min(value.size.toLong,offset+BlockBytes)
-      val row = Record.ValueBlock(parent,field,offset,value.slice(offset.toInt,until.toInt))
-      val length = encode(row).size.toLong
-      if (length > bounds.bytes-framed) full = true
-      else { records += row; offset = until; done += 1; framed += length }
-    }
-    requireRead(!full || done > 0,Refusal.Limit,Kind.ValueBlock)
-    BlockPage(read.result(Kind.ValueBlock,after,bounds,records.result(),blocked && offset < value.size,1,charged),value.size.toLong)
   }
 
   private def adoptionSeek(s: PostgresTransferFence.ReadSession, after: Option[Long], count: Int): PostgresManifestHistory.Page =
@@ -102,8 +53,8 @@ private[chronicle] final class PostgresFrozenTransferRegistry(fence: PostgresTra
     val got = adoptionSeek(s,read.cursor(Kind.Adoption,after).map(adoptionPosition),bounds.records)
     val rows = got.rows.map { row =>
       val document = utf8(row.document)
-      val value = if (document.size <= BlockBytes) Value.Opaque(document) else Value.Blocked(ValueForm.Opaque,ValueRef(document.size.toLong,Digest.hash(document)))
-      Record.Adoption(EmbeddingLedger.namespace,row.ordinal,row.adoption.manifest.id,value,row.adoption.source == ManifestSource.Reported,row.adoption.adoptedAt)
+      requireRead(document.size <= BlockBytes,Refusal.Limit,Kind.Adoption)
+      Record.Adoption(EmbeddingLedger.namespace,row.ordinal,row.adoption.manifest.id,Value.Opaque(document),row.adoption.source == ManifestSource.Reported,row.adoption.adoptedAt)
     }
     read.result(Kind.Adoption,after,bounds,rows,got.more,got.candidates,got.nativeBytes)
   }
@@ -117,7 +68,7 @@ private[chronicle] final class PostgresFrozenTransferRegistry(fence: PostgresTra
     val raw = after.map { cur =>
       cur.check(kind,read.snapshot)
       val bytes = cur.accountPosition(issuer)
-      requireRead(bytes.size <= MaxKeyBytes,Refusal.InvalidCursor,kind)
+      requireRead(bytes.size.toLong <= NativeBytes,Refusal.InvalidCursor,kind)
       val pos = try UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes.toArray)).toString
       catch { case NonFatal(_) => throw TransferFailure(Refusal.InvalidCursor,Some(kind)) }
       requireRead(pos.startsWith(start) && pos.length > start.length && !pos.contains('\u0000'),Refusal.InvalidCursor,kind)
@@ -194,9 +145,6 @@ private[chronicle] final class PostgresFrozenTransferRegistry(fence: PostgresTra
 private[chronicle] object PostgresFrozenTransferRegistry {
   import PostgresFrozenTransferRead.*
 
-  final case class BlockPage(read: ReadPage, valueBytes: Long)
-
-  private val MaxKeyBytes = 8192
   private val Preferences = "ponygirls_indexing_preferences"
   private val AccountLayout = Vector("ponygirls_account_schema","ponygirls_imperative_schema",Preferences)
   // In addition to the owner key: the library's fixed service selector, two booleans, bigint and row framing.
@@ -210,7 +158,7 @@ private[chronicle] object PostgresFrozenTransferRegistry {
     requireRead(hasBound,Refusal.SourceLayout,Kind.Preference)
     PreferenceFixedCharge+ownerKeyBytes
   }
-  private case class Plan(order: Ordered, columns: String, size: String, valueColumn: Option[(ValueField,String)], decode: ResultSet => Record)
+  private case class Plan(order: Ordered, columns: String, size: String, decode: ResultSet => Record)
   private case class AccountPlan(order: Ordered, columns: Map[String,String]) {
     def size: String = charge(columns.toVector.sortBy(_._1).flatMap {
       case (name,"text" | "bytea") => Some(accountFieldBytes(name))
@@ -218,8 +166,8 @@ private[chronicle] object PostgresFrozenTransferRegistry {
       case _ => None
     }*)
   }
-  private def row(table: String, keys: String*)(columns: String, size: String, value: Option[(ValueField,String)])(decode: ResultSet => Record): Plan =
-    Plan(Ordered(table,keys.toVector),columns,size,value,decode)
+  private def row(table: String, keys: String*)(columns: String, size: String)(decode: ResultSet => Record): Plan =
+    Plan(Ordered(table,keys.toVector),columns,size,decode)
   private def account(table: String, keys: String*)(types: (String,String)*): AccountPlan =
     AccountPlan(Ordered(table,keys.toVector),types.flatMap((t,ns) => ns.split(' ').map(_ -> t)).toMap)
   private def texts(columns: String*): Seq[String] = columns.map(textBytes)
@@ -227,30 +175,30 @@ private[chronicle] object PostgresFrozenTransferRegistry {
   private def at(r: ResultSet,col: Int): Instant = r.getObject(col,classOf[OffsetDateTime]).toInstant
 
   private val plans: Map[Kind,Plan] = Map(
-    Kind.User -> row("ch_users","id")("id,login,enabled,credential",charge(texts("id","login","credential")*),None)(r =>
+    Kind.User -> row("ch_users","id")("id,login,enabled,credential",charge(texts("id","login","credential")*))(r =>
       Record.User(r.getString(1),r.getString(2),r.getBoolean(3),r.getString(4))),
-    Kind.Group -> row("ch_groups","id")("id,owner,name",charge(texts("owner","name")*),None)(r =>
+    Kind.Group -> row("ch_groups","id")("id,owner,name",charge(texts("owner","name")*))(r =>
       Record.Group(id(r,1),r.getString(2),r.getString(3))),
-    Kind.Member -> row("ch_members","group_id","user_id")("group_id,user_id",charge(textBytes("user_id")),None)(r =>
+    Kind.Member -> row("ch_members","group_id","user_id")("group_id,user_id",charge(textBytes("user_id")))(r =>
       Record.Member(id(r,1),r.getString(2))),
-    Kind.Invite -> row("ch_invites","id")("id,group_id,target,expires,accepted",charge(textBytes("target")),None)(r =>
+    Kind.Invite -> row("ch_invites","id")("id,group_id,target,expires,accepted",charge(textBytes("target")))(r =>
       Record.Invite(id(r,1),id(r,2),r.getString(3),at(r,4),r.getBoolean(5))),
     Kind.Mutation -> row("ch_mutations","owner","request_id")("owner,request_id,digest,result::text,token",
-      charge(texts("owner","digest") :+ packedBytes("result")*),Some(ValueField.Result -> "result"))(r =>
+      charge(texts("owner","digest") :+ packedBytes("result")*))(r =>
       Record.Mutation(r.getString(1),id(r,2),r.getString(3),semantic(parseJson(r.getString(4),Kind.Mutation),Kind.Mutation),Option(id(r,5)))),
-    Kind.Epochs -> row("ch_security_epoch","singleton")("revision,indexing_revision",charge(),None)(r =>
+    Kind.Epochs -> row("ch_security_epoch","singleton")("revision,indexing_revision",charge())(r =>
       Record.Epochs(r.getLong(1),r.getLong(2))),
-    Kind.Space -> row("ch_embedding_spaces","id")("id,descriptor::text",charge(textBytes("id"),packedBytes("descriptor")),Some(ValueField.Descriptor -> "descriptor"))(r => {
+    Kind.Space -> row("ch_embedding_spaces","id")("id,descriptor::text",charge(textBytes("id"),packedBytes("descriptor")))(r => {
       val name = r.getString(1); val json = parseJson(r.getString(2),Kind.Space)
       Record.Space(name,verifiedSpace(name,json).dimensions,semantic(json,Kind.Space))
     }),
     Kind.Profile -> row("ch_index_profiles","profile")("profile,embedding_space,policy,descriptor::text",
-      charge(texts("profile","embedding_space","policy") :+ packedBytes("descriptor")*),Some(ValueField.Descriptor -> "descriptor"))(r =>
+      charge(texts("profile","embedding_space","policy") :+ packedBytes("descriptor")*))(r =>
       Record.Profile(r.getString(1),r.getString(2),r.getString(3),semantic(parseJson(r.getString(4),Kind.Profile),Kind.Profile))),
-    Kind.OwnerTarget -> row("ch_owner_targets","owner")("owner,profile,epoch",charge(texts("owner","profile")*),None)(r =>
+    Kind.OwnerTarget -> row("ch_owner_targets","owner")("owner,profile,epoch",charge(texts("owner","profile")*))(r =>
       Record.OwnerTarget(r.getString(1),r.getString(2),r.getLong(3))),
     Kind.SpaceChange -> row("ch_embedding_space_changes","id")("id,changed_at,profile,embedding_space,earlier_profiles,owners,jobs_ended,jobs_queued,failures_carried,runs_continued,chains_dropped",
-      charge(texts("profile","embedding_space")*),None)(r =>
+      charge(texts("profile","embedding_space")*))(r =>
       Record.SpaceChange(r.getLong(1),at(r,2),r.getString(3),r.getString(4),r.getInt(5),r.getInt(6),r.getInt(7),r.getInt(8),r.getInt(9),r.getInt(10),r.getInt(11)))
   )
   private val accounts: Map[Kind,AccountPlan] = Map(
@@ -267,7 +215,7 @@ private[chronicle] object PostgresFrozenTransferRegistry {
   private val orders = (plans.values.map(_.order).toVector ++ accounts.values.map(_.order) :+ Ordered(EmbeddingLedger.table,Vector("namespace","ordinal"))).sortBy(_.relation)
 
   private def params(key: Key): Vector[Sql.Param] = key.parts.map {
-    case Part.Text(t) if t.length <= MaxKeyBytes && !t.contains('\u0000') && utf8(t).size <= MaxKeyBytes => t
+    case Part.Text(t) if t.length.toLong <= NativeBytes && !t.contains('\u0000') && utf8(t).size.toLong <= NativeBytes => t
     case Part.Id(id) => id
     case Part.Num(n) => n
     case _ => throw TransferFailure(Refusal.InvalidCursor,Some(key.kind))
@@ -280,9 +228,7 @@ private[chronicle] object PostgresFrozenTransferRegistry {
   private def verifiedSpace(id: String,json: Json): EmbeddingSpace =
     try EmbeddingSpace.verified(id,json) catch { case _: RetrievalError => throw TransferFailure(Refusal.InvalidRecord,Some(Kind.Space)) }
   private def semantic(json: Json, kind: Kind): Value = {
-    val bytes = canonicalJson(json)
-    requireRead(bytes.size.toLong <= NativeBytes,Refusal.Limit,kind)
-    if (bytes.size <= BlockBytes) Value.SemanticJson(json)
-    else Value.Blocked(ValueForm.SemanticJson,ValueRef(bytes.size.toLong,Digest.hash(bytes)))
+    requireRead(canonicalJson(json).size <= BlockBytes,Refusal.Limit,kind)
+    Value.SemanticJson(json)
   }
 }

@@ -248,39 +248,62 @@ final class PostgresFrozenTransferRegistryTest extends munit.FunSuite {
     Base64.getEncoder.withoutPadding().encodeToString(data)
   }
 
-  test("a real large registered profile has length, hash and resumable blocks at canonical byte offsets") {
+  test("a registered profile needing blocks is refused even when it fits the native byte budget") {
     owned { f =>
       val model = randomModel(BlockBytes*3/4+65536)
       val config = f.config.copy(annotation=f.config.annotation.copy(model=model))
       Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
         db.initialize()
         val configured = db.profiles.preferred
-        val expected = canonicalJson(configured.descriptor)
+        val canonicalBytes = canonicalJson(configured.descriptor).size
         val native = db.transaction(c => Sql.one(c,"SELECT octet_length(descriptor::text),pg_column_size(descriptor) FROM ch_index_profiles WHERE profile=?",configured.profile)(r => r.getInt(1) -> r.getInt(2)).get)
+        assert(canonicalBytes>BlockBytes,"the registered profile did not cross the inline boundary")
         val (fence,witness) = frozen(db)
         val reader = new PostgresFrozenTransferRegistry(fence,witness)
+        val charge = run(fence.readFrozen(witness) { s =>
+          import PostgresFrozenTransferRead.*
+          val range = reader.orderedRange(s,Kind.Profile,None).get._1
+          requireOrders(s,Vector(range.order))
+          val (accepted,nativeCharge) = admit(Kind.Profile,range.candidates(s.connection,one.records),NativeBytes)
+          assertEquals(accepted.size,1)
+          nativeCharge
+        })
         val start = System.nanoTime()
-        val parentPage = run(reader.page(Kind.Profile,None,one))
-        val parentMs = (System.nanoTime()-start)/1000000
-        val parent = parentPage.page.records.head.asInstanceOf[Record.Profile]
-        val childStart = System.nanoTime()
-        val first = run(reader.blocks(key(parent),ValueField.Descriptor,None,one))
-        val blockMs = (System.nanoTime()-childStart)/1000000
-        val second = f.reopened(fence => run(new PostgresFrozenTransferRegistry(fence,witness).blocks(key(parent),ValueField.Descriptor,
-          first.read.page.next.map(c => decodeCursor(encodeCursor(c))),wider)))
-        val blocks = (first.read.page.records ++ second.read.page.records).collect { case b: Record.ValueBlock => b }
-        val value = parent.descriptor.asInstanceOf[Value.Blocked].ref
-        assertEquals(first.valueBytes,expected.size.toLong)
-        assertEquals(second.valueBytes,first.valueBytes)
-        assertEquals(blocks.map(_.offset),Vector(0L,BlockBytes.toLong))
-        assert(blocks.flatMap(_.bytes)==expected,"canonical bytes changed across windows")
-        assert(value == ValueRef(expected.size.toLong,Digest.hash(expected)),"blocked reference is not of the configured descriptor")
-        assertEquals(second.read.page.next,None)
-        val tooSmall = Bounds(wider.records,BlockBytes.toLong)
-        assertEquals(refusal(reader.blocks(key(parent),ValueField.Descriptor,None,tooSmall)),Refusal.Limit)
-        assert(run(fence.standing)==SourceStanding.Frozen(witness),"the read did not leave the original freeze in place")
-        println(s"frozen-profile sample candidates=${parentPage.candidates} storedBytes=${native._2} sourceTextBytes=${native._1} nativeCharge=${parentPage.nativeBytes} canonicalValueBytes=${expected.size} parentFrameBytes=${parentPage.frameBytes} blockFrameBytes=${first.read.frameBytes} parentWallMs=$parentMs blockWallMs=$blockMs")
+        assertEquals(refusal(reader.page(Kind.Profile,None,one)),Refusal.Limit)
+        val wallMs = (System.nanoTime()-start)/1000000
+        assert(run(fence.standing)==SourceStanding.Frozen(witness),"the refused page changed standing")
+        println(s"frozen-profile inline refusal storedBytes=${native._2} sourceTextBytes=${native._1} nativeCharge=$charge canonicalValueBytes=$canonicalBytes wallMs=$wallMs")
       }
+    }
+  }
+
+  test("a retained historical owner key can end a page and resume after reopen") {
+    owned { f =>
+      val historicalId = "b"*9000
+      val declaration = f.config.users.head.copy(id=historicalId,login="historical")
+      val unsupported = f.config.copy(users=f.config.users :+ declaration)
+      f.db.initialize()
+      val rejected = intercept[DomainError](Using.resource(new Database(unsupported,IndexProfileCatalog.current(unsupported)))(_.initialize()))
+      assertEquals(rejected.code,"config")
+      val user = DeclaredUsers.declared(f.config).head
+      f.db.transaction { c =>
+        // baf7c31c81c7a6ddf57d38fb3b2e656e1fd76ffd, chronicle/server/src/main/scala/chronicle/PostgresLifecycle.scala:101.
+        Sql.exec(c,"INSERT INTO ch_users(id,login,enabled,credential) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET login=excluded.login,enabled=excluded.enabled,credential=excluded.credential",historicalId,declaration.login,true,user.credential)
+      }
+      f.db.initialize()
+      val (fence,witness) = frozen(f.db)
+      val reader = new PostgresFrozenTransferRegistry(fence,witness)
+      val prefix = run(reader.page(Kind.User,None,Bounds(3,wider.bytes))).page
+      assert(prefix.records.lastOption.exists {
+        case historical: Record.User => historical.id==historicalId && historical.login==declaration.login && !historical.enabled
+        case _ => false
+      },"the disabled historical owner did not end the page")
+      val after = prefix.next.map(c => decodeCursor(encodeCursor(c)))
+      val suffix = f.reopened(reopened => scan(new PostgresFrozenTransferRegistry(reopened,witness),Kind.User,one,after))
+      val expectedIds = Vector("a","b",historicalId,"c")
+      val actualIds = (prefix.records++suffix).collect { case u: Record.User => u.id }
+      assert(actualIds==expectedIds,"the reopened reader lost or duplicated a user after a historical owner")
+      assert(prefix.records++suffix==scan(reader,Kind.User,wider),"the page cut changed the user stream")
     }
   }
 
@@ -318,18 +341,33 @@ final class PostgresFrozenTransferRegistryTest extends munit.FunSuite {
         val actual = (first.page.records++second).collect { case user: Record.User => user.id }
         assert(actual == users.map(_.id).toVector,"indexed keyset changed or omitted directory rows")
         assertEquals(first.page.records.size,Bounds.Production.records)
-        val ordered = PostgresFrozenTransferRead.Ordered("ch_users",Vector("id"))
-        val plan = run(fence.readFrozen(witness) { s =>
-          PostgresFrozenTransferRead.requireOrders(s,Vector(ordered))
-          Sql.one(s.connection,s"EXPLAIN (ANALYZE,FORMAT JSON) SELECT id FROM ONLY ${s.table(ordered.relation)} WHERE ${ordered.after} ORDER BY ${ordered.orderBy} LIMIT ?",
-            actual(Bounds.Production.records-1),Bounds.Production.records)(r => ProductWire.parse(r.getString(1))).get
-        })
-        val inner = plan.asArray.get.head.hcursor.downField("Plan").downField("Plans").downArray
-        val node = inner.get[String]("Node Type").toOption.get
-        val examined = inner.get[Int]("Actual Rows").toOption.get
-        assert(node.startsWith("Index") && inner.downField("Index Cond").succeeded,"continuation did not seek a native index")
-        assertEquals(examined,second.size)
-        println(s"frozen-user sample candidates=${first.candidates} nativeCharge=${first.nativeBytes} frameBytes=${first.frameBytes} wallMs=${firstNanos/1000000} resumedIndexRows=$examined")
+        val early = run(reader.page(Kind.User,None,one)).page.next
+        val bound = Bounds(16,wider.bytes)
+        def examined(after: Option[Cursor]): Vector[Int] = {
+          val returned = run(reader.page(Kind.User,after,bound)).page.records.size
+          assertEquals(returned,bound.records)
+          run(fence.readFrozen(witness) { s =>
+            import PostgresFrozenTransferRead.*
+            val range = reader.orderedRange(s,Kind.User,after).get._1
+            requireOrders(s,Vector(range.order))
+            val (accepted,_) = admit(Kind.User,range.candidates(s.connection,bound.records),NativeBytes)
+            Vector(range.sizeProbe(bound.records),range.payload(accepted.size)).map { query =>
+              val plan = Sql.one(s.connection,s"EXPLAIN (ANALYZE,FORMAT JSON) ${query.sql}",query.args*)(r => ProductWire.parse(r.getString(1))).get
+              val scan = plan.asArray.get.head.hcursor.downField("Plan").downField("Plans").downArray
+              val node = scan.get[String]("Node Type").toOption.get
+              assert(node.startsWith("Index") && scan.downField("Index Cond").succeeded,"a resumed statement did not seek its key range")
+              assertEquals(scan.get[Int]("Actual Loops").toOption.get,1)
+              val rows = scan.get[Int]("Actual Rows").toOption.get
+              assertEquals(rows,returned)
+              rows + scan.get[Int]("Rows Removed by Filter").getOrElse(0) + scan.get[Int]("Rows Removed by Index Recheck").getOrElse(0)
+            }
+          })
+        }
+        val shortPrefix = examined(early)
+        val longPrefix = examined(first.page.next)
+        assertEquals(longPrefix,shortPrefix)
+        assert(longPrefix.forall(_<=bound.records),"resuming examined rows outside the requested range")
+        println(s"frozen-user sample candidates=${first.candidates} nativeCharge=${first.nativeBytes} frameBytes=${first.frameBytes} wallMs=${firstNanos/1000000} resumedProbeRows=${longPrefix.head} resumedPayloadRows=${longPrefix.last}")
       }
     }
   }
