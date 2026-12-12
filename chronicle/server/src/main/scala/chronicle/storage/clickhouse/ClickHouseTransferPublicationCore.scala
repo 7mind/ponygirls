@@ -28,7 +28,8 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
   }
   trait WitnessedReads { def read[A](at: ExportWitness.Target)(f: ReadView => A): IO[A] }
   final case class Limits(scan: Inventory.Limits, locators: Int, locatorBytes: Long, flatPieces: Int, renderBytes: Long) {
-    require(locators > 0 && locatorBytes > 0L && flatPieces >= 0 && renderBytes > 0)
+    require(locators > 0 && locators <= 2048 && locatorBytes > 0L && locatorBytes <= 2L * BlockBytes)
+    require(flatPieces >= 0 && flatPieces <= 8192 && renderBytes > 0 && renderBytes <= 6L * BlockBytes)
   }
   // Include indexes, sorted vectors, joins and the transient partition result, not just UTF-8 bytes.
   private[clickhouse] val AddressCharge = 1024L
@@ -263,16 +264,17 @@ private[clickhouse] final class ClickHouseTransferPublicationCore private(bindin
     * descriptions. A step rechecks its actual prefix against the independently prepared census. */
   def checkProducts(v: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
     check(v,at)
-    val total = families.size + partitions.size + 1 + groups.size
+    // The opening census already performed the one whole-kind malformed-key audit at THIS
+    // exact witness. Do not pay for it again when walking the independent reverse prefixes.
+    val total = partitions.size + 1 + groups.size
     def token(i: Int) = binding.bytes ++ java.nio.ByteBuffer.allocate(4).putInt(i).array().toVector
     val n = after.fold(0)(b => { if(b.size!=binding.bytes.size+4 || !b.startsWith(binding.bytes)) invalid(Logical.Generation)
       val i=java.nio.ByteBuffer.wrap(b.takeRight(4).toArray).getInt; if(i<=0 || i>=total || b!=token(i)) invalid(Logical.Generation); i })
-    if(n < families.size) { val (t,l)=families(n); Inventory.audit(v,t,l,limits.scan) }
-    else if (n < families.size+partitions.size) { val (t,l,p)=partitions(n-families.size); val expected=addresses(t->p)
+    if (n < partitions.size) { val (t,l,p)=partitions(n); val expected=addresses(t->p)
       if(Inventory.addresses(v,t,l,p,limits.locators,limits.scan)!=expected) throw TransferFailure(Refusal.ManifestMismatch,Some(l)) }
-    else if(n==families.size+partitions.size) {
+    else if(n==partitions.size) {
       if(Inventory.groupLocators(v,limits.scan)!=groups) throw TransferFailure(Refusal.ManifestMismatch,Some(Logical.Interval))
-    } else group(v,groups(n-families.size-partitions.size-1),pins,limits)
+    } else group(v,groups(n-partitions.size-1),pins,limits)
     Option.when(n+1 < total)(token(n+1))
   }
 }

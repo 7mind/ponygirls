@@ -26,7 +26,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreInventory {
   private def refuse(reason: Refusal, range: Int): Nothing = throw TransferFailure(reason, Some(M.Kind.Interval), Some(range))
   private def checked[A](r: Int)(work: => A): A = try work catch {
     case e: StorageFailure if e.state.contains("stored-row") => refuse(Refusal.InvalidRecord, r)
-    case e: ClickHouseFailure if e.exception.exists(Set(158, 241, 307)) => refuse(Refusal.Limit, r)
+    case e: ClickHouseFailure if e.exception.exists(Set(158, 159, 241, 307)) => refuse(Refusal.Limit, r)
     case _: ponygirls.clickhouse.AnswerTooLarge => refuse(Refusal.Limit, r)
   }
   private def bucket(id: UUID): Int = (id.getMostSignificantBits >>> 56).toInt
@@ -44,7 +44,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreInventory {
   def audit(view: ReadView, kind: Kind, logical: M.Kind, limits: Limits): Unit = {
     val n = try view.select(SnapshotQuery(s"SELECT countIf($outsidePrefixes) AS malformed FROM pub_key_audit${limits.settings}",
       List(SnapshotTable("pub_key_audit", kind.name, "")), List("alphabet" -> Parameter.Text(prefixAlphabet))))(_.whole("malformed")).head
-    catch { case e: ClickHouseFailure if e.exception.exists(Set(158, 241, 307)) => throw TransferFailure(Refusal.Limit, Some(logical)) }
+    catch { case e: ClickHouseFailure if e.exception.exists(Set(158, 159, 241, 307)) => throw TransferFailure(Refusal.Limit, Some(logical)) }
     if (n != 0L) throw TransferFailure(Refusal.InvalidRecord, Some(logical))
   }
 
@@ -88,7 +88,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreInventory {
       if (result.size > room) throw TransferFailure(Refusal.Limit,Some(logical),Some(r))
       if (result.exists(_.isEmpty)) throw TransferFailure(Refusal.InvalidRecord,Some(logical),Some(r))
       result
-    } catch { case e: ClickHouseFailure if e.exception.exists(Set(158,241,307)) => throw TransferFailure(Refusal.Limit,Some(logical),Some(r)) }
+    } catch { case e: ClickHouseFailure if e.exception.exists(Set(158,159,241,307)) => throw TransferFailure(Refusal.Limit,Some(logical),Some(r)) }
   }
   /** One exact key, including every repeated column. The SQL result never contains an oversized
     * body/array: the first statement measures before the next statement's allocation. */
@@ -99,7 +99,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreInventory {
       ClickHouseTransferPublicationCoreValues.need(bytes <= maxBytes && bytes <= ponygirls.clickhouse.ReadLimits.of(view.maxAnswerBytes).answerBytes,at,Refusal.Limit)
       view.select(SnapshotQuery("SELECT body,s1,s2,n1,n2,t1,a1,a2" + tail,t,params))(r => Row(native.name,key,r.text("body"),
         Columns(r.text("s1"),r.text("s2"),r.whole("n1"),r.whole("n2"),r.whole("t1"),r.texts("a1"),r.texts("a2")))).head
-    } catch { case e: ClickHouseFailure if e.exception.exists(Set(158,241,307)) => throw TransferFailure(Refusal.Limit,Some(at.kind),Some(M.rangeOf(at))) }
+    } catch { case e: ClickHouseFailure if e.exception.exists(Set(158,159,241,307)) => throw TransferFailure(Refusal.Limit,Some(at.kind),Some(M.rangeOf(at))) }
   }
 
   def intervals(view: ReadView, group: Group, limits: Limits): Vector[Segment] = checked(bucket(group.lineage)) {
@@ -107,7 +107,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreInventory {
     val (count, bytes) = view.select(SnapshotQuery(s"SELECT count() AS n, sum(${weight(LSeg)}) AS bytes FROM interval_rows${limits.settings}", t, Nil)) { row =>
       row.whole("n") -> row.whole("bytes")
     }.head
-    if (count > limits.groupRows || bytes > limits.groupBytes || bytes > view.maxAnswerBytes) refuse(Refusal.Limit, bucket(group.lineage))
+    if (count > limits.groupRows || bytes > limits.groupBytes || bytes > ponygirls.clickhouse.ReadLimits.of(view.maxAnswerBytes).answerBytes) refuse(Refusal.Limit, bucket(group.lineage))
     if (count != group.rows) refuse(Refusal.ManifestMismatch, bucket(group.lineage))
     view.select(SnapshotQuery(s"SELECT key, body, s1, s2, n1, n2, t1, a1, a2 FROM interval_rows ORDER BY key${limits.settings}", t, Nil)) { row =>
       LSegRow.value(Row(LSeg.name, row.text("key"), row.text("body"), Columns(row.text("s1"), row.text("s2"), row.whole("n1"), row.whole("n2"), row.whole("t1"), row.texts("a1"), row.texts("a2"))))

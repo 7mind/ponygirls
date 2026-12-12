@@ -27,7 +27,7 @@ final class ClickHouseTransferPublicationCoreInventoryTest extends munit.FunSuit
     val engine = fixture.over(inner => new Wire {
       def send(req: WireRequest): WireAnswer = {
         val ans = inner.send(req)
-        if (ClickHouseFixture.text(req).contains("interval_rows") || ClickHouseFixture.text(req).contains("interval_keys")) {
+        if (ClickHouseFixture.text(req).contains("interval_rows") || ClickHouseFixture.text(req).contains("interval_keys") || ClickHouseFixture.text(req).contains("pub_key_audit")) {
           for (s <- ans.summary; j <- parse(s).toOption; r <- j.hcursor.get[String]("read_rows").toOption; b <- j.hcursor.get[String]("read_bytes").toOption)
             metrics.synchronized { metrics += r.toLong -> b.toLong }
         }
@@ -46,8 +46,17 @@ final class ClickHouseTransferPublicationCoreInventoryTest extends munit.FunSuit
     val group = Group(id, lane, hot)
     assertEquals(storage.reading(groups(_, limits)), Vector(group))
     val fit = limits.copy(groupBytes = groupCost)
-    val result = storage.reading(intervals(_, group, fit))
-    assertEquals(result.map(s => s.lo -> s.hi), rows.map(LSegRow.value).map(s => s.lo -> s.hi))
+    val pin = ClickHouseTransferPublicationCoreIntervals.Pin(M.GenerationId(id,id),Some(id->0),None,false,0,0)
+    val ids = ClickHouseTransferPublicationCoreIntervals.Pins(Vector(pin))
+    val (result,elapsed,allocated) = storage.reading { view =>
+      val mem = java.lang.management.ManagementFactory.getPlatformMXBean(classOf[com.sun.management.ThreadMXBean]); val b = mem.getCurrentThreadAllocatedBytes
+      val started = System.nanoTime(); val segments = intervals(view,group,fit)
+      val checked = ClickHouseTransferPublicationCoreIntervals.admitIntervals(id,M.SegmentKind.Context,segments.map(ClickHouseTransferPublicationCoreIntervals.record),ids,hot,native=true)
+      (checked.records,System.nanoTime()-started,mem.getCurrentThreadAllocatedBytes-b)
+    }
+    assertEquals(result.map(r => (r.lo.major,r.lo.minor,r.hi.major,r.hi.minor)), rows.map(LSegRow.value).map(s => (s.lo._1,s.lo._2,s.hi._1,s.hi._2)))
+    val peak = scala.util.Using.resource(scala.io.Source.fromFile("/proc/self/status"))(_.getLines().find(_.startsWith("VmHWM:")))
+    println(s"interval hot group: native load, membership and ordering ${1e9*hot/elapsed} rows/s; $allocated bytes allocated on the unit thread, whole test JVM peak RSS $peak")
     def refused(f: => Any): Unit = {
       val e = intercept[TransferFailure](f)
       assertEquals((e.code, e.kind, e.range), (Refusal.Limit, Some(M.Kind.Interval), Some((id.getMostSignificantBits >>> 56).toInt)))
