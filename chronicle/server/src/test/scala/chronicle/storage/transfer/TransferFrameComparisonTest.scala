@@ -3,12 +3,12 @@ package chronicle.storage.transfer
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
 import io.circe.parser.parse
-import java.io.{ByteArrayOutputStream, DataOutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataOutputStream, ObjectInputStream, ObjectOutputStream}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.security.MessageDigest
-import java.util.HexFormat
+import java.util.{Base64, HexFormat}
 import scala.collection.immutable.HashMap
 import Manifest.*
 
@@ -19,7 +19,7 @@ final class TransferFrameComparisonTest extends munit.FunSuite {
   private val snapshot = ExportWitness.Source(reservation.frozen).snapshot
   private val bounds = Bounds.Production
   private val left: Record.User = Record.User("a", "bc", false, "")
-  private val right = Record.User("ab", "c", false, "")
+  private val right: Record.User = Record.User("ab", "c", false, "")
   private val users = Page(Vector(left, right), None)
   private lazy val samples = parse(Files.readString(Path.of("server/src/test/fixtures/transfer-v1.json"))).fold(throw _, identity)
     .hcursor.get[Vector[Json]]("records").fold(throw _, identity)
@@ -64,6 +64,38 @@ final class TransferFrameComparisonTest extends munit.FunSuite {
     val prior = Some(cursor(left)); refusal(Refusal.InvalidCursor)(check(Page(Vector(right), prior), prior))
     refusal(Refusal.InvalidCursor)(check(users, Some(cursor(right).copy(snapshot = Fixtures.hash))))
     refusal(Refusal.InvalidRecord)(Page(Vector(left.copy(login = "\ud800")), None).check(Kind.User, None, snapshot, exact))
+  }
+
+  test("an invalid tail of an over-budget supplied unit still takes precedence over the byte limit") {
+    val budget = Bounds(4, fixture("framing-user-left").size)
+    val tail: Record.User = right.copy(id = "d")
+    val page = Page(Vector(left, right, right.copy(id = "c"), tail), None)
+    val unit = ImportUnit(reservation, progress(Kind.User), page, Fixtures.hash)
+    refusal(Refusal.Limit)(unit.check(budget))
+    val malformed = page.copy(records = page.records.updated(3, tail.copy(credentialIdentity = "\ud800")))
+    refusal(Refusal.InvalidRecord)(unit.copy(page = malformed).check(budget))
+  }
+
+  test("a base Java-serialized user can be read, framed and written without persisting its cache") {
+    // ObjectOutputStream of the framing-user-left fixture with the unmodified Record at 21d80168d.
+    val stream = Base64.getMimeDecoder.decode(
+      """rO0ABXNyAC9jaHJvbmljbGUuc3RvcmFnZS50cmFuc2Zlci5NYW5pZmVzdCRSZWNvcmQkVXNlcpTwr8m1H8ewAgAEWgAHZW5hYmxl
+        |ZEwAEmNyZWRlbnRpYWxJZGVudGl0eXQAEkxqYXZhL2xhbmcvU3RyaW5nO0wAAmlkcQB+AAFMAAVsb2dpbnEAfgABeHIAKmNocm9u
+        |aWNsZS5zdG9yYWdlLnRyYW5zZmVyLk1hbmlmZXN0JFJlY29yZHfb3lgWmVXtAgABTAAEa2luZHQAKkxjaHJvbmljbGUvc3RvcmFn
+        |ZS90cmFuc2Zlci9NYW5pZmVzdCRLaW5kO3hwc3IAMGNocm9uaWNsZS5zdG9yYWdlLnRyYW5zZmVyLk1hbmlmZXN0JEtpbmQkJGFu
+        |b24kNljTOiFrwaVoAgAAeHIAKGNocm9uaWNsZS5zdG9yYWdlLnRyYW5zZmVyLk1hbmlmZXN0JEtpbmR3bgRVxigjTQIAA0kAAmlk
+        |TAALYWNjb3VudEtpbmR0AA5Mc2NhbGEvT3B0aW9uO0wABmZhbWlseXQALExjaHJvbmljbGUvc3RvcmFnZS90cmFuc2Zlci9NYW5p
+        |ZmVzdCRGYW1pbHk7eHAAAAABc3IAJnNjYWxhLnJ1bnRpbWUuTW9kdWxlU2VyaWFsaXphdGlvblByb3h5AAAAAAAAAAECAAFMAAtt
+        |b2R1bGVDbGFzc3QAEUxqYXZhL2xhbmcvQ2xhc3M7eHB2cgALc2NhbGEuTm9uZSRGUCT2U8qUrAIAAHhyAAxzY2FsYS5PcHRpb27+
+        |aTf92w5mdAIAAHhwc3IAMmNocm9uaWNsZS5zdG9yYWdlLnRyYW5zZmVyLk1hbmlmZXN0JEZhbWlseSQkYW5vbiQ1l8XKItMYPfAC
+        |AAJJAAtfJG9yZGluYWwkMUwAByRuYW1lJDFxAH4AAXhyACpjaHJvbmljbGUuc3RvcmFnZS50cmFuc2Zlci5NYW5pZmVzdCRGYW1p
+        |bHliZKbtxz+ctAIAAHhwAAAAAHQACUF1dGhvcml0eQB0AAB0AAFhdAACYmM=""".stripMargin)
+    val restored = new ObjectInputStream(new ByteArrayInputStream(stream)).readObject().asInstanceOf[Record]
+    assertEquals(restored, left: Record)
+    assertEquals(encode(restored), fixture("framing-user-left"))
+    val bytes = new ByteArrayOutputStream
+    val out = new ObjectOutputStream(bytes); out.writeObject(restored); out.close()
+    assertEquals(bytes.toByteArray.toVector, stream.toVector)
   }
 
   test("same-key copies validate their own width and words; frame warming is not product identity") {

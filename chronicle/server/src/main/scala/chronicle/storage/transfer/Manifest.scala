@@ -196,6 +196,7 @@ private[chronicle] object Manifest {
   final case class LegacySearch(rank: Option[Int], vector: VectorBits, postings: PostingEvidence)
 
   /** A closed logical schema. The field order in each case is its v1 payload order after removing the key fields. */
+  @SerialVersionUID(8636741180330694125L) // ObjectStreamClass descriptor before adding transient frame state
   enum Record(val kind: Kind) {
     case User(id: String, login: String, enabled: Boolean, credentialIdentity: String) extends Record(Kind.User)
     case Group(id: UUID, owner: String, name: String) extends Record(Kind.Group)
@@ -270,10 +271,23 @@ private[chronicle] object Manifest {
     case ValueBlock(parent: Key, field: ValueField, offset: Long, bytes: Bytes) extends Record(Kind.ValueBlock)
     // Derived only by validating this exact record. Not a product field or serialized state.
     // Account fingerprints are mutable: their encoding must never use this cache.
-    @transient private final lazy val immutableFrame: Bytes = validatedFrame(this)
-    private[Manifest] final def frame: Bytes = this match {
+    @transient @volatile private var immutableFrame: Bytes = null
+    @transient private lazy val frameLock = new AnyRef
+    private[Manifest] final def frame(retainUpTo: Long): Bytes = this match {
       case _: Record.Account => validatedFrame(this)
-      case _ => immutableFrame
+      case _ =>
+        val cached = immutableFrame
+        if (cached ne null) cached
+        else if (retainUpTo <= 0) validatedFrame(this)
+        else frameLock.synchronized {
+          val found = immutableFrame
+          if (found ne null) found
+          else {
+            val bytes = validatedFrame(this)
+            if (bytes.size <= retainUpTo) immutableFrame = bytes
+            bytes
+          }
+        }
     }
     final override def toString: String = s"Record($kind,<redacted>)"
   }
@@ -612,7 +626,7 @@ private[chronicle] object Manifest {
     binary { w => w.int(key.kind.id); w.seq(key.parts)(w.part) }
   }
 
-  def encode(row: Record): Bytes = row.frame
+  def encode(row: Record): Bytes = row.frame(Long.MaxValue)
 
   private def validatedFrame(row: Record): Bytes = binary { w =>
     values(row).foreach { (field, value) =>
@@ -1008,8 +1022,12 @@ private[chronicle] object Manifest {
   final case class Page(records: Vector[Record], next: Option[Cursor]) {
     def check(kind: Kind, after: Option[Cursor], snapshot: Digest, bounds: Bounds): Unit = {
       after.foreach(_.check(kind, snapshot)); next.foreach(_.check(kind, snapshot))
-      demand(records.size <= bounds.records && records.forall(_.kind == kind) &&
-        records.iterator.map(r => encode(r).size.toLong).sum <= bounds.bytes, Refusal.Limit, Some(kind))
+      demand(records.size <= bounds.records && records.forall(_.kind == kind), Refusal.Limit, Some(kind))
+      // A supplied page is not necessarily bounded yet. Retain at most the fitting prefix's frames,
+      // but validate *all* rows: a malformed later row precedes the aggregate byte refusal.
+      var remaining = bounds.bytes
+      records.foreach(r => remaining -= r.frame(remaining).size.toLong)
+      demand(remaining >= 0, Refusal.Limit, Some(kind))
       demand(next.isEmpty || next != after, Refusal.InvalidCursor, Some(kind))
       if (kind.accountKind.isEmpty) {
         val keys = records.map(key)
