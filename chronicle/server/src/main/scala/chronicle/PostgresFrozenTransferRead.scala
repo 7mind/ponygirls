@@ -149,15 +149,20 @@ private[chronicle] object PostgresFrozenTransferRead {
   trait BatchQueries[P,I] {
     def layout(s: ReadSession): Unit
     def positionKey(p: P): Key
+    /** A bounded point read of the cursor's actual coordinates. In particular look up the ID at
+      * its origin/ordinal and reject ties; do not reconstruct an ID from the caller's key. */
     def resolve(s: ReadSession, key: Key): Option[P]
     def seek(s: ReadSession, after: Option[P], limit: Int): Vector[P]
     def tied(left: P, right: P): Boolean
     def workspace(slots: Int): Charge
+    /** Independently admit the smallest native probe (one row and its tie sentinel) if even
+      * its workspace exceeds the soft batch allowance. No read has yet used that workspace. */
+    def admitSingletonProbe(s: ReadSession, required: Charge): Unit
     def sizes(s: ReadSession, positions: Vector[P]): Vector[Candidate[P,I]]
     /** Re-prove the first row with the family's existing singleton bounds. Includes all still-live
       * probe allocations. Refuse Limit if this separate admission is impossible. */
     def singleton(s: ReadSession, first: Candidate[P,I], workspace: Charge): Charge
-    def load(s: ReadSession, positions: Vector[P]): Vector[(P, Record, Vector[PreparedField])]
+    def load(s: ReadSession, admitted: Admission[P,I]): Vector[(P, Record, Vector[PreparedField])]
   }
 
   /** `read` is the actual bounded index seek, with space reserved for `count + 1` native slots.
@@ -175,6 +180,11 @@ private[chronicle] object PostgresFrozenTransferRead {
     extra.native <= cap.native-used.native && extra.backend <= cap.backend-used.backend && extra.scratch <= cap.scratch-used.scratch
   private def plus(a: Charge,b: Charge): Charge = Charge(Math.addExact(a.native,b.native),Math.addExact(a.backend,b.backend),Math.addExact(a.scratch,b.scratch))
 
+  private def reserveHeap(kind: Kind, c: Charge): Unit =
+    PostgresTransferFrozenBudget.reserve(kind,PostgresTransferFrozenBudget.add(kind,c.native,c.scratch))
+  private def heapFits(kind: Kind,c: Charge): Boolean = try { reserveHeap(kind,c); true }
+    catch { case e: TransferFailure if e.code == Refusal.Limit => false }
+
   /** Precharge before any payload fetch. A first row outside the aggregate allowance is NOT a
     * short page. It must take separate singleton admission; malformed negative costs never do. */
   def admission[P,I](kind: Kind, positions: Vector[P], sized: Vector[Candidate[P,I]], work: Charge, cap: Charge): (Admission[P,I],Charge) = {
@@ -190,9 +200,12 @@ private[chronicle] object PostgresFrozenTransferRead {
     }
     var used = work
     val rows = sized.takeWhile { row =>
-      val ok = fits(used,row.charge,cap)
-      if (ok) used = plus(used,row.charge)
-      ok
+      if (!fits(used,row.charge,cap)) false else {
+        val total = plus(used,row.charge)
+        val ok = heapFits(kind,total)
+        if (ok) used = total
+        ok
+      }
     }
     if (rows.isEmpty && sized.nonEmpty) Admission.Singleton(sized.head) -> work
     else Admission.Prefix(rows) -> used
@@ -205,12 +218,22 @@ private[chronicle] object PostgresFrozenTransferRead {
     cap: Charge, queries: BatchQueries[P,I]): (ParentPage,Outcome[P]) = {
     val snapshot = ExportWitness.Source(frozen).snapshot
     queries.layout(s)
-    val work = queries.workspace(bounds.records+1)
     val zero = Charge(0,0,0)
-    requireRead(validCharge(work) && validCharge(cap),Refusal.Limit,kind)
-    requireRead(fits(zero,work,cap),Refusal.Limit,kind)
-    // Reserve fixed probe storage before even looking up the resumed ID.
-    PostgresTransferFrozenBudget.reserve(kind,PostgresTransferFrozenBudget.add(kind,work.native,work.scratch))
+    requireRead(validCharge(cap),Refusal.Limit,kind)
+    // Bounds describe output, not permission to allocate metadata for all slots. Reduce the
+    // requested width before executing SQL, never after fetching/detoasting the discarded rows.
+    @scala.annotation.tailrec def probeWidth(n: Int): (Int, Charge) = {
+      val c = queries.workspace(n+1)
+      requireRead(validCharge(c),Refusal.Limit,kind)
+      val withinBatch = fits(zero,c,cap)
+      if (n > 1 && (!withinBatch || !heapFits(kind,c))) probeWidth(n/2)
+      else {
+        reserveHeap(kind,c)
+        if (!withinBatch) queries.admitSingletonProbe(s,c)
+        n -> c
+      }
+    }
+    val (ask,work) = probeWidth(bounds.records)
     val prior = after.map { cursor =>
       cursor.check(kind,snapshot)
       val cut = cursor.position match {
@@ -219,7 +242,7 @@ private[chronicle] object PostgresFrozenTransferRead {
       }
       queries.resolve(s,cut).filter(p => queries.positionKey(p) == cut).getOrElse(throw TransferFailure(Refusal.InvalidCursor,Some(kind)))
     }
-    val prefix = nativePrefix(s,kind,bounds.records)((session,n) => queries.seek(session,prior,n),queries.tied)
+    val prefix = nativePrefix(s,kind,ask)((session,n) => queries.seek(session,prior,n),queries.tied)
     val tail = prefix.suffix match {
       case Suffix.Exhausted => Iterator.empty
       case Suffix.Lookahead(p) => Iterator.single(p)
@@ -234,9 +257,10 @@ private[chronicle] object PostgresFrozenTransferRead {
       case Admission.Singleton(first) =>
         val cost = queries.singleton(s,first,work)
         requireRead(validCharge(cost) && fits(zero,work,cost),Refusal.Limit,kind)
+        reserveHeap(kind,cost)
         Vector(first.position) -> cost
     }
-    val loaded = if (positions.isEmpty) Vector.empty else queries.load(s,positions)
+    val loaded = if (positions.isEmpty) Vector.empty else queries.load(s,choice)
     requireRead(loaded.map(_._1) == positions,Refusal.ManifestMismatch,kind)
     var bytes = 0L
     val consumed = loaded.takeWhile { (p,record,fields) =>
@@ -251,8 +275,8 @@ private[chronicle] object PostgresFrozenTransferRead {
     }
     requireRead(consumed.nonEmpty || positions.isEmpty,Refusal.Limit,kind)
     val eof = prefix.suffix == Suffix.Exhausted && consumed.size == prefix.positions.size
-    val emitted = consumed.lastOption.map(x => Cursor(kind,snapshot,CursorPosition.Keyset(key(x._2))))
-    val page = Page(consumed.map(_._2),emitted.filter(_ => !eof))
+    val emitted = Option.unless(eof)(Cursor(kind,snapshot,CursorPosition.Keyset(key(consumed.last._2))))
+    val page = Page(consumed.map(_._2),emitted)
     page.check(kind,after,snapshot,bounds)
     val fields = consumed.flatMap(_._3)
     val examined = prefix.positions.size + (if (prefix.suffix == Suffix.Exhausted) 0 else 1)

@@ -7,7 +7,7 @@ import java.sql.ResultSet
 import java.util.UUID
 import Manifest.*
 import PostgresFrozenTransferRead.*
-import PostgresFrozenTransferBatch.*
+import PostgresFrozenTransferBatch.{Admission as BatchAdmission,*}
 import PostgresTransferBlockSeam.*
 import PostgresTransferFence.ReadSession
 import PostgresTransferFenceFixture.*
@@ -32,6 +32,7 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
       for (p <- rows) {
         Sql.exec(c,"INSERT INTO ch_chunks(id,generation,ordinal,value) VALUES (?,?,?,'null')",p.id,p.parent,p.ordinal)
         Sql.exec(c,"INSERT INTO ch_problem_passages(generation,ordinal,id,initial_summary,value,span_count) VALUES (?,?,?,?,'null',1)",p.parent,p.ordinal,p.id,summary(p))
+        Sql.exec(c,"INSERT INTO ch_problem_spans(generation,passage_id,ordinal,message_id,message_position,start_byte,end_byte) VALUES (?,?,0,?,0,0,1)",p.parent,p.id,p.id.toString)
       }
     }
     mutate(f,rows(1)); use(f,current(f.db).freeze(request()).unsafeRunSync())
@@ -65,7 +66,7 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
     private def pos(r: ResultSet) = Pos(r.getObject(1,classOf[UUID]),r.getInt(2),r.getObject(3,classOf[UUID]))
     def layout(s: ReadSession): Unit = {
       PostgresFrozenTransferPublicationSql.requireNative(s,Kind.Piece)
-      requireOrders(s,Vector(Ordered("ch_problem_passages",Vector("generation","ordinal")),Ordered("ch_problem_passages",Vector("generation","id")),Ordered("ch_problem_pieces",Vector("generation","chunk_id"))))
+      requireOrders(s,Vector(Ordered("ch_problem_passages",Vector("generation","ordinal")),Ordered("ch_problem_passages",Vector("generation","id")),Ordered("ch_problem_spans",Vector("generation","passage_id","ordinal")),Ordered("ch_problem_pieces",Vector("generation","chunk_id"))))
     }
     def positionKey(p: Pos) = Key(kind,Vector(Part.Id(p.parent),Part.Num(p.ordinal),Part.Id(p.id)))
     def resolve(s: ReadSession,k: Key): Option[Pos] = k.parts match {
@@ -81,8 +82,11 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
     }
     def tied(left: Pos,right: Pos) = left.parent == right.parent && left.ordinal == right.ordinal
     def workspace(slots: Int) = Charge(slots*256L,slots*256L,slots*512L)
+    def admitSingletonProbe(s: ReadSession, required: Charge): Unit =
+      requireRead(required.native <= NativeBytes && required.backend <= NativeBytes,Refusal.Limit,kind)
     def sizes(s: ReadSession, ps: Vector[Pos]): Vector[Candidate[Pos,UUID]] = ps.map { p =>
       val matches = run(s,Query(s"SELECT id,octet_length(initial_summary) FROM ONLY ${s.table("ch_problem_passages")} WHERE generation=? AND ordinal=? LIMIT 2",Seq(p.parent,p.ordinal)),2)(r => r.getObject(1,classOf[UUID]) -> r.getLong(2))
+      val spans = run(s,Query(s"SELECT CASE WHEN octet_length(message_id)=? THEN message_id::uuid END FROM ONLY ${s.table("ch_problem_spans")} WHERE generation=? AND passage_id=? ORDER BY ordinal LIMIT 2",Seq(p.id.toString.length,p.parent,p.id)),2)(_.getObject(1,classOf[UUID]))
       val link = run(s,Query(s"SELECT chunk_id FROM ONLY ${s.table("ch_problem_pieces")} WHERE generation=? AND chunk_id=? LIMIT 2",Seq(p.parent,p.id)),2)(_.getObject(1,classOf[UUID]))
       def evidence(ids: Vector[UUID]): Matches[UUID] = ids match {
         case Vector() => Matches.Zero
@@ -90,7 +94,7 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
         case _ => Matches.Multiple
       }
       val length = matches.headOption.fold(0L)(_._2)
-      Candidate(p,Charge(length,2*length+256,32*length+1024),Vector(Obligation(p.id,true,evidence(matches.map(_._1))),Obligation(p.id,false,evidence(link))))
+      Candidate(p,Charge(length,2*length+256,32*length+1024),Vector(Obligation(p.id,true,evidence(matches.map(_._1))),Obligation(p.id,true,evidence(spans)),Obligation(p.id,false,evidence(link))))
     }
     def singleton(s: ReadSession, first: Candidate[Pos,UUID], work: Charge): Charge = {
       val actual = sizes(s,Vector(first.position)).head.charge
@@ -99,14 +103,20 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
       singletons :+= first.position
       Charge(actual.native+work.native,actual.backend+work.backend,actual.scratch+work.scratch)
     }
-    def load(s: ReadSession,ps: Vector[Pos]): Vector[(Pos,Record,Vector[PreparedField])] = ps.flatMap { p =>
-      run(s,Query(s"SELECT generation,ordinal,id,initial_summary,span_count FROM ONLY ${s.table("ch_problem_passages")} WHERE generation=? AND id=?",Seq(p.parent,p.id)),1) { r =>
-        val found = pos(r); fetched :+= found
-        val bytes = utf8(r.getString(4)); val ref = ValueRef(bytes.size,Digest.hash(bytes))
-        val value = Value.Blocked(ValueForm.Opaque,ref)
-        val data = Record.Passage(found.parent,found.ordinal,found.id,value,Value.SemanticJson(Json.Null),r.getLong(5))
-        val entry = Entry(key(data),ValueField.Summary,ValueForm.Opaque,ref,Locator(Vector(Coordinate.Id(found.parent),Coordinate.Id(found.id))))
-        (found,data,Vector(PreparedField(entry,Grid.Raw)))
+    def load(s: ReadSession,admitted: BatchAdmission[Pos,UUID]): Vector[(Pos,Record,Vector[PreparedField])] = {
+      val ps = admitted match {
+        case BatchAdmission.Prefix(rows) => rows.map(_.position)
+        case BatchAdmission.Singleton(first) => Vector(first.position)
+      }
+      ps.flatMap { p =>
+        run(s,Query(s"SELECT generation,ordinal,id,initial_summary,span_count FROM ONLY ${s.table("ch_problem_passages")} WHERE generation=? AND id=?",Seq(p.parent,p.id)),1) { r =>
+          val found = pos(r); fetched :+= found
+          val bytes = utf8(r.getString(4)); val ref = ValueRef(bytes.size,Digest.hash(bytes))
+          val value = Value.Blocked(ValueForm.Opaque,ref)
+          val data = Record.Passage(found.parent,found.ordinal,found.id,value,Value.SemanticJson(Json.Null),r.getLong(5))
+          val entry = Entry(key(data),ValueField.Summary,ValueForm.Opaque,ref,Locator(Vector(Coordinate.Id(found.parent),Coordinate.Id(found.id))))
+          (found,data,Vector(PreparedField(entry,Grid.Raw)))
+        }
       }
     }
   }
@@ -129,6 +139,7 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
         f.reopened { fresh =>
           val (rest,last) = read(fresh,w,new Queries(true),capacity,page,first.read.page.next)
           assertEquals(rest.read.page.records,expectedRows.tail); assert(last.exhausted)
+          assertEquals(last.through,rows.lastOption); assert(last.emitted.isEmpty,"a final page emitted no continuation")
           assertEquals(rest.fields.map(_.entry.parent),expectedRows.tail.map(key))
         }
       }
@@ -141,6 +152,16 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
       assertEquals(q.singletons,rows.take(1)); assertEquals(q.fetched,rows.take(1))
       val tooSmall = Bounds(1,encode(expected(rows.head)).size-1)
       assertEquals(intercept[TransferFailure](read(current(f.db),w,q,cap,tooSmall,None)).code,Refusal.Limit)
+    }
+  }
+  test("a wide probe exceeding a soft page allowance does not exclude a legal singleton") {
+    fixture(unchanged) { (f,w) =>
+      for (cap <- Vector(capacity.copy(native=512),capacity.copy(native=1))) {
+        val q = new Queries(false)
+        val (p,progress) = read(current(f.db),w,q,cap,Bounds.Production,None)
+        assertEquals(p.read.page.records,Vector(expected(rows.head))); assert(!progress.exhausted)
+        assertEquals(q.fetched,rows.take(1))
+      }
     }
   }
   test("a singleton outside independent raw admission refuses before fetching its payload") {
@@ -171,12 +192,24 @@ final class PostgresFrozenTransferBatchTest extends munit.FunSuite {
   }
   test("missing mandatory match and equal-count substituted identity are not native exhaustion") {
     for (absent <- Vector(true,false)) fixture((f,p) => f.db.transaction { c =>
-      if (absent) Sql.exec(c,"DELETE FROM ch_problem_passages WHERE generation=? AND id=?",p.parent,p.id)
-      else Sql.exec(c,"UPDATE ch_problem_passages SET id=? WHERE generation=? AND id=?",uuid(),p.parent,p.id)
+      if (absent) Sql.exec(c,"DELETE FROM ch_problem_spans WHERE generation=? AND passage_id=?",p.parent,p.id)
+      else Sql.exec(c,"UPDATE ch_problem_spans SET message_id=? WHERE generation=? AND passage_id=?",uuid().toString,p.parent,p.id)
       ()
     }) { (f,w) =>
       val q = new Queries(true)
       assertEquals(intercept[TransferFailure](read(current(f.db),w,q,capacity,page,None)).code,if (absent) Refusal.MissingLink else Refusal.ManifestMismatch)
+      assert(q.fetched.isEmpty)
+    }
+  }
+  test("doubling A's obligation and dropping B's is not a two-row match") {
+    fixture((f,b) => f.db.transaction { c =>
+      val a = rows.head
+      Sql.exec(c,"DELETE FROM ch_problem_spans WHERE generation=? AND passage_id=?",b.parent,b.id)
+      Sql.exec(c,"INSERT INTO ch_problem_spans(generation,passage_id,ordinal,message_id,message_position,start_byte,end_byte) VALUES (?,?,1,?,0,0,1)",a.parent,a.id,a.id.toString)
+      ()
+    }) { (f,w) =>
+      val q = new Queries(true)
+      assertEquals(intercept[TransferFailure](read(current(f.db),w,q,capacity,page,None)).code,Refusal.Duplicate)
       assert(q.fetched.isEmpty)
     }
   }
