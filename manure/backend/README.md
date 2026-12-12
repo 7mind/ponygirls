@@ -196,6 +196,28 @@ an artifact projects it and queues its indexing job in the same unit of work of 
 store (`MetadataTxn.put`; on PostgreSQL the same transaction); model calls happen only
 in explicit query/index worker paths, outside units of work.
 
+**The semantic leg is the exact scan, whatever the index holds.** On PostgreSQL `PostgresSearch.retrieval` constructs
+the index with `SemanticScan.Exact` of `shared/retrieval-postgres`, as Blabber's storage does. A semantic or hybrid
+query is one statement of the index that computes the distance of every published chunk in the query's scope, keeps
+each artifact's nearest chunk and ranks the nearest 1 000 artifacts. No count goes before it, and no statement of
+this service reads the HNSW index, which the library still creates with the index's profile and keeps at every
+publication. So a semantic answer is the exact ranking at every size, and what it costs grows with the chunks in its
+scope. `EmbeddingIdentityPostgresSuite` records the statements of a semantic and a hybrid search of a service started
+through `Main.resources`: none is of the approximate path. Beside them it records the same question of the adaptive
+scan above its bound, which sends that path's count, its four settings and its page over the vector index's
+expression.
+
+The scan this replaces, the adaptive one (`SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)`), counted the
+chunks in the query's scope before every query and answered a scope above 20 000 published chunks from the HNSW
+index. In this layout every chunk (an artifact's name, each path of its manifest, each tag, its host name, its
+project path) has an entry of its own in that index, and a group of more than about 320 chunks with one vector can
+end a scan of it early: an answer then came back short, or full and not the nearest, without an error (measured on
+the same index in `haystack/server/README.md`, "The unified search on PostgreSQL"). The exact scan is the owner's
+decision of 2026-12-12 and an interim setting: it holds until the shared library's one-vector index covers this
+layout (one stored vector and one entry of the vector index for each distinct text of an owner, as Chronicle's text
+vectors have them: `chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies
+search across the services extends to Haystack, Manure and Blabber.
+
 **Two kinds of identity.** The block says in one of two ways what the embedding service serves, and one never stands
 in for the other. The seven members `model`, `revision`, `dimensions`, `sendDimensions`, `queryPrefix`,
 `documentPrefix` and `normalization` are the embedding space: with the corpus policy they are the profile of the index,
@@ -711,7 +733,7 @@ In memory, for tests only (`src/test`): `MemoryStore` is the data of one deploym
 `MemoryMetadata(store, root, config)` implements `Metadata` and `SearchStore` over it, projecting into
 `MemoryRetrieval` in the same serialized step, with the store's `MemoryManifestLedger` as the ledger of manifests; `MemoryRootBinding` and `MemoryRootMigration` implement the two root
 ports over the same store, which also knows its clients. Their Scaladoc lists where they cannot equal PostgreSQL: one
-unit of work at a time, matching by whole words and its scores, always the exact semantic scan, a schema that is one
+unit of work at a time, matching by whole words and its scores, a schema that is one
 flag, every client visible. The accounts are not written by hand: the store holds the account library's in-memory
 rows (`MemoryAccountRows`, which refuse what the shared tables refuse) and gives each unit `StoreAuthTxn` over them,
 the implementation PostgreSQL has. Where the ports leave a store a choice, a case tells the store what to do

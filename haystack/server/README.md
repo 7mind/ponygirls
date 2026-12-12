@@ -484,10 +484,10 @@ reads is pinned by case X2, in which PostgreSQL refuses a statement of the find 
 the keys and contributions of the nearest sets and a cursor's position are bound values of closed templates. Its
 statements:
 
-- for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statements on the
-  same connection (`PostgresRetrieval.reads(c)`: a bounded count that decides between the exact and the approximate
-  scan, then the semantic page, before which the approximate scan sets its four `hnsw` settings for the
-  transaction), and at most one statement that says of the page's records whether the
+- for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statement on the
+  same connection (`PostgresRetrieval.reads(c)`: the semantic page, ranked by the exact scan; no count goes before
+  it and no setting of the vector index, "The semantic leg is the exact scan" below), and at most one statement
+  that says of the page's records whether the
   store holds the revision of each hit and whether the record's current revision passes the search text's context;
 - one statement for the page. The nearest sets are joined to the items as bound arrays; a search text is true by
   its words, by its join or by either; everything else of the query is compiled as `PostgresSearch` compiles it for
@@ -501,6 +501,32 @@ A query without search text and a lexical one run the page's statement (and the 
 of the index. **How many pages** a nearest set takes is as on ClickHouse ("The unified search" below): one where
 the index filters the whole context itself, otherwise until 100 records pass or the ranking of at most 1 000 records
 ends.
+
+**The semantic leg is the exact scan, whatever the scope holds.** `PostgresStorage.apply` constructs the index with
+`SemanticScan.Exact` of `shared/retrieval-postgres`, as Blabber's storage does. A page of the index is one
+statement that computes the distance of every published chunk in the query's scope, keeps each record's nearest
+chunk and ranks the nearest 1 000 records. No count goes before it, and no statement of this storage reads the HNSW
+index, which the library still creates with the index's profile and keeps at every publication. So a nearest set is
+the exact one at every size, and what a page costs grows with the chunks in its scope. `PostgresFindTest`, case X3,
+records the statements of a semantic and a hybrid find and retrieve through the storage as `Main` opens it: none is
+of the approximate path. Beside them it records the same reads over the adaptive scan above its bound, which send
+that path's count, its four settings and its page over the vector index's expression.
+
+The scan this replaces, the adaptive one (`SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)`), counted the
+chunks in the query's scope before every page and answered a scope above 20 000 published chunks from the HNSW
+index. In this layout every chunk has an entry of its own in that index, and a group of more than about 320 chunks
+with one vector can end a scan of it early: a page then came back short, or full and not the nearest, without an
+error ("Above the exact scan's bound" below). The exact scan is the owner's decision of 2026-12-12 and an interim
+setting: it holds until the shared library's one-vector index covers this layout (one stored vector and one entry
+of the vector index for each distinct text of an owner, as Chronicle's text vectors have them:
+`chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies search across the
+services extends to Haystack, Manure and Blabber.
+
+*What follows, to the end of this section, was measured under the adaptive scan*, the setting this storage selected
+until 2026-12-12: a bounded count before every semantic page, and above 20 000 published chunks in a query's scope
+the approximate scan of the HNSW index. It stays as that setting's measured history. Its exact pages (a scope within
+that bound) are the statement that every page is now, without the count before it; its approximate pages, and what
+such pages return, describe a path this storage no longer takes.
 
 **Measured** twice on 2026-12-05, by harnesses that are not committed: through the port (`storage.items.find` and
 `search`, so without HTTP and without the query embedding), an owned PostgreSQL 18.7 with pgvector 0.8.7 and
@@ -586,7 +612,8 @@ What the figures show:
   adapter's (`shared/retrieval-postgres`); nothing was changed at that commit. Since unit RC1 the adapter binds a
   vector so that the server's parameter is a `vector`: the server still takes the generic plan, and it no longer
   costs more ("Measured again after two corrections" below).
-- **Above the exact scan's bound the index answers approximately, and what it then returns depends on the vectors.**
+- *Of the adaptive scan, which this storage no longer selects: the measured history of the approximate path.*
+  **Above the exact scan's bound the index answers approximately, and what it then returns depends on the vectors.**
   A query whose scope holds more than 20 000 published chunks (`CandidatePolicy.exactScanChunks`) is answered by a
   scan of the index's HNSW graph, which is asked for 4 000 rows. Established on 2026-12-05 (nothing of the index was
   changed; `shared/retrieval-postgres/README.md`, "Worker and queries", names the mechanism):
@@ -651,8 +678,8 @@ What the figures show:
     Whether the order in which the rows reach the graph takes part is not established: the first of these stores
     published by 32 workers at once gave 4 000 rows of 4 000 for the tag's text, where one worker's gave 991. That is
     one store of each kind, and two builds of the same rows can differ, so the order is not shown to be the cause.
-    A server has one worker. `../docs/query.md` §7.4 states the short set and the full one that is not the nearest
-    as limits of a nearest set.
+    A server has one worker. `../docs/query.md` §7.4 stated the short set and the full one that is not the nearest
+    as limits of a nearest set while this scan was selected.
 
 **The query set of the ClickHouse measurement** ("The unified search" below) on PostgreSQL, the same day, commit and
 server: the same items, five chunks each (title, description, three tags), vectors of 768 dimensions made as above,
