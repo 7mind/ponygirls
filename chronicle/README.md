@@ -2018,7 +2018,11 @@ sessions. The unit charges:
 - **Documents**: `L + F + P + U + E + T + R + 2S`.
 - **Index entries**: `L + F + 2P + U + E + 3(T + R) + 4S`.
 
-There is no term for groups, memberships, sources, revisions, jobs or publications in this unit. When fingerprints
+There is no term for groups, memberships, sources, revisions or publications in this unit, and none for jobs unless
+the start retargets owners to another embedding space: then the retarget's target, job, continuation, change-record
+and cleanup writes are charged to this same unit ("Atomic second-space start (MongoDB)" below gives their cost). Two
+index entries are charged beyond the formula: one for each changed login, and one for each configured token replaced
+under the same id with another digest (the removed key). When fingerprints
 change, `F` is the union of declared and retained declarative identities, including unchanged ones; otherwise it is
 zero. The authorization projection and epoch must commit with this change so a stale serving process cannot grant
 access using the previous projection. A new enabled owner gets its target in that same commit. `S` counts all sessions
