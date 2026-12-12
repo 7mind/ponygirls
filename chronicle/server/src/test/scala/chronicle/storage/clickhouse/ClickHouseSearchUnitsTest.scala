@@ -16,12 +16,16 @@ import scala.util.Try
 final class ClickHouseSearchUnitsTest extends SearchUnitsContract {
   override val munitTimeout: Duration = ClickHouseAdapter.LegBound
 
-  private class Owned(fixture: ClickHouseFixture) {
+  registerHeldMaintenance(fixtureWithHook)
+
+  private class Owned(fixture: ClickHouseFixture, afterRestoreMutation: (String, String) => Unit) {
+    def this(fixture: ClickHouseFixture) = this(fixture, (_, _) => ())
+
     private val config = Fixtures.config().copy(indexingPolicy = indexing)
     private val catalog = IndexProfileCatalog.current(config)
     private val engine = fixture.engine()
     val storage = fixture.storage(engine, config)
-    val units = new ClickHouseSearchUnits(storage, catalog.preferred)
+    val units = new ClickHouseSearchUnits(storage, catalog.preferred, () => (), afterRestoreMutation)
     storage.start(ArchiveDeclaration.of(config, catalog), _ => ())
     engine.createTables(units.tables).unsafeRunSync()
     storage.writing(units.initialize)
@@ -82,8 +86,10 @@ final class ClickHouseSearchUnitsTest extends SearchUnitsContract {
     def memberJoined: Boolean = Sharing.members(view, session.group).contains(member)
   }
 
-  protected def fixture(run: JointStore => Unit): Unit = ClickHouseFixture { fixture =>
-    val owned = new Owned(fixture)
+  protected def fixture(run: JointStore => Unit): Unit = fixtureWithHook((_, _) => (), run)
+
+  private def fixtureWithHook(afterRestoreMutation: (String, String) => Unit, run: JointStore => Unit): Unit = ClickHouseFixture { fixture =>
+    val owned = new Owned(fixture, afterRestoreMutation)
     val observer = owned.another()
     val observing = owned.bind(observer, () => ())
     run(new JointStore {
