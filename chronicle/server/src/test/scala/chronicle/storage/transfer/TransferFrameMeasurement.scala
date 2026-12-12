@@ -2,10 +2,12 @@ package chronicle.storage.transfer
 
 import chronicle.{SearchWords, Wire}
 import chronicle.api.Chunk
-import java.lang.management.ManagementFactory
+import java.lang.management.{ManagementFactory, MemoryType}
+import java.nio.file.{Files, Path}
 import java.security.MessageDigest
 import java.util.UUID
 import scala.collection.mutable
+import scala.jdk.CollectionConverters.*
 import Manifest.*
 
 /** Serial logical frame work only. New rows for every page, pass and repetition. No database or timing assertion.
@@ -56,9 +58,18 @@ object TransferFrameMeasurement {
     var origins = 0; var postings = 0; var consumed = 0; var bytes = 0L; var peakPage = 0L
     val input = rows(n)
     val memory = ManagementFactory.getMemoryMXBean
+    // A GC in the middle of a page can erase its temporary frames before the next page-end sample.
+    // Pool peaks include allocations between samples. Their sum is an upper bound, not a simultaneous peak.
+    val pools = ManagementFactory.getMemoryPoolMXBeans.asScala.filter(_.getType == MemoryType.HEAP).toVector
+    pools.foreach(_.resetPeakUsage())
+    val threads = ManagementFactory.getPlatformMXBean(classOf[com.sun.management.ThreadMXBean])
+    require(threads.isThreadAllocatedMemoryEnabled)
+    var maxPageAllocated = 0L; var maxPageCpuCores = 0.0
     val firstLoad = os.getSystemLoadAverage; val cpu = os.getProcessCpuTime; val start = System.nanoTime()
     var peak = memory.getHeapMemoryUsage.getUsed
     while (input.hasNext) {
+      val priorAlloc = threads.getTotalThreadAllocatedBytes
+      val priorWall = System.nanoTime(); val priorCpu = os.getProcessCpuTime
       val batch = timed("fixture")(input.take(bounds.records).toVector)
       // Validate the actual generated discriminators, without retaining an archive's worth of fixture data.
       batch.zipWithIndex.foreach { (p, j) =>
@@ -91,6 +102,8 @@ object TransferFrameMeasurement {
       bytes += pageBytes; peakPage = peakPage.max(pageBytes); consumed += page.records.size
       pages.update(page.records.size, pages(page.records.size) + 1); after = page.next; seq = seq.next
       peak = peak.max(memory.getHeapMemoryUsage.getUsed)
+      maxPageAllocated = maxPageAllocated.max(threads.getTotalThreadAllocatedBytes - priorAlloc)
+      maxPageCpuCores = maxPageCpuCores.max((os.getProcessCpuTime - priorCpu).toDouble / (System.nanoTime() - priorWall))
     }
     require(consumed == n && after.isEmpty)
     val hash = if (copy) Digest(units.digest().toVector) else timed("finish")(acc.finish()).digest
@@ -98,6 +111,10 @@ object TransferFrameMeasurement {
     val cpuSecs = (os.getProcessCpuTime - cpu) / 1e9
     if (!copy) timings += "checkedSeal" -> Seq("admissionInclusive", "readerCheck", "scanCheck", "accumulate", "finish").map(timings).sum
     println(f"METER $repeat copy=$copy n=$n seed=$seed origins=$origins uniqueIdsTextsVectors=$consumed width=256 postings=$postings bytes=$bytes peakPageBytes=$peakPage pages=${pages.toSeq.sorted.mkString(",")} hash=${hash.hex} wall=${total/1e9}%.3f cpuSeconds=$cpuSecs%.3f pageSampledHeapMax=$peak load=$firstLoad%.2f->${os.getSystemLoadAverage}%.2f")
+    val poolPeak = pools.map(_.getPeakUsage.getUsed).sum
+    // Linux VmHWM is the kernel's process-lifetime resident high-water mark, including heap and native memory.
+    val hwm = Files.readString(Path.of("/proc/self/status")).linesIterator.find(_.startsWith("VmHWM:")).get
+    println(f"MEMORY sumHeapPoolPeaks=$poolPeak maxPageAllocatedBytes=$maxPageAllocated maxPageCpuCores=$maxPageCpuCores%.2f $hwm")
     timings.filterNot(_._1 == "finish").foreach { (name, ns) =>
       println(f"RATE $name seconds=${ns/1e9}%.6f records/s=${n*1e9/ns}%.0f framedMB/s=${bytes*1e3/ns}%.2f")
     }
