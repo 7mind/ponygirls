@@ -3,10 +3,9 @@ package chronicle.storage.clickhouse
 import cats.effect.unsafe.implicits.global
 import chronicle.{AccessEpochs, ActivityIndex, ActivityTestData, ArchiveDeclaration, ArchiveLifecycle, Config, ContractStore, HintFixture,
   HintTestData, IndexProfileCatalog, StoreAdapter, StorePart}
-import java.nio.file.{Files, Path}
+import chronicle.storage.files.{ClickHouseDiskFixture, DiskByteFixture}
 import ponygirls.clickhouse.ClickHouseEngine
 import scala.concurrent.duration.Duration
-import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 private[clickhouse] object ClickHouseFilesystemAdapter extends StoreAdapter {
@@ -16,8 +15,8 @@ private[clickhouse] object ClickHouseFilesystemAdapter extends StoreAdapter {
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = throw new NotBuilt("filesystem adapter hint fixtures", "Raw only")
 
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseAdapter.withFilesystem(config)(run)
-  def unstarted(config: Config)(run: (ArchiveLifecycle, AccessEpochs) => Unit): Unit = withDisk { (fixture, path) =>
-    Using.resource(ClickHouseFilePlacement.disk(path)) { selection =>
+  def unstarted(config: Config)(run: (ArchiveLifecycle, AccessEpochs) => Unit): Unit = withDisk { (fixture, root) =>
+    Using.resource(diskSelection(root)) { selection =>
       val storage = unopened(fixture.engine(), fixture.limits, config, selection, UnitSeam.none)
       run(storage, storage)
     }
@@ -32,10 +31,8 @@ private[clickhouse] object ClickHouseFilesystemAdapter extends StoreAdapter {
     selection.activate(storage)
     storage
   }
-  def withDirectory[A](work: Path => A): A = {
-    val path = Files.createTempDirectory("chronicle-clickhouse-raw-")
-    try work(path)
-    finally Using.resource(Files.walk(path))(_.iterator().asScala.toVector.reverse.foreach(Files.delete))
-  }
-  def withDisk[A](work: (ClickHouseFixture, Path) => A): A = withDirectory(path => ClickHouseFixture(work(_, path)))
+  def diskSelection(root: DiskByteFixture.Root): ClickHouseFilePlacement.Selection =
+    ClickHouseDiskFixture.selection(root)(ClickHouseFilePlacement.diskWith)
+  def withDirectory[A](work: DiskByteFixture.Root => A): A = DiskByteFixture.unbound(work)
+  def withDisk[A](work: (ClickHouseFixture, DiskByteFixture.Root) => A): A = withDirectory(root => ClickHouseFixture(work(_, root)))
 }

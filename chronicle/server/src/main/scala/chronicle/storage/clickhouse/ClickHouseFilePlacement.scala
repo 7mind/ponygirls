@@ -70,13 +70,17 @@ private[clickhouse] object ClickHouseFilePlacement {
     def placement: ClickHouseFilePlacement = synchronized { active.map(_._1).getOrElse(bindingFailure()) }
     def close(): Unit = synchronized { active.foreach(_._2()); active = None }
   }
-  def disk(path: Path): Selection = new Selection(
-    () => DiskImmutableBytes.reserve(path, UUID.randomUUID()), binding => {
-      val current = DiskImmutableBytes.reserve(path, binding.archive)
+  def disk(path: Path): Selection = diskWith(DiskImmutableBytes.reserve(path, _),
+    DiskImmutableBytes.adopt(path, _), DiskImmutableBytes.openExclusive(path, _))
+
+  def diskWith(reserve: UUID => RootBinding, adopt: RootBinding => Unit,
+      openExclusive: RootBinding => DiskImmutableBytes): Selection = new Selection(
+    () => reserve(UUID.randomUUID()), binding => {
+      val current = reserve(binding.archive)
       if (current.device != binding.device || current.inode != binding.inode) bindingFailure()
     }, current => {
-      if (!current.ready) DiskImmutableBytes.adopt(path, current.binding)
-      val bytes = DiskImmutableBytes.openExclusive(path, current.binding)
+      if (!current.ready) adopt(current.binding)
+      val bytes = openExclusive(current.binding)
       bytes -> (() => bytes.close())
     })
   def withBytes(binding: RootBinding, bytes: ImmutableBytes): Selection = new Selection(() => binding,
