@@ -33,6 +33,17 @@ private[chronicle] object PiecesPreparation {
   def matchesSpace(catalog: IndexProfileCatalog,profile: RetrievalProfile,profileId: String): Boolean =
     catalog.find(profileId).exists(_.embedding==profile.space)
 
+  /** Each callback borrows one joined archive, journal and pieces snapshot. Materialize its results
+    * before returning; do not retain views, nest units, or use a read snapshot as write authority.
+    * The write lane rechecks the witnesses under its publication guards. */
+  trait CandidateLane extends Lane {
+    def readCandidate[A](work: CandidateRead => A): A
+  }
+  /** `latest` includes the latest inert marker, and `authorized` tests the candidate's claim,
+    * revision binding, target and indexing preference in the same snapshot as the other reads. */
+  final case class CandidateRead(reader: PublicationPieces,index: RetrievalReads,profile: RetrievalProfile,catalog: IndexProfileCatalog,
+    latest: Key => Option[Attempt],authorized: () => Boolean)
+
   trait PublishedLane extends Lane {
     def read[A](work: PublicationPieces => A): A
   }
