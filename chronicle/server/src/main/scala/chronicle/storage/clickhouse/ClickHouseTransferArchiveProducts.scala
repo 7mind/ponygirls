@@ -88,7 +88,13 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
 
   /** Independent receiving-side charges, with the current unit's actual control limits and every product header.
     * The seam adds its own intents, consumption and journal costs to these product-only quantities. */
-  final case class ProductCharge(versions: Long, bytes: Long, largestRow: Long, stagedRows: Long, statementBytes: Long)
+  final case class ProductCharge(versions: Long, bytes: Long, largestRow: Long, inserts: Vector[ClickHouseTransferKindSeam.InsertCost]) {
+    def stagedRows: Long = inserts.iterator.map(_.rows.toLong).sum
+    def statementBytes: Long = inserts.iterator.map(_.encodedBytes).sum
+    def seam(continuationBytes: Int, streamed: Set[ValueField]): ClickHouseTransferKindSeam.Cost =
+      ClickHouseTransferKindSeam.Cost(versions - 1L, bytes - Measure.HeaderBytes, largestRow, stagedRows,
+        inserts.iterator.map(_.characters).sum, inserts, continuationBytes, streamed)
+  }
   def charge(key: Key, control: Iterable[Row], inserts: Iterable[ClickHouseTransferKindSeam.ProductInsert],
     limits: StorageLimits, maxInsertBytes: Long): ProductCharge = {
     val versions = 1L + control.size
@@ -96,22 +102,28 @@ private[clickhouse] object ClickHouseTransferArchiveProducts {
     val largest = control.iterator.map(Measure.of).maxOption.getOrElse(0L)
     check(key, versions <= limits.unitRows && bytes <= limits.unitBytes && largest <= limits.rowBytes &&
       control.forall(RawFiles.maxControlLine(_) <= limits.rawUnitRowJson), Refusal.Limit)
-    val statementBytes = inserts.iterator.map { insert =>
+    val costs = inserts.iterator.map { insert =>
       val fields = List("namespace", "source", "stage", "ordinal") ++ insert.table.columns.map(_.name)
       val framing = fields.iterator.map(_.length.toLong + 3L).sum + fields.size + 2L
       val identity = Measure.json(insert.namespace) + Measure.json(insert.source) + Measure.json(RawFiles.StageWidthPlaceholder)
-      val bytes = insert.rows.iterator.map { row =>
+      var encoded = 0L
+      var characters = 0L
+      var largestFrame = 0L
+      check(key, insert.rows.nonEmpty)
+      insert.rows.foreach { row =>
         val rowBytes = framing + identity + row.ordinal.toString.length + row.values.iterator.map {
-          case StagedValue.Text(value) => Measure.json(value)
+          case StagedValue.Text(value) => characters = Math.addExact(characters, value.length.toLong); Measure.json(value)
           case _ => refuse(key, Refusal.InvalidRecord)
         }.sum
-        check(key, rowBytes <= limits.stagedRowBytes, Refusal.Limit)
-        rowBytes
-      }.sum
-      check(key, bytes <= maxInsertBytes, Refusal.Limit)
-      bytes
-    }.sum
-    ProductCharge(versions, bytes, largest, inserts.iterator.map(_.rows.size.toLong).sum, statementBytes)
+        check(key, row.values.size == insert.table.columns.size)
+        check(key, rowBytes <= limits.stagedRowBytes && rowBytes <= maxInsertBytes - encoded, Refusal.Limit)
+        encoded += rowBytes
+        largestFrame = largestFrame.max(rowBytes)
+      }
+      ClickHouseTransferKindSeam.InsertCost(insert.table, insert.namespace, insert.source, insert.rows.size, characters,
+        encoded, largestFrame, RawFiles.StageWidthPlaceholder.length)
+    }.toVector
+    ProductCharge(versions, bytes, largest, costs)
   }
 
   def envelope(key: Key, body: Json): IngestRequest = checked(key, Refusal.InvalidRecord) {

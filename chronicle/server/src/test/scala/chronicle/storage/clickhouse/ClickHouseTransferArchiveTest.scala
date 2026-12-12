@@ -82,7 +82,7 @@ final class ClickHouseTransferArchiveTest extends munit.FunSuite with ClickHouse
       val large = first.messages.head.copy(text = "q" * BlockBytes + "🙂", timestamp = Some("2026-01-02T03:04:05.123456Z"))
       val third = again(second, 2).copy(files = List(bFile, RawFile("empty.jsonl", Wire.hash(""), "")), messages = List(large))
       val c = storage.ingest(owner, third)
-      val currentEpoch = revisionOf(storage, b.sessionId, b.revision).epoch
+      val currentEpoch = this.revisionOf(storage, b.sessionId, b.revision).epoch
       val privateBytes = utf8(raw)
       val privatePlan = ClickHouseTransferArchiveFiles.prepare(FileId(ArchiveOrigin.Epoch(currentEpoch), 0), b.sessionId, currentEpoch,
         UUID.randomUUID(), 0L, 0L, privateBytes.size, privateBytes.grouped(BlockBytes), 2 * BlockBytes)
