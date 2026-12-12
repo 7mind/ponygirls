@@ -136,6 +136,130 @@ private[chronicle] object PostgresFrozenTransferRead {
     override def toString: String = "FrozenReadQuery(<redacted>)"
   }
 
+  import PostgresFrozenTransferBatch.*
+  import PostgresTransferBlockSeam.{ParentPage, PreparedField}
+  import PostgresTransferFence.ReadSession
+
+  /** Synchronous family queries; all methods run on the SAME post-lock checked session. Seek must
+    * visit native keys before any eligibility or join. Size queries return one keyed result for
+    * EVERY input (including missing obligations). `load` may only access its supplied identities;
+    * it must retain the family's own retention, layout, representation and dependency checks.
+    * Charges include temporaries, true expansion, the retained row, validating frame and copies.
+    * Probe workspace includes the key sentinel and guarded backend scalar evaluations. */
+  trait BatchQueries[P,I] {
+    def layout(s: ReadSession): Unit
+    def positionKey(p: P): Key
+    def resolve(s: ReadSession, key: Key): Option[P]
+    def seek(s: ReadSession, after: Option[P], limit: Int): Vector[P]
+    def tied(left: P, right: P): Boolean
+    def workspace(slots: Int): Charge
+    def sizes(s: ReadSession, positions: Vector[P]): Vector[Candidate[P,I]]
+    /** Re-prove the first row with the family's existing singleton bounds. Includes all still-live
+      * probe allocations. Refuse Limit if this separate admission is impossible. */
+    def singleton(s: ReadSession, first: Candidate[P,I], workspace: Charge): Charge
+    def load(s: ReadSession, positions: Vector[P]): Vector[(P, Record, Vector[PreparedField])]
+  }
+
+  /** `read` is the actual bounded index seek, with space reserved for `count + 1` native slots.
+    * Validate adjacent ordinals INCLUDING the boundary pair, before exposing a consumable prefix. */
+  def nativePrefix[P](s: ReadSession, kind: Kind, count: Int)(read: (ReadSession,Int) => Vector[P], tied: (P,P) => Boolean): NativePrefix[P] = {
+    requireRead(count > 0 && count < Int.MaxValue,Refusal.Limit,kind)
+    val rows = read(s,count+1)
+    requireRead(rows.size <= count+1,Refusal.SourceLayout,kind)
+    rows.iterator.zip(rows.iterator.drop(1)).foreach { (a,b) => requireRead(!tied(a,b),Refusal.InvalidDensity,kind) }
+    NativePrefix(rows.take(count),rows.lift(count).fold[Suffix[P]](Suffix.Exhausted)(Suffix.Lookahead(_)))
+  }
+
+  private def validCharge(c: Charge): Boolean = c.native >= 0 && c.backend >= 0 && c.scratch >= 0
+  private def fits(used: Charge, extra: Charge, cap: Charge): Boolean =
+    extra.native <= cap.native-used.native && extra.backend <= cap.backend-used.backend && extra.scratch <= cap.scratch-used.scratch
+  private def plus(a: Charge,b: Charge): Charge = Charge(Math.addExact(a.native,b.native),Math.addExact(a.backend,b.backend),Math.addExact(a.scratch,b.scratch))
+
+  /** Precharge before any payload fetch. A first row outside the aggregate allowance is NOT a
+    * short page. It must take separate singleton admission; malformed negative costs never do. */
+  def admission[P,I](kind: Kind, positions: Vector[P], sized: Vector[Candidate[P,I]], work: Charge, cap: Charge): (Admission[P,I],Charge) = {
+    requireRead(validCharge(cap) && validCharge(work),Refusal.Limit,kind)
+    requireRead(sized.map(_.position) == positions,Refusal.ManifestMismatch,kind)
+    sized.foreach { row =>
+      requireRead(validCharge(row.charge),Refusal.Limit,kind)
+      row.obligations.foreach { obligation => obligation.found match {
+        case Matches.Zero => requireRead(!obligation.mandatory,Refusal.MissingLink,kind)
+        case Matches.Multiple => throw TransferFailure(Refusal.Duplicate,Some(kind))
+        case Matches.One(actual) => requireRead(actual == obligation.expected,Refusal.ManifestMismatch,kind)
+      }}
+    }
+    var used = work
+    val rows = sized.takeWhile { row =>
+      val ok = fits(used,row.charge,cap)
+      if (ok) used = plus(used,row.charge)
+      ok
+    }
+    if (rows.isEmpty && sized.nonEmpty) Admission.Singleton(sized.head) -> work
+    else Admission.Prefix(rows) -> used
+  }
+
+  /** Called inside `unit`, never on a remembered EOF. The family supplies its existing batch
+    * allowance, not a new source limit. The prefix for framing can be shorter than the prefix
+    * admitted to JDBC. Both identity sequences are checked, not just result counts. */
+  def batchPage[P,I](s: ReadSession, frozen: Frozen, kind: Kind, after: Option[Cursor], bounds: Bounds,
+    cap: Charge, queries: BatchQueries[P,I]): (ParentPage,Outcome[P]) = {
+    val snapshot = ExportWitness.Source(frozen).snapshot
+    queries.layout(s)
+    val work = queries.workspace(bounds.records+1)
+    val zero = Charge(0,0,0)
+    requireRead(validCharge(work) && validCharge(cap),Refusal.Limit,kind)
+    requireRead(fits(zero,work,cap),Refusal.Limit,kind)
+    // Reserve fixed probe storage before even looking up the resumed ID.
+    PostgresTransferFrozenBudget.reserve(kind,PostgresTransferFrozenBudget.add(kind,work.native,work.scratch))
+    val prior = after.map { cursor =>
+      cursor.check(kind,snapshot)
+      val cut = cursor.position match {
+        case CursorPosition.Keyset(k) => k
+        case _ => throw TransferFailure(Refusal.InvalidCursor,Some(kind))
+      }
+      queries.resolve(s,cut).filter(p => queries.positionKey(p) == cut).getOrElse(throw TransferFailure(Refusal.InvalidCursor,Some(kind)))
+    }
+    val prefix = nativePrefix(s,kind,bounds.records)((session,n) => queries.seek(session,prior,n),queries.tied)
+    val tail = prefix.suffix match {
+      case Suffix.Exhausted => Iterator.empty
+      case Suffix.Lookahead(p) => Iterator.single(p)
+    }
+    (prior.iterator ++ prefix.positions.iterator ++ tail).map(queries.positionKey).sliding(2).withPartial(false).foreach { pair =>
+      requireRead(keyOrder.lt(pair.head,pair.last),Refusal.Duplicate,kind)
+    }
+    val result = if (prefix.positions.isEmpty) Vector.empty else queries.sizes(s,prefix.positions)
+    val (choice,batchCharge) = admission(kind,prefix.positions,result,work,cap)
+    val (positions,charged) = choice match {
+      case Admission.Prefix(rows) => rows.map(_.position) -> batchCharge
+      case Admission.Singleton(first) =>
+        val cost = queries.singleton(s,first,work)
+        requireRead(validCharge(cost) && fits(zero,work,cost),Refusal.Limit,kind)
+        Vector(first.position) -> cost
+    }
+    val loaded = if (positions.isEmpty) Vector.empty else queries.load(s,positions)
+    requireRead(loaded.map(_._1) == positions,Refusal.ManifestMismatch,kind)
+    var bytes = 0L
+    val consumed = loaded.takeWhile { (p,record,fields) =>
+      val k = key(record)
+      requireRead(k == queries.positionKey(p) && k.kind == kind,Refusal.ManifestMismatch,kind)
+      val refs = values(record).collect { case (f,Value.Blocked(form,ref)) => (f,form,ref) }
+      requireRead(fields.map(_.entry).forall(_.parent == k) && fields.map(_.entry).map(e => (e.field,e.form,e.ref)) == refs,Refusal.ManifestMismatch,kind)
+      val frame = encode(record).size.toLong
+      val fits = frame <= bounds.bytes-bytes
+      if (fits) bytes += frame
+      fits
+    }
+    requireRead(consumed.nonEmpty || positions.isEmpty,Refusal.Limit,kind)
+    val eof = prefix.suffix == Suffix.Exhausted && consumed.size == prefix.positions.size
+    val emitted = consumed.lastOption.map(x => Cursor(kind,snapshot,CursorPosition.Keyset(key(x._2))))
+    val page = Page(consumed.map(_._2),emitted.filter(_ => !eof))
+    page.check(kind,after,snapshot,bounds)
+    val fields = consumed.flatMap(_._3)
+    val examined = prefix.positions.size + (if (prefix.suffix == Suffix.Exhausted) 0 else 1)
+    ParentPage(ReadPage(page,examined,charged.native,bytes),fields) ->
+      Outcome(examined,charged,consumed.size,consumed.lastOption.map(_._1),eof,emitted,fields)
+  }
+
   final case class RowRange(order: Ordered, table: String, after: Option[Vector[Sql.Param]], charge: String, columns: String) {
     override def toString: String = "FrozenRowRange(<redacted>)"
     private def tail = s"FROM ONLY $table${after.fold("")(_ => s" WHERE ${order.after}")} ORDER BY ${order.orderBy} LIMIT ?"
