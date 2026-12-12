@@ -15,7 +15,7 @@ private[chronicle] object PostgresTransferDatumRenderer extends Renderer {
   // Binary JSONB, not a containing snapshot. Each numeric path match is bounded by the binary input;
   // the traversal does not allocate the decimal representation, and traverses at most Depth+1 levels.
   private val NativeCap = 2L * BlockBytes
-  private val ToastExpansion = 256L // maximum match-to-input ratio of pglz and lz4, including headers
+  private val CompressedStoredCap = 2L * BlockBytes
   private val NativeIntegerDigits = 131072L // PostgreSQL numeric's integral display range
   private val SmallIntegerDigits = 128L
   private val MaxNativeText = 16L * BlockBytes
@@ -45,9 +45,15 @@ private[chronicle] object PostgresTransferDatumRenderer extends Renderer {
     require(stored > 0,Refusal.InvalidRecord,kind)
     val expanded = compression match {
       case None => add(kind,stored,java.lang.Integer.BYTES.toLong)
-      case Some("lz4" | "pglz") => multiply(kind,add(kind,stored,java.lang.Integer.BYTES.toLong),ToastExpansion)
+      case Some("lz4" | "pglz") =>
+        require(stored <= CompressedStoredCap,Refusal.Limit,kind)
+        // The frozen row cannot change between statements. The CTE still holds the original datum;
+        // an empty path detoasts it inside the size probe, without formatting it or copying the
+        // expanded value into a tuplestore. This size already includes the full varlena header.
+        one("SELECT pg_catalog.pg_column_size(value OPERATOR(pg_catalog.#>) '{}'::pg_catalog.text[])::bigint FROM datum")(_.getLong(1))
       case _ => throw TransferFailure(Refusal.Limit,Some(kind))
     }
+    require(expanded > 0,Refusal.InvalidRecord,kind)
     require(expanded <= NativeCap,Refusal.Limit,kind)
     // Fixed-depth wildcard walks, not lax unwrapping or cross products. Per JEntry, reserve backend
     // iterators and value/list cells as well as binary copies of possible numeric matches and casts.

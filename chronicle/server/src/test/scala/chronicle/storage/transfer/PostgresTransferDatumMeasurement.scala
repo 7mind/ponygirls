@@ -1,11 +1,18 @@
 package chronicle.storage.transfer
 
-import chronicle.{PostgresTransferDatumRenderer,PostgresTransferFrozenBudget}
+import chronicle.{Database, PostgresFrozenTransferRead, PostgresTransferDatumRenderer, PostgresTransferFence, PostgresTransferFrozenBudget, Sql}
+import cats.effect.unsafe.implicits.global
 import Manifest.*
 import java.lang.management.{ManagementFactory,MemoryType}
+import java.lang.reflect.{InvocationTargetException, Method, Proxy}
+import java.nio.file.{Files, Path}
+import java.sql.{Connection, DriverManager, PreparedStatement}
+import java.util.Properties
+import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
-/** A bounded measurement of the actual renderer; no synthetic SQL rows or archive payload. */
+/** Bounded measurements of the actual renderer over local input and owned PostgreSQL. */
 object PostgresTransferDatumMeasurement {
   private val kind = Kind.Profile
   private val opening = "{\"𐀀\":-2.0e-100,\"\uE000\":[0,1e100,\"a\\t\\\\\\\"\\u2028\"],\"body\":\""
@@ -39,8 +46,7 @@ object PostgresTransferDatumMeasurement {
   }
   private val NearNativeCap = "pg-near-native-cap" -> (2*BlockBytes-1024)
   private def postgres(tiers: Vector[(String,Int)]): Unit = {
-    import cats.effect.unsafe.implicits.global
-    import chronicle.{Database,IndexProfileCatalog,PostgresFrozenTransferRead,PostgresFrozenTransferRegistry,Sql}
+    import chronicle.{IndexProfileCatalog,PostgresFrozenTransferRegistry}
     import java.util.Base64
     import scala.util.Using
     import PostgresTransferFenceFixture.*
@@ -72,11 +78,62 @@ object PostgresTransferDatumMeasurement {
     }}
   }
 
+  private def compressedPostgres(): Unit = {
+    import PostgresTransferFenceFixture.owned
+    import PostgresCompressedDatumFixture.*
+    owned { f =>
+      f.db.initialize()
+      val samples = Vector(
+        ("production-shape", "pglz", 142172, 613900 - 142172),
+        ("max-expanded", "lz4", 1044490, 267380000))
+      val sizes = samples.map { (id, method, prefix, padding) =>
+        val shape = plant(f.db, id, method, prefix, padding)
+        println(s"compressed tier=$id $shape")
+        id -> shape
+      }.toMap
+      val largest = sizes("max-expanded")
+      require(largest.compression.contains("lz4") && largest.stored <= 2L * BlockBytes &&
+        largest.stored >= 2L * BlockBytes - 16, "max-expanded fixture must reach the stored bound")
+      val frozen = PostgresTransferFenceFixture.current(f.db).freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
+      samples.foreach { (id, _, _, _) =>
+        val probe = new StatementProbe(measure = true)
+        val start = System.nanoTime()
+        val charge = checked(f, frozen, probe) { s =>
+          val plan = query(s, id)
+          try {
+            val a = PostgresTransferDatumRenderer.admit(s, Kind.Message, plan)
+            if (id == "production-shape") a.prove()
+            Right(a.nativeCharge)
+          } catch { case TransferFailure(Refusal.Limit, _, _) => Left(Refusal.Limit) }
+        }
+        val observation = probe.observations.toVector
+        val admission = observation.filterNot(_.sql.contains("SELECT value::text"))
+        println(s"compressed tier=$id result=$charge checkedMs=${(System.nanoTime() - start) / 1e6} " +
+          s"admissionStatementMs=${admission.map(_.millis).sum} admissionPeakBytes=${admission.last.peakAfter} " +
+          s"peakGrowthBytes=${admission.last.peakAfter - admission.head.peakBefore}")
+        observation.foreach(o => println(s"compressed tier=$id $o"))
+        if (id == "production-shape") require(charge.exists(_.expandedBytes == sizes(id).expanded))
+        else require(charge == Left(Refusal.Limit))
+      }
+      // Independent, low-cost inspection of the datum CTE and empty-path result on the production shape.
+      val columns = f.db.transaction(c => Sql.one(c, """WITH datum(value) AS MATERIALIZED
+        (SELECT value FROM zz_transfer_datum_fixture WHERE id='production-shape'),
+        expanded(value) AS MATERIALIZED (SELECT value #> '{}' FROM datum)
+        SELECT pg_column_size(datum.value),pg_column_compression(datum.value),
+          pg_column_size(expanded.value),pg_column_compression(expanded.value),datum.value = expanded.value
+        FROM datum, expanded""")(r => (r.getLong(1), Option(r.getString(2)), r.getLong(3), Option(r.getString(4)), r.getBoolean(5))).get)
+      println(s"compressed CTE stored/compression/expanded/compression/equal=$columns")
+      val shape = sizes("production-shape")
+      require(columns == (shape.stored, shape.compression, shape.expanded, None, true))
+    }
+  }
+
   def main(args: Array[String]): Unit = {
     println(s"renderer maxHeap=${Runtime.getRuntime.maxMemory()}")
     args.toVector match {
       case Vector("--registry") => postgres(Vector("pg-1MiB" -> BlockBytes,"pg-8MiB" -> (8*BlockBytes),"pg-64MiB" -> (64*BlockBytes),NearNativeCap))
       case Vector("--near-native-cap") => postgres(Vector(NearNativeCap))
+      case Vector("--compressed") => compressedPostgres()
       case Vector() => local()
       case _ => throw new IllegalArgumentException("unknown measurement mode")
     }
@@ -100,5 +157,71 @@ object PostgresTransferDatumMeasurement {
     timed("wide","proof")(PostgresTransferDatumRenderer.proof(kind,"[" + "0,"*100000 + "0]"))
     timed("deep","proof")(PostgresTransferDatumRenderer.proof(kind,"["*100 + "0" + "]"*100))
     timed("expansive","proof")(PostgresTransferDatumRenderer.proof(kind,"1e-20000000"))
+  }
+}
+
+/** Synthetic on-disk JSONB, with the original size taken before TOAST storage. */
+private[transfer] object PostgresCompressedDatumFixture {
+  import PostgresTransferFenceFixture.{current, Fixture}
+  import PostgresFrozenTransferRead.Query
+  import scala.concurrent.duration.*
+
+  final case class Shape(stored: Long, compression: Option[String], expanded: Long)
+  private val Table = "zz_transfer_datum_fixture"
+  // Generating and compressing a big synthetic fixture is not a checked reader unit.
+  def plant(db: Database, id: String, method: String, prefix: Int, padding: Int): Shape = db.extendedTransaction(30.seconds) { c =>
+    require(Set("pglz", "lz4", "external")(method))
+    Sql.exec(c, s"CREATE TABLE IF NOT EXISTS $Table(id text PRIMARY KEY, value jsonb NOT NULL, expanded bigint NOT NULL)")
+    if (method == "external") Sql.exec(c, s"ALTER TABLE $Table ALTER COLUMN value SET STORAGE EXTERNAL")
+    else Sql.exec(c, s"ALTER TABLE $Table ALTER COLUMN value SET STORAGE EXTENDED, ALTER COLUMN value SET COMPRESSION $method")
+    val rng = new java.util.Random(82304)
+    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    val noise = Array.fill(prefix)(alphabet(rng.nextInt(alphabet.length))).mkString
+    // Only the synthetic noise prefix travels to SQL. Build the padded datum server-side.
+    Sql.exec(c, s"""INSERT INTO $Table WITH datum AS MATERIALIZED (SELECT to_jsonb(repeat('x',?) || ?::text) AS value)
+      SELECT ?, value, pg_column_size(value)::bigint FROM datum""", padding, noise, id)
+    Sql.one(c, s"SELECT pg_column_size(value),pg_column_compression(value),expanded FROM $Table WHERE id=?", id)(r =>
+      Shape(r.getLong(1), Option(r.getString(2)), r.getLong(3))).get
+  }
+  def query(s: PostgresTransferFence.ReadSession, id: String): Query =
+    Query(s"SELECT value FROM ONLY ${s.table(Table)} WHERE id=?", Vector(id))
+  def checked[A](f: Fixture, frozen: Frozen, probe: StatementProbe)(run: PostgresTransferFence.ReadSession => A): A =
+    Using.resource(Database.withFactory(f.config, f.db.profiles, probe))(db => current(db).readFrozen(frozen)(run).unsafeRunSync())
+
+  final case class Observation(sql: String, millis: Double, rssBefore: Long, peakBefore: Long, peakAfter: Long)
+  /** Observe actual executions, never synthesize results or capture arguments. Memory is process RSS/HWM,
+    * including mapped shared pages; elapsed time includes the local JDBC round trip. */
+  final class StatementProbe(measure: Boolean = false) extends ponygirls.runtime.JdbcConnectionFactory {
+    val observations = ArrayBuffer.empty[Observation]
+    private def invoke(target: AnyRef, method: Method, args: Array[AnyRef]): AnyRef =
+      try method.invoke(target, Option(args).getOrElse(Array.empty[AnyRef])*)
+      catch { case e: InvocationTargetException => throw e.getCause }
+    private def proxy[A <: AnyRef](kind: Class[A])(call: (Method, Array[AnyRef]) => AnyRef): A =
+      kind.cast(Proxy.newProxyInstance(kind.getClassLoader, Array(kind), (_, method, args) => call(method, args)))
+    private def memory(pid: Int, name: String): Long =
+      Files.readAllLines(Path.of(s"/proc/$pid/status")).asScala.find(_.startsWith(s"$name:")).get.split("\\s+")(1).toLong * 1024
+    def open(url: String, properties: Properties): Connection = {
+      val actual = DriverManager.getConnection(url, properties)
+      val pid = actual.unwrap(classOf[org.postgresql.PGConnection]).getBackendPID
+      def read(name: String): Long = if (measure) memory(pid, name) else 0L
+      proxy(classOf[Connection]) { (method, args) =>
+        val result = invoke(actual, method, args)
+        if (method.getName != "prepareStatement" || !args(0).toString.startsWith("WITH datum(value) AS MATERIALIZED")) result
+        else {
+          val sql = args(0).toString
+          proxy(classOf[PreparedStatement]) { (op, params) =>
+            if (op.getName != "executeQuery") invoke(result, op, params)
+            else {
+              val rss = read("VmRSS"); val peak = read("VmHWM"); val start = System.nanoTime()
+              try invoke(result, op, params)
+              finally {
+                val elapsed = (System.nanoTime() - start) / 1e6
+                observations += Observation(sql, elapsed, rss, peak, read("VmHWM"))
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
