@@ -43,6 +43,15 @@ final class ClickHouseTransferPublicationCorePinsTest extends munit.FunSuite wit
     h.db.writing(v=>v.put(GenRow.row(h.g.copy(version=None,pieces=3))))
     val error=intercept[TransferFailure](h.snap(h.witness)); assertEquals((error.code,error.kind),(Refusal.InvalidDensity,Some(Logical.Generation)))
   }}
+  test("a still-pointed retired pin is not a frozen generation head, even though a live root can replace it") { ClickHouseFixture { f =>
+    val h = new Scene(f)
+    store(h.db).retire(h.g.id)
+    val pinned = chronicle.api.ContentView(h.g.revision,Some(h.g.id))
+    assertEquals(code(h.db.pageChunks("a",h.s.id,0,10,Some(pinned)))._1,"indexed-view-retired")
+    val k = ClickHouseTransferPublicationCoreValues.generationKey(h.s.id,h.g.id)
+    val failure = intercept[TransferFailure](h.snap(h.witness))
+    assertEquals((failure.code,failure.kind,failure.range),(Refusal.ManifestMismatch,Some(Logical.Generation),Some(rangeOf(k))))
+  }}
   for ((bad,reason) <- Vector("foreign duplicate id"->Refusal.Duplicate,"missing identity"->Refusal.MissingLink,"missing version"->Refusal.MissingLink,
     "missing lane"->Refusal.MissingLink,"extra version"->Refusal.MissingLink,"orphan lane"->Refusal.MissingLink,"pointed stage"->Refusal.MissingLink))
     test(s"reverse product census does not certify $bad even when there would be no record to page") { ClickHouseFixture { f =>
