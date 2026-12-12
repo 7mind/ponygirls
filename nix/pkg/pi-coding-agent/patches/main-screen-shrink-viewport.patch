@@ -4,12 +4,11 @@ Date: Fri, 6 Nov 2026 13:35:21 +0000
 Subject: [PATCH] fix(tui): backport non-clearing shrink viewport restoration
 
 Backport f3a5defc79f7cbca98b07765d2b7cebd2ea22895 onto the pinned 1.4.0 runtime without changing its OSC/output handling, APIs, dependencies, or model catalog. Preserve the same renderer regression coverage and bounded image-aware viewport replay.
-
 diff --git a/packages/tui/src/tui-main-screen.ts b/packages/tui/src/tui-main-screen.ts
-index 4a78f09..adefbae 100644
+index 333b11d..dbf09c9 100644
 --- a/packages/tui/src/tui-main-screen.ts
 +++ b/packages/tui/src/tui-main-screen.ts
-@@ -273,6 +273,15 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -373,6 +373,15 @@ export class TuiMainScreen extends TuiBase implements TUI {
  		return reservedRows;
  	}
  
@@ -25,9 +24,9 @@ index 4a78f09..adefbae 100644
  	private expandChangedRangeForKittyImages(
  		firstChanged: number,
  		lastChanged: number,
-@@ -362,23 +371,40 @@ export class TuiMainScreen extends TuiBase implements TUI {
- 
- 		newLines = this.applyLineResets(newLines);
+@@ -451,23 +460,43 @@ export class TuiMainScreen extends TuiBase implements TUI {
+ 		const frame = this.prepareFrame(width, height);
+ 		const { lines: newLines, cursorPos } = frame;
  
 -		// Helper to clear scrollback and viewport and render all new lines
 -		const fullRender = (clear: boolean): void => {
@@ -45,7 +44,10 @@ index 4a78f09..adefbae 100644
  				output.append("\x1b[2J\x1b[H\x1b[3J"); // Clear screen, home, then clear scrollback
 +			} else if (viewport) {
 +				const oldStart = this.getKittyImageBlockStart(this.previousLines, Math.max(0, prevViewportTop));
-+				output.append(this.deleteKittyImages(this.collectKittyImageIds(this.previousLines.slice(oldStart))));
++				// 1.10.0's collectKittyImageIds reads only the rows that may hold an image; rebase them onto the slice.
++				const oldRows = new Set<number>();
++				for (const row of this.previousKittyRows) if (row >= oldStart) oldRows.add(row - oldStart);
++				output.append(this.deleteKittyImages(this.collectKittyImageIds(this.previousLines.slice(oldStart), oldRows)));
 +				output.append("\x1b[H");
  			}
 -			for (let i = 0; i < newLines.length; i++) {
@@ -71,9 +73,9 @@ index 4a78f09..adefbae 100644
  					}
  					output.append(`\x1b[${imageReservedRows - 1}A`);
  					output.append(line);
-@@ -388,6 +414,12 @@ export class TuiMainScreen extends TuiBase implements TUI {
- 				}
+@@ -478,6 +507,12 @@ export class TuiMainScreen extends TuiBase implements TUI {
  				output.append(line);
+ 				if (!isImage) output.append(SEGMENT_RESET);
  			}
 +			if (viewport && newLines.length - startLine < height) {
 +				output.append("\r"); // Settle pending wrap before erasing only the unused viewport rows.
@@ -84,16 +86,16 @@ index 4a78f09..adefbae 100644
  			output.append("\x1b[?2026l"); // End synchronized output
  			output.flush();
  			this.cursorRow = Math.max(0, newLines.length - 1);
-@@ -400,7 +432,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -490,7 +525,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
  			}
  			const bufferLength = Math.max(height, newLines.length);
  			this.previousViewportTop = Math.max(0, bufferLength - height);
 -			this.mouseOriginKnown = clear || newLines.length >= height;
 +			this.mouseOriginKnown = mode !== "append" || newLines.length >= height;
  			this.positionHardwareCursor(cursorPos, newLines.length);
- 			this.previousLines = newLines;
- 			this.previousKittyImageIds = this.collectKittyImageIds(newLines);
-@@ -420,14 +452,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
+ 			this.commitFrame(frame);
+ 			this.previousWidth = width;
+@@ -509,14 +544,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
  		// First render - just output everything without clearing (assumes clean screen)
  		if (this.previousLines.length === 0 && !widthChanged && !heightChanged) {
  			logRedraw("first render");
@@ -110,7 +112,7 @@ index 4a78f09..adefbae 100644
  			return;
  		}
  
-@@ -436,7 +468,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -525,7 +560,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
  		// In that environment, a full redraw causes the entire history to replay on every toggle.
  		if (heightChanged && !isTermuxSession()) {
  			logRedraw(`terminal height changed (${this.previousHeight} -> ${height})`);
@@ -119,7 +121,7 @@ index 4a78f09..adefbae 100644
  			return;
  		}
  
-@@ -445,7 +477,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -534,7 +569,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
  		// Configurable via setClearOnShrink()
  		if (this.getClearOnShrink() && newLines.length < this.maxLinesRendered && !this.hasOverlayEntries) {
  			logRedraw(`clearOnShrink (maxLinesRendered=${this.maxLinesRendered})`);
@@ -135,7 +137,7 @@ index 4a78f09..adefbae 100644
  			return;
  		}
  
-@@ -496,7 +535,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -587,7 +629,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
  				const targetRow = Math.max(0, newLines.length - 1);
  				if (targetRow < prevViewportTop) {
  					logRedraw(`deleted lines moved viewport up (${targetRow} < ${prevViewportTop})`);
@@ -144,7 +146,7 @@ index 4a78f09..adefbae 100644
  					return;
  				}
  				const lineDiff = computeLineDiff(targetRow);
-@@ -507,7 +546,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -598,7 +640,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
  				const extraLines = this.previousLines.length - newLines.length;
  				if (extraLines > height) {
  					logRedraw(`extraLines > height (${extraLines} > ${height})`);
@@ -153,7 +155,7 @@ index 4a78f09..adefbae 100644
  					return;
  				}
  				const clearStartOffset = newLines.length === 0 ? 0 : 1;
-@@ -540,7 +579,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -630,7 +672,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
  		// If the first changed line is above the previous viewport, we need a full redraw.
  		if (firstChanged < prevViewportTop) {
  			logRedraw(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
@@ -162,7 +164,7 @@ index 4a78f09..adefbae 100644
  			return;
  		}
  
-@@ -587,7 +626,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
+@@ -677,7 +719,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
  				// Moving back up to the image's first row only fails when the image is taller than the screen.
  				if (imageReservedRows > height) {
  					logRedraw(`kitty image taller than screen (${imageReservedRows} > ${height})`);
@@ -172,7 +174,7 @@ index 4a78f09..adefbae 100644
  				}
  
 diff --git a/packages/tui/test/tui-main-screen-mouse.test.ts b/packages/tui/test/tui-main-screen-mouse.test.ts
-index 4f83924..8074625 100644
+index 2d9eaa4..097b94b 100644
 --- a/packages/tui/test/tui-main-screen-mouse.test.ts
 +++ b/packages/tui/test/tui-main-screen-mouse.test.ts
 @@ -113,7 +113,8 @@ describe("regular-mode mouse", () => {
@@ -186,10 +188,10 @@ index 4f83924..8074625 100644
  		terminal.sendInput(`\x1b[<0;2;${row + 1}M`);
  		tui.renderNow();
 diff --git a/packages/tui/test/tui-render.test.ts b/packages/tui/test/tui-render.test.ts
-index 334e8e3..9615075 100644
+index 6e893d9..2b44040 100644
 --- a/packages/tui/test/tui-render.test.ts
 +++ b/packages/tui/test/tui-render.test.ts
-@@ -735,6 +735,125 @@ describe("TUI resize handling", () => {
+@@ -737,6 +737,125 @@ describe("TUI resize handling", () => {
  });
  
  describe("TUI content shrinkage", () => {
