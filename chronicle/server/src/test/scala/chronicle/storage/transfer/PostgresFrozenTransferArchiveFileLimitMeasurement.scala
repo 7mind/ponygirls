@@ -1,15 +1,20 @@
 package chronicle.storage.transfer
 
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as PgFixtures, *}
 import chronicle.api.RawFile
 import chronicle.storage.transfer.Manifest.*
+import java.lang.reflect.{InvocationTargetException, Proxy}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.security.MessageDigest
-import java.util.Random
-import java.util.concurrent.TimeUnit
+import java.sql.{Connection, DriverManager}
+import java.util.{Properties, Random}
+import java.util.concurrent.{ConcurrentLinkedQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
+import ponygirls.runtime.JdbcConnectionFactory
+import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Try, Using}
 
 /** An owned-cluster diagnostic of whole checked FileBlock and independent window units, not an export benchmark. */
@@ -126,8 +131,88 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
     }
   }
 
+  private final class FrozenTransactions extends JdbcConnectionFactory {
+    private case class Transaction(ms: Long, loadBefore: Double, loadAfter: Double, end: String, backendHwm: Long)
+    @volatile private var active = Option.empty[ConcurrentLinkedQueue[Transaction]]
+
+    def open(url: String, props: Properties): Connection = {
+      val c = DriverManager.getConnection(url, props)
+      val pid = backendPid(c)
+      var transaction = Option.empty[(ConcurrentLinkedQueue[Transaction], Long, Double)]
+      Proxy.newProxyInstance(getClass.getClassLoader, Array(classOf[Connection]), (_, method, args) => {
+        val parameters = Option(args).getOrElse(Array.empty[AnyRef])
+        val name = method.getName
+        // The driver starts the real transaction with this first fence statement. Do not count pool reset
+        // SQL, and do not issue any probes, change a setting, or replace a checkout in the measured path.
+        if (name == "prepareStatement" && parameters.headOption.contains("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY"))
+          transaction = active.map(run => (run, System.nanoTime(), load))
+        val ends = name == "commit" || name == "rollback" || name == "close"
+        var end = name
+        try method.invoke(c, parameters*) catch {
+          case e: InvocationTargetException => end = s"$name-failed"; throw e.getCause
+        } finally if (ends) {
+          transaction.foreach { (run, start, before) =>
+            run.add(Transaction(elapsed(start), before, load, end, hwm(pid.toLong)))
+          }
+          transaction = None
+        }
+      }).asInstanceOf[Connection]
+    }
+
+    def time[A](label: String, allTransactions: Boolean)(io: IO[A]): IO[A] = IO.defer {
+      val run = new ConcurrentLinkedQueue[Transaction]()
+      val before = load
+      val start = System.nanoTime()
+      active = Some(run)
+      io.onError { case e: TransferFailure =>
+        IO.println(s"$label refusal=${e.code} kind=${e.kind} range=${e.range}")
+      }.guarantee(IO {
+        val wall = elapsed(start)
+        active = None
+        val transactions = run.iterator().asScala.toVector
+        println(s"$label wall-ms=$wall transactions=${transactions.size} load-before=$before load-after=$load jvm-hwm-rss-bytes=${hwm(ProcessHandle.current().pid())}")
+        val indexed = transactions.zipWithIndex
+        val shown = if (allTransactions) indexed else (indexed.maxByOption(_._1.ms).toVector ++ indexed.lastOption).distinct
+        shown.foreach { (t, i) =>
+          println(s"$label tx=${i+1} ms=${t.ms} end=${t.end} load-before=${t.loadBefore} load-after=${t.loadAfter} backend-hwm-rss-bytes=${t.backendHwm}")
+        }
+      })
+    }
+  }
+
+  private def measureAssembly(config: Config, db: Database, root: Path, frozen: Frozen, file: FileId,
+    bytes: Array[Byte]): Unit = {
+    val timings = new FrozenTransactions
+    Using.resource(Database.withFactory(config, db.profiles, timings)) { pool =>
+      val fence = PostgresTransferFenceFixture.current(pool)
+      val base = Files.createTempDirectory(root, "file-limit-assembly-")
+      def open = PostgresTransferPreparation.open(fence, frozen, base, db.profiles, config.indexingPolicy.defaultEnabled, None)
+      val bounds = Bounds.Production
+      timings.time("assembly-prepare", allTransactions = false)(open.use(_.prepareForSeal(bounds,bounds))).unsafeRunSync()
+      val snap = ExportWitness.Source(frozen).snapshot
+      val last = (bytes.length-1) / BlockBytes * BlockBytes
+      val samples = Vector(0,last).flatMap { at =>
+        val size = math.min(BlockBytes, bytes.length-at)
+        val wanted = bytes.slice(at, at+size).toVector
+        val after = Option.when(at > 0) {
+          val k = Key(Kind.FileBlock, Vector(Part.Archive(file.origin), Part.Num(file.file), Part.Num(at-BlockBytes)))
+          Cursor(Kind.FileBlock, snap, CursorPosition.Keyset(k))
+        }
+        // Reopening is outside the timers. Each sample still checks the published volume and its orders.
+        Vector(Try {
+          val got = open.use(p => timings.time(s"assembled-page-at=$at", allTransactions = true)(p.page(Kind.FileBlock,after,bounds))).unsafeRunSync()
+          require(got.records == Vector(Record.FileBlock(file,at.toLong,wanted)))
+        }, Try {
+          val got = open.use(p => timings.time(s"assembled-window-at=$at", allTransactions = true)(p.fileWindow(file,at.toLong,size))).unsafeRunSync()
+          require(got == wanted)
+        })
+      }
+      samples.collectFirst { case Failure(e) => e }.foreach(throw _)
+    }
+  }
+
   private def measured(config: Config, db: Database, root: Path, frozen: Frozen, id: RevisionId,
-    bytes: Array[Byte], sha: Digest, largest: Boolean): Unit = {
+    bytes: Array[Byte], sha: Digest, largest: Boolean, assembled: Boolean): Unit = {
     def unit[A](label: String)(run: PostgresTransferFence.ReadSession => A): A = {
       // A fresh backend makes its high-water mark independent of planting and the other probes.
       Using.resource(new Database(config, db.profiles)) { pool =>
@@ -155,6 +240,7 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
         id.session, id.revision)(r => (r.getInt(1),r.getInt(2),Option(r.getString(3)).getOrElse("none"))).get
       println(s"stored=${sizes._1} expanded=${sizes._2} compression=${sizes._3} file=${bytes.length} windows=${(bytes.length-1)/BlockBytes+1}")
     }
+    if (assembled) return measureAssembly(config, db, root, frozen, file, bytes)
     val base = Files.createTempDirectory(root, "file-limit-order-")
     val kinds = MeasuredKinds.toSet
     def reader(d: PostgresFrozenTransferBatch.Handle) = new PostgresFrozenTransferArchive(frozen, PostgresTransferDatumRenderer,
@@ -237,10 +323,11 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
   }
 
   def main(args: Array[String]): Unit = {
-    val largest = args.toVector match {
-      case Vector("control") => false
-      case Vector("largest") => true
-      case _ => throw new IllegalArgumentException("expected control or largest")
+    val (largest, assembled) = args.toVector match {
+      case Vector("control") => (false,false)
+      case Vector("largest") => (true,false)
+      case Vector("assembled") => (true,true)
+      case _ => throw new IllegalArgumentException("expected control, largest or assembled")
     }
     PostgresAdapter.required()
     val config = PgFixtures.config()
@@ -261,7 +348,7 @@ object PostgresFrozenTransferArchiveFileLimitMeasurement {
       println(s"plant ms=${elapsed(before)} file-bytes=${bytes.length} messages=$messages message-text-bytes=$textBytes load-before=$shapeLoad load-after=$load")
       val fence = PostgresTransferFenceFixture.current(db)
       val frozen = fence.freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
-      measured(config, db, root, frozen, id, bytes, sha, largest)
+      measured(config, db, root, frozen, id, bytes, sha, largest, assembled)
     } finally println(s"measurement end-load=$load jvm-peak-rss-bytes=${hwm(ProcessHandle.current().pid())}")
   }
 }
