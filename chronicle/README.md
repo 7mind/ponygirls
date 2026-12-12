@@ -3982,9 +3982,13 @@ reports pruning separately from open retirement and busy work; a port refusal lo
 
 Only open attempts count against the 16-place history limit. The sweep retains the working candidate's latest
 request ordinal and one inert replacement token per version staged in the live incarnation, including after index
-collection: a retry of the same content needs that token. Inert stage anchors (including those whose life later
-detaches) and ordinal markers of never-published, non-purged candidates still await pruning. Empty live incarnations
-stay open for the next preparation.
+collection: a retry of the same content needs that token. Successor and tombstone notices also drive a bounded,
+source-local walk of replacement rows, with a budget of its own beside receipt pruning and open retirement: an inert
+token is dropped only after its incarnation has advanced, the latest ordinal is kept when the candidate could
+return, and nothing is acknowledged past a busy row. Still awaiting pruning: historical detached anchors without a
+pending notice, the withdrawn omission of a first publication, a PostgreSQL tombstone repair after its notice was
+acknowledged, and markers of never-published, non-purged candidates. Empty live incarnations stay open for the next
+preparation.
 
 ### Shared-index collection
 
