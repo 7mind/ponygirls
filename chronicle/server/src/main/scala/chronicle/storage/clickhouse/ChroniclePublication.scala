@@ -308,7 +308,7 @@ private[clickhouse] object Publication {
       val previous = if (continuing.nonEmpty) parentRows(0) else view.get(Gen.name, GenRow.key(source, p.generation))
       val gen = previous.map(GenRow.value).filter(g => g.published && g.source == source && g.pointer == p).getOrElse(Stored.broken(Gen))
       continuing.foreach { expected =>
-        if (gen.retired || !gen.version.contains(expected.version) || gen.lineage != expected.lineage) Stored.broken(Gen)
+        if (!gen.current || gen.retired || !gen.version.contains(expected.version) || gen.lineage != expected.lineage) Stored.broken(Gen)
         if (parentRows(1).map(PinRetirementRow.value).exists(mark => CohortRetirement.active(view, source, mark.witness))) Stored.broken(Gen)
       }
     }

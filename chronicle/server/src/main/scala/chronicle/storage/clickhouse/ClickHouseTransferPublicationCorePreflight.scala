@@ -40,12 +40,11 @@ private[clickhouse] final class ClickHouseTransferPublicationCorePreflight(place
   def generation(a: Admitted): Unit = {
     val g=a.generation; val p=Intervals.Pin.native(g,g.retired); val k=p.key
     need(closed.isEmpty && !pins.contains(g.id),k,Refusal.Duplicate)
+    need(a.pageRenderBytes <= limits.renderBytes,k,Refusal.Limit)
     need(!g.flat || g.pieces <= limits.flatPieces,k,Refusal.Limit)
     hold(k,a.rows.size); pins(g.id)=p
     a.rows.foreach { r => val t=if (r.kind == GenRow.kind.name) GenRow.kind else LVerRow.kind; count(t,k,1); physical(t,k,Measure.of(r)) }
-    need(pointers.get(g.source).exists { (head,ptr,tombstone) =>
-      !tombstone && g.revision <= head
-    },k,Refusal.MissingLink)
+    requireLiveSource(k, g.revision, pointers.get(g.source).map((head, _, tombstone) => head -> tombstone))
     if (pointers(g.source)._2.contains(g.id)) frozenHead(p.id,g.retired)
   }
   def closeIdentities(): Unit = {

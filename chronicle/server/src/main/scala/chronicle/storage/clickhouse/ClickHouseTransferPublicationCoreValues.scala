@@ -103,12 +103,21 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
       need(count < n && expected.remove(l.id).contains(l.position -> l.passageOrdinal), k, Refusal.InvalidDensity); previous = Some(at); count += 1 }
     need(n == count, k, Refusal.InvalidDensity); FlatPieces(r.id, n)
   }
-  final class Admitted private[ClickHouseTransferPublicationCoreValues] (val generation: StoredGeneration, val rows: Vector[Row], val charge: Charge)
+  // Reserve the inline cut's canonical bytes for materialization, frame sizing and page validation.
+  // A blocked cut needs one rendering; its frame carries only the reference.
+  def cutRenderBytes(plain: Option[Long], framed: Boolean): Long =
+    plain.fold(0L)(n => if (framed && n <= BlockBytes) 3L * n else n)
+
+  final class Admitted private[ClickHouseTransferPublicationCoreValues] (val generation: StoredGeneration, val rows: Vector[Row], val charge: Charge,
+    val pageRenderBytes: Long)
   /** PostgreSQL's 18 carries the pointer, but the independent Heads arm of 41's
     * PostgresFrozenTransferPublicationOrder.generationCensus refuses a retired target.
     * The live root-switch contract is deliberately different from frozen admission. */
   def frozenHead(id: GenerationId, retired: Boolean): Unit =
     need(!retired, generationKey(id.session,id.id), Refusal.ManifestMismatch)
+
+  def requireLiveSource(k: Key, revision: Int, source: Option[(Int, Boolean)]): Unit =
+    need(source.exists((head, tombstone) => !tombstone && revision <= head), k, Refusal.MissingLink)
 
   def publishedPointer(source: Record.Source, selected: Option[Admitted]): Option[PublishedGeneration] = {
     val k = key(source); need(source.published == selected.map(_.generation.id), k, Refusal.MissingLink)
@@ -145,15 +154,18 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
       val c = cost(g, s, ver, k); c.fits(units, nativeRowBytes, k)
       need(frame(r, s.map(_.plain)) <= bounds.bytes, k, Refusal.Limit); c
     }
-    def admitted(j: Option[Json], c: Charge): Admitted = {
+    def admitted(j: Option[Json], c: Charge, plain: Option[Long]): Admitted = {
       need(j.map(window(_,g.source,g.id)) == l.flatMap(_.lastWindow), k, Refusal.InvalidRecord)
-      val value = g.copy(cut = j); val rows = GenRow.row(value) +: ver.toVector
+      val value = g.copy(cut = j)
+      val gen = GenRow.row(value)
+      checkSyntax(gen.body, k)
+      val rows = gen +: ver.toVector
       need(rows.map(Measure.of).sum == c.bytes && rows.map(RawFiles.maxControlLine).max == c.largestLine, k, Refusal.Limit)
-      new Admitted(value, rows, c)
+      new Admitted(value, rows, c, cutRenderBytes(plain, framed = true))
     }
     l.flatMap(_.cut) match {
-      case None => IO(admitted(None, price(None)))
-      case Some(Value.SemanticJson(j)) => IO { val s = shape(j,k); need(s.plain <= BlockBytes,k,Refusal.InvalidBytes); admitted(Some(j), price(Some(s))) }
+      case None => IO(admitted(None, price(None), None))
+      case Some(Value.SemanticJson(j)) => IO { val s = shape(j,k); need(s.plain <= BlockBytes,k,Refusal.InvalidBytes); admitted(Some(j), price(Some(s)), Some(s.plain)) }
       case Some(Value.Blocked(ValueForm.SemanticJson, ref)) =>
         need(ref.length > BlockBytes, k, Refusal.InvalidBytes); need(ref.length <= Blocks.ValueBytes, k, Refusal.Limit)
         price(Some(Size(ref.length, ref.length, 0)))
@@ -164,7 +176,7 @@ private[clickhouse] object ClickHouseTransferPublicationCoreValues {
             val bytes = buffer.toVector; val text = Blocks.text(bytes,k); checkSyntax(text,k)
             val j = io.circe.parser.parse(text).getOrElse(throw TransferFailure(Refusal.InvalidBytes,Some(k.kind),Some(rangeOf(k))))
             val measured = shape(j,k); need(measured.plain == ref.length && canonicalJson(j) == bytes,k,Refusal.InvalidBytes)
-            admitted(Some(j), if (measured == Size(ref.length,ref.length,escapes)) c else price(Some(measured)))
+            admitted(Some(j), if (measured == Size(ref.length,ref.length,escapes)) c else price(Some(measured)), Some(measured.plain))
           }
         }
       case _ => IO.raiseError(TransferFailure(Refusal.InvalidBytes, Some(k.kind), Some(rangeOf(k))))

@@ -128,9 +128,8 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
   }
   // Charges, not field bytes or an expected frame. Bound to the same exact witnessed head as
   // the locator; a nonfitting page candidate is cut BEFORE its raw body is fetched.
-  private final case class Price(frame: Long, plain: Option[Long]) {
-    def render(framed: Boolean): Long = plain.fold(0L)(n => if (framed && n <= BlockBytes) 3L*n else n)
-  }
+  private final case class Price(frame: Long, plain: Option[Long])
+  private final case class PricedPin(pin: Intervals.Pin, revision: Int, price: Price)
   private def unframed(g: StoredGeneration,p: Intervals.Pin): Record.Generation = Record.Generation(p.id,g.revision,g.profile,g.formatLabel,g.passages,p.retired,g.publishingRun,
     g.version.map(n => Lineage(g.lineage,n,g.parent,g.cut.map(window(_,g.source,g.id)),None,g.pieces)))
   private def price(g: StoredGeneration,p: Intervals.Pin): Price = {
@@ -150,15 +149,18 @@ private[clickhouse] object ClickHouseTransferPublicationCore {
       all = kinds.keysIterator.map(t => t -> Inventory.prefixes.flatMap(p => addresses(t -> p))).toMap
       _ = { val seen = mutable.HashSet.empty[UUID]; all(Gen).foreach { raw => val k=kindKey(Logical.Generation,raw)
         need(seen.add(k.parts(1).asInstanceOf[Part.Id].value),k,Refusal.Duplicate) } }
-      gens <- serial(all(Gen))(raw => read { v => val (g,p) = pin(v,raw,limits); Option.when(g.published)(p -> price(g,p)) })
-      pins = Intervals.Pins(gens.flatten.map(_._1))
-      prices = gens.flatten.iterator.map((p,c) => p.id -> c).toMap
+      gens <- serial(all(Gen))(raw => read { v => val (g,p) = pin(v,raw,limits); Option.when(g.published)(PricedPin(p,g.revision,price(g,p))) })
+      published = gens.flatten
+      pins = Intervals.Pins(published.map(_.pin))
+      prices = published.iterator.map(g => g.pin.id -> g.price).toMap
       sources <- serial(all(Src))(raw => read { v =>
         val k = kindKey(Logical.Source,raw); val id = k.parts.head.asInstanceOf[Part.Id].value; val s = source(v,id,limits)
         s.published.foreach { p => val g = must(k,pins.byId.get(p.generation)); need(!s.tombstone && g.id.session == id,k,Refusal.MissingLink)
           val gen = generation(v,id,p.generation,limits); need(gen.pointer == p && p.revision <= s.head,k,Refusal.MissingLink)
-          frozenHead(g.id,g.retired) }; id })
-      _ = { val actual = sources.toSet; pins.byId.valuesIterator.foreach(p => need(actual(p.id.session),p.key,Refusal.MissingLink)) }
+          frozenHead(g.id,g.retired) }; id -> (s.head,s.tombstone) })
+      _ = { val heads = sources.toMap; published.foreach { g =>
+        requireLiveSource(g.pin.key, g.revision, heads.get(g.pin.id.session))
+      }}
       _ <- serial(all(LVer))(raw => read { v =>
         val k = localNative(LVer,raw,Logical.Generation); val row = must(k,point(v,LVer,raw,k,limits)); val version = local(k)(LVerRow.value(row));
         need(pins.versions.get(version.lineage -> version.version).exists(_.id.id == version.generation),k,Refusal.MissingLink) })
@@ -192,7 +194,7 @@ private[clickhouse] final class ClickHouseTransferPublicationCore private(bindin
   private val generations = pins.byId.valuesIterator.toVector.sortBy(_.key)(using keyOrder)
   private def check(unit: ReadView, at: ExportWitness.Target): Unit = { checkAt(unit,at); if (at.snapshot != binding) throw TransferFailure(Refusal.TargetChanged) }
   private def product(v: ReadView,p: Intervals.Pin,framed: Boolean,left: Long,render: Long): Option[(Record.Generation,Long,Long,Option[Bytes])] = {
-    val measured = prices(p.id); val charge = measured.render(framed)
+    val measured = prices(p.id); val charge = cutRenderBytes(measured.plain,framed)
     if ((framed && measured.frame > left) || charge > render) None else {
       val g = generation(v,p.id.session,p.id.id,limits); val k = p.key
       need(g.published && Intervals.Pin.native(g,effective(v,g,k,limits)) == p && price(g,p) == measured,k,Refusal.ManifestMismatch)
