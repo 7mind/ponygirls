@@ -177,7 +177,7 @@ final class PostgresManifestArchivePlansTest extends munit.FunSuite {
           plan(c,s"ids/$text",ids)
           assertEquals(Sql.rows(c,ids.sql,ids.args*)(_.getObject(1,classOf[UUID])),expected)
         }
-        for(text<-List("mode:lexical copper OR user:a","mode:lexical NOT copper OR tag:from-head")) {
+        for(text<-List("mode:lexical (copper OR user:a)","mode:lexical (NOT copper OR tag:from-head)")) {
           val (page,sql)=compiler(store,query(text),Surface.Table)
           for((label,position)<-List("first"->None,"deep"->deepTitle); facts<-List(empty,Facts(words,Vector.empty)))
             plan(c,s"list/$text/$label/facts=${facts.words.size}",sql.list(facts,position,true))
