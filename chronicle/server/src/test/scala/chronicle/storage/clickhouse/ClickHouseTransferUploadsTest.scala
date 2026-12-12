@@ -69,9 +69,8 @@ final class ClickHouseTransferUploadsTest extends munit.FunSuite with ClickHouse
   private val noLinks = check.Dependencies(None, None, None)
   private def narrow(fixture: ClickHouseFixture): ClickHouseStorage = {
     val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 24 * 1024))
-    val storage = fixture.storage(engine, config, limits)
-    storage.start(declared(), _ => ())
-    storage
+    // The store was started by the writer; this handle tests point reads, not startup's inventory budget.
+    fixture.storage(engine, config, limits)
   }
   private def canonical(storage: ClickHouseStorage, fixture: ClickHouseFixture, record: Record.TerminalUpload): Unit = {
     val at = fixed(storage, fixture)
