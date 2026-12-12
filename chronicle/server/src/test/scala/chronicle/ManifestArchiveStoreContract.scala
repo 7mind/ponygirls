@@ -203,7 +203,11 @@ abstract class ManifestArchiveStoreContract extends munit.FunSuite {
   test("list seek traverses equal final scores by descending timestamp, missing last and ascending UUID") { check { f =>
     def put(day: Option[Int]): UUID = { val r=request("catalogue","body")
       f.store.archive.ingest("a",r.copy(metadata=r.metadata.copy(startedAt=day.map(d=>f"2026-03-$d%02d"+"T00:00:00Z")))).sessionId }
-    val missing=put(None); val tied=List(put(Some(2)),put(Some(2))).sortBy(_.toString); val oldest=put(Some(1)); val newest=put(Some(3))
+    val missing=put(None); val tied=List(put(Some(2)),put(Some(2))).sortBy(_.toString)
+    val maximumPairs=64
+    val (oldest,newest)=Iterator.fill(maximumPairs)((put(Some(1)),put(Some(3))))
+      .find((oldId,newId)=>newId.toString.compareTo(oldId.toString)>0)
+      .getOrElse(fail("no newest/oldest UUID inversion in the fixture"))
     val ordered=List(newest)++tied++List(oldest,missing); val facts=Facts(ordered.reverse.map(head(_,0)).toVector,Vector.empty)
     val q=query("mode:lexical copper",1).copy(preferRelevance=true); var token=Option.empty[String]
     for(id<-ordered) {
