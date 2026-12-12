@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import uuid
 from workflow_v3 import BoundFile, WorkflowManifest, IngestLimits, IngestReceipt, FINGERPRINT_TABLES, canonical
 
@@ -198,9 +199,13 @@ class MemoryFingerprint:
         for table in FINGERPRINT_TABLES:
             rows=self.rows[table.label]
             ordered=sorted(rows,key=lambda row:tuple(row[k] for k in table.order.split(',')))
+            # What the statement asks of this table's rows: the members that it leaves out of a row's hashed text.
+            asked=statement[statement.index(f"'{table.label}',("):]; asked=asked[:asked.index(f'FROM {table.table}) t)')]
+            left_out=re.findall(r"FROM json_each\(row_to_json\(t\)\) WITH ORDINALITY m WHERE m\.key<>'(\w+)'\)",asked)
             hashes=[]
             for row in ordered:
                 projected=row if table.columns=='*' else {k:row[k] for k in table.columns.split(',')}
+                projected={k:v for k,v in projected.items() if k not in left_out}
                 hashes.append(sha(json.dumps(projected,separators=(',',':')).encode()))
             tables[table.label]={'table':table.table,'count':len(ordered),'sha256':sha(''.join(hashes).encode())}
         return json.dumps(tables)

@@ -8,15 +8,21 @@ source directories. It reuses package-visible `PostgresSearch.statement` and
 
 Four positional arguments: `CONFIG REQUEST NEW_OUTPUT FIXTURE`.
 `CONFIG` is the actual owned-database server configuration (credential file
-references stay in that file). The helper never initializes/migrates the database,
+references stay in that file). The helper reads the statements of the session
+search of `search.index: legacy` (`PostgresSearch`), whatever `search.index` the
+configuration names; of a server that serves `search.index: shared` a capture
+does not describe the served search. The helper never initializes/migrates the database,
 starts a worker, ingests content or calls a model. Supply real 768-dimensional
 query embeddings generated separately using that configuration's actual model.
 
 The tool of this release reads a database on which a server of this release has
 started (its registry of embedding spaces has the column `vector_form`, which
-migration 044 adds) and whose configured space is of the form `piece`; another
-is refused (`diagnostic-database-before-044`, `diagnostic-space-form-text`), and
-the remedy for an earlier database is one start of this release's server on it.
+migration 044 adds, and the rows of its revisions have the column `superseded`,
+which migration 045 adds) and whose configured space is of the form `piece`;
+another is refused at the tool's start, whatever the request and before an
+output file is created (`diagnostic-database-before-044`,
+`diagnostic-database-before-045`, `diagnostic-space-form-text`), and the remedy
+for an earlier database is one start of this release's server on it.
 
 Two limits of the inputs, as read in the code and not repaired here. The
 configuration must declare its embedding identity in the file: the tool reads it
@@ -246,7 +252,8 @@ used. A capture whose rows carry `ordinal` is of the tool after this change.
 
 The report separates exhaustive full-cosine entity winners, exact full-cosine
 chunk-budget loss, exact normalized-halfvec selection followed by full reranking,
-and actual production ANN membership followed by full reranking. It also checks
+and actual production ANN membership (of the session search of
+`search.index: legacy`) followed by full reranking. It also checks
 the actual captured union formula independently and compares union simple cosine
 and a deliberately different membership-only RRF diagnostic. Current hybrid
 ranking grants vector RRF to every union candidate and lexical RRF when lex>0,
@@ -289,12 +296,15 @@ fewer than 1,000 chunks, as the demonstration's are, and for a frequent word
 matches). Two things the product does
 beyond it are not followed. First, under a structured filter the product counts
 the principal's admitted pieces before any leg and, where they are at most
-20,000, ranks them exactly through their sessions: the pass through the index
+125,000 (20,000 where the admitted sessions' recorded pieces sum to more than
+125,000), ranks them
+exactly through their sessions: the pass through the index
 that the tool captures is then a statement the product did not send, and
 `productionStatementSha256` is its digest all the same. Second, the product
-repeats a semantic leg that came back short, exactly or under a larger budget;
-the tool captures the first pass only, so `production` can hold fewer ANN
-members than the product ranked. A
+repeats a semantic leg that came back short, exactly or under a larger budget,
+and after the larger budget once more, exactly, where the leg is still short
+and its set holds at most 500,000 pieces; the tool captures the first pass
+only, so `production` can hold fewer ANN members than the product ranked. A
 reader recognises such a case in the report by the product's own condition for
 the repetition: the case's `annChunks` is below the smaller of the capture's
 `candidateBudget` (1,000) and the case's `corpusChunks`. The case's layer

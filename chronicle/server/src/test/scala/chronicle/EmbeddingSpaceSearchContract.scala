@@ -46,6 +46,22 @@ object EmbeddingSpaceSearchCases extends munit.Assertions {
     val page=index.browse(reader,ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,100,false),parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,vector)))
     assertEquals(page.total,page.rows.size.toLong,"the count is of the rows returned"); page.rows.map(_.head.id).toSet
   }
+  /** The sessions that the Search by clauses finds for `reader` (unit SD of the campaign of the embedding models,
+    * the coordinator's ruling 2: the waiting rule holds at the dashboard's Search as at the list): the request of
+    * `expression` by relevance, which has to be one that [[ArchiveClauses.route]] answers by clauses, each
+    * distinct clause's text embedded as [[near]]; every page of it, each session once and counted. */
+  def byClauses(index: ArchiveIndex,reader: String,expression: String): Set[UUID] = {
+    val parsed=ArchiveExpression.parse(expression)
+    def pages(cursor: Option[String]): List[ArchiveResult] = {
+      val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,ArchiveSearchPolicy.maximumPageSize,true)
+      val texts=ArchiveClauses.route(query,parsed) match { case ClauseRoute.Clauses(clauses) => clauses.map(_.text).distinct; case ClauseRoute.Statements => fail(s"`$expression` is not answered by clauses") }
+      val page=index.sourceSearch(reader,query,parsed,texts.map(ArchiveVector(_,near)),ReadBudget.unrestricted).page
+      page :: page.nextCursor.fold(List.empty[ArchiveResult])(next => pages(Some(next)))
+    }
+    val all=pages(None); val found=all.flatMap(_.rows.map(_.head.id))
+    assertEquals((all.map(_.total).distinct,found.distinct.size),(List(found.size.toLong),found.size),"the count is of the rows returned, on every page, and each session is one row")
+    found.toSet
+  }
   /** What a read answered: the sessions, or its refusal's code and detail. */
   def answered(read: => Set[UUID]): Either[(String,String),Set[UUID]] = try Right(read) catch { case refused: DomainError => Left((refused.code,refused.detail)) }
   /** A reader's sessions at one moment, each holding the word in its text: those published under the deployment's
@@ -72,14 +88,19 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
   protected def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   /** The ways a case asks the store for sessions by meaning: the search in its semantic and its hybrid mode, without
     * a scope and under one, and an archive expression with a text operand in the Semantic and in the Hybrid mode,
-    * there with an operand whose word the sessions hold and with one whose word none holds. */
+    * there with an operand whose word the sessions hold and with one whose word none holds: as the list, which is
+    * answered by the statements of the expression, and as the Search by clauses ([[byClauses]]), where the
+    * operand is the one clause's text. */
   protected def routes(s: ContractStore): List[Route] = List(SearchMode.Semantic,SearchMode.Hybrid).flatMap { mode => List(
     Route(s"the search, $mode",Reach.Embedded,(reader,_) => hits(s.search.search(reader,asking(mode),Some(near)))),
     Route(s"the search under a scope, $mode",Reach.Embedded,(reader,scope) => hits(s.search.search(reader,asking(mode),SessionScope(scope,Nil),Some(near),ReadBudget.unrestricted))))
   }++List(
     Route("the archive, mode:semantic",Reach.Embedded,(reader,_) => rows(s.archiveIndex,reader,s"mode:semantic $word")),
     Route("the archive, mode:hybrid, an operand whose word the sessions hold",Reach.Worded,(reader,_) => rows(s.archiveIndex,reader,s"mode:hybrid $word")),
-    Route("the archive, mode:hybrid, an operand whose word no session holds",Reach.Embedded,(reader,_) => rows(s.archiveIndex,reader,s"mode:hybrid $absent")))
+    Route("the archive, mode:hybrid, an operand whose word no session holds",Reach.Embedded,(reader,_) => rows(s.archiveIndex,reader,s"mode:hybrid $absent")),
+    Route("the search by clauses, mode:semantic",Reach.Embedded,(reader,_) => byClauses(s.archiveIndex,reader,s"mode:semantic $word")),
+    Route("the search by clauses, mode:hybrid, a clause whose word the sessions hold",Reach.Worded,(reader,_) => byClauses(s.archiveIndex,reader,s"mode:hybrid $word")),
+    Route("the search by clauses, mode:hybrid, a clause whose word no session holds",Reach.Embedded,(reader,_) => byClauses(s.archiveIndex,reader,s"mode:hybrid $absent")))
   /** What `reader` is answered at one moment. Every route by meaning is refused, with the moment's two numbers, while
     * a session is pending, and otherwise finds what it reaches; the scope is of the embedded sessions, or of the
     * others where none is embedded. The lexical mode of the search finds every published session and that of the

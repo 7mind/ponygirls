@@ -169,8 +169,11 @@ comparison**. No relevance/success answer is manufactured.
 `digest-state-v3` uses the **same 16 tables** and same six selected jobs columns as
 the original fingerprint, not the initially miscounted 19. No old fingerprint or
 historical seed hash is changed or relabeled. For each allowlisted table, one
-SELECT hashes `row_to_json(t)::text` in PostgreSQL, orders fixed 64-character row
-hashes by its stable primary key and hashes their fixed-width concatenation.
+SELECT hashes `row_to_json(t)::text` in PostgreSQL (for `ch_revision_info` that
+text without the member `superseded` of migration 045, rebuilt from the row's own
+members: the member that the original fingerprint drops from its state), orders
+fixed 64-character row hashes by its stable primary key and hashes their
+fixed-width concatenation.
 Count is bound separately. Only table name/count/digest leaves PostgreSQL; an
 overall canonical JSON hash includes the explicit policy and table summaries.
 

@@ -248,6 +248,15 @@ The `config` refusals for the unfinished stores list the remaining work:
 - **ClickHouse:** accounts and owner mutations (including rebuild and profile switch); part uploads; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement and second-space rules; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; a scalable Find index; serving wiring.
 - **MongoDB:** the archive index and embedding progress; second-space rules; serving wiring.
 
+The dashboard's Search that is answered by clauses
+([contract](CONTRACT.md#search-by-clauses-current-19-no-change-of-the-model); `ArchiveIndex.searchRanking`, and the
+answer by clauses of `ArchiveIndex.sourceSearch`) is built in memory and on PostgreSQL. The contract describes it as
+the PostgreSQL storage answers it. In memory its ranking and its cursor are the store's own
+(`chronicle-memory/clauses/v1`), in Hybrid a clause's best 1,000 pieces by its words are added whatever the number
+of pieces that hold them (no bound of 10,000 pieces), and a request reads one snapshot of the archive under the
+archive's lock, not a transaction of a database. The two unfinished stores do not have it until their archive index
+is built, and its contract suite, `ArchiveClauseSearchContract`, has no leg on either.
+
 Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts
 that are already built and the limits that remain.
 
@@ -449,7 +458,7 @@ ordinary lock with read-only views; memory has no persistent one-shot command.
 | `SearchIndex` | `MemorySearch.scala`, mixed into `DummyArchive` → `MemorySearch` over the same archive | **Stand-in** against the campaign's common lexical rule. `search` uses folded unstemmed words, no syntax, and its own score; lexical and hybrid must use the shared terms, query syntax, stemming, and stop words. `SearchIndexContract` and `EmbeddingSpaceSearchContract`; `MemorySearchRulesTest` (the “words: a piece matches…” and “scores: semantic…” cases) pins today's behavior. |
 | `SearchUnits` | New joint seam → `MemorySearchUnits` | **Head writes wired**: Chronicle rows, accounts and both Manifest namespaces share the archive lock and undo scope. A read rechecks the indexing epoch after leaving its snapshot. Serving account enablement and group membership changes commit admission facts in both search namespaces with the legacy rows; startup and restart do not yet mirror the directory, and legacy search does not read those facts. `SearchUnitsContract`, `HeadDualWriteContract`, `AccountAdmissionContract`. |
 | `EmbeddingStanding` | New read port → `MemoryEmbeddingStanding` over the same archive | **Whole**: reader and archive-wide standing and effective head-job status use live authority, publications and jobs under one lock. `EmbeddingStandingContract`; neither search door nor Models uses the new port yet. |
-| `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and the memory-specific leg-count ranking and cursor; move both doors to the shared retrieval rule and use the persisted revision projection wherever required. `ArchiveIndexContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
+| `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and, in the list and in a search that is not answered by clauses, the memory-specific leg-count ranking and cursor. A search that is answered by clauses has a ranking and a cursor of its own (`chronicle-memory/clauses/v1`), adds in Hybrid a clause's best 1,000 pieces by its words whatever the number of pieces that hold them (no bound of 10,000 pieces), and reads one snapshot of the archive under the archive's lock, not a transaction of a database. Move both doors to the shared retrieval rule and use the persisted revision projection wherever required. `ArchiveIndexContract`, `ArchiveClauseSearchContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
 | `ActivityIndex` | `MemoryActivity.scala` and seed-backed `DummyActivity` → `MemoryActivity` over the archive | **Whole**: owner authority, the stored target and profile, live heads, jobs and revisions, publications and collector reports share one snapshot. The claim-order views use the same snapshot with the deployment's claim rules; receipt order and cursors use PostgreSQL's microsecond precision. `ActivityContract` and `ActivityClaimOrderContract` exercise this index. |
 | `ExpressionHintIndex` | Seed-backed `DummyHints` → `CorpusExpressionHintIndex` over `MemoryExpressionHints` | **Whole**: authorized live head metadata and generated tags, owner reports and collector assignment, and scoped job descriptions are read from the archive. Candidates are bounded and ordered by fold, then by their stored value. `ExpressionHintsContract` exercises the product index, including a live ingest. |
 | `CollectorProgressStore` | `DummyCollectorProgressStore` in `CollectorProgressTest.scala` → the archive's `collectors` port | **Whole**: enabled-owner admission, per-owner capacity and monotone sequences are checked in one write unit. `status` reads the reports Activity and hints use, under the archive's lock. `CollectorProgressContract` covers authority and report rules. |
@@ -1790,7 +1799,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 
 The ClickHouse lane: 53 suites, 526 cases: 34 legs of 32 contracts with 350 cases, and 19 suites of the storage alone with 176.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, UnchangedEpochCohort 1, Uploads 4.
-Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+Contract suites without a leg on ClickHouse: `ArchiveClauseSearchContract`, `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 #### Built account contracts (H1)
 
@@ -1919,7 +1928,7 @@ operation. The standalone `ClickHousePurgeTest` checks their purge-specific beha
 Three requested legs also have cases **without** an Accounts gate and remain unregistered because the legs do not
 exist: `OwnerProfilesTest.scala:16,32,58,72` need rebuild; `:50` tests forged claims without a rebuild.
 `RunAuthorizationTest.scala:25,35,50,62,76` need a fixture including sharing, revocation and purge. The checked-clock prerequisite applies to expiring sessions independently of that
-fixture. `IndexingReadPolicyTest.scala:50` needs Archive; `:82` can use the existing fixture's raw read and needs
+fixture. `IndexingReadPolicyTest.scala:60` needs Archive; `:92` can use the existing fixture's raw read and needs
 the account hooks. Profile-switch implementation remains deferred; the signed-out assertion at
 `OwnerMutationsTest.scala:253` tests its credential check, not a successful switch.
 

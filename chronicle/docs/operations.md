@@ -1033,17 +1033,29 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     in every one of 15 cases.
   - *Memory.* A lexical search gives its own transaction at least 64 MB of `work_mem` before its first statement that
     reads the lists, whatever the role has; a session that has more keeps it, and nothing outside that transaction
-    changes. A hybrid search does not take these statements: its lexical leg reads at most 10001 matching passages
+    changes. A hybrid search of the operation `Search` (the MCP tool `search_sessions`, the command-line client's
+    `search`; here and below the session search of `search.index: legacy`, the default) does not take these
+    statements: its lexical leg reads at most 10001 matching passages
     (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
     indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
     the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
     through the word index. Under a filter and without a scope, where the search goes through the vector index (more
-    than 20,000 pieces pass the filter), the leg first asks the word index for the lists that hold the text's words
+    pieces pass the filter than the bound that its count applied: 125,000, or 20,000 where the numbers of pieces
+    that the publications of the filter's sessions recorded sum to more than 125,000), the leg first asks the
+    word index for the lists that hold the text's words
     together, whoever may read them, and for at most 10001 of them; it does not ask for a text without an indexable
     part. Where at most 10000 lists hold them it tests the passage of each of those lists itself and reads in neither
     of the two ways, whatever the share and the `work_mem`; where more do, it reads in one of the two as said here
     ("What the timed rehearsal measured", *Where that time goes*, under
-    [Vectors of a `text` space](#vectors-of-a-text-space-migration-044)). Production's role has 64 MB. Keep it so,
+    [Vectors of a `text` space](#vectors-of-a-text-space-migration-044)). A dashboard Search that is answered by
+    clauses (`CONTRACT.md`, "Search by clauses"), in the Hybrid mode and where it has a clause, gives its own
+    transaction at least 16 MB of `work_mem` before its first statement that reads, the archive search's floor
+    (`CONTRACT.md`, "Archive-expression source cards") and not these 64 MB; where its word leg reads (the clause's
+    text has a word after its normalization) it chooses between the two ways by the same conditions, so where the
+    transaction's `work_mem` is below 64 MB (the session's value, raised to that floor where it is less) it reads
+    through the word index; and under a field, in the statement of the clause's walk, its word leg first has the
+    bounded read of the word index that `search_sessions` has under a filter, unless a field of the clause is
+    `tag:` (*Where that time goes*, as above). Production's role has 64 MB. Keep it so,
     and give the
     service's role 64 MB elsewhere: with less, the bitmaps of these statements keep whole pages and every list on such a
     page is read and tested again. On the copy, single runs: a hybrid search under 16 MB took 25.9 s through the index
@@ -1401,6 +1413,256 @@ commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's he
     prints; the time of the drop's commit at production's size. Not read: production's statement timeout, settings and
     hardware. Not run anywhere: two server processes at once, a native image on the way back, the sequence after an
     invalid index. Not tried on production: all of it.
+
+## The marks of superseded revisions (migration 045)
+
+A session has a row of `ch_revision_info` for every revision that it ever had, and a search under a filter reads one of
+them: the row of the revision of the session's published generation. Nothing in the schema said which row that is, so no
+index could leave the others out, and a search under a project filter read the rows of every revision that names the
+project. From this release on a row has a flag, `superseded`, and the table has a third index,
+`ch_revision_info_project`: the first 257 characters of the project of a row's metadata
+(`left(metadata->>'project',257)`), its session and its revision, over the rows that are not marked.
+
+The searches that this section speaks of, the operations `Search` and `Facets` and the tag catalog, are those of the
+session search of `search.index: legacy` (the default).
+
+**Which statements read the flag.** Under a filter (a project, a branch, a start after or before a time, a tag) two
+relations of the search of the operations `Search` and `Facets` and of the tag catalog (the MCP tools `search_sessions`,
+`list_facets` and `search_tags`) take the row of a session's published revision only where it is not marked (`AND NOT
+r.superseded` in the join, which is the index's predicate) and ask a project of the first 257 characters of the row's
+project (`left(r.metadata->>'project',257)=?`, the index's first key):
+
+- the relation of the sessions that a search by meaning admits. The count that such a search sends first under a filter
+  without a scope holds it, and so does the statement that ranks the admitted sessions' pieces exactly; in hybrid mode,
+  for a text with a word, also the statement that walks the vector index and, under a scope, the scope's ranking: both
+  for their word leg;
+- the relation of the reader's sessions in a lexical search whose text takes the statement for many matches, in the
+  facets and in the tag catalog.
+
+In both, what the visibility asks of a session's owner is asked once a statement, of the users' rows, where it was
+asked of every session. So PostgreSQL can reach a project's rows through `ch_revision_info_project`, and it meets no
+marked row there. No other statement names the flag: none without a filter; under a filter not the test of one session
+that the walk of the vector index makes of each row that it returns, not the test of a row in a lexical search within
+its number of matches or of the empty text, not the test of a piece's session in the ranking of a scope; no statement
+of the dashboard's Search and of the Archive; and the marking, which looks for the rows that are not marked.
+
+**No answer changes with it, and a missing mark costs time only.** The row of a session's published revision is never
+marked (below), so each of the two relations has a row for exactly the sessions that it had one for; and a filter's
+project has at most 256 characters, for which the first 257 characters of a row's project equal it exactly where the
+whole project does. A superseded row that is not marked yet is one more row of its project in the index: a search under
+that project reads it and finds no session that publishes it. **A wrong mark would cost answers**: a session whose
+published revision's row were marked has no row in either relation, under any filter. What reads a relation then does
+not have the session; what tests a row's session by itself reads no mark and still has it; one statement of a search can
+do both, in two legs whose rows it takes together; and a request without a filter reads no mark at all. What that means
+for a request is said with the reading of the invariant (below), which finds such a mark and says what to do. No
+statement of the server writes one.
+
+What this release adds is the column, the index, the marking and those two relations' use of them, with what they cost
+(below). Read on production on 2026-12-10 (read-only, counts and sizes; the embedding-models campaign's reading 109):
+115,165 rows for 23,592 sessions in a heap of 139 MB (153 MB with its two indexes), half of the sessions with one row
+and one in a hundred with 51 or more; 90,431 of the rows were below their session's published revision.
+
+**What is called measured below** was measured by the unit's author on 2026-12-10 on a scratch PostgreSQL 18.7 of the
+unit's host: a synthetic archive of the shape of that reading (115,161 rows in 138 MB, 90,328 of them below a
+publication), the statements typed through psql and not sent by the server, the deployment's planner and write-ahead-log
+settings on the server's command line, a host under foreign load, once. Its times are that host's and say nothing of
+production's; its sizes and its plans are what the shape gives. The figures of the index's builds and sizes are of a
+second run of that day on the same archive, with the index's first key as it is now; the figures of the marking are of
+the first run, when the key was the whole project, and were not measured again: a marking reads the index as the list of
+the rows that are not marked, by no key. Nothing of this section has been tried on production.
+
+- **What a mark means.** A row may be marked only while its session has a published generation and that generation's
+  revision is greater than the row's. Never marked: the row of the published generation's revision; a row of a later
+  revision (a head ahead of its publication); any row of a session without a published generation. Nothing unmarks a
+  row, and a mark that is right stays right: a session's published revision never falls (the switch of a publication
+  ends a job superseded whose revision is below it, under the source's row lock), and only a purge clears a publication,
+  in the transaction that deletes the session's revisions and with them their rows here. A mark that is late or missing
+  is no fault: the row is one more that is not marked.
+- **The reading of the invariant.** As the table's owner or any role that reads the three tables, beside a serving
+  release at any time; it reads and locks nothing for longer than its own statement:
+
+  ```
+  SELECT count(*) FROM ch_revision_info r JOIN ch_sources s ON s.id=r.session_id LEFT JOIN ch_generations g ON g.id=s.published
+   WHERE r.superseded AND (g.id IS NULL OR r.revision>=g.revision);
+  ```
+
+  It returns 0 in every state that the server reaches (each case of the unit's suite of the marks reads it when it
+  ends). **When it is not 0** some row is marked that may not be. No statement of the server writes such a mark: it
+  comes from a write by hand (of a source's `published`, of the flag) or from tables restored from different moments.
+  Where the row is the one of its session's published revision, the session has no row in either relation under any
+  filter (above). The facets and the tag catalog under a filter that the session passes then leave it out, with a scope
+  as without one. A search under such a filter can lose the session or still find it, and its result does not say which:
+  some of its statements and legs read the relation (the count of a filter's pieces and the exact ranking of the
+  filter's sessions among them), others test a row's session by itself and read no mark (the walk of the vector index
+  and the ranking by meaning of a scope's sessions among them), and a Hybrid search ranks the rows of its two legs
+  together, so that the session can be in its result where either leg has it. **So a search's result neither shows nor
+  excludes the state.** The sign is in the facets: a session that they count without a filter and not under a filter
+  that it passes. The proof is the reading above. Where the row is of a later revision, or of a session without a
+  publication, nothing is lost until that revision is published. Unmark the rows that the reading counts, beside the
+  serving release:
+
+  ```
+  UPDATE ch_revision_info r SET superseded=false FROM ch_sources s LEFT JOIN ch_generations g ON g.id=s.published
+   WHERE s.id=r.session_id AND r.superseded AND (g.id IS NULL OR r.revision>=g.revision);
+  ```
+
+  It changes the counted rows and no other (a case holds that), the reading is 0 after it, a read that begins after it
+  has the sessions' rows in the two relations again, and the passes after it mark again whatever may be marked. Say what
+  was found to whoever maintains the service: the state is one that no release was seen to reach.
+- **The index's first key, and why it is bounded.** The key is the first 257 characters of a row's project and not
+  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest and the
+  declaration of an upload take a project of at most 8,192 bytes of UTF-8, and a release before that bound asked of a
+  whole ingest's project only that it has an exact UTF-8 encoding and of a declaration's at most 4,096 bytes, so a
+  stored project can be longer; and PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB.
+  With the whole text as the key, one
+  row whose project is long and does not compress would stop the build of the index, and after the build every insert
+  of such a row, the release before's too (`index row size … exceeds btree version 4 maximum 2704 for index
+  "ch_revision_info_project"`). 257 characters are at most 1,028 bytes, so the index takes every row. They are
+  one more than the 256 characters that the project of a search's filter may have: for such a project the first 257
+  characters of a row's project equal it exactly when the row's whole project does. The index so lists every row that
+  is not marked, whatever its project, and a statement can ask it for a filter's project and find what the equality
+  finds. Two cases hold the first: a start on an archive that holds a row whose project is 3,840 bytes that do not
+  compress, and the product's insert of such a row after the migration.
+- **Migration 045 and a start.** The migration file adds the column where the catalog lacks it (`boolean NOT NULL
+  DEFAULT false`: PostgreSQL keeps the default in the catalog, no row is rewritten, and every row that exists reads
+  `false`) and builds the index where it is missing. It marks no row. Ledger row 45 records the file; whether the column
+  and the index exist a start reads in the catalog, at every start, and where both are there the file takes no lock of
+  the archive's tables but the ledger's. A start builds the index itself, inside its first transaction, only while the
+  table measures at most 1 GiB (1,073,741,824 bytes of `pg_table_size`: the heap with its out-of-line values, without
+  the indexes). On a larger table without the index it refuses with `migration-required`, and it refuses an invalid
+  index (an interrupted concurrent build) at any size. It asks before its first migration and again immediately before
+  migration 045; a start that is refused leaves nothing. Every start holds the table exclusively from the statement of
+  migration 006 to the end of its first transaction, whatever it finds there, so a start that builds the index keeps the
+  table's readers and writers waiting for the time of the build longer than a start that does not. Production's table is
+  far below the bound (139 MB on 2026-12-10): the first start of this release there adds the column and builds the index
+  itself. Measured: the file's two statements took 5 ms and 149 ms inside one transaction, as a start applies them, and
+  the index was 10.0 MB (9,961,472 bytes: every row is in it, since nothing is marked at the migration).
+- **The commands, before the upgrade of an archive above the bound.** The refusal names them. For a missing index it
+  reads `ch_revision_info has <bytes> bytes, more than the 1073741824 a start builds index ch_revision_info_project on;
+  before starting this release, in psql as the table's owner (the serving release may keep running):` and goes on, on
+  the same line, with the commands:
+
+  ```
+  SET statement_timeout=0; SET lock_timeout='5s';
+  ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false;
+  SET lock_timeout=0;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;
+  ```
+
+  Run them in this order, in one psql session in autocommit, as the owner of the table, while the release before keeps
+  serving. The index's predicate names the column, so the column comes first. Its command changes the catalog alone, but
+  it needs the table's `ACCESS EXCLUSIVE` lock for that moment: it waits behind every transaction that holds the table,
+  and every later statement on the table waits behind it. Hence the lock timeout: after 5 s without the lock the command
+  fails and has changed nothing, and it is run again. The build waits, as every concurrent build, for the transactions
+  that have written the table. For an invalid index the refusal reads `index ch_revision_info_project is invalid (an
+  interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release may
+  keep running):` and names, after `SET statement_timeout=0; SET lock_timeout=0;`, the drop and the build:
+
+  ```
+  DROP INDEX CONCURRENTLY ch_revision_info_project;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;
+  ```
+
+  The commands may be run on an archive of any size, whatever the projects of its rows (the key is bounded), before the
+  upgrade: a start that finds the column and a valid index makes neither. A case runs each list as printed, writes rows
+  as the release before writes them, and starts this release after it. They have not been run on production. Measured,
+  with no other session: the column's command 3.0 ms, the concurrent build 0.19 s; a build beside writers was not run.
+- **Who marks.** Two callers of one statement. *The worker*, right after the switch of a publication, as the last step
+  of its retirement and in transactions of its own, never in the switch's: the rows of its job's session that are below
+  the revision that is published when the statement runs. *The maintenance pass*, which begins a minute after the one
+  before it ended, after it has merged the fragment index's pending list: the rows of every session that are below their
+  session's published revision and not marked. These are what no worker marked: the publications of a release before
+  this one, a worker that stopped between its switch and its retirement, a retirement that failed, a row that a marking
+  passed over. A marking statement locks the rows that it marks and no source and no generation, and it passes over a
+  row that another transaction holds (another marking, a purge that deletes the row) instead of waiting for it.
+- **How much a pass marks, and the first marking.** A statement marks at most 10,000 rows, in a transaction of its own;
+  a pass makes at most 8 of them and stops at the first that marks fewer, so a pass marks at most 80,000 rows and the
+  next pass goes on. A pass that marked any row logs one line, `superseded revisions marked rows=<n>`; a pass that
+  marked none logs nothing. After the first start of this release nothing is marked: the passes mark what the releases
+  before it superseded. On production that was 90,431 rows on 2026-12-10, so two passes, the first of 80,000 rows and
+  the second of the rest, about two minutes after the server's start. Measured: the two passes marked 90,328 rows in ten
+  statements, 0.3 to 0.5 s a statement of 10,000 rows and 3.8 s in all.
+- **What a mark costs.** A mark writes a new version of its row (the flag is in an index's predicate, so PostgreSQL
+  makes it no heap-only update) and an entry for it in the table's two other indexes; the earlier version and its
+  entries go with the next vacuum, and the heap keeps the space for later rows. Measured: a statement of 10,000 marks
+  wrote 21 to 26 MB of write-ahead log with page images compressed (lz4, the deployment's setting) and 28 to 40 MB
+  without; the first marking wrote 203 MB (281 MB without compression) and grew the heap from 138 MB to 247 MB, each of
+  the 90,328 rows written once more; the vacuum after it took 0.6 s. Of a pass with nothing to mark the marking is one
+  statement, and the next figures are of that statement alone, typed on the scratch archive: not of `tune` with its
+  merge of the pending list, nor of a pass with its other steps. After that vacuum and its analyze it read the rows
+  that are not marked through the new index and took about 40 ms; before them it read the whole heap and took 150 to
+  180 ms. The worker's statement for its one session, likewise alone, took under 1 ms for a session of one revision or
+  of five, and 2 to 3 ms for one of 2,008 (5 to 6 ms before the vacuum). The index keeps the size of its first build,
+  10.0 MB, with a fifth of its entries left after that vacuum; built anew over the marked archive it was 2.2 MB.
+- **When a marking fails.** *In a pass* a statement that fails ends the marking of that pass and nothing else of it:
+  the pass logs what its earlier statements marked, then one line at WARN, and goes on to its later steps, the removal
+  of abandoned staged generations and the retirements; the next pass, a minute later, marks again. What the failed
+  statement left depends on how it failed. A statement that the database refused, or that failed before its commit was
+  sent, has changed nothing. A statement can also be reported failed after its commit was sent, when the answer to the
+  commit is lost or the connection fails as it is given back to the server's pool: its rows, at most 10,000, may then be
+  marked, all of them or none, and rightly, since a marking only ever marks rows below their session's published
+  revision. Such rows are not in the count of the pass's line `superseded revisions marked rows=<n>`, which is of the
+  statements that answered. Either way the next pass goes on from what it finds: it marks the rows that are not marked.
+  The code's text of the WARN line is `marking of superseded revisions failed, left to the next pass: <failure>`, with
+  the failure as the line of a failed pass has it. In the unit's case, whose store refuses the statement as PostgreSQL
+  refuses one that waited too long for a lock, the line is
+
+  ```
+  marking of superseded revisions failed, left to the next pass: ponygirls.runtime.JdbcFailure: database-unavailable
+  ```
+
+  as the case's log has it, which keeps a line as the code makes it; the server's log prints each value after the name
+  of the expression that it is of, as in its other lines. Nothing but time is lost meanwhile: a row that stays
+  unmarked changes no answer, the rows stay unmarked or are marked rightly, and the pass is not logged as failed. The
+  marks are an optimisation, and the steps after `tune` are those whose delay can refuse a search by meaning, so a
+  marking is not allowed to keep them from running. Such a line in pass after pass says that the passes' marking
+  does not get through: the workers go on marking their own sessions, the rows that an earlier release superseded
+  stay in the index, and a search under a filter goes on reading them (below, "Until the passes have marked"). The
+  cause is to be found. A pass whose merge of the fragment index's pending list fails is another matter: it fails at
+  that step as before (`epoch maintenance pass failed, next pass in 60 seconds: …`), and it marks nothing either. *In
+  a worker's retirement* the worker logs
+  `retirement left to maintenance jobId=<id> exceptionClass=<class> sqlState=<state>` and goes on; its job is `Complete`
+  since the switch, and a row that the failed statement left unmarked is marked by the pass or by a later retirement
+  of its session, whichever comes first: a retirement's statement marks every row of its session that is below the
+  revision then published. What the statement left is as in a pass: nothing where the database refused it, and
+  possibly its rows marked, rightly, where it failed after its commit was sent.
+- **Until the passes have marked, and after.** A start that applies the migration marks nothing: every row is in the
+  index, and what a search under a filter gains waits for the passes, two of them for production's archive (above). The
+  figures here are of the scratch measurement described above, of the relation of the admitted sessions read whole,
+  planned with its values, three executions each; they say nothing of production's times. *After the marks*, under the
+  largest project of that archive (7,127 published sessions, 7,850 rows that are not marked): 330 to 349 ms for the
+  relation of the release before, 39 to 44 ms for the relation as this release sends it (39 to 40 ms with a generic
+  plan), which read the project's 7,850 rows through the index where the other read 30,743 rows and then the 115,161
+  rows of the table to find them. *Before the marks* the statement that was measured is the relation of the release
+  before with the flag's condition added, which still asks the visibility of every session: not to the letter what this
+  release sends. Under a project it was no slower than without the condition: under the largest, 251 to 281 ms and after
+  an `ANALYZE` of the table 142 to 148 ms, against 299 to 303 ms. **Under a filter without a project it was slower while
+  nothing was marked**: under a branch alone 90 to 114 ms (88 to 99 ms after the analyze) against 67 ms, and 28 to 29 ms
+  once the rows were marked; under a tag alone 349 to 359 ms (463 to 652 ms after the analyze) against 305 to 318 ms,
+  and 228 to 235 ms once marked. So a search under a filter without a project can be slower than the release before's
+  from the start that applies the migration until the passes have marked, about two minutes on production's archive; and
+  again after a way back and forward, for as long as the rows that the release before superseded meanwhile are unmarked.
+  A time alone was not measured, nor the relation as this release sends it before the marks.
+- **The statistics of the index's expression.** The expression keeps the default statistics target: migration 045 and
+  the operator's commands set none, and a start settles nothing about it. The planner was not seen to read the
+  statistics of this index's expression, which is the expression of a partial index. Measured: with the statistics
+  stored and with the target 0 it expected the same number of rows under every project, 0.5% of the rows that are not
+  marked, and the 192 plans of the measurement's statements under a filter had the same shape under both. (That was
+  with the whole project as the key. With the key as it is now and its statistics stored, the second run's plans
+  expected one number of rows again under each of the three projects that it read; the target 0 was not measured
+  again.) So the second command and the start's correction that the place index of migration 042 needs have nothing
+  to do here. An `ANALYZE` stores one row of statistics for the index, which no plan was seen to use.
+- **The release before, and the way back.** The release before this one needs nothing. It starts and serves on a
+  database that has the column, the index and ledger row 45: its statement that inserts a revision's row names its
+  columns and not the flag, so every row that it writes is born unmarked; none of its statements reads or writes the
+  flag; none names the flag, so none implies the index's predicate and none can use the index; it keeps the index with
+  the rows that it inserts, whatever their project, since the index's key is bounded; and no statement of it reads
+  ledger row 45. It marks nothing: what its publications
+  supersede stays unmarked, which is the state after the migration, and the reading above stays 0. Migration 045 has no
+  down-script. After the way forward again the passes mark what the window left, in the bounds above, and until they
+  have a search under a filter reads those rows too ("Until the passes have marked", above). The rollback
+  rehearsal (`chronicle/scripts/test-rollback-rehearsal.sh`) has the migration in its table of ways back, with no
+  script.
 
 ## Embedding parts of ended runs (migration 038)
 
@@ -2659,9 +2921,14 @@ retargeting's own statement and with a job's own read of a published decision, o
   hybrid search are refused while the archive is embedded again after a change of the embedding model: E of T
   sessions that you can read are embedded; word search is not affected". E is the number of the reader's embedded
   sessions and T that of its embedded and pending ones. Every wire carries the code and the text, and the operation
-  record has `outcome=embedding-change`. A search that is refused so has asked the embedding server first (the
-  search's text, or each text operand of an archive search, is embedded before the index is asked): during a change
-  the embedding server gets those requests from every refused search, beside the requests of the jobs. So this
+  record has `outcome=embedding-change`. A search that is refused so has first asked the embedding server for every
+  text that it has to embed (the search's text, or of an archive search each text operand, or, where the dashboard's
+  Search is answered by clauses, each clause's texts as one text, each distinct such text once, and no negated text:
+  `CONTRACT.md`, "Search by clauses"; each is embedded before the index is asked): during a change
+  the embedding server gets those requests from every refused search that has such a text, beside the requests of
+  the jobs. One search has none: a dashboard Search that is answered by clauses and of which no clause is left
+  (`a AND NOT a`) embeds nothing and is refused all the same, by the same check. So, where a search has a text to
+  embed, this
   refusal follows the query's embedding: a search whose query embedding is held or fails is answered as such a
   search is at any time, whatever is pending ("The embedding identity" above says what a hold answers), and the
   operation record has that outcome and not `embedding-change`. The server answers no other mode than the one asked.
@@ -2713,12 +2980,21 @@ retargeting's own statement and with a job's own read of a published decision, o
   | the search | lexical | found by its words |
   | | semantic | not found |
   | | hybrid | not found, also not by its words: the hybrid mode's text leg reads only pieces of the embedding space that the deployment searches |
-  | the archive search, a text operand | Lexical | found: the operand is matched against the head's text |
+  | the archive's list, and its search where that is not answered by clauses: a text operand | Lexical | found: the operand is matched against the head's text |
   | | Semantic | no member of the operand |
   | | Hybrid | a member of the operand by its words (a piece of its published generation, or a metadata value of its head), and not by its vector |
 
-  So a negated text operand of an archive expression holds for every waiting session in the Semantic mode, and in
-  the Hybrid mode for every waiting session without the operand's words; in the Lexical mode it is exact. Nothing in
+  So, in the list and in a search that is not answered by clauses, a negated text operand of an archive expression
+  holds for every waiting session in the Semantic mode, and in
+  the Hybrid mode for every waiting session without the operand's words; in the Lexical mode it is exact. A
+  dashboard Search that is answered by clauses does not ask whether a session is a member of an operand
+  (`CONTRACT.md`, "Search by clauses"): in the Hybrid mode a waiting session's piece is a candidate by its words
+  alone within that
+  section's bounds (one of the at most 1,000 pieces that hold the clause's items best, while at most 10,000 hold
+  them), or the session is found by a metadata value of its head; in the Semantic mode it is no candidate; and an
+  excluded text is no test of the session as a whole: it drops the candidates that hold it, and it keeps a head
+  from being the metadata match of its clause where a metadata value of that head holds it ("Search by
+  clauses"); a session that has another candidate is still found. Nothing in
   a search result says that waiting sessions are missing from it. The dashboard's Models view counts them for the
   whole archive, in pieces and under the label "found by words only" ("The Models view" below), the sessions with a
   newer revision or a retried job among them, whose jobs are queued or running; no view lists them, and none counts a
@@ -3073,9 +3349,10 @@ What does not hold: that no vector of another space is compared. The first pass 
 both spaces share: an entry of the earlier space is visited, its row is read and then rejected, and each rejected
 entry spends the scan's budget. While rows of the earlier space are in the index (generations not yet replaced or
 retired, entries not yet vacuumed, and the pieces of waiting sessions for as long as they wait) a leg can come back
-short. A short leg is run again under the larger budget or ranked exactly, and fails if it is still short
-(`unavailable`, "semantic candidates incomplete: the vector index scan ended before it reached the nearest matching
-chunks …"): a leg is complete or refused, never partial. A search under a scope ranks the scope's pieces exactly and is
+short. A short leg is run again under the larger budget or ranked exactly, a leg that the larger budget leaves short
+is ranked exactly where its set holds at most 500,000 pieces, and a leg that is still short fails (`unavailable`,
+"semantic candidates incomplete: the vector index scan ended before it reached the nearest matching chunks …"): a
+leg is complete or refused, never partial. A search under a scope ranks the scope's pieces exactly and is
 not affected. How often a leg is short after such a change was not measured. The index is built again from the rows
 that are left once the change has ended ("How far the change is" above) and nothing waits to be retired. What waits
 is in three tables:
@@ -3757,12 +4034,22 @@ run" or "a run" without one of the two names is of an earlier run.
     ranking of the same pieces such an answer held 7.70 in the `text` space and 7.67 in the `piece` space, at the mean
     of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
     which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
-  - *A filter that leaves too few pieces for a first pass.* A first pass that returns fewer than 1,000 pieces has its
-    leg's visible set counted, up to 20,001 pieces. Where the pass has returned as many pieces as the set holds, the
-    answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 20,000 pieces, the
+  - *A filter that leaves too few pieces for a first pass.* A first pass (here and below of the session search of
+    `search.index: legacy`, the default) that returns fewer than 1,000 pieces has its leg's visible set counted, up
+    to 125,001 pieces. Where the pass has returned as many pieces as the set holds, the
+    answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 125,000 pieces, the
     statement is run again with an exact ranking of the set; where the set is larger, it is run again through the
-    index under the wider budget, as for the one search of the `piece` space above; and a leg that is still short
-    after its second execution is refused `unavailable` (`CONTRACT.md`). In the timed rehearsal, with 4,375 and with
+    index under the wider budget, as for the one search of the `piece` space above. A leg that is still short after
+    that pass, or whose pass its 5 s ended, has its set counted once more, up to 500,001 pieces: where the set holds
+    at most 500,000 pieces the statement is run a third time with an exact ranking of it, under the request's own
+    statement limit; and a leg whose set is larger, or of which an exact ranking returns fewer pieces than the
+    smaller of 1,000 and the number counted, is refused `unavailable` (`CONTRACT.md`). So that refusal now tells
+    of a visible set of more than
+    500,000 pieces or of a piece that was counted and could not be ranked (in the list of several terms also of a
+    term's leg that was full and came back short in a later execution); a count or an exact ranking that the
+    statement limit ends fails the request as any statement does there, without the refusal's words. In the
+    release that was timed the bound of the exact ranking was 20,000 pieces, its count went to 20,001, and a leg
+    that was still short after its second execution was refused. In the timed rehearsal, with 4,375 and with
     2,232 pieces visible by the `project` filter, a first pass ended its walk at its 200,000 entries with fewer pieces
     than its set held, and a count and an exact pass followed, in 143 and in 144 of the 144 searches, in each form and
     round. A search of those sets, as the client timed it, took 28.6 to 31.3 s at the median in the `text` space and
@@ -3772,24 +4059,65 @@ run" or "a run" without one of the two names is of an earlier run.
     exact pass of the `text` space, took 25.9 s, where the role's statement timeout was 30 s. A search under a scope
     that named the same sessions took 0.06 to 0.15 s at the median: one statement, an exact ranking, and no count.
     This is the release before the one retrieval of pieces, and its figures are that release's. `search_sessions`
-    under a filter without a scope now counts the pieces of the sessions that pass the filter first, to 20,001, and
-    where they are at most 20,000 it sends no pass through the index and ranks them exactly, reading the search rows
-    of those sessions alone; where they are more, it goes through the index (the specification of the one retrieval,
-    section 4.8, "The sequence, and what completes a leg"). An operand of the archive search is as described here.
+    under a filter without a scope now counts the pieces of the sessions that pass the filter first: to 125,001
+    where the pieces that those sessions' publications recorded under the served embedding space sum to at most
+    125,000, and to 20,001 where they sum to more, so that the count of a wide filter, which every such request
+    sends, stops where it stopped before (to tell the two the statement adds the recorded numbers session by
+    session and stops with the session that takes the sum past 125,000, so it reads the admitted sessions only
+    that far; measured on the team's deployment on 2026-12-10, with one reader and a diagnostic statement that
+    puts this sum around the count of before, not a load test: under the largest project there (7,100 sessions) a
+    count that took 23 to 27 ms takes 113 to 121 ms, under the second largest (1,300 sessions) 58 to 66 ms where
+    it took 20 ms, and 5 ms more under a project of 660 sessions). A publication records the number of its
+    generation's pieces with its last batch of passages (`ch_generation_lineage.pieces`, migration 028); a
+    generation that a release before that migration published has no number and counts as none in the sum, and
+    so does a session that is published under another embedding space, whatever number it has. A filter over
+    publications without a number is therefore taken for a small one however many pieces it leaves, and its
+    count runs to 125,001: under every filter, on an archive that holds such publications alone. Under the two
+    largest projects a count to 125,001 took 0.25 to 0.47 s on 2026-12-09, where the count to 20,001 took 0.03
+    to 0.05 s. The sum chooses where the count stops and nothing else: pieces are ranked exactly only where the
+    count itself found them within its bound.
+    Where the pieces are at most 125,000, or at most 20,000 where the recorded numbers say more, it sends no pass
+    through the index and ranks them exactly, reading
+    the search rows of those sessions alone; where they are more, it goes through the index, and a leg that comes
+    back short there is run again under the wider budget: a pass that then fills the leg is the answer, and only a
+    leg that is still short after it, or whose pass its 5 s ended, is counted once more and ranked exactly as above
+    (the specification of the one retrieval, section 4.8, "The sequence, and what completes a leg"). So an answer
+    can differ from the one that the release before gave, whose bound of the exact ranking was 20,000 pieces:
+    where a filter of `search_sessions` without a scope leaves 20,001 to 125,000 pieces (the 33,402 of "A filter
+    that leaves a fiftieth" above
+    are such a set), that release answered from a pass through the index or refused the search as incomplete, and
+    this one ranks the set exactly where the recorded numbers are within 125,000, so that the hits, the pieces
+    that represent them and their scores (in the hybrid mode the fused scores), their order and `total` can
+    change, toward the exact ranking (in the timed rehearsal a first pass's answer under that filter held 7.70 and
+    7.67 of the first ten sessions of the exact ranking, at the mean); for a leg that is walked first (a search
+    without a filter and without a scope, an operand of the archive search) the same
+    holds only where its first pass came back short over a set of 20,001 to 125,000 pieces, which that release ran
+    again through the index under the wider budget and this one ranks exactly; the bound changes nothing else of
+    an answer. A clause of a dashboard Search that is answered by clauses has the same bounds, with a field as a
+    filter of `search_sessions` without a scope and without one as a leg that is walked first; that release
+    answered no Search by clauses (`CONTRACT.md`, "Search by clauses").
+    At the rate
+    measured on the team's deployment on 2026-12-09 (the product's statements sent through psql, read-only: the
+    exact ranking of a project's 99,905 pieces in 1.8 to 2.4 s, of another's 203,569 in 3.3 to 3.9 s) the exact
+    ranking of a set within 125,000 pieces fits the 5 s that end a statement of a tool call of an MCP test run (an
+    admitted read), and the exact ranking that completes a leg of more than about 250,000 pieces is ended there.
+    An operand of the archive search is as described here: it is walked first and counted after a short pass.
   - *Where that time goes.* In the timed rehearsal it was the count's and the exact pass's, in both forms: each of the
     two statements read all 1,858,117 search rows of the sessions that the reader could see, of which 4,375 or 2,232
     passed the filter (seen in the rehearsal's log, for a `project` filter). The statements' text has the reason: each
     tests the filter on metadata that it brings for each search row, so a search row is read before its session's
     filter is known (by the code the other filters of a search are tested so too). The count stops at its cap, so
-    under a filter that more than 20,000 pieces pass it need not read every row, and what follows it then is the index
-    again and no exact pass. So under a filter that fewer pieces pass than the count's cap, what the two statements
+    under a filter that more than 20,000 pieces pass, that release's bound of an exact pass, it need not read every
+    row, and what follows it then is the index again and no exact pass. So under a filter that fewer pieces pass
+    than the count's cap, what the two statements
     read follows what the reader may see and not what the filter leaves; the sample is a third of the team's archive,
     and what the statements take on the whole of it, and whether each stays under the statement timeout there, was not
     measured. That is the release before the one retrieval of pieces: for its count and its exact pass
     `search_sessions` now tests the filter once a session, in the relation of the sessions it admits, and the two
     read the search rows of those sessions alone, each session's by its id (the specification of the one retrieval,
-    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). Where more than 20,000
-    pieces pass the filter and the search goes through the index, the statement of that walk builds no such
+    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). Where more pieces
+    pass the filter than the bound that the count applied (125,000, or 20,000 where the recorded numbers sum to
+    more than 125,000: above) and the search goes through the index, the statement of that walk builds no such
     relation for the walk: it tests each row that the walk is given against the row's own session. For that row it
     asks for the session's row, its published generation's and the row of that generation's revision, each by the
     columns of its primary key, and tests there what the relation tests of a session (that the source is no
@@ -3819,8 +4147,9 @@ run" or "a run" without one of the two names is of an earlier run.
     scope holds that has the admitted sessions; and the check that precedes every search in those two
     modes (whether a session that the index shows the reader is *pending* after a change of the embedding
     model: "What a reader is answered" above) still asks the owner's conditions once a source.
-    Under a filter and without a scope the count and the exact pass hold that relation, with the filter. The
-    statement of a walk there executes it in no semantic search, and in a hybrid search only for a text whose
+    Under a filter and without a scope the count and the exact pass of `search_sessions` hold that relation, with
+    the filter. The
+    statement of its walk there executes it in no semantic search, and in a hybrid search only for a text whose
     words together more than 10,000 word lists hold, or that has no indexable part: each row that the walk is
     given is tested itself, as said above. In the hybrid mode, where the typed text still has a word after its
     normalization and the walk has
@@ -3832,6 +4161,28 @@ run" or "a run" without one of the two names is of an earlier run.
     two ways; the relation is not executed. Where more lists hold them, or the text has no indexable part, the
     statement builds the relation and reads in one of the two ways over it: through the word index with a test of
     each list row against the relation's ids, or through both indexes for the relation's sessions.
+    A clause of a dashboard Search that is answered by clauses (`CONTRACT.md`, "Search by clauses") is answered
+    by the statements of the same retrieval over the sessions that pass its fields, and what the statement of its
+    walk holds depends on its fields: without a field the list of ids, as that of `search_sessions`. Under a field
+    of any kind but `tag:` it builds no relation for the walk and tests each row that the walk is given against
+    the row's own session, as that of `search_sessions` does under a filter. For that row it asks for the
+    session's row and its published generation's, for the row of the session's head revision unless every field
+    of the clause is `user:` (a clause's fields are of the head, where the filter of `search_sessions` is of the
+    published generation's revision), and under `status:` for the owner's target and the head revision's job
+    (for a job that is running also for the owner's indexing preference); each by the columns of its primary
+    key, the job by those of its unique key. It tests there that the source is
+    no tombstone and its owner one of the owners whose sessions the index shows the reader, who are selected once
+    for each place of the statement that tests a row; the clause's fields; and that the row is a piece of the
+    published generation. In the hybrid mode, where the clause's text still has a word after its normalization,
+    the walk's statement also holds the clause's own relation of the sessions that pass its fields, and its word
+    leg first has the bounded read of the word index, as above, whose rows it tests in the same way; the relation
+    is read where more lists hold the words than the bound or the text has no indexable part, in one of the two
+    ways. The count that goes before a clause's walk and the statement that ranks a clause's pieces exactly hold
+    the relation and read through it, under a field of any kind. A clause that has a field `tag:` anywhere holds
+    the relation in every statement: the statement of its walk asks that relation's ids for the session of each
+    row that the walk is given, and in the hybrid mode its word leg reads the word lists in one of the two ways
+    over the relation, with no bounded read of the word index before; a test of the row itself would build the
+    session's whole tag list for each tested row for which the tag's condition is evaluated.
     The list's sessions are those of the relation without a filter and a scope in every state in which each
     published generation that is set names a row of the generations, which every writer of the server keeps; the
     pointer itself has no constraint. In the
@@ -3849,12 +4200,29 @@ run" or "a run" without one of the two names is of an earlier run.
     archive search (the dashboard's list and its search with evidence) has a count and an exact pass of its own for an
     operand whose first pass comes back short. Its restrictions are conditions on the session rows of the statement's
     corpus and name no search row, so the lookup of metadata for each search row, which the rehearsal showed for
-    `search_sessions`, is not in its statements; how often a restriction is evaluated, and which search rows its count
-    and its exact pass read, is PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
+    `search_sessions`, is not in its statements; how often a restriction was evaluated, and which search rows its count
+    and its exact pass read, was PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
     2026-12-07 the plans of these two statements were read on the timed rehearsal's sample for the specification of a
     remedy (typed statements on a loaded host, no server; not part of this release's records): under each narrow
     restriction that was tried, in both forms, each read every search row of the table and matched it against the
-    corpus by a hash. The lexical mode has no such leg and sends neither statement (read in the code); the rehearsal
+    corpus by a hash. The two statements were rewritten after the one retrieval of pieces: the count and the exact pass
+    of an operand now ask for the search rows of each session that their corpus admits (its owner's indexing on, the
+    expression's required fields passed), by the session's id, in a subquery of its own, and nowhere else. On a suite's
+    archive of 31,820 search rows, on which the statements of before, planned with their values, scanned the table of
+    the search rows without a restriction and under each that the suite tries, the plans of the rewritten count, and of
+    the rewritten exact pass where it is sent, read rows of admitted sessions alone, through the index of the search
+    rows by session, at most once a session (a count that reaches its cap stops there), planned with their values and
+    generic, for a role's working memory of 64 MB and of 4 MB (`NarrowFilterLegTest`). The plans of `mode:semantic` are
+    planned under those; in the default mode the service first raises 4 MB to its floor of 16 MB, so those plans are of
+    64 MB and of 16 MB. The exact pass is sent where the count is within the exact bound of 125,000 pieces: in eight of
+    the suite's nine requests, the widest of them the one without a restriction, for which the reader who sees most
+    has 28,800 pieces in 96 sessions. The ninth is that request under an exact bound of 20,000 pieces, the bound
+    before 2026-12-09: the count reaches its cap, the second pass goes through the index, no exact pass is sent, and
+    the suite holds the count's plan alone. How a session's rows are reached stays PostgreSQL's
+    choice by cost. What the two statements take on an archive of a deployment's size is not in this text: the suite
+    holds their plans, not their time. The pass through the index that precedes them is as it was, so a list under a
+    narrow restriction still pays for that walk.
+    The lexical mode has no such leg and sends neither statement (read in the code); the rehearsal
     asked no word search, and what a word search for a text of many matches does under a filter is in "Very frequent
     words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's deployment on 2026-12-07,
     which ran the release before this one, a search by meaning with one tag as its filter was answered `unavailable`,
@@ -3898,10 +4266,14 @@ run" or "a run" without one of the two names is of an earlier run.
     rehearsal has that leg's first pass at 1.87 and 1.71 times the `piece` space's. In the timed rehearsal, under a
     filter that left a set within 20,000 pieces which the first pass did not fill, a search of either form waited for
     a count and an exact pass that each read every search row of the sessions that the reader could see ("What the
-    timed rehearsal measured" above). No remedy for either is built. Since the one retrieval of pieces the second, the
-    cost of the count and of the exact pass, is remedied for `search_sessions` and not for an operand of the archive
-    search: they read the search rows of the sessions that pass the filter alone; and the walk through the index
-    before the count is gone where the filter leaves at most 20,000 pieces.
+    timed rehearsal measured" above). No remedy for the first is built. The second, the cost of the count and of the
+    exact pass, is remedied: since the one retrieval of pieces for `search_sessions`, whose count and exact pass read
+    the search rows of the sessions that pass the filter alone, and for which the walk through the index before the
+    count is gone where the filter leaves at most 125,000 pieces (at most 20,000 where the admitted sessions'
+    recorded pieces sum to more than 125,000); and after it for an operand of the archive search,
+    whose count and exact pass ask for the search rows of the sessions that pass the expression's required fields,
+    session by session ("Where that time goes" above). An operand is still walked through the index before it is
+    counted.
   - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
   - *Leg H of the upload harness at its own size* (`chronicle/scripts/upload-bounds.py`). The leg is built for both
     forms: it runs in the one that `UPLOAD_BOUNDS_FORM` names, `piece` or `text`, with no default, its assertions
@@ -4247,6 +4619,8 @@ A role requires an immutable 40-character repository revision, a complete relati
 ## Indexed retrieval and SSD tuning
 
 API 1.1 retrieves only currently published chunks through a dedicated projection, replaced atomically with publication. Lexical search uses GIN with `@@`; vector candidates use normalized half-precision HNSW and are reranked by the cosine distance of their stored vectors, full precision in an embedding space of the form `piece` and half precision in one of the form `text` ("Vectors of a `text` space (migration 044)"). Indexed dimensions are explicitly bounded to 4000, including Nemotron's 2048 dimensions. Stored original vectors, which a space of the form `piece` has and one of the form `text` has not (it stores each vector scaled to unit length, as 2-byte floats), and historical source generations remain intact. Filtered ANN uses iterative scanning and live ACLs, but approximation/scan budgets can omit candidates: semantic/hybrid counts describe the returned ranking window, not a global archive total. API 1.0 is an explicit legacy exact-search compatibility path, not a fallback from failed ANN.
+
+A dashboard Search that fails `projection` with the UUIDs of a session and a chunk whose score is no finite number has met a stored vector of length zero (a space of the form `piece` alone can hold one). A Search that is answered by clauses (`CONTRACT.md`, "Search by clauses") in the Semantic mode fails so whenever its candidates include that chunk, while the chunk is published: there a candidate's score is one less its distance from the query, which for such a vector is no number. In the Hybrid mode a candidate's score is of its ranks and is finite, so the search answers, and can show that chunk as a word's place. Note the two UUIDs and report them.
 
 Set host-wide tuning on the shared provider, not an application's retired local-cluster options: `ponygirls.servicePostgres.randomPageCost = 1.1`, `effectiveIoConcurrency = 200` and `maintenanceIoConcurrency = 100` are SSD-oriented starting values. Provider options also expose explicit buffer/cache/maintenance memory budgets. These settings affect every database in that cluster; external databases are not modified. No RAM size is guessed, and fsync/synchronous-commit durability must remain enabled. This is not a storage benchmark: measure query plans/recall and the actual workload.
 
