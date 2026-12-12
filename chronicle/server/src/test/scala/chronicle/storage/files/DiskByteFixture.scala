@@ -9,6 +9,8 @@ import scala.util.Using
 private[chronicle] object DiskByteFixture {
   private val privateDirectory = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
 
+  enum InstallStep { case Write, Inode, BeforeLink, AfterLink, ShardForce, ObjectsForce, RootForce }
+
   final case class Root(base: Path, path: Path) {
     def reserve(): RootBinding = DiskImmutableBytes.reserveFrom(base, path, UUID.randomUUID())
     def adopt(binding: RootBinding): Unit = adopt(binding, ByteDiskIo)
@@ -16,6 +18,27 @@ private[chronicle] object DiskByteFixture {
     def open(binding: RootBinding): DiskImmutableBytes = open(binding, ByteDiskIo)
     private[files] def open(binding: RootBinding, io: ByteDiskIo): DiskImmutableBytes =
       DiskImmutableBytes.openFrom(base, path, binding, shared = true, io)
+    def openWithStops(binding: RootBinding)(before: InstallStep => Unit): DiskImmutableBytes = open(binding,new ByteDiskIo {
+      import InstallStep.*
+      override def write(file: java.nio.channels.FileChannel,buffer: java.nio.ByteBuffer): Int = {
+        before(Write); super.write(file,buffer)
+      }
+      override def point(at: DiskPoint): Unit = at match {
+        case DiskPoint.BeforeInstall => before(BeforeLink)
+        case DiskPoint.AfterInstall => before(AfterLink)
+        case _ => ()
+      }
+      override def force(file: java.nio.channels.FileChannel,target: ForceTarget): Unit = {
+        target match {
+          case ForceTarget.Inode => before(Inode)
+          case ForceTarget.Shard => before(ShardForce)
+          case ForceTarget.Objects => before(ObjectsForce)
+          case ForceTarget.Root => before(RootForce)
+          case _ => ()
+        }
+        super.force(file,target)
+      }
+    })
     def openExclusive(binding: RootBinding): DiskImmutableBytes = DiskImmutableBytes.openFrom(base, path, binding, shared = false, ByteDiskIo)
   }
 
@@ -32,6 +55,10 @@ private[chronicle] object DiskByteFixture {
     root.adopt(binding)
     run(root, binding)
   }
-  def observed(disk: DiskImmutableBytes): ObservedImmutableBytes = new ObservedImmutableBytes(disk, disk.putWithId)
+  def observed(disk: DiskImmutableBytes): ObservedImmutableBytes =
+    new ObservedImmutableBytes(disk, disk.putWithId, (root,token,input,selected,authorize) => selected match {
+      case Some(id) => disk.putReservedWithId(root,token,input,id)(authorize)
+      case None => disk.putReserved(root,token,input)(authorize)
+    })
   def finalPath(root: Path, id: ObjectId): Path = root.resolve(FileLayout.Objects).resolve(id.shard.hex).resolve(FileLayout.finalName(id))
 }

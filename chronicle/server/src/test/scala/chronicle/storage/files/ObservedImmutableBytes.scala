@@ -3,8 +3,9 @@ package chronicle.storage.files
 /** Test-only instrumentation for archive placement integrations. Hooks may fail or stop at barriers. */
 private[chronicle] final class ObservedImmutableBytes(
     underlying: ImmutableBytes,
-    putSelected: (WriterToken, BoundedBlocks, ObjectId) => Prepared
-) extends ImmutableBytes {
+    putSelected: (WriterToken, BoundedBlocks, ObjectId) => Prepared,
+    reserved: (RootBinding, WriterToken, BoundedBlocks, Option[ObjectId], ObjectId => Unit) => Prepared
+) extends ReservedObjectBytes {
   import ObservedImmutableBytes.Operation
   private val history = scala.collection.mutable.ArrayBuffer.empty[Operation]
   def operations: Vector[Operation] = synchronized { history.toVector }
@@ -26,6 +27,12 @@ private[chronicle] final class ObservedImmutableBytes(
     }
     afterPrepare(prepared)
     prepared
+  }
+  def putReserved(root: RootBinding, token: WriterToken, input: BoundedBlocks)(authorize: ObjectId => Unit): Prepared = {
+    record(Operation.Put(token, input.length))
+    val made = reserved(root, token, input, chooseId(token.shard), authorize)
+    afterPrepare(made)
+    made
   }
   def read(id: ObjectId, offset: Long, count: Int): Array[Byte] = {
     record(Operation.Read(id, offset, count))
@@ -49,6 +56,13 @@ private[chronicle] object ObservedImmutableBytes {
   }
   def memory(): ObservedImmutableBytes = {
     val memory = new MemoryImmutableBytes
-    new ObservedImmutableBytes(memory, memory.putWithId)
+    val random = new java.security.SecureRandom()
+    new ObservedImmutableBytes(memory, memory.putWithId, (_,token,input,selected,authorize) => {
+      val id = selected.getOrElse(ObjectId.generate(token.shard,random))
+      try { memory.read(id,0,0); throw ByteFailure.Collision(id) }
+      catch { case _: ByteFailure.Missing => () }
+      authorize(id)
+      memory.putWithId(token,input,id)
+    })
   }
 }
