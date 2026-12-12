@@ -318,14 +318,14 @@ final class MongoTransferPublicationPiecesTest extends munit.FunSuite with Mongo
 final class MongoTransferPublicationPiecesMeasurementsTest extends munit.FunSuite with MongoTransferPublicationPiecesFixtures {
   override val munitTimeout: Duration = 5.minutes
 
-  private def population(storage: MongoStorage, claim: Claim, origin: UUID, n: Int, linked: Boolean): Unit = {
+  private def population(storage: MongoStorage, claim: Claim, origin: UUID, n: Int, linked: Boolean, summary: String = "population"): Unit = {
     val originRow = generation(claim, origin, n, current = false)
     val passage = Outline.root(claim.sessionId, pieces = 1, perPassage = 1, perWindow = 1, "population").passage(0)
     storage.writing { unit =>
       GenerationDocs.insert(unit, originRow, None)
       PassageDocs.collection.in(unit).insert(PassageDocs.document(origin, passage))
     }
-    val content = Chunk(id(0L, 0L), claim.sessionId, "dense", "population", Nil, List(Span("k0-dense", 0, 5)), 0.0)
+    val content = Chunk(id(0L, 0L), claim.sessionId, "dense", summary, Nil, List(Span("k0-dense", 0, 5)), 0.0)
     val batch = 2048
     (0 until n).grouped(batch).foreach { group =>
       val docs = group.map { ordinal =>
@@ -342,7 +342,9 @@ final class MongoTransferPublicationPiecesMeasurementsTest extends munit.FunSuit
     val claim = claimed(storage)
     val origin = id(0L, 32L)
     val n = 100000
-    population(storage, claim, origin, n, linked = true)
+    population(storage, claim, origin, n, linked = true, summary = "雪" * 1000)
+    val sampled = storage.reading(PieceDocs.collection.in(_).get(PieceDocs.key(origin, 0))).map(ContentRows.size).get
+    println(s"chronicle-mongodb pieces: $n pieces, representative product BSON $sampled bytes")
     val at = witness(storage)
     val log = new StatementLog(fixture)
     try {
@@ -363,6 +365,17 @@ final class MongoTransferPublicationPiecesMeasurementsTest extends munit.FunSuit
       assertEquals(read("early", None).page.records, Vector(row(1)))
       assertEquals(read("late", after(n - 1)).page.records, Vector(row(n)))
       assertEquals(read("EOF", after(n)).page, Page(Vector.empty, None))
+      def physical(label: String, previous: Option[Int]): Unit = {
+        val cursor = previous.map(i => Cursor(Kind.Piece, at.snapshot,
+          CursorPosition.Keyset(Key(Kind.Piece, Vector(Part.Id(origin), Part.Num(i), Part.Id(id(0L, n.toLong - i)))))))
+        val measured = log.during { storage.reading(MongoTransferPublicationPieces.page(_, at, Kind.Piece, cursor, one)); () }
+        val pieces = measured.filter(_.collection == PieceDocs.collection.name)
+        println(s"chronicle-mongodb pieces: kind 46 $label ${pieces.map(_.keys).sum}/${pieces.map(_.documents).sum} keys/documents")
+        assert(!pieces.exists(_.scanned))
+      }
+      physical("early", None)
+      physical("late", Some(n - 2))
+      physical("EOF", Some(n - 1))
       val over = intercept[TransferFailure](MongoTransferPublicationPieces.admitOrigin(origin, n.toLong + 1L, n.toLong + 1L))
       assertEquals((over.code, over.kind, over.range), (Refusal.Limit, Some(Kind.PieceLink), Some(rangeOf(key(row(1))))))
       val chunk = Chunk(id(0L, n.toLong + 1L), claim.sessionId, "dense", "last", Nil, List(Span("k0-dense", 0, 5)), 0.0)
@@ -387,20 +400,36 @@ final class MongoTransferPublicationPiecesMeasurementsTest extends munit.FunSuit
     val end: Record.PieceLink = Record.PieceLink(following, id(0L, 1L), 0, 0)
     def atRow(at: ExportWitness.Target, r: Record.PieceLink): Option[Cursor] = Some(Cursor(Kind.PieceLink, at.snapshot, CursorPosition.Keyset(key(r))))
     val at = witness(storage)
-    MongoTransferPublicationPieces.admitGap(gap, Some(following))
-    val measured = storage.reading(MongoTransferPublicationPieces.measured(_, at, Kind.PieceLink, atRow(at, start), one))
+    import MongoTransferPublicationPieces.{admitOrder, OriginCensus}
+    val census = Vector(OriginCensus(first, 1, 1, 0), OriginCensus(id(0L, 2L), gap / 2, 0, gap / 2),
+      OriginCensus(id(Long.MaxValue, 0L), gap - gap / 2, 0, gap - gap / 2), OriginCensus(following, 1, 1, 0))
+    admitOrder(census.iterator)
+    def read(label: String, at: ExportWitness.Target, from: Record.PieceLink): MongoTransferPublicationPieces.Measured = {
+      val log = new StatementLog(fixture)
+      var actual = Option.empty[MongoTransferPublicationPieces.Measured]
+      val start = System.nanoTime()
+      val statements = try log.during { actual = Some(storage.reading(MongoTransferPublicationPieces.measured(_, at, Kind.PieceLink, atRow(at, from), one))) }
+      finally log.close()
+      val live = statements.filter(_.collection == PieceDocs.collection.name)
+      println(s"chronicle-mongodb pieces: gap $label ${live.map(_.keys).sum}/${live.map(_.documents).sum} keys/documents, ${(System.nanoTime() - start) / 1000000} ms")
+      assert(!live.exists(_.scanned))
+      actual.get
+    }
+    val measured = read("between origins", at, start)
     assertEquals(measured.page.records, Vector(end))
     assert(measured.gapVisits >= gap.toLong)
     println(s"chronicle-mongodb pieces sparse: ${measured.gapVisits} visits, ${measured.nativeBytes} BSON/seek bytes")
     val late = id(-1L, -2L)
     population(storage, claim, late, gap, linked = false)
     val trailed = witness(storage)
-    assertEquals(storage.reading(MongoTransferPublicationPieces.page(_, trailed, Kind.PieceLink, atRow(trailed, end), one)), Page(Vector.empty, None))
+    admitOrder((census :+ OriginCensus(late, gap, 0, gap)).iterator)
+    val tail = read("trailing", trailed, end)
+    assertEquals(tail.page, Page(Vector.empty, None))
     val middle = id(Long.MaxValue, -1L)
     population(storage, claim, middle, 1, linked = false)
     val after = witness(storage)
     val beforeRefusal = storage.reading(_.head)
-    val over = intercept[TransferFailure](MongoTransferPublicationPieces.admitGap(gap.toLong + 1L, Some(following)))
+    val over = intercept[TransferFailure](admitOrder((census.init :+ OriginCensus(middle, 1, 0, 1) :+ census.last).iterator))
     assertEquals((over.code, over.kind, over.range), (Refusal.Limit, Some(Kind.PieceLink), Some(rangeOf(key(end)))))
     assertEquals(intercept[TransferFailure](storage.reading(MongoTransferPublicationPieces.page(_, after, Kind.PieceLink, atRow(after, start), one))).code, Refusal.Limit)
     assertEquals(storage.reading(_.head), beforeRefusal)
