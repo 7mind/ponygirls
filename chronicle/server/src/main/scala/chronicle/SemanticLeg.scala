@@ -120,8 +120,12 @@ private[chronicle] object SemanticLeg {
     * through the index) and `rows` reports each leg's rows by key, as [[complete]] takes them; `recount(cap)`
     * counts the set again up to `cap`. A set of at most `exact` is ranked exactly, every leg in the one execution,
     * and no index pass is sent. A larger one goes through the index, and the legs that came back short are run
-    * again and completed as [[complete]] does ([[again]]), with the set's size known for every leg. A leg that is
-    * short in its last execution fails the request: never a silently partial window. */
+    * again and completed as [[complete]] does ([[again]]), with the set's size known for every leg and read
+    * against `exact`: after a count that stopped at the limit above the gate a short leg is therefore not ranked
+    * exactly before its second pass, whatever the budget's exact bound. A search under a filter goes on so. The
+    * Archive's list does not give such a count here: its legs go on as [[complete]] takes them, which counts a
+    * short leg against the budget's exact bound ([[PostgresArchiveIndex]]). A leg that is short in its last
+    * execution fails the request: never a silently partial window. */
   def counted[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K],visible: Long,exact: Int)(recount: Int => Long)(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long]): A =
     if(visible<=exact) {
       val only=execute(legs.map(_ -> LegPass.Exact).toMap)

@@ -4095,9 +4095,13 @@ run" or "a run" without one of the two names is of an earlier run.
     of each the published generation's row, its profile's space and the recorded number). Where the count finds at
     most 125,000 pieces, or at most 20,000 where the sum was above, the page statement is sent once, every operand
     ranked exactly over the search rows of those sessions, and no pass through the index is sent. Where it finds
-    more, the operands go through the index as before, an operand that comes back short is run again under the
-    wider budget, and the set is counted once more, to 500,001, only before the exact ranking that completes a
-    leg which is still short then. In the default mode a request whose first operand has a word sends one
+    more, the operands go through the index as before. After a count to 125,001 that found more, an operand that
+    comes back short is run again under the wider budget, and where one is still short then the set is counted
+    once more, to 500,001: at most 500,000 pieces are ranked exactly, and more are refused. After a count that
+    stopped at 20,001 the request goes on as one without a required field does after its first pass: an operand
+    that comes back short is counted to 125,001 and, where the set holds at most 125,000 pieces, ranked exactly
+    at once, and only above that run again under the wider budget. The sum lets the first count stop early and
+    decides nothing of what follows a short pass. In the default mode a request whose first operand has a word sends one
     statement before its count: `LOCK TABLE ch_revision_info,ch_lineage_segments,ch_search_chunks IN ACCESS SHARE
     MODE`, the lock that any read of those tables takes, asked for in the order in which that request's page
     statement names the three. The count names the search rows before the lineages' segments, and a start of

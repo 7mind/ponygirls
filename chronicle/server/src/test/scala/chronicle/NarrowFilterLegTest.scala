@@ -149,13 +149,20 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * the gate, and the page once, every leg exact. No pass through the index. */
   private def countedFirst(search: Boolean,locked: Boolean): List[String] =
     List.fill(5)("set")++(if(locked) List("lock") else Nil)++List("gated count")++sentPage(search,exact=true)
-  /** The sequence of a read under a required field whose set the count found above the exact bound, where both
-    * passes through the index end after one batch that holds rows of sessions that are not admitted alone (unit
-    * LC, with unit MF's completion): the settings, the count behind the gate, the page through the index, the
-    * second pass's two settings and the page through the index again, the count once more up to the completion's
-    * bound, and the page with the leg exact. */
+  /** The sequence of a read under a required field whose count went to the exact bound's limit and found the set
+    * above the bound, where both passes through the index end after one batch that holds rows of sessions that
+    * are not admitted alone (unit LC, with unit MF's completion): the settings, the count behind the gate, the
+    * page through the index, the second pass's two settings and the page through the index again, the count once
+    * more up to the completion's bound, and the page with the leg exact. */
   private def countedAndWalked(search: Boolean): List[String] =
     List.fill(5)("set")++List("gated count")++sentPage(search,exact=false)++List("set","set")++sentPage(search,exact=false)++List("count")++sentPage(search,exact=true)
+  /** The sequence of a read under a required field whose count stopped at the limit above the gate, where the
+    * first pass through the index ends after one batch that holds rows of sessions that are not admitted alone
+    * (unit LC, the coordinator's ruling 3 of the unit): the settings and the count behind the gate, and then what
+    * a read without a count before its walk sends ([[shortLeg]]): the page through the index, the count against
+    * the exact bound, which finds the set within it, and the page with the leg exact. */
+  private def gatedAndWalked(search: Boolean): List[String] =
+    List.fill(5)("set")++List("gated count")++sentPage(search,exact=false)++List("count")++sentPage(search,exact=true)
 
   /** Connections on which the first execution of a statement that `armed` takes fails as the driver fails a
     * statement that PostgreSQL cancelled (SQLSTATE 57014), and is not sent. They keep, in order and over all of
@@ -700,7 +707,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       val found=failures.result()
       assert(found.isEmpty,found.mkString(s"${found.size} of the plans' checks do not hold:\n","\n",""))
     },
-    "unit LC (the list counts first), the gate and the bound through the port: the count that a request under a required field sends before its legs is taken to one piece above the exact bound where the pieces that the publications of the admitted sessions recorded sum to at most the gate's pieces, and to one piece above the bound of before unit MF where they sum to more; the statement says which limit it applied and the read decides by the bound of that limit: a set that the count found within it is ranked exactly in one page statement, with no pass through the index, and a count that stopped at its limit is walked, and completed where both walks come back short; at the exact bound's edge a set of the bound's pieces is ranked exactly and a set of one piece more is walked; a recorded number chooses the limit and never the route: where the numbers say less than the rows, the gate holds, the count goes to the exact bound's limit and finds the set above the bound, and the set is walked; the answer is the exact ranking's wherever both walks end after one batch; for the list and for a search in a column's order" -> { (s,made) =>
+    "unit LC (the list counts first), the gate and the bound through the port: the count that a request under a required field sends before its legs is taken to one piece above the exact bound where the pieces that the publications of the admitted sessions recorded sum to at most the gate's pieces, and to one piece above the bound of before unit MF where they sum to more; the statement says which limit it applied and the read decides by the bound of that limit: a set that the count found within it is ranked exactly in one page statement, with no pass through the index; a count that went to the exact bound's limit and found more is walked, and completed where both walks come back short; one that stopped at the limit above the gate is walked and then counted against the exact bound, as a read without a count before its walk; at the exact bound's edge a set of the bound's pieces is ranked exactly and a set of one piece more is walked; a recorded number chooses the limit and never the route: where the numbers say less than the rows, the gate holds, the count goes to the exact bound's limit and finds the set above the bound, and the set is walked; the answer is the exact ranking's wherever both walks end after one batch; for the list and for a search in a column's order" -> { (s,made) =>
       // Both passes through the index end after one batch of the scan, which holds rows of sessions that are not
       // admitted alone (the group `hidden` and the rows that are no pieces stand nearest the query): a set above
       // its bound is walked twice, counted once more and ranked exactly in a third execution (unit MF).
@@ -727,8 +734,10 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         val (expected,ranked,within,after)=under(starved.copy(gatePieces=pieces,gatedScanChunks=gatedBound))
         assertEquals((ranked,within,after),(countedFirst(search,locked=false),(pieces.toLong,true),Nil),s"$route: recorded pieces within the gate")
         assert(expected._1.nonEmpty && expected._1.forall(made.rare.contains) && expected._2>=expected._1.size,s"$route: the exact ranking's page is of sessions of rare: $expected")
-        // One piece less in the gate: the count stops one piece above the bound of its limit, and the set is walked.
-        assertEquals(under(starved.copy(gatePieces=pieces-1,gatedScanChunks=gatedBound)),(expected,countedAndWalked(search),(gatedBound+1L,false),List(pieces.toLong)),s"$route: recorded pieces above the gate")
+        // One piece less in the gate: the count stops one piece above the bound of its limit, which says nothing of
+        // the exact bound. The read goes on as without a count before its walk: the walk, which comes back short,
+        // the count against the product's exact bound, which finds the set, and the page with the leg exact.
+        assertEquals(under(starved.copy(gatePieces=pieces-1,gatedScanChunks=gatedBound)),(expected,gatedAndWalked(search),(gatedBound+1L,false),List(pieces.toLong)),s"$route: recorded pieces above the gate")
         // Above the gate and within the bound of that limit: ranked exactly, by that bound.
         assertEquals(under(starved.copy(gatePieces=pieces-1,gatedScanChunks=pieces)),(expected,countedFirst(search,locked=false),(pieces.toLong,false),Nil),s"$route: recorded pieces above the gate, the set within the bound of that limit")
         // The exact bound's edge, within the gate: a set of the bound's pieces, and a set of one piece more, whose
@@ -736,11 +745,15 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(under(starved.copy(exactScanChunks=pieces,gatePieces=pieces,gatedScanChunks=gatedBound)),(expected,countedFirst(search,locked=false),(pieces.toLong,true),Nil),s"$route: an exact bound of the set's pieces")
         assertEquals(under(starved.copy(exactScanChunks=pieces-1,gatePieces=pieces,gatedScanChunks=gatedBound)),(expected,countedAndWalked(search),(pieces.toLong,true),List(pieces.toLong)),s"$route: an exact bound one piece below the set")
         // The gate and the exact bound one number, as the product has them, one piece below the set. With the
-        // numbers as recorded they are above the gate. With one session's number gone they say less than the
-        // rows and are within the gate: the count goes to the exact bound's limit, finds the set above the bound,
-        // and the set is walked: the numbers chose the limit, the count decided.
+        // numbers as recorded they are above the gate: the count stops at the limit above the gate, and the read
+        // goes on as without it: the walk, the count against the exact bound, which stops one piece above it, the
+        // second pass, the count once more up to the completion's bound and the page with the leg exact. With one
+        // session's number gone they say less than the rows and are within the gate: the count goes to the exact
+        // bound's limit, finds the set above the bound, and the set is walked: the numbers chose the limit, the
+        // count decided.
         val edge=starved.copy(exactScanChunks=pieces-1,gatePieces=pieces-1,gatedScanChunks=gatedBound)
-        assertEquals(under(edge),(expected,countedAndWalked(search),(gatedBound+1L,false),List(pieces.toLong)),s"$route: the numbers as recorded, above the gate")
+        val walkedAsWithout=List.fill(5)("set")++List("gated count")++sentPage(search,exact=false)++List("count","set","set")++sentPage(search,exact=false)++List("count")++sentPage(search,exact=true)
+        assertEquals(under(edge),(expected,walkedAsWithout,(gatedBound+1L,false),List(pieces.toLong,pieces.toLong)),s"$route: the numbers as recorded, above the gate")
         def said(number: Int): Unit = s.db.transaction { c => assertEquals(Sql.exec(c,"UPDATE ch_generation_lineage SET pieces=? WHERE generation=(SELECT published FROM ch_sources WHERE id=?)",number.toLong,made.rare.head),1); () }
         said(0)
         try {
@@ -770,7 +783,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         door(s,starved.copy(gatePieces=pieces-1,gatedScanChunks=gatedBound,completedScanChunks=gatedBound)) { d =>
           val (page,sent)=d.executed(request.send(d.index))
           assertEquals(((page.rows.map(_.head.id),page.total),sequence(sent)),
-            (expected,List.fill(5)("set")++List("gated count")++sentPage(search,exact=false)++List("count")++sentPage(search,exact=true)),route)
+            (expected,gatedAndWalked(search)),route)
           // The count behind the gate stopped one piece above its limit's bound; the count that follows the short
           // walk goes to the exact bound's limit and finds the set.
           val counts=sentBy(sent)._1

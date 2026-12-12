@@ -991,19 +991,29 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     }
     /** The page statement's executions, with the legs' rows of each. Under a required field (a top-level conjunct
       * without a text, [[ParsedArchiveExpression.candidateFilter]]; a field under OR is none) the terms' one
-      * visible set is counted first, behind the gate ([[gatedCount]]), and the legs are completed as
-      * [[SemanticLeg.counted]] decides: a set within the exact bound of the count's limit is ranked exactly in
-      * one execution, and no pass through the vector index is sent. The count names the search rows before the
-      * lineages' segments; where the page names the segments first, which it does where its first term has a
-      * word query, the lock statement of that order is sent before the count
-      * ([[PostgresArchiveIndex.hybridLocks]]). Without a required field the legs go through the index first, and
-      * are counted where they came back short ([[SemanticLeg.complete]]); without a leg the page is sent once. */
-    def completed[A](execute: Map[Int,LegPass] => A)(rows: A => Map[Int,Long]): A =
+      * visible set is counted first, behind the gate ([[gatedCount]]): a set that the count found within the
+      * bound of the limit that it applied is ranked exactly in one execution, and no pass through the vector index
+      * is sent ([[SemanticLeg.counted]]). A count that went to the exact bound's limit and found more is the
+      * count that a leg gets after a short pass, taken before the pass: the legs go through the index with the
+      * set's size known ([[SemanticLeg.counted]]). A count that stopped at the limit above the gate says that the
+      * set is above `gatedScanChunks` and nothing of the exact bound, so it decides nothing more: the gate lets
+      * the count before the walk stop early, and what follows a short walk is what follows it without a count
+      * before it, the count against the exact bound and the exact ranking of a set within it
+      * ([[SemanticLeg.complete]]). The count names the search rows before the lineages' segments; where the page
+      * names the segments first, which it does where its first term has a word query, the lock statement of that
+      * order is sent before the count ([[PostgresArchiveIndex.hybridLocks]]). Without a required field the legs
+      * go through the index first, and are counted where they came back short ([[SemanticLeg.complete]]);
+      * without a leg the page is sent once. */
+    def completed[A](execute: Map[Int,LegPass] => A)(rows: A => Map[Int,Long]): A = {
+      def walked: A = SemanticLeg.complete(c,budget,legs)(execute)(rows)((_,cap) => visible(cap))
       if(bounded && parsed.candidateFilter!=True) {
         if(wordQueries(parsed).contains(legs.head)) Sql.exec(c,PostgresArchiveIndex.hybridLocks)
         val (size,few)=gatedCount(c,reader,query,parsed,PostgresSearch.compared(stored))
-        SemanticLeg.counted(c,budget,legs,size,if(few) budget.exactScanChunks else budget.gatedScanChunks)(visible)(execute)(rows)
-      } else SemanticLeg.complete(c,budget,legs)(execute)(rows)((_,cap) => visible(cap))
+        if(few) SemanticLeg.counted(c,budget,legs,size,budget.exactScanChunks)(visible)(execute)(rows)
+        else if(size<=budget.gatedScanChunks) SemanticLeg.counted(c,budget,legs,size,budget.gatedScanChunks)(visible)(execute)(rows)
+        else walked
+      } else walked
+    }
     val rows=materialization match {
       case None =>
         completed { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2).map(_._1)
