@@ -396,6 +396,7 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
     val transferred = ok(d("column-to-fallback",Cards,replay))
     assertEquals((ids(transferred),transferred.page.total),(List(tied(1).id),4L))
     assertEquals(transferred.page.rows,walked.slice(1,2))
+    assertEquals(transferred.evidence,List(ArchiveSearchEvidence(tied(1).id,Nil)))
     c.purge(tied.head)
     for(surface <- both) refusedWith(d("purged-anchor",surface,replay),"conflict")
   }
@@ -420,23 +421,30 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
     assert(changed)
   }
 
-  unchanged("D8: observe changed literal reach on table and fallback; preserve unpublished title and pinned Find") { c =>
+  scenario("D8: observe changed literal reach on table and fallback; preserve unpublished title and pinned Find") { (c,d) =>
     val stems = c.publish("stem-runs","Track notes",List(Note("it runs swiftly")))
     val running = c.publish("literal-running","Race notes",List(Note("running -> the shed")),context=List("contextonly ledger"))
     val growing = c.publish("ahead-content","Project record",List(Note("old material")))
     c.publish("annotation-only","Field report",List(Note("dry gravel",tags=List("tagonly"),summary="summaryonly")))
     c.advance(growing.role,List("aheadonly material"))
     val raw = c.head("unpublished","unpublishedlabel",texts=List("unpublishedbody"))
-    (stems,running,raw)
-  } { case ((stems,running,raw),d) =>
+    def lexical(surface: Surface,label: String,term: String): ArchiveSearchResult = {
+      val query = ranked(s"mode:lexical $term")
+      val result = ok(d(label,surface,query))
+      val page = result.page
+      assertEquals((page.textScope,page.annChunkLimitPerOperand,page.relevanceOrdered),
+        (ArchiveTextScope.ExactLexical,None,query.preferRelevance),s"$surface $label")
+      result
+    }
     val contrasts = List("running","unn","\"->\"","the","unpublishedbody","aheadonly","contextonly","summaryonly","tagonly")
     for(surface <- both) {
-      contrasts.foreach { term => ok(d(s"D8-$term",surface,ranked(s"mode:lexical $term"))) }
-      val title = ok(d("D8-title",surface,ranked("mode:lexical unpublishedlabel")))
+      contrasts.foreach { term => lexical(surface,s"D8-$term",term) }
+      val title = lexical(surface,"D8-title","unpublishedlabel")
       exact(title,List(raw))
       assertEquals((row(title,raw).matchedView,row(title,raw).publishedView),(Some(headOnly),None))
       if(surface==Cards) assertEquals(places(title,raw),Nil)
     }
+    c.advance(running.role,List("replacement head"))
     val find = d.find("literal-Find",running,"unn")
     assertEquals((find.view,find.hits,find.nextCursor),(running.published.get,List(MessageSearchHit("m0",0)),None))
     val noStem = d.find("Find-does-not-stem",stems,"running")
