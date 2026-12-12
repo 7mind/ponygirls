@@ -98,8 +98,17 @@ final class MongoTransferArchiveImportReceiptsTest extends ServerSuite {
     refuseBeforeReservation(db, seed(receipt, tombstone, attempt), attempt, Refusal.MissingLink, One)
   }
 
+  database.test("a retained append cannot point its base at a different source after purge") { db =>
+    val identity = UploadFixtures.source()
+    val declaration = UploadFixtures.declaration(identity, 1, first, Some(first))
+    val (append, _) = terminal(declaration, first, empty, Terminal.Aborted, 0, session = F.id(821))
+    val purged = Record.Source(F.id(822), "a", append.sourceKey, 1, None, true)
+    refuseBeforeReservation(db, seed(purged, append), append, Refusal.MissingLink, One)
+  }
+
   database.test("a sparse marker cannot advance records at an unchanged raw offset across source pages") { db =>
-    val whole = first ++ additional ++ additional
+    val tail = additional.copy(messages = additional.messages.map(_.copy(id = "m2", recordIndex = 2)))
+    val whole = first ++ additional ++ tail
     val declaration = UploadFixtures.declaration(UploadFixtures.source(), 0, whole, None)
     val (parent, _) = abandoned(declaration, whole, 4)
     val previous = marker(parent.upload, 0, first, first)

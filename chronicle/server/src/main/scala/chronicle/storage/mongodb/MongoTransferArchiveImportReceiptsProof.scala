@@ -159,6 +159,9 @@ private[mongodb] object MongoTransferArchiveImportReceiptsProof {
       supplied <- resolved(r, resolve)
       a <- IO(located(r) {
         val open = Admission.decode(UploadOpen.codecJson, supplied.declaration, meter(r))._1
+        // A nonzero head was required at open. Purge can remove its cut, but not the source identity.
+        if (open.expectedRevision > 0) need(archive.sources.get(r.session).exists(s =>
+          s.owner == r.owner && s.key == r.sourceKey && s.head >= open.expectedRevision), r, Refusal.MissingLink)
         val binding = binds.get(intentKey(r.owner, r.sourceKey, r.request))
         val base = Option.when(r.append)(cut(r, open.expectedRevision, r.base.rawBytes == r.end.rawBytes)).flatten
         val committed = Option.when(r.terminal == Terminal.Committed) {
