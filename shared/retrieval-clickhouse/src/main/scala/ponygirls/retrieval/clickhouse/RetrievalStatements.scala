@@ -1,6 +1,7 @@
 package ponygirls.retrieval.clickhouse
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.UUID
 import ponygirls.clickhouse.{Columns, Parameter, Record, Row, SnapshotQuery, SnapshotTable, StagedTable}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{LexPlan, LexicalRule, Predicate}
@@ -449,6 +450,8 @@ private[clickhouse] object RetrievalStatements {
   val ChunkFrameBytes = 1024 * 1024
   val SearchRows = 8192
   val SearchBytes = 8L * 1024 * 1024
+  /** `headNames` returns one unescaped UUID per matching key in JSONEachRow, including a newline per row. */
+  val HeadNameAnswerRowBytes: Long = "{\"generation\":\"\"}\n".length + new UUID(0L, 0L).toString.length
   /** The most terms on the beginnings of keys that the tables of one statement are declared with, all its tables
     * together. Each is a field of the statement's request, of which the server takes 1 000 with everything else the
     * request carries (the engine's bound on a request), and a term of the statement's text. A query by words reads the
