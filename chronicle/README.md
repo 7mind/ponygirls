@@ -562,6 +562,61 @@ The held-proof migration creates only its checkpoint relation, once under the fi
 A transfer freeze now expects the layout left by this start. A database started only by an earlier build
 is refused by a freeze until this build has started it once. Nothing in a transfer is accepted as a live seal.
 
+**Earlier-space preparation (internal; no producer is connected).** The memory and PostgreSQL workers
+can now create a headless target, then prove a single earlier publication and reproduce it up to a sealed,
+**uninstalled** restore stage. A claimed ordinary omission must be reconciled before touching its recorded
+index point. A failed proof does not detach the empty life: a different writer may have a draft there.
+Purge detaches it normally. Neither the empty life nor the sealed restore makes a piece searchable.
+
+Each step releases its Chronicle and retrieval guards. The separate restore journal names the source proof,
+actual replacement mapping, description seek and pair commitment, appended digest, verification offset and
+exact stage. A lost acknowledgement is checked on a fresh joint unit; a repeated page must compare equal
+through the port. A new proof after a consent cycle can replace only the last assigned restore token in that
+life and version. Collection of abandoned bytes doesn't consume that anchor. Memory reopen means a new
+worker on the same archive, not restart durability.
+
+The held proof commits the whole publication, not each nonfinal leaf. If stored evidence changes after
+proof, a nonfinal append can therefore checkpoint different bytes. The checkpoint folds what the port
+actually accepted; reopening continues that fold, never rehashes the already staged prefix. At seal,
+`held-content-changed` ends a mismatching attempt, abandons its exact token and invalidates its proof
+in the same unit. Nothing is installed. Even if the source has since been repaired, that attempt's work
+is lost: opening the session again proves it afresh before replacing the abandoned stage.
+
+On an owned durable PostgreSQL cluster (`work_mem=4MB`, fsync, synchronous commit and full-page writes
+on), a two-piece source cost one 105-byte life tuple before proof. Removing the last piece's posting
+then left the same life plus a 381-byte proof-omission tuple, **no** restore checkpoint and no description.
+Across the life and two journal relations (including TOAST and indexes), allocation relative to before
+creation was unchanged after creation and up 16,384 bytes after omission. Allocated pages and individual
+tuple images are different measures; the zero allocation delta does not make the life free.
+
+For an 80,096-piece version-zero legacy root, one generated tag, 256 Float32 dimensions, the load was
+90.92 at planting, 98.93 at the first preparation read and 75.31 at completion. The measured pool's
+socket traffic includes protocol framing; it excludes planting, the separate tuple sampler and purge.
+
+| Phase | Calls | JDBC executions | Socket bytes, both directions | Checkpoint writes | Sum of call times |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Observe absent / create life | 2 | 52 | 57,557 | 0 | 0.047 s |
+| Prove the legacy publication under the live target fence | 738 | 19,927 | 218,098,040 | 738 | 20.904 s |
+| Bind, reproduce description, begin restore | 5 | 297 | 279,232 | 5 | 0.232 s |
+| Append actual legacy leaves | 626 | 53,210 | 793,359,143 | 626 | 69.295 s |
+| Reopen midway without fetching a component | 1 | 58 | 58,102 | 0 | 0.040 s |
+| Verify through the final uninstalled seal | 626 | 45,074 | 306,723,594 | 626 | 36.131 s |
+
+Across all 1,998 calls: 118,618 JDBC executions and 1,318,575,668 socket bytes versus 82,018,304 raw
+component bytes. Proof maxima were 28 executions and 344,727 bytes per call; append maxima were 85 and
+1,268,005; verification maxima were 74 and 490,288. Proof checkpoint tuple images totaled 281,330 bytes
+(maximum 453), restore checkpoints 2,459,772 (maximum 1,990). These aren't WAL bytes. The longest
+observed interval from the owner row-lock reply to commit was 77.94 ms in proof, 677.30 ms in append,
+333.88 ms in verification. No lock spans calls. The table measures writer time, not sampler, plant or
+cleanup time. Both plants were purged and the private cluster stopped; this is not a production latency
+bound, a result for a long inherited lineage, or evidence of installed serving behavior.
+
+The restore journal migration runs once under its file-derived marker and is re-entrant on existing objects.
+It is now the required source layout: an older active database needs this start before transfer freeze. A frozen
+header and any draft are not portable restore authority. Before connecting any producer, the next unit needs
+an installation receipt atomic with the switch, reconciliation of ordinary omissions, and discovery and
+bounded cleanup of interrupted work even if nobody revisits that session. Neither selector changes here.
+
 Both passes page by `ch_sources.id`. For heads, a read-only snapshot compares the current revision with the installed head's
 version (or, for a tombstone, checks both incarnation fences). Only a discrepancy enters a write unit. A unit
 first takes the startup-sensitive relation locks without waiting, then takes the owner row (`FOR SHARE`), per-source

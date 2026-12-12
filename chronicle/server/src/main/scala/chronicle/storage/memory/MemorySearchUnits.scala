@@ -113,6 +113,15 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
       work(read,new MemoryHeldPiecesJournal(joint,state.heldProof,session,() => { read.layout; () }))
     }}
 
+  /** Caller has already tried archive admission and selected this deployment under that lock. */
+  private[memory] def heldRestoreUnit[A](id: java.util.UUID)(work: (RetrievalUnit,PiecesPreparationJournal.Journal,MemoryHeldPiecesJournal,MemoryHeldRestoreJournal) => A): A = scopedRows { (joint,scope) =>
+    refresh(joint)
+    val index=views(joint,scope)._1
+    val check=() => { index.layout; () }
+    work(index,new MemoryPiecesPreparation(joint,state.preparation),new MemoryHeldPiecesJournal(joint,state.heldProof,id,check),
+      new MemoryHeldRestoreJournal(joint,state.heldRestore,id,check))
+  }
+
   private[memory] def readCandidate[A](work: (PublicationPieces,RetrievalReads,
     PiecesPreparationJournal.Key => Option[PiecesPreparationJournal.Attempt]) => A): A = archive.committed {
     scopedRows { (joint,scope) =>
@@ -186,6 +195,7 @@ private[chronicle] object MemorySearchUnits {
     private[MemorySearchUnits] val rows=new MemoryRetrieval.Rows
     private[MemorySearchUnits] val preparation=rows.cell(MemoryPiecesPreparation.State.empty)
     private[MemorySearchUnits] val heldProof=rows.cell(Map.empty[java.util.UUID,(HeldPiecesWork.Row,Set[java.util.UUID])])
+    private[MemorySearchUnits] val heldRestore=rows.cell(MemoryHeldRestoreJournal.empty)
     // Derived from the archive's preferences under its lock, at entry and on preference writes. Enablement
     // and groups are admission facts, not inputs to Manifest's consent check.
     private[MemorySearchUnits] val policy=rows.cell(ManifestPolicy(OwnerPolicy(false,0L),Map.empty))

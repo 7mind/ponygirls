@@ -18,6 +18,8 @@ private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) ext
     val id=expected.binding.source.session
     scoped(new ReadingUnit(id,index,journal,false),false)(v => new HeldPiecesProducer(this).borrow(v,expected)(work))
   }
+  private[memory] def joinedRestoreView[A](id: UUID,index: RetrievalReads,journal: MemoryHeldPiecesJournal,writing: Boolean)(work: View => A): A =
+    scoped(new ReadingUnit(id,index,journal,writing),writing)(work)
   private final class ReadingUnit(session: UUID,index: RetrievalReads,journal: MemoryHeldPiecesJournal,writing: Boolean) extends View {
     private val source=session.toString
     private var seen=journal.get.fold(Set.empty[UUID])(_._2)
