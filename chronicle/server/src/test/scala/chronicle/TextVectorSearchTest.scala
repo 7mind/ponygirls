@@ -59,7 +59,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
   }
   /** The search rows of `session`, in the contract's order of exact ties. */
   private def pieces(store: PostgresStore,session: UUID): List[UUID] = store.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_search_chunks WHERE session_id=? ORDER BY ordinal,id",session)(_.getObject(1,classOf[UUID])))
-  private def unavailable(read: => Any,clue: String): Unit = { val error=intercept[DomainError](read); assertEquals((error.code,error.detail),("unavailable",SemanticLeg.incompleteDetail),clue) }
+  private def unavailable(read: => Any,clue: String,detail: String=SemanticLeg.incompleteDetail): Unit = { val error=intercept[DomainError](read); assertEquals((error.code,error.detail),("unavailable",detail),clue) }
   /** An archive expression's page for reader a, every operand embedded as `vector`. */
   private def browse(index: PostgresArchiveIndex,expression: String,vector: List[Double]): ArchiveResult = {
     val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true); val parsed=ArchiveExpression.parse(query.expression)
@@ -371,7 +371,9 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val (owner,key)=store.db.transaction(c => Sql.one(c,s"DELETE FROM ${space.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => unavailable(store.search.search("a",meaning(mode,none),Some(east)),mode.toString))
     unavailable(browse(store.archiveIndex,"mode:semantic anything",east),"an Archive operand")
-    unavailable(browse(store.archiveIndex,"project:main mode:semantic anything",east),"an Archive operand under a restriction that admits the session")
+    // Under a restriction the Archive counts first and ranks the set exactly, with no scan of the index: the
+    // refusal of a ranking that returned fewer pieces than were counted has that route's own detail.
+    unavailable(browse(store.archiveIndex,"project:main mode:semantic anything",east),"an Archive operand under a restriction that admits the session",SemanticLeg.unrankedDetail)
     assertEquals(store.search.search("a",SearchQuery("",SearchMode.Lexical,none,100,0),None).total,1,"the lexical mode reads no vector")
     store.db.transaction(c => Sql.exec(c,s"INSERT INTO ${space.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
     assertEquals(store.search.search("a",semantic,Some(east)).total,1)

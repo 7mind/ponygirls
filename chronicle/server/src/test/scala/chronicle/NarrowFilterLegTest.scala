@@ -956,7 +956,9 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           // The session whose piece lost its reference (the form text), or holds a vector of other dimensions (piece).
           val lost=asked(Request("a","mode:semantic project:lost needle",east,search))
           form match {
-            case _: StoredVector.Text => assertEquals(lost,(Left(("unavailable",SemanticLeg.incompleteDetail)),countedFirst(search,locked=false),lostPieces.toLong),route)
+            // Counted and not ranked: the one exact execution returns one piece less than was counted, and no
+            // scan of the index was sent. The refusal has that route's own detail.
+            case _: StoredVector.Text => assertEquals(lost,(Left(("unavailable",SemanticLeg.unrankedDetail)),countedFirst(search,locked=false),lostPieces.toLong),route)
             case StoredVector.Piece => assertEquals(lost,(Right((Set(f.lost),1L)),countedFirst(search,locked=false),lostPieces-1L),route)
           }
           // A negated term: its window holds every piece of the project's three sessions, which it then leaves out.

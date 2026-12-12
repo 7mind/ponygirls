@@ -993,7 +993,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       * without a text, [[ParsedArchiveExpression.candidateFilter]]; a field under OR is none) the terms' one
       * visible set is counted first, behind the gate ([[gatedCount]]): a set that the count found within the
       * bound of the limit that it applied is ranked exactly in one execution, and no pass through the vector index
-      * is sent ([[SemanticLeg.counted]]). A count that went to the exact bound's limit and found more is the
+      * is sent ([[SemanticLeg.counted]]); where that ranking returns fewer pieces of a term than it must, a
+      * counted piece was not ranked, and the refusal says so ([[SemanticLeg.unrankedDetail]]), not that a scan of
+      * the index ended early. A count that went to the exact bound's limit and found more is the
       * count that a leg gets after a short pass, taken before the pass: the legs go through the index with the
       * set's size known ([[SemanticLeg.counted]]). A count that stopped at the limit above the gate says that the
       * set is above `gatedScanChunks` and nothing of the exact bound, so it decides nothing more: the gate lets
@@ -1009,8 +1011,8 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       if(bounded && parsed.candidateFilter!=True) {
         if(wordQueries(parsed).contains(legs.head)) Sql.exec(c,PostgresArchiveIndex.hybridLocks)
         val (size,few)=gatedCount(c,reader,query,parsed,PostgresSearch.compared(stored))
-        if(few) SemanticLeg.counted(c,budget,legs,size,budget.exactScanChunks)(visible)(execute)(rows)
-        else if(size<=budget.gatedScanChunks) SemanticLeg.counted(c,budget,legs,size,budget.gatedScanChunks)(visible)(execute)(rows)
+        if(few) SemanticLeg.counted(c,budget,legs,size,budget.exactScanChunks,SemanticLeg.unrankedDetail)(visible)(execute)(rows)
+        else if(size<=budget.gatedScanChunks) SemanticLeg.counted(c,budget,legs,size,budget.gatedScanChunks,SemanticLeg.unrankedDetail)(visible)(execute)(rows)
         else walked
       } else walked
     }

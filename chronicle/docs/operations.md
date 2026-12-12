@@ -4094,7 +4094,14 @@ run" or "a run" without one of the two names is of an earlier run.
     fields, which the count reads too; the sum reads them as far as the session that takes it past 125,000, and
     of each the published generation's row, its profile's space and the recorded number). Where the count finds at
     most 125,000 pieces, or at most 20,000 where the sum was above, the page statement is sent once, every operand
-    ranked exactly over the search rows of those sessions, and no pass through the index is sent. Where it finds
+    ranked exactly over the search rows of those sessions, and no pass through the index is sent. Where that
+    statement returns fewer pieces of an operand than min(1,000, the count), a counted piece was not ranked: in a
+    space of the form `text` a piece that has lost its reference, or whose text has no vector, is counted and
+    gives the ranking no row. The request is then refused, `unavailable`, with a detail of that route's own,
+    "semantic candidates incomplete: the pieces under the filter were ranked exactly, with no index scan, and
+    fewer came back than were counted (a counted piece has no stored vector to rank it by); retry later or use
+    lexical mode": no scan was sent, and the scan's budget is not what to look at. (`search_sessions` and a
+    Search by clauses answer the detail of a scan that ended early there, as before.) Where the count finds
     more, the operands go through the index as before. After a count to 125,001 that found more, an operand that
     comes back short is run again under the wider budget, and where one is still short then the set is counted
     once more, to 500,001: at most 500,000 pieces are ranked exactly, and more are refused. After a count that

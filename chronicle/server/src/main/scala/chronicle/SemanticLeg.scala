@@ -81,6 +81,15 @@ private[chronicle] object SemanticLeg {
     "(index entries being published or not yet vacuumed, or a narrow filter); retry later, narrow the filters or use lexical mode"
   val scopeDeadlineDetail = "semantic candidates incomplete: the pieces of the scope's sessions could not be ranked within the statement deadline; " +
     "name fewer sessions or use lexical mode"
+  /** The detail of the refusal of an Archive request under a required field whose set was counted first, found
+    * within its bound and ranked exactly, in one execution and with no scan of the vector index, where that
+    * ranking returned fewer pieces of a term than min(window, the pieces counted): a counted piece was not
+    * ranked. The count asks for the pieces of the admitted sessions and the ranking for each one's stored vector
+    * too: in a space of the form `text` a piece without a reference, or whose text has no vector, is counted and
+    * gives the ranking no row ([[StoredVector.Text.keyed]]). [[incompleteDetail]] would send an operator to a
+    * scan that was not made. */
+  val unrankedDetail = "semantic candidates incomplete: the pieces under the filter were ranked exactly, with no index scan, and fewer came back than were counted " +
+    "(a counted piece has no stored vector to rank it by); retry later or use lexical mode"
   /** A leg under a scope of sessions: `execute` ranks the scope's pieces exactly, so its window is complete or the
     * read is refused. A statement that the read's deadline ends (the transaction's statement timeout: the ranking is
     * linear in the scope's pieces) is `unavailable` with [[scopeDeadlineDetail]], never a partial window. */
@@ -125,12 +134,15 @@ private[chronicle] object SemanticLeg {
     * exactly before its second pass, whatever the budget's exact bound. A search under a filter goes on so. The
     * Archive's list does not give such a count here: its legs go on as [[complete]] takes them, which counts a
     * short leg against the budget's exact bound ([[PostgresArchiveIndex]]). A leg that is short in its last
-    * execution fails the request: never a silently partial window. */
-  def counted[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K],visible: Long,exact: Int)(recount: Int => Long)(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long]): A =
+    * execution fails the request: never a silently partial window. `unranked`: the detail of that refusal where
+    * the one exact execution of a set within the bound returned fewer rows of a leg than it must, with no index
+    * scan sent. A search under a filter gives none and answers [[incompleteDetail]], as it did before the Archive
+    * came here; the Archive gives [[unrankedDetail]]. */
+  def counted[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K],visible: Long,exact: Int,unranked: String=incompleteDetail)(recount: Int => Long)(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long]): A =
     if(visible<=exact) {
       val only=execute(legs.map(_ -> LegPass.Exact).toMap)
       val ranked=rows(only)
-      if(legs.exists(leg => ranked(leg)<needed(visible))) incomplete
+      if(legs.exists(leg => ranked(leg)<needed(visible))) throw DomainError("unavailable",unranked)
       only
     } else {
       val first=execute(Map.empty)
