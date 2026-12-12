@@ -53,12 +53,12 @@ final class MongoTransferProtocolTest extends ServerSuite {
   }
   private def copyAndFill(source: StoreRetirement, target: StoreImport, r: Reservation): IO[Unit] =
     copyAll(source, target, r, Progress.Initial).flatMap(fillAll(target, r, _)).void
-  private def fixture[A](db: TestDatabase, seed: TransferFixtures.Seed = authoritySeed, fault: MongoTransfer.Seam = MongoTransfer.Seam.none)(
+  private def fixture[A](db: TestDatabase, seed: TransferFixtures.Seed = authoritySeed, fault: MongoTransfer.Seam = MongoTransfer.Seam.none, bounds: Bounds = Single)(
     test: (StoreRetirement, MongoTransfer, Admission, SealedManifest) => IO[A]): IO[A] =
     TransferFixtures.memory(seed, TransferFixtures.Options()).use { pair =>
-      open(db, seed, seam = fault).use { importer =>
+      open(db, seed, seam = fault, bounds = bounds).use { importer =>
         prepare(pair.source, importer, seed).flatMap { (reservation, manifest) =>
-          pair.source.exporting(Single)(importer.preflight(reservation, manifest, _)).flatMap(test(pair.source, importer, _, manifest))
+          pair.source.exporting(bounds)(importer.preflight(reservation, manifest, _)).flatMap(test(pair.source, importer, _, manifest))
         }
       }
     }
@@ -250,7 +250,7 @@ final class MongoTransferProtocolTest extends ServerSuite {
         next <- nextCopy(source, r, committed.next)
         head <- IO.blocking(db.store().read(_.head))
         _ <- alternatives.traverse_ { (different, refusal) =>
-          MongoTransfer.open(db.endpoint, ServerSuite.Limits, different).use { reopened => for {
+          MongoTransfer.open(db.endpoint, ServerSuite.Limits, different, Single).use { reopened => for {
             stored <- reopened.committed(r, first.expected.sequence)
             replay <- reopened.commit(first)
             _ <- IO { assertEquals(stored, Some(committed)); assertEquals(replay, committed) }
@@ -582,7 +582,7 @@ final class MongoTransferProtocolTest extends ServerSuite {
   }
 
   database.test("two opaque fingerprints with the same native key abort as one copy unit") { db =>
-    fixture(db) { (source, target, admission, _) =>
+    fixture(db, bounds = Bounds.Production) { (source, target, admission, _) =>
       val r = admission.reservation
       def walk(at: Progress): IO[Progress] = at.phase match {
         case Phase.Copy(Kind.Fingerprint, _) => IO.pure(at)
@@ -672,7 +672,7 @@ private[mongodb] object MongoTransferProtocolTest {
       Some(Digest.hash(Vector.fill(32)(0.toByte)).hex.take(16)))
   }
   def open(db: TestDatabase, seed: TransferFixtures.Seed = authoritySeed, limits: MongoLimits = ServerSuite.Limits,
-    seam: MongoTransfer.Seam = MongoTransfer.Seam.none): Resource[IO, MongoTransfer] = MongoTransfer.open(db.endpoint, limits, deployment(seed), seam)
+    seam: MongoTransfer.Seam = MongoTransfer.Seam.none, bounds: Bounds = Single): Resource[IO, MongoTransfer] = MongoTransfer.open(db.endpoint, limits, deployment(seed), bounds, seam)
 
   def prepare(source: StoreRetirement, importer: MongoTransfer, seed: TransferFixtures.Seed): IO[(Reservation, SealedManifest)] = for {
     identity <- importer.targetId
