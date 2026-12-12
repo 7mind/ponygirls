@@ -19,7 +19,8 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds) extends 
 
   val family = FamilyOrder.Archive
   val kinds = MongoTransferArchiveImport.kinds
-  val collections = Vector(Sources.collection, Revisions.collection, Heads.collection, Pieces.collection, RawStrides.collection, Ingests.collection)
+  val collections = Vector(Sources.collection, Revisions.collection, Heads.collection, Pieces.collection, RawStrides.collection, Ingests.collection) ++
+    MongoTransferArchiveImportReceipts.collections
   private val content = ContentLimits.production
   private val units = UnitBounds.production
   private val shape = Digest.hash(Vector.empty)
@@ -27,8 +28,11 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds) extends 
   private val staging = new MongoTransferStage(shape, kind => if (kind == Kind.User) authorityShape else this)
   private var frozenPlan = Option.empty[(WeakReference[ExportView], MongoTransferArchiveImportProof.Plan)]
 
+  private var frozenReceipts = Option.empty[(WeakReference[ExportView], MongoTransferArchiveImportReceiptsProof.Plan)]
+
   def stage(row: Record): NativeRow = NativeRow(MongoTransferArchiveImportRows.stage(row), row match {
     case r: Record.Source => Vector("owner-source" -> MongoTransferStage.id(Key(Kind.Source, Vector(Part.Text(r.owner), Part.Text(r.sourceKey)))))
+    case r: Record.TerminalUpload => MongoTransferArchiveImportReceipts.identity(r)
     case _ => Vector.empty
   })
   def restore(kind: Kind, native: BsonDocument): Record = MongoTransferArchiveImportRows.restore(kind, native)
@@ -62,8 +66,22 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds) extends 
     val size = stageBytes(Record.ValueBlock(key(row), field, 0, Vector(0.toByte))) - 1L
     ref.length + offsets(ref).size * size
   }
+  private def receiptCosts(input: FrozenRecord, plan: MongoTransferArchiveImportProof.Plan): IO[MongoTransferArchiveImportReceiptsProof.Plan] = IO.defer {
+    val source = input.source
+    synchronized { frozenReceipts.collect { case (ref, held) if ref.get() eq source => held } } match {
+      case Some(held) => IO.pure(held)
+      case None =>
+        def windows(row: Record): Long = values(row).map((field, value) => blocksCharge(row, field, value)).sum
+        MongoTransferArchiveImportReceiptsProof.prepare(plan, source, bounds, stageBytes, windows).flatTap(held => IO {
+          synchronized { frozenReceipts = Some(new WeakReference(source) -> held) }
+        })
+    }
+  }
   def cost(row: Record, input: FrozenRecord): IO[Cost] = frozen(input.source).flatMap { plan =>
-    IO.defer {
+    if (MongoTransferArchiveImportReceipts.kinds(row.kind)) receiptCosts(input, plan).flatMap { receipts =>
+      receipts.cost(row, (r, field, value) => ownBytes(r, field, value, input).map(MongoTransferArchiveImportReceipts.json(r)))
+    }
+    else IO.defer {
       val scratch = stageBytes(row)
       val frame = encode(row).size.toLong
       room(row, frame)
@@ -250,14 +268,19 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds) extends 
       case _: Record.RecordKey | _: Record.RevisionFile | _: Record.File =>
         need(position.isEmpty, row, Refusal.InvalidCursor)
         Finished
+      case r if MongoTransferArchiveImportReceipts.kinds(r.kind) =>
+        need(position.isEmpty, row, Refusal.InvalidCursor)
+        MongoTransferArchiveImportReceipts.promote(unit, view, r, (owner, field, value) =>
+          MongoTransferArchiveImportReceipts.json(owner)(stagedBytes(view, owner, field, value)))
+        Finished
       case _ => refuse(key(row), Refusal.MissingLink)
     }
   }
 
   // Views of the same checked head share one bounded census. A lagging view can catch up to the
   // shared frontier without restarting the walk or stepping a builder that has already finished.
-  private final case class Building(snapshot: Digest, position: Long, builder: MongoTransferArchiveCensus.Builder)
-  private final case class Built(position: Long, reader: MongoTransferArchiveContent)
+  private final case class Building(snapshot: Digest, position: Long, builder: MongoTransferArchiveImportReceipts.Readback)
+  private final case class Built(position: Long, readers: MongoTransferArchiveImportReceipts.Readers)
   private var building = Option.empty[Building]
   private var built = Option.empty[Built]
   def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], limits: Bounds): Option[Bytes] = synchronized {
@@ -272,7 +295,7 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds) extends 
       if (n <= 0L) invalid()
       n
     }
-    built.filter(_.reader.prepared.snapshot == snapshot) match {
+    built.filter(_.readers.archive.prepared.snapshot == snapshot) match {
       case Some(done) =>
         if (position > done.position) invalid()
         None
@@ -282,35 +305,41 @@ private[mongodb] final class MongoTransferArchiveImport(bounds: Bounds) extends 
         if (position > frontier) invalid()
         if (position < frontier) Some(cursor(frontier))
         else {
-          val builder = pending.fold(new MongoTransferArchiveCensus.Builder(at))(_.builder)
+          val builder = pending.fold(new MongoTransferArchiveImportReceipts.Readback(at))(_.builder)
           building = None // An unsuccessful step cannot leave a partially advanced builder behind.
-          if (builder.step(unit, at)) {
+          if (builder.step(unit, at, limits)) {
             val next = Math.incrementExact(frontier)
             building = Some(Building(snapshot, next, builder))
             Some(cursor(next))
           } else {
-            built = Some(Built(frontier, new MongoTransferArchiveContent(builder.finish())))
+            built = Some(Built(frontier, builder.finish()))
             None
           }
         }
     }
   }
-  private def reader(at: ExportWitness.Target): MongoTransferArchiveContent = synchronized {
-    built.map(_.reader).filter(_.prepared.snapshot == at.snapshot).getOrElse(throw TransferFailure(Refusal.NotReady))
+  private def readers(at: ExportWitness.Target): MongoTransferArchiveImportReceipts.Readers = synchronized {
+    built.map(_.readers).filter(_.archive.prepared.snapshot == at.snapshot).getOrElse(throw TransferFailure(Refusal.NotReady))
   }
-  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page =
-    reader(at).page(unit, at, kind, after, limits)
-  def productBlock(unit: ReadUnit, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes =
-    reader(at).valueBlock(unit, at, obligation.parent, obligation.field, offset).bytes
+  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page = {
+    val held = readers(at)
+    if (MongoTransferArchiveImportReceipts.kinds(kind)) held.receipts.page(unit, at, kind, after, limits)
+    else held.archive.page(unit, at, kind, after, limits)
+  }
+  def productBlock(unit: ReadUnit, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes = {
+    val held = readers(at)
+    if (MongoTransferArchiveImportReceipts.kinds(obligation.parent.kind)) held.receipts.productBlock(unit, at, obligation, offset)
+    else held.archive.valueBlock(unit, at, obligation.parent, obligation.field, offset).bytes
+  }
   def fileWindow(unit: ReadUnit, at: ExportWitness.Target, file: FileId, offset: Long, length: Int): Bytes =
-    reader(at).fileWindow(unit, at, file, offset, length)
+    readers(at).archive.fileWindow(unit, at, file, offset, length)
 
 }
 
 private[mongodb] object MongoTransferArchiveImport {
   import MongoTransferKindSeam.Promotion
   import MongoTransferArchiveImportValues.*
-  val kinds: Set[Kind] = Set(Kind.Source, Kind.Revision, Kind.Origin, Kind.Message, Kind.RecordKey, Kind.RevisionFile, Kind.File, Kind.FileBlock)
+  val kinds: Set[Kind] = Set(Kind.Source, Kind.Revision, Kind.Origin, Kind.Message, Kind.RecordKey, Kind.RevisionFile, Kind.File, Kind.FileBlock) ++ MongoTransferArchiveImportReceipts.kinds
   private val Finished = Promotion(None, Vector.empty)
   private val FindBase = 0
   private val MessagesPhase = 1

@@ -130,9 +130,8 @@ private[mongodb] object MongoTransferArchiveReceiptsAdmission {
   final case class Intent(owner: String, key: String, request: UUID, serial: Int, digest: String, committed: Boolean)
   def intent(record: Record.TerminalUpload): Intent = Intent(record.owner, record.sourceKey, record.request, record.attempt,
     record.declarationDigest, record.terminal == Terminal.Committed)
-  def intentOrder(previous: Intent, record: Record.TerminalUpload): Unit = {
-    val next = intent(record)
-    val at = key(record)
+  def intentOrder(previous: Intent, record: Record.TerminalUpload): Unit = intentOrder(previous, intent(record), key(record))
+  def intentOrder(previous: Intent, next: Intent, at: Key): Unit = {
     need(previous.owner == next.owner && previous.key == next.key && previous.request == next.request, at, Refusal.MissingLink)
     need(previous.serial < next.serial, at, Refusal.Duplicate)
     need(!previous.committed && previous.digest == next.digest, at)
