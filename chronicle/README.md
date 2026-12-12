@@ -4584,6 +4584,23 @@ None of this enables an import command or a storage selection, initializes the s
 or supports filesystem placement or nonempty archive/work/publication/search kinds. There is no new fence
 against independent native MongoDB writes. The two-store PostgreSQL-to-MongoDB rehearsal remains required.
 
+#### MongoDB authority import (supersedes the enabled-user and membership refusal above)
+
+The default importer now validates and promotes enabled and disabled users and group membership through the
+native authority codecs. Readback checks a member's native identity and both parent links, then emits members
+in `(group UUID, raw user ID)` order, not escaped MongoDB key order. The PostgreSQL-to-MongoDB pair lane
+compares the real authority and registry slice and checks that an imported issued Read token and shared group
+work, including reading a fixture session, while a disabled member remains denied.
+
+Member readback sizes and sorts one whole group at a time without a new index. Admission allows at most
+256 members and 2,796,202 staged BSON bytes per group, also subject to the run's unit budget. The owned
+fixture's 256-member read took 121 ms: 33,316 BSON bytes, 2,450 ordering-key bytes and 14,226 frame bytes.
+A 257-member group was refused before reservation with `Limit`, kind `Member` and its manifest range.
+Splitting a copy page does not raise the group limit. Search admission rows (kinds 54 and 55), other nonempty
+uninstalled kinds and filesystem placement still refuse; the importer never synthesizes Search rows. This slice
+does not establish a full archive or authorize retiring its source. A hardening review of the importers is required
+before any production transfer.
+
 #### MongoDB committed archive content readback (internal)
 
 The private store-placement view covers sources, revision bindings and cuts, origins, committed messages and
