@@ -141,23 +141,30 @@ object PostgresTransferThroughput {
     var steps = 0L
     var rows = 0L; var pages = 0L; var bytes = 0L; var candidates = 0L; var charged = 0L
     var empty = 0L; var singleton = 0L; var eof = false
-    var consumed = 0L; var exhausted = 0L; var assemblyReads = 0L
+    var consumed = 0L; var exhausted = 0L; var exhaustionReads = 0L
     var backend = 0L; var scratch = 0L; var payload = 0L
     var nativeReads = 0L; var backendReads = 0L; var scratchReads = 0L; var windowReads = 0L
     private def add(p: Page, framed: Long): Unit = {
       rows += p.records.size; pages += 1; bytes += framed; eof = p.next.isEmpty
       if (p.records.isEmpty) empty += 1 else if (p.records.size == 1) singleton += 1
     }
+    private def observePrefix(count: Int, end: Option[Boolean], backendBytes: Option[Long], scratchBytes: Option[Long]): Unit = {
+      consumed += count
+      end.foreach { done => exhaustionReads += 1; if (done) exhausted += 1 }
+      backendBytes.foreach { n => backend += n; backendReads += 1 }
+      scratchBytes.foreach { n => scratch += n; scratchReads += 1 }
+    }
     def read(r: PostgresFrozenTransferRead.ReadPage): Unit = {
+      val prefix = r.prefix
+      observePrefix(prefix.fold(r.page.records.size)(_.consumed),prefix.map(_.exhausted),
+        prefix.flatMap(_.backendBytes),prefix.flatMap(_.scratchBytes))
       candidates += r.candidates; charged += r.nativeBytes; nativeReads += 1; add(r.page,r.frameBytes)
     }
     def read(r: PostgresTransferPreparation.PageRead): Unit = {
       val ev = r.evidence
-      assemblyReads += 1; candidates += ev.examined; consumed += ev.consumed
-      if (ev.exhausted) exhausted += 1
+      observePrefix(ev.consumed,Some(ev.exhausted),ev.backendBytes,ev.scratchBytes)
+      candidates += ev.examined
       ev.nativeBytes.foreach { n => charged += n; nativeReads += 1 }
-      ev.backendBytes.foreach { n => backend += n; backendReads += 1 }
-      ev.scratchBytes.foreach { n => scratch += n; scratchReads += 1 }
       ev.blockWindow.foreach { w => payload += w.payloadBytes; windowReads += 1 }
       add(r.page,ev.frameBytes)
     }
@@ -216,14 +223,18 @@ object PostgresTransferThroughput {
         val hasPage = count.pages != 0
         def observed(n: Long, pages: Long): String = if (pages == 0) "NA" else n.toString
         val temporary = if (result.isSuccess) (temp()-tmp).toString else "NA"
-        val ordinal = if (traffic.countOrdinals) s" examinedOrdinals=${traffic.ordinalRows} distinctOrdinals=${traffic.distinctOrdinals} ordinalsPerS=${rate(traffic.distinctOrdinals,secs)}" else ""
-        val rates = if (label.startsWith("product-")) "" else
+        val evidenceOnly = label.startsWith("product-")
+        val ordinal = if (traffic.countOrdinals) {
+          val ordinalRate = if (evidenceOnly) "" else s" ordinalsPerS=${rate(traffic.distinctOrdinals,secs)}"
+          s" examinedOrdinals=${traffic.ordinalRows} distinctOrdinals=${traffic.distinctOrdinals}$ordinalRate"
+        } else ""
+        val rates = if (evidenceOnly) "" else
           s" rowsPerS=${if (hasPage) rate(count.rows,secs) else "NA"} frameMBPerS=${if (hasPage) rate(count.bytes,secs*1e6) else "NA"}"
         println(s"M fixture=$label phase=$phase kind=${kind.fold("-")(_.toString)} profile=$profile seconds=$secs jvmCpuSeconds=$cpuSec backendCpuSeconds=$backendCpuSec " +
           s"completed=${result.isSuccess} load=$load0->$load sampledMaxLoad=${maxLoad.get} checked=${traffic.checks.sum()-u} executes=$sql commits=${traffic.commits.sum()-c} forces=${force.fold("NA")(_.toString)} " +
           s"sampledHeapPeak=${peakHeap.get} sampledBackendRSSPeak=${peakBackend.get} databaseTempBytesDelta=$temporary " +
           s"pages=${count.pages} emptyPages=${count.empty} singletonPages=${count.singleton} eof=${if (hasPage) count.eof else "NA"} " +
-          s"steps=${count.steps} returned=${count.rows} consumed=${observed(count.consumed,count.assemblyReads)} candidates=${observed(count.candidates,count.pages)} exhaustedPages=${observed(count.exhausted,count.assemblyReads)} " +
+          s"steps=${count.steps} returned=${count.rows} consumed=${observed(count.consumed,count.pages)} candidates=${observed(count.candidates,count.pages)} exhaustedPages=${observed(count.exhausted,count.exhaustionReads)} " +
           s"nativeCharge=${observed(count.charged,count.nativeReads)} nativeChargePages=${count.nativeReads} backendCharge=${observed(count.backend,count.backendReads)} backendChargePages=${count.backendReads} " +
           s"scratchCharge=${observed(count.scratch,count.scratchReads)} scratchChargePages=${count.scratchReads} blockPayload=${observed(count.payload,count.windowReads)} windowReads=${count.windowReads} " +
           s"frameBytes=${observed(count.bytes,count.pages)}$rates " +

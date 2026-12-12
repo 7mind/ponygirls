@@ -138,6 +138,37 @@ final class PostgresTransferPreparationTest extends munit.FunSuite {
     }
   }
 
+  test("a full resumed record-key page does not certify EOF across a singleton epoch boundary") {
+    import PostgresTransferPreparation.ConsumedFrontier
+    owned { f =>
+      f.db.initialize()
+      val ordered = Vector.tabulate(3) { i =>
+        val message = PublicationFixtures.message(s"singleton-key-$i",0,"one message in this epoch")
+        val input = PublicationFixtures.request(List(message),Some(UploadFixtures.source()))
+        val (_,epoch) = PostgresFrozenTransferArchiveBatchFixture.writeProduct(f,input)
+        Record.RecordKey(ArchiveOrigin.Epoch(epoch.get),0,Digest.hash(utf8(message.id)))
+      }.sortBy(key)(using keyOrder)
+      val Vector(a,b,c) = ordered: @unchecked
+      val fence = current(f.db)
+      val frozen = run(fence.freeze(request()))
+      def at(r: Record): Cursor = Cursor(Kind.RecordKey,ExportWitness.Source(frozen).snapshot,CursorPosition.Keyset(key(r)))
+      withBase { base =>
+        run(opened(f.db,f.config,fence,frozen,base).use { p => p.prepareForSeal(wide,one) *> IO {
+          val middle = run(p.pageWithEvidence(Kind.RecordKey,Some(at(a)),one))
+          assertEquals(middle.page,Page(Vector(b),Some(at(b))))
+          val following = run(p.pageWithEvidence(Kind.RecordKey,middle.page.next,one))
+          assertEquals(following.page.records,Vector(c))
+          assertEquals((middle.evidence.examined,middle.evidence.consumed),(1,1))
+          assertEquals(middle.evidence.through,ConsumedFrontier.Through(at(b)))
+          assert(!middle.evidence.exhausted,"the resumed seek returned a successor without proving the end of the stream")
+          val terminal = run(p.pageWithEvidence(Kind.RecordKey,Some(at(b)),Bounds(2,wide.bytes)))
+          assertEquals(terminal.page,Page(Vector(c),None))
+          assert(terminal.evidence.exhausted)
+        }})
+      }
+    }
+  }
+
   test("an opaque session continuation is checked by its issuer even when the resumed native read is empty") {
     import PostgresTransferPreparation.ConsumedFrontier
     owned { f =>

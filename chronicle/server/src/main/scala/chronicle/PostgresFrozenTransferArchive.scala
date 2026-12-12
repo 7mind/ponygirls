@@ -198,9 +198,12 @@ private[chronicle] final class PostgresFrozenTransferArchive(witness: Frozen, re
       fits
     }
     c.need(prefix.nonEmpty || (native.positions.isEmpty && native.suffix == Suffix.Exhausted), Refusal.Limit)
-    val exhausted = prefix.size == native.positions.size && native.suffix == Suffix.Exhausted
-    val more = !exhausted || prefix.size == bounds.records || singletonSnapshot
+    val selectedEnd = prefix.size == native.positions.size && native.suffix == Suffix.Exhausted
+    val more = !selectedEnd || prefix.size == bounds.records || singletonSnapshot
     val next = Option.when(more)(Cursor(c.kind, snapshot, CursorPosition.Keyset(key(prefix.last._1))))
+    // The resumed RecordKey seek spends one range slot on the predecessor, which can yield no keys.
+    // A full page without a key sentinel does not then prove there is no further range.
+    val exhausted = selectedEnd && !(c.kind == Kind.RecordKey && after.nonEmpty && prefix.size == bounds.records)
     val outcome = Outcome(native.positions.size + (if (native.suffix == Suffix.Exhausted) 0 else 1), charge,
       prefix.size, native.positions.lift(prefix.size-1), exhausted, next, prefix.flatMap(_._2))
     val page = Page(prefix.map(_._1), outcome.emitted)
