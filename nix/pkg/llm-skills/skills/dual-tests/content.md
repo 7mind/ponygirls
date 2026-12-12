@@ -26,6 +26,11 @@ This is the mechanism that lets most fast-feedback runs sit in the cheap
 `constructive-test-taxonomy`) — while still exercising the production
 adapter on the same tests whenever full verification is wanted.
 
+This skill is the test pattern. The application design that it belongs
+to (which components get interfaces, where dummies live, in what order to
+work, how the whole product runs on dummies) is in
+`dual-tests-driven-design`.
+
 ## Problem
 
 Code that touches external systems forces every caller's test to become an
@@ -126,6 +131,10 @@ implementation of the interface backed by plain in-memory data.
 Dummies are allowed (and expected) to be *strict*: panic on operations the
 real system would forbid (e.g., inserting a duplicate primary key). Strictness
 is what keeps them behaviorally close to production.
+
+A dummy is product code. It lives in the main sources beside the production
+adapter, not in the test tree: the application itself can then be started on
+dummies, and other modules reuse a dummy instead of writing their own.
 
 ## Rough Equivalence Is Usually Enough
 
@@ -304,7 +313,8 @@ In `constructive-test-taxonomy` terms:
 - One interface per external concern.
 - Tests that depend on the interface — both the contract suite and the
   business-logic tests — are parameterized over the implementation.
-- Two implementations: production adapter + hand-written dummy.
+- Two implementations: production adapter + hand-written dummy, both in
+  the main sources.
 - Run every such test against both; skip the production leg explicitly
   when the environment is unavailable.
 - Running business logic against both is the forcing function that keeps
