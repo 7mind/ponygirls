@@ -94,6 +94,12 @@ lock, and physical collection by the normal inventory is not wired for Manifest 
 [`ClickHouseEngine.scala:66–79,125–140`](../clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala#L66)).
 Collection beside a writer has not been demonstrated by the owned-server capacity runs.
 
+`ManifestCollectionTables.in` is an opt-in inventory over the caller's snapshot. It validates each supplied Manifest
+binding and discovers fixed, current, historical and pre-created targets once in the service's own database. An owned
+server returned 0–3 vector widths in 87–183 bytes (11–19 ms); a response crossing the engine's 64 MiB answer bound
+was refused before either floor or any delete. A full catalogue and overlapping writers have not been tested.
+Chronicle does not call this helper yet; the Direct inventory and its callers are unchanged.
+
 ## What it guarantees
 
 The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence is kept here.
