@@ -64,9 +64,14 @@ private[mongodb] object MongoTransferWorkQueue {
     after.toVector.map(id => Aggregates.`match`(Filters.gt(Id, id))) ++
       Vector(Aggregates.sort(Ascending), Aggregates.limit(limit), project)
 
-  private[mongodb] def jobSeek(after: Option[String], limit: Int): Vector[Bson] = seek(after, limit, ProbeProjection)
+  private[mongodb] def jobSeek(after: Option[String]): Vector[Bson] = seek(after, InspectedJobs + 1, ProbeProjection)
 
-  private[mongodb] def collectorCensus(limit: Int): Vector[Bson] = Vector(Aggregates.sort(Ascending), Aggregates.limit(limit), KeyProjection)
+  private val KeySizeProjection = Aggregates.project(Doc(Id -> Doc.int(0), KeyBytes -> IdSize))
+  private[mongodb] def collectorCensus(sizesOnly: Boolean): Vector[Bson] =
+    Vector(Aggregates.sort(Ascending), Aggregates.limit(CollectorRows + 1), if (sizesOnly) KeySizeProjection else KeyProjection)
+
+  private def excessCollector(index: Int): Vector[Bson] =
+    Vector(Aggregates.sort(Ascending), Aggregates.skip(index), Aggregates.limit(1), KeyProjection)
 
   private def rawLocator(kind: Kind, doc: BsonDocument): LocatorKey = {
     val keyBytes = doc.getInt32(KeyBytes).getValue
@@ -86,8 +91,8 @@ private[mongodb] object MongoTransferWorkQueue {
       .foreach(row => jobId(rawLocator(Kind.Job, row).native))
   }
 
-  private def jobProbes(unit: ReadUnit, after: Option[String], max: Int): Vector[Probe] =
-    JobDocs.collection.in(unit).aggregate(jobSeek(after, max), None).map(row => Probe(rawLocator(Kind.Job, row).native, row.getInt32(Size).getValue))
+  private def jobProbes(unit: ReadUnit, after: Option[String]): Vector[Probe] =
+    JobDocs.collection.in(unit).aggregate(jobSeek(after), None).map(row => Probe(rawLocator(Kind.Job, row).native, row.getInt32(Size).getValue))
 
   /** Estimates retained order allocation separately from the transient payloads. Charge native locator bytes,
     * decoded owner/id strings, typed keys, vector slots and sort scratch; no reports in the order. Rebuild under
@@ -95,24 +100,46 @@ private[mongodb] object MongoTransferWorkQueue {
   final case class CollectorOrderCost(records: Int = 0, bytes: Long = 0L) {
     /** Import preflight walks the frozen kind once, before reservation, under the same retained-order ceiling. */
     def add(row: Record.Collector): CollectorOrderCost = add(key(row), utf8(collectorLocator(row)).size + LocatorBsonOverhead)
-    private[MongoTransferWorkQueue] def add(k: Key, locatorBsonBytes: Int): CollectorOrderCost = {
-      val next = CollectorOrderCost(records + 1, bytes + 256L + 8L * locatorBsonBytes)
-      if (next.records > CollectorRows || next.bytes > CollectorOrderBytes) refuse(Refusal.Limit, k)
+    private def add(k: Key, locatorBsonBytes: Int): CollectorOrderCost = {
+      val next = sized(locatorBsonBytes)
+      if (!next.fits) refuse(Refusal.Limit, k)
       next
     }
+    private[MongoTransferWorkQueue] def sized(locatorBsonBytes: Int): CollectorOrderCost =
+      CollectorOrderCost(records + 1, bytes + 256L + 8L * locatorBsonBytes)
+    private[MongoTransferWorkQueue] def fits: Boolean = records <= CollectorRows && bytes <= CollectorOrderBytes
   }
-  private def collectorOrder(unit: ReadUnit): Vector[CollectorKey] = {
+
+  private def collectorKey(raw: BsonDocument): CollectorKey = {
+    val p = rawLocator(Kind.Collector, raw)
+    val (owner, collector) = try Collectors.named(p.native) catch {
+      case f: MongoFailure if f.kind == MongoFailure.Kind.StoredRow => throw TransferFailure(Refusal.InvalidRecord, Some(Kind.Collector))
+    }
+    CollectorKey(owner, collector, p)
+  }
+
+  /** Aggregate retains its whole answer. Survey fixed-width sizes first, at most 2,049 BSON documents of 19
+    * bytes each, with no locators or reports. Only a charged order earns the locator scan in the same snapshot.
+    * On refusal, an indexed skip within that same cap names just the offending locator. */
+  private def chargeCollectorCensus(unit: ReadUnit): Unit = {
+    val reads = Collectors.collection.in(unit)
     var charged = CollectorOrderCost()
-    val rows = Collectors.collection.in(unit).aggregate(collectorCensus(CollectorRows + 1), None)
-    val order = rows.map { raw =>
-      val p = rawLocator(Kind.Collector, raw)
-      val (owner, collector) = try Collectors.named(p.native) catch {
-        case f: MongoFailure if f.kind == MongoFailure.Kind.StoredRow => throw TransferFailure(Refusal.InvalidRecord, Some(Kind.Collector))
+    reads.aggregate(collectorCensus(sizesOnly = true), None).iterator.zipWithIndex.foreach { (raw, index) =>
+      val bytes = raw.getInt32(KeyBytes).getValue
+      if (bytes > LocatorBytes) throw TransferFailure(Refusal.Limit, Some(Kind.Collector))
+      val next = charged.sized(bytes)
+      if (!next.fits) {
+        val row = reads.aggregate(excessCollector(index), None).headOption.getOrElse(throw TransferFailure(Refusal.TargetChanged))
+        refuse(Refusal.Limit, collectorKey(row).key)
       }
-      val named = CollectorKey(owner, collector, p)
-      charged = charged.add(named.key, p.keyBytes)
-      named
-    }.sortBy(_.tuple)(using CollectorOrdering)
+      charged = next
+    }
+  }
+
+  private def collectorOrder(unit: ReadUnit): Vector[CollectorKey] = {
+    chargeCollectorCensus(unit)
+    val order = Collectors.collection.in(unit).aggregate(collectorCensus(sizesOnly = false), None)
+      .map(collectorKey).sortBy(_.tuple)(using CollectorOrdering)
     order.iterator.sliding(2).withPartial(false).foreach { pair =>
       if (pair(0).key == pair(1).key) refuse(Refusal.Duplicate, pair(1).key)
     }
@@ -184,7 +211,7 @@ private[mongodb] object MongoTransferWorkQueue {
 
   private def jobs(unit: ReadUnit, at: ExportWitness.Target, after: Option[Cursor], start: Option[Key], bounds: Bounds): Page = {
     jobEdges(unit)
-    val probes = jobProbes(unit, start.map(_.parts.head.asInstanceOf[Part.Id].value.toString), InspectedJobs + 1)
+    val probes = jobProbes(unit, start.map(_.parts.head.asInstanceOf[Part.Id].value.toString))
     val out = new Output(Kind.Job, at, after, bounds)
     val window = probes.take(InspectedJobs).iterator
     while (window.hasNext) {

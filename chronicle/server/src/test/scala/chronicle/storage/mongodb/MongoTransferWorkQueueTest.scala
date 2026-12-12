@@ -6,6 +6,7 @@ import chronicle.api.{JobState as _, *}
 import chronicle.storage.transfer.{Backend, ExportWitness, FreezeId, FreezeRequest, Frozen, NativeHead, Refusal, Reservation, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.*
 import com.mongodb.client.MongoClients
+import com.mongodb.client.model.Filters
 import com.mongodb.ExplainVerbosity
 import io.circe.Json
 import java.time.Instant
@@ -96,12 +97,23 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
     val completed = storage.ingest("b", PublicationFixtures.request(PublicationFixtures.dense(3)))
     val completeAttempt = storage.claim(storage.knownProfiles, ClaimScope.Owner("b"), lease).get
     assertEquals(completeAttempt.jobId, completed.jobId)
+    val checkpoint = IndexCheckpoints.key(completeAttempt, IndexingStage.Embedding, 0, 0, "queue-retirement", Json.Null)
+    val embedding = Json.arr(Json.fromInt(1), Json.fromInt(0), Json.fromInt(0))
+    storage.checkpoint(completeAttempt, checkpoint, embedding)
+    val coordinates = Coordinates.of(completeAttempt, checkpoint)
+    def nativePart: (Boolean, Long) = mongo.read { unit =>
+      Work.collection.in(unit).get(coordinates.key).nonEmpty -> Values.collection.in(unit).count(Values.ofWork(coordinates).all, None)
+    }
+    assertEquals(storage.checkpoint(completeAttempt, checkpoint), Some(embedding))
     assert(storage.publishProblems(completeAttempt, ProblemsPublication.rows(ProblemPublicationFixtures.oneProblem(completeAttempt))))
     val expected = Vector(held.jobId, failed.jobId, completed.jobId).map(observed(fixture, _)).sortBy(_.job.toString)
     assertEquals(expected.map(r => r.job -> r.state).toMap, Map(held.jobId -> JobState.Queued, failed.jobId -> JobState.Failed, completed.jobId -> JobState.Complete))
     assertEquals(expected.find(_.job == held.jobId).flatMap(_.holdUntil), Some(end))
+    val beforeRetirement = nativePart
+    assert(beforeRetirement._1 && beforeRetirement._2 > 0L)
     storage.retire(completeAttempt)
     storage.maintenance.retire.unsafeRunSync()
+    assertEquals(nativePart, (false, 0L))
     val at = witness(mongo, fixture)
     val first = page(mongo, at, Kind.Job, bounds = beforeLimit)
     val reopened = fixture.store()
@@ -414,51 +426,128 @@ final class MongoTransferWorkQueueTest extends munit.FunSuite {
       Some(rangeOf(key(longerRecord))))
   }}}
 
+  test("an oversized census of long locators refuses before sending the locator order") { measured("oversized long-locator census") { MongoFixture { fixture =>
+    val mongo = fixture.store()
+    start(fixture, mongo)
+    val total = 2049
+    val reports = Vector.tabulate(total) { i =>
+      val owner = f"fleet-${i / 80}%02d"
+      owner -> update(f"$i%04d-${"x" * 3980}", big)
+    }
+    val entries = reports.map((owner, value) => Collectors.insertionDocument(owner, value, instant))
+    mongo.write { unit =>
+      reports.map(_._1).distinct.foreach(owner => Users.insert(unit, StoredUser(owner, owner, true, false, "fixture")))
+      Collectors.collection.in(unit).insertAll(entries)
+    }
+    val at = witness(mongo, fixture)
+    val log = new StatementLog(fixture)
+    val bean = java.lang.management.ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+    var allocated = 0L
+    try log.during {
+      mongo.read { unit =>
+        val thread = Thread.currentThread().threadId()
+        val before = bean.getThreadAllocatedBytes(thread)
+        val result = refused(Refusal.Limit, Kind.Collector)(MongoTransferWorkQueue.page(unit, at, Kind.Collector, None, beforeLimit))
+        allocated = bean.getThreadAllocatedBytes(thread) - before
+        assertEquals(result.kind, Some(Kind.Collector))
+        assert(result.range.nonEmpty, "the refusal names the offending native key’s manifest range")
+      }
+    } finally log.close()
+    val client = MongoClients.create(fixture.db.server.uri)
+    try {
+      val observed = client.getDatabase(fixture.db.name).getCollection("system.profile", classOf[BsonDocument])
+        .find(Filters.eq("ns", s"${fixture.db.name}.ch_collectors")).iterator()
+      val (bytes, returned) = try observed.asScala.foldLeft(0L -> 0L) { case ((bytes, returned), statement) =>
+        (bytes + statement.getNumber("responseLength").longValue, returned + statement.getNumber("nreturned").longValue)
+      } finally observed.close()
+      val uncharged = entries.iterator.map(row => ContentRows.size(Doc("_id" -> row.get("_id")))).sum
+      assertEquals(returned, total + 1L, "the survey and one refusal locator, not a second census")
+      assert(bytes < 64L * 1024, s"refusal returned $bytes BSON bytes")
+      println(s"WORK queue refused $total locators, $uncharged locator BSON bytes in the fixture; $bytes profile response bytes; $allocated cumulative on-thread allocation")
+    } finally client.close()
+  }}}
+
   private def explainStats(plan: BsonDocument): BsonDocument = Option(plan.getDocument("executionStats", null)).getOrElse {
     plan.getArray("stages").getValues.asScala.iterator.map(_.asDocument()).find(_.containsKey("$cursor")).get.getDocument("$cursor").getDocument("executionStats")
   }
 
-  test("native late job seek, collector census and point read have bounded executor work after growing the prefix") { measured("execution plans") { MongoFixture { fixture =>
+  /** A batch of independent ingest products with ordered job ids. Content, revision, source and receipt all use
+    * the normal native writers so the large prefix is a genuine archive, not detached index entries. */
+  private def precedingJobs(mongo: MongoStore, count: Int): Unit = {
+    def digest[A](codec: _root_.baboon.runtime.shared.BaboonJsonCodec[A], value: A): String =
+      chronicle.Wire.hash(chronicle.Wire.canonical(chronicle.Wire.encode(codec, value)))
+    def stored(collection: Collection, document: BsonDocument): Written = Written(collection, document, ContentRows.size(document))
+    val limits = Limits.production.content
+    val rows = (1 to count).iterator.flatMap { i =>
+      val request = Fixtures.snapshot()
+      SnapshotValidation.validate(request, config)
+      val id = new UUID(1L, i.toLong)
+      val jobId = new UUID(0L, i.toLong)
+      val storedSource = StoredSource(id, "a", digest(SourceIdentity.codecJson, request.source), 1, false,
+        request.source.producerSessionId, request.source.subagentId, None)
+      val cut = Cut.revision(id, 1, None, SnapshotProjection(request), limits)
+      val job = StoredJob(jobId, id, "a", 1, profile, chronicle.api.JobState.Queued, 0L, UUID.randomUUID(), 0, None, None,
+        None, 0, None, 0L, 0L, Some(instant), Some(false), 0, 0L)
+      val receipt = StoredReceipt(digest(IngestRequest.codecJson, request), IngestReceipt(request.requestId, id, 1, jobId))
+      cut.content() ++ Iterator(stored(Sources.collection, Sources.document(storedSource)),
+        stored(Revisions.collection, Revisions.document(cut.revision)),
+        stored(Receipts.collection, Receipts.document(receipt)),
+        stored(JobDocs.collection, JobDocs.insertionDocument(job)))
+    }.toVector
+    mongo.write { unit =>
+      unit.admit(rows.size, Ingest.entries(rows))
+      Ingest.insert(unit, rows, limits)
+    }
+  }
+
+  test("the real readback seeks and point probes have bounded executor work after growing a product prefix") { measured("execution plans") { MongoFixture { fixture =>
     val mongo = fixture.store()
     val storage = start(fixture, mongo)
     val (receipt, a) = ingest(storage, "a")
     val fixed = queued(receipt).copy(job = new UUID(Long.MinValue, 0L))
     carry(mongo, receipt, a, fixed)
-    val after = new UUID(Long.MaxValue, -1L).toString
+    val (priorReceipt, priorSource) = ingest(storage, "a")
+    val anchor = queued(priorReceipt).copy(job = new UUID(Long.MaxValue, -1L))
+    carry(mongo, priorReceipt, priorSource, anchor)
     val supplied = update("sample", big)
     storage.collectors.update("a", supplied, instant)
+    val base = witness(mongo, fixture)
+    val prefix = page(mongo, base, Kind.Job, bounds = beforeLimit)
+    assertEquals(prefix.records, Vector(anchor))
+    assertEquals(page(mongo, base, Kind.Job, prefix.next), Page(Vector(fixed), None))
     val client = MongoClients.create(fixture.db.server.uri)
     try {
       val db = client.getDatabase(fixture.db.name)
       val jobs = db.getCollection("ch_jobs", classOf[BsonDocument])
       val collectors = db.getCollection("ch_collectors", classOf[BsonDocument])
       val locator = Collectors.id("a", supplied.collectorId)
-      def see(censusLimit: Int): (Int, Int, Int, Int, Int, Int) = {
-        val seek = explainStats(jobs.aggregate(MongoTransferWorkQueue.jobSeek(Some(after), 4).asJava).explain(classOf[BsonDocument], ExplainVerbosity.EXECUTION_STATS))
-        val census = explainStats(collectors.aggregate(MongoTransferWorkQueue.collectorCensus(censusLimit).asJava).explain(classOf[BsonDocument], ExplainVerbosity.EXECUTION_STATS))
-        val size = explainStats(collectors.aggregate(MongoTransferWorkQueue.sizeAt(locator).asJava).explain(classOf[BsonDocument], ExplainVerbosity.EXECUTION_STATS))
-        val point = explainStats(collectors.find(Doc("_id" -> Doc.text(locator))).hint(Doc("_id" -> Doc.int(1)))
+      def see(expectedCollectors: Int): Vector[(Int, Int)] = {
+        def stats(plan: BsonDocument): (Int, Int) = {
+          val run = explainStats(plan)
+          assert(!run.getDocument("executionStages").toJson.toUpperCase(java.util.Locale.ROOT).contains("\"SORT\""))
+          assert(Option(plan.getArray("stages", null)).forall(_.getValues.asScala.forall(stage => !stage.asDocument().containsKey("$sort"))))
+          (run.getNumber("totalKeysExamined").intValue, run.getNumber("totalDocsExamined").intValue)
+        }
+        val seek = stats(jobs.aggregate(MongoTransferWorkQueue.jobSeek(Some(anchor.job.toString)).asJava).explain(classOf[BsonDocument], ExplainVerbosity.EXECUTION_STATS))
+        val survey = stats(collectors.aggregate(MongoTransferWorkQueue.collectorCensus(sizesOnly = true).asJava).explain(classOf[BsonDocument], ExplainVerbosity.EXECUTION_STATS))
+        val census = stats(collectors.aggregate(MongoTransferWorkQueue.collectorCensus(sizesOnly = false).asJava).explain(classOf[BsonDocument], ExplainVerbosity.EXECUTION_STATS))
+        val size = stats(collectors.aggregate(MongoTransferWorkQueue.sizeAt(locator).asJava).explain(classOf[BsonDocument], ExplainVerbosity.EXECUTION_STATS))
+        val point = stats(collectors.find(Doc("_id" -> Doc.text(locator))).hint(Doc("_id" -> Doc.int(1)))
           .explain(classOf[BsonDocument], ExplainVerbosity.EXECUTION_STATS))
-        def noSort(stats: BsonDocument): Unit =
-          assert(!stats.getDocument("executionStages").toJson.toUpperCase(java.util.Locale.ROOT).contains("\"SORT\""))
-        noSort(seek)
-        noSort(census)
-        def documents(stats: BsonDocument): Int = stats.getNumber("totalDocsExamined").intValue
-        def keys(stats: BsonDocument): Int = stats.getNumber("totalKeysExamined").intValue
-        assert(documents(census) <= censusLimit && keys(census) <= censusLimit)
-        assertEquals((documents(size), documents(point)), (1, 1))
-        (keys(seek), documents(seek), keys(census), documents(census), documents(size), documents(point))
+        assertEquals((survey, census), ((expectedCollectors, 0), (expectedCollectors, 0)))
+        assertEquals((size._2, point._2), (1, 1))
+        Vector(seek, survey, census, size, point)
       }
-      val before = see(4)
-      val held = storage.reading(JobDocs.get(_, fixed.job)).get
-      mongo.write { unit =>
-        JobDocs.collection.in(unit).insertAll((1 to 512).map(i => JobDocs.insertionDocument(held.copy(id = new UUID(0L, i), source = new UUID(1L, i)))))
-        Collectors.collection.in(unit).insertAll((1 to 64).map(i => Collectors.insertionDocument("a", update(s"prefix-$i", big), instant)))
-      }
-      val grown = see(4)
-      println(s"WORK queue real executor job keys/docs, census keys/docs, size docs, lookup docs: before=$before grown=$grown")
-      assertEquals((before._1, before._2), (1, 1))
-      assertEquals((grown._1, grown._2), (before._1, before._2))
+      val before = see(1)
+      precedingJobs(mongo, 512)
+      (1 to 64).foreach(i => assert(storage.collectors.update("a", update(s"prefix-$i", big), instant).accepted))
+      val grownAt = witness(mongo, fixture)
+      assertEquals(page(mongo, grownAt, Kind.Job, bounds = beforeLimit).records.map(key), Vector(Key(Kind.Job, Vector(Part.Id(new UUID(0L, 1L))))))
+      assertEquals(page(mongo, grownAt, Kind.Job, prefix.next.map(_.copy(snapshot = grownAt.snapshot))), Page(Vector(fixed), None))
+      val grown = see(65)
+      println(s"WORK queue actual limits 513/2049: job seek, collector survey/census, size, lookup (keys/docs): before=$before grown=$grown")
+      assertEquals(before.head, (1, 1))
+      assertEquals(grown.head, before.head)
     } finally client.close()
   }}}
 }
