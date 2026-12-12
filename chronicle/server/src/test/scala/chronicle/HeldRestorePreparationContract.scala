@@ -75,24 +75,26 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       work(new HeldRestoreWork.Scope { def forgetEndedProof(r: Row)=s.forgetEndedProof(r); def hasSourceLock=s.hasSourceLock; def tags=s.tags; def index=forwarding; def source=s.source; def journal=s.journal; def ordinary=s.ordinary })
     }
   }
-  for(kind <- List("identical","different","split")) test(s"lost description begin and a contested $kind page") { fixture({ (f,h,_,real) =>
+  for(kind <- List("identical","different","split")) test(s"lost description begin and a contested $kind page") { backend.use(config,SpaceForm.Piece) { f =>
+    val h=plant(f,145,labels=146); val real=lane(f.startTransitionProfile(next)._1)
     val before=at(h.id,real,Phase.Description)
-    var physical: Option[AnyRef]=None
+    var physical: Option[AnyRef]=None; var committed=Option.empty[Row]
     val broken=lose(real,true,() => {
-      val r=saved(real,h.id).get; assertEquals(r.pairs.count,0); assertEquals(r.stage,None)
+      val r=saved(real,h.id).get; committed=Some(r); assert(r.pairs.count>0); assertEquals(r.stage,None)
+      val remaining=h.pairs.drop(r.pairs.count); assert(remaining.size>1)
       val offer=kind match {
-        case "identical" => h.pairs
-        case "different" => h.pairs.updated(0,SessionProjection.Keys.publishedBranch.pair("other"))
-        case _ => h.pairs.take(1)
+        case "identical" => remaining
+        case "different" => remaining.updated(remaining.size-1,remaining.last.copy(value=AttributeValue(remaining.last.value.value+"-other")))
+        case _ => remaining.take(1)
       }
-      assertEquals(f.verifyWrite((index,_) => index.appendDescription(r.description.get,0,offer)),offer.size)
+      assertEquals(f.verifyWrite((index,_) => index.appendDescription(r.description.get,r.pairs.count,offer)),r.pairs.count+offer.size)
       physical=Some(f.readTransition((_,_,_,drafts) => drafts))
     })
     def advance()=new HeldRestoreWriter(broken).advance(Cursor.Preparing(before.cursor),1)
     if(kind=="identical") { assert(advance().isInstanceOf[Outcome.More]); assertEquals(saved(real,h.id).get.pairs.count,h.pairs.size) }
-    else { assertEquals(intercept[RetrievalError](advance()).code,"conflict"); assertEquals(saved(real,h.id).get.pairs.count,0) }
+    else { assertEquals(intercept[RetrievalError](advance()).code,"conflict"); assertEquals(saved(real,h.id),committed) }
     assertEquals(Some(f.readTransition((_,_,_,drafts) => drafts)),physical)
-  })}
+  }}
   for(form <- SpaceForm.values; width <- List(1,9)) test(s"$form width $width: reproduce the exact earlier publication and stop uninstalled") {
     backend.use(config,form) { f =>
       if(form==SpaceForm.Text) plant(f,4,List(3,4,0).map(_.toDouble))
@@ -261,8 +263,7 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
   test("resume from a generated-tag seek after losing the final nonempty description page acknowledgement") {
     backend.use(config,SpaceForm.Piece) { f =>
       val h=plant(f,145,labels=146); val a=f.startTransitionProfile(next)._1; val l=lane(a)
-      val r=at(h.id,l,Phase.Pairs); val p=new HeldRestoreWriter(l); p.advance(Cursor.Preparing(r.cursor),1)
-      val prefix=saved(l,h.id).get
+      val prefix=at(h.id,l,Phase.Pairs); val p=new HeldRestoreWriter(l)
       assert(prefix.pairs.count>0 && prefix.pairs.count<h.pairs.size); assert(prefix.seek.exists(_.fixed.isEmpty))
       val pages=Vector.newBuilder[Vector[ProjectionAttribute]]
       val replay=captured(lose(l,true)) { (name,args) => if(name=="appendDescription") pages+=args(2).asInstanceOf[Vector[ProjectionAttribute]] }
@@ -293,6 +294,17 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
       assertEquals(before._1.last.reason,Some(PiecesPreparationJournal.Reason.Profile)); assertEquals(new HeldRestoreWriter(lane(f.archive)).open(id),Outcome.Reconcile(key)); assertEquals(state,before)
     }
   }
+  test("a publication without description pairs exhausts at begin and still seals") { backend.use(config,SpaceForm.Piece) { f =>
+    val req=request(0,None,0); val metadata=req.metadata.copy(project=None,gitBranch=None,startedAt=None,tags=Nil)
+    val id=f.archive.ingest(Owner,req.copy(metadata=metadata)).sessionId; val c=claim(f,config)
+    assert(f.withoutPreparation(f.archive.publishProblems(c,rows(c,0,direction))))
+    val l=lane(f.startTransitionProfile(next)._1); val p=new HeldRestoreWriter(l); val r=at(id,l,Phase.Description)
+    assertEquals(r.seal.pairs.count,0)
+    val continued=p.advance(Cursor.Preparing(r.cursor),1); val begun=saved(l,id).get
+    assertEquals(begun.phase,Phase.Begin); assertEquals(begun.description,Some(r.seal.request.target.description)); assertEquals(begun.pairs,r.seal.pairs)
+    val done=drive(p,continued,1)(_ => false).asInstanceOf[Outcome.Prepared]
+    assertEquals(f.readIndex((i,_) => i.stageStatus(done.token.stage)),StageStatus(StageProgress.Empty,Some(SealProgress(0,true)),None))
+  }}
   test("zero pieces still require the sealed earlier-space header") { fixture({ (f,h,_,l) =>
     val p=new HeldRestoreWriter(l); val r=drive(p,p.open(h.id),2)(_ => false).asInstanceOf[Outcome.Prepared]
     assertEquals(r.row.appended,StageProgress.Empty); assertEquals(r.row.pairs.count,h.pairs.size)

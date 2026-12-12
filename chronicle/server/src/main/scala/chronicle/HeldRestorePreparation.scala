@@ -175,39 +175,46 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
       case e: DomainError if e.code=="stale-publication" => Stale
       case NonFatal(e) if before.nonEmpty && StorageFailure.classOf(e).exists(k => k==StorageFailureClass.OutcomeUnknown || k==StorageFailureClass.Unavailable) =>
         var compared=false
-        try lane.unit(id,false) { s =>
-          val seen=observe(s,id)
-          // Do not infer the contents of an unassigned description from its journal. Let the port
-          // compare the identical request/page. This one reconciliation has no recursive retry.
-          if(after.exists(_._1==seen)) {
-            compared=true
-            val out=after.get._2
-            (before.get.journal,seen.journal) match {
-              case (Some(prior),Some(recorded)) if prior.cursor.attempt==recorded.cursor.attempt && prior.cursor!=recorded.cursor =>
-                if(recorded.phase==Phase.ContentChanged) {
-                  // The same atomic end invalidated the proof. Requiring its borrow now would turn
-                  // the exact committed after-state into a stale refusal on a lost acknowledgement.
-                  check(seen.proof.isEmpty && prior.phase==Phase.Verify && prior.stage==recorded.stage)
-                  out
-                } else borrow(s,recorded.seal) { read =>
-                  current(s,recorded)
-                  val replay=transition(s,prior,recorded,read)
-                  check(replay==recorded)
-                  if(prior.phase==Phase.Description) step(s,recorded,read,() => ()) else out
-                }
-              case _ => out // exact target creation or the journal's allocation of a fresh attempt
+        var nextPage=Option.empty[Row]
+        try {
+          val recovered=lane.unit(id,false) { s =>
+            val seen=observe(s,id)
+            // Do not infer the contents of an unassigned description from its journal. Let the port
+            // compare the identical request/page. This one reconciliation has no recursive retry.
+            if(after.exists(_._1==seen)) {
+              compared=true
+              val out=after.get._2
+              (before.get.journal,seen.journal) match {
+                case (Some(prior),Some(recorded)) if prior.cursor.attempt==recorded.cursor.attempt && prior.cursor!=recorded.cursor =>
+                  if(recorded.phase==Phase.ContentChanged) {
+                    // The same atomic end invalidated the proof. Requiring its borrow now would turn
+                    // the exact committed after-state into a stale refusal on a lost acknowledgement.
+                    check(seen.proof.isEmpty && prior.phase==Phase.Verify && prior.stage==recorded.stage)
+                    out
+                  } else borrow(s,recorded.seal) { read =>
+                    current(s,recorded)
+                    val replay=transition(s,prior,recorded,read)
+                    check(replay==recorded)
+                    if(prior.phase==Phase.Description && recorded.pairs.count<recorded.seal.pairs.count) nextPage=Some(recorded)
+                    out
+                  }
+                case _ => out // exact target creation or the journal's allocation of a fresh attempt
+              }
+            } else if(before.contains(seen)) {
+              compared=true
+              work(s,() => ())
+            } else throw e
+          }
+          nextPage.fold(recovered) { recorded =>
+            // Replaying the combined begin already spent its one sealed page. Check any peer offer at
+            // the next unwritten offset in a fresh joint unit, only from the same committed checkpoint.
+            compared=false
+            lane.unit(id,false) { s =>
+              if(!after.exists(_._1==observe(s,id))) throw e
+              compared=true
+              borrow(s,recorded.seal)(read => step(s,recorded,read,() => ()))
             }
-          } else if(before.contains(seen)) {
-            compared=true
-            val out=work(s,() => ())
-            // beginDescription alone cannot distinguish an identical request with a foreign page.
-            // Compare/write the first page before this recovery can commit its new journal row.
-            (seen.journal,s.journal.current) match {
-              case (Some(prior),Some(recorded)) if prior.phase==Phase.Description && recorded.phase==Phase.Pairs && prior.cursor.attempt==recorded.cursor.attempt =>
-                borrow(s,recorded.seal)(read => step(s,recorded,read,() => ()))
-              case _ => out
-            }
-          } else throw e
+          }
         } catch { case NonFatal(o) if !compared || StorageFailure.classOf(o).nonEmpty =>
           if(o ne e) e.addSuppressed(o); throw e
         }
@@ -317,11 +324,14 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
     def imported[A](call: => A): A = try call catch { case NonFatal(e) if failed.nonEmpty => throw failed.get }
     if(!live) PublicationPieces.stale()
     val progress=r.phase match {
-      case Phase.Description =>
-        val token=s.index.beginDescription(DescriptionSpec(t.source,t.incarnation,DescriptionTarget.Install(t.version,t.expected,t.owners),
-          t.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),r.seal.pairs.count))
-        check(token==t.description); r.copy(description=Some(token),phase=Phase.Pairs)
-      case Phase.Pairs =>
+      case Phase.Description | Phase.Pairs =>
+        // Begin returns the same token on creation and replay. Compare (or write) the first
+        // deterministic page before saving either the token or its prefix.
+        val described=if(r.phase==Phase.Description) {
+          val token=s.index.beginDescription(DescriptionSpec(t.source,t.incarnation,DescriptionTarget.Install(t.version,t.expected,t.owners),
+            t.description.request,ManifestDescription(Vector.empty,Set.empty,true,false,None),r.seal.pairs.count))
+          check(token==t.description); r.copy(description=Some(token),phase=Phase.Pairs)
+        } else r
         val fixed=s.source.subject() match {
           case HeldPiecesWork.Subject.Ready(b,pairs,_) if b==r.seal.binding => pairs
           case _ => PublicationPieces.stale()
@@ -333,7 +343,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
           pair.filter(p => digest(p)==loc.digest).getOrElse(PublicationPieces.stale())
         }
         val offered=read.attributes(after,restoreRows)
-        if(offered.isEmpty) { check(r.pairs==r.seal.pairs); r.copy(phase=Phase.Begin) }
+        if(offered.isEmpty) { check(r.pairs==r.seal.pairs); described.copy(phase=Phase.Begin) }
         else {
           val page=budget(offered)(p => 256L+size(p.key.value)+size(p.value.value))
           check(page.distinct.sorted(using ProjectionAttribute.ordering)==page && after.forall(ProjectionAttribute.ordering.lt(_,page.head)))
@@ -344,7 +354,7 @@ private[chronicle] final class HeldRestoreWriter(lane: HeldRestoreWork.Lane) ext
             check(last.key==SessionProjection.Keys.publishedTag.key)
             HeldRestoreJournal.Seek(None,s.tags.locate(b,last.value.value),digest(last))
           }
-          r.copy(pairs=chain,seek=Some(locator))
+          described.copy(pairs=chain,seek=Some(locator))
         }
       case Phase.Begin =>
         check(r.pairs==r.seal.pairs && r.description.contains(t.description))
