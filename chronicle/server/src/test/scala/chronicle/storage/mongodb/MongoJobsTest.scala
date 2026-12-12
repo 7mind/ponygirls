@@ -100,7 +100,7 @@ private[mongodb] trait MongoJobFixtures { self: munit.FunSuite =>
 final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
   override val munitTimeout: Duration = 3.minutes
   private def owned(storage: MongoStorage, owner: String = "a", lease: Int = 300): Option[Claim] = storage.claim(profiles, ClaimScope.Owner(owner), lease)
-  private def lane(storage: MongoStorage, index: Int, lease: Int = 300): Option[Claim] = storage.claimInLane(profiles, ClaimScope.AllOwners, lease, ClaimLane.of(index, 1)) match {
+  private def lane(storage: MongoStorage, index: Int, lease: Int = 300): Option[Claim] = storage.claimInLane(profiles, ClaimScope.AllOwners, lease, ClaimLane.of(index, 1, 1)) match {
     case ClaimOutcome.Claimed(claim) => Some(claim)
     case ClaimOutcome.Idle => None
     case ClaimOutcome.Contended => fail("a claim of this storage was contended")
@@ -265,7 +265,7 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     assert(!storage.renew(first, 300), "its lease has ended")
     val second = storage.claim(profiles, ClaimScope.Owner("a"), 0).getOrElse(fail("a job whose lease has ended is free"))
     assertEquals((second.jobId, second.fence, jobOf(storage, queued.job).attempts), (queued.job, first.fence + 1, 2))
-    val third = storage.claimInLane(profiles, ClaimScope.AllOwners, 0, ClaimLane.of(2, 1)) match { case ClaimOutcome.Claimed(claim) => claim; case other => fail(s"a job whose lease has ended is free: $other") }
+    val third = storage.claimInLane(profiles, ClaimScope.AllOwners, 0, ClaimLane.of(2, 1, 1)) match { case ClaimOutcome.Claimed(claim) => claim; case other => fail(s"a job whose lease has ended is free: $other") }
     assertEquals((third.jobId, third.fence, third.facts.map(facts => (facts.reclaimed, facts.invalidated))), (queued.job, second.fence + 1, Some((true, false))))
     assertEquals(jobOf(storage, queued.job).attempts, 3)
   }}
@@ -305,7 +305,7 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     assertEquals((row(first.job), head(storage)), ((JobState.Running, 1, failed.fence, true, None), unparked), "a transient record writes nothing for a claim that is not admitted")
     off.fail(failed, "model-timeout", IndexingStage.Annotation)
     assertEquals(row(first.job), (JobState.Queued, 0, failed.fence + 1, false, None), "parked by fail: no failure is recorded")
-    assertEquals((owned(off), off.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1)), head(storage)), (None, ClaimOutcome.Idle, unparked + 1))
+    assertEquals((owned(off), off.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1, 1)), head(storage)), (None, ClaimOutcome.Idle, unparked + 1))
     val next = owned(storage).get
     // The lease ends before the record: a parking needs none.
     view.advance(301.seconds)
@@ -339,7 +339,7 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     assertEquals((jobOf(storage, queued.job), head(storage)), reported)
     // The refusals of the calls themselves, before any unit.
     List[() => Any](() => storage.renew(claim, 0), () => storage.progress(claim, -1, 7), () => storage.progress(claim, 8, 7), () => storage.defer(claim, -1),
-      () => storage.claim(Set.empty, ClaimScope.AllOwners, 300), () => storage.claim(profiles, ClaimScope.AllOwners, -1), () => storage.claimInLane(profiles, ClaimScope.AllOwners, -1, ClaimLane.of(0, 1)))
+      () => storage.claim(Set.empty, ClaimScope.AllOwners, 300), () => storage.claim(profiles, ClaimScope.AllOwners, -1), () => storage.claimInLane(profiles, ClaimScope.AllOwners, -1, ClaimLane.of(0, 1, 1)))
       .foreach(call => assertEquals(intercept[DomainError](call()).code, "invalid"))
     assertEquals(intercept[DomainError](storage.claim(profiles + "a-profile-of-no-deployment", ClaimScope.AllOwners, 300)).code, "unavailable")
     assertEquals(head(storage), reported._2)
@@ -412,7 +412,7 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
       assertEquals(units.asScala.toList, List(Units.Claim), "the claim's read found the older job under its lease: nothing to end, and the other source's job to take")
       assertEquals((taken.map(_.jobId), jobOf(storage, older.job).error, jobOf(storage, beside.job).state), (Some(next.job), Some(Jobs.supersededRevision), JobState.Queued), owner)
     }
-    overtaken("a")(storage.claimInLane(profiles, ClaimScope.Owner("a"), 300, ClaimLane.of(2, 1)) match { case ClaimOutcome.Claimed(claim) => Some(claim); case _ => None })
+    overtaken("a")(storage.claimInLane(profiles, ClaimScope.Owner("a"), 300, ClaimLane.of(2, 1, 1)) match { case ClaimOutcome.Claimed(claim) => Some(claim); case _ => None })
     overtaken("b")(owned(storage, "b"))
   }}
 
@@ -517,7 +517,7 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     val before = head(storage)
     val refusal = intercept[DomainError](bounded(running = 2, asked = 1000).claim(profiles, ClaimScope.AllOwners, 300))
     assertEquals((refusal.code, refusal.detail), ("internal", "more than 2 jobs of the asked owners are Running"))
-    assertEquals(intercept[DomainError](bounded(running = 2, asked = 1).claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1))).code, "internal", "the Running jobs of every group count")
+    assertEquals(intercept[DomainError](bounded(running = 2, asked = 1).claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1))).code, "internal", "the Running jobs of every group count")
     assertEquals(head(storage), before, "a refused claim took nothing")
     // The Running jobs of one owner are within that bound.
     assertEquals(bounded(running = 2, asked = 1000).claim(profiles, ClaimScope.Owner("c"), 300), None)
@@ -552,7 +552,7 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
       failure.origin.getMessage
     }
     assertEquals(refused(under(2, 100).claim(profiles, ClaimScope.Owner("a"), 300)), "a unit would write 3 documents and 15 index entries, and one unit of this store writes at most 2 and 100")
-    assertEquals(refused(under(100, 14).claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1))), "a unit would write 3 documents and 15 index entries, and one unit of this store writes at most 100 and 14")
+    assertEquals(refused(under(100, 14).claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1, 1))), "a unit would write 3 documents and 15 index entries, and one unit of this store writes at most 100 and 14")
     assertEquals((olders.map((older, next) => (jobOf(storage, older.job), jobOf(storage, next.job))), head(storage)), before, "a refused claim ended nothing and took nothing")
     val taken = under(3, 15).claim(profiles, ClaimScope.Owner("a"), 300).getOrElse(fail("the heads' jobs are free once the older ones are ended"))
     assertEquals(olders.map((older, _) => jobOf(storage, older.job).error).distinct, List(Some(Jobs.supersededRevision)))

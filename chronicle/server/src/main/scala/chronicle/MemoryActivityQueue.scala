@@ -34,14 +34,15 @@ private[chronicle] final class MemoryActivityQueue(snapshot: QueueSnapshot,val v
   private val candidates: Set[UUID]=pairs.flatMap(pair => relieved.jobs.filter(job => ClaimRule.candidate(relieved,job,pair))).map(_.id).toSet
   /** `ranked` (ActivityQueueSql.rank): how many candidates of all eligible owners the order in force takes before a
     * candidate, where that order gives it one rank.
-    *  - Waiting: a candidate's rank among those that the preferred step of one lane kind admits (`step_group`: lane 0's
+    *  - Waiting: a candidate's rank among those that the preferred step of one lane kind admits (`step_group`: a large lane's
     *    the sized ones, a bulk lane's the unsized bulk ones, a fresh lane's the unsized fresh ones), in the waiting order
-    *    (ClaimRule.laneCandidates); an unclassified unsized candidate, which only lane 0's second step takes, has none.
+    *    (ClaimRule.laneCandidates); an unclassified unsized candidate, which only a large lane's second step takes, has none.
     *  - SourceId: the rank in today's order over all candidates, owner by owner and within an owner by source id
-    *    (ClaimRule.headCandidates with the permit); with more than one lane only of a candidate that needs the permit
-    *    (ClaimRule.permitOnly), since the other lanes take the others in another order. */
+    *    (ClaimRule.headCandidates with the permit); with more than one lane only of a candidate that needs a permit
+    *    (ClaimRule.permitOnly): a lane without one takes the others in another order, and they are given none either
+    *    where every lane holds a permit (ActivityQueueSql.rank: the rule is by the number of lanes). */
   private val ranks: Map[UUID,Long]=(view.mode match {
-    case ClaimOrderMode.Waiting(_) =>
+    case ClaimOrderMode.Waiting(_,_) =>
       List(ClaimLane.Kind.Large,ClaimLane.Kind.Bulk,ClaimLane.Kind.Fresh).flatMap(kind => ClaimRule.laneCandidates(relieved,pairs,ClaimRule.steps(ClaimLane(0,kind)).head).map(_._1).zipWithIndex)
     case ClaimOrderMode.SourceId =>
       pairs.flatMap(pair => ClaimRule.headCandidates(relieved,pair,LargeJobs.Admitted)).zipWithIndex.filter((job,_) => view.lanes<=1 || ClaimRule.permitOnly(job))
@@ -50,7 +51,7 @@ private[chronicle] final class MemoryActivityQueue(snapshot: QueueSnapshot,val v
     * (ClaimRule.endedOlder ends one whose lease is not valid or whose indexing epoch is behind the owner's). */
   private def blockers(job: ClaimRule.Job): List[ClaimRule.Job] =
     queue.jobs.filter(older => older.state==JobState.Running && older.source==job.source && older.profile==job.profile && older.revision<job.revision && !ClaimRule.endedOlder(older,job.revision,viewer.indexingEpoch,at))
-  private val large=view.mode match { case ClaimOrderMode.SourceId => "AwaitingLargePermit"; case ClaimOrderMode.Waiting(_) => "AwaitingLargeLane" }
+  private val large=view.mode match { case ClaimOrderMode.SourceId => "AwaitingLargePermit"; case ClaimOrderMode.Waiting(_,_) => "AwaitingLargeLane" }
   /** ActivityQueueSql.reason: why the job is not running, the first of the CASE's branches that holds, by its name there
     * (ActivityQueueSql.waiting makes the reply's value of it). None: a job that is not current (an older revision, another
     * profile than its owner's target), a finished one, one running under a valid lease, and a Queued one that no claim
@@ -86,7 +87,7 @@ private[chronicle] final class MemoryActivityQueue(snapshot: QueueSnapshot,val v
   }
   /** ActivityQueueSql.classes and largeLane as PostgresActivity.queue reads them: per class of the viewer's jobs (bulk,
     * fresh, or unclassified without a class) those with a reason, the candidates, the held ones, the ones awaiting reclaim
-    * and the oldest wait of those with a reason; the jobs awaiting the large-job lane or permit and the least rank of the
+    * and the oldest wait of those with a reason; the jobs awaiting a large-job lane or permit and the least rank of the
     * candidates among them; and the current Running jobs without a reason. */
   def summary: ActivityQueue = {
     val all=entries.values.toList

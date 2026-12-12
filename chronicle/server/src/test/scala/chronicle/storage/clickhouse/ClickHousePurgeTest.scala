@@ -176,7 +176,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         sig("claimOrderJobs", stringType, classOf[ActivityClaimOrderJobsQuery]) -> (() => assertEquals(activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobList, None)).jobs, Nil))),
       classOf[JobClaims] -> List(
         sig("claim", classOf[Set[?]], classOf[ClaimScope], intType, classOf[LargeJobs]) -> (() => assertEquals(storage.claim(storage.knownProfiles, ClaimScope.Owner(owner), 300, LargeJobs.Skipped), None)),
-        sig("claimInLane", classOf[Set[?]], classOf[ClaimScope], intType, classOf[ClaimLane]) -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1)), ClaimOutcome.Idle))),
+        sig("claimInLane", classOf[Set[?]], classOf[ClaimScope], intType, classOf[ClaimLane]) -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1, 1)), ClaimOutcome.Idle))),
       classOf[ArchiveLifecycle] -> List(
         sig("start", classOf[ArchiveDeclaration], classOf[Function1[?, ?]]) -> (() => storage.start(declared(), _ => ())),
         sig("reseedClaimOrder") -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0)))),
@@ -292,7 +292,7 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
       purged.foreach(receipt => assert(purge(storage, receipt.sessionId)))
       val before = state(fixture)
       assert(purged.forall(receipt => before.contains(ChronicleKinds.JobQ.name -> ChronicleKinds.JobQ.key(receipt.jobId))))
-      val taken = if (!waiting) take(storage) else storage.claimInLane(storage.knownProfiles, ClaimScope.Owner(owner), 300, ClaimLane.of(2, 1)) match {
+      val taken = if (!waiting) take(storage) else storage.claimInLane(storage.knownProfiles, ClaimScope.Owner(owner), 300, ClaimLane.of(2, 1, 1)) match {
         case ClaimOutcome.Claimed(claim) => Some(claim)
         case _ => None
       }

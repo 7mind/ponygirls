@@ -16,7 +16,7 @@ import scala.concurrent.duration.*
 final class MongoClaimRuleTest extends munit.FunSuite with MongoJobFixtures {
   override val munitTimeout: Duration = 5.minutes
   private val lease = 300
-  private val lanes = Vector(ClaimLane.of(0, 1), ClaimLane.of(1, 1), ClaimLane.of(2, 1), ClaimLane.of(3, 1))
+  private val lanes = Vector(ClaimLane.of(0, 1, 1), ClaimLane.of(1, 1, 1), ClaimLane.of(2, 1, 1), ClaimLane.of(3, 1, 1))
   private val owners = List("a", "b", "c")
 
   /** A queue of every kind of job the rule tells apart, for three owners, `b` in a target epoch of its own. The

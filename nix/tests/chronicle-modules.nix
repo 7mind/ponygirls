@@ -91,6 +91,8 @@ let
   backoffServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing.providerBackoff = true; });
   explicitBackoffOffServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing.providerBackoff = false; });
   waitingWith = indexing: server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing = { claimOrder = "waiting"; } // indexing; });
+  # The large lanes: the same deployment with and without the key, under either order.
+  sourceIdWith = indexing: server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing = indexing; });
   configFile = cfg: lib.last (lib.splitString " " cfg.systemd.services.chronicle.serviceConfig.ExecStart);
   invalidCapacity = field: value: server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing.${field} = value; });
   rejectedCapacity = field: value: !(builtins.tryEval (builtins.getAttr field (invalidCapacity field value).smind.services.chronicle.indexing)).success;
@@ -205,6 +207,7 @@ assert rejectedCapacity "embeddingBatchSize" 17;
 assert rejectedCapacity "annotationContinuations" 1;
 assert rejectedCapacity "claimOrder" "fifo";
 assert rejectedCapacity "bulkLanes" 0;
+assert rejectedCapacity "largeLanes" 0;
 assert rejectedCapacity "providerBackoff" 1;
 assert rejectedCapacity "providerBackoff" "on";
 assert configFile explicitBackoffOffServer == configFile enabledServer;
@@ -214,6 +217,17 @@ assert ownAssertions (waitingWith { annotationSessions = 3; bulkLanes = 1; }) ==
 assert ownAssertions (waitingWith { annotationSessions = 2; bulkLanes = 1; }) != [ ];
 assert ownAssertions (waitingWith { annotationSessions = 4; bulkLanes = 3; }) != [ ];
 assert ownAssertions (waitingWith { annotationSessions = 2; bulkLanes = 1; claimOrder = "source-id"; }) == [ ];
+# The large lanes: one lane at least stays for fresh work under the waiting order; no more permits than lanes under source-id.
+assert ownAssertions (waitingWith { annotationSessions = 5; largeLanes = 3; }) == [ ];
+assert ownAssertions (waitingWith { annotationSessions = 5; largeLanes = 4; }) != [ ];
+assert ownAssertions (waitingWith { annotationSessions = 5; bulkLanes = 2; largeLanes = 2; }) == [ ];
+assert ownAssertions (waitingWith { annotationSessions = 5; bulkLanes = 2; largeLanes = 3; }) != [ ];
+assert ownAssertions (sourceIdWith { annotationSessions = 2; largeLanes = 2; }) == [ ];
+assert ownAssertions (sourceIdWith { annotationSessions = 2; largeLanes = 3; }) != [ ];
+# The largest integer there is: refused by the module's own assertion, which compares the large lanes with what the bulk
+# lanes leave of the sessions and does not add two given numbers (their sum would be no integer).
+assert ownAssertions (waitingWith { annotationSessions = 5; largeLanes = 9223372036854775807; }) != [ ];
+assert ownAssertions (sourceIdWith { annotationSessions = 2; largeLanes = 9223372036854775807; }) != [ ];
 assert builtins.elem "network-online.target" enabledServer.systemd.services.chronicle.after;
 assert enabledServer.systemd.services.chronicle.wants == [ "network-online.target" ];
 assert enabledServer.systemd.services.chronicle.requires == [ "chronicle-migrate.service" ];
@@ -256,6 +270,10 @@ pkgs.runCommandLocal "chronicle-modules-test" {
   jq -e '.indexing == {annotationSessions:8,embeddingRequests:12,embeddingBatchSize:3,annotationContinuations:true}' ${lib.last (lib.splitString " " capacityServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16,claimOrder:"waiting",bulkLanes:2}' ${configFile waitingServer}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16,providerBackoff:true}' ${configFile backoffServer}
+  # The large lanes: a value above 1 is rendered, under either order, and is the only difference from the file of the
+  # same deployment without it.
+  jq -e --slurpfile without ${configFile (waitingWith { annotationSessions = 5; })} '.indexing.largeLanes == 2 and (.indexing | del(.largeLanes)) == $without[0].indexing and del(.indexing) == ($without[0] | del(.indexing))' ${configFile (waitingWith { annotationSessions = 5; largeLanes = 2; })}
+  jq -e --slurpfile without ${configFile enabledServer} '.indexing.largeLanes == 2 and (.indexing | del(.largeLanes)) == $without[0].indexing and del(.indexing) == ($without[0] | del(.indexing))' ${configFile (sourceIdWith { largeLanes = 2; })}
   jq -e '.embedding.sendDimensions == true' ${lib.last (lib.splitString " " sendDimensions.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.allowInsecureHttp == false and .secureCookies == true' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.allowInsecureHttp == true and .secureCookies == false and .allowedOrigin == "http://192.168.50.10:47330"' ${lib.last (lib.splitString " " privateHttpServer.systemd.services.chronicle.serviceConfig.ExecStart)}

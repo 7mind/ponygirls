@@ -177,20 +177,29 @@ object ConfigFile {
   * and the rest of the window is asked; off, it is rejected `annotation-partition-incomplete` and the whole window asked
   * again. Not part of the index profile. `claimOrder` (read at start; indexing-claim-order spec §6): `SourceId` is today's
   * order, `Waiting` the waiting order of ClaimOrder with `bulkLanes` bulk-preferring lanes (ignored under `SourceId`).
+  * `largeLanes` (read at start): the lanes that run large jobs (LargeJobs), and so the large jobs that
+  * run at once in this process: under `Waiting` the first `largeLanes` lanes (ClaimLane.of), each owning one large-job
+  * permit; under `SourceId` the permits that iterations hold at once (ModelAdmission). Not part of the index profile.
   * `providerBackoff` (read at start; provider back-off, design note 20261126-1845, owner's decisions Q177/Q178): a classified
   * model-provider failure holds its job (ProviderBackoff) and pauses the lane that ran it; off, every provider failure is
   * recorded as before. */
-final case class IndexingCapacity(annotationSessions: Int,embeddingRequests: Int,embeddingBatchSize: Int,incrementalPublication: Boolean=true,metadataHorizonWindows: Int=ProblemRows.metadataHorizonWindows,publicationStatementTimeout: Option[FiniteDuration]=None,annotationContinuations: Boolean=false,claimOrder: ClaimOrderSetting=ClaimOrderSetting.SourceId,bulkLanes: Int=1,providerBackoff: Boolean=false) {
+final case class IndexingCapacity(annotationSessions: Int,embeddingRequests: Int,embeddingBatchSize: Int,incrementalPublication: Boolean=true,metadataHorizonWindows: Int=ProblemRows.metadataHorizonWindows,publicationStatementTimeout: Option[FiniteDuration]=None,annotationContinuations: Boolean=false,claimOrder: ClaimOrderSetting=ClaimOrderSetting.SourceId,bulkLanes: Int=1,providerBackoff: Boolean=false,largeLanes: Int=1) {
   def validate(): Unit = {
     Check(annotationSessions>=1 && annotationSessions<=8,"config","annotation session capacity must be 1..8")
     Check(embeddingRequests>=1 && embeddingRequests<=32,"config","embedding request capacity must be 1..32")
     Check(embeddingBatchSize>=1 && embeddingBatchSize<=16,"config","embedding batch size must be 1..16")
     Check(bulkLanes>=1,"config","indexing.bulkLanes must be at least 1")
-    // Lane 0 runs large jobs, `bulkLanes` lanes prefer bulk work and at least one prefers fresh work (spec R5).
+    Check(largeLanes>=1,"config","indexing.largeLanes must be at least 1")
+    // The first `largeLanes` lanes run large jobs, `bulkLanes` lanes prefer bulk work and at least one prefers fresh work
+    // (spec R5). The large lanes are compared with what the checks before leave of the sessions (1 to 6), not added to the
+    // bulk lanes: a sum of two given numbers can be no Int.
     if(claimOrder==ClaimOrderSetting.Waiting) {
       Check(annotationSessions>=3,"config","indexing.claimOrder \"waiting\" needs indexing.annotationSessions of at least 3")
       Check(bulkLanes<=annotationSessions-2,"config","indexing.bulkLanes must be 1..annotationSessions-2 with indexing.claimOrder \"waiting\"")
+      Check(largeLanes<=annotationSessions-bulkLanes-1,"config","indexing.largeLanes must be 1..annotationSessions-bulkLanes-1 with indexing.claimOrder \"waiting\"")
     }
+    // Under today's order a large-job permit is held by an iteration of any lane: no more permits than lanes.
+    else Check(largeLanes<=annotationSessions,"config","indexing.largeLanes must be 1..annotationSessions with indexing.claimOrder \"source-id\"")
   }
   /** The publication keys, checked at start (Config.validate). */
   def validatePublication(limits: JdbcLimits): Unit = {
@@ -209,15 +218,15 @@ object IndexingCapacity {
   /** The start failures of a present `indexing.claimOrder` / `indexing.bulkLanes` of the wrong kind (name the key only). */
   val claimOrderInvalid = "indexing.claimOrder must be \"source-id\" or \"waiting\""
   val bulkLanesInvalid = "indexing.bulkLanes must be an integer"
+  /** The start failure of a present `indexing.largeLanes` that is not an integer (names the key, not the value). */
+  val largeLanesInvalid = "indexing.largeLanes must be an integer"
   /** The start failure of a present `indexing.providerBackoff` that is not a boolean (names the key, not the value). */
   val providerBackoffInvalid = "indexing.providerBackoff must be true or false"
   /** Decoding failures whose message names the key, reported as they are by Config.load. */
-  val namedFailures: Set[String] = Set(continuationsInvalid,claimOrderInvalid,bulkLanesInvalid,providerBackoffInvalid)
+  val namedFailures: Set[String] = Set(continuationsInvalid,claimOrderInvalid,bulkLanesInvalid,providerBackoffInvalid,largeLanesInvalid)
   /** A publication's statements (P1-P3) run up to this long: after a database restart the vector index is read from disk. */
   val publicationStatementTimeout: FiniteDuration = 5.minutes
   val maximumPublicationStatementTimeout: FiniteDuration = 1.hour
-  /** Large jobs (LargeJobs) running at once; small jobs use every annotation session. */
-  val largeJobs: Int = 1
 }
 final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long=Config.defaultMaxRecordBytes,databaseStartWaitMs: Long=DatabaseWait.defaultBound.toMillis,databaseRequestConnections: Option[Int]=None,databaseBackgroundConnections: Option[Int]=None,indexingPolicy: IndexingPolicy=IndexingPolicy.defaults,search: SearchDoor.Settings=SearchDoor.LegacyIndex) {
   def accountsEnabled: Boolean = accounts.exists(_.enabled)
@@ -389,7 +398,9 @@ object Config {
         .toRight(io.circe.DecodingFailure(IndexingCapacity.bulkLanesInvalid,cursor.downField("bulkLanes").history)))
       backoff <- cursor.downField("providerBackoff").focus.fold(Right(IndexingCapacity.defaults.providerBackoff))(_.asBoolean
         .toRight(io.circe.DecodingFailure(IndexingCapacity.providerBackoffInvalid,cursor.downField("providerBackoff").history)))
-    } yield IndexingCapacity(annotation,embedding,batch,incremental,horizon,publication.map(_.millis),continued,order,bulk,backoff)
+      large <- cursor.downField("largeLanes").focus.fold(Right(IndexingCapacity.defaults.largeLanes))(value => value.asNumber.flatMap(_.toInt)
+        .toRight(io.circe.DecodingFailure(IndexingCapacity.largeLanesInvalid,cursor.downField("largeLanes").history)))
+    } yield IndexingCapacity(annotation,embedding,batch,incremental,horizon,publication.map(_.millis),continued,order,bulk,backoff,large)
   }
   given Decoder[JdbcLimits] = Decoder.instance { cursor => for {
     connections <- cursor.get[Int]("maxConnections")
@@ -528,7 +539,8 @@ enum ClaimScope {
 }
 /** Whether a claim may take a large job (more than LargeJobs.windows): a claim that may not passes one it knows by and
   * defers one it finds while running; the job waits in the queue for a claim that may. Large jobs share lane time, not
-  * heap: a job's heap is one window whatever its size (ingest-limits spec §5.2.7). */
+  * heap: whatever its size, a job holds a window while it indexes and a batch while it publishes (ingest-limits spec
+  * §5.2.7; what was measured of it: ModelAdmission.largeJob). */
 enum LargeJobs {
   case Admitted
   case Skipped
