@@ -669,7 +669,12 @@ On the same kind of fresh owned database, `retrievalPostgres/Test/runMain ponygi
 compares the default, old Approximate and budgeted handles over 256 half-rounded stored components. An optional
 piece count (20,000, 125,000 or 500,000) selects that row of the matrix. It logs unforced cursor estimates,
 executed plans and buffers (`server.log`), phase times, refusals and synthetic witness overlap. It removes
-each plant after its cell. Neither the timing nor the synthetic overlap establishes production ANN recall.
+each plant after its cell. The 20,000- and 125,000-slot cells completed on the budgeted counted-exact route;
+short and timed-out wider-pass rescue was exercised in the owned integration fixture. On the 500,000-slot
+unrestricted plant, at a one-minute host load of 89–109, the unchanged exact query and first ANN pass both
+exhausted the 30 s allowance and refused `unavailable/deadline-exceeded`. Neither widening nor rescue started.
+The thresholds select routes, not a latency guarantee or a plan speedup. Neither the timing nor the synthetic
+overlap establishes production ANN recall.
 
 ### Operating the Manifest vector index
 
