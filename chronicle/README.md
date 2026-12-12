@@ -469,13 +469,23 @@ Substituting it into this unit's request is refused. No change here to the ordin
 
 PostgreSQL takes the publication reader's table prelude before the registry and a transaction-local try-lock
 per proof source. No source or owner row lock spans the scan. Unique chunk IDs and one-to-one posted rows,
-disjoint covering origin intervals and per-slot checks establish membership. Flat roots cross-check their own ordinal
-index against the sum of the stored passage piece counts, also in pages: a missing last chunk is not an empty tail. To detect a closed interval with a future end in a long lineage, the reader can scan the segment heap
-in physical block ranges; the open-interval index alone cannot establish absence. This may visit unrelated
-lineages. A physical rewrite invalidates the locator. Each payload page addresses at most 128 slots; a 1 MiB
+disjoint covering origin intervals and per-slot checks establish forward membership. Each checkpoint and
+borrow rechecks the published generation's exact parent. A root with no assigned version is flat even if
+an older writer left the root's own lineage ID in place. It uses generation tags and cross-checks its own
+ordinal index against the stored passage piece counts: a missing last chunk is not an empty tail.
+
+The reverse check matters because legacy search also admits the published generation's own postings without
+consulting an interval. Each must address an actual own chunk in the selected membership, independently of
+its ranking tie. A short session fits one indexed header probe. If it doesn't fit, the proof walks the search
+heap backwards from a captured end in bounded block ranges; the session index has no second seek column.
+A long lineage may likewise need physical segment-block probes to exclude a closed interval with a future
+end. These paths can visit unrelated sessions or lineages; physical rewrites invalidate their locators.
+Each payload page addresses at most 128 slots; a 1 MiB
 working budget on JSON size plus component/framing allowance cuts a shorter prefix, with one large item on its
-own. This is not a new publication count limit. Memory holds the archive lock for one unit, uses the realized
-version's slots, and keeps an immutable set of seen IDs until seal or omission. Its predecessor-version lookups may
+own. This is not a new publication count limit. Memory tries the archive lock without waiting and holds it for
+one unit. It checks in constant time that the immutable list installed for search is the one the publisher
+used for the slot vector. Proving every slot has its posting then establishes that search filters none out.
+The memory journal keeps an immutable set of seen IDs until seal or omission. Its predecessor-version lookups may
 scan version headers, but do not copy the archive or materialize other publications. Memory has no independently
 nullable tie column or flat pre-lineage writer. The stores' internal proof is not portable transfer authority.
 

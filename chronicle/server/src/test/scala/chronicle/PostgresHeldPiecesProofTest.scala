@@ -37,6 +37,54 @@ final class PostgresHeldPiecesProofTest extends HeldPiecesProofContract(Postgres
       case _ => ()
     }; () }
   }
+  def replaceRevisionBinding(a: SessionArchive,id: UUID,rev: Int,replacement: UUID): Unit = db(a).transaction { c =>
+    // Owned corruption fixture: replace just the otherwise immutable column; the trigger state is
+    // restored in the same transaction. No data or authority is supplied to the producer.
+    Sql.exec(c,"ALTER TABLE ch_revisions DISABLE TRIGGER ch_immutable_revision")
+    assertEquals(Sql.exec(c,"UPDATE ch_revisions SET binding_id=? WHERE session_id=? AND revision=?",replacement,id,rev),1)
+    Sql.exec(c,"ALTER TABLE ch_revisions ENABLE TRIGGER ch_immutable_revision"); ()
+  }
+  test("a published unactivated lineage root reads flat membership and its generation tags") { scenario(4,SpaceForm.Piece) { (_,h,a,p) =>
+    db(a).transaction { c =>
+      Sql.exec(c,"UPDATE ch_generations SET lineage_version=NULL WHERE id=? AND lineage=id",h.generation)
+      Sql.exec(c,"UPDATE ch_lineage_segments SET since=NULL WHERE lineage=?",h.generation)
+      Sql.exec(c,"DELETE FROM ch_lineage_tags WHERE lineage=?",h.generation)
+    }
+    val ranks=ties(a,h.generation); val s=proof(p,h.id,1); assertEquals(s.binding.source.lineage,None)
+    val pieces=(0 until 4).flatMap(at => p.withSeal(s)(_.pieces(at,1))).toVector
+    assertEquals(pieces.map(_.chunk.id),h.chunks.map(_.id.toString)); assertEquals(pieces.map(_.ordinal),ranks.map(ponygirls.retrieval.HeldOrdinal.Legacy(_)))
+    assert(p.withSeal(s)(_.attributes(None,32)).contains(SessionProjection.Keys.publishedTag.pair("tag1")))
+  }}
+  test("a versionless child is not an unactivated flat root") { withChild { (_,line,a,p) =>
+    val gen=line.key.candidate
+    db(a).transaction(c => Sql.exec(c,"UPDATE ch_generations SET lineage_version=NULL WHERE id=?",gen))
+    assertEquals(finish(p,line.session,1),Omitted(line.session,gen,Reason.Lineage))
+  }}
+  for(boundary <- List("prefix","seal")) test(s"loss of just the published parent invalidates the $boundary") { withChild { (f,line,a,p) =>
+    val id=line.session; val gen=line.key.candidate; val real=store(a); create(f,id)
+    def move(): Unit = db(a).transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_generation_lineage SET parent=NULL WHERE generation=? AND parent IS NOT NULL",gen),1))
+    if(boundary=="prefix") {
+      val mark=prefix(p,real,id); val before=real.unit(id,false)(_.checkpoint()); move()
+      assertEquals(p.advance(mark,1),Stale); assertEquals(real.unit(id,false)(_.checkpoint()),before)
+    } else {
+      val s=proof(p,id,1); p.withSeal(s) { read =>
+        assert(read.verify(ponygirls.retrieval.HeldAccess.Import(s.request))); move(); assert(!read.verify(ponygirls.retrieval.HeldAccess.Import(s.request)))
+      }; stale(p.withSeal(s)(_ => ()))
+    }
+  }}
+  for(foreign <- List(false,true)) test(if(foreign) "a child-labelled posting of an unrelated storage slot is not authenticated"
+      else "a child posting at an inherited slot is additional legacy content, not an ignored row") { withChild { (_,line,a,p) =>
+    val gen=line.key.candidate; val extra=UUID.randomUUID()
+    db(a).transaction { c =>
+      // In the second shape even scanning the child's physical chunks would miss this extra search row.
+      assertEquals(Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,embedding,ordinal)
+        SELECT ?,CASE WHEN ? THEN generation ELSE ? END,jsonb_set(value,'{id}',to_jsonb(?::text)),embedding,? FROM ch_chunks
+        WHERE generation=(SELECT parent FROM ch_generation_lineage WHERE generation=?) AND ordinal=0""",extra,foreign,gen,extra.toString,if(foreign) 99 else 0,gen),1)
+      assertEquals(Sql.exec(c,"""INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,embedding,ordinal)
+        SELECT ch.id,g.id,g.session_id,g.revision,g.profile,ch.embedding,0 FROM ch_chunks ch CROSS JOIN ch_generations g WHERE g.id=? AND ch.id=?""",gen,extra),1)
+    }
+    assertEquals(finish(p,line.session,1),Omitted(line.session,gen,Reason.Posting))
+  }}
   test("a pre-lineage flat root proves its own slots, generated tags and nullable posting") { scenario(4,SpaceForm.Piece) { (_,h,a,p) =>
     db(a).transaction { c =>
       Sql.exec(c,"DELETE FROM ch_lineage_segments WHERE lineage=?",h.generation)
@@ -63,7 +111,7 @@ final class PostgresHeldPiecesProofTest extends HeldPiecesProofContract(Postgres
     assertEquals(StorageFailure.state(failure),Some("22000"))
   }}
   for((damage,why) <- List("wrong-source" -> Reason.Posting,"wrong-posting-profile" -> Reason.Posting,"hole" -> Reason.Coverage,"duplicate-slot" -> Reason.Coverage,
-    "duplicate-id" -> Reason.Identity,"future-closed" -> Reason.Lineage,"future-open" -> Reason.Lineage,"overlap" -> Reason.Coverage,"oversized-singleton" -> Reason.Piece,"malformed-tags" -> Reason.Piece,"malformed-metadata" -> Reason.Attributes,"wrong-width" -> Reason.Vector,"zero" -> Reason.Vector))
+    "duplicate-id" -> Reason.Identity,"future-closed" -> Reason.Lineage,"future-open" -> Reason.Lineage,"overlap" -> Reason.Coverage,"oversized-singleton" -> Reason.Piece,"number-summary" -> Reason.Piece,"boolean-text" -> Reason.Piece,"malformed-tags" -> Reason.Piece,"malformed-metadata" -> Reason.Attributes,"wrong-width" -> Reason.Vector,"zero" -> Reason.Vector))
     test(s"damaged PostgreSQL evidence: $damage") { scenario(3,SpaceForm.Piece) { (_,h,a,p) =>
       val foreign=Option.when(damage=="wrong-source")(a.ingest(PiecesPreparationContract.Owner,PiecesPreparationContract.request(1,None,0)).sessionId)
       db(a).transaction { c => damage match {
@@ -75,6 +123,8 @@ final class PostgresHeldPiecesProofTest extends HeldPiecesProofContract(Postgres
         case "overlap" => Sql.exec(c,"""INSERT INTO ch_lineage_segments(lineage,origin,kind,since,lo_major,lo,hi_major,hi)
           SELECT lineage,origin,kind,since,lo_major,lo,0,1 FROM ch_lineage_segments WHERE lineage=? AND kind='piece'""",h.generation)
         case "malformed-metadata" => Sql.exec(c,"UPDATE ch_revision_info SET metadata='{}'::jsonb WHERE session_id=? AND revision=?",h.id,h.job.revision)
+        case "number-summary" => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{summary}','17'::jsonb) WHERE id=?",h.chunks.last.id)
+        case "boolean-text" => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{text}','false'::jsonb) WHERE id=?",h.chunks.last.id)
         case "malformed-tags" => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{tags}',to_jsonb(repeat('w',?))) WHERE id=?",1024*1024+1,h.chunks.last.id)
         case "oversized-singleton" => Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{text}',to_jsonb(repeat('w',?))) WHERE id=?",4*1024*1024+1,h.chunks.last.id)
         case "future-closed" => Sql.exec(c,"UPDATE ch_lineage_segments SET until=since+1 WHERE lineage=? AND kind='piece'",h.generation)

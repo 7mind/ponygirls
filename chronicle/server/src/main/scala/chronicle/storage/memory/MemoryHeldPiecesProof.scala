@@ -11,7 +11,7 @@ private[memory] final case class HeldVersion(session: UUID,job: UUID,lineage: UU
 
 private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) extends Store {
   def producer: HeldPiecesProof = new HeldPiecesProducer(this)
-  def unit[A](session: UUID,writing: Boolean)(work: View => A): A = archive.committed {
+  def unit[A](session: UUID,writing: Boolean)(work: View => A): A = archive.admitHeldProof {
     archive.publicationSearchUnits.heldProofUnit(session) { (index,journal) => scoped(new ReadingUnit(session,index,journal,writing),writing)(work) }
   }
   private[memory] def withJoinedSeal[A](index: RetrievalReads,journal: MemoryHeldPiecesJournal,expected: Seal)(work: HeldPiecesProof.Reading => A): A = {
@@ -36,6 +36,8 @@ private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) ext
         if(registered.embedding.id==deployed.embedding.id) Subject.SameSpace else {
           requireFact(p.current,Reason.Form)
           requireFact(archive.heldView(p.generation).contains(session -> api.ContentView(p.revision,Some(p.generation))),Reason.Identity)
+          requireFact(archive.heldSearchSequence(p.generation),Reason.Posting)
+          val metadata=archive.heldMetadata(session,p.revision).getOrElse(throw new Invalid(Reason.Revision))
           val v=archive.heldVersion(p.generation).getOrElse(throw new Invalid(Reason.Lineage))
           requireFact(v.session==session && archive.heldJob(v.job).contains((session,p.profile)),Reason.Lineage)
           val sourcePin=Source(session,archive.heldBirth(session).getOrElse(throw new Invalid(Reason.Revision)),p.owner,p.generation,p.revision,
@@ -43,7 +45,7 @@ private[chronicle] final class MemoryHeldPiecesProof(archive: MemoryArchive) ext
           val mode=PublicationPieces.vectorForm(archive.heldForm(registered.embedding.id))
           val fence=Fence(p.target.isDefined,archive.heldTarget(p.owner),p.indexing,deployed.profile,index.incarnation(source),index.manifestHead(source))
           requireFact(v.pieces>=0 && v.pieces<=RetrievalUnit.MaxManifestPieces,Reason.Count)
-          Subject.Ready(Binding(sourcePin,registered,mode,LexicalRule.id,v.pieces,fence),fixed(sourcePin,archive.piecesFillMetadata(session,p.revision)),"")
+          Subject.Ready(Binding(sourcePin,registered,mode,LexicalRule.id,v.pieces,fence),fixed(sourcePin,metadata),"")
         }
       } catch { case e: Invalid => Subject.Bad(p.generation,e.reason) }
     }

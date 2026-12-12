@@ -83,13 +83,13 @@ object PostgresHeldPiecesProofMeasurement {
             units+=1; maxSent=maxSent.max(tx); maxReceived=maxReceived.max(rx); maxStatements=maxStatements.max(n); maxLock=maxLock.max(lock)
             if(name!="Reopen") writtenTupleBytes+=row
             maxRow=maxRow.max(row)
-            println(s"HELD UNIT $units phase=$name sql=$n sent=$tx received=$rx rawComponents=$raw journalTuple=$row ms=${elapsed/1e6} lockReplyToCommitMs=${lock/1e6}")
+            println(s"HELD UNIT $units phase=$name slot=$slot sql=$n sent=$tx received=$rx rawComponents=$raw journalTuple=$row ms=${elapsed/1e6} lockReplyToCommitMs=${lock/1e6}")
             result
           }
           var result=step("Open")(p.open(line.session)); var resumed=false
           while(result.isInstanceOf[Outcome.More] && units<count*4L+100) {
             val cursor=result.asInstanceOf[Outcome.More].cursor
-            if(!resumed && cursor.phase==HeldPiecesJournal.Phase.Content && units>6) {
+            if(!resumed && cursor.phase==HeldPiecesJournal.Phase.Content && observedSlot>=count/2) {
               require(step("Reopen")(new PostgresHeldPiecesProof(measured).producer.open(line.session))==result); resumed=true
             }
             result=step(cursor.phase.toString)(p.advance(cursor,width))

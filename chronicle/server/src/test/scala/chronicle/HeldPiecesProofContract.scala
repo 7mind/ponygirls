@@ -43,12 +43,12 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
   protected def scenario(count: Int,form: SpaceForm)(run: (PublicationFixture,Plant,SessionArchive,HeldPiecesProducer) => Unit): Unit = backend.use(config,form) { f =>
     val held=plant(f,count); val a=f.startTransitionProfile(next)._1; run(f,held,a,new HeldPiecesProducer(store(a)))
   }
-  private def create(f: PublicationFixture,id: UUID): Incarnation = f.verifyWrite((i,_) => i.createIncarnation(id.toString,i.incarnation(id.toString))(true))
+  protected def create(f: PublicationFixture,id: UUID): Incarnation = f.verifyWrite((i,_) => i.createIncarnation(id.toString,i.incarnation(id.toString))(true))
   private def state(f: PublicationFixture,h: Plant)=f.readTransition((j,i,heads,drafts) =>
     (j.history(PiecesPreparationJournal.Key(h.id,h.generation)),PiecesSwitch.point(i,h.id.toString),PiecesSwitch.point(heads,h.id.toString),
      i.admissionAccounts(None,16),i.admissionMemberships(None,16),heads.admissionAccounts(None,16),heads.admissionMemberships(None,16),drafts))
   /** Stop after the first actual content commit, not just after opening. */
-  private def prefix(p: HeldPiecesProof,real: HeldPiecesWork.Store,id: UUID): HeldPiecesJournal.Cursor = {
+  protected def prefix(p: HeldPiecesProof,real: HeldPiecesWork.Store,id: UUID): HeldPiecesJournal.Cursor = {
     var result=p.open(id); var left=64
     while(result.isInstanceOf[More] && result.asInstanceOf[More].cursor.phase!=HeldPiecesJournal.Phase.Content && left>0) {
       result=p.advance(result.asInstanceOf[More].cursor,1); left-=1
@@ -156,6 +156,24 @@ private[chronicle] abstract class HeldPiecesProofContract(backend: PiecesPrepara
       val s=proof(new HeldPiecesProducer(store(f.archive)),id,1); assertEquals(s.binding.profile,old); assertEquals(f.joined((j,_) => j.history(key)),history)
     }
   }
+  /** Revision two leaves the source's birth binding unchanged when the published binding is replaced. */
+  protected def withChild(run: (PublicationFixture,PiecesCarryFixture.Line,SessionArchive,HeldPiecesProducer) => Unit): Unit =
+    backend.use(config,SpaceForm.Piece) { f =>
+      val line=new PiecesCarryFixture.Line(f,config,offered,Vector(4,6),true)
+      val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))
+      val child=line.next(2); assert(f.withoutPreparation(f.archive.publishProblems(child,line.child(child,6,Vector.empty,Vector.empty))))
+      val a=f.startTransitionProfile(next)._1; run(f,line,a,new HeldPiecesProducer(store(a)))
+    }
+  protected def replaceRevisionBinding(a: SessionArchive,id: UUID,revision: Int,replacement: UUID): Unit
+  test("only the published revision binding changes after a page and after a seal") { withChild { (f,line,a,p) =>
+    val real=store(a); val id=line.session; create(f,id)
+    val mark=prefix(p,real,id); val before=real.unit(id,false)(_.checkpoint())
+    val replacement=UUID.randomUUID(); replaceRevisionBinding(a,id,2,replacement)
+    assertEquals(p.advance(mark,1),Stale); assertEquals(real.unit(id,false)(_.checkpoint()),before)
+    val s=proof(p,id,1); assertEquals(s.binding.source.revisionBinding,replacement)
+    assert(p.withSeal(s)(_.verify(HeldAccess.Import(s.request))))
+    replaceRevisionBinding(a,id,2,UUID.randomUUID()); stale(p.withSeal(s)(_ => ()))
+  }}
   test("inherited slots retain their origin's IDs and their logical order") { backend.use(config,SpaceForm.Piece) { f =>
     val line=new PiecesCarryFixture.Line(f,config,offered,Vector(4,6),true)
     val root=line.next(1); assert(f.withoutPreparation(f.archive.publishProblems(root,line.root(root,4,Vector(0,3)))))

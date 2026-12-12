@@ -36,9 +36,12 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
       g.lineage,g.lineage_version,gl.pieces,p.policy,p.embedding_space,p.descriptor AS annotation,e.descriptor AS space,e.vector_form,
       r.binding_id,birth.binding_id,u.enabled,t.profile,t.epoch,i.metadata,
       ${ChronicleIndexing.allowsOwnerSql(db.indexingDefaultEnabled,"s.owner")},${ChronicleIndexing.epochOwnerSql("s.owner")},
-      concat_ws('/',pg_relation_filenode('ch_lineage_segments'::regclass),pg_relation_filenode('ch_lineage_tags'::regclass),pg_relation_filenode('ch_generation_tags'::regclass)),g.passage_format,gl.parent
+      concat_ws('/',pg_relation_filenode('ch_lineage_segments'::regclass),pg_relation_filenode('ch_lineage_tags'::regclass),pg_relation_filenode('ch_generation_tags'::regclass),pg_relation_filenode('ch_search_chunks'::regclass)),g.passage_format,gl.parent,pg.id
       FROM ch_sources s LEFT JOIN ch_generations g ON g.id=s.published AND g.session_id=s.id
-      LEFT JOIN ch_generation_lineage gl ON gl.generation=g.id LEFT JOIN ch_revisions r ON r.session_id=s.id AND r.revision=g.revision
+      LEFT JOIN ch_generation_lineage gl ON gl.generation=g.id
+      LEFT JOIN ch_generations pg ON pg.id=gl.parent AND pg.session_id=g.session_id AND pg.profile=g.profile AND NOT pg.retired
+        AND pg.lineage=g.lineage AND pg.lineage_version=g.lineage_version-1
+      LEFT JOIN ch_revisions r ON r.session_id=s.id AND r.revision=g.revision
       LEFT JOIN ch_revisions birth ON birth.session_id=s.id AND birth.revision=1
       LEFT JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=g.revision
       LEFT JOIN ch_users u ON u.id=s.owner LEFT JOIN ch_owner_targets t ON t.owner=s.owner
@@ -57,8 +60,14 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
             case _ => throw new Invalid(Reason.Form)
           }
           val line=uuid(r,7); val version=number(r,8); val storedCount=Option(r.getObject(9)).map(_ => r.getLong(9))
-          requireFact(line.isDefined==version.isDefined && (version.isEmpty || storedCount.isDefined),Reason.Lineage)
-          if(line.isEmpty) requireFact(r.getString(24)==PassageFormat.ContextAwareProblems.toString && uuid(r,25).isEmpty,Reason.Lineage)
+          val parent=uuid(r,25)
+          // A pre-lineage writer can finish a staged root without activating it. Only a version
+          // selects lineage membership/tags; the unactivated root names either itself or no lineage.
+          version match {
+            case None => requireFact(line.forall(_==generation) && parent.isEmpty && r.getString(24)==PassageFormat.ContextAwareProblems.toString,Reason.Lineage)
+            case Some(0) => requireFact(line.contains(generation) && storedCount.nonEmpty && parent.isEmpty,Reason.Lineage)
+            case Some(v) => requireFact(v>0 && line.nonEmpty && storedCount.nonEmpty && parent.nonEmpty && parent==uuid(r,26),Reason.Lineage)
+          }
           val count=storedCount.getOrElse(Sql.one(c,"SELECT ordinal FROM ch_chunks WHERE generation=? ORDER BY ordinal DESC LIMIT 1",generation)(_.getLong(1)+1).getOrElse(0L))
           requireFact(count>=0 && count<=RetrievalUnit.MaxManifestPieces,Reason.Count)
           requireFact(uuid(r,15).nonEmpty && uuid(r,16).nonEmpty && r.getString("metadata")!=null,Reason.Revision)
@@ -68,7 +77,8 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
           val fence=Fence(r.getBoolean(17),target,ChronicleIndexing.Eligibility(r.getBoolean(21),r.getLong(22)),deployed.profile,
             index.incarnation(id.toString),index.manifestHead(id.toString))
           val metadata=Metadata.codecJson.decode(Wire.ctx,Sql.json(r,"metadata")).fold(_ => throw new Invalid(Reason.Attributes),identity)
-          Subject.Ready(Binding(source,registered,form,LexicalRule.id,count.toInt,fence),fixed(source,metadata),r.getString(23))
+          Subject.Ready(Binding(source,registered,form,LexicalRule.id,count.toInt,fence),fixed(source,metadata),
+            s"${r.getString(23)}/${line.fold("")(_.toString)}/${parent.fold("")(_.toString)}")
         }
       } catch { case e: Invalid => Subject.Bad(generation,e.reason) }
     }.getOrElse(Subject.Absent)
@@ -76,7 +86,48 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
     private def tail(origin: UUID,count: Int): Unit = requireFact(Sql.one(c,
       "SELECT 1 FROM ch_chunks WHERE generation=? AND ordinal>=? LIMIT 1",origin,count)(_ => ()).isEmpty,Reason.Coverage)
     private val segmentsStart=1L<<33
-    def intervals(b: Binding,after: Long,limit: Int): Option[Long] = b.source.lineage match {
+    // Above both the versioned segment cursor and the packed flat passage cursor (at most
+    // MaxManifestPieces passages). The remaining heap-block count decreases even if other sessions grow.
+    private val postingsStart=1L<<60
+    def intervals(b: Binding,after: Long,limit: Int): Option[Long] =
+      if(after>=postingsStart) ownPostings(b,after-postingsStart,limit)
+      else membership(b,after,limit).orElse(Some(postingsStart))
+
+    /** GenerationRows.piece admits own search postings unconditionally. Prove the reverse direction:
+      * each such posting must have a chunk at a selected own slot. The forward walk checks its identity,
+      * uniqueness and data. A posting's legacy tie, including NULL, is not its storage slot.
+      * ch_search_session can exhaust a short session; it has no second seek column. Otherwise inspect
+      * bounded heap ranges by TID before filtering: this can visit unrelated sessions, but never sorts or
+      * materializes an entire source. The layout fence includes this relation's physical identity. */
+    private def ownPostings(b: Binding,remaining: Long,limit: Int): Option[Long] = {
+      val g=b.source.generation
+      val (outside,lineArgs)=b.source.lineage.filter(_.version>0).fold(("",List.empty[Sql.Param])) { pin =>
+        (""" OR NOT coalesce((SELECT m.origin=? AND m.lo<=ch.ordinal FROM ch_lineage_segments m
+          WHERE m.lineage=? AND m.kind='piece' AND m.since IS NOT NULL AND m.until IS NULL
+          AND (m.hi_major,m.hi)>(0,ch.ordinal) ORDER BY m.hi_major,m.hi LIMIT 1),false)""",List[Sql.Param](g,pin.id))
+      }
+      def examine(seek: String,args: List[Sql.Param]): Int = {
+        val (read,bad)=Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id,session_id,generation FROM ch_search_chunks $seek)
+          SELECT (SELECT count(*) FROM batch),EXISTS(SELECT 1 FROM batch s LEFT JOIN LATERAL
+            (SELECT generation,ordinal FROM ch_chunks WHERE id=s.id LIMIT 1) ch ON true
+            WHERE s.session_id=? AND s.generation=? AND
+            (ch.generation IS DISTINCT FROM ? OR ch.ordinal<0 OR ch.ordinal>=?$outside))""",
+          (args++List[Sql.Param](id,g,g,b.count)++lineArgs)*)(r => (r.getInt(1),r.getBoolean(2))).get
+        requireFact(!bad,Reason.Posting); read
+      }
+      if(remaining==0L) {
+        if(examine("WHERE session_id=? LIMIT ?",List(id,limit+1))<=limit) None
+        else {
+          val blocks=Sql.one(c,"SELECT pg_relation_size('ch_search_chunks'::regclass)/current_setting('block_size')::bigint")(_.getLong(1)).get
+          Option.when(blocks>0)(postingsStart+blocks)
+        }
+      } else {
+        val from=(remaining-limit).max(0L)
+        examine("WHERE ctid>=?::tid AND ctid<?::tid",List(s"($from,0)",s"($remaining,0)"))
+        Option.when(from>0)(postingsStart+from)
+      }
+    }
+    private def membership(b: Binding,after: Long,limit: Int): Option[Long] = b.source.lineage match {
       case None =>
         // The last physical ordinal is an endpoint, not independent evidence of the original count:
         // losing just the last chunk would otherwise prove a shorter flat root. The root's passage headers
@@ -177,7 +228,8 @@ private[chronicle] final class PostgresHeldPiecesProof(db: Database) extends Sto
           CASE WHEN sized.fits THEN ch.value->'tags' END, sized.fits
         FROM bounded slots JOIN ch_chunks ch ON ch.id=slots.id JOIN ch_generations g ON g.id=slots.origin
         LEFT JOIN ch_search_chunks s ON s.id=ch.id $refs
-        CROSS JOIN LATERAL(SELECT CASE WHEN jsonb_typeof(ch.value->'tags') IS DISTINCT FROM 'array' THEN false
+        CROSS JOIN LATERAL(SELECT CASE WHEN jsonb_typeof(ch.value->'text') IS DISTINCT FROM 'string'
+          OR jsonb_typeof(ch.value->'summary') IS DISTINCT FROM 'string' OR jsonb_typeof(ch.value->'tags') IS DISTINCT FROM 'array' THEN false
           WHEN slots.bytes<=? THEN true ELSE
           2::bigint*octet_length(ch.value->>'text')+octet_length(ch.value->>'summary')+
           (SELECT coalesce(sum(octet_length(t)::bigint),0)+greatest(count(*)-1,0) FROM jsonb_array_elements_text(ch.value->'tags') t)<=? END AS fits) sized ORDER BY o""",
