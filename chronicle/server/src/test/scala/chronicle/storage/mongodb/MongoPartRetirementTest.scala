@@ -1,11 +1,14 @@
 package chronicle.storage.mongodb
 
+import cats.effect.{Deferred, IO}
+import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.JobState
 import io.circe.Json
 import java.util.UUID
 import ponygirls.mongodb.{Query, WriteUnit}
+import scala.concurrent.duration.*
 
 final class MongoPartRetirementTest extends munit.FunSuite with MongoPublicationFixtures {
   private val embedding = IndexingStage.Embedding
@@ -213,6 +216,69 @@ final class MongoPartRetirementTest extends munit.FunSuite with MongoPublication
     assertEquals(rows(storage, held*), before)
     maintenance.unsafeRunSync()
     assertEquals(rows(storage, held*), Vector(true -> 1, false -> 0, true -> 0, true -> 0))
+  }}
+
+  test("a refusal on the last retirement step leaves the group whole and the next epoch pass reaches collection") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    source(storage)
+    val a = claimed(storage)
+    source(storage, "b")
+    val b = claimed(storage, "b")
+    val (first, last) = if (Keys.textOrder.lt(a.jobId.toString, b.jobId.toString)) (a, b) else (b, a)
+    // Seven exact-fit removals use the earlier steps. None can charge a cursor write beside its deletion.
+    val prefixParts = 7
+    val prefix = Vector.tabulate(prefixParts) { i =>
+      val part = checkpoint(storage, first, embedding, i)
+      Vector(part, reference(storage, part, first, UUID.randomUUID(), i))
+    }.flatten
+    val large = checkpoint(storage, first, embedding, prefixParts)
+    val held = Vector(large) ++ Vector.tabulate(2)(i => reference(storage, large, first, UUID.randomUUID(), i))
+    val later = checkpoint(storage, last, embedding, 0)
+    Vector(first, last).foreach(complete(storage, _))
+    val before = rows(storage, held*)
+    val own = scaled(fixture, UnitBounds(3, 20), UnitSeam.none).maintenance
+    val log = new WorkerLog
+
+    (for {
+      gates <- Queue.unbounded[IO, Deferred[IO, Unit]]
+      collected <- cats.effect.Ref.of[IO, Int](0)
+      steps = new StorageMaintenance {
+        def pruneCandidates: IO[Unit] = own.pruneCandidates
+        def deletePurged: IO[Unit] = own.deletePurged
+        def sweepUploads: IO[Unit] = own.sweepUploads
+        def tune: IO[Unit] = own.tune
+        def sweepStaged: IO[Unit] = own.sweepStaged
+        def retire: IO[Unit] = own.retire
+        def collectIndex: IO[Unit] = own.collectIndex *> collected.update(_ + 1)
+      }
+      _ <- EpochMaintenance.resource(steps, log.logger, EpochMaintenance.interval,
+        _ => Deferred[IO, Unit].flatMap(gate => gates.offer(gate) *> gate.get)).use { _ =>
+        def advance = gates.take.timeout(10.seconds)
+        for {
+          start <- advance
+          _ <- start.complete(())
+          next <- advance
+          count <- collected.get
+          _ <- IO.blocking {
+            assertEquals(count, 0)
+            assertEquals(log.lines.size, 1)
+            assertEquals(rows(storage, prefix*), Vector.fill(prefix.size)(false -> 0))
+            assertEquals(rows(storage, held*), before)
+            assertEquals(rows(storage, later), Vector(true -> 1))
+          }
+          _ <- next.complete(())
+          _ <- advance
+          count <- collected.get
+          _ <- IO.blocking {
+            assertEquals(count, 1)
+            assertEquals(rows(storage, held*), before)
+            assertEquals(rows(storage, later), Vector(false -> 0))
+            assertEquals(log.lines.size, 1)
+            assert(log.lines.head.contains(large.at.key), log.lines.head)
+          }
+        } yield ()
+      }
+    } yield ()).unsafeRunSync()
   }}
 
   for (lost <- List(false, true)) test(s"reopen after ${if (lost) "a lost commit reply" else "a refusal before commit"} resumes after the committed prefix without removing part of a group") { MongoFixture { fixture =>
