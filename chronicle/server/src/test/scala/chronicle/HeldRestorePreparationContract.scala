@@ -43,7 +43,10 @@ private[chronicle] abstract class HeldRestorePreparationContract(backend: Pieces
   }
   private def at(id: UUID,real: HeldRestoreWork.Lane,phase: Phase): Row = {
     val p=new HeldRestoreWriter(real)
-    drive(p,p.open(id),16)(_ => saved(real,id).exists(_.phase==phase)); val row=saved(real,id).get
+    drive(p,p.open(id),16) {
+      case Outcome.More(Cursor.Preparing(cursor)) => saved(real,id).exists(r => r.phase==phase && r.cursor==cursor)
+      case _ => false
+    }; val row=saved(real,id).get
     assertEquals(row.phase,phase); row
   }
   private def unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None,new RuntimeException("disconnected"))
