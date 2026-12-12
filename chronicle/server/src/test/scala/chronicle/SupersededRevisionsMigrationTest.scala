@@ -11,8 +11,8 @@ import scala.util.Using
   * index of the rows that are not marked, as a start makes them: on an empty archive and on one that the release
   * before left, at a second start, above the bound of the index's build with the operator's commands, beside an
   * invalid index, and for a row that a statement inserts without naming the flag. That the operator's command for
-  * the column gives up where another transaction holds the table, and does not queue behind it. And that the index takes every
-  * row that an ingest may store: its first key is the first characters of a row's project
+  * the column gives up where another transaction holds the table, and does not queue behind it. And that the index
+  * takes every row that an ingest may store: its first key is the first characters of a row's project
   * (Database.projectKeyCharacters), so a project that is longer than a B-tree entry may be stops neither the
   * migration nor an insert.
   *
