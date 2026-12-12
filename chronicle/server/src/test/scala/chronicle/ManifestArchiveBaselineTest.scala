@@ -148,7 +148,7 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
     def fill(role: String,owner: String,project: String,firstAngle: Double): Plant =
       c.publish(role,s"$role ledger",List.tabulate(pressure)(i => Note(s"$role entry $i",angle(firstAngle+i*0.000001))),project,owner)
     val privateWindow = fill("hidden-window","c","rare",0.002)
-    val window = fill("public-window","a","other",0.02)
+    val window = fill("public-window","a","x",0.02)
     val together = c.publish("one-piece","Paired elements",List(Note("雪 copper and zinc",far)))
     val split = c.publish("split-pieces","Separate elements",List(Note("copper pipe",far),Note("zinc plate",far)))
     val x = c.publish("project-x","Entry X",List(Note("isolated entry x",angle(0.3))),"x",time=dated(4))
@@ -171,9 +171,14 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
       assertEquals(selected.page.textScope,ArchiveTextScope.BoundedCandidateSets)
       if(surface==Cards) assertEquals(places(selected,rare),List(semantic(rare.published.get,"m0","isolated rare entry","needle")))
     }
+    // A shared x-or-y cut would fill entirely with the nearer x publication, leaving no y pieces to post-filter.
     val branches = ok(d("clause-local-admission",Cards,ranked("(project:x AND amber) OR (project:y AND basalt)")))
-    exact(branches,List(x,y,y2))
-    assertEquals(branches.evidence.map(e => e.sessionId -> e.matches.map(_.operand)),List(x.id -> List("amber"),y.id -> List("basalt"),y2.id -> List("basalt")))
+    exact(branches,List(y,window,y2))
+    assertEquals(places(branches,window).map(_.operand),List("amber","amber"))
+    for((p,text) <- List(y -> "isolated entry y1",y2 -> "isolated entry y2")) {
+      assertEquals(row(branches,p).matchedView,p.published)
+      assertEquals(places(branches,p),List(semantic(p.published.get,"m0",text,"basalt")))
+    }
 
     for(expression <- List("copper AND zinc","copper zinc")) {
       val sent = d("joined-clause",Cards,ranked(expression))
@@ -211,6 +216,16 @@ abstract class ManifestArchiveBaselineCases extends munit.FunSuite {
     exact(empty,Nil); assertEquals(empty.page.textScope,ArchiveTextScope.BoundedCandidateSets)
     val guarded = d("all-contradicted-unknown-reader",Cards,ranked("copper AND NOT copper"),reader="not-a-user",vectors=missingVectors)
     refusedWith(guarded,"unauthorized"); assertEquals(guarded.lookups,Nil)
+  }
+
+  scenario("merge: Hybrid fallback does not refill the retained semantic places") { (c,d) =>
+    // Both positive windows have m0 nearest, but only copper has a word match. The farther m1 cannot replace
+    // either of the two retained m0 references once they have both been suppressed by the literal witness.
+    val p = c.publish("overlapping-witness","Valve record",List(Note("雪 copper valve"),Note("wooden beam",angle(0.5))))
+    val result = ok(d("overlap-without-refill",Cards,ranked("mode:hybrid ((copper AND zircon) OR project:elsewhere)")))
+    exact(result,List(p))
+    assertEquals(row(result,p).matchedView,p.published)
+    assertEquals(places(result,p),List(literal(p.published.get,"m0",4,10,"copper")))
   }
 
   scenario("merge: excluded text and tag pieces are removed in Hybrid and Semantic") { (c,d) =>
