@@ -176,7 +176,7 @@ final class ActivitySnapshotDifferentialTest extends munit.FunSuite {
           }
         }
       }
-      val views=List(ActivityClaimOrderView(ClaimOrderMode.SourceId,1),ActivityClaimOrderView.default,ActivityClaimOrderView(ClaimOrderMode.Waiting(1),4))
+      val views=List(ActivityClaimOrderView(ClaimOrderMode.SourceId,1),ActivityClaimOrderView.default,ActivityClaimOrderView(ClaimOrderMode.Waiting(1,1),4))
       states.foreach { state =>
         plant(capturing,c,retained,state)
         val random=new Random(state.name.hashCode.toLong)

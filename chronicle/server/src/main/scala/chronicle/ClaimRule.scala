@@ -50,7 +50,7 @@ object ClaimRule {
   def claimable(job: Job,epoch: Long,now: Instant): Boolean =
     invalidated(job,epoch) || (job.attempts<Jobs.attemptLimit &&
       ((job.state==JobState.Queued && job.until.forall(!_.isAfter(now))) || (job.state==JobState.Running && job.until.exists(_.isBefore(now)))))
-  /** A job deferred to the large-job lane (Jobs.sized): Queued with a window count. */
+  /** A job deferred to the large-job lanes (Jobs.sized): Queued with a window count. */
   def sized(job: Job): Boolean = job.state==JobState.Queued && job.total.nonEmpty
   /** A job that a claim of today's order without the large-job permit passes by: sized, or with a window count above
     * LargeJobs.windows in whatever state. */
@@ -97,7 +97,7 @@ object ClaimRule {
   final case class Step(bulk: Option[Boolean],sized: Option[Boolean],kind: ClaimStep) {
     def admits(job: Job): Boolean = bulk.forall(job.bulk.contains) && sized.forall(_==ClaimRule.sized(job))
   }
-  /** The steps of `lane`, in order: lane 0 the sized jobs, then any; a class lane the unsized jobs of its class, then
+  /** The steps of `lane`, in order: a large lane the sized jobs, then any; a class lane the unsized jobs of its class, then
     * those of the other one, never a sized job (it defers one it sizes above LargeJobs.windows). */
   def steps(lane: ClaimLane): List[Step] = lane.kind match {
     case ClaimLane.Kind.Large => List(Step(None,Some(true),ClaimStep.Preferred),Step(None,None,ClaimStep.Borrowed))

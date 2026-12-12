@@ -103,7 +103,7 @@ private[chronicle] object ActivityQueueSql {
   /** Whether this deployment executes the job's profile: the claim takes only jobs of the claimed profiles. */
   private def executed(q: String): String = s"$q.profile IN(SELECT profile FROM claimed)"
   private def reason(mode: ClaimOrderMode,epoch: String): String = {
-    val large=mode match { case ClaimOrderMode.SourceId => "AwaitingLargePermit"; case ClaimOrderMode.Waiting(_) => "AwaitingLargeLane" }
+    val large=mode match { case ClaimOrderMode.SourceId => "AwaitingLargePermit"; case ClaimOrderMode.Waiting(_,_) => "AwaitingLargeLane" }
     s"""CASE WHEN NOT j.is_current OR q.state NOT IN('Queued','Running') THEN NULL
       WHEN NOT h.indexing_allowed THEN 'IndexingOff'
       WHEN NOT ${executed("q")} THEN 'ProfileNotRun'
@@ -119,8 +119,8 @@ private[chronicle] object ActivityQueueSql {
   }
   private def order(q: String): String = s"$q.id,$q.session_id,$q.waiting_since,$q.bulk"
   /** The preferred step of a waiting lane of `kind` that takes the candidate (ClaimOrder.steps, U2's predicates on `j`):
-    * lane 0's sized jobs, the bulk lanes' unsized bulk jobs, the fresh lanes' unsized fresh jobs; NULL for an unclassified
-    * job (only lane 0's second step takes it). */
+    * the large lanes' sized jobs, the bulk lanes' unsized bulk jobs, the fresh lanes' unsized fresh jobs; NULL for an
+    * unclassified job (only a large lane's second step takes it). */
   private val stepGroup: String = {
     def preferred(kind: ClaimLane.Kind): String = ClaimOrder.steps(ClaimLane(0,kind)).head.predicate
     s"CASE WHEN ${preferred(ClaimLane.Kind.Large)} THEN 'sized' WHEN ${preferred(ClaimLane.Kind.Bulk)} THEN 'bulk' WHEN ${preferred(ClaimLane.Kind.Fresh)} THEN 'fresh' END"
@@ -155,21 +155,22 @@ private[chronicle] object ActivityQueueSql {
     * candidates of ALL eligible owners the order in force takes before the job — a number only: no id, title, owner or
     * other attribute of another owner's job leaves this expression. Narrowing it to the owner's own jobs (PARTITION BY
     * owner) or dropping it changes only this function. NULL (not shown) where the order in force gives no single rank:
-    * - `Waiting`: a sized job — its rank among sized candidates, lane 0's preferred order; a fresh or bulk job — among
+    * - `Waiting`: a sized job — its rank among sized candidates, the large lanes' preferred order; a fresh or bulk job — among
     *   the unsized candidates of its class, the order every lane takes that class in; by (waiting_since, session_id) as
-    *   the claim orders them (NULLS LAST). An unclassified job (taken only by lane 0's second step, mixed with every
+    *   the claim orders them (NULLS LAST). An unclassified job (taken only by a large lane's second step, mixed with every
     *   class): none.
     * - `SourceId` (owner, then source id): with one lane (it holds the large-job permit at every claim) every candidate
-    *   ranks over all; with more, only a job the permit is needed for (sized, or more than LargeJobs.windows) has a
-    *   rank — over all, the order of the lane holding the permit. Another job is taken by lanes with and without the
-    *   permit, whose orders differ: none. */
+    *   ranks over all; with more, only a job a permit is needed for (sized, or more than LargeJobs.windows) has a
+    *   rank — over all, the order of a lane holding a permit. Another job has none: where there are fewer permits than
+    *   lanes it is taken by lanes with and without a permit, whose orders differ, and where every lane holds one
+    *   (`indexing.largeLanes` equal to the lanes) it has none either: the rule is by the number of lanes. */
   def rank(view: ActivityClaimOrderView): String = view.mode match {
-    case ClaimOrderMode.Waiting(_) =>
+    case ClaimOrderMode.Waiting(_,_) =>
       "CASE WHEN step_group IS NOT NULL THEN row_number() OVER (PARTITION BY step_group ORDER BY waiting_since,session_id)-1 END"
     case ClaimOrderMode.SourceId if view.lanes<=1 => "row_number() OVER (ORDER BY owner,session_id)-1"
     case ClaimOrderMode.SourceId => "CASE WHEN permit_only THEN row_number() OVER (ORDER BY owner,session_id)-1 END"
   }
-  /** Of the owner's own jobs: those awaiting the large-job lane (permit), the rank of the first of them, and those running
+  /** Of the owner's own jobs: those awaiting a large-job lane (permit), the rank of the first of them, and those running
     * (current, Running, no waiting reason: a valid lease, its indexing epoch current) in the same snapshot as the reasons.
     * The ids of the first are read from `queue` once (an array) rather than joined to `ranked`, which the planner may
     * nest so that it rescans `queue` once per ranked job. */
@@ -202,7 +203,7 @@ private[chronicle] object ActivityQueueSql {
   }
   def claimOrder(mode: ClaimOrderMode): ActivityClaimOrder = mode match {
     case ClaimOrderMode.SourceId => ActivityClaimOrder.SourceId
-    case ClaimOrderMode.Waiting(_) => ActivityClaimOrder.Waiting
+    case ClaimOrderMode.Waiting(_,_) => ActivityClaimOrder.Waiting
   }
 }
 
@@ -366,7 +367,7 @@ final class PostgresActivity(db: Database,clock: Clock,view: ActivityClaimOrderV
   private val queueCte=ActivityQueueSql.cte(view,claimed.size,ChronicleIndexing.allowsOwnerSql(db.indexingDefaultEnabled,"t.owner"))
   private def queueParameters(owner: String,now: Instant): List[Sql.Param] = parameters(owner,now)++claimed
   /** One statement: a row per class of the owner's jobs (or one row of NULLs without any), each also carrying the owner's
-    * jobs awaiting the large-job lane and the position of the first. */
+    * jobs awaiting a large-job lane and the position of the first. */
   private def queue(c: Connection,owner: String,now: Instant): ActivityQueue = {
     val empty=ActivityClassQueue(0,0,0,0,None)
     val rows=Sql.rows(c,base+queueCte+s""", classes AS (${ActivityQueueSql.classes})

@@ -2194,6 +2194,11 @@ run can still present a claim.
   the attempt charged. Held = Queued with `lease_until` 1, 2, 4, 8, then 15 minutes ahead by `transient_failures`, the
   count of failures in a row without saved progress shared with database holds; `error` keeps the provider code and
   `failure_stage` its stage; `waiting_since` and `bulk` are kept, so the job returns at its place in the waiting order.
+  A job of more than 100 windows returns without its window count: the lane that takes it next counts it again, and
+  defers it again unless it is a lane that runs such jobs (`waiting`: a large lane; `source-id`: a lane holding a
+  large-job permit). Under `waiting` that next lane is a class lane, one that prefers the job's class or one of the
+  other class that borrows it, or a large lane that finds no sized job available at its claim; until the job is
+  sized again a large lane prefers any sized job that is available to it, a younger one too.
   RetryJob clears a hold; Retry failed and the mass retry do not touch held (Queued) jobs. Other statuses are
   recorded as before.
 - **Record outcomes and their lines** (logstage renders each field as `name=argument=value`; the native server, e.g.
@@ -2209,8 +2214,9 @@ run can still present a claim.
   `model provider configuration alert …`.
 - **The lane cool-down.** After such a failure the lane that ran the job waits 1, 2, 4, 8, then 15 minutes before its next
   claim (`indexing lane paused lane=… upstream=… level=… pauseSeconds=…`); a completed answer of the upstream that failed
-  resets it (`indexing lane cool-down reset …`). In memory only: a restart clears it. Under the waiting order lane 0 keeps
-  the large-job permit while paused. Other lanes are not delayed.
+  resets it (`indexing lane cool-down reset …`). In memory only: a restart clears it. Under the waiting order a large
+  lane keeps its large-job permit while paused. Other lanes are not delayed: another large lane may take the held job
+  once its hold has ended.
 - **Switching it off** with jobs held: they stay Queued until their `lease_until`, then are claimed and recorded as before;
   the shared count and refunded attempts stay as they are. The Activity page reads every held row (database holds too)
   `Hold ends HH:MM (back-off)` with `Prior: <error>`. Rolling back only the image needs no order: an older release ignores
@@ -2219,6 +2225,75 @@ run can still present a claim.
   **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
   "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
+
+## Large lanes (`indexing.largeLanes`)
+
+**The setting.** `indexing.largeLanes` in the server configuration (`server.json`; NixOS
+`smind.services.chronicle.indexing.largeLanes`), an integer, default 1: the lanes that run jobs indexing more than 100
+windows, and so the jobs of that size that run at once in one server. It is read once at start: a change takes effect
+only after a restart. It is not part of the index profile (no rebuild, no reuse change), and the NixOS module writes it
+into the file only when it is not 1. The server's start line names it: `claim order mode=waiting bulkLanes=B lanes=L
+largeLanes=N`, or `claim order mode=source-id lanes=L largeLanes=N`.
+
+- **What a large lane is.** Under `indexing.claimOrder` `waiting` the first `largeLanes` lanes are large. At each
+  claim a large lane prefers the oldest sized job that is available to it (sized: a class lane counted it at more
+  than 100 windows and deferred it; available: claimable, and not locked at that moment by another transaction,
+  another lane's claim for one) and, where no sized job is available, takes the oldest available job of all,
+  whatever its class or size. The next `indexing.bulkLanes` lanes prefer bulk work and the rest fresh work: these
+  are the class lanes. Each takes the other class's work where none of its own is available, and none of them runs
+  a job that indexes more than 100 windows: it counts such a job and defers it. The large lanes' preference is for
+  sized jobs: a job of more than 100 windows that no lane has counted yet, or none again since its last hold, is
+  not preferred to an available sized job, a younger one too. It is a preference of each claim, not an order
+  between two jobs. Under `source-id` the setting is the number of large-job permits: that many lanes at once,
+  whichever they are, run such a job.
+- **The bounds**, each refused at start with `config: indexing.largeLanes must be …`: at least 1; under `waiting`
+  `largeLanes + bulkLanes` at most `annotationSessions - 1`, so that one lane at least prefers fresh work (with 8
+  sessions and 1 bulk lane: 1 to 6); under `source-id` at most `annotationSessions`; an integer. The NixOS module
+  refuses the same values at evaluation. There is no other bound.
+- **What a large lane costs.** The lanes are `indexing.annotationSessions`, and the setting adds none. Under `waiting`
+  each large lane beyond the first is one lane fewer that prefers fresh work (8 sessions and 1 bulk lane: two large
+  lanes leave five such lanes, four leave three, six leave one). A large lane that finds no sized job available takes
+  other work, so it does not stand idle; a large lane that finds one runs it for as long as its windows take, and
+  the other work has the other lanes. Under `source-id` no lane is set aside: the setting bounds how many
+  lanes run such a job at once.
+- **Memory, as measured** on 2026-12-11: scripted models that answer at once; a scratch archive made to production's
+  sizes of a window, with eight conversations of 518 to 1,531 windows; the claim order `waiting`; 1, 2, 3, 4 and 6
+  large lanes; a server bounded as the production pod is (8 GiB, a heap of at most 6,553 MiB). What the server held
+  after a full collection did not grow with a job's windows (0.0001 to 0.0023 MiB a window) and was at most 23.4 MiB
+  with one large lane, 34.3 with two, 46.9 with three, 60.5 with four and 64.3 with six; its resident size was 67 to
+  108 MiB at the median and at most 237 MiB (271 MiB in a run with six lanes and refusals of the scripted provider).
+  What is held goes with the jobs of more than 100 windows that publish at once (19 to 24 MiB at the median with
+  one, 28 to 32 with two, 35 to 43 with three, 39 to 46 with four) and, by about 2 MiB each, with those in their
+  windows. **Not measured:** more than four such publications at once (five were seen for 44 s, six never); small
+  work beside the large jobs; `source-id`; a provider that answers as a real one does (the scripted models answer at
+  once, so the server collected far more often than it does on production); anything beyond minutes.
+- **Holds and cool-downs** ("Provider back-off"): a held job is held for every lane. After its hold a job of more
+  than 100 windows has no window count. Under `waiting` a class lane counts it and defers it again, one that prefers
+  its class or one of the other class that borrows it, or a large lane that finds no sized job available at its
+  claim takes it as it takes any job then, the oldest available first. Once the job is sized again any large lane
+  may take it, also while the lane that ran it is still in its cool-down; until then a large lane prefers any sized
+  job that is available to it, a younger one too.
+- **A restart while such a job publishes.** A restart can meet a publication of a job of more than 100 windows, and
+  with several large lanes several can be in flight at once. A publication is one call of the worker that a stop does
+  not interrupt (read from the code), so the server ends when the publications in flight have ended, or is ended by
+  its supervisor at the stop's time limit (60 s in the NixOS unit). **Measured** on 2026-12-11, in the runs of the
+  memory measurement above (scripted models, the scratch archive; nine servers stopped by SIGTERM): with no
+  publication in flight the server ended within 2 s; in two stops with one in flight it ended at about the time
+  that publication was due to end, 7 s and 65 s after the stop was asked; in four stops with one to three in flight
+  it had not ended after 120 s and was killed. **Not measured:** whether a publication so waited for was switched,
+  and a stop with several in flight waited for to its end. What follows is read from the code and from the sections
+  named, and was not tried for this setting; it holds with the job's eligibility for a claim and its owner's
+  indexing epoch unchanged (the job still the current one of its conversation and profile, its owner still indexed,
+  the owner's indexing settings as they were). A job whose publication was cut is Running until its lease ends
+  (300 s after its last renewal) and may then be claimed again, unless the cut attempt was the last of its five:
+  the next claim then ends that job Failed (`lease-exhausted`), and a retry queues it again. The publication of a
+  job that is claimed again goes on from a staged generation of that run if one was committed and is still
+  compatible (the same publication parent, the same `indexing.metadataHorizonWindows`); otherwise it starts from
+  its beginning ("Upgrading to streamed indexing", "Publication after a database restart").
+- **Before a deployment sets it above 1**, the deployment's rollout tool must know the key.
+- **Rolling back.** Rolling back only the image needs no order: a release before the setting ignores the key and runs
+  one large lane. Rolling back the NixOS module itself needs the option removed from the host configuration before or
+  with it (an older module has no such option).
 
 ## Models
 
@@ -2852,9 +2927,9 @@ retargeting's own statement and with a job's own read of a published decision, o
   annotation request, at any attempt. For content beyond the publication (a head ahead of its publication, a session
   never published) it takes what a run of the session had accepted and not published, from the run it continues or by
   the content's hash across the profiles of its annotation identity, and asks the annotation model for a window for
-  which it finds no such decision. A job that indexes more than 100 windows is deferred to the large-job lane
-  (`waiting`) or permit (`source-id`) and runs there one at a time, so the sessions of more than 100 windows are
-  embedded again one after another.
+  which it finds no such decision. A job that indexes more than 100 windows is deferred to the large-job lanes
+  (`waiting`) or permits (`source-id`) and runs there, `indexing.largeLanes` at a time (one unless it is set: "Large
+  lanes"), so the sessions of more than 100 windows are embedded again that many at a time.
 - **A session that gets a new revision meanwhile.** The new head's job is queued under the new profile with the
   waiting time and the class of the queued job that it replaces, so the appended content of a session that waits as
   bulk work waits in the same place. It continues no run; for its windows of published content it takes the
@@ -3081,8 +3156,8 @@ retargeting's own statement and with a job's own read of a published decision, o
   known until one is. A reader who can read most of the archive is refused for about as long as the change takes.
   What bounds it: the embedding server's rate (one request for each `indexing.embeddingBatchSize` pieces of a
   window, at most 16); an insertion into the vector index for every piece of a `piece` space and, in a `text`
-  space, for every text that is new to its owner; the large-job lane, which takes the
-  sessions of more than 100 windows one after another; new sessions, which the lanes that prefer fresh work take
+  space, for every text that is new to its owner; the large-job lanes (`indexing.largeLanes`, one unless it is
+  set), which take the sessions of more than 100 windows that many at a time; new sessions, which the lanes that prefer fresh work take
   first under `waiting`; a hold, or the back-off of a failing model server; and, after each job that fails, its
   lane's wait of 2 s before the next claim. The sessions of the earlier revision format are the slow ones: where a
   published head is stored without an epoch (a whole snapshot, from before the epoch layout of migration 024), the
@@ -3208,14 +3283,14 @@ retargeting's own statement and with a job's own read of a published decision, o
   - *What it costs.* A renewed session costs at least one annotation request for each window that its job indexes
     (a rejected answer is asked again, within the five rejections of a window), and the embedding of every piece.
     The confirmation shows the windows that the failed jobs had recorded; a job without a recorded count (a carried
-    failure) is counted apart, and the number is then a known part. A session of more than 100 windows runs on the
-    large-job lane, one at a time ("The job of a session" above). On the team's production on 2026-12-09 the
+    failure) is counted apart, and the number is then a known part. A session of more than 100 windows runs on a
+    large-job lane, `indexing.largeLanes` of them at a time, one unless it is set ("The job of a session" above). On the team's production on 2026-12-09 the
     selection was 1,348 sessions to renew, of 6,919 windows, one of them above 100 windows, and 49 jobs to
     re-queue. At about 35 s a window while the annotation provider answers, as read there, that is about 67 hours
     on one lane, and about ten hours at the least under the claim order `waiting` with that deployment's lanes (one
     that takes bulk work first, and six that take it when no fresh work waits). Neither figure is measured on a
     mass retry. The time depends on the lanes and the claim order, on the fresh work that arrives meanwhile, on the
-    large-job lane, on rejected answers and on the provider's back-off.
+    large-job lanes, on rejected answers and on the provider's back-off.
   - *Failing again, and repeating.* A renewed job cannot fail `annotation-decision-unmatched`. One that fails with
     another code stays the member that it is: a later mass retry, **Retry failed** and **Retry indexing** queue
     it with its run, and it resumes from the windows that the run accepted. A re-queued job whose window of
