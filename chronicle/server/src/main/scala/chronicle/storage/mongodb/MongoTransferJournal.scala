@@ -103,14 +103,15 @@ private[mongodb] object MongoTransferJournal {
       certificates(in), Admitted(digest(admitted, "declaration"), digest(admitted, "accountKey"), admitted.long("documents"), admitted.long("keys")),
       optional(in, "catalogue")(v => Digest(v.asBinary().getData.toVector)), witness("inspected"), witness("verified"), in.textOption("transition").map(UUID.fromString))
   }
-  def put(unit: WriteUnit, state: State): Unit = control.in(unit).put(Doc(
+  def put(unit: WriteUnit, state: State): Unit = control.in(unit).put(document(state))
+  def document(state: State): BsonDocument = Doc(
     "_id" -> Doc.text(StateId), "source" -> frozen(state.reservation.frozen), "root" -> digest(state.reservation.root),
     "progress" -> progress(state.progress), "head" -> native(state.head), "mode" -> Doc.text(state.mode.toString),
     "certificate" -> certificates(state.certificate), "catalogue" -> Doc.optional(state.catalogue)(digest),
     "admitted" -> Doc("declaration" -> digest(state.admitted.declaration), "accountKey" -> digest(state.admitted.accountKey),
       "documents" -> Doc.long(state.admitted.linkDocuments), "keys" -> Doc.long(state.admitted.linkKeys)),
     "inspected" -> Doc.optional(state.inspected)(native), "verified" -> Doc.optional(state.verifiedAt)(native),
-    "transition" -> Doc.optional(state.transition)(uuid)))
+    "transition" -> Doc.optional(state.transition)(uuid))
 
   def anchorReservation(unit: WriteUnit, r: Reservation): Unit =
     anchor.in(unit).insert(Doc("_id" -> Doc.text(StateId), "binding" -> digest(r.binding)))

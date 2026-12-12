@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import chronicle.DeclaredUser
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
+import chronicle.storage.transfer.ImportClosure
 import io.circe.Json
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
@@ -17,14 +18,21 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** Import-only capability: it prepares the runtime, never Chronicle's ordinary bootstrap. The source's witnesses
   * are the runner's authority. The database, reservation, catalogues and progress are verified here, independently. */
-private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEndpoint, config: MongoTransfer.Deployment, seam: MongoTransfer.Seam)
+private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEndpoint, config: MongoTransfer.Deployment, seam: MongoTransfer.Seam, extra: Vector[MongoTransferKindSeam])
     extends StoreImport {
   import MongoTransfer.*
   import MongoTransferJournal.*
-  import MongoTransferAuthority.{requireThat, stage, supported, unsupported}
+  import MongoTransferAuthority.{requireThat, unsupported}
+  import MongoTransferStage.{collection as stage, id as stageId}
 
-  private val inventory = new MongoTransferInventory(store, endpoint)
   private val authority = new MongoTransferAuthority(config.users.map(u => u.id -> u).toMap, config.accountKeyId)
+  private val families = (authority +: extra).sortBy(_.family.ordinal)
+  private val byKind = families.flatMap(f => f.kinds.map(_ -> f)).toMap
+  require(families.map(_.family).distinct == families.map(_.family))
+  require(byKind.size == families.map(_.kinds.size).sum && families.forall(f => f.kinds.forall(k => ImportClosure.family(k).contains(f.family))))
+  private def supported(k: Kind) = (byKind.contains(k) && k != Kind.FileExtent) || k == Kind.ValueBlock
+  private def owner(k: Kind): MongoTransferKindSeam = byKind.getOrElse(k, unsupported(k))
+  private val inventory = new MongoTransferInventory(store, endpoint, families.flatMap(_.collections).distinct)
   // Admission itself is not a durable write. A crash before reserve can redo preflight; after it, the certificate
   // and binding are durable and do not depend on the process that took preflight.
   private final case class Pending(admission: Admission, certificate: Map[Kind, Certificate], admitted: Admitted)
@@ -109,10 +117,10 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     check(header.accountKeyIdentity == config.accounts, Refusal.AccountKey)
     check(header.deployment == config.declaration && header.adoption == config.adoption && header.policy == config.policy, Refusal.Deployment)
   }
-  private lazy val declarationIdentity = Digest.hash(canonicalJson(Json.fromValues(config.users.sortBy(_.id)(using textOrder).map { user =>
+  private lazy val declarationIdentity = Digest.hash(canonicalJson(Json.arr(Json.fromValues(families.map(f => Json.arr(Json.fromString(f.family.toString), Json.fromValues(f.kinds.toVector.sortBy(_.id).map(k => Json.fromInt(k.id)))))), Json.fromValues(config.users.sortBy(_.id)(using textOrder).map { user =>
     Json.arr(Json.fromString(user.id), Json.fromString(user.login), Json.fromBoolean(user.enabled), Json.fromBoolean(user.admin),
       Json.fromString(Digest.hash(utf8(user.credential)).hex))
-  })))
+  }))))
   private lazy val accountIdentity = Digest.hash(canonicalJson(config.accountKeyId.fold(Json.Null)(Json.fromString)))
   private def checkDeployment(state: State): Unit = {
     checkDeployment(state.reservation.frozen.header)
@@ -134,29 +142,13 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       visible.requireEmpty()
       Admission(r, visible)
     }
-    recorded <- IO {
-      val certificates = scala.collection.mutable.Map.empty[Kind, Certificate]
-      var minDocuments = 0L
-      var minKeys = 0L
-      val checking = new ExportView {
-        def witness: ExportWitness = source.witness
-        def requireUnchanged: IO[Unit] = source.requireUnchanged
-        def validateClosure: IO[Unit] = source.validateClosure
-        def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = source.fileWindow(file, offset, length)
-        def page(kind: Kind, after: Option[Cursor]): IO[Page] = source.page(kind, after).flatTap { page => IO {
-          page.records.foreach { row =>
-            // Apply the very same codec and native singleton checks that copy will apply again.
-            val (docs, keys) = authority.preflight(row, store.limits)
-            minDocuments = minDocuments.max(docs)
-            minKeys = minKeys.max(keys)
-            certificates.update(kind, certificates.getOrElse(kind, EmptyCertificate).add(row))
-          }
-        } }
-      }
-      checking -> (() => Pending(admission, certificates.toMap, Admitted(declarationIdentity, accountIdentity, minDocuments, minKeys)))
+    walk = new MongoTransferPreflight(r, source, owner, store.limits)
+    observed <- ExportView.scan(walk.view, Bounds.Production)
+    _ <- IO {
+      manifest.requireSame(observed)
+      val (cert, docs, keys) = walk.totals
+      pending.set(Some(Pending(admission, cert, Admitted(declarationIdentity, accountIdentity, docs, keys))))
     }
-    observed <- ExportView.scan(recorded._1, Bounds.Production)
-    _ <- IO { manifest.requireSame(observed); pending.set(Some(recorded._2())) }
   } yield admission
 
   def reserve(admission: Admission): IO[TargetStanding] = backend() {
@@ -241,7 +233,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     MeasuredWrite.Record(MongoTransferJournal.journal.name, marker(held.reservation, expected, next, digest, head), (next, digest, head))
   }
 
-  private def runUnit(r: Reservation, expected: Progress, step: Step, kind: Option[Kind])(
+  private def runUnit(r: Reservation, expected: Progress, step: Step, kind: Option[Kind], maxBytes: Long = Long.MaxValue)(
     replay: JournalEntry => Unit)(run: (WriteUnit, State) => MeasuredWrite.Record[(Progress, Digest, NativeHead)]): IO[JournalEntry] = backend(kind) {
     // A cold handle can recover a committed unit without preparing schema or applying its deployment.
     val prior = if (prepared.get().exists(_._1 == r)) None else store.read { unit =>
@@ -252,14 +244,14 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         check(found.expected == expected, Refusal.JournalDivergence)
         replay(found)
         found
-      case None => executeUnit(r, expected, step)(replay)(run)
+      case None => executeUnit(r, expected, step, maxBytes)(replay)(run)
     }
   }
 
-  private def executeUnit(r: Reservation, expected: Progress, step: Step)(replay: JournalEntry => Unit)(
+  private def executeUnit(r: Reservation, expected: Progress, step: Step, maxBytes: Long)(replay: JournalEntry => Unit)(
     run: (WriteUnit, State) => MeasuredWrite.Record[(Progress, Digest, NativeHead)]): JournalEntry = {
     val catalogue = ensurePrepared(r)
-    val result = store.writeMeasured[Either[JournalEntry, (Progress, Digest, NativeHead)]] { unit =>
+    val result = ponygirls.mongodb.BoundedMeasuredWrite[Either[JournalEntry, (Progress, Digest, NativeHead)]](store, maxBytes) { unit =>
       val held = writable(unit, r)
       previousEntry(unit, held, expected.sequence) match {
         case Some(found) =>
@@ -281,6 +273,7 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
       case MeasuredResult.Recorded(Right((next, sum, head)), charge) =>
         prepared.set(Some(r -> catalogue))
         seam.after(step)
+        if (step == Step.Validate && next.phase.isInstanceOf[Phase.Link] && MongoTransferControl.position(next.phase.asInstanceOf[Phase.Link].after).promoting) seam.after(Step.Validated)
         JournalEntry(r, expected, next, sum, evidence(head, charge))
       case _ => throw new IllegalStateException("invalid measured import result")
     }
@@ -296,30 +289,22 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
     runUnit(copy.reservation, copy.expected, Step.Copy, Some(kind)) { old =>
       check(old.digest == copy.digest && old.next == copy.next, Refusal.JournalDivergence)
     } { (unit, held) =>
+      val staging = new MongoTransferStage(held.reservation.binding, owner)
       var bytes = 0L
       copy.page.records.foreach { row =>
-        val staged = authority.stageRow(row)
+        val staged = staging.document(row)
         bytes = Math.addExact(bytes, MongoTransferAuthority.size(staged))
         requireThat(bytes <= Bounds.Production.bytes, Refusal.Limit, kind)
+        row match {
+          case b: Record.ValueBlock => MongoTransferBlocks.copy(unit, staging.binding, b)
+          case _ => ImportClosure.obligations(staging.binding, row).foreach(MongoTransferBlocks.start(unit, _))
+        }
         stage.in(unit).insert(staged)
       }
       advance(unit, held, copy.expected, copy.next, copy.digest, Step.Copy)
     }
   }
 
-  private def select(unit: ReadUnit, after: String, bounds: Bounds): Option[BsonDocument] = {
-    val rows = stage.in(unit)
-    val next = rows.aggregate(Vector(Doc("$match" -> Doc("_id" -> Doc("$gt" -> Doc.text(after)))),
-      Doc("$sort" -> Doc("_id" -> Doc.int(1))), Doc("$limit" -> Doc.int(1)),
-      Doc("$project" -> Doc("kind" -> Doc.int(1), "bytes" -> Doc("$bsonSize" -> Doc.text("$$ROOT"))))), None).headOption
-    next.map { id =>
-      val got = Stored(stage.name, id)
-      val kind = Kind.values.find(_.id == got.int("kind")).getOrElse(throw TransferFailure(Refusal.InvalidRecord))
-      requireThat(got.int("bytes") <= bounds.bytes, Refusal.Limit, kind)
-      rows.get(got.id).getOrElse(throw TransferFailure(Refusal.TargetChanged))
-    }
-  }
-  private def position(prefix: String, key: String): Option[Bytes] = Some(utf8(prefix + key))
   private def maint(unit: WriteUnit, held: State, expected: Progress, nextPosition: Option[Bytes], rowProof: Bytes, step: Step): MeasuredWrite.Record[(Progress, Digest, NativeHead)] = {
     val next = Progress.maintained(expected, nextPosition)
     val sum = TheJournal.maintenanceDigest(held.reservation, expected, nextPosition, Digest.hash(rowProof))
@@ -328,47 +313,52 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
 
   def fill(r: Reservation, progress: Progress, bounds: Bounds): IO[JournalEntry] = IO.defer {
     val step = progress.phase match {
-      case Phase.Link(p) if p.exists(b => new String(b.toArray, UTF_8).startsWith(Promoting)) => Step.Link
-      case Phase.Link(_) => Step.Validate
+      case Phase.Link(p) => if (MongoTransferControl.position(p).promoting) Step.Link else Step.Validate
       case Phase.Fill(_) => Step.Fill
       case _ => throw TransferFailure(Refusal.NotImporting)
     }
-    runUnit(r, progress, step, None)(_ => ()) { (unit, held) =>
-      val continuation = progress.phase match {
-        case Phase.Link(pos) => pos.map(b => new String(b.toArray, UTF_8))
-        case _ => None
-      }
+    runUnit(r, progress, step, None, bounds.bytes)(_ => ()) { (unit, held) =>
+      val staging = new MongoTransferStage(r.binding, owner)
+      val view = new staging.View(unit, bounds)
+      def fail(): Nothing = throw TransferFailure(Refusal.TargetChanged)
       step match {
-        case Step.Validate =>
-          val after = continuation.map { text => check(text.startsWith(Validating), Refusal.InvalidCursor); text.stripPrefix(Validating) }.getOrElse("")
-          val previous = validation(unit)
-          select(unit, after, bounds) match {
-            case Some(document) =>
-              val record = authority.staged(document)
-              authority.validate(unit, record)
-              val counted = previous.getOrElse(record.kind, EmptyCertificate).add(record)
-              requireThat(held.certificate.get(record.kind).exists(_.count >= counted.count), Refusal.ManifestMismatch, record.kind)
-              validation(unit, previous.updated(record.kind, counted))
-              maint(unit, held, progress, position(Validating, Stored(stage.name, document).id), encode(record), step)
+        case Step.Validate | Step.Link =>
+          val at = MongoTransferControl.position(progress.phase.asInstanceOf[Phase.Link].after)
+          at.coverage match {
+            case Some(f) =>
+              val i = families.indexWhere(_.family == f); check(i >= 0, Refusal.UnrepresentableStaging)
+              val more = families(i).coverage(view, at.more)
+              val next = if (more.nonEmpty) at.copy(more = more) else families.lift(i + 1)
+                .fold(MongoTransferControl.Position(true,"",None))(next => at.copy(coverage = Some(next.family), more = None))
+              maint(unit, held, progress, Some(next.bytes), utf8(f.toString), step)
             case None =>
-              held.certificate.keysIterator.find(k => !previous.get(k).contains(held.certificate(k))).foreach { k =>
-                throw TransferFailure(Refusal.ManifestMismatch, Some(k))
+              val document = if (at.more.nonEmpty) Some(view.byId(at.last).getOrElse(fail())) else view.after(at.last)
+              document match {
+                case Some(doc) =>
+                  val row = staging.restore(doc); val k = key(row); val kind = row.kind
+                  def advanceRow(more: Option[Bytes], evidence: Bytes) = {
+                    val next = at.copy(last = stageId(k), more = more)
+                    maint(unit, held, progress, Some(next.bytes), evidence, step)
+                  }
+                  if (step == Step.Validate) {
+                    val more = MongoTransferClosure.run(unit, staging, view, held, row, doc, at.more, owner)
+                    advanceRow(more, encode(row))
+                  } else {
+                    val (more, proof) = MongoTransferPromotion.run(unit, view, row, at.more, owner, () => seam.after(Step.Products))
+                    advanceRow(more, proof)
+                  }
+                case None if step == Step.Validate =>
+                  val previous = validation(unit)
+                  held.certificate.keysIterator.find(k => !previous.get(k).contains(held.certificate(k))).foreach { k =>
+                    throw TransferFailure(Refusal.ManifestMismatch, Some(k))
+                  }
+                  check(previous == held.certificate, Refusal.ManifestMismatch)
+                  maint(unit, held, progress, Some(MongoTransferControl.Position(false, "", None, Some(families.head.family)).bytes), Vector.empty, step)
+                case None => maint(unit, held, progress, None, Vector.empty, step)
               }
-              check(previous == held.certificate, Refusal.ManifestMismatch)
-              maint(unit, held, progress, position(Promoting, ""), Vector.empty, step)
           }
-        case Step.Link => select(unit, continuation.get.stripPrefix(Promoting), bounds) match {
-          case None => maint(unit, held, progress, None, Vector.empty, step)
-          case Some(document) =>
-            val record = authority.staged(document)
-            authority.link(unit, record)
-            val key = Stored(stage.name, document).id
-            check(stage.in(unit).delete(key), Refusal.TargetChanged)
-            maint(unit, held, progress, position(Promoting, key), encode(record), step)
-        }
         case Step.Fill =>
           check(stage.in(unit).first(Query.all).isEmpty, Refusal.NotReady)
-          // This authority slice can have no admission edges; the later search unit owns creation and read-back.
           MongoAccounts.initializeLayout(unit)
           maint(unit, held, progress, None, Vector.empty, step)
         case _ => throw TransferFailure(Refusal.NotImporting)
@@ -420,24 +410,51 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
         f(unit)
       }
     }
-    work(new ExportView {
+    def pageOf(kind: Kind, after: Option[Cursor]): IO[Page] = held { unit =>
+      after.foreach(_.check(kind, at.snapshot))
+      val p = byKind.get(kind).fold(Page(Vector.empty, None))(_.page(unit, at, kind, after, bounds))
+      p.check(kind, after, at.snapshot, bounds); p
+    }
+    def buildDirectory: IO[MongoTransferControl.Directory] = IO.defer {
+      val directory = new MongoTransferControl.Directory
+      byKind.keys.toVector.sortBy(_.id).traverse_ { k =>
+        def loop(after: Option[Cursor]): IO[Unit] = pageOf(k, after).flatMap { page =>
+          IO(page.records.foreach(row => ImportClosure.obligations(at.reservation.binding, row).sortBy(_.field.ordinal).foreach(directory.add))) *>
+            page.next.traverse_(c => IO.defer(loop(Some(c))))
+        }
+        loop(None)
+      }.as(directory)
+    }
+    buildDirectory.memoize.flatMap { directory => work(new ExportView {
       def witness: ExportWitness = at
       def requireUnchanged: IO[Unit] = held(_ => ()) *> backend()(checkCatalogue(captured, inventory.inspect()))
-      def validateClosure: IO[Unit] = {
-        def receipts(after: Option[String]): IO[Unit] = held(authority.validateMutationIds(_, after))
-          .flatMap(_.fold(IO.unit)(id => IO.defer(receipts(Some(id)))))
-        Kind.values.toVector.filter(k => supported(k) && k != Kind.Mutation).traverse_ { kind =>
-          def loop(after: Option[Cursor]): IO[Unit] = held { unit =>
-            val result = authority.productPage(unit, identity, at.snapshot, kind, after, bounds)
-            result.records.foreach(authority.validateProduct(unit, _))
-            result.next
-          }.flatMap(_.fold(IO.unit)(c => IO.defer(loop(Some(c)))))
-          loop(None)
-        } *> receipts(None)
+      def validateClosure: IO[Unit] = families.traverse_ { family =>
+        def loop(after: Option[Bytes]): IO[Unit] = held(family.checkProducts(_, at, after, bounds)).flatMap {
+          case Some(c) if !after.contains(c) => IO.defer(loop(Some(c)))
+          case None => IO.unit
+          case _ => IO.raiseError(TransferFailure(Refusal.InvalidCursor))
+        }
+        loop(None)
+      } *> directory.void
+      def page(kind: Kind, after: Option[Cursor]): IO[Page] = if (kind != Kind.ValueBlock) pageOf(kind, after) else directory.flatMap { order =>
+        held { unit =>
+          after.foreach(_.check(kind, at.snapshot))
+          val rows = order.select(after).toVector.map { (o, offset) =>
+            val bytes = owner(o.parent.kind).productBlock(unit, at, o, offset)
+            requireThat(bytes.size == (o.ref.length - offset).min(BlockBytes), Refusal.InvalidBytes, kind)
+            Record.ValueBlock(o.parent, o.field, offset, bytes)
+          }
+          val p = Page(rows, rows.lastOption.map(b => Cursor(kind, at.snapshot, CursorPosition.Keyset(key(b)))))
+          p.check(kind, after, at.snapshot, bounds); p
+        }
       }
-      def page(kind: Kind, after: Option[Cursor]): IO[Page] = held(authority.productPage(_, identity, at.snapshot, kind, after, bounds))
-      def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = IO.raiseError(TransferFailure(Refusal.InvalidBytes, Some(Kind.File)))
-    })
+      def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] = held { unit =>
+        byKind.get(Kind.File) match {
+          case Some(reader: MongoTransferKindSeam.FileWindows) => reader.fileWindow(unit, at, file, offset, length)
+          case _ => throw TransferFailure(Refusal.InvalidBytes, Some(Kind.File))
+        }
+      }
+    }) }
   }
 
   def verifyAt(r: Reservation, witness: ReadbackWitness): IO[Verified] = backend() {
@@ -511,22 +528,20 @@ private[mongodb] final class MongoTransfer(store: MongoStore, endpoint: MongoEnd
 private[mongodb] object MongoTransfer {
   final case class Deployment(sourceLayouts: Set[Int], declaration: Digest, accounts: Digest, adoption: Digest, policy: Digest,
     users: List[DeclaredUser], accountKeyId: Option[String])
-  enum Step { case Standing, AdmissionInventory, Reserve, Copy, Validate, Link, Fill, Disable, Verify, Complete }
+  enum Step { case Standing, AdmissionInventory, Reserve, Copy, Validate, Validated, Products, Link, Fill, Disable, Verify, Complete }
   trait Seam {
     def before(step: Step): Unit = ()
     def after(step: Step): Unit = ()
   }
   object Seam { val none: Seam = new Seam {} }
   private val DuplicateKey = 11000
-  private val Validating = "validate/"
-  private val Promoting = "promote/"
 
-  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
+  def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, seam: Seam = Seam.none, families: Vector[MongoTransferKindSeam] = Vector.empty): Resource[IO, MongoTransfer] =
     MongoStore.resource(endpoint, limits, "chronicle-transfer").evalMap { store => IO.blocking {
       // A genesis is the only initialization prior to admission; no account, adoption, layout or product row.
       val inventory = new MongoTransferInventory(store, endpoint)
       val observed = inventory.inspect()
       if (observed.objects.isEmpty) store.direct.prepare()
-      new MongoTransfer(store, endpoint, config, seam)
+      new MongoTransfer(store, endpoint, config, seam, families)
     } }
 }
