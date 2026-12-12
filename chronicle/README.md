@@ -2509,6 +2509,42 @@ its revision (`Content.claimed`).
   MiB read back in 166 ms. Find over 50 000 messages (59 MiB of folds): 126 ms where no message matches, 105 ms
   for a page of every 500th, 5.8 ms where every message matches. The context of a message, 2 048 bytes a side
   across four messages or 64 bytes a side inside the message of 20 MiB: 10 ms.
+- **Find at production shape** (`MongoFindMeasurement 12000 24000`, owned MongoDB, three reads per case).
+  The same largest session had 54,416 messages, 150,657,426 UTF-8 text bytes and 55,266 pieces holding
+  155,265,426 fold bytes including overlap. The archive grew from 12,000 sessions / 1,407,404 messages /
+  4.88 GB of text to 24,000 / 2,760,404 / 9.62 GB (23,701 sessions under one owner). This was synthetic
+  transcript content, not a transfer: no raw archive, embedding pieces, job history or concurrent writes.
+  Planting took about 3 min 23 s and 6 min 31–38 s respectively. Find now coalesces matching pieces while
+  reading the cursor and does not send their shared key prefix; it still seeks past a message when
+  duplicate pieces fill a batch, rather than scanning past the real lookahead to fill a larger speculative batch.
+
+  | Read of the largest session | Fold statements | Fold keys and docs examined (each) | Fold response bytes, before → after | Port median ms at 12k / 24k, before → after |
+  | --- | ---: | ---: | ---: | --- |
+  | Absent | 1 | 55,266 | 302 → 302 | 109 / 173 → 99 / 124 |
+  | Final hit, published pin | 1 | 55,266 | 401 → 355 | 149 / 229 → 144 / 93 |
+  | Short dense page | 1 | 101 | 10,393 → 5,747 | 6 / 8 → 7 / 5 |
+  | Sparse | 1 | 55,266 | 5,392 → 3,046 | 123 / 113 → 138 / 99 |
+  | Duplicate-heavy page with a distant lookahead | 14 | 55,182 | 49,517 → 28,633 | 122 / 140 → 113 / 97 |
+  | Continuation of that page | 1 | 54,188 | 401 → 355 | 98 / 83 → 83 / 75 |
+
+  The profiler counts include further batches (zero `getMore` here). Adding the unrelated sessions changed
+  neither keys nor documents examined, for any of the measured Find reads. An exhaustive search of the
+  remaining pin examined one key and one document per remaining piece in these runs; a sparse continuation
+  cut that from 55,266 to 28,519. The frame uses four queries (plus a generation and two epoch reads for an
+  indexed pin), and a nonempty page one query for its IDs after charge. These timings are observations at a
+  one-minute load of 77–95 before and 53–90 after, not a speedup or a latency bound. Response bytes are not
+  bytes examined; for example, the first absent scan at 24k recorded 316 MB of physical reads after the
+  change and returned 302 bytes from the scan.
+
+  A deployment of this shape gets exact pinned pages for the measured reads, including absence and the
+  last hit. On this fixture with scaled statement allowances, absence returned whole `deadline` at 10 and
+  50 ms, and answered exactly at 250 ms and 1 s. The unchanged production allowance is 5 s per statement;
+  the 45 s snapshot bound can shorten it, and there is up to 5 s of client answer margin and up to 30 s of
+  admission wait per snapshot (a separate one for the final indexed epoch check). This is not a five-second
+  bound on a call and no message-count cutoff is promised. Storage expiry is `DeadlineExceeded`, answered
+  by Find as `deadline`; an indexing fence mismatch is `unavailable`. A short caller budget or an excess
+  over the unconditional 64 KiB locator ceiling, including the lookahead, is whole `read-budget`, before
+  IDs are fetched. Neither refusal returns a page or a cursor.
 - Tests: the legs `ArchiveMongoTest` (10 cases), `SessionReadsMongoTest` (33), `SessionReadsBoundaryMongoTest`
   (2, one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (15) and
   `MessageContextMongoTest` (15), declared in `MongoContentLegs.scala`: the contracts' cases whose parts this
