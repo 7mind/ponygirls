@@ -136,9 +136,9 @@ private[chronicle] object SemanticLeg {
     * short leg against the budget's exact bound ([[PostgresArchiveIndex]]). A leg that is short in its last
     * execution fails the request: never a silently partial window. `unranked`: the detail of that refusal where
     * the one exact execution of a set within the bound returned fewer rows of a leg than it must, with no index
-    * scan sent. A search under a filter gives none and answers [[incompleteDetail]], as it did before the Archive
-    * came here; the Archive gives [[unrankedDetail]]. */
-  def counted[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K],visible: Long,exact: Int,unranked: String=incompleteDetail)(recount: Int => Long)(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long]): A =
+    * scan sent. Each caller states it: a search under a filter states [[incompleteDetail]], the refusal that it
+    * has always given there; the Archive states [[unrankedDetail]]. */
+  def counted[K,A](c: Connection,budget: SemanticLegBudget,legs: List[K],visible: Long,exact: Int,unranked: String)(recount: Int => Long)(execute: Map[K,LegPass] => A)(rows: A => Map[K,Long]): A =
     if(visible<=exact) {
       val only=execute(legs.map(_ -> LegPass.Exact).toMap)
       val ranked=rows(only)

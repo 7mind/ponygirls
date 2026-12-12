@@ -319,7 +319,7 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     if(admission.scope.isDefined) SemanticLeg.scoped(execute(VectorWay.Scope))
     else if(admission.filtered) {
       val (size,few)=sized(count(admission,stored))
-      SemanticLeg.counted(c,budget,List(()),size,if(few) budget.exactScanChunks else budget.gatedScanChunks)(visible)(passes => execute(way(passes.getOrElse((),LegPass.Index))))(rows => Map(() -> annRows(rows)))
+      SemanticLeg.counted(c,budget,List(()),size,if(few) budget.exactScanChunks else budget.gatedScanChunks,SemanticLeg.incompleteDetail)(visible)(passes => execute(way(passes.getOrElse((),LegPass.Index))))(rows => Map(() -> annRows(rows)))
     }
     else SemanticLeg.complete(c,budget,List(()))(passes => execute(way(passes.getOrElse((),LegPass.Index))))(rows => Map(() -> annRows(rows)))((_,cap) => visible(cap))
   }

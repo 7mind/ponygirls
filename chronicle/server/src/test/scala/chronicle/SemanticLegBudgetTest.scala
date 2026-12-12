@@ -305,7 +305,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
       val legs=List(0,1)
       def execute(passes: Map[Int,LegPass]): Map[Int,Long] = { executions:+=passes; legs.map(leg => leg -> (if(passes.get(leg).contains(LegPass.Exact)) ranked(leg) else walked(leg))).toMap }
       def recount(cap: Int): Long = { counts:+=cap; math.min(visible,cap.toLong) }
-      val answer=try Right(SemanticLeg.counted(c,starved,legs,visible,starved.exactScanChunks)(recount)(execute)(identity)) catch { case error: DomainError => Left((error.code,error.detail)) }
+      val answer=try Right(SemanticLeg.counted(c,starved,legs,visible,starved.exactScanChunks,SemanticLeg.unrankedDetail)(recount)(execute)(identity)) catch { case error: DomainError => Left((error.code,error.detail)) }
       (answer,executions,counts)
     }
     val both=Map(0 -> LegPass.Exact,1 -> LegPass.Exact)
@@ -315,8 +315,9 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
     // One piece more: through the index, and nothing else where both legs hold the set.
     assertEquals(made(bound+1)(_ => bound+1,_ => 0L),(Right(Map(0 -> (bound+1),1 -> (bound+1))),List(Map.empty[Int,LegPass]),Nil))
     // A set within the bound of which the exact ranking returns one piece less in one leg: refused, after that
-    // one execution.
-    assertEquals(made(30L)(_ => full,leg => if(leg==0) 30L else 29L),(refused,List(both),Nil))
+    // one execution, with the detail that the caller states for a ranking without a scan (here the Archive's); a
+    // refusal after a walk, below, has the detail of a scan that ended early.
+    assertEquals(made(30L)(_ => full,leg => if(leg==0) 30L else 29L),(Left(("unavailable",SemanticLeg.unrankedDetail)),List(both),Nil))
     // A set at the completion's bound of 2,000 pieces, above the exact bound: the first leg's walk is full and the
     // second's returns nothing, in both passes; the set is counted once more, past the completion's bound, and
     // the third execution ranks the second leg exactly and sends the first through the index again.
