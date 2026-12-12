@@ -174,6 +174,9 @@ object MongoFindMeasurement {
     private val profile = client.getDatabase(fixture.db.name).getCollection("system.profile", classOf[BsonDocument])
     private val natural = new BsonDocument("$natural", new BsonInt32(1))
     private def number(row: BsonDocument, name: String): Option[Long] = Option(row.get(name)).map(_.asNumber.longValue)
+    private def total(values: Vector[Option[Long]]): String =
+      if (values.forall(_.isDefined)) values.flatten.sum.toString else "incomplete"
+    private def reported(value: Option[Long]): String = value.fold("unreported")(_.toString)
     def apply(label: String, storage: MongoStorage, reader: String, view: ContentView, literal: String, cursor: Option[String], limit: Int,
         expected: List[MessageSearchHit], next: Boolean, mayExpire: Boolean): Option[SessionMessageSearchResult] = {
       var answer = Option.empty[SessionMessageSearchResult]
@@ -194,13 +197,19 @@ object MongoFindMeasurement {
         StatementLog.archiveCollection(collection) || collection == "ponygirls_store"
       }.toVector finally rows.close()
       require(kept.size == statements.size, "profile reports disagree on the statements of the read")
+      // An interrupted query can omit examination counters; those fields are not measured zeroes.
+      val keys = kept.map(number(_, "keysExamined"))
+      val documents = kept.map(number(_, "docsExamined"))
+      val returned = kept.map(number(_, "nreturned"))
       val responses = kept.map(number(_, "responseLength"))
       val physical = kept.map(row => Option(row.getDocument("storage", new BsonDocument()).getDocument("data", new BsonDocument())).flatMap(number(_, "bytesRead")))
       println(f"find $label: ${refused.getOrElse("ok")}; ${statements.count(!_.further)} statements + ${statements.count(_.further)} getMore, " +
-        f"${statements.map(_.keys).sum} keys, ${statements.map(_.documents).sum} docs, ${statements.map(_.answered).sum} rows, ${responses.flatten.sum} response bytes, $millis%.2f ms; load $before->$after")
+        f"${total(keys)} keys, ${total(documents)} docs, ${total(returned)} rows, ${total(responses)} response bytes, $millis%.2f ms; load $before->$after")
       statements.zipWithIndex.foreach { (statement, index) =>
         val row = kept(index)
-        println(s"  $statement; response=${responses(index).fold("-")(_.toString)} bytes, server=${number(row, "millis").fold("-")(_.toString)} ms, physical-read=${physical(index).fold("-")(_.toString)} bytes, " +
+        val plan = statement.plan.fold("")(of => s" by $of")
+        println(s"  ${statement.named}$plan (keys ${reported(keys(index))}, documents ${reported(documents(index))}, answered ${reported(returned(index))}); " +
+          s"response=${reported(responses(index))} bytes, server=${number(row, "millis").fold("-")(_.toString)} ms, physical-read=${physical(index).fold("-")(_.toString)} bytes, " +
           s"bound=${statement.bound.fold("-")(_.toString)} ms, error=${number(row, "errCode").fold("-")(_.toString)}")
       }
       if (reader == Denied) require(refused.contains("not-found") && !statements.exists(_.collection == Pieces.collection.name))
