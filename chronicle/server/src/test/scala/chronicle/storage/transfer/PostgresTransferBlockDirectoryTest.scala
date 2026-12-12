@@ -384,4 +384,44 @@ final class PostgresTransferBlockDirectoryTest extends munit.FunSuite {
     }
   }
 
+  test("terminal cleanup refuses a forced order replacement moved away from its pending name") {
+    base { path =>
+      val (dir,storage) = PostgresTransferBlockDirectory.openTogether(path,frozen,kinds)
+      Using.resource(dir) { d =>
+        val order = path.resolve("prepared-order")
+        val stop = new IllegalStateException("controlled stop")
+        intercept[IllegalStateException](storage().replace("partition","pending")(()) { c => c.force(true); throw stop })
+        val moved = Files.move(order.resolve("pending"),order.resolve("unrelated"))
+        val before = Files.readAllBytes(moved)
+        refuses(Refusal.SourceLayout)(matchingCleanup(d))
+        assert(Files.readAllBytes(moved).sameElements(before))
+      }
+    }
+  }
+
+  for (terminal <- Vector(false,true)) test(s"interrupted block log creation is removed, not adopted (terminal=$terminal)") {
+    for (bytes <- Vector(Array.emptyByteArray,Array[Byte](37))) base { path =>
+      val leaf = path.resolve(s"${Kind.Profile.id}-fields")
+      val handle = if (bytes.nonEmpty) {
+        val first=open(path); privateFile(leaf,bytes)
+        if (terminal) first else { first.close(); open(path) }
+      } else {
+        val stop=new IllegalStateException("stop at log creation")
+        val (first,_)=PostgresTransferBlockDirectory.openTogether(path,frozen,kinds,s => if(s=="created:"+leaf.getFileName) throw stop)
+        Using.resource(first) { d =>
+          val (row,field)=blocked("large",BlockBytes+13L)
+          assert(intercept[IllegalStateException](record(d,None,parent(Vector(row),false,Vector(field)))) eq stop)
+        }
+        assertEquals(Files.size(leaf),0L); open(path)
+      }
+      Using.resource(handle) { dir =>
+        def resume(): Unit = if (terminal) matchingCleanup(dir) else { prepare(dir); () }
+        if (bytes.nonEmpty) {
+          refuses(Refusal.SourceLayout)(resume())
+          assert(Files.readAllBytes(leaf).sameElements(bytes))
+        } else { resume(); assert(!Files.exists(leaf)) }
+      }
+    }
+  }
+
 }
