@@ -306,7 +306,8 @@ private[mongodb] object Publication {
     * is refused `conflict-with-writer` with nothing of it left. So the judgement at the last statement holds in the
     * store's order of units, as PostgreSQL's holds from its statement to its commit under the job's row lock. */
   def switch(unit: WriteUnit, standing: Standing, staged: Option[StoredStaging], call: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits, bounds: UnitBounds,
-    superseded: StoredJob => Unit): Boolean = {
+    superseded: StoredJob => Unit, installPieces: Option[(StoredSource, StoredGeneration) => Unit] = None,
+    beforeComplete: () => Unit = () => ()): Boolean = {
     val claim = standing.claim
     val current = standing.current
     val published = standing.source.flatMap(_.published)
@@ -317,9 +318,19 @@ private[mongodb] object Publication {
         current.foreach((job, _) => superseded(job))
         false
       case PublicationRules.Switch.Abandoned =>
-        if (current.nonEmpty) own.foreach { staging => bounds.admit(1L, StagedDocs.collection.entries); StagedDocs.advance(unit, staging.copy(abandoned = true)) }
+        // A later W of the same fenced claim cannot make this generation's vanished parent current again.
+        // Discard only that generation; a replacement generation or a different parent's stage is untouched.
+        val abandoned = if (installPieces.isEmpty) own else staged.filter(s => !s.abandoned && s.generation == call.generation && s.parent == call.parent)
+        if (current.nonEmpty) abandoned.foreach { staging =>
+          bounds.admit(1L, StagedDocs.collection.entries)
+          if (installPieces.nonEmpty) unit.admit(1L, StagedDocs.collection.entries)
+          StagedDocs.advance(unit, staging.copy(abandoned = true))
+        }
         false
-      case PublicationRules.Switch.Complete => (for { (job, _) <- current; staging <- own; source <- standing.source } yield complete(unit, claim, job, source, staging, parent, limits, bounds)).nonEmpty
+      case PublicationRules.Switch.Complete =>
+        if (installPieces.nonEmpty && MongoPublicationPieces.ready(call) && own.isEmpty) chronicle.PiecesSwitch.race("publication stage changed after preparation")
+        (for { (job, _) <- current; staging <- own; source <- standing.source } yield
+          complete(unit, claim, job, source, staging, parent, limits, bounds, installPieces, beforeComplete)).nonEmpty
     }
   }
 
@@ -349,7 +360,7 @@ private[mongodb] object Publication {
     * counted and admitted under the bounds of a unit before the first write. The job is written last, and only
     * while its lease has not ended at that statement ([[switch]], ''The lease at the write''). */
   private def complete(unit: WriteUnit, claim: Claim, job: StoredJob, source: StoredSource, staging: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits,
-    bounds: UnitBounds): Unit = {
+    bounds: UnitBounds, installPieces: Option[(StoredSource, StoredGeneration) => Unit], beforeComplete: () => Unit): Unit = {
     Check(staging.phase == StagedPhase.Pieces && !staging.invalid && staging.counts.exists(_.steps <= staging.step), "internal", "a switch to a generation whose parts are not all recorded")
     val base = GenerationDocs.preparingSwitch(unit, staging.generation).getOrElse(throw DomainError("internal", "a switch without a generation"))
     val generation = GenerationDocs.generation(base)
@@ -411,8 +422,17 @@ private[mongodb] object Publication {
       }
     }
     val rebuilt = Rebuilds.published(unit, claim, parent.isEmpty, generation.id, replaced.map(_._2))
-    bounds.admit(SwitchDocuments + counts.documents + staged.size + left.size + rebuilt.documents, switchEntries +
-      counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries + rebuilt.indexEntries)
+    val completed = job.copy(state = JobState.Complete, error = None, failureStage = None, until = None)
+    val documents = SwitchDocuments + counts.documents + staged.size + left.size + rebuilt.documents
+    val entries = switchEntries + counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries +
+      left.size.toLong * Leftovers.collection.entries + rebuilt.indexEntries
+    bounds.admit(documents, entries)
+    installPieces.foreach { install =>
+      // Besides the job's two changed queue keys, the generation replaces its staged lineage key
+      // (with a null version) with that of the installed version.
+      unit.admit(documents, entries + 1L + JobDocs.changeEntries(job, completed) - JobDocs.collection.entries)
+      install(source, generation)
+    }
 
     GenerationDocs.writeSwitch(unit, base, version, held, membership)
     Sources.publish(unit, source.id, Some(PublishedGeneration(generation.id, claim.revision, staging.lineage, version)))
@@ -422,6 +442,7 @@ private[mongodb] object Publication {
     left.foreach(Leftovers.put(unit, _))
     StagedDocs.delete(unit, staging)
     rebuilt.write(unit)
-    if (!JobDocs.putLeased(unit, job, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))) throw new Lapsed
+    beforeComplete()
+    if (!JobDocs.putLeased(unit, job, completed)) throw new Lapsed
   }
 }

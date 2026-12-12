@@ -57,7 +57,8 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   *   `IllegalArgumentException` ([[Limits]])
   * @param seam a case's place around the units it exercises ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
 final class MongoStorage private[mongodb] (store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam,
-    override private[mongodb] val files: MongoFilePlacement, searchHooks: Option[MongoSearchUnits.Hooks]) extends StorageUnits
+    override private[mongodb] val files: MongoFilePlacement, searchHooks: Option[MongoSearchUnits.Hooks],
+    preparationHooks: MongoPiecesPreparation.Hooks = MongoPiecesPreparation.Hooks(), switchHooks: MongoPiecesSwitch.Hooks = MongoPiecesSwitch.Hooks()) extends StorageUnits
   with LifecyclePorts(seam) with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
   private[mongodb] def this(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam, files: MongoFilePlacement) =
     this(store, config, catalog, limits, seam, files, None)
@@ -134,6 +135,18 @@ final class MongoStorage private[mongodb] (store: MongoStore, config: Config, ca
     new MongoSearchUnits(this, accountUnits, chronicle.SearchUnits.profile(catalog.preferred), preferences, hooks))
   override private[mongodb] def namingSearchUnits: Option[MongoSearchUnits] = searchUnits
   override private[mongodb] def searchAdmission: Option[MongoSearchAdmission] = searchUnits.map(_.admission)
+  private lazy val piecesIndex = new ponygirls.retrieval.mongodb.MongoRetrieval(chronicle.SessionProjection.piecesNamespace,
+    Some(chronicle.SearchUnits.profile(catalog.preferred)), chronicle.SearchPolicy.candidatesPerLeg, Some(preferences),
+    ponygirls.retrieval.mongodb.RetrievalLimits.production, ponygirls.retrieval.RetrievalLayout.Manifest)
+  override private[mongodb] lazy val joinedPublication: Option[(MongoPiecesPreparation, MongoPiecesSwitch)] = searchUnits.map { search =>
+    val preparation = new MongoPiecesPreparation(this, catalog, search, piecesIndex, preparationHooks)
+    preparation -> new MongoPiecesSwitch(this, search, switchHooks)
+  }
+  private[mongodb] def manifestSearch(within: FiniteDuration, clock: Clock, fetched: String => Unit = _ => (),
+      beforeFence: () => Unit = () => ()): chronicle.SearchIndex = {
+    val preparation = joinedPublication.map(_._1).getOrElse(throw new NotBuilt("ManifestSearch", None))
+    new MongoManifestSearch(this, preparation, catalog.preferred, within, clock, () => { searchHooks.foreach(_.beforeFence()); beforeFence() }, fetched)
+  }
   private[mongodb] lazy val embeddingStanding: MongoEmbeddingStanding = {
     val timing = chronicle.ModelsTiming.production
     new MongoEmbeddingStanding(this, catalog.preferred, preferences, timing.probeDeadline, timing.readDeadline, MongoStandingRows.production, _ => ())
@@ -168,8 +181,9 @@ final class MongoStorage private[mongodb] (store: MongoStore, config: Config, ca
 object MongoStorage {
   /** Dark assembly on an already prepared runtime and retrieval layout. Opens no units and installs nothing. */
   private[mongodb] def withSearchUnits(store: MongoStore, config: Config, catalog: IndexProfileCatalog, limits: Limits, seam: UnitSeam,
-      hooks: MongoSearchUnits.Hooks, files: MongoFilePlacement): MongoStorage =
-    new MongoStorage(store, config, catalog, limits, seam, files, Some(hooks))
+      hooks: MongoSearchUnits.Hooks, files: MongoFilePlacement, preparation: MongoPiecesPreparation.Hooks = MongoPiecesPreparation.Hooks(),
+      switching: MongoPiecesSwitch.Hooks = MongoPiecesSwitch.Hooks()): MongoStorage =
+    new MongoStorage(store, config, catalog, limits, seam, files, Some(hooks), preparation, switching)
 
   /** The state of a storage failure that the deadline of a try raised ([[StorageUnits.within]]). */
   val DeadlineState = "deadline"
