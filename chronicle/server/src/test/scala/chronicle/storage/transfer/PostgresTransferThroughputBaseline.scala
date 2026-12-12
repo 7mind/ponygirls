@@ -47,9 +47,15 @@ private[transfer] object PostgresTransferThroughputBaseline {
     }
     (0 until n).grouped(group).foreach { indexes =>
       val messages = indexes.map { i =>
-        val width = if (historical) 2048 else if (i%99 == 0) 16256 else 1024+Math.floorMod(i*997,4096)
+        val empty = PublicationFixtures.message(s"m$i",i,"")
+        val width = if (historical) 2048-ProductWire.encode(Message.codecJson,empty).noSpaces.length-1
+          else if (i%99 == 0) 16256 else 1024+Math.floorMod(i*997,4096)
         val pattern = java.lang.Long.toHexString(i*7046029254386353131L)+" text "
-        PublicationFixtures.message(s"m$i",i,(pattern*((width/pattern.length)+1)).take(width))
+        val noise = if (historical) "" else {
+          val bytes = new Array[Byte](width/6); new java.util.Random(i.toLong).nextBytes(bytes)
+          java.util.Base64.getEncoder.encodeToString(bytes)
+        }
+        empty.copy(text=(noise+pattern*((width/pattern.length)+1)).take(width))
       }
       chain = MessageChain.extend(chain,messages)
       val offset = sha.length
@@ -78,6 +84,17 @@ private[transfer] object PostgresTransferThroughputBaseline {
 
   private def scale(f: Fixture,n: Int,hist: Boolean): Unit = {
     val (target,seed) = publish(f,1); val gen = target.generation
+    // Reconstruct the surviving historical width measurement: 19,490,000 framed bytes for
+    // 10,000 three-dimensional pieces, one in four with a posting. This sizes ASCII fixture
+    // text only. No frame, vector proof or posting from here is supplied to a measured read.
+    val bits = VectorBits.Present(historicalWidth,Vector(java.lang.Float.floatToRawIntBits(1f),0,0))
+    val sample = Record.Piece(PieceId(gen,1,seed.id),Value.SemanticJson(ProductWire.encode(Chunk.codecJson,seed)),bits,None)
+    val terms = SearchWords.of(SearchWords.document(seed)).groupMapReduce(identity)(_ => 1L)(_+_).iterator.map(CountedWord.apply).toVector
+    val posting = PostingEvidence.fromWords("a",target.session,IndexSubject.Publication(gen),seed.id.toString,terms)
+    val posted = sample.copy(legacySearch=Some(LegacySearch(Some(1),bits,posting)))
+    val extra = 19490000 / 10000 - (3*encode(sample).size + encode(posted).size)/4
+    val sentence = " checked synthetic publication evidence under frozen history."
+    val template = seed.copy(summary=seed.summary+(sentence*(extra/sentence.length+1)).take(extra))
     val text = f.db.transaction(c => StoredVector.ofProfile(c,f.config.profile)) match {
       case Some(t: StoredVector.Text) => t
       case _ => throw new IllegalStateException("scale fixture requires the text vector form")
@@ -104,7 +121,7 @@ private[transfer] object PostgresTransferThroughputBaseline {
           if (!hist) Sql.exec(c,"""INSERT INTO ch_problem_passages(generation,ordinal,id,initial_summary,value,span_count)
             SELECT DISTINCT ?,passage,passage_id,'plant',jsonb_build_object('ordinal',passage),least(?,?::int-?*passage) FROM xt1 ON CONFLICT DO NOTHING""",g,fanout,size,fanout)
           Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,ordinal,value) SELECT id,?,ordinal,?::jsonb || jsonb_build_object('id',id,'text',body) FROM xt1""",
-            g,ProductWire.encode(Chunk.codecJson,seed).noSpaces)
+            g,ProductWire.encode(Chunk.codecJson,template).noSpaces)
           if (!hist) {
             // Fully populated, independently seeded vectors. Normalize with the owning stored
             // form before PostgreSQL rounds to half precision; count distinct STORED values below.
@@ -130,14 +147,33 @@ private[transfer] object PostgresTransferThroughputBaseline {
       }
       done += size; originIndex += 1
     }
+  }
+  private def census(f: Fixture): Unit = {
+    val text = StoredVector.Text(f.db.profiles.preferred.embedding.id,f.config.embedding.dimensions)
     def distribution(label: String,sql: String): Unit = f.db.transaction { c =>
       val cells = Sql.one(c,sql)(r => (1 to r.getMetaData.getColumnCount).map(r.getString).mkString(",")).get
       println(s"PLANT $label=$cells")
     }
-    distribution("pieces,distinctTexts,distinctKeys,distinctVectors,width",s"""SELECT (SELECT count(*) FROM ch_chunks),(SELECT count(DISTINCT value->>'text') FROM ch_chunks),count(DISTINCT text_key),count(DISTINCT embedding::text),max(vector_dims(embedding)) FROM ${text.vectors}""")
+    // Count actual stored identities. In particular do not infer vector diversity from keys,
+    // nor ask a single fixture statement to sort the text form of all embeddings at once.
+    val stored = scala.collection.mutable.HashSet.empty[java.nio.ByteBuffer]
+    val keys = scala.collection.mutable.HashSet.empty[String]
+    var after = Option.empty[(String,String)]
+    var more = true
+    while (more) {
+      val pred = after.fold("")(_ => "WHERE (owner,text_key)>(?,decode(?,'hex'))")
+      val vals = f.db.transaction(c => Sql.rows(c,s"SELECT owner,encode(text_key,'hex'),halfvec_send(embedding) FROM ${text.vectors} $pred ORDER BY owner,text_key LIMIT ?",
+        (after.toList.flatMap((owner,key) => List[Sql.Param](owner,key)) :+ group)*)(r => (r.getString(1),r.getString(2),r.getBytes(3))))
+      vals.foreach((_,k,v) => { keys += k; stored += java.nio.ByteBuffer.wrap(v) })
+      after = vals.lastOption.map((o,k,_) => (o,k)); more = vals.size == group
+    }
+    println(s"PLANT distinctTextKeys=${keys.size} distinctStoredVectors=${stored.size} registeredWidth=${text.dimensions}")
+    distribution("pieces,distinctTexts", "SELECT count(*),count(DISTINCT value->>'text') FROM ch_chunks")
     distribution("origins,empty,min,p50,p90,p99,max","""SELECT count(*),count(*) FILTER(WHERE n=0),min(n),percentile_disc(0.5) WITHIN GROUP(ORDER BY n),percentile_disc(0.9) WITHIN GROUP(ORDER BY n),percentile_disc(0.99) WITHIN GROUP(ORDER BY n),max(n) FROM (SELECT g.id,count(c.id) n FROM ch_generations g LEFT JOIN ch_chunks c ON c.generation=g.id GROUP BY g.id) t""")
     distribution("passages,linksPerPassageMin,linksPerPassageMax", "SELECT count(*),min(n),max(n) FROM (SELECT count(*) n FROM ch_problem_pieces GROUP BY generation,passage_ordinal)t")
     distribution("databaseBytes,admissions", "SELECT pg_database_size(current_database()),(SELECT count(*) FROM pony_retrieval_enabled_accounts)")
+    distribution("rawFiles,minFileBytes,meanFileBytes,maxFileBytes", "SELECT count(*),min(n),avg(n),max(n) FROM (SELECT sum(octet_length(content)) n FROM ch_epoch_raw GROUP BY epoch)t")
+    distribution("pieceJsonBytesMin,mean,max", "SELECT min(octet_length(value::text)),avg(octet_length(value::text)),max(octet_length(value::text)) FROM ch_chunks")
     distribution("messages,minWidth,meanWidth,maxWidth,rawBytes,postings,recordKeys", "SELECT count(*),min(octet_length(value->>'text')),avg(octet_length(value->>'text')),max(octet_length(value->>'text')),(SELECT sum(octet_length(content)) FROM ch_epoch_raw),(SELECT count(*) FROM ch_search_words),(SELECT count(*) FROM ch_epoch_records) FROM ch_epoch_messages")
   }
 
@@ -207,10 +243,29 @@ private[transfer] object PostgresTransferThroughputBaseline {
     val data = root.resolve("data").toRealPath()
     Using.resource(DriverManager.getConnection(jdbc,"postgres",PgFixtures.databasePassword)) { c =>
       require(Path.of(Sql.one(c,"SHOW data_directory")(_.getString(1)).get).toRealPath() == data)
+      val storage = Files.getFileStore(data)
+      println(s"CLUSTER storage=${storage.`type`()} sharedBuffers=${Sql.one(c,"SHOW shared_buffers")(_.getString(1)).get} restartingOwnedPostmaster=true droppedOsCache=false")
       require(Vector("fsync","synchronous_commit","full_page_writes").forall(name => Sql.one(c,"SELECT current_setting(?)",name)(_.getString(1)).contains("on")))
     }
     val ctl = Path.of(sys.env("POSTGRES_HOME"),"bin","pg_ctl")
     require(new ProcessBuilder(ctl.toString,"-D",data.toString,"-l",root.resolve("server.log").toString,"-m","fast","-w","restart").inheritIO().start().waitFor()==0)
+  }
+  /** Shared with subsequent family mains. Use inside the durable pg-one runner: create the
+    * private catalogue, publish the control, plant all native rows BEFORE freeze, inventory its
+    * actual distribution, and dispose of the database as soon as the callback returns. */
+  def withPlant[A](shape: String,n: Int)(use: (Fixture,Frozen,Traffic) => A): A = {
+    require(Set("initialized","product","diverse","historical")(shape))
+    require(if (shape == "initialized") n == 0 else n > 0 && n <= 102400,"fixture exceeds the plant allocation")
+    val width = if (shape == "diverse") diverseWidth else historicalWidth
+    withFixture(width) { (f,meter) =>
+      f.db.initialize(); shape match {
+        case "initialized" => ()
+        case "product" => publish(f,n)
+        case _ => scale(f,n,shape == "historical")
+      }
+      census(f)
+      use(f,current(f.db).freeze(PostgresTransferFenceFixture.request()).unsafeRunSync(),meter)
+    }
   }
   private def child(suffix: String,width: Int,label: String,profile: Boolean,id: UUID,sample: Boolean): Unit = {
     require(suffix.matches("[0-9a-f]{32}")); val role = s"fence_$suffix"
@@ -223,7 +278,7 @@ private[transfer] object PostgresTransferThroughputBaseline {
         case _ => throw TransferFailure(Refusal.SourceChanged)
       }
       for (cache <- Vector("fresh-server-fresh-jvm-os-uncontrolled","same-server-warm-jvm")) directory { p =>
-        println(s"VOLUME fixture=$label cache=$cache filesystem=${Files.getFileStore(p).`type`()} newVolume=true")
+        println(s"VOLUME fixture=$label cache=$cache filesystem=${Files.getFileStore(p).`type`()} newVolume=true; cold describes startup, not cold storage for subsequent phases; reader-only and assembly are separate invocations")
         walk(s"$label/$cache",f,frozen,meter,p,profile,sample)
       }
     }
@@ -238,16 +293,9 @@ private[transfer] object PostgresTransferThroughputBaseline {
       case Vector(shape,size) if Set("diverse","historical")(shape) => Vector(shape -> size.toInt)
       case sizes => controls ++ sizes.flatMap(s => Vector("historical" -> s.toInt,"diverse" -> s.toInt))
     }
-    require(fixtures.forall((shape,n) => shape == "initialized" || n > 0 && n <= 102400),"choose an owned fixture size within the plant's disk allocation")
     for ((shape,n) <- fixtures) {
-      val width = if (shape == "diverse") diverseWidth else historicalWidth
-      withFixture(width) { (f,_) =>
-        f.db.initialize(); shape match {
-          case "initialized" => ()
-          case "product" => publish(f,n)
-          case _ => scale(f,n,shape == "historical")
-        }
-        val frozen = current(f.db).freeze(PostgresTransferFenceFixture.request()).unsafeRunSync()
+      withPlant(shape,n) { (f,frozen,_) =>
+        val width = f.config.embedding.dimensions
         for (profile <- Vector(false,true)) {
           restart()
           val name = PostgresTransferThroughput.getClass.getName.stripSuffix("$")
