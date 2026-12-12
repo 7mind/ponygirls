@@ -26,9 +26,9 @@ class ManifestRestoreTest extends munit.FunSuite {
   private val approved: HeldProof = _ => true
   private val syncLimit=10.seconds
 
-  private final class Database(val schema: String) {
+  private final class Database(val schema: String,namespace: String) {
     // Advisory guards are database-wide even when the fixture tables are in separate schemas.
-    val exact=PostgresRetrieval.manifest(schema,Some(profile),1,Some(service -> policy))
+    val exact=PostgresRetrieval.manifest(namespace,Some(profile),1,Some(service -> policy))
     def handle(p: RetrievalProfile,scan: ManifestRankScan): PostgresRetrieval =
       PostgresRetrieval.manifest(exact.namespace,Some(p),1,Some(service -> policy),scan)
     def tx[A](run: Connection => A): A = transaction(Connection.TRANSACTION_READ_COMMITTED)(run)
@@ -40,15 +40,18 @@ class ManifestRestoreTest extends munit.FunSuite {
     def work[A](run: RetrievalUnit => A): A = tx(c => unit(c,exact)(run))
     def consent(choice: IndexingChoice): Unit = tx(c => { IndexingPreferenceSql.store(c,service,policy).setChoice(owner,choice); () })
   }
-  private def fixture(run: Database => Unit): Unit = {
+  private def inSchema(run: Database => Unit,namespace: Option[String] = None): Unit = {
     val schema="held_"+UUID.randomUUID().toString.replace("-","")
     PostgresBackend.tx { c =>
       exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
       exec(c,s"CREATE SCHEMA $schema")
     }
-    val db=new Database(schema)
-    try { db.tx(db.exact.initialize); run(db) }
+    try run(new Database(schema,namespace.getOrElse(schema)))
     finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
+  }
+  private def fixture(run: Database => Unit): Unit = inSchema { db =>
+    db.tx(db.exact.initialize)
+    run(db)
   }
   private def spec(u: RetrievalUnit,version: String,data: Vector[RestorePiece],binding: ManifestMode.Vectors,target: ManifestMode,
     parent: Option[ManifestPin]): RestoreSpec = ownedSpec(u,version,data,binding,target,parent,owner)
@@ -208,7 +211,7 @@ class ManifestRestoreTest extends munit.FunSuite {
       val facets=FacetsQuery(semantic.scope,ValueCorpus.Publications,Vector(FacetField(0,field,10)),ValuesBudget.Unrestricted)
       db.consent(IndexingChoice.Disable)
       val pin=db.tx { c =>
-        exec(c,ManifestVectorIndex.createSql(profile.space.dimensions))
+        exec(c,ManifestAnnIndex.createSql(profile.space.dimensions))
         unit(c,db.handle(foreign,ManifestRankScan.Exact)) { u =>
           u.setAdmissionEnabled(owner,true)
           val s=spec(u,"held",data,mode,mode,None)
@@ -273,7 +276,7 @@ class ManifestRestoreTest extends munit.FunSuite {
         u.setAdmissionMembership(heldOwner,group,true)
         u.setAdmissionMembership(paddingOwner,group,true)
       }
-      db.tx(c => ManifestVectorIndexFixture.pad(c,db.exact,paddingOwner))
+      db.tx(c => ManifestVectorIndexFixture.padIdentical(c,db.exact,paddingOwner))
       if(kind=="opted-out") consent(IndexingChoice.Disable)
       val binding: ManifestMode.Vectors=if(kind=="incompatible")
         ManifestMode.Vectors(profile.copy(space=profile.space.copy(revision="incompatible")),mode.form) else mode
@@ -285,16 +288,16 @@ class ManifestRestoreTest extends munit.FunSuite {
         u.restore(prepare(u,s,data))(Some(authority),approved)
       }
       val dims=profile.space.dimensions
-      db.tx(c => exec(c,ManifestVectorIndex.createSql(dims)))
+      db.tx(c => exec(c,ManifestAnnIndex.createSql(dims)))
       val ann=db.handle(profile,ManifestRankScan.Approximate)
       def read(expected: String,publication: Option[String]): Unit = db.transaction(Connection.TRANSACTION_REPEATABLE_READ) { c =>
         // Exercise the real approximate statement and its halfvec ordering without a graph-recall assertion.
         exec(c,"SET LOCAL enable_indexscan=off")
         val ns=key(db.exact.namespace)
         val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(vector,dims))
-        val expression=ManifestVectorIndex.expression(dims,"p.embedding")
-        val queryVector=ManifestVectorIndex.expression(dims,"?::vector")
-        val predicate=ManifestVectorIndex.predicate(dims,"p.embedding")
+        val expression=ManifestAnnIndex.expression(dims,"p.embedding")
+        val queryVector=ManifestAnnIndex.expression(dims,"?::vector")
+        val predicate=ManifestAnnIndex.predicate(dims,"p.embedding")
         // A physical nearest-one cut before testing the install would keep only the held origin.
         assertEquals(one(c,s"""SELECT r.token FROM pony_retrieval_mf_pieces p JOIN pony_retrieval_mf_ranges r
           ON r.namespace=p.namespace AND r.part=p.part WHERE p.namespace=? AND $predicate
@@ -425,16 +428,11 @@ class ManifestRestoreTest extends munit.FunSuite {
 
   private val legacyQueueKinds=List("detach" -> true,"detach-descriptions" -> true,"detach-versions" -> true,"description" -> false)
   for((kind,fromPurge) <- legacyQueueKinds) test(s"a pre-backlog $kind retirement uses the migration time and preserves known purge provenance") {
-    val schema="backlog_v10_"+UUID.randomUUID().toString.replace("-","")
-    val db=new Database(schema)
-    PostgresBackend.tx { c => PostgresRetrieval.migrate(c); exec(c,s"CREATE SCHEMA $schema") }
     def time(c: Connection): Instant = one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[java.time.OffsetDateTime]).toInstant).get
-    try {
+    inSchema { db =>
       db.tx { c =>
-        exec(c,"CREATE TABLE pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
-        Schema.migrations.takeWhile(_._1<=10).foreach { (version,ddl) =>
-          exec(c,ddl); exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,RetrievalChecks.hash(ddl))
-        }
+        val backlogVersion=Schema.migrations.find(_._2==ManifestSchema.backlogDdl).get._1
+        ManifestMigrationFixture.createLedger(c,PostgresRetrieval.migrationVersions.takeWhile(_!=backlogVersion))
         val ns=key(db.exact.namespace)
         val root=if(kind=="description") {
           val named=UUID.randomUUID().toString
@@ -452,7 +450,7 @@ class ManifestRestoreTest extends munit.FunSuite {
       }
       val migrated=PostgresBackend.tx { c =>
         c.setReadOnly(true)
-        exec(c,s"SET LOCAL search_path TO $schema,public")
+        exec(c,s"SET LOCAL search_path TO ${db.schema},public")
         db.exact.reads(c).collectionBacklog
       }
       assertEquals(migrated.items,1L)
@@ -465,28 +463,29 @@ class ManifestRestoreTest extends munit.FunSuite {
         if(pending.items>0) assertEquals(pending,migrated)
       }
       assertEquals(db.work(_.collectionBacklog),CollectionBacklog(0L,None,None))
-    } finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
+    }
   }
 
-  test("upgrading a populated v9 install keeps its head and migration checksums intact") {
-    fixture { db =>
-      val pin=db.work(u => u.installStage(ordinary(u,"from-v9"))(Some(authority)))
-      val before=db.tx { c =>
-        exec(c,"DROP VIEW pony_retrieval_mf_read_chunks")
-        exec(c,Schema.v8.substring(Schema.v8.indexOf("CREATE VIEW pony_retrieval_mf_read_chunks")))
-        exec(c,"ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN legacy_tie,DROP COLUMN tie_ordinal")
-        exec(c,"ALTER TABLE pony_retrieval_mf_stages DROP COLUMN restore_binding")
-        exec(c,"ALTER TABLE pony_retrieval_mf_queue DROP COLUMN origin_at,DROP COLUMN from_purge")
-        exec(c,"DELETE FROM pony_retrieval_migrations WHERE version>9")
-        rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2))
-      }
-      assertEquals(before,Schema.migrations.take(9).map((v,ddl) => v -> RetrievalChecks.hash(ddl)))
-      db.tx(PostgresRetrieval.migrate)
-      assertEquals(db.work(_.manifestHead(id).map(_.pin)),Some(pin))
-      val page=db.work(_.publishedVectors(id,pin,0,1,deadline)(approved))
-      assertEquals(page.held.vectors,mode)
-      assertEquals(page.pieces,Vector(PublishedVector(0,body.id,HeldOrdinal.Dense,vector)))
-      assertEquals(db.tx(c => RetrievalTables.visible(c)),RetrievalTables.names)
+  test("adding held-publication support to a populated carried-layout install keeps its head and migration checksums intact") {
+    fixture { donor =>
+      val pin=donor.work(u => u.installStage(ordinary(u,"from-carried-layout"))(Some(authority)))
+      val heldVersion=Schema.migrations.find(_._2==ManifestSchema.heldDdl).get._1
+      def ledger(c: Connection) = rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(
+        r => r.getInt(1) -> r.getString(2))
+      inSchema({ db =>
+        val before=db.tx { c =>
+          ManifestMigrationFixture.createLedger(c,PostgresRetrieval.migrationVersions.takeWhile(_!=heldVersion))
+          ManifestMigrationFixture.copyManifestInstall(c,donor.schema)
+          ledger(c)
+        }
+        // Exercise the held-layout upgrade on its own: a later migration intentionally refuses this populated vector store.
+        db.tx(c => ManifestMigrationFixture.applyMigration(c,heldVersion,ManifestSchema.heldDdl))
+        assertEquals(db.tx(ledger).dropRight(1),before)
+        assertEquals(db.work(_.manifestHead(id).map(_.pin)),Some(pin))
+        val page=db.work(_.publishedVectors(id,pin,0,1,deadline)(approved))
+        assertEquals(page.held.vectors,mode)
+        assertEquals(page.pieces,Vector(PublishedVector(0,body.id,HeldOrdinal.Dense,vector)))
+      },Some(donor.exact.namespace))
     }
   }
 }

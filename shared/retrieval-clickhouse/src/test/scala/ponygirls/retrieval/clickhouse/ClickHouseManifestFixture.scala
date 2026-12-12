@@ -2,6 +2,7 @@ package ponygirls.retrieval.clickhouse
 
 import cats.effect.unsafe.implicits.global
 import io.circe.syntax.*
+import java.time.{Duration, Instant}
 import java.util.UUID
 import ponygirls.clickhouse.*
 import ponygirls.retrieval.*
@@ -51,6 +52,7 @@ private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engi
 
   def maxSealSteps(logicalPieces: Int): Int = logicalPieces + 1
   def maxCollectionSteps: Int = 128
+  override def storeTime(): Instant = ClickHouseManifestFixture.storeTime(engine)
   def descriptionPagePairs: Int = ManifestWire.PairPagePairs
   override def publishedVectorPagePieces: Int = ManifestWire.PublishedVectorPieces
   private def subject(source: String, life: Incarnation): String = s"${left.statements.key(Names.base64(source))}/${ManifestWire.number(life.epoch)}/"
@@ -97,4 +99,17 @@ private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engi
     val state = getCaller(view)
     state.rows.get(life).filterNot(_ => state.detached(life))
   }.unsafeRunSync()
+}
+
+private[clickhouse] object ClickHouseManifestFixture {
+  def storeTime(engine: ClickHouseEngine): Instant = {
+    def sample() = engine.read(v => Instant.ofEpochMilli(v.stamp)).unsafeRunSync()
+    val before = sample()
+    // Leave the returned millisecond before the case starts its next clock-bracketed write.
+    val deadline = System.nanoTime() + Duration.ofSeconds(1L).toNanos
+    var after = sample()
+    while (after == before && System.nanoTime() - deadline < 0L) after = sample()
+    assert(after.isAfter(before), "the store clock did not advance")
+    before
+  }
 }

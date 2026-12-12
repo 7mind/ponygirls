@@ -14,6 +14,25 @@ private[clickhouse] object ManifestRows {
   val Kinds: Vector[String] = Vector(Life, Version, Stage, Range, PieceId, Head, Description, PairPage, Queue, Checkpoint)
 }
 
+private[clickhouse] final case class QueueOrigin(micros: Long, purge: Boolean) {
+  def mark: Long = if (purge) QueueOrigin.Purge else QueueOrigin.Ordinary
+}
+
+private[clickhouse] object QueueOrigin {
+  val Ordinary = 1L
+  val Purge = 2L
+  val MicrosPerMillis = 1000L
+  def on(view: ponygirls.clickhouse.WriteView, purge: Boolean): QueueOrigin =
+    QueueOrigin(Math.multiplyExact(view.stamp, MicrosPerMillis), purge)
+  def of(row: ponygirls.clickhouse.Row): QueueOrigin = {
+    val flag = row.columns.n2
+    val at = row.columns.t1
+    if ((flag != Ordinary && flag != Purge) || at < 0L || at % MicrosPerMillis != 0L) throw Bodies.unreadable(row)
+    QueueOrigin(at, flag == Purge)
+  }
+  def instant(micros: Long): java.time.Instant = java.time.Instant.ofEpochMilli(micros / MicrosPerMillis)
+}
+
 private[clickhouse] object ManifestWire {
   import io.circe.{Decoder, Encoder, Json}
   import io.circe.syntax.*

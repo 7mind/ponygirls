@@ -350,6 +350,11 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       case RestorePart.Carried(first,count,parentFirst) => appendCarried(token,stage,first,count,parentFirst)
     }
   }
+  private def appendSlice(token: String,first: Int): (Option[Slice],Boolean) = one(c,
+    s"""SELECT s.*,u.collecting FROM (SELECT current_setting(?,true) IS NOT DISTINCT FROM 'on' AS collecting) u
+      LEFT JOIN ($sliceSql WHERE r.namespace=? AND r.token=? AND r.first=?) s ON true""",
+    CollectionUnitSetting,ns,token,first)(r => (Option(r.getString("part")).map(_ => readSlice(r)),r.getBoolean("collecting"))).get
+
   private def appendChunks(t: StageToken,stage: Stage,first: Int,pieces: Vector[RestorePiece]): StageProgress = {
     check(first>=0 && pieces.nonEmpty && first.toLong+pieces.size<=stage.spec.chunkCount,"invalid","invalid manifest part bounds")
     capacity(pieces.size<=PageRows)
@@ -363,7 +368,8 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         piece.components.fold(0L)(_.size.toLong*java.lang.Double.BYTES)+RowFramingBytes
     }.sum
     capacity(rawCharge<=PageBytes)
-    slice(t.id,first) match {
+    val (existing,collecting)=appendSlice(t.id,first)
+    existing match {
       case Some(old) =>
         if(old.carryDigest.nonEmpty || old.count!=pieces.size) conflict
         val before=pieceRows(old,s"$ReadPiece,p.offered") { r =>
@@ -388,9 +394,10 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
           }
           piece.copy(components=stored)
         }
+        val embeddings=kept.map(_.components.map(v => VectorText(v.map(_.toFloat.toString).mkString("[",",","]"))))
         val entries=kept.zipWithIndex.map { (piece,i) =>
           val input=piece.chunk
-          val embedding=VectorText(piece.components.fold("")(v => v.map(_.toFloat.toString).mkString("[",",","]")))
+          val embedding=embeddings(i).getOrElse(VectorText(""))
           val offer=if(stage.restore.nonEmpty) Array.emptyByteArray else offered(pieces(i).components)
           val legacy=piece.ordinal!=HeldOrdinal.Dense
           val tie=if(legacy) piece.ordinal.at(i).fold("")(_.toString) else ""
@@ -402,12 +409,30 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         val pattern="(?::int,?::text,?::bytea,?::bytea,NULLIF(?::text,'')::vector,?::bytea,?::boolean,NULLIF(?,'')::int,?::bytea,?::bytea[],?::bigint[],?::bytea[],?::int[],?::bigint[],?::int[],?::bigint[])"
         val tuples=Vector.fill(entries.size)(pattern).mkString(",")
         val columns="slot,chunk_id,body,provenance,embedding,offered,legacy_tie,tie_ordinal,"+LexicalColumns.names.tail.mkString(",")
-        // Insert the new origin before its pieces; finish their FK checks before inserting the range.
-        exec(c,s"""WITH origin AS (INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?) RETURNING namespace,part)
-          INSERT INTO pony_retrieval_mf_pieces(namespace,part,$columns)
-          SELECT origin.namespace,origin.part,v.* FROM origin CROSS JOIN (VALUES $tuples)
-            v($columns) ORDER BY v.slot""",
-          (List[Value](ns,partId,pieces.size,digest(StageProgress.Empty).digest)++entries.iterator.flatMap(_.drop(2)))*)
+        val vectors=embeddings.flatten
+        val (entry,lookup,bindingArgs)=if(vectors.isEmpty) ("NULL","",Nil) else {
+          val binding=stage.mode match {
+            case ManifestMode.Vectors(p,_) => p
+            case ManifestMode.WordsOnly => throw new IllegalStateException("missing Manifest ANN entry binding")
+          }
+          val profile=binding.id; val space=binding.space.id
+          ManifestAnn.writerGate(c,ns)
+          // A mixed unit must never wait for a unique key while holding a collector's source gate.
+          if(!collecting || !ManifestAnnIntern.hasAllEntries(c,ns,profile,space,vectors)) {
+            if(collecting && !ManifestAnn.trySweepGate(c,ns)) busy()
+            ManifestAnnIntern.ensureEntries(c,ns,profile,space,vectors)
+          }
+          ("e.id",s"""LEFT JOIN ${ManifestAnn.Entries} e ON e.namespace=origin.namespace AND e.profile=? AND e.space=?
+            AND e.digest=sha256(vector_send(v.embedding)) AND vector_send(e.embedding)=vector_send(v.embedding)
+            WHERE v.embedding IS NULL OR e.id IS NOT NULL""",List[Value](profile,space))
+        }
+        // Use the next statement's snapshot: a conflicting inserter's committed row may not have been visible to ensureEntries.
+        val inserted=exec(c,s"""WITH origin AS (INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?) RETURNING namespace,part)
+          INSERT INTO pony_retrieval_mf_pieces(namespace,part,$columns,${ManifestAnn.EntryId})
+          SELECT origin.namespace,origin.part,v.*,$entry FROM origin CROSS JOIN (VALUES $tuples)
+            v($columns) $lookup ORDER BY v.slot""",
+          (List[Value](ns,partId,pieces.size,digest(StageProgress.Empty).digest)++entries.iterator.flatMap(_.drop(2))++bindingArgs)*)
+        if(inserted!=pieces.size) throw new IllegalStateException("missing or inconsistent Manifest ANN entry")
         exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest) VALUES(?,?,?,?,?,0,?)""",
           ns,t.id,first,pieces.size,partId,appended.digest)
         advance(t.id,appended)
@@ -737,18 +762,20 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       SELECT 1 FROM parent""",(List[Value](ns,token,StageWork,id,epoch)++origin.args)*)(_ => ()).getOrElse(throw new IllegalStateException("missing pinned manifest parent"))
   }
   private def retireStage(id: String,epoch: Long,token: String,origin: QueueOrigin): Option[String] = {
-    // The RETURNING chain orders the stage, description, then queue changes. Retirement does not clear parent_pin.
+    // The RETURNING chain orders the writes and gives both kinds of work the same retirement origin.
+    val at=origin.at.fold("clock_timestamp()")(_ => "?::timestamptz")
     one(c,s"""WITH retired AS (UPDATE pony_retrieval_mf_stages SET retired=true
-        WHERE namespace=? AND token=? AND NOT retired RETURNING namespace,token,description),
+        WHERE namespace=? AND token=? AND NOT retired
+        RETURNING namespace,token,description,$at AS origin_at,?::boolean AS from_purge),
       description AS (UPDATE pony_retrieval_mf_descriptions d SET retired=true FROM retired s
-        WHERE d.namespace=s.namespace AND d.root=s.description AND NOT d.retired RETURNING d.namespace,d.root),
+        WHERE d.namespace=s.namespace AND d.root=s.description AND NOT d.retired RETURNING d.namespace,d.root,s.origin_at,s.from_purge),
       metadata_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge)
-        SELECT namespace,?,?,?,root,${origin.sql} FROM description RETURNING 1),
+        SELECT namespace,?,?,?,root,origin_at,from_purge FROM description RETURNING 1),
       stage_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item,origin_at,from_purge)
-        SELECT s.namespace,?,?,?,s.token,${origin.sql} FROM retired s CROSS JOIN (SELECT count(*) FROM metadata_work) m(n)
+        SELECT s.namespace,?,?,?,s.token,s.origin_at,s.from_purge FROM retired s CROSS JOIN (SELECT count(*) FROM metadata_work) m(n)
         WHERE m.n>=0 AND NOT EXISTS(SELECT 1 FROM pony_retrieval_mf_stages child WHERE child.namespace=s.namespace AND child.parent_pin=s.token))
-      SELECT description FROM retired""",(List[Value](ns,token,DescriptionWork,id,epoch)++origin.args++
-      List[Value](StageWork,id,epoch)++origin.args)*)(_.getString(1))
+      SELECT description FROM retired""",(List[Value](ns,token)++origin.args++List[Value](DescriptionWork,id,epoch,StageWork,id,epoch))*
+    )(_.getString(1))
   }
   def abandonDescription(t: DescriptionToken): Unit = mutation {
     descriptionToken(t); val id=subject(t.source)
@@ -839,11 +866,14 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
               } { (first,count,part) =>
                 exec(c,"DELETE FROM pony_retrieval_mf_verified WHERE namespace=? AND token=? AND ordinal>=? AND ordinal<?",ns,item,first,first+count)
                 exec(c,"DELETE FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=?",ns,item,first)
-                val gone=exec(c,"""DELETE FROM pony_retrieval_mf_parts p WHERE p.namespace=? AND p.part=? AND NOT EXISTS (
-                  SELECT 1 FROM pony_retrieval_mf_ranges r WHERE r.namespace=p.namespace AND r.part=p.part)""",ns,part)
+                val gone=ManifestAnnCollection.deleteUnpinnedPart(c,ns,part)
                 enqueue(kind,id,epoch,item,origin)
-                gone
+                gone.flatMap(_.entryIds).foreach(enqueue(ManifestAnn.CheckKind,id,epoch,_,origin))
+                gone.size
               }
+            case ManifestAnn.CheckKind =>
+              if(!ManifestAnnCollection.sweepIfAvailable(c,ns,item)) enqueue(kind,id,epoch,item,origin)
+              0
             case DescriptionWork =>
               val page=one(c,"SELECT first,count FROM pony_retrieval_mf_pair_pages WHERE namespace=? AND root=? ORDER BY first LIMIT 1",
                 ns,item)(r => r.getInt(1) -> r.getInt(2))

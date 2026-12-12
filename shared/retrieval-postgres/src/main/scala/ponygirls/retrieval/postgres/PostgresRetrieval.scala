@@ -718,7 +718,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
           }
           picks.result()
         }
-        RankCompletion.rank(c,candidatesPerLeg,time)(count,exact,() => ManifestVectorIndex.requireReady(c,p.space.dimensions),approximate,
+        RankCompletion.rank(c,candidatesPerLeg,time)(count,exact,() => ManifestAnnIndex.requireReady(c,p.space.dimensions),approximate,
           picks => readRank(c,sql.completed(request,p,wanted,picks),false,limit,time))
       }
     }
@@ -1057,7 +1057,7 @@ CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT 
   val v9 = ManifestSchema.carriedDdl
   val v10 = ManifestSchema.heldDdl
   val v11 = ManifestSchema.backlogDdl
-  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9,10 -> v10,11 -> v11)
+  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9,10 -> v10,11 -> v11,12 -> ManifestSchema.annDdl)
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {

@@ -215,21 +215,28 @@ final class StoreProcessTest extends munit.FunSuite {
     failures.foreach { (value,message) => written(selected(base,value))(path => assertEquals(command("serve",path),refusal("config","config",message))) }
   }
 
-  test("an invalid index scan or approximate shared search on memory is refused before identity resolution") {
-    import SearchSelectionCases.{legacy,selected,shared,withScan}
+  private def refusedScanBeforeIdentity(config: Json): Unit = {
+    assertEquals(intercept[DomainError](ConfigFile.parse(config)).code,"config")
+    written(config) { path =>
+      val (exit,out,errors)=command("serve",path)
+      assertEquals(exit,1)
+      assertEquals(out,"")
+      assertEquals(errors.map(_.split(" ").slice(2,4).toList),List(List("stage=config","code=config")))
+    }
+  }
+
+  test("a malformed scan selector on either search door is refused before identity resolution") {
+    import SearchSelectionCases.{legacy,selected,shared}
     val base=memory(local,reported(local,"http://127.0.0.1:1/manifest"),false)
     for (door <- List(legacy,shared); bad <- List(Json.fromString("unknown"),Json.fromInt(1))) {
-      written(selected(base,door.mapObject(_.add("indexScan",bad)))) { path =>
-        val (exit,_,errors)=command("serve",path)
-        assertEquals(exit,1)
-        assert(errors.exists(line => line.contains("stage=config code=config") && line.contains("search.indexScan")),errors.toString)
-      }
+      refusedScanBeforeIdentity(selected(base,door.mapObject(_.add("indexScan",bad))))
     }
-    written(selected(base,withScan(shared,"approximate"))) { path =>
-      val (exit,_,errors)=command("serve",path)
-      assertEquals(exit,1)
-      assert(errors.exists(line => line.contains("stage=config code=config") && line.contains("in-memory")),errors.toString)
-    }
+  }
+
+  test("approximate shared search on memory is refused before identity resolution") {
+    import SearchSelectionCases.{selected,shared,withScan}
+    val base=memory(local,reported(local,"http://127.0.0.1:1/manifest"),false)
+    refusedScanBeforeIdentity(selected(base,withScan(shared,"approximate")))
   }
 
   test("memory defaults to the legacy word rule and switches to shared stemming without changing MCP result shapes") {

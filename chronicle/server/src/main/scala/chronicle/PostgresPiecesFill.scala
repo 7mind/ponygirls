@@ -27,6 +27,7 @@ private[chronicle] final class PostgresPiecesFill(db: Database,session: UUID,aft
     db.searchUnits.writeJoined((c,_,pieces,_) => writing(c,pieces,true)(work))
 
   private def writing[A](c: Connection,pieces: RetrievalUnit,installing: Boolean)(work: PiecesFill.Scope => A): A = {
+    SearchFill.tightenRepairLock(c)
     val reader=new PostgresPublicationPieces(c)
     reader.lockTables()
     val publication=live(c,installing)

@@ -103,4 +103,174 @@ final class MongoStagedCorrectionsSuite extends ServerSuite {
       assertEquals(outcomes.head, outcomes.last)
     }
   }
+
+  for (shape <- Vector("predecessor", "queue", "checkpoint")) database.test(s"Manifest backlog refuses the $shape layout without binding or mutation") { db =>
+    val store = db.store()
+    MongoRetrieval.prepare(store)
+    val staged = new MongoRetrieval("backlog", None, CandidatePolicy.candidatesPerLeg, None, RetrievalLimits.production, RetrievalLayout.Manifest)
+    import MongoRetrieval.{Layouts, Staged}
+    import StagedDocuments.row
+    val keys = new StagedKeys(staged.ns)
+    val rule = StagedView.layoutRule(staged.ns)
+    store.write { w =>
+      w.admit(1L, 1L)
+      shape match {
+        case "predecessor" => w.in(Layouts).put(rule.clone().append("retrievalLayout", Doc.text("manifest")))
+        case "queue" => w.in(Staged).put(row(keys.stageWork("old")))
+        case "checkpoint" => w.in(Staged).put(row(keys.checkpoint))
+      }
+    }
+    def contents = (store.read(_.head), db.rows(Layouts), db.rows(Staged), db.rows(MongoRetrieval.AdmissionAccounts))
+    val before = contents
+    assertEquals(intercept[RetrievalError](store.read(r => staged.reads(r).collectionBacklog)).code, "config")
+    assertEquals(intercept[RetrievalError](store.write(w => staged.on(w).createIncarnation(Source, Incarnation.Initial)(true))).code, "config")
+    var caught = false
+    assertEquals(intercept[RetrievalError] {
+      store.write { w => MongoRetrieval.joint(w, Vector(staged)) { views =>
+        val u = views.head
+        u.setAdmissionEnabled("reader", true)
+        assertEquals(intercept[RetrievalError](u.collectionBacklog).code, "config")
+        caught = true
+      } }
+    }.code, "config")
+    assert(caught)
+    assertEquals(contents, before)
+  }
+
+  database.test("Manifest backlog sees joint queue inserts and deletes without changing a pinned read") { db =>
+    val store = db.store()
+    MongoRetrieval.prepare(store)
+    val staged = new MongoRetrieval("backlog", None, CandidatePolicy.candidatesPerLeg, None, RetrievalLimits.production, RetrievalLayout.Manifest)
+    def unit[A](f: (RetrievalUnit, java.time.Instant) => A): A = store.write { w =>
+      MongoRetrieval.joint(w, Vector(staged))(views => f(views.head, w.now))
+    }
+    def read[A](f: RetrievalReads => A): A = store.read(r => f(staged.reads(r)))
+    val idle = CollectionBacklog(0L, None, None)
+    val other = "another-source"
+    val (first, second) = unit { (u, _) =>
+      u.createIncarnation(Source, Incarnation.Initial)(true) -> u.createIncarnation(other, Incarnation.Initial)(true)
+    }
+    val before = unit { (u, at) =>
+      u.purgeManifest(Source, first)
+      val backlog = CollectionBacklog(1L, Some(at), Some(at))
+      assertEquals(u.collectionBacklog, backlog)
+      backlog
+    }
+    def drain(u: RetrievalUnit, pending: CollectionBacklog): Unit = {
+      var cursor = u.collectionCheckpoint
+      Iterator.range(0, 16).takeWhile(_ => u.collectionBacklog.items > 0L).foreach { _ =>
+        val step = u.collectManifest(cursor)
+        assert(step.progressed)
+        val remaining = u.collectionBacklog
+        assert(remaining == idle || remaining == pending)
+        assertEquals(u.collectManifest(cursor), step)
+        assertEquals(u.collectionBacklog, remaining)
+        cursor = step.next
+      }
+      assertEquals(u.collectionBacklog, idle)
+    }
+    db.store().read { w =>
+      val pinned = staged.reads(w)
+      assertEquals(pinned.collectionBacklog, before)
+      unit((u, _) => drain(u, before))
+      unit { (u, at) =>
+        u.purgeManifest(other, second)
+        val pending = CollectionBacklog(1L, Some(at), Some(at))
+        assertEquals(u.collectionBacklog, pending)
+        drain(u, pending)
+      }
+      assertEquals(pinned.collectionBacklog, before)
+    }
+    assertEquals(read(_.collectionBacklog), idle)
+  }
+
+  database.test("Manifest backlog gives replaced metadata and a writer last-unpin fresh origins") { db =>
+    val store = db.store()
+    MongoRetrieval.prepare(store)
+    val staged = new MongoRetrieval("backlog", None, CandidatePolicy.candidatesPerLeg, None, RetrievalLimits.production, RetrievalLayout.Manifest)
+    def unit[A](f: (RetrievalUnit, java.time.Instant) => A): A = store.write { w =>
+      MongoRetrieval.joint(w, Vector(staged))(views => f(views.head, w.now))
+    }
+    def read[A](f: RetrievalReads => A): A = store.read(r => f(staged.reads(r)))
+    val authority = ManifestAuthority("writer", None)
+    val empty = StageProgress.Empty
+    val idle = CollectionBacklog(0L, None, None)
+    val life = unit((u, _) => u.createIncarnation(Source, Incarnation.Initial)(true))
+    val offered = ManifestDescription(Vector.empty, Set.empty, eligible = true, archived = false, None)
+    def prepare(version: String, expected: Option[ManifestHead], parent: Option[ManifestPin]): StageToken = unit { (u, _) =>
+      val d = u.beginDescription(DescriptionSpec(Source, life, DescriptionTarget.Install(version, expected, Set.empty), version, offered, 0))
+      u.beginStage(StageSpec(Source, life, version, expected, authority, LexicalRule.id, ManifestMode.WordsOnly, 0, d,
+        Set.empty, None, parent, empty.digest, None))(Some(authority))
+    }
+    def seal(u: RetrievalUnit, token: StageToken): Unit = assert(u.sealStage(token, empty, 0)(Some(authority)).sealedVersion)
+    def publish(token: StageToken): ManifestHead = unit { (u, _) =>
+      seal(u, token)
+      u.installStage(token)(Some(authority))
+      u.manifestHead(Source).get
+    }
+    def drain(): Unit = {
+      Iterator.range(0, 16).takeWhile(_ => read(_.collectionBacklog).items > 0L).foreach { _ =>
+        assert(unit((u, _) => u.collectManifest(u.collectionCheckpoint)).progressed)
+      }
+      assertEquals(read(_.collectionBacklog), idle)
+    }
+    val parent = publish(prepare("parent", None, None))
+    val child = prepare("child", Some(parent), Some(parent.pin))
+    val winner = publish(prepare("winner", Some(parent), None))
+    assertEquals(read(_.collectionBacklog).items, 1L) // the pinned parent is not queued yet
+    val retiredAt = read(_.collectionBacklog).oldest.get
+    // Leave no other retirement that could determine the minimum instead of the metadata check.
+    drain()
+    assert(!MongoStagedFixture.storeTime(store).isBefore(retiredAt))
+    val edited = unit { (u, at) =>
+      u.describeManifest(Source, winner, offered.copy(audience = Set("reader")))
+      assertEquals(u.collectionBacklog, CollectionBacklog(1L, Some(at), None))
+      at
+    }
+    assert(edited.isAfter(retiredAt))
+    drain()
+    val refresh = unit { (u, _) =>
+      val current = u.manifestHead(Source).get
+      u.beginDescription(DescriptionSpec(Source, life, DescriptionTarget.Refresh(current), "refresh", offered, 0))
+    }
+    assert(!MongoStagedFixture.storeTime(store).isBefore(edited))
+    val applied = unit { (u, at) =>
+      val head = u.applyDescription(refresh)
+      assertEquals(u.collectionBacklog, CollectionBacklog(1L, Some(at), None))
+      assertEquals(u.applyDescription(refresh), head)
+      assertEquals(u.collectionBacklog, CollectionBacklog(1L, Some(at), None))
+      at
+    }
+    assert(applied.isAfter(edited))
+    drain()
+    assert(!MongoStagedFixture.storeTime(store).isBefore(applied))
+    val unpinned = unit { (u, at) =>
+      seal(u, child)
+      assertEquals(u.collectionBacklog, CollectionBacklog(1L, Some(at), None))
+      at
+    }
+    assert(unpinned.isAfter(applied))
+    assertEquals(read(_.collectionBacklog), CollectionBacklog(1L, Some(unpinned), None))
+    drain()
+  }
+
+  database.test("Manifest backlog distinguishes epoch zero from a malformed origin") { db =>
+    val store = db.store()
+    MongoRetrieval.prepare(store)
+    val staged = new MongoRetrieval("backlog", None, CandidatePolicy.candidatesPerLeg, None, RetrievalLimits.production, RetrievalLayout.Manifest)
+    val keys = new StagedKeys(staged.ns)
+    store.write(w => staged.on(w).createIncarnation(Source, Incarnation.Initial)(true))
+    def seed(key: String, fields: (String, org.bson.BsonValue)*): Unit = store.write { w =>
+      w.admit(1L, 1L)
+      w.in(MongoRetrieval.Staged).put(StagedDocuments.row(key, fields*))
+    }
+    val valid = keys.stageWork("valid")
+    seed(valid, WorkOrigin.Time -> Doc.long(0L), WorkOrigin.Purge -> Doc.flag(true))
+    def backlog = store.read(r => staged.reads(r).collectionBacklog)
+    val epoch = Some(java.time.Instant.EPOCH)
+    assertEquals(backlog, CollectionBacklog(1L, epoch, epoch))
+    seed(keys.stageWork("broken"), WorkOrigin.Purge -> Doc.flag(false))
+    val refused = intercept[ponygirls.mongodb.MongoFailure](backlog)
+    assertEquals(refused.kind, ponygirls.mongodb.MongoFailure.Kind.StoredRow)
+  }
 }

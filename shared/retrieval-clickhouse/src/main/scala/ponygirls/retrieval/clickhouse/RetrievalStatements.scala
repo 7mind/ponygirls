@@ -40,7 +40,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   private val jobs = SnapshotTable("jobs", Names.Job, prefix)
   private[clickhouse] val preferenceTable = preferences.map(rows => SnapshotTable("preferences", rows.kind, rows.prefix))
   private[clickhouse] val sourceKind = if (manifest) ManifestRows.Head else Names.Source
-  private[clickhouse] val ruleDigest = LexicalRule.id.specSha256 + (if (manifest) ":manifest" else "")
+  private[clickhouse] val ruleDigest = LexicalRule.id.specSha256 + (if (manifest) ":manifest-2" else "")
   private[clickhouse] def dataKinds: Vector[String] = ClickHouseRetrieval.DataKinds ++ (if (manifest) ManifestRows.Kinds else Vector(Names.AdmissionEnabled, Names.AdmissionMembership))
   private[clickhouse] def bindsLayout(kind: String): Boolean = kind != Names.AdmissionEnabled && kind != Names.AdmissionMembership
   private val controlled = preferences.nonEmpty

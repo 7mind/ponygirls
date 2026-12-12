@@ -1,5 +1,6 @@
 package ponygirls.retrieval.mongodb
 
+import java.time.{Duration, Instant}
 import java.util.UUID
 import org.bson.BsonNull
 import ponygirls.mongodb.{Doc, MongoStore, Query, Stored, WriteUnit}
@@ -61,6 +62,7 @@ private[mongodb] final class MongoStagedFixture(store: MongoStore, profile: Retr
   }
   def maxSealSteps(logicalPieces: Int): Int = logicalPieces + 128
   def maxCollectionSteps: Int = 128
+  override def storeTime(): Instant = MongoStagedFixture.storeTime(store)
   def descriptionPagePairs: Int = StagedView.PageRows
   override def publishedVectorPagePieces: Int = StagedView.PageRows
   def hasDescriptionPage(token: DescriptionToken, first: Int): Boolean = store.read { unit =>
@@ -102,5 +104,18 @@ private[mongodb] final class MongoStagedFixture(store: MongoStore, profile: Retr
   def visibleServiceRow(i: Incarnation): Option[String] = store.write { unit =>
     val state = caller(unit).get
     state.rows.get(i).filterNot(_ => state.detached(i))
+  }
+}
+
+private[mongodb] object MongoStagedFixture {
+  def storeTime(store: MongoStore): Instant = {
+    def sample() = store.read(_.now)
+    val before = sample()
+    // Leave the returned millisecond before the case starts its next clock-bracketed write.
+    val deadline = System.nanoTime() + Duration.ofSeconds(1L).toNanos
+    var after = sample()
+    while (after == before && System.nanoTime() - deadline < 0L) after = sample()
+    assert(after.isAfter(before), "the store clock did not advance")
+    before
   }
 }

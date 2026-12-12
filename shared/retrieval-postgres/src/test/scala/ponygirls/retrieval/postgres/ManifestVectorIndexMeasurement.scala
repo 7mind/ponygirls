@@ -12,7 +12,7 @@ import scala.util.Using
 /** Synthetic, dense Float32 payload. SQL bulk-loads the same rank layout without measuring staging or seal throughput. */
 object ManifestVectorIndexMeasurement {
   import Jdbc.*
-  import ManifestVectorIndex.{expression,predicate,relation}
+  import ManifestAnnIndex.{expression,predicate,relation}
   import ManifestRankAdmissionFixture.{policy,request,service}
 
   private enum Corpus(val sources: Int,val clustered: Boolean) {
@@ -83,11 +83,14 @@ object ManifestVectorIndexMeasurement {
       exec(c,s"INSERT INTO pony_retrieval_mf_parts SELECT ?,part,$Slots,'' FROM measurement_ids",ns)
       exec(c,s"INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest) " +
         s"SELECT ?,token,0,$Slots,part,0,'' FROM measurement_ids",ns)
-      exec(c,s"""INSERT INTO pony_retrieval_mf_pieces
+      require(exec(c,s"""INSERT INTO pony_retrieval_mf_pieces(${ManifestAnnFixture.pieceColumns})
         SELECT ?,part,j,rtrim(encode(convert_to('chunk-'||j,'UTF8'),'base64'),'='),''::bytea,''::bytea,
           ${coordinates(corpus,"i","j")}::vector,''::bytea,''::bytea,
           '{}','{}','{}','{}','{}','{}','{}'
-        FROM measurement_ids CROSS JOIN generate_series(0,${Slots-1}) j ORDER BY i,j""",ns)
+        FROM measurement_ids CROSS JOIN generate_series(0,${Slots-1}) j ORDER BY i,j""",ns)==corpus.sources*Slots)
+      rows(c,"SELECT token,part FROM measurement_ids ORDER BY i")(r => (r.getString(1),r.getString(2))).foreach {
+        (token,part) => ManifestAnnFixture.link(c,ns,token,part,0,Slots)
+      }
       exec(c,"INSERT INTO pony_retrieval_enabled_accounts SELECT ?,raw FROM measurement_ids",ns)
       for(reader <- List(BroadReader,NarrowReader)) {
         ScopeSql.setEnabled(c,ns,reader,true)
@@ -104,7 +107,7 @@ object ManifestVectorIndexMeasurement {
       exec(c,"SET max_parallel_maintenance_workers=4")
       val pg=one(c,"SHOW server_version")(_.getString(1)).get
       val pgvector=one(c,"SELECT extversion FROM pg_extension WHERE extname='vector'")(_.getString(1)).get
-      val index=ManifestVectorIndex.name(Dimensions)
+      val index=ManifestAnnIndex.name(Dimensions)
       println(s"PostgreSQL $pg pgvector $pgvector corpus=$corpus sources=${corpus.sources} slots=$Slots dimensions=$Dimensions pieces=${corpus.sources*Slots} " +
         f"load_s=${millis(loaded-start)/1000}%.1f loadavg=$loadStart/$loadEnd")
       def timed(label: String)(run: => Unit): Unit = {
@@ -114,13 +117,13 @@ object ManifestVectorIndexMeasurement {
         println(f"$label seconds=${millis(System.nanoTime()-start)/1000}%.3f loadavg=$before/$loadAverage")
       }
       timed(s"Concurrent build maintenance_work_mem=$maintenance max_parallel_maintenance_workers=4") {
-        exec(c,ManifestVectorIndex.buildSql(Dimensions))
+        exec(c,ManifestAnnIndex.buildSql(Dimensions))
       }
-      require(ManifestVectorIndex.state(c,Dimensions)==ManifestVectorIndex.State.Ready)
-      timed(s"ANALYZE $relation") { exec(c,ManifestVectorIndex.analyzeSql) }
+      require(ManifestAnnIndex.state(c,Dimensions)==ManifestAnnIndex.State.Ready)
+      timed(s"ANALYZE $relation") { exec(c,ManifestAnnIndex.analyzeSql) }
       val indexBytes=one(c,"SELECT pg_relation_size(to_regclass(?))",index)(_.getLong(1)).get
       println(s"index_bytes=$indexBytes")
-      exec(c,"ANALYZE pony_retrieval_mf_heads,pony_retrieval_mf_ranges,pony_retrieval_mf_descriptions,pony_retrieval_mf_pairs,"+
+      exec(c,"ANALYZE pony_retrieval_mf_pieces,pony_retrieval_mf_heads,pony_retrieval_mf_ranges,pony_retrieval_mf_descriptions,pony_retrieval_mf_pairs,"+
         "pony_retrieval_enabled_accounts,pony_retrieval_memberships")
     }
   }
@@ -144,12 +147,7 @@ object ManifestVectorIndexMeasurement {
     val ranking=new RankingSql(ns,size,true,IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,_),manifest=true)
     // In the diagnostic only, make the first real HNSW scan short at its SQL cut. Do not change the
     // admission, counted universe, retry query, retry budgets, exact rank or scoring.
-    def shorten(sql: String): String = {
-      val limit=s" LIMIT $size"
-      val end=sql.lastIndexOf(limit)
-      require(end>=0)
-      sql.patch(end,s" LIMIT ${size/2}",limit.length)
-    }
+    def shorten(sql: String): String = RankCompletionTrace.cut(sql,size/2)
     for((name,r) <- cases) PostgresBackend.tx { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
       val mem=roleWorkMem(c,workMem)
@@ -228,7 +226,7 @@ object ManifestVectorIndexMeasurement {
         CandidateSql.configureStatements.foreach(exec(c,_))
         val ann=ranking.approximate(r,profile,wanted)
         val firstPlan=plan("first",if(retryOnly) ann.copy(sql=shorten(ann.sql)) else ann)
-        val indexScan=s"Index Scan using ${ManifestVectorIndex.name(Dimensions)}"
+        val indexScan=s"Index Scan using ${ManifestAnnIndex.name(Dimensions)}"
         require(firstPlan.contains(indexScan),s"$name did not plan an HNSW scan")
         require(plan("cursor",ann,cursor=true).contains(indexScan),s"$name did not plan an HNSW cursor")
         if(!retryOnly && firstRows.exists(_<size)) {
@@ -277,29 +275,31 @@ object ManifestVectorIndexMeasurement {
     }
   }
 
-  private case class Origin(part: String,slot: Int)
-  private case class Scored(pick: RankCompletion.Pick,origin: Origin,distance: Double)
-  private case class Plant(pick: RankCompletion.Pick,origin: Origin,cosine: Double,carried: Boolean)
+  private case class Scored(pick: RankCompletion.Pick,distance: Double)
+  private case class Plant(pick: RankCompletion.Pick,entry: Long,cosine: Double,carried: Boolean)
   private val scanSettings=List("hnsw.ef_search","hnsw.iterative_scan","hnsw.max_scan_tuples","hnsw.scan_mem_multiplier","work_mem","statement_timeout")
   private def pick(r: ResultSet): RankCompletion.Pick = RankCompletion.Pick(r.getString("publication"),r.getInt("ordinal"))
-  private def origin(r: ResultSet): Origin = Origin(r.getString("part"),r.getInt("slot"))
-  private def scored(r: ResultSet): Scored = Scored(pick(r),origin(r),r.getDouble("distance"))
+  private def entry(r: ResultSet): Long = r.getLong("entry_id")
+  private def scored(r: ResultSet): Scored = Scored(pick(r),r.getDouble("distance"))
 
   // Mutate only this owned fixture, in the same pinned transaction as the measurements, then roll back.
   // Rotate a range in some installs; the physical slot of a neighbour is then not its logical ordinal.
   private def plant(c: Connection): Vector[Plant] = {
     val count=StrongPlants+WeakPlants
     exec(c,s"""CREATE TEMP TABLE measurement_plants ON COMMIT DROP AS
-      SELECT h.source_id,r.part,(i-1)/$Above AS slot,i,
+      SELECT h.source_id,h.token,r.part,(i-1)/$Above AS slot,i,
         CASE WHEN i<=$StrongPlants THEN $StrongFloor+($StrongPlants-i)*$StrongStep
           ELSE $WeakCeiling-($WeakCeiling-$WeakFloor)*(i-$StrongPlants-1)/(${WeakPlants-1}) END AS cosine
       FROM generate_series(1,$count) i
       JOIN pony_retrieval_mf_heads h ON h.namespace=? AND
         h.raw_source=convert_to('session-'||lpad((((i-1)*$PlantSpread)%$Above+1)::text,4,'0'),'UTF8')
       JOIN pony_retrieval_mf_ranges r ON r.namespace=h.namespace AND r.token=h.token""",ns)
-    require(exec(c,s"""UPDATE $relation p SET embedding=(ARRAY[
+    require(exec(c,s"""UPDATE pony_retrieval_mf_pieces p SET embedding=(ARRAY[
          s.cosine::real,sqrt(1-s.cosine*s.cosine)::real] || array_fill(0::real,ARRAY[${Dimensions-2}]))::vector
        FROM measurement_plants s WHERE p.namespace=? AND p.part=s.part AND p.slot=s.slot""",ns)==count)
+    rows(c,"SELECT token,part,slot FROM measurement_plants ORDER BY i")(r => (r.getString(1),r.getString(2),r.getInt(3))).foreach {
+      (token,part,slot) => ManifestAnnFixture.link(c,ns,token,part,slot,1)
+    }
     val carried=rows(c,"""SELECT source_id,part,gen_random_uuid()::text AS publication
       FROM (SELECT DISTINCT source_id,part FROM measurement_plants WHERE i%2=0) s""")(r =>
       (r.getString("source_id"),r.getString("part"),r.getString("publication")))
@@ -308,12 +308,13 @@ object ManifestVectorIndexMeasurement {
       require(exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest)
         VALUES (?,?,0,1,?,?,'') , (?,?,1,?,?,0,'')""",ns,pin,part,Slots-1,ns,pin,Slots-1,part)==2)
     }
-    val result=rows(c,s"""SELECT h.token AS publication,m.part,m.slot,r.first+(m.slot-r.part_first) AS ordinal,
+    val result=rows(c,s"""SELECT h.token AS publication,p.ann_entry_id AS entry_id,r.first+(m.slot-r.part_first) AS ordinal,
         m.cosine,h.version<>? AS carried
       FROM measurement_plants m JOIN pony_retrieval_mf_heads h ON h.namespace=? AND h.source_id=m.source_id
       JOIN pony_retrieval_mf_ranges r ON r.namespace=h.namespace AND r.token=h.token AND r.part=m.part
         AND m.slot>=r.part_first AND m.slot<r.part_first+r.count
-      ORDER BY m.i""",key("v1"),ns)(r => Plant(pick(r),origin(r),r.getDouble("cosine"),r.getBoolean("carried"))).toVector
+      JOIN pony_retrieval_mf_pieces p ON p.namespace=r.namespace AND p.part=m.part AND p.slot=m.slot
+      ORDER BY m.i""",key("v1"),ns)(r => Plant(pick(r),entry(r),r.getDouble("cosine"),r.getBoolean("carried"))).toVector
     require(result.size==count && result.exists(_.carried) && result.exists(!_.carried))
     result
   }
@@ -337,13 +338,12 @@ object ManifestVectorIndexMeasurement {
       }
       println(s"$corpus query=${if(planted) "planted" else s"session-$session slot-$slot"}")
       val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(query,Dimensions))
-      val distance=s"${expression(Dimensions,"ch.embedding")} <=> ${expression(Dimensions,"?::vector")}"
-      val physicalRows=s"""SELECT ch.part,ch.slot,$distance AS distance FROM $relation ch
-        WHERE ch.namespace=? AND ${predicate(Dimensions,"ch.embedding")}"""
-      val physical=RetrievalPlan(s"$physicalRows ORDER BY distance LIMIT $size",List(wanted,ns))
+      val distance=s"${expression(Dimensions,"e.embedding")} <=> ${expression(Dimensions,"?::vector")}"
+      val entryRows=s"""SELECT e.id AS entry_id,$distance AS distance FROM $relation e
+        WHERE e.namespace=? AND e.profile=? AND e.space=? AND ${predicate(Dimensions,"e.embedding")}"""
+      val physical=RetrievalPlan(s"$entryRows ORDER BY distance LIMIT $size",List(wanted,ns,profile.id,profile.space.id))
       // Adding zero leaves the surrogate score unchanged but prevents PostgreSQL from matching the HNSW order.
-      // Break exact surrogate ties by physical address (then logical slot when a physical origin fans out).
-      val physicalTruth=physical.copy(sql=s"SELECT part,slot FROM ($physicalRows) p ORDER BY p.distance+0,part,slot LIMIT $size")
+      val physicalTruth=physical.copy(sql=s"SELECT entry_id FROM ($entryRows) p ORDER BY p.distance+0,entry_id LIMIT $size")
       def timed[A](label: String)(run: => A): A = {
         val startLoad=loadAverage
         val start=System.nanoTime()
@@ -358,7 +358,7 @@ object ManifestVectorIndexMeasurement {
         Files.writeString(dir.resolve(s"$label.plan"),text+"\n")
         text
       }
-      def hnsw(plan: String): Boolean = plan.contains(s"Index Scan using ${ManifestVectorIndex.name(Dimensions)}")
+      def hnsw(plan: String): Boolean = plan.contains(s"Index Scan using ${ManifestAnnIndex.name(Dimensions)}")
       def settings: Vector[(String,String)] = scanSettings.map(name => name -> one(c,"SELECT current_setting(?)",name)(_.getString(1)).get).toVector
       def withSettings[A](observed: Vector[(String,String)])(run: => A): A = {
         val point=c.setSavepoint()
@@ -367,12 +367,13 @@ object ManifestVectorIndexMeasurement {
           run
         } finally { c.rollback(point); c.releaseSavepoint(point) }
       }
-      val physicalReference=timed("physical-surrogate-exact")(read(physicalTruth)(origin)).toSet
+      val physicalReference=timed("physical-surrogate-exact")(read(physicalTruth)(entry)).toSet
       for((label,r) <- cases) {
         val ann=ranking.approximate(r,profile,wanted)
-        val order="ORDER BY "+distance
+        val order=s"ORDER BY distance LIMIT $size"
         require(ann.sql.contains(order))
-        val logicalTruth=ann.copy(sql=ann.sql.replace(order,s"ORDER BY ($distance)+0,ch.part,ch.slot,logical.publication,logical.ordinal"))
+        val surrogateDistance=distance.replace("?::vector","(SELECT embedding FROM ann_wanted)")
+        val logicalTruth=ann.copy(sql=ann.sql.replace(order,s"ORDER BY ($surrogateDistance)+0,e.id LIMIT $size"))
         // Observe the product's ungrouped stored-vector cut without duplicating its scoring expression.
         def ungrouped(p: RetrievalPlan): RetrievalPlan = {
           val end=p.sql.indexOf(",candidates AS MATERIALIZED")
@@ -387,8 +388,8 @@ object ManifestVectorIndexMeasurement {
         }
         val answer=timed(s"$label adapter-including-settings-probe")(approx.rank(traced,r,Some(query)))
         require(scans.nonEmpty && answer.legRows.contains(size.toLong),s"$label did not complete an ANN leg")
-        def bare(name: String): Vector[Origin] = {
-          val hits=timed(s"$label $name")(read(physical)(origin))
+        def bare(name: String): Vector[Long] = {
+          val hits=timed(s"$label $name")(read(physical)(entry))
           require(hnsw(timed(s"$label $name explain")(savePlan(s"$label-$name",physical,false))))
           hits
         }
@@ -420,7 +421,7 @@ object ManifestVectorIndexMeasurement {
         def trueRecall[A](hits: Set[A],keyOf: Scored => A): String = List(StrongPlants,WeakPlants,size)
           .map(k => s"${truth.take(k).count(hit => hits.contains(keyOf(hit)))}/$k").mkString(",")
         println(s"$corpus planted=$planted $label physical_surrogate=${physicalSet.intersect(physicalReference).size}/$size " +
-          s"bare_stored=${trueRecall(physicalSet,_.origin)} logical_surrogate=${logicalSet.intersect(surrogate).size}/$size " +
+          s"logical_surrogate=${logicalSet.intersect(surrogate).size}/$size " +
           s"surrogate_stored=${trueRecall(surrogate,_.pick)} logical_stored=${trueRecall(logicalSet,_.pick)} " +
           s"witness_surrogate=${refs.intersect(surrogate).size}/$size witness_stored=${trueRecall(refs,_.pick)} witnesses=${refs.size} sources=${answer.total}")
         println(s"$corpus planted=$planted $label exact_distances_1_2_10_100_1000=" +
@@ -439,7 +440,7 @@ object ManifestVectorIndexMeasurement {
               s"${group.count(p => hit.contains(id(p)))}/${group.size}"
             }.mkString(",")
           val witnessOrder=answer.refs.sortBy(_.distance.get).map(refPick).filter(plantedPicks.contains)
-          println(s"$corpus $label plants_strong_weak_carried physical=${tiers(physicalSet,_.origin)} logical=${tiers(logicalSet,_.pick)} " +
+          println(s"$corpus $label plants_strong_weak_carried physical=${tiers(physicalSet,_.entry)} logical=${tiers(logicalSet,_.pick)} " +
             s"witness=${tiers(refs,_.pick)} ordered=${Option.when(witnessOrder.nonEmpty)(witnessOrder==plantedPicks.filter(refs.contains).toList)}")
         }
       }

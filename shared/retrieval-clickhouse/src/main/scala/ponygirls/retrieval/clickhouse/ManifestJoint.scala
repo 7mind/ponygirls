@@ -58,6 +58,12 @@ private[clickhouse] final class ManifestJointView(view: RetrievalUnit, checkOpen
   override def manifestHead(id: String): Option[ManifestHead] = call(view.manifestHead(id))
   override def stageStatus(token: StageToken): StageStatus = call(view.stageStatus(token))
   override def collectionCheckpoint: Long = call(view.collectionCheckpoint)
+  override def collectionBacklog: CollectionBacklog = call {
+    // Queue decoding can reject a row without making the engine's unit fail on its own.
+    try view.collectionBacklog catch {
+      case error: IllegalStateException => refused(error); throw error
+    }
+  }
   override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = call(view.manifestRecords(after,limit))
   override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = call(view.manifestPieces(id,pin,first,count))
   def accepted(claim: WorkClaim,first: Int,count: Int): Option[List[List[Double]]] = call(view.accepted(claim,first,count))

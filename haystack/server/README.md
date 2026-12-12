@@ -1710,10 +1710,10 @@ before cut-over.
 
 **Before.**
 
-1. Run this version's `haystack-server migrate CONFIG.json` on the PostgreSQL store (with `storage` absent or
-   `"postgresql"`). This also upgrades an installed retrieval schema without opening or rebuilding the index.
-   `migrate-store` does not upgrade the source and refuses a layout that is not this binary's. If the store ever held
-   Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
+1. The PostgreSQL service and account schemas must be current; use this version's `haystack-server migrate CONFIG.json`
+   (with `storage` absent or `"postgresql"`) if they need an upgrade. `migrate-store` does not upgrade the source:
+   retrieval can be uninstalled, or complete at its current or immediately preceding checksummed ledger. If the
+   store ever held Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
    write envelope is refused by the command, as the server answers it `unavailable`.
 2. Create the ClickHouse database and leave it empty. Do not run `migrate` or `serve` with `"storage": "clickhouse"`
    on it: a store a server laid out is not empty.

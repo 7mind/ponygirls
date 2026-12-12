@@ -166,7 +166,7 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
   }
 }
 private[mongodb] object MongoBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = true, e13 = true, raisedPieceLimit = true)
+  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = true, e13 = true, raisedPieceLimit = true, collectionBacklog = true)
   private val PastMicros = 1000000L
 }
 

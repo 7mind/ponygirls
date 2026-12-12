@@ -57,6 +57,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   import MongoRetrieval.{Layouts, Staged}
 
   private val Zero = (0L, 0L)
+  private def ordinaryOrigin: WorkOrigin = WorkOrigin(unit.now, purge = false)
   private def uuid(): String = UUID.randomUUID().toString
   private def run[A](body: => A): A = scope.fold(body)(_.call(body))
   private def access[A](body: => A): A = run { checkRule(); body }
@@ -227,7 +228,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
         if (parent.nonEmpty) stageDoc.append("parentHeld", Doc.flag(true))
         val binding = row(key, "identity" -> identity, "latest" -> stageToken(created), "installed" -> Doc.flag(false))
         execute(Vector(guard(spec.source, spec.incarnation), put(stageDoc), put(binding), put(changed(meta, "assigned" -> Doc.text(created.id)))) ++
-          held.toVector.flatMap(retireStage(_, retireMetadata = true)) ++ parent.map(pinParent))
+          held.toVector.flatMap(retireStage(_, ordinaryOrigin, retireMetadata = true)) ++ parent.map(pinParent))
         created
     }
   }
@@ -374,9 +375,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     val named = parentToken(child.source, child.incarnation, pin(s.nested("attempt").nested("parent")))
     get(keys.stage(named)).filter(p => stageToken(p.nested("token")) == named && pins(p) > 0).getOrElse(bad("parent pin"))
   }
-  private def releaseParent(s: Stored): Vector[Write] = {
+  private def releaseParent(s: Stored, origin: => WorkOrigin): Vector[Write] = {
     val left = pins(s) - 1
-    Vector(put(changed(s, "pins" -> Doc.int(left)))) ++ Option.when(left == 0 && s.flag("retired"))(stageWork(s))
+    Vector(put(changed(s, "pins" -> Doc.int(left)))) ++ Option.when(left == 0 && s.flag("retired"))(stageWork(s, origin))
   }
   private def interval(from: String, until: String): BsonDocument = Doc("_id" -> Doc("$gte" -> Doc.text(from), "$lt" -> Doc.text(until)))
   private def pieceSlice(origin: String, start: Int, count: Int): Query =
@@ -542,7 +543,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       val released = if (done) pinnedParent(s, value) else None
       val updated = changed(s, "verified" -> seal)
       if (released.nonEmpty) updated.remove("parentHeld")
-      execute(Vector(guard(value.source, value.incarnation), put(updated), insertPages(seen)) ++ released.toVector.flatMap(releaseParent))
+      execute(Vector(guard(value.source, value.incarnation), put(updated), insertPages(seen)) ++ released.toVector.flatMap(releaseParent(_, ordinaryOrigin)))
       SealProgress(next, done)
     }
   }
@@ -618,15 +619,16 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     next
   }
 
-  private def work(key: String, kind: String, fields: (String, BsonValue)*): Write = put(row(key, ("kind" -> Doc.text(kind)) +: fields*))
-  private def retireDescription(key: String): Vector[Write] = get(key).filterNot(_.flag("retired")).toVector.flatMap { old =>
+  private def work(key: String, kind: String, origin: WorkOrigin, fields: (String, BsonValue)*): Write =
+    put(row(key, (Vector("kind" -> Doc.text(kind), WorkOrigin.Time -> Doc.long(origin.at.toEpochMilli), WorkOrigin.Purge -> Doc.flag(origin.purge)) ++ fields)*))
+  private def retireDescription(key: String, origin: => WorkOrigin): Vector[Write] = get(key).filterNot(_.flag("retired")).toVector.flatMap { old =>
     Vector(put(row(key, "root" -> Doc.text(old.text("root")), "retired" -> Doc.flag(true))),
-      work(keys.descriptionWork(old.text("root")), "description", "key" -> Doc.text(key)))
+      work(keys.descriptionWork(old.text("root")), "description", origin, "key" -> Doc.text(key)))
   }
-  private def stageWork(s: Stored): Write = work(keys.stageWork(s.nested("token").text("id")), "stage", "key" -> Doc.text(s.id))
-  private def retireStage(s: Stored, retireMetadata: Boolean): Vector[Write] = if (s.flag("retired")) Vector.empty else {
-    Vector(put(changed(s, "retired" -> Doc.flag(true)))) ++ Option.when(pins(s) == 0)(stageWork(s)) ++
-      (if (retireMetadata) retireDescription(keys.description(descriptionToken(s.nested("attempt").nested("description")))) else Vector.empty)
+  private def stageWork(s: Stored, origin: WorkOrigin): Write = work(keys.stageWork(s.nested("token").text("id")), "stage", origin, "key" -> Doc.text(s.id))
+  private def retireStage(s: Stored, origin: => WorkOrigin, retireMetadata: Boolean): Vector[Write] = if (s.flag("retired")) Vector.empty else {
+    Vector(put(changed(s, "retired" -> Doc.flag(true)))) ++ Option.when(pins(s) == 0)(stageWork(s, origin)) ++
+      (if (retireMetadata) retireDescription(keys.description(descriptionToken(s.nested("attempt").nested("description"))), origin) else Vector.empty)
   }
   private def updatedHead(current: Stored, root: Stored, next: ManifestHead): BsonDocument = changed(current,
     "head" -> head(next), "meta" -> Doc.text(root.id), "header" -> root.nested("header").document)
@@ -643,7 +645,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       completeDescription(value)
       stillLive(policyOf(current.nested("identity").texts("owners").toSet) == root.text("policy"), "manifest metadata owner policy changed")
       val next = before.copy(metadataRevision = root.text("root"))
-      execute(Vector(guard(value.source, value.incarnation), put(updatedHead(current, root, next))) ++ retireDescription(current.text("meta")), switching = true)
+      execute(Vector(guard(value.source, value.incarnation), put(updatedHead(current, root, next))) ++ retireDescription(current.text("meta"), ordinaryOrigin), switching = true)
       next
     }
   }
@@ -679,7 +681,8 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
         "meta" -> Doc.text(root.id), "header" -> root.nested("header").document)
       val retired = previous.toVector.flatMap { current =>
         val old = StageToken(index.namespace, value.source, value.incarnation, rootHead(current).pin.version, rootId(current))
-        retireStage(stage(old), retireMetadata = false) ++ retireDescription(current.text("meta"))
+        lazy val origin = ordinaryOrigin
+        retireStage(stage(old), origin, retireMetadata = false) ++ retireDescription(current.text("meta"), origin)
       }
       execute(Vector(guard(value.source, value.incarnation), put(connected), put(changed(registered, "installed" -> Doc.flag(true)))) ++ retired, switching = true)
       pin
@@ -691,7 +694,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       val key = keys.description(value)
       conflict(!installed(value.source).exists(_.text("meta") == key) && !get(key).exists(d => !d.flag("retired") && d.textOption("assigned").nonEmpty),
         "cannot abandon current or attached metadata root")
-      val retirement = retireDescription(key)
+      val retirement = retireDescription(key, ordinaryOrigin)
       if (retirement.nonEmpty) execute(guard(value.source, value.incarnation) +: retirement)
     }
   }
@@ -700,7 +703,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     if (fence(value.source) == value.incarnation) get(keys.stage(value)).foreach { s =>
       if (stageToken(s.nested("token")) == value) {
         conflict(!isCurrent(s, value) && pins(s) == 0, "cannot abandon the current or pinned manifest stage")
-        val retirement = retireStage(s, retireMetadata = true)
+        val retirement = retireStage(s, ordinaryOrigin, retireMetadata = true)
         if (retirement.nonEmpty) execute(guard(value.source, value.incarnation) +: retirement)
       }
     }
@@ -712,7 +715,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     val current = fence(id)
     stillLive(current == expected || current == detached, "manifest purge incarnation changed")
     if (current == expected) execute(Vector(guard(id, expected, detached),
-      work(keys.detachWork(id, expected), "detach", "source" -> Doc.text(id), "incarnation" -> life(expected))) ++
+      work(keys.detachWork(id, expected), "detach", WorkOrigin(unit.now, purge = true), "source" -> Doc.text(id), "incarnation" -> life(expected))) ++
       installed(id).map(h => erase(h.id)), switching = true)
   }
 
@@ -726,7 +729,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       first(StagedKeys.scan(keys.workPrefix)) match {
         case None => ManifestCollection(cursor, false, 0)
         case Some(task) =>
-          val (effects, parts) = collect(task)
+          val (effects, parts) = collect(task, WorkOrigin.of(task))
           val next = Math.addExact(current, 1L)
           execute(effects :+ put(row(keys.checkpoint, "next" -> Doc.long(next), "parts" -> Doc.int(parts))))
           ManifestCollection(next, true, parts)
@@ -748,7 +751,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     }
     keysFound.result()
   }
-  private def collect(task: Stored): (Vector[Write], Int) = (task.text("kind"): @unchecked) match {
+  private def collect(task: Stored, origin: WorkOrigin): (Vector[Write], Int) = (task.text("kind"): @unchecked) match {
     case "detach" =>
       val id = task.text("source")
       val inc = life(task.nested("incarnation"))
@@ -756,9 +759,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       val seek = if (task.document.containsKey("afterStage")) StagedKeys.seek(prefix, task.text("afterStage")) else StagedKeys.scan(prefix)
       val effects = first(seek).map { s =>
         // A pinned stage has no queued reclamation yet. Discover its children instead of waiting here.
-        retireStage(s, retireMetadata = true) ++ Option.when(pins(s) > 0)(put(changed(task, "afterStage" -> Doc.text(s.id))))
+        retireStage(s, origin, retireMetadata = true) ++ Option.when(pins(s) > 0)(put(changed(task, "afterStage" -> Doc.text(s.id))))
       }
-        .orElse(first(StagedKeys.scan(keys.descriptions(id, inc))).map(d => if (d.flag("retired")) Vector(erase(d.id)) else retireDescription(d.id)))
+        .orElse(first(StagedKeys.scan(keys.descriptions(id, inc))).map(d => if (d.flag("retired")) Vector(erase(d.id)) else retireDescription(d.id, origin)))
         .orElse(first(StagedKeys.scan(keys.identities(id, inc))).map(v => Vector(erase(v.id))))
         .getOrElse(Vector(erase(task.id)))
       if (effects.isEmpty) bad("detach work")
@@ -793,7 +796,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
           if (seen.nonEmpty) {
             runs(seen).map(batch => Write(batch.size, batch.size, 0L, () =>
               if (unit.in(Staged).deleteAll(queries.keyed(batch)) != batch.size.toLong) bad("seal identities"))) -> 0
-          } else (Vector(erase(s.id), erase(task.id)) ++ pinnedParent(s, token).toVector.flatMap(releaseParent)) -> 0
+          } else (Vector(erase(s.id), erase(task.id)) ++ pinnedParent(s, token).toVector.flatMap(releaseParent(_, origin))) -> 0
       }
     case _ => bad("collection work")
   }
@@ -830,7 +833,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     flush()
     val root = Stored(Staged, doc)
     execute(Vector(guard(id, incarnation), put(doc), insertPages(pages.result()), put(updatedHead(current, root, previous.copy(metadataRevision = revision)))) ++
-      retireDescription(current.text("meta")))
+      retireDescription(current.text("meta"), ordinaryOrigin))
   }
   def describeManifest(id: String, expected: ManifestHead, value: ManifestDescription): Unit = access {
     SourceAdmission.checkKey(id); valid(expected)
@@ -873,6 +876,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   override def manifestHead(id: String): Option[ManifestHead] = run(super.manifestHead(id))
   override def stageStatus(value: StageToken): StageStatus = run(super.stageStatus(value))
   override def collectionCheckpoint: Long = run(super.collectionCheckpoint)
+  override def collectionBacklog: CollectionBacklog = run(super.collectionBacklog)
   override def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = run(super.search(query, vector))
   override def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = run(super.rank(request, vector))
   override def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = run(super.members(request, initial)(append))

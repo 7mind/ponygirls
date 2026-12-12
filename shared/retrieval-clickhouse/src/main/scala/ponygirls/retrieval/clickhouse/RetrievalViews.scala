@@ -65,6 +65,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   override def manifestHead(id: String): Option[ManifestHead] = { manifestLayout(); manifestState.current(id) }
   override def stageStatus(token: StageToken): StageStatus = { manifestLayout(); manifestState.status(token) }
   override def collectionCheckpoint: Long = { manifestLayout(); manifestState.checkpoint }
+  override def collectionBacklog: CollectionBacklog = { manifestLayout(); manifestState.backlog }
   override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = { manifestLayout(); manifestState.records(after, limit) }
   override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = {
     RetrievalChecks(index.manifest, "config", "operation requires the Manifest layout")

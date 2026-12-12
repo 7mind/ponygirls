@@ -396,7 +396,7 @@ object PostgresAdapter extends StoreAdapter {
     // Manifest incarnations have no Chronicle FK. Leave the namespace bindings, but reset data in this owned fixture.
     Sql.exec(c,"""TRUNCATE pony_retrieval_mf_lives,pony_retrieval_mf_versions,pony_retrieval_mf_stages,pony_retrieval_mf_parts,
       pony_retrieval_mf_verified,pony_retrieval_mf_descriptions,pony_retrieval_mf_pair_pages,pony_retrieval_mf_pairs,
-      pony_retrieval_mf_heads,pony_retrieval_mf_queue,pony_retrieval_mf_checkpoint CASCADE""")
+      pony_retrieval_mf_heads,pony_retrieval_mf_queue,pony_retrieval_mf_checkpoint,pony_retrieval_mf_ann_entries CASCADE""")
     unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     unregistered(c,config)

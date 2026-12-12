@@ -81,6 +81,14 @@ source lock, and the collector deletes an origin in its transaction only on its 
 (`StagedWrites.scala:719–733,773–790`, [`MongoStore.scala:58–63,110–114`](../mongodb-runtime/src/main/scala/ponygirls/mongodb/MongoStore.scala#L58)).
 Collection beside a writer has not been demonstrated by the owned-server capacity runs.
 
+`collectionBacklog` is a Manifest-only read (`config` on Direct). One aggregation over the namespace's work
+`_id` interval computes the exact number of live work documents and the oldest origins overall and from
+purges. It uses the same snapshot as the binding check, includes the writing unit's own effects, visits
+O(live queue documents), and returns at most one scalar row without reading payload. Origins come from the
+store clock when first queued and follow derived work; malformed work origins refuse rather than disappear
+from the minima. The collector takes work in the existing adapter order. The read says nothing about
+physical erasure latency.
+
 ## What it guarantees
 
 The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence is kept here.
@@ -482,9 +490,11 @@ after each read and during the local scan and fold: a late success or failure is
 ## Staged retrieval versions (T4)
 
 Construct a handle with the additional final argument `RetrievalLayout.Manifest`. A namespace's existing rule point
-marker now decides layout as well as rule: Direct keeps exactly the original document; Manifest adds its discriminator
-in the unit of the first layout-bound data. Manifest checks that a namespace without a marker has no Direct sources
-or staged lifetimes. An incompatible open handle refuses `config` on a layout-bound call. Admission facts are shared:
+marker decides layout as well as rule: Direct keeps exactly the original document; Manifest binds `manifest-2`
+in the unit of the first layout-bound data. An earlier Manifest marker is refused even with no queued work;
+an unmarked namespace with Direct sources or any staged data (including queue or checkpoint alone) is also
+refused. Rebuild such Manifest namespaces; there is no conversion or backfill. An incompatible open handle
+refuses `config` on a layout-bound call. Admission facts are shared:
 either handle uses the same fact statements and unit admission to set or revoke them, before or after either layout
 binds, with no rule or layout check and no binding.
 Ordinary Direct reads keep their original statements (including the same rule point check), vector conversion and
