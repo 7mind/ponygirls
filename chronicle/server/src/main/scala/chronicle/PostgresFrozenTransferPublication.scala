@@ -122,6 +122,7 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
     val records = Vector.newBuilder[Record]
     val fields = Vector.newBuilder[PreparedField]
     var framed = 0L; var consumed = 0; var stop = false
+    var through = Option.empty[Key]
     val ready = pending.iterator
     while (!stop && ready.hasNext) {
       val p = ready.next()
@@ -133,17 +134,20 @@ private[chronicle] final class PostgresFrozenTransferPublication(renderer: Rende
       loaded match {
         case Some((row,frame)) if frame <= bounds.bytes-framed =>
           records += row.record; fields ++= row.fields; framed += frame; consumed += 1
+          // A native candidate can carry a tuple locator, not a logical continuation.
+          through = Some(p.key)
         case _ => check(consumed > 0,kind,Refusal.Limit); stop = true
       }
     }
     val result = records.result()
     val exhausted = prefix.suffix == Suffix.Exhausted && consumed == prefix.positions.size
     val next = Option.when(!exhausted)(Cursor(kind,snapshot,CursorPosition.Keyset(key(result.last))))
-    val outcome = Outcome(examined,budget.booked,consumed,
-      prefix.positions.take(consumed).lastOption,exhausted,next,fields.result())
+    val outcome = Outcome(examined,budget.booked,consumed,through,exhausted,next,fields.result())
     val page = Page(result,outcome.emitted)
     page.check(kind,after,snapshot,bounds)
-    ParentPage(ReadPage(page,outcome.examined,outcome.charged.native,framed),outcome.fields)
+    val observed = ReadPrefix(outcome.consumed,outcome.through,outcome.exhausted,
+      Some(outcome.charged.backend),Some(outcome.charged.scratch))
+    ParentPage(ReadPage(page,outcome.examined,outcome.charged.native,framed,Some(observed)),outcome.fields)
   }
 
   private def nativePrefix(s: ReadSession,kind: Kind,cut: Option[Key],limit: Int,
