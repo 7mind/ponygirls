@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import java.sql.ResultSet
+import java.time.Instant
 import java.util.UUID
 import ponygirls.auth.{AccountExportSql, AccountRecord, IndexingService}
 import PostgresFrozenTransferRead.{Ordered, Query, requireOrders, requireRead}
@@ -16,6 +17,7 @@ import PostgresTransferPreparation.RootBorrow
   * payload and physical membership walks belong to the bytes and publication closures. */
 private[chronicle] object PostgresTransferClosureLinks {
   private val NativeProbeRows = 16
+  private val VaultKeyIdBytes = 16
   private def order(table: String, keys: String*): Ordered = Ordered(table,keys.toVector)
   private val users = order("ch_users","id")
   private val groups = order("ch_groups","id")
@@ -119,7 +121,13 @@ private[chronicle] object PostgresTransferClosureLinks {
       val cut = seek(o,after)
       Query(s"SELECT $select FROM ONLY ${table(o)} ${cut.where} ORDER BY ${o.orderBy} LIMIT 1",args ++ cut.args)
     }
+    def timestamp(time: Instant): String = {
+      need(time.getNano % 1000 == 0,Refusal.InvalidRecord)
+      time.toString
+    }
     def uuid(r: ResultSet, n: Int): UUID = r.getObject(n,classOf[UUID])
+    def timestampEq(column: String, v: Option[Instant]): (String,Position) =
+      v.fold((s"($column) IS NULL",Vector.empty[Sql.Param]))(at => (s"($column)=?::timestamptz",Vector(timestamp(at))))
     def optEq[A <: Sql.Param](column: String, v: Option[A]): (String,Position) =
       v.fold((s"$column IS NULL",Vector.empty[Sql.Param]))(value => (s"$column=?",Vector(value)))
   }
@@ -156,7 +164,8 @@ private[chronicle] object PostgresTransferClosureLinks {
     bounds: Bounds): IO[Unit] = {
     import PostgresTransferPreparation.ConsumedFrontier
     val snapshot = ExportWitness.Source(frozen).snapshot
-    checkPages(fence,frozen,root,(kind,after,cap) => prepared.pageWithEvidence(kind,after,cap).map { read =>
+    IO { if (prepared.frozen != frozen) throw TransferFailure(Refusal.SourceChanged) } *>
+      checkPages(fence,frozen,root,(kind,after,cap) => prepared.pageWithEvidence(kind,after,cap).map { read =>
       read.evidence.through match {
         case ConsumedFrontier.Through(cursor) => cursor.check(kind,snapshot)
         case ConsumedFrontier.Unmoved => requireRead(read.page.records.isEmpty,Refusal.ManifestMismatch,kind)
@@ -172,7 +181,12 @@ private[chronicle] object PostgresTransferClosureLinks {
     import census.walk
     stageCensus(census).flatMap { stages =>
       direct.traverse_ { (kind,o) =>
-        walk(kind,Option.empty[Position])((r,from,p) => orderedPage(r,o,from,p.records,p.next.isEmpty,frozen.header.placement)).void
+        census.stream(kind,Option.empty[Position]) { (from,p) =>
+          census.read(kind)(r => orderedPage(r,o,from,p.records,p.next.isEmpty,frozen.header.placement)).flatTap { _ =>
+            if (kind == Kind.CheckpointRef) p.records.traverse_(row => requireDonorRoute(census,row.asInstanceOf[Record.CheckpointRef]))
+            else IO.unit
+          }
+        }.void
       } *> accounts.traverse_ { (kind,o) =>
         walk(kind,Option.empty[String])((r,from,p) => accountPage(r,o,from,p,frozen)).void
       } *> archiveAndStages(census,frozen.header.placement,stages)
@@ -218,13 +232,17 @@ private[chronicle] object PostgresTransferClosureLinks {
       case Kind.Preference => "owner_key ~ '^[0-9a-f]{64}$' AND epoch>=0"
       case _ => "true" // creators are historical audit labels, not serving authorization
     }
-    val sizes = Sql.rows(r.s.connection,s"SELECT $size,($link) IS TRUE FROM ONLY $native a $where ORDER BY $keyColumn LIMIT ?",
-      (args :+ width)*)(x => (x.getLong(1),x.getBoolean(2)))
+    val vault = if (r.kind == Kind.ImperativeUser)
+      s"CASE WHEN octet_length(totp_key_id)=$VaultKeyIdBytes THEN totp_key_id END" else "NULL::text"
+    val sizes = Sql.rows(r.s.connection,s"SELECT $size,($link) IS TRUE,$vault FROM ONLY $native a $where ORDER BY $keyColumn LIMIT ?",
+      (args :+ width)*)(x => (x.getLong(1),x.getBoolean(2),Option(x.getString(3))))
     r.need(sizes.size == width,Refusal.ManifestMismatch)
     var room = NativeBytes
-    sizes.foreach { (bytes,related) =>
+    sizes.foreach { (bytes,related,keyId) =>
       r.need(bytes >= 0 && bytes <= room,Refusal.Limit); room -= bytes
       r.need(related)
+      if (r.kind == Kind.ImperativeUser) r.need(keyId.exists(id =>
+        Digest.hash(canonicalJson(io.circe.Json.fromString(id))) == frozen.header.accountKeyIdentity),Refusal.AccountKey)
     }
     val end = if (width == 0) after else {
       val library = AccountExportSql.on(r.s.connection,service)
@@ -297,12 +315,20 @@ private[chronicle] object PostgresTransferClosureLinks {
     case row: Record.Invite =>
       owner(r,row.target); r.need(r.has(groups,row.group))
       r.fact(order("ch_invites","id"),nativeKey(row),"group_id=? AND target=? AND expires=?::timestamptz AND accepted=?",
-        row.group,row.target,row.expires.toString,row.accepted)
+        row.group,row.target,r.timestamp(row.expires),row.accepted)
     case row: Record.Mutation =>
       owner(r,row.owner)
       val o = order("ch_mutations","owner","request_id")
       val (token,args) = r.optEq("token",row.token)
       r.fact(o,nativeKey(row),s"digest=? AND $token",(Vector[Sql.Param](row.digest) ++ args)*)
+      row.token.foreach { id =>
+        // A removed managed token leaves a historic receipt. Any retained identity still has to name this owner.
+        r.admit(tokens)
+        r.need(r.one(Query(s"SELECT owner=? FROM ONLY ${r.table(tokens)} WHERE id=?",Vector(row.owner,id.toString)))(_.getBoolean(1)).forall(identity))
+      }
+      // Project only a boolean; never load the secret, even when the receipt is blocked.
+      val safe = "(result #> '{Token,result,secret}') IS NULL OR (result #> '{Token,result,secret}') = 'null'::jsonb"
+      r.need(r.point(o,nativeKey(row),s"($safe) IS TRUE")(_.getBoolean(1)).contains(true),Refusal.InvalidRecord)
       semantic(r,o,nativeKey(row),"result",row.result)
     case row: Record.Epochs =>
       r.fact(order("ch_security_epoch","singleton"),Vector(true),"revision=? AND indexing_revision=? AND revision>=0 AND indexing_revision>=0",
@@ -315,7 +341,7 @@ private[chronicle] object PostgresTransferClosureLinks {
         case _ => throw TransferFailure(Refusal.InvalidRecord,Some(r.kind))
       }
       r.fact(adoption,nativeKey(row),"id=? AND document=? AND source=? AND adopted_at=?::timestamptz",row.id,document,
-        if (row.reported) "reported" else "declared",row.adoptedAt.toString)
+        if (row.reported) "reported" else "declared",r.timestamp(row.adoptedAt))
     case row: Record.Space =>
       semantic(r,spaces,nativeKey(row),"descriptor",row.descriptor)
       r.need(spaceDescriptor(r,row.id,nativeKey(row)).dimensions == row.width,Refusal.InvalidRecord)
@@ -335,7 +361,7 @@ private[chronicle] object PostgresTransferClosureLinks {
       r.need(r.has(spaces,row.space))
       r.fact(order("ch_embedding_space_changes","id"),nativeKey(row),"""changed_at=?::timestamptz AND profile=? AND embedding_space=?
         AND earlier_profiles=? AND owners=? AND jobs_ended=? AND jobs_queued=? AND failures_carried=? AND runs_continued=? AND chains_dropped=?""",
-        row.changedAt.toString,row.profile,row.space,row.earlierProfiles,row.owners,row.jobsEnded,row.jobsQueued,row.failuresCarried,row.runsContinued,row.chainsDropped)
+        r.timestamp(row.changedAt),row.profile,row.space,row.earlierProfiles,row.owners,row.jobsEnded,row.jobsQueued,row.failuresCarried,row.runsContinued,row.chainsDropped)
     case row: Record.Source =>
       owner(r,row.owner)
       val (published,args) = r.optEq("published",row.published)
@@ -354,12 +380,15 @@ private[chronicle] object PostgresTransferClosureLinks {
       val (digest,args) = r.optEq("coalesce(envelope->>'digest',snapshot->>'digest')",row.digest)
       r.fact(revisions,at,digest,args*)
       row.origin match {
-        case ArchiveOrigin.Legacy(id) => r.need(id == row.id && row.prefix.isEmpty); r.fact(revisions,at,"epoch IS NULL")
+        case ArchiveOrigin.Legacy(id) =>
+          r.need(id == row.id && row.prefix.isEmpty)
+          r.fact(revisions,at,"epoch IS NULL AND jsonb_array_length(snapshot->'messages')=?",row.messages)
+          r.need(fileCount(r,row.id) == row.files)
         case ArchiveOrigin.Epoch(e) =>
           r.fact(epochs,Vector(e),"session_id=?",row.id.session)
           val p = row.prefix.getOrElse(throw TransferFailure(Refusal.MissingLink,Some(r.kind)))
           r.need(row.messages == p.messageCount && row.files == 1)
-          r.fact(revisions,at,"epoch=? AND message_count=? AND record_count=? AND raw_bytes=?",e,p.messageCount,p.recordCount,p.rawBytes)
+          epochPrefix(r,at,e,p)
       }
       placement match {
         case Placement.Store => r.fact(revisions,at,"files_binding IS NULL")
@@ -377,16 +406,24 @@ private[chronicle] object PostgresTransferClosureLinks {
     case row: Record.UploadPart => uploadPart(r,row)
     case row: Record.Job =>
       r.need(r.has(revisions,row.revision.session,row.revision.revision)); profile(r,row.profile)
-      r.fact(jobs,nativeKey(row),"session_id=? AND revision=? AND profile=? AND run_id=? AND state=? AND fence=? AND indexing_epoch=?",
-        row.revision.session,row.revision.revision,row.profile,row.run,row.state.toString,row.fence,row.indexingEpoch)
+      val fields = Vector(
+        r.optEq("error",row.error),r.optEq("failure_stage",row.failureStage),r.optEq("total_windows",row.totalWindows),
+        r.optEq("transient_range",row.transientRange),r.optEq("bulk",row.bulk))
+      val times = Vector(
+        r.timestampEq("CASE WHEN state='Queued' THEN lease_until END",row.holdUntil),r.timestampEq("waiting_since",row.waitingSince))
+      val conditions = (fields ++ times).map(_._1).mkString(" AND ")
+      r.fact(jobs,nativeKey(row),s"""session_id=? AND revision=? AND profile=? AND run_id=? AND state=? AND fence=? AND indexing_epoch=?
+        AND attempts=? AND completed_windows=? AND annotation_retry_epoch=? AND transient_failures=? AND $conditions""",
+        (Vector[Sql.Param](row.revision.session,row.revision.revision,row.profile,row.run,row.state.toString,row.fence,row.indexingEpoch,
+          row.attempts,row.completedWindows,row.retryEpoch,row.transientFailures) ++ (fields ++ times).flatMap(_._2))*)
     case row: Record.Collector =>
       owner(r,row.owner)
       val o = order("ch_collector_progress","owner","collector_id")
-      r.fact(o,nativeKey(row),"sequence=? AND received_at=?::timestamptz",row.sequence,row.receivedAt.toString)
+      r.fact(o,nativeKey(row),"sequence=? AND received_at=?::timestamptz",row.sequence,r.timestamp(row.receivedAt))
       semantic(r,o,nativeKey(row),"report",row.report)
     case row: Record.CohortRequest =>
       owner(r,row.owner); profile(r,row.targetProfile)
-      r.fact(cohorts,nativeKey(row),"target_profile=? AND selection_hash=? AND created_at=?::timestamptz",row.targetProfile,row.selectionHash,row.createdAt.toString)
+      r.fact(cohorts,nativeKey(row),"target_profile=? AND selection_hash=? AND created_at=?::timestamptz",row.targetProfile,row.selectionHash,r.timestamp(row.createdAt))
       semantic(r,cohorts,nativeKey(row),"result",row.result)
     case row: Record.CohortMember => cohort(r,row)
     case row: Record.Continuation => continuation(r,row)
@@ -402,10 +439,19 @@ private[chronicle] object PostgresTransferClosureLinks {
     case _ => throw TransferFailure(Refusal.SourceLayout,Some(rec.kind))
   }
 
+  private def epochPrefix(r: Read, at: Position, epoch: UUID, prefix: Prefix): Unit = {
+    // message_time is stored as the product's Instant string, not a PostgreSQL timestamptz.
+    val (time,args) = r.optEq("message_time",prefix.messageTime.map(_.toString))
+    r.fact(revisions,at,s"""epoch=? AND message_count=? AND record_count=? AND raw_bytes=? AND message_bytes=? AND fragment_count=?
+      AND message_chain=decode(?,'hex') AND $time""",
+      (Vector[Sql.Param](epoch,prefix.messageCount,prefix.recordCount,prefix.rawBytes,prefix.messageBytes,prefix.fragmentCount,
+        prefix.messageChain.hex) ++ args)*)
+  }
   private def terminal(r: Read, row: Record.TerminalUpload, placement: Placement): Unit = {
     owner(r,row.owner)
     val at = nativeKey(row); val b = row.base; val e = row.end
     val (failure,fa) = r.optEq("failure",row.failure)
+    val (time,ta) = r.optEq("message_time",e.messageTime.map(_.toString))
     val (root,rootArgs) = placement match {
       case Placement.Store => ("files_binding IS NULL",Vector.empty[Sql.Param])
       case Placement.Files(binding) => ("files_binding=decode(?,'hex')",Vector[Sql.Param](PostgresFileRows.hex(binding.encode)))
@@ -415,11 +461,11 @@ private[chronicle] object PostgresTransferClosureLinks {
       AND base_message_bytes=? AND base_fragment_count=? AND base_count+messages=? AND base_raw_bytes+raw_bytes=?
       AND base_records+records=? AND base_message_bytes+message_bytes=? AND base_fragment_count+fragment_count=?
       AND raw_state=decode(?,'hex') AND message_chain=decode(?,'hex') AND parts=? AND max_record_index=?
-      AND expires_at=?::timestamptz AND terminal_at=?::timestamptz AND $failure AND $root""",
+      AND expires_at=?::timestamptz AND terminal_at=?::timestamptz AND $failure AND $time AND $root""",
       (Vector[Sql.Param](row.owner,row.sourceKey,row.request,row.attempt,row.session,row.epoch,row.append,row.terminal.toString,
         row.declarationDigest,b.messageCount,b.rawBytes,b.recordCount,b.messageBytes,b.fragmentCount,e.messageCount,e.rawBytes,e.recordCount,
         e.messageBytes,e.fragmentCount,PostgresFileRows.hex(e.rawState.toArray),PostgresFileRows.hex(e.messageChain.bytes.toArray),row.parts,
-        row.maxRecordIndex,row.expiresAt.toString,row.terminalAt.toString) ++ fa ++ rootArgs)*)
+        row.maxRecordIndex,r.timestamp(row.expiresAt),r.timestamp(row.terminalAt)) ++ fa ++ ta ++ rootArgs)*)
     semantic(r,uploads,at,"declaration",row.declaration)
     val committed = row.terminal == Terminal.Committed
     r.need(row.receipt.isDefined == committed,Refusal.InvalidRecord)
@@ -431,6 +477,12 @@ private[chronicle] object PostgresTransferClosureLinks {
       r.admit(uploads)
       r.fact(receipts,rec,s"""digest=? AND result->>'sessionId'=? AND result=(SELECT receipt FROM ONLY ${r.table(uploads)} WHERE id=?)""",
         row.declarationDigest,row.session.toString,row.upload)
+      if (!r.point(sources,Vector(row.session),"tombstone")(_.getBoolean(1)).contains(true)) {
+        val number = r.point(receipts,rec,"""CASE WHEN result->>'revision' ~ '^[0-9]{1,10}$' THEN (result->>'revision')::bigint END""")(_.getLong(1))
+        r.need(number.exists(n => n > 0 && n <= Int.MaxValue))
+        r.fact(epochs,Vector(row.epoch),"session_id=?",row.session)
+        epochPrefix(r,Vector(row.session,number.get),row.epoch,e)
+      }
     }
     if (committed && row.parts > 0) {
       r.need(r.has(parts,row.upload,0))
@@ -452,13 +504,15 @@ private[chronicle] object PostgresTransferClosureLinks {
   }
 
   private final case class JobScope(session: UUID, revision: Int, profile: String, current: UUID,
-    ended: Boolean, fence: Long, retry: Long)
+    state: String, fence: Long, retry: Long) {
+    def ended: Boolean = state == "Complete" || state == "Failed"
+  }
   private def jobScope(r: Read, job: UUID): Option[JobScope] = {
     import PostgresFrozenTransferRead.{NativeBytes,accountFieldBytes}
     r.point(jobs,Vector(job),s"""session_id,revision,CASE WHEN ${accountFieldBytes("profile")}<=$NativeBytes THEN profile END,
-      run_id,state IN('Complete','Failed'),fence,annotation_retry_epoch""") { x =>
+      run_id,state,fence,annotation_retry_epoch""") { x =>
       val profile = Option(x.getString(3)).getOrElse(throw TransferFailure(Refusal.Limit,Some(r.kind)))
-      JobScope(r.uuid(x,1),x.getInt(2),profile,r.uuid(x,4),x.getBoolean(5),x.getLong(6),x.getLong(7))
+      JobScope(r.uuid(x,1),x.getInt(2),profile,r.uuid(x,4),x.getString(5),x.getLong(6),x.getLong(7))
     }
   }
   private def workScope(r: Read, run: Run): JobScope = {
@@ -467,6 +521,10 @@ private[chronicle] object PostgresTransferClosureLinks {
     profile(r,j.profile)
     j
   }
+  private def ended(r: Read, j: JobScope, run: UUID): Boolean =
+    run != j.current || j.state == "Complete" || j.state == "Failed" &&
+      r.point(sources,Vector(j.session),"revision")(_.getInt(1)).exists(_ > j.revision)
+
   private def compatible(r: Read, first: String, second: String): Unit = {
     r.admit(profiles)
     r.fact(profiles,Vector(first),s"""EXISTS(SELECT 1 FROM ONLY ${r.table(profiles)} p WHERE p.profile=?
@@ -487,6 +545,8 @@ private[chronicle] object PostgresTransferClosureLinks {
       val scope = workScope(r,row.run)
       r.need(scope.session == row.session && scope.revision == row.revision)
       r.fact(cohorts,Vector(row.owner,row.request),"target_profile=?",scope.profile)
+      // Cohort history pins real publications, including retired identities, never private stages.
+      (row.previous.toVector ++ row.completed ++ row.retirement).foreach(g => r.need(!r.has(stages,g),Refusal.UnrepresentableStaging))
       row.previous.foreach(g => r.fact(generations,Vector(g),"session_id=? AND revision<=?",row.session,row.revision))
       row.completed.foreach(g => r.fact(generations,Vector(g),"session_id=? AND revision=? AND profile=? AND run_id=?",
         row.session,row.revision,scope.profile,row.run.run))
@@ -494,10 +554,10 @@ private[chronicle] object PostgresTransferClosureLinks {
     }
   }
   private def continuation(r: Read, row: Record.Continuation): Unit = {
-    val next = workScope(r,row.run); val ended = workScope(r,row.ended)
-    r.need(next.session == ended.session && next.revision == ended.revision && row.run.run != row.ended.run &&
-      (row.ended.run != ended.current || ended.ended))
-    compatible(r,next.profile,ended.profile)
+    val next = workScope(r,row.run); val donor = workScope(r,row.ended)
+    r.need(next.session == donor.session && next.revision == donor.revision && row.run.run != row.ended.run &&
+      ended(r,donor,row.ended.run))
+    compatible(r,next.profile,donor.profile)
     r.fact(continuations,nativeKey(row),"ended_job=? AND ended_run=?",row.ended.job,row.ended.run)
   }
   private def storedCheckpoint(r: Read, row: Record.Checkpoint): Unit = {
@@ -512,7 +572,7 @@ private[chronicle] object PostgresTransferClosureLinks {
   private def reference(r: Read, row: Record.CheckpointRef): Unit = {
     val holder = workScope(r,row.id.run); val donor = workScope(r,row.source.run)
     r.need(row.id.stage == Stage.Annotation && row.id.part == 0 && row.source.stage == Stage.Annotation && row.source.part == 0)
-    r.need(row.id.run != row.source.run && holder.session == donor.session && (row.source.run.run != donor.current || donor.ended))
+    r.need(row.id.run != row.source.run && holder.session == donor.session && ended(r,donor,row.source.run.run))
     compatible(r,holder.profile,donor.profile)
     r.need(!r.has(own,checkpointKey(row.id)*))
     r.fact(refs,checkpointKey(row.id),s"""(source_job,source_run,source_stage,source_window,source_part)=(?,?,?,?,?)
@@ -521,6 +581,33 @@ private[chronicle] object PostgresTransferClosureLinks {
     // Carried, not recomputed: both reuse writers store the holder's own run-bound input hash.
     // It need not match the donor's input hash even for same-profile content reuse.
     r.fact(own,checkpointKey(row.source),"output_hash=?",row.outputHash)
+  }
+  private def requireDonorRoute(c: Census, row: Record.CheckpointRef): IO[Unit] = {
+    val kind = Kind.CheckpointRef
+    c.read(kind) { r =>
+      val named = r.point(own,checkpointKey(row.source),s"content_hash ~ '$sha' OR content_hash IS NULL")(_.getBoolean(1))
+      r.need(named.contains(true),Refusal.InvalidRecord)
+      val keyed = r.point(own,checkpointKey(row.source),"content_hash IS NOT NULL")(_.getBoolean(1)).contains(true)
+      Option.unless(keyed)(workScope(r,row.id.run).profile)
+    }.flatMap {
+      case None => IO.unit
+      case Some(holder) =>
+        // Missing content key requires the second-space route. There is no index on annotation identity;
+        // seek the registry in bounded batches instead of joining or retaining the whole registry.
+        def scan(after: Option[Position]): IO[Unit] = c.read(kind) { r =>
+          import PostgresFrozenTransferRead.{NativeBytes,accountFieldBytes}
+          r.admit(profiles)
+          val table = r.table(profiles)
+          val query = r.next(profiles,after,s"""CASE WHEN ${accountFieldBytes("profile")}<=$NativeBytes THEN profile END,
+            EXISTS(SELECT 1 FROM ONLY $table h WHERE h.profile=? AND h.policy=$table.policy AND h.descriptor=$table.descriptor
+              AND h.embedding_space<>$table.embedding_space)""",Vector(holder))
+          r.one(query) { x =>
+            val next = Option(x.getString(1)).getOrElse(throw TransferFailure(Refusal.Limit,Some(kind)))
+            x.getBoolean(2) -> next
+          }.getOrElse(throw TransferFailure(Refusal.MissingLink,Some(kind)))
+        }.flatMap((found,last) => if (found) IO.unit else scan(Some(Vector(last))))
+        scan(None)
+    }
   }
   private def attempt(r: Read, row: Record.Attempt): Unit = {
     val j = workScope(r,row.window.run)
@@ -559,12 +646,14 @@ private[chronicle] object PostgresTransferClosureLinks {
     // A row can owe several index probes even when its manifest frame is small.
     val slots: Int = math.min(bounds.records,NativeProbeRows)
     def read[A](kind: Kind)(f: Read => A): IO[A] = checked(fence,frozen,root)(s => f(new Read(s,kind)))
-    def walk[A](kind: Kind, start: A)(consume: (Read,A,Page) => A): IO[A] = {
+    def walk[A](kind: Kind, start: A)(consume: (Read,A,Page) => A): IO[A] =
+      stream(kind,start)((state,got) => read(kind)(r => consume(r,state,got)))
+    def stream[A](kind: Kind, start: A)(consume: (A,Page) => IO[A]): IO[A] = {
       def step(after: Option[Cursor], state: A): IO[A] = IO.defer {
         val bounded = bounds.copy(records=slots)
         page(kind,after,bounded).flatMap { got =>
           got.check(kind,after,snapshot,bounded)
-          checked(fence,frozen,root)(s => consume(new Read(s,kind),state,got)).flatMap { next =>
+          consume(state,got).flatMap { next =>
             got.next.fold(IO.pure(next))(cursor => step(Some(cursor),next))
           }
         }
@@ -591,12 +680,20 @@ private[chronicle] object PostgresTransferClosureLinks {
       IO(requireRead(expected == actual,Refusal.ManifestMismatch,kind))
   }
 
+  private val recordsOrder = order("ch_epoch_records","epoch","record_index","record_key")
+  private val messagesOrder = order("ch_epoch_messages","epoch","position")
   private val fileManifest = order("ch_file_manifest","revision_binding","file_index")
   private val fileSources = order("ch_file_sources","source")
   private val fileEpochs = order("ch_file_epochs","source","epoch","file_index")
   private val pieceLinks = order("ch_problem_pieces","generation","chunk_id")
   private val chunk = order("ch_chunks","id")
   private val passage = order("ch_problem_passages","generation","ordinal")
+  private val span = order("ch_problem_spans","generation","passage_id","ordinal")
+  private val context = order("ch_context_spans","generation","ordinal")
+  private val publicationTag = order("ch_generation_tags","generation","tag")
+  private val tagDelta = order("ch_lineage_tag_deltas","generation","tag")
+  private val flatChildren = Vector(Kind.Passage -> passage,Kind.Span -> span,Kind.Context -> context,
+    Kind.PublicationTag -> publicationTag,Kind.TagDelta -> tagDelta)
   private val lineage = order("ch_generation_lineage","generation")
 
   /** A referenced epoch has a committed cut. Its first index hit only seeds point probes on the
@@ -732,15 +829,48 @@ private[chronicle] object PostgresTransferClosureLinks {
         r.fact(chunk,Vector(p.id),"generation=?",p.origin)
         r.need(r.has(passage,p.origin,p.passageOrdinal))
         true
-      case p: Record.Passage => kept(p.origin); false
-      case p: Record.Span => kept(p.origin); false
-      case p: Record.Context => kept(p.origin); false
-      case p: Record.PublicationTag => kept(p.generation); false
-      case p: Record.TagDelta => kept(p.generation); false
+      case p: Record.Passage if kept(p.origin).flat =>
+        r.fact(passage,Vector(p.origin,p.position),"id=?",p.id); true
+      case p: Record.Span if kept(p.origin).flat =>
+        flatSpan(r,span,Vector(p.origin,p.passage,p.position),p.bytes); true
+      case p: Record.Context if kept(p.origin).flat =>
+        flatSpan(r,context,Vector(p.origin,p.position),p.bytes); true
+      case p: Record.PublicationTag if kept(p.generation).flat =>
+        r.need(r.has(publicationTag,p.generation,p.tag)); true
+      case p: Record.TagDelta if kept(p.generation).flat =>
+        r.fact(tagDelta,Vector(p.generation,p.tag),"delta=?",p.delta); true
       case _ => false // non-staged piece coverage is owned by publication closure
     }
   }
-  private final case class StageCounts(identities: Long, links: Long)
+  private def flatSpan(r: Read, o: Ordered, at: Position, bytes: SpanBytes): Unit =
+    r.fact(o,at,"message_id=? AND message_position=? AND start_byte=? AND end_byte=?",bytes.messageId,bytes.position,bytes.start,bytes.end)
+
+  private final case class StageCounts(identities: Long, links: Long, children: Map[Kind,Long]) {
+    def expected(kind: Kind): Long = if (kind == Kind.Piece || kind == Kind.PieceLink) links else children.getOrElse(kind,0L)
+  }
+  private def flatChildCount(c: Census, stage: UUID, kind: Kind, o: Ordered): IO[Long] = {
+    val tail = o.columns.tail
+    val textKey = tail == Vector("tag")
+    def scan(after: Option[Position], count: Long): IO[Long] = c.read(kind) { r =>
+      import PostgresFrozenTransferRead.{NativeBytes,accountFieldBytes}
+      r.admit(o)
+      val seek = after.fold("")(_ => s" AND ${tuple(tail)}>${binds(tail.size)}")
+      val projection = if (textKey) s"CASE WHEN ${accountFieldBytes("tag")}<=$NativeBytes THEN tag END" else tail.mkString(",")
+      val bound = if (textKey) 1 else c.slots
+      val rows = Sql.rows(r.s.connection,s"SELECT $projection FROM ONLY ${r.table(o)} WHERE generation=?$seek ORDER BY ${tail.mkString(",")} LIMIT ?",
+        (Vector[Sql.Param](stage) ++ after.toVector.flatten :+ bound)*) { x =>
+        tail.indices.map(i => x.getObject(i+1) match {
+          case v: UUID => v
+          case v: java.lang.Number => v.longValue()
+          case v: String => v
+          case null if textKey => throw TransferFailure(Refusal.Limit,Some(kind))
+          case _ => throw TransferFailure(Refusal.SourceLayout,Some(kind))
+        }).toVector
+      }
+      rows.lastOption -> Math.addExact(count,rows.size.toLong)
+    }.flatMap((last,n) => last.fold(IO.pure(n))(pos => scan(Some(pos),n)))
+    scan(None,0L)
+  }
   private def stageCensus(c: Census): IO[StageCounts] = {
     def links(stage: UUID, after: Option[UUID], count: Long): IO[Long] = c.read(Kind.PieceLink) { r =>
       r.admit(pieceLinks)
@@ -759,11 +889,82 @@ private[chronicle] object PostgresTransferClosureLinks {
     }.flatMap {
       case None => IO.pure(count)
       case Some((id,false)) => walk(Some(Vector(id)),count)
-      case Some((id,true)) => links(id,None,0L).flatMap(n => walk(Some(Vector(id)),
-        StageCounts(Math.addExact(count.identities,1L),Math.addExact(count.links,n))))
+      case Some((id,true)) =>
+        links(id,None,0L).flatMap { n =>
+          flatChildren.foldLeftM(count.children) { case (totals,(kind,o)) =>
+            flatChildCount(c,id,kind,o).map(size => totals.updated(kind,Math.addExact(totals.getOrElse(kind,0L),size)))
+          }.flatMap(totals => walk(Some(Vector(id)),StageCounts(Math.addExact(count.identities,1L),Math.addExact(count.links,n),totals)))
+        }
     }
-    walk(None,StageCounts(0L,0L))
+    walk(None,StageCounts(0L,0L,Map.empty))
   }
+
+  private def archivePositions(c: Census): IO[Unit] = {
+    def epochKeys(after: Option[Position], count: Long): IO[Long] = c.read(Kind.RecordKey) { r =>
+      r.admit(epochs)
+      r.one(r.next(epochs,after,"id,session_id",Vector.empty))(x => (r.uuid(x,1),r.uuid(x,2))).map { (epoch,session) =>
+        val end = epochRevision(r,epoch,session).map(rev => recordEnd(r,RevisionId(session,rev)))
+        epoch -> end
+      }
+    }.flatMap {
+      case None => IO.pure(count)
+      case Some((epoch,None)) => epochKeys(Some(Vector(epoch)),count)
+      case Some((epoch,Some(end))) =>
+        def countKeys(prior: Option[(Int,String)], seen: Long): IO[Long] = c.read(Kind.RecordKey) { r =>
+          r.admit(recordsOrder)
+          val seek = prior.fold("")(_ => "AND (record_index,record_key)>(?,decode(?,'hex'))")
+          val rows = Sql.rows(r.s.connection,s"""SELECT record_index,CASE WHEN octet_length(record_key)=32 THEN encode(record_key,'hex') END FROM ONLY ${r.table(recordsOrder)}
+            WHERE epoch=? AND record_index<? $seek ORDER BY record_index,record_key LIMIT ?""",
+            (Vector[Sql.Param](epoch,end) ++ prior.toVector.flatMap((i,h) => Vector[Sql.Param](i,h)) :+ c.slots)*) { x =>
+            val hash = Option(x.getString(2)).getOrElse(throw TransferFailure(Refusal.InvalidRecord,Some(Kind.RecordKey)))
+            x.getInt(1) -> hash
+          }
+          rows.lastOption -> Math.addExact(seen,rows.size.toLong)
+        }.flatMap((last,n) => last.fold(IO.pure(n))(pos => countKeys(Some(pos),n)))
+        countKeys(None,count).flatMap(n => epochKeys(Some(Vector(epoch)),n))
+    }
+    for {
+      legacy <- c.native(Kind.Message,revisions,"session_id,revision,epoch IS NULL",0L)(
+        x => (x.getObject(1,classOf[UUID]),x.getInt(2),x.getBoolean(3)),x => Vector(x._1,x._2)) { (r,total,k) =>
+        if (!k._3) total else Math.addExact(total,cutInt(r,RevisionId(k._1,k._2),"jsonb_array_length(snapshot->'messages')").toLong)
+      }
+      epoch <- c.native(Kind.Message,epochs,"id,session_id",0L)(
+        x => (x.getObject(1,classOf[UUID]),x.getObject(2,classOf[UUID])),x => Vector(x._1)) { (r,total,k) =>
+        epochRevision(r,k._1,k._2).fold(total)(rev => Math.addExact(total,cutInt(r,RevisionId(k._2,rev),"message_count").toLong))
+      }
+      messages <- c.stream(Kind.Message,0L) { (seen,p) => p.records.traverse_ { record => c.read(Kind.Message) { r =>
+        val row = record.asInstanceOf[Record.Message]
+        r.need(row.position >= 0,Refusal.InvalidRecord)
+        row.origin match {
+          case ArchiveOrigin.Legacy(id) =>
+            r.fact(revisions,revisionKey(id),"epoch IS NULL AND (snapshot->'messages'->?::integer->>'id')=?",row.position,row.id)
+          case ArchiveOrigin.Epoch(e) =>
+            val cut = epochCut(r,e)
+            r.fact(revisions,revisionKey(cut),"message_count>?",row.position)
+            r.fact(messagesOrder,Vector(e,row.position),"message_id=? AND value->>'id'=?",row.id,row.id)
+        }
+      }}.as(Math.addExact(seen,p.records.size.toLong)) }
+      _ <- c.equal(Kind.Message,Math.addExact(legacy,epoch),messages)
+      needed <- epochKeys(None,0L)
+      keys <- c.count(Kind.RecordKey) { (r,record) =>
+        val row = record.asInstanceOf[Record.RecordKey]
+        row.origin match {
+          case ArchiveOrigin.Legacy(_) => r.need(false,Refusal.InvalidRecord)
+          case ArchiveOrigin.Epoch(e) =>
+            r.need(row.index < recordEnd(r,epochCut(r,e)))
+            r.admit(recordsOrder)
+            r.need(r.one(Query(s"SELECT 1 FROM ONLY ${r.table(recordsOrder)} WHERE epoch=? AND record_index=? AND record_key=decode(?,'hex')",
+              Vector(e,row.index,row.digest.hex)))(_.getInt(1)).nonEmpty)
+        }
+      }
+      _ <- c.equal(Kind.RecordKey,needed,keys)
+    } yield ()
+  }
+  private def cutInt(r: Read, cut: RevisionId, field: String): Int =
+    r.point(revisions,revisionKey(cut),field) { x =>
+      val n = x.getInt(1); r.need(!x.wasNull() && n >= 0,Refusal.InvalidRecord); n
+    }.getOrElse(throw TransferFailure(Refusal.MissingLink,Some(r.kind)))
+  private def recordEnd(r: Read, cut: RevisionId): Int = cutInt(r,cut,"record_count")
 
   private def archiveAndStages(c: Census, placement: Placement, counts: StageCounts): IO[Unit] = for {
     // Legacy roots are revisions; epoch roots are distinct despite repeated cuts. No set of roots survives a page.
@@ -777,19 +978,7 @@ private[chronicle] object PostgresTransferClosureLinks {
       }
     origins <- c.count(Kind.Origin)((r,row) => originLink(r,row.asInstanceOf[Record.Origin]))
     _ <- c.equal(Kind.Origin,Math.addExact(legacy,epoch),origins)
-    _ <- c.count(Kind.RecordKey) { (r,record) =>
-      val row = record.asInstanceOf[Record.RecordKey]
-      row.origin match {
-        case ArchiveOrigin.Legacy(_) => r.need(false,Refusal.InvalidRecord)
-        case ArchiveOrigin.Epoch(epoch) =>
-          val cut = epochCut(r,epoch)
-          r.fact(revisions,revisionKey(cut),"record_count>?",row.index)
-          val keys = order("ch_epoch_records","epoch","record_index","record_key")
-          r.admit(keys)
-          r.need(r.one(Query(s"SELECT 1 FROM ONLY ${r.table(keys)} WHERE epoch=? AND record_index=? AND record_key=decode(?,'hex')",
-            Vector(epoch,row.index,row.digest.hex)))(_.getInt(1)).nonEmpty)
-      }
-    }.void
+    _ <- archivePositions(c)
     fileCounts <- c.native(Kind.RevisionFile,revisions,"session_id,revision,epoch IS NULL",(0L,epoch))(
       x => (x.getObject(1,classOf[UUID]),x.getInt(2),x.getBoolean(3)),x => Vector(x._1,x._2)) { (r,n,k) =>
         val size = fileCount(r,RevisionId(k._1,k._2)).toLong
@@ -824,7 +1013,7 @@ private[chronicle] object PostgresTransferClosureLinks {
     _ <- c.equal(Kind.StagedGeneration,counts.identities,staged)
     _ <- Vector(Kind.Piece,Kind.PieceLink,Kind.Passage,Kind.Span,Kind.Context,Kind.PublicationTag,Kind.TagDelta).traverse_ { k =>
       c.walk(k,0L) { (r,count,page) => Math.addExact(count,page.records.count(flatChild(r,_)).toLong) }.flatMap { actual =>
-        if (k == Kind.Piece || k == Kind.PieceLink) c.equal(k,counts.links,actual) else IO.unit
+        c.equal(k,counts.expected(k),actual)
       }
     }
   } yield ()

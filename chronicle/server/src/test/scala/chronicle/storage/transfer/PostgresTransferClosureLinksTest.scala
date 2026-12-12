@@ -171,7 +171,7 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
           prefs.setChoice("a",IndexingChoice.Disable); prefs.setChoice("b",IndexingChoice.Enable)
           IndexingPreferenceSql.store(c,IndexingService.Manure,config.indexingPolicy).setChoice("c",IndexingChoice.Disable)
         }
-        val fence = current(db); val frozen = fence.freeze(request()).unsafeRunSync()
+        val fence = current(db,TransferPairSupport.inputs(config,db).binding); val frozen = fence.freeze(request()).unsafeRunSync()
         preparedLinks(fence,frozen,db,config) { prepared =>
           val kinds = Vector(Kind.Fingerprint -> "ponygirls_account_users",Kind.BrowserSession -> "ponygirls_account_sessions",
             Kind.Token -> "ponygirls_account_tokens",Kind.ImperativeUser -> "ponygirls_imperative_users",Kind.Enrollment -> "ponygirls_imperative_enrollments",
@@ -241,6 +241,11 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
             page.copy(records=page.records.map(r => r.asInstanceOf[Record.Revision].copy(binding=rs.head.binding)))
           else page
         })
+        for (tamper <- Vector[Record => Record](
+          { case j: Record.Job => j.copy(retryEpoch=j.retryEpoch+1); case r => r },
+          { case r: Record.Revision => r.copy(messages=r.messages+1); case r => r })) {
+          refusal(Refusal.MissingLink)(checkWith(fence,frozen,prepared,several)((_,_,page) => page.copy(records=page.records.map(tamper))))
+        }
         val files = records(prepared,Kind.RevisionFile,several).map(_.asInstanceOf[Record.RevisionFile])
         assertEquals(files.size,2)
         assertEquals(files.head.prefix,files.last.prefix)
@@ -269,10 +274,25 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
         val worker = ModelFixtures.worker(archive,ann,embed,config,new WorkerLog().logger)
         val original = archive.ingest("a",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,68)))
         assert(worker.once.unsafeRunSync())
+        val fence = current(db)
+        val fabricated = uuid()
+        db.transaction { c =>
+          assertEquals(Sql.exec(c,"UPDATE ch_jobs SET state='Failed' WHERE id=?",original.jobId),1)
+          assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs
+            SELECT job_id,?,stage,window_ordinal,part,input_hash,job_id,run_id,stage,window_ordinal,part,output_hash
+            FROM ch_index_checkpoints WHERE job_id=? AND stage='Annotation' AND part=0 LIMIT 1""",fabricated,original.jobId),1)
+        }
+        val retryable = fence.freeze(request()).unsafeRunSync()
+        try preparedLinks(fence,retryable,db,config)(p => refusal(Refusal.MissingLink)(
+          PostgresTransferClosureLinks.check(fence,retryable,None,p,one)))
+        finally thaw(fence,retryable)
+        db.transaction { c =>
+          assertEquals(Sql.exec(c,"DELETE FROM ch_index_checkpoint_refs WHERE job_id=? AND run_id=?",original.jobId,fabricated),1)
+          assertEquals(Sql.exec(c,"UPDATE ch_jobs SET state='Complete' WHERE id=?",original.jobId),1)
+        }
         val source = archive.headSnapshot("a",original.sessionId).source
         archive.ingest("a",WindowReuseFixtures.request(WindowReuseFixtures.messages(0,72),Some(source),1))
         assert(worker.once.unsafeRunSync())
-        val fence = current(db)
         val first = fence.freeze(request()).unsafeRunSync()
         val donor = preparedLinks(fence,first,db,config) { prepared =>
           val ref = records(prepared,Kind.CheckpointRef,several).head.asInstanceOf[Record.CheckpointRef]
@@ -294,6 +314,15 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
           val failure = intercept[TransferFailure](PostgresTransferClosureLinks.check(fence,bad,None,prepared,several).unsafeRunSync())
           assertEquals(failure.code -> failure.kind,Refusal.MissingLink -> Some(Kind.CheckpointRef))
         }
+        thaw(fence,bad)
+        db.transaction { c =>
+          assertEquals(Sql.exec(c,"""UPDATE ch_index_checkpoints SET output_hash=?,content_hash=NULL
+            WHERE job_id=? AND run_id=? AND stage=? AND window_ordinal=? AND part=?""",donor.outputHash,
+            donor.id.run.job,donor.id.run.run,donor.id.stage.toString,donor.id.window,donor.id.part),1)
+        }
+        val unreadable = fence.freeze(request()).unsafeRunSync()
+        preparedLinks(fence,unreadable,db,config)(p => refusal(Refusal.MissingLink)(
+          PostgresTransferClosureLinks.check(fence,unreadable,None,p,one)))
       }
     }
   }
@@ -353,6 +382,10 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
         refusal(Refusal.ManifestMismatch)(checkWith(fence,frozen,prepared,one) { (kind,_,page) =>
           if (kind == Kind.Piece) Page(Vector.empty,None) else page
         })
+        assert(records(prepared,Kind.Passage,one).nonEmpty)
+        refusal(Refusal.ManifestMismatch)(checkWith(fence,frozen,prepared,one) { (kind,_,page) =>
+          if (kind == Kind.Passage) Page(Vector.empty,None) else page
+        })
       } finally thaw(fence,frozen)
       for ((session,stage) <- Vector(a.sessionId -> flat,b.sessionId -> redo)) {
         db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",stage,session),1))
@@ -362,6 +395,14 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
         finally thaw(fence,bad)
         db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_sources SET published=NULL WHERE id=?",session),1))
       }
+      val reindex = new PostgresOwnerReindex(db)
+      val plan = reindex.preview("b")
+      reindex("b",uuid(),plan.targetProfile,plan.selectionHash,true)
+      db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_reindex_members SET previous_generation=? WHERE owner='b'",redo),1))
+      val entangled = fence.freeze(request()).unsafeRunSync()
+      try preparedLinks(fence,entangled,db,store.config)(p => refusal(Refusal.UnrepresentableStaging)(
+        PostgresTransferClosureLinks.check(fence,entangled,None,p,one)))
+      finally thaw(fence,entangled)
     }
   }
 
@@ -390,7 +431,26 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
         assertEquals(parts.map(p => p.upload -> p.sha256).toSet,Set(open.uploadId -> accepted.lastPartSha256.get,
           abandoned.uploadId -> accepted.lastPartSha256.get))
         PostgresTransferClosureLinks.check(fence,frozen,None,prepared,one).unsafeRunSync()
+        for (missing <- Vector(Kind.Message,Kind.RecordKey)) {
+          assert(records(prepared,missing,one).nonEmpty)
+          refusal(Refusal.ManifestMismatch)(checkWith(fence,frozen,prepared,one) { (kind,_,page) =>
+            if (kind == missing) Page(Vector.empty,None) else page
+          })
+        }
+        val substitutions = Vector[Record => Record](
+          { case r: Record.Revision => r.copy(prefix=r.prefix.map(p => p.copy(fragmentCount=p.fragmentCount+1))); case r => r },
+          { case r: Record.TerminalUpload => r.copy(end=r.end.copy(messageTime=r.end.messageTime.map(_.plusNanos(1)))); case r => r })
+        for (substitute <- substitutions)
+          refusal(Refusal.MissingLink)(checkWith(fence,frozen,prepared,one)((_,_,page) => page.copy(records=page.records.map(substitute))))
       }
+      thaw(fence,frozen)
+      val second = uploads.open("a",declaration(source(),0,body,None))
+      send(uploads,"a",second.uploadId,part(0,body)); uploads.commit("a",second.uploadId)
+      f.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_uploads SET epoch=(SELECT epoch FROM ch_uploads WHERE id=?) WHERE id=?",
+        second.uploadId,open.uploadId),1))
+      val substituted = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,substituted,f.db,f.config)(p => refusal(Refusal.MissingLink)(
+        PostgresTransferClosureLinks.check(fence,substituted,None,p,one)))
     }
   }
 
@@ -434,6 +494,114 @@ final class PostgresTransferClosureLinksTest extends munit.FunSuite {
             if (surplus) refusal(Refusal.ManifestMismatch)(proof) else proof.unsafeRunSync()
           }
         }
+      }
+    }
+  }
+
+  test("a foreign prepared handle refuses before it can read a page") {
+    owned { a => owned { b =>
+      a.db.initialize(); b.db.initialize()
+      val source = current(a.db); val original = source.freeze(request()).unsafeRunSync()
+      val foreign = current(b.db); val other = foreign.freeze(request()).unsafeRunSync()
+      DiskByteFixture.fresh { directory =>
+        val open = PostgresTransferPreparation.open(foreign,other,directory,b.db.profiles,b.config.indexingPolicy.defaultEnabled,None)
+        refusal(Refusal.SourceChanged)(open.use(p => PostgresTransferClosureLinks.check(source,original,None,p,one)))
+      }
+    }}
+  }
+
+  test("native timestamp rounding cannot hide a substituted invitation expiry") {
+    import chronicle.api.{ClientEnvelope,Operation,Result}
+    owned { f =>
+      f.db.initialize(); val auth = new Auth(f.db,f.config)
+      val (_,actor) = AccountFixtures.session(auth,"a")
+      val g = auth.mutate(actor,ClientEnvelope(uuid(),Operation.CreateGroup("synthetic group"))).asInstanceOf[Result.Mutation].receipt.entityId.get
+      auth.mutate(actor,ClientEnvelope(uuid(),Operation.Invite(g,"b")))
+      val fence = current(f.db); val frozen = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,frozen,f.db,f.config) { p =>
+        assert(records(p,Kind.Invite,one).nonEmpty)
+        refusal(Refusal.InvalidRecord)(checkWith(fence,frozen,p,one)((_,_,page) => page.copy(records=page.records.map {
+          case i: Record.Invite => i.copy(expires=i.expires.plusNanos(1)); case r => r
+        })))
+      }
+    }
+  }
+
+  for (blocked <- Vector(false,true)) test(s"refuse an unredacted mint receipt, blocked=$blocked") {
+    import chronicle.api.{ClientEnvelope,Operation,Result,Scope}
+    owned { f =>
+      f.db.initialize(); val auth = new Auth(f.db,f.config)
+      val (_,actor) = AccountFixtures.session(auth,"a")
+      val call = ClientEnvelope(uuid(),Operation.MintToken("synthetic mint",List(Scope.Read)))
+      val issued = auth.mutate(actor,call).asInstanceOf[Result.Token]
+      assert(issued.result.secret.isDefined)
+      val unsafe = chronicle.Wire.encode(Result.codecJson,issued)
+      val exact = if (blocked) unsafe.mapObject(_.add("Token",unsafe.hcursor.downField("Token").focus.get.mapObject(
+        _.add("padding",io.circe.Json.fromString("x" * BlockBytes))))) else unsafe
+      f.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_mutations SET result=?::jsonb WHERE owner='a' AND request_id=?",exact.noSpaces,call.requestId),1))
+      val fence = current(f.db); val frozen = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,frozen,f.db,f.config) { p =>
+        val stored = records(p,Kind.Mutation,one).head.asInstanceOf[Record.Mutation]
+        assertEquals(stored.result.isInstanceOf[Value.Blocked],blocked)
+        refusal(Refusal.InvalidRecord)(PostgresTransferClosureLinks.check(fence,frozen,None,p,one))
+      }
+    }
+  }
+
+  test("an imperative account stays bound to the admitted vault, not its substituted label") {
+    owned { f =>
+      val config = AccountFixtures.switchedOn(f.config)
+      Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
+        db.initialize(); val auth = new Auth(db,config)
+        val username = AccountFixtures.username()
+        new AccountFixtures.Dispatcher(auth).signUp(username)
+        val input = TransferPairSupport.inputs(config,db)
+        val key = input.keyId.get; val wrong = (if (key.startsWith("0")) "1" else "0")+key.drop(1)
+        db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ponygirls_imperative_users SET totp_key_id=? WHERE id=?",wrong,username),1))
+        val fence = current(db,input.binding); val frozen = fence.freeze(request()).unsafeRunSync()
+        preparedLinks(fence,frozen,db,config)(p => refusal(Refusal.AccountKey)(PostgresTransferClosureLinks.check(fence,frozen,None,p,one)))
+      }
+    }
+  }
+
+  test("a mutation cannot attribute its actor to another owner's retained token") {
+    import chronicle.api.{ClientEnvelope,Operation,Result,Scope}
+    owned { f =>
+      val (operator,secret) = AccountFixtures.configured("a")
+      val config = f.config.copy(staticTokens=List(operator.copy(operateJobs=true)))
+      Using.resource(new Database(config,IndexProfileCatalog.current(config))) { db =>
+        db.initialize(); val auth = new Auth(db,config); val archive = new PostgresArchive(db,config)
+        val (_,other) = AccountFixtures.session(auth,"b")
+        val token = auth.mutate(other,ClientEnvelope(uuid(),Operation.MintToken("synthetic other actor",List(Scope.Read))))
+          .asInstanceOf[Result.Token].result.token.id
+        val receipt = archive.ingest("a",Fixtures.snapshot())
+        val claim = archive.claim(db.profiles.knownProfiles,ClaimScope.Owner("a"),60).get
+        archive.fail(claim,"model-http")
+        val call = ClientEnvelope(uuid(),Operation.RetryJob(receipt.jobId))
+        auth.mutate(auth.bearer(secret),call)
+        db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_mutations SET token=? WHERE owner='a' AND request_id=? AND token IS NOT NULL",
+          token,call.requestId),1))
+        val fence = current(db); val frozen = fence.freeze(request()).unsafeRunSync()
+        preparedLinks(fence,frozen,db,config)(p => refusal(Refusal.MissingLink)(PostgresTransferClosureLinks.check(fence,frozen,None,p,one)))
+      }
+    }
+  }
+
+  test("legacy revision counts match the stored snapshot and its record-key stream is empty") {
+    owned { f =>
+      f.db.initialize(); val archive = new PostgresArchive(f.db,f.config)
+      val source = Fixtures.snapshot()
+      val extra = chronicle.api.RawFile("empty",chronicle.Wire.hash(""),"")
+      archive.ingest("a",source.copy(files=source.files :+ extra))
+      val fence = current(f.db); val frozen = fence.freeze(request()).unsafeRunSync()
+      preparedLinks(fence,frozen,f.db,f.config) { p =>
+        val row = records(p,Kind.Revision,one).head.asInstanceOf[Record.Revision]
+        assert(row.origin.isInstanceOf[ArchiveOrigin.Legacy])
+        assertEquals(records(p,Kind.RecordKey,one),Vector.empty)
+        PostgresTransferClosureLinks.check(fence,frozen,None,p,one).unsafeRunSync()
+        refusal(Refusal.MissingLink)(checkWith(fence,frozen,p,one)((_,_,page) => page.copy(records=page.records.map {
+          case revision: Record.Revision => revision.copy(messages=revision.messages+1); case r => r
+        })))
       }
     }
   }
