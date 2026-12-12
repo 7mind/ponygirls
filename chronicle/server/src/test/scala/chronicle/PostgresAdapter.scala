@@ -151,15 +151,15 @@ object PostgresAdapter extends StoreAdapter {
     Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=?",PostgresLifecycle.filePlacementVersion)
     ()
   }
-  private[chronicle] final class FileIntegration(val config: Config,val schema: String,val db: Database) {
+  private[chronicle] final class FileIntegration(val config: Config,val schema: String,val db: Database,val gate: PostgresFilePlacement.Gate) {
     import storage.files.*
     val bytes=ObservedImmutableBytes.memory()
     val root=RootBinding(FileLayout.Version,UUID.randomUUID(),UUID.randomUUID(),11,12)
     val selection=new PostgresFileWrites.External(root,bytes)
     def archive(at: Database=db,setting: Config=config,selected: PostgresFileWrites.External=selection): PostgresArchive =
-      selected.archive(at,setting,RevisionLayoutPolicy.Epochs,RawStream.Policy.production,logstage.IzLogger())
+      selected.archive(at,setting,RevisionLayoutPolicy.Epochs,RawStream.Policy.production,logstage.IzLogger(),gate)
     def uploads(at: Database=db,selected: PostgresFileWrites.External=selection): PostgresUploads =
-      selected.uploads(at,config,UploadPolicy.production)
+      selected.uploads(at,config,UploadPolicy.production,gate)
     def peer[A](run: Database => A): A = scala.util.Using.resource(placementPeer(config,schema,db.profiles))(run)
     def controlled[A](run: (Database,FileConnectionStops) => A): A = {
       val url=s"${config.jdbcUrl}?currentSchema=$schema,public"
@@ -239,7 +239,9 @@ object PostgresAdapter extends StoreAdapter {
     val config=Fixtures.config()
     Fixtures.ownSchema(config,IndexProfileCatalog.current(config)) { (schema,db) =>
       db.initialize()
-      run(new FileIntegration(config,schema,db))
+      scala.util.Using.resource(placementPeer(config,schema,db.profiles)) { sessions =>
+        run(new FileIntegration(config,schema,db,new PostgresFilePlacement.Gate(sessions)))
+      }
     }
   }
 

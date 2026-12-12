@@ -145,6 +145,65 @@ final class PostgresFileIntegrationTest extends munit.FunSuite {
     assertEquals(f.draft(id),None)
   }}
 
+  private def collectablePart(f: FileIntegration): (UUID,PostgresFilePlacement.Candidate) = {
+    val identity=source()
+    val base=f.archive().ingest("a",request(identity,0,first))
+    val uploads=f.uploads()
+    val declared=declaration(identity,1,first++second,Some(first))
+    val ended=uploads.open("a",declared).uploadId
+    send(uploads,"a",ended,part(0,second))
+    uploads.abort("a",ended)
+    val tail=f.draft(ended).get
+    val placement=f.selection.placement
+    val candidate=f.db.transaction { c =>
+      placement.retire(c,tail.owner)
+      placement.next(c,tail.id).get
+    }
+    (uploads.open("a",declared.copy(requestId=uuid())).uploadId,candidate)
+  }
+  private def reclaim(f: FileIntegration,db: Database,candidate: PostgresFilePlacement.Candidate): PostgresFilePlacement.ReclaimResult = {
+    val units=new PostgresFilePlacement.EraseUnits {
+      def gate: PostgresFilePlacement.Gate = f.gate
+      def read[A](work: java.sql.Connection => A): A = db.transaction(work)
+      def write[A](step: PostgresFilePlacement.EraseUnit)(work: java.sql.Connection => A): A = db.transaction(work)
+    }
+    f.selection.placement.reclaim(units,candidate.id,Some(candidate.generation))
+  }
+
+  test("reclaim reaches erase first: a peer part waits without touching bytes, then succeeds") { fileIntegration { f => f.peer { peer =>
+    val (id,candidate)=collectablePart(f)
+    val stopped=new CountDownLatch(1); val release=new CountDownLatch(1)
+    f.bytes.before={ case Operation.Erase(candidate.id) => stopped.countDown(); release.await(); case _ => () }
+    val (_,collector)=UploadHooks.started("pause a committed reclaim at erase")(reclaim(f,peer,candidate))
+    try {
+      latch(stopped)
+      val before=f.bytes.operations
+      val (_,writer)=UploadHooks.started("stage behind reclaim") {
+        try Right(send(f.uploads(),"a",id,part(0,second)).receivedParts)
+        catch { case refused: StorageFailure => Left((refused.failureClass,refused.origin.getClass.getSimpleName)) }
+      }
+      try {
+        waitFor(writer.isDone || f.blockedSql("SELECT pg_advisory_"))
+        assertEquals(f.bytes.operations,before)
+      } finally release.countDown()
+      assertEquals(UploadHooks.outcome(writer),Right(1))
+    } finally { release.countDown(); assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Erased) }
+  }}}
+
+  test("staging reaches put first: a peer reclaim yields before the writer is released") { fileIntegration { f => f.peer { peer =>
+    val (id,candidate)=collectablePart(f)
+    val stopped=new CountDownLatch(1); val release=new CountDownLatch(1)
+    f.bytes.afterPrepare=_ => { stopped.countDown(); release.await() }
+    val (_,writer)=UploadHooks.started("pause staging after put")(send(f.uploads(),"a",id,part(0,second)))
+    try {
+      latch(stopped)
+      val (_,collector)=UploadHooks.started("try reclaim beside staging")(reclaim(f,peer,candidate))
+      assertEquals(UploadHooks.outcome(collector),PostgresFilePlacement.ReclaimResult.Busy)
+      assert(!f.bytes.operations.contains(Operation.Erase(candidate.id)))
+    } finally { release.countDown(); assertEquals(UploadHooks.outcome(writer).receivedParts,1) }
+    assertEquals(reclaim(f,peer,candidate),PostgresFilePlacement.ReclaimResult.Erased)
+  }}}
+
   test("a failed physical put reports a store fault and rolls back the part's companions") { fileIntegration { f =>
     val uploads=f.uploads(); val id=uploads.open("a",declaration(source(),0,first,None)).uploadId
     val original=f.attempt(id)

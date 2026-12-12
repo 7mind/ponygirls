@@ -30,7 +30,9 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     val archive=new PostgresArchive(db,config)
     def fresh(): PostgresFilePlacement = new PostgresFilePlacement(root,bytes)
     def peer[A](loss: Option[Boolean]=None)(f: Database => A): A = Using.resource(placementPeer(config,schema,db.profiles,loss))(f)
+    val gate=new Gate(db)
     def units(writer: Database=db): EraseUnits = new EraseUnits {
+      def gate: Gate = Fixture.this.gate
       def read[A](work: Connection => A): A = db.transaction(work)
       def write[A](step: EraseUnit)(work: Connection => A): A = writer.transaction(work)
     }
@@ -339,6 +341,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     assertEquals(f.db.transaction(c => f.fresh().next(c,tail)).map(_.id),Some(id))
     f.bytes.before=_ => ()
     val ackFails=new EraseUnits {
+      def gate: Gate = f.gate
       def read[A](work: Connection => A): A = f.db.transaction(work)
       def write[A](step: EraseUnit)(work: Connection => A): A = f.db.transaction { c =>
         val result=work(c)
@@ -368,6 +371,7 @@ final class PostgresFilePlacementTest extends munit.FunSuite {
     f.bytes.before=_ => ()
     val before=f.bytes.operations
     val failedClaim=new EraseUnits {
+      def gate: Gate = f.gate
       def read[A](work: Connection => A): A = f.db.transaction(work)
       def write[A](step: EraseUnit)(work: Connection => A): A = f.db.transaction { c =>
         val result=work(c)

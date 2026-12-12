@@ -3,8 +3,10 @@ package chronicle
 import chronicle.storage.files.*
 import java.nio.ByteBuffer
 import java.security.MessageDigest
-import java.sql.Connection
+import java.sql.{Connection,SQLException}
 import java.util.{Arrays,UUID}
+import scala.util.Using
+import scala.util.control.NonFatal
 
 private[chronicle] object PostgresFilePlacement {
   enum View {
@@ -17,7 +19,46 @@ private[chronicle] object PostgresFilePlacement {
   final case class Candidate(id: ObjectId,generation: WriterGeneration)
   enum EraseUnit { case Claim,Acknowledge }
   enum ReclaimResult { case Busy,Skipped,Erased }
+  /** Database-wide shard keys in a separate advisory key space from ingest and job locks. The gate's
+    * sessions must not borrow from the admission used for the work inside them: a parking writer must
+    * not use the last connection a reclaimer needs to acknowledge. The fixture selection owns that
+    * independent admission; it is not wired into the serving graph. */
+  final class Gate(sessions: Database) {
+    private val lockClass=0x43484653 // CHFS
+
+    // Only the advisory lock lives on this session, not a transaction around disk I/O. In particular,
+    // a dropped claim connection does not release the gate, and idle-in-transaction timeout cannot drop it.
+    private def session[A](work: Connection => A): A = sessions.transaction { c =>
+      c.setAutoCommit(true)
+      Using.resource(new AutoCloseable {
+        def close(): Unit = if(!c.isClosed) c.setAutoCommit(false)
+      })(_ => work(c))
+    }
+    private def lockStatement[A](c: Connection)(sql: => A): A = try sql catch {
+      case error: SQLException =>
+        // If a reply was lost, never return a potentially locked session to idle circulation.
+        try c.abort(_.run()) catch { case NonFatal(abort) => error.addSuppressed(abort) }
+        throw error
+    }
+    private def held[A](c: Connection,shard: Shard,unlock: String)(work: => A): A =
+      Using.resource(new AutoCloseable {
+        def close(): Unit = lockStatement(c) {
+          PostgresFileRows.requireMeta(Sql.one(c,unlock,lockClass,shard.value)(_.getBoolean(1)).contains(true),
+            "raw shard gate was not held")
+        }
+      })(_ => work)
+
+    def staging[A](shard: Shard)(work: => A): A = session { c =>
+      lockStatement(c)(Sql.exec(c,"SELECT pg_advisory_lock_shared(?,?)",lockClass,shard.value))
+      held(c,shard,"SELECT pg_advisory_unlock_shared(?,?)")(work)
+    }
+    def tryReclaim[A](shard: Shard)(work: => A): Option[A] = session { c =>
+      val locked=lockStatement(c)(Sql.one(c,"SELECT pg_try_advisory_lock(?,?)",lockClass,shard.value)(_.getBoolean(1)).get)
+      Option.when(locked)(held(c,shard,"SELECT pg_advisory_unlock(?,?)")(work))
+    }
+  }
   trait EraseUnits {
+    def gate: Gate
     /** A fresh snapshot, not the transaction that may have lost its reply. */
     def read[A](work: Connection => A): A
     /** Same-thread, caller-owned SQL unit; returns only after a confirmed commit. */
@@ -30,8 +71,9 @@ private[chronicle] object PostgresFilePlacement {
   * in caller-owned transactions; the revision, head, job and receipt are the caller's joined commit. Readback of
   * the archive's authoritative receipt (or ordinal) settles an uncertain naming reply, not compensation or a new put.
   *
-  * Guard order: take the physical shard scope before entering a writer and keep it through its commit outcome.
-  * Within SQL, take archive locks before the placement source row; all placement mutations for a source serialize
+  * Guard order: acquire the PostgreSQL shard gate (shared wait for a staging writer, exclusive try for a reclaimer),
+  * then take the physical shard scope and keep it through the naming outcome or through erase and acknowledgement.
+  * Release the physical scope first. Take archive locks before the placement source row; all placement mutations for a source serialize
   * on that row. A claim takes no archive lock; it rereads the inventory after taking the placement lock in READ
   * COMMITTED. No SQL unit waits for a physical guard. Takeover changes a generation, not already accepted bytes.
   *
@@ -398,7 +440,7 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
 
   def reclaim(units: EraseUnits,id: ObjectId,generation: Option[WriterGeneration]): ReclaimResult = {
     val guard=new Reclaim(id)
-    inScope(guard) {
+    units.gate.tryReclaim(id.shard) { inScope(guard) {
       bytes.tryReclaim(id.shard) {
         var issued=Option.empty[EraseClaim.Ticket]
         val claim=try units.write(EraseUnit.Claim) { c =>
@@ -426,6 +468,6 @@ private[chronicle] final class PostgresFilePlacement(binding: RootBinding,bytes:
             ReclaimResult.Erased
         }
       }.getOrElse(ReclaimResult.Busy)
-    }
+    }}.getOrElse(ReclaimResult.Busy)
   }
 }
