@@ -485,7 +485,8 @@ final class ClickHouseFilePlacementTest extends munit.FunSuite with ClickHouseCo
         val reads = bytes.operations.drop(operations).collect { case Operation.Read(id, offset, count) => (id, offset, count) }
         assertEquals(reads.map((_, offset, count) => offset -> count), Vector(size.toLong -> 0, (size - ProofBytes) -> ProofBytes.toInt))
         val total = count(fixture, "control")
-        val bigger = text + " "
+        val jsonTail = "\"}\n"
+        val bigger = text.dropRight(jsonTail.length) + "x" + jsonTail
         assertEquals(failure(storage.ingest("a", input(RawFile("large.jsonl", Wire.hash(bigger), bigger))))._2, Some("raw-ingest"))
         assertEquals(count(fixture, "control"), total)
         assertEquals(entries(storage).map(_.id), objects.map(_.id))
