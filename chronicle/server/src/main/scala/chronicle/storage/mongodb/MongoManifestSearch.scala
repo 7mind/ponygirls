@@ -43,6 +43,15 @@ private[mongodb] final class MongoManifestSearch(storage: MongoStorage, prepare:
     def progress(reader: String): EmbeddingProgress = standing.visible(reader).sessions
     def requireCurrent(reader: String): Unit = storage.requireCurrentSearchPublications(unit, reader, bound)
     def semantic(reader: String): (StoredVector, Int) = {
+      Check(Users.get(unit, reader, bound).exists(_.enabled), "unauthorized", "owner disabled")
+      // Standing counts the corpus. The reader's own unknown target is also a refusal when their corpus is empty,
+      // unless their indexing is off and they are only asking about eligible shared publications.
+      if (storage.ownerIndexing(unit, reader, bound).allowed) {
+        val known = Targets.get(unit, reader, bound).flatMap(t => Registry.get(unit, t.profile, bound)).exists { registered =>
+          IndexPolicy.values.exists(_.toString == registered.policy)
+        }
+        Check(known, "unavailable", "index profile has no verified descriptor")
+      }
       val visible = standing.visible(reader)
       Check(!visible.unknown, "unavailable", "visible publications or owner targets have an unknown or incompatible embedding profile")
       Check(visible.sessions.pending == 0, "embedding-change", Application.embeddingChange(visible.sessions.embedded, visible.sessions.pending))

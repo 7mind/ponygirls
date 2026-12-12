@@ -17,11 +17,16 @@ final class MongoPiecesPurgeTest extends munit.FunSuite {
     if (installed) {
       val claim = f.archive.claim(Set(config.profile), ClaimScope.Owner(Owner), 300).get
       assert(f.archive.publishProblems(claim, rows(claim, 0, east)))
-    } else f.joined { (_, pieces) => pieces.createIncarnation(key, pieces.incarnation(key))(true); () }
+    } else f.verifyWrite { (pieces, heads) =>
+      pieces.createIncarnation(key, pieces.incarnation(key))(true)
+      heads.purgeManifest(key, heads.incarnation(key))
+      heads.createIncarnation(key, heads.incarnation(key))(true)
+      ()
+    }
     def readback = f.readIndex((pieces, heads) => PiecesSwitch.point(pieces, key) -> PiecesSwitch.point(heads, key))
     val before = readback
     assert(before._1.life.live && before._2.life.live)
-    assertEquals(before._1.head.isDefined, installed)
+    assertEquals((before._1.head.isDefined, before._2.head.isDefined), (installed, installed))
     val auth = f.transitionAuth
     val (_, who) = AccountFixtures.session(auth, Owner)
     val requestId = UUID.randomUUID()

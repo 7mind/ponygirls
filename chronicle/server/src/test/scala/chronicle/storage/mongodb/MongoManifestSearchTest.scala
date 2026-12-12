@@ -54,7 +54,8 @@ private[mongodb] object MongoManifestSearchFixture extends ManifestSearchAdapter
     val publication = new MongoPiecesFixture.Case(fixture, settings, IndexProfileCatalog.current(settings))
     private val base = publication.legacyStore
     export base.{archive as _, opened as _, search as _, epochs as _, lifecycle as _, maintenance as _, mutations as _, accounts as _,
-      reindex as _, auth as _, purge as _, under as _, disable as _, enable as _, storePublication as _, *}
+      reindex as _, auth as _, purge as _, under as _, disable as _, enable as _, storePublication as _, form as _, *}
+    def form: SpaceForm = SpaceForm.Piece
     def archive: MongoStorage = publication.archive
     def index(within: FiniteDuration): SearchIndex = publication.competing.manifestSearch(within, clock)
     def opened(): SessionArchive = publication.opened(config, catalog)
