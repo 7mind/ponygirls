@@ -1,0 +1,189 @@
+package chronicle.storage.mongodb
+
+import cats.effect.IO
+import chronicle.storage.transfer.{ExportView, ExportWitness, Refusal}
+import chronicle.storage.transfer.ImportClosure.{BlockObligation, FamilyOrder}
+import chronicle.storage.transfer.Manifest.*
+import java.nio.ByteBuffer
+import java.util.UUID
+import org.bson.BsonDocument
+import ponygirls.mongodb.{Query, ReadUnit, WriteUnit}
+
+private[mongodb] final class MongoTransferPublicationImport(bounds: Bounds) extends MongoTransferKindSeam {
+  import MongoTransferKindSeam.*
+  import MongoTransferPublicationImportValues.*
+  import MongoTransferPublicationImportCore as Core
+  import MongoTransferPublicationImportFrozen.Intervals
+
+  val family = FamilyOrder.Publication
+  val kinds: Set[Kind] = Set(Kind.Generation, Kind.Interval, Kind.Passage, Kind.Span, Kind.Context)
+  val collections: Vector[Collection] = Vector(GenerationDocs.collection, PassageDocs.collection, SpanDocs.collection, Published.collection)
+  override val groups = Map(Kind.Interval -> GroupLimit(2, MongoTransferPublicationCoreOrder.IntervalGroup, bounds.bytes))
+  private val NativeInverse: Bytes = Vector(0.toByte)
+
+  def stage(row: Record): NativeRow = NativeRow(MongoTransferPublicationImportRows.stage(row), Vector.empty)
+  def restore(kind: Kind, native: BsonDocument): Record = MongoTransferPublicationImportRows.restore(kind, native)
+  private def stageBytes(row: Record): Long = ContentRows.size(MongoTransferStage.envelope(Shape, row, stage(row)))
+
+  // Cache only a completed sparse census, not a cursor/read unit. Identity of the source handle ties it
+  // to a single frozen walk; a new view gets a new census even when the freeze witness is the same.
+  private var frozen = Option.empty[(java.lang.ref.WeakReference[ExportView], Intervals)]
+  private def directory(source: ExportView): IO[Intervals] = IO.defer {
+    synchronized(frozen.collect { case (ref, data) if ref.get() eq source => data }) match {
+      case Some(found) => IO.pure(found)
+      case None => MongoTransferPublicationImportFrozen.intervals(source, bounds, stageBytes).flatTap { data => IO {
+        synchronized { frozen = Some(new java.lang.ref.WeakReference(source) -> data) }
+      } }
+    }
+  }
+  private def measured(row: Record, collection: Collection, doc: BsonDocument): Cost = {
+    val bytes = ContentRows.size(doc)
+    need(bytes + encode(row).size <= bounds.bytes, row, Refusal.Limit)
+    Cost(1L, collection.entries.toLong, bytes, bytes)
+  }
+  private val NoProduct = Cost(0L, 0L, 0L, 0L)
+  def cost(row: Record, input: FrozenRecord): IO[Cost] = IO.defer {
+    row match {
+      case r: Record.Generation =>
+        need(r.retired || r.lineage.nonEmpty, r, Refusal.UnrepresentableStaging)
+        directory(input.source).flatMap { order =>
+          val history = r.lineage.toVector.flatMap(l => order.byParent.getOrElse(l.id, Vector.empty))
+          val stageReads = r.lineage.flatMap(l => order.stageBytes.get(l.id)).getOrElse(0L)
+          val payloadReads = values(r).collect { case (_, Value.Blocked(_, ref)) => ref.length }.sum
+          need(stageReads + payloadReads + stageBytes(r) <= bounds.bytes, r, Refusal.Limit)
+          MongoTransferPublicationImportValues.frozen(r, input, bounds).flatMap { data =>
+            val document = Core.generation(r, data.get(ValueField.Cut), Core.membership(r, history))
+            val generation = measured(r, GenerationDocs.collection, document)
+            order.heads.get(r.id.session).filter(_.id == r.id.id) match {
+              case None => IO.pure(generation)
+              case Some(head) => order.described(input.source, r, bounds).map { request =>
+                val scope = MongoTransferPublicationImportScope.versioned(r, document, head.owner, request, Vector.empty)
+                val bytes = ContentRows.size(Published.document(scope))
+                generation.copy(documents = generation.documents + 1L, indexEntries = generation.indexEntries + Published.collection.entries,
+                  bsonBytes = generation.bsonBytes + bytes, largestDocument = generation.largestDocument.max(bytes))
+              }
+            }
+          }
+        }
+      case r: Record.Interval => IO { Core.interval(r); NoProduct }
+      case r: Record.Passage => MongoTransferPublicationImportValues.frozen(r, input, bounds).map { data => measured(r, PassageDocs.collection, Core.passage(r, data)) }
+      // The physical passage ordinal is provided by its typed alias during validation and by its product
+      // index during promotion. Keys.number is fixed width, so it does not affect the native charge.
+      case r: Record.Span => IO(measured(r, SpanDocs.collection, Core.span(r, 0)))
+      case r: Record.Context => IO(measured(r, SpanDocs.collection, Core.context(r)))
+      case r => IO(fail(r, Refusal.UnrepresentableStaging))
+    }
+  }.adaptError(located(row))
+
+  private def history(view: StageView, r: Record.Generation): Vector[Record.Interval] =
+    r.lineage.filter(_ => !r.retired).toVector.flatMap { l =>
+      SegmentKind.values.toVector.flatMap { lane =>
+        view.group(Kind.Interval, Vector(Part.Id(l.id), Part.Num(lane.ordinal))).map {
+          case i: Record.Interval => i
+          case other => fail(other, Refusal.InvalidRecord)
+        }
+      }
+    }
+  private def generation(view: StageView, r: Record.Generation): BsonDocument =
+    Core.generation(r, staged(r, view).get(ValueField.Cut), Core.membership(r, history(view, r)))
+  private def passageOf(view: StageView, r: Record.Span): Record.Passage = view.get(Link.PassageId(r.origin, r.passage)).collect {
+    case p: Record.Passage => p
+  }.getOrElse(fail(r, Refusal.MissingLink))
+  private def own(view: StageView, r: Record, origin: UUID, lane: chronicle.GenerationRows.Kind, point: Points.Point): Record.Generation = {
+    import scala.math.Ordering.Implicits.*
+    val gen = view.get(Link.Generation(origin)).collect { case g: Record.Generation => g }.getOrElse(fail(r, Refusal.MissingLink))
+    need(!gen.retired, r, Refusal.InvalidRecord)
+    val slice = Core.membership(gen, history(view, gen)).getOrElse(PublicationMembership.root(gen.id.id))
+    need(slice.of(lane).exists(a => a.run.origin == origin && a.run.lo <= point && point < a.run.hi), r, Refusal.InvalidInterval)
+    gen
+  }
+
+  def validate(view: StageView, row: Record, position: Option[Bytes]): Option[Bytes] = checked(row) {
+    if (hasBlocks(row) && position.isEmpty) Some(NativeInverse)
+    else {
+      need(position == Option.when(hasBlocks(row))(NativeInverse), row, Refusal.InvalidCursor)
+      row match {
+        case r: Record.Generation => generation(view, r); ()
+        case r: Record.Interval => Core.interval(r)
+        case r: Record.Passage =>
+          val gen = own(view, r, r.origin, chronicle.GenerationRows.Kind.Passage, (0, r.position.toLong))
+          need(r.position.toLong < gen.passageCount, r, Refusal.InvalidDensity)
+          Core.passage(r, staged(r, view)); ()
+        case r: Record.Span =>
+          val passage = passageOf(view, r)
+          own(view, r, r.origin, chronicle.GenerationRows.Kind.Span, (passage.position, r.position))
+          need(r.position < passage.spanCount, r, Refusal.InvalidDensity)
+          Core.span(r, passage.position); ()
+        case r: Record.Context =>
+          own(view, r, r.origin, chronicle.GenerationRows.Kind.Context, (0, r.position))
+          Core.context(r); ()
+        case r => fail(r, Refusal.UnrepresentableStaging)
+      }
+      None
+    }
+  }
+  def coverage(view: StageView, position: Option[Bytes]): Option[Bytes] =
+    MongoTransferPublicationImportCoverage.step(view, position, r =>
+      Core.membership(r, history(view, r)).getOrElse(PublicationMembership.root(r.id.id)))
+
+  private def promotedPassage(unit: ReadUnit, r: Record.Span): Int = {
+    val collection = PassageDocs.collection
+    val byId = PassageDocs.ofId(r.passage)
+    val within = com.mongodb.client.model.Filters.and(byId.filter, Keys.under(Keys.id(r.origin)))
+    val found = collection.in(unit).all(byId.copy(filter = within).projected(PassageDocs.identityFields).limited(2))
+    need(found.nonEmpty, r, Refusal.MissingLink)
+    need(found.size == 1, r, Refusal.Duplicate)
+    PassageDocs.named(found.head)._2
+  }
+  def promote(unit: WriteUnit, view: StageView, row: Record, position: Option[Bytes]): Promotion = checked(row) {
+    need(position.isEmpty, row, Refusal.InvalidCursor)
+    row match {
+      case r: Record.Generation =>
+        val document = generation(view, r)
+        GenerationDocs.collection.in(unit).insert(document)
+        val source = Sources.get(unit, r.id.session).getOrElse(fail(r, Refusal.MissingLink))
+        source.published.filter(_.generation == r.id.id).foreach { point =>
+          need(r.lineage.exists(l => point == PublishedGeneration.Lineage(r.id.id, r.revision, l.id, l.version)) && !source.tombstone,
+            r, Refusal.InvalidRecord)
+          val revision = Revisions.collection.in(unit).first(Query.id(Revisions.key(r.id.session, r.revision)).projected(Revisions.describedFields))
+            .getOrElse(fail(r, Refusal.MissingLink))
+          Published.put(unit, MongoTransferPublicationImportScope.versioned(r, document, source.owner, Revisions.described(revision).request, Vector.empty))
+        }
+      case _: Record.Interval => () // Its binding is now part of its generation's native membership.
+      case r: Record.Passage => PassageDocs.collection.in(unit).insert(Core.passage(r, staged(r, view)))
+      case r: Record.Span => SpanDocs.collection.in(unit).insert(Core.span(r, promotedPassage(unit, r)))
+      case r: Record.Context => SpanDocs.collection.in(unit).insert(Core.context(r))
+      case r => fail(r, Refusal.UnrepresentableStaging)
+    }
+    Promotion(None, Vector.empty)
+  }
+
+  // `validateClosure` precedes a scan; prepare the existing witnessed product order in its successive
+  // short snapshots. The order contains only locators and is never persisted in the target or in a receipt.
+  private var product = Option.empty[ProductSweep]
+  private final class ProductSweep(val at: ExportWitness.Target) {
+    val order = new MongoTransferPublicationCoreOrder(at)
+    var reader = Option.empty[MongoTransferPublicationCore]
+    var step = 0L
+  }
+  private def reader(at: ExportWitness.Target, kind: Kind): MongoTransferPublicationCore =
+    synchronized(product.filter(_.at == at).flatMap(_.reader)).getOrElse(MongoTransferPublicationCore.refuse(Refusal.NotReady, kind))
+  private def ticket(step: Long): Bytes = ByteBuffer.allocate(8).putLong(step).array().toVector
+  def checkProducts(unit: ReadUnit, at: ExportWitness.Target, after: Option[Bytes], limits: Bounds): Option[Bytes] = synchronized {
+    val sweep = if (after.isEmpty) {
+      val current = new ProductSweep(at); product = Some(current); current
+    } else product.filter(p => p.at == at && after.exists(_.startsWith(ticket(p.step))))
+      .getOrElse(MongoTransferPublicationCore.refuse(Refusal.InvalidCursor, Kind.Generation))
+    val previous = after.filter(_.size > 8).map(_.drop(8))
+    if (sweep.reader.isEmpty && sweep.order.step(unit, at, limits)) sweep.reader = Some(new MongoTransferPublicationCore(Some(sweep.order.result())))
+    sweep.step += 1
+    sweep.reader match {
+      case None => Some(ticket(sweep.step))
+      case Some(r) => r.checkProducts(unit, at, previous, limits).map(p => ticket(sweep.step) ++ p)
+    }
+  }
+  def page(unit: ReadUnit, at: ExportWitness.Target, kind: Kind, after: Option[Cursor], limits: Bounds): Page =
+    reader(at, kind).page(unit, at, kind, after, limits)
+  def productBlock(unit: ReadUnit, at: ExportWitness.Target, obligation: BlockObligation, offset: Long): Bytes =
+    reader(at, obligation.parent.kind).block(unit, at, obligation.parent, obligation.field, offset).bytes
+}

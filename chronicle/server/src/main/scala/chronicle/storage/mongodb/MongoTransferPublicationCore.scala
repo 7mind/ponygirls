@@ -129,7 +129,7 @@ private[mongodb] object MongoTransferPublicationCore {
     val (json, raw) = semantic(text, key)
     value(ValueForm.SemanticJson, raw)(Value.SemanticJson(json))
   }
-  private def generation(document: BsonDocument): Record.Generation = {
+  def generation(document: BsonDocument): Record.Generation = {
     val gen = GenerationDocs.generation(document)
     val key = Key(Kind.Generation, Vector(Part.Id(gen.source), Part.Id(gen.id)))
     charged(document, key)
@@ -177,10 +177,15 @@ private[mongodb] object MongoTransferPublicationCore {
       val (origin, ordinal) = PassageDocs.named(address)
       val key = Key(Kind.Passage, Vector(Part.Id(origin), Part.Num(ordinal), Part.Id(PassageDocs.identity(address))))
       publishedOrigin(unit, origin, key)
-      val parsed = PassageDocs.checked(found(unit, PassageDocs.collection, PassageDocs.key(origin, ordinal), key))
-      val raw = utf8(parsed.initial)
-      Record.Passage(parsed.origin, parsed.info.ordinal, parsed.info.id, value(ValueForm.Opaque, raw)(Value.Opaque(raw)), jsonValue(parsed.json, key), parsed.info.spanCount)
+      passage(found(unit, PassageDocs.collection, PassageDocs.key(origin, ordinal), key))
     }
+  }
+  def passage(document: BsonDocument): Record.Passage = {
+    val parsed = PassageDocs.checked(document)
+    val key = Key(Kind.Passage, Vector(Part.Id(parsed.origin), Part.Num(parsed.info.ordinal), Part.Id(parsed.info.id)))
+    charged(document, key)
+    val raw = utf8(parsed.initial)
+    Record.Passage(parsed.origin, parsed.info.ordinal, parsed.info.id, value(ValueForm.Opaque, raw)(Value.Opaque(raw)), jsonValue(parsed.json, key), parsed.info.spanCount)
   }
   private def ranged(unit: ReadUnit, under: Bson, after: Option[String], limit: Int): Vector[BsonDocument] =
     SpanDocs.collection.in(unit).all(Query(after.fold(under)(id => Filters.and(under, Filters.gt("_id", id)))).sorted(ContentRows.ascending).limited(limit))
