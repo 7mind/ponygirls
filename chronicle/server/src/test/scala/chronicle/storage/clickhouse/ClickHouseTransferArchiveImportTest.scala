@@ -58,9 +58,57 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
     }
   }
 
-  test("reopening consumes a fresh staged archive segment and replays its final receipt") {
+  private case class LegacyInput(source: FrozenMemory, records: Vector[Record], request: chronicle.api.IngestRequest,
+    revision: RevisionId, origin: ArchiveOrigin)
+
+  private def legacyInput(target: chronicle.storage.transfer.TargetId, text: String): LegacyInput = {
     import chronicle.{EpochWriter, Wire as ProductWire}
     import chronicle.api.{IngestReceipt, Message}
+    import java.util.UUID
+    val id = RevisionId(UUID.randomUUID(), 1)
+    val origin = ArchiveOrigin.Legacy(id)
+    val sample = revision(identity(), 0, List("m" -> text))
+    val rawLimit = ClickHouseTransferArchiveProducts.measuredPopulation.originRecords
+    val admitted = sample.files.head.content + "{}\n" * (rawLimit - 2)
+    val sha = ProductWire.hash(admitted)
+    val ask = sample.copy(digest = sha, files = List(sample.files.head.copy(content = admitted, sha256 = sha)))
+    val sourceKey = Uploads.sourceKey(ask.source)
+    val file = FileId(origin, 0)
+    val raw = utf8(ask.files.head.content)
+    val length = ValueRef(raw.size.toLong, Digest.hash(raw))
+    val receipt = IngestReceipt(ask.requestId, id.session, id.revision, UUID.randomUUID())
+    val records = authority ++ Vector(
+      new Record.Source(id.session, "owner", sourceKey, id.revision, None, false),
+      new Record.Revision(id, UUID.randomUUID(), origin, Some(length.sha256.hex), Value.SemanticJson(ProductWire.parse(EpochWriter.envelope(ask))), None, 1, 1),
+      new Record.Origin(origin, id.session, None, 1, 0),
+      new Record.Message(origin, 0, ask.messages.head.id, Value.SemanticJson(ProductWire.encode(Message.codecJson, ask.messages.head))),
+      new Record.File(file, length), new Record.FileBlock(file, 0L, raw), new Record.RevisionFile(id, 0, file, ask.files.head.path, length),
+      new Record.IngestReceipt("owner", sourceKey, ask.requestId, ProductWire.hash(ProductWire.canonical(ProductWire.encode(chronicle.api.IngestRequest.codecJson, ask))),
+        Value.SemanticJson(ProductWire.encode(IngestReceipt.codecJson, receipt))))
+    val source = new FrozenMemory(target, records)
+    LegacyInput(source, records, ask, id, origin)
+  }
+
+  test("an unreadable message refuses the configured answer budget before reservation") {
+    import chronicle.storage.transfer.*
+    import ponygirls.clickhouse.{Engines, RuntimeInventory as Physical}
+    ClickHouseFixture { fixture =>
+      val engineConfig = Engines.config(fixture.db, Engines.Units).copy(maxAnswerBytes = 1200000L)
+      val physical = new Physical(fixture.db.direct, fixture.db.name, Engines.Units)
+      val target = TargetId(physical.identity(), fixture.db.name, Backend.ClickHouse)
+      val LegacyInput(source, records, _, _, _) = legacyInput(target, "x" * 80000)
+      val message = records.collectFirst { case row: Record.Message => key(row) }.get
+      val r = source.reservation
+      val open = ClickHouseTransfer.resource(engineConfig, deployment, Placement.Store, digest, digest, digest, batches)
+      val failure = run(open.use(_.preflight(r, source.manifest, source)).attempt).swap.toOption
+      assertEquals(failure, Some(TransferFailure(Refusal.Limit, Some(Kind.Message), Some(rangeOf(message)))))
+      assert(run(open.use(_.standing())).isInstanceOf[TargetStanding.Empty])
+    }
+  }
+
+  test("reopening consumes a fresh staged archive segment and replays its final receipt") {
+    import chronicle.{EpochWriter, Wire as ProductWire}
+    import chronicle.api.Message
     import chronicle.storage.transfer.*
     import java.nio.charset.StandardCharsets.UTF_8
     import java.util.UUID
@@ -70,27 +118,7 @@ final class ClickHouseTransferArchiveImportTest extends munit.FunSuite with Clic
       val engineConfig = Engines.config(fixture.db, Engines.Units)
       val physical = new Physical(fixture.db.direct, fixture.db.name, Engines.Units)
       val target = TargetId(physical.identity(), fixture.db.name, Backend.ClickHouse)
-      val id = RevisionId(UUID.randomUUID(), 1)
-      val origin = ArchiveOrigin.Legacy(id)
-      val sample = revision(identity(), 0, List("m" -> "archive value"))
-      val rawLimit = ClickHouseTransferArchiveProducts.measuredPopulation.originRecords
-      val admitted = sample.files.head.content + "{}\n" * (rawLimit - 2)
-      val sha = ProductWire.hash(admitted)
-      val ask = sample.copy(digest = sha, files = List(sample.files.head.copy(content = admitted, sha256 = sha)))
-      val sourceKey = Uploads.sourceKey(ask.source)
-      val file = FileId(origin, 0)
-      val raw = utf8(ask.files.head.content)
-      val length = ValueRef(raw.size.toLong, Digest.hash(raw))
-      val receipt = IngestReceipt(ask.requestId, id.session, id.revision, UUID.randomUUID())
-      val records = authority ++ Vector(
-        new Record.Source(id.session, "owner", sourceKey, id.revision, None, false),
-        new Record.Revision(id, UUID.randomUUID(), origin, Some(length.sha256.hex), Value.SemanticJson(ProductWire.parse(EpochWriter.envelope(ask))), None, 1, 1),
-        new Record.Origin(origin, id.session, None, 1, 0),
-        new Record.Message(origin, 0, ask.messages.head.id, Value.SemanticJson(ProductWire.encode(Message.codecJson, ask.messages.head))),
-        new Record.File(file, length), new Record.FileBlock(file, 0L, raw), new Record.RevisionFile(id, 0, file, ask.files.head.path, length),
-        new Record.IngestReceipt("owner", sourceKey, ask.requestId, ProductWire.hash(ProductWire.canonical(ProductWire.encode(chronicle.api.IngestRequest.codecJson, ask))),
-          Value.SemanticJson(ProductWire.encode(IngestReceipt.codecJson, receipt))))
-      val source = new FrozenMemory(target, records)
+      val LegacyInput(source, records, ask, id, origin) = legacyInput(target, "archive value")
       val arm = new AtomicReference("initial")
       def open(): ClickHouseTransfer = {
         val engine = fixture.over(inner => new Wire {

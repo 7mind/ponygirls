@@ -7,7 +7,7 @@ import chronicle.storage.transfer.Manifest.{Kind as Logical, Wire as _, *}
 import io.circe.Json
 import java.security.MessageDigest
 import java.util.UUID
-import ponygirls.clickhouse.{Row, StagedRow}
+import ponygirls.clickhouse.{Row, StagedRow, StagedValue}
 
 private[clickhouse] object ClickHouseTransferArchiveImportPlan {
   import ClickHouseTransferArchiveFiles.fileKey
@@ -135,6 +135,9 @@ private[clickhouse] object ClickHouseTransferArchiveImportPlan {
       check(key(m), m.position == i && m.origin == row.origin, Refusal.InvalidDensity)
       val product = messageRow(m, body(in, m, ValueField.Message, m.message, population.valueBytes), room, population.valueBytes)
       check(key(m), product.bytes <= population.originMessageBytes - messages.bytes, Refusal.Limit)
+      // The independent readback returns this row's value and companions on one answer line, under the same room.
+      val wire = product.row.values.iterator.collect { case StagedValue.Text(text) => utf8(text).size.toLong }.sum
+      check(key(m), product.bytes <= nativeRowRoom(storage.answerBytes) && wire <= nativeRowRoom(storage.answerBytes), Refusal.Limit)
       messages = messages.append(product.message, product.bytes)
       if (i >= first) {
         stagedMessages += product.row
