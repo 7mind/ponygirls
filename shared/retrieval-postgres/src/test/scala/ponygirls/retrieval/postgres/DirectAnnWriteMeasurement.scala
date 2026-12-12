@@ -34,6 +34,13 @@ private[postgres] object DirectAnnWriteMeasurement {
   private def load=ManagementFactory.getOperatingSystemMXBean.getSystemLoadAverage
   private def now=System.nanoTime()
   private def ms(ns: Long)=ns/1e6
+  // Host admission, outside any measured transaction. Neither the plant nor a failed SQL statement is
+  // restarted if the load changes. Check again at the actual growth boundary, after the small upgrade.
+  private def largeStart(): Double = {
+    val until=now+TimeUnit.MINUTES.toNanos(20); var observed=load
+    while(observed>=80 && now<until) { Thread.sleep(1000); observed=load }
+    require(observed>=0 && observed<80,s"large plant not admitted at $observed"); observed
+  }
   private def invoke(target: AnyRef,m: Method,args: Array[AnyRef]): AnyRef =
     try m.invoke(target,args*) catch { case e: InvocationTargetException => throw e.getCause }
   private def proxy[A](t: Class[A])(call: (Method,Array[AnyRef]) => AnyRef): A=t.cast(Proxy.newProxyInstance(t.getClassLoader,Array(t),(_,m,a) => call(m,Option(a).getOrElse(Array.empty[AnyRef]))))
@@ -144,6 +151,7 @@ private[postgres] object DirectAnnWriteMeasurement {
     if(mode==Mode.Namespace) s.tx(Namespace.create)
     if(!small) {
       val ns=key(ps.head.namespace); val p=ps.head.binding
+      if(size>=50000) println(s"GROW size=$size group=$group mode=$mode load=${largeStart()}")
       s.tx(c => exec(c,ManifestAnnIndex.createSql(dims)))
       // Bulk grow the physical corpus, never convert a large store. Across the seed generations stripe
       // runs of `group` equal vectors alternating with `group` distinct distractors, in stored precision.
@@ -206,7 +214,8 @@ private[postgres] object DirectAnnWriteMeasurement {
       println("SETTINGS "+rows(c,"SELECT name,setting FROM pg_settings WHERE name IN ('server_version','statement_timeout','lock_timeout','fsync','synchronous_commit','full_page_writes','shared_buffers','work_mem','wal_level','max_connections') ORDER BY name")(r => r.getString(1)->r.getString(2)))
     }
     args(2).split(",").map(Mode.valueOf).foreach { mode => withPredecessor { s =>
-      println(s"START size=$size group=$group mode=$mode load=$load"); if(size>=50000) require(load<80,"large plant start load")
+      val startLoad=if(size>=50000) largeStart() else load
+      println(s"START size=$size group=$group mode=$mode load=$startLoad")
       val ps=plant(s,size,group,mode); val degrees=args(3).split(",").map(_.toInt); degrees.foreach(bench(s,mode,ps,_))
       if(size>=50000) {
         // Two equal padding cohorts, each striped across eight donor sources. Time their actual final
