@@ -545,6 +545,12 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_generation_lineage(generation,parent,last_window,cut,pieces) SELECT g.id,NULL,NULL,NULL,(SELECT count(*) FROM ch_chunks ch WHERE ch.generation=g.id) FROM ch_generations g WHERE g.lineage=g.id")
       assertEquals(Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_set(metadata,'{tags}',to_jsonb(ARRAY[?::text])) WHERE session_id=ANY(?::uuid[])",metaTag,literal(made.narrow)),made.narrow.size)
       assertEquals(Sql.exec(c,s"INSERT INTO ch_lineage_tags(lineage,tag,pieces) SELECT s.published,?,$each FROM ch_sources s WHERE s.id=ANY(?::uuid[])",madeTag,literal(made.rare.take(madeTagged))),madeTagged)
+      // A piece of the archive has no place in a message, and a search shows the place of a row's piece as the row's
+      // evidence (ArchiveSearchWitnesses.read), so it could show no session of the archive. The pieces of `rare`,
+      // the project under which this suite's searches find rows, get one, the same for each: the first character of
+      // a message `m0`. No case reads more of it than that a search of the project is answered.
+      val place=Wire.encode(Chunk.codecJson,Chunk(new UUID(0,0),new UUID(0,0),"","",Nil,List(Span("m0",0,1)),0.0)).hcursor.downField("spans").focus.get.noSpaces
+      assertEquals(Sql.exec(c,"UPDATE ch_chunks ch SET value=jsonb_set(ch.value,'{spans}',?::jsonb) WHERE ch.generation IN (SELECT s.published FROM ch_sources s WHERE s.id=ANY(?::uuid[]))",place,literal(made.rare)),made.rare.size*each)
       Sql.exec(c,"ANALYZE")
     }
     made
@@ -694,7 +700,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       val found=failures.result()
       assert(found.isEmpty,found.mkString(s"${found.size} of the plans' checks do not hold:\n","\n",""))
     },
-    "unit LC (the list counts first), the gate and the bound through the port: the count that a request under a required field sends before its legs is taken to one piece above the exact bound where the pieces that the publications of the admitted sessions recorded sum to at most the gate's pieces, and to one piece above the bound of before unit MF where they sum to more; the statement says which limit it applied and the read decides by the bound of that limit: a set that the count found within it is ranked exactly in one page statement, with no pass through the index, and a count that stopped at its limit is walked, and completed where both walks come back short; at the exact bound's edge a set of the bound's pieces is ranked exactly and a set of one piece more is walked; a recorded number chooses the limit and never the route: where the numbers say less than the rows, the gate holds, the count goes to the exact bound's limit and finds the set above the bound, and the set is walked; the answer is the exact ranking's wherever both walks end after one batch, and under the product's scan the walk that follows the count gives rows of the admitted sessions; for the list and for a search in a column's order" -> { (s,made) =>
+    "unit LC (the list counts first), the gate and the bound through the port: the count that a request under a required field sends before its legs is taken to one piece above the exact bound where the pieces that the publications of the admitted sessions recorded sum to at most the gate's pieces, and to one piece above the bound of before unit MF where they sum to more; the statement says which limit it applied and the read decides by the bound of that limit: a set that the count found within it is ranked exactly in one page statement, with no pass through the index, and a count that stopped at its limit is walked, and completed where both walks come back short; at the exact bound's edge a set of the bound's pieces is ranked exactly and a set of one piece more is walked; a recorded number chooses the limit and never the route: where the numbers say less than the rows, the gate holds, the count goes to the exact bound's limit and finds the set above the bound, and the set is walked; the answer is the exact ranking's wherever both walks end after one batch; for the list and for a search in a column's order" -> { (s,made) =>
       // Both passes through the index end after one batch of the scan, which holds rows of sessions that are not
       // admitted alone (the group `hidden` and the rows that are no pieces stand nearest the query): a set above
       // its bound is walked twice, counted once more and ranked exactly in a third execution (unit MF).
@@ -708,32 +714,19 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       for(search <- List(false,true)) {
         val route=if(search) "a search in a column's order" else "the list"
         val request=Request("a","mode:semantic project:rare needle",east,search)
-        /** What a read of the request answered: the sessions of its rows in their order, and its total. Of a search
-          * none: this fixture's pieces are planted by SQL and have no place in a message, and a search reads the
-          * place of a row's piece as the row's evidence once its page is selected (ArchiveSearchWitnesses.read),
-          * so here a search sends every statement of its legs and then fails at that read. A search's answers on
-          * this route are held on the fixture of the states, whose sessions were published. Any other failure, and
-          * every failure of the list, fails the case. */
-        def answerOf(read: Try[ArchiveResult]): Option[(List[UUID],Long)] = read.toEither match {
-          case Right(page) => Some((page.rows.map(_.head.id),page.total))
-          case Left(refused: DomainError) if search && refused.code=="projection" => None
-          case Left(other) => throw other
-        }
-        /** Under `budget`: the request's answer, what it sent of its leg, the row of its first count, and the number
-          * of each count after it. */
-        def under(budget: SemanticLegBudget): (Option[(List[UUID],Long)],List[String],(Long,Boolean),List[Long]) = door(s,budget) { d =>
-          val (read,sent)=d.executed(Try(request.send(d.index)))
-          val answer=answerOf(read)
+        /** Under `budget`: the request's answer (the sessions of its rows in their order, and its total), what it
+          * sent of its leg, the row of its first count, and the number of each count after it. */
+        def under(budget: SemanticLegBudget): ((List[UUID],Long),List[String],(Long,Boolean),List[Long]) = door(s,budget) { d =>
+          val (answer,sent)=d.executed(request.send(d.index))
           val counts=sentBy(sent)._1
           assert(counts.nonEmpty,s"$route: the request sent no count")
-          (answer,sequence(sent),gatedRow(s,counts.head),counts.tail.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get)))
+          ((answer.rows.map(_.head.id),answer.total),sequence(sent),gatedRow(s,counts.head),counts.tail.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get)))
         }
         // The recorded pieces are the gate's pieces: the count goes past the product's exact bound, finds the set,
         // and the set is ranked exactly.
         val (expected,ranked,within,after)=under(starved.copy(gatePieces=pieces,gatedScanChunks=gatedBound))
         assertEquals((ranked,within,after),(countedFirst(search,locked=false),(pieces.toLong,true),Nil),s"$route: recorded pieces within the gate")
-        assertEquals(expected.isEmpty,search,s"$route: the list's answer is taken, a search's is not: $expected")
-        expected.foreach((sessions,total) => assert(sessions.nonEmpty && sessions.forall(made.rare.contains) && total>=sessions.size,s"$route: the exact ranking's page is of sessions of rare: $expected"))
+        assert(expected._1.nonEmpty && expected._1.forall(made.rare.contains) && expected._2>=expected._1.size,s"$route: the exact ranking's page is of sessions of rare: $expected")
         // One piece less in the gate: the count stops one piece above the bound of its limit, and the set is walked.
         assertEquals(under(starved.copy(gatePieces=pieces-1,gatedScanChunks=gatedBound)),(expected,countedAndWalked(search),(gatedBound+1L,false),List(pieces.toLong)),s"$route: recorded pieces above the gate")
         // Above the gate and within the bound of that limit: ranked exactly, by that bound.
@@ -742,16 +735,6 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         // count stops at its limit.
         assertEquals(under(starved.copy(exactScanChunks=pieces,gatePieces=pieces,gatedScanChunks=gatedBound)),(expected,countedFirst(search,locked=false),(pieces.toLong,true),Nil),s"$route: an exact bound of the set's pieces")
         assertEquals(under(starved.copy(exactScanChunks=pieces-1,gatePieces=pieces,gatedScanChunks=gatedBound)),(expected,countedAndWalked(search),(pieces.toLong,true),List(pieces.toLong)),s"$route: an exact bound one piece below the set")
-        // The same bound under the product's scan: after its count the read sends its page through the index.
-        // Whatever that walk returns and whatever follows it, the rows are sessions that the field admits, and at
-        // least one: a window is complete, of a thousand of the project's pieces, or the read fails.
-        door(s,SemanticLegBudget.production.copy(exactScanChunks=pieces-1,gatePieces=pieces,gatedScanChunks=gatedBound)) { d =>
-          val (read,sent)=d.executed(Try(request.send(d.index)))
-          val walked=answerOf(read)
-          val first=List.fill(5)("set")++List("gated count")++sentPage(search,exact=false)
-          assertEquals(sequence(sent).take(first.size),first,s"$route: an exact bound one piece below the set, the product's scan")
-          walked.foreach((sessions,_) => assert(sessions.nonEmpty && sessions.forall(made.rare.contains),s"$route: an exact bound one piece below the set, the product's scan: the rows are sessions of the project: $sessions"))
-        }
         // The gate and the exact bound one number, as the product has them, one piece below the set. With the
         // numbers as recorded they are above the gate. With one session's number gone they say less than the
         // rows and are within the gate: the count goes to the exact bound's limit, finds the set above the bound,
@@ -764,6 +747,30 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           assertEquals(recorded,pieces-each,"the numbers say less than the rows")
           assertEquals(under(edge),(expected,countedAndWalked(search),(pieces.toLong,true),List(pieces.toLong)),s"$route: numbers that say less than the rows, within the gate")
         } finally said(each)
+      }
+    },
+    "unit LC (the list counts first), who may be found above the bound through the product's scan: a request under a required field whose set the count found above the bound of its limit sends its page through the index, and the walk fills its window: the page is of the sessions that the field admits, each row one of the project's sessions and none twice, with as many rows as the total or as a page holds, and the total is of at least as many sessions as a window's pieces need of the archive's sessions and of no more than the project has; no nearest neighbour is named; of the list and of a search in a column's order; where the count went to the exact bound's limit and where it stopped at the limit above the gate" -> { (s,made) =>
+      val pieces=made.rare.size*each
+      // A window's pieces lie in at least this many of the archive's sessions, which hold `each` pieces.
+      val fewest=(SearchPolicy.candidatesPerLeg+each-1)/each
+      val budgets=List(
+        // The recorded pieces are within the gate, and the count stops one piece above an exact bound of one piece
+        // less than the set.
+        "an exact bound one piece below the set" -> SemanticLegBudget.production.copy(exactScanChunks=pieces-1,gatePieces=pieces),
+        // The recorded pieces are above the gate, and the count stops one piece above the bound of that limit.
+        "a count that stopped at the limit above the gate" -> SemanticLegBudget.production.copy(gatePieces=pieces-1,gatedScanChunks=5000))
+      for((name,budget) <- budgets; search <- List(false,true)) door(s,budget) { d =>
+        val route=s"${if(search) "a search in a column's order" else "the list"}, $name"
+        val request=Request("a","mode:semantic project:rare needle",east,search)
+        val (found,sent)=d.executed(request.send(d.index))
+        // The count, the page through the index, and nothing after it: the product's scan passes the pieces of the
+        // other projects, which stand nearer, and fills the window.
+        assertEquals(sequence(sent),List.fill(5)("set")++List("gated count")++sentPage(search,exact=false),route)
+        val sessions=found.rows.map(_.head.id)
+        assert(sessions.forall(made.rare.contains) && sessions.distinct.size==sessions.size,s"$route: each row a session of the project, none twice: $sessions")
+        val page=if(search) ArchiveSearchPolicy.maximumPageSize else listed(request.expression).limit
+        assertEquals(sessions.size.toLong,math.min(found.total,page.toLong),s"$route: the rows of a total of ${found.total}")
+        assert(found.total>=fewest && found.total<=made.rare.size,s"$route: a total of ${found.total} sessions, of a window of ${SearchPolicy.candidatesPerLeg} pieces in sessions of $each")
       }
     }
   )
