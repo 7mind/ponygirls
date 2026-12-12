@@ -107,11 +107,12 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val profile = declared().profiles.preferred.profile
     // One slot, one block, and exactly these rows.
     assertEquals(slots(fixture), before + 1)
-    assertEquals(fixture.db.rows(s"SELECT count() AS rows, uniqExact(_block_number) AS blocks FROM control WHERE seq = ${before + 1}").map(row => (row.whole("rows"), row.whole("blocks"))), Vector((13L, 1L)))
+    assertEquals(fixture.db.rows(s"SELECT count() AS rows, uniqExact(_block_number) AS blocks FROM control WHERE seq = ${before + 1}").map(row => (row.whole("rows"), row.whole("blocks"))), Vector((14L, 1L)))
     assertEquals(block(fixture, before + 1), Map(
       "ch.source" -> List(s"a/${stored.key}"), "ch.producer" -> List(s"a/${Wire.hash(request.source.producerSessionId)}/$id"), "ch.src" -> List(id.toString), "ch.rev" -> List(s"$id/0000000001"), "ch.seg" -> List(s"$id/${head.epoch}/0000000000"),
       "ch.srcby" -> List(s"a/$id"), "ch.receipt" -> List(s"$id/${request.requestId}"), "ch.job" -> List(receipt.jobId.toString), "ch.jobkey" -> List(s"$id/0000000001/$profile"),
-      "ch.jobq" -> List(receipt.jobId.toString), "ch.jobby" -> List(s"a/${receipt.jobId}"), "ch.jobsrc" -> List(s"$id/${receipt.jobId}")))
+      "ch.jobq" -> List(receipt.jobId.toString), "ch.jobby" -> List(s"a/${receipt.jobId}"), "ch.jobsrc" -> List(s"$id/${receipt.jobId}"),
+      ChronicleKinds.RawSpan.name -> List(ChronicleKinds.RawSpan.key(id, head.epoch, 0, 0L, 0L))))
     assertEquals(stored, StoredSource(id, "a", Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source))), 1, head.epoch, None, tombstone = false))
     assertEquals(state(fixture)("ch.source" -> s"a/${stored.key}")._1, id.toString)
     // The revision: its counts, its file, its chain and digest state, and the envelope without messages and files.
@@ -316,7 +317,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val requests = List(revision(of, 0, List("u1" -> "one")), revision(of, 1, List("u1" -> "one", "a1" -> "two")), revision(of, 2, List("u1" -> "changed")))
     val receipts = requests.map(request => storage.ingest("a", request, request, staged => taken = staged :: taken))
     val id = receipts.head.sessionId
-    val rows = fixture.db.rows("SELECT seq, kind, key, n1 FROM control WHERE kind IN ('ch.rev', 'ch.src', 'ch.srcby', 'ch.receipt', 'ch.seg', 'ch.jobkey') ORDER BY seq, kind, key")
+    val rows = fixture.db.rows("SELECT seq, kind, key, n1 FROM control WHERE kind IN ('ch.rev', 'ch.src', 'ch.srcby', 'ch.receipt', 'ch.seg', 'ch.jobkey', 'ch.rawspan') ORDER BY seq, kind, key")
       .map(row => (row.whole("seq"), row.text("kind"), row.text("key"), row.whole("n1"))).groupBy(_._1).toList.sortBy(_._1).map(_._2)
     assertEquals(rows.size, 3, "three slots hold the rows of the three revisions")
     rows.zip(receipts).foreach { (slot, receipt) =>
@@ -325,6 +326,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
       assertEquals(slot.collect { case (_, "ch.src", key, head) => key -> head }, Vector(id.toString -> receipt.revision.toLong), "the head is switched in the revision's block")
       assertEquals(slot.collect { case (_, "ch.srcby", key, head) => key -> head }, Vector(s"a/$id" -> receipt.revision.toLong))
       assertEquals(slot.collect { case (_, "ch.receipt", key, _) => key }, Vector(s"$id/${receipt.requestId}"))
+      assertEquals(slot.count(_._2 == ChronicleKinds.RawSpan.name), 1)
       assertEquals(slot.count(_._2 == "ch.seg"), 1); assertEquals(slot.count(_._2 == "ch.jobkey"), 1)
     }
     // A stage that a unit recorded is spent: no row can be added under a name that a committed row holds.
@@ -356,8 +358,9 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     assert(refusal.isInstanceOf[ponygirls.storage.StorageFailure] && StoreUnits.refused(refusal), refusal.toString)
     assertEquals((StorageFailure.classOf(refusal), StorageFailure.code(refusal)), (Some(StorageFailureClass.ConflictWithWriter), Some("conflict-with-writer")))
     val left = state(fixture)
-    assertEquals(left.keySet.filter((kind, key) => !before._1.contains(kind -> key)).map(_._1), Set("ch.source", "ch.producer", "ch.src", "ch.rev", "ch.seg", "ch.srcby", "ch.receipt", "ch.job", "ch.jobkey", "ch.jobq", "ch.jobby", "ch.jobsrc"))
+    assertEquals(left.keySet.filter((kind, key) => !before._1.contains(kind -> key)).map(_._1), Set("ch.source", "ch.producer", "ch.src", "ch.rev", "ch.seg", "ch.srcby", "ch.receipt", "ch.job", "ch.jobkey", "ch.jobq", "ch.jobby", "ch.jobsrc", ChronicleKinds.RawSpan.name))
     val fresh = left.keySet -- before._1.keySet
+    assert(fresh.filter(_._1 == ChronicleKinds.RawSpan.name).forall(_._2.startsWith(ChronicleKinds.RawSpan.prefix(foreign.sessionId))))
     assert(!fresh.exists((kind, key) => Set("ch.source", "ch.srcby", "ch.jobby")(kind) && key.startsWith("a/")), "no new row is owner a's")
     assertEquals(fresh.collect { case ("ch.src", key) => key }, Set(foreign.sessionId.toString), "the one new source is the other writer's")
     assertEquals((slots(fixture), storage.security(), storage.indexing()), (before._2 + 1, before._3, before._4))
