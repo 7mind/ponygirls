@@ -286,7 +286,7 @@ nix develop .#chronicle --command bash scripts/backend-sbt.sh \
 
 The reader covers only the directory and owner authority, Chronicle's account records, the embedding-adoption
 history, registered spaces and profiles, owner targets and recorded retargets. It is not a complete exporter.
-Every page or value window begins a read-only READ COMMITTED transaction, takes the transfer lock shared, then
+Every page begins a read-only READ COMMITTED transaction, takes the transfer lock shared, then
 checks the whole Frozen witness, registered layout, relation inventory and write guards. Cancellation, thaw,
 retirement or a different freeze invalidates the old reader. Materialization ends before the lock is released;
 there is no snapshot or lock between pages.
